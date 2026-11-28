@@ -24,7 +24,10 @@ pub struct PackManifest {
     pub blender: BlenderConfig,
     #[serde(default)]
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
+    #[serde(default)]
     pub scenes: Vec<SceneSpec>,
+    #[serde(default)]
+    pub overrides: Vec<PartialOverrideSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,6 +416,27 @@ pub struct EdgeSpec {
     pub crossfade_sec: f32,
     #[serde(default)]
     pub conditions: Vec<ConditionSpec>,
+}
+
+/// OAR-style partial override targeting a specific `<pack.id>:<scene_id>` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialOverrideSpec {
+    pub id: String,
+    pub target_scene: String,
+    pub target_node: String,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    #[serde(default)]
+    pub conditions: Vec<ConditionSpec>,
+    #[serde(default)]
+    pub clip_replacements: Vec<ClipSpec>,
+    #[serde(default)]
+    pub audio_cues: Vec<KeyframeSpec>,
+    #[serde(default)]
+    pub facial_expression: Option<String>,
+    #[serde(default)]
+    pub camera_hint: Option<String>,
 }
 
 pub fn parse_manifest_toml(input: &str) -> Result<PackManifest, ManifestParseError> {

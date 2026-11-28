@@ -1,7 +1,17 @@
 //! Isolated RAGE 8/9 FFI backend (strictly bound to the host RAGE script fiber).
 //! All Windows-specific hooking lives behind `#[cfg(target_os = "windows")]`.
 
-use backlot_bridge::BridgeCapabilities;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    thread::ThreadId,
+};
+
+use backlot_bridge::{
+    ActorSnapshot, ActorStateFlags, AnimClipHash, AnimDictHash, AnimDictStatus,
+    BridgeCapabilities, EntityHandle, GameBridge, InternedId, LimbSlot, SceneCommand,
+    SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand, SurfaceHit, TickId,
+    TransformPod, WorldSnapshot,
+};
 use backlot_scan::SignatureChain;
 
 /// Placeholder AoB signature table for future official GTA VI PC RAGE 9 hooking.
@@ -13,6 +23,22 @@ pub const RAGE9_SIGNATURE_CHAINS: &[SignatureChain] = &[
     },
     SignatureChain {
         symbol: "rage_ped_pool",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_native_registration_table",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_anim_streaming_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_ik_solver_dispatch",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_camera_director",
         patterns: &[],
     },
 ];
@@ -29,5 +55,1665 @@ pub const fn planned_rage9_capabilities() -> BridgeCapabilities {
         supports_two_bone_ik: true,
         supports_continuous_euphoria: true,
         supports_scaleform_hud: true,
+    }
+}
+
+/// Opaque handle to a pooled native outfit/appearance snapshot allocated on the script fiber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OutfitPoolHandle(pub u64);
+
+/// Parameters for `Rage9NativeOps::play_layered_clip`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayeredClipParams {
+    pub actor: EntityHandle,
+    pub dict: AnimDictHash,
+    pub clip: AnimClipHash,
+    pub bone_mask: InternedId,
+    pub blend_in_sec: f32,
+    pub blend_out_sec: f32,
+    pub rate: f32,
+    pub phase: f32,
+    pub additive: bool,
+    pub locomotion_exit_hint: [f32; 3],
+}
+
+/// Parameters for `Rage9NativeOps::set_cinematic_camera`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CinematicCameraParams {
+    pub scene: SceneInstanceId,
+    pub preset: InternedId,
+    pub focus_world: [f32; 3],
+    pub desired_offset: [f32; 3],
+    pub fov_deg: f32,
+    pub blend_sec: f32,
+    pub spring_arm_collision: bool,
+}
+
+/// Abstraction over RAGE 9 script-fiber native calls.
+/// Implementations are safe to host inside `Rage9Bridge` and swap between `StubNativeOps`
+/// (cross-platform headless CI) and `Win32Rage9Ops` (Windows runtime).
+pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
+    fn capabilities(&self) -> BridgeCapabilities {
+        planned_rage9_capabilities()
+    }
+
+    fn is_entity_valid(&self, handle: EntityHandle) -> bool;
+
+    fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot);
+
+    fn request_anim_dict(&mut self, dict: AnimDictHash);
+    fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
+    fn release_anim_dict(&mut self, dict: AnimDictHash);
+
+    fn alloc_outfit_snapshot(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+    ) -> Option<OutfitPoolHandle>;
+    fn free_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool;
+
+    fn set_pairwise_no_collision(&mut self, a: EntityHandle, b: EntityHandle, suppress: bool);
+    fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool);
+
+    fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool;
+    fn navigate_to_anchor(
+        &mut self,
+        actor: EntityHandle,
+        target_world: [f32; 3],
+        heading_rad: f32,
+        stop_radius_m: f32,
+        speed_mps: f32,
+    );
+    fn cancel_navigation(&mut self, actor: EntityHandle);
+
+    fn play_layered_clip(&mut self, params: LayeredClipParams);
+    fn stop_layered_clip(&mut self, actor: EntityHandle, bone_mask: InternedId, blend_out_sec: f32);
+
+    fn set_two_bone_ik_pin(
+        &mut self,
+        actor: EntityHandle,
+        limb: LimbSlot,
+        target_world: [f32; 3],
+        pole_world: [f32; 3],
+        weight: f32,
+    );
+    fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32);
+    fn set_euphoria_stiffness(
+        &mut self,
+        actor: EntityHandle,
+        body_part_mask: u32,
+        stiffness: f32,
+        damping: f32,
+    );
+    fn set_gaze_target(&mut self, actor: EntityHandle, target_world: [f32; 3], weight: f32);
+    fn set_facial_expression(
+        &mut self,
+        actor: EntityHandle,
+        expression: InternedId,
+        weight: f32,
+    );
+    fn set_playback_rate(&mut self, actor: EntityHandle, bone_mask: InternedId, rate: f32);
+
+    fn trigger_witness_alert(
+        &mut self,
+        witness: EntityHandle,
+        subject: EntityHandle,
+        tag: InternedId,
+    );
+    fn trigger_audio_cue(&mut self, actor: EntityHandle, cue: InternedId, volume: f32);
+    fn swap_variation(&mut self, actor: EntityHandle, slot: u16, drawable: i32, texture: i32);
+
+    fn set_cinematic_camera(&mut self, params: CinematicCameraParams);
+    fn clear_cinematic_camera(&mut self, scene: SceneInstanceId, blend_out_sec: f32);
+
+    fn raycast_surface(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore: &[EntityHandle],
+    ) -> Option<SurfaceHit>;
+}
+
+/// Recorded native invocation captured by `StubNativeOps` for deterministic assertions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordedNativeCall {
+    RequestAnimDict(AnimDictHash),
+    ReleaseAnimDict(AnimDictHash),
+    AllocOutfitSnapshot {
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        handle: OutfitPoolHandle,
+    },
+    FreeOutfitSnapshot(OutfitPoolHandle),
+    SetPairwiseNoCollision {
+        a: EntityHandle,
+        b: EntityHandle,
+        suppress: bool,
+    },
+    SetAmbientAiLock {
+        actor: EntityHandle,
+        locked: bool,
+    },
+    ReserveAnchor {
+        anchor_id: u64,
+        scene: Option<SceneInstanceId>,
+    },
+    NavigateToAnchor {
+        actor: EntityHandle,
+        target_world: [f32; 3],
+        heading_rad: f32,
+        stop_radius_m: f32,
+        speed_mps: f32,
+    },
+    CancelNavigation(EntityHandle),
+    PlayLayeredClip(LayeredClipParams),
+    StopLayeredClip {
+        actor: EntityHandle,
+        bone_mask: InternedId,
+        blend_out_sec: f32,
+    },
+    SetTwoBoneIkPin {
+        actor: EntityHandle,
+        limb: LimbSlot,
+        target_world: [f32; 3],
+        pole_world: [f32; 3],
+        weight: f32,
+    },
+    SetPelvisOffset {
+        actor: EntityHandle,
+        delta_world: [f32; 3],
+        weight: f32,
+    },
+    SetEuphoriaStiffness {
+        actor: EntityHandle,
+        body_part_mask: u32,
+        stiffness: f32,
+        damping: f32,
+    },
+    SetGazeTarget {
+        actor: EntityHandle,
+        target_world: [f32; 3],
+        weight: f32,
+    },
+    SetFacialExpression {
+        actor: EntityHandle,
+        expression: InternedId,
+        weight: f32,
+    },
+    SetPlaybackRate {
+        actor: EntityHandle,
+        bone_mask: InternedId,
+        rate: f32,
+    },
+    TriggerWitnessAlert {
+        witness: EntityHandle,
+        subject: EntityHandle,
+        tag: InternedId,
+    },
+    TriggerAudioCue {
+        actor: EntityHandle,
+        cue: InternedId,
+        volume: f32,
+    },
+    SwapVariation {
+        actor: EntityHandle,
+        slot: u16,
+        drawable: i32,
+        texture: i32,
+    },
+    SetCinematicCamera(CinematicCameraParams),
+    ClearCinematicCamera {
+        scene: SceneInstanceId,
+        blend_out_sec: f32,
+    },
+}
+
+/// Deterministic AABB obstruction volume used by `StubNativeOps` for raycast clearance tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StubObstructionBox {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub entity: Option<EntityHandle>,
+}
+
+/// 100% safe, cross-platform stub implementation of `Rage9NativeOps` for deterministic CI
+/// on macOS and Windows.
+#[derive(Debug, Default)]
+pub struct StubNativeOps {
+    next_raw_id: u32,
+    next_outfit_id: u64,
+    actors: BTreeMap<u32, ActorSnapshot>,
+    player_handle: EntityHandle,
+    dicts: BTreeMap<AnimDictHash, (u32, AnimDictStatus)>,
+    active_outfits: BTreeMap<u64, (EntityHandle, SceneInstanceId)>,
+    reserved_anchors: BTreeMap<u64, SceneInstanceId>,
+    active_cameras: BTreeMap<SceneInstanceId, CinematicCameraParams>,
+    recorded_calls: Vec<RecordedNativeCall>,
+    ground_z: f32,
+    ground_normal_override: Option<[f32; 3]>,
+    ground_missing: bool,
+    obstructions: Vec<StubObstructionBox>,
+}
+
+impl StubNativeOps {
+    pub fn spawn_actor(
+        &mut self,
+        actor_seed: u64,
+        root: TransformPod,
+        skeleton: SkeletonMetrics,
+        is_player: bool,
+    ) -> EntityHandle {
+        self.next_raw_id += 1;
+        let handle = EntityHandle::new(self.next_raw_id, 1);
+        let flags = if is_player {
+            self.player_handle = handle;
+            ActorStateFlags::IS_PLAYER
+        } else {
+            ActorStateFlags::empty()
+        };
+        let ground_normal = self.effective_ground_normal();
+        self.actors.insert(
+            handle.raw,
+            ActorSnapshot {
+                handle,
+                actor_seed,
+                archetype_hash: 0x1000,
+                root,
+                velocity: [0.0, 0.0, 0.0],
+                ground_normal,
+                skeleton,
+                bone_slice: (0, 0),
+                flags,
+                health_norm: 1.0,
+                stamina_norm: 1.0,
+                active_anchor_id: None,
+            },
+        );
+        handle
+    }
+
+    pub fn despawn_actor(&mut self, handle: EntityHandle) -> bool {
+        if let Some(existing) = self.actors.get(&handle.raw) {
+            if existing.handle.gen == handle.gen {
+                self.actors.remove(&handle.raw);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Re-allocate an existing raw slot with an incremented generation to simulate pool recycling.
+    pub fn recycle_actor_slot(
+        &mut self,
+        raw: u32,
+        actor_seed: u64,
+        root: TransformPod,
+        skeleton: SkeletonMetrics,
+    ) -> EntityHandle {
+        let next_gen = self
+            .actors
+            .get(&raw)
+            .map(|a| a.handle.gen.saturating_add(1))
+            .unwrap_or(2);
+        let handle = EntityHandle::new(raw, next_gen);
+        self.actors.insert(
+            raw,
+            ActorSnapshot {
+                handle,
+                actor_seed,
+                archetype_hash: 0x1000,
+                root,
+                velocity: [0.0, 0.0, 0.0],
+                ground_normal: self.effective_ground_normal(),
+                skeleton,
+                bone_slice: (0, 0),
+                flags: ActorStateFlags::empty(),
+                health_norm: 1.0,
+                stamina_norm: 1.0,
+                active_anchor_id: None,
+            },
+        );
+        handle
+    }
+
+    pub fn set_ground_normal(&mut self, normal: [f32; 3]) {
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if len > 1e-5 {
+            let unit = [normal[0] / len, normal[1] / len, normal[2] / len];
+            self.ground_normal_override = Some(unit);
+            for actor in self.actors.values_mut() {
+                actor.ground_normal = unit;
+            }
+        }
+    }
+
+    pub fn set_ground_z(&mut self, z: f32) {
+        self.ground_z = z;
+    }
+
+    pub fn set_ground_missing(&mut self, missing: bool) {
+        self.ground_missing = missing;
+    }
+
+    pub fn add_obstruction(&mut self, min: [f32; 3], max: [f32; 3], entity: Option<EntityHandle>) {
+        self.obstructions.push(StubObstructionBox { min, max, entity });
+    }
+
+    pub fn clear_obstructions(&mut self) {
+        self.obstructions.clear();
+    }
+
+    pub fn recorded_calls(&self) -> &[RecordedNativeCall] {
+        &self.recorded_calls
+    }
+
+    pub fn active_outfits(&self) -> &BTreeMap<u64, (EntityHandle, SceneInstanceId)> {
+        &self.active_outfits
+    }
+
+    pub fn active_cameras(&self) -> &BTreeMap<SceneInstanceId, CinematicCameraParams> {
+        &self.active_cameras
+    }
+
+    fn effective_ground_normal(&self) -> [f32; 3] {
+        self.ground_normal_override.unwrap_or([0.0, 0.0, 1.0])
+    }
+
+    fn ray_aabb_hit(
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        box_: &StubObstructionBox,
+    ) -> Option<SurfaceHit> {
+        let mut t_min = 0.0f32;
+        let mut t_max = max_dist;
+        let mut hit_normal = [0.0f32; 3];
+
+        for axis in 0..3 {
+            let o = origin[axis];
+            let d = dir[axis];
+            let b_min = box_.min[axis];
+            let b_max = box_.max[axis];
+
+            if d.abs() < 1e-6 {
+                if o < b_min || o > b_max {
+                    return None;
+                }
+            } else {
+                let inv_d = 1.0 / d;
+                let mut t1 = (b_min - o) * inv_d;
+                let mut t2 = (b_max - o) * inv_d;
+                let mut n_sign = -1.0f32;
+                if t1 > t2 {
+                    core::mem::swap(&mut t1, &mut t2);
+                    n_sign = 1.0;
+                }
+                if t1 > t_min {
+                    t_min = t1;
+                    hit_normal = [0.0; 3];
+                    hit_normal[axis] = n_sign;
+                }
+                if t2 < t_max {
+                    t_max = t2;
+                }
+                if t_min > t_max {
+                    return None;
+                }
+            }
+        }
+
+        if t_min < 0.0 || t_min > max_dist {
+            return None;
+        }
+        Some(SurfaceHit {
+            position: [
+                origin[0] + dir[0] * t_min,
+                origin[1] + dir[1] * t_min,
+                origin[2] + dir[2] * t_min,
+            ],
+            normal: hit_normal,
+            distance: t_min,
+            hit_entity: box_.entity,
+        })
+    }
+}
+
+impl Rage9NativeOps for StubNativeOps {
+    fn is_entity_valid(&self, handle: EntityHandle) -> bool {
+        handle.is_valid()
+            && self
+                .actors
+                .get(&handle.raw)
+                .is_some_and(|a| a.handle.gen == handle.gen)
+    }
+
+    fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
+        out.clear_in_place();
+        out.tick = tick;
+        out.delta_sec = 1.0 / 60.0;
+        out.sim_time_sec = (tick as f64) * (out.delta_sec as f64);
+        out.player_handle = self.player_handle;
+        for actor in self.actors.values() {
+            out.actors.push(actor.clone());
+        }
+        for (&dict, &(_refs, status)) in &self.dicts {
+            if status == AnimDictStatus::Loaded {
+                out.loaded_anim_dicts.push(dict);
+            }
+        }
+    }
+
+    fn request_anim_dict(&mut self, dict: AnimDictHash) {
+        let entry = self
+            .dicts
+            .entry(dict)
+            .or_insert((0, AnimDictStatus::Loaded));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = AnimDictStatus::Loaded;
+        self.recorded_calls
+            .push(RecordedNativeCall::RequestAnimDict(dict));
+    }
+
+    fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
+        self.dicts
+            .get(&dict)
+            .map(|(_, status)| *status)
+            .unwrap_or(AnimDictStatus::Unloaded)
+    }
+
+    fn release_anim_dict(&mut self, dict: AnimDictHash) {
+        if let Some((refs, _)) = self.dicts.get_mut(&dict) {
+            *refs = refs.saturating_sub(1);
+            if *refs == 0 {
+                self.dicts.remove(&dict);
+            }
+        }
+        self.recorded_calls
+            .push(RecordedNativeCall::ReleaseAnimDict(dict));
+    }
+
+    fn alloc_outfit_snapshot(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+    ) -> Option<OutfitPoolHandle> {
+        self.next_outfit_id = self.next_outfit_id.saturating_add(1);
+        let handle = OutfitPoolHandle(self.next_outfit_id);
+        self.active_outfits.insert(handle.0, (actor, scene));
+        self.recorded_calls
+            .push(RecordedNativeCall::AllocOutfitSnapshot {
+                actor,
+                scene,
+                handle,
+            });
+        Some(handle)
+    }
+
+    fn free_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
+        let removed = self.active_outfits.remove(&handle.0).is_some();
+        self.recorded_calls
+            .push(RecordedNativeCall::FreeOutfitSnapshot(handle));
+        removed
+    }
+
+    fn set_pairwise_no_collision(&mut self, a: EntityHandle, b: EntityHandle, suppress: bool) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetPairwiseNoCollision { a, b, suppress });
+    }
+
+    fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetAmbientAiLock { actor, locked });
+    }
+
+    fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool {
+        match scene {
+            Some(sid) => {
+                self.reserved_anchors.insert(anchor_id, sid);
+            }
+            None => {
+                self.reserved_anchors.remove(&anchor_id);
+            }
+        }
+        self.recorded_calls
+            .push(RecordedNativeCall::ReserveAnchor { anchor_id, scene });
+        true
+    }
+
+    fn navigate_to_anchor(
+        &mut self,
+        actor: EntityHandle,
+        target_world: [f32; 3],
+        heading_rad: f32,
+        stop_radius_m: f32,
+        speed_mps: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::NavigateToAnchor {
+                actor,
+                target_world,
+                heading_rad,
+                stop_radius_m,
+                speed_mps,
+            });
+    }
+
+    fn cancel_navigation(&mut self, actor: EntityHandle) {
+        self.recorded_calls
+            .push(RecordedNativeCall::CancelNavigation(actor));
+    }
+
+    fn play_layered_clip(&mut self, params: LayeredClipParams) {
+        self.recorded_calls
+            .push(RecordedNativeCall::PlayLayeredClip(params));
+    }
+
+    fn stop_layered_clip(&mut self, actor: EntityHandle, bone_mask: InternedId, blend_out_sec: f32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::StopLayeredClip {
+                actor,
+                bone_mask,
+                blend_out_sec,
+            });
+    }
+
+    fn set_two_bone_ik_pin(
+        &mut self,
+        actor: EntityHandle,
+        limb: LimbSlot,
+        target_world: [f32; 3],
+        pole_world: [f32; 3],
+        weight: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetTwoBoneIkPin {
+                actor,
+                limb,
+                target_world,
+                pole_world,
+                weight,
+            });
+    }
+
+    fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetPelvisOffset {
+                actor,
+                delta_world,
+                weight,
+            });
+    }
+
+    fn set_euphoria_stiffness(
+        &mut self,
+        actor: EntityHandle,
+        body_part_mask: u32,
+        stiffness: f32,
+        damping: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetEuphoriaStiffness {
+                actor,
+                body_part_mask,
+                stiffness,
+                damping,
+            });
+    }
+
+    fn set_gaze_target(&mut self, actor: EntityHandle, target_world: [f32; 3], weight: f32) {
+        self.recorded_calls.push(RecordedNativeCall::SetGazeTarget {
+            actor,
+            target_world,
+            weight,
+        });
+    }
+
+    fn set_facial_expression(
+        &mut self,
+        actor: EntityHandle,
+        expression: InternedId,
+        weight: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetFacialExpression {
+                actor,
+                expression,
+                weight,
+            });
+    }
+
+    fn set_playback_rate(&mut self, actor: EntityHandle, bone_mask: InternedId, rate: f32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetPlaybackRate {
+                actor,
+                bone_mask,
+                rate,
+            });
+    }
+
+    fn trigger_witness_alert(
+        &mut self,
+        witness: EntityHandle,
+        subject: EntityHandle,
+        tag: InternedId,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::TriggerWitnessAlert {
+                witness,
+                subject,
+                tag,
+            });
+    }
+
+    fn trigger_audio_cue(&mut self, actor: EntityHandle, cue: InternedId, volume: f32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::TriggerAudioCue { actor, cue, volume });
+    }
+
+    fn swap_variation(&mut self, actor: EntityHandle, slot: u16, drawable: i32, texture: i32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SwapVariation {
+                actor,
+                slot,
+                drawable,
+                texture,
+            });
+    }
+
+    fn set_cinematic_camera(&mut self, params: CinematicCameraParams) {
+        self.active_cameras.insert(params.scene, params);
+        self.recorded_calls
+            .push(RecordedNativeCall::SetCinematicCamera(params));
+    }
+
+    fn clear_cinematic_camera(&mut self, scene: SceneInstanceId, blend_out_sec: f32) {
+        self.active_cameras.remove(&scene);
+        self.recorded_calls
+            .push(RecordedNativeCall::ClearCinematicCamera {
+                scene,
+                blend_out_sec,
+            });
+    }
+
+    fn raycast_surface(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore: &[EntityHandle],
+    ) -> Option<SurfaceHit> {
+        let mut best: Option<SurfaceHit> = None;
+
+        for obs in &self.obstructions {
+            if let Some(ent) = obs.entity {
+                if ignore.contains(&ent) {
+                    continue;
+                }
+            }
+            if let Some(hit) = Self::ray_aabb_hit(origin, dir, max_dist, obs) {
+                if best.is_none_or(|b| hit.distance < b.distance) {
+                    best = Some(hit);
+                }
+            }
+        }
+
+        if !self.ground_missing && dir[2] < -1e-5 {
+            let t = (self.ground_z - origin[2]) / dir[2];
+            if t >= 0.0 && t <= max_dist && best.is_none_or(|b| t < b.distance) {
+                best = Some(SurfaceHit {
+                    position: [origin[0] + dir[0] * t, origin[1] + dir[1] * t, self.ground_z],
+                    normal: self.effective_ground_normal(),
+                    distance: t,
+                    hit_entity: None,
+                });
+            }
+        }
+
+        best
+    }
+}
+
+/// Windows RAGE 9 native ops adapter; delegates safely to `StubNativeOps` until launch-day
+/// PC offsets pass `SignatureChain::resolve`.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Default)]
+pub struct Win32Rage9Ops {
+    inner: StubNativeOps,
+}
+
+#[cfg(target_os = "windows")]
+impl Rage9NativeOps for Win32Rage9Ops {
+    fn capabilities(&self) -> BridgeCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn is_entity_valid(&self, handle: EntityHandle) -> bool {
+        self.inner.is_entity_valid(handle)
+    }
+
+    fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
+        self.inner.capture_snapshot(tick, out);
+    }
+
+    fn request_anim_dict(&mut self, dict: AnimDictHash) {
+        self.inner.request_anim_dict(dict);
+    }
+
+    fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
+        self.inner.anim_dict_status(dict)
+    }
+
+    fn release_anim_dict(&mut self, dict: AnimDictHash) {
+        self.inner.release_anim_dict(dict);
+    }
+
+    fn alloc_outfit_snapshot(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+    ) -> Option<OutfitPoolHandle> {
+        self.inner.alloc_outfit_snapshot(actor, scene)
+    }
+
+    fn free_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
+        self.inner.free_outfit_snapshot(handle)
+    }
+
+    fn set_pairwise_no_collision(&mut self, a: EntityHandle, b: EntityHandle, suppress: bool) {
+        self.inner.set_pairwise_no_collision(a, b, suppress);
+    }
+
+    fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool) {
+        self.inner.set_ambient_ai_lock(actor, locked);
+    }
+
+    fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool {
+        self.inner.reserve_anchor(anchor_id, scene)
+    }
+
+    fn navigate_to_anchor(
+        &mut self,
+        actor: EntityHandle,
+        target_world: [f32; 3],
+        heading_rad: f32,
+        stop_radius_m: f32,
+        speed_mps: f32,
+    ) {
+        self.inner
+            .navigate_to_anchor(actor, target_world, heading_rad, stop_radius_m, speed_mps);
+    }
+
+    fn cancel_navigation(&mut self, actor: EntityHandle) {
+        self.inner.cancel_navigation(actor);
+    }
+
+    fn play_layered_clip(&mut self, params: LayeredClipParams) {
+        self.inner.play_layered_clip(params);
+    }
+
+    fn stop_layered_clip(&mut self, actor: EntityHandle, bone_mask: InternedId, blend_out_sec: f32) {
+        self.inner.stop_layered_clip(actor, bone_mask, blend_out_sec);
+    }
+
+    fn set_two_bone_ik_pin(
+        &mut self,
+        actor: EntityHandle,
+        limb: LimbSlot,
+        target_world: [f32; 3],
+        pole_world: [f32; 3],
+        weight: f32,
+    ) {
+        self.inner
+            .set_two_bone_ik_pin(actor, limb, target_world, pole_world, weight);
+    }
+
+    fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) {
+        self.inner.set_pelvis_offset(actor, delta_world, weight);
+    }
+
+    fn set_euphoria_stiffness(
+        &mut self,
+        actor: EntityHandle,
+        body_part_mask: u32,
+        stiffness: f32,
+        damping: f32,
+    ) {
+        self.inner
+            .set_euphoria_stiffness(actor, body_part_mask, stiffness, damping);
+    }
+
+    fn set_gaze_target(&mut self, actor: EntityHandle, target_world: [f32; 3], weight: f32) {
+        self.inner.set_gaze_target(actor, target_world, weight);
+    }
+
+    fn set_facial_expression(
+        &mut self,
+        actor: EntityHandle,
+        expression: InternedId,
+        weight: f32,
+    ) {
+        self.inner
+            .set_facial_expression(actor, expression, weight);
+    }
+
+    fn set_playback_rate(&mut self, actor: EntityHandle, bone_mask: InternedId, rate: f32) {
+        self.inner.set_playback_rate(actor, bone_mask, rate);
+    }
+
+    fn trigger_witness_alert(
+        &mut self,
+        witness: EntityHandle,
+        subject: EntityHandle,
+        tag: InternedId,
+    ) {
+        self.inner.trigger_witness_alert(witness, subject, tag);
+    }
+
+    fn trigger_audio_cue(&mut self, actor: EntityHandle, cue: InternedId, volume: f32) {
+        self.inner.trigger_audio_cue(actor, cue, volume);
+    }
+
+    fn swap_variation(&mut self, actor: EntityHandle, slot: u16, drawable: i32, texture: i32) {
+        self.inner.swap_variation(actor, slot, drawable, texture);
+    }
+
+    fn set_cinematic_camera(&mut self, params: CinematicCameraParams) {
+        self.inner.set_cinematic_camera(params);
+    }
+
+    fn clear_cinematic_camera(&mut self, scene: SceneInstanceId, blend_out_sec: f32) {
+        self.inner.clear_cinematic_camera(scene, blend_out_sec);
+    }
+
+    fn raycast_surface(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore: &[EntityHandle],
+    ) -> Option<SurfaceHit> {
+        self.inner.raycast_surface(origin, dir, max_dist, ignore)
+    }
+}
+
+/// RAGE 9 script-fiber `GameBridge` implementation enforcing thread affinity,
+/// generational entity validation, pooled outfit tracking, and multi-probe spatial clearance.
+#[derive(Debug)]
+pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
+    ops: O,
+    fiber_thread: Option<ThreadId>,
+    fiber_violations: u64,
+    known_generations: BTreeMap<u32, u32>,
+    outfit_pool: BTreeMap<(EntityHandle, SceneInstanceId), OutfitPoolHandle>,
+    dict_states: BTreeMap<AnimDictHash, AnimDictStatus>,
+    active_cameras: BTreeSet<SceneInstanceId>,
+}
+
+impl Default for Rage9Bridge<StubNativeOps> {
+    fn default() -> Self {
+        Self::new(StubNativeOps::default())
+    }
+}
+
+impl<O: Rage9NativeOps> Rage9Bridge<O> {
+    pub fn new(ops: O) -> Self {
+        Self {
+            ops,
+            fiber_thread: None,
+            fiber_violations: 0,
+            known_generations: BTreeMap::new(),
+            outfit_pool: BTreeMap::new(),
+            dict_states: BTreeMap::new(),
+            active_cameras: BTreeSet::new(),
+        }
+    }
+
+    pub fn ops(&self) -> &O {
+        &self.ops
+    }
+
+    pub fn ops_mut(&mut self) -> &mut O {
+        &mut self.ops
+    }
+
+    /// Pin the calling thread as the sole authorized RAGE script fiber.
+    pub fn bind_current_thread_as_script_fiber(&mut self) {
+        self.fiber_thread = Some(std::thread::current().id());
+    }
+
+    /// Number of times `execute_commands` was invoked off the bound script fiber.
+    pub fn fiber_violations(&self) -> u64 {
+        self.fiber_violations
+    }
+
+    /// Number of live pooled outfit snapshots currently held by active scenes.
+    pub fn active_outfit_count(&self) -> usize {
+        self.outfit_pool.len()
+    }
+
+    /// Number of active cinematic cameras currently tracked.
+    pub fn active_camera_count(&self) -> usize {
+        self.active_cameras.len()
+    }
+
+    fn is_valid_entity(&self, handle: EntityHandle) -> bool {
+        handle.is_valid()
+            && self.known_generations.get(&handle.raw) == Some(&handle.gen)
+            && self.ops.is_entity_valid(handle)
+    }
+
+    fn slope_deg_from_normal(normal: [f32; 3]) -> f32 {
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if len <= 1e-5 {
+            return 90.0;
+        }
+        (normal[2] / len).clamp(-1.0, 1.0).acos().to_degrees()
+    }
+}
+
+impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
+    fn capabilities(&self) -> BridgeCapabilities {
+        self.ops.capabilities()
+    }
+
+    fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
+        self.ops.capture_snapshot(tick, out);
+        self.known_generations.clear();
+        for actor in &out.actors {
+            self.known_generations
+                .insert(actor.handle.raw, actor.handle.gen);
+        }
+        for (&dict, status) in &mut self.dict_states {
+            *status = self.ops.anim_dict_status(dict);
+        }
+    }
+
+    fn execute_commands(&mut self, _tick: TickId, cmds: &[StampedCommand]) -> u32 {
+        if let Some(expected_tid) = self.fiber_thread {
+            if std::thread::current().id() != expected_tid {
+                self.fiber_violations = self.fiber_violations.saturating_add(1);
+                return u32::try_from(cmds.len()).unwrap_or(u32::MAX);
+            }
+        }
+
+        let mut dropped = 0u32;
+
+        for stamped in cmds {
+            match &stamped.command {
+                SceneCommand::RequestAnimDict { dict } => {
+                    self.ops.request_anim_dict(*dict);
+                    let status = self.ops.anim_dict_status(*dict);
+                    self.dict_states.insert(*dict, status);
+                }
+                SceneCommand::ReleaseAnimDict { dict } => {
+                    self.ops.release_anim_dict(*dict);
+                    let status = self.ops.anim_dict_status(*dict);
+                    if status == AnimDictStatus::Unloaded {
+                        self.dict_states.remove(dict);
+                    } else {
+                        self.dict_states.insert(*dict, status);
+                    }
+                }
+                SceneCommand::SnapshotActorAppearance { actor, scene } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    let key = (*actor, *scene);
+                    if !self.outfit_pool.contains_key(&key) {
+                        if let Some(pool_handle) = self.ops.alloc_outfit_snapshot(*actor, *scene) {
+                            self.outfit_pool.insert(key, pool_handle);
+                        }
+                    }
+                }
+                SceneCommand::RestoreActorAppearance { actor, scene } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    if let Some(pool_handle) = self.outfit_pool.remove(&(*actor, *scene)) {
+                        let _ = self.ops.free_outfit_snapshot(pool_handle);
+                    }
+                }
+                SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
+                    if !self.is_valid_entity(*a) || !self.is_valid_entity(*b) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.set_pairwise_no_collision(*a, *b, *suppress);
+                }
+                SceneCommand::SetAmbientAiLock { actor, locked } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.set_ambient_ai_lock(*actor, *locked);
+                }
+                SceneCommand::ReserveAnchor { anchor_id, scene } => {
+                    if !self.ops.reserve_anchor(*anchor_id, *scene) {
+                        dropped += 1;
+                    }
+                }
+                SceneCommand::NavigateToAnchor {
+                    actor,
+                    target_world,
+                    heading_rad,
+                    stop_radius_m,
+                    speed_mps,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.navigate_to_anchor(
+                        *actor,
+                        *target_world,
+                        *heading_rad,
+                        *stop_radius_m,
+                        *speed_mps,
+                    );
+                }
+                SceneCommand::CancelNavigation { actor } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.cancel_navigation(*actor);
+                }
+                SceneCommand::PlayLayeredClip {
+                    actor,
+                    dict,
+                    clip,
+                    bone_mask,
+                    blend_in_sec,
+                    blend_out_sec,
+                    rate,
+                    phase,
+                    additive,
+                    locomotion_exit_hint,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.play_layered_clip(LayeredClipParams {
+                        actor: *actor,
+                        dict: *dict,
+                        clip: *clip,
+                        bone_mask: *bone_mask,
+                        blend_in_sec: *blend_in_sec,
+                        blend_out_sec: *blend_out_sec,
+                        rate: *rate,
+                        phase: *phase,
+                        additive: *additive,
+                        locomotion_exit_hint: *locomotion_exit_hint,
+                    });
+                }
+                SceneCommand::StopLayeredClip {
+                    actor,
+                    bone_mask,
+                    blend_out_sec,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .stop_layered_clip(*actor, *bone_mask, *blend_out_sec);
+                }
+                SceneCommand::SetTwoBoneIkPin {
+                    actor,
+                    limb,
+                    target_world,
+                    pole_world,
+                    weight,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_two_bone_ik_pin(*actor, *limb, *target_world, *pole_world, *weight);
+                }
+                SceneCommand::SetPelvisOffset {
+                    actor,
+                    delta_world,
+                    weight,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.set_pelvis_offset(*actor, *delta_world, *weight);
+                }
+                SceneCommand::SetEuphoriaStiffness {
+                    actor,
+                    body_part_mask,
+                    stiffness,
+                    damping,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_euphoria_stiffness(*actor, *body_part_mask, *stiffness, *damping);
+                }
+                SceneCommand::SetGazeTarget {
+                    actor,
+                    target_world,
+                    weight,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.set_gaze_target(*actor, *target_world, *weight);
+                }
+                SceneCommand::SetFacialExpression {
+                    actor,
+                    expression,
+                    weight,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_facial_expression(*actor, *expression, *weight);
+                }
+                SceneCommand::SetPlaybackRate {
+                    actor,
+                    bone_mask,
+                    rate,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.set_playback_rate(*actor, *bone_mask, *rate);
+                }
+                SceneCommand::TriggerNativeWitnessAlert {
+                    witness,
+                    subject,
+                    tag,
+                } => {
+                    if !self.is_valid_entity(*witness) || !self.is_valid_entity(*subject) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.trigger_witness_alert(*witness, *subject, *tag);
+                }
+                SceneCommand::TriggerAudioCue { actor, cue, volume } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.trigger_audio_cue(*actor, *cue, *volume);
+                }
+                SceneCommand::SwapVariation {
+                    actor,
+                    slot,
+                    drawable,
+                    texture,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .swap_variation(*actor, *slot, *drawable, *texture);
+                }
+                SceneCommand::SetCinematicCamera {
+                    scene,
+                    preset,
+                    focus_world,
+                    desired_offset,
+                    fov_deg,
+                    blend_sec,
+                    spring_arm_collision,
+                } => {
+                    self.active_cameras.insert(*scene);
+                    self.ops.set_cinematic_camera(CinematicCameraParams {
+                        scene: *scene,
+                        preset: *preset,
+                        focus_world: *focus_world,
+                        desired_offset: *desired_offset,
+                        fov_deg: *fov_deg,
+                        blend_sec: *blend_sec,
+                        spring_arm_collision: *spring_arm_collision,
+                    });
+                }
+                SceneCommand::ClearCinematicCamera {
+                    scene,
+                    blend_out_sec,
+                } => {
+                    self.active_cameras.remove(scene);
+                    self.ops.clear_cinematic_camera(*scene, *blend_out_sec);
+                }
+            }
+        }
+
+        dropped
+    }
+
+    fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
+        self.dict_states
+            .get(&dict)
+            .copied()
+            .unwrap_or_else(|| self.ops.anim_dict_status(dict))
+    }
+
+    fn raycast_surface(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore: &[EntityHandle],
+    ) -> Option<SurfaceHit> {
+        self.ops.raycast_surface(origin, dir, max_dist, ignore)
+    }
+
+    fn check_spatial_clearance(
+        &self,
+        origin: [f32; 3],
+        radius_m: f32,
+        max_slope_deg: f32,
+        ignore: &[EntityHandle],
+    ) -> SpatialClearance {
+        let r = radius_m.max(0.0);
+        let ground_offsets = [[0.0, 0.0], [r, 0.0], [-r, 0.0], [0.0, r], [0.0, -r]];
+
+        let mut any_missing_ground = false;
+        let mut worst_slope_deg = 0.0f32;
+
+        for [dx, dy] in ground_offsets {
+            if let Some(hit) = self.ops.raycast_surface(
+                [origin[0] + dx, origin[1] + dy, origin[2] + 1.0],
+                [0.0, 0.0, -1.0],
+                3.0,
+                ignore,
+            ) {
+                let slope = Self::slope_deg_from_normal(hit.normal);
+                if slope > worst_slope_deg {
+                    worst_slope_deg = slope;
+                }
+            } else {
+                any_missing_ground = true;
+                worst_slope_deg = 90.0;
+            }
+        }
+
+        let mut min_obstruction_dist: Option<f32> = None;
+        if r > 0.0 {
+            let lateral_dirs = [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+            ];
+            let probe_origin = [origin[0], origin[1], origin[2] + 0.9];
+            for dir in lateral_dirs {
+                if let Some(hit) = self.ops.raycast_surface(probe_origin, dir, r, ignore) {
+                    min_obstruction_dist = Some(match min_obstruction_dist {
+                        Some(prev) => prev.min(hit.distance),
+                        None => hit.distance,
+                    });
+                }
+            }
+        }
+
+        let clear =
+            !any_missing_ground && worst_slope_deg <= max_slope_deg && min_obstruction_dist.is_none();
+
+        SpatialClearance {
+            clear,
+            ground_slope_deg: worst_slope_deg,
+            obstruction_dist_m: min_obstruction_dist,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use backlot_bridge::{hash_canonical_str, LimbSlot, SkeletonMetrics, TransformPod};
+
+    use super::*;
+
+    fn stamp(command: SceneCommand) -> StampedCommand {
+        StampedCommand {
+            issued_tick: 1,
+            command,
+        }
+    }
+
+    #[test]
+    fn exhaustive_command_dispatch_including_cinematic_camera() {
+        let mut bridge = Rage9Bridge::default();
+        let a = bridge
+            .ops_mut()
+            .spawn_actor(101, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge.ops_mut().spawn_actor(
+            202,
+            TransformPod {
+                position: [0.0, 1.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut snap = WorldSnapshot::with_capacity(8, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        let dict = hash_canonical_str("test_pack:dict");
+        let clip = hash_canonical_str("test_pack:clip");
+        let mask = hash_canonical_str("upper_body");
+        let expr = hash_canonical_str("focused");
+        let cue = hash_canonical_str("sfx_step");
+        let tag = hash_canonical_str("alert");
+        let cam_preset = hash_canonical_str("over_shoulder");
+        let scene_id = 42;
+
+        let cmds = vec![
+            stamp(SceneCommand::RequestAnimDict { dict }),
+            stamp(SceneCommand::SnapshotActorAppearance {
+                actor: a,
+                scene: scene_id,
+            }),
+            stamp(SceneCommand::SetPairwiseNoCollision {
+                a,
+                b,
+                suppress: true,
+            }),
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor: a,
+                locked: true,
+            }),
+            stamp(SceneCommand::ReserveAnchor {
+                anchor_id: 7,
+                scene: Some(scene_id),
+            }),
+            stamp(SceneCommand::NavigateToAnchor {
+                actor: a,
+                target_world: [1.0, 2.0, 0.0],
+                heading_rad: 0.5,
+                stop_radius_m: 0.2,
+                speed_mps: 1.4,
+            }),
+            stamp(SceneCommand::CancelNavigation { actor: a }),
+            stamp(SceneCommand::PlayLayeredClip {
+                actor: a,
+                dict,
+                clip,
+                bone_mask: mask,
+                blend_in_sec: 0.2,
+                blend_out_sec: 0.2,
+                rate: 1.0,
+                phase: 0.0,
+                additive: true,
+                locomotion_exit_hint: [0.0, 0.0, 0.0],
+            }),
+            stamp(SceneCommand::SetTwoBoneIkPin {
+                actor: a,
+                limb: LimbSlot::RightHand,
+                target_world: [0.2, 0.4, 1.1],
+                pole_world: [0.3, 0.1, 1.0],
+                weight: 0.9,
+            }),
+            stamp(SceneCommand::SetPelvisOffset {
+                actor: a,
+                delta_world: [0.0, 0.0, -0.05],
+                weight: 1.0,
+            }),
+            stamp(SceneCommand::SetEuphoriaStiffness {
+                actor: b,
+                body_part_mask: 0x0F,
+                stiffness: 0.75,
+                damping: 0.4,
+            }),
+            stamp(SceneCommand::SetGazeTarget {
+                actor: a,
+                target_world: [0.0, 1.0, 1.6],
+                weight: 1.0,
+            }),
+            stamp(SceneCommand::SetFacialExpression {
+                actor: a,
+                expression: expr,
+                weight: 0.6,
+            }),
+            stamp(SceneCommand::SetPlaybackRate {
+                actor: a,
+                bone_mask: mask,
+                rate: 1.15,
+            }),
+            stamp(SceneCommand::TriggerNativeWitnessAlert {
+                witness: b,
+                subject: a,
+                tag,
+            }),
+            stamp(SceneCommand::TriggerAudioCue {
+                actor: a,
+                cue,
+                volume: 0.8,
+            }),
+            stamp(SceneCommand::SwapVariation {
+                actor: a,
+                slot: 3,
+                drawable: 4,
+                texture: 1,
+            }),
+            stamp(SceneCommand::SetCinematicCamera {
+                scene: scene_id,
+                preset: cam_preset,
+                focus_world: [0.0, 0.5, 1.4],
+                desired_offset: [1.2, -1.8, 0.4],
+                fov_deg: 42.0,
+                blend_sec: 0.5,
+                spring_arm_collision: true,
+            }),
+            stamp(SceneCommand::StopLayeredClip {
+                actor: a,
+                bone_mask: mask,
+                blend_out_sec: 0.25,
+            }),
+            stamp(SceneCommand::ClearCinematicCamera {
+                scene: scene_id,
+                blend_out_sec: 0.3,
+            }),
+            stamp(SceneCommand::RestoreActorAppearance {
+                actor: a,
+                scene: scene_id,
+            }),
+            stamp(SceneCommand::ReleaseAnimDict { dict }),
+        ];
+
+        assert_eq!(bridge.execute_commands(1, &cmds), 0);
+        assert_eq!(bridge.active_camera_count(), 0);
+        assert_eq!(bridge.active_outfit_count(), 0);
+        assert_eq!(bridge.anim_dict_status(dict), AnimDictStatus::Unloaded);
+        assert_eq!(bridge.ops().recorded_calls().len(), cmds.len());
+        assert!(bridge.ops().active_cameras().is_empty());
+
+        // Verify SetCinematicCamera tracks active camera before ClearCinematicCamera removes it.
+        let set_cam = [stamp(SceneCommand::SetCinematicCamera {
+            scene: scene_id,
+            preset: cam_preset,
+            focus_world: [0.0, 0.0, 1.0],
+            desired_offset: [1.0, -1.0, 0.5],
+            fov_deg: 40.0,
+            blend_sec: 0.2,
+            spring_arm_collision: false,
+        })];
+        assert_eq!(bridge.execute_commands(2, &set_cam), 0);
+        assert_eq!(bridge.active_camera_count(), 1);
+        assert!(bridge.ops().active_cameras().contains_key(&scene_id));
+    }
+
+    #[test]
+    fn stale_and_despawned_entity_handles_are_rejected_and_counted() {
+        let mut bridge = Rage9Bridge::default();
+        let a = bridge
+            .ops_mut()
+            .spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge
+            .ops_mut()
+            .spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+
+        let mut snap = WorldSnapshot::with_capacity(4, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        // Recycle slot `b.raw` to generation 2 so old `b` (gen 1) is stale.
+        let b_recycled = bridge.ops_mut().recycle_actor_slot(
+            b.raw,
+            2,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+        );
+        // Despawn `a` entirely.
+        assert!(bridge.ops_mut().despawn_actor(a));
+        bridge.capture_snapshot(2, &mut snap);
+
+        let stale_cmds = [
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor: a,
+                locked: true,
+            }),
+            stamp(SceneCommand::SetGazeTarget {
+                actor: b,
+                target_world: [0.0, 0.0, 1.5],
+                weight: 1.0,
+            }),
+            stamp(SceneCommand::SetPairwiseNoCollision {
+                a: b_recycled,
+                b,
+                suppress: true,
+            }),
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor: EntityHandle::INVALID,
+                locked: false,
+            }),
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor: b_recycled,
+                locked: true,
+            }),
+        ];
+
+        let dropped = bridge.execute_commands(2, &stale_cmds);
+        assert_eq!(dropped, 4);
+        assert_eq!(bridge.ops().recorded_calls().len(), 1);
+    }
+
+    #[test]
+    fn outfit_pool_zero_leak_snapshot_and_restore() {
+        let mut bridge = Rage9Bridge::default();
+        let actor = bridge
+            .ops_mut()
+            .spawn_actor(10, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+
+        let mut snap = WorldSnapshot::with_capacity(2, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        // Duplicate SnapshotActorAppearance for the same (actor, scene) allocates only once.
+        let alloc_cmds = [
+            stamp(SceneCommand::SnapshotActorAppearance { actor, scene: 100 }),
+            stamp(SceneCommand::SnapshotActorAppearance { actor, scene: 100 }),
+            stamp(SceneCommand::SnapshotActorAppearance { actor, scene: 200 }),
+        ];
+        assert_eq!(bridge.execute_commands(1, &alloc_cmds), 0);
+        assert_eq!(bridge.active_outfit_count(), 2);
+        assert_eq!(bridge.ops().active_outfits().len(), 2);
+
+        let restore_cmds = [
+            stamp(SceneCommand::RestoreActorAppearance { actor, scene: 100 }),
+            stamp(SceneCommand::RestoreActorAppearance { actor, scene: 200 }),
+        ];
+        assert_eq!(bridge.execute_commands(2, &restore_cmds), 0);
+        assert_eq!(bridge.active_outfit_count(), 0);
+        assert!(bridge.ops().active_outfits().is_empty());
+    }
+
+    #[test]
+    fn multi_probe_slope_and_obstruction_clearance_checks() {
+        let mut bridge = Rage9Bridge::default();
+
+        // Flat, unobstructed ground -> clear.
+        let ok = bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.8, 25.0, &[]);
+        assert!(ok.clear);
+        assert!(ok.ground_slope_deg < 0.1);
+        assert_eq!(ok.obstruction_dist_m, None);
+
+        // Steep 45-degree ground slope -> fails slope threshold.
+        bridge.ops_mut().set_ground_normal([0.0, 0.70710677, 0.70710677]);
+        let steep = bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.8, 25.0, &[]);
+        assert!(!steep.clear);
+        assert!((steep.ground_slope_deg - 45.0).abs() < 0.1);
+
+        // Reset to flat ground and place a lateral wall at +X = 0.45m.
+        bridge.ops_mut().set_ground_normal([0.0, 0.0, 1.0]);
+        bridge
+            .ops_mut()
+            .add_obstruction([0.45, -1.0, 0.0], [1.0, 1.0, 2.5], None);
+
+        let blocked = bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.8, 25.0, &[]);
+        assert!(!blocked.clear);
+        assert!((blocked.obstruction_dist_m.unwrap() - 0.45).abs() < 1e-4);
+
+        // Smaller radius (0.3m) fits inside the corridor without hitting the wall at 0.45m.
+        let fits = bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.3, 25.0, &[]);
+        assert!(fits.clear);
+        assert_eq!(fits.obstruction_dist_m, None);
+
+        // Missing ground voids fail clearance cleanly.
+        bridge.ops_mut().clear_obstructions();
+        bridge.ops_mut().set_ground_missing(true);
+        let void_check = bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.8, 25.0, &[]);
+        assert!(!void_check.clear);
+        assert!((void_check.ground_slope_deg - 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn script_fiber_thread_affinity_guard_drops_off_fiber_calls() {
+        let mut bridge = Rage9Bridge::default();
+        let actor = bridge
+            .ops_mut()
+            .spawn_actor(55, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut snap = WorldSnapshot::with_capacity(2, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        bridge.bind_current_thread_as_script_fiber();
+        assert_eq!(bridge.fiber_violations(), 0);
+
+        let cmds = vec![
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor,
+                locked: true,
+            }),
+            stamp(SceneCommand::SetGazeTarget {
+                actor,
+                target_world: [0.0, 1.0, 1.5],
+                weight: 1.0,
+            }),
+        ];
+
+        // On-fiber execution succeeds.
+        assert_eq!(bridge.execute_commands(1, &cmds), 0);
+        assert_eq!(bridge.fiber_violations(), 0);
+        assert_eq!(bridge.ops().recorded_calls().len(), 2);
+
+        // Off-fiber execution drops all commands safely without panicking.
+        let bridge = std::thread::spawn(move || {
+            let mut b = bridge;
+            let dropped = b.execute_commands(2, &cmds);
+            assert_eq!(dropped, 2);
+            assert_eq!(b.fiber_violations(), 1);
+            assert_eq!(b.ops().recorded_calls().len(), 2);
+            b
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(bridge.fiber_violations(), 1);
     }
 }

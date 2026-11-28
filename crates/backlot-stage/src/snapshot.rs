@@ -5,7 +5,7 @@ use std::{
 
 use backlot_bridge::{hash_canonical_str, joaat, AnimDictHash, InternedId, SceneCommand};
 
-use crate::manifest::{BoneMaskSpec, PackManifest, SceneSpec};
+use crate::manifest::{BoneMaskSpec, PackManifest, PartialOverrideSpec, SceneSpec};
 
 /// Immutable, `Arc`-shared generation of compiled scene definitions.
 #[derive(Debug)]
@@ -13,6 +13,8 @@ pub struct ManifestSnapshot {
     pub generation: u64,
     /// Global scene hash (`<pack.id>:<scene.id>`) -> SceneSpec
     pub scenes: BTreeMap<InternedId, SceneSpec>,
+    /// Global target scene hash (`<pack.id>:<scene.id>`) -> priority-sorted partial overrides.
+    pub overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>>,
     /// Reusable bone masks aggregated from active packs.
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
     /// All unique animation dictionaries referenced by this generation.
@@ -22,6 +24,7 @@ pub struct ManifestSnapshot {
 impl ManifestSnapshot {
     pub fn compile(generation: u64, packs: &[PackManifest]) -> Arc<Self> {
         let mut scenes = BTreeMap::new();
+        let mut overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>> = BTreeMap::new();
         let mut bone_masks = BTreeMap::new();
         let mut required_dicts = BTreeSet::new();
 
@@ -41,11 +44,24 @@ impl ManifestSnapshot {
                 }
                 scenes.insert(scene_hash, scene.clone());
             }
+            for ov in &pack.overrides {
+                let scene_hash = hash_canonical_str(&ov.target_scene);
+                for clip in &ov.clip_replacements {
+                    let dict_hash = joaat(&clip.anim_dict) as u64;
+                    required_dicts.insert(dict_hash);
+                }
+                overrides.entry(scene_hash).or_default().push(ov.clone());
+            }
+        }
+
+        for list in overrides.values_mut() {
+            list.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
         }
 
         Arc::new(Self {
             generation,
             scenes,
+            overrides,
             bone_masks,
             required_dicts,
         })

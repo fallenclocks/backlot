@@ -94,13 +94,13 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
         });
     }
 
-    if manifest.scenes.is_empty() {
+    if manifest.scenes.is_empty() && manifest.overrides.is_empty() {
         issues.push(LintIssue {
             code: "E0203",
             severity: LintSeverity::Error,
             field: "scenes".into(),
-            message: "pack must define at least one scene".into(),
-            hint: Some("Add at least one `[[scenes]]` entry.".into()),
+            message: "pack must define at least one scene or override".into(),
+            hint: Some("Add at least one `[[scenes]]` or `[[overrides]]` entry.".into()),
         });
     }
 
@@ -320,6 +320,87 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                         hint: Some("Connect it via `[[scenes.edges]]` or remove the unused node.".into()),
                     });
                 }
+            }
+        }
+    }
+
+    let mut seen_overrides = BTreeSet::new();
+    for (o_idx, ov) in manifest.overrides.iter().enumerate() {
+        if !seen_overrides.insert(ov.id.as_str()) {
+            issues.push(LintIssue {
+                code: "E0215",
+                severity: LintSeverity::Error,
+                field: format!("overrides[{o_idx}].id"),
+                message: format!("duplicate override id `{}`", ov.id),
+                hint: Some("Override IDs must be unique within a pack.".into()),
+            });
+        }
+
+        let valid_target_scene = ov
+            .target_scene
+            .split_once(':')
+            .is_some_and(|(pack_id, scene_id)| is_valid_pack_id(pack_id) && !scene_id.is_empty());
+        if !valid_target_scene {
+            issues.push(LintIssue {
+                code: "E0216",
+                severity: LintSeverity::Error,
+                field: format!("overrides[{o_idx}].target_scene"),
+                message: format!("invalid override target_scene `{}`", ov.target_scene),
+                hint: Some("Use `<pack.id>:<scene_id>` format, e.g. `acme.grappling-core:wall_pin`.".into()),
+            });
+        }
+
+        if ov.target_node.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "E0217",
+                severity: LintSeverity::Error,
+                field: format!("overrides[{o_idx}].target_node"),
+                message: "override target_node must not be empty".into(),
+                hint: Some("Specify the node ID to override.".into()),
+            });
+        }
+
+        if ov.clip_replacements.is_empty()
+            && ov.audio_cues.is_empty()
+            && ov.facial_expression.is_none()
+            && ov.camera_hint.is_none()
+        {
+            issues.push(LintIssue {
+                code: "W0205",
+                severity: LintSeverity::Warning,
+                field: format!("overrides[{o_idx}]"),
+                message: format!("override `{}` has an empty payload", ov.id),
+                hint: Some("Add clip_replacements, audio_cues, facial_expression, or camera_hint.".into()),
+            });
+        }
+
+        for (c_idx, clip) in ov.clip_replacements.iter().enumerate() {
+            if clip.anim_dict.trim().is_empty() {
+                issues.push(LintIssue {
+                    code: "E0218",
+                    severity: LintSeverity::Error,
+                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].anim_dict"),
+                    message: "override clip_replacement anim_dict must not be empty".into(),
+                    hint: None,
+                });
+            }
+            if clip.anim_clip.trim().is_empty() {
+                issues.push(LintIssue {
+                    code: "E0218",
+                    severity: LintSeverity::Error,
+                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].anim_clip"),
+                    message: "override clip_replacement anim_clip must not be empty".into(),
+                    hint: None,
+                });
+            }
+            if clip.bone_mask.trim().is_empty() {
+                issues.push(LintIssue {
+                    code: "E0218",
+                    severity: LintSeverity::Error,
+                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].bone_mask"),
+                    message: "override clip_replacement bone_mask must not be empty".into(),
+                    hint: None,
+                });
             }
         }
     }

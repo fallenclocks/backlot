@@ -198,4 +198,99 @@ mod tests {
         let steep = bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.65, 15.0, &[]);
         assert!(!steep.clear && steep.ground_slope_deg > 24.0);
     }
+
+    #[test]
+    fn cinematic_camera_commands_route_to_expected_channels() {
+        let preset = hash_canonical_str("camera_preset_over_shoulder");
+        let set_cmd = SceneCommand::SetCinematicCamera {
+            scene: 7,
+            preset,
+            focus_world: [1.0, 2.0, 1.5],
+            desired_offset: [0.6, -2.2, 0.4],
+            fov_deg: 48.0,
+            blend_sec: 0.35,
+            spring_arm_collision: true,
+        };
+        let clear_cmd = SceneCommand::ClearCinematicCamera {
+            scene: 7,
+            blend_out_sec: 0.4,
+        };
+        assert_eq!(set_cmd.channel(), CommandChannel::PerFrame);
+        assert_eq!(clear_cmd.channel(), CommandChannel::Lifecycle);
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn mock_bridge_tracks_and_clears_active_cameras() {
+        let mut bridge = MockBridge::default();
+        assert_eq!(bridge.active_camera_count(), 0);
+
+        let preset = hash_canonical_str("camera_preset_two_shot");
+        let dropped = bridge.execute_commands(
+            1,
+            &[
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SetCinematicCamera {
+                        scene: 11,
+                        preset,
+                        focus_world: [0.0, 0.0, 1.2],
+                        desired_offset: [1.5, -1.5, 0.5],
+                        fov_deg: 50.0,
+                        blend_sec: 0.25,
+                        spring_arm_collision: true,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SetCinematicCamera {
+                        scene: 12,
+                        preset,
+                        focus_world: [3.0, 0.0, 1.2],
+                        desired_offset: [1.0, -2.0, 0.5],
+                        fov_deg: 45.0,
+                        blend_sec: 0.3,
+                        spring_arm_collision: false,
+                    },
+                },
+            ],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(bridge.active_camera_count(), 2);
+
+        let dropped = bridge.execute_commands(
+            2,
+            &[
+                StampedCommand {
+                    issued_tick: 2,
+                    command: SceneCommand::ClearCinematicCamera {
+                        scene: 11,
+                        blend_out_sec: 0.3,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 2,
+                    command: SceneCommand::ClearCinematicCamera {
+                        scene: 99,
+                        blend_out_sec: 0.3,
+                    },
+                },
+            ],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(bridge.active_camera_count(), 1);
+
+        let dropped = bridge.execute_commands(
+            3,
+            &[StampedCommand {
+                issued_tick: 3,
+                command: SceneCommand::ClearCinematicCamera {
+                    scene: 12,
+                    blend_out_sec: 0.2,
+                },
+            }],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(bridge.active_camera_count(), 0);
+    }
 }

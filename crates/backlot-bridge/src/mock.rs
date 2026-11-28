@@ -44,6 +44,8 @@ pub struct MockBridge {
     ai_locked_actors: BTreeSet<EntityHandle>,
     /// Active Stage 1 locomotion goals simulated deterministically per tick
     active_nav: BTreeMap<EntityHandle, NavGoal>,
+    /// Active cinematic cameras keyed by scene instance
+    active_cameras: BTreeSet<SceneInstanceId>,
     ground_z: f32,
     ground_normal: [f32; 3],
     pending_witnesses: Vec<WitnessEvent>,
@@ -71,6 +73,7 @@ impl MockBridge {
             suppressed_collisions: BTreeSet::new(),
             ai_locked_actors: BTreeSet::new(),
             active_nav: BTreeMap::new(),
+            active_cameras: BTreeSet::new(),
             ground_z: 0.0,
             ground_normal: [0.0, 0.0, 1.0],
             pending_witnesses: Vec::new(),
@@ -202,6 +205,10 @@ impl MockBridge {
 
     pub fn ai_locked_count(&self) -> usize {
         self.ai_locked_actors.len()
+    }
+
+    pub fn active_camera_count(&self) -> usize {
+        self.active_cameras.len()
     }
 
     fn is_valid_actor(&self, handle: EntityHandle) -> bool {
@@ -411,6 +418,12 @@ impl GameBridge for MockBridge {
                     if !self.is_valid_actor(*witness) || !self.is_valid_actor(*subject) {
                         dropped_stale += 1;
                     }
+                }
+                SceneCommand::SetCinematicCamera { scene, .. } => {
+                    self.active_cameras.insert(*scene);
+                }
+                SceneCommand::ClearCinematicCamera { scene, .. } => {
+                    self.active_cameras.remove(scene);
                 }
             }
         }

@@ -139,6 +139,21 @@ pub enum SceneCommand {
         drawable: i32,
         texture: i32,
     },
+
+    // --- Cinematic Spring-Arm Camera ---
+    SetCinematicCamera {
+        scene: SceneInstanceId,
+        preset: InternedId,
+        focus_world: [f32; 3],
+        desired_offset: [f32; 3],
+        fov_deg: f32,
+        blend_sec: f32,
+        spring_arm_collision: bool,
+    },
+    ClearCinematicCamera {
+        scene: SceneInstanceId,
+        blend_out_sec: f32,
+    },
 }
 
 impl SceneCommand {
@@ -149,7 +164,8 @@ impl SceneCommand {
             | Self::SetEuphoriaStiffness { .. }
             | Self::SetGazeTarget { .. }
             | Self::SetFacialExpression { .. }
-            | Self::SetPlaybackRate { .. } => CommandChannel::PerFrame,
+            | Self::SetPlaybackRate { .. }
+            | Self::SetCinematicCamera { .. } => CommandChannel::PerFrame,
             _ => CommandChannel::Lifecycle,
         }
     }

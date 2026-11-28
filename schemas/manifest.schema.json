@@ -5,7 +5,11 @@
   "description": "Schema for drop-in N-actor behavioral and procedural-animation packs (manifest.toml).",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "pack", "scenes"],
+  "required": ["schema_version", "pack"],
+  "anyOf": [
+    { "required": ["scenes"] },
+    { "required": ["overrides"] }
+  ],
   "properties": {
     "schema_version": {
       "type": "integer",
@@ -126,6 +130,11 @@
       "type": "array",
       "minItems": 1,
       "items": { "$ref": "#/$defs/SceneSpec" }
+    },
+    "overrides": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/PartialOverrideSpec" },
+      "default": []
     }
   },
   "$defs": {
@@ -391,6 +400,37 @@
           "items": { "$ref": "#/$defs/EdgeSpec" },
           "default": []
         }
+      }
+    },
+    "PartialOverrideSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "target_scene", "target_node"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "target_scene": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+:[a-z0-9_]+$"
+        },
+        "target_node": { "type": "string", "minLength": 1 },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 255, "default": 50 },
+        "conditions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConditionSpec" },
+          "default": []
+        },
+        "clip_replacements": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ClipSpec" },
+          "default": []
+        },
+        "audio_cues": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/KeyframeSpec" },
+          "default": []
+        },
+        "facial_expression": { "type": "string", "minLength": 1 },
+        "camera_hint": { "type": "string", "minLength": 1 }
       }
     }
   }

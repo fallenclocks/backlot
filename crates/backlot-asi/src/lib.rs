@@ -7,9 +7,15 @@ use std::{
     collections::{BTreeMap, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::{mpsc, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     thread::{self, JoinHandle},
 };
+
+#[cfg(target_os = "windows")]
+mod win32_entry;
 
 use backlot_bridge::{
     command_queue_pair, triple_buffered_snapshot, CommandConsumer, CommandProducer, EntityHandle,
@@ -109,6 +115,125 @@ fn is_online_or_anticheat_active() -> bool {
         false
     }
 }
+
+/// Lock-free runtime lifecycle state machine for the `.asi` plugin host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AsiLifecycleState {
+    Dormant = 0,
+    Starting = 1,
+    Running = 2,
+    ShuttingDown = 3,
+    Stopped = 4,
+}
+
+impl AsiLifecycleState {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Dormant,
+            1 => Self::Starting,
+            2 => Self::Running,
+            3 => Self::ShuttingDown,
+            4 => Self::Stopped,
+            _ => Self::Dormant,
+        }
+    }
+}
+
+/// Loader-lock-safe atomic controller coordinating Windows `DllMain` attach/detach
+/// with the out-of-loader bootstrap thread.
+#[derive(Debug)]
+pub struct AsiLifecycleController {
+    state: AtomicU8,
+    shutdown_requested: AtomicBool,
+}
+
+impl Default for AsiLifecycleController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsiLifecycleController {
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(AsiLifecycleState::Dormant as u8),
+            shutdown_requested: AtomicBool::new(false),
+        }
+    }
+
+    pub fn state(&self) -> AsiLifecycleState {
+        AsiLifecycleState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    pub fn reset_shutdown_flag(&self) {
+        self.shutdown_requested.store(false, Ordering::Release);
+    }
+
+    pub fn request_attach(&self) -> AsiLifecycleState {
+        self.request_attach_with_safety(is_single_player_safe_to_hook())
+    }
+
+    pub fn request_attach_with_safety(&self, safe: bool) -> AsiLifecycleState {
+        if !safe || self.is_shutdown_requested() {
+            return self.state();
+        }
+        let _ = self.state.compare_exchange(
+            AsiLifecycleState::Dormant as u8,
+            AsiLifecycleState::Starting as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.state()
+    }
+
+    pub fn mark_running(&self) -> bool {
+        if self.is_shutdown_requested() {
+            return false;
+        }
+        self.state
+            .compare_exchange(
+                AsiLifecycleState::Starting as u8,
+                AsiLifecycleState::Running as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn request_detach(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            let next = match AsiLifecycleState::from_u8(cur) {
+                AsiLifecycleState::Starting | AsiLifecycleState::Running => {
+                    AsiLifecycleState::ShuttingDown as u8
+                }
+                AsiLifecycleState::Dormant => AsiLifecycleState::Stopped as u8,
+                AsiLifecycleState::ShuttingDown | AsiLifecycleState::Stopped => break,
+            };
+            if self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+
+    pub fn mark_stopped(&self) {
+        self.state
+            .store(AsiLifecycleState::Stopped as u8, Ordering::Release);
+    }
+}
+
+/// Process-wide lifecycle controller shared between `DllMain` and the bootstrap thread.
+pub static LIFECYCLE: AsiLifecycleController = AsiLifecycleController::new();
 
 #[derive(Debug)]
 enum WorkerRequest {
@@ -448,6 +573,32 @@ impl<B: GameBridge> RuntimeHost<B> {
     pub fn load_nudges(&mut self, path: &Path) -> std::io::Result<()> {
         self.nudges = AlignmentNudgeStore::load_or_default(path)?;
         Ok(())
+    }
+
+    /// Atomically persist `self.crash_ring.to_json_pretty()` via a `.tmp` sibling, sync, and rename.
+    pub fn flush_crash_ring_to_file(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let json = self.crash_ring.to_json_pretty();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("crash_ring.json");
+        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+        let res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, path)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn start_scene(
@@ -925,5 +1076,71 @@ mod tests {
         let _ = std::fs::remove_file(&sidecar_path);
         let _ = std::fs::remove_file(dir.join(format!("backlot_asi_cast_{pid}.simstate.bak")));
         let _ = std::fs::remove_file(&nudge_path);
+    }
+
+    #[test]
+    fn asi_lifecycle_controller_state_transitions() {
+        let unsafe_ctrl = AsiLifecycleController::new();
+        assert_eq!(unsafe_ctrl.state(), AsiLifecycleState::Dormant);
+        assert!(!unsafe_ctrl.is_shutdown_requested());
+        assert_eq!(
+            unsafe_ctrl.request_attach_with_safety(false),
+            AsiLifecycleState::Dormant
+        );
+        assert!(!unsafe_ctrl.mark_running());
+        assert_eq!(unsafe_ctrl.state(), AsiLifecycleState::Dormant);
+
+        let ctrl = AsiLifecycleController::new();
+        assert_eq!(ctrl.state(), AsiLifecycleState::Dormant);
+        assert_eq!(
+            ctrl.request_attach_with_safety(true),
+            AsiLifecycleState::Starting
+        );
+        assert!(ctrl.mark_running());
+        assert_eq!(ctrl.state(), AsiLifecycleState::Running);
+
+        ctrl.request_detach();
+        assert!(ctrl.is_shutdown_requested());
+        assert_eq!(ctrl.state(), AsiLifecycleState::ShuttingDown);
+
+        ctrl.mark_stopped();
+        assert_eq!(ctrl.state(), AsiLifecycleState::Stopped);
+        assert!(!ctrl.mark_running());
+    }
+
+    #[test]
+    fn runtime_host_flushes_crash_ring_atomically_to_json() {
+        #[derive(serde::Deserialize)]
+        struct DecodedBreadcrumb {
+            tick: TickId,
+            event: String,
+            source: String,
+        }
+
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        assert!(host.guarded_tick(10));
+        host.crash_ring.push(11, "custom_marker", "unit_test");
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let path = dir.join(format!("backlot_asi_crash_ring_{pid}.json"));
+        let tmp_sibling = dir.join(format!("backlot_asi_crash_ring_{pid}.json.{pid}.tmp"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp_sibling);
+
+        host.flush_crash_ring_to_file(&path).unwrap();
+        assert!(path.exists());
+        assert!(!tmp_sibling.exists());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let decoded: Vec<DecodedBreadcrumb> = serde_json::from_str(&raw).unwrap();
+        assert!(decoded
+            .iter()
+            .any(|b| b.tick == 10 && b.event == "tick_start" && b.source == "backlot-asi"));
+        assert!(decoded
+            .iter()
+            .any(|b| b.tick == 11 && b.event == "custom_marker" && b.source == "unit_test"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -10,8 +10,9 @@ use backlot_bridge::{
 
 use crate::{
     manifest::{
-        ActionWindowKind, BoneMaskMode, ConditionKind, EdgeSpec, EdgeTrigger, IkLimb, IkPinSpec,
-        IkTargetKind, KeyframeKind, NodeSpec, PostureState, SceneSpec,
+        ActionWindowKind, BoneMaskMode, ClipSpec, ConditionKind, ConditionSpec, EdgeTrigger,
+        IkLimb, IkPinSpec, IkTargetKind, KeyframeKind, KeyframeSpec, NodeSpec, PartialOverrideSpec,
+        PostureState, SceneSpec,
     },
     nudge::{AlignmentNudgeStore, NudgeKey},
     snapshot::{ManifestManager, ManifestSnapshot},
@@ -109,6 +110,82 @@ pub fn find_posture_transition_path(
     None
 }
 
+/// Evaluate a slice of `ConditionSpec` predicates against the active role bindings and actor context.
+pub fn eval_conditions(
+    conditions: &[ConditionSpec],
+    roles: &BTreeMap<String, EntityHandle>,
+    ctx: &dyn ActorContextView,
+) -> bool {
+    conditions.iter().all(|c| {
+        let Some(&actor) = roles.get(&c.role) else {
+            return false;
+        };
+        match c.kind {
+            ConditionKind::MeterGte | ConditionKind::MeterLte => {
+                let val = c.meter.as_deref().and_then(|m| match m {
+                    "stamina" => ctx.core_meter(actor, CoreMeter::Stamina),
+                    "comfort" => ctx.core_meter(actor, CoreMeter::Comfort),
+                    "stress" => ctx.core_meter(actor, CoreMeter::Stress),
+                    "engagement" => ctx.core_meter(actor, CoreMeter::Engagement),
+                    other => ctx.custom_meter(actor, hash_canonical_str(other)),
+                });
+                match (val, c.value) {
+                    (Some(v), Some(thresh)) if c.kind == ConditionKind::MeterGte => v >= thresh,
+                    (Some(v), Some(thresh)) => v <= thresh,
+                    _ => false,
+                }
+            }
+            ConditionKind::HasTag => c
+                .tag
+                .as_deref()
+                .is_some_and(|t| ctx.has_status_tag(actor, hash_canonical_str(t))),
+            ConditionKind::LacksTag => c
+                .tag
+                .as_deref()
+                .is_some_and(|t| !ctx.has_status_tag(actor, hash_canonical_str(t))),
+            ConditionKind::RelGte | ConditionKind::RelLte => {
+                let partner = c.partner_role.as_deref().and_then(|p| roles.get(p).copied());
+                let metric = match c.meter.as_deref() {
+                    Some("trust") => RelMetric::Trust,
+                    Some("grudge") => RelMetric::Grudge,
+                    _ => RelMetric::Familiarity,
+                };
+                match (partner, c.value) {
+                    (Some(b), Some(thresh)) if c.kind == ConditionKind::RelGte => {
+                        ctx.relationship(actor, b, metric) >= thresh
+                    }
+                    (Some(b), Some(thresh)) => ctx.relationship(actor, b, metric) <= thresh,
+                    _ => false,
+                }
+            }
+        }
+    })
+}
+
+/// Resolve the highest-priority `PartialOverrideSpec` matching `scene_hash`, `node_id`, and conditions.
+pub fn resolve_active_override<'a>(
+    snapshot: &'a ManifestSnapshot,
+    scene_hash: InternedId,
+    node_id: &str,
+    roles: &BTreeMap<String, EntityHandle>,
+    ctx: &dyn ActorContextView,
+) -> Option<&'a PartialOverrideSpec> {
+    snapshot.overrides.get(&scene_hash)?.iter().find(|ov| {
+        ov.target_node == node_id && eval_conditions(&ov.conditions, roles, ctx)
+    })
+}
+
+/// Map a camera hint name to `(desired_offset, fov_deg, blend_sec)` for spring-arm camera control.
+pub fn resolve_camera_preset(hint: &str) -> ([f32; 3], f32, f32) {
+    match hint {
+        "tight_shoulder_orbit" => ([0.55, -1.65, 0.35], 45.0, 0.30),
+        "dynamic_combat_orbit" => ([1.10, -2.40, 0.55], 54.0, 0.25),
+        "close_orbit_soft" => ([0.45, -1.35, 0.25], 42.0, 0.45),
+        "low_ground_orbit" => ([0.85, -2.10, -0.25], 50.0, 0.35),
+        _ => ([0.80, -2.00, 0.40], 48.0, 0.35),
+    }
+}
+
 /// Lifecycle phase of an active N-actor scene.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScenePhase {
@@ -140,6 +217,10 @@ pub struct ActiveScene {
     pub pinned_dicts: Vec<u64>,
     pub anchor_id: Option<u64>,
     pub fired_keyframes: BTreeSet<usize>,
+    pub fired_override_keyframes: BTreeSet<usize>,
+    pub active_clips: Vec<(EntityHandle, InternedId, f32)>,
+    pub active_facial_expr: Option<InternedId>,
+    pub camera_active: bool,
     pub pending_inputs: Vec<(String, String)>,
     pub active_windows: Vec<ActiveWindow>,
 }
@@ -271,6 +352,15 @@ impl SceneRunner {
                 expression: expr,
                 weight: clamped,
             });
+            if let Some(ov_expr) = scene.active_facial_expr {
+                if ov_expr != expr {
+                    out_cmds.push(SceneCommand::SetFacialExpression {
+                        actor,
+                        expression: ov_expr,
+                        weight: clamped,
+                    });
+                }
+            }
         }
         true
     }
@@ -298,7 +388,7 @@ impl SceneRunner {
         let instance_id = self.next_instance_id;
         self.next_instance_id += 1;
 
-        // Retain all anim dicts used by this scene in the central AnimStreamLedger.
+        // Retain all anim dicts used by this scene and any partial overrides in AnimStreamLedger.
         let mut pinned_dicts = Vec::new();
         for node in &spec.nodes {
             for clip in &node.clips {
@@ -306,6 +396,17 @@ impl SceneRunner {
                 if !pinned_dicts.contains(&d) {
                     manager.ledger.retain_scene_dict(d, out_cmds);
                     pinned_dicts.push(d);
+                }
+            }
+        }
+        if let Some(ov_list) = snapshot.overrides.get(&scene_hash) {
+            for ov in ov_list {
+                for clip in &ov.clip_replacements {
+                    let d = joaat(&clip.anim_dict) as u64;
+                    if !pinned_dicts.contains(&d) {
+                        manager.ledger.retain_scene_dict(d, out_cmds);
+                        pinned_dicts.push(d);
+                    }
                 }
             }
         }
@@ -354,6 +455,10 @@ impl SceneRunner {
                 pinned_dicts,
                 anchor_id,
                 fired_keyframes: BTreeSet::new(),
+                fired_override_keyframes: BTreeSet::new(),
+                active_clips: Vec::new(),
+                active_facial_expr: None,
+                camera_active: false,
                 pending_inputs: Vec::new(),
                 active_windows: Vec::new(),
             },
@@ -495,11 +600,21 @@ impl SceneRunner {
                             continue;
                         }
                     }
+                    let entry_ov = resolve_active_override(
+                        &scene.snapshot,
+                        scene.scene_hash,
+                        &entry_node.id,
+                        &scene.role_bindings,
+                        ctx,
+                    );
                     Self::emit_node_start(
                         entry_node,
+                        entry_ov,
                         &scene.snapshot,
                         scene.intensity,
                         &scene.role_bindings,
+                        &mut scene.active_clips,
+                        &mut scene.active_facial_expr,
                         out_cmds,
                     );
                     scene.phase = ScenePhase::Playing;
@@ -528,16 +643,27 @@ impl SceneRunner {
 
                     if arrived && dicts_ready {
                         out_cmds.push(SceneCommand::CancelNavigation { actor: mover_h });
+                        let entry_ov = resolve_active_override(
+                            &scene.snapshot,
+                            scene.scene_hash,
+                            &entry_node.id,
+                            &scene.role_bindings,
+                            ctx,
+                        );
                         Self::emit_node_start(
                             entry_node,
+                            entry_ov,
                             &scene.snapshot,
                             scene.intensity,
                             &scene.role_bindings,
+                            &mut scene.active_clips,
+                            &mut scene.active_facial_expr,
                             out_cmds,
                         );
                         scene.phase = ScenePhase::Playing;
                         scene.node_elapsed_sec = 0.0;
                         scene.fired_keyframes.clear();
+                        scene.fired_override_keyframes.clear();
                         scene.active_windows.clear();
                     } else if timed_out {
                         finished.push(id);
@@ -556,10 +682,20 @@ impl SceneRunner {
                 continue;
             };
 
+            let active_ov = resolve_active_override(
+                &scene.snapshot,
+                scene.scene_hash,
+                &scene.current_node_id,
+                &scene.role_bindings,
+                ctx,
+            );
+
             Self::emit_node_keyframes(
                 node,
+                active_ov,
                 scene.node_elapsed_sec,
                 &mut scene.fired_keyframes,
+                &mut scene.fired_override_keyframes,
                 &scene.role_bindings,
                 out_cmds,
             );
@@ -573,6 +709,30 @@ impl SceneRunner {
                 nudges,
                 out_cmds,
             );
+
+            let effective_camera_hint = active_ov
+                .and_then(|o| o.camera_hint.as_deref())
+                .or(spec.camera_hint.as_deref());
+            if let Some(hint) = effective_camera_hint {
+                let focus_world = Self::compute_camera_focus(&scene.role_bindings, world);
+                let (desired_offset, fov_deg, blend_sec) = resolve_camera_preset(hint);
+                out_cmds.push(SceneCommand::SetCinematicCamera {
+                    scene: id,
+                    preset: hash_canonical_str(hint),
+                    focus_world,
+                    desired_offset,
+                    fov_deg,
+                    blend_sec,
+                    spring_arm_collision: true,
+                });
+                scene.camera_active = true;
+            } else if scene.camera_active {
+                out_cmds.push(SceneCommand::ClearCinematicCamera {
+                    scene: id,
+                    blend_out_sec: 0.35,
+                });
+                scene.camera_active = false;
+            }
 
             scene.active_windows.clear();
             for win in &node.windows {
@@ -597,12 +757,23 @@ impl SceneRunner {
                     scene.current_node_id = next_id;
                     scene.node_elapsed_sec = 0.0;
                     scene.fired_keyframes.clear();
+                    scene.fired_override_keyframes.clear();
                     scene.active_windows.clear();
+                    let next_ov = resolve_active_override(
+                        &scene.snapshot,
+                        scene.scene_hash,
+                        &next_node.id,
+                        &scene.role_bindings,
+                        ctx,
+                    );
                     Self::emit_node_start(
                         next_node,
+                        next_ov,
                         &scene.snapshot,
                         scene.intensity,
                         &scene.role_bindings,
+                        &mut scene.active_clips,
+                        &mut scene.active_facial_expr,
                         out_cmds,
                     );
                 } else {
@@ -616,12 +787,23 @@ impl SceneRunner {
                         scene.current_node_id = next_id;
                         scene.node_elapsed_sec = 0.0;
                         scene.fired_keyframes.clear();
+                        scene.fired_override_keyframes.clear();
                         scene.active_windows.clear();
+                        let next_ov = resolve_active_override(
+                            &scene.snapshot,
+                            scene.scene_hash,
+                            &next_node.id,
+                            &scene.role_bindings,
+                            ctx,
+                        );
                         Self::emit_node_start(
                             next_node,
+                            next_ov,
                             &scene.snapshot,
                             scene.intensity,
                             &scene.role_bindings,
+                            &mut scene.active_clips,
+                            &mut scene.active_facial_expr,
                             out_cmds,
                         );
                     } else {
@@ -630,6 +812,7 @@ impl SceneRunner {
                 } else if node.looping && node.duration_sec > 0.0 {
                     scene.node_elapsed_sec %= node.duration_sec;
                     scene.fired_keyframes.clear();
+                    scene.fired_override_keyframes.clear();
                 } else {
                     finished.push(id);
                 }
@@ -668,17 +851,15 @@ impl SceneRunner {
         if let ScenePhase::Approaching { mover, .. } = scene.phase {
             out_cmds.push(SceneCommand::CancelNavigation { actor: mover });
         } else if matches!(scene.phase, ScenePhase::Playing) {
+            for &(actor, bone_mask, blend_out_sec) in &scene.active_clips {
+                out_cmds.push(SceneCommand::StopLayeredClip {
+                    actor,
+                    bone_mask,
+                    blend_out_sec,
+                });
+            }
             if let Some(spec) = scene.snapshot.scenes.get(&scene.scene_hash) {
                 if let Some(node) = spec.nodes.iter().find(|n| n.id == scene.current_node_id) {
-                    for clip in &node.clips {
-                        if let Some(&actor) = scene.role_bindings.get(&clip.role) {
-                            out_cmds.push(SceneCommand::StopLayeredClip {
-                                actor,
-                                bone_mask: hash_canonical_str(&clip.bone_mask),
-                                blend_out_sec: clip.blend_out_sec,
-                            });
-                        }
-                    }
                     for role in node.euphoria_stiffness.keys() {
                         if let Some(&actor) = scene.role_bindings.get(role) {
                             out_cmds.push(SceneCommand::SetEuphoriaStiffness {
@@ -691,6 +872,13 @@ impl SceneRunner {
                     }
                 }
             }
+        }
+
+        if scene.camera_active {
+            out_cmds.push(SceneCommand::ClearCinematicCamera {
+                scene: instance_id,
+                blend_out_sec: 0.35,
+            });
         }
 
         let expr = hash_canonical_str("scene_intensity_blend");
@@ -710,6 +898,15 @@ impl SceneRunner {
                 expression: expr,
                 weight: 0.0,
             });
+            if let Some(ov_expr) = scene.active_facial_expr {
+                if ov_expr != expr {
+                    out_cmds.push(SceneCommand::SetFacialExpression {
+                        actor,
+                        expression: ov_expr,
+                        weight: 0.0,
+                    });
+                }
+            }
             out_cmds.push(SceneCommand::RestoreActorAppearance {
                 actor,
                 scene: instance_id,
@@ -731,34 +928,129 @@ impl SceneRunner {
         true
     }
 
+    fn compute_camera_focus(
+        roles: &BTreeMap<String, EntityHandle>,
+        world: &WorldSnapshot,
+    ) -> [f32; 3] {
+        if world.actors.is_empty() {
+            return [0.0, 0.0, 0.95];
+        }
+        let mut sum = [0.0f32; 3];
+        let mut count = 0usize;
+        for &h in roles.values() {
+            if let Some(actor) = world.actors.iter().find(|a| a.handle == h) {
+                sum[0] += actor.root.position[0];
+                sum[1] += actor.root.position[1];
+                sum[2] += actor.root.position[2];
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let inv = 1.0 / (count as f32);
+            [sum[0] * inv, sum[1] * inv, sum[2] * inv + 0.95]
+        } else {
+            [0.0, 0.0, 0.95]
+        }
+    }
+
+    fn record_active_clip(
+        active_clips: &mut Vec<(EntityHandle, InternedId, f32)>,
+        actor: EntityHandle,
+        bone_mask: InternedId,
+        blend_out_sec: f32,
+    ) {
+        if let Some(existing) = active_clips
+            .iter_mut()
+            .find(|(a, m, _)| *a == actor && *m == bone_mask)
+        {
+            existing.2 = blend_out_sec;
+        } else {
+            active_clips.push((actor, bone_mask, blend_out_sec));
+        }
+    }
+
+    fn emit_clip_spec(
+        clip: &ClipSpec,
+        snapshot: &ManifestSnapshot,
+        rate_scale: f32,
+        roles: &BTreeMap<String, EntityHandle>,
+        active_clips: &mut Vec<(EntityHandle, InternedId, f32)>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        if let Some(&actor) = roles.get(&clip.role) {
+            let additive = snapshot
+                .bone_masks
+                .get(&clip.bone_mask)
+                .is_some_and(|m| m.mode == BoneMaskMode::Additive);
+            let bone_mask = hash_canonical_str(&clip.bone_mask);
+            Self::record_active_clip(active_clips, actor, bone_mask, clip.blend_out_sec);
+            out_cmds.push(SceneCommand::PlayLayeredClip {
+                actor,
+                dict: joaat(&clip.anim_dict) as u64,
+                clip: joaat(&clip.anim_clip) as u64,
+                bone_mask,
+                blend_in_sec: clip.blend_in_sec,
+                blend_out_sec: clip.blend_out_sec,
+                rate: clip.rate * rate_scale,
+                phase: 0.0,
+                additive,
+                locomotion_exit_hint: [0.0, 0.0, 0.0],
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_node_start(
         node: &NodeSpec,
+        ov: Option<&PartialOverrideSpec>,
         snapshot: &ManifestSnapshot,
         intensity: f32,
         roles: &BTreeMap<String, EntityHandle>,
+        active_clips: &mut Vec<(EntityHandle, InternedId, f32)>,
+        active_facial_expr: &mut Option<InternedId>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
-        let rate_scale = 0.70 + 0.80 * intensity.clamp(0.0, 1.0);
+        active_clips.clear();
+        let clamped_intensity = intensity.clamp(0.0, 1.0);
+        let rate_scale = 0.70 + 0.80 * clamped_intensity;
         for clip in &node.clips {
-            if let Some(&actor) = roles.get(&clip.role) {
-                let additive = snapshot
-                    .bone_masks
-                    .get(&clip.bone_mask)
-                    .is_some_and(|m| m.mode == BoneMaskMode::Additive);
-                out_cmds.push(SceneCommand::PlayLayeredClip {
+            let eff = ov
+                .and_then(|o| o.clip_replacements.iter().find(|r| r.role == clip.role))
+                .unwrap_or(clip);
+            Self::emit_clip_spec(eff, snapshot, rate_scale, roles, active_clips, out_cmds);
+        }
+        if let Some(o) = ov {
+            for rep in &o.clip_replacements {
+                if !node.clips.iter().any(|c| c.role == rep.role) {
+                    Self::emit_clip_spec(rep, snapshot, rate_scale, roles, active_clips, out_cmds);
+                }
+            }
+        }
+        let next_expr = ov
+            .and_then(|o| o.facial_expression.as_deref())
+            .map(hash_canonical_str);
+        if let Some(prev_expr) = *active_facial_expr {
+            if Some(prev_expr) != next_expr {
+                for &actor in roles.values() {
+                    out_cmds.push(SceneCommand::SetFacialExpression {
+                        actor,
+                        expression: prev_expr,
+                        weight: 0.0,
+                    });
+                }
+            }
+        }
+        if let Some(expr_hash) = next_expr {
+            for &actor in roles.values() {
+                out_cmds.push(SceneCommand::SetFacialExpression {
                     actor,
-                    dict: joaat(&clip.anim_dict) as u64,
-                    clip: joaat(&clip.anim_clip) as u64,
-                    bone_mask: hash_canonical_str(&clip.bone_mask),
-                    blend_in_sec: clip.blend_in_sec,
-                    blend_out_sec: clip.blend_out_sec,
-                    rate: clip.rate * rate_scale,
-                    phase: 0.0,
-                    additive,
-                    locomotion_exit_hint: [0.0, 0.0, 0.0],
+                    expression: expr_hash,
+                    weight: clamped_intensity,
                 });
             }
         }
+        *active_facial_expr = next_expr;
+
         for (role, &stiffness) in &node.euphoria_stiffness {
             if let Some(&actor) = roles.get(role) {
                 out_cmds.push(SceneCommand::SetEuphoriaStiffness {
@@ -787,10 +1079,58 @@ impl SceneRunner {
         }
     }
 
+    fn emit_single_keyframe(
+        kf: &KeyframeSpec,
+        roles: &BTreeMap<String, EntityHandle>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        let Some(&actor) = roles.get(&kf.role) else {
+            return;
+        };
+        match kf.kind {
+            KeyframeKind::AudioCue => {
+                if let Some(cue_str) = kf.params.get("cue").and_then(|v| v.as_str()) {
+                    let volume = Self::param_f32(&kf.params, "volume", 1.0).clamp(0.0, 2.0);
+                    out_cmds.push(SceneCommand::TriggerAudioCue {
+                        actor,
+                        cue: hash_canonical_str(cue_str),
+                        volume,
+                    });
+                }
+            }
+            KeyframeKind::VariationSwap => {
+                let slot = Self::param_i64(&kf.params, "slot", 0).clamp(0, u16::MAX as i64) as u16;
+                let drawable = Self::param_i64(&kf.params, "drawable", 0) as i32;
+                let texture = Self::param_i64(&kf.params, "texture", 0) as i32;
+                out_cmds.push(SceneCommand::SwapVariation {
+                    actor,
+                    slot,
+                    drawable,
+                    texture,
+                });
+            }
+            KeyframeKind::EuphoriaPulse => {
+                let stiffness = Self::param_f32(&kf.params, "stiffness", 0.35).clamp(0.0, 1.0);
+                let damping = Self::param_f32(&kf.params, "damping", 0.5).clamp(0.0, 1.0);
+                let body_part_mask =
+                    Self::param_i64(&kf.params, "body_part_mask", u32::MAX as i64) as u32;
+                out_cmds.push(SceneCommand::SetEuphoriaStiffness {
+                    actor,
+                    body_part_mask,
+                    stiffness,
+                    damping,
+                });
+            }
+            KeyframeKind::PropAttach => {}
+        }
+    }
+
     fn emit_node_keyframes(
         node: &NodeSpec,
+        ov: Option<&PartialOverrideSpec>,
         elapsed_sec: f32,
         fired: &mut BTreeSet<usize>,
+        fired_override: &mut BTreeSet<usize>,
         roles: &BTreeMap<String, EntityHandle>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
@@ -799,44 +1139,17 @@ impl SceneRunner {
                 continue;
             }
             fired.insert(idx);
-            let Some(&actor) = roles.get(&kf.role) else {
-                continue;
-            };
-            match kf.kind {
-                KeyframeKind::AudioCue => {
-                    if let Some(cue_str) = kf.params.get("cue").and_then(|v| v.as_str()) {
-                        let volume = Self::param_f32(&kf.params, "volume", 1.0).clamp(0.0, 2.0);
-                        out_cmds.push(SceneCommand::TriggerAudioCue {
-                            actor,
-                            cue: hash_canonical_str(cue_str),
-                            volume,
-                        });
-                    }
+            Self::emit_single_keyframe(kf, roles, out_cmds);
+        }
+        if let Some(o) = ov {
+            for (idx, kf) in o.audio_cues.iter().enumerate() {
+                if fired_override.contains(&idx) || elapsed_sec < kf.time_sec {
+                    continue;
                 }
-                KeyframeKind::VariationSwap => {
-                    let slot = Self::param_i64(&kf.params, "slot", 0).clamp(0, u16::MAX as i64) as u16;
-                    let drawable = Self::param_i64(&kf.params, "drawable", 0) as i32;
-                    let texture = Self::param_i64(&kf.params, "texture", 0) as i32;
-                    out_cmds.push(SceneCommand::SwapVariation {
-                        actor,
-                        slot,
-                        drawable,
-                        texture,
-                    });
+                fired_override.insert(idx);
+                if kf.kind == KeyframeKind::AudioCue {
+                    Self::emit_single_keyframe(kf, roles, out_cmds);
                 }
-                KeyframeKind::EuphoriaPulse => {
-                    let stiffness = Self::param_f32(&kf.params, "stiffness", 0.35).clamp(0.0, 1.0);
-                    let damping = Self::param_f32(&kf.params, "damping", 0.5).clamp(0.0, 1.0);
-                    let body_part_mask =
-                        Self::param_i64(&kf.params, "body_part_mask", u32::MAX as i64) as u32;
-                    out_cmds.push(SceneCommand::SetEuphoriaStiffness {
-                        actor,
-                        body_part_mask,
-                        stiffness,
-                        damping,
-                    });
-                }
-                KeyframeKind::PropAttach => {}
             }
         }
     }
@@ -975,57 +1288,6 @@ impl SceneRunner {
         }
     }
 
-    fn conditions_met(
-        edge: &EdgeSpec,
-        roles: &BTreeMap<String, EntityHandle>,
-        ctx: &dyn ActorContextView,
-    ) -> bool {
-        edge.conditions.iter().all(|c| {
-            let Some(&actor) = roles.get(&c.role) else {
-                return false;
-            };
-            match c.kind {
-                ConditionKind::MeterGte | ConditionKind::MeterLte => {
-                    let val = c.meter.as_deref().and_then(|m| match m {
-                        "stamina" => ctx.core_meter(actor, CoreMeter::Stamina),
-                        "comfort" => ctx.core_meter(actor, CoreMeter::Comfort),
-                        "stress" => ctx.core_meter(actor, CoreMeter::Stress),
-                        "engagement" => ctx.core_meter(actor, CoreMeter::Engagement),
-                        other => ctx.custom_meter(actor, hash_canonical_str(other)),
-                    });
-                    match (val, c.value) {
-                        (Some(v), Some(thresh)) if c.kind == ConditionKind::MeterGte => v >= thresh,
-                        (Some(v), Some(thresh)) => v <= thresh,
-                        _ => false,
-                    }
-                }
-                ConditionKind::HasTag => c
-                    .tag
-                    .as_deref()
-                    .is_some_and(|t| ctx.has_status_tag(actor, hash_canonical_str(t))),
-                ConditionKind::LacksTag => c
-                    .tag
-                    .as_deref()
-                    .is_some_and(|t| !ctx.has_status_tag(actor, hash_canonical_str(t))),
-                ConditionKind::RelGte | ConditionKind::RelLte => {
-                    let partner = c.partner_role.as_deref().and_then(|p| roles.get(p).copied());
-                    let metric = match c.meter.as_deref() {
-                        Some("trust") => RelMetric::Trust,
-                        Some("grudge") => RelMetric::Grudge,
-                        _ => RelMetric::Familiarity,
-                    };
-                    match (partner, c.value) {
-                        (Some(b), Some(thresh)) if c.kind == ConditionKind::RelGte => {
-                            ctx.relationship(actor, b, metric) >= thresh
-                        }
-                        (Some(b), Some(thresh)) => ctx.relationship(actor, b, metric) <= thresh,
-                        _ => false,
-                    }
-                }
-            }
-        })
-    }
-
     fn find_mid_node_transition(
         spec: &SceneSpec,
         from_node: &str,
@@ -1051,7 +1313,7 @@ impl SceneRunner {
                 EdgeTrigger::OnInput => !pending_inputs.is_empty(),
                 EdgeTrigger::OnMeter => !edge.conditions.is_empty(),
             };
-            if triggered && Self::conditions_met(edge, roles, ctx) {
+            if triggered && eval_conditions(&edge.conditions, roles, ctx) {
                 return Some(edge.to.clone());
             }
         }
@@ -1067,7 +1329,7 @@ impl SceneRunner {
         for edge in &spec.edges {
             if edge.from == from_node
                 && edge.trigger == EdgeTrigger::OnComplete
-                && Self::conditions_met(edge, roles, ctx)
+                && eval_conditions(&edge.conditions, roles, ctx)
             {
                 return Some(edge.to.clone());
             }

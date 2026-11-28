@@ -18,12 +18,13 @@ pub use ik::{
 pub use linter::{lint_manifest, lint_pack_set, LintIssue, LintSeverity};
 pub use manifest::{
     parse_manifest_toml, ApproachSpec, ApproachSpeed, ManifestParseError, PackManifest,
-    PostureState,
+    PartialOverrideSpec, PostureState,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey};
 pub use runner::{
-    compute_capture_radius_m, find_posture_transition_path, sample_weight_curve, ActiveScene,
-    ActiveWindow, ScenePhase, SceneRunner,
+    compute_capture_radius_m, eval_conditions, find_posture_transition_path,
+    resolve_active_override, resolve_camera_preset, sample_weight_curve, ActiveScene, ActiveWindow,
+    ScenePhase, SceneRunner,
 };
 pub use snapshot::{AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot};
 
@@ -674,5 +675,396 @@ conditions = [{ kind = "meter_gte", role = "initiator", meter = "stamina", value
         ));
         runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
         assert_eq!(runner.current_node_id(sid), Some("exhausted"));
+    }
+
+    struct TagAwareCtx {
+        stamina: f32,
+        tags: Vec<(EntityHandle, InternedId)>,
+    }
+    impl ActorContextView for TagAwareCtx {
+        fn tick(&self) -> TickId { 1 }
+        fn core_meter(&self, _: EntityHandle, meter: CoreMeter) -> Option<f32> {
+            match meter {
+                CoreMeter::Stamina => Some(self.stamina),
+                _ => Some(0.5),
+            }
+        }
+        fn custom_meter(&self, _: EntityHandle, _: InternedId) -> Option<f32> { None }
+        fn has_status_tag(&self, actor: EntityHandle, tag: InternedId) -> bool {
+            self.tags.contains(&(actor, tag))
+        }
+        fn relationship(&self, _: EntityHandle, _: EntityHandle, _: RelMetric) -> f32 { 0.5 }
+        fn evaluate_willingness(&self, _: EntityHandle, _: &[EntityHandle], _: &[InternedId]) -> WillingnessResult {
+            WillingnessResult { accepted: true, score: 1.0, reason_tag: 0 }
+        }
+    }
+
+    #[test]
+    fn oar_partial_override_lints_streams_replaces_role_and_falls_back_by_priority() {
+        let base_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.combat-base"
+name = "Combat Base"
+version = "1.0.0"
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[bone_masks.upper_body]
+mode = "override"
+bones = ["SKEL_Spine3"]
+include_children = true
+
+[[scenes]]
+id = "grapple"
+display_name = "Grapple"
+entry_node = "clinch"
+camera_hint = "tight_shoulder_orbit"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "clinch"
+duration_sec = 0.6
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@base@init"
+  anim_clip = "clinch_init"
+  bone_mask = "full_body"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "acme@base@targ"
+  anim_clip = "clinch_targ"
+  bone_mask = "full_body"
+"#,
+        )
+        .unwrap();
+
+        // Pure override-only pack (no [[scenes]], references bone_mask defined in base pack).
+        let override_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "modder.clinch-oar"
+name = "Clinch OAR Overrides"
+version = "1.0.0"
+
+[[overrides]]
+id = "high_heavy_clinch"
+target_scene = "acme.combat-base:grapple"
+target_node = "clinch"
+priority = 90
+facial_expression = "fierce_scowl"
+camera_hint = "dynamic_combat_orbit"
+conditions = [{ kind = "has_tag", role = "initiator", tag = "heavy_brawler" }]
+  [[overrides.clip_replacements]]
+  role = "initiator"
+  anim_dict = "modder@oar@heavy"
+  anim_clip = "heavy_clinch_init"
+  bone_mask = "upper_body"
+  [[overrides.audio_cues]]
+  time_sec = 0.1
+  kind = "audio_cue"
+  role = "initiator"
+  params = { cue = "heavy_grunt", volume = 0.9 }
+
+[[overrides]]
+id = "low_fallback_clinch"
+target_scene = "acme.combat-base:grapple"
+target_node = "clinch"
+priority = 30
+conditions = [{ kind = "meter_gte", role = "initiator", meter = "stamina", value = 0.5 }]
+  [[overrides.clip_replacements]]
+  role = "initiator"
+  anim_dict = "modder@oar@light"
+  anim_clip = "light_clinch_init"
+  bone_mask = "full_body"
+"#,
+        )
+        .unwrap();
+
+        let issues = lint_manifest(&override_pack);
+        assert!(
+            issues.iter().all(|i| i.severity != LintSeverity::Error),
+            "pure override pack must lint with 0 errors, got: {issues:?}"
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[base_pack.clone(), override_pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let init = EntityHandle::new(10, 1);
+        let targ = EntityHandle::new(20, 1);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("acme.combat-base:grapple");
+
+        // 1. High-priority condition true -> replaces initiator clip, keeps target base clip,
+        //    fires override audio cue + facial expression, and releases override dicts cleanly.
+        let sid = runner
+            .start_scene(&mut manager, scene_hash, roles.clone(), None, &mut cmds)
+            .unwrap();
+        let heavy_dict = joaat("modder@oar@heavy") as u64;
+        let light_dict = joaat("modder@oar@light") as u64;
+        let base_targ_dict = joaat("acme@base@targ") as u64;
+        assert_eq!(manager.ledger.refcount(heavy_dict).active_scene_refs, 1);
+        assert_eq!(manager.ledger.refcount(light_dict).active_scene_refs, 1);
+
+        let ctx_high = TagAwareCtx {
+            stamina: 0.8,
+            tags: vec![(init, hash_canonical_str("heavy_brawler"))],
+        };
+        let world_step = WorldSnapshot {
+            delta_sec: 0.35,
+            ..Default::default()
+        };
+        let mut tick_cmds = Vec::new();
+        runner.tick(&mut manager, &world_step, &ctx_high, &mut tick_cmds);
+
+        // Initiator got override clip with upper_body mask; target preserved base clip.
+        assert!(tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::PlayLayeredClip { actor, dict, clip, bone_mask, .. }
+                if *actor == init
+                    && *dict == heavy_dict
+                    && *clip == joaat("heavy_clinch_init") as u64
+                    && *bone_mask == hash_canonical_str("upper_body")
+        )));
+        assert!(tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::PlayLayeredClip { actor, dict, clip, .. }
+                if *actor == targ
+                    && *dict == base_targ_dict
+                    && *clip == joaat("clinch_targ") as u64
+        )));
+        assert!(tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::TriggerAudioCue { actor, cue, .. }
+                if *actor == init && *cue == hash_canonical_str("heavy_grunt")
+        )));
+        assert!(tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetFacialExpression { expression, weight, .. }
+                if *expression == hash_canonical_str("fierce_scowl") && *weight > 0.0
+        )));
+
+        // Advance past node duration to finish scene.
+        let mut end_cmds = Vec::new();
+        runner.tick(&mut manager, &world_step, &ctx_high, &mut end_cmds);
+        assert_eq!(runner.active_count(), 0);
+        // StopLayeredClip must stop the overridden upper_body mask for initiator.
+        assert!(end_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::StopLayeredClip { actor, bone_mask, .. }
+                if *actor == init && *bone_mask == hash_canonical_str("upper_body")
+        )));
+        // Facial expression must be zeroed on exit.
+        assert!(end_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetFacialExpression { expression, weight, .. }
+                if *expression == hash_canonical_str("fierce_scowl") && *weight == 0.0
+        )));
+        assert!(end_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::ClearCinematicCamera { scene, .. } if *scene == sid
+        )));
+
+        // 2. Priority fallback: high condition false, low condition true -> selects low_fallback_clinch.
+        let ctx_low = TagAwareCtx {
+            stamina: 0.7,
+            tags: Vec::new(),
+        };
+        let snap_ref = manager.current();
+        let matched = resolve_active_override(&snap_ref, scene_hash, "clinch", &roles, &ctx_low).unwrap();
+        assert_eq!(matched.id, "low_fallback_clinch");
+
+        // 3. Base fallback: both override conditions false -> returns None.
+        let ctx_none = TagAwareCtx {
+            stamina: 0.1,
+            tags: Vec::new(),
+        };
+        assert!(resolve_active_override(&snap_ref, scene_hash, "clinch", &roles, &ctx_none).is_none());
+
+        // Hot-reload to empty packs -> zero streaming leaks.
+        manager.swap_packs(&[], &mut cmds);
+        assert_eq!(manager.ledger.active_dict_count(), 0);
+    }
+
+    #[test]
+    fn oar_linter_rejects_invalid_overrides_and_empty_packs() {
+        let empty_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.empty"
+name = "Empty"
+version = "1.0.0"
+"#,
+        )
+        .unwrap();
+        assert!(lint_manifest(&empty_pack).iter().any(|i| i.code == "E0203"));
+
+        let bad_overrides = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.bad-oar"
+name = "Bad OAR"
+version = "1.0.0"
+
+[[overrides]]
+id = "dup"
+target_scene = "invalid_no_colon"
+target_node = ""
+
+[[overrides]]
+id = "dup"
+target_scene = "acme.valid-pack:scene_a"
+target_node = "node_1"
+  [[overrides.clip_replacements]]
+  role = "initiator"
+  anim_dict = ""
+  anim_clip = "c"
+  bone_mask = ""
+"#,
+        )
+        .unwrap();
+        let issues = lint_manifest(&bad_overrides);
+        assert!(issues.iter().any(|i| i.code == "E0215"));
+        assert!(issues.iter().any(|i| i.code == "E0216"));
+        assert!(issues.iter().any(|i| i.code == "E0217"));
+        assert!(issues.iter().any(|i| i.code == "W0205"));
+        assert!(issues.iter().any(|i| i.code == "E0218"));
+    }
+
+    #[test]
+    fn spring_arm_cinematic_camera_activates_during_playing_and_clears_on_end_and_abort() {
+        let (_, fov_shoulder, _) = resolve_camera_preset("tight_shoulder_orbit");
+        let (_, fov_combat, _) = resolve_camera_preset("dynamic_combat_orbit");
+        let (_, fov_soft, _) = resolve_camera_preset("close_orbit_soft");
+        let (_, fov_low, _) = resolve_camera_preset("low_ground_orbit");
+        let (_, fov_def, _) = resolve_camera_preset("unknown_custom_hint");
+        assert!(fov_shoulder > 0.0 && fov_combat > 0.0 && fov_soft > 0.0 && fov_low > 0.0 && fov_def > 0.0);
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.cam-test"
+name = "Cam Test"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "duel"
+display_name = "Duel"
+entry_node = "stance"
+camera_hint = "tight_shoulder_orbit"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "stance"
+duration_sec = 0.4
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cam"
+  anim_clip = "stance_a"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let avg = SkeletonMetrics::preset_average();
+        let mut bridge = backlot_bridge::MockBridge::new(0.1);
+        let init = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod { position: [1.0, 2.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            avg,
+            true,
+        );
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod { position: [1.0, 2.5, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            avg,
+            false,
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("acme.cam-test:duel");
+
+        // 1. Natural completion activates camera during Playing and clears on end.
+        let sid1 = runner
+            .start_scene(&mut manager, scene_hash, roles.clone(), None, &mut cmds)
+            .unwrap();
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        let mut saw_set_cam = false;
+        for t in 1..=6u64 {
+            bridge.capture_snapshot(t, &mut snap);
+            runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+            if cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetCinematicCamera {
+                    scene,
+                    preset,
+                    focus_world,
+                    spring_arm_collision: true,
+                    ..
+                } if *scene == sid1
+                    && *preset == hash_canonical_str("tight_shoulder_orbit")
+                    && (focus_world[0] - 1.0).abs() < 1e-4
+                    && (focus_world[1] - 2.25).abs() < 1e-4
+                    && (focus_world[2] - 0.95).abs() < 1e-4
+            )) {
+                saw_set_cam = true;
+            }
+            let st: Vec<_> = cmds
+                .drain(..)
+                .map(|command| backlot_bridge::StampedCommand { issued_tick: t, command })
+                .collect();
+            bridge.execute_commands(t, &st);
+        }
+        assert!(saw_set_cam, "SetCinematicCamera must fire during Playing");
+        assert_eq!(runner.active_count(), 0);
+        assert_eq!(bridge.active_camera_count(), 0, "camera must clear on completion");
+
+        // 2. Mid-scene abort also emits ClearCinematicCamera and leaves active_camera_count() == 0.
+        let sid2 = runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut cmds)
+            .unwrap();
+        bridge.capture_snapshot(7, &mut snap);
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+        let st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 7, command })
+            .collect();
+        bridge.execute_commands(7, &st);
+        assert_eq!(bridge.active_camera_count(), 1);
+
+        assert!(runner.abort_scene(&mut manager, sid2, &mut cmds));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::ClearCinematicCamera { scene, .. } if *scene == sid2
+        )));
+        let st_abort: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 8, command })
+            .collect();
+        bridge.execute_commands(8, &st_abort);
+        assert_eq!(bridge.active_camera_count(), 0, "camera must clear on abort");
     }
 }
