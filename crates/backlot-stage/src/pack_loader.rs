@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -9,9 +10,12 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    linter::{lint_manifest, LintSeverity},
+    linter::{lint_manifest_with_bone_masks, LintSeverity},
     manifest::{parse_manifest_toml, PackManifest},
 };
+
+/// Maximum permitted byte size of a `manifest.toml` file (4 MiB).
+pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Diagnostic emitted while discovering, validating, or dependency-sorting pack manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,12 +224,12 @@ pub fn resolve_pack_load_order(
 /// Discover `manifest.toml` paths from a manifest file, single pack directory,
 /// or multi-pack directory containing `<subdir>/manifest.toml` entries.
 pub fn discover_manifest_paths(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    if dir.is_file() {
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.is_file()) {
         return Ok(vec![dir.to_path_buf()]);
     }
     if dir.is_dir() {
         let direct = dir.join("manifest.toml");
-        if direct.is_file() {
+        if fs::symlink_metadata(&direct).is_ok_and(|m| m.is_file()) {
             return Ok(vec![direct]);
         }
     }
@@ -233,16 +237,36 @@ pub fn discover_manifest_paths(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            let candidate = path.join("manifest.toml");
-            if candidate.is_file() {
+        if entry.file_type()?.is_dir() {
+            let candidate = entry.path().join("manifest.toml");
+            if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
                 paths.push(candidate);
             }
         }
     }
     paths.sort();
     Ok(paths)
+}
+
+fn read_manifest_bounded(path: &Path) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn file_mtime_ms(meta: &fs::Metadata) -> u64 {
@@ -253,7 +277,7 @@ fn file_mtime_ms(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-/// Load, parse, lint, and dependency-sort all packs discovered under `dir`.
+/// Load, parse, dependency-sort, and lint all packs discovered under `dir`.
 pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssue>> {
     let paths = match discover_manifest_paths(dir) {
         Ok(p) if p.is_empty() => {
@@ -291,7 +315,7 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
             latest_mtime_ms = latest_mtime_ms.max(file_mtime_ms(&meta));
         }
 
-        let content = match fs::read_to_string(path) {
+        let content = match read_manifest_bounded(path) {
             Ok(c) => c,
             Err(err) => {
                 issues.push(PackLoadIssue {
@@ -299,7 +323,7 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
                     pack_id: None,
                     path: Some(path_str),
                     message: format!("failed to read manifest: {err}"),
-                    hint: Some("Ensure `manifest.toml` is readable UTF-8.".into()),
+                    hint: Some("Ensure `manifest.toml` is readable UTF-8 within size limits.".into()),
                 });
                 continue;
             }
@@ -322,25 +346,10 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
             }
         };
 
-        let mut has_error = false;
-        for li in lint_manifest(&manifest) {
-            if li.severity == LintSeverity::Error {
-                has_error = true;
-                issues.push(PackLoadIssue {
-                    code: "E0225",
-                    pack_id: Some(manifest.pack.id.clone()),
-                    path: Some(path_str.clone()),
-                    message: format!("[{}] {}: {}", li.code, li.field, li.message),
-                    hint: li.hint,
-                });
-            }
-        }
-        if !has_error {
-            id_to_path
-                .entry(manifest.pack.id.clone())
-                .or_insert_with(|| path.clone());
-            manifests.push(manifest);
-        }
+        id_to_path
+            .entry(manifest.pack.id.clone())
+            .or_insert_with(|| path.clone());
+        manifests.push(manifest);
     }
 
     if !issues.is_empty() {
@@ -357,6 +366,31 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
         }
         resolve_issues
     })?;
+
+    // Lint packs in dependency order, accumulating bone_masks from already-loaded packs.
+    let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
+    let mut lint_issues = Vec::new();
+    for manifest in &sorted {
+        let path_str = id_to_path
+            .get(&manifest.pack.id)
+            .map(|p| p.display().to_string());
+        for li in lint_manifest_with_bone_masks(manifest, &accumulated_masks) {
+            if li.severity == LintSeverity::Error {
+                lint_issues.push(PackLoadIssue {
+                    code: "E0225",
+                    pack_id: Some(manifest.pack.id.clone()),
+                    path: path_str.clone(),
+                    message: format!("[{}] {}: {}", li.code, li.field, li.message),
+                    hint: li.hint,
+                });
+            }
+        }
+        accumulated_masks.extend(manifest.bone_masks.keys().cloned());
+    }
+
+    if !lint_issues.is_empty() {
+        return Err(lint_issues);
+    }
 
     let manifest_paths = sorted
         .iter()

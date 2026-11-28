@@ -46,6 +46,8 @@ pub struct MockBridge {
     active_nav: BTreeMap<EntityHandle, NavGoal>,
     /// Active cinematic cameras keyed by scene instance
     active_cameras: BTreeSet<SceneInstanceId>,
+    /// High-water clear tick per scene instance to guard against out-of-order stale camera sets
+    cleared_camera_ticks: BTreeMap<SceneInstanceId, TickId>,
     ground_z: f32,
     ground_normal: [f32; 3],
     pending_witnesses: Vec<WitnessEvent>,
@@ -74,6 +76,7 @@ impl MockBridge {
             ai_locked_actors: BTreeSet::new(),
             active_nav: BTreeMap::new(),
             active_cameras: BTreeSet::new(),
+            cleared_camera_ticks: BTreeMap::new(),
             ground_z: 0.0,
             ground_normal: [0.0, 0.0, 1.0],
             pending_witnesses: Vec::new(),
@@ -181,6 +184,10 @@ impl MockBridge {
         if let Some(actor) = self.actors.get(&handle.raw) {
             if actor.snapshot.handle.gen == handle.gen {
                 self.actors.remove(&handle.raw);
+                self.ai_locked_actors.remove(&handle);
+                self.active_nav.remove(&handle);
+                self.suppressed_collisions
+                    .retain(|&(a, b)| a != handle && b != handle);
                 return true;
             }
         }
@@ -332,11 +339,10 @@ impl GameBridge for MockBridge {
                     self.active_appearance_snapshots.insert((*actor, *scene));
                 }
                 SceneCommand::RestoreActorAppearance { actor, scene } => {
+                    self.active_appearance_snapshots.remove(&(*actor, *scene));
                     if !self.is_valid_actor(*actor) {
                         dropped_stale += 1;
-                        continue;
                     }
-                    self.active_appearance_snapshots.remove(&(*actor, *scene));
                 }
                 SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
                     if !self.is_valid_actor(*a) || !self.is_valid_actor(*b) {
@@ -420,10 +426,22 @@ impl GameBridge for MockBridge {
                     }
                 }
                 SceneCommand::SetCinematicCamera { scene, .. } => {
+                    if self
+                        .cleared_camera_ticks
+                        .get(scene)
+                        .is_some_and(|&cleared_tick| stamped.issued_tick <= cleared_tick)
+                    {
+                        dropped_stale += 1;
+                        continue;
+                    }
                     self.active_cameras.insert(*scene);
                 }
                 SceneCommand::ClearCinematicCamera { scene, .. } => {
                     self.active_cameras.remove(scene);
+                    self.cleared_camera_ticks
+                        .entry(*scene)
+                        .and_modify(|prev| *prev = (*prev).max(stamped.issued_tick))
+                        .or_insert(stamped.issued_tick);
                 }
             }
         }

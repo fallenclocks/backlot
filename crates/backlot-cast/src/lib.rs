@@ -6,8 +6,9 @@ pub mod profile;
 pub mod sim;
 
 pub use persistence::{
-    compute_payload_checksum, load_sidecar, save_sidecar_atomic, PersistenceError, SidecarEnvelope,
-    SidecarPayload, SIDECAR_MAGIC, SIDECAR_SCHEMA_VERSION,
+    compute_envelope_checksum, compute_payload_checksum, load_sidecar, load_sidecar_with_backup,
+    save_sidecar_atomic, PersistenceError, SidecarEnvelope, SidecarPayload, MAX_SIDECAR_BYTES,
+    MAX_SIDECAR_PROFILES, SIDECAR_MAGIC, SIDECAR_SCHEMA_VERSION,
 };
 pub use profile::{
     ActorProfile, CustomMeterState, PersonalityTraits, ProfileRegistry, RelationshipMemory,
@@ -233,5 +234,295 @@ mod tests {
             .iter()
             .any(|p| matches!(p, SimProposal::WitnessReported { witness: w, .. } if *w == witness)));
         assert_eq!(cmds.len(), 1);
+    }
+
+    #[test]
+    fn sidecar_metadata_tampering_triggers_checksum_mismatch() {
+        let mut reg = ProfileRegistry::new(4);
+        reg.get_or_create_mut(42, 1);
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let path = dir.join(format!("backlot_meta_tamper_{pid}.simstate"));
+        let slot_tamper = dir.join(format!("backlot_meta_tamper_slot_{pid}.simstate"));
+        let time_tamper = dir.join(format!("backlot_meta_tamper_time_{pid}.simstate"));
+        let bak_path = dir.join(format!("backlot_meta_tamper_{pid}.simstate.bak"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&slot_tamper);
+        let _ = std::fs::remove_file(&time_tamper);
+        let _ = std::fs::remove_file(&bak_path);
+
+        let saved = save_sidecar_atomic(&path, 0x1111_2222_3333_4444, 123.5, &reg).unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+
+        // Tamper with save_slot_hash while leaving checksum and payload untouched.
+        raw["save_slot_hash"] = serde_json::json!(0x9999_8888_7777_6666u64);
+        std::fs::write(&slot_tamper, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(matches!(
+            load_sidecar(&slot_tamper),
+            Err(PersistenceError::ChecksumMismatch { .. })
+        ));
+
+        // Restore save_slot_hash and tamper with saved_at_sim_sec.
+        raw["save_slot_hash"] = serde_json::json!(saved.save_slot_hash);
+        raw["saved_at_sim_sec"] = serde_json::json!(999.25f64);
+        std::fs::write(&time_tamper, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(matches!(
+            load_sidecar(&time_tamper),
+            Err(PersistenceError::ChecksumMismatch { .. })
+        ));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&slot_tamper);
+        let _ = std::fs::remove_file(&time_tamper);
+        let _ = std::fs::remove_file(&bak_path);
+    }
+
+    #[test]
+    fn load_sidecar_with_backup_recovers_from_corrupted_primary() {
+        let mut reg1 = ProfileRegistry::new(4);
+        reg1.get_or_create_mut(101, 1);
+
+        let mut reg2 = ProfileRegistry::new(4);
+        reg2.get_or_create_mut(202, 2);
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let path = dir.join(format!("backlot_backup_recover_{pid}.simstate"));
+        let bak_path = dir.join(format!("backlot_backup_recover_{pid}.simstate.bak"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak_path);
+
+        // First save creates primary; second save rotates first into `.bak`.
+        let first = save_sidecar_atomic(&path, 0xAAAA, 10.0, &reg1).unwrap();
+        let second = save_sidecar_atomic(&path, 0xBBBB, 20.0, &reg2).unwrap();
+
+        let (ok_env, used_bak) = load_sidecar_with_backup(&path).unwrap();
+        assert!(!used_bak);
+        assert_eq!(ok_env, second);
+
+        // Corrupt primary file; backup recovery should load `first`.
+        std::fs::write(&path, b"{corrupted json").unwrap();
+        let (recovered, used_bak) = load_sidecar_with_backup(&path).unwrap();
+        assert!(used_bak);
+        assert_eq!(recovered, first);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak_path);
+    }
+
+    #[test]
+    fn missing_witness_handle_does_not_trigger_alert() {
+        let mut sim = ActorSim::new(16);
+        let subject = EntityHandle::new(1, 1);
+        let ghost_witness = EntityHandle::new(99, 1);
+
+        let mut world = WorldSnapshot {
+            tick: 60,
+            sim_time_sec: 1.0,
+            ..Default::default()
+        };
+        world
+            .actors
+            .push(make_actor(1, 1001, ActorStateFlags::empty()));
+        // Note: `ghost_witness` is NOT in `world.actors`.
+        world.witnesses.push(WitnessEvent {
+            witness: ghost_witness,
+            subject,
+            distance_m: 5.0,
+            line_of_sight: true,
+        });
+
+        let mut cmds = Vec::new();
+        let tag = hash_canonical_str("public_disturbance");
+        let proposals = sim.tick_1hz(&world, &[subject], Some(tag), &mut cmds);
+        assert!(cmds.is_empty());
+        assert!(proposals.is_empty());
+    }
+
+    #[test]
+    fn tick_1hz_with_actor_tags_prevents_cross_scene_tag_bleed() {
+        let mut sim = ActorSim::new(16);
+        let actor_a = EntityHandle::new(1, 1);
+        let actor_b = EntityHandle::new(2, 1);
+        let bystander = EntityHandle::new(3, 1);
+
+        let mut world = WorldSnapshot {
+            tick: 60,
+            sim_time_sec: 5.0,
+            ..Default::default()
+        };
+        world
+            .actors
+            .push(make_actor(1, 1001, ActorStateFlags::empty()));
+        world
+            .actors
+            .push(make_actor(2, 2002, ActorStateFlags::empty()));
+        world
+            .actors
+            .push(make_actor(3, 3003, ActorStateFlags::empty()));
+
+        // Bystander sees BOTH actor_a (flagged scene) and actor_b (unflagged private scene).
+        world.witnesses.push(WitnessEvent {
+            witness: bystander,
+            subject: actor_a,
+            distance_m: 6.0,
+            line_of_sight: true,
+        });
+        world.witnesses.push(WitnessEvent {
+            witness: bystander,
+            subject: actor_b,
+            distance_m: 6.0,
+            line_of_sight: true,
+        });
+
+        let tag_a = hash_canonical_str("scene_a_public");
+        let mut cmds = Vec::new();
+        let proposals = sim.tick_1hz_with_actor_tags(
+            &world,
+            &[(actor_a, Some(tag_a)), (actor_b, None)],
+            &mut cmds,
+        );
+
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            cmds[0],
+            backlot_bridge::SceneCommand::TriggerNativeWitnessAlert {
+                witness,
+                subject,
+                tag
+            } if witness == bystander && subject == actor_a && tag == tag_a
+        ));
+        assert_eq!(proposals.len(), 1);
+        assert!(matches!(
+            proposals[0],
+            SimProposal::WitnessReported {
+                witness,
+                subject,
+                tag
+            } if witness == bystander && subject == actor_a && tag == tag_a
+        ));
+    }
+
+    #[test]
+    fn load_from_sidecar_clears_stale_handle_to_seed_mappings() {
+        let mut sim = ActorSim::new(16);
+        let stale_handle = EntityHandle::new(7, 1);
+
+        let mut world = WorldSnapshot {
+            tick: 10,
+            sim_time_sec: 1.0,
+            ..Default::default()
+        };
+        world
+            .actors
+            .push(make_actor(7, 7007, ActorStateFlags::empty()));
+        let mut cmds = Vec::new();
+        sim.tick_1hz(&world, &[], None, &mut cmds);
+        assert!(sim.core_meter(stale_handle, CoreMeter::Stamina).is_some());
+
+        // Build a sidecar directly with out-of-range values to verify clamping in `load_from_sidecar`.
+        let mut prof = ActorProfile::new(7007, 1);
+        prof.stamina = 2.5; // out-of-range value should clamp on load
+        prof.relationships.insert(
+            9009,
+            RelationshipMemory {
+                familiarity: 3.0,
+                trust: -4.0,
+                grudge: 2.0,
+            },
+        );
+        let payload = SidecarPayload {
+            profiles: vec![prof],
+        };
+        let env = SidecarEnvelope {
+            magic: SIDECAR_MAGIC.to_string(),
+            schema_version: SIDECAR_SCHEMA_VERSION,
+            save_slot_hash: 1,
+            saved_at_sim_sec: 50.0,
+            checksum: compute_envelope_checksum(SIDECAR_SCHEMA_VERSION, 1, 50.0, &payload).unwrap(),
+            payload,
+        };
+
+        sim.load_from_sidecar(&env, 20);
+        assert!(sim.core_meter(stale_handle, CoreMeter::Stamina).is_none());
+        let view = sim.snapshot_read_view();
+        assert!(view.core_meter(stale_handle, CoreMeter::Stamina).is_none());
+        let loaded_prof = sim.registry.get(7007).unwrap();
+        assert!((loaded_prof.stamina - 1.0).abs() < 1e-6);
+        let rel = loaded_prof.relationships.get(&9009).unwrap();
+        assert!((rel.familiarity - 1.0).abs() < 1e-6);
+        assert!((rel.trust - (-1.0)).abs() < 1e-6);
+        assert!((rel.grudge - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oversized_sidecar_and_excess_profiles_are_rejected() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let oversized_path = dir.join(format!("backlot_oversized_{pid}.simstate"));
+        let too_many_path = dir.join(format!("backlot_too_many_{pid}.simstate"));
+        let _ = std::fs::remove_file(&oversized_path);
+        let _ = std::fs::remove_file(&too_many_path);
+
+        // 1. Oversized file (> MAX_SIDECAR_BYTES) is rejected without loading into memory.
+        {
+            let file = std::fs::File::create(&oversized_path).unwrap();
+            file.set_len((MAX_SIDECAR_BYTES as u64) + 1).unwrap();
+        }
+        assert!(matches!(
+            load_sidecar(&oversized_path),
+            Err(PersistenceError::InvalidData(_))
+        ));
+
+        // 2. Sidecar with MAX_SIDECAR_PROFILES + 1 profiles is rejected.
+        let profiles: Vec<ActorProfile> = (0..=(MAX_SIDECAR_PROFILES as u64))
+            .map(|seed| ActorProfile::new(seed, 0))
+            .collect();
+        let payload = SidecarPayload { profiles };
+        let checksum =
+            compute_envelope_checksum(SIDECAR_SCHEMA_VERSION, 7, 1.0, &payload).unwrap();
+        let env = SidecarEnvelope {
+            magic: SIDECAR_MAGIC.to_string(),
+            schema_version: SIDECAR_SCHEMA_VERSION,
+            save_slot_hash: 7,
+            saved_at_sim_sec: 1.0,
+            checksum,
+            payload,
+        };
+        std::fs::write(&too_many_path, serde_json::to_vec(&env).unwrap()).unwrap();
+        assert!(matches!(
+            load_sidecar(&too_many_path),
+            Err(PersistenceError::InvalidData(_))
+        ));
+
+        let _ = std::fs::remove_file(&oversized_path);
+        let _ = std::fs::remove_file(&too_many_path);
+    }
+
+    #[test]
+    fn key_intern_table_prunes_unused_keys_after_eviction() {
+        let mut reg = ProfileRegistry::new(2);
+        for i in 0..2100u64 {
+            let key = format!("custom:meter_{i}");
+            let prof = reg.get_or_create_mut(i, i);
+            prof.custom_meters.insert(
+                key.clone(),
+                CustomMeterState {
+                    value: 0.5,
+                    decay_per_sec: 0.0,
+                    min: 0.0,
+                    max: 1.0,
+                },
+            );
+            reg.register_key(&key);
+        }
+        // Post-eviction threshold pruning should have fired once > 2048 keys accumulated,
+        // keeping the intern table bounded well below 2100.
+        assert_eq!(reg.len(), 2);
+        assert!(reg.interned_key_count() < 100);
+        reg.prune_unused_keys();
+        assert!(reg.interned_key_count() <= 2);
     }
 }

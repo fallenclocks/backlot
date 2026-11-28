@@ -1,6 +1,15 @@
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 
+use backlot_bridge::write_file_atomic;
 use serde::{Deserialize, Serialize};
+
+/// Maximum permitted byte size of a persisted alignment nudge store file (4 MiB).
+pub const MAX_NUDGE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Canonical key for persisting per-pair alignment nudges across sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -84,41 +93,37 @@ impl AlignmentNudgeStore {
     }
 
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
         let env = NudgeEnvelope {
             version: 1,
             entries: self.entries.iter().map(|(&k, &v)| (k, v)).collect(),
         };
         let bytes = serde_json::to_vec_pretty(&env)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("nudges.json");
-        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-        let res = (|| -> io::Result<()> {
-            use std::io::Write;
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&tmp, path)
-        })();
-        if res.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        res
+        write_file_atomic(path, &bytes)
     }
 
     pub fn load_or_default(path: &Path) -> io::Result<Self> {
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
+        let meta = file.metadata()?;
+        if meta.len() > MAX_NUDGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("nudge store exceeds maximum size of {MAX_NUDGE_BYTES} bytes"),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_NUDGE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > MAX_NUDGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("nudge store exceeds maximum size of {MAX_NUDGE_BYTES} bytes"),
+            ));
+        }
         let env: NudgeEnvelope = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if env.version != 1 {

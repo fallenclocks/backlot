@@ -13,25 +13,28 @@ use backlot_bridge::{EntityHandle, InternedId, TickId};
 use serde::{Deserialize, Serialize};
 
 pub use ik::{
-    solve_pair_alignment_probe, solve_two_bone_ik, AlignmentProbeReport, ProportionCache,
-    ProportionPairKey, TwoBoneIkResult,
+    solve_pair_alignment_probe, solve_two_bone_ik, AlignmentProbeReport, TwoBoneIkResult,
 };
-pub use linter::{lint_manifest, lint_pack_set, LintIssue, LintSeverity};
+pub use linter::{
+    lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
+};
 pub use manifest::{
     parse_manifest_toml, ApproachSpec, ApproachSpeed, ManifestParseError, PackManifest,
     PartialOverrideSpec, PostureState,
 };
-pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey};
+pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{
     discover_manifest_paths, load_packs_from_dir, resolve_pack_load_order, LoadedPackSet,
-    PackDirWatcher, PackLoadIssue,
+    PackDirWatcher, PackLoadIssue, MAX_MANIFEST_BYTES,
 };
 pub use runner::{
     compute_capture_radius_m, eval_conditions, find_posture_transition_path,
     resolve_active_override, resolve_camera_preset, sample_weight_curve, ActiveScene, ActiveWindow,
     ScenePhase, SceneRunner,
 };
-pub use snapshot::{AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot};
+pub use snapshot::{
+    AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, MAX_RETIRED_GENERATIONS,
+};
 
 /// Core normalized NPC meters (0.0..=1.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -252,6 +255,11 @@ duration_sec = 0.5
         roles.insert("target".into(), targ);
         let scene_hash = hash_canonical_str("acme.grappling-core:wall_pin");
         let sid = runner.start_scene(&mut manager, scene_hash, roles, None, &mut cmds).unwrap();
+        let init_stamped: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_stamped);
 
         let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
         let mut saw_nav = false;
@@ -307,9 +315,17 @@ duration_sec = 0.5
         assert_eq!(runner.active_count(), 0, "steep slope must abort cleanly");
         assert!(cmds.iter().any(|c| matches!(c, SceneCommand::RestoreActorAppearance { scene, .. } if *scene == sid)));
 
-        // On flat ground, intensity scaling emits SetPlaybackRate and SetFacialExpression.
+        // On flat ground, intensity scaling emits SetPlaybackRate and SetFacialExpression once Playing.
         bridge.set_ground_normal([0.0, 0.0, 1.0]);
         let sid2 = runner.start_scene(&mut manager, scene_hash, roles, None, &mut cmds).unwrap();
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 1, command })
+            .collect();
+        bridge.execute_commands(1, &init_st);
+        bridge.capture_snapshot(2, &mut snap);
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+        assert!(matches!(runner.scene_phase(sid2), Some(ScenePhase::Playing)));
         let mut icmds = Vec::new();
         assert!(runner.set_scene_intensity(sid2, 0.85, &mut icmds));
         assert!(icmds.iter().any(|c| matches!(c, SceneCommand::SetPlaybackRate { .. })));
@@ -1230,5 +1246,806 @@ camera_hint = "close_orbit_soft"
             .expect("corrupted file must trigger reload")
             .expect_err("corrupted TOML must return Err");
         assert!(fourth.iter().any(|i| i.code == "E0225"));
+    }
+
+    #[test]
+    fn dicts_ready_blocks_playing_on_real_tick_when_empty_including_solo_scenes() {
+        let solo_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.solo-stream"
+name = "Solo Stream"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "solo_emote"
+display_name = "Solo Emote"
+entry_node = "wave"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "wave"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@solo@wave"
+  anim_clip = "wave_a"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = backlot_bridge::MockBridge::new(0.1);
+        let actor = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[solo_pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), actor);
+        let scene_hash = hash_canonical_str("test.solo-stream:solo_emote");
+        let sid = runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut cmds)
+            .unwrap();
+
+        // Tick 1: bridge has NOT received RequestAnimDict yet, so loaded_anim_dicts is empty.
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        bridge.capture_snapshot(1, &mut snap);
+        assert!(snap.loaded_anim_dicts.is_empty());
+        let mut tick1_cmds = Vec::new();
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut tick1_cmds);
+        assert!(
+            matches!(
+                runner.scene_phase(sid),
+                Some(ScenePhase::Approaching { mover, .. }) if !mover.is_valid()
+            ),
+            "solo scene must wait in Approaching with INVALID mover when dicts are not loaded"
+        );
+        assert!(!tick1_cmds
+            .iter()
+            .any(|c| matches!(c, SceneCommand::PlayLayeredClip { .. })));
+
+        // Now deliver initial RequestAnimDict commands to bridge; on tick 2 dict is loaded.
+        let st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand {
+                issued_tick: 1,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(1, &st);
+
+        bridge.capture_snapshot(2, &mut snap);
+        assert!(!snap.loaded_anim_dicts.is_empty());
+        let mut tick2_cmds = Vec::new();
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut tick2_cmds);
+        assert!(matches!(runner.scene_phase(sid), Some(ScenePhase::Playing)));
+        assert!(
+            !tick2_cmds
+                .iter()
+                .any(|c| matches!(c, SceneCommand::CancelNavigation { .. })),
+            "solo scene with INVALID mover must not emit CancelNavigation"
+        );
+        assert!(tick2_cmds
+            .iter()
+            .any(|c| matches!(c, SceneCommand::PlayLayeredClip { .. })));
+    }
+
+    #[test]
+    fn node_transition_stops_dropped_masks_resets_euphoria_and_zeros_ik_pins() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.h8-cleanup"
+name = "H8 Cleanup"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[bone_masks.upper]
+mode = "additive"
+bones = ["SKEL_Spine3"]
+
+[[scenes]]
+id = "cleanup_flow"
+display_name = "Cleanup Flow"
+entry_node = "node_a"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "node_a"
+duration_sec = 0.35
+euphoria_stiffness = { initiator = 0.8 }
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@h8"
+  anim_clip = "a_init"
+  bone_mask = "full"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "test@h8"
+  anim_clip = "a_targ"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine3"
+  weight_curve = [[0.0, 1.0], [0.2, 1.0], [0.25, 0.0], [0.35, 0.0]]
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.05
+  kind = "euphoria_pulse"
+  role = "target"
+  params = { stiffness = 0.4, damping = 0.5 }
+
+[[scenes.nodes]]
+id = "node_b"
+duration_sec = 0.3
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@h8"
+  anim_clip = "b_init"
+  bone_mask = "upper"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "test@h8"
+  anim_clip = "b_targ"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "left_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Head"
+  weight_curve = [[0.0, 1.0], [0.3, 1.0]]
+
+[[scenes.edges]]
+from = "node_a"
+to = "node_b"
+trigger = "on_complete"
+"#,
+        )
+        .unwrap();
+
+        let avg = SkeletonMetrics::preset_average();
+        let mut bridge = backlot_bridge::MockBridge::new(0.1);
+        let init = bridge.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, avg, true);
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            avg,
+            false,
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("test.h8-cleanup:cleanup_flow");
+        runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut cmds)
+            .unwrap();
+
+        // Pre-load dicts so tick 1 enters Playing cleanly.
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        let mut saw_right_hand_zeroed_on_curve = false;
+        let mut saw_dropped_full_mask_stopped = false;
+        let mut saw_init_euphoria_reset_on_transition = false;
+        let mut saw_targ_pulse_euphoria_reset_on_transition = false;
+        let mut saw_left_hand_zeroed_on_end = false;
+
+        for t in 1..=10u64 {
+            bridge.capture_snapshot(t, &mut snap);
+            let mut tick_cmds = Vec::new();
+            runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
+
+            if tick_cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetTwoBoneIkPin { actor, limb, weight, .. }
+                    if *actor == init && *limb == backlot_bridge::LimbSlot::RightHand && *weight == 0.0
+            )) {
+                saw_right_hand_zeroed_on_curve = true;
+            }
+            if tick_cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::StopLayeredClip { actor, bone_mask, .. }
+                    if *actor == init && *bone_mask == hash_canonical_str("full")
+            )) {
+                saw_dropped_full_mask_stopped = true;
+            }
+            if tick_cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetEuphoriaStiffness { actor, stiffness, .. }
+                    if *actor == init && *stiffness == 0.0
+            )) {
+                saw_init_euphoria_reset_on_transition = true;
+            }
+            if tick_cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetEuphoriaStiffness { actor, stiffness, .. }
+                    if *actor == targ && *stiffness == 0.0
+            )) {
+                saw_targ_pulse_euphoria_reset_on_transition = true;
+            }
+            if runner.active_count() == 0
+                && tick_cmds.iter().any(|c| matches!(
+                    c,
+                    SceneCommand::SetTwoBoneIkPin { actor, limb, weight, .. }
+                        if *actor == init && *limb == backlot_bridge::LimbSlot::LeftHand && *weight == 0.0
+                ))
+            {
+                saw_left_hand_zeroed_on_end = true;
+            }
+        }
+
+        assert_eq!(runner.active_count(), 0);
+        assert!(
+            saw_right_hand_zeroed_on_curve,
+            "IK pin must emit weight=0.0 when weight_curve drops to 0"
+        );
+        assert!(
+            saw_dropped_full_mask_stopped,
+            "node transition must emit StopLayeredClip for dropped bone mask"
+        );
+        assert!(
+            saw_init_euphoria_reset_on_transition,
+            "node transition must reset node euphoria_stiffness"
+        );
+        assert!(
+            saw_targ_pulse_euphoria_reset_on_transition,
+            "node transition must reset EuphoriaPulse stiffness"
+        );
+        assert!(
+            saw_left_hand_zeroed_on_end,
+            "scene end must zero remaining active IK pins"
+        );
+    }
+
+    #[test]
+    fn set_scene_intensity_rejects_nan_and_respects_active_overrides() {
+        let base_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.int-base"
+name = "Int Base"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[bone_masks.upper]
+mode = "override"
+bones = ["SKEL_Spine3"]
+
+[[scenes]]
+id = "duel"
+display_name = "Duel"
+entry_node = "engage"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "engage"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@int@base"
+  anim_clip = "base_a"
+  bone_mask = "full"
+  rate = 1.0
+"#,
+        )
+        .unwrap();
+
+        let ov_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.int-ov"
+name = "Int Ov"
+version = "1.0.0"
+[[overrides]]
+id = "fast_upper"
+target_scene = "test.int-base:duel"
+target_node = "engage"
+priority = 90
+  [[overrides.clip_replacements]]
+  role = "initiator"
+  anim_dict = "test@int@ov"
+  anim_clip = "ov_a"
+  bone_mask = "upper"
+  rate = 2.0
+"#,
+        )
+        .unwrap();
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[base_pack, ov_pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let init = EntityHandle::new(1, 1);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.int-base:duel"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+
+        // NaN and Inf must be rejected.
+        let mut icmds = Vec::new();
+        assert!(!runner.set_scene_intensity(sid, f32::NAN, &mut icmds));
+        assert!(!runner.set_scene_intensity(sid, f32::INFINITY, &mut icmds));
+        assert!(icmds.is_empty());
+
+        // While still PendingEntry, setting finite intensity succeeds silently (no playback cmds yet).
+        assert!(runner.set_scene_intensity(sid, 0.25, &mut icmds));
+        assert!(icmds.is_empty());
+
+        // Advance into Playing via synthetic snapshot.
+        let world = WorldSnapshot {
+            delta_sec: 0.1,
+            ..Default::default()
+        };
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        assert!(matches!(runner.scene_phase(sid), Some(ScenePhase::Playing)));
+
+        // Now set_scene_intensity(1.0) -> rate_scale = 1.5, overridden base_rate = 2.0 => 3.0 on `upper` mask.
+        assert!(runner.set_scene_intensity(sid, 1.0, &mut icmds));
+        assert!(icmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetPlaybackRate { actor, bone_mask, rate }
+                if *actor == init
+                    && *bone_mask == hash_canonical_str("upper")
+                    && (*rate - 3.0).abs() < 1e-4
+        )));
+    }
+
+    #[test]
+    fn start_scene_rejects_missing_required_role_and_duplicate_actor_across_scenes() {
+        let pack = parse_manifest_toml(SAMPLE_PACK_V1).unwrap();
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let scene_hash = hash_canonical_str("acme.grappling-core:wall_pin");
+
+        let a = EntityHandle::new(1, 1);
+        let b = EntityHandle::new(2, 1);
+        let c = EntityHandle::new(3, 1);
+
+        // Missing required role "target" must be rejected with zero side effects.
+        let mut incomplete = BTreeMap::new();
+        incomplete.insert("initiator".into(), a);
+        let mut reject_cmds = Vec::new();
+        assert!(runner
+            .start_scene(&mut manager, scene_hash, incomplete, None, &mut reject_cmds)
+            .is_none());
+        assert!(reject_cmds.is_empty());
+
+        // Valid scene start succeeds.
+        let mut roles1 = BTreeMap::new();
+        roles1.insert("initiator".into(), a);
+        roles1.insert("target".into(), b);
+        let sid1 = runner
+            .start_scene(&mut manager, scene_hash, roles1, None, &mut cmds)
+            .unwrap();
+
+        // Second concurrent scene reusing actor `b` must be rejected.
+        let mut roles2 = BTreeMap::new();
+        roles2.insert("initiator".into(), c);
+        roles2.insert("target".into(), b);
+        reject_cmds.clear();
+        assert!(runner
+            .start_scene(&mut manager, scene_hash, roles2, None, &mut reject_cmds)
+            .is_none());
+        assert!(reject_cmds.is_empty());
+        assert_eq!(runner.active_count(), 1);
+        assert!(runner.abort_scene(&mut manager, sid1, &mut cmds));
+    }
+
+    #[test]
+    fn cross_pack_shared_bone_masks_pass_load_packs_from_dir() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = format!(
+            "backlot_shared_mask_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(root.join("base_pack")).unwrap();
+        std::fs::create_dir_all(root.join("child_pack")).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        std::fs::write(root.join("base_pack/manifest.toml"), SAMPLE_PACK_V1).unwrap();
+        std::fs::write(
+            root.join("child_pack/manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "acme.aaa-child-scenes"
+name = "Child Scenes"
+version = "1.0.0"
+
+[dependencies]
+"acme.grappling-core" = "^1.0.0"
+
+[[scenes]]
+id = "child_scene"
+display_name = "Child Scene"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@child"
+  anim_clip = "c1"
+  bone_mask = "full_body"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_packs_from_dir(&root).expect("shared bone_mask from dependency must pass");
+        let ids: Vec<&str> = loaded.packs.iter().map(|p| p.pack.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme.grappling-core", "acme.aaa-child-scenes"]);
+    }
+
+    #[test]
+    fn linter_rejects_nan_in_weight_curve_and_windows_and_validates_templates() {
+        let mut pack = parse_manifest_toml(SAMPLE_PACK_V1).unwrap();
+        pack.scenes[0].nodes[0].ik_pins.push(manifest::IkPinSpec {
+            source_role: "initiator".into(),
+            limb: manifest::IkLimb::RightHand,
+            target_kind: manifest::IkTargetKind::WorldGround,
+            target_role: None,
+            target_bone: None,
+            offset_local: [0.0, 0.0, 0.0],
+            pole_hint_bone: None,
+            weight_curve: vec![[f32::NAN, 0.5]],
+        });
+        pack.scenes[0].nodes[0].windows.push(manifest::ActionWindowSpec {
+            kind: manifest::ActionWindowKind::Hit,
+            role: "initiator".into(),
+            start_sec: f32::NAN,
+            end_sec: 0.4,
+            input_action: None,
+        });
+
+        let issues = lint_manifest(&pack);
+        assert!(issues.iter().any(|i| i.code == "E0208"));
+        assert!(issues.iter().any(|i| i.code == "E0209"));
+
+        // Verify both repo templates still lint with 0 errors.
+        let sample = parse_manifest_toml(include_str!(
+            "../../../templates/sample-anim-pack/manifest.toml"
+        ))
+        .unwrap();
+        let sample_ov = parse_manifest_toml(include_str!(
+            "../../../templates/sample-override-pack/manifest.toml"
+        ))
+        .unwrap();
+        assert!(lint_manifest(&sample)
+            .iter()
+            .all(|i| i.severity != LintSeverity::Error));
+        assert!(lint_manifest(&sample_ov)
+            .iter()
+            .all(|i| i.severity != LintSeverity::Error));
+    }
+
+    #[test]
+    fn ik_probe_handles_elevated_ground_z_and_extreme_u16_max_skeleton() {
+        let tall = SkeletonMetrics::preset_6ft5();
+        let short = SkeletonMetrics::preset_5ft0();
+        let elevated = solve_pair_alignment_probe(tall, short, 0.55, 50.0, true, 48.0, [0.0; 3]);
+        assert!(elevated.foot_penetration_mm < 1.0);
+        assert!(!elevated.pole_flip_detected);
+        assert!(elevated.hand_error_mm < 5.0);
+        assert!(elevated
+            .actor_a_joints_2d
+            .iter()
+            .all(|(_, xy)| xy[0].is_finite() && xy[1].is_finite()));
+        // Knee Z must be near ground_z (~50.5m), not at ~25m.
+        let knee = elevated
+            .actor_a_joints_2d
+            .iter()
+            .find(|(n, _)| n == "knee")
+            .unwrap();
+        assert!(knee.1[1] > 49.5 && knee.1[1] < 51.5);
+
+        let extreme = SkeletonMetrics {
+            pelvis_height_mm: u16::MAX,
+            shoulder_height_mm: u16::MAX,
+            arm_span_mm: u16::MAX,
+            upper_leg_mm: u16::MAX,
+            lower_leg_mm: u16::MAX,
+            heel_offset_mm: u16::MAX,
+            torso_depth_mm: u16::MAX,
+            hash: 0xDEAD,
+        };
+        let report = solve_pair_alignment_probe(
+            extreme,
+            extreme,
+            f32::NAN,
+            f32::INFINITY,
+            true,
+            f32::NAN,
+            [f32::NAN, 0.0, f32::NEG_INFINITY],
+        );
+        assert_eq!(report.actor_a_height_mm, u16::MAX);
+        assert!(report.pelvis_drop_mm.is_finite());
+        assert!(report.knee_flex_deg.is_finite());
+        assert!(report.foot_penetration_mm.is_finite());
+        assert!(report.hand_error_mm.is_finite());
+        assert!(report
+            .actor_a_joints_2d
+            .iter()
+            .all(|(_, xy)| xy[0].is_finite() && xy[1].is_finite()));
+    }
+
+    #[test]
+    fn rotated_actor_ik_pin_offsets_and_poles_rotate_with_orientation() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.rot-ik"
+name = "Rotated IK"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "rot_pin"
+display_name = "Rot Pin"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 1.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@rot"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine3"
+  offset_local = [0.0, 0.20, 0.0]
+  weight_curve = [[0.0, 1.0], [1.0, 1.0]]
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "left_foot"
+  target_kind = "world_ground"
+  offset_local = [0.0, 0.30, 0.05]
+  weight_curve = [[0.0, 1.0], [1.0, 1.0]]
+"#,
+        )
+        .unwrap();
+
+        let avg = SkeletonMetrics::preset_average();
+        let rot_90_z = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut bridge = backlot_bridge::MockBridge::new(0.1);
+        let init = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::from_glam(glam::Vec3::new(0.0, 0.0, 10.0), rot_90_z),
+            avg,
+            true,
+        );
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod::from_glam(glam::Vec3::new(0.0, 0.40, 10.0), rot_90_z),
+            avg,
+            false,
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.rot-ik:rot_pin"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        bridge.capture_snapshot(1, &mut snap);
+        let mut tick_cmds = Vec::new();
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
+
+        // +90 deg around Z maps local (0, +y, z) -> (-y, 0, z) and local (0, -0.15, z) -> (+0.15, 0, z).
+        let hand_pin = tick_cmds.iter().find_map(|c| match c {
+            SceneCommand::SetTwoBoneIkPin {
+                limb: backlot_bridge::LimbSlot::RightHand,
+                target_world,
+                pole_world,
+                ..
+            } => Some((*target_world, *pole_world)),
+            _ => None,
+        });
+        let (hand_target, hand_pole) = hand_pin.expect("must emit RightHand IK pin");
+        assert!(
+            (hand_target[0] - (-0.20)).abs() < 1e-4 && (hand_target[1] - 0.40).abs() < 1e-4,
+            "role_bone offset_local must rotate by target orientation, got {hand_target:?}"
+        );
+        assert!(
+            (hand_pole[0] - 0.15).abs() < 1e-4 && hand_pole[1].abs() < 1e-4,
+            "hand pole must rotate with source actor orientation, got {hand_pole:?}"
+        );
+
+        let foot_pin = tick_cmds.iter().find_map(|c| match c {
+            SceneCommand::SetTwoBoneIkPin {
+                limb: backlot_bridge::LimbSlot::LeftFoot,
+                target_world,
+                pole_world,
+                ..
+            } => Some((*target_world, *pole_world)),
+            _ => None,
+        });
+        let (foot_target, foot_pole) = foot_pin.expect("must emit LeftFoot IK pin");
+        assert!(
+            (foot_target[0] - (-0.30)).abs() < 1e-4
+                && foot_target[1].abs() < 1e-4
+                && (foot_target[2] - 10.05).abs() < 1e-4,
+            "world_ground target must rotate offset and preserve src_pos.z, got {foot_target:?}"
+        );
+        assert!(
+            (foot_pole[0] - (-0.40)).abs() < 1e-4 && foot_pole[1].abs() < 1e-4,
+            "foot pole must rotate with source actor orientation, got {foot_pole:?}"
+        );
+    }
+
+    #[test]
+    fn max_retired_generations_force_drains_looping_scene_on_expired_generation() {
+        let looping_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.loop-gen"
+name = "Loop Gen"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "endless"
+display_name = "Endless"
+entry_node = "loop_node"
+wanted_escalation = "silent"
+visibility_tags = ["secret_tag"]
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "loop_node"
+duration_sec = 0.5
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@loop@v1"
+  anim_clip = "loop_a"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&looping_pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let init = EntityHandle::new(1, 1);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.loop-gen:endless"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+
+        // WantedEscalation::Silent must not expose visibility tag in active_scene_actor_tags or active_flag_tag.
+        let mut actor_tags = Vec::new();
+        runner.active_scene_actor_tags(&mut actor_tags);
+        assert_eq!(actor_tags, vec![(init, None)]);
+        assert_eq!(runner.active_flag_tag(), None);
+
+        let world = WorldSnapshot {
+            delta_sec: 0.2,
+            ..Default::default()
+        };
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        assert_eq!(runner.active_count(), 1);
+
+        // Perform MAX_RETIRED_GENERATIONS swaps (Gen 1 -> Gen 9): Gen 1 is still within limit.
+        for _ in 0..MAX_RETIRED_GENERATIONS {
+            manager.swap_packs(&[], &mut cmds);
+        }
+        assert!(!manager.is_generation_expired(1));
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        assert_eq!(runner.active_count(), 1);
+
+        // One more swap (Gen 10): Gen 1 is now expired (1 < 10 - 8).
+        manager.swap_packs(&[], &mut cmds);
+        assert!(manager.is_generation_expired(1));
+        assert_eq!(manager.retired_over_limit_generations(), vec![1]);
+
+        let mut drain_cmds = Vec::new();
+        runner.tick(&mut manager, &world, &DummyCtx, &mut drain_cmds);
+        assert_eq!(runner.active_count(), 0, "expired looping scene must drain");
+        assert_eq!(manager.retired_generation_count(), 0);
+        assert_eq!(manager.ledger.active_dict_count(), 0);
+        assert!(drain_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::RestoreActorAppearance { scene, .. } if *scene == sid
+        )));
     }
 }

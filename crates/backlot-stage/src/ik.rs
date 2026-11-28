@@ -1,41 +1,6 @@
-use std::collections::BTreeMap;
-
-use backlot_bridge::{InternedId, SkeletonHash, SkeletonMetrics};
+use backlot_bridge::SkeletonMetrics;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-
-/// N-actor proportion-pair cache key (handles 1-actor, 2-actor, and N-actor scenes cleanly).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ProportionPairKey {
-    pub anim_hash: InternedId,
-    pub role_slot_hash: InternedId,
-    pub actor_skeleton: SkeletonHash,
-    pub target_skeleton_or_anchor: u64,
-}
-
-/// Caches calibrated/user-tweaked IK target offset deltas per proportion pair.
-#[derive(Debug, Default)]
-pub struct ProportionCache {
-    offsets: BTreeMap<ProportionPairKey, [f32; 3]>,
-}
-
-impl ProportionCache {
-    pub fn insert(&mut self, key: ProportionPairKey, offset_m: [f32; 3]) {
-        self.offsets.insert(key, offset_m);
-    }
-
-    pub fn get(&self, key: &ProportionPairKey) -> [f32; 3] {
-        self.offsets.get(key).copied().unwrap_or([0.0, 0.0, 0.0])
-    }
-
-    pub fn len(&self) -> usize {
-        self.offsets.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.offsets.is_empty()
-    }
-}
 
 /// Result of an analytic Two-Bone IK solve with soft-stretch clamping and bone-local pole hints.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -57,21 +22,29 @@ pub fn solve_two_bone_ik(
     upper_len: f32,
     lower_len: f32,
 ) -> TwoBoneIkResult {
+    let safe_root = if root.is_finite() { root } else { Vec3::ZERO };
     if !upper_len.is_finite()
         || !lower_len.is_finite()
         || upper_len <= 1e-4
         || lower_len <= 1e-4
         || !root.is_finite()
         || !target.is_finite()
+        || !(upper_len + lower_len).is_finite()
     {
-        return TwoBoneIkResult {
-            mid_joint: root.to_array(),
-            end_effector: root.to_array(),
-            error_mm: if root.is_finite() && target.is_finite() {
-                (target - root).length() * 1000.0
+        let diff_len = if root.is_finite() && target.is_finite() {
+            let d = (target - root).length();
+            if d.is_finite() {
+                d * 1000.0
             } else {
                 0.0
-            },
+            }
+        } else {
+            0.0
+        };
+        return TwoBoneIkResult {
+            mid_joint: safe_root.to_array(),
+            end_effector: safe_root.to_array(),
+            error_mm: if diff_len.is_finite() { diff_len } else { 0.0 },
             bend_angle_deg: 0.0,
             hyperextension_clamped: false,
             pole_flip_detected: false,
@@ -80,11 +53,22 @@ pub fn solve_two_bone_ik(
 
     let to_target = target - root;
     let raw_dist = to_target.length();
+    if !to_target.is_finite() || !raw_dist.is_finite() {
+        return TwoBoneIkResult {
+            mid_joint: root.to_array(),
+            end_effector: root.to_array(),
+            error_mm: 0.0,
+            bend_angle_deg: 0.0,
+            hyperextension_clamped: false,
+            pole_flip_detected: false,
+        };
+    }
+
     let max_reach = ((upper_len + lower_len) * 0.995).max(1e-4);
-    let min_reach = (upper_len - lower_len)
-        .abs()
-        .min(max_reach * 0.99)
-        .max(0.02_f32.min(max_reach * 0.99));
+    let diff_reach = (upper_len - lower_len).abs();
+    let min_reach = diff_reach
+        .max(0.02_f32.min(max_reach * 0.99))
+        .min(max_reach);
 
     let hyperextension_clamped = raw_dist > max_reach;
     let clamped_dist = raw_dist.clamp(min_reach, max_reach);
@@ -96,14 +80,15 @@ pub fn solve_two_bone_ik(
     };
 
     // Derive an orthonormal bend plane from the bone-local pole hint.
-    let to_pole = if pole_hint.is_finite() {
+    let to_pole = if pole_hint.is_finite() && (pole_hint - root).is_finite() {
         pole_hint - root
     } else {
         Vec3::ZERO
     };
     let proj = to_pole - dir * to_pole.dot(dir);
-    let (bend_axis, pole_flip_detected) = if proj.length_squared() > 1e-6 {
-        (proj.normalize(), false)
+    let proj_len_sq = proj.length_squared();
+    let (bend_axis, pole_flip_detected) = if proj_len_sq.is_finite() && proj_len_sq > 1e-6 {
+        (proj / proj_len_sq.sqrt(), false)
     } else {
         // Fallback perpendicular axis if pole is collinear with limb axis.
         let fallback = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
@@ -111,19 +96,30 @@ pub fn solve_two_bone_ik(
     };
 
     // Law of cosines for shoulder/hip angle (alpha) and elbow/knee interior angle (gamma).
-    let cos_alpha = ((upper_len * upper_len + clamped_dist * clamped_dist - lower_len * lower_len)
-        / (2.0 * upper_len * clamped_dist))
-        .clamp(-1.0, 1.0);
+    let denom_alpha = 2.0 * upper_len * clamped_dist;
+    let cos_alpha_raw = (upper_len * upper_len + clamped_dist * clamped_dist - lower_len * lower_len)
+        / denom_alpha;
+    let cos_alpha = if cos_alpha_raw.is_finite() {
+        cos_alpha_raw.clamp(-1.0, 1.0)
+    } else {
+        1.0
+    };
     let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
 
     let mid = root + dir * (upper_len * cos_alpha) + bend_axis * (upper_len * sin_alpha);
     let end = root + dir * clamped_dist;
 
-    let cos_gamma = ((upper_len * upper_len + lower_len * lower_len - clamped_dist * clamped_dist)
-        / (2.0 * upper_len * lower_len))
-        .clamp(-1.0, 1.0);
+    let denom_gamma = 2.0 * upper_len * lower_len;
+    let cos_gamma_raw = (upper_len * upper_len + lower_len * lower_len - clamped_dist * clamped_dist)
+        / denom_gamma;
+    let cos_gamma = if cos_gamma_raw.is_finite() {
+        cos_gamma_raw.clamp(-1.0, 1.0)
+    } else {
+        1.0
+    };
     let bend_angle_deg = 180.0 - cos_gamma.acos().to_degrees();
-    let error_mm = (end - target).length() * 1000.0;
+    let err = (end - target).length() * 1000.0;
+    let error_mm = if err.is_finite() { err } else { 0.0 };
 
     TwoBoneIkResult {
         mid_joint: mid.to_array(),
@@ -163,10 +159,43 @@ pub fn solve_pair_alignment_probe(
     max_knee_flex_deg: f32,
     cached_offset_m: [f32; 3],
 ) -> AlignmentProbeReport {
-    let a_pelvis_z = ground_z + (actor_a.pelvis_height_mm + actor_a.heel_offset_mm) as f32 / 1000.0;
-    let a_shoulder_z = ground_z + (actor_a.shoulder_height_mm + actor_a.heel_offset_mm) as f32 / 1000.0;
-    let b_pelvis_z = ground_z + (actor_b.pelvis_height_mm + actor_b.heel_offset_mm) as f32 / 1000.0;
-    let b_shoulder_z = ground_z + (actor_b.shoulder_height_mm + actor_b.heel_offset_mm) as f32 / 1000.0;
+    let separation_m = if separation_m.is_finite() {
+        separation_m
+    } else {
+        0.0
+    };
+    let ground_z = if ground_z.is_finite() { ground_z } else { 0.0 };
+    let max_knee_flex_deg = if max_knee_flex_deg.is_finite() {
+        max_knee_flex_deg
+    } else {
+        0.0
+    };
+    let cached_offset_m = [
+        if cached_offset_m[0].is_finite() {
+            cached_offset_m[0]
+        } else {
+            0.0
+        },
+        if cached_offset_m[1].is_finite() {
+            cached_offset_m[1]
+        } else {
+            0.0
+        },
+        if cached_offset_m[2].is_finite() {
+            cached_offset_m[2]
+        } else {
+            0.0
+        },
+    ];
+
+    let a_pelvis_z =
+        ground_z + (actor_a.pelvis_height_mm as u32 + actor_a.heel_offset_mm as u32) as f32 / 1000.0;
+    let a_shoulder_z = ground_z
+        + (actor_a.shoulder_height_mm as u32 + actor_a.heel_offset_mm as u32) as f32 / 1000.0;
+    let b_pelvis_z =
+        ground_z + (actor_b.pelvis_height_mm as u32 + actor_b.heel_offset_mm as u32) as f32 / 1000.0;
+    let b_shoulder_z = ground_z
+        + (actor_b.shoulder_height_mm as u32 + actor_b.heel_offset_mm as u32) as f32 / 1000.0;
 
     let upper_leg = actor_a.upper_leg_mm as f32 / 1000.0;
     let lower_leg = actor_a.lower_leg_mm as f32 / 1000.0;
@@ -174,6 +203,7 @@ pub fn solve_pair_alignment_probe(
 
     // Standing pelvis height uses 0.99 * (upper_leg + lower_leg) so feet rest at heel height, never floating.
     let standing_pelvis_z = a_pelvis_z.min(ground_z + heel_m + (upper_leg + lower_leg) * 0.99);
+    let standing_drop = (a_pelvis_z - standing_pelvis_z).max(0.0);
 
     // Step 1-2: Compute feasible pelvis drop clamped by max_knee_flex_deg relative to actual standing hip height.
     let height_delta = (a_shoulder_z - b_shoulder_z).max(0.0);
@@ -192,12 +222,12 @@ pub fn solve_pair_alignment_probe(
     };
 
     let adjusted_pelvis_z = standing_pelvis_z - pelvis_drop_m;
-    let adjusted_shoulder_z = a_shoulder_z - pelvis_drop_m;
+    let adjusted_shoulder_z = a_shoulder_z - standing_drop - pelvis_drop_m;
 
     // Step 3: Solve lower-body foot IK to ground plane (respecting heel_offset_mm).
     let hip_pos = Vec3::new(0.0, 0.0, adjusted_pelvis_z);
     let foot_target = Vec3::new(0.0, 0.0, ground_z + heel_m);
-    let knee_pole = Vec3::new(0.0, 0.4, adjusted_pelvis_z * 0.5);
+    let knee_pole = Vec3::new(0.0, 0.4, ground_z + (adjusted_pelvis_z - ground_z) * 0.5);
     let leg_ik = solve_two_bone_ik(hip_pos, foot_target, knee_pole, upper_leg, lower_leg);
     let foot_penetration_mm = ((ground_z + heel_m) - leg_ik.end_effector[2]).max(0.0) * 1000.0;
 
@@ -216,8 +246,8 @@ pub fn solve_pair_alignment_probe(
     let arm_ik = solve_two_bone_ik(shoulder_pos, partner_target, elbow_pole, upper_arm, lower_arm);
 
     AlignmentProbeReport {
-        actor_a_height_mm: actor_a.shoulder_height_mm + 260,
-        actor_b_height_mm: actor_b.shoulder_height_mm + 260,
+        actor_a_height_mm: actor_a.shoulder_height_mm.saturating_add(260),
+        actor_b_height_mm: actor_b.shoulder_height_mm.saturating_add(260),
         pelvis_drop_mm: pelvis_drop_m * 1000.0,
         knee_flex_deg: leg_ik.bend_angle_deg,
         foot_penetration_mm,

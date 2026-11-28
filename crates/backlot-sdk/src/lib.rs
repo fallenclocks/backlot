@@ -11,17 +11,20 @@ pub mod ui;
 pub use abi::{
     pack_opaque_handle, unpack_opaque_handle, validate_plugin_abi, HookEvent, HookKind,
     HookResult, HostApiVTable, HudMeterDesc, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
-    ABI_MAJOR, ABI_MINOR,
+    ABI_MAJOR, ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1,
 };
 pub use hooks::{DeferredPluginAction, HookCallback, HookDispatchContext, HookDispatcher};
 pub use loader::{
-    load_and_verify_native_plugin, load_native_plugin_with_ui, LoadedNativePluginSummary,
-    NativeLoadError,
+    load_and_verify_native_plugin, load_native_plugin_retained, load_native_plugin_with_ui,
+    LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
 };
-pub use lua_sandbox::{LuaPluginSandbox, LuaSandboxError};
+pub use lua_sandbox::{
+    LuaPluginSandbox, LuaSandboxError, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    MAX_INTERN_KEY_LEN,
+};
 pub use plugin_dir::{
     discover_plugin_paths, load_plugins_from_dir, LoadedPluginRecord, LoadedPluginSet, PluginKind,
-    PluginLoadFailure,
+    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
 };
 pub use ui::{
     HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS, MAX_PROMPTS,
@@ -98,14 +101,13 @@ mod tests {
             }),
         );
 
-        let ev = HookEvent {
-            kind: HookKind::OnInputOverride,
-            _pad: 0,
-            tick: 10,
-            scene_handle: 7,
-            actor_handle: pack_opaque_handle(1, 1),
-            param_hash: 0,
-        };
+        let ev = HookEvent::new(
+            HookKind::OnInputOverride,
+            10,
+            7,
+            pack_opaque_handle(1, 1),
+            0,
+        );
         let mut ctx = HookDispatchContext::new(vec![7]);
 
         assert_eq!(dispatcher.dispatch(&ev, &mut ctx), Ok(HookResult::Handled));
@@ -143,14 +145,13 @@ mod tests {
             .unwrap();
 
         let mut ctx = HookDispatchContext::new(vec![42]);
-        let ev_start = HookEvent {
-            kind: HookKind::OnSceneStart,
-            _pad: 0,
-            tick: 5,
-            scene_handle: 42,
-            actor_handle: pack_opaque_handle(1, 1),
-            param_hash: 0,
-        };
+        let ev_start = HookEvent::new(
+            HookKind::OnSceneStart,
+            5,
+            42,
+            pack_opaque_handle(1, 1),
+            0,
+        );
         assert_eq!(sandbox.invoke_hook(&ev_start, &mut ctx), Ok(HookResult::Handled));
         assert_eq!(
             ctx.drain_actions(),
@@ -159,7 +160,7 @@ mod tests {
 
         // Infinite loop in `on_tick_1hz` must trip instruction budget cleanly.
         let ev_loop = HookEvent {
-            kind: HookKind::OnTick1Hz,
+            kind: HookKind::OnTick1Hz as u32,
             ..ev_start
         };
         assert_eq!(
@@ -198,18 +199,17 @@ mod tests {
             .unwrap();
 
         let mut ctx = HookDispatchContext::new(vec![42]);
-        let ev = HookEvent {
-            kind: HookKind::OnInputOverride,
-            _pad: 0,
-            tick: 7,
-            scene_handle: 42,
-            actor_handle: pack_opaque_handle(1, 1),
-            param_hash: high_bit_hash,
-        };
+        let ev = HookEvent::new(
+            HookKind::OnInputOverride,
+            7,
+            42,
+            pack_opaque_handle(1, 1),
+            high_bit_hash,
+        );
         assert_eq!(sandbox.invoke_hook(&ev, &mut ctx), Ok(HookResult::Handled));
 
         let ev_fail = HookEvent {
-            kind: HookKind::OnTick1Hz,
+            kind: HookKind::OnTick1Hz as u32,
             ..ev
         };
         assert_eq!(sandbox.invoke_hook(&ev_fail, &mut ctx), Err(SdkStatus::BudgetExceeded));
@@ -440,20 +440,19 @@ mod tests {
         assert!((ui.hud_meters()[0].value_norm - 0.65).abs() < f32::EPSILON);
 
         let mut ctx = HookDispatchContext::new(vec![1]);
-        let ev_start = HookEvent {
-            kind: HookKind::OnSceneStart,
-            _pad: 0,
-            tick: 1,
-            scene_handle: 1,
-            actor_handle: pack_opaque_handle(1, 1),
-            param_hash: 0,
-        };
+        let ev_start = HookEvent::new(
+            HookKind::OnSceneStart,
+            1,
+            1,
+            pack_opaque_handle(1, 1),
+            0,
+        );
         assert_eq!(sb.invoke_hook(&ev_start, &mut ctx), Ok(HookResult::PassThrough));
         sb.drain_ui_into(&mut ui);
         assert!((ui.hud_meters()[0].value_norm - 0.90).abs() < f32::EPSILON);
 
         let ev_tick = HookEvent {
-            kind: HookKind::OnTick1Hz,
+            kind: HookKind::OnTick1Hz as u32,
             ..ev_start
         };
         assert_eq!(
@@ -513,17 +512,234 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].label, "Friendly Greeting");
 
-        let ev = HookEvent {
-            kind: HookKind::OnL2Prompt,
-            _pad: 0,
-            tick: 12,
-            scene_handle: 1,
-            actor_handle: pack_opaque_handle(1, 1),
-            param_hash: 0,
-        };
+        let ev = HookEvent::new(
+            HookKind::OnL2Prompt,
+            12,
+            1,
+            pack_opaque_handle(1, 1),
+            0,
+        );
         let mut ctx = HookDispatchContext::new(vec![1]);
         assert_eq!(dispatcher.dispatch(&ev, &mut ctx), Ok(HookResult::Handled));
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn lua_sandbox_strips_coroutine_and_rejects_gc_and_close_metamethods() {
+        let sb = LuaPluginSandbox::new(
+            "coro_gc_test",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        )
+        .unwrap();
+        sb.load_script(
+            r#"
+            assert(coroutine == nil, "coroutine must be stripped")
+            assert(warn == nil, "warn must be stripped")
+            -- Normal metatables (without __gc or __close) still work.
+            local t = setmetatable({ x = 1 }, { __index = function() return 42 end })
+            assert(t.y == 42)
+            "#,
+        )
+        .unwrap();
+
+        // Reject `__gc` finalizer registration (and ensure dropping the failed sandbox never hangs).
+        {
+            let sb_gc = LuaPluginSandbox::new("gc_attack", DEFAULT_LUA_MEMORY_BYTES, 5_000).unwrap();
+            let err = sb_gc.load_script(
+                r#"
+                local x = setmetatable({}, { __gc = function() while true do end end })
+                "#,
+            );
+            assert!(err.is_err(), "__gc metamethod must be rejected");
+        }
+
+        // Reject `__close` finalizer registration.
+        {
+            let sb_close =
+                LuaPluginSandbox::new("close_attack", DEFAULT_LUA_MEMORY_BYTES, 5_000).unwrap();
+            let err = sb_close.load_script(
+                r#"
+                local x = setmetatable({}, { __close = function() while true do end end })
+                "#,
+            );
+            assert!(err.is_err(), "__close metamethod must be rejected");
+        }
+
+        // Even if a script mutates a metatable to add `__close` after `setmetatable`,
+        // the persistent instruction hook bounds execution during scope exit / VM drop.
+        {
+            let sb_late_close =
+                LuaPluginSandbox::new("late_close_attack", DEFAULT_LUA_MEMORY_BYTES, 5_000)
+                    .unwrap();
+            let err = sb_late_close.load_script(
+                r#"
+                local mt = {}
+                local obj = setmetatable({}, mt)
+                mt.__close = function() while true do end end
+                do
+                    local _guard <close> = obj
+                end
+                "#,
+            );
+            assert!(matches!(err, Err(LuaSandboxError::BudgetExceeded { .. })));
+        }
+    }
+
+    #[test]
+    fn lua_event_view_rejects_stale_access_without_verify_view_epoch() {
+        let sb = LuaPluginSandbox::new(
+            "stale_ev_test",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        )
+        .unwrap();
+        sb.load_script(
+            r#"
+            local stashed = nil
+            function on_scene_start(ev)
+                stashed = ev
+                local _ = ev.scene_handle
+                return "pass_through"
+            end
+            function on_tick_1hz(ev)
+                -- Access stashed event from an earlier tick without calling verify_view_epoch.
+                local _ = stashed.scene_handle
+                return "pass_through"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut ctx = HookDispatchContext::new(vec![1]);
+        let ev1 = HookEvent::new(HookKind::OnSceneStart, 10, 1, pack_opaque_handle(1, 1), 0);
+        assert_eq!(sb.invoke_hook(&ev1, &mut ctx), Ok(HookResult::PassThrough));
+
+        let ev2 = HookEvent::new(HookKind::OnTick1Hz, 11, 1, pack_opaque_handle(1, 1), 0);
+        assert_eq!(sb.invoke_hook(&ev2, &mut ctx), Err(SdkStatus::InternalError));
+    }
+
+    #[test]
+    fn lua_sandbox_rejects_oversized_intern_and_ui_keys() {
+        let sb = LuaPluginSandbox::new(
+            "intern_len_test",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        )
+        .unwrap();
+
+        let err_intern = sb.load_script(&format!(
+            "local _ = host.intern(string.rep('a', {}))",
+            MAX_INTERN_KEY_LEN + 1
+        ));
+        assert!(err_intern.is_err(), "oversized host.intern key must fail");
+
+        let err_prompt_scene = sb.load_script(&format!(
+            "host.register_prompt('ok_id', string.rep('s', {}), 'Label', 'E', 1)",
+            MAX_INTERN_KEY_LEN + 1
+        ));
+        assert!(
+            err_prompt_scene.is_err(),
+            "oversized scene_id_str in register_prompt must fail"
+        );
+
+        let err_meter_key = sb.load_script(&format!(
+            "host.set_hud_meter('ok_id', string.rep('m', {}), 'Meter', 0.5, true)",
+            MAX_INTERN_KEY_LEN + 1
+        ));
+        assert!(
+            err_meter_key.is_err(),
+            "oversized meter_key_str in set_hud_meter must fail"
+        );
+
+        // Exactly MAX_INTERN_KEY_LEN succeeds.
+        sb.load_script(&format!(
+            "assert(host.intern(string.rep('k', {})) ~= 0)",
+            MAX_INTERN_KEY_LEN
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn loaded_plugin_set_drains_dynamic_lua_ui_and_rejects_oversized_scripts() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "backlot_sdk_dynamic_ui_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        std::fs::write(
+            base_dir.join("dynamic.lua"),
+            r#"
+            host.set_hud_meter("m_dyn", "needs:energy", "Energy", 0.25, true)
+            function on_tick_1hz(ev)
+                host.set_hud_meter("m_dyn", "needs:energy", "Energy", 0.75, true)
+                return "pass_through"
+            end
+            "#,
+        )
+        .unwrap();
+
+        // Oversized `.lua` script (> MAX_LUA_SCRIPT_BYTES) must be rejected cleanly.
+        let oversized = vec![b'-'; MAX_LUA_SCRIPT_BYTES + 16];
+        std::fs::write(base_dir.join("oversized.lua"), oversized).unwrap();
+
+        let mut dispatcher = HookDispatcher::new(3);
+        let set = load_plugins_from_dir(&base_dir, &mut dispatcher).unwrap();
+        assert_eq!(set.loaded.len(), 1);
+        assert_eq!(set.failures.len(), 1);
+        assert_eq!(set.failures[0].kind, PluginKind::Lua54);
+        assert!(
+            set.failures[0].error.contains("maximum allowed size"),
+            "unexpected failure message: {}",
+            set.failures[0].error
+        );
+
+        let mut ui = set.ui.clone();
+        assert_eq!(ui.hud_meters().len(), 1);
+        assert!((ui.hud_meters()[0].value_norm - 0.25).abs() < f32::EPSILON);
+
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 1, 1, pack_opaque_handle(1, 1), 0);
+        let mut ctx = HookDispatchContext::new(vec![1]);
+        assert_eq!(dispatcher.dispatch(&ev, &mut ctx), Ok(HookResult::PassThrough));
+
+        set.drain_lua_ui_into(&mut ui);
+        assert_eq!(ui.hud_meters().len(), 1);
+        assert!((ui.hud_meters()[0].value_norm - 0.75).abs() < f32::EPSILON);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn dispatcher_and_lua_reject_invalid_hook_event_kind() {
+        let mut dispatcher = HookDispatcher::new(3);
+        let bad_ev = HookEvent {
+            kind: 99,
+            _pad: 0,
+            tick: 1,
+            scene_handle: 1,
+            actor_handle: pack_opaque_handle(1, 1),
+            param_hash: 0,
+        };
+        assert_eq!(bad_ev.hook_kind(), None);
+
+        let mut ctx = HookDispatchContext::new(vec![1]);
+        assert_eq!(
+            dispatcher.dispatch(&bad_ev, &mut ctx),
+            Err(SdkStatus::InvalidHandle)
+        );
+
+        let sb = LuaPluginSandbox::new(
+            "bad_kind_lua",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(
+            sb.invoke_hook(&bad_ev, &mut ctx),
+            Err(SdkStatus::InvalidHandle)
+        );
     }
 }

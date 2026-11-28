@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use backlot_bridge::hash_canonical_str;
-use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, VmState};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields, VmState};
 use thiserror::Error;
 
 use crate::{
@@ -16,7 +16,12 @@ use crate::{
     },
 };
 
+pub const DEFAULT_LUA_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_LUA_INSTRUCTION_BUDGET: u64 = 50_000;
+pub const MAX_INTERN_KEY_LEN: usize = 1024;
+
 const MAX_STAGED_ABORTS: usize = 64;
+const DROP_INSTRUCTION_BUDGET: u64 = 1_000;
 
 #[derive(Debug, Error)]
 pub enum LuaSandboxError {
@@ -24,6 +29,15 @@ pub enum LuaSandboxError {
     Lua(#[from] mlua::Error),
     #[error("Lua plugin `{plugin}` exceeded instruction budget ({budget} instructions)")]
     BudgetExceeded { plugin: String, budget: u64 },
+}
+
+fn validate_key_len(key: &str, field_name: &str) -> mlua::Result<()> {
+    if key.len() > MAX_INTERN_KEY_LEN {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{field_name} exceeds MAX_INTERN_KEY_LEN ({MAX_INTERN_KEY_LEN} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 fn hash_optional_key(s: &str) -> u64 {
@@ -42,6 +56,7 @@ fn stage_upsert<T>(
     get_id: impl Fn(&T) -> u64,
     build: impl FnOnce(u64, String) -> T,
 ) -> mlua::Result<bool> {
+    validate_key_len(id_str, "UI id")?;
     if id_str.is_empty() || label.is_empty() {
         return Err(mlua::Error::RuntimeError(
             "UI id and label must be non-empty".into(),
@@ -70,17 +85,65 @@ fn stage_upsert<T>(
     Ok(true)
 }
 
+/// Epoch-guarded event view passed to Lua hook callbacks. Accessing any field outside
+/// the tick epoch in which the callback executes raises a Lua runtime error.
+struct HookEventView {
+    tick: u64,
+    scene_handle: u64,
+    actor_handle: u64,
+    param_hash: u64,
+    active_tick: Arc<AtomicU64>,
+}
+
+impl HookEventView {
+    fn check_epoch(&self) -> mlua::Result<()> {
+        let current = self.active_tick.load(Ordering::Acquire);
+        if current == u64::MAX || current != self.tick {
+            return Err(mlua::Error::RuntimeError(
+                "stale event view accessed outside its tick epoch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl UserData for HookEventView {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("tick", |_, this| {
+            this.check_epoch()?;
+            Ok(this.tick as i64)
+        });
+        fields.add_field_method_get("scene_handle", |_, this| {
+            this.check_epoch()?;
+            Ok(this.scene_handle as i64)
+        });
+        fields.add_field_method_get("actor_handle", |_, this| {
+            this.check_epoch()?;
+            Ok(this.actor_handle as i64)
+        });
+        fields.add_field_method_get("param_hash", |_, this| {
+            this.check_epoch()?;
+            Ok(this.param_hash as i64)
+        });
+    }
+}
+
 /// Hardened Lua 5.4 sandbox:
-/// - Loads only `StdLib::ALL_SAFE` (no `io`, `os`, `package`, `debug`) and strips `require`/`load`/`pcall`/`xpcall`/regex DoS vectors
+/// - Loads only `TABLE | STRING | UTF8 | MATH` (no `io`, `os`, `package`, `debug`, `coroutine`) and strips `require`/`load`/`pcall`/`xpcall`/`warn`/regex DoS vectors
+/// - Blocks `__gc` and `__close` metamethod registration via wrapped `setmetatable`
 /// - Enforces strict memory limit (default 4 MiB)
-/// - Enforces per-callback instruction budget via `LUA_MASKCOUNT` hook + unspoofable atomic flag
+/// - Keeps a persistent `LUA_MASKCOUNT` instruction-budget hook installed for the lifetime of the VM (including drop)
 /// - Preserves full 64-bit `u64` hashes/handles across Lua 5.4 via `i64` bitcasting
+/// - Enforces transient event-view epoch checks via `HookEventView` userdata
 /// - Commits staged actions and declarative UI entries only on clean script load or callback success
 pub struct LuaPluginSandbox {
     plugin_name: String,
     plugin_id_hash: u64,
     lua: Lua,
     instruction_budget: u64,
+    hook_counter: Arc<AtomicU64>,
+    hook_budget: Arc<AtomicU64>,
+    hook_tripped: Arc<AtomicBool>,
     active_tick: Arc<AtomicU64>,
     staged_aborts: Arc<Mutex<Vec<u64>>>,
     staged_prompts: Arc<Mutex<Vec<InteractionPrompt>>>,
@@ -107,16 +170,20 @@ impl LuaPluginSandbox {
     ) -> Result<Self, LuaSandboxError> {
         let plugin_name = plugin_name.into();
         let plugin_id_hash = hash_canonical_str(&plugin_name);
-        let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())?;
+        let lua = Lua::new_with(
+            StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH,
+            LuaOptions::default(),
+        )?;
         lua.set_memory_limit(memory_limit_bytes)?;
 
-        // Strip remaining dynamic-load, GC, protected-call, and C-pattern DoS vectors.
+        // Strip remaining dynamic-load, coroutine, GC, protected-call, warn, and C-pattern DoS vectors.
         let globals = lua.globals();
         for forbidden in [
             "io",
             "os",
             "package",
             "debug",
+            "coroutine",
             "require",
             "dofile",
             "loadfile",
@@ -124,9 +191,28 @@ impl LuaPluginSandbox {
             "collectgarbage",
             "pcall",
             "xpcall",
+            "warn",
         ] {
             globals.set(forbidden, mlua::Value::Nil)?;
         }
+
+        // Wrap `setmetatable` so scripts cannot register `__gc` or `__close` finalizers.
+        let orig_setmetatable: Function = globals.get("setmetatable")?;
+        let safe_setmetatable =
+            lua.create_function(move |_, (tbl, mt): (Table, mlua::Value)| {
+                if let mlua::Value::Table(ref mt_tbl) = mt {
+                    let has_gc = !matches!(mt_tbl.raw_get::<mlua::Value>("__gc")?, mlua::Value::Nil);
+                    let has_close =
+                        !matches!(mt_tbl.raw_get::<mlua::Value>("__close")?, mlua::Value::Nil);
+                    if has_gc || has_close {
+                        return Err(mlua::Error::RuntimeError(
+                            "__gc and __close metamethods are disallowed in sandbox".into(),
+                        ));
+                    }
+                }
+                orig_setmetatable.call::<Table>((tbl, mt))
+            })?;
+        globals.set("setmetatable", safe_setmetatable)?;
 
         if let Ok(str_tbl) = globals.get::<Table>("string") {
             for pat_fn in ["find", "match", "gmatch", "gsub"] {
@@ -144,7 +230,10 @@ impl LuaPluginSandbox {
         let host = lua.create_table()?;
         host.set(
             "intern",
-            lua.create_function(|_, s: String| Ok(hash_canonical_str(&s) as i64))?,
+            lua.create_function(|_, s: String| {
+                validate_key_len(&s, "intern key")?;
+                Ok(hash_canonical_str(&s) as i64)
+            })?,
         )?;
 
         let aborts_ref = Arc::clone(&staged_aborts);
@@ -190,6 +279,7 @@ impl LuaPluginSandbox {
                     Option<String>,
                     i32,
                 )| {
+                    validate_key_len(&scene_id_str, "scene_id")?;
                     let input_hint = input_hint.unwrap_or_default();
                     if input_hint.len() > MAX_UI_LABEL_LEN {
                         return Err(mlua::Error::RuntimeError(
@@ -227,6 +317,8 @@ impl LuaPluginSandbox {
                     String,
                     i32,
                 )| {
+                    validate_key_len(&category_str, "category")?;
+                    validate_key_len(&action_str, "action")?;
                     stage_upsert(
                         &radial_ref,
                         MAX_RADIAL_ENTRIES,
@@ -258,6 +350,7 @@ impl LuaPluginSandbox {
                     f32,
                     bool,
                 )| {
+                    validate_key_len(&meter_key_str, "meter_key")?;
                     stage_upsert(
                         &meters_ref,
                         MAX_HUD_METERS,
@@ -279,11 +372,37 @@ impl LuaPluginSandbox {
 
         globals.set("host", host)?;
 
+        // Install a persistent instruction-budget hook for the entire lifetime of `lua`
+        // so that even code running during VM drop (`lua_close`) cannot hang the host.
+        let hook_counter = Arc::new(AtomicU64::new(0));
+        let hook_budget = Arc::new(AtomicU64::new(DROP_INSTRUCTION_BUDGET));
+        let hook_tripped = Arc::new(AtomicBool::new(false));
+        {
+            let counter = Arc::clone(&hook_counter);
+            let budget = Arc::clone(&hook_budget);
+            let tripped = Arc::clone(&hook_tripped);
+            lua.set_hook(
+                HookTriggers::new().every_nth_instruction(1_000),
+                move |_lua, _debug| {
+                    let steps = counter.fetch_add(1_000, Ordering::Relaxed) + 1_000;
+                    if steps >= budget.load(Ordering::Acquire) {
+                        tripped.store(true, Ordering::Release);
+                        Err(mlua::Error::RuntimeError("LUA_BUDGET_EXCEEDED".into()))
+                    } else {
+                        Ok(VmState::Continue)
+                    }
+                },
+            );
+        }
+
         Ok(Self {
             plugin_name,
             plugin_id_hash,
             lua,
             instruction_budget: instruction_budget.max(1_000),
+            hook_counter,
+            hook_budget,
+            hook_tripped,
             active_tick,
             staged_aborts,
             staged_prompts,
@@ -370,7 +489,10 @@ impl LuaPluginSandbox {
         event: &HookEvent,
         ctx: &mut HookDispatchContext,
     ) -> Result<HookResult, SdkStatus> {
-        let fn_name = match event.kind {
+        let Some(kind) = event.hook_kind() else {
+            return Err(SdkStatus::InvalidHandle);
+        };
+        let fn_name = match kind {
             HookKind::OnSceneStart => "on_scene_start",
             HookKind::OnSceneEnd => "on_scene_end",
             HookKind::OnInputOverride => "on_input_override",
@@ -389,13 +511,15 @@ impl LuaPluginSandbox {
             let Ok(func) = globals.get::<Function>(fn_name) else {
                 return Ok(HookResult::PassThrough);
             };
-            let ev_tbl: Table = self.lua.create_table()?;
-            ev_tbl.set("tick", event.tick as i64)?;
-            ev_tbl.set("scene_handle", event.scene_handle as i64)?;
-            ev_tbl.set("actor_handle", event.actor_handle as i64)?;
-            ev_tbl.set("param_hash", event.param_hash as i64)?;
+            let ev_view = HookEventView {
+                tick: event.tick,
+                scene_handle: event.scene_handle,
+                actor_handle: event.actor_handle,
+                param_hash: event.param_hash,
+                active_tick: Arc::clone(&self.active_tick),
+            };
 
-            let ret: Option<String> = func.call(ev_tbl)?;
+            let ret: Option<String> = func.call(ev_view)?;
             if ret.as_deref() == Some("handled") {
                 Ok(HookResult::Handled)
             } else {
@@ -434,30 +558,33 @@ impl LuaPluginSandbox {
     where
         F: FnOnce() -> Result<T, mlua::Error>,
     {
+        struct DropBudgetGuard<'a> {
+            counter: &'a AtomicU64,
+            budget: &'a AtomicU64,
+        }
+        impl Drop for DropBudgetGuard<'_> {
+            fn drop(&mut self) {
+                self.counter.store(0, Ordering::Release);
+                self.budget
+                    .store(DROP_INSTRUCTION_BUDGET, Ordering::Release);
+            }
+        }
+
         let budget = self.instruction_budget;
         let plugin = self.plugin_name.clone();
-        let counter = Arc::new(AtomicU64::new(0));
-        let counter_hook = Arc::clone(&counter);
-        let tripped = Arc::new(AtomicBool::new(false));
-        let tripped_hook = Arc::clone(&tripped);
+        self.hook_counter.store(0, Ordering::Release);
+        self.hook_tripped.store(false, Ordering::Release);
+        self.hook_budget.store(budget, Ordering::Release);
 
-        self.lua.set_hook(
-            HookTriggers::new().every_nth_instruction(1_000),
-            move |_lua, _debug| {
-                let steps = counter_hook.fetch_add(1_000, Ordering::Relaxed) + 1_000;
-                if steps >= budget {
-                    tripped_hook.store(true, Ordering::Release);
-                    Err(mlua::Error::RuntimeError("LUA_BUDGET_EXCEEDED".into()))
-                } else {
-                    Ok(VmState::Continue)
-                }
-            },
-        );
+        let _reset = DropBudgetGuard {
+            counter: &self.hook_counter,
+            budget: &self.hook_budget,
+        };
 
         let result = f();
-        self.lua.remove_hook();
+        let tripped = self.hook_tripped.swap(false, Ordering::AcqRel);
 
-        if tripped.load(Ordering::Acquire) {
+        if tripped {
             return Err(LuaSandboxError::BudgetExceeded { plugin, budget });
         }
 

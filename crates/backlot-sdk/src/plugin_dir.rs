@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -7,13 +8,15 @@ use std::{
 use crate::{
     abi::{HookKind, SdkStatus},
     hooks::HookDispatcher,
-    loader::load_native_plugin_with_ui,
-    lua_sandbox::LuaPluginSandbox,
+    loader::{load_native_plugin_retained, LoadedNativePlugin},
+    lua_sandbox::{
+        LuaPluginSandbox, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    },
     ui::UiRegistry,
 };
 
-const DEFAULT_LUA_MEMORY_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_LUA_INSTRUCTION_BUDGET: u64 = 50_000;
+/// Maximum permitted `.lua` script file size loaded from disk (2 MiB).
+pub const MAX_LUA_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginKind {
@@ -41,6 +44,20 @@ pub struct LoadedPluginSet {
     pub loaded: Vec<LoadedPluginRecord>,
     pub failures: Vec<PluginLoadFailure>,
     pub ui: UiRegistry,
+    pub native_plugins: Vec<LoadedNativePlugin>,
+    lua_sandboxes: Vec<Arc<Mutex<LuaPluginSandbox>>>,
+}
+
+impl LoadedPluginSet {
+    /// Drain committed dynamic UI updates produced by retained Lua plugins (for example,
+    /// during `on_tick_1hz` or `on_scene_start` callbacks) into `target`.
+    pub fn drain_lua_ui_into(&self, target: &mut UiRegistry) {
+        for sandbox in &self.lua_sandboxes {
+            if let Ok(guard) = sandbox.lock() {
+                guard.drain_ui_into(target);
+            }
+        }
+    }
 }
 
 fn native_lib_ext() -> &'static str {
@@ -109,14 +126,36 @@ fn lua_plugin_name(dir: &Path, path: &Path) -> String {
         })
 }
 
+fn read_bounded_lua_script(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| format!("failed to open script: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat script: {e}"))?;
+    if meta.len() > MAX_LUA_SCRIPT_BYTES as u64 {
+        return Err(format!(
+            "script exceeds maximum allowed size ({MAX_LUA_SCRIPT_BYTES} bytes)"
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_LUA_SCRIPT_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read script: {e}"))?;
+    if buf.len() > MAX_LUA_SCRIPT_BYTES {
+        return Err(format!(
+            "script exceeds maximum allowed size ({MAX_LUA_SCRIPT_BYTES} bytes)"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("script is not valid UTF-8: {e}"))
+}
+
 fn load_lua_plugin(
     dir: &Path,
     path: &Path,
     dispatcher: &mut HookDispatcher,
     ui: &mut UiRegistry,
-) -> Result<LoadedPluginRecord, String> {
+) -> Result<(LoadedPluginRecord, Arc<Mutex<LuaPluginSandbox>>), String> {
     let name = lua_plugin_name(dir, path);
-    let source = fs::read_to_string(path).map_err(|e| format!("failed to read script: {e}"))?;
+    let source = read_bounded_lua_script(path)?;
     let sandbox =
         LuaPluginSandbox::new(name.clone(), DEFAULT_LUA_MEMORY_BYTES, DEFAULT_LUA_INSTRUCTION_BUDGET)
             .map_err(|e| e.to_string())?;
@@ -145,12 +184,15 @@ fn load_lua_plugin(
         );
     }
 
-    Ok(LoadedPluginRecord {
-        name,
-        path: path.to_path_buf(),
-        kind: PluginKind::Lua54,
-        plugin_id_hash,
-    })
+    Ok((
+        LoadedPluginRecord {
+            name,
+            path: path.to_path_buf(),
+            kind: PluginKind::Lua54,
+            plugin_id_hash,
+        },
+        shared,
+    ))
 }
 
 /// Fault-isolated automatic loader for `/plugins` directories. Invalid or failing scripts
@@ -165,16 +207,23 @@ pub fn load_plugins_from_dir(
     for (path, kind) in paths {
         match kind {
             PluginKind::Lua54 => match load_lua_plugin(dir, &path, dispatcher, &mut set.ui) {
-                Ok(record) => set.loaded.push(record),
+                Ok((record, sandbox)) => {
+                    set.loaded.push(record);
+                    set.lua_sandboxes.push(sandbox);
+                }
                 Err(error) => set.failures.push(PluginLoadFailure { path, kind, error }),
             },
-            PluginKind::NativeCAbi => match load_native_plugin_with_ui(&path, &mut set.ui) {
-                Ok(summary) => set.loaded.push(LoadedPluginRecord {
-                    name: summary.name,
-                    path,
-                    kind,
-                    plugin_id_hash: summary.plugin_id_hash,
-                }),
+            PluginKind::NativeCAbi => match load_native_plugin_retained(&path, &mut set.ui) {
+                Ok(plugin) => {
+                    let summary = plugin.summary();
+                    set.loaded.push(LoadedPluginRecord {
+                        name: summary.name.clone(),
+                        path,
+                        kind,
+                        plugin_id_hash: summary.plugin_id_hash,
+                    });
+                    set.native_plugins.push(plugin);
+                }
                 Err(err) => set.failures.push(PluginLoadFailure {
                     path,
                     kind,

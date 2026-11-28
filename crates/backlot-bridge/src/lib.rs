@@ -3,6 +3,7 @@
 
 pub mod bridge;
 pub mod command_queue;
+pub mod fs_util;
 #[cfg(feature = "mock")]
 pub mod mock;
 pub mod snapshot_buffer;
@@ -14,6 +15,7 @@ pub use command_queue::{
     command_queue_pair, CommandChannel, CommandConsumer, CommandProducer, CommandQueueError,
     QueueTelemetrySnapshot, SceneCommand, StampedCommand,
 };
+pub use fs_util::{backup_path_for, write_file_atomic, write_file_atomic_with_backup};
 #[cfg(feature = "mock")]
 pub use mock::MockBridge;
 pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWriter};
@@ -292,5 +294,111 @@ mod tests {
         );
         assert_eq!(dropped, 0);
         assert_eq!(bridge.active_camera_count(), 0);
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn mock_bridge_despawn_cleans_up_state_and_restore_closes_appearance_snapshot() {
+        let mut bridge = MockBridge::default();
+        let a = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge.spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        let scene = 77;
+
+        let dropped = bridge.execute_commands(
+            1,
+            &[
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SnapshotActorAppearance { actor: a, scene },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SetAmbientAiLock {
+                        actor: a,
+                        locked: true,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SetPairwiseNoCollision {
+                        a,
+                        b,
+                        suppress: true,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::NavigateToAnchor {
+                        actor: a,
+                        target_world: [5.0, 0.0, 0.0],
+                        heading_rad: 0.0,
+                        stop_radius_m: 0.2,
+                        speed_mps: 1.5,
+                    },
+                },
+            ],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(bridge.unclosed_appearance_snapshots(), 1);
+        assert_eq!(bridge.ai_locked_count(), 1);
+        assert_eq!(bridge.active_collision_suppressions(), 1);
+
+        // Despawn actor A mid-scene; AI lock, nav, and pairwise collision suppression are cleaned up.
+        assert!(bridge.despawn_actor(a));
+        assert_eq!(bridge.ai_locked_count(), 0);
+        assert_eq!(bridge.active_collision_suppressions(), 0);
+
+        // RestoreActorAppearance still closes the tracked appearance snapshot while counting stale.
+        let dropped = bridge.execute_commands(
+            2,
+            &[StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::RestoreActorAppearance { actor: a, scene },
+            }],
+        );
+        assert_eq!(dropped, 1);
+        assert_eq!(bridge.unclosed_appearance_snapshots(), 0);
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn mock_bridge_drops_stale_set_cinematic_camera_after_clear() {
+        let mut bridge = MockBridge::default();
+        let preset = hash_canonical_str("camera_preset_two_shot");
+        let scene = 42;
+
+        let make_set = |issued_tick| StampedCommand {
+            issued_tick,
+            command: SceneCommand::SetCinematicCamera {
+                scene,
+                preset,
+                focus_world: [0.0, 0.0, 1.2],
+                desired_offset: [1.5, -1.5, 0.5],
+                fov_deg: 50.0,
+                blend_sec: 0.25,
+                spring_arm_collision: true,
+            },
+        };
+
+        let dropped = bridge.execute_commands(
+            5,
+            &[
+                StampedCommand {
+                    issued_tick: 5,
+                    command: SceneCommand::ClearCinematicCamera {
+                        scene,
+                        blend_out_sec: 0.3,
+                    },
+                },
+                make_set(4),
+                make_set(5),
+            ],
+        );
+        assert_eq!(dropped, 2);
+        assert_eq!(bridge.active_camera_count(), 0);
+
+        // A strictly newer tick re-enables the camera cleanly.
+        assert_eq!(bridge.execute_commands(6, &[make_set(6)]), 0);
+        assert_eq!(bridge.active_camera_count(), 1);
     }
 }

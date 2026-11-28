@@ -1,9 +1,10 @@
 use std::{
-    fs::{self, File},
-    io::Write,
+    fs::File,
+    io::Read,
     path::Path,
 };
 
+use backlot_bridge::{backup_path_for, write_file_atomic_with_backup};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,6 +12,8 @@ use crate::profile::{ActorProfile, ProfileRegistry};
 
 pub const SIDECAR_MAGIC: &str = "GTASIM1";
 pub const SIDECAR_SCHEMA_VERSION: u32 = 1;
+pub const MAX_SIDECAR_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SIDECAR_PROFILES: usize = 16_384;
 
 #[derive(Debug, Error)]
 pub enum PersistenceError {
@@ -44,18 +47,91 @@ pub struct SidecarEnvelope {
     pub payload: SidecarPayload,
 }
 
-/// Deterministic 32-bit FNV-1a checksum over canonical JSON payload bytes.
-pub fn compute_payload_checksum(payload: &SidecarPayload) -> Result<u32, PersistenceError> {
-    let bytes = serde_json::to_vec(payload)?;
-    let mut h: u32 = 0x811c9dc5;
-    for b in bytes {
+fn fnv1a_update(mut h: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
         h ^= b as u32;
         h = h.wrapping_mul(0x01000193);
     }
+    h
+}
+
+/// Deterministic 32-bit FNV-1a checksum over canonical JSON payload bytes.
+pub fn compute_payload_checksum(payload: &SidecarPayload) -> Result<u32, PersistenceError> {
+    let bytes = serde_json::to_vec(payload)?;
+    Ok(fnv1a_update(0x811c9dc5, &bytes))
+}
+
+/// Deterministic 32-bit FNV-1a checksum over envelope metadata and canonical JSON payload bytes.
+pub fn compute_envelope_checksum(
+    schema_version: u32,
+    save_slot_hash: u64,
+    saved_at_sim_sec: f64,
+    payload: &SidecarPayload,
+) -> Result<u32, PersistenceError> {
+    let payload_bytes = serde_json::to_vec(payload)?;
+    let mut h: u32 = 0x811c9dc5;
+    h = fnv1a_update(h, &schema_version.to_le_bytes());
+    h = fnv1a_update(h, &save_slot_hash.to_le_bytes());
+    h = fnv1a_update(h, &saved_at_sim_sec.to_bits().to_le_bytes());
+    h = fnv1a_update(h, &payload_bytes);
     Ok(h)
 }
 
-/// Atomically write the sidecar JSON file (`.tmp` -> `sync_all` -> rotate `.bak` -> rename).
+fn validate_profile(p: &ActorProfile) -> Result<(), PersistenceError> {
+    if !p.personality.boldness.is_finite()
+        || !p.personality.sociability.is_finite()
+        || !p.personality.volatility.is_finite()
+    {
+        return Err(PersistenceError::InvalidData(format!(
+            "non-finite personality traits on actor {}",
+            p.actor_seed
+        )));
+    }
+    if !p.stamina.is_finite()
+        || !p.comfort.is_finite()
+        || !p.stress.is_finite()
+        || !p.engagement.is_finite()
+    {
+        return Err(PersistenceError::InvalidData(format!(
+            "non-finite core meters on actor {}",
+            p.actor_seed
+        )));
+    }
+    for (name, m) in &p.custom_meters {
+        if !m.value.is_finite()
+            || !m.decay_per_sec.is_finite()
+            || !m.min.is_finite()
+            || !m.max.is_finite()
+            || m.min > m.max
+        {
+            return Err(PersistenceError::InvalidData(format!(
+                "invalid custom meter `{name}` on actor {}",
+                p.actor_seed
+            )));
+        }
+    }
+    for (tag, exp) in &p.status_tags {
+        if let Some(t) = exp {
+            if !t.is_finite() {
+                return Err(PersistenceError::InvalidData(format!(
+                    "non-finite status tag expiry `{tag}` on actor {}",
+                    p.actor_seed
+                )));
+            }
+        }
+    }
+    for (&partner, rel) in &p.relationships {
+        if !rel.familiarity.is_finite() || !rel.trust.is_finite() || !rel.grudge.is_finite() {
+            return Err(PersistenceError::InvalidData(format!(
+                "non-finite relationship with partner {partner} on actor {}",
+                p.actor_seed
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write the sidecar JSON file (`.tmp` -> `sync_all` -> atomic `.bak` rotation -> rename).
 pub fn save_sidecar_atomic(
     path: &Path,
     save_slot_hash: u64,
@@ -79,18 +155,16 @@ pub fn save_sidecar_atomic(
     profiles.sort_by_key(|p| p.actor_seed);
 
     for p in &profiles {
-        for (name, m) in &p.custom_meters {
-            if !m.value.is_finite() || !m.min.is_finite() || !m.max.is_finite() || m.min > m.max {
-                return Err(PersistenceError::InvalidData(format!(
-                    "invalid custom meter `{name}` on actor {}",
-                    p.actor_seed
-                )));
-            }
-        }
+        validate_profile(p)?;
     }
 
     let payload = SidecarPayload { profiles };
-    let checksum = compute_payload_checksum(&payload)?;
+    let checksum = compute_envelope_checksum(
+        SIDECAR_SCHEMA_VERSION,
+        save_slot_hash,
+        saved_at_sim_sec,
+        &payload,
+    )?;
     let envelope = SidecarEnvelope {
         magic: SIDECAR_MAGIC.to_string(),
         schema_version: SIDECAR_SCHEMA_VERSION,
@@ -100,44 +174,32 @@ pub fn save_sidecar_atomic(
         payload,
     };
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("sidecar.simstate");
-    let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-    let bak_path = path.with_file_name(format!("{file_name}.bak"));
     let json = serde_json::to_vec_pretty(&envelope)?;
-
-    let write_res = (|| -> Result<(), PersistenceError> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(&json)?;
-        f.sync_all()?;
-        if path.exists() {
-            if let Ok(existing) = fs::read(path) {
-                let mut bak = File::create(&bak_path)?;
-                bak.write_all(&existing)?;
-                bak.sync_all()?;
-            }
-        }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res?;
+    write_file_atomic_with_backup(path, &json)?;
     Ok(envelope)
 }
 
-/// Load and verify a sidecar file's magic, schema version, and payload checksum.
+/// Load and verify a sidecar file's size, magic, schema version, profile bounds, and envelope checksum.
 pub fn load_sidecar(path: &Path) -> Result<SidecarEnvelope, PersistenceError> {
-    let bytes = fs::read(path)?;
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_SIDECAR_BYTES as u64 {
+        return Err(PersistenceError::InvalidData(format!(
+            "sidecar file size {} exceeds limit of {} bytes",
+            meta.len(),
+            MAX_SIDECAR_BYTES
+        )));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_SIDECAR_BYTES));
+    file.take(MAX_SIDECAR_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SIDECAR_BYTES {
+        return Err(PersistenceError::InvalidData(format!(
+            "sidecar file exceeds limit of {} bytes",
+            MAX_SIDECAR_BYTES
+        )));
+    }
+
     let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
     let magic = raw
         .get("magic")
@@ -154,9 +216,38 @@ pub fn load_sidecar(path: &Path) -> Result<SidecarEnvelope, PersistenceError> {
     if version != SIDECAR_SCHEMA_VERSION {
         return Err(PersistenceError::UnsupportedVersion(version));
     }
+    if let Some(count) = raw
+        .get("payload")
+        .and_then(|p| p.get("profiles"))
+        .and_then(|v| v.as_array())
+        .map(Vec::len)
+    {
+        if count > MAX_SIDECAR_PROFILES {
+            return Err(PersistenceError::InvalidData(format!(
+                "sidecar profile count {count} exceeds limit of {MAX_SIDECAR_PROFILES}"
+            )));
+        }
+    }
 
     let env: SidecarEnvelope = serde_json::from_value(raw)?;
-    let computed = compute_payload_checksum(&env.payload)?;
+    if env.payload.profiles.len() > MAX_SIDECAR_PROFILES {
+        return Err(PersistenceError::InvalidData(format!(
+            "sidecar profile count {} exceeds limit of {MAX_SIDECAR_PROFILES}",
+            env.payload.profiles.len()
+        )));
+    }
+    if !env.saved_at_sim_sec.is_finite() {
+        return Err(PersistenceError::InvalidData(
+            "saved_at_sim_sec must be finite".into(),
+        ));
+    }
+
+    let computed = compute_envelope_checksum(
+        env.schema_version,
+        env.save_slot_hash,
+        env.saved_at_sim_sec,
+        &env.payload,
+    )?;
     if computed != env.checksum {
         return Err(PersistenceError::ChecksumMismatch {
             expected: env.checksum,
@@ -164,14 +255,26 @@ pub fn load_sidecar(path: &Path) -> Result<SidecarEnvelope, PersistenceError> {
         });
     }
     for p in &env.payload.profiles {
-        for (name, m) in &p.custom_meters {
-            if !m.value.is_finite() || !m.min.is_finite() || !m.max.is_finite() || m.min > m.max {
-                return Err(PersistenceError::InvalidData(format!(
-                    "corrupt meter bounds for `{name}` on actor {}",
-                    p.actor_seed
-                )));
+        validate_profile(p)?;
+    }
+    Ok(env)
+}
+
+/// Load a sidecar from `path`, falling back to `<file_name>.bak` on failure.
+/// Returns `(envelope, used_backup)`.
+pub fn load_sidecar_with_backup(path: &Path) -> Result<(SidecarEnvelope, bool), PersistenceError> {
+    match load_sidecar(path) {
+        Ok(env) => Ok((env, false)),
+        Err(primary_err) => {
+            let bak_path = backup_path_for(path);
+            if bak_path.exists() {
+                match load_sidecar(&bak_path) {
+                    Ok(env) => Ok((env, true)),
+                    Err(_) => Err(primary_err),
+                }
+            } else {
+                Err(primary_err)
             }
         }
     }
-    Ok(env)
 }

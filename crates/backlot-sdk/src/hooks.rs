@@ -143,10 +143,13 @@ impl HookDispatcher {
         if self.in_dispatch {
             return Err(SdkStatus::ReentrancyDenied);
         }
+        let Some(kind) = event.hook_kind() else {
+            return Err(SdkStatus::InvalidHandle);
+        };
         self.in_dispatch = true;
 
         let mut final_result = HookResult::PassThrough;
-        if let Some(chain) = self.chains.get_mut(&event.kind) {
+        if let Some(chain) = self.chains.get_mut(&kind) {
             for hook in chain.iter_mut() {
                 if hook.disabled {
                     continue;

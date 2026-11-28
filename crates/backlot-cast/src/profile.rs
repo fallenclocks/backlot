@@ -1,7 +1,46 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use backlot_bridge::{hash_canonical_str, InternedId, TickId};
 use serde::{Deserialize, Serialize};
+
+const KEY_INTERN_PRUNE_THRESHOLD: usize = 2048;
+
+fn sanitize_unit(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        default
+    }
+}
+
+fn sanitize_signed_unit(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-1.0, 1.0)
+    } else {
+        default
+    }
+}
+
+fn sanitize_loaded_meter(mut state: CustomMeterState) -> CustomMeterState {
+    if !state.min.is_finite() {
+        state.min = 0.0;
+    }
+    if !state.max.is_finite() {
+        state.max = state.min.max(1.0);
+    }
+    if state.min > state.max {
+        std::mem::swap(&mut state.min, &mut state.max);
+    }
+    if !state.decay_per_sec.is_finite() {
+        state.decay_per_sec = 0.0;
+    }
+    if !state.value.is_finite() {
+        state.value = state.min;
+    } else {
+        state.value = state.value.clamp(state.min, state.max);
+    }
+    state
+}
 
 /// Deterministic SplitMix64 helper for seeding NPC personality traits from `actor_seed`.
 fn splitmix64(mut x: u64) -> u64 {
@@ -168,6 +207,25 @@ impl ProfileRegistry {
         if !self.profiles.contains_key(&profile.actor_seed) {
             self.evict_if_full();
         }
+        profile.personality.boldness = sanitize_unit(profile.personality.boldness, 0.5);
+        profile.personality.sociability = sanitize_unit(profile.personality.sociability, 0.5);
+        profile.personality.volatility = sanitize_unit(profile.personality.volatility, 0.5);
+        profile.stamina = sanitize_unit(profile.stamina, 1.0);
+        profile.comfort = sanitize_unit(profile.comfort, 0.5);
+        profile.stress = sanitize_unit(profile.stress, 0.0);
+        profile.engagement = sanitize_unit(profile.engagement, 0.5);
+        for meter in profile.custom_meters.values_mut() {
+            *meter = sanitize_loaded_meter(*meter);
+        }
+        profile
+            .status_tags
+            .retain(|_, exp| exp.is_none_or(|t| t.is_finite()));
+        for rel in profile.relationships.values_mut() {
+            rel.familiarity = sanitize_unit(rel.familiarity, 0.0);
+            rel.trust = sanitize_signed_unit(rel.trust, 0.0);
+            rel.grudge = sanitize_unit(rel.grudge, 0.0);
+        }
+
         profile.last_touched_tick = tick;
         for k in profile.custom_meters.keys() {
             self.key_intern_table
@@ -190,7 +248,27 @@ impl ProfileRegistry {
         self.profiles.values_mut()
     }
 
+    pub fn interned_key_count(&self) -> usize {
+        self.key_intern_table.len()
+    }
+
+    /// Remove keys from `key_intern_table` that are no longer referenced by any stored profile.
+    pub fn prune_unused_keys(&mut self) {
+        let mut active_ids = BTreeSet::new();
+        for profile in self.profiles.values() {
+            for k in profile.custom_meters.keys() {
+                active_ids.insert(hash_canonical_str(k));
+            }
+            for k in profile.status_tags.keys() {
+                active_ids.insert(hash_canonical_str(k));
+            }
+        }
+        self.key_intern_table
+            .retain(|id, _| active_ids.contains(id));
+    }
+
     fn evict_if_full(&mut self) {
+        let mut evicted = false;
         while self.profiles.len() >= self.max_profiles {
             // Deterministic LRU eviction: oldest `last_touched_tick`, tie-broken by lowest `actor_seed`.
             if let Some((&oldest_seed, _)) = self
@@ -199,9 +277,13 @@ impl ProfileRegistry {
                 .min_by_key(|(seed, p)| (p.last_touched_tick, **seed))
             {
                 self.profiles.remove(&oldest_seed);
+                evicted = true;
             } else {
                 break;
             }
+        }
+        if evicted && self.key_intern_table.len() > KEY_INTERN_PRUNE_THRESHOLD {
+            self.prune_unused_keys();
         }
     }
 }

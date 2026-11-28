@@ -110,6 +110,7 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         actor: EntityHandle,
         scene: SceneInstanceId,
     ) -> Option<OutfitPoolHandle>;
+    fn restore_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool;
     fn free_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool;
 
     fn set_pairwise_no_collision(&mut self, a: EntityHandle, b: EntityHandle, suppress: bool);
@@ -185,6 +186,7 @@ pub enum RecordedNativeCall {
         scene: SceneInstanceId,
         handle: OutfitPoolHandle,
     },
+    RestoreOutfitSnapshot(OutfitPoolHandle),
     FreeOutfitSnapshot(OutfitPoolHandle),
     SetPairwiseNoCollision {
         a: EntityHandle,
@@ -550,6 +552,13 @@ impl Rage9NativeOps for StubNativeOps {
         Some(handle)
     }
 
+    fn restore_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
+        let removed = self.active_outfits.remove(&handle.0).is_some();
+        self.recorded_calls
+            .push(RecordedNativeCall::RestoreOutfitSnapshot(handle));
+        removed
+    }
+
     fn free_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
         let removed = self.active_outfits.remove(&handle.0).is_some();
         self.recorded_calls
@@ -816,6 +825,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
         self.inner.alloc_outfit_snapshot(actor, scene)
     }
 
+    fn restore_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
+        self.inner.restore_outfit_snapshot(handle)
+    }
+
     fn free_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
         self.inner.free_outfit_snapshot(handle)
     }
@@ -937,17 +950,80 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod win32_fiber {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn IsThreadAFiber() -> i32;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn get_current_fiber_ptr() -> usize {
+        let fiber: usize;
+        core::arch::asm!(
+            "mov {}, gs:[0x20]",
+            out(reg) fiber,
+            options(nostack, readonly, preserves_flags),
+        );
+        fiber
+    }
+
+    #[cfg(target_arch = "x86")]
+    unsafe fn get_current_fiber_ptr() -> usize {
+        let fiber: usize;
+        core::arch::asm!(
+            "mov {}, fs:[0x10]",
+            out(reg) fiber,
+            options(nostack, readonly, preserves_flags),
+        );
+        fiber
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn get_current_fiber_ptr() -> usize {
+        let fiber: usize;
+        core::arch::asm!(
+            "ldr {}, [x18, #0x20]",
+            out(reg) fiber,
+            options(nostack, readonly, preserves_flags),
+        );
+        fiber
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    unsafe fn get_current_fiber_ptr() -> usize {
+        0
+    }
+
+    /// Returns the active Win32 `GetCurrentFiber()` pointer when `IsThreadAFiber() != 0`.
+    pub fn current_fiber_id() -> Option<usize> {
+        unsafe {
+            if IsThreadAFiber() != 0 {
+                let ptr = get_current_fiber_ptr();
+                (ptr != 0).then_some(ptr)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// RAGE 9 script-fiber `GameBridge` implementation enforcing thread affinity,
 /// generational entity validation, pooled outfit tracking, and multi-probe spatial clearance.
 #[derive(Debug)]
 pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     ops: O,
+    strict_fiber_guard: bool,
     fiber_thread: Option<ThreadId>,
+    #[cfg(target_os = "windows")]
+    fiber_ptr: Option<usize>,
     fiber_violations: u64,
     known_generations: BTreeMap<u32, u32>,
     outfit_pool: BTreeMap<(EntityHandle, SceneInstanceId), OutfitPoolHandle>,
     dict_states: BTreeMap<AnimDictHash, AnimDictStatus>,
     active_cameras: BTreeSet<SceneInstanceId>,
+    cleared_camera_ticks: BTreeMap<SceneInstanceId, TickId>,
 }
 
 impl Default for Rage9Bridge<StubNativeOps> {
@@ -960,13 +1036,25 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
     pub fn new(ops: O) -> Self {
         Self {
             ops,
+            strict_fiber_guard: false,
             fiber_thread: None,
+            #[cfg(target_os = "windows")]
+            fiber_ptr: None,
             fiber_violations: 0,
             known_generations: BTreeMap::new(),
             outfit_pool: BTreeMap::new(),
             dict_states: BTreeMap::new(),
             active_cameras: BTreeSet::new(),
+            cleared_camera_ticks: BTreeMap::new(),
         }
+    }
+
+    /// Construct a fail-closed `Rage9Bridge` that rejects all native bridge calls until
+    /// `bind_current_thread_as_script_fiber` has been invoked on the active script fiber.
+    pub fn new_strict(ops: O) -> Self {
+        let mut bridge = Self::new(ops);
+        bridge.strict_fiber_guard = true;
+        bridge
     }
 
     pub fn ops(&self) -> &O {
@@ -977,12 +1065,18 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
         &mut self.ops
     }
 
-    /// Pin the calling thread as the sole authorized RAGE script fiber.
+    /// Pin the calling thread (and active Win32 fiber, when applicable) as the sole authorized
+    /// RAGE script fiber.
     pub fn bind_current_thread_as_script_fiber(&mut self) {
         self.fiber_thread = Some(std::thread::current().id());
+        #[cfg(target_os = "windows")]
+        {
+            self.fiber_ptr = win32_fiber::current_fiber_id();
+        }
     }
 
-    /// Number of times `execute_commands` was invoked off the bound script fiber.
+    /// Number of times a script-fiber-guarded call was invoked unbound (in strict mode)
+    /// or off the bound script fiber.
     pub fn fiber_violations(&self) -> u64 {
         self.fiber_violations
     }
@@ -995,6 +1089,32 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
     /// Number of active cinematic cameras currently tracked.
     pub fn active_camera_count(&self) -> usize {
         self.active_cameras.len()
+    }
+
+    fn check_fiber_affinity(&self) -> bool {
+        match self.fiber_thread {
+            Some(expected_tid) => {
+                let same_thread = std::thread::current().id() == expected_tid;
+                #[cfg(target_os = "windows")]
+                {
+                    same_thread && win32_fiber::current_fiber_id() == self.fiber_ptr
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    same_thread
+                }
+            }
+            None => !self.strict_fiber_guard,
+        }
+    }
+
+    fn enforce_fiber_affinity(&mut self) -> bool {
+        if self.check_fiber_affinity() {
+            true
+        } else {
+            self.fiber_violations = self.fiber_violations.saturating_add(1);
+            false
+        }
     }
 
     fn is_valid_entity(&self, handle: EntityHandle) -> bool {
@@ -1018,6 +1138,10 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
     }
 
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
+        if !self.enforce_fiber_affinity() {
+            out.clear_in_place();
+            return;
+        }
         self.ops.capture_snapshot(tick, out);
         self.known_generations.clear();
         for actor in &out.actors {
@@ -1030,11 +1154,8 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
     }
 
     fn execute_commands(&mut self, _tick: TickId, cmds: &[StampedCommand]) -> u32 {
-        if let Some(expected_tid) = self.fiber_thread {
-            if std::thread::current().id() != expected_tid {
-                self.fiber_violations = self.fiber_violations.saturating_add(1);
-                return u32::try_from(cmds.len()).unwrap_or(u32::MAX);
-            }
+        if !self.enforce_fiber_affinity() {
+            return u32::try_from(cmds.len()).unwrap_or(u32::MAX);
         }
 
         let mut dropped = 0u32;
@@ -1068,12 +1189,16 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     }
                 }
                 SceneCommand::RestoreActorAppearance { actor, scene } => {
-                    if !self.is_valid_entity(*actor) {
+                    let pool_handle = self.outfit_pool.remove(&(*actor, *scene));
+                    if self.is_valid_entity(*actor) {
+                        if let Some(pool_handle) = pool_handle {
+                            let _ = self.ops.restore_outfit_snapshot(pool_handle);
+                        }
+                    } else {
+                        if let Some(pool_handle) = pool_handle {
+                            let _ = self.ops.free_outfit_snapshot(pool_handle);
+                        }
                         dropped += 1;
-                        continue;
-                    }
-                    if let Some(pool_handle) = self.outfit_pool.remove(&(*actor, *scene)) {
-                        let _ = self.ops.free_outfit_snapshot(pool_handle);
                     }
                 }
                 SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
@@ -1274,6 +1399,14 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     blend_sec,
                     spring_arm_collision,
                 } => {
+                    if self
+                        .cleared_camera_ticks
+                        .get(scene)
+                        .is_some_and(|&cleared_tick| stamped.issued_tick <= cleared_tick)
+                    {
+                        dropped += 1;
+                        continue;
+                    }
                     self.active_cameras.insert(*scene);
                     self.ops.set_cinematic_camera(CinematicCameraParams {
                         scene: *scene,
@@ -1290,6 +1423,10 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     blend_out_sec,
                 } => {
                     self.active_cameras.remove(scene);
+                    self.cleared_camera_ticks
+                        .entry(*scene)
+                        .and_modify(|prev| *prev = (*prev).max(stamped.issued_tick))
+                        .or_insert(stamped.issued_tick);
                     self.ops.clear_cinematic_camera(*scene, *blend_out_sec);
                 }
             }
@@ -1299,6 +1436,9 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
     }
 
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
+        if !self.check_fiber_affinity() {
+            return AnimDictStatus::Unloaded;
+        }
         self.dict_states
             .get(&dict)
             .copied()
@@ -1312,6 +1452,9 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         max_dist: f32,
         ignore: &[EntityHandle],
     ) -> Option<SurfaceHit> {
+        if !self.check_fiber_affinity() {
+            return None;
+        }
         self.ops.raycast_surface(origin, dir, max_dist, ignore)
     }
 
@@ -1322,6 +1465,13 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         max_slope_deg: f32,
         ignore: &[EntityHandle],
     ) -> SpatialClearance {
+        if !self.check_fiber_affinity() {
+            return SpatialClearance {
+                clear: false,
+                ground_slope_deg: 90.0,
+                obstruction_dist_m: None,
+            };
+        }
         let r = radius_m.max(0.0);
         let ground_offsets = [[0.0, 0.0], [r, 0.0], [-r, 0.0], [0.0, r], [0.0, -r]];
 
@@ -1537,15 +1687,18 @@ mod tests {
         assert!(bridge.ops().active_cameras().is_empty());
 
         // Verify SetCinematicCamera tracks active camera before ClearCinematicCamera removes it.
-        let set_cam = [stamp(SceneCommand::SetCinematicCamera {
-            scene: scene_id,
-            preset: cam_preset,
-            focus_world: [0.0, 0.0, 1.0],
-            desired_offset: [1.0, -1.0, 0.5],
-            fov_deg: 40.0,
-            blend_sec: 0.2,
-            spring_arm_collision: false,
-        })];
+        let set_cam = [StampedCommand {
+            issued_tick: 2,
+            command: SceneCommand::SetCinematicCamera {
+                scene: scene_id,
+                preset: cam_preset,
+                focus_world: [0.0, 0.0, 1.0],
+                desired_offset: [1.0, -1.0, 0.5],
+                fov_deg: 40.0,
+                blend_sec: 0.2,
+                spring_arm_collision: false,
+            },
+        }];
         assert_eq!(bridge.execute_commands(2, &set_cam), 0);
         assert_eq!(bridge.active_camera_count(), 1);
         assert!(bridge.ops().active_cameras().contains_key(&scene_id));
@@ -1715,5 +1868,190 @@ mod tests {
         .unwrap();
 
         assert_eq!(bridge.fiber_violations(), 1);
+    }
+
+    #[test]
+    fn despawned_actor_restore_frees_outfit_pool_handle_without_restoring() {
+        let mut bridge = Rage9Bridge::default();
+        let actor = bridge.ops_mut().spawn_actor(
+            77,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut snap = WorldSnapshot::with_capacity(2, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        let scene = 303;
+        assert_eq!(
+            bridge.execute_commands(
+                1,
+                &[stamp(SceneCommand::SnapshotActorAppearance { actor, scene })],
+            ),
+            0
+        );
+        assert_eq!(bridge.active_outfit_count(), 1);
+        assert_eq!(bridge.ops().active_outfits().len(), 1);
+        let expected_handle = OutfitPoolHandle(*bridge.ops().active_outfits().keys().next().unwrap());
+
+        // Mid-scene despawn invalidates the ped before RestoreActorAppearance runs.
+        assert!(bridge.ops_mut().despawn_actor(actor));
+        bridge.capture_snapshot(2, &mut snap);
+
+        let dropped = bridge.execute_commands(
+            2,
+            &[StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::RestoreActorAppearance { actor, scene },
+            }],
+        );
+        assert_eq!(dropped, 1);
+        assert_eq!(bridge.active_outfit_count(), 0);
+        assert!(bridge.ops().active_outfits().is_empty());
+
+        // Must invoke FreeOutfitSnapshot (releasing pooled memory) rather than RestoreOutfitSnapshot.
+        assert!(bridge
+            .ops()
+            .recorded_calls()
+            .contains(&RecordedNativeCall::FreeOutfitSnapshot(expected_handle)));
+        assert!(!bridge
+            .ops()
+            .recorded_calls()
+            .iter()
+            .any(|call| matches!(call, RecordedNativeCall::RestoreOutfitSnapshot(_))));
+    }
+
+    #[test]
+    fn strict_fiber_guard_blocks_unbound_and_off_fiber_bridge_calls() {
+        let mut ops = StubNativeOps::default();
+        let actor = ops.spawn_actor(
+            88,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let dict = hash_canonical_str("strict:dict");
+        ops.request_anim_dict(dict);
+        let initial_calls = ops.recorded_calls().len();
+
+        let mut bridge = Rage9Bridge::new_strict(ops);
+        let mut snap = WorldSnapshot::with_capacity(4, 0, 0, 0);
+        snap.tick = 99;
+        snap.wanted_level = 3;
+
+        // Unbound strict bridge fails closed across all GameBridge methods.
+        bridge.capture_snapshot(1, &mut snap);
+        assert_eq!(snap.tick, 0);
+        assert_eq!(snap.wanted_level, 0);
+        assert!(snap.actors.is_empty());
+        assert_eq!(bridge.fiber_violations(), 1);
+
+        let cmds = vec![stamp(SceneCommand::SetAmbientAiLock {
+            actor,
+            locked: true,
+        })];
+        assert_eq!(bridge.execute_commands(1, &cmds), 1);
+        assert_eq!(bridge.fiber_violations(), 2);
+        assert_eq!(bridge.ops().recorded_calls().len(), initial_calls);
+        assert_eq!(bridge.anim_dict_status(dict), AnimDictStatus::Unloaded);
+        assert_eq!(
+            bridge.raycast_surface([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 3.0, &[]),
+            None
+        );
+        assert_eq!(
+            bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.5, 25.0, &[]),
+            SpatialClearance {
+                clear: false,
+                ground_slope_deg: 90.0,
+                obstruction_dist_m: None,
+            }
+        );
+
+        // Once bound, on-fiber calls succeed.
+        bridge.bind_current_thread_as_script_fiber();
+        bridge.capture_snapshot(2, &mut snap);
+        assert_eq!(snap.tick, 2);
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(bridge.execute_commands(2, &cmds), 0);
+        assert_eq!(bridge.anim_dict_status(dict), AnimDictStatus::Loaded);
+        assert!(bridge
+            .raycast_surface([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 3.0, &[])
+            .is_some());
+        assert!(bridge.check_spatial_clearance([0.0, 0.0, 0.0], 0.5, 25.0, &[]).clear);
+        assert_eq!(bridge.fiber_violations(), 2);
+
+        // Off-fiber thread is rejected across all guarded methods.
+        let bridge = std::thread::spawn(move || {
+            let mut b = bridge;
+            let mut off_snap = WorldSnapshot::with_capacity(4, 0, 0, 0);
+            off_snap.tick = 77;
+            b.capture_snapshot(3, &mut off_snap);
+            assert_eq!(off_snap.tick, 0);
+            assert!(off_snap.actors.is_empty());
+            assert_eq!(b.execute_commands(3, &cmds), 1);
+            assert_eq!(b.anim_dict_status(dict), AnimDictStatus::Unloaded);
+            assert_eq!(
+                b.raycast_surface([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 3.0, &[]),
+                None
+            );
+            assert_eq!(
+                b.check_spatial_clearance([0.0, 0.0, 0.0], 0.5, 25.0, &[]),
+                SpatialClearance {
+                    clear: false,
+                    ground_slope_deg: 90.0,
+                    obstruction_dist_m: None,
+                }
+            );
+            assert_eq!(b.fiber_violations(), 4);
+            b
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(bridge.fiber_violations(), 4);
+    }
+
+    #[test]
+    fn stale_set_cinematic_camera_does_not_reenable_cleared_camera() {
+        let mut bridge = Rage9Bridge::default();
+        let preset = hash_canonical_str("camera_preset_close");
+        let scene_id = 515;
+
+        let make_set = |issued_tick| StampedCommand {
+            issued_tick,
+            command: SceneCommand::SetCinematicCamera {
+                scene: scene_id,
+                preset,
+                focus_world: [0.0, 0.0, 1.2],
+                desired_offset: [1.0, -1.5, 0.3],
+                fov_deg: 45.0,
+                blend_sec: 0.25,
+                spring_arm_collision: true,
+            },
+        };
+
+        // Lifecycle ClearCinematicCamera drains before PerFrame SetCinematicCamera on the same tick.
+        let dropped = bridge.execute_commands(
+            10,
+            &[
+                StampedCommand {
+                    issued_tick: 10,
+                    command: SceneCommand::ClearCinematicCamera {
+                        scene: scene_id,
+                        blend_out_sec: 0.3,
+                    },
+                },
+                make_set(9),
+                make_set(10),
+            ],
+        );
+        assert_eq!(dropped, 2);
+        assert_eq!(bridge.active_camera_count(), 0);
+        assert!(bridge.ops().active_cameras().is_empty());
+
+        // A strictly newer tick (> clear_tick) is allowed to activate a camera again.
+        assert_eq!(bridge.execute_commands(11, &[make_set(11)]), 0);
+        assert_eq!(bridge.active_camera_count(), 1);
+        assert!(bridge.ops().active_cameras().contains_key(&scene_id));
     }
 }

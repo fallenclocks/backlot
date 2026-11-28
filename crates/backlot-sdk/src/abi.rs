@@ -76,17 +76,47 @@ pub struct PluginInfo {
     pub name_len: usize,
 }
 
+/// Minimum valid `PluginInfo::struct_size` for ABI v0.1+.
+/// Minor versions within the same major version may only append trailing fields, so
+/// older v0.1 plugins remain forward-compatible as long as they provide at least the
+/// v0.1 prefix size.
+pub const MIN_PLUGIN_INFO_SIZE_V0_1: usize = std::mem::size_of::<PluginInfo>();
+
 /// Event payload passed read-only to plugin hooks.
-/// Uses 64-bit generational opaque handles rather than raw pointers.
+/// Uses 64-bit generational opaque handles rather than raw pointers and a raw `u32`
+/// discriminant (`HookKind`) so foreign C/C++ callers cannot construct invalid Rust enums.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct HookEvent {
-    pub kind: HookKind,
+    pub kind: u32,
     pub _pad: u32,
     pub tick: u64,
     pub scene_handle: u64,
     pub actor_handle: u64,
     pub param_hash: u64,
+}
+
+impl HookEvent {
+    pub const fn new(
+        kind: HookKind,
+        tick: u64,
+        scene_handle: u64,
+        actor_handle: u64,
+        param_hash: u64,
+    ) -> Self {
+        Self {
+            kind: kind as u32,
+            _pad: 0,
+            tick,
+            scene_handle,
+            actor_handle,
+            param_hash,
+        }
+    }
+
+    pub const fn hook_kind(&self) -> Option<HookKind> {
+        HookKind::from_u32(self.kind)
+    }
 }
 
 /// Declarative interaction prompt descriptor passed across C-ABI v0.2+.
@@ -138,26 +168,31 @@ pub struct HostApiVTable {
     pub abi_minor: u16,
     pub struct_size: u32,
     pub host_ctx: *mut c_void,
-    pub intern_str: extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize) -> u64,
-    pub get_core_meter: extern "C" fn(
+    pub intern_str: unsafe extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize) -> u64,
+    pub get_core_meter: unsafe extern "C" fn(
         ctx: *mut c_void,
         actor_handle: u64,
         meter_id: u32,
         out_val: *mut f32,
     ) -> u32,
-    pub queue_abort_scene: extern "C" fn(ctx: *mut c_void, scene_handle: u64) -> u32,
-    pub free_bytes: extern "C" fn(ctx: *mut c_void, ptr: *mut u8, len: usize, align: usize),
-    pub register_prompt: extern "C" fn(ctx: *mut c_void, desc: *const PromptDesc) -> u32,
-    pub register_radial_entry: extern "C" fn(ctx: *mut c_void, desc: *const RadialEntryDesc) -> u32,
-    pub set_hud_meter: extern "C" fn(ctx: *mut c_void, desc: *const HudMeterDesc) -> u32,
+    pub queue_abort_scene: unsafe extern "C" fn(ctx: *mut c_void, scene_handle: u64) -> u32,
+    pub free_bytes: unsafe extern "C" fn(ctx: *mut c_void, ptr: *mut u8, len: usize, align: usize),
+    pub register_prompt: unsafe extern "C" fn(ctx: *mut c_void, desc: *const PromptDesc) -> u32,
+    pub register_radial_entry:
+        unsafe extern "C" fn(ctx: *mut c_void, desc: *const RadialEntryDesc) -> u32,
+    pub set_hud_meter: unsafe extern "C" fn(ctx: *mut c_void, desc: *const HudMeterDesc) -> u32,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
+///
+/// Accepts any `abi_minor <= ABI_MINOR` within `ABI_MAJOR` as long as `struct_size`
+/// covers at least [`MIN_PLUGIN_INFO_SIZE_V0_1`], preserving minor-version forward
+/// compatibility if future minor versions append trailing fields to [`PluginInfo`].
 pub fn validate_plugin_abi(info: &PluginInfo) -> Result<(), SdkStatus> {
     if info.abi_major != ABI_MAJOR || info.abi_minor > ABI_MINOR {
         return Err(SdkStatus::AbiMismatch);
     }
-    if (info.struct_size as usize) < std::mem::size_of::<PluginInfo>() {
+    if (info.struct_size as usize) < MIN_PLUGIN_INFO_SIZE_V0_1 {
         return Err(SdkStatus::AbiMismatch);
     }
     if info.plugin_id_hash == 0 {

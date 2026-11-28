@@ -4,7 +4,7 @@ use backlot_bridge::hash_canonical_str;
 use backlot_sdk::{
     load_and_verify_native_plugin, pack_opaque_handle, validate_plugin_abi, HookDispatchContext,
     HookDispatcher, HookEvent, HookKind, HookResult, LuaPluginSandbox, PluginInfo, SdkStatus,
-    ABI_MAJOR, ABI_MINOR,
+    ABI_MAJOR, ABI_MINOR, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
 };
 
 use crate::diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
@@ -85,8 +85,12 @@ pub fn cmd_abi_check(args: &[String], format: OutputFormat) -> ExitCode {
             }
         } else {
             match fs::read_to_string(path) {
-                Ok(src) => match LuaPluginSandbox::new(path, 4 * 1024 * 1024, 50_000)
-                    .and_then(|sb| sb.load_script(&src).map(|()| sb))
+                Ok(src) => match LuaPluginSandbox::new(
+                    path,
+                    DEFAULT_LUA_MEMORY_BYTES,
+                    DEFAULT_LUA_INSTRUCTION_BUDGET,
+                )
+                .and_then(|sb| sb.load_script(&src).map(|()| sb))
                 {
                     Ok(_) => report.push(Diagnostic {
                         code: "I0601".into(),
@@ -102,7 +106,10 @@ pub fn cmd_abi_check(args: &[String], format: OutputFormat) -> ExitCode {
                         path: Some(path.clone()),
                         field: None,
                         message: format!("Lua sandbox load failed: {e}"),
-                        hint: Some("Ensure the script does not use stripped modules (os, io, debug, package).".into()),
+                        hint: Some(
+                            "Ensure the script does not use stripped modules (os, io, debug, package, coroutine) or __gc/__close metamethods."
+                                .into(),
+                        ),
                     }),
                 },
                 Err(e) => report.push(Diagnostic {
@@ -181,14 +188,13 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
         }),
     );
 
-    let ev = HookEvent {
-        kind: HookKind::OnInputOverride,
-        _pad: 0,
-        tick: 1,
-        scene_handle: 1,
-        actor_handle: pack_opaque_handle(1, 1),
-        param_hash: hash_canonical_str("needs:composure"),
-    };
+    let ev = HookEvent::new(
+        HookKind::OnInputOverride,
+        1,
+        1,
+        pack_opaque_handle(1, 1),
+        hash_canonical_str("needs:composure"),
+    );
     let mut ctx = HookDispatchContext::new(vec![1]);
     let disp_ok = dispatcher.dispatch(&ev, &mut ctx) == Ok(HookResult::Handled)
         && dispatcher.is_plugin_disabled(HookKind::OnInputOverride, "faulty_high");
@@ -212,24 +218,37 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
         });
     }
 
-    // 3. Lua 5.4 sandbox budget check (infinite loop trap)
-    let budget_ok = LuaPluginSandbox::new("budget_test", 1024 * 1024, 3_000)
+    // 3. Lua 5.4 sandbox hardening & budget check (stripped coroutine, __gc rejection, infinite loop trap)
+    let budget_ok = LuaPluginSandbox::new("budget_test", DEFAULT_LUA_MEMORY_BYTES, 3_000)
         .and_then(|sb| {
-            sb.load_script("function on_tick_1hz(ev) while true do end end")?;
+            sb.load_script(
+                r#"
+                assert(coroutine == nil, "coroutine must be stripped")
+                function on_tick_1hz(ev) while true do end end
+                "#,
+            )?;
             Ok(sb)
         })
         .is_ok_and(|sb| {
             let mut lctx = HookDispatchContext::new(vec![]);
-            let lev = HookEvent { kind: HookKind::OnTick1Hz, ..ev };
+            let lev = HookEvent {
+                kind: HookKind::OnTick1Hz as u32,
+                ..ev
+            };
             sb.invoke_hook(&lev, &mut lctx) == Err(SdkStatus::BudgetExceeded)
         });
-    if budget_ok {
+    let gc_rejected = LuaPluginSandbox::new("gc_test", DEFAULT_LUA_MEMORY_BYTES, 3_000)
+        .is_ok_and(|sb| {
+            sb.load_script("setmetatable({}, { __gc = function() end })")
+                .is_err()
+        });
+    if budget_ok && gc_rejected {
         report.push(Diagnostic {
             code: "I0612".into(),
             severity: Severity::Info,
             path: None,
             field: Some("lua_budget".into()),
-            message: "PASS: Lua 5.4 instruction-budget trap stopped runaway loop cleanly".into(),
+            message: "PASS: Lua 5.4 sandbox stripped coroutine, rejected __gc, and trapped runaway loop cleanly".into(),
             hint: None,
         });
     } else {
@@ -238,7 +257,7 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: Some("lua_budget".into()),
-            message: "FAIL: Lua 5.4 instruction-budget trap failed".into(),
+            message: "FAIL: Lua 5.4 sandbox hardening or instruction-budget trap failed".into(),
             hint: None,
         });
     }
@@ -272,14 +291,30 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             }
         } else {
             match fs::read_to_string(path) {
-                Ok(src) => match LuaPluginSandbox::new(path, 4 * 1024 * 1024, 50_000)
-                    .and_then(|sb| sb.load_script(&src).map(|()| sb))
+                Ok(src) => match LuaPluginSandbox::new(
+                    path,
+                    DEFAULT_LUA_MEMORY_BYTES,
+                    DEFAULT_LUA_INSTRUCTION_BUDGET,
+                )
+                .and_then(|sb| sb.load_script(&src).map(|()| sb))
                 {
                     Ok(sb) => {
                         let mut pctx = HookDispatchContext::new(vec![1]);
-                        let r1 = sb.invoke_hook(&HookEvent { kind: HookKind::OnSceneStart, ..ev }, &mut pctx);
+                        let r1 = sb.invoke_hook(
+                            &HookEvent {
+                                kind: HookKind::OnSceneStart as u32,
+                                ..ev
+                            },
+                            &mut pctx,
+                        );
                         let r2 = sb.invoke_hook(&ev, &mut pctx);
-                        let r3 = sb.invoke_hook(&HookEvent { kind: HookKind::OnTick1Hz, ..ev }, &mut pctx);
+                        let r3 = sb.invoke_hook(
+                            &HookEvent {
+                                kind: HookKind::OnTick1Hz as u32,
+                                ..ev
+                            },
+                            &mut pctx,
+                        );
                         match (r1, r2, r3) {
                             (Ok(s1), Ok(s2), Ok(s3)) => report.push(Diagnostic {
                                 code: "I0613".into(),
@@ -326,4 +361,20 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
 
     println!("{}", report.render(format));
     if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn conformance_builtin_and_sample_lua_pass() {
+        assert_eq!(cmd_conformance(&[], OutputFormat::Json), ExitCode::SUCCESS);
+        let sample_lua = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../templates/sample-plugin-lua/plugin.lua");
+        let args = vec![sample_lua.display().to_string()];
+        assert_eq!(cmd_conformance(&args, OutputFormat::Json), ExitCode::SUCCESS);
+        assert_eq!(cmd_abi_check(&args, OutputFormat::Json), ExitCode::SUCCESS);
+    }
 }

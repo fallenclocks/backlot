@@ -47,7 +47,7 @@ flowchart LR
 
 - **Single-player only.** A fail-closed gate means Backlot never activates in Online or when anti-cheat is detected.
 - **Your saves are untouched.** NPC memory lives in separate, checksummed sidecar files, never in GTA's native save format.
-- **Crashes stay contained.** A panicking plugin is caught and auto-disabled by a circuit breaker instead of taking down the game.
+- **Crashes stay contained.** Failing Lua callbacks and panicking host-dispatched hook closures are caught and auto-disabled by a circuit breaker instead of taking down the game, while native C-ABI plugin templates wrap their exports (`catch_unwind` / `try-catch`) to prevent unwinding across `extern "C"`.
 - **Clean teardown.** Scenes always restore outfits, collisions, AI locks, cameras, and streamed animations, even on aborts, combat interrupts, or save/load.
 - **No file overwrites.** Packs load side by side with SemVer dependency and conflict resolution, so mods don't fight each other.
 

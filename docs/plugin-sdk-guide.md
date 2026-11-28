@@ -1,6 +1,6 @@
 # Backlot Plugin SDK Guide
 
-Backlot (`backlot-sdk`) provides a versioned, panic-isolated C-ABI (`include/plugin_sdk.h`) for native plugins (**C++17**, **Rust `cdylib`**, and **C# NativeAOT**) alongside a hardened **Lua 5.4** (`mlua`) sandbox for event-driven gameplay scripting, declarative UI/HUD registration, and automatic `/plugins` directory loading.
+Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for native plugins (**C++17**, **Rust `cdylib`**, and **C# NativeAOT**) alongside a hardened **Lua 5.4** (`mlua`) sandbox for event-driven gameplay scripting, declarative UI/HUD registration, and automatic `/plugins` directory loading.
 
 ---
 
@@ -17,31 +17,35 @@ GTA_PLUGIN_EXPORT uint32_t plugin_query_info(GtaPluginInfo* out_info, size_t out
 GTA_PLUGIN_EXPORT uint32_t plugin_init(const GtaHostApiVTable* host);
 ```
 
+> **FFI unwind rule:** Native C-ABI exports must never unwind across `extern "C"`. Starter templates enforce this by wrapping exports in `std::panic::catch_unwind` (Rust) and `try { ... } catch (...)` (C++17), returning `GTA_SDK_INTERNAL_ERROR` (`6`) on failure.
+
 1. **Two-way ABI negotiation (`plugin_query_info`):**
    - Validates `out_info != NULL` (returns `GTA_SDK_INVALID_HANDLE` = `1`) and `out_size >= sizeof(GtaPluginInfo)` (returns `GTA_SDK_BUFFER_TOO_SMALL` = `2`).
    - Populates `GtaPluginInfo`:
      - `abi_major` (`uint16_t`), `abi_minor` (`uint16_t`), `struct_size` (`uint32_t`)
      - `plugin_id_hash` (`uint64_t` — non-zero identifier hash)
      - `name_utf8` (`const uint8_t*`) and `name_len` (`size_t`)
-   - The host (`validate_plugin_abi`) rejects `abi_major != ABI_MAJOR`, `abi_minor > ABI_MINOR`, `struct_size < sizeof(PluginInfo)`, or `plugin_id_hash == 0` with `SdkStatus::AbiMismatch` (`3`) or `SdkStatus::InvalidHandle` (`1`).
+   - The host (`validate_plugin_abi`) rejects `abi_major != ABI_MAJOR`, `abi_minor > ABI_MINOR`, `struct_size < MIN_PLUGIN_INFO_SIZE_V0_1`, or `plugin_id_hash == 0` with `SdkStatus::AbiMismatch` (`3`) or `SdkStatus::InvalidHandle` (`1`).
 
 2. **Host vtable & backward compatibility (`plugin_init`):**
-   - Receives `const GtaHostApiVTable* host` (`HostApiVTable` in Rust).
+   - Receives `const GtaHostApiVTable* host` (`HostApiVTable` in Rust, where all vtable function pointers are typed as `unsafe extern "C" fn`).
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
 ### Host API Functions (`GtaHostApiVTable` v0.2)
 
-| Field | Signature | Purpose |
+> **ABI v0.2 scope:** `HostApiVTable` v0.2 supports string interning (`intern_str`) and declarative UI registration (`register_prompt`, `register_radial_entry`, `set_hud_meter`) during `plugin_init`. Runtime native hook registration and live meter/abort host bindings (`get_core_meter`, `queue_abort_scene`) are planned for the next ABI revision.
+
+| Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
 | `host_ctx` | `void*` | Opaque host state pointer passed as the first argument to every vtable call. |
 | `intern_str` | `uint64_t (*)(void* ctx, const uint8_t* ptr, size_t len)` | Computes the canonical 64-bit `InternedId` (`hash_canonical_str`) for meter, tag, or scene keys (returns `0` on invalid UTF-8 / null / oversized string > 64 KiB). |
-| `get_core_meter` | `uint32_t (*)(void* ctx, uint64_t actor_handle, uint32_t meter_id, float* out_val)` | Queries a normalized core meter (`0.0..=1.0`) for an opaque 64-bit generational `actor_handle`. |
-| `queue_abort_scene` | `uint32_t (*)(void* ctx, uint64_t scene_handle)` | Requests deferred termination of an active scene instance. |
+| `get_core_meter` | `uint32_t (*)(void* ctx, uint64_t actor_handle, uint32_t meter_id, float* out_val)` | Reserved for querying a normalized core meter (`0.0..=1.0`) for an opaque 64-bit generational `actor_handle` (live binding planned for the next ABI revision). |
+| `queue_abort_scene` | `uint32_t (*)(void* ctx, uint64_t scene_handle)` | Reserved for requesting deferred termination of an active scene instance (live binding planned for the next ABI revision). |
 | `free_bytes` | `void (*)(void* ctx, uint8_t* ptr, size_t len, size_t align)` | Host allocator release callback for host-allocated byte buffers. |
-| `register_prompt` | `uint32_t (*)(void* ctx, const GtaPromptDesc* desc)` | Registers or updates a declarative interaction prompt in `UiRegistry` (v0.2). |
-| `register_radial_entry` | `uint32_t (*)(void* ctx, const GtaRadialEntryDesc* desc)` | Registers or updates a declarative radial wheel entry in `UiRegistry` (v0.2). |
-| `set_hud_meter` | `uint32_t (*)(void* ctx, const GtaHudMeterDesc* desc)` | Registers or updates a normalized HUD meter (`0.0..=1.0`) in `UiRegistry` (v0.2). |
+| `register_prompt` | `uint32_t (*)(void* ctx, const GtaPromptDesc* desc)` | Registers or updates a declarative interaction prompt in `UiRegistry` during `plugin_init` (v0.2). |
+| `register_radial_entry` | `uint32_t (*)(void* ctx, const GtaRadialEntryDesc* desc)` | Registers or updates a declarative radial wheel entry in `UiRegistry` during `plugin_init` (v0.2). |
+| `set_hud_meter` | `uint32_t (*)(void* ctx, const GtaHudMeterDesc* desc)` | Registers or updates a normalized HUD meter (`0.0..=1.0`) in `UiRegistry` during `plugin_init` (v0.2). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -65,7 +69,7 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 ## 2. Priority Hook Chains, Panic Isolation & Deferred Actions
 
-`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across five hook kinds (`GtaHookKind` / `HookKind`):
+`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across five hook kinds (`GtaHookKind` / `HookKind`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
 
 | Enum Value | C Constant | Rust Variant | Lua Callback |
 | :--- | :--- | :--- | :--- |
@@ -83,7 +87,7 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 ### Panic Circuit Breaker & Re-Entrancy Protection
 
-- Every host trampoline (`loader.rs`) and hook callback (`HookDispatcher::dispatch`) runs inside `std::panic::catch_unwind` (with `panic = "unwind"` in `Cargo.toml`).
+- Every host vtable trampoline (`loader.rs`) and host-dispatched hook closure (`HookDispatcher::dispatch`, including Lua callbacks) runs inside `std::panic::catch_unwind` (with `panic = "unwind"` in `Cargo.toml`). Native C-ABI exports must not unwind across `extern "C"` (the C++17 and Rust templates wrap exports in `try/catch` and `catch_unwind`).
 - If a callback panics or returns an `Err(SdkStatus)`, `consecutive_errors` increments. Reaching `max_consecutive_errors` (default `3` in `HookDispatcher::default()`) disables that plugin for that hook chain (`is_plugin_disabled` returns `true`) while the rest of the runtime keeps ticking.
 - Nested re-entrant dispatch is blocked with `SdkStatus::ReentrancyDenied` (`4`).
 
@@ -102,6 +106,8 @@ To keep third-party plugins decoupled from DirectX / ImGui / Scaleform rendering
 
 ### C / C++ / Rust / C# Native Descriptors (`include/plugin_sdk.h`)
 
+In `HostApiVTable` v0.2, native plugins invoke these functions during `plugin_init` (runtime native hook callbacks and live meter/abort host bindings are planned for the next ABI revision):
+
 - **`register_prompt(host_ctx, &GtaPromptDesc)`** (`PromptDesc` in Rust):
   - Fields: `id_hash`, `scene_hash`, `label_utf8` / `label_len`, `input_hint_utf8` / `input_hint_len`, `priority`, `_pad`.
 - **`register_radial_entry(host_ctx, &GtaRadialEntryDesc)`** (`RadialEntryDesc` in Rust):
@@ -115,20 +121,22 @@ To keep third-party plugins decoupled from DirectX / ImGui / Scaleform rendering
 - `host.register_radial(id_str, category_str, action_str, label, priority)`
 - `host.set_hud_meter(id_str, meter_key_str, label, value_norm, visible)`
 
-Lua UI calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`) and committed into `committed_ui` (`commit_staged_ui`) only when the chunk or hook finishes cleanly without error or budget exhaustion.
+Lua UI calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`) and committed into `committed_ui` (`commit_staged_ui`) only when the chunk or hook finishes cleanly without error or budget exhaustion. Hosts drain dynamic UI updates committed during Lua callbacks via `LoadedPluginSet::drain_lua_ui_into(&mut target)`.
 
 ---
 
 ## 4. Hardened Lua 5.4 Sandbox (`LuaPluginSandbox`)
 
-`LuaPluginSandbox` (`crates/backlot-sdk/src/lua_sandbox.rs`) runs vendored **Lua 5.4** via `mlua` (`StdLib::ALL_SAFE`) with strict isolation:
+`LuaPluginSandbox` (`crates/backlot-sdk/src/lua_sandbox.rs`) runs vendored **Lua 5.4** via `mlua` with only `StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH` loaded and strict isolation:
 
-- **Stripped Globals & DoS Vectors:** `io`, `os`, `package`, `debug`, `require`, `dofile`, `loadfile`, `load`, `collectgarbage`, `pcall`, and `xpcall` are all set to `nil`, along with `string.find`, `string.match`, `string.gmatch`, and `string.gsub`. Text-only chunks are enforced (`ChunkMode::Text`).
-- **64-Bit Hash Preservation:** `host.intern(str)` losslessly bitcasts the 64-bit `u64` hash (`hash_canonical_str`) into a signed Lua 5.4 64-bit integer (`i64`) so high-bit hashes match `ev.param_hash` without float53 precision loss.
-- **Tick Epoch Verification:** `host.verify_view_epoch(ev.tick)` confirms the callback is still executing inside its active tick epoch (`active_tick`); calling it outside the active callback or with a stale tick raises a Lua runtime error.
+- **Stripped Globals, Finalizers & DoS Vectors:**
+  - `io`, `os`, `package`, `debug`, `coroutine`, `require`, `dofile`, `loadfile`, `load`, `collectgarbage`, `pcall`, `xpcall`, and `warn` are all set to `nil`, along with `string.find`, `string.match`, `string.gmatch`, and `string.gsub`. Text-only chunks are enforced (`ChunkMode::Text`).
+  - `setmetatable` is wrapped to reject tables defining `__gc` or `__close` metamethods.
+- **64-Bit Hash Preservation & Key Caps:** `host.intern(str)` losslessly bitcasts the 64-bit `u64` hash (`hash_canonical_str`) into a signed Lua 5.4 64-bit integer (`i64`) so high-bit hashes match `ev.param_hash` without float53 precision loss. `host.intern` and all Lua UI string keys (`id_str`, `scene_id_str`, `category_str`, `action_str`, `meter_key_str`) are capped at `MAX_INTERN_KEY_LEN` (`1024` bytes).
+- **Automatic Tick Epoch Enforcement:** Hook callbacks receive an epoch-enforced `HookEventView` userdata; reading any field (`ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`) outside the active tick epoch automatically raises a Lua runtime error. Scripts may also call `host.verify_view_epoch(ev.tick)` explicitly to assert the active tick epoch.
 - **Instruction & Memory Budgets:**
-  - `set_memory_limit` caps heap allocation (`2 MiB` in `load_plugins_from_dir`, `4 MiB` in `backlot-cli abi-check` / `conformance`).
-  - A `LUA_MASKCOUNT` hook checks execution every `1,000` instructions against `instruction_budget` (`50,000` default; minimum floor `1,000`), returning `SdkStatus::BudgetExceeded` (`5`) on runaway loops.
+  - `set_memory_limit` caps heap allocation using the unified `4 MiB` default (`DEFAULT_LUA_MEMORY_BYTES`) across `load_plugins_from_dir`, `backlot-cli abi-check`, and `backlot-cli conformance`.
+  - A persistent `LUA_MASKCOUNT` hook stays installed for the entire lifetime of the VM (including `Drop` / `lua_close`, with a `1,000`-instruction drop guard), checking execution every `1,000` instructions against `instruction_budget` (`DEFAULT_LUA_INSTRUCTION_BUDGET` = `50,000`; minimum floor `1,000`) and returning `SdkStatus::BudgetExceeded` (`5`) on runaway loops.
 - **Staged Rollback on Failure:** If a Lua callback errors or exceeds its instruction/memory budget, `active_tick` resets to `u64::MAX` and all staged aborts (`MAX_STAGED_ABORTS = 64`) and staged UI registrations from that invocation are cleared rather than committed.
 
 ### Starter Lua 5.4 Example (`templates/sample-plugin-lua/plugin.lua`)
@@ -162,8 +170,10 @@ end
 `crates/backlot-sdk/src/plugin_dir.rs` provides automatic, fault-isolated discovery and loading for `/plugins` directories:
 
 - `discover_plugin_paths(dir)` scans `dir` and immediate subdirectories (`depth <= 1`) deterministically for `.lua` scripts and platform native plugin binaries (`.dll` on Windows, `.dylib` on macOS, `.so` on Linux). Missing directories return `Ok(vec![])`.
-- `load_plugins_from_dir(dir, &mut dispatcher)` loads each Lua plugin into `HookDispatcher` (across all 5 `HookKind` slots at priority `0`) and verifies/initializes each native C-ABI plugin via `load_native_plugin_with_ui`, merging all declarative UI entries into `LoadedPluginSet.ui`.
-- **Fault isolation:** Any script or native binary that fails ABI negotiation, initialization, or Lua sandbox loading is recorded in `LoadedPluginSet.failures` without preventing healthy sibling plugins from loading.
+- `load_plugins_from_dir(dir, &mut dispatcher)` bounds `.lua` script file sizes to `MAX_LUA_SCRIPT_BYTES` (`2 MiB`) before loading, registers each Lua plugin into `HookDispatcher` (across all 5 `HookKind` slots at priority `0`), and verifies/initializes each native C-ABI plugin via `load_native_plugin_retained`.
+- **Lifetime retention & dynamic Lua UI:** `LoadedPluginSet` retains loaded native plugin libraries (`native_plugins: Vec<LoadedNativePlugin>`) and Lua sandboxes for the lifetime of the set, merges initial declarative UI entries into `LoadedPluginSet.ui`, and provides `drain_lua_ui_into(&self, target: &mut UiRegistry)` to merge dynamic UI updates emitted during Lua hook callbacks.
+- **Fault isolation:** Any script or native binary that exceeds size limits or fails ABI negotiation, initialization, or Lua sandbox loading is recorded in `LoadedPluginSet.failures` without preventing healthy sibling plugins from loading.
+- **v0.2 native boundary:** In ABI v0.2, native plugins loaded from `/plugins` perform string interning and declarative UI registration during `plugin_init`; runtime native hook registration and live meter/abort host bindings are planned for the next ABI revision.
 
 ---
 
@@ -199,7 +209,7 @@ cargo run --offline -p backlot-cli -- abi-check /tmp/sample_cpp_plugin.dylib --f
 cargo run --offline -p backlot-cli -- abi-check templates/sample-plugin-lua/plugin.lua --format json
 
 # Full conformance suite (ABI major-mismatch rejection, priority chaining, stale-handle
-# rejection, panic circuit breaker, Lua runaway-loop budget trap, and user plugin verification)
+# rejection, panic circuit breaker, Lua sandbox hardening + budget trap, and user plugin verification)
 cargo run --offline -p backlot-cli -- conformance /tmp/sample_cpp_plugin.dylib --format json
 cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/libsample_plugin_rust.dylib --format json
 cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
@@ -210,4 +220,4 @@ cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-lua/pl
 - `I0600` / `E0600`: Host C-ABI self-check (`PluginInfo`, `HookEvent`, `HostApiVTable` sizes).
 - `I0601` / `E0601`: Lua 5.4 sandbox load check.
 - `I0602` / `E0602`: Native binary load, `plugin_query_info`, ABI check, and `plugin_init` via `load_and_verify_native_plugin`.
-- `I0610`–`I0614` / `E0610`–`E0614`: Conformance checks for ABI mismatch rejection (`0610`), priority hook chain + stale handle + circuit breaker (`0611`), Lua instruction budget trap (`0612`), user Lua callbacks (`0613`), and user native C-ABI handshake/init (`0614`).
+- `I0610`–`I0614` / `E0610`–`E0614`: Conformance checks for ABI mismatch rejection (`0610`), priority hook chain + stale handle + circuit breaker (`0611`), Lua sandbox hardening (`coroutine` stripped, `__gc` rejected) + instruction budget trap (`0612`), user Lua callbacks (`0613`), and user native C-ABI handshake/init (`0614`).

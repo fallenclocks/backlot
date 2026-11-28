@@ -231,7 +231,7 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 | `E0208` | Error | Invalid IK `weight_curve` point: timestamps must be monotonically non-decreasing within `[0, duration_sec]` and weights within `[0.0, 1.0]`. |
 | `E0209` | Error | Numeric range error: `max_knee_flex_deg` outside `[0, 90]`, `duration_sec <= 0` (or non-finite), or window has `start_sec >= end_sec` / `end_sec > duration_sec`. |
 | `E0210` | Error | Duplicate `scene.id`, duplicate `role.slot` within a scene, or duplicate `node.id` within a scene. |
-| `E0211` | Error | Cross-pack `lint_pack_set` dependency missing/version mismatch or conflicting pack installed. |
+| `E0211` | Error | *(Legacy)* Cross-pack dependency/conflict issues now emit `E0220`–`E0224` via `resolve_pack_load_order` in both `lint_pack_set` and `load_packs_from_dir`. |
 | `E0215` | Error | Duplicate `overrides[i].id` within the same pack. |
 | `E0216` | Error | Invalid `overrides[i].target_scene`; must use `<pack.id>:<scene_id>` format (e.g., `acme.grappling-core:cqc_wall_pin`). |
 | `E0217` | Error | Empty `overrides[i].target_node`. |

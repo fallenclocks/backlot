@@ -135,11 +135,14 @@ impl AnimStreamLedger {
     }
 }
 
+/// Maximum number of retired manifest generations retained before older generations are considered expired.
+pub const MAX_RETIRED_GENERATIONS: usize = 8;
+
 /// Manages generational hot-reload swaps and refcount diffing against `AnimStreamLedger`.
 #[derive(Debug)]
 pub struct ManifestManager {
     current: Arc<ManifestSnapshot>,
-    retired: Vec<Arc<ManifestSnapshot>>,
+    retired: Vec<(Arc<ManifestSnapshot>, u64)>,
     pub ledger: AnimStreamLedger,
 }
 
@@ -165,6 +168,24 @@ impl ManifestManager {
         self.retired.len()
     }
 
+    /// Returns `true` if `generation` is older than the allowed retired-generation window.
+    pub fn is_generation_expired(&self, generation: u64) -> bool {
+        generation
+            < self
+                .current
+                .generation
+                .saturating_sub(MAX_RETIRED_GENERATIONS as u64)
+    }
+
+    /// Returns retired generations currently still tracked that exceed `MAX_RETIRED_GENERATIONS`.
+    pub fn retired_over_limit_generations(&self) -> Vec<u64> {
+        self.retired
+            .iter()
+            .map(|(snap, _)| snap.generation)
+            .filter(|&gen| self.is_generation_expired(gen))
+            .collect()
+    }
+
     /// Atomically swap to a newly linted generation and diff streaming dict refcounts.
     pub fn swap_packs(&mut self, next_packs: &[PackManifest], out_cmds: &mut Vec<SceneCommand>) -> u64 {
         let next_gen = self.current.generation + 1;
@@ -180,14 +201,18 @@ impl ManifestManager {
 
         let prev = std::mem::replace(&mut self.current, next_snap);
         if Arc::strong_count(&prev) > 1 {
-            self.retired.push(prev);
+            self.retired.push((prev, next_gen));
         }
         self.gc_retired();
+        if self.retired.len() > MAX_RETIRED_GENERATIONS {
+            let excess = self.retired.len() - MAX_RETIRED_GENERATIONS;
+            self.retired.drain(0..excess);
+        }
         next_gen
     }
 
     /// Drop retired generations once no active scenes pin them (`Arc::strong_count == 1`).
     pub fn gc_retired(&mut self) {
-        self.retired.retain(|snap| Arc::strong_count(snap) > 1);
+        self.retired.retain(|(snap, _)| Arc::strong_count(snap) > 1);
     }
 }

@@ -745,6 +745,18 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
     })
 }
 
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    out.clear();
+    let n = reader.by_ref().take(max_bytes as u64 + 1).read_line(out)?;
+    Ok(n <= max_bytes)
+}
+
 fn write_http(mut stream: TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -762,8 +774,18 @@ fn handle_connection(stream: TcpStream, pack_path: &Path) {
         Err(_) => return,
     });
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
-        return;
+    match read_bounded_line(&mut reader, &mut request_line, MAX_HTTP_LINE_BYTES) {
+        Ok(true) if !request_line.is_empty() => {}
+        Ok(true) | Err(_) => return,
+        Ok(false) => {
+            write_http(
+                stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                b"request line too large",
+            );
+            return;
+        }
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     let method = parts.first().copied().unwrap_or("");
@@ -779,8 +801,25 @@ fn handle_connection(stream: TcpStream, pack_path: &Path) {
             return;
         }
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-            break;
+        match read_bounded_line(&mut reader, &mut line, MAX_HTTP_LINE_BYTES) {
+            Ok(true) => {
+                if line.is_empty() || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            Ok(false) => {
+                write_http(
+                    stream,
+                    "431 Request Header Fields Too Large",
+                    "text/plain",
+                    b"header line too large",
+                );
+                return;
+            }
+            Err(_) => {
+                write_http(stream, "400 Bad Request", "text/plain", b"malformed headers");
+                return;
+            }
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
@@ -999,5 +1038,34 @@ mod tests {
             sim.frames.iter().any(|f| f.generation == 2),
             "expected hot-reload generation 2 in multi-pack sim"
         );
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_limit_on_terminated_and_unterminated_lines() {
+        let mut cur = std::io::Cursor::new(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice());
+        let mut line = String::new();
+        assert!(read_bounded_line(&mut cur, &mut line, MAX_HTTP_LINE_BYTES).unwrap());
+        assert_eq!(line, "GET / HTTP/1.1\r\n");
+        assert!(read_bounded_line(&mut cur, &mut line, MAX_HTTP_LINE_BYTES).unwrap());
+        assert_eq!(line, "Host: localhost\r\n");
+        assert!(read_bounded_line(&mut cur, &mut line, MAX_HTTP_LINE_BYTES).unwrap());
+        assert_eq!(line, "\r\n");
+
+        // Exact limit including newline succeeds.
+        let exact = format!("{}\n", "a".repeat(15));
+        let mut cur_exact = std::io::Cursor::new(exact.as_bytes());
+        assert!(read_bounded_line(&mut cur_exact, &mut line, 16).unwrap());
+        assert_eq!(line.len(), 16);
+
+        // Terminated line exceeding limit is rejected.
+        let over_term = format!("{}\n", "a".repeat(16));
+        let mut cur_over_term = std::io::Cursor::new(over_term.as_bytes());
+        assert!(!read_bounded_line(&mut cur_over_term, &mut line, 16).unwrap());
+
+        // Giant unterminated line stops at max_bytes + 1 and is rejected.
+        let giant = vec![b'X'; MAX_HTTP_LINE_BYTES * 4];
+        let mut cur_giant = std::io::Cursor::new(giant.as_slice());
+        assert!(!read_bounded_line(&mut cur_giant, &mut line, MAX_HTTP_LINE_BYTES).unwrap());
+        assert!(line.len() <= MAX_HTTP_LINE_BYTES + 1);
     }
 }

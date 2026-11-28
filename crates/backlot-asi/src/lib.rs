@@ -23,8 +23,8 @@ use backlot_bridge::{
     StampedCommand, TickId, WorldSnapshot,
 };
 use backlot_cast::{
-    load_sidecar, save_sidecar_atomic, ActorSim, CastReadView, CustomMeterState, PersistenceError,
-    SidecarEnvelope, SimProposal,
+    load_sidecar_with_backup, save_sidecar_atomic, ActorSim, CastReadView, CustomMeterState,
+    PersistenceError, SidecarEnvelope, SimProposal,
 };
 use backlot_sdk::{
     unpack_opaque_handle, DeferredPluginAction, HookDispatchContext, HookDispatcher, HookEvent,
@@ -261,8 +261,8 @@ struct WorkerControl {
     requested_epoch: u64,
     completed_epoch: u64,
     shutdown: bool,
-    active_actors: Vec<EntityHandle>,
-    active_flag_tag: Option<InternedId>,
+    worker_exited: bool,
+    active_actor_tags: Vec<(EntityHandle, Option<InternedId>)>,
     pending_requests: VecDeque<WorkerRequest>,
 }
 
@@ -275,111 +275,133 @@ struct CastWorkerShared {
     read_view: Mutex<Arc<CastReadView>>,
 }
 
+struct WorkerExitGuard(Arc<CastWorkerShared>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut ctrl = match self.0.control.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        ctrl.worker_exited = true;
+        self.0.done.notify_all();
+    }
+}
+
 fn run_cast_worker(
     shared: Arc<CastWorkerShared>,
     mut reader: SnapshotReader,
     mut cmd_producer: CommandProducer,
 ) {
-    let mut sim = ActorSim::default();
-    let mut worker_cmds = Vec::with_capacity(64);
-    let mut actors_buf = Vec::with_capacity(32);
+    let _exit_guard = WorkerExitGuard(Arc::clone(&shared));
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        let mut sim = ActorSim::default();
+        let mut worker_cmds = Vec::with_capacity(64);
+        let mut actor_tags_buf = Vec::with_capacity(32);
 
-    loop {
-        let (target_epoch, flag_tag, req_opt, should_shutdown) = {
+        loop {
+            let (target_epoch, req_opt, should_shutdown) = {
+                let mut ctrl = match shared.control.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                while !ctrl.shutdown
+                    && ctrl.requested_epoch <= ctrl.completed_epoch
+                    && ctrl.pending_requests.is_empty()
+                {
+                    ctrl = match shared.wake.wait(ctrl) {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                }
+                if ctrl.shutdown && ctrl.pending_requests.is_empty() {
+                    (ctrl.requested_epoch, None, true)
+                } else {
+                    let req = ctrl.pending_requests.pop_front();
+                    actor_tags_buf.clear();
+                    actor_tags_buf.extend_from_slice(&ctrl.active_actor_tags);
+                    (ctrl.requested_epoch, req, false)
+                }
+            };
+
+            if should_shutdown {
+                break;
+            }
+
+            if let Some(req) = req_opt {
+                match req {
+                    WorkerRequest::SaveSidecar {
+                        path,
+                        save_slot_hash,
+                        sim_time_sec,
+                        reply,
+                    } => {
+                        let res =
+                            save_sidecar_atomic(&path, save_slot_hash, sim_time_sec, &sim.registry);
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::LoadSidecar {
+                        path,
+                        current_tick,
+                        reply,
+                    } => {
+                        let res = load_sidecar_with_backup(&path)
+                            .map(|(env, _used_bak)| env)
+                            .inspect(|env| {
+                                sim.load_from_sidecar(env, current_tick);
+                                if let Ok(mut rv) = shared.read_view.lock() {
+                                    *rv = Arc::new(sim.snapshot_read_view());
+                                }
+                            });
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::SetCustomMeter {
+                        actor_seed,
+                        key,
+                        state,
+                        reply,
+                    } => {
+                        let id = sim.set_custom_meter(actor_seed, &key, state);
+                        if let Ok(mut rv) = shared.read_view.lock() {
+                            *rv = Arc::new(sim.snapshot_read_view());
+                        }
+                        let _ = reply.send(id);
+                    }
+                }
+                continue;
+            }
+
+            if reader.refresh() {
+                worker_cmds.clear();
+                let (snap_tick, proposals) = reader.with_snapshot(|snap| {
+                    let props =
+                        sim.tick_1hz_with_actor_tags(snap, &actor_tags_buf, &mut worker_cmds);
+                    (snap.tick, props)
+                });
+
+                for cmd in worker_cmds.drain(..) {
+                    let _ = cmd_producer.push(snap_tick, cmd);
+                }
+                if !proposals.is_empty() {
+                    if let Ok(mut pg) = shared.proposals.lock() {
+                        pg.extend(proposals);
+                    }
+                }
+                if let Ok(mut rv) = shared.read_view.lock() {
+                    *rv = Arc::new(sim.snapshot_read_view());
+                }
+            }
+
             let mut ctrl = match shared.control.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            while !ctrl.shutdown
-                && ctrl.requested_epoch <= ctrl.completed_epoch
-                && ctrl.pending_requests.is_empty()
-            {
-                ctrl = match shared.wake.wait(ctrl) {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-            }
-            if ctrl.shutdown && ctrl.pending_requests.is_empty() {
-                (ctrl.requested_epoch, None, None, true)
-            } else {
-                let req = ctrl.pending_requests.pop_front();
-                actors_buf.clear();
-                actors_buf.extend_from_slice(&ctrl.active_actors);
-                (ctrl.requested_epoch, ctrl.active_flag_tag, req, false)
-            }
-        };
-
-        if should_shutdown {
-            break;
-        }
-
-        if let Some(req) = req_opt {
-            match req {
-                WorkerRequest::SaveSidecar {
-                    path,
-                    save_slot_hash,
-                    sim_time_sec,
-                    reply,
-                } => {
-                    let res = save_sidecar_atomic(&path, save_slot_hash, sim_time_sec, &sim.registry);
-                    let _ = reply.send(res);
-                }
-                WorkerRequest::LoadSidecar {
-                    path,
-                    current_tick,
-                    reply,
-                } => {
-                    let res = load_sidecar(&path).inspect(|env| {
-                        sim.load_from_sidecar(env, current_tick);
-                        if let Ok(mut rv) = shared.read_view.lock() {
-                            *rv = Arc::new(sim.snapshot_read_view());
-                        }
-                    });
-                    let _ = reply.send(res);
-                }
-                WorkerRequest::SetCustomMeter {
-                    actor_seed,
-                    key,
-                    state,
-                    reply,
-                } => {
-                    let id = sim.set_custom_meter(actor_seed, &key, state);
-                    if let Ok(mut rv) = shared.read_view.lock() {
-                        *rv = Arc::new(sim.snapshot_read_view());
-                    }
-                    let _ = reply.send(id);
-                }
-            }
-            continue;
-        }
-
-        if reader.refresh() {
-            worker_cmds.clear();
-            let (snap_tick, proposals) = reader.with_snapshot(|snap| {
-                let props = sim.tick_1hz(snap, &actors_buf, flag_tag, &mut worker_cmds);
-                (snap.tick, props)
-            });
-
-            for cmd in worker_cmds.drain(..) {
-                let _ = cmd_producer.push(snap_tick, cmd);
-            }
-            if !proposals.is_empty() {
-                if let Ok(mut pg) = shared.proposals.lock() {
-                    pg.extend(proposals);
-                }
-            }
-            if let Ok(mut rv) = shared.read_view.lock() {
-                *rv = Arc::new(sim.snapshot_read_view());
-            }
-        }
-
-        if let Ok(mut ctrl) = shared.control.lock() {
             if target_epoch > ctrl.completed_epoch {
                 ctrl.completed_epoch = target_epoch;
             }
             shared.done.notify_all();
         }
-    }
+    }));
 }
 
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
@@ -410,11 +432,16 @@ pub struct RuntimeHost<B: GameBridge> {
     crash_log_path: Option<std::path::PathBuf>,
     worker_shared: Arc<CastWorkerShared>,
     worker_handle: Option<JoinHandle<()>>,
+    loaded_plugins: Vec<LoadedPluginSet>,
 }
 
 impl<B: GameBridge> Drop for RuntimeHost<B> {
     fn drop(&mut self) {
-        if let Ok(mut ctrl) = self.worker_shared.control.lock() {
+        {
+            let mut ctrl = match self.worker_shared.control.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
             ctrl.shutdown = true;
             self.worker_shared.wake.notify_all();
         }
@@ -437,8 +464,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 requested_epoch: 0,
                 completed_epoch: 0,
                 shutdown: false,
-                active_actors: Vec::with_capacity(32),
-                active_flag_tag: None,
+                worker_exited: false,
+                active_actor_tags: Vec::with_capacity(32),
                 pending_requests: VecDeque::new(),
             }),
             wake: Condvar::new(),
@@ -476,6 +503,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             crash_log_path: None,
             worker_shared,
             worker_handle: Some(worker_handle),
+            loaded_plugins: Vec::new(),
         }
     }
 
@@ -490,7 +518,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        while ctrl.completed_epoch < ctrl.requested_epoch {
+        while !ctrl.worker_exited && ctrl.completed_epoch < ctrl.requested_epoch {
             ctrl = match self.worker_shared.done.wait(ctrl) {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -586,28 +614,8 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Atomically persist `self.crash_ring.to_json_pretty()` via a `.tmp` sibling, sync, and rename.
     pub fn flush_crash_ring_to_file(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
         let json = self.crash_ring.to_json_pretty();
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("crash_ring.json");
-        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-        let res = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, path)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
+        backlot_bridge::write_file_atomic(path, json.as_bytes())
     }
 
     fn flush_pending_and_scratch_commands(&mut self, tick: TickId) {
@@ -629,13 +637,39 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.stamped_scratch.clear();
     }
 
-    /// Load `.lua` and native C-ABI plugins from `dir`, wiring hooks and merging declarative UI entries.
-    pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<LoadedPluginSet> {
+    /// Load `.lua` and native C-ABI plugins from `dir`, wiring hooks, retaining loaded
+    /// native libraries and Lua sandboxes for the lifetime of the host, and merging
+    /// declarative UI entries.
+    pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<&LoadedPluginSet> {
         let set = backlot_sdk::load_plugins_from_dir(dir, &mut self.hooks)?;
         self.ui_registry.merge_from(set.ui.clone());
+        self.loaded_plugins.push(set);
         self.crash_ring
             .push(self.last_tick, "plugins_loaded", "backlot-sdk");
-        Ok(set)
+        Ok(self
+            .loaded_plugins
+            .last()
+            .expect("loaded_plugins cannot be empty after push"))
+    }
+
+    /// Drain dynamic UI updates produced by retained Lua plugins into `self.ui_registry`.
+    pub fn drain_plugin_ui(&mut self) {
+        for set in &self.loaded_plugins {
+            set.drain_lua_ui_into(&mut self.ui_registry);
+        }
+    }
+
+    fn discard_stale_cast_outputs(&mut self) {
+        self.stamped_scratch.clear();
+        self.cast_cmd_consumer
+            .drain_into(&mut self.stamped_scratch);
+        self.stamped_scratch.clear();
+        self.proposals_scratch.clear();
+        let mut props = match self.worker_shared.proposals.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        props.clear();
     }
 
     /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
@@ -673,10 +707,12 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .abort_scene(&mut self.manifests, sid, &mut self.cmd_scratch)
             {
                 torn_down += 1;
-                self.dispatch_scene_end(sid, tick);
+                self.dispatch_scene_end_into(sid, tick, true);
             }
         }
         self.flush_pending_and_scratch_commands(tick);
+        self.flush_cast_worker();
+        self.discard_stale_cast_outputs();
         if torn_down > 0 {
             self.crash_ring
                 .push(tick, "save_load_teardown", "backlot-asi");
@@ -693,6 +729,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) -> Result<SidecarEnvelope, PersistenceError> {
         self.prepare_for_save_or_load(tick);
         let env = self.load_cast_sidecar(sidecar_path)?;
+        self.discard_stale_cast_outputs();
         if let Some(np) = nudge_path {
             match self.load_nudges(np) {
                 Ok(()) => {}
@@ -720,15 +757,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             anchor_id,
             &mut self.pending_init_cmds,
         )?;
-        let ev = HookEvent {
-            kind: HookKind::OnSceneStart,
-            _pad: 0,
-            tick: self.last_tick,
-            scene_handle: sid,
-            actor_handle: 0,
-            param_hash: scene_hash,
-        };
-        let _ = self.dispatch_hook(&ev);
+        let ev = HookEvent::new(HookKind::OnSceneStart, self.last_tick, sid, 0, scene_hash);
+        let _ = self.dispatch_hook_into(&ev, false);
         if self.runner.scene_phase(sid).is_some() {
             Some(sid)
         } else {
@@ -743,50 +773,64 @@ impl<B: GameBridge> RuntimeHost<B> {
             &mut self.pending_init_cmds,
         );
         if removed {
-            self.dispatch_scene_end(instance_id, self.last_tick);
+            self.dispatch_scene_end_into(instance_id, self.last_tick, false);
         }
         removed
     }
 
     pub fn dispatch_hook(&mut self, event: &HookEvent) -> Result<HookResult, SdkStatus> {
+        self.dispatch_hook_into(event, false)
+    }
+
+    fn dispatch_hook_into(
+        &mut self,
+        event: &HookEvent,
+        in_tick: bool,
+    ) -> Result<HookResult, SdkStatus> {
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
         let mut hctx = HookDispatchContext::new(self.active_scene_ids_scratch.clone());
         let res = self.hooks.dispatch(event, &mut hctx);
         let actions = hctx.drain_actions();
-        self.apply_deferred_actions(actions, event.tick);
+        self.apply_deferred_actions_into(actions, event.tick, in_tick);
+        self.drain_plugin_ui();
         res
     }
 
-    fn dispatch_scene_end(&mut self, scene_id: SceneInstanceId, tick: TickId) {
+    fn dispatch_scene_end_into(
+        &mut self,
+        scene_id: SceneInstanceId,
+        tick: TickId,
+        in_tick: bool,
+    ) {
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
         let mut hctx = HookDispatchContext::new(self.active_scene_ids_scratch.clone());
-        let ev = HookEvent {
-            kind: HookKind::OnSceneEnd,
-            _pad: 0,
-            tick,
-            scene_handle: scene_id,
-            actor_handle: 0,
-            param_hash: 0,
-        };
+        let ev = HookEvent::new(HookKind::OnSceneEnd, tick, scene_id, 0, 0);
         let _ = self.hooks.dispatch(&ev, &mut hctx);
         let actions = hctx.drain_actions();
-        self.apply_deferred_actions(actions, tick);
+        self.apply_deferred_actions_into(actions, tick, in_tick);
+        self.drain_plugin_ui();
     }
 
-    fn apply_deferred_actions(&mut self, actions: Vec<DeferredPluginAction>, tick: TickId) {
+    fn apply_deferred_actions_into(
+        &mut self,
+        actions: Vec<DeferredPluginAction>,
+        tick: TickId,
+        in_tick: bool,
+    ) {
         for action in actions {
             match action {
                 DeferredPluginAction::AbortScene { scene_id } => {
-                    if self.runner.abort_scene(
-                        &mut self.manifests,
-                        scene_id,
-                        &mut self.cmd_scratch,
-                    ) {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    if self.runner.abort_scene(&mut self.manifests, scene_id, out_cmds) {
                         self.crash_ring
                             .push(tick, "plugin_abort_scene", "backlot-sdk");
-                        self.dispatch_scene_end(scene_id, tick);
+                        self.dispatch_scene_end_into(scene_id, tick, in_tick);
                     }
                 }
                 DeferredPluginAction::TriggerScene {
@@ -797,12 +841,17 @@ impl<B: GameBridge> RuntimeHost<B> {
                     let actor = EntityHandle::new(raw, gen);
                     let mut bindings = BTreeMap::new();
                     bindings.insert("initiator".to_string(), actor);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
                     let _ = self.runner.start_scene(
                         &mut self.manifests,
                         scene_hash,
                         bindings,
                         None,
-                        &mut self.cmd_scratch,
+                        out_cmds,
                     );
                 }
             }
@@ -816,9 +865,6 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.last_tick = tick;
             self.cmd_scratch.clear();
             self.stamped_scratch.clear();
-            if !self.pending_init_cmds.is_empty() {
-                self.cmd_scratch.append(&mut self.pending_init_cmds);
-            }
 
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
             self.crash_ring.push(tick, "tick_start", "backlot-asi");
@@ -849,7 +895,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         ) {
                             self.crash_ring
                                 .push(tick, "cast_emergency_abort", "backlot-cast");
-                            self.dispatch_scene_end(sid, tick);
+                            self.dispatch_scene_end_into(sid, tick, true);
                         }
                     }
                 }
@@ -871,27 +917,19 @@ impl<B: GameBridge> RuntimeHost<B> {
                     dst.clone_from(src);
                 });
 
-                let flag_tag = self.runner.active_flag_tag();
                 {
                     let mut ctrl = match self.worker_shared.control.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
-                    self.runner.active_scene_actors(&mut ctrl.active_actors);
-                    ctrl.active_flag_tag = flag_tag;
+                    self.runner
+                        .active_scene_actor_tags(&mut ctrl.active_actor_tags);
                     ctrl.requested_epoch += 1;
                     self.worker_shared.wake.notify_all();
                 }
 
-                let ev = HookEvent {
-                    kind: HookKind::OnTick1Hz,
-                    _pad: 0,
-                    tick,
-                    scene_handle: 0,
-                    actor_handle: 0,
-                    param_hash: 0,
-                };
-                let _ = self.dispatch_hook(&ev);
+                let ev = HookEvent::new(HookKind::OnTick1Hz, tick, 0, 0, 0);
+                let _ = self.dispatch_hook_into(&ev, true);
             }
 
             // Advance synchronous Stage 2 scenes and emit OnSceneEnd for any completed/aborted scenes.
@@ -909,10 +947,16 @@ impl<B: GameBridge> RuntimeHost<B> {
             for i in 0..self.active_scene_ids_scratch.len() {
                 let sid = self.active_scene_ids_scratch[i];
                 if !self.post_tick_scene_ids_scratch.contains(&sid) {
-                    self.dispatch_scene_end(sid, tick);
+                    self.dispatch_scene_end_into(sid, tick, true);
                 }
             }
 
+            for command in self.pending_init_cmds.drain(..) {
+                self.stamped_scratch.push(StampedCommand {
+                    issued_tick: tick,
+                    command,
+                });
+            }
             for command in self.cmd_scratch.drain(..) {
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
@@ -1105,18 +1149,22 @@ mod tests {
             .unwrap();
         assert!(host.guarded_tick(1));
         assert_eq!(host.runner.active_count(), 1);
+        assert_eq!(host.bridge.unclosed_appearance_snapshots(), 2);
+        assert_eq!(host.bridge.ai_locked_count(), 2);
 
-        let ev = HookEvent {
-            kind: HookKind::OnInputOverride,
-            _pad: 0,
-            tick: 2,
-            scene_handle: sid,
-            actor_handle: pack_opaque_handle(a.raw, a.gen),
-            param_hash: 0,
-        };
+        let ev = HookEvent::new(
+            HookKind::OnInputOverride,
+            2,
+            sid,
+            pack_opaque_handle(a.raw, a.gen),
+            0,
+        );
         assert_eq!(host.dispatch_hook(&ev), Ok(HookResult::Handled));
         assert_eq!(host.runner.active_count(), 0);
         assert_eq!(*end_calls.lock().unwrap(), vec![sid]);
+        assert!(host.guarded_tick(3));
+        assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
+        assert_eq!(host.bridge.ai_locked_count(), 0);
     }
 
     #[test]
@@ -1236,14 +1284,22 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let path = dir.join(format!("backlot_asi_crash_ring_{pid}.json"));
-        let tmp_sibling = dir.join(format!("backlot_asi_crash_ring_{pid}.json.{pid}.tmp"));
+        let file_name = format!("backlot_asi_crash_ring_{pid}.json");
+        let path = dir.join(&file_name);
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&tmp_sibling);
 
         host.flush_crash_ring_to_file(&path).unwrap();
         assert!(path.exists());
-        assert!(!tmp_sibling.exists());
+        let tmp_prefix = format!("{file_name}.{pid}.");
+        let leftover_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&tmp_prefix) && n.ends_with(".tmp"))
+            });
+        assert!(!leftover_tmp, "temporary sibling file should not remain");
 
         let raw = std::fs::read_to_string(&path).unwrap();
         let decoded: Vec<DecodedBreadcrumb> = serde_json::from_str(&raw).unwrap();
@@ -1292,12 +1348,16 @@ mod tests {
             )
             .unwrap();
 
+        let mut playing_tick = 0;
         for tick in 1..=10 {
             assert!(host.guarded_tick(tick));
             if matches!(host.runner.scene_phase(sid), Some(ScenePhase::Playing)) {
+                playing_tick = tick;
                 break;
             }
         }
+        assert!(playing_tick > 0);
+        assert!(host.guarded_tick(playing_tick + 1));
         assert!(matches!(host.runner.scene_phase(sid), Some(ScenePhase::Playing)));
         assert_eq!(host.bridge.active_outfit_count(), 2);
         assert_eq!(host.bridge.active_camera_count(), 1);
@@ -1637,15 +1697,277 @@ mod tests {
         assert_eq!(prompts[0].input_hint, "E");
         assert_eq!(prompts[0].priority, 25);
 
-        let ev = HookEvent {
-            kind: HookKind::OnInputOverride,
-            _pad: 0,
-            tick: 7,
-            scene_handle: 1,
-            actor_handle: pack_opaque_handle(1, 1),
-            param_hash: 0,
-        };
+        let ev = HookEvent::new(
+            HookKind::OnInputOverride,
+            7,
+            1,
+            pack_opaque_handle(1, 1),
+            0,
+        );
         assert_eq!(host.dispatch_hook(&ev), Ok(HookResult::Handled));
         assert!(host.crash_ring.to_json_pretty().contains("plugins_loaded"));
+    }
+
+    #[test]
+    fn guarded_tick_panic_preserves_pending_init_cmds() {
+        #[derive(Debug, Default)]
+        struct PanickingCaptureBridge;
+
+        impl GameBridge for PanickingCaptureBridge {
+            fn capabilities(&self) -> BridgeCapabilities {
+                BridgeCapabilities {
+                    supports_additive_bone_masks: false,
+                    supports_two_bone_ik: false,
+                    supports_continuous_euphoria: false,
+                    supports_scaleform_hud: false,
+                }
+            }
+
+            fn capture_snapshot(&mut self, _tick: TickId, _out: &mut WorldSnapshot) {
+                panic!("simulated capture_snapshot panic");
+            }
+
+            fn execute_commands(&mut self, _tick: TickId, _cmds: &[StampedCommand]) -> u32 {
+                0
+            }
+
+            fn anim_dict_status(&self, _dict: AnimDictHash) -> AnimDictStatus {
+                AnimDictStatus::Unloaded
+            }
+
+            fn raycast_surface(
+                &self,
+                _origin: [f32; 3],
+                _dir: [f32; 3],
+                _max_dist: f32,
+                _ignore: &[EntityHandle],
+            ) -> Option<SurfaceHit> {
+                None
+            }
+        }
+
+        let pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let mut host = RuntimeHost::new(PanickingCaptureBridge, &[pack]);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), EntityHandle::new(1, 1));
+        roles.insert("target".into(), EntityHandle::new(2, 1));
+        let sid = host
+            .start_scene(
+                hash_canonical_str("acme.grappling-core:cqc_wall_pin"),
+                roles,
+                None,
+            )
+            .unwrap();
+        assert_eq!(host.runner.active_count(), 1);
+        let pending_before = host.pending_init_cmds.len();
+        assert!(
+            pending_before > 0,
+            "start_scene should queue init commands into pending_init_cmds"
+        );
+
+        assert!(!host.guarded_tick(1));
+        assert_eq!(
+            host.pending_init_cmds.len(),
+            pending_before,
+            "panicking tick must preserve pending_init_cmds intact"
+        );
+        assert!(host.runner.scene_phase(sid).is_some());
+    }
+
+    #[test]
+    fn runtime_host_drains_dynamic_lua_on_tick_1hz_ui_updates() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "backlot_asi_lua_ui_drain_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        std::fs::write(
+            root.join("dynamic_meter.lua"),
+            r#"
+            host.set_hud_meter("meter.energy", "needs:energy", "Energy", 0.25, true)
+            function on_tick_1hz(ev)
+                host.set_hud_meter("meter.energy", "needs:energy", "Energy", 0.80, true)
+                return "pass_through"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        {
+            let set = host.load_plugins_from_dir(&root).unwrap();
+            assert_eq!(set.loaded.len(), 1);
+            assert!(set.failures.is_empty());
+        }
+
+        let initial_meters = host.ui_registry.hud_meters();
+        assert_eq!(initial_meters.len(), 1);
+        assert!((initial_meters[0].value_norm - 0.25).abs() < 1e-5);
+
+        // Tick 1 triggers the 1Hz hook and automatically drains dynamic Lua UI updates.
+        assert!(host.guarded_tick(1));
+        let updated_meters = host.ui_registry.hud_meters();
+        assert_eq!(updated_meters.len(), 1);
+        assert!((updated_meters[0].value_norm - 0.80).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recover_after_load_falls_back_to_bak_and_clears_stale_cast_outputs() {
+        let mut b1 = MockBridge::default();
+        b1.spawn_actor(
+            707,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut host1 = RuntimeHost::new(b1, &[]);
+        let meter_id = host1.set_cast_custom_meter(
+            707,
+            "needs:stamina_reserve",
+            CustomMeterState {
+                value: 0.55,
+                decay_per_sec: 0.0,
+                min: 0.0,
+                max: 1.0,
+            },
+        );
+        assert!(host1.guarded_tick(1));
+        host1.flush_cast_worker();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let sidecar_path = dir.join(format!("backlot_asi_bak_recover_{pid}.simstate"));
+        let bak_path = dir.join(format!("backlot_asi_bak_recover_{pid}.simstate.bak"));
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(&bak_path);
+
+        // First save writes primary with 0x1111; second save rotates 0x1111 into `.bak`.
+        host1.save_cast_sidecar(&sidecar_path, 0x1111).unwrap();
+        host1.set_cast_custom_meter(
+            707,
+            "needs:stamina_reserve",
+            CustomMeterState {
+                value: 0.90,
+                decay_per_sec: 0.0,
+                min: 0.0,
+                max: 1.0,
+            },
+        );
+        host1.save_cast_sidecar(&sidecar_path, 0x2222).unwrap();
+        assert!(bak_path.exists());
+
+        // Corrupt the primary sidecar so recovery must fall back to `.bak`.
+        std::fs::write(&sidecar_path, b"corrupted-primary-sidecar").unwrap();
+
+        let pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let mut b2 = MockBridge::default();
+        let initiator = b2.spawn_actor(
+            707,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let target = b2.spawn_actor(
+            808,
+            TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let bystander = b2.spawn_actor(
+            909,
+            TransformPod {
+                position: [4.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut host2 = RuntimeHost::new(b2, &[pack]);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), initiator);
+        roles.insert("target".into(), target);
+        let sid = host2
+            .start_scene(
+                hash_canonical_str("acme.grappling-core:cqc_wall_pin"),
+                roles,
+                None,
+            )
+            .unwrap();
+        assert!(host2.guarded_tick(1));
+        host2.flush_cast_worker();
+        assert!(host2.guarded_tick(2));
+
+        // Queue a witness event and run a 1Hz worker sweep WITHOUT running the next main tick,
+        // leaving a real `TriggerNativeWitnessAlert` queued in `cast_cmd_consumer`.
+        host2.bridge.push_witness_event(WitnessEvent {
+            witness: bystander,
+            subject: target,
+            distance_m: 5.0,
+            line_of_sight: true,
+        });
+        assert!(host2.guarded_tick(61));
+        host2.flush_cast_worker();
+
+        // Also inject a stale emergency-abort proposal into `worker_shared.proposals`.
+        host2
+            .worker_shared
+            .proposals
+            .lock()
+            .unwrap()
+            .push(SimProposal::EmergencyAbortActor {
+                actor: initiator,
+                reason: "combat_or_ragdoll".into(),
+            });
+
+        // Recover after load: must fall back to `.bak` (0x1111) and discard stale outputs.
+        let env = host2.recover_after_load(70, &sidecar_path, None).unwrap();
+        assert_eq!(env.save_slot_hash, 0x1111);
+        assert_eq!(host2.runner.active_count(), 0);
+        assert!(host2.runner.scene_phase(sid).is_none());
+        assert!(host2.worker_shared.proposals.lock().unwrap().is_empty());
+
+        // Enable trace recording AFTER recovery and tick; no pre-load witness alert may leak.
+        host2.bridge.enable_trace_recording();
+        assert!(host2.guarded_tick(71));
+        host2.flush_cast_worker();
+        assert!(host2.guarded_tick(72));
+        let trace = host2.bridge.trace_recorder().unwrap();
+        assert!(
+            !trace.frames().iter().any(|f| {
+                f.commands
+                    .iter()
+                    .any(|sc| matches!(sc.command, SceneCommand::TriggerNativeWitnessAlert { .. }))
+            }),
+            "pre-load witness commands must not leak past recover_after_load"
+        );
+        assert!(
+            (host2
+                .cached_cast_view
+                .custom_meter(initiator, meter_id)
+                .unwrap()
+                - 0.55)
+                .abs()
+                < 1e-5
+        );
+
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(&bak_path);
     }
 }

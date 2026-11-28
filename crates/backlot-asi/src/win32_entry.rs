@@ -8,6 +8,11 @@ use core::{
 #[link(name = "kernel32")]
 extern "system" {
     fn DisableThreadLibraryCalls(hinst_dll: *mut c_void) -> i32;
+    fn GetModuleHandleExW(
+        dw_flags: u32,
+        lp_module_name: *const c_void,
+        ph_module: *mut *mut c_void,
+    ) -> i32;
     fn CreateThread(
         lp_thread_attributes: *mut c_void,
         dw_stack_size: usize,
@@ -21,6 +26,8 @@ extern "system" {
 
 const DLL_PROCESS_DETACH: u32 = 0;
 const DLL_PROCESS_ATTACH: u32 = 1;
+const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 
 static ATTACH_ONCE: AtomicBool = AtomicBool::new(false);
 
@@ -35,7 +42,7 @@ static ATTACH_ONCE: AtomicBool = AtomicBool::new(false);
 pub unsafe extern "system" fn DllMain(
     hinst_dll: *mut c_void,
     fdw_reason: u32,
-    _lpv_reserved: *mut c_void,
+    lpv_reserved: *mut c_void,
 ) -> i32 {
     match fdw_reason {
         DLL_PROCESS_ATTACH => {
@@ -44,22 +51,35 @@ pub unsafe extern "system" fn DllMain(
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                crate::LIFECYCLE.reset_shutdown_flag();
-                let handle = CreateThread(
-                    core::ptr::null_mut(),
-                    0,
-                    backlot_bootstrap_thread,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                );
-                if !handle.is_null() {
-                    let _ = CloseHandle(handle);
+                let mut pinned: *mut c_void = core::ptr::null_mut();
+                let pinned_ok = GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    DllMain as *const c_void,
+                    &mut pinned,
+                ) != 0;
+                if pinned_ok {
+                    crate::LIFECYCLE.reset_shutdown_flag();
+                    let handle = CreateThread(
+                        core::ptr::null_mut(),
+                        0,
+                        backlot_bootstrap_thread,
+                        core::ptr::null_mut(),
+                        0,
+                        core::ptr::null_mut(),
+                    );
+                    if !handle.is_null() {
+                        let _ = CloseHandle(handle);
+                    }
                 }
             }
             1
         }
         DLL_PROCESS_DETACH => {
+            // `lpv_reserved.is_null()` means dynamic unload (`FreeLibrary`), whereas non-null
+            // means process exit. Because the module was pinned with `GET_MODULE_HANDLE_EX_FLAG_PIN`,
+            // dynamic `FreeLibrary` cannot unmap pages beneath `backlot_bootstrap_thread`;
+            // signal shutdown cleanly without waiting under the loader lock.
+            let _dynamic_unload = lpv_reserved.is_null();
             crate::LIFECYCLE.request_detach();
             1
         }

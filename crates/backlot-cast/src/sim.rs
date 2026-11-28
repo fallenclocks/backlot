@@ -88,11 +88,10 @@ impl ActorSim {
         canonical_key: &str,
         state: CustomMeterState,
     ) -> InternedId {
-        let id = self.registry.register_key(canonical_key);
         let prof = self.registry.get_or_create_mut(actor_seed, self.last_tick);
         prof.custom_meters
             .insert(canonical_key.to_string(), sanitize_meter_state(state));
-        id
+        self.registry.register_key(canonical_key)
     }
 
     pub fn load_from_sidecar(
@@ -100,7 +99,12 @@ impl ActorSim {
         env: &crate::persistence::SidecarEnvelope,
         current_tick: TickId,
     ) {
-        self.registry = ProfileRegistry::new(env.payload.profiles.len().max(1024));
+        self.registry = ProfileRegistry::new(
+            env.payload
+                .profiles
+                .len()
+                .clamp(1024, crate::persistence::MAX_SIDECAR_PROFILES),
+        );
         for profile in &env.payload.profiles {
             self.registry.insert_loaded(profile.clone(), current_tick);
         }
@@ -110,6 +114,7 @@ impl ActorSim {
         } else {
             None
         };
+        self.handle_to_seed.clear();
         self.witness_cooldowns.clear();
     }
 
@@ -128,11 +133,10 @@ impl ActorSim {
         canonical_tag: &str,
         expires_at_sim_sec: Option<f64>,
     ) -> InternedId {
-        let id = self.registry.register_key(canonical_tag);
         let prof = self.registry.get_or_create_mut(actor_seed, self.last_tick);
         prof.status_tags
             .insert(canonical_tag.to_string(), expires_at_sim_sec);
-        id
+        self.registry.register_key(canonical_tag)
     }
 
     pub fn record_outcome(
@@ -176,6 +180,21 @@ impl ActorSim {
         active_scene_flag_tag: Option<InternedId>,
         out_cmds: &mut Vec<SceneCommand>,
     ) -> Vec<SimProposal> {
+        let actor_tags: Vec<(EntityHandle, Option<InternedId>)> = active_scene_actors
+            .iter()
+            .map(|&actor| (actor, active_scene_flag_tag))
+            .collect();
+        self.tick_1hz_with_actor_tags(world, &actor_tags, out_cmds)
+    }
+
+    /// Run a 1Hz ambient simulation sweep where each active scene participant carries
+    /// its own scene visibility flag tag, preventing cross-scene witness tag bleed.
+    pub fn tick_1hz_with_actor_tags(
+        &mut self,
+        world: &WorldSnapshot,
+        active_actor_tags: &[(EntityHandle, Option<InternedId>)],
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> Vec<SimProposal> {
         let now_sec = if world.sim_time_sec.is_finite() {
             world.sim_time_sec
         } else {
@@ -212,7 +231,7 @@ impl ActorSim {
                 .retain(|_, exp| exp.is_none_or(|t| now_sec < t));
 
             // Emergency interrupt check for any actor currently participating in a scene.
-            if active_scene_actors.contains(&actor.handle) {
+            if active_actor_tags.iter().any(|(h, _)| *h == actor.handle) {
                 let reason = if actor.flags.contains(ActorStateFlags::DEAD)
                     || (actor.health_norm.is_finite() && actor.health_norm <= 0.0)
                 {
@@ -236,7 +255,7 @@ impl ActorSim {
         }
 
         // Also report emergency aborts for active scene actors missing/despawned from world.actors.
-        for &scene_actor in active_scene_actors {
+        for &(scene_actor, _) in active_actor_tags {
             if !self.handle_to_seed.contains_key(&scene_actor) {
                 proposals.push(SimProposal::EmergencyAbortActor {
                     actor: scene_actor,
@@ -247,18 +266,29 @@ impl ActorSim {
 
         // Prune expired witness cooldowns and emit filtered native-first witness alerts.
         self.witness_cooldowns.retain(|_, until| now_sec < *until);
-        if let Some(tag) = active_scene_flag_tag {
-            for w in &world.witnesses {
-                if !w.line_of_sight || !w.distance_m.is_finite() || w.distance_m < 0.0 || w.distance_m > 30.0 {
-                    continue;
-                }
-                if !active_scene_actors.contains(&w.subject)
-                    || w.witness == w.subject
-                    || active_scene_actors.contains(&w.witness)
-                {
-                    continue;
-                }
-                let witness_invalid = world.actors.iter().find(|a| a.handle == w.witness).is_some_and(|a| {
+        for w in &world.witnesses {
+            if !w.line_of_sight
+                || !w.distance_m.is_finite()
+                || w.distance_m < 0.0
+                || w.distance_m > 30.0
+            {
+                continue;
+            }
+            if w.witness == w.subject || active_actor_tags.iter().any(|(h, _)| *h == w.witness) {
+                continue;
+            }
+            let Some(tag) = active_actor_tags
+                .iter()
+                .find(|(h, _)| *h == w.subject)
+                .and_then(|(_, tag)| *tag)
+            else {
+                continue;
+            };
+            let witness_invalid = world
+                .actors
+                .iter()
+                .find(|a| a.handle == w.witness)
+                .is_none_or(|a| {
                     a.flags.intersects(
                         ActorStateFlags::DEAD
                             | ActorStateFlags::DOWNED
@@ -266,26 +296,30 @@ impl ActorSim {
                             | ActorStateFlags::IS_PLAYER,
                     )
                 });
-                if witness_invalid {
-                    continue;
-                }
-                let cd_key = (w.witness, w.subject, tag);
-                if self.witness_cooldowns.get(&cd_key).is_some_and(|&until| now_sec < until) {
-                    continue;
-                }
-                self.witness_cooldowns.insert(cd_key, now_sec + WITNESS_COOLDOWN_SEC);
-
-                out_cmds.push(SceneCommand::TriggerNativeWitnessAlert {
-                    witness: w.witness,
-                    subject: w.subject,
-                    tag,
-                });
-                proposals.push(SimProposal::WitnessReported {
-                    witness: w.witness,
-                    subject: w.subject,
-                    tag,
-                });
+            if witness_invalid {
+                continue;
             }
+            let cd_key = (w.witness, w.subject, tag);
+            if self
+                .witness_cooldowns
+                .get(&cd_key)
+                .is_some_and(|&until| now_sec < until)
+            {
+                continue;
+            }
+            self.witness_cooldowns
+                .insert(cd_key, now_sec + WITNESS_COOLDOWN_SEC);
+
+            out_cmds.push(SceneCommand::TriggerNativeWitnessAlert {
+                witness: w.witness,
+                subject: w.subject,
+                tag,
+            });
+            proposals.push(SimProposal::WitnessReported {
+                witness: w.witness,
+                subject: w.subject,
+                tag,
+            });
         }
 
         proposals

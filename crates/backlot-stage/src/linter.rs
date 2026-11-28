@@ -35,6 +35,14 @@ fn is_valid_pack_id(id: &str) -> bool {
 
 /// Lint a single pack manifest for structural, SemVer, graph, IK, and Blender invariants.
 pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
+    lint_manifest_with_bone_masks(manifest, &BTreeSet::new())
+}
+
+/// Lint a pack manifest while also permitting `bone_masks` declared by already-loaded dependency packs.
+pub fn lint_manifest_with_bone_masks(
+    manifest: &PackManifest,
+    external_masks: &BTreeSet<String>,
+) -> Vec<LintIssue> {
     let mut issues = Vec::new();
 
     if !is_valid_pack_id(&manifest.pack.id) {
@@ -116,6 +124,58 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
             });
         }
 
+        if !scene.approach.timeout_sec.is_finite() || scene.approach.timeout_sec <= 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("scenes[{s_idx}].approach.timeout_sec"),
+                message: format!(
+                    "approach.timeout_sec {} must be finite and > 0",
+                    scene.approach.timeout_sec
+                ),
+                hint: None,
+            });
+        }
+        if !scene.approach.max_slope_deg.is_finite()
+            || !(0.0..=45.0).contains(&scene.approach.max_slope_deg)
+        {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("scenes[{s_idx}].approach.max_slope_deg"),
+                message: format!(
+                    "approach.max_slope_deg {} out of [0, 45]",
+                    scene.approach.max_slope_deg
+                ),
+                hint: None,
+            });
+        }
+        if let Some(cap_r) = scene.approach.capture_radius_m {
+            if !cap_r.is_finite() || !(0.25..=3.0).contains(&cap_r) {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("scenes[{s_idx}].approach.capture_radius_m"),
+                    message: format!("approach.capture_radius_m {cap_r} out of [0.25, 3.0]"),
+                    hint: None,
+                });
+            }
+        }
+        if !scene.approach.clearance_radius_m.is_finite()
+            || !(0.25..=3.0).contains(&scene.approach.clearance_radius_m)
+        {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("scenes[{s_idx}].approach.clearance_radius_m"),
+                message: format!(
+                    "approach.clearance_radius_m {} out of [0.25, 3.0]",
+                    scene.approach.clearance_radius_m
+                ),
+                hint: None,
+            });
+        }
+
         let mut roles = BTreeSet::new();
         for (r_idx, role) in scene.roles.iter().enumerate() {
             if !roles.insert(role.slot.as_str()) {
@@ -127,7 +187,9 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                     hint: None,
                 });
             }
-            if !(0.0..=90.0).contains(&role.max_knee_flex_deg) {
+            if !role.max_knee_flex_deg.is_finite()
+                || !(0.0..=90.0).contains(&role.max_knee_flex_deg)
+            {
                 issues.push(LintIssue {
                     code: "E0209",
                     severity: LintSeverity::Error,
@@ -160,6 +222,27 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                 });
             }
 
+            for (e_role, &stiffness) in &node.euphoria_stiffness {
+                if !roles.contains(e_role.as_str()) {
+                    issues.push(LintIssue {
+                        code: "E0205",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].euphoria_stiffness.{e_role}"),
+                        message: format!("euphoria_stiffness references unknown role `{e_role}`"),
+                        hint: Some("Declare the role under `[[scenes.roles]]`.".into()),
+                    });
+                }
+                if !stiffness.is_finite() || !(0.0..=1.0).contains(&stiffness) {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].euphoria_stiffness.{e_role}"),
+                        message: format!("euphoria_stiffness {stiffness} out of [0.0, 1.0]"),
+                        hint: None,
+                    });
+                }
+            }
+
             for (c_idx, clip) in node.clips.iter().enumerate() {
                 if !roles.contains(clip.role.as_str()) {
                     issues.push(LintIssue {
@@ -170,13 +253,52 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                         hint: Some("Declare the role under `[[scenes.roles]]`.".into()),
                     });
                 }
-                if !manifest.bone_masks.contains_key(&clip.bone_mask) {
+                if !manifest.bone_masks.contains_key(&clip.bone_mask)
+                    && !external_masks.contains(&clip.bone_mask)
+                {
                     issues.push(LintIssue {
                         code: "E0206",
                         severity: LintSeverity::Error,
                         field: format!("scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}].bone_mask"),
                         message: format!("clip references unknown bone_mask `{}`", clip.bone_mask),
                         hint: Some("Define `[bone_masks.<name>]` in manifest.toml.".into()),
+                    });
+                }
+                if !clip.rate.is_finite() || clip.rate <= 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}].rate"),
+                        message: format!("clip rate {} must be finite and > 0", clip.rate),
+                        hint: None,
+                    });
+                }
+                if !clip.blend_in_sec.is_finite() || clip.blend_in_sec < 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}].blend_in_sec"
+                        ),
+                        message: format!(
+                            "clip blend_in_sec {} must be finite and >= 0",
+                            clip.blend_in_sec
+                        ),
+                        hint: None,
+                    });
+                }
+                if !clip.blend_out_sec.is_finite() || clip.blend_out_sec < 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}].blend_out_sec"
+                        ),
+                        message: format!(
+                            "clip blend_out_sec {} must be finite and >= 0",
+                            clip.blend_out_sec
+                        ),
+                        hint: None,
                     });
                 }
             }
@@ -188,6 +310,17 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                         severity: LintSeverity::Error,
                         field: format!("scenes[{s_idx}].nodes[{n_idx}].ik_pins[{p_idx}].source_role"),
                         message: format!("IK pin references unknown source_role `{}`", pin.source_role),
+                        hint: None,
+                    });
+                }
+                if !pin.offset_local.iter().all(|v| v.is_finite()) {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "scenes[{s_idx}].nodes[{n_idx}].ik_pins[{p_idx}].offset_local"
+                        ),
+                        message: "IK pin offset_local must contain only finite values".into(),
                         hint: None,
                     });
                 }
@@ -221,16 +354,24 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                 }
                 let mut prev_t = -1.0f32;
                 for (k_idx, &[t, w]) in pin.weight_curve.iter().enumerate() {
-                    if t < prev_t || t < 0.0 || t > node.duration_sec || !(0.0..=1.0).contains(&w) {
+                    if !t.is_finite()
+                        || !w.is_finite()
+                        || t < prev_t
+                        || t < 0.0
+                        || t > node.duration_sec
+                        || !(0.0..=1.0).contains(&w)
+                    {
                         issues.push(LintIssue {
                             code: "E0208",
                             severity: LintSeverity::Error,
                             field: format!("scenes[{s_idx}].nodes[{n_idx}].ik_pins[{p_idx}].weight_curve[{k_idx}]"),
                             message: format!("invalid IK weight_curve point [{t}, {w}] for duration {}", node.duration_sec),
-                            hint: Some("Timestamps must be monotonic within [0, duration_sec] and weights within [0, 1].".into()),
+                            hint: Some("Timestamps must be finite and monotonic within [0, duration_sec] and weights within [0, 1].".into()),
                         });
                     }
-                    prev_t = t;
+                    if t.is_finite() {
+                        prev_t = t;
+                    }
                 }
             }
 
@@ -244,7 +385,12 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                         hint: None,
                     });
                 }
-                if win.start_sec >= win.end_sec || win.end_sec > node.duration_sec {
+                if !win.start_sec.is_finite()
+                    || !win.end_sec.is_finite()
+                    || win.start_sec < 0.0
+                    || win.start_sec >= win.end_sec
+                    || win.end_sec > node.duration_sec
+                {
                     issues.push(LintIssue {
                         code: "E0209",
                         severity: LintSeverity::Error,
@@ -252,6 +398,33 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                         message: format!(
                             "window [{}, {}] invalid for node duration {}",
                             win.start_sec, win.end_sec, node.duration_sec
+                        ),
+                        hint: None,
+                    });
+                }
+            }
+
+            for (k_idx, kf) in node.keyframes.iter().enumerate() {
+                if !roles.contains(kf.role.as_str()) {
+                    issues.push(LintIssue {
+                        code: "E0205",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].keyframes[{k_idx}].role"),
+                        message: format!("keyframe references unknown role `{}`", kf.role),
+                        hint: None,
+                    });
+                }
+                if !kf.time_sec.is_finite()
+                    || kf.time_sec < 0.0
+                    || (node.duration_sec.is_finite() && kf.time_sec > node.duration_sec)
+                {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].keyframes[{k_idx}].time_sec"),
+                        message: format!(
+                            "keyframe time_sec {} invalid for node duration {}",
+                            kf.time_sec, node.duration_sec
                         ),
                         hint: None,
                     });
@@ -287,6 +460,59 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                     message: format!("edge `to` references unknown node `{}`", edge.to),
                     hint: None,
                 });
+            }
+            if !edge.crossfade_sec.is_finite() || edge.crossfade_sec < 0.0 {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("scenes[{s_idx}].edges[{e_idx}].crossfade_sec"),
+                    message: format!(
+                        "edge crossfade_sec {} must be finite and >= 0",
+                        edge.crossfade_sec
+                    ),
+                    hint: None,
+                });
+            }
+            for (c_idx, cond) in edge.conditions.iter().enumerate() {
+                if !roles.contains(cond.role.as_str()) {
+                    issues.push(LintIssue {
+                        code: "E0205",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "scenes[{s_idx}].edges[{e_idx}].conditions[{c_idx}].role"
+                        ),
+                        message: format!("edge condition references unknown role `{}`", cond.role),
+                        hint: None,
+                    });
+                }
+                if let Some(partner) = cond.partner_role.as_deref() {
+                    if !roles.contains(partner) {
+                        issues.push(LintIssue {
+                            code: "E0205",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].edges[{e_idx}].conditions[{c_idx}].partner_role"
+                            ),
+                            message: format!(
+                                "edge condition references unknown partner_role `{partner}`"
+                            ),
+                            hint: None,
+                        });
+                    }
+                }
+                if let Some(val) = cond.value {
+                    if !val.is_finite() {
+                        issues.push(LintIssue {
+                            code: "E0209",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].edges[{e_idx}].conditions[{c_idx}].value"
+                            ),
+                            message: "condition value must be finite".into(),
+                            hint: None,
+                        });
+                    }
+                }
             }
             if node_ids.contains(edge.from.as_str()) && node_ids.contains(edge.to.as_str()) {
                 adj.entry(edge.from.as_str())
@@ -374,6 +600,20 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
             });
         }
 
+        for (c_idx, cond) in ov.conditions.iter().enumerate() {
+            if let Some(val) = cond.value {
+                if !val.is_finite() {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("overrides[{o_idx}].conditions[{c_idx}].value"),
+                        message: "override condition value must be finite".into(),
+                        hint: None,
+                    });
+                }
+            }
+        }
+
         for (c_idx, clip) in ov.clip_replacements.iter().enumerate() {
             if clip.anim_dict.trim().is_empty() {
                 issues.push(LintIssue {
@@ -402,62 +642,89 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
                     hint: None,
                 });
             }
+            if !clip.rate.is_finite() || clip.rate <= 0.0 {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].rate"),
+                    message: format!("override clip rate {} must be finite and > 0", clip.rate),
+                    hint: None,
+                });
+            }
+            if !clip.blend_in_sec.is_finite() || clip.blend_in_sec < 0.0 {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].blend_in_sec"),
+                    message: format!(
+                        "override clip blend_in_sec {} must be finite and >= 0",
+                        clip.blend_in_sec
+                    ),
+                    hint: None,
+                });
+            }
+            if !clip.blend_out_sec.is_finite() || clip.blend_out_sec < 0.0 {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].blend_out_sec"),
+                    message: format!(
+                        "override clip blend_out_sec {} must be finite and >= 0",
+                        clip.blend_out_sec
+                    ),
+                    hint: None,
+                });
+            }
+        }
+
+        for (k_idx, kf) in ov.audio_cues.iter().enumerate() {
+            if !kf.time_sec.is_finite() || kf.time_sec < 0.0 {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("overrides[{o_idx}].audio_cues[{k_idx}].time_sec"),
+                    message: format!(
+                        "override audio_cue time_sec {} must be finite and >= 0",
+                        kf.time_sec
+                    ),
+                    hint: None,
+                });
+            }
         }
     }
 
     issues
 }
 
-/// Cross-pack SemVer dependency and conflict validator.
+/// Cross-pack SemVer dependency, conflict, duplicate-ID, cycle, and shared bone-mask validator.
 pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
     let mut issues = Vec::new();
-    let mut versions: BTreeMap<&str, Version> = BTreeMap::new();
-
-    for p in packs {
-        issues.extend(lint_manifest(p));
-        if let Ok(v) = Version::parse(&p.pack.version) {
-            versions.insert(p.pack.id.as_str(), v);
-        }
-    }
-
-    for p in packs {
-        for (dep_id, req_str) in &p.dependencies {
-            if let Ok(req) = VersionReq::parse(req_str) {
-                match versions.get(dep_id.as_str()) {
-                    Some(v) if req.matches(v) => {}
-                    Some(v) => issues.push(LintIssue {
-                        code: "E0211",
-                        severity: LintSeverity::Error,
-                        field: format!("{}.dependencies.{dep_id}", p.pack.id),
-                        message: format!("pack `{}` requires `{dep_id}` {req_str}, found {v}", p.pack.id),
-                        hint: Some("Update the dependency pack to a compatible SemVer version.".into()),
-                    }),
-                    None => issues.push(LintIssue {
-                        code: "E0211",
-                        severity: LintSeverity::Error,
-                        field: format!("{}.dependencies.{dep_id}", p.pack.id),
-                        message: format!("pack `{}` requires missing pack `{dep_id}` ({req_str})", p.pack.id),
-                        hint: Some("Install the missing dependency pack in `/packs`.".into()),
-                    }),
-                }
+    match crate::pack_loader::resolve_pack_load_order(packs.to_vec()) {
+        Ok(ordered) => {
+            let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
+            for pack in &ordered {
+                issues.extend(lint_manifest_with_bone_masks(pack, &accumulated_masks));
+                accumulated_masks.extend(pack.bone_masks.keys().cloned());
             }
         }
-        for (conf_id, req_str) in &p.conflicts {
-            if let Ok(req) = VersionReq::parse(req_str) {
-                if let Some(v) = versions.get(conf_id.as_str()) {
-                    if req.matches(v) {
-                        issues.push(LintIssue {
-                            code: "E0211",
-                            severity: LintSeverity::Error,
-                            field: format!("{}.conflicts.{conf_id}", p.pack.id),
-                            message: format!("pack `{}` conflicts with installed `{conf_id}` {v}", p.pack.id),
-                            hint: Some("Disable or remove one of the conflicting packs.".into()),
-                        });
-                    }
-                }
+        Err(load_issues) => {
+            let all_masks: BTreeSet<String> = packs
+                .iter()
+                .flat_map(|p| p.bone_masks.keys().cloned())
+                .collect();
+            for p in packs {
+                issues.extend(lint_manifest_with_bone_masks(p, &all_masks));
+            }
+            for li in load_issues {
+                issues.push(LintIssue {
+                    code: li.code,
+                    severity: LintSeverity::Error,
+                    field: li.pack_id.or(li.path).unwrap_or_else(|| "pack_set".into()),
+                    message: li.message,
+                    hint: li.hint,
+                });
             }
         }
     }
-
     issues
 }
