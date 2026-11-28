@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -13,10 +13,10 @@ use backlot_bridge::{
 };
 use backlot_cast::{ActorSim, CustomMeterState, SimProposal};
 use backlot_stage::{
-    compute_capture_radius_m, lint_manifest, manifest::ActionWindowKind,
-    parse_manifest_toml, sample_weight_curve, solve_pair_alignment_probe, AlignmentNudge,
-    AlignmentNudgeStore, AlignmentProbeReport, LintIssue, ManifestManager, NudgeKey, ScenePhase,
-    SceneRunner,
+    compute_capture_radius_m, discover_manifest_paths, lint_manifest, lint_pack_set,
+    load_packs_from_dir, manifest::ActionWindowKind, parse_manifest_toml, sample_weight_curve,
+    solve_pair_alignment_probe, AlignmentNudge, AlignmentNudgeStore, AlignmentProbeReport,
+    LintIssue, LintSeverity, ManifestManager, NudgeKey, PackManifest, ScenePhase, SceneRunner,
 };
 use serde::{Deserialize, Serialize};
 
@@ -132,62 +132,170 @@ pub struct PackStatusResponse {
     pub issues: Vec<LintIssue>,
 }
 
-pub fn handle_pack_api(pack_path: &PathBuf) -> PackStatusResponse {
-    let mtime_ms = fs::metadata(pack_path)
+fn file_mtime_ms(path: &std::path::Path) -> u64 {
+    fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
 
-    let text = match fs::read_to_string(pack_path) {
-        Ok(t) => t,
-        Err(e) => {
-            return PackStatusResponse {
+fn load_studio_packs(pack_path: &std::path::Path) -> Result<Vec<PackManifest>, String> {
+    if pack_path.is_file() || pack_path.join("manifest.toml").is_file() {
+        let manifest_path = if pack_path.is_dir() {
+            pack_path.join("manifest.toml")
+        } else {
+            pack_path.to_path_buf()
+        };
+        let text = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+        let manifest = parse_manifest_toml(&text).map_err(|e| e.to_string())?;
+        Ok(vec![manifest])
+    } else {
+        load_packs_from_dir(pack_path)
+            .map(|loaded| loaded.packs)
+            .map_err(|issues| {
+                issues
+                    .into_iter()
+                    .map(|i| format!("[{}] {}", i.code, i.message))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+    }
+}
+
+pub fn handle_pack_api(pack_path: &Path) -> PackStatusResponse {
+    if pack_path.is_file() || pack_path.join("manifest.toml").is_file() {
+        let single_path = if pack_path.is_dir() {
+            pack_path.join("manifest.toml")
+        } else {
+            pack_path.to_path_buf()
+        };
+        let mtime_ms = file_mtime_ms(&single_path);
+
+        let text = match fs::read_to_string(&single_path) {
+            Ok(t) => t,
+            Err(e) => {
+                return PackStatusResponse {
+                    mtime_ms,
+                    ok: false,
+                    pack_id: "<unreadable>".into(),
+                    pack_version: "0.0.0".into(),
+                    scenes: Vec::new(),
+                    parse_error: Some(e.to_string()),
+                    issues: Vec::new(),
+                };
+            }
+        };
+
+        return match parse_manifest_toml(&text) {
+            Ok(m) => {
+                let issues = lint_manifest(&m);
+                let ok = issues
+                    .iter()
+                    .all(|i| i.severity != LintSeverity::Error);
+                let scenes = m
+                    .scenes
+                    .iter()
+                    .map(|s| PackSceneEntry {
+                        id: s.id.clone(),
+                        display_name: s.display_name.clone(),
+                    })
+                    .collect();
+                PackStatusResponse {
+                    mtime_ms,
+                    ok,
+                    pack_id: m.pack.id,
+                    pack_version: m.pack.version,
+                    scenes,
+                    parse_error: None,
+                    issues,
+                }
+            }
+            Err(e) => PackStatusResponse {
                 mtime_ms,
                 ok: false,
-                pack_id: "<unreadable>".into(),
+                pack_id: "<parse-error>".into(),
                 pack_version: "0.0.0".into(),
                 scenes: Vec::new(),
                 parse_error: Some(e.to_string()),
                 issues: Vec::new(),
-            };
-        }
-    };
+            },
+        };
+    }
 
-    match parse_manifest_toml(&text) {
-        Ok(m) => {
-            let issues = lint_manifest(&m);
+    match load_packs_from_dir(pack_path) {
+        Ok(loaded) => {
+            let issues = lint_pack_set(&loaded.packs);
             let ok = issues
                 .iter()
-                .all(|i| i.severity != backlot_stage::LintSeverity::Error);
-            let scenes = m
-                .scenes
+                .all(|i| i.severity != LintSeverity::Error);
+            let scenes = loaded
+                .packs
                 .iter()
-                .map(|s| PackSceneEntry {
-                    id: s.id.clone(),
-                    display_name: s.display_name.clone(),
+                .flat_map(|m| {
+                    m.scenes.iter().map(|s| PackSceneEntry {
+                        id: s.id.clone(),
+                        display_name: s.display_name.clone(),
+                    })
                 })
                 .collect();
+            let pack_id = if loaded.packs.len() == 1 {
+                loaded.packs[0].pack.id.clone()
+            } else {
+                loaded
+                    .packs
+                    .iter()
+                    .map(|p| p.pack.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            };
+            let pack_version = if loaded.packs.len() == 1 {
+                loaded.packs[0].pack.version.clone()
+            } else {
+                format!("{} ({} packs)", loaded.packs[0].pack.version, loaded.packs.len())
+            };
             PackStatusResponse {
-                mtime_ms,
+                mtime_ms: loaded.latest_mtime_ms,
                 ok,
-                pack_id: m.pack.id,
-                pack_version: m.pack.version,
+                pack_id,
+                pack_version,
                 scenes,
                 parse_error: None,
                 issues,
             }
         }
-        Err(e) => PackStatusResponse {
-            mtime_ms,
-            ok: false,
-            pack_id: "<parse-error>".into(),
-            pack_version: "0.0.0".into(),
-            scenes: Vec::new(),
-            parse_error: Some(e.to_string()),
-            issues: Vec::new(),
-        },
+        Err(load_issues) => {
+            let mtime_ms = discover_manifest_paths(pack_path)
+                .map(|paths| paths.iter().map(|p| file_mtime_ms(p)).max().unwrap_or(0))
+                .unwrap_or(0);
+            let parse_error = Some(
+                load_issues
+                    .iter()
+                    .map(|i| format!("[{}] {}", i.code, i.message))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+            let issues = load_issues
+                .into_iter()
+                .map(|i| LintIssue {
+                    code: i.code,
+                    severity: LintSeverity::Error,
+                    field: i.pack_id.or(i.path).unwrap_or_default(),
+                    message: i.message,
+                    hint: i.hint,
+                })
+                .collect();
+            PackStatusResponse {
+                mtime_ms,
+                ok: false,
+                pack_id: "<load-error>".into(),
+                pack_version: "0.0.0".into(),
+                scenes: Vec::new(),
+                parse_error,
+                issues,
+            }
+        }
     }
 }
 
@@ -221,18 +329,24 @@ pub fn handle_ik_api(req: IkRequest) -> IkResponse {
     }
 }
 
-pub fn handle_sim_api(pack_path: &PathBuf, req: SimRequest) -> Result<SimResponse, String> {
-    let text = fs::read_to_string(pack_path).map_err(|e| e.to_string())?;
-    let manifest = parse_manifest_toml(&text).map_err(|e| e.to_string())?;
+pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, String> {
+    let packs = load_studio_packs(pack_path)?;
 
-    let Some(first_scene) = manifest.scenes.first() else {
+    let Some((first_pack_id, first_scene)) = packs
+        .iter()
+        .find_map(|p| p.scenes.first().map(|s| (p.pack.id.as_str(), s)))
+    else {
         return Err("pack defines no scenes".into());
     };
-    let chosen_scene = manifest
-        .scenes
+    let (chosen_pack_id, chosen_scene) = packs
         .iter()
-        .find(|s| s.id == req.scene_id)
-        .unwrap_or(first_scene);
+        .find_map(|p| {
+            p.scenes
+                .iter()
+                .find(|s| s.id == req.scene_id)
+                .map(|s| (p.pack.id.as_str(), s))
+        })
+        .unwrap_or((first_pack_id, first_scene));
     let scene_id = chosen_scene.id.clone();
     let witness_tag = chosen_scene
         .visibility_tags
@@ -267,7 +381,7 @@ pub fn handle_sim_api(pack_path: &PathBuf, req: SimRequest) -> Result<SimRespons
     );
 
     let mut init_cmds = Vec::new();
-    let mut manager = ManifestManager::new(std::slice::from_ref(&manifest), &mut init_cmds);
+    let mut manager = ManifestManager::new(&packs, &mut init_cmds);
     let mut runner = SceneRunner::default();
     let mut sim = ActorSim::new(64);
     sim.set_custom_meter(
@@ -281,7 +395,7 @@ pub fn handle_sim_api(pack_path: &PathBuf, req: SimRequest) -> Result<SimRespons
         },
     );
 
-    let scene_full_id = format!("{}:{}", manifest.pack.id, scene_id);
+    let scene_full_id = format!("{chosen_pack_id}:{scene_id}");
     let scene_hash = hash_canonical_str(&scene_full_id);
     let mut active_scene_id = None;
     let mut snap = WorldSnapshot::with_capacity(8, 32, 4, 4);
@@ -362,7 +476,7 @@ pub fn handle_sim_api(pack_path: &PathBuf, req: SimRequest) -> Result<SimRespons
         }
 
         if req.hot_reload && tick == 45 {
-            current_gen = manager.swap_packs(std::slice::from_ref(&manifest), &mut tick_cmds);
+            current_gen = manager.swap_packs(&packs, &mut tick_cmds);
         }
 
         runner.tick_with_nudges(&mut manager, &snap, &sim, Some(&nudges), &mut tick_cmds);
@@ -640,7 +754,7 @@ fn write_http(mut stream: TcpStream, status: &str, content_type: &str, body: &[u
     let _ = stream.write_all(body);
 }
 
-fn handle_connection(stream: TcpStream, pack_path: &PathBuf) {
+fn handle_connection(stream: TcpStream, pack_path: &Path) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -736,9 +850,12 @@ pub fn cmd_studio(args: &[String]) -> ExitCode {
             i += 2;
         } else if args[i] == "--pack" {
             pack = PathBuf::from(&args[i + 1]);
-            if pack.is_dir() {
+            if pack.is_dir() && pack.join("manifest.toml").is_file() {
                 pack.push("manifest.toml");
             }
+            i += 2;
+        } else if args[i] == "--packs-dir" {
+            pack = PathBuf::from(&args[i + 1]);
             i += 2;
         } else {
             i += 1;
@@ -835,5 +952,52 @@ mod tests {
         assert!(extreme.report.foot_penetration_mm < 1.0);
         assert!(extreme.report.knee_flex_deg <= 65.5);
         assert!(!extreme.report.pole_flip_detected);
+    }
+
+    #[test]
+    fn studio_multi_pack_dir_aggregates_packs_and_simulates_without_leaks() {
+        let packs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+
+        let pack_status = handle_pack_api(&packs_dir);
+        assert!(pack_status.ok, "multi-pack lint must pass: {pack_status:?}");
+        assert!(
+            pack_status.pack_id.contains("acme.grappling-core")
+                && pack_status.pack_id.contains("acme.combat-overrides"),
+            "expected both packs in pack_id, got {}",
+            pack_status.pack_id
+        );
+        assert!(
+            pack_status.scenes.iter().any(|s| s.id == "cqc_wall_pin")
+                && pack_status.scenes.iter().any(|s| s.id == "cqc_punch_combo"),
+            "expected aggregated scenes from base pack"
+        );
+
+        let sim = handle_sim_api(
+            &packs_dir,
+            SimRequest {
+                scene_id: "cqc_wall_pin".into(),
+                hot_reload: true,
+                witness_alert: true,
+                combat_interrupt: false,
+                actor_a_cm: 196.0,
+                actor_b_cm: 152.0,
+                separation_m: 0.55,
+                max_knee_flex_deg: 48.0,
+                allow_pelvis_compensation: true,
+                intensity: 0.5,
+                nudge_dy_mm: 0.0,
+                nudge_dz_mm: 0.0,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sim.frames.len(), 180);
+        assert_eq!(sim.final_leaked_dicts, 0, "dict leak in multi-pack sim");
+        assert_eq!(sim.final_unclosed_outfits, 0, "outfit leak in multi-pack sim");
+        assert_eq!(sim.final_active_cameras, 0, "camera leak in multi-pack sim");
+        assert!(
+            sim.frames.iter().any(|f| f.generation == 2),
+            "expected hot-reload generation 2 in multi-pack sim"
+        );
     }
 }

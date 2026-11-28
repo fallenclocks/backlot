@@ -19,8 +19,8 @@ use backlot_bridge::{
     StampedCommand, TraceRecorder, TransformPod, WorldSnapshot,
 };
 use backlot_stage::{
-    lint_manifest, parse_manifest_toml, solve_pair_alignment_probe, AlignmentProbeReport,
-    LintSeverity, ManifestManager, SceneRunner,
+    lint_manifest, load_packs_from_dir, parse_manifest_toml, solve_pair_alignment_probe,
+    AlignmentProbeReport, LintSeverity, ManifestManager, SceneRunner,
 };
 
 fn parse_format(args: &[String]) -> OutputFormat {
@@ -65,6 +65,48 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
     };
 
     let mut path = PathBuf::from(target);
+    if path.is_dir() && !path.join("manifest.toml").is_file() {
+        match load_packs_from_dir(&path) {
+            Ok(loaded) => {
+                let summary: Vec<String> = loaded
+                    .packs
+                    .iter()
+                    .map(|p| format!("{}@{}", p.pack.id, p.pack.version))
+                    .collect();
+                report.push(Diagnostic {
+                    code: "I0200".into(),
+                    severity: Severity::Info,
+                    path: Some(path.display().to_string()),
+                    field: None,
+                    message: format!(
+                        "loaded {} pack(s) in dependency order: {}",
+                        loaded.packs.len(),
+                        summary.join(", ")
+                    ),
+                    hint: None,
+                });
+            }
+            Err(issues) => {
+                for issue in issues {
+                    report.push(Diagnostic {
+                        code: issue.code.into(),
+                        severity: Severity::Error,
+                        path: issue.path,
+                        field: issue.pack_id,
+                        message: issue.message,
+                        hint: issue.hint,
+                    });
+                }
+            }
+        }
+        println!("{}", report.render(format));
+        return if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
     if path.is_dir() {
         path.push("manifest.toml");
     }
@@ -293,31 +335,56 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
     let ticks: u64 = flag_value(args, "--ticks")
         .and_then(|s| s.parse().ok())
         .unwrap_or(180);
+    let packs_dir_arg = flag_value(args, "--packs-dir");
     let pack_arg = flag_value(args, "--pack").unwrap_or("templates/sample-anim-pack/manifest.toml");
     let out_trace = flag_value(args, "--out-trace");
     let out_save = flag_value(args, "--out-save");
 
-    let mut pack_path = PathBuf::from(pack_arg);
-    if pack_path.is_dir() {
-        pack_path.push("manifest.toml");
-    }
-
-    let manifest = match fs::read_to_string(&pack_path)
-        .map_err(|e| e.to_string())
-        .and_then(|s| parse_manifest_toml(&s).map_err(|e| e.to_string()))
-    {
-        Ok(m) => m,
-        Err(e) => {
-            report.push(Diagnostic {
-                code: "E0401".into(),
-                severity: Severity::Error,
-                path: Some(pack_path.display().to_string()),
-                field: None,
-                message: format!("failed to load pack for simulation: {e}"),
-                hint: Some("Pass `--pack templates/sample-anim-pack/manifest.toml`.".into()),
-            });
-            println!("{}", report.render(format));
-            return ExitCode::FAILURE;
+    let (packs, source_path_str) = if let Some(dir_arg) = packs_dir_arg {
+        let dir_path = PathBuf::from(dir_arg);
+        match load_packs_from_dir(&dir_path) {
+            Ok(loaded) => (loaded.packs, dir_path.display().to_string()),
+            Err(issues) => {
+                for issue in issues {
+                    report.push(Diagnostic {
+                        code: issue.code.into(),
+                        severity: Severity::Error,
+                        path: issue.path.or_else(|| Some(dir_path.display().to_string())),
+                        field: issue.pack_id,
+                        message: issue.message,
+                        hint: issue.hint,
+                    });
+                }
+                println!("{}", report.render(format));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let mut pack_path = PathBuf::from(pack_arg);
+        if pack_path.is_dir() {
+            pack_path.push("manifest.toml");
+        }
+        let path_str = pack_path.display().to_string();
+        match fs::read_to_string(&pack_path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| parse_manifest_toml(&s).map_err(|e| e.to_string()))
+        {
+            Ok(m) => (vec![m], path_str),
+            Err(e) => {
+                report.push(Diagnostic {
+                    code: "E0401".into(),
+                    severity: Severity::Error,
+                    path: Some(path_str),
+                    field: None,
+                    message: format!("failed to load pack for simulation: {e}"),
+                    hint: Some(
+                        "Pass `--pack templates/sample-anim-pack/manifest.toml` or `--packs-dir templates`."
+                            .into(),
+                    ),
+                });
+                println!("{}", report.render(format));
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -341,7 +408,7 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
     );
 
     let mut init_cmds = Vec::new();
-    let mut manager = ManifestManager::new(std::slice::from_ref(&manifest), &mut init_cmds);
+    let mut manager = ManifestManager::new(&packs, &mut init_cmds);
     let mut runner = SceneRunner::default();
     let mut sim = ActorSim::new(64);
     sim.set_custom_meter(
@@ -355,11 +422,14 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
         },
     );
 
-    let Some(first_scene) = manifest.scenes.first() else {
+    let Some((scene_pack_id, first_scene)) = packs
+        .iter()
+        .find_map(|p| p.scenes.first().map(|s| (p.pack.id.as_str(), s)))
+    else {
         report.push(Diagnostic {
             code: "E0203".into(),
             severity: Severity::Error,
-            path: Some(pack_path.display().to_string()),
+            path: Some(source_path_str),
             field: Some("scenes".into()),
             message: "pack defines no scenes".into(),
             hint: Some("Add at least one `[[scenes]]` entry.".into()),
@@ -367,7 +437,7 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
     };
-    let scene_full_id = format!("{}:{}", manifest.pack.id, first_scene.id);
+    let scene_full_id = format!("{scene_pack_id}:{}", first_scene.id);
     let scene_hash = hash_canonical_str(&scene_full_id);
     let mut active_scene_id = None;
     let mut snap = WorldSnapshot::with_capacity(8, 32, 4, 4);
@@ -413,7 +483,7 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
 
         // Simulate live hot-reload swap mid-scene at tick 45.
         if tick == 45 {
-            manager.swap_packs(std::slice::from_ref(&manifest), &mut tick_cmds);
+            manager.swap_packs(&packs, &mut tick_cmds);
         }
 
         // Advance active scene runner synchronously on main tick.

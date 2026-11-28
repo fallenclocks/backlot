@@ -5,6 +5,7 @@ pub mod ik;
 pub mod linter;
 pub mod manifest;
 pub mod nudge;
+pub mod pack_loader;
 pub mod runner;
 pub mod snapshot;
 
@@ -21,6 +22,10 @@ pub use manifest::{
     PartialOverrideSpec, PostureState,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey};
+pub use pack_loader::{
+    discover_manifest_paths, load_packs_from_dir, resolve_pack_load_order, LoadedPackSet,
+    PackDirWatcher, PackLoadIssue,
+};
 pub use runner::{
     compute_capture_radius_m, eval_conditions, find_posture_transition_path,
     resolve_active_override, resolve_camera_preset, sample_weight_curve, ActiveScene, ActiveWindow,
@@ -1066,5 +1071,164 @@ duration_sec = 0.4
             .collect();
         bridge.execute_commands(8, &st_abort);
         assert_eq!(bridge.active_camera_count(), 0, "camera must clear on abort");
+    }
+
+    #[test]
+    fn resolve_pack_load_order_sorts_dependencies_and_reports_all_issue_codes() {
+        let base_toml = SAMPLE_PACK_V1;
+        let override_toml = r#"
+schema_version = 1
+[pack]
+id = "acme.aaa-combat-overrides"
+name = "Combat Overrides"
+version = "1.0.0"
+
+[dependencies]
+"acme.grappling-core" = "^1.0.0"
+
+[[overrides]]
+id = "quick_grab"
+target_scene = "acme.grappling-core:wall_pin"
+target_node = "grab"
+priority = 80
+camera_hint = "close_orbit_soft"
+"#;
+
+        let base = parse_manifest_toml(base_toml).unwrap();
+        let over = parse_manifest_toml(override_toml).unwrap();
+
+        // Even though "acme.aaa-combat-overrides" sorts lexicographically before
+        // "acme.grappling-core", dependency order MUST place base first.
+        let ordered = resolve_pack_load_order(vec![over.clone(), base.clone()]).unwrap();
+        let ids: Vec<&str> = ordered.iter().map(|p| p.pack.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme.grappling-core", "acme.aaa-combat-overrides"]);
+
+        // E0220: missing required dependency
+        let err_missing = resolve_pack_load_order(vec![over.clone()]).unwrap_err();
+        assert!(err_missing.iter().any(|i| i.code == "E0220"));
+
+        // E0221: incompatible dependency SemVer
+        let mut mismatch_over = over.clone();
+        mismatch_over
+            .dependencies
+            .insert("acme.grappling-core".into(), "^2.0.0".into());
+        let err_semver = resolve_pack_load_order(vec![base.clone(), mismatch_over]).unwrap_err();
+        assert!(err_semver.iter().any(|i| i.code == "E0221"));
+
+        // E0222: active pack conflict
+        let mut conflicting_over = over.clone();
+        conflicting_over
+            .conflicts
+            .insert("acme.grappling-core".into(), ">=1.0.0".into());
+        let err_conflict =
+            resolve_pack_load_order(vec![base.clone(), conflicting_over]).unwrap_err();
+        assert!(err_conflict.iter().any(|i| i.code == "E0222"));
+
+        // E0223: duplicate pack.id
+        let err_dup = resolve_pack_load_order(vec![base.clone(), base.clone()]).unwrap_err();
+        assert!(err_dup.iter().any(|i| i.code == "E0223"));
+
+        // E0224: dependency cycle
+        let mut cycle_a = base;
+        cycle_a
+            .dependencies
+            .insert("acme.aaa-combat-overrides".into(), "^1.0.0".into());
+        let err_cycle = resolve_pack_load_order(vec![cycle_a, over]).unwrap_err();
+        assert!(err_cycle.iter().any(|i| i.code == "E0224"));
+    }
+
+    #[test]
+    fn load_packs_from_dir_resolves_templates_in_dependency_order() {
+        let templates_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let loaded = load_packs_from_dir(&templates_dir).unwrap();
+        let ids: Vec<&str> = loaded.packs.iter().map(|p| p.pack.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme.grappling-core", "acme.combat-overrides"]);
+        assert_eq!(loaded.manifest_paths.len(), 2);
+        assert!(loaded.latest_mtime_ms > 0);
+    }
+
+    #[test]
+    fn pack_dir_watcher_detects_changes_and_handles_corrupt_toml() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "backlot_watcher_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(root.join("base_pack")).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let base_manifest = root.join("base_pack").join("manifest.toml");
+        std::fs::write(&base_manifest, SAMPLE_PACK_V1).unwrap();
+
+        let mut watcher = PackDirWatcher::new(&root);
+        assert_eq!(watcher.dir(), root.as_path());
+
+        // First poll loads initial pack.
+        let first = watcher
+            .poll_reload()
+            .expect("first poll must return Some")
+            .expect("initial pack must load");
+        assert_eq!(first.packs.len(), 1);
+        assert_eq!(first.packs[0].pack.id, "acme.grappling-core");
+
+        // Second unchanged poll returns None.
+        assert!(watcher.poll_reload().is_none());
+
+        // Adding a dependent override pack triggers reload with both packs in dependency order.
+        std::fs::create_dir_all(root.join("override_pack")).unwrap();
+        let override_manifest = root.join("override_pack").join("manifest.toml");
+        std::fs::write(
+            &override_manifest,
+            r#"
+schema_version = 1
+[pack]
+id = "acme.aaa-watcher-override"
+name = "Watcher Override"
+version = "1.0.0"
+[dependencies]
+"acme.grappling-core" = "^1.0.0"
+[[overrides]]
+id = "watch_ov"
+target_scene = "acme.grappling-core:wall_pin"
+target_node = "grab"
+camera_hint = "close_orbit_soft"
+"#,
+        )
+        .unwrap();
+
+        let second = watcher
+            .poll_reload()
+            .expect("added pack must trigger reload")
+            .expect("valid added pack must succeed");
+        let ids: Vec<&str> = second.packs.iter().map(|p| p.pack.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme.grappling-core", "acme.aaa-watcher-override"]);
+
+        // Editing an existing manifest triggers reload.
+        std::fs::write(&base_manifest, SAMPLE_PACK_V2).unwrap();
+        let third = watcher
+            .poll_reload()
+            .expect("edited pack must trigger reload")
+            .expect("valid edited pack must succeed");
+        assert_eq!(third.packs[0].pack.version, "1.1.0");
+
+        // Corrupting TOML returns Some(Err(...)) with E0225 without panicking.
+        std::fs::write(&override_manifest, "not = [valid toml").unwrap();
+        let fourth = watcher
+            .poll_reload()
+            .expect("corrupted file must trigger reload")
+            .expect_err("corrupted TOML must return Err");
+        assert!(fourth.iter().any(|i| i.code == "E0225"));
     }
 }

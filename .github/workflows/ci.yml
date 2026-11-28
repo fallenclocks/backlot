@@ -45,9 +45,12 @@ jobs:
         run: |
           cargo run -p backlot-cli -- lint templates/sample-anim-pack/manifest.toml --format json
           cargo run -p backlot-cli -- lint templates/sample-override-pack/manifest.toml --format json
+          cargo run -p backlot-cli -- lint templates --format json
 
       - name: Run headless deterministic simulation
-        run: cargo run -p backlot-cli -- sim --pack templates/sample-anim-pack/manifest.toml --ticks 120 --format json
+        run: |
+          cargo run -p backlot-cli -- sim --pack templates/sample-anim-pack/manifest.toml --ticks 120 --format json
+          cargo run -p backlot-cli -- sim --packs-dir templates --ticks 120 --format json
 
       - name: Setup MSVC developer environment (Windows)
         if: runner.os == 'Windows'

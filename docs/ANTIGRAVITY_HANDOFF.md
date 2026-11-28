@@ -4,7 +4,7 @@
 **Framework Name:** **Backlot** (`backlot-*` crates — never `rage-*`)  
 **Target Game / Runtime:** Grand Theft Auto VI (RAGE 9) on **Windows PC (`x86_64`)**  
 **Dev Environment:** **macOS (`arm64`)** with Homebrew Rust (`/opt/homebrew/bin`)  
-**Current Verification State:** `41/41` workspace unit tests passing, `0` clippy warnings under `cargo clippy --workspace --all-targets --offline -- -D warnings`.
+**Current Verification State:** `49/49` workspace unit tests passing, `0` clippy warnings under `cargo clippy --workspace --all-targets --offline -- -D warnings`.
 
 > Always prepend `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH";` when running `cargo` from shell automation on this Mac.
 
@@ -15,13 +15,13 @@
 | Path | Responsibility | Status |
 | :--- | :--- | :--- |
 | `crates/backlot-bridge` | Engine-agnostic POD types, generational `EntityHandle`, 5 mm quantized `SkeletonMetrics` (incl. `torso_depth_mm`), entity-parented `AnchorSnapshot`, `WorldSnapshot` (incl. `loaded_anim_dicts`), `SpatialClearance`, dual-channel SPSC `CommandQueue` (`Lifecycle` lossless + `PerFrame` lossy, incl. `SetCinematicCamera` / `ClearCinematicCamera`), `GameBridge`, `MockBridge` (with deterministic Stage 1 nav, slope simulation & active camera tracking), `.trace.jsonl` recorder/differ. | Complete & tested (7 tests) |
-| `crates/backlot-stage` | `manifest.toml` parser (`schema_version = 1`), `[[overrides]]` conditional partial pack overrides (`PartialOverrideSpec`), semantic/SemVer/IK/Blender/override linter, generational `ManifestSnapshot` (with `bone_masks` & priority-sorted `overrides`) + `AnimStreamLedger` refcount differ, synchronous N-actor `SceneRunner` (2-stage locomotion + auto-derived capture radius, pre-stream & slope clearance gate, despawn/combat/death abort + `StopLayeredClip` + `ClearCinematicCamera` teardown, live `keyframes` / `ik_pins` / `windows` / `OnWindow`+`OnInput`+`OnMeter` edges / additive `bone_masks`, spring-arm `SetCinematicCamera` preset tracking, posture-state BFS `find_posture_transition_path`, continuous `intensity` scaling), hardened 6-step analytic Two-Bone IK solver, persistent `AlignmentNudgeStore` (`nudge.rs`). | Complete & tested (11 tests) |
+| `crates/backlot-stage` | `manifest.toml` parser (`schema_version = 1`), `[[overrides]]` conditional partial pack overrides (`PartialOverrideSpec`), semantic/SemVer/IK/Blender/override linter, dependency-ordered multi-pack loader & polling `PackDirWatcher` (`pack_loader.rs`: `resolve_pack_load_order`, `load_packs_from_dir`), generational `ManifestSnapshot` (with `bone_masks` & priority-sorted `overrides`) + `AnimStreamLedger` refcount differ, synchronous N-actor `SceneRunner` (2-stage locomotion + auto-derived capture radius, pre-stream & slope clearance gate, despawn/combat/death abort + `StopLayeredClip` + `ClearCinematicCamera` teardown, live `keyframes` / `ik_pins` / `windows` / `OnWindow`+`OnInput`+`OnMeter` edges / additive `bone_masks`, spring-arm `SetCinematicCamera` preset tracking, posture-state BFS `find_posture_transition_path`, continuous `intensity` scaling), hardened 6-step analytic Two-Bone IK solver, persistent `AlignmentNudgeStore` (`nudge.rs`). | Complete & tested (14 tests) |
 | `crates/backlot-cast` | Off-thread `1Hz` ambient NPC sim (`ActorSim` + lock-free `CastReadView`), SplitMix64 `PersonalityTraits`, sanitized `CustomMeterState`, timed `status_tags`, pairwise `RelationshipMemory`, bounded LRU `ProfileRegistry`, atomic checksummed JSON sidecars (`GTASIM1` v1), filtered/cooldown witness alerts & combat/downed/ragdoll/despawn emergency aborts. | Complete & tested (4 tests) |
 | `crates/backlot-sdk` | Versioned C-ABI v0.1 (`include/plugin_sdk.h`), `libloading` cross-platform dynamic plugin loader (`loader.rs` — `.dylib` on macOS, `.dll` on Windows PC) with `catch_unwind` host trampolines & safe drop order, `HookDispatcher` (priority chaining, re-entrancy guard, `catch_unwind` + panic circuit breaker), hardened vendored Lua 5.4 (`mlua 0.10` `StdLib::ALL_SAFE`, lossless 64-bit hashes) sandbox. | Complete & tested (4 tests) |
 | `crates/backlot-scan` | Offline IDA wildcard `AobPattern` scanner (`scan_unique` refuses ambiguity with 2-hit early exit), `SignatureChain` fallbacks, checked `resolve_rel32`, validated PE32+ `TimeDateStamp`/`SizeOfImage` parser, `OffsetCache`. | Complete & tested (2 tests) |
 | `crates/backlot-native` | `Rage9Bridge<O: Rage9NativeOps>` implementing `GameBridge` (script-fiber thread affinity guard, generational entity validation, pooled `OutfitPoolHandle` tracking, multi-probe slope/obstruction `check_spatial_clearance`, exhaustive command & camera dispatch), cross-platform `StubNativeOps`, Windows-gated `Win32Rage9Ops`, and `RAGE9_SIGNATURE_CHAINS` AoB table. | Complete & tested (5 tests) |
-| `crates/backlot-asi` | `cdylib` composition root (`panic = "unwind"`, `MockBridge` excluded from non-test builds), `RuntimeHost<B: GameBridge>` with `guarded_tick`, off-thread `1Hz` `CastWorker` over `triple_buffered_snapshot` + `command_queue_pair`, routed `SimProposal` emergency aborts & `HookDispatchContext` deferred actions, `AlignmentNudgeStore` + sidecar persistence, zero-alloc 256-entry atomic-flushed JSON `CrashRingBuffer`, lock-free `AsiLifecycleController`, loader-lock-safe Windows `DllMain` (`win32_entry.rs`), conservative Windows SP/anti-cheat gate. | Complete & tested (7 tests) |
-| `crates/backlot-cli` | Dual-format (`--format human\|json`) CLI: `lint`, `ik-probe`, `sim`, `diff`, `inspect-save`, `abi-check`, `conformance` (supports `.dylib`/`.dll`/`.so`), `smoke-mock`, and browser **Backlot Live Studio** (`studio` on `127.0.0.1:7878`). | Complete & tested (1 test) |
+| `crates/backlot-asi` | `cdylib` composition root (`panic = "unwind"`, `MockBridge` excluded from non-test builds), `RuntimeHost<B: GameBridge>` with `guarded_tick` (incl. `set_crash_log_path` auto-flush on caught panic), `swap_packs` & `poll_pack_watcher` live hot-reload, `prepare_for_save_or_load` & `recover_after_load`, off-thread `1Hz` `CastWorker` over `triple_buffered_snapshot` + `command_queue_pair`, routed `SimProposal` emergency aborts & `HookDispatchContext` deferred actions, `AlignmentNudgeStore` + sidecar persistence, zero-alloc 256-entry atomic-flushed JSON `CrashRingBuffer`, lock-free `AsiLifecycleController`, loader-lock-safe Windows `DllMain` (`win32_entry.rs`), conservative Windows SP/anti-cheat gate. | Complete & tested (11 tests) |
+| `crates/backlot-cli` | Dual-format (`--format human\|json`) CLI: `lint` (single manifest or multi-pack directory), `ik-probe`, `sim` (`--pack` or `--packs-dir`), `diff`, `inspect-save`, `abi-check`, `conformance` (supports `.dylib`/`.dll`/`.so`), `smoke-mock`, and multi-pack browser **Backlot Live Studio** (`studio` on `127.0.0.1:7878`). | Complete & tested (2 tests) |
 | `schemas/manifest.schema.json` | JSON Schema Draft 2020-12 for `manifest.toml` (incl. `PostureState`, `approach`, `ik_pins`, `windows`, `keyframes`, `overrides` / `PartialOverrideSpec`). | Up to date |
 | `templates/sample-anim-pack/manifest.toml` | 2 linted sample scenes (`cqc_wall_pin`, `cqc_punch_combo`) with posture tags and `[scenes.approach]` override example. | Up to date |
 | `templates/sample-override-pack/manifest.toml` | Starter conditional override-only pack (`[[overrides]]`) targeting `acme.grappling-core:cqc_wall_pin` under low initiator stamina. | Up to date |
@@ -54,16 +54,20 @@
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 # 1. Full workspace tests + strict clippy
-cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --offline && cargo clippy --workspace --all-targets --offline -- -D warnings
 
-# 2. Launch Backlot Live Studio (live manifest.toml hot-reload, walk-in, intensity, nudges, JSON log copy)
+# 2. Multi-pack dependency lint & headless simulation
+cargo run --offline -p backlot-cli -- lint templates --format json
+cargo run --offline -p backlot-cli -- sim --packs-dir templates --ticks 120 --format json
+
+# 3. Launch Backlot Live Studio (live manifest.toml hot-reload, walk-in, intensity, nudges, JSON log copy)
 cargo run -p backlot-cli -- studio --pack templates/sample-anim-pack/manifest.toml
 
-# 3. Verify Blender exporter -> backlot-cli lint pipeline
+# 4. Verify Blender exporter -> backlot-cli lint pipeline
 python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo
 cargo run -p backlot-cli -- lint /tmp/backlot-blender-demo/manifest.toml --format json
 
-# 4. Verify C++17 native C-ABI plugin conformance (macOS .dylib; same loader loads .dll on Windows)
+# 5. Verify C++17 native C-ABI plugin conformance (macOS .dylib; same loader loads .dll on Windows)
 clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o /tmp/sample_cpp_plugin.dylib
 cargo run -p backlot-cli -- conformance /tmp/sample_cpp_plugin.dylib --format json
 ```
@@ -77,4 +81,5 @@ cargo run -p backlot-cli -- conformance /tmp/sample_cpp_plugin.dylib --format js
 3. ~~**Blender Exporter Phase 2:**~~ *(Completed & verified in Blender 5.3.0 — `IKPIN_*` F-Curve sampling, `win:` markers, `SKEL_ROOT` root-motion velocity, `File -> Export` hook, `backlot-cli` auto-discovery, and N-Panel Studio preview button.)*
 4. ~~**Sprint 4B — Conditional Partial Overrides & Cinematic Camera:**~~ *(Completed — `[[overrides]]` / `PartialOverrideSpec` pack-level partial clip, facial, audio, and camera-hint overrides with priority & condition resolution in `backlot-stage`, plus collision-raycasted `SetCinematicCamera` / `ClearCinematicCamera` spring-arm commands in `backlot-bridge` and `SceneRunner`.)*
 5. ~~**Sprint 4C — `Rage9Bridge` & Loader-Lock-Safe Windows Entry:**~~ *(Completed — `Rage9Bridge<O: Rage9NativeOps>` with script-fiber affinity guard, generational entity validation, pooled `OutfitPoolHandle` tracking, and multi-probe clearance checks in `backlot-native`, plus `AsiLifecycleController`, atomic `CrashRingBuffer` flush, and loader-lock-safe `DllMain` in `crates/backlot-asi/src/win32_entry.rs`.)*
-6. **Live Script-Fiber Integration & `hudhook` Studio Overlay:** Wire `RuntimeHost<Rage9Bridge<Win32Rage9Ops>>` onto the GTA VI PC script fiber alongside a `#[cfg(target_os = "windows")]` `hudhook` ImGui Creator Studio overlay and mid-scene save/load / ped-stream-out recovery hooks.
+6. ~~**Sprint 5A & 5B — Multi-Pack Dependency Resolver, Watcher Wiring & Save/Load Recovery:**~~ *(Completed — `backlot-stage::pack_loader` with SemVer/conflict topological pack sorting `resolve_pack_load_order`, `load_packs_from_dir`, and `PackDirWatcher`; multi-pack `backlot-cli lint <dir>`, `sim --packs-dir`, and `studio` aggregation + CI verification; `RuntimeHost::set_crash_log_path` panic auto-flush, `swap_packs`, `poll_pack_watcher`, `prepare_for_save_or_load`, and `recover_after_load` in `backlot-asi`.)*
+7. **Live Script-Fiber Integration & `hudhook` Studio Overlay:** Wire `RuntimeHost<Rage9Bridge<Win32Rage9Ops>>` onto the GTA VI PC script fiber alongside a `#[cfg(target_os = "windows")]` `hudhook` ImGui Creator Studio overlay and mid-scene save/load / ped-stream-out recovery hooks.

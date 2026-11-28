@@ -406,6 +406,7 @@ pub struct RuntimeHost<B: GameBridge> {
     proposals_scratch: Vec<SimProposal>,
     last_1hz_sim_time_sec: Option<f64>,
     last_tick: TickId,
+    crash_log_path: Option<std::path::PathBuf>,
     worker_shared: Arc<CastWorkerShared>,
     worker_handle: Option<JoinHandle<()>>,
 }
@@ -470,9 +471,15 @@ impl<B: GameBridge> RuntimeHost<B> {
             proposals_scratch: Vec::with_capacity(16),
             last_1hz_sim_time_sec: None,
             last_tick: 0,
+            crash_log_path: None,
             worker_shared,
             worker_handle: Some(worker_handle),
         }
+    }
+
+    /// Configure an optional path where trapped FFI panics automatically flush the crash ring.
+    pub fn set_crash_log_path(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.crash_log_path = Some(path.into());
     }
 
     /// Block until the off-thread 1Hz `backlot-cast` worker finishes all requested ticks.
@@ -599,6 +606,94 @@ impl<B: GameBridge> RuntimeHost<B> {
             let _ = std::fs::remove_file(&tmp);
         }
         res
+    }
+
+    fn flush_pending_and_scratch_commands(&mut self, tick: TickId) {
+        self.stamped_scratch.clear();
+        for command in self.pending_init_cmds.drain(..) {
+            self.stamped_scratch.push(StampedCommand {
+                issued_tick: tick,
+                command,
+            });
+        }
+        for command in self.cmd_scratch.drain(..) {
+            self.stamped_scratch.push(StampedCommand {
+                issued_tick: tick,
+                command,
+            });
+        }
+        self.bridge.execute_commands(tick, &self.stamped_scratch);
+        self.cmd_scratch.clear();
+        self.stamped_scratch.clear();
+    }
+
+    /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
+    pub fn swap_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
+        let next_gen = self.manifests.swap_packs(next_packs, &mut self.cmd_scratch);
+        self.flush_pending_and_scratch_commands(tick);
+        self.crash_ring.push(tick, "hot_reload_swap", "backlot-asi");
+        next_gen
+    }
+
+    /// Poll a pack directory watcher and hot-swap active packs when manifests change.
+    pub fn poll_pack_watcher(
+        &mut self,
+        watcher: &mut backlot_stage::PackDirWatcher,
+        tick: TickId,
+    ) -> Option<Result<u64, Vec<backlot_stage::PackLoadIssue>>> {
+        match watcher.poll_reload()? {
+            Ok(loaded) => Some(Ok(self.swap_packs(&loaded.packs, tick))),
+            Err(issues) => Some(Err(issues)),
+        }
+    }
+
+    /// Deterministically abort all active scenes and flush restoration commands before native save/load.
+    pub fn prepare_for_save_or_load(&mut self, tick: TickId) -> usize {
+        self.runner
+            .active_scene_ids(&mut self.active_scene_ids_scratch);
+        self.abort_scenes_scratch.clear();
+        self.abort_scenes_scratch
+            .extend_from_slice(&self.active_scene_ids_scratch);
+        let mut torn_down = 0usize;
+        for i in 0..self.abort_scenes_scratch.len() {
+            let sid = self.abort_scenes_scratch[i];
+            if self
+                .runner
+                .abort_scene(&mut self.manifests, sid, &mut self.cmd_scratch)
+            {
+                torn_down += 1;
+                self.dispatch_scene_end(sid, tick);
+            }
+        }
+        self.flush_pending_and_scratch_commands(tick);
+        if torn_down > 0 {
+            self.crash_ring
+                .push(tick, "save_load_teardown", "backlot-asi");
+        }
+        torn_down
+    }
+
+    /// Clean up any active scenes and reload persisted cast sidecar and optional alignment nudges after load.
+    pub fn recover_after_load(
+        &mut self,
+        tick: TickId,
+        sidecar_path: &Path,
+        nudge_path: Option<&Path>,
+    ) -> Result<SidecarEnvelope, PersistenceError> {
+        self.prepare_for_save_or_load(tick);
+        let env = self.load_cast_sidecar(sidecar_path)?;
+        if let Some(np) = nudge_path {
+            match self.load_nudges(np) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.nudges = AlignmentNudgeStore::default();
+                }
+                Err(e) => return Err(PersistenceError::Io(e)),
+            }
+        }
+        self.crash_ring
+            .push(tick, "save_load_recovered", "backlot-asi");
+        Ok(env)
     }
 
     pub fn start_scene(
@@ -821,6 +916,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.stamped_scratch.clear();
             warn!(tick, "trapped panic at backlot-asi FFI boundary");
             self.crash_ring.push(tick, "panic_caught", "backlot-asi");
+            if let Some(path) = self.crash_log_path.clone() {
+                let _ = self.flush_crash_ring_to_file(&path);
+            }
             return false;
         }
         true
@@ -830,15 +928,19 @@ impl<B: GameBridge> RuntimeHost<B> {
 #[cfg(test)]
 mod tests {
     use backlot_bridge::{
-        hash_canonical_str, ActorStateFlags, MockBridge, SkeletonMetrics, TransformPod,
-        WitnessEvent,
+        hash_canonical_str, ActorStateFlags, AnimDictHash, AnimDictStatus, BridgeCapabilities,
+        MockBridge, SkeletonMetrics, SurfaceHit, TransformPod, WitnessEvent,
     };
     use backlot_sdk::pack_opaque_handle;
-    use backlot_stage::{parse_manifest_toml, ActorContextView, AlignmentNudge, NudgeKey};
+    use backlot_stage::{
+        parse_manifest_toml, ActorContextView, AlignmentNudge, NudgeKey, ScenePhase,
+    };
 
     use super::*;
 
     const SAMPLE_PACK: &str = include_str!("../../../templates/sample-anim-pack/manifest.toml");
+    const SAMPLE_OVERRIDE_PACK: &str =
+        include_str!("../../../templates/sample-override-pack/manifest.toml");
 
     #[test]
     fn crash_ring_wraps_at_capacity_and_serializes_json() {
@@ -1142,5 +1244,341 @@ mod tests {
             .any(|b| b.tick == 11 && b.event == "custom_marker" && b.source == "unit_test"));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn runtime_host_with_rage9_bridge_runs_scene_camera_override_and_save_teardown() {
+        let base_pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let override_pack = parse_manifest_toml(SAMPLE_OVERRIDE_PACK).unwrap();
+        let mut host =
+            RuntimeHost::new(backlot_native::Rage9Bridge::default(), &[base_pack, override_pack]);
+
+        let initiator = host.bridge.ops_mut().spawn_actor(
+            101,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let target = host.bridge.ops_mut().spawn_actor(
+            202,
+            TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        host.bridge.bind_current_thread_as_script_fiber();
+
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), initiator);
+        roles.insert("target".into(), target);
+        let sid = host
+            .start_scene(
+                hash_canonical_str("acme.grappling-core:cqc_wall_pin"),
+                roles,
+                None,
+            )
+            .unwrap();
+
+        for tick in 1..=10 {
+            assert!(host.guarded_tick(tick));
+            if matches!(host.runner.scene_phase(sid), Some(ScenePhase::Playing)) {
+                break;
+            }
+        }
+        assert!(matches!(host.runner.scene_phase(sid), Some(ScenePhase::Playing)));
+        assert_eq!(host.bridge.active_outfit_count(), 2);
+        assert_eq!(host.bridge.active_camera_count(), 1);
+        assert_eq!(host.bridge.fiber_violations(), 0);
+
+        assert_eq!(host.prepare_for_save_or_load(20), 1);
+        assert_eq!(host.runner.active_count(), 0);
+        assert_eq!(host.bridge.active_outfit_count(), 0);
+        assert_eq!(host.bridge.active_camera_count(), 0);
+
+        let new_gen = host.swap_packs(&[], 21);
+        assert_eq!(new_gen, 2);
+        assert_eq!(host.manifests.ledger.active_dict_count(), 0);
+    }
+
+    #[test]
+    fn guarded_tick_auto_flushes_crash_ring_on_bridge_panic() {
+        #[derive(Debug, Default)]
+        struct PanickingBridge;
+
+        impl GameBridge for PanickingBridge {
+            fn capabilities(&self) -> BridgeCapabilities {
+                BridgeCapabilities {
+                    supports_additive_bone_masks: false,
+                    supports_two_bone_ik: false,
+                    supports_continuous_euphoria: false,
+                    supports_scaleform_hud: false,
+                }
+            }
+
+            fn capture_snapshot(&mut self, _tick: TickId, _out: &mut WorldSnapshot) {
+                panic!("simulated bridge panic");
+            }
+
+            fn execute_commands(&mut self, _tick: TickId, _cmds: &[StampedCommand]) -> u32 {
+                0
+            }
+
+            fn anim_dict_status(&self, _dict: AnimDictHash) -> AnimDictStatus {
+                AnimDictStatus::Unloaded
+            }
+
+            fn raycast_surface(
+                &self,
+                _origin: [f32; 3],
+                _dir: [f32; 3],
+                _max_dist: f32,
+                _ignore: &[EntityHandle],
+            ) -> Option<SurfaceHit> {
+                None
+            }
+        }
+
+        #[derive(serde::Deserialize)]
+        struct DecodedBreadcrumb {
+            tick: TickId,
+            event: String,
+            source: String,
+        }
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let crash_path = dir.join(format!("backlot_asi_auto_flush_panic_{pid}.json"));
+        let _ = std::fs::remove_file(&crash_path);
+
+        let mut host = RuntimeHost::new(PanickingBridge, &[]);
+        host.set_crash_log_path(&crash_path);
+        assert!(!host.guarded_tick(99));
+        assert!(crash_path.exists());
+
+        let raw = std::fs::read_to_string(&crash_path).unwrap();
+        let decoded: Vec<DecodedBreadcrumb> = serde_json::from_str(&raw).unwrap();
+        assert!(decoded
+            .iter()
+            .any(|b| b.tick == 99 && b.event == "panic_caught" && b.source == "backlot-asi"));
+
+        let _ = std::fs::remove_file(&crash_path);
+    }
+
+    #[test]
+    fn recover_after_load_tears_down_active_scene_and_restores_cast_and_nudges() {
+        let mut b1 = MockBridge::default();
+        b1.spawn_actor(
+            888,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut host1 = RuntimeHost::new(b1, &[]);
+        let meter_id = host1.set_cast_custom_meter(
+            888,
+            "needs:focus",
+            CustomMeterState {
+                value: 0.64,
+                decay_per_sec: 0.0,
+                min: 0.0,
+                max: 1.0,
+            },
+        );
+        assert!(host1.guarded_tick(1));
+        host1.flush_cast_worker();
+
+        let key = NudgeKey {
+            scene_hash: 0xABCD,
+            skel_a: 0x1234,
+            skel_b: 0x5678,
+        };
+        host1.nudges.set(
+            key,
+            AlignmentNudge {
+                dx_m: 0.02,
+                dy_m: -0.04,
+                dz_m: 0.01,
+                yaw_rad: 0.1,
+            },
+        );
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let sidecar_path = dir.join(format!("backlot_asi_recover_cast_{pid}.simstate"));
+        let nudge_path = dir.join(format!("backlot_asi_recover_nudges_{pid}.json"));
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(&nudge_path);
+
+        host1.save_cast_sidecar(&sidecar_path, 0xBEEF).unwrap();
+        host1.save_nudges(&nudge_path).unwrap();
+
+        let pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let mut b2 = MockBridge::default();
+        let initiator = b2.spawn_actor(
+            888,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let target = b2.spawn_actor(
+            999,
+            TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut host2 = RuntimeHost::new(b2, &[pack]);
+        let end_calls = Arc::new(Mutex::new(Vec::new()));
+        let end_ref = Arc::clone(&end_calls);
+        host2.hooks.register(
+            HookKind::OnSceneEnd,
+            "recover_end_observer",
+            1,
+            100,
+            Box::new(move |ev, _| {
+                end_ref.lock().unwrap().push(ev.scene_handle);
+                Ok(HookResult::PassThrough)
+            }),
+        );
+
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), initiator);
+        roles.insert("target".into(), target);
+        let sid = host2
+            .start_scene(
+                hash_canonical_str("acme.grappling-core:cqc_wall_pin"),
+                roles,
+                None,
+            )
+            .unwrap();
+
+        for tick in 1..=10 {
+            assert!(host2.guarded_tick(tick));
+            if matches!(host2.runner.scene_phase(sid), Some(ScenePhase::Playing)) {
+                break;
+            }
+        }
+        assert!(matches!(host2.runner.scene_phase(sid), Some(ScenePhase::Playing)));
+        assert_eq!(host2.runner.active_count(), 1);
+        assert_eq!(host2.bridge.unclosed_appearance_snapshots(), 2);
+
+        let env = host2
+            .recover_after_load(30, &sidecar_path, Some(&nudge_path))
+            .unwrap();
+        assert_eq!(env.save_slot_hash, 0xBEEF);
+        assert_eq!(host2.runner.active_count(), 0);
+        assert_eq!(host2.bridge.unclosed_appearance_snapshots(), 0);
+        assert_eq!(*end_calls.lock().unwrap(), vec![sid]);
+        assert!((host2.nudges.get(key).dy_m + 0.04).abs() < 1e-5);
+
+        assert!(host2.guarded_tick(31));
+        host2.flush_cast_worker();
+        assert!(host2.guarded_tick(32));
+        assert!((host2.cached_cast_view.custom_meter(initiator, meter_id).unwrap() - 0.64).abs() < 1e-5);
+
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(dir.join(format!("backlot_asi_recover_cast_{pid}.simstate.bak")));
+        let _ = std::fs::remove_file(&nudge_path);
+    }
+
+    #[test]
+    fn runtime_host_poll_pack_watcher_hot_reloads_and_isolates_invalid_edits() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "backlot_asi_watcher_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(root.join("base_pack")).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let base_manifest = root.join("base_pack").join("manifest.toml");
+        std::fs::write(&base_manifest, SAMPLE_PACK).unwrap();
+
+        let mut host = RuntimeHost::<backlot_native::Rage9Bridge<backlot_native::StubNativeOps>>::new(
+            backlot_native::Rage9Bridge::default(),
+            &[],
+        );
+        host.bridge.bind_current_thread_as_script_fiber();
+
+        let mut watcher = backlot_stage::PackDirWatcher::new(&root);
+
+        let gen1 = host
+            .poll_pack_watcher(&mut watcher, 1)
+            .expect("initial poll should yield Result")
+            .expect("base pack should load cleanly");
+        assert_eq!(host.manifests.current().generation, gen1);
+        assert!(host.manifests.current().overrides.is_empty());
+
+        assert!(host.poll_pack_watcher(&mut watcher, 2).is_none());
+
+        std::fs::create_dir_all(root.join("override_pack")).unwrap();
+        let override_manifest = root.join("override_pack").join("manifest.toml");
+        std::fs::write(&override_manifest, SAMPLE_OVERRIDE_PACK).unwrap();
+
+        let gen2 = host
+            .poll_pack_watcher(&mut watcher, 3)
+            .expect("added override pack should trigger reload")
+            .expect("valid override pack should hot-reload cleanly");
+        assert_eq!(gen2, gen1 + 1);
+        assert_eq!(host.manifests.current().generation, gen2);
+        assert!(!host.manifests.current().overrides.is_empty());
+
+        std::fs::write(&override_manifest, "not = [valid toml").unwrap();
+        let issues = host
+            .poll_pack_watcher(&mut watcher, 4)
+            .expect("invalid edit should trigger reload attempt")
+            .expect_err("invalid TOML should return PackLoadIssue errors");
+        assert!(issues.iter().any(|i| i.code == "E0225"));
+        assert_eq!(host.manifests.current().generation, gen2);
+
+        let initiator = host.bridge.ops_mut().spawn_actor(
+            401,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let target = host.bridge.ops_mut().spawn_actor(
+            402,
+            TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), initiator);
+        roles.insert("target".into(), target);
+        let sid = host
+            .start_scene(
+                hash_canonical_str("acme.grappling-core:cqc_wall_pin"),
+                roles,
+                None,
+            )
+            .expect("live generation should still start scenes after rejected reload");
+        for tick in 5..=14 {
+            assert!(host.guarded_tick(tick));
+            if matches!(host.runner.scene_phase(sid), Some(ScenePhase::Playing)) {
+                break;
+            }
+        }
+        assert!(matches!(host.runner.scene_phase(sid), Some(ScenePhase::Playing)));
+        assert_eq!(host.bridge.fiber_violations(), 0);
+        assert_eq!(host.prepare_for_save_or_load(15), 1);
     }
 }
