@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 1
+#define GTA_SCENE_ABI_MINOR 2
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -61,6 +61,36 @@ typedef struct GtaHookEvent {
     uint64_t param_hash;
 } GtaHookEvent;
 
+typedef struct GtaPromptDesc {
+    uint64_t id_hash;
+    uint64_t scene_hash;
+    const uint8_t* label_utf8;
+    size_t label_len;
+    const uint8_t* input_hint_utf8;
+    size_t input_hint_len;
+    int32_t priority;
+    int32_t _pad;
+} GtaPromptDesc;
+
+typedef struct GtaRadialEntryDesc {
+    uint64_t id_hash;
+    uint64_t category_hash;
+    uint64_t action_hash;
+    const uint8_t* label_utf8;
+    size_t label_len;
+    int32_t priority;
+    int32_t _pad;
+} GtaRadialEntryDesc;
+
+typedef struct GtaHudMeterDesc {
+    uint64_t id_hash;
+    uint64_t meter_key_hash;
+    const uint8_t* label_utf8;
+    size_t label_len;
+    float value_norm;
+    uint32_t visible;
+} GtaHudMeterDesc;
+
 typedef struct GtaHostApiVTable {
     uint16_t abi_major;
     uint16_t abi_minor;
@@ -70,6 +100,9 @@ typedef struct GtaHostApiVTable {
     uint32_t (*get_core_meter)(void* ctx, uint64_t actor_handle, uint32_t meter_id, float* out_val);
     uint32_t (*queue_abort_scene)(void* ctx, uint64_t scene_handle);
     void (*free_bytes)(void* ctx, uint8_t* ptr, size_t len, size_t align);
+    uint32_t (*register_prompt)(void* ctx, const GtaPromptDesc* desc);
+    uint32_t (*register_radial_entry)(void* ctx, const GtaRadialEntryDesc* desc);
+    uint32_t (*set_hud_meter)(void* ctx, const GtaHudMeterDesc* desc);
 } GtaHostApiVTable;
 
 /* Required plugin exports */

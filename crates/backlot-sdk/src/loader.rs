@@ -4,15 +4,22 @@ use std::{
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
 
 use backlot_bridge::hash_canonical_str;
 use libloading::{Library, Symbol};
 use thiserror::Error;
 
-use crate::abi::{
-    validate_plugin_abi, HostApiVTable, PluginInfo, SdkStatus, ABI_MAJOR, ABI_MINOR,
+use crate::{
+    abi::{
+        validate_plugin_abi, HostApiVTable, HudMeterDesc, PluginInfo, PromptDesc, RadialEntryDesc,
+        SdkStatus, ABI_MAJOR, ABI_MINOR,
+    },
+    ui::{HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_UI_LABEL_LEN},
 };
 
 const MAX_INTERN_STR_LEN: usize = 64 * 1024;
@@ -33,6 +40,48 @@ pub enum NativeLoadError {
 struct HostTrampolineState {
     intern_calls: AtomicU64,
     abort_calls: AtomicU64,
+    plugin_id_hash: AtomicU64,
+    ui: Mutex<UiRegistry>,
+}
+
+unsafe fn read_c_utf8(ptr: *const u8, len: usize, allow_empty: bool) -> Result<String, SdkStatus> {
+    if len == 0 {
+        return if allow_empty {
+            Ok(String::new())
+        } else {
+            Err(SdkStatus::InvalidHandle)
+        };
+    }
+    if ptr.is_null() {
+        return Err(SdkStatus::InvalidHandle);
+    }
+    if len > MAX_UI_LABEL_LEN {
+        return Err(SdkStatus::BufferTooSmall);
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|_| SdkStatus::InvalidHandle)
+}
+
+fn with_trampoline_ui<D>(
+    ctx: *mut c_void,
+    desc: *const D,
+    f: impl FnOnce(&D, u64, &mut UiRegistry) -> SdkStatus,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() || desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let state = unsafe { &*(ctx as *const HostTrampolineState) };
+        let desc_ref = unsafe { &*desc };
+        let plugin_id_hash = state.plugin_id_hash.load(Ordering::Acquire);
+        let Ok(mut ui) = state.ui.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        f(desc_ref, plugin_id_hash, &mut ui) as u32
+    }))
+    .unwrap_or(SdkStatus::InternalError as u32)
 }
 
 extern "C" fn host_intern_str(ctx: *mut c_void, ptr: *const u8, len: usize) -> u64 {
@@ -83,6 +132,61 @@ extern "C" fn host_free_bytes(_ctx: *mut c_void, _ptr: *mut u8, _len: usize, _al
     let _ = catch_unwind(AssertUnwindSafe(|| {}));
 }
 
+extern "C" fn host_register_prompt(ctx: *mut c_void, desc: *const PromptDesc) -> u32 {
+    with_trampoline_ui(ctx, desc, |d, plugin_id_hash, ui| {
+        let label = match unsafe { read_c_utf8(d.label_utf8, d.label_len, false) } {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let input_hint = match unsafe { read_c_utf8(d.input_hint_utf8, d.input_hint_len, true) } {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        ui.register_prompt(InteractionPrompt {
+            id_hash: d.id_hash,
+            plugin_id_hash,
+            scene_hash: d.scene_hash,
+            label,
+            input_hint,
+            priority: d.priority,
+        })
+    })
+}
+
+extern "C" fn host_register_radial_entry(ctx: *mut c_void, desc: *const RadialEntryDesc) -> u32 {
+    with_trampoline_ui(ctx, desc, |d, plugin_id_hash, ui| {
+        let label = match unsafe { read_c_utf8(d.label_utf8, d.label_len, false) } {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        ui.register_radial_entry(RadialMenuEntry {
+            id_hash: d.id_hash,
+            plugin_id_hash,
+            category_hash: d.category_hash,
+            action_hash: d.action_hash,
+            label,
+            priority: d.priority,
+        })
+    })
+}
+
+extern "C" fn host_set_hud_meter(ctx: *mut c_void, desc: *const HudMeterDesc) -> u32 {
+    with_trampoline_ui(ctx, desc, |d, plugin_id_hash, ui| {
+        let label = match unsafe { read_c_utf8(d.label_utf8, d.label_len, false) } {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        ui.set_hud_meter(HudMeterEntry {
+            id_hash: d.id_hash,
+            plugin_id_hash,
+            meter_key_hash: d.meter_key_hash,
+            label,
+            value_norm: d.value_norm,
+            visible: d.visible != 0,
+        })
+    })
+}
+
 /// Ensures `Library` unloads BEFORE the host `vtable` and `state` it may reference.
 struct LoadedLibGuard {
     lib: Library,
@@ -100,16 +204,23 @@ pub struct LoadedNativePluginSummary {
     pub abi_minor: u16,
     pub struct_size: u32,
     pub intern_calls_during_init: u64,
+    pub prompts_registered: usize,
+    pub radial_entries_registered: usize,
+    pub hud_meters_registered: usize,
 }
 
 /// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
-/// and invoke `plugin_init(&HostApiVTable)` against a real host trampoline.
-pub fn load_and_verify_native_plugin(
+/// invoke `plugin_init(&HostApiVTable)` against a real host trampoline, and merge any
+/// declaratively registered UI entries into `ui`.
+pub fn load_native_plugin_with_ui(
     path: &Path,
+    ui: &mut UiRegistry,
 ) -> Result<LoadedNativePluginSummary, NativeLoadError> {
     let state = Box::new(HostTrampolineState {
         intern_calls: AtomicU64::new(0),
         abort_calls: AtomicU64::new(0),
+        plugin_id_hash: AtomicU64::new(0),
+        ui: Mutex::new(UiRegistry::default()),
     });
     let state_ptr = (&*state as *const HostTrampolineState) as *mut c_void;
 
@@ -122,6 +233,9 @@ pub fn load_and_verify_native_plugin(
         get_core_meter: host_get_core_meter,
         queue_abort_scene: host_queue_abort_scene,
         free_bytes: host_free_bytes,
+        register_prompt: host_register_prompt,
+        register_radial_entry: host_register_radial_entry,
+        set_hud_meter: host_set_hud_meter,
     });
 
     let lib = unsafe { Library::new(path)? };
@@ -151,6 +265,10 @@ pub fn load_and_verify_native_plugin(
         return Err(NativeLoadError::QueryFailed(q_status));
     }
     validate_plugin_abi(&info).map_err(NativeLoadError::Abi)?;
+    guard
+        .state
+        .plugin_id_hash
+        .store(info.plugin_id_hash, Ordering::Release);
 
     let name = if !info.name_utf8.is_null() && info.name_len > 0 && info.name_len < 256 {
         let bytes = unsafe { std::slice::from_raw_parts(info.name_utf8, info.name_len) };
@@ -165,6 +283,21 @@ pub fn load_and_verify_native_plugin(
         return Err(NativeLoadError::InitFailed(status));
     }
 
+    let (prompts_registered, radial_entries_registered, hud_meters_registered) = {
+        let mut staged = guard
+            .state
+            .ui
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counts = (
+            staged.prompts().len(),
+            staged.radial_entries().len(),
+            staged.hud_meters().len(),
+        );
+        ui.merge_from(std::mem::take(&mut *staged));
+        counts
+    };
+
     Ok(LoadedNativePluginSummary {
         name,
         plugin_id_hash: info.plugin_id_hash,
@@ -172,5 +305,17 @@ pub fn load_and_verify_native_plugin(
         abi_minor: info.abi_minor,
         struct_size: info.struct_size,
         intern_calls_during_init: guard.state.intern_calls.load(Ordering::Relaxed),
+        prompts_registered,
+        radial_entries_registered,
+        hud_meters_registered,
     })
+}
+
+/// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
+/// and invoke `plugin_init(&HostApiVTable)` against a real host trampoline.
+pub fn load_and_verify_native_plugin(
+    path: &Path,
+) -> Result<LoadedNativePluginSummary, NativeLoadError> {
+    let mut scratch = UiRegistry::default();
+    load_native_plugin_with_ui(path, &mut scratch)
 }

@@ -5,14 +5,28 @@ pub mod abi;
 pub mod hooks;
 pub mod loader;
 pub mod lua_sandbox;
+pub mod plugin_dir;
+pub mod ui;
 
 pub use abi::{
     pack_opaque_handle, unpack_opaque_handle, validate_plugin_abi, HookEvent, HookKind,
-    HookResult, HostApiVTable, PluginInfo, SdkStatus, ABI_MAJOR, ABI_MINOR,
+    HookResult, HostApiVTable, HudMeterDesc, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
+    ABI_MAJOR, ABI_MINOR,
 };
 pub use hooks::{DeferredPluginAction, HookCallback, HookDispatchContext, HookDispatcher};
-pub use loader::{load_and_verify_native_plugin, LoadedNativePluginSummary, NativeLoadError};
+pub use loader::{
+    load_and_verify_native_plugin, load_native_plugin_with_ui, LoadedNativePluginSummary,
+    NativeLoadError,
+};
 pub use lua_sandbox::{LuaPluginSandbox, LuaSandboxError};
+pub use plugin_dir::{
+    discover_plugin_paths, load_plugins_from_dir, LoadedPluginRecord, LoadedPluginSet, PluginKind,
+    PluginLoadFailure,
+};
+pub use ui::{
+    HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS, MAX_PROMPTS,
+    MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
+};
 
 #[cfg(test)]
 mod tests {
@@ -203,5 +217,313 @@ mod tests {
             ctx.drain_actions().is_empty(),
             "staged abort must be discarded when Lua callback exceeds budget or errors"
         );
+    }
+
+    #[test]
+    fn abi_v02_accepts_v01_and_v02_and_rejects_v03() {
+        let name = b"compat_plugin";
+        let base = PluginInfo {
+            abi_major: ABI_MAJOR,
+            abi_minor: 1,
+            struct_size: std::mem::size_of::<PluginInfo>() as u32,
+            plugin_id_hash: 0xABCD,
+            name_utf8: name.as_ptr(),
+            name_len: name.len(),
+        };
+        assert_eq!(validate_plugin_abi(&base), Ok(()));
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo { abi_minor: 2, ..base }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo { abi_minor: 3, ..base }),
+            Err(SdkStatus::AbiMismatch)
+        );
+    }
+
+    #[test]
+    fn ui_registry_sorts_dedups_clamps_bounds_and_clears_plugin() {
+        let mut reg = UiRegistry::default();
+
+        // Reject invalid id_hash / empty label / oversized label.
+        assert_eq!(
+            reg.register_prompt(InteractionPrompt {
+                id_hash: 0,
+                plugin_id_hash: 1,
+                scene_hash: 10,
+                label: "Wave".into(),
+                input_hint: "E".into(),
+                priority: 1,
+            }),
+            SdkStatus::InvalidHandle
+        );
+        assert_eq!(
+            reg.register_prompt(InteractionPrompt {
+                id_hash: 1,
+                plugin_id_hash: 1,
+                scene_hash: 10,
+                label: String::new(),
+                input_hint: "E".into(),
+                priority: 1,
+            }),
+            SdkStatus::InvalidHandle
+        );
+        assert_eq!(
+            reg.register_prompt(InteractionPrompt {
+                id_hash: 1,
+                plugin_id_hash: 1,
+                scene_hash: 10,
+                label: "x".repeat(MAX_UI_LABEL_LEN + 1),
+                input_hint: "E".into(),
+                priority: 1,
+            }),
+            SdkStatus::BufferTooSmall
+        );
+
+        // Priority descending + ascending id_hash tie-breaker, plus dedup by id_hash.
+        assert_eq!(
+            reg.register_prompt(InteractionPrompt {
+                id_hash: 20,
+                plugin_id_hash: 100,
+                scene_hash: 1,
+                label: "Low".into(),
+                input_hint: "E".into(),
+                priority: 5,
+            }),
+            SdkStatus::Ok
+        );
+        assert_eq!(
+            reg.register_prompt(InteractionPrompt {
+                id_hash: 10,
+                plugin_id_hash: 100,
+                scene_hash: 1,
+                label: "HighA".into(),
+                input_hint: "F".into(),
+                priority: 50,
+            }),
+            SdkStatus::Ok
+        );
+        assert_eq!(
+            reg.register_prompt(InteractionPrompt {
+                id_hash: 15,
+                plugin_id_hash: 200,
+                scene_hash: 1,
+                label: "HighB".into(),
+                input_hint: "G".into(),
+                priority: 50,
+            }),
+            SdkStatus::Ok
+        );
+        // Update id_hash=20 in place.
+        assert_eq!(
+            reg.register_prompt(InteractionPrompt {
+                id_hash: 20,
+                plugin_id_hash: 100,
+                scene_hash: 1,
+                label: "Updated".into(),
+                input_hint: "R".into(),
+                priority: 5,
+            }),
+            SdkStatus::Ok
+        );
+        let prompts = reg.prompts();
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts[0].id_hash, 10);
+        assert_eq!(prompts[1].id_hash, 15);
+        assert_eq!(prompts[2].id_hash, 20);
+        assert_eq!(prompts[2].label, "Updated");
+
+        // NaN / out-of-range meter value sanitization.
+        assert_eq!(
+            reg.set_hud_meter(HudMeterEntry {
+                id_hash: 30,
+                plugin_id_hash: 100,
+                meter_key_hash: 77,
+                label: "Composure".into(),
+                value_norm: f32::NAN,
+                visible: true,
+            }),
+            SdkStatus::Ok
+        );
+        assert_eq!(
+            reg.set_hud_meter(HudMeterEntry {
+                id_hash: 31,
+                plugin_id_hash: 200,
+                meter_key_hash: 78,
+                label: "Focus".into(),
+                value_norm: 1.75,
+                visible: true,
+            }),
+            SdkStatus::Ok
+        );
+        let meters = reg.hud_meters();
+        assert_eq!(meters.len(), 2);
+        assert_eq!(meters[0].value_norm, 0.0);
+        assert_eq!(meters[1].value_norm, 1.0);
+
+        // Enforce MAX_HUD_METERS capacity.
+        for i in 0..(MAX_HUD_METERS - 2) {
+            assert_eq!(
+                reg.set_hud_meter(HudMeterEntry {
+                    id_hash: 1000 + i as u64,
+                    plugin_id_hash: 300,
+                    meter_key_hash: 99,
+                    label: format!("M{i}"),
+                    value_norm: 0.5,
+                    visible: true,
+                }),
+                SdkStatus::Ok
+            );
+        }
+        assert_eq!(
+            reg.set_hud_meter(HudMeterEntry {
+                id_hash: 9999,
+                plugin_id_hash: 300,
+                meter_key_hash: 99,
+                label: "Overflow".into(),
+                value_norm: 0.5,
+                visible: true,
+            }),
+            SdkStatus::BudgetExceeded
+        );
+
+        // clear_plugin removes only matching plugin's entries.
+        reg.clear_plugin(100);
+        let remaining_prompts = reg.prompts();
+        assert_eq!(remaining_prompts.len(), 1);
+        assert_eq!(remaining_prompts[0].plugin_id_hash, 200);
+        assert!(reg.hud_meters().iter().all(|m| m.plugin_id_hash != 100));
+    }
+
+    #[test]
+    fn lua_ui_registration_commits_on_success_and_rolls_back_on_error_or_budget() {
+        // 1. Rollback on top-level load error.
+        let sb_err = LuaPluginSandbox::new("lua_err", 2 * 1024 * 1024, 5_000).unwrap();
+        let load_res = sb_err.load_script(
+            r#"
+            host.register_prompt("p_bad", "scene_a", "Should Rollback", "E", 10)
+            error("boom during load")
+            "#,
+        );
+        assert!(load_res.is_err());
+        let mut ui_after_err = UiRegistry::default();
+        sb_err.drain_ui_into(&mut ui_after_err);
+        assert!(ui_after_err.prompts().is_empty());
+
+        // 2. Commit on clean load_script and clean invoke_hook; rollback on budget trip.
+        let sb = LuaPluginSandbox::new("lua_ok", 2 * 1024 * 1024, 5_000).unwrap();
+        sb.load_script(
+            r#"
+            host.register_prompt("p1", "scene_greet", "Wave Hello", "E", 20)
+            host.register_radial("r1", "social", "act_wave", "Wave", 15)
+            host.set_hud_meter("m1", "needs:composure", "Composure", 0.65, true)
+
+            function on_scene_start(ev)
+                host.verify_view_epoch(ev.tick)
+                host.set_hud_meter("m1", "needs:composure", "Composure", 0.90, true)
+                return "pass_through"
+            end
+
+            function on_tick_1hz(ev)
+                host.register_prompt("p_loop", "scene_greet", "Never Commit", "Q", 99)
+                while true do end
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut ui = UiRegistry::default();
+        sb.drain_ui_into(&mut ui);
+        assert_eq!(ui.prompts().len(), 1);
+        assert_eq!(ui.radial_entries().len(), 1);
+        assert_eq!(ui.hud_meters().len(), 1);
+        assert!((ui.hud_meters()[0].value_norm - 0.65).abs() < f32::EPSILON);
+
+        let mut ctx = HookDispatchContext::new(vec![1]);
+        let ev_start = HookEvent {
+            kind: HookKind::OnSceneStart,
+            _pad: 0,
+            tick: 1,
+            scene_handle: 1,
+            actor_handle: pack_opaque_handle(1, 1),
+            param_hash: 0,
+        };
+        assert_eq!(sb.invoke_hook(&ev_start, &mut ctx), Ok(HookResult::PassThrough));
+        sb.drain_ui_into(&mut ui);
+        assert!((ui.hud_meters()[0].value_norm - 0.90).abs() < f32::EPSILON);
+
+        let ev_tick = HookEvent {
+            kind: HookKind::OnTick1Hz,
+            ..ev_start
+        };
+        assert_eq!(
+            sb.invoke_hook(&ev_tick, &mut ctx),
+            Err(SdkStatus::BudgetExceeded)
+        );
+        sb.drain_ui_into(&mut ui);
+        assert_eq!(
+            ui.prompts().len(),
+            1,
+            "prompt staged before budget trip must be rolled back"
+        );
+    }
+
+    #[test]
+    fn load_plugins_from_dir_is_fault_isolated_and_wires_ui_and_hooks() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "backlot_sdk_plugins_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let sub_dir = base_dir.join("valid_pack");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        // Missing directory returns empty discovery cleanly.
+        let missing = base_dir.join("does_not_exist");
+        assert!(discover_plugin_paths(&missing).unwrap().is_empty());
+
+        // Broken plugin in root directory.
+        std::fs::write(
+            base_dir.join("broken.lua"),
+            "host.register_prompt('p_bad', 's', 'Broken', 'E', 1)\nerror('bad plugin')\n",
+        )
+        .unwrap();
+
+        // Valid plugin in immediate subdirectory (depth = 1).
+        std::fs::write(
+            sub_dir.join("good.lua"),
+            r#"
+            host.register_prompt("p_good", "scene:wave", "Friendly Greeting", "E", 42)
+            function on_l2_prompt(ev)
+                host.verify_view_epoch(ev.tick)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut dispatcher = HookDispatcher::new(3);
+        let set = load_plugins_from_dir(&base_dir, &mut dispatcher).unwrap();
+        assert_eq!(set.failures.len(), 1);
+        assert_eq!(set.failures[0].kind, PluginKind::Lua54);
+        assert_eq!(set.loaded.len(), 1);
+        assert_eq!(set.loaded[0].kind, PluginKind::Lua54);
+
+        let prompts = set.ui.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].label, "Friendly Greeting");
+
+        let ev = HookEvent {
+            kind: HookKind::OnL2Prompt,
+            _pad: 0,
+            tick: 12,
+            scene_handle: 1,
+            actor_handle: pack_opaque_handle(1, 1),
+            param_hash: 0,
+        };
+        let mut ctx = HookDispatchContext::new(vec![1]);
+        assert_eq!(dispatcher.dispatch(&ev, &mut ctx), Ok(HookResult::Handled));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

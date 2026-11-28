@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 1;
+pub const ABI_MINOR: u16 = 2;
 
 /// Fixed-width FFI status codes (never bare C enums).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,45 @@ pub struct HookEvent {
     pub param_hash: u64,
 }
 
+/// Declarative interaction prompt descriptor passed across C-ABI v0.2+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct PromptDesc {
+    pub id_hash: u64,
+    pub scene_hash: u64,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub input_hint_utf8: *const u8,
+    pub input_hint_len: usize,
+    pub priority: i32,
+    pub _pad: i32,
+}
+
+/// Declarative radial menu entry descriptor passed across C-ABI v0.2+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct RadialEntryDesc {
+    pub id_hash: u64,
+    pub category_hash: u64,
+    pub action_hash: u64,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub priority: i32,
+    pub _pad: i32,
+}
+
+/// Declarative HUD meter descriptor passed across C-ABI v0.2+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct HudMeterDesc {
+    pub id_hash: u64,
+    pub meter_key_hash: u64,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub value_norm: f32,
+    pub visible: u32,
+}
+
 /// Host-provided versioned vtable passed to `plugin_init(const HostApiVTable*)`.
 /// Trailing function pointers may be appended in future minor ABI versions while
 /// keeping `struct_size` backward-compatible.
@@ -108,6 +147,9 @@ pub struct HostApiVTable {
     ) -> u32,
     pub queue_abort_scene: extern "C" fn(ctx: *mut c_void, scene_handle: u64) -> u32,
     pub free_bytes: extern "C" fn(ctx: *mut c_void, ptr: *mut u8, len: usize, align: usize),
+    pub register_prompt: extern "C" fn(ctx: *mut c_void, desc: *const PromptDesc) -> u32,
+    pub register_radial_entry: extern "C" fn(ctx: *mut c_void, desc: *const RadialEntryDesc) -> u32,
+    pub set_hud_meter: extern "C" fn(ctx: *mut c_void, desc: *const HudMeterDesc) -> u32,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.

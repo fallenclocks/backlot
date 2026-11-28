@@ -28,7 +28,7 @@ use backlot_cast::{
 };
 use backlot_sdk::{
     unpack_opaque_handle, DeferredPluginAction, HookDispatchContext, HookDispatcher, HookEvent,
-    HookKind, HookResult, SdkStatus,
+    HookKind, HookResult, LoadedPluginSet, SdkStatus, UiRegistry,
 };
 use backlot_stage::{AlignmentNudgeStore, ManifestManager, PackManifest, SceneRunner};
 use serde::Serialize;
@@ -391,6 +391,7 @@ pub struct RuntimeHost<B: GameBridge> {
     pub manifests: ManifestManager,
     pub runner: SceneRunner,
     pub hooks: HookDispatcher,
+    pub ui_registry: UiRegistry,
     pub crash_ring: CrashRingBuffer,
     pub nudges: AlignmentNudgeStore,
     snapshot_writer: SnapshotWriter,
@@ -456,6 +457,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             manifests,
             runner: SceneRunner::default(),
             hooks: HookDispatcher::default(),
+            ui_registry: UiRegistry::default(),
             crash_ring: CrashRingBuffer::default(),
             nudges: AlignmentNudgeStore::default(),
             snapshot_writer,
@@ -625,6 +627,15 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.bridge.execute_commands(tick, &self.stamped_scratch);
         self.cmd_scratch.clear();
         self.stamped_scratch.clear();
+    }
+
+    /// Load `.lua` and native C-ABI plugins from `dir`, wiring hooks and merging declarative UI entries.
+    pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<LoadedPluginSet> {
+        let set = backlot_sdk::load_plugins_from_dir(dir, &mut self.hooks)?;
+        self.ui_registry.merge_from(set.ui.clone());
+        self.crash_ring
+            .push(self.last_tick, "plugins_loaded", "backlot-sdk");
+        Ok(set)
     }
 
     /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
@@ -1580,5 +1591,61 @@ mod tests {
         assert!(matches!(host.runner.scene_phase(sid), Some(ScenePhase::Playing)));
         assert_eq!(host.bridge.fiber_violations(), 0);
         assert_eq!(host.prepare_for_save_or_load(15), 1);
+    }
+
+    #[test]
+    fn runtime_host_load_plugins_from_dir_wires_hooks_and_ui_registry() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "backlot_asi_plugin_dir_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        std::fs::write(
+            root.join("sample_input.lua"),
+            r#"
+            host.register_prompt("test.prompt.greet", "acme.grappling-core:cqc_wall_pin", "Test Prompt", "E", 25)
+            function on_input_override(ev)
+                host.verify_view_epoch(ev.tick)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        let set = host.load_plugins_from_dir(&root).unwrap();
+        assert_eq!(set.loaded.len(), 1);
+        assert!(set.failures.is_empty());
+
+        let prompts = host.ui_registry.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].label, "Test Prompt");
+        assert_eq!(prompts[0].input_hint, "E");
+        assert_eq!(prompts[0].priority, 25);
+
+        let ev = HookEvent {
+            kind: HookKind::OnInputOverride,
+            _pad: 0,
+            tick: 7,
+            scene_handle: 1,
+            actor_handle: pack_opaque_handle(1, 1),
+            param_hash: 0,
+        };
+        assert_eq!(host.dispatch_hook(&ev), Ok(HookResult::Handled));
+        assert!(host.crash_ring.to_json_pretty().contains("plugins_loaded"));
     }
 }
