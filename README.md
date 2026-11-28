@@ -110,6 +110,7 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 
 ## Documentation
 
+- [Roadmap & Stage Tracker](docs/ROADMAP.md): completed foundations, locked architectural decisions, and live checklists for Stages 6–9
 - [Animator & Pack Creator Guide](docs/animator-guide.md): pack layout, dependencies and conflicts, Blender pipeline, conditional overrides, lint error reference
 - [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.2, hooks, declarative UI/HUD, Lua sandbox, `/plugins` auto-loading
 - [Blender Rig & Export Spec](docs/BLENDER_RIG_SPEC.md): `rage9_biped_v1` bones, coordinate contract, timeline markers, IK pin conventions

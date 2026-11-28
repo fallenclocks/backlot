@@ -4,7 +4,7 @@
 **Framework Name:** **Backlot** (`backlot-*` crates — never `rage-*`)  
 **Target Game / Runtime:** Grand Theft Auto VI (RAGE 9) on **Windows PC (`x86_64`)**  
 **Dev Environment:** **macOS (`arm64`)** with Homebrew Rust (`/opt/homebrew/bin`)  
-**Current Verification State:** `54/54` workspace unit tests passing (`+ 7/7` `backlot-bridge --all-features`), `0` clippy warnings under `cargo clippy --workspace --all-targets --offline -- -D warnings`.
+**Current Verification State:** `85/85` workspace unit tests passing (`+ 9/9` `backlot-bridge --all-features`), `0` clippy warnings under `cargo clippy --workspace --all-targets --offline -- -D warnings` (post-[`docs/CODE_REVIEW.md`](CODE_REVIEW.md) remediation at `70dda9a`).
 
 > Always prepend `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH";` when running `cargo` from shell automation on this Mac.
 
@@ -28,6 +28,7 @@
 | `templates/sample-plugin-{rust,cpp,csharp,lua}` | Starter plugin templates targeting C-ABI v0.2 & Lua 5.4 (`sample-plugin-cpp/plugin.cpp`, `sample-plugin-rust`, and `sample-plugin-lua/plugin.lua` verified passing `backlot-cli conformance`). | Up to date |
 | `tools/blender/backlot_export.py` | Dual-mode Blender 4.x/5.x add-on (`N-Panel -> Backlot` + `File -> Export` + Add-on Preferences + one-click **Preview in Backlot Studio**) & zero-dep Python CLI (`--demo-export --lint`). Extracts `win:` windows, animated `IKPIN_*` `backlot_weight` F-Curves (Blender 4.x & 5.x slotted Actions), and `SKEL_ROOT` root-motion velocity. Verified live in Blender 5.3.0 + `backlot-cli lint`/`sim`. | Up to date (v0.2.0) |
 | [`README.md`](../README.md) | Platform overview, 5 pillars, workspace table, and offline quickstart commands. | Up to date |
+| [`docs/ROADMAP.md`](ROADMAP.md) | Live stage tracker, locked architectural decisions, and checklists for Stages 6–9. | Up to date |
 | [`docs/animator-guide.md`](animator-guide.md) | Animator & pack creator guide: folder structure, SemVer deps/conflicts, Blender 4.x/5.x export, conditional `[[overrides]]`, CLI test loop, and `E0200`–`E0225` lint codes. | Up to date |
 | [`docs/plugin-sdk-guide.md`](plugin-sdk-guide.md) | Plugin SDK guide: C-ABI v0.2 (`include/plugin_sdk.h`), priority hook chains & panic circuit breaker, declarative `UiRegistry` API, Lua 5.4 sandbox, `/plugins` auto-loading, and `abi-check` / `conformance`. | Up to date |
 | `docs/ARCHITECTURE_HANDOFF.md` | Deep architectural spec + Sections 7–8 (locked invariants & dual-audience debugging tools). | Reference |
@@ -81,6 +82,8 @@ cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-rust/t
 ---
 
 ## 4. Recommended Next Milestones for Antigravity
+
+> **Live Tracker:** See [`docs/ROADMAP.md`](ROADMAP.md) for the authoritative, checkbox-tracked plan covering **Stages 6–9**.
 
 1. ~~**Windows Cross-Compile & CI Pipeline:**~~ *(Completed in `.github/workflows/ci.yml` — runs `macos-latest` + `windows-latest` tests incl. `--all-features`, `-D warnings` clippy, release `backlot-asi` build + Windows `dumpbin` `DllMain` export check, sample & override pack `lint`, headless `sim`, plugin `conformance`, and Blender demo export lint.)*
 2. **Launch-Day RAGE 9 Signatures & `Win32Rage9Ops` Wiring:** Populate `RAGE9_SIGNATURE_CHAINS` in `crates/backlot-native` with official GTA VI PC patterns validated by `SignatureChain::resolve`, replace `Win32Rage9Ops`'s `StubNativeOps` delegation with live script-fiber natives, and wire the official PC single-player detector in `backlot-asi::is_online_or_anticheat_active`.
