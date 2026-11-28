@@ -1,0 +1,14 @@
+[package]
+name = "backlot-menu-asi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+backlot-menu = { path = "../backlot-menu" }
+
+[lints]
+workspace = true

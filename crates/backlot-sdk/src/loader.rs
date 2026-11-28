@@ -1,29 +1,37 @@
 #![allow(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     mem::ManuallyDrop,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
 };
 
 use backlot_bridge::hash_canonical_str;
+use backlot_menu::{MenuError, MenuHost, MenuItem, MenuTab, MenuValue};
 use libloading::{Library, Symbol};
 use thiserror::Error;
 
 use crate::{
     abi::{
-        validate_plugin_abi, HostApiVTable, HudMeterDesc, PluginInfo, PromptDesc, RadialEntryDesc,
-        SdkStatus, ABI_MAJOR, ABI_MINOR,
+        validate_plugin_abi, ActorQuerySnapshot, HostApiVTable, HookEvent, HookKind, HookResult,
+        HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc,
+        RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR,
+    },
+    hooks::{
+        DeferredPluginAction, HookDispatcher, HookQueryState, MAX_TRIGGER_SCENE_ACTORS,
     },
     ui::{HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_UI_LABEL_LEN},
 };
 
 const MAX_INTERN_STR_LEN: usize = 64 * 1024;
+const MAX_HOOKS_PER_PLUGIN: usize = 64;
+const MAX_CONFIG_KEY_LEN: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum NativeLoadError {
@@ -37,15 +45,34 @@ pub enum NativeLoadError {
     InitFailed(SdkStatus),
 }
 
+#[derive(Debug, Clone)]
+struct NativeRegisteredHook {
+    kind: HookKind,
+    priority: i32,
+    callback: NativeHookFn,
+    user_ctx: usize,
+}
+
 #[derive(Debug)]
 struct HostTrampolineState {
     intern_calls: AtomicU64,
     abort_calls: AtomicU64,
     plugin_id_hash: AtomicU64,
+    alive: Arc<AtomicBool>,
     ui: Mutex<UiRegistry>,
+    menu: Mutex<MenuHost>,
+    hooks: Mutex<Vec<NativeRegisteredHook>>,
+    query_state: Mutex<HookQueryState>,
+    deferred_actions: Mutex<Vec<DeferredPluginAction>>,
+    config: BTreeMap<String, String>,
 }
 
-unsafe fn read_c_utf8(ptr: *const u8, len: usize, allow_empty: bool) -> Result<String, SdkStatus> {
+unsafe fn read_c_utf8_bounded(
+    ptr: *const u8,
+    len: usize,
+    max_len: usize,
+    allow_empty: bool,
+) -> Result<String, SdkStatus> {
     if len == 0 {
         return if allow_empty {
             Ok(String::new())
@@ -56,7 +83,7 @@ unsafe fn read_c_utf8(ptr: *const u8, len: usize, allow_empty: bool) -> Result<S
     if ptr.is_null() {
         return Err(SdkStatus::InvalidHandle);
     }
-    if len > MAX_UI_LABEL_LEN {
+    if len > max_len {
         return Err(SdkStatus::BufferTooSmall);
     }
     let slice = std::slice::from_raw_parts(ptr, len);
@@ -65,22 +92,43 @@ unsafe fn read_c_utf8(ptr: *const u8, len: usize, allow_empty: bool) -> Result<S
         .map_err(|_| SdkStatus::InvalidHandle)
 }
 
+unsafe fn read_c_utf8(ptr: *const u8, len: usize, allow_empty: bool) -> Result<String, SdkStatus> {
+    read_c_utf8_bounded(ptr, len, MAX_UI_LABEL_LEN, allow_empty)
+}
+
+fn with_trampoline_state<R: Copy>(
+    ctx: *mut c_void,
+    default_err: R,
+    f: impl FnOnce(&HostTrampolineState) -> R,
+) -> R {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return default_err;
+        }
+        let state_ptr = ctx as *const HostTrampolineState;
+        if !state_ptr.is_aligned() {
+            return default_err;
+        }
+        // SAFETY: `state_ptr` is non-null, aligned, and points to a live `HostTrampolineState`
+        // owned by `LoadedLibGuard` for the entire lifetime of the loaded plugin library.
+        let state = unsafe { &*state_ptr };
+        if !state.alive.load(Ordering::Acquire) {
+            return default_err;
+        }
+        f(state)
+    }))
+    .unwrap_or(default_err)
+}
+
 fn with_trampoline_ui<D: Copy>(
     ctx: *mut c_void,
     desc: *const D,
     f: impl FnOnce(&D, u64, &mut UiRegistry) -> SdkStatus,
 ) -> u32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if ctx.is_null() || desc.is_null() {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
             return SdkStatus::InvalidHandle as u32;
         }
-        let state_ptr = ctx as *const HostTrampolineState;
-        if !state_ptr.is_aligned() {
-            return SdkStatus::InvalidHandle as u32;
-        }
-        // SAFETY: `state_ptr` is non-null, aligned, and points to a live `HostTrampolineState`
-        // owned by `LoadedLibGuard` for the entire lifetime of the loaded plugin library.
-        let state = unsafe { &*state_ptr };
         // SAFETY: `desc` is non-null; `read_unaligned` avoids UB if a foreign caller passes
         // an under-aligned descriptor pointer.
         let desc_val = unsafe { std::ptr::read_unaligned(desc) };
@@ -89,60 +137,74 @@ fn with_trampoline_ui<D: Copy>(
             return SdkStatus::InternalError as u32;
         };
         f(&desc_val, plugin_id_hash, &mut ui) as u32
-    }))
-    .unwrap_or(SdkStatus::InternalError as u32)
+    })
+}
+
+fn map_menu_err(err: MenuError) -> SdkStatus {
+    match err {
+        MenuError::CapacityExceeded => SdkStatus::BudgetExceeded,
+        MenuError::NotFound => SdkStatus::NotFound,
+        MenuError::InvalidId | MenuError::InvalidKind | MenuError::InvalidChoiceIndex => {
+            SdkStatus::InvalidHandle
+        }
+    }
 }
 
 unsafe extern "C" fn host_intern_str(ctx: *mut c_void, ptr: *const u8, len: usize) -> u64 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if ctx.is_null() || ptr.is_null() || len > MAX_INTERN_STR_LEN {
+    with_trampoline_state(ctx, 0, |state| {
+        if ptr.is_null() || len > MAX_INTERN_STR_LEN {
             return 0;
         }
-        let state_ptr = ctx as *const HostTrampolineState;
-        if !state_ptr.is_aligned() {
-            return 0;
-        }
-        let state = unsafe { &*state_ptr };
         state.intern_calls.fetch_add(1, Ordering::Relaxed);
         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
         match std::str::from_utf8(slice) {
             Ok(s) => hash_canonical_str(s),
             Err(_) => 0,
         }
-    }))
-    .unwrap_or(0)
+    })
 }
 
 unsafe extern "C" fn host_get_core_meter(
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
     actor_handle: u64,
-    _meter_id: u32,
+    meter_id: u32,
     out_val: *mut f32,
 ) -> u32 {
-    catch_unwind(AssertUnwindSafe(|| {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
         if actor_handle == 0 || out_val.is_null() {
             return SdkStatus::InvalidHandle as u32;
         }
-        unsafe { out_val.write_unaligned(0.85) };
+        let val = if let Ok(qs) = state.query_state.lock() {
+            if let Some(snap) = qs.actors.get(&actor_handle) {
+                match meter_id {
+                    0 => snap.health_norm,
+                    1 => snap.stamina_norm,
+                    _ => 0.85,
+                }
+            } else {
+                0.85
+            }
+        } else {
+            0.85
+        };
+        unsafe { out_val.write_unaligned(val) };
         SdkStatus::Ok as u32
-    }))
-    .unwrap_or(SdkStatus::InternalError as u32)
+    })
 }
 
 unsafe extern "C" fn host_queue_abort_scene(ctx: *mut c_void, scene_handle: u64) -> u32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if ctx.is_null() || scene_handle == 0 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if scene_handle == 0 {
             return SdkStatus::InvalidHandle as u32;
         }
-        let state_ptr = ctx as *const HostTrampolineState;
-        if !state_ptr.is_aligned() {
-            return SdkStatus::InvalidHandle as u32;
-        }
-        let state = unsafe { &*state_ptr };
         state.abort_calls.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut actions) = state.deferred_actions.lock() {
+            actions.push(DeferredPluginAction::AbortScene {
+                scene_id: scene_handle,
+            });
+        }
         SdkStatus::Ok as u32
-    }))
-    .unwrap_or(SdkStatus::InternalError as u32)
+    })
 }
 
 unsafe extern "C" fn host_free_bytes(_ctx: *mut c_void, _ptr: *mut u8, _len: usize, _align: usize) {
@@ -207,6 +269,235 @@ unsafe extern "C" fn host_set_hud_meter(ctx: *mut c_void, desc: *const HudMeterD
     })
 }
 
+unsafe extern "C" fn host_register_hook(
+    ctx: *mut c_void,
+    kind: u32,
+    priority: i32,
+    callback: NativeHookFn,
+    user_ctx: *mut c_void,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        let Some(hook_kind) = HookKind::from_u32(kind) else {
+            return SdkStatus::InvalidHandle as u32;
+        };
+        let Ok(mut hooks) = state.hooks.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        if hooks.len() >= MAX_HOOKS_PER_PLUGIN {
+            return SdkStatus::BudgetExceeded as u32;
+        }
+        hooks.push(NativeRegisteredHook {
+            kind: hook_kind,
+            priority,
+            callback,
+            user_ctx: user_ctx as usize,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_queue_trigger_scene(
+    ctx: *mut c_void,
+    desc: *const TriggerSceneDesc,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        if d.scene_hash == 0 || d.actor_count == 0 || d.actor_handles.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        if d.actor_count > MAX_TRIGGER_SCENE_ACTORS {
+            return SdkStatus::BudgetExceeded as u32;
+        }
+        let mut actor_handles = Vec::with_capacity(d.actor_count);
+        for i in 0..d.actor_count {
+            // SAFETY: `d.actor_handles` is non-null and caller guarantees `d.actor_count` elements.
+            let handle = unsafe { std::ptr::read_unaligned(d.actor_handles.add(i)) };
+            if handle == 0 {
+                return SdkStatus::InvalidHandle as u32;
+            }
+            actor_handles.push(handle);
+        }
+        let Ok(mut actions) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        actions.push(DeferredPluginAction::TriggerSceneMulti {
+            scene_hash: d.scene_hash,
+            actor_handles,
+            anchor_hash: d.anchor_hash,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_query_actor(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    out_actor: *mut ActorQuerySnapshot,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0 || out_actor.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(qs) = state.query_state.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some(snap) = qs.actors.get(&actor_handle) else {
+            return SdkStatus::NotFound as u32;
+        };
+        unsafe { out_actor.write_unaligned(*snap) };
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_get_custom_meter(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    meter_key_hash: u64,
+    out_val: *mut f32,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0 || meter_key_hash == 0 || out_val.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(qs) = state.query_state.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some(&val) = qs.custom_meters.get(&(actor_handle, meter_key_hash)) else {
+            return SdkStatus::NotFound as u32;
+        };
+        unsafe { out_val.write_unaligned(val) };
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_get_world_tick(ctx: *mut c_void) -> u64 {
+    with_trampoline_state(ctx, 0, |state| {
+        state
+            .query_state
+            .lock()
+            .map(|qs| qs.world_tick)
+            .unwrap_or(0)
+    })
+}
+
+unsafe extern "C" fn host_register_menu_tab(ctx: *mut c_void, desc: *const MenuTabDesc) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        let title = match unsafe { read_c_utf8(d.title_utf8, d.title_len, false) } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let owner_id = state.plugin_id_hash.load(Ordering::Acquire);
+        let Ok(mut menu) = state.menu.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        match menu.register_tab(MenuTab {
+            id_hash: d.tab_id_hash,
+            owner_id,
+            title,
+            priority: d.priority,
+        }) {
+            Ok(()) => SdkStatus::Ok as u32,
+            Err(e) => map_menu_err(e) as u32,
+        }
+    })
+}
+
+unsafe extern "C" fn host_register_menu_item(ctx: *mut c_void, desc: *const MenuItemDesc) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        let label = match unsafe { read_c_utf8(d.label_utf8, d.label_len, false) } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let value = match d.kind {
+            0 => MenuValue::Action,
+            1 => MenuValue::Toggle(d.default_bool != 0),
+            2 => MenuValue::Slider {
+                value: d.default_f32,
+                min: d.min_f32,
+                max: d.max_f32,
+                step: d.step_f32,
+            },
+            _ => return SdkStatus::InvalidHandle as u32,
+        };
+        let owner_id = state.plugin_id_hash.load(Ordering::Acquire);
+        let Ok(mut menu) = state.menu.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        match menu.register_item(MenuItem {
+            id_hash: d.item_id_hash,
+            tab_id_hash: d.tab_id_hash,
+            owner_id,
+            label,
+            value,
+            priority: d.priority,
+        }) {
+            Ok(()) => SdkStatus::Ok as u32,
+            Err(e) => map_menu_err(e) as u32,
+        }
+    })
+}
+
+unsafe extern "C" fn host_get_config_str(
+    ctx: *mut c_void,
+    key_utf8: *const u8,
+    key_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        let key = match unsafe { read_c_utf8_bounded(key_utf8, key_len, MAX_CONFIG_KEY_LEN, false) }
+        {
+            Ok(k) => k,
+            Err(e) => return e as u32,
+        };
+        let val = state.config.get(&key).map(String::as_str).or_else(|| {
+            state
+                .query_state
+                .lock()
+                .ok()
+                .and_then(|qs| qs.config.get(&key).cloned())
+                .as_deref()
+                .map(|_| "")
+        });
+        // Check `state.config` first; if absent, check `query_state.config` without lifetime escape.
+        let found: Option<String> = state.config.get(&key).cloned().or_else(|| {
+            state
+                .query_state
+                .lock()
+                .ok()
+                .and_then(|qs| qs.config.get(&key).cloned())
+        });
+        let _ = val;
+        let Some(value) = found else {
+            return SdkStatus::NotFound as u32;
+        };
+        let bytes = value.as_bytes();
+        if !out_written.is_null() {
+            unsafe { out_written.write_unaligned(bytes.len()) };
+        }
+        if out_buf.is_null() || out_cap < bytes.len() {
+            return SdkStatus::BufferTooSmall as u32;
+        }
+        if !bytes.is_empty() {
+            // SAFETY: `out_buf` is non-null and `out_cap >= bytes.len()`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len()) };
+        }
+        SdkStatus::Ok as u32
+    })
+}
+
 /// Ensures `Library` unloads BEFORE the host `vtable` and raw `state` it may reference.
 /// Storing `state` as a raw pointer created via `Box::into_raw` avoids Stacked Borrows /
 /// `noalias` invalidation when `HostApiVTable::host_ctx` aliases the same allocation.
@@ -214,6 +505,7 @@ struct LoadedLibGuard {
     lib: ManuallyDrop<Library>,
     vtable: Box<HostApiVTable>,
     state: *mut HostTrampolineState,
+    alive: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for LoadedLibGuard {
@@ -227,18 +519,27 @@ impl std::fmt::Debug for LoadedLibGuard {
 // SAFETY: `LoadedLibGuard` exclusively owns the loaded `Library` (which is `Send`), the boxed
 // `HostApiVTable` (whose fields are plain integers, `extern "C"` fn pointers, and `host_ctx`
 // aliasing `self.state`), and the heap-allocated `HostTrampolineState` (whose fields are
-// atomics and a `Mutex<UiRegistry>`, making it `Send + Sync`). Moving the guard across threads
+// atomics and `Mutex`-guarded state, making it `Send + Sync`). Moving the guard across threads
 // transfers sole ownership of all three together, and `Drop` unloads `lib` before freeing `state`.
 unsafe impl Send for LoadedLibGuard {}
 
 impl Drop for LoadedLibGuard {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        // Invoke optional `plugin_shutdown()` inside `catch_unwind` BEFORE unloading the library.
+        if let Ok(shutdown_fn) =
+            unsafe { self.lib.get::<unsafe extern "C" fn()>(b"plugin_shutdown\0") }
+        {
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                shutdown_fn();
+            }));
+        }
         // SAFETY: Unload the dynamic library FIRST so no plugin callback or destructor can
         // dereference `self.vtable` or `self.state` afterwards.
         unsafe {
             ManuallyDrop::drop(&mut self.lib);
         }
-        // SAFETY: `self.state` was allocated via `Box::into_raw` in `load_native_plugin_retained`,
+        // SAFETY: `self.state` was allocated via `Box::into_raw` in `load_native_plugin_full`,
         // is exclusively owned by `self`, and `self.lib` has already been unloaded so no
         // outstanding trampoline pointers remain.
         if !self.state.is_null() {
@@ -263,6 +564,9 @@ pub struct LoadedNativePluginSummary {
     pub prompts_registered: usize,
     pub radial_entries_registered: usize,
     pub hud_meters_registered: usize,
+    pub hooks_registered: usize,
+    pub menu_tabs_registered: usize,
+    pub menu_items_registered: usize,
 }
 
 /// Retained handle to a loaded native C-ABI plugin, keeping its dynamic library,
@@ -280,19 +584,33 @@ impl LoadedNativePlugin {
 }
 
 /// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
-/// invoke `plugin_init(&HostApiVTable)` against a real host trampoline, merge any
-/// declaratively registered UI entries into `ui`, and retain the loaded library handle.
-pub fn load_native_plugin_retained(
+/// invoke `plugin_init(&HostApiVTable)` against a full v0.3 host trampoline, merge
+/// declarative UI and menu entries, register native hooks into `dispatcher`, and retain
+/// the loaded library handle.
+pub fn load_native_plugin_full(
     path: &Path,
     ui: &mut UiRegistry,
+    menu: &mut MenuHost,
+    dispatcher: &mut HookDispatcher,
+    config: BTreeMap<String, String>,
 ) -> Result<LoadedNativePlugin, NativeLoadError> {
     let lib = unsafe { Library::new(path)? };
+    let alive = Arc::new(AtomicBool::new(true));
 
     let state_ptr = Box::into_raw(Box::new(HostTrampolineState {
         intern_calls: AtomicU64::new(0),
         abort_calls: AtomicU64::new(0),
         plugin_id_hash: AtomicU64::new(0),
+        alive: Arc::clone(&alive),
         ui: Mutex::new(UiRegistry::default()),
+        menu: Mutex::new(MenuHost::new()),
+        hooks: Mutex::new(Vec::new()),
+        query_state: Mutex::new(HookQueryState {
+            config: config.clone(),
+            ..HookQueryState::default()
+        }),
+        deferred_actions: Mutex::new(Vec::new()),
+        config,
     }));
 
     let vtable = Box::new(HostApiVTable {
@@ -307,12 +625,21 @@ pub fn load_native_plugin_retained(
         register_prompt: host_register_prompt,
         register_radial_entry: host_register_radial_entry,
         set_hud_meter: host_set_hud_meter,
+        register_hook: host_register_hook,
+        queue_trigger_scene: host_queue_trigger_scene,
+        query_actor: host_query_actor,
+        get_custom_meter: host_get_custom_meter,
+        get_world_tick: host_get_world_tick,
+        register_menu_tab: host_register_menu_tab,
+        register_menu_item: host_register_menu_item,
+        get_config_str: host_get_config_str,
     });
 
     let guard = LoadedLibGuard {
         lib: ManuallyDrop::new(lib),
         vtable,
         state: state_ptr,
+        alive: Arc::clone(&alive),
     };
 
     type QueryInfoFn = unsafe extern "C" fn(*mut PluginInfo, usize) -> u32;
@@ -371,6 +698,89 @@ pub fn load_native_plugin_retained(
             counts
         };
 
+        let (menu_tabs_registered, menu_items_registered) = {
+            let mut staged_menu = state_ref
+                .menu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let counts = (staged_menu.tab_count(), staged_menu.item_count());
+            for tab in staged_menu.tabs().iter().cloned() {
+                let _ = menu.register_tab(tab);
+            }
+            for item in staged_menu.items().iter().cloned() {
+                let _ = menu.register_item(item);
+            }
+            *staged_menu = MenuHost::new();
+            counts
+        };
+
+        let registered_hooks: Vec<NativeRegisteredHook> = {
+            let mut staged_hooks = state_ref
+                .hooks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *staged_hooks)
+        };
+        let hooks_registered = registered_hooks.len();
+        let state_addr = state_ptr as usize;
+
+        for hook in registered_hooks {
+            let hook_alive = Arc::clone(&alive);
+            let cb = hook.callback;
+            let user_ctx = hook.user_ctx;
+            dispatcher.register(
+                hook.kind,
+                name.clone(),
+                info.plugin_id_hash,
+                hook.priority,
+                Box::new(move |ev, ctx| {
+                    if !hook_alive.load(Ordering::Acquire) {
+                        return Err(SdkStatus::InvalidHandle);
+                    }
+                    // SAFETY: `hook_alive` is true, meaning `LoadedLibGuard` has not begun
+                    // dropping and `state_addr` still points to the live `HostTrampolineState`.
+                    let st = unsafe { &*(state_addr as *const HostTrampolineState) };
+                    if let Ok(mut qs) = st.query_state.lock() {
+                        *qs = ctx.query.clone();
+                    }
+                    if let Ok(mut da) = st.deferred_actions.lock() {
+                        da.clear();
+                    }
+
+                    let raw_res = unsafe { cb(user_ctx as *mut c_void, ev as *const HookEvent) };
+
+                    if let Ok(mut da) = st.deferred_actions.lock() {
+                        for action in da.drain(..) {
+                            match action {
+                                DeferredPluginAction::AbortScene { scene_id } => {
+                                    let _ = ctx.queue_abort_scene(scene_id);
+                                }
+                                DeferredPluginAction::TriggerScene {
+                                    scene_hash,
+                                    actor_handle,
+                                } => {
+                                    let _ = ctx.queue_trigger_scene(scene_hash, actor_handle);
+                                }
+                                DeferredPluginAction::TriggerSceneMulti {
+                                    scene_hash,
+                                    actor_handles,
+                                    anchor_hash,
+                                } => {
+                                    let _ = ctx.queue_trigger_scene_multi(
+                                        scene_hash,
+                                        actor_handles,
+                                        anchor_hash,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    HookResult::from_u32(raw_res).ok_or(SdkStatus::InvalidHandle)
+                }),
+            );
+        }
+
         LoadedNativePluginSummary {
             name,
             plugin_id_hash: info.plugin_id_hash,
@@ -381,6 +791,9 @@ pub fn load_native_plugin_retained(
             prompts_registered,
             radial_entries_registered,
             hud_meters_registered,
+            hooks_registered,
+            menu_tabs_registered,
+            menu_items_registered,
         }
     };
 
@@ -388,6 +801,18 @@ pub fn load_native_plugin_retained(
         summary,
         _guard: guard,
     })
+}
+
+/// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
+/// invoke `plugin_init(&HostApiVTable)` against a real host trampoline, merge any
+/// declaratively registered UI entries into `ui`, and retain the loaded library handle.
+pub fn load_native_plugin_retained(
+    path: &Path,
+    ui: &mut UiRegistry,
+) -> Result<LoadedNativePlugin, NativeLoadError> {
+    let mut menu = MenuHost::new();
+    let mut dispatcher = HookDispatcher::default();
+    load_native_plugin_full(path, ui, &mut menu, &mut dispatcher, BTreeMap::new())
 }
 
 /// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
@@ -407,4 +832,164 @@ pub fn load_and_verify_native_plugin(
 ) -> Result<LoadedNativePluginSummary, NativeLoadError> {
     let mut scratch = UiRegistry::default();
     load_native_plugin_with_ui(path, &mut scratch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::pack_opaque_handle;
+
+    unsafe extern "C" fn sample_native_hook(
+        _user_ctx: *mut c_void,
+        event: *const HookEvent,
+    ) -> u32 {
+        if event.is_null() {
+            return HookResult::PassThrough as u32;
+        }
+        HookResult::Handled as u32
+    }
+
+    #[test]
+    fn v03_trampolines_handle_hooks_queries_menus_config_and_alive_guard() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut cfg = BTreeMap::new();
+        cfg.insert("alpha".to_string(), "beta".to_string());
+
+        let actor = pack_opaque_handle(3, 1);
+        let mut qs = HookQueryState {
+            world_tick: 99,
+            ..HookQueryState::default()
+        };
+        qs.actors.insert(
+            actor,
+            ActorQuerySnapshot {
+                actor_handle: actor,
+                health_norm: 0.77,
+                stamina_norm: 0.66,
+                in_scene: 1,
+                flags: 2,
+                region_hash: 55,
+                pos_xyz: [10.0, 20.0, 30.0],
+                _pad: 0,
+            },
+        );
+        qs.custom_meters.insert((actor, 777), 0.42);
+
+        let state = Box::new(HostTrampolineState {
+            intern_calls: AtomicU64::new(0),
+            abort_calls: AtomicU64::new(0),
+            plugin_id_hash: AtomicU64::new(0x1234),
+            alive: Arc::clone(&alive),
+            ui: Mutex::new(UiRegistry::default()),
+            menu: Mutex::new(MenuHost::new()),
+            hooks: Mutex::new(Vec::new()),
+            query_state: Mutex::new(qs),
+            deferred_actions: Mutex::new(Vec::new()),
+            config: cfg,
+        });
+        let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
+
+        unsafe {
+            assert_eq!(host_get_world_tick(ctx), 99);
+
+            let mut snap = ActorQuerySnapshot {
+                actor_handle: 0,
+                health_norm: 0.0,
+                stamina_norm: 0.0,
+                in_scene: 0,
+                flags: 0,
+                region_hash: 0,
+                pos_xyz: [0.0; 3],
+                _pad: 0,
+            };
+            assert_eq!(host_query_actor(ctx, actor, &mut snap), SdkStatus::Ok as u32);
+            assert!((snap.health_norm - 0.77).abs() < f32::EPSILON);
+
+            let mut meter = 0.0f32;
+            assert_eq!(
+                host_get_custom_meter(ctx, actor, 777, &mut meter),
+                SdkStatus::Ok as u32
+            );
+            assert!((meter - 0.42).abs() < f32::EPSILON);
+            assert_eq!(
+                host_get_custom_meter(ctx, actor, 888, &mut meter),
+                SdkStatus::NotFound as u32
+            );
+
+            let key = b"alpha";
+            let mut buf = [0u8; 16];
+            let mut written = 0usize;
+            assert_eq!(
+                host_get_config_str(
+                    ctx,
+                    key.as_ptr(),
+                    key.len(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut written
+                ),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(&buf[..written], b"beta");
+
+            let tab_title = b"Native Tab";
+            let tab_desc = MenuTabDesc {
+                tab_id_hash: 10,
+                title_utf8: tab_title.as_ptr(),
+                title_len: tab_title.len(),
+                priority: 5,
+                _pad: 0,
+            };
+            assert_eq!(host_register_menu_tab(ctx, &tab_desc), SdkStatus::Ok as u32);
+
+            let item_lbl = b"Native Toggle";
+            let item_desc = MenuItemDesc {
+                item_id_hash: 20,
+                tab_id_hash: 10,
+                label_utf8: item_lbl.as_ptr(),
+                label_len: item_lbl.len(),
+                kind: 1,
+                default_bool: 1,
+                default_f32: 0.0,
+                min_f32: 0.0,
+                max_f32: 1.0,
+                step_f32: 0.1,
+                priority: 1,
+                _pad: 0,
+            };
+            assert_eq!(host_register_menu_item(ctx, &item_desc), SdkStatus::Ok as u32);
+
+            assert_eq!(
+                host_register_hook(
+                    ctx,
+                    HookKind::OnPromptSelected as u32,
+                    10,
+                    sample_native_hook,
+                    std::ptr::null_mut()
+                ),
+                SdkStatus::Ok as u32
+            );
+
+            let actors = [actor];
+            let trig_desc = TriggerSceneDesc {
+                scene_hash: 555,
+                actor_handles: actors.as_ptr(),
+                actor_count: actors.len(),
+                anchor_hash: 777,
+            };
+            assert_eq!(
+                host_queue_trigger_scene(ctx, &trig_desc),
+                SdkStatus::Ok as u32
+            );
+        }
+
+        assert_eq!(state.menu.lock().unwrap().tab_count(), 1);
+        assert_eq!(state.menu.lock().unwrap().item_count(), 1);
+        assert_eq!(state.hooks.lock().unwrap().len(), 1);
+        assert_eq!(state.deferred_actions.lock().unwrap().len(), 1);
+
+        // Once alive is cleared, trampolines fail closed.
+        alive.store(false, Ordering::Release);
+        assert_eq!(unsafe { host_get_world_tick(ctx) }, 0);
+    }
 }

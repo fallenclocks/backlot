@@ -64,13 +64,16 @@ pub fn cmd_abi_check(args: &[String], format: OutputFormat) -> ExitCode {
                     path: Some(path.clone()),
                     field: None,
                     message: format!(
-                        "native plugin `{}` loaded & initialized (ABI v{}.{}, struct={}B, hash=0x{:016x}, host_intern_calls={})",
+                        "native plugin `{}` loaded & initialized (ABI v{}.{}, struct={}B, hash=0x{:016x}, host_intern_calls={}, hooks={}, menu_tabs={}, menu_items={})",
                         summary.name,
                         summary.abi_major,
                         summary.abi_minor,
                         summary.struct_size,
                         summary.plugin_id_hash,
-                        summary.intern_calls_during_init
+                        summary.intern_calls_during_init,
+                        summary.hooks_registered,
+                        summary.menu_tabs_registered,
+                        summary.menu_items_registered
                     ),
                     hint: None,
                 }),
@@ -272,11 +275,14 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                     path: Some(path.clone()),
                     field: Some("native_c_abi".into()),
                     message: format!(
-                        "PASS: native binary `{}` passed C-ABI v{}.{} handshake & init (host_intern_calls={})",
+                        "PASS: native binary `{}` passed C-ABI v{}.{} handshake & init (host_intern_calls={}, hooks={}, menu_tabs={}, menu_items={})",
                         summary.name,
                         summary.abi_major,
                         summary.abi_minor,
-                        summary.intern_calls_during_init
+                        summary.intern_calls_during_init,
+                        summary.hooks_registered,
+                        summary.menu_tabs_registered,
+                        summary.menu_items_registered
                     ),
                     hint: None,
                 }),
@@ -315,24 +321,45 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                             },
                             &mut pctx,
                         );
-                        match (r1, r2, r3) {
-                            (Ok(s1), Ok(s2), Ok(s3)) => report.push(Diagnostic {
+                        let r4 = sb.invoke_hook(
+                            &HookEvent {
+                                kind: HookKind::OnPromptSelected as u32,
+                                ..ev
+                            },
+                            &mut pctx,
+                        );
+                        let r5 = sb.invoke_hook(
+                            &HookEvent {
+                                kind: HookKind::OnRadialSelected as u32,
+                                ..ev
+                            },
+                            &mut pctx,
+                        );
+                        let r6 = sb.invoke_hook(
+                            &HookEvent {
+                                kind: HookKind::OnMenuAction as u32,
+                                ..ev
+                            },
+                            &mut pctx,
+                        );
+                        match (r1, r2, r3, r4, r5, r6) {
+                            (Ok(s1), Ok(s2), Ok(s3), Ok(s4), Ok(s5), Ok(s6)) => report.push(Diagnostic {
                                 code: "I0613".into(),
                                 severity: Severity::Info,
                                 path: Some(path.clone()),
                                 field: None,
                                 message: format!(
-                                    "PASS: plugin callbacks executed cleanly (start={s1:?}, input={s2:?}, tick1hz={s3:?})"
+                                    "PASS: plugin callbacks executed cleanly (start={s1:?}, input={s2:?}, tick1hz={s3:?}, prompt={s4:?}, radial={s5:?}, menu={s6:?})"
                                 ),
                                 hint: None,
                             }),
-                            (e1, e2, e3) => report.push(Diagnostic {
+                            (e1, e2, e3, e4, e5, e6) => report.push(Diagnostic {
                                 code: "E0613".into(),
                                 severity: Severity::Error,
                                 path: Some(path.clone()),
                                 field: None,
                                 message: format!(
-                                    "FAIL: plugin callback error (start={e1:?}, input={e2:?}, tick1hz={e3:?})"
+                                    "FAIL: plugin callback error (start={e1:?}, input={e2:?}, tick1hz={e3:?}, prompt={e4:?}, radial={e5:?}, menu={e6:?})"
                                 ),
                                 hint: None,
                             }),

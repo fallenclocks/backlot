@@ -104,6 +104,32 @@
         }
       }
     },
+    "assets": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional pack-local asset paths and streaming declarations.",
+      "properties": {
+        "anim_dicts": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "clips_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "audio_banks": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "props": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        }
+      }
+    },
     "bone_masks": {
       "type": "object",
       "description": "Reusable named bone-mask definitions referenced by scene node clips.",
@@ -182,7 +208,7 @@
         "role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
         "anim_dict": { "type": "string", "minLength": 1 },
         "anim_clip": { "type": "string", "minLength": 1 },
-        "bone_mask": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "bone_mask": { "type": "string", "pattern": "^(?:[a-z0-9-]+(?:\\.[a-z0-9-]+)+:)?[a-z0-9_]+$" },
         "blend_in_sec": { "type": "number", "minimum": 0.0, "default": 0.2 },
         "blend_out_sec": { "type": "number", "minimum": 0.0, "default": 0.2 },
         "rate": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 4.0, "default": 1.0 }
@@ -324,6 +350,32 @@
         }
       }
     },
+    "SceneTriggerSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional in-world trigger metadata for a scene.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["manual", "l2_prompt", "radial", "proximity"],
+          "default": "manual"
+        },
+        "prompt_label": { "type": "string", "minLength": 1 },
+        "input_hint": { "type": "string", "minLength": 1 },
+        "radial_category": { "type": "string", "minLength": 1 },
+        "max_distance_m": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "default": 2.5
+        },
+        "require_idle": { "type": "boolean", "default": true },
+        "cooldown_sec": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 1.0
+        }
+      }
+    },
     "SceneSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -351,6 +403,7 @@
           "default": ["open_ground"]
         },
         "camera_hint": { "type": "string", "minLength": 1 },
+        "trigger": { "$ref": "#/$defs/SceneTriggerSpec" },
         "approach": {
           "type": "object",
           "additionalProperties": false,

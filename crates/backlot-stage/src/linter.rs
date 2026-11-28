@@ -112,6 +112,23 @@ pub fn lint_manifest_with_bone_masks(
         });
     }
 
+    for mask_name in manifest.bone_masks.keys() {
+        if external_masks.contains(mask_name) {
+            issues.push(LintIssue {
+                code: "W0206",
+                severity: LintSeverity::Warning,
+                field: format!("bone_masks.{mask_name}"),
+                message: format!(
+                    "bone_mask `{mask_name}` collides with an external bone mask from another pack"
+                ),
+                hint: Some(format!(
+                    "Use `{}:{mask_name}` for unambiguous reference.",
+                    manifest.pack.id
+                )),
+            });
+        }
+    }
+
     let mut seen_scenes = BTreeSet::new();
     for (s_idx, scene) in manifest.scenes.iter().enumerate() {
         if !seen_scenes.insert(scene.id.as_str()) {
@@ -253,7 +270,12 @@ pub fn lint_manifest_with_bone_masks(
                         hint: Some("Declare the role under `[[scenes.roles]]`.".into()),
                     });
                 }
+                let local_bare = clip
+                    .bone_mask
+                    .strip_prefix(&format!("{}:", manifest.pack.id))
+                    .unwrap_or(&clip.bone_mask);
                 if !manifest.bone_masks.contains_key(&clip.bone_mask)
+                    && !manifest.bone_masks.contains_key(local_bare)
                     && !external_masks.contains(&clip.bone_mask)
                 {
                     issues.push(LintIssue {
@@ -704,16 +726,27 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
             let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
             for pack in &ordered {
                 issues.extend(lint_manifest_with_bone_masks(pack, &accumulated_masks));
-                accumulated_masks.extend(pack.bone_masks.keys().cloned());
+                for mask_name in pack.bone_masks.keys() {
+                    accumulated_masks.insert(format!("{}:{mask_name}", pack.pack.id));
+                    accumulated_masks.insert(mask_name.clone());
+                }
             }
         }
         Err(load_issues) => {
-            let all_masks: BTreeSet<String> = packs
-                .iter()
-                .flat_map(|p| p.bone_masks.keys().cloned())
-                .collect();
             for p in packs {
-                issues.extend(lint_manifest_with_bone_masks(p, &all_masks));
+                let other_masks: BTreeSet<String> = packs
+                    .iter()
+                    .filter(|other| other.pack.id != p.pack.id)
+                    .flat_map(|other| {
+                        other.bone_masks.keys().flat_map(|mask_name| {
+                            [
+                                format!("{}:{mask_name}", other.pack.id),
+                                mask_name.clone(),
+                            ]
+                        })
+                    })
+                    .collect();
+                issues.extend(lint_manifest_with_bone_masks(p, &other_masks));
             }
             for li in load_issues {
                 issues.push(LintIssue {
@@ -727,4 +760,84 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
         }
     }
     issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::parse_manifest_toml;
+
+    #[test]
+    fn linter_warns_w0206_on_bone_mask_collision_and_accepts_namespaced_refs() {
+        let base = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.base"
+name = "Base"
+version = "1.0.0"
+[bone_masks.upper]
+mode = "override"
+bones = ["SKEL_Spine1"]
+[[scenes]]
+id = "s1"
+display_name = "S1"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c1"
+  bone_mask = "acme.base:upper"
+"#,
+        )
+        .unwrap();
+
+        let addon = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.addon"
+name = "Addon"
+version = "1.0.0"
+[dependencies]
+"acme.base" = "^1.0.0"
+[bone_masks.upper]
+mode = "additive"
+bones = ["SKEL_Spine3"]
+[[scenes]]
+id = "s2"
+display_name = "S2"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c2"
+  bone_mask = "acme.base:upper"
+"#,
+        )
+        .unwrap();
+
+        let issues = lint_pack_set(&[base, addon]);
+        assert!(
+            issues.iter().all(|i| i.severity != LintSeverity::Error),
+            "unexpected lint errors: {issues:?}"
+        );
+        let w0206 = issues.iter().find(|i| i.code == "W0206").expect("expected W0206 collision warning");
+        assert_eq!(w0206.severity, LintSeverity::Warning);
+        assert!(
+            w0206.hint.as_deref().unwrap_or("").contains("acme.addon:upper"),
+            "expected namespaced hint, got {:?}",
+            w0206.hint
+        );
+    }
 }

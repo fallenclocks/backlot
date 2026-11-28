@@ -1,0 +1,405 @@
+#![allow(unsafe_code)]
+
+//! Standalone C-ABI shared menu ASI (`backlot-menu-asi`) backed by [`backlot_menu::MenuHost`].
+//!
+//! All `extern "C"` exports trap panics via `std::panic::catch_unwind`, validate
+//! pointer/length/UTF-8 bounds before reading foreign memory, and serialize access
+//! through a process-wide `Mutex<MenuHost>`.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, OnceLock};
+
+use backlot_menu::{MenuError, MenuHost, MenuItem, MenuTab, MenuValue};
+
+pub const BACKLOT_MENU_ABI_MAJOR: u32 = 0;
+pub const BACKLOT_MENU_ABI_MINOR: u32 = 1;
+
+pub const BACKLOT_MENU_OK: u32 = 0;
+pub const BACKLOT_MENU_ERR_INVALID_ARG: u32 = 1;
+pub const BACKLOT_MENU_ERR_INVALID_UTF8: u32 = 2;
+pub const BACKLOT_MENU_ERR_CAPACITY: u32 = 3;
+pub const BACKLOT_MENU_ERR_INTERNAL: u32 = 4;
+
+const MAX_MENU_TEXT_BYTES: usize = 256;
+
+static MENU_HOST: OnceLock<Mutex<MenuHost>> = OnceLock::new();
+
+fn with_host<R>(f: impl FnOnce(&mut MenuHost) -> R) -> R {
+    let lock = MENU_HOST.get_or_init(|| Mutex::new(MenuHost::new()));
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+fn map_menu_err(err: MenuError) -> u32 {
+    match err {
+        MenuError::CapacityExceeded => BACKLOT_MENU_ERR_CAPACITY,
+        MenuError::InvalidId
+        | MenuError::NotFound
+        | MenuError::InvalidKind
+        | MenuError::InvalidChoiceIndex => BACKLOT_MENU_ERR_INVALID_ARG,
+    }
+}
+
+/// # Safety
+/// If `len > 0` and `ptr` is non-null, `ptr` must be valid for `len` readable bytes
+/// for the duration of this call.
+unsafe fn read_utf8_bounded(ptr: *const u8, len: usize) -> Result<String, u32> {
+    if ptr.is_null() || len == 0 || len > MAX_MENU_TEXT_BYTES {
+        return Err(BACKLOT_MENU_ERR_INVALID_ARG);
+    }
+    // SAFETY: Non-null, `len > 0 && len <= MAX_MENU_TEXT_BYTES`, caller guarantees validity.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| BACKLOT_MENU_ERR_INVALID_UTF8)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_api_version() -> u32 {
+    (BACKLOT_MENU_ABI_MAJOR << 16) | BACKLOT_MENU_ABI_MINOR
+}
+
+/// Register or update a menu tab from C/C++.
+///
+/// # Safety
+/// `title_utf8` must be valid for `title_len` bytes when `title_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_register_tab(
+    owner_id: u64,
+    tab_id_hash: u64,
+    title_utf8: *const u8,
+    title_len: usize,
+    priority: i32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if owner_id == 0 || tab_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Forwarded from caller contract; `read_utf8_bounded` checks null/bounds/UTF-8.
+        let title = match unsafe { read_utf8_bounded(title_utf8, title_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        with_host(|host| {
+            match host.register_tab(MenuTab {
+                id_hash: tab_id_hash,
+                owner_id,
+                title,
+                priority,
+            }) {
+                Ok(()) => BACKLOT_MENU_OK,
+                Err(e) => map_menu_err(e),
+            }
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Register or update a boolean toggle menu item from C/C++.
+///
+/// # Safety
+/// `label_utf8` must be valid for `label_len` bytes when `label_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_register_toggle(
+    owner_id: u64,
+    tab_id_hash: u64,
+    item_id_hash: u64,
+    label_utf8: *const u8,
+    label_len: usize,
+    default_val: u32,
+    priority: i32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if owner_id == 0 || tab_id_hash == 0 || item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Forwarded from caller contract; `read_utf8_bounded` checks null/bounds/UTF-8.
+        let label = match unsafe { read_utf8_bounded(label_utf8, label_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        with_host(|host| {
+            match host.register_item(MenuItem {
+                id_hash: item_id_hash,
+                tab_id_hash,
+                owner_id,
+                label,
+                value: MenuValue::Toggle(default_val != 0),
+                priority,
+            }) {
+                Ok(()) => BACKLOT_MENU_OK,
+                Err(e) => map_menu_err(e),
+            }
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Register or update a float slider menu item from C/C++.
+///
+/// # Safety
+/// `label_utf8` must be valid for `label_len` bytes when `label_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_register_slider(
+    owner_id: u64,
+    tab_id_hash: u64,
+    item_id_hash: u64,
+    label_utf8: *const u8,
+    label_len: usize,
+    default_val: f32,
+    min_val: f32,
+    max_val: f32,
+    step_val: f32,
+    priority: i32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if owner_id == 0 || tab_id_hash == 0 || item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Forwarded from caller contract; `read_utf8_bounded` checks null/bounds/UTF-8.
+        let label = match unsafe { read_utf8_bounded(label_utf8, label_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        with_host(|host| {
+            match host.register_item(MenuItem {
+                id_hash: item_id_hash,
+                tab_id_hash,
+                owner_id,
+                label,
+                value: MenuValue::Slider {
+                    value: default_val,
+                    min: min_val,
+                    max: max_val,
+                    step: step_val,
+                },
+                priority,
+            }) {
+                Ok(()) => BACKLOT_MENU_OK,
+                Err(e) => map_menu_err(e),
+            }
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Register or update an action button menu item from C/C++.
+///
+/// # Safety
+/// `label_utf8` must be valid for `label_len` bytes when `label_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_register_action(
+    owner_id: u64,
+    tab_id_hash: u64,
+    item_id_hash: u64,
+    label_utf8: *const u8,
+    label_len: usize,
+    priority: i32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if owner_id == 0 || tab_id_hash == 0 || item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Forwarded from caller contract; `read_utf8_bounded` checks null/bounds/UTF-8.
+        let label = match unsafe { read_utf8_bounded(label_utf8, label_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        with_host(|host| {
+            match host.register_item(MenuItem {
+                id_hash: item_id_hash,
+                tab_id_hash,
+                owner_id,
+                label,
+                value: MenuValue::Action,
+                priority,
+            }) {
+                Ok(()) => BACKLOT_MENU_OK,
+                Err(e) => map_menu_err(e),
+            }
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_clear_owner(owner_id: u64) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if owner_id == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| host.clear_owner(owner_id));
+        BACKLOT_MENU_OK
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_is_open() -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        with_host(|host| u32::from(host.is_open()))
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_set_open(open: u32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        with_host(|host| host.set_open(open != 0));
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_tab_count() -> usize {
+    catch_unwind(AssertUnwindSafe(|| with_host(|host| host.tab_count()))).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_item_count() -> usize {
+    catch_unwind(AssertUnwindSafe(|| with_host(|host| host.item_count()))).unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+mod win32_entry {
+    use core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DisableThreadLibraryCalls(hinst_dll: *mut c_void) -> i32;
+    }
+
+    const DLL_PROCESS_ATTACH: u32 = 1;
+
+    /// Loader-lock-safe Windows DLL entry point: performs zero heap allocations and
+    /// acquires no mutexes.
+    ///
+    /// # Safety
+    /// Must only be invoked by the Windows loader according to the `DllMain` ABI contract.
+    #[no_mangle]
+    #[allow(non_snake_case)]
+    pub unsafe extern "system" fn DllMain(
+        hinst_dll: *mut c_void,
+        fdw_reason: u32,
+        _lpv_reserved: *mut c_void,
+    ) -> i32 {
+        if fdw_reason == DLL_PROCESS_ATTACH {
+            // SAFETY: `hinst_dll` is the module handle provided by the Windows loader.
+            let _ = unsafe { DisableThreadLibraryCalls(hinst_dll) };
+        }
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_version_matches_header_constants() {
+        assert_eq!(backlot_menu_api_version(), 1);
+    }
+
+    #[test]
+    fn c_abi_round_trip_and_owner_cleanup() {
+        let owner_a = 0xA001_u64;
+        let owner_b = 0xB002_u64;
+        backlot_menu_clear_owner(owner_a);
+        backlot_menu_clear_owner(owner_b);
+
+        let tab_title = b"Sample Mod";
+        let toggle_lbl = b"Enable Feature";
+        let slider_lbl = b"Intensity";
+        let action_lbl = b"Reset";
+
+        unsafe {
+            assert_eq!(
+                backlot_menu_register_tab(owner_a, 1001, tab_title.as_ptr(), tab_title.len(), 10),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!(
+                backlot_menu_register_toggle(
+                    owner_a,
+                    1001,
+                    2001,
+                    toggle_lbl.as_ptr(),
+                    toggle_lbl.len(),
+                    1,
+                    20
+                ),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!(
+                backlot_menu_register_slider(
+                    owner_a,
+                    1001,
+                    2002,
+                    slider_lbl.as_ptr(),
+                    slider_lbl.len(),
+                    0.5,
+                    0.0,
+                    1.0,
+                    0.1,
+                    10
+                ),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!(
+                backlot_menu_register_action(
+                    owner_b,
+                    1002,
+                    2003,
+                    action_lbl.as_ptr(),
+                    action_lbl.len(),
+                    5
+                ),
+                BACKLOT_MENU_OK
+            );
+        }
+
+        assert!(backlot_menu_tab_count() >= 1);
+        assert!(backlot_menu_item_count() >= 3);
+
+        backlot_menu_set_open(1);
+        assert_eq!(backlot_menu_is_open(), 1);
+        backlot_menu_set_open(0);
+        assert_eq!(backlot_menu_is_open(), 0);
+
+        assert_eq!(backlot_menu_clear_owner(owner_a), BACKLOT_MENU_OK);
+        assert_eq!(backlot_menu_clear_owner(owner_b), BACKLOT_MENU_OK);
+    }
+
+    #[test]
+    fn invalid_inputs_are_rejected_safely() {
+        let valid = b"Valid";
+        let bad_utf8 = [0xFF_u8, 0xFE_u8];
+        let oversized = [b'a'; MAX_MENU_TEXT_BYTES + 1];
+
+        unsafe {
+            assert_eq!(
+                backlot_menu_register_tab(1, 10, std::ptr::null(), 5, 0),
+                BACKLOT_MENU_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                backlot_menu_register_tab(1, 10, valid.as_ptr(), 0, 0),
+                BACKLOT_MENU_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                backlot_menu_register_tab(0, 10, valid.as_ptr(), valid.len(), 0),
+                BACKLOT_MENU_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                backlot_menu_register_tab(1, 0, valid.as_ptr(), valid.len(), 0),
+                BACKLOT_MENU_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                backlot_menu_register_tab(1, 10, bad_utf8.as_ptr(), bad_utf8.len(), 0),
+                BACKLOT_MENU_ERR_INVALID_UTF8
+            );
+            assert_eq!(
+                backlot_menu_register_tab(1, 10, oversized.as_ptr(), oversized.len(), 0),
+                BACKLOT_MENU_ERR_INVALID_ARG
+            );
+        }
+        assert_eq!(backlot_menu_clear_owner(0), BACKLOT_MENU_ERR_INVALID_ARG);
+    }
+}

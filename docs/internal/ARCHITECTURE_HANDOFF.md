@@ -1,5 +1,7 @@
 # Architecture & Handoff Blueprint: Next-Gen Multi-Actor Scene & Simulation Framework
 
+> **Historical Spec Note:** This document was the initial pre-implementation architecture blueprint (using early draft crate names such as `scene-core`, `actor-sim`, and `asi-loader`). For current stage status, locked decisions, and actual `backlot-*` crate names, see [`docs/ROADMAP.md`](../ROADMAP.md).
+
 > **Status:** High-Level Design & Research Complete (Pre-Implementation)  
 > **Intended Audience:** Lead Architect / Higher-Reasoning Model for design verification, edge-case auditing, and Phase 1 task-plan generation.  
 > **Constraint:** No application code or `Cargo.toml` files have been generated yet.
@@ -15,7 +17,7 @@ We are designing an extensible, update-resilient, zero-allocation **Rust** behav
 2. **Full Ambient World Simulation (`actor-sim`):** In the endgame, NPCs around the player live and autonomously initiate/join/abort scenes based on personality traits, dynamic meters, and environmental context.
 3. **Focused High-Fidelity Scale (1–10 Concurrent Active Scenes):** Maximize animation fidelity (Two-Bone IK contact pins, hair/cloth preservation, continuous Euphoria weights, gaze/micro-expressions) for the **1–10** closest/highest-priority active scenes, while tracking broader ambient NPCs at `~1Hz` using a tiered LOD model.
 4. **Drop-In + Linted Ecosystem Distribution:** Use zero-config `/packs` and `/plugins` folders (compatible with manual installs and mod managers like Vortex) paired with optional SemVer dependency/conflict metadata in `manifest.toml`, validated at load time by a CLI and in-game Manifest Linter.
-5. **Multi-Language Extensibility from Day One:** Expose a versioned C-ABI (`extern "C"`) in `plugin-sdk` unlocking **Rust, C++, and C# (P/Invoke)**, plus an official embedded **Lua 5.4 (`mlua`)** adapter layered on top of `plugin-sdk` for rapid gameplay scripting.
+5. **Multi-Language Extensibility from Day One:** Expose a versioned C-ABI (`extern "C"`) in `plugin-sdk` unlocking **Rust, C++, and C# (P/Invoke)**, plus an embedded **Lua 5.4 (`mlua`)** adapter layered on top of `plugin-sdk` for rapid gameplay scripting.
 
 ---
 
@@ -89,7 +91,7 @@ To eliminate circular dependencies between `scene-core`, `actor-sim`, and `plugi
    - Expose a lightweight UI/HUD API through `plugin-sdk` backed by `hudhook` (custom ImGui status bars, interaction prompts, radial menus, NPC inspectors) and future `rage-backend` Scaleform/HUD hooks (hiding, repositioning, or reskinning native HUD elements) so plugins never need to hook DirectX individually.
 5. **Expanded Creator Tooling & Post-MVP Modder Docs:**
    - Include an in-game **Native Asset & Bone Explorer** (clip dictionaries, bone names, ped/prop hashes) and **Deterministic Event Replay** (record/replay `WorldSnapshot` + `SceneEvent` streams in `MockBridge`) alongside the Creator Studio timeline scrubber and Blender auto-exporter.
-   - Once the core & `MockBridge` are working, ship full modder documentation (`/docs/animator-guide.md`, `/docs/plugin-sdk-guide.md`) and runnable starter examples (`/templates/sample-anim-pack`, `/templates/sample-plugin-{rust,cpp,csharp,lua}`).
+   - Once the core & `MockBridge` are working, ship full modder documentation ([`docs/animator-guide.md`](../animator-guide.md), [`docs/plugin-sdk-guide.md`](../plugin-sdk-guide.md)) and runnable starter examples (`/templates/sample-anim-pack`, `/templates/sample-plugin-{rust,cpp,csharp,lua}`).
 
 ### 4C. Critical Engine Edge Cases & Complementary Approaches
 - **Selective Collision & AI Suppression:** Pairwise ped-to-ped capsule collision suppression (`SET_ENTITY_NO_COLLISION_ENTITY`) between active scene participants while preserving world/vehicle collisions and locking out ambient ped AI interference.
@@ -175,4 +177,3 @@ Built incrementally alongside Phase 1 so both modders and AI coding agents have 
 3. **Headless IK & Skeleton Probe (`scene-cli ik-probe`):** Evaluates scenes across a height/surface matrix (5'0" vs. 6'5", slopes, vehicle hoods) reporting numeric invariants (hand-to-target error mm, knee flexion deg, pole flips) plus optional standalone HTML/SVG 2D stick-figure projections.
 4. **Crash-Blame Ring Buffer & Frame Profiler (`asi-loader`):** Zero-allocation ring buffer of the last ~256 events flushed to `logs/crash-context.json` on panic/crash alongside per-plugin µs frame-time budgets.
 5. **Save-State & Plugin ABI Inspector (`inspect-save`, `abi-check`):** Validates sidecar checksums/migrations and fuzz-tests compiled C/C++/C#/Lua plugins for stale handles, re-entrancy, and Lua budget enforcement.
-

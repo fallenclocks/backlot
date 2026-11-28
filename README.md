@@ -25,7 +25,7 @@
 | :--- | :--- | :--- |
 | **Animator / pack maker** | [Animator & Pack Creator Guide](docs/animator-guide.md) | Blender exporter, `manifest.toml` scenes, conditional `[[overrides]]`, live preview in **Backlot Live Studio** |
 | **Plugin developer** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) | C-ABI SDK for C++17, Rust, and C# plus sandboxed Lua 5.4, priority hooks, declarative UI/HUD |
-| **Player / modpack curator** | [Quickstart](#quickstart) | Drop-in `/packs` and `/plugins` folders, automatic dependency and conflict checks, clean teardown |
+| **Player / modpack curator** | [Player & Modpack Guide](docs/player-guide.md) | Drop-in `Backlot/packs` and `Backlot/plugins` folders, persistent `%LOCALAPPDATA%\Backlot` data, `user/overrides.toml`, quarantine |
 | **Contributor** | [Under the Hood](#under-the-hood) | Crate map, architecture spec, CI |
 
 ---
@@ -111,11 +111,12 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 ## Documentation
 
 - [Roadmap & Stage Tracker](docs/ROADMAP.md): completed foundations, locked architectural decisions, and live checklists for Stages 6–9
+- [Player & Modpack Guide](docs/player-guide.md): split portable/persistent storage layout, `user/overrides.toml`, and pack quarantine
 - [Animator & Pack Creator Guide](docs/animator-guide.md): pack layout, dependencies and conflicts, Blender pipeline, conditional overrides, lint error reference
-- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.2, hooks, declarative UI/HUD, Lua sandbox, `/plugins` auto-loading
+- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.3, hooks, declarative UI/HUD & `backlot-menu`, Lua sandbox, `/plugins` auto-loading
 - [Blender Rig & Export Spec](docs/BLENDER_RIG_SPEC.md): `rage9_biped_v1` bones, coordinate contract, timeline markers, IK pin conventions
-- [Architecture Blueprint](docs/ARCHITECTURE_HANDOFF.md): crate DAG, engine bridge, hot-reload, invariants
-- [Session Handoff Notes](docs/ANTIGRAVITY_HANDOFF.md): current implementation state and launch-day targets
+- [Architecture Blueprint](docs/internal/ARCHITECTURE_HANDOFF.md): crate DAG, engine bridge, hot-reload, invariants
+- [Session Handoff Notes](docs/internal/ANTIGRAVITY_HANDOFF.md): current implementation state and launch-day targets
 
 ---
 
@@ -123,6 +124,9 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 
 | Crate / Path | Role |
 | :--- | :--- |
+| `crates/backlot-plugin-abi` | Zero-dependency pure `#[repr(C)]` C-ABI v0.3 contract for native Rust plugins |
+| `crates/backlot-menu` | Standalone `MenuHost` + `MenuFrontendBackend` (depends only on `serde`) |
+| `crates/backlot-menu-asi` | Optional standalone `BacklotMenu.asi` exporting `include/backlot_menu.h` |
 | `crates/backlot-stage` | Scene engine: `manifest.toml` parser and linter, N-actor `SceneRunner`, Two-Bone IK, conditional overrides, multi-pack loader and hot-reload watcher |
 | `crates/backlot-cast` | Off-thread 1Hz NPC simulation: personality, custom meters, status tags, relationship memory, checksummed save sidecars |
 | `crates/backlot-sdk` | Plugin platform: versioned C-ABI, hardened Lua 5.4 sandbox, priority hook chains, `/plugins` loader, declarative UI registry |

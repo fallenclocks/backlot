@@ -5,14 +5,36 @@ use std::{
 
 use backlot_bridge::SceneInstanceId;
 
-use crate::abi::{HookEvent, HookKind, HookResult, SdkStatus};
+use crate::abi::{ActorQuerySnapshot, HookEvent, HookKind, HookResult, SdkStatus};
+
+/// Maximum number of actor handles permitted in a single `TriggerSceneMulti` request.
+pub const MAX_TRIGGER_SCENE_ACTORS: usize = 32;
 
 /// Mutations requested by plugins during hook callbacks are staged here and drained
 /// after the hook chain finishes, preventing re-entrancy hazards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeferredPluginAction {
-    AbortScene { scene_id: SceneInstanceId },
-    TriggerScene { scene_hash: u64, actor_handle: u64 },
+    AbortScene {
+        scene_id: SceneInstanceId,
+    },
+    TriggerScene {
+        scene_hash: u64,
+        actor_handle: u64,
+    },
+    TriggerSceneMulti {
+        scene_hash: u64,
+        actor_handles: Vec<u64>,
+        anchor_hash: u64,
+    },
+}
+
+/// Read-only world, actor, custom-meter, and config snapshot exposed to hooks during dispatch.
+#[derive(Debug, Clone, Default)]
+pub struct HookQueryState {
+    pub world_tick: u64,
+    pub actors: BTreeMap<u64, ActorQuerySnapshot>,
+    pub custom_meters: BTreeMap<(u64, u64), f32>,
+    pub config: BTreeMap<String, String>,
 }
 
 /// Host staging buffer passed to hooks during dispatch.
@@ -20,6 +42,7 @@ pub enum DeferredPluginAction {
 pub struct HookDispatchContext {
     deferred: Vec<DeferredPluginAction>,
     valid_scenes: Vec<SceneInstanceId>,
+    pub query: HookQueryState,
 }
 
 impl HookDispatchContext {
@@ -27,6 +50,15 @@ impl HookDispatchContext {
         Self {
             deferred: Vec::new(),
             valid_scenes,
+            query: HookQueryState::default(),
+        }
+    }
+
+    pub fn with_query_state(valid_scenes: Vec<SceneInstanceId>, query: HookQueryState) -> Self {
+        Self {
+            deferred: Vec::new(),
+            valid_scenes,
+            query,
         }
     }
 
@@ -50,12 +82,48 @@ impl HookDispatchContext {
         SdkStatus::Ok
     }
 
+    pub fn queue_trigger_scene_multi(
+        &mut self,
+        scene_hash: u64,
+        actor_handles: Vec<u64>,
+        anchor_hash: u64,
+    ) -> SdkStatus {
+        if scene_hash == 0 || actor_handles.is_empty() || actor_handles.contains(&0) {
+            return SdkStatus::InvalidHandle;
+        }
+        if actor_handles.len() > MAX_TRIGGER_SCENE_ACTORS {
+            return SdkStatus::BudgetExceeded;
+        }
+        self.deferred.push(DeferredPluginAction::TriggerSceneMulti {
+            scene_hash,
+            actor_handles,
+            anchor_hash,
+        });
+        SdkStatus::Ok
+    }
+
+    pub fn query_actor(&self, actor_handle: u64) -> Option<ActorQuerySnapshot> {
+        self.query.actors.get(&actor_handle).copied()
+    }
+
+    pub fn get_custom_meter(&self, actor_handle: u64, meter_key_hash: u64) -> Option<f32> {
+        self.query
+            .custom_meters
+            .get(&(actor_handle, meter_key_hash))
+            .copied()
+    }
+
+    pub fn get_config(&self, key: &str) -> Option<&str> {
+        self.query.config.get(key).map(String::as_str)
+    }
+
     pub fn drain_actions(&mut self) -> Vec<DeferredPluginAction> {
         std::mem::take(&mut self.deferred)
     }
 }
 
-pub type HookCallback = Box<dyn FnMut(&HookEvent, &mut HookDispatchContext) -> Result<HookResult, SdkStatus> + Send>;
+pub type HookCallback =
+    Box<dyn FnMut(&HookEvent, &mut HookDispatchContext) -> Result<HookResult, SdkStatus> + Send>;
 
 struct RegisteredHook {
     plugin_id: String,
@@ -124,6 +192,13 @@ impl HookDispatcher {
                 .cmp(&a.priority)
                 .then_with(|| a.plugin_id_hash.cmp(&b.plugin_id_hash))
         });
+    }
+
+    /// Remove all hooks registered by `plugin_id_hash` across every hook chain.
+    pub fn unregister_plugin(&mut self, plugin_id_hash: u64) {
+        for chain in self.chains.values_mut() {
+            chain.retain(|h| h.plugin_id_hash != plugin_id_hash);
+        }
     }
 
     pub fn is_plugin_disabled(&self, kind: HookKind, plugin_id: &str) -> bool {

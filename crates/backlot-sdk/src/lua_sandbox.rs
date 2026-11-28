@@ -1,15 +1,25 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use backlot_bridge::hash_canonical_str;
-use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields, VmState};
+use backlot_menu::{MenuHost, MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS};
+use mlua::{
+    ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
+    VmState,
+};
 use thiserror::Error;
 
 use crate::{
     abi::{HookEvent, HookKind, HookResult, SdkStatus},
-    hooks::HookDispatchContext,
+    hooks::{DeferredPluginAction, HookDispatchContext, HookQueryState, MAX_TRIGGER_SCENE_ACTORS},
     ui::{
         HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS,
         MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
@@ -19,8 +29,9 @@ use crate::{
 pub const DEFAULT_LUA_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_LUA_INSTRUCTION_BUDGET: u64 = 50_000;
 pub const MAX_INTERN_KEY_LEN: usize = 1024;
+pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 
-const MAX_STAGED_ABORTS: usize = 64;
+const MAX_STAGED_ACTIONS: usize = 64;
 const DROP_INSTRUCTION_BUDGET: u64 = 1_000;
 
 #[derive(Debug, Error)]
@@ -85,6 +96,70 @@ fn stage_upsert<T>(
     Ok(true)
 }
 
+fn read_bounded_import_file(plugin_dir: &Path, rel_path: &str) -> mlua::Result<(PathBuf, String)> {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(mlua::Error::RuntimeError(
+            "host.import path must be non-empty and valid".into(),
+        ));
+    }
+    let candidate_rel = Path::new(rel_path);
+    if candidate_rel.is_absolute() {
+        return Err(mlua::Error::RuntimeError(
+            "host.import does not allow absolute paths".into(),
+        ));
+    }
+    for comp in candidate_rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(mlua::Error::RuntimeError(
+                    "host.import path traversal is disallowed".into(),
+                ));
+            }
+        }
+    }
+
+    let canonical_root = fs::canonicalize(plugin_dir).map_err(|e| {
+        mlua::Error::RuntimeError(format!("failed to resolve plugin_dir: {e}"))
+    })?;
+    let joined = canonical_root.join(candidate_rel);
+    let canonical_target = fs::canonicalize(&joined).map_err(|e| {
+        mlua::Error::RuntimeError(format!("host.import failed to resolve `{rel_path}`: {e}"))
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(mlua::Error::RuntimeError(
+            "host.import target escapes plugin_dir".into(),
+        ));
+    }
+
+    let file = fs::File::open(&canonical_target).map_err(|e| {
+        mlua::Error::RuntimeError(format!("host.import failed to open `{rel_path}`: {e}"))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        mlua::Error::RuntimeError(format!("host.import failed to stat `{rel_path}`: {e}"))
+    })?;
+    if meta.len() > MAX_IMPORT_BYTES as u64 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "host.import file exceeds MAX_IMPORT_BYTES ({MAX_IMPORT_BYTES} bytes)"
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_IMPORT_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            mlua::Error::RuntimeError(format!("host.import failed to read `{rel_path}`: {e}"))
+        })?;
+    if buf.len() > MAX_IMPORT_BYTES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "host.import file exceeds MAX_IMPORT_BYTES ({MAX_IMPORT_BYTES} bytes)"
+        )));
+    }
+    let src = String::from_utf8(buf).map_err(|e| {
+        mlua::Error::RuntimeError(format!("host.import file is not valid UTF-8: {e}"))
+    })?;
+    Ok((canonical_target, src))
+}
+
 /// Epoch-guarded event view passed to Lua hook callbacks. Accessing any field outside
 /// the tick epoch in which the callback executes raises a Lua runtime error.
 struct HookEventView {
@@ -135,7 +210,7 @@ impl UserData for HookEventView {
 /// - Keeps a persistent `LUA_MASKCOUNT` instruction-budget hook installed for the lifetime of the VM (including drop)
 /// - Preserves full 64-bit `u64` hashes/handles across Lua 5.4 via `i64` bitcasting
 /// - Enforces transient event-view epoch checks via `HookEventView` userdata
-/// - Commits staged actions and declarative UI entries only on clean script load or callback success
+/// - Commits staged actions, declarative UI, and menu entries only on clean script load or callback success
 pub struct LuaPluginSandbox {
     plugin_name: String,
     plugin_id_hash: u64,
@@ -145,11 +220,16 @@ pub struct LuaPluginSandbox {
     hook_budget: Arc<AtomicU64>,
     hook_tripped: Arc<AtomicBool>,
     active_tick: Arc<AtomicU64>,
+    query_state: Arc<Mutex<HookQueryState>>,
     staged_aborts: Arc<Mutex<Vec<u64>>>,
+    staged_triggers: Arc<Mutex<Vec<DeferredPluginAction>>>,
     staged_prompts: Arc<Mutex<Vec<InteractionPrompt>>>,
     staged_radial: Arc<Mutex<Vec<RadialMenuEntry>>>,
     staged_meters: Arc<Mutex<Vec<HudMeterEntry>>>,
+    staged_menu_tabs: Arc<Mutex<Vec<MenuTab>>>,
+    staged_menu_items: Arc<Mutex<Vec<MenuItem>>>,
     committed_ui: Mutex<UiRegistry>,
+    committed_menu: Mutex<MenuHost>,
 }
 
 impl std::fmt::Debug for LuaPluginSandbox {
@@ -167,6 +247,22 @@ impl LuaPluginSandbox {
         plugin_name: impl Into<String>,
         memory_limit_bytes: usize,
         instruction_budget: u64,
+    ) -> Result<Self, LuaSandboxError> {
+        Self::with_plugin_dir_and_config(
+            plugin_name,
+            memory_limit_bytes,
+            instruction_budget,
+            None,
+            BTreeMap::new(),
+        )
+    }
+
+    pub fn with_plugin_dir_and_config(
+        plugin_name: impl Into<String>,
+        memory_limit_bytes: usize,
+        instruction_budget: u64,
+        plugin_dir: Option<PathBuf>,
+        config: BTreeMap<String, String>,
     ) -> Result<Self, LuaSandboxError> {
         let plugin_name = plugin_name.into();
         let plugin_id_hash = hash_canonical_str(&plugin_name);
@@ -221,10 +317,16 @@ impl LuaPluginSandbox {
         }
 
         let active_tick = Arc::new(AtomicU64::new(u64::MAX));
+        let query_state = Arc::new(Mutex::new(HookQueryState::default()));
+        let config = Arc::new(config);
         let staged_aborts = Arc::new(Mutex::new(Vec::new()));
+        let staged_triggers = Arc::new(Mutex::new(Vec::new()));
         let staged_prompts = Arc::new(Mutex::new(Vec::<InteractionPrompt>::new()));
         let staged_radial = Arc::new(Mutex::new(Vec::<RadialMenuEntry>::new()));
         let staged_meters = Arc::new(Mutex::new(Vec::<HudMeterEntry>::new()));
+        let staged_menu_tabs = Arc::new(Mutex::new(Vec::<MenuTab>::new()));
+        let staged_menu_items = Arc::new(Mutex::new(Vec::<MenuItem>::new()));
+        let active_imports = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
 
         // Expose minimal safe `host` API table with lossless 64-bit integer bitcasting.
         let host = lua.create_table()?;
@@ -243,13 +345,141 @@ impl LuaPluginSandbox {
                 let mut guard = aborts_ref.lock().map_err(|_| {
                     mlua::Error::RuntimeError("staged_aborts lock poisoned".into())
                 })?;
-                if guard.len() >= MAX_STAGED_ABORTS {
+                if guard.len() >= MAX_STAGED_ACTIONS {
                     return Err(mlua::Error::RuntimeError(
                         "staged abort limit exceeded".into(),
                     ));
                 }
                 guard.push(scene_handle as u64);
                 Ok(true)
+            })?,
+        )?;
+
+        let triggers_ref = Arc::clone(&staged_triggers);
+        host.set(
+            "queue_trigger_scene",
+            lua.create_function(
+                move |_, (scene_id_str, actors_val, anchor_str): (String, mlua::Value, Option<String>)| {
+                    validate_key_len(&scene_id_str, "scene_id")?;
+                    if scene_id_str.is_empty() {
+                        return Err(mlua::Error::RuntimeError("scene_id must be non-empty".into()));
+                    }
+                    let mut actor_handles = Vec::new();
+                    match actors_val {
+                        mlua::Value::Integer(h) => {
+                            if h == 0 {
+                                return Err(mlua::Error::RuntimeError("actor_handle must be non-zero".into()));
+                            }
+                            actor_handles.push(h as u64);
+                        }
+                        mlua::Value::Table(tbl) => {
+                            for pair in tbl.sequence_values::<i64>() {
+                                let h = pair?;
+                                if h == 0 {
+                                    return Err(mlua::Error::RuntimeError("actor_handle must be non-zero".into()));
+                                }
+                                if actor_handles.len() >= MAX_TRIGGER_SCENE_ACTORS {
+                                    return Err(mlua::Error::RuntimeError("too many actor handles".into()));
+                                }
+                                actor_handles.push(h as u64);
+                            }
+                        }
+                        _ => {
+                            return Err(mlua::Error::RuntimeError(
+                                "actor_handles must be a table of handles or an integer handle".into(),
+                            ));
+                        }
+                    }
+                    if actor_handles.is_empty() {
+                        return Err(mlua::Error::RuntimeError(
+                            "actor_handles must be non-empty".into(),
+                        ));
+                    }
+                    let anchor_hash = match anchor_str {
+                        Some(ref s) if !s.is_empty() => {
+                            validate_key_len(s, "anchor")?;
+                            hash_canonical_str(s)
+                        }
+                        _ => 0,
+                    };
+                    let mut guard = triggers_ref.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged trigger limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::TriggerSceneMulti {
+                        scene_hash: hash_canonical_str(&scene_id_str),
+                        actor_handles,
+                        anchor_hash,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let cfg_ref = Arc::clone(&config);
+        let qs_cfg_ref = Arc::clone(&query_state);
+        host.set(
+            "get_config",
+            lua.create_function(move |_, key: String| {
+                validate_key_len(&key, "config key")?;
+                if let Some(v) = cfg_ref.get(&key) {
+                    return Ok(Some(v.clone()));
+                }
+                let qs = qs_cfg_ref
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.config.get(&key).cloned())
+            })?,
+        )?;
+
+        let qs_actor_ref = Arc::clone(&query_state);
+        host.set(
+            "query_actor",
+            lua.create_function(move |lua, actor_handle: i64| {
+                let handle = actor_handle as u64;
+                if handle == 0 {
+                    return Ok(mlua::Value::Nil);
+                }
+                let qs = qs_actor_ref
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let Some(snap) = qs.actors.get(&handle) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("actor_handle", snap.actor_handle as i64)?;
+                tbl.set("health_norm", snap.health_norm)?;
+                tbl.set("stamina_norm", snap.stamina_norm)?;
+                tbl.set("in_scene", snap.in_scene != 0)?;
+                tbl.set("flags", snap.flags)?;
+                tbl.set("region_hash", snap.region_hash as i64)?;
+                let pos = lua.create_table()?;
+                pos.set("x", snap.pos_xyz[0])?;
+                pos.set("y", snap.pos_xyz[1])?;
+                pos.set("z", snap.pos_xyz[2])?;
+                tbl.set("pos", pos)?;
+                Ok(mlua::Value::Table(tbl))
+            })?,
+        )?;
+
+        let qs_meter_ref = Arc::clone(&query_state);
+        host.set(
+            "get_custom_meter",
+            lua.create_function(move |_, (actor_handle, key_str): (i64, String)| {
+                validate_key_len(&key_str, "meter_key")?;
+                let handle = actor_handle as u64;
+                if handle == 0 || key_str.is_empty() {
+                    return Ok(None::<f32>);
+                }
+                let key_hash = hash_canonical_str(&key_str);
+                let qs = qs_meter_ref
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.custom_meters.get(&(handle, key_hash)).copied())
             })?,
         )?;
 
@@ -370,6 +600,177 @@ impl LuaPluginSandbox {
             )?,
         )?;
 
+        let menu_tabs_ref = Arc::clone(&staged_menu_tabs);
+        host.set(
+            "register_menu_tab",
+            lua.create_function(move |_, (tab_id_str, title, priority): (String, String, i32)| {
+                stage_upsert(
+                    &menu_tabs_ref,
+                    MAX_MENU_TABS,
+                    &tab_id_str,
+                    title,
+                    |t| t.id_hash,
+                    |id_hash, title| MenuTab {
+                        id_hash,
+                        owner_id: plugin_id_hash,
+                        title,
+                        priority,
+                    },
+                )
+            })?,
+        )?;
+
+        let menu_toggle_ref = Arc::clone(&staged_menu_items);
+        host.set(
+            "register_menu_toggle",
+            lua.create_function(
+                move |_,
+                      (tab_id_str, item_id_str, label, default_bool, priority): (
+                    String,
+                    String,
+                    String,
+                    bool,
+                    i32,
+                )| {
+                    validate_key_len(&tab_id_str, "tab_id")?;
+                    if tab_id_str.is_empty() {
+                        return Err(mlua::Error::RuntimeError("tab_id must be non-empty".into()));
+                    }
+                    let tab_id_hash = hash_canonical_str(&tab_id_str);
+                    stage_upsert(
+                        &menu_toggle_ref,
+                        MAX_MENU_ITEMS,
+                        &item_id_str,
+                        label,
+                        |i| i.id_hash,
+                        |id_hash, label| MenuItem {
+                            id_hash,
+                            tab_id_hash,
+                            owner_id: plugin_id_hash,
+                            label,
+                            value: MenuValue::Toggle(default_bool),
+                            priority,
+                        },
+                    )
+                },
+            )?,
+        )?;
+
+        let menu_slider_ref = Arc::clone(&staged_menu_items);
+        host.set(
+            "register_menu_slider",
+            lua.create_function(
+                move |_,
+                      (tab_id_str, item_id_str, label, default_val, min_val, max_val, step_val, priority): (
+                    String,
+                    String,
+                    String,
+                    f32,
+                    f32,
+                    f32,
+                    f32,
+                    i32,
+                )| {
+                    validate_key_len(&tab_id_str, "tab_id")?;
+                    if tab_id_str.is_empty() {
+                        return Err(mlua::Error::RuntimeError("tab_id must be non-empty".into()));
+                    }
+                    let tab_id_hash = hash_canonical_str(&tab_id_str);
+                    stage_upsert(
+                        &menu_slider_ref,
+                        MAX_MENU_ITEMS,
+                        &item_id_str,
+                        label,
+                        |i| i.id_hash,
+                        |id_hash, label| MenuItem {
+                            id_hash,
+                            tab_id_hash,
+                            owner_id: plugin_id_hash,
+                            label,
+                            value: MenuValue::Slider {
+                                value: default_val,
+                                min: min_val,
+                                max: max_val,
+                                step: step_val,
+                            },
+                            priority,
+                        },
+                    )
+                },
+            )?,
+        )?;
+
+        let menu_action_ref = Arc::clone(&staged_menu_items);
+        host.set(
+            "register_menu_action",
+            lua.create_function(
+                move |_, (tab_id_str, item_id_str, label, priority): (String, String, String, i32)| {
+                    validate_key_len(&tab_id_str, "tab_id")?;
+                    if tab_id_str.is_empty() {
+                        return Err(mlua::Error::RuntimeError("tab_id must be non-empty".into()));
+                    }
+                    let tab_id_hash = hash_canonical_str(&tab_id_str);
+                    stage_upsert(
+                        &menu_action_ref,
+                        MAX_MENU_ITEMS,
+                        &item_id_str,
+                        label,
+                        |i| i.id_hash,
+                        |id_hash, label| MenuItem {
+                            id_hash,
+                            tab_id_hash,
+                            owner_id: plugin_id_hash,
+                            label,
+                            value: MenuValue::Action,
+                            priority,
+                        },
+                    )
+                },
+            )?,
+        )?;
+
+        let imports_ref = Arc::clone(&active_imports);
+        host.set(
+            "import",
+            lua.create_function(move |lua, rel_path: String| {
+                let Some(ref root) = plugin_dir else {
+                    return Err(mlua::Error::RuntimeError(
+                        "host.import is unavailable without a plugin directory".into(),
+                    ));
+                };
+                let (canonical_target, src) = read_bounded_import_file(root, &rel_path)?;
+                {
+                    let mut active = imports_ref.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("active_imports lock poisoned".into())
+                    })?;
+                    if !active.insert(canonical_target.clone()) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "circular host.import detected for `{rel_path}`"
+                        )));
+                    }
+                }
+                struct ImportGuard {
+                    set: Arc<Mutex<BTreeSet<PathBuf>>>,
+                    path: PathBuf,
+                }
+                impl Drop for ImportGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.set.lock() {
+                            g.remove(&self.path);
+                        }
+                    }
+                }
+                let _guard = ImportGuard {
+                    set: Arc::clone(&imports_ref),
+                    path: canonical_target,
+                };
+                lua.load(&src)
+                    .set_mode(ChunkMode::Text)
+                    .set_name(&rel_path)
+                    .eval::<mlua::Value>()
+            })?,
+        )?;
+
         globals.set("host", host)?;
 
         // Install a persistent instruction-budget hook for the entire lifetime of `lua`
@@ -404,11 +805,16 @@ impl LuaPluginSandbox {
             hook_budget,
             hook_tripped,
             active_tick,
+            query_state,
             staged_aborts,
+            staged_triggers,
             staged_prompts,
             staged_radial,
             staged_meters,
+            staged_menu_tabs,
+            staged_menu_items,
             committed_ui: Mutex::new(UiRegistry::default()),
+            committed_menu: Mutex::new(MenuHost::new()),
         })
     }
 
@@ -420,7 +826,7 @@ impl LuaPluginSandbox {
         self.plugin_id_hash
     }
 
-    fn clear_staged_ui(&self) {
+    fn clear_staged_ui_and_menu(&self) {
         if let Ok(mut g) = self.staged_prompts.lock() {
             g.clear();
         }
@@ -428,30 +834,47 @@ impl LuaPluginSandbox {
             g.clear();
         }
         if let Ok(mut g) = self.staged_meters.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.staged_menu_tabs.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.staged_menu_items.lock() {
             g.clear();
         }
     }
 
-    fn commit_staged_ui(&self) {
-        let Ok(mut ui) = self.committed_ui.lock() else {
-            self.clear_staged_ui();
-            return;
-        };
-        if let Ok(mut g) = self.staged_prompts.lock() {
-            for prompt in g.drain(..) {
-                let _ = ui.register_prompt(prompt);
+    fn commit_staged_ui_and_menu(&self) {
+        if let Ok(mut ui) = self.committed_ui.lock() {
+            if let Ok(mut g) = self.staged_prompts.lock() {
+                for prompt in g.drain(..) {
+                    let _ = ui.register_prompt(prompt);
+                }
+            }
+            if let Ok(mut g) = self.staged_radial.lock() {
+                for entry in g.drain(..) {
+                    let _ = ui.register_radial_entry(entry);
+                }
+            }
+            if let Ok(mut g) = self.staged_meters.lock() {
+                for meter in g.drain(..) {
+                    let _ = ui.set_hud_meter(meter);
+                }
             }
         }
-        if let Ok(mut g) = self.staged_radial.lock() {
-            for entry in g.drain(..) {
-                let _ = ui.register_radial_entry(entry);
+        if let Ok(mut menu) = self.committed_menu.lock() {
+            if let Ok(mut g) = self.staged_menu_tabs.lock() {
+                for tab in g.drain(..) {
+                    let _ = menu.register_tab(tab);
+                }
+            }
+            if let Ok(mut g) = self.staged_menu_items.lock() {
+                for item in g.drain(..) {
+                    let _ = menu.register_item(item);
+                }
             }
         }
-        if let Ok(mut g) = self.staged_meters.lock() {
-            for meter in g.drain(..) {
-                let _ = ui.set_hud_meter(meter);
-            }
-        }
+        self.clear_staged_ui_and_menu();
     }
 
     pub fn drain_ui_into(&self, target: &mut UiRegistry) {
@@ -460,23 +883,35 @@ impl LuaPluginSandbox {
         }
     }
 
+    pub fn drain_menu_into(&self, target: &mut MenuHost) {
+        if let Ok(mut menu) = self.committed_menu.lock() {
+            for tab in menu.tabs().iter().cloned() {
+                let _ = target.register_tab(tab);
+            }
+            for item in menu.items().iter().cloned() {
+                let _ = target.register_item(item);
+            }
+            *menu = MenuHost::new();
+        }
+    }
+
     pub fn load_script(&self, source: &str) -> Result<(), LuaSandboxError> {
-        self.clear_staged_ui();
+        self.clear_staged_ui_and_menu();
         let res = self.with_instruction_budget(|| {
             self.lua
                 .load(source)
-                .set_mode(mlua::ChunkMode::Text)
+                .set_mode(ChunkMode::Text)
                 .set_name(&self.plugin_name)
                 .exec()?;
             Ok(())
         });
         match res {
             Ok(()) => {
-                self.commit_staged_ui();
+                self.commit_staged_ui_and_menu();
                 Ok(())
             }
             Err(err) => {
-                self.clear_staged_ui();
+                self.clear_staged_ui_and_menu();
                 Err(err)
             }
         }
@@ -498,13 +933,22 @@ impl LuaPluginSandbox {
             HookKind::OnInputOverride => "on_input_override",
             HookKind::OnTick1Hz => "on_tick_1hz",
             HookKind::OnL2Prompt => "on_l2_prompt",
+            HookKind::OnPromptSelected => "on_prompt_selected",
+            HookKind::OnRadialSelected => "on_radial_selected",
+            HookKind::OnMenuAction => "on_menu_action",
         };
 
         self.active_tick.store(event.tick, Ordering::Release);
+        if let Ok(mut qs) = self.query_state.lock() {
+            *qs = ctx.query.clone();
+        }
         if let Ok(mut g) = self.staged_aborts.lock() {
             g.clear();
         }
-        self.clear_staged_ui();
+        if let Ok(mut g) = self.staged_triggers.lock() {
+            g.clear();
+        }
+        self.clear_staged_ui_and_menu();
 
         let res = self.with_instruction_budget(|| {
             let globals = self.lua.globals();
@@ -532,20 +976,36 @@ impl LuaPluginSandbox {
 
         match res {
             Ok(hook_res) => {
-                // Only commit staged actions & UI when the callback completed without error/budget trip.
+                // Only commit staged actions, UI & menu when the callback completed without error/budget trip.
                 if let Ok(mut g) = self.staged_aborts.lock() {
                     for scene_id in g.drain(..) {
                         let _ = ctx.queue_abort_scene(scene_id);
                     }
                 }
-                self.commit_staged_ui();
+                if let Ok(mut g) = self.staged_triggers.lock() {
+                    for action in g.drain(..) {
+                        if let DeferredPluginAction::TriggerSceneMulti {
+                            scene_hash,
+                            actor_handles,
+                            anchor_hash,
+                        } = action
+                        {
+                            let _ =
+                                ctx.queue_trigger_scene_multi(scene_hash, actor_handles, anchor_hash);
+                        }
+                    }
+                }
+                self.commit_staged_ui_and_menu();
                 Ok(hook_res)
             }
             Err(err) => {
                 if let Ok(mut g) = self.staged_aborts.lock() {
                     g.clear();
                 }
-                self.clear_staged_ui();
+                if let Ok(mut g) = self.staged_triggers.lock() {
+                    g.clear();
+                }
+                self.clear_staged_ui_and_menu();
                 match err {
                     LuaSandboxError::BudgetExceeded { .. } => Err(SdkStatus::BudgetExceeded),
                     LuaSandboxError::Lua(_) => Err(SdkStatus::InternalError),

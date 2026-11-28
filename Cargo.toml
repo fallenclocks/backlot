@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/backlot-plugin-abi",
+    "crates/backlot-menu",
+    "crates/backlot-menu-asi",
     "crates/backlot-scan",
     "crates/backlot-bridge",
     "crates/backlot-native",
@@ -19,6 +22,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal acyclic DAG crates
+backlot-plugin-abi = { path = "crates/backlot-plugin-abi" }
+backlot-menu = { path = "crates/backlot-menu" }
 backlot-scan = { path = "crates/backlot-scan" }
 backlot-bridge = { path = "crates/backlot-bridge" }
 backlot-native = { path = "crates/backlot-native" }

@@ -6,6 +6,7 @@ pub mod command_queue;
 pub mod fs_util;
 #[cfg(feature = "mock")]
 pub mod mock;
+pub mod paths;
 pub mod snapshot_buffer;
 pub mod trace;
 pub mod types;
@@ -18,6 +19,7 @@ pub use command_queue::{
 pub use fs_util::{backup_path_for, write_file_atomic, write_file_atomic_with_backup};
 #[cfg(feature = "mock")]
 pub use mock::MockBridge;
+pub use paths::BacklotPaths;
 pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWriter};
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{

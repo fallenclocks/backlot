@@ -8,8 +8,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+backlot-plugin-abi.workspace = true
+backlot-menu.workspace = true
 backlot-bridge.workspace = true
 serde.workspace = true
+toml.workspace = true
 thiserror.workspace = true
 mlua.workspace = true
 libloading.workspace = true

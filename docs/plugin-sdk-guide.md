@@ -4,17 +4,20 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 ---
 
-## 1. Versioned C-ABI Overview (`include/plugin_sdk.h`)
+## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
 
-The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-sdk/src/abi.rs` is **v0.2** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 2`; `ABI_MAJOR = 0`, `ABI_MINOR = 2`).
+The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.3** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 3`; `ABI_MAJOR = 0`, `ABI_MINOR = 3`).
 
-### Required Plugin Exports
+Rust native plugins (`templates/sample-plugin-rust`) depend **only** on the zero-dependency `backlot-plugin-abi` crate, avoiding `mlua` or `libloading` in plugin builds.
 
-Every native dynamic library (`.dll` on Windows, `.dylib` on macOS, `.so` on Linux) must export two `extern "C"` entry points:
+### Required & Optional Plugin Exports
+
+Every native dynamic library (`.dll` on Windows, `.dylib` on macOS, `.so` on Linux) must export two `extern "C"` entry points, plus an optional `plugin_shutdown` export:
 
 ```c
 GTA_PLUGIN_EXPORT uint32_t plugin_query_info(GtaPluginInfo* out_info, size_t out_size);
 GTA_PLUGIN_EXPORT uint32_t plugin_init(const GtaHostApiVTable* host);
+GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 ```
 
 > **FFI unwind rule:** Native C-ABI exports must never unwind across `extern "C"`. Starter templates enforce this by wrapping exports in `std::panic::catch_unwind` (Rust) and `try { ... } catch (...)` (C++17), returning `GTA_SDK_INTERNAL_ERROR` (`6`) on failure.
@@ -32,20 +35,26 @@ GTA_PLUGIN_EXPORT uint32_t plugin_init(const GtaHostApiVTable* host);
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
-### Host API Functions (`GtaHostApiVTable` v0.2)
-
-> **ABI v0.2 scope:** `HostApiVTable` v0.2 supports string interning (`intern_str`) and declarative UI registration (`register_prompt`, `register_radial_entry`, `set_hud_meter`) during `plugin_init`. Runtime native hook registration and live meter/abort host bindings (`get_core_meter`, `queue_abort_scene`) are planned for the next ABI revision.
+### Host API Functions (`GtaHostApiVTable` v0.3)
 
 | Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
 | `host_ctx` | `void*` | Opaque host state pointer passed as the first argument to every vtable call. |
 | `intern_str` | `uint64_t (*)(void* ctx, const uint8_t* ptr, size_t len)` | Computes the canonical 64-bit `InternedId` (`hash_canonical_str`) for meter, tag, or scene keys (returns `0` on invalid UTF-8 / null / oversized string > 64 KiB). |
-| `get_core_meter` | `uint32_t (*)(void* ctx, uint64_t actor_handle, uint32_t meter_id, float* out_val)` | Reserved for querying a normalized core meter (`0.0..=1.0`) for an opaque 64-bit generational `actor_handle` (live binding planned for the next ABI revision). |
-| `queue_abort_scene` | `uint32_t (*)(void* ctx, uint64_t scene_handle)` | Reserved for requesting deferred termination of an active scene instance (live binding planned for the next ABI revision). |
+| `get_core_meter` | `uint32_t (*)(void* ctx, uint64_t actor_handle, uint32_t meter_id, float* out_val)` | Queries a normalized core meter (`0.0..=1.0`) for an opaque 64-bit generational `actor_handle`. |
+| `queue_abort_scene` | `uint32_t (*)(void* ctx, uint64_t scene_handle)` | Requests deferred termination of an active scene instance. |
 | `free_bytes` | `void (*)(void* ctx, uint8_t* ptr, size_t len, size_t align)` | Host allocator release callback for host-allocated byte buffers. |
-| `register_prompt` | `uint32_t (*)(void* ctx, const GtaPromptDesc* desc)` | Registers or updates a declarative interaction prompt in `UiRegistry` during `plugin_init` (v0.2). |
-| `register_radial_entry` | `uint32_t (*)(void* ctx, const GtaRadialEntryDesc* desc)` | Registers or updates a declarative radial wheel entry in `UiRegistry` during `plugin_init` (v0.2). |
-| `set_hud_meter` | `uint32_t (*)(void* ctx, const GtaHudMeterDesc* desc)` | Registers or updates a normalized HUD meter (`0.0..=1.0`) in `UiRegistry` during `plugin_init` (v0.2). |
+| `register_prompt` | `uint32_t (*)(void* ctx, const GtaPromptDesc* desc)` | Registers or updates a declarative interaction prompt in `UiRegistry` (v0.2+). |
+| `register_radial_entry` | `uint32_t (*)(void* ctx, const GtaRadialEntryDesc* desc)` | Registers or updates a declarative radial wheel entry in `UiRegistry` (v0.2+). |
+| `set_hud_meter` | `uint32_t (*)(void* ctx, const GtaHudMeterDesc* desc)` | Registers or updates a normalized HUD meter (`0.0..=1.0`) in `UiRegistry` (v0.2+). |
+| `register_hook` | `uint32_t (*)(void* ctx, uint32_t kind, int32_t priority, GtaNativeHookFn callback, void* user_ctx)` | Registers a native hook callback for any `GtaHookKind` (v0.3+). |
+| `queue_trigger_scene` | `uint32_t (*)(void* ctx, const GtaTriggerSceneDesc* desc)` | Stages a deferred multi-actor scene trigger with optional `anchor_hash` (v0.3+). |
+| `query_actor` | `uint32_t (*)(void* ctx, uint64_t actor_handle, GtaActorQuerySnapshot* out_actor)` | Queries a read-only `GtaActorQuerySnapshot` for `actor_handle` (v0.3+). |
+| `get_custom_meter` | `uint32_t (*)(void* ctx, uint64_t actor_handle, uint64_t meter_key_hash, float* out_val)` | Queries a custom `backlot-cast` meter for `actor_handle` (v0.3+). |
+| `get_world_tick` | `uint64_t (*)(void* ctx)` | Returns the current simulation world tick (v0.3+). |
+| `register_menu_tab` | `uint32_t (*)(void* ctx, const GtaMenuTabDesc* desc)` | Registers a `MenuHost` tab owned by the plugin (v0.3+). |
+| `register_menu_item` | `uint32_t (*)(void* ctx, const GtaMenuItemDesc* desc)` | Registers a `MenuHost` Action (`0`), Toggle (`1`), or Slider (`2`) item (v0.3+). |
+| `get_config_str` | `uint32_t (*)(void* ctx, const uint8_t* key_utf8, size_t key_len, uint8_t* out_buf, size_t out_cap, size_t* out_written)` | Reads a merged plugin configuration string (`plugin.toml` + `user/overrides.toml`) (v0.3+). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -60,6 +69,7 @@ All FFI calls return `uint32_t` (`#[repr(u32)]`) rather than bare C enums:
 | `GTA_SDK_REENTRANCY_DENIED` | `SdkStatus::ReentrancyDenied` | `4` |
 | `GTA_SDK_BUDGET_EXCEEDED` | `SdkStatus::BudgetExceeded` | `5` |
 | `GTA_SDK_INTERNAL_ERROR` | `SdkStatus::InternalError` | `6` |
+| `GTA_SDK_NOT_FOUND` | `SdkStatus::NotFound` | `7` |
 
 ### Opaque Generational Handles
 
@@ -78,6 +88,9 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 | `2` | `GTA_HOOK_ON_INPUT_OVERRIDE` | `HookKind::OnInputOverride` | `on_input_override(ev)` |
 | `3` | `GTA_HOOK_ON_TICK_1HZ` | `HookKind::OnTick1Hz` | `on_tick_1hz(ev)` |
 | `4` | `GTA_HOOK_ON_L2_PROMPT` | `HookKind::OnL2Prompt` | `on_l2_prompt(ev)` |
+| `5` | `GTA_HOOK_ON_PROMPT_SELECTED` | `HookKind::OnPromptSelected` | `on_prompt_selected(ev)` |
+| `6` | `GTA_HOOK_ON_RADIAL_SELECTED` | `HookKind::OnRadialSelected` | `on_radial_selected(ev)` |
+| `7` | `GTA_HOOK_ON_MENU_ACTION` | `HookKind::OnMenuAction` | `on_menu_action(ev)` |
 
 ### `PassThrough` vs. `Handled`
 
@@ -115,13 +128,22 @@ In `HostApiVTable` v0.2, native plugins invoke these functions during `plugin_in
 - **`set_hud_meter(host_ctx, &GtaHudMeterDesc)`** (`HudMeterDesc` in Rust):
   - Fields: `id_hash`, `meter_key_hash`, `label_utf8` / `label_len`, `value_norm` (finite values clamped to `0.0..=1.0`, non-finite coerced to `0.0`), `visible` (`0` or non-zero).
 
-### Lua 5.4 Declarative UI API (`host.*`)
+### Lua 5.4 Declarative UI, Menu & Query API (`host.*`)
 
 - `host.register_prompt(id_str, scene_id_str, label, input_hint, priority)` *(where `input_hint` is optional/`nil`)*
 - `host.register_radial(id_str, category_str, action_str, label, priority)`
 - `host.set_hud_meter(id_str, meter_key_str, label, value_norm, visible)`
+- `host.register_menu_tab(tab_id_str, title, priority)`
+- `host.register_menu_toggle(tab_id_str, item_id_str, label, default_bool, priority)`
+- `host.register_menu_slider(tab_id_str, item_id_str, label, default_val, min_val, max_val, step_val, priority)`
+- `host.register_menu_action(tab_id_str, item_id_str, label, priority)`
+- `host.queue_trigger_scene(scene_id_str, actor_handles_tbl, anchor_str)`
+- `host.get_config(key)`
+- `host.query_actor(actor_handle)`
+- `host.get_custom_meter(actor_handle, key_str)`
+- `host.import(rel_path)` *(sandboxed strictly to the plugin's own directory; rejects `..`, absolute paths, symlink escapes, cycles, and files > 2 MiB)*
 
-Lua UI calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`) and committed into `committed_ui` (`commit_staged_ui`) only when the chunk or hook finishes cleanly without error or budget exhaustion. Hosts drain dynamic UI updates committed during Lua callbacks via `LoadedPluginSet::drain_lua_ui_into(&mut target)`.
+Lua UI and menu calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`, `staged_menu_tabs`, `staged_menu_items`) and committed only when the chunk or hook finishes cleanly without error or budget exhaustion. Hosts drain dynamic updates via `LoadedPluginSet::drain_lua_ui_into` and `LoadedPluginSet::drain_lua_menu_into`.
 
 ---
 
@@ -165,15 +187,15 @@ end
 
 ---
 
-## 5. Automatic `/plugins` Loading & Fault Isolation (`plugin_dir.rs`)
+## 5. Automatic `/plugins` Loading, `plugin.toml` & Standalone `backlot-menu`
 
 `crates/backlot-sdk/src/plugin_dir.rs` provides automatic, fault-isolated discovery and loading for `/plugins` directories:
 
 - `discover_plugin_paths(dir)` scans `dir` and immediate subdirectories (`depth <= 1`) deterministically for `.lua` scripts and platform native plugin binaries (`.dll` on Windows, `.dylib` on macOS, `.so` on Linux). Missing directories return `Ok(vec![])`.
-- `load_plugins_from_dir(dir, &mut dispatcher)` bounds `.lua` script file sizes to `MAX_LUA_SCRIPT_BYTES` (`2 MiB`) before loading, registers each Lua plugin into `HookDispatcher` (across all 5 `HookKind` slots at priority `0`), and verifies/initializes each native C-ABI plugin via `load_native_plugin_retained`.
-- **Lifetime retention & dynamic Lua UI:** `LoadedPluginSet` retains loaded native plugin libraries (`native_plugins: Vec<LoadedNativePlugin>`) and Lua sandboxes for the lifetime of the set, merges initial declarative UI entries into `LoadedPluginSet.ui`, and provides `drain_lua_ui_into(&self, target: &mut UiRegistry)` to merge dynamic UI updates emitted during Lua hook callbacks.
-- **Fault isolation:** Any script or native binary that exceeds size limits or fails ABI negotiation, initialization, or Lua sandbox loading is recorded in `LoadedPluginSet.failures` without preventing healthy sibling plugins from loading.
-- **v0.2 native boundary:** In ABI v0.2, native plugins loaded from `/plugins` perform string interning and declarative UI registration during `plugin_init`; runtime native hook registration and live meter/abort host bindings are planned for the next ABI revision.
+- **Optional `plugin.toml` manifests (`plugin_manifest.rs`):** Subdirectories may include a `plugin.toml` (`id`, `name`, `version`, `entry`, `kind`, `enabled`, `dependencies`, `default_config`). `load_plugins_from_dir_with_config` topologically sorts manifested plugins by `dependencies`, merges `user/overrides.toml` `[plugin_config]` overrides, and wires `MenuHost` + `HookDispatcher` + `UiRegistry`.
+- **Standalone `backlot-menu` (`include/backlot_menu.h` & `crates/backlot-menu-asi`):** Mods that only want a Pause Menu / settings drawer without full Backlot can target `include/backlot_menu.h` (`BacklotMenu.asi` or `backlot-asi` with `menu` feature enabled). See `templates/sample-menu-mod/menu_mod.cpp`.
+- **Lifetime retention & safe unload:** `LoadedPluginSet` retains loaded native plugin libraries (`native_plugins: Vec<LoadedNativePlugin>`) and Lua sandboxes, and `LoadedPluginSet::unload(&mut dispatcher)` unregisters hooks and invokes optional `plugin_shutdown()` before unloading dynamic libraries.
+- **Fault isolation:** Any script or native binary that exceeds size limits or fails ABI negotiation, dependency resolution, initialization, or Lua sandbox loading is recorded in `LoadedPluginSet.failures` without preventing healthy sibling plugins from loading.
 
 ---
 
@@ -192,9 +214,9 @@ All four starter templates live under `templates/`:
   ```bash
   cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml --offline
   ```
-- **C# .NET 8 NativeAOT (`templates/sample-plugin-csharp/SamplePlugin.cs`):**
-  Uses `[StructLayout(LayoutKind.Sequential)]` structs (`GtaPluginInfo`, `GtaHostApiVTable`) and `[UnmanagedCallersOnly(EntryPoint = "...", CallConvs = new[] { typeof(CallConvCdecl) })]` exports compiled with `PublishAot=true`.
-- **Lua 5.4 (`templates/sample-plugin-lua/plugin.lua`):**
+- **C# .NET 8 NativeAOT (`templates/sample-plugin-csharp/SamplePlugin.cs` & `SamplePlugin.csproj`):**
+  Uses `[StructLayout(LayoutKind.Sequential)]` structs (`GtaPluginInfo`, `GtaHostApiVTable`, `GtaMenuTabDesc`, `GtaMenuItemDesc`) and `[UnmanagedCallersOnly(EntryPoint = "...", CallConvs = new[] { typeof(CallConvCdecl) })]` exports compiled with `dotnet publish -c Release` (`PublishAot=true`).
+- **Lua 5.4 (`templates/sample-plugin-lua/plugin.lua` & `plugin.toml`):**
   Loaded directly as UTF-8 text by `LuaPluginSandbox`.
 
 ---

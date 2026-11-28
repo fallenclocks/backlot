@@ -1,16 +1,22 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
+use backlot_menu::MenuHost;
+
 use crate::{
     abi::{HookKind, SdkStatus},
     hooks::HookDispatcher,
-    loader::{load_native_plugin_retained, LoadedNativePlugin},
+    loader::{load_native_plugin_full, LoadedNativePlugin},
     lua_sandbox::{
         LuaPluginSandbox, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    },
+    plugin_manifest::{
+        load_plugin_manifest_bounded, sort_manifested_plugins, PluginManifest,
     },
     ui::UiRegistry,
 };
@@ -58,6 +64,25 @@ impl LoadedPluginSet {
             }
         }
     }
+
+    /// Drain committed dynamic menu tabs/items produced by retained Lua plugins into `target`.
+    pub fn drain_lua_menu_into(&self, target: &mut MenuHost) {
+        for sandbox in &self.lua_sandboxes {
+            if let Ok(guard) = sandbox.lock() {
+                guard.drain_menu_into(target);
+            }
+        }
+    }
+
+    /// Unregister all loaded plugin hooks from `dispatcher` and drop retained libraries/sandboxes.
+    pub fn unload(&mut self, dispatcher: &mut HookDispatcher) {
+        for rec in &self.loaded {
+            dispatcher.unregister_plugin(rec.plugin_id_hash);
+        }
+        self.native_plugins.clear();
+        self.lua_sandboxes.clear();
+        self.loaded.clear();
+    }
 }
 
 fn native_lib_ext() -> &'static str {
@@ -79,6 +104,19 @@ fn classify_plugin_path(path: &Path) -> Option<PluginKind> {
     } else {
         None
     }
+}
+
+fn classify_manifest_kind(manifest: &PluginManifest, entry_path: &Path) -> Option<PluginKind> {
+    if let Some(ref k) = manifest.kind {
+        let lower = k.to_ascii_lowercase();
+        if lower == "lua" || lower == "lua54" {
+            return Some(PluginKind::Lua54);
+        }
+        if lower == "native" || lower == "cabi" {
+            return Some(PluginKind::NativeCAbi);
+        }
+    }
+    classify_plugin_path(entry_path)
 }
 
 /// Discover `.lua` scripts and platform native plugin binaries in `dir` and immediate
@@ -151,16 +189,26 @@ fn read_bounded_lua_script(path: &Path) -> Result<String, String> {
 fn load_lua_plugin(
     dir: &Path,
     path: &Path,
+    name_override: Option<String>,
+    config: BTreeMap<String, String>,
     dispatcher: &mut HookDispatcher,
     ui: &mut UiRegistry,
+    menu: &mut MenuHost,
 ) -> Result<(LoadedPluginRecord, Arc<Mutex<LuaPluginSandbox>>), String> {
-    let name = lua_plugin_name(dir, path);
+    let name = name_override.unwrap_or_else(|| lua_plugin_name(dir, path));
     let source = read_bounded_lua_script(path)?;
-    let sandbox =
-        LuaPluginSandbox::new(name.clone(), DEFAULT_LUA_MEMORY_BYTES, DEFAULT_LUA_INSTRUCTION_BUDGET)
-            .map_err(|e| e.to_string())?;
+    let plugin_dir = path.parent().map(Path::to_path_buf);
+    let sandbox = LuaPluginSandbox::with_plugin_dir_and_config(
+        name.clone(),
+        DEFAULT_LUA_MEMORY_BYTES,
+        DEFAULT_LUA_INSTRUCTION_BUDGET,
+        plugin_dir,
+        config,
+    )
+    .map_err(|e| e.to_string())?;
     sandbox.load_script(&source).map_err(|e| e.to_string())?;
     sandbox.drain_ui_into(ui);
+    sandbox.drain_menu_into(menu);
 
     let plugin_id_hash = sandbox.plugin_id_hash();
     let shared = Arc::new(Mutex::new(sandbox));
@@ -170,6 +218,9 @@ fn load_lua_plugin(
         HookKind::OnInputOverride,
         HookKind::OnTick1Hz,
         HookKind::OnL2Prompt,
+        HookKind::OnPromptSelected,
+        HookKind::OnRadialSelected,
+        HookKind::OnMenuAction,
     ] {
         let sb = Arc::clone(&shared);
         dispatcher.register(
@@ -201,35 +252,182 @@ pub fn load_plugins_from_dir(
     dir: &Path,
     dispatcher: &mut HookDispatcher,
 ) -> std::io::Result<LoadedPluginSet> {
-    let paths = discover_plugin_paths(dir)?;
-    let mut set = LoadedPluginSet::default();
+    let mut menu = MenuHost::new();
+    let overrides = BTreeMap::new();
+    load_plugins_from_dir_with_config(dir, dispatcher, &mut menu, &overrides)
+}
 
-    for (path, kind) in paths {
-        match kind {
-            PluginKind::Lua54 => match load_lua_plugin(dir, &path, dispatcher, &mut set.ui) {
-                Ok((record, sandbox)) => {
-                    set.loaded.push(record);
-                    set.lua_sandboxes.push(sandbox);
+/// Fault-isolated automatic loader for `/plugins` directories with `plugin.toml` dependency
+/// sorting, per-plugin config overrides, and `MenuHost` wiring.
+pub fn load_plugins_from_dir_with_config(
+    dir: &Path,
+    dispatcher: &mut HookDispatcher,
+    menu: &mut MenuHost,
+    config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+) -> std::io::Result<LoadedPluginSet> {
+    let mut set = LoadedPluginSet::default();
+    if !dir.exists() {
+        return Ok(set);
+    }
+
+    let mut unmanifested: Vec<(PathBuf, PluginKind)> = Vec::new();
+    let mut manifested: Vec<(PluginManifest, (PathBuf, PluginKind))> = Vec::new();
+
+    let mut root_entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    root_entries.sort_by_key(|e| e.path());
+
+    for entry in root_entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_file() {
+            if let Some(kind) = classify_plugin_path(&path) {
+                unmanifested.push((path, kind));
+            }
+        } else if file_type.is_dir() {
+            let manifest_path = path.join("plugin.toml");
+            if manifest_path.is_file() {
+                match load_plugin_manifest_bounded(&manifest_path) {
+                    Ok(manifest) => {
+                        let entry_path = path.join(&manifest.entry);
+                        if let Some(kind) = classify_manifest_kind(&manifest, &entry_path) {
+                            manifested.push((manifest, (entry_path, kind)));
+                        } else {
+                            set.failures.push(PluginLoadFailure {
+                                path: entry_path,
+                                kind: PluginKind::Lua54,
+                                error: "unable to determine plugin kind from plugin.toml entry"
+                                    .into(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        set.failures.push(PluginLoadFailure {
+                            path: manifest_path,
+                            kind: PluginKind::Lua54,
+                            error: err.to_string(),
+                        });
+                    }
                 }
-                Err(error) => set.failures.push(PluginLoadFailure { path, kind, error }),
-            },
-            PluginKind::NativeCAbi => match load_native_plugin_retained(&path, &mut set.ui) {
-                Ok(plugin) => {
-                    let summary = plugin.summary();
-                    set.loaded.push(LoadedPluginRecord {
-                        name: summary.name.clone(),
+            } else {
+                let mut subs: Vec<_> = fs::read_dir(&path)?.collect::<Result<Vec<_>, _>>()?;
+                subs.sort_by_key(|e| e.path());
+                for sub in subs {
+                    if sub.file_type()?.is_file() {
+                        let sub_path = sub.path();
+                        if let Some(kind) = classify_plugin_path(&sub_path) {
+                            unmanifested.push((sub_path, kind));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (sorted_manifested, rejected) = sort_manifested_plugins(manifested);
+    for (id, reason) in rejected {
+        set.failures.push(PluginLoadFailure {
+            path: dir.join(id),
+            kind: PluginKind::Lua54,
+            error: reason,
+        });
+    }
+
+    // Load dependency-sorted manifested plugins first, then unmanifested plugins.
+    for (manifest, (entry_path, kind)) in sorted_manifested {
+        let mut merged_config = manifest.default_config.clone();
+        if let Some(ovr) = config_overrides.get(&manifest.id) {
+            for (k, v) in ovr {
+                merged_config.insert(k.clone(), v.clone());
+            }
+        }
+        match kind {
+            PluginKind::Lua54 => {
+                match load_lua_plugin(
+                    dir,
+                    &entry_path,
+                    Some(manifest.id.clone()),
+                    merged_config,
+                    dispatcher,
+                    &mut set.ui,
+                    menu,
+                ) {
+                    Ok((record, sandbox)) => {
+                        set.loaded.push(record);
+                        set.lua_sandboxes.push(sandbox);
+                    }
+                    Err(error) => set.failures.push(PluginLoadFailure {
+                        path: entry_path,
+                        kind,
+                        error,
+                    }),
+                }
+            }
+            PluginKind::NativeCAbi => {
+                match load_native_plugin_full(
+                    &entry_path,
+                    &mut set.ui,
+                    menu,
+                    dispatcher,
+                    merged_config,
+                ) {
+                    Ok(plugin) => {
+                        let summary = plugin.summary();
+                        set.loaded.push(LoadedPluginRecord {
+                            name: summary.name.clone(),
+                            path: entry_path,
+                            kind,
+                            plugin_id_hash: summary.plugin_id_hash,
+                        });
+                        set.native_plugins.push(plugin);
+                    }
+                    Err(err) => set.failures.push(PluginLoadFailure {
+                        path: entry_path,
+                        kind,
+                        error: err.to_string(),
+                    }),
+                }
+            }
+        }
+    }
+
+    for (path, kind) in unmanifested {
+        match kind {
+            PluginKind::Lua54 => {
+                let name = lua_plugin_name(dir, &path);
+                let cfg = config_overrides.get(&name).cloned().unwrap_or_default();
+                match load_lua_plugin(dir, &path, None, cfg, dispatcher, &mut set.ui, menu) {
+                    Ok((record, sandbox)) => {
+                        set.loaded.push(record);
+                        set.lua_sandboxes.push(sandbox);
+                    }
+                    Err(error) => set.failures.push(PluginLoadFailure { path, kind, error }),
+                }
+            }
+            PluginKind::NativeCAbi => {
+                let cfg = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|stem| config_overrides.get(stem))
+                    .cloned()
+                    .unwrap_or_default();
+                match load_native_plugin_full(&path, &mut set.ui, menu, dispatcher, cfg) {
+                    Ok(plugin) => {
+                        let summary = plugin.summary();
+                        set.loaded.push(LoadedPluginRecord {
+                            name: summary.name.clone(),
+                            path,
+                            kind,
+                            plugin_id_hash: summary.plugin_id_hash,
+                        });
+                        set.native_plugins.push(plugin);
+                    }
+                    Err(err) => set.failures.push(PluginLoadFailure {
                         path,
                         kind,
-                        plugin_id_hash: summary.plugin_id_hash,
-                    });
-                    set.native_plugins.push(plugin);
+                        error: err.to_string(),
+                    }),
                 }
-                Err(err) => set.failures.push(PluginLoadFailure {
-                    path,
-                    kind,
-                    error: err.to_string(),
-                }),
-            },
+            }
         }
     }
 

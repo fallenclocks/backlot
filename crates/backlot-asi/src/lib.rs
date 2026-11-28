@@ -18,19 +18,23 @@ use std::{
 mod win32_entry;
 
 use backlot_bridge::{
-    command_queue_pair, triple_buffered_snapshot, CommandConsumer, CommandProducer, EntityHandle,
-    GameBridge, InternedId, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
-    StampedCommand, TickId, WorldSnapshot,
+    command_queue_pair, triple_buffered_snapshot, BacklotPaths, CommandConsumer, CommandProducer,
+    EntityHandle, GameBridge, InternedId, SceneCommand, SceneInstanceId, SnapshotReader,
+    SnapshotWriter, StampedCommand, TickId, WorldSnapshot,
 };
 use backlot_cast::{
     load_sidecar_with_backup, save_sidecar_atomic, ActorSim, CastReadView, CustomMeterState,
     PersistenceError, SidecarEnvelope, SimProposal,
 };
 use backlot_sdk::{
-    unpack_opaque_handle, DeferredPluginAction, HookDispatchContext, HookDispatcher, HookEvent,
-    HookKind, HookResult, LoadedPluginSet, SdkStatus, UiRegistry,
+    pack_opaque_handle, unpack_opaque_handle, ActorQuerySnapshot, DeferredPluginAction,
+    HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState, HookResult,
+    LoadedPluginSet, SdkStatus, UiRegistry,
 };
-use backlot_stage::{AlignmentNudgeStore, ManifestManager, PackManifest, SceneRunner};
+use backlot_stage::{
+    apply_user_overrides, load_packs_quarantined, load_user_overrides, AlignmentNudgeStore,
+    ManifestManager, PackManifest, QuarantinedPack, SceneRunner, UserOverrides,
+};
 use serde::Serialize;
 use tracing::warn;
 
@@ -113,6 +117,38 @@ fn is_online_or_anticheat_active() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         false
+    }
+}
+
+/// Returns `true` if a standalone `BacklotMenu.asi` / `backlot_menu_asi.dll` module
+/// is already loaded into the host process so `Backlot.asi` can defer to it.
+pub fn has_external_menu_host() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_menu_probe::is_loaded()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_menu_probe {
+    #![allow(unsafe_code)]
+    use core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+    }
+
+    pub fn is_loaded() -> bool {
+        // SAFETY: Null-terminated static ASCII module names passed to `GetModuleHandleA`.
+        unsafe {
+            !GetModuleHandleA(b"BacklotMenu.asi\0".as_ptr()).is_null()
+                || !GetModuleHandleA(b"backlot_menu_asi.dll\0".as_ptr()).is_null()
+        }
     }
 }
 
@@ -414,6 +450,10 @@ pub struct RuntimeHost<B: GameBridge> {
     pub runner: SceneRunner,
     pub hooks: HookDispatcher,
     pub ui_registry: UiRegistry,
+    #[cfg(feature = "menu")]
+    pub menu_host: backlot_menu::MenuHost,
+    pub quarantined_packs: Vec<QuarantinedPack>,
+    pub user_overrides: UserOverrides,
     pub crash_ring: CrashRingBuffer,
     pub nudges: AlignmentNudgeStore,
     snapshot_writer: SnapshotWriter,
@@ -485,6 +525,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             runner: SceneRunner::default(),
             hooks: HookDispatcher::default(),
             ui_registry: UiRegistry::default(),
+            #[cfg(feature = "menu")]
+            menu_host: backlot_menu::MenuHost::new(),
+            quarantined_packs: Vec::new(),
+            user_overrides: UserOverrides::default(),
             crash_ring: CrashRingBuffer::default(),
             nudges: AlignmentNudgeStore::default(),
             snapshot_writer,
@@ -639,9 +683,25 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Load `.lua` and native C-ABI plugins from `dir`, wiring hooks, retaining loaded
     /// native libraries and Lua sandboxes for the lifetime of the host, and merging
-    /// declarative UI entries.
+    /// declarative UI and menu entries.
     pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<&LoadedPluginSet> {
-        let set = backlot_sdk::load_plugins_from_dir(dir, &mut self.hooks)?;
+        #[cfg(feature = "menu")]
+        let set = backlot_sdk::load_plugins_from_dir_with_config(
+            dir,
+            &mut self.hooks,
+            &mut self.menu_host,
+            &self.user_overrides.plugin_config,
+        )?;
+        #[cfg(not(feature = "menu"))]
+        let set = {
+            let mut scratch_menu = backlot_sdk::MenuHost::new();
+            backlot_sdk::load_plugins_from_dir_with_config(
+                dir,
+                &mut self.hooks,
+                &mut scratch_menu,
+                &self.user_overrides.plugin_config,
+            )?
+        };
         self.ui_registry.merge_from(set.ui.clone());
         self.loaded_plugins.push(set);
         self.crash_ring
@@ -652,10 +712,34 @@ impl<B: GameBridge> RuntimeHost<B> {
             .expect("loaded_plugins cannot be empty after push"))
     }
 
-    /// Drain dynamic UI updates produced by retained Lua plugins into `self.ui_registry`.
+    /// Load `UserOverrides`, quarantined packs (applying overrides), and plugins from
+    /// canonical `BacklotPaths`.
+    pub fn load_from_paths(&mut self, paths: &BacklotPaths, tick: TickId) -> Result<(), String> {
+        self.user_overrides = load_user_overrides(&paths.user_overrides_path())
+            .map_err(|e| format!("failed to load user overrides: {e}"))?;
+
+        if paths.packs_dir.exists() {
+            let qset = load_packs_quarantined(&paths.packs_dir)
+                .map_err(|e| format!("failed to scan packs directory: {}", e.message))?;
+            self.quarantined_packs = qset.quarantined;
+            let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
+            self.swap_packs(&filtered, tick);
+        }
+
+        if paths.plugins_dir.exists() {
+            self.load_plugins_from_dir(&paths.plugins_dir)
+                .map_err(|e| format!("failed to load plugins: {e}"))?;
+        }
+
+        Ok(())
+    }
+
+    /// Drain dynamic UI and menu updates produced by retained Lua plugins.
     pub fn drain_plugin_ui(&mut self) {
         for set in &self.loaded_plugins {
             set.drain_lua_ui_into(&mut self.ui_registry);
+            #[cfg(feature = "menu")]
+            set.drain_lua_menu_into(&mut self.menu_host);
         }
     }
 
@@ -782,6 +866,30 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.dispatch_hook_into(event, false)
     }
 
+    fn build_hook_query_state(&self, tick: TickId) -> HookQueryState {
+        let mut qs = HookQueryState {
+            world_tick: tick,
+            ..HookQueryState::default()
+        };
+        for actor in &self.main_snapshot.actors {
+            let opaque = pack_opaque_handle(actor.handle.raw, actor.handle.gen);
+            qs.actors.insert(
+                opaque,
+                ActorQuerySnapshot {
+                    actor_handle: opaque,
+                    health_norm: actor.health_norm,
+                    stamina_norm: actor.stamina_norm,
+                    in_scene: 0,
+                    flags: actor.flags.bits(),
+                    region_hash: self.main_snapshot.venue_tag,
+                    pos_xyz: actor.root.position,
+                    _pad: 0,
+                },
+            );
+        }
+        qs
+    }
+
     fn dispatch_hook_into(
         &mut self,
         event: &HookEvent,
@@ -789,7 +897,11 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) -> Result<HookResult, SdkStatus> {
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
-        let mut hctx = HookDispatchContext::new(self.active_scene_ids_scratch.clone());
+        let qs = self.build_hook_query_state(event.tick);
+        let mut hctx = HookDispatchContext::with_query_state(
+            self.active_scene_ids_scratch.clone(),
+            qs,
+        );
         let res = self.hooks.dispatch(event, &mut hctx);
         let actions = hctx.drain_actions();
         self.apply_deferred_actions_into(actions, event.tick, in_tick);
@@ -805,7 +917,11 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) {
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
-        let mut hctx = HookDispatchContext::new(self.active_scene_ids_scratch.clone());
+        let qs = self.build_hook_query_state(tick);
+        let mut hctx = HookDispatchContext::with_query_state(
+            self.active_scene_ids_scratch.clone(),
+            qs,
+        );
         let ev = HookEvent::new(HookKind::OnSceneEnd, tick, scene_id, 0, 0);
         let _ = self.hooks.dispatch(&ev, &mut hctx);
         let actions = hctx.drain_actions();
@@ -851,6 +967,54 @@ impl<B: GameBridge> RuntimeHost<B> {
                         scene_hash,
                         bindings,
                         None,
+                        out_cmds,
+                    );
+                }
+                DeferredPluginAction::TriggerSceneMulti {
+                    scene_hash,
+                    actor_handles,
+                    anchor_hash,
+                } => {
+                    let mut bindings = BTreeMap::new();
+                    let snap = self.manifests.current();
+                    if let Some(scene) = snap.scenes.get(&scene_hash) {
+                        for (idx, handle) in actor_handles.iter().enumerate() {
+                            let (raw, gen) = unpack_opaque_handle(*handle);
+                            let slot = scene
+                                .roles
+                                .get(idx)
+                                .map(|r| r.slot.clone())
+                                .unwrap_or_else(|| format!("actor_{idx}"));
+                            bindings.insert(slot, EntityHandle::new(raw, gen));
+                        }
+                    } else {
+                        for (idx, handle) in actor_handles.iter().enumerate() {
+                            let (raw, gen) = unpack_opaque_handle(*handle);
+                            let slot = if idx == 0 {
+                                "initiator".to_string()
+                            } else if idx == 1 {
+                                "target".to_string()
+                            } else {
+                                format!("actor_{idx}")
+                            };
+                            bindings.insert(slot, EntityHandle::new(raw, gen));
+                        }
+                    }
+                    let anchor_id = if anchor_hash == 0 {
+                        None
+                    } else {
+                        Some(anchor_hash)
+                    };
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    let _ = self.runner.start_scene(
+                        &mut self.manifests,
+                        scene_hash,
+                        bindings,
+                        anchor_id,
                         out_cmds,
                     );
                 }
@@ -1969,5 +2133,74 @@ mod tests {
 
         let _ = std::fs::remove_file(&sidecar_path);
         let _ = std::fs::remove_file(&bak_path);
+    }
+
+    #[test]
+    fn runtime_host_loads_quarantined_packs_user_overrides_and_plugins_from_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "backlot_asi_paths_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let game_root = base.join("game");
+        let data_root = base.join("data");
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root));
+        paths.ensure_dirs().unwrap();
+
+        // Healthy pack + broken pack in packs_dir.
+        let good_pack = paths.packs_dir.join("good");
+        let bad_pack = paths.packs_dir.join("broken");
+        std::fs::create_dir_all(&good_pack).unwrap();
+        std::fs::create_dir_all(&bad_pack).unwrap();
+        std::fs::write(good_pack.join("manifest.toml"), SAMPLE_PACK).unwrap();
+        std::fs::write(bad_pack.join("manifest.toml"), "not valid toml [[[").unwrap();
+
+        // User overrides disabling nothing but setting plugin config.
+        let mut overrides = UserOverrides::default();
+        overrides
+            .plugin_config
+            .entry("menu_probe".to_string())
+            .or_default()
+            .insert("greeting".to_string(), "hi".to_string());
+        backlot_stage::save_user_overrides_atomic(&paths.user_overrides_path(), &overrides)
+            .unwrap();
+
+        // Lua plugin registering a menu tab.
+        let plugin_dir = paths.plugins_dir.join("menu_probe");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            r#"
+id = "menu_probe"
+name = "Menu Probe"
+version = "0.1.0"
+entry = "plugin.lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.lua"),
+            r#"
+            assert(host.get_config("greeting") == "hi")
+            host.register_menu_tab("probe.tab", "Probe Tab", 10)
+            host.register_menu_toggle("probe.tab", "probe.toggle", "Enable", true, 5)
+            "#,
+        )
+        .unwrap();
+
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        host.load_from_paths(&paths, 1).unwrap();
+
+        assert_eq!(host.quarantined_packs.len(), 1);
+        assert_eq!(host.manifests.current().scenes.len(), 2);
+        assert!(!has_external_menu_host());
+
+        #[cfg(feature = "menu")]
+        {
+            assert_eq!(host.menu_host.tab_count(), 1);
+            assert_eq!(host.menu_host.item_count(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -8,6 +8,7 @@ pub mod nudge;
 pub mod pack_loader;
 pub mod runner;
 pub mod snapshot;
+pub mod user_overrides;
 
 use backlot_bridge::{EntityHandle, InternedId, TickId};
 use serde::{Deserialize, Serialize};
@@ -19,13 +20,14 @@ pub use linter::{
     lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
 };
 pub use manifest::{
-    parse_manifest_toml, ApproachSpec, ApproachSpeed, ManifestParseError, PackManifest,
-    PartialOverrideSpec, PostureState,
+    parse_manifest_toml, ApproachSpec, ApproachSpeed, ManifestParseError, PackAssetsSpec,
+    PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec, TriggerMode,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{
-    discover_manifest_paths, load_packs_from_dir, resolve_pack_load_order, LoadedPackSet,
-    PackDirWatcher, PackLoadIssue, MAX_MANIFEST_BYTES,
+    discover_manifest_paths, load_packs_from_dir, load_packs_quarantined, resolve_pack_load_order,
+    LoadedPackSet, PackDirWatcher, PackLoadIssue, QuarantinedPack, QuarantinedPackSet,
+    MAX_MANIFEST_BYTES,
 };
 pub use runner::{
     compute_capture_radius_m, eval_conditions, find_posture_transition_path,
@@ -34,6 +36,10 @@ pub use runner::{
 };
 pub use snapshot::{
     AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, MAX_RETIRED_GENERATIONS,
+};
+pub use user_overrides::{
+    apply_user_overrides, load_user_overrides, save_user_overrides_atomic, UserOverrides,
+    UserOverridesError, MAX_USER_OVERRIDES_BYTES,
 };
 
 /// Core normalized NPC meters (0.0..=1.0).

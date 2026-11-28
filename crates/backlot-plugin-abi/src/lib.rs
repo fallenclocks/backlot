@@ -1,0 +1,442 @@
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.3).
+//!
+//! This crate intentionally has zero external dependencies and contains no `unsafe`
+//! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
+//! status/hook discriminants, opaque handle helpers, and the versioned [`HostApiVTable`].
+
+use std::ffi::c_void;
+
+pub const ABI_MAJOR: u16 = 0;
+pub const ABI_MINOR: u16 = 3;
+
+const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
+
+/// Compute a deterministic 64-bit FNV-1a hash for canonical Backlot identifiers.
+pub const fn hash_canonical_str(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut h: u64 = FNV1A_OFFSET_BASIS_64;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(FNV1A_PRIME_64);
+        i += 1;
+    }
+    h
+}
+
+/// Fixed-width FFI status codes (never bare C enums).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SdkStatus {
+    Ok = 0,
+    InvalidHandle = 1,
+    BufferTooSmall = 2,
+    AbiMismatch = 3,
+    ReentrancyDenied = 4,
+    BudgetExceeded = 5,
+    InternalError = 6,
+    NotFound = 7,
+}
+
+impl SdkStatus {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Ok),
+            1 => Some(Self::InvalidHandle),
+            2 => Some(Self::BufferTooSmall),
+            3 => Some(Self::AbiMismatch),
+            4 => Some(Self::ReentrancyDenied),
+            5 => Some(Self::BudgetExceeded),
+            6 => Some(Self::InternalError),
+            7 => Some(Self::NotFound),
+            _ => None,
+        }
+    }
+}
+
+/// Priority hook chain propagation result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HookResult {
+    /// Continue invoking lower-priority plugins (default for additive UI/menus).
+    PassThrough = 0,
+    /// Stop propagation to lower-priority plugins (e.g., melee input override).
+    Handled = 1,
+}
+
+impl HookResult {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::PassThrough),
+            1 => Some(Self::Handled),
+            _ => None,
+        }
+    }
+}
+
+/// Hook event kind discriminants across C-ABI v0.1–v0.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum HookKind {
+    OnSceneStart = 0,
+    OnSceneEnd = 1,
+    OnInputOverride = 2,
+    OnTick1Hz = 3,
+    OnL2Prompt = 4,
+    OnPromptSelected = 5,
+    OnRadialSelected = 6,
+    OnMenuAction = 7,
+}
+
+impl HookKind {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::OnSceneStart),
+            1 => Some(Self::OnSceneEnd),
+            2 => Some(Self::OnInputOverride),
+            3 => Some(Self::OnTick1Hz),
+            4 => Some(Self::OnL2Prompt),
+            5 => Some(Self::OnPromptSelected),
+            6 => Some(Self::OnRadialSelected),
+            7 => Some(Self::OnMenuAction),
+            _ => None,
+        }
+    }
+}
+
+/// Two-way ABI negotiation descriptor returned by `plugin_query_info()`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct PluginInfo {
+    pub abi_major: u16,
+    pub abi_minor: u16,
+    pub struct_size: u32,
+    pub plugin_id_hash: u64,
+    pub name_utf8: *const u8,
+    pub name_len: usize,
+}
+
+/// Minimum valid `PluginInfo::struct_size` for ABI v0.1+.
+/// Minor versions within the same major version may only append trailing fields, so
+/// older v0.1 plugins remain forward-compatible as long as they provide at least the
+/// v0.1 prefix size.
+pub const MIN_PLUGIN_INFO_SIZE_V0_1: usize = std::mem::size_of::<PluginInfo>();
+
+/// Event payload passed read-only to plugin hooks.
+/// Uses 64-bit generational opaque handles rather than raw pointers and a raw `u32`
+/// discriminant (`HookKind`) so foreign C/C++ callers cannot construct invalid Rust enums.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct HookEvent {
+    pub kind: u32,
+    pub _pad: u32,
+    pub tick: u64,
+    pub scene_handle: u64,
+    pub actor_handle: u64,
+    pub param_hash: u64,
+}
+
+impl HookEvent {
+    pub const fn new(
+        kind: HookKind,
+        tick: u64,
+        scene_handle: u64,
+        actor_handle: u64,
+        param_hash: u64,
+    ) -> Self {
+        Self {
+            kind: kind as u32,
+            _pad: 0,
+            tick,
+            scene_handle,
+            actor_handle,
+            param_hash,
+        }
+    }
+
+    pub const fn hook_kind(&self) -> Option<HookKind> {
+        HookKind::from_u32(self.kind)
+    }
+}
+
+/// Native plugin hook callback signature (ABI v0.3+).
+pub type NativeHookFn = unsafe extern "C" fn(user_ctx: *mut c_void, event: *const HookEvent) -> u32;
+
+/// Declarative interaction prompt descriptor passed across C-ABI v0.2+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct PromptDesc {
+    pub id_hash: u64,
+    pub scene_hash: u64,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub input_hint_utf8: *const u8,
+    pub input_hint_len: usize,
+    pub priority: i32,
+    pub _pad: i32,
+}
+
+/// Declarative radial menu entry descriptor passed across C-ABI v0.2+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct RadialEntryDesc {
+    pub id_hash: u64,
+    pub category_hash: u64,
+    pub action_hash: u64,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub priority: i32,
+    pub _pad: i32,
+}
+
+/// Declarative HUD meter descriptor passed across C-ABI v0.2+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct HudMeterDesc {
+    pub id_hash: u64,
+    pub meter_key_hash: u64,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub value_norm: f32,
+    pub visible: u32,
+}
+
+/// Scene trigger request descriptor passed across C-ABI v0.3+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct TriggerSceneDesc {
+    pub scene_hash: u64,
+    pub actor_handles: *const u64,
+    pub actor_count: usize,
+    pub anchor_hash: u64,
+}
+
+/// Read-only actor snapshot returned by `HostApiVTable::query_actor` (ABI v0.3+).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct ActorQuerySnapshot {
+    pub actor_handle: u64,
+    pub health_norm: f32,
+    pub stamina_norm: f32,
+    pub in_scene: u32,
+    pub flags: u32,
+    pub region_hash: u64,
+    pub pos_xyz: [f32; 3],
+    pub _pad: u32,
+}
+
+/// Declarative menu tab descriptor passed across C-ABI v0.3+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct MenuTabDesc {
+    pub tab_id_hash: u64,
+    pub title_utf8: *const u8,
+    pub title_len: usize,
+    pub priority: i32,
+    pub _pad: i32,
+}
+
+/// Declarative menu item descriptor passed across C-ABI v0.3+.
+///
+/// `kind` values: `0` = Action, `1` = Toggle, `2` = Slider.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct MenuItemDesc {
+    pub item_id_hash: u64,
+    pub tab_id_hash: u64,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub kind: u32,
+    pub default_bool: u32,
+    pub default_f32: f32,
+    pub min_f32: f32,
+    pub max_f32: f32,
+    pub step_f32: f32,
+    pub priority: i32,
+    pub _pad: i32,
+}
+
+/// Host-provided versioned vtable passed to `plugin_init(const HostApiVTable*)`.
+/// Trailing function pointers may be appended in future minor ABI versions while
+/// keeping `struct_size` backward-compatible.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct HostApiVTable {
+    // v0.1 prefix
+    pub abi_major: u16,
+    pub abi_minor: u16,
+    pub struct_size: u32,
+    pub host_ctx: *mut c_void,
+    pub intern_str: unsafe extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize) -> u64,
+    pub get_core_meter: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        meter_id: u32,
+        out_val: *mut f32,
+    ) -> u32,
+    pub queue_abort_scene: unsafe extern "C" fn(ctx: *mut c_void, scene_handle: u64) -> u32,
+    pub free_bytes: unsafe extern "C" fn(ctx: *mut c_void, ptr: *mut u8, len: usize, align: usize),
+    // v0.2 additions
+    pub register_prompt: unsafe extern "C" fn(ctx: *mut c_void, desc: *const PromptDesc) -> u32,
+    pub register_radial_entry:
+        unsafe extern "C" fn(ctx: *mut c_void, desc: *const RadialEntryDesc) -> u32,
+    pub set_hud_meter: unsafe extern "C" fn(ctx: *mut c_void, desc: *const HudMeterDesc) -> u32,
+    // v0.3 additions
+    pub register_hook: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        kind: u32,
+        priority: i32,
+        callback: NativeHookFn,
+        user_ctx: *mut c_void,
+    ) -> u32,
+    pub queue_trigger_scene:
+        unsafe extern "C" fn(ctx: *mut c_void, desc: *const TriggerSceneDesc) -> u32,
+    pub query_actor: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        out_actor: *mut ActorQuerySnapshot,
+    ) -> u32,
+    pub get_custom_meter: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        meter_key_hash: u64,
+        out_val: *mut f32,
+    ) -> u32,
+    pub get_world_tick: unsafe extern "C" fn(ctx: *mut c_void) -> u64,
+    pub register_menu_tab: unsafe extern "C" fn(ctx: *mut c_void, desc: *const MenuTabDesc) -> u32,
+    pub register_menu_item:
+        unsafe extern "C" fn(ctx: *mut c_void, desc: *const MenuItemDesc) -> u32,
+    pub get_config_str: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        key_utf8: *const u8,
+        key_len: usize,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> u32,
+}
+
+/// Validate a plugin's reported ABI version and struct size before initializing it.
+///
+/// Accepts any `abi_minor <= ABI_MINOR` within `ABI_MAJOR` as long as `struct_size`
+/// covers at least [`MIN_PLUGIN_INFO_SIZE_V0_1`], preserving minor-version forward
+/// compatibility if future minor versions append trailing fields to [`PluginInfo`].
+pub fn validate_plugin_abi(info: &PluginInfo) -> Result<(), SdkStatus> {
+    if info.abi_major != ABI_MAJOR || info.abi_minor > ABI_MINOR {
+        return Err(SdkStatus::AbiMismatch);
+    }
+    if (info.struct_size as usize) < MIN_PLUGIN_INFO_SIZE_V0_1 {
+        return Err(SdkStatus::AbiMismatch);
+    }
+    if info.plugin_id_hash == 0 {
+        return Err(SdkStatus::InvalidHandle);
+    }
+    Ok(())
+}
+
+/// Encode a generational entity handle into a single 64-bit opaque FFI handle.
+pub const fn pack_opaque_handle(raw: u32, gen: u32) -> u64 {
+    ((gen as u64) << 32) | (raw as u64)
+}
+
+/// Decode a 64-bit opaque FFI handle back into `(raw, gen)`.
+pub const fn unpack_opaque_handle(handle: u64) -> (u32, u32) {
+    ((handle & 0xFFFF_FFFF) as u32, (handle >> 32) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv1a_hash_is_deterministic_and_non_empty() {
+        let a = hash_canonical_str("backlot.scene.coffee_chat");
+        let b = hash_canonical_str("backlot.scene.coffee_chat");
+        let c = hash_canonical_str("backlot.scene.other");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(hash_canonical_str(""), FNV1A_OFFSET_BASIS_64);
+    }
+
+    #[test]
+    fn status_and_hook_round_trips() {
+        for raw in 0..=7 {
+            let status = SdkStatus::from_u32(raw).expect("valid SdkStatus");
+            assert_eq!(status as u32, raw);
+        }
+        assert_eq!(SdkStatus::from_u32(8), None);
+
+        assert_eq!(HookResult::from_u32(0), Some(HookResult::PassThrough));
+        assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
+        assert_eq!(HookResult::from_u32(2), None);
+
+        for raw in 0..=7 {
+            let kind = HookKind::from_u32(raw).expect("valid HookKind");
+            assert_eq!(kind as u32, raw);
+        }
+        assert_eq!(HookKind::from_u32(8), None);
+    }
+
+    #[test]
+    fn hook_event_preserves_discriminant_and_handles() {
+        let h = pack_opaque_handle(42, 7);
+        assert_eq!(unpack_opaque_handle(h), (42, 7));
+
+        let ev = HookEvent::new(HookKind::OnMenuAction, 123, h, 99, 0xDEAD_BEEF);
+        assert_eq!(ev.hook_kind(), Some(HookKind::OnMenuAction));
+        assert_eq!(ev.tick, 123);
+        assert_eq!(ev.scene_handle, h);
+
+        let invalid = HookEvent {
+            kind: 999,
+            ..ev
+        };
+        assert_eq!(invalid.hook_kind(), None);
+    }
+
+    #[test]
+    fn validate_plugin_abi_checks_versions_and_size() {
+        let valid = PluginInfo {
+            abi_major: ABI_MAJOR,
+            abi_minor: ABI_MINOR,
+            struct_size: std::mem::size_of::<PluginInfo>() as u32,
+            plugin_id_hash: hash_canonical_str("test.plugin"),
+            name_utf8: std::ptr::null(),
+            name_len: 0,
+        };
+        assert_eq!(validate_plugin_abi(&valid), Ok(()));
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo { abi_minor: 1, ..valid }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo {
+                abi_minor: ABI_MINOR + 1,
+                ..valid
+            }),
+            Err(SdkStatus::AbiMismatch)
+        );
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo {
+                abi_major: ABI_MAJOR + 1,
+                ..valid
+            }),
+            Err(SdkStatus::AbiMismatch)
+        );
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo {
+                struct_size: 4,
+                ..valid
+            }),
+            Err(SdkStatus::AbiMismatch)
+        );
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo {
+                plugin_id_hash: 0,
+                ..valid
+            }),
+            Err(SdkStatus::InvalidHandle)
+        );
+    }
+}

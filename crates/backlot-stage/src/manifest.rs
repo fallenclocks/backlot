@@ -11,6 +11,16 @@ pub enum ManifestParseError {
     UnsupportedSchemaVersion(u32),
 }
 
+/// Optional pack-local asset paths and streaming declarations.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackAssetsSpec {
+    pub anim_dicts: Vec<String>,
+    pub clips_dir: Option<String>,
+    pub audio_banks: Vec<String>,
+    pub props: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackManifest {
@@ -22,6 +32,8 @@ pub struct PackManifest {
     pub conflicts: BTreeMap<String, String>,
     #[serde(default)]
     pub blender: BlenderConfig,
+    #[serde(default)]
+    pub assets: PackAssetsSpec,
     #[serde(default)]
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
     #[serde(default)]
@@ -118,6 +130,12 @@ fn default_archetype_tags() -> Vec<String> {
 }
 fn default_anchors() -> Vec<String> {
     vec!["open_ground".into()]
+}
+fn default_trigger_max_distance_m() -> f32 {
+    2.5
+}
+fn default_trigger_cooldown_sec() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +239,51 @@ pub enum PostureState {
     Elevated,
 }
 
+/// How a scene is triggered in-world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    #[default]
+    Manual,
+    L2Prompt,
+    Radial,
+    Proximity,
+}
+
+/// Optional in-world trigger metadata for a scene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneTriggerSpec {
+    #[serde(default)]
+    pub mode: TriggerMode,
+    #[serde(default)]
+    pub prompt_label: Option<String>,
+    #[serde(default)]
+    pub input_hint: Option<String>,
+    #[serde(default)]
+    pub radial_category: Option<String>,
+    #[serde(default = "default_trigger_max_distance_m")]
+    pub max_distance_m: f32,
+    #[serde(default = "default_true")]
+    pub require_idle: bool,
+    #[serde(default = "default_trigger_cooldown_sec")]
+    pub cooldown_sec: f32,
+}
+
+impl Default for SceneTriggerSpec {
+    fn default() -> Self {
+        Self {
+            mode: TriggerMode::Manual,
+            prompt_label: None,
+            input_hint: None,
+            radial_category: None,
+            max_distance_m: default_trigger_max_distance_m(),
+            require_idle: true,
+            cooldown_sec: default_trigger_cooldown_sec(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneSpec {
@@ -237,6 +300,8 @@ pub struct SceneSpec {
     pub allowed_anchors: Vec<String>,
     #[serde(default)]
     pub camera_hint: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<SceneTriggerSpec>,
     #[serde(default)]
     pub approach: ApproachSpec,
     pub roles: Vec<RoleSpec>,
@@ -447,4 +512,82 @@ pub fn parse_manifest_toml(input: &str) -> Result<PackManifest, ManifestParseErr
         ));
     }
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pack_assets_and_scene_trigger_specs() {
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.stage6-demo"
+name = "Stage 6 Demo"
+version = "1.0.0"
+
+[assets]
+anim_dicts = ["acme@demo@dict1"]
+clips_dir = "clips"
+audio_banks = ["sfx_bank"]
+props = ["prop_chair_01"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "demo_prompt"
+display_name = "Demo Prompt"
+entry_node = "n1"
+
+[scenes.trigger]
+mode = "l2_prompt"
+prompt_label = "Interact"
+input_hint = "INPUT_CONTEXT"
+radial_category = "social"
+max_distance_m = 3.2
+require_idle = false
+cooldown_sec = 2.5
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@demo@dict1"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+"#;
+        let parsed = parse_manifest_toml(toml).unwrap();
+        assert_eq!(parsed.assets.anim_dicts, vec!["acme@demo@dict1"]);
+        assert_eq!(parsed.assets.clips_dir.as_deref(), Some("clips"));
+        assert_eq!(parsed.assets.audio_banks, vec!["sfx_bank"]);
+        assert_eq!(parsed.assets.props, vec!["prop_chair_01"]);
+
+        let trig = parsed.scenes[0].trigger.as_ref().unwrap();
+        assert_eq!(trig.mode, TriggerMode::L2Prompt);
+        assert_eq!(trig.prompt_label.as_deref(), Some("Interact"));
+        assert_eq!(trig.input_hint.as_deref(), Some("INPUT_CONTEXT"));
+        assert_eq!(trig.radial_category.as_deref(), Some("social"));
+        assert!((trig.max_distance_m - 3.2).abs() < 1e-6);
+        assert!(!trig.require_idle);
+        assert!((trig.cooldown_sec - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn templates_remain_valid_with_new_manifest_fields() {
+        let anim_pack = include_str!("../../../templates/sample-anim-pack/manifest.toml");
+        let ov_pack = include_str!("../../../templates/sample-override-pack/manifest.toml");
+        let p1 = parse_manifest_toml(anim_pack).unwrap();
+        let p2 = parse_manifest_toml(ov_pack).unwrap();
+        assert!(p1.assets.anim_dicts.is_empty());
+        assert!(p1.scenes.iter().all(|s| s.trigger.is_none()));
+        assert!(p2.assets.anim_dicts.is_empty());
+    }
 }

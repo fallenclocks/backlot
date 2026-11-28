@@ -36,12 +36,12 @@
 
 ## Stage 6: SDK v0.3, Standalone `backlot-menu`, Pack Ergonomics & Repo Modularity
 
-- [ ] Extract zero-dependency `crates/backlot-plugin-abi` and update `templates/sample-plugin-rust` to depend only on `backlot-plugin-abi`.
-- [ ] Build standalone `crates/backlot-menu` (depends only on `serde`) + `include/backlot_menu.h` + `MenuFrontendBackend` trait (Day-1 pause drawer + future native GTA VI Pause Menu tab backend), Pause Menu settings tree, radial wheel, L2 interaction prompts, and first-boot welcome guide.
-- [ ] Build optional standalone `crates/backlot-menu-asi` (`BacklotMenu.asi`) and feature-gate `backlot-asi` (`menu` feature + runtime detection of an already-loaded `BacklotMenu.asi`).
-- [ ] Upgrade Plugin SDK to C-ABI v0.3: native `register_hook`, `plugin_shutdown`, multi-actor `queue_trigger_scene`, live cast/world/UI query APIs, `OnPromptSelected` / `OnRadialSelected` callbacks, Lua parity (`host.import`, `host.get_config`), `SamplePlugin.csproj`, and `templates/sample-menu-mod/`.
-- [ ] Pack & storage ergonomics: canonical split path resolver (`<GTA6_ROOT>/Backlot/{packs,plugins}` + `%LOCALAPPDATA%\Backlot\{user,saves,logs}`), `[scenes.trigger]` & `[assets]` in `manifest.toml` + `schemas/manifest.schema.json`, pack-namespaced `bone_masks`, `plugin.toml` manifests, per-pack quarantine in `pack_loader.rs`, and non-destructive `user/overrides.toml`.
-- [ ] Reorganize internal engineering notes into `docs/internal/` (`ANTIGRAVITY_HANDOFF.md`, `ARCHITECTURE_HANDOFF.md`, `CODE_REVIEW.md`) and update `README.md` + Player/Creator/mod-archive packaging guides.
+- [x] Extract zero-dependency `crates/backlot-plugin-abi` and update `templates/sample-plugin-rust` to depend only on `backlot-plugin-abi`.
+- [x] Build standalone `crates/backlot-menu` (depends only on `serde`) + `include/backlot_menu.h` + `MenuFrontendBackend` trait (Day-1 pause drawer + future native GTA VI Pause Menu tab backend), Pause Menu settings tree, radial wheel, L2 interaction prompts, and first-boot welcome guide.
+- [x] Build optional standalone `crates/backlot-menu-asi` (`BacklotMenu.asi`) and feature-gate `backlot-asi` (`menu` feature + runtime detection of an already-loaded `BacklotMenu.asi`).
+- [x] Upgrade Plugin SDK to C-ABI v0.3: native `register_hook`, `plugin_shutdown`, multi-actor `queue_trigger_scene`, live cast/world/UI query APIs, `OnPromptSelected` / `OnRadialSelected` callbacks, Lua parity (`host.import`, `host.get_config`), `SamplePlugin.csproj`, and `templates/sample-menu-mod/`.
+- [x] Pack & storage ergonomics: canonical split path resolver (`<GTA6_ROOT>/Backlot/{packs,plugins}` + `%LOCALAPPDATA%\Backlot\{user,saves,logs}`), `[scenes.trigger]` & `[assets]` in `manifest.toml` + `schemas/manifest.schema.json`, pack-namespaced `bone_masks`, `plugin.toml` manifests, per-pack quarantine in `pack_loader.rs`, and non-destructive `user/overrides.toml`.
+- [x] Reorganize internal engineering notes into `docs/internal/` (`ANTIGRAVITY_HANDOFF.md`, `ARCHITECTURE_HANDOFF.md`, `CODE_REVIEW.md`) and update `README.md` + Player/Creator/mod-archive packaging guides.
 
 ---
 

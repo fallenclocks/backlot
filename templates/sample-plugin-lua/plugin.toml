@@ -1,0 +1,10 @@
+id = "acme.sample-lua-plugin"
+name = "Sample Lua Plugin"
+version = "0.3.0"
+entry = "plugin.lua"
+kind = "lua"
+enabled = true
+dependencies = []
+
+[default_config]
+greeting_mode = "friendly"

@@ -35,6 +35,22 @@ pub struct LoadedPackSet {
     pub latest_mtime_ms: u64,
 }
 
+/// A single pack manifest that failed reading, parsing, dependency resolution, or linting
+/// and was isolated without preventing healthy packs from loading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QuarantinedPack {
+    pub pack_id: Option<String>,
+    pub path: PathBuf,
+    pub issues: Vec<PackLoadIssue>,
+}
+
+/// Result of fault-tolerant pack loading: healthy dependency-sorted packs + quarantined packs.
+#[derive(Debug, Clone)]
+pub struct QuarantinedPackSet {
+    pub loaded: LoadedPackSet,
+    pub quarantined: Vec<QuarantinedPack>,
+}
+
 /// Validate unique pack IDs, SemVer dependencies/conflicts, and topologically sort packs
 /// deterministically so dependencies always precede dependents.
 pub fn resolve_pack_load_order(
@@ -385,7 +401,10 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
                 });
             }
         }
-        accumulated_masks.extend(manifest.bone_masks.keys().cloned());
+        for mask_name in manifest.bone_masks.keys() {
+            accumulated_masks.insert(format!("{}:{mask_name}", manifest.pack.id));
+            accumulated_masks.insert(mask_name.clone());
+        }
     }
 
     if !lint_issues.is_empty() {
@@ -401,6 +420,338 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
         packs: sorted,
         manifest_paths,
         latest_mtime_ms,
+    })
+}
+
+/// Fault-tolerant pack loader that quarantines broken packs (bad TOML, duplicate IDs,
+/// invalid SemVer, missing deps, version mismatches, conflicts, cycles, or lint errors)
+/// and transitively quarantines their dependents while loading all healthy packs in
+/// deterministic topological order.
+pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoadIssue> {
+    let paths = discover_manifest_paths(dir).map_err(|err| PackLoadIssue {
+        code: "E0225",
+        pack_id: None,
+        path: Some(dir.display().to_string()),
+        message: format!("failed to scan pack directory: {err}"),
+        hint: Some("Verify the directory exists and is readable.".into()),
+    })?;
+
+    let mut quarantined: Vec<QuarantinedPack> = Vec::new();
+    let mut candidates: BTreeMap<String, (PathBuf, PackManifest)> = BTreeMap::new();
+    let mut latest_mtime_ms = 0u64;
+
+    for path in &paths {
+        let path_str = path.display().to_string();
+        if let Ok(meta) = fs::metadata(path) {
+            latest_mtime_ms = latest_mtime_ms.max(file_mtime_ms(&meta));
+        }
+
+        let content = match read_manifest_bounded(path) {
+            Ok(c) => c,
+            Err(err) => {
+                quarantined.push(QuarantinedPack {
+                    pack_id: None,
+                    path: path.clone(),
+                    issues: vec![PackLoadIssue {
+                        code: "E0225",
+                        pack_id: None,
+                        path: Some(path_str),
+                        message: format!("failed to read manifest: {err}"),
+                        hint: Some(
+                            "Ensure `manifest.toml` is readable UTF-8 within size limits.".into(),
+                        ),
+                    }],
+                });
+                continue;
+            }
+        };
+
+        let manifest = match parse_manifest_toml(&content) {
+            Ok(m) => m,
+            Err(err) => {
+                quarantined.push(QuarantinedPack {
+                    pack_id: None,
+                    path: path.clone(),
+                    issues: vec![PackLoadIssue {
+                        code: "E0225",
+                        pack_id: None,
+                        path: Some(path_str),
+                        message: err.to_string(),
+                        hint: Some(
+                            "Check TOML syntax and ensure all keys match `schemas/manifest.schema.json`."
+                                .into(),
+                        ),
+                    }],
+                });
+                continue;
+            }
+        };
+
+        let id = manifest.pack.id.clone();
+        if candidates.contains_key(&id) {
+            quarantined.push(QuarantinedPack {
+                pack_id: Some(id.clone()),
+                path: path.clone(),
+                issues: vec![PackLoadIssue {
+                    code: "E0223",
+                    pack_id: Some(id.clone()),
+                    path: Some(path_str),
+                    message: format!("duplicate pack id `{id}` across pack set"),
+                    hint: Some("Give each pack in the directory a unique `pack.id`.".into()),
+                }],
+            });
+            continue;
+        }
+        candidates.insert(id, (path.clone(), manifest));
+    }
+
+    let ordered_packs: Vec<(PathBuf, PackManifest)> = loop {
+        let mut newly_quarantined: BTreeMap<String, Vec<PackLoadIssue>> = BTreeMap::new();
+        let mut versions: BTreeMap<String, Version> = BTreeMap::new();
+
+        for (id, (path, pack)) in &candidates {
+            match Version::parse(&pack.pack.version) {
+                Ok(ver) => {
+                    versions.insert(id.clone(), ver);
+                }
+                Err(err) => {
+                    newly_quarantined.entry(id.clone()).or_default().push(PackLoadIssue {
+                        code: "E0221",
+                        pack_id: Some(id.clone()),
+                        path: Some(path.display().to_string()),
+                        message: format!("invalid SemVer version `{}`: {err}", pack.pack.version),
+                        hint: Some("Use strict SemVer 2.0.0 such as `1.0.0`.".into()),
+                    });
+                }
+            }
+        }
+
+        for (id, (path, pack)) in &candidates {
+            let path_str = path.display().to_string();
+            for (dep_id, req_str) in &pack.dependencies {
+                let req = match VersionReq::parse(req_str) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        newly_quarantined.entry(id.clone()).or_default().push(PackLoadIssue {
+                            code: "E0221",
+                            pack_id: Some(id.clone()),
+                            path: Some(path_str.clone()),
+                            message: format!(
+                                "pack `{id}` has invalid SemVer requirement `{req_str}` for `{dep_id}`: {err}"
+                            ),
+                            hint: Some("Use a valid SemVer range such as `^1.0.0`.".into()),
+                        });
+                        continue;
+                    }
+                };
+                match versions.get(dep_id) {
+                    Some(dep_ver) if req.matches(dep_ver) => {}
+                    Some(dep_ver) => {
+                        newly_quarantined.entry(id.clone()).or_default().push(PackLoadIssue {
+                            code: "E0221",
+                            pack_id: Some(id.clone()),
+                            path: Some(path_str.clone()),
+                            message: format!(
+                                "pack `{id}` requires `{dep_id}` {req_str}, found {dep_ver}"
+                            ),
+                            hint: Some(
+                                "Update the dependency pack to a compatible SemVer version.".into(),
+                            ),
+                        });
+                    }
+                    None if !candidates.contains_key(dep_id) => {
+                        newly_quarantined.entry(id.clone()).or_default().push(PackLoadIssue {
+                            code: "E0220",
+                            pack_id: Some(id.clone()),
+                            path: Some(path_str.clone()),
+                            message: format!(
+                                "pack `{id}` requires missing or quarantined dependency `{dep_id}` ({req_str})"
+                            ),
+                            hint: Some(
+                                "Install a healthy compatible dependency pack in the packs directory."
+                                    .into(),
+                            ),
+                        });
+                    }
+                    None => {}
+                }
+            }
+
+            for (conf_id, req_str) in &pack.conflicts {
+                let req = match VersionReq::parse(req_str) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        newly_quarantined.entry(id.clone()).or_default().push(PackLoadIssue {
+                            code: "E0221",
+                            pack_id: Some(id.clone()),
+                            path: Some(path_str.clone()),
+                            message: format!(
+                                "pack `{id}` has invalid conflict SemVer requirement `{req_str}` for `{conf_id}`: {err}"
+                            ),
+                            hint: Some("Use a valid SemVer range such as `>=0.1.0`.".into()),
+                        });
+                        continue;
+                    }
+                };
+                if let Some(conf_ver) = versions.get(conf_id) {
+                    if req.matches(conf_ver) {
+                        newly_quarantined.entry(id.clone()).or_default().push(PackLoadIssue {
+                            code: "E0222",
+                            pack_id: Some(id.clone()),
+                            path: Some(path_str.clone()),
+                            message: format!(
+                                "pack `{id}` conflicts with installed `{conf_id}` {conf_ver} ({req_str})"
+                            ),
+                            hint: Some("Remove or disable one of the conflicting packs.".into()),
+                        });
+                    }
+                }
+            }
+        }
+
+        if !newly_quarantined.is_empty() {
+            for (id, issues) in newly_quarantined {
+                if let Some((path, _)) = candidates.remove(&id) {
+                    quarantined.push(QuarantinedPack {
+                        pack_id: Some(id),
+                        path,
+                        issues,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Kahn's topological sort on remaining candidates.
+        let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+        let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for id in candidates.keys() {
+            in_degree.insert(id.clone(), 0);
+        }
+        for (id, (_, pack)) in &candidates {
+            for dep_id in pack.dependencies.keys() {
+                dependents
+                    .entry(dep_id.clone())
+                    .or_default()
+                    .push(id.clone());
+                if let Some(deg) = in_degree.get_mut(id) {
+                    *deg += 1;
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<String> = in_degree
+            .iter()
+            .filter_map(|(id, &deg)| if deg == 0 { Some(id.clone()) } else { None })
+            .collect();
+        let mut ordered_ids = Vec::with_capacity(candidates.len());
+
+        while let Some(id) = ready.pop_first() {
+            ordered_ids.push(id.clone());
+            if let Some(children) = dependents.get(&id) {
+                for child in children {
+                    if let Some(deg) = in_degree.get_mut(child) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.insert(child.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if ordered_ids.len() != candidates.len() {
+            let cycle_ids: Vec<String> = in_degree
+                .into_iter()
+                .filter_map(|(id, deg)| if deg > 0 { Some(id) } else { None })
+                .collect();
+            let cycle_desc = cycle_ids.join(", ");
+            for id in cycle_ids {
+                if let Some((path, _)) = candidates.remove(&id) {
+                    quarantined.push(QuarantinedPack {
+                        pack_id: Some(id.clone()),
+                        path: path.clone(),
+                        issues: vec![PackLoadIssue {
+                            code: "E0224",
+                            pack_id: Some(id),
+                            path: Some(path.display().to_string()),
+                            message: format!("dependency cycle detected among packs: {cycle_desc}"),
+                            hint: Some(
+                                "Break the circular `[dependencies]` edge between these packs."
+                                    .into(),
+                            ),
+                        }],
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Lint in topological order; quarantine any pack with LintSeverity::Error.
+        let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
+        let mut lint_failed: BTreeMap<String, Vec<PackLoadIssue>> = BTreeMap::new();
+        for id in &ordered_ids {
+            if let Some((path, manifest)) = candidates.get(id) {
+                let path_str = path.display().to_string();
+                let mut err_issues = Vec::new();
+                for li in lint_manifest_with_bone_masks(manifest, &accumulated_masks) {
+                    if li.severity == LintSeverity::Error {
+                        err_issues.push(PackLoadIssue {
+                            code: "E0225",
+                            pack_id: Some(id.clone()),
+                            path: Some(path_str.clone()),
+                            message: format!("[{}] {}: {}", li.code, li.field, li.message),
+                            hint: li.hint,
+                        });
+                    }
+                }
+                if !err_issues.is_empty() {
+                    lint_failed.insert(id.clone(), err_issues);
+                } else {
+                    for mask_name in manifest.bone_masks.keys() {
+                        accumulated_masks.insert(format!("{}:{mask_name}", manifest.pack.id));
+                        accumulated_masks.insert(mask_name.clone());
+                    }
+                }
+            }
+        }
+
+        if !lint_failed.is_empty() {
+            for (id, issues) in lint_failed {
+                if let Some((path, _)) = candidates.remove(&id) {
+                    quarantined.push(QuarantinedPack {
+                        pack_id: Some(id),
+                        path,
+                        issues,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let mut ordered = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            if let Some(entry) = candidates.remove(&id) {
+                ordered.push(entry);
+            }
+        }
+        break ordered;
+    };
+
+    let mut packs = Vec::with_capacity(ordered_packs.len());
+    let mut manifest_paths = Vec::with_capacity(ordered_packs.len());
+    for (path, pack) in ordered_packs {
+        manifest_paths.push(path);
+        packs.push(pack);
+    }
+
+    Ok(QuarantinedPackSet {
+        loaded: LoadedPackSet {
+            packs,
+            manifest_paths,
+            latest_mtime_ms,
+        },
+        quarantined,
     })
 }
 
@@ -457,4 +808,128 @@ fn collect_fingerprints(dir: &Path) -> BTreeMap<PathBuf, (u128, u64)> {
         map.insert(path, fp);
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEALTHY_PACK_TOML: &str = r#"
+schema_version = 1
+[pack]
+id = "acme.healthy"
+name = "Healthy"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "idle"
+display_name = "Idle"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+"#;
+
+    #[test]
+    fn load_packs_quarantined_isolates_broken_toml_while_loading_healthy_pack() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_quarantine_toml_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("healthy")).unwrap();
+        fs::create_dir_all(tmp.join("broken")).unwrap();
+
+        fs::write(tmp.join("healthy/manifest.toml"), HEALTHY_PACK_TOML).unwrap();
+        fs::write(tmp.join("broken/manifest.toml"), "not = [valid toml").unwrap();
+
+        let res = load_packs_quarantined(&tmp).unwrap();
+        assert_eq!(res.loaded.packs.len(), 1);
+        assert_eq!(res.loaded.packs[0].pack.id, "acme.healthy");
+        assert_eq!(res.quarantined.len(), 1);
+        assert_eq!(res.quarantined[0].path, tmp.join("broken/manifest.toml"));
+        assert!(res.quarantined[0].pack_id.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_packs_quarantined_transitively_quarantines_dependents_of_broken_pack() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_quarantine_dep_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("healthy")).unwrap();
+        fs::create_dir_all(tmp.join("bad_base")).unwrap();
+        fs::create_dir_all(tmp.join("dependent")).unwrap();
+
+        fs::write(tmp.join("healthy/manifest.toml"), HEALTHY_PACK_TOML).unwrap();
+        // Fails lint (E0201 invalid pack id + E0203 empty scenes/overrides).
+        fs::write(
+            tmp.join("bad_base/manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "acme.bad-base"
+name = "Bad Base"
+version = "1.0.0"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("dependent/manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "acme.dependent"
+name = "Dependent"
+version = "1.0.0"
+[dependencies]
+"acme.bad-base" = "^1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "dep_scene"
+display_name = "Dep"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let res = load_packs_quarantined(&tmp).unwrap();
+        assert_eq!(res.loaded.packs.len(), 1);
+        assert_eq!(res.loaded.packs[0].pack.id, "acme.healthy");
+
+        let q_ids: BTreeSet<String> = res
+            .quarantined
+            .iter()
+            .filter_map(|q| q.pack_id.clone())
+            .collect();
+        assert!(q_ids.contains("acme.bad-base"));
+        assert!(q_ids.contains("acme.dependent"));
+        assert_eq!(q_ids.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

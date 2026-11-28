@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 2
+#define GTA_SCENE_ABI_MINOR 3
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -25,7 +25,8 @@ enum {
     GTA_SDK_ABI_MISMATCH = 3,
     GTA_SDK_REENTRANCY_DENIED = 4,
     GTA_SDK_BUDGET_EXCEEDED = 5,
-    GTA_SDK_INTERNAL_ERROR = 6
+    GTA_SDK_INTERNAL_ERROR = 6,
+    GTA_SDK_NOT_FOUND = 7
 };
 
 typedef uint32_t GtaHookResult;
@@ -40,7 +41,10 @@ enum {
     GTA_HOOK_ON_SCENE_END = 1,
     GTA_HOOK_ON_INPUT_OVERRIDE = 2,
     GTA_HOOK_ON_TICK_1HZ = 3,
-    GTA_HOOK_ON_L2_PROMPT = 4
+    GTA_HOOK_ON_L2_PROMPT = 4,
+    GTA_HOOK_ON_PROMPT_SELECTED = 5,
+    GTA_HOOK_ON_RADIAL_SELECTED = 6,
+    GTA_HOOK_ON_MENU_ACTION = 7
 };
 
 typedef struct GtaPluginInfo {
@@ -60,6 +64,8 @@ typedef struct GtaHookEvent {
     uint64_t actor_handle;
     uint64_t param_hash;
 } GtaHookEvent;
+
+typedef uint32_t (*GtaNativeHookFn)(void* user_ctx, const GtaHookEvent* event);
 
 typedef struct GtaPromptDesc {
     uint64_t id_hash;
@@ -91,7 +97,50 @@ typedef struct GtaHudMeterDesc {
     uint32_t visible;
 } GtaHudMeterDesc;
 
+typedef struct GtaTriggerSceneDesc {
+    uint64_t scene_hash;
+    const uint64_t* actor_handles;
+    size_t actor_count;
+    uint64_t anchor_hash;
+} GtaTriggerSceneDesc;
+
+typedef struct GtaActorQuerySnapshot {
+    uint64_t actor_handle;
+    float health_norm;
+    float stamina_norm;
+    uint32_t in_scene;
+    uint32_t flags;
+    uint64_t region_hash;
+    float pos_xyz[3];
+    uint32_t _pad;
+} GtaActorQuerySnapshot;
+
+typedef struct GtaMenuTabDesc {
+    uint64_t tab_id_hash;
+    const uint8_t* title_utf8;
+    size_t title_len;
+    int32_t priority;
+    int32_t _pad;
+} GtaMenuTabDesc;
+
+/* kind values: 0 = Action, 1 = Toggle, 2 = Slider */
+typedef struct GtaMenuItemDesc {
+    uint64_t item_id_hash;
+    uint64_t tab_id_hash;
+    const uint8_t* label_utf8;
+    size_t label_len;
+    uint32_t kind;
+    uint32_t default_bool;
+    float default_f32;
+    float min_f32;
+    float max_f32;
+    float step_f32;
+    int32_t priority;
+    int32_t _pad;
+} GtaMenuItemDesc;
+
 typedef struct GtaHostApiVTable {
+    /* v0.1 prefix */
     uint16_t abi_major;
     uint16_t abi_minor;
     uint32_t struct_size;
@@ -100,14 +149,49 @@ typedef struct GtaHostApiVTable {
     uint32_t (*get_core_meter)(void* ctx, uint64_t actor_handle, uint32_t meter_id, float* out_val);
     uint32_t (*queue_abort_scene)(void* ctx, uint64_t scene_handle);
     void (*free_bytes)(void* ctx, uint8_t* ptr, size_t len, size_t align);
+    /* v0.2 additions */
     uint32_t (*register_prompt)(void* ctx, const GtaPromptDesc* desc);
     uint32_t (*register_radial_entry)(void* ctx, const GtaRadialEntryDesc* desc);
     uint32_t (*set_hud_meter)(void* ctx, const GtaHudMeterDesc* desc);
+    /* v0.3 additions */
+    uint32_t (*register_hook)(
+        void* ctx,
+        uint32_t kind,
+        int32_t priority,
+        GtaNativeHookFn callback,
+        void* user_ctx
+    );
+    uint32_t (*queue_trigger_scene)(void* ctx, const GtaTriggerSceneDesc* desc);
+    uint32_t (*query_actor)(
+        void* ctx,
+        uint64_t actor_handle,
+        GtaActorQuerySnapshot* out_actor
+    );
+    uint32_t (*get_custom_meter)(
+        void* ctx,
+        uint64_t actor_handle,
+        uint64_t meter_key_hash,
+        float* out_val
+    );
+    uint64_t (*get_world_tick)(void* ctx);
+    uint32_t (*register_menu_tab)(void* ctx, const GtaMenuTabDesc* desc);
+    uint32_t (*register_menu_item)(void* ctx, const GtaMenuItemDesc* desc);
+    uint32_t (*get_config_str)(
+        void* ctx,
+        const uint8_t* key_utf8,
+        size_t key_len,
+        uint8_t* out_buf,
+        size_t out_cap,
+        size_t* out_written
+    );
 } GtaHostApiVTable;
 
 /* Required plugin exports */
 GTA_PLUGIN_EXPORT uint32_t plugin_query_info(GtaPluginInfo* out_info, size_t out_size);
 GTA_PLUGIN_EXPORT uint32_t plugin_init(const GtaHostApiVTable* host);
+
+/* Optional plugin export (v0.3+): invoked before library unload */
+GTA_PLUGIN_EXPORT void plugin_shutdown(void);
 
 #ifdef __cplusplus
 }

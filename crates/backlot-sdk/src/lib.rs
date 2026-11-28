@@ -6,25 +6,34 @@ pub mod hooks;
 pub mod loader;
 pub mod lua_sandbox;
 pub mod plugin_dir;
+pub mod plugin_manifest;
 pub mod ui;
 
 pub use abi::{
-    pack_opaque_handle, unpack_opaque_handle, validate_plugin_abi, HookEvent, HookKind,
-    HookResult, HostApiVTable, HudMeterDesc, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
-    ABI_MAJOR, ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1,
+    pack_opaque_handle, unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, HookEvent,
+    HookKind, HookResult, HostApiVTable, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn,
+    PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR,
+    MIN_PLUGIN_INFO_SIZE_V0_1,
 };
-pub use hooks::{DeferredPluginAction, HookCallback, HookDispatchContext, HookDispatcher};
+pub use backlot_menu::MenuHost;
+pub use hooks::{
+    DeferredPluginAction, HookCallback, HookDispatchContext, HookDispatcher, HookQueryState,
+};
 pub use loader::{
-    load_and_verify_native_plugin, load_native_plugin_retained, load_native_plugin_with_ui,
-    LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
+    load_and_verify_native_plugin, load_native_plugin_full, load_native_plugin_retained,
+    load_native_plugin_with_ui, LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
 };
 pub use lua_sandbox::{
     LuaPluginSandbox, LuaSandboxError, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
-    MAX_INTERN_KEY_LEN,
+    MAX_IMPORT_BYTES, MAX_INTERN_KEY_LEN,
 };
 pub use plugin_dir::{
-    discover_plugin_paths, load_plugins_from_dir, LoadedPluginRecord, LoadedPluginSet, PluginKind,
-    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+    discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
+    LoadedPluginRecord, LoadedPluginSet, PluginKind, PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+};
+pub use plugin_manifest::{
+    load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,
+    PluginManifest, PluginManifestError, MAX_PLUGIN_MANIFEST_BYTES,
 };
 pub use ui::{
     HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS, MAX_PROMPTS,
@@ -220,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v02_accepts_v01_and_v02_and_rejects_v03() {
+    fn abi_v03_accepts_v01_v02_v03_and_rejects_v04() {
         let name = b"compat_plugin";
         let base = PluginInfo {
             abi_major: ABI_MAJOR,
@@ -237,6 +246,10 @@ mod tests {
         );
         assert_eq!(
             validate_plugin_abi(&PluginInfo { abi_minor: 3, ..base }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo { abi_minor: 4, ..base }),
             Err(SdkStatus::AbiMismatch)
         );
     }
@@ -741,5 +754,250 @@ mod tests {
             sb.invoke_hook(&bad_ev, &mut ctx),
             Err(SdkStatus::InvalidHandle)
         );
+    }
+
+    #[test]
+    fn lua_v03_menu_queries_triggers_and_selection_callbacks_work() {
+        use backlot_menu::{MenuHost, MenuValue};
+        use std::collections::BTreeMap;
+
+        let mut cfg = BTreeMap::new();
+        cfg.insert("greeting_mode".to_string(), "friendly".to_string());
+
+        let sb = LuaPluginSandbox::with_plugin_dir_and_config(
+            "v03_lua",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+            None,
+            cfg,
+        )
+        .unwrap();
+
+        sb.load_script(
+            r#"
+            assert(host.get_config("greeting_mode") == "friendly")
+            assert(host.get_config("missing_key") == nil)
+            host.register_menu_tab("tab.main", "V03 Tab", 10)
+            host.register_menu_toggle("tab.main", "item.toggle", "Enable", true, 5)
+            host.register_menu_slider("tab.main", "item.slider", "Scale", 0.5, 0.0, 1.0, 0.1, 4)
+            host.register_menu_action("tab.main", "item.act", "Run Now", 3)
+
+            function on_prompt_selected(ev)
+                local snap = host.query_actor(ev.actor_handle)
+                assert(snap ~= nil and snap.health_norm > 0.8)
+                local meter = host.get_custom_meter(ev.actor_handle, "needs:composure")
+                assert(meter ~= nil and meter > 0.5)
+                host.queue_trigger_scene("scene:greet", { ev.actor_handle }, "anchor:bar")
+                return "handled"
+            end
+
+            function on_radial_selected(ev)
+                return "handled"
+            end
+
+            function on_menu_action(ev)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut menu = MenuHost::new();
+        sb.drain_menu_into(&mut menu);
+        assert_eq!(menu.tab_count(), 1);
+        assert_eq!(menu.item_count(), 3);
+        assert!(matches!(menu.items()[0].value, MenuValue::Toggle(true)));
+
+        let actor = pack_opaque_handle(7, 1);
+        let mut query = HookQueryState {
+            world_tick: 55,
+            ..HookQueryState::default()
+        };
+        query.actors.insert(
+            actor,
+            ActorQuerySnapshot {
+                actor_handle: actor,
+                health_norm: 0.95,
+                stamina_norm: 0.80,
+                in_scene: 0,
+                flags: 0,
+                region_hash: 123,
+                pos_xyz: [1.0, 2.0, 3.0],
+                _pad: 0,
+            },
+        );
+        query.custom_meters.insert(
+            (actor, backlot_bridge::hash_canonical_str("needs:composure")),
+            0.75,
+        );
+
+        let mut ctx = HookDispatchContext::with_query_state(vec![1], query);
+        let ev_prompt = HookEvent::new(HookKind::OnPromptSelected, 55, 0, actor, 11);
+        assert_eq!(sb.invoke_hook(&ev_prompt, &mut ctx), Ok(HookResult::Handled));
+        let actions = ctx.drain_actions();
+        assert_eq!(
+            actions,
+            vec![DeferredPluginAction::TriggerSceneMulti {
+                scene_hash: backlot_bridge::hash_canonical_str("scene:greet"),
+                actor_handles: vec![actor],
+                anchor_hash: backlot_bridge::hash_canonical_str("anchor:bar"),
+            }]
+        );
+
+        let ev_radial = HookEvent::new(HookKind::OnRadialSelected, 56, 0, actor, 22);
+        assert_eq!(sb.invoke_hook(&ev_radial, &mut ctx), Ok(HookResult::Handled));
+
+        let ev_menu = HookEvent::new(HookKind::OnMenuAction, 57, 0, 0, 33);
+        assert_eq!(sb.invoke_hook(&ev_menu, &mut ctx), Ok(HookResult::Handled));
+    }
+
+    #[test]
+    fn lua_host_import_enforces_sandbox_and_rejects_traversal_and_cycles() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "backlot_sdk_import_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let plugin_dir = base_dir.join("my_plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(base_dir.join("outside.lua"), "return 99").unwrap();
+        std::fs::write(plugin_dir.join("helper.lua"), "return { answer = 42 }").unwrap();
+        std::fs::write(
+            plugin_dir.join("cycle_a.lua"),
+            "return host.import('cycle_b.lua')",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("cycle_b.lua"),
+            "return host.import('cycle_a.lua')",
+        )
+        .unwrap();
+
+        let sb = LuaPluginSandbox::with_plugin_dir_and_config(
+            "import_test",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+            Some(plugin_dir.clone()),
+            std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+
+        // Valid relative import inside plugin_dir works.
+        sb.load_script(
+            r#"
+            local h = host.import("helper.lua")
+            assert(h.answer == 42)
+            "#,
+        )
+        .unwrap();
+
+        // Path traversal `..` is rejected.
+        assert!(sb.load_script("host.import('../outside.lua')").is_err());
+        // Absolute path is rejected.
+        assert!(sb
+            .load_script(&format!(
+                "host.import('{}')",
+                base_dir.join("outside.lua").display().to_string().replace('\\', "/")
+            ))
+            .is_err());
+        // Circular import is rejected.
+        assert!(sb.load_script("host.import('cycle_a.lua')").is_err());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn plugin_manifest_sorts_dependencies_merges_config_and_wires_menu() {
+        use backlot_menu::MenuHost;
+        use std::collections::BTreeMap;
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "backlot_sdk_manifest_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let dep_dir = base_dir.join("beta_dep");
+        let core_dir = base_dir.join("alpha_core");
+        let disabled_dir = base_dir.join("gamma_disabled");
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::create_dir_all(&disabled_dir).unwrap();
+
+        std::fs::write(
+            core_dir.join("plugin.toml"),
+            r#"
+id = "acme.core"
+name = "Core"
+version = "1.0.0"
+entry = "main.lua"
+[default_config]
+mode = "default"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            core_dir.join("main.lua"),
+            r#"
+            assert(host.get_config("mode") == "overridden")
+            host.register_menu_tab("tab.core", "Core Tab", 10)
+            "#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dep_dir.join("plugin.toml"),
+            r#"
+id = "acme.dep"
+name = "Dependent"
+version = "1.0.0"
+entry = "main.lua"
+dependencies = ["acme.core"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dep_dir.join("main.lua"),
+            r#"
+            host.register_menu_action("tab.core", "act.dep", "Dep Action", 5)
+            "#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            disabled_dir.join("plugin.toml"),
+            r#"
+id = "acme.disabled"
+name = "Disabled"
+version = "1.0.0"
+entry = "main.lua"
+enabled = false
+"#,
+        )
+        .unwrap();
+        std::fs::write(disabled_dir.join("main.lua"), "error('must not run')").unwrap();
+
+        let mut overrides = BTreeMap::new();
+        overrides
+            .entry("acme.core".to_string())
+            .or_insert_with(BTreeMap::new)
+            .insert("mode".to_string(), "overridden".to_string());
+
+        let mut dispatcher = HookDispatcher::new(3);
+        let mut menu = MenuHost::new();
+        let mut set =
+            load_plugins_from_dir_with_config(&base_dir, &mut dispatcher, &mut menu, &overrides)
+                .unwrap();
+
+        assert!(set.failures.is_empty(), "failures: {:?}", set.failures);
+        assert_eq!(set.loaded.len(), 2);
+        assert_eq!(set.loaded[0].name, "acme.core");
+        assert_eq!(set.loaded[1].name, "acme.dep");
+        assert_eq!(menu.tab_count(), 1);
+        assert_eq!(menu.item_count(), 1);
+
+        set.unload(&mut dispatcher);
+        assert!(set.loaded.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

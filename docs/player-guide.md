@@ -1,0 +1,119 @@
+# Backlot Player Guide
+
+This guide covers installing **Backlot** for **Grand Theft Auto VI (PC, Single-Player)**, organizing packs and plugins using the split storage layout, customizing behavior non-destructively with `overrides.toml`, and understanding Backlot's per-pack quarantine and safety guarantees.
+
+---
+
+## 1. Installing Backlot: Full `Backlot.asi` vs. Standalone `BacklotMenu.asi`
+
+Backlot ships in two modular `.asi` configurations so you only install what you need:
+
+| Module | What It Includes | Best For |
+| :--- | :--- | :--- |
+| **`Backlot.asi`** *(Full Runtime)* | Complete scene & IK engine (`backlot-stage`), ambient NPC simulation (`backlot-cast`), C-ABI/Lua plugin host (`backlot-sdk`), and Pause Menu / settings drawer (`backlot-menu`). | Players running animation packs, Living-World mods, and gameplay plugins. |
+| **`BacklotMenu.asi`** *(Standalone Menu)* | Lightweight Pause Menu / settings drawer, radial wheel, and interaction prompt host (`backlot-menu` only — zero simulation or Lua dependencies). | Players and modders who **only** want the Pause Menu / settings UI for menu-driven mods. |
+
+### Installation Steps
+1. Place `Backlot.asi` (or `BacklotMenu.asi`) in your `<GTA6_ROOT>/` folder alongside a compatible ASI loader (or Backlot's proxy DLL loader).
+2. Create (or extract mod archives into) `<GTA6_ROOT>/Backlot/packs/` and `<GTA6_ROOT>/Backlot/plugins/`.
+3. Launch **Single-Player Story Mode**.
+
+> [!NOTE]
+> **Using Both Together:** If you already have `BacklotMenu.asi` installed and later add `Backlot.asi`, `Backlot.asi` automatically detects the already-loaded `BacklotMenu.asi` at runtime and attaches to it rather than spawning a duplicate menu host.
+
+---
+
+## 2. Canonical Split Folder Layout
+
+Backlot separates **portable mod files** (installed in your game directory) from **persistent player data** (stored in `%LOCALAPPDATA%\Backlot`):
+
+```text
+<GTA6_ROOT>/
+├── Backlot.asi                        # Full runtime (or BacklotMenu.asi for menu-only)
+└── Backlot/
+    ├── packs/                         # Drop-in animation & override packs (1-click extract)
+    │   ├── acme.grappling-core/
+    │   │   └── manifest.toml
+    │   └── acme.combat-overrides/
+    │       └── manifest.toml
+    └── plugins/                       # Drop-in C-ABI (.dll) or Lua (.lua) plugins
+        └── acme.my-plugin/
+            └── plugin.lua
+
+%LOCALAPPDATA%\Backlot\
+├── user\                              # User overrides & IK alignment nudges
+│   └── overrides.toml
+├── saves\                             # Checksummed GTASIM1 JSON sidecars (*.simstate)
+└── logs\                              # Crash ring buffer (crash-context.json) & runtime logs
+```
+
+### Why Split Storage?
+- **1-Click Mod Archive Drop-In:** Well-packaged mod `.zip` archives mirror `Backlot/packs/<pack-name>/` and `Backlot/plugins/<plugin-name>/`, so extracting directly into `<GTA6_ROOT>/` works out of the box with manual installs and mod managers.
+- **Survives Game & Mod Reinstalls:** Your `overrides.toml`, IK nudges, and `*.simstate` NPC memory sidecars live in `%LOCALAPPDATA%\Backlot\`, so updating or reinstalling packs in `<GTA6_ROOT>/Backlot/` never wipes your settings or save state.
+- **Zero OneDrive File Locks:** Avoiding `Documents\` prevents Windows OneDrive sync locks and file-corruption races on active logs and sidecars.
+- **Native Saves Untouched:** Backlot never modifies GTA VI's native save files. NPC memory and custom meters are stored in atomic, checksummed JSON sidecars in `%LOCALAPPDATA%\Backlot\saves\` synchronized with your native save slots.
+
+---
+
+## 3. Non-Destructive Customization (`overrides.toml`)
+
+Never edit a creator's `manifest.toml` inside `<GTA6_ROOT>/Backlot/packs/`—your edits will be lost when the pack updates. Instead, customize packs and plugins non-destructively in:
+
+`%LOCALAPPDATA%\Backlot\user\overrides.toml`
+
+### Supported Fields
+
+| Key | Type | Purpose |
+| :--- | :--- | :--- |
+| `disabled_packs` | `string[]` | List of `pack.id` values to disable completely without deleting files from `Backlot/packs/`. |
+| `disabled_scenes` | `string[]` | List of `<pack.id>:<scene_id>` entries to turn off specific scenes while keeping the rest of the pack active. |
+| `override_priority_deltas` | `table<string, int>` | Signed priority adjustments keyed by `<pack.id>:<override_id>` (or `<override_id>`) to resolve or flip precedence between competing `[[overrides]]` packs. |
+| `plugin_config` | `table<string, table>` | Per-plugin configuration tables (e.g., `[plugin_config."acme.my-plugin"]`) preserved across plugin updates. |
+
+### Example `overrides.toml`
+
+```toml
+# Disable an entire pack without removing its folder
+disabled_packs = [
+  "acme.experimental-pack",
+]
+
+# Turn off a specific scene inside an active pack
+disabled_scenes = [
+  "acme.grappling-core:cqc_wall_pin",
+]
+
+# Adjust priority between competing conditional override packs
+[override_priority_deltas]
+"acme.combat-overrides:low_stamina_wall_pin" = 25
+"other.combat-tweaks:low_stamina_wall_pin" = -10
+
+# Per-plugin user settings
+[plugin_config."acme.stamina-mod"]
+enable_hud_meter = true
+fatigue_multiplier = 1.25
+```
+
+---
+
+## 4. Per-Pack Quarantine
+
+If you install a broken, outdated, or conflicting pack into `<GTA6_ROOT>/Backlot/packs/`, Backlot does **not** crash the game or disable your entire load order. Instead, `backlot-stage::pack_loader` performs **per-pack quarantine**:
+
+1. **Isolation:** Any pack with a malformed `manifest.toml`, lint error (`E0200`–`E0218`), missing `[dependencies]` requirement (`E0220`), SemVer mismatch (`E0221`), `[conflicts]` collision (`E0222`), duplicate `pack.id` (`E0223`), or dependency cycle (`E0224`) is quarantined along with any packs that depend on it.
+2. **Healthy Packs Keep Running:** All remaining valid packs are topologically sorted and loaded normally.
+3. **Clear Diagnostics:** Quarantine reasons and exact error codes are logged to `%LOCALAPPDATA%\Backlot\logs\` (and surfaced in the Pause Menu / Backlot Live Studio) so you can see exactly which pack was quarantined and why, or disable it in `overrides.toml`.
+
+---
+
+## 5. Single-Player Safety Gate & Clean Teardown
+
+### Single-Player Safety Gate (Fail-Closed)
+Backlot is strictly a **single-player** framework. Its native bridge enforces a fail-closed anti-cheat and Online-mode gate: if GTA Online or an active anti-cheat session is detected, Backlot refuses to attach hooks or immediately goes dormant.
+
+### Clean Teardown & State Restoration
+Whenever a scene finishes, is aborted by combat/ragdoll/wanted escalation, loses an actor to despawn, or transitions across a save/load boundary, Backlot executes a guaranteed cleanup sequence:
+- **Outfits & Variations:** Restores each actor's pre-scene wardrobe and props (`final_unclosed_outfits == 0`).
+- **Animation Dictionaries:** Releases all scene-retained streaming references via `AnimStreamLedger` (`final_leaked_dicts == 0`).
+- **AI & Collisions:** Unlocks ambient ped AI and clears pairwise collision suppression.
+- **Camera & IK:** Clears any active spring-arm `SetCinematicCamera` override, IK pins, and Euphoria stiffness overrides.

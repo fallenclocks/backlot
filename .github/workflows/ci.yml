@@ -35,11 +35,16 @@ jobs:
       - name: Run backlot-bridge tests with all features
         run: cargo test -p backlot-bridge --all-features
 
+      - name: Run backlot-asi tests without default menu feature
+        run: cargo test -p backlot-asi --no-default-features
+
       - name: Run strict clippy checks
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build release backlot-asi (production cdylib without mock)
-        run: cargo build --release -p backlot-asi
+      - name: Build release backlot-asi and backlot-menu-asi (production cdylib without mock)
+        run: |
+          cargo build --release -p backlot-asi
+          cargo build --release -p backlot-menu-asi
 
       - name: Lint sample animation & override packs
         run: |
@@ -64,18 +69,20 @@ jobs:
           dumpbin /headers target\release\backlot_asi.dll | findstr /C:"DLL"
           dumpbin /exports target\release\backlot_asi.dll | findstr /C:"DllMain"
 
-      - name: Build and verify C++17 native plugin conformance (macOS)
+      - name: Build and verify C++17 native plugin & menu mod conformance (macOS)
         if: runner.os == 'macOS'
         run: |
           clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o "${{ runner.temp }}/sample_cpp_plugin.dylib"
           cargo run -p backlot-cli -- conformance "${{ runner.temp }}/sample_cpp_plugin.dylib" --format json
+          clang++ -std=c++17 -fPIC -I include -c templates/sample-menu-mod/menu_mod.cpp -o "${{ runner.temp }}/sample_menu_mod.o"
 
-      - name: Build and verify C++17 native plugin conformance (Windows)
+      - name: Build and verify C++17 native plugin & menu mod conformance (Windows)
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           cl /nologo /LD /std:c++17 /Iinclude templates\sample-plugin-cpp\plugin.cpp /Fe:"${{ runner.temp }}\sample_cpp_plugin.dll"
           cargo run -p backlot-cli -- conformance "${{ runner.temp }}\sample_cpp_plugin.dll" --format json
+          cl /nologo /c /std:c++17 /Iinclude templates\sample-menu-mod\menu_mod.cpp /Fo:"${{ runner.temp }}\sample_menu_mod.obj"
 
       - name: Build and verify standalone Rust plugin conformance (macOS)
         if: runner.os == 'macOS'

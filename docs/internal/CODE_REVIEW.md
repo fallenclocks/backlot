@@ -126,12 +126,12 @@
 
 ### M2. Cross-pack shared `bone_masks` fail linting in `load_packs_from_dir`
 - **Location:** `crates/backlot-stage/src/pack_loader.rs:326`, `crates/backlot-stage/src/linter.rs:173-181`
-- **Why it matters:** `load_packs_from_dir` runs single-pack `lint_manifest` before resolving dependencies, so a pack whose `[[scenes]]` references a `bone_mask` defined in a dependency pack (as illustrated in `docs/animator-guide.md:36`) fails with `E0206`.
+- **Why it matters:** `load_packs_from_dir` runs single-pack `lint_manifest` before resolving dependencies, so a pack whose `[[scenes]]` references a `bone_mask` defined in a dependency pack (as illustrated in [`docs/animator-guide.md`](../animator-guide.md)) fails with `E0206`.
 - **Concrete fix:** Sort packs in dependency order first, accumulate `bone_masks` across dependencies, and validate scene bone-mask references against the merged mask table.
 
 ### M3. Linter lets `NaN` and out-of-range numeric fields pass validation
 - **Location:** `crates/backlot-stage/src/linter.rs:224`, `:247`
-- **Why it matters:** Comparisons `t < prev_t || t < 0.0 || t > node.duration_sec` and `win.start_sec >= win.end_sec || win.end_sec > node.duration_sec` all evaluate `false` for `NaN`, letting `NaN` timestamps pass linting. `win.start_sec < 0.0`, `clip.rate`, `blend_*_sec`, `approach.*`, `euphoria_stiffness`, `keyframes`, and `conditions` are also unvalidated despite bounds documented in `docs/animator-guide.md:82-92`.
+- **Why it matters:** Comparisons `t < prev_t || t < 0.0 || t > node.duration_sec` and `win.start_sec >= win.end_sec || win.end_sec > node.duration_sec` all evaluate `false` for `NaN`, letting `NaN` timestamps pass linting. `win.start_sec < 0.0`, `clip.rate`, `blend_*_sec`, `approach.*`, `euphoria_stiffness`, `keyframes`, and `conditions` are also unvalidated despite bounds documented in [`docs/animator-guide.md`](../animator-guide.md).
 - **Concrete fix:** Check `.is_finite()` explicitly on all float fields and validate documented bounds for `approach`, `clips`, `windows`, `euphoria_stiffness`, `keyframes`, and `conditions`.
 
 ### M4. `set_scene_intensity` accepts `NaN` (stalling scenes forever) and ignores active overrides / `ScenePhase`
@@ -171,7 +171,7 @@
 
 ### M10. Unbounded retired `ManifestSnapshot` generations (violates locked invariant 7.5)
 - **Location:** `crates/backlot-stage/src/snapshot.rs:142`, `:181-192`
-- **Why it matters:** `docs/ARCHITECTURE_HANDOFF.md` Section 7.5 locks a bounded retired-generation list with a max-drain grace timeout for looping scenes; currently `retired` grows without bound and looping scenes on old generations never drain.
+- **Why it matters:** [`docs/internal/ARCHITECTURE_HANDOFF.md`](ARCHITECTURE_HANDOFF.md) Section 7.5 locks a bounded retired-generation list with a max-drain grace timeout for looping scenes; currently `retired` grows without bound and looping scenes on old generations never drain.
 - **Concrete fix:** Enforce a maximum retired-generation count and retirement grace window so `SceneRunner` gracefully ends looping scenes pinned to expired generations.
 
 ### M11. Lua sandbox CPU amplification via `host.intern`, opt-in `verify_view_epoch`, and memory-cap mismatch
@@ -195,10 +195,10 @@
 
 ### L2. Maintainability, dead code, duplicated logic, and documentation drift
 - **Locations & details:**
-  - **Docs vs. code:** `README.md:50` and `docs/plugin-sdk-guide.md:86` imply native DLL plugin panics are caught by a circuit breaker; only Rust closures on `HookDispatcher` and Lua callbacks are caught, and `templates/sample-plugin-rust/src/lib.rs` / `templates/sample-plugin-cpp/plugin.cpp` do not trap panics/exceptions before crossing `extern "C"`.
+  - **Docs vs. code:** [`README.md`](../../README.md) and [`docs/plugin-sdk-guide.md`](../plugin-sdk-guide.md) imply native DLL plugin panics are caught by a circuit breaker; only Rust closures on `HookDispatcher` and Lua callbacks are caught, and `templates/sample-plugin-rust/src/lib.rs` / `templates/sample-plugin-cpp/plugin.cpp` do not trap panics/exceptions before crossing `extern "C"`.
   - **Dead/unwired code:** `ProportionCache` (`ik.rs:9-38`), `ActorSim::classify_lod` / `LodRing` (`sim.rs:14-18, 159-168`), `find_posture_transition_path` (`runner.rs:76`), `KeyframeKind::PropAttach` (`runner.rs:1124`), `SceneCommand::SetPelvisOffset` & `SetGazeTarget` (never emitted by `SceneRunner`), `ApproachSpec.clearance_radius_m`, `EdgeSpec.crossfade_sec`, `PackMeta.min_framework_version`, `IkPinSpec.pole_hint_bone`, `BoneMaskSpec.include_children` / `preserve_cloth_hair`, `WorldSnapshot.bones` (never read by `SceneRunner`).
   - **Duplicated logic:** Atomic `.tmp` write logic duplicated in 3 places (`nudge.rs`, `persistence.rs`, `backlot-asi/src/lib.rs`); pack dependency/conflict checking duplicated between `linter.rs::lint_pack_set` (missing cycle & dup-ID checks) and `pack_loader.rs::resolve_pack_load_order`; `sim` loop duplicated between `backlot-cli/src/main.rs` and `studio.rs` (neither exercises `RuntimeHost`).
-  - **Minor edge cases:** `studio.rs:764-784` has no per-line byte cap on HTTP headers; `runner.rs:522` treats empty `world.actors` as healthy; `runner.rs:1313` `EdgeTrigger::OnInput` ignores role/action; `profile.rs:193-206` LRU eviction is O(N) and `key_intern_table` is never pruned; `hash_canonical_str` uses FNV-1a rather than the xxHash3-64 + `lasso::ThreadedRodeo` noted in `docs/ARCHITECTURE_HANDOFF.md:159`.
+  - **Minor edge cases:** `studio.rs:764-784` has no per-line byte cap on HTTP headers; `runner.rs:522` treats empty `world.actors` as healthy; `runner.rs:1313` `EdgeTrigger::OnInput` ignores role/action; `profile.rs:193-206` LRU eviction is O(N) and `key_intern_table` is never pruned; `hash_canonical_str` uses FNV-1a rather than the xxHash3-64 + `lasso::ThreadedRodeo` noted in [`docs/internal/ARCHITECTURE_HANDOFF.md`](ARCHITECTURE_HANDOFF.md).
 - **Concrete fix:** Sync docs with actual native-plugin behavior, remove or wire dead fields/types, extract shared atomic-write and pack-validation helpers, and add regression tests for the gaps above.
 
 ---

@@ -6,14 +6,16 @@ This guide walks animators and pack creators through authoring, exporting, overr
 
 ## 1. Pack Folder Structure & Metadata
 
-Backlot discovers packs from a `/packs` directory where each pack lives in its own subdirectory containing a `manifest.toml`:
+Backlot discovers packs from `<GTA6_ROOT>/Backlot/packs/` (or any `--packs-dir` passed to `backlot-cli`) where each pack lives in its own subdirectory containing a `manifest.toml`:
 
 ```text
-packs/
-├── acme.grappling-core/
-│   └── manifest.toml
-└── acme.combat-overrides/
-    └── manifest.toml
+Backlot/
+└── packs/
+    ├── acme.grappling-core/
+    │   ├── manifest.toml
+    │   └── clips/              # Optional relative clips_dir for custom clip assets
+    └── acme.combat-overrides/
+        └── manifest.toml
 ```
 
 Every `manifest.toml` is validated against `schemas/manifest.schema.json` (`schema_version = 1`) and requires `[pack]` plus at least one `[[scenes]]` or `[[overrides]]` entry.
@@ -60,7 +62,19 @@ rig_profile = "rage9_biped_v1"
 root_motion_bone = "SKEL_ROOT"
 ```
 
-### `[bone_masks.<name>]`
+### `[assets]` Pack Asset Inventory
+
+Declare the animation dictionaries, optional relative custom-clip directory, audio banks, and props used by the pack so the loader and linter can pre-validate asset references:
+
+```toml
+[assets]
+anim_dicts = ["acme@cqc@wall_pin", "acme@cqc@punch_combo"]
+clips_dir = "clips"                         # Optional path relative to this pack folder
+audio_banks = ["ACME_CQC_IMPACTS"]
+props = ["prop_cs_bottle_01"]
+```
+
+### `[bone_masks.<name>]` & Pack-Namespaced References
 
 Reusable bone masks referenced by `[[scenes.nodes.clips]]` and `[[overrides.clip_replacements]]`:
 
@@ -77,10 +91,32 @@ bones = ["SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_L_UpperArm", "SKEL_R
 preserve_cloth_hair = true
 ```
 
+* **Pack-Namespaced Keys (`<pack.id>:<mask_name>`):** Reference masks unambiguously across packs using `bone_mask = "acme.shared-masks:upper_body_additive"`.
+* **Bare Name Collisions (`W0206`):** Bare mask names (e.g., `bone_mask = "upper_body_additive"`) resolve within the current pack or unambiguously across dependencies, but if multiple loaded packs define the same bare mask name, `backlot-cli lint` and the multi-pack loader emit warning `W0206` recommending `<pack.id>:<mask_name>` qualification.
+
 ### `[[scenes]]`, `[scenes.approach]`, Roles, Nodes & Edges
 
 * **`[[scenes]]`**: Defines `id`, `display_name`, `entry_node`, `priority` (`0..=100`, default `50`), `visibility_tags`, `wanted_escalation` (`"none"` | `"native_witness"` | `"silent"`), `allowed_anchors` (default `["open_ground"]`), and optional `camera_hint`.
   * Built-in spring-arm camera presets (`resolve_camera_preset` in `crates/backlot-stage/src/runner.rs`): `"tight_shoulder_orbit"`, `"dynamic_combat_orbit"`, `"close_orbit_soft"`, and `"low_ground_orbit"` (any other string uses the default framing offset `[0.80, -2.00, 0.40]`, FOV `48.0°`, blend `0.35s`).
+* **`[scenes.trigger]`**: Optional declarative trigger metadata so scenes can be surfaced by Backlot's L2 focus prompt, radial wheel, or proximity detector without writing a custom plugin:
+  * `mode`: `"manual"` | `"l2_prompt"` | `"radial"` | `"proximity"` (default `"manual"`).
+  * `prompt_label`: Human-readable label shown in L2 prompts or radial entries.
+  * `input_hint`: Optional control/action hint (e.g., `"INPUT_CONTEXT"`).
+  * `radial_category`: Optional category grouping when `mode = "radial"`.
+  * `max_distance_m`: Maximum trigger distance in meters.
+  * `require_idle`: Boolean requiring participating actors to be idle/out of combat before triggering.
+  * `cooldown_sec`: Minimum cooldown in seconds between triggers.
+
+  ```toml
+  [scenes.trigger]
+  mode = "l2_prompt"
+  prompt_label = "Wall Pin"
+  input_hint = "INPUT_CONTEXT"
+  radial_category = "Combat"
+  max_distance_m = 2.5
+  require_idle = true
+  cooldown_sec = 4.0
+  ```
 * **`[scenes.approach]`**: Optional Stage 1 locomotion & spatial-clearance config:
   * `capture_radius_m` *(optional float `0.25..=3.0`)*: Omit to let `compute_capture_radius_m` derive the radius automatically from the initiator's `SkeletonMetrics` arm reach and the entry node's IK/window intent.
   * `move_speed`: `"walk"` | `"jog"` | `"sprint"` (default `"walk"`).
@@ -214,6 +250,26 @@ cargo run --offline -p backlot-cli -- studio --packs-dir templates --port 7878
 
 Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`.
 
+### Per-Pack Quarantine vs. Strict `backlot-cli lint`
+
+* **In-Game Per-Pack Quarantine (`pack_loader`):** At runtime, Backlot isolates broken, malformed, or conflicting packs (and their dependents) instead of crashing healthy packs, logging diagnostics to `%LOCALAPPDATA%\Backlot\logs\`.
+* **Creator Gate (`backlot-cli lint`):** Before releasing a pack, always run `backlot-cli lint <pack-dir> --format json` (and `backlot-cli lint <packs-dir>`) to catch all `E0200`–`E0225` errors and resolve `W0201`–`W0206` warnings.
+
+### Packaging a Clean `.zip` for Distribution
+
+Package your release archive so players and mod managers can extract it directly into `<GTA6_ROOT>/` with zero manual folder nesting:
+
+```text
+acme-grappling-core-v1.0.0.zip
+└── Backlot/
+    └── packs/
+        └── acme.grappling-core/
+            ├── manifest.toml
+            └── clips/              # Only if [assets].clips_dir is used
+```
+
+Exclude `.blend` source files, `.git/`, and temporary test traces from the release `.zip`.
+
 ---
 
 ## 6. Lint & Pack-Loader Diagnostic Reference (`E0200`–`E0225`)
@@ -245,3 +301,4 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 | `W0201` | Warning | Orphaned graph node unreachable from `entry_node` via `[[scenes.edges]]`. |
 | `W0202` | Warning | Non-standard `[blender]` convention (recommended: `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`). |
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |
+| `W0206` | Warning | Bare `bone_mask` name collision across multiple loaded packs; qualify with `<pack.id>:<mask_name>` (e.g., `acme.shared-masks:upper_body_additive`). |

@@ -30,6 +30,7 @@ impl ManifestSnapshot {
 
         for pack in packs {
             for (mask_name, mask_spec) in &pack.bone_masks {
+                bone_masks.insert(format!("{}:{mask_name}", pack.pack.id), mask_spec.clone());
                 bone_masks.insert(mask_name.clone(), mask_spec.clone());
             }
             for scene in &pack.scenes {
@@ -214,5 +215,75 @@ impl ManifestManager {
     /// Drop retired generations once no active scenes pin them (`Arc::strong_count == 1`).
     pub fn gc_retired(&mut self) {
         self.retired.retain(|(snap, _)| Arc::strong_count(snap) > 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::parse_manifest_toml;
+
+    #[test]
+    fn snapshot_indexes_namespaced_and_bare_bone_masks_with_later_precedence() {
+        let p1 = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.first"
+name = "First"
+version = "1.0.0"
+[bone_masks.upper]
+mode = "override"
+bones = ["SKEL_Spine1"]
+[[scenes]]
+id = "s1"
+display_name = "S1"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "upper"
+"#,
+        )
+        .unwrap();
+
+        let p2 = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.second"
+name = "Second"
+version = "1.0.0"
+[bone_masks.upper]
+mode = "additive"
+bones = ["SKEL_Spine3"]
+[[scenes]]
+id = "s2"
+display_name = "S2"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c2"
+  bone_mask = "acme.first:upper"
+"#,
+        )
+        .unwrap();
+
+        let snap = ManifestSnapshot::compile(1, &[p1, p2]);
+        assert_eq!(snap.bone_masks["acme.first:upper"].bones, vec!["SKEL_Spine1"]);
+        assert_eq!(snap.bone_masks["acme.second:upper"].bones, vec!["SKEL_Spine3"]);
+        assert_eq!(snap.bone_masks["upper"].bones, vec!["SKEL_Spine3"]);
     }
 }
