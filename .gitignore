@@ -1,0 +1,17 @@
+/target
+templates/*/target
+templates/*/Cargo.lock
+*.simstate.tmp
+*.simstate.bak
+*.trace.jsonl
+.DS_Store
+__pycache__/
+*.pyc
+*.dylib
+*.dll
+*.so
+*.asi
+*.pdb
+*.exp
+*.lib
+/local-archive

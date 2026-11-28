@@ -1,0 +1,286 @@
+schema_version = 1
+
+[pack]
+id = "acme.grappling-core"
+name = "Acme Multi-Scene Sample Pack"
+version = "1.0.0"
+authors = ["Backlot Framework"]
+min_framework_version = "0.1.0"
+tags = ["combat", "grappling", "boxing", "sample"]
+
+[blender]
+coordinate_space = "z_up_rh"
+forward_axis = "-Y"
+unit_scale = 1.0
+fps = 30
+rig_profile = "rage9_biped_v1"
+root_motion_bone = "SKEL_ROOT"
+
+[bone_masks.full_body_locomotion]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+preserve_cloth_hair = true
+
+[bone_masks.upper_body_additive]
+mode = "additive"
+bones = ["SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_L_UpperArm", "SKEL_R_UpperArm"]
+preserve_cloth_hair = true
+
+# --- Scene 1: Wall Pin Takedown ---
+[[scenes]]
+id = "cqc_wall_pin"
+display_name = "Wall Pin Takedown"
+entry_node = "approach_grab"
+priority = 60
+visibility_tags = ["combat_assault", "public_disturbance"]
+wanted_escalation = "native_witness"
+allowed_anchors = ["wall", "vehicle_side"]
+camera_hint = "tight_shoulder_orbit"
+
+[scenes.approach]
+capture_radius_m = 0.65
+move_speed = "jog"
+max_slope_deg = 15.0
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+
+[[scenes.roles]]
+slot = "target"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = false
+max_knee_flex_deg = 35.0
+
+[[scenes.nodes]]
+id = "approach_grab"
+duration_sec = 1.4
+looping = false
+posture_in = "standing"
+posture_out = "wall"
+euphoria_stiffness = { initiator = 0.85, target = 0.40 }
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cqc@wall"
+  anim_clip = "grab_init_a"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.20
+  blend_out_sec = 0.20
+  rate = 1.0
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "acme@cqc@wall"
+  anim_clip = "grab_init_b"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.15
+  blend_out_sec = 0.20
+  rate = 1.0
+
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine3"
+  offset_local = [0.02, 0.12, 0.05]
+  pole_hint_bone = "SKEL_R_Forearm"
+  weight_curve = [[0.0, 0.0], [0.25, 1.0], [1.2, 1.0], [1.4, 0.0]]
+
+  [[scenes.nodes.windows]]
+  kind = "parry"
+  role = "target"
+  start_sec = 0.35
+  end_sec = 0.65
+  input_action = "melee_counter"
+
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.42
+  kind = "audio_cue"
+  role = "target"
+  params = { cue = "impact_wall_heavy", volume = 0.9 }
+
+[[scenes.nodes]]
+id = "pin_hold"
+duration_sec = 2.0
+looping = true
+posture_in = "wall"
+posture_out = "wall"
+euphoria_stiffness = { initiator = 0.90, target = 0.35 }
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cqc@wall"
+  anim_clip = "pin_hold_a"
+  bone_mask = "upper_body_additive"
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "acme@cqc@wall"
+  anim_clip = "pin_hold_b"
+  bone_mask = "full_body_locomotion"
+
+[[scenes.edges]]
+from = "approach_grab"
+to = "pin_hold"
+trigger = "on_complete"
+crossfade_sec = 0.18
+conditions = [
+  { kind = "meter_gte", role = "initiator", meter = "stamina", value = 0.15 }
+]
+
+# --- Scene 2: 3-Hit Punch Combo (Jab -> Cross -> Uppercut) ---
+[[scenes]]
+id = "cqc_punch_combo"
+display_name = "3-Hit Punch Combo"
+entry_node = "jab_lead"
+priority = 70
+visibility_tags = ["combat_assault", "public_disturbance"]
+wanted_escalation = "native_witness"
+allowed_anchors = ["open_ground"]
+camera_hint = "dynamic_combat_orbit"
+
+[[scenes.roles]]
+slot = "initiator"
+allow_pelvis_compensation = true
+max_knee_flex_deg = 52.0
+
+[[scenes.roles]]
+slot = "target"
+allow_pelvis_compensation = false
+max_knee_flex_deg = 30.0
+
+[[scenes.nodes]]
+id = "jab_lead"
+duration_sec = 0.8
+looping = false
+posture_in = "standing"
+posture_out = "standing"
+euphoria_stiffness = { initiator = 0.92, target = 0.55 }
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cqc@boxing"
+  anim_clip = "jab_a"
+  bone_mask = "upper_body_additive"
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "acme@cqc@boxing"
+  anim_clip = "hit_react_light_b"
+  bone_mask = "full_body_locomotion"
+
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "left_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Head"
+  offset_local = [0.0, -0.05, 0.0]
+  pole_hint_bone = "SKEL_L_Forearm"
+  weight_curve = [[0.0, 0.0], [0.35, 1.0], [0.55, 1.0], [0.8, 0.0]]
+
+  [[scenes.nodes.windows]]
+  kind = "hit"
+  role = "initiator"
+  start_sec = 0.30
+  end_sec = 0.50
+
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.38
+  kind = "audio_cue"
+  role = "target"
+  params = { cue = "punch_jab_impact", volume = 0.8 }
+
+[[scenes.nodes]]
+id = "cross_body"
+duration_sec = 0.9
+looping = false
+posture_in = "standing"
+posture_out = "standing"
+euphoria_stiffness = { initiator = 0.95, target = 0.45 }
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cqc@boxing"
+  anim_clip = "cross_a"
+  bone_mask = "full_body_locomotion"
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "acme@cqc@boxing"
+  anim_clip = "hit_react_mid_b"
+  bone_mask = "full_body_locomotion"
+
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine3"
+  pole_hint_bone = "SKEL_R_Forearm"
+  weight_curve = [[0.0, 0.0], [0.4, 1.0], [0.65, 1.0], [0.9, 0.0]]
+
+  [[scenes.nodes.windows]]
+  kind = "hit"
+  role = "initiator"
+  start_sec = 0.35
+  end_sec = 0.60
+
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.45
+  kind = "audio_cue"
+  role = "target"
+  params = { cue = "punch_cross_heavy", volume = 0.95 }
+
+[[scenes.nodes]]
+id = "uppercut_finish"
+duration_sec = 1.1
+looping = false
+posture_in = "standing"
+posture_out = "standing"
+euphoria_stiffness = { initiator = 0.95, target = 0.25 }
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cqc@boxing"
+  anim_clip = "uppercut_a"
+  bone_mask = "full_body_locomotion"
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "acme@cqc@boxing"
+  anim_clip = "hit_react_heavy_b"
+  bone_mask = "full_body_locomotion"
+
+  [[scenes.nodes.windows]]
+  kind = "hit"
+  role = "initiator"
+  start_sec = 0.40
+  end_sec = 0.65
+
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.48
+  kind = "audio_cue"
+  role = "target"
+  params = { cue = "punch_uppercut_ko", volume = 1.0 }
+
+[[scenes.edges]]
+from = "jab_lead"
+to = "cross_body"
+trigger = "on_complete"
+crossfade_sec = 0.10
+
+[[scenes.edges]]
+from = "cross_body"
+to = "uppercut_finish"
+trigger = "on_complete"
+crossfade_sec = 0.12

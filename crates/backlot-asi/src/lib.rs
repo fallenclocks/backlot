@@ -1,0 +1,929 @@
+//! Runtime `.asi` composition root.
+//! Compiled with `panic = "unwind"` so `catch_unwind` isolates panics at every FFI boundary.
+//! Windows `DllMain`, `hudhook` ImGui Creator Studio, and single-player anti-cheat gate
+//! live behind `#[cfg(target_os = "windows")]`.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
+    sync::{mpsc, Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+};
+
+use backlot_bridge::{
+    command_queue_pair, triple_buffered_snapshot, CommandConsumer, CommandProducer, EntityHandle,
+    GameBridge, InternedId, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
+    StampedCommand, TickId, WorldSnapshot,
+};
+use backlot_cast::{
+    load_sidecar, save_sidecar_atomic, ActorSim, CastReadView, CustomMeterState, PersistenceError,
+    SidecarEnvelope, SimProposal,
+};
+use backlot_sdk::{
+    unpack_opaque_handle, DeferredPluginAction, HookDispatchContext, HookDispatcher, HookEvent,
+    HookKind, HookResult, SdkStatus,
+};
+use backlot_stage::{AlignmentNudgeStore, ManifestManager, PackManifest, SceneRunner};
+use serde::Serialize;
+use tracing::warn;
+
+pub const CRASH_RING_CAPACITY: usize = 256;
+
+/// Lightweight structured breadcrumb stored in the zero-allocation crash-blame ring buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CrashBreadcrumb {
+    pub tick: TickId,
+    pub event: &'static str,
+    pub source: &'static str,
+}
+
+/// Fixed-capacity zero-allocation ring buffer of the last 256 framework/plugin events.
+#[derive(Debug)]
+pub struct CrashRingBuffer {
+    cap: usize,
+    head: usize,
+    entries: Vec<CrashBreadcrumb>,
+}
+
+impl Default for CrashRingBuffer {
+    fn default() -> Self {
+        Self::new(CRASH_RING_CAPACITY)
+    }
+}
+
+impl CrashRingBuffer {
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            head: 0,
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn push(&mut self, tick: TickId, event: &'static str, source: &'static str) {
+        let entry = CrashBreadcrumb {
+            tick,
+            event,
+            source,
+        };
+        if self.entries.len() < self.cap {
+            self.entries.push(entry);
+        } else {
+            self.entries[self.head] = entry;
+            self.head = (self.head + 1) % self.cap;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn to_json_pretty(&self) -> String {
+        let ordered: Vec<CrashBreadcrumb> = (0..self.entries.len())
+            .map(|i| self.entries[(self.head + i) % self.entries.len()])
+            .collect();
+        serde_json::to_string_pretty(&ordered).unwrap_or_else(|_| "[]".into())
+    }
+}
+
+/// Returns true if the current process is allowed to activate runtime hooks.
+/// Enforces single-player-only safety (never hooks in Online or non-Windows dev hosts).
+pub fn is_single_player_safe_to_hook() -> bool {
+    backlot_native::is_rage_target_supported() && !is_online_or_anticheat_active()
+}
+
+fn is_online_or_anticheat_active() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        // Conservative default until official PC single-player detector is wired.
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[derive(Debug)]
+enum WorkerRequest {
+    SaveSidecar {
+        path: std::path::PathBuf,
+        save_slot_hash: u64,
+        sim_time_sec: f64,
+        reply: mpsc::SyncSender<Result<SidecarEnvelope, PersistenceError>>,
+    },
+    LoadSidecar {
+        path: std::path::PathBuf,
+        current_tick: TickId,
+        reply: mpsc::SyncSender<Result<SidecarEnvelope, PersistenceError>>,
+    },
+    SetCustomMeter {
+        actor_seed: u64,
+        key: String,
+        state: CustomMeterState,
+        reply: mpsc::SyncSender<InternedId>,
+    },
+}
+
+#[derive(Debug)]
+struct WorkerControl {
+    requested_epoch: u64,
+    completed_epoch: u64,
+    shutdown: bool,
+    active_actors: Vec<EntityHandle>,
+    active_flag_tag: Option<InternedId>,
+    pending_requests: VecDeque<WorkerRequest>,
+}
+
+#[derive(Debug)]
+struct CastWorkerShared {
+    control: Mutex<WorkerControl>,
+    wake: Condvar,
+    done: Condvar,
+    proposals: Mutex<Vec<SimProposal>>,
+    read_view: Mutex<Arc<CastReadView>>,
+}
+
+fn run_cast_worker(
+    shared: Arc<CastWorkerShared>,
+    mut reader: SnapshotReader,
+    mut cmd_producer: CommandProducer,
+) {
+    let mut sim = ActorSim::default();
+    let mut worker_cmds = Vec::with_capacity(64);
+    let mut actors_buf = Vec::with_capacity(32);
+
+    loop {
+        let (target_epoch, flag_tag, req_opt, should_shutdown) = {
+            let mut ctrl = match shared.control.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            while !ctrl.shutdown
+                && ctrl.requested_epoch <= ctrl.completed_epoch
+                && ctrl.pending_requests.is_empty()
+            {
+                ctrl = match shared.wake.wait(ctrl) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+            }
+            if ctrl.shutdown && ctrl.pending_requests.is_empty() {
+                (ctrl.requested_epoch, None, None, true)
+            } else {
+                let req = ctrl.pending_requests.pop_front();
+                actors_buf.clear();
+                actors_buf.extend_from_slice(&ctrl.active_actors);
+                (ctrl.requested_epoch, ctrl.active_flag_tag, req, false)
+            }
+        };
+
+        if should_shutdown {
+            break;
+        }
+
+        if let Some(req) = req_opt {
+            match req {
+                WorkerRequest::SaveSidecar {
+                    path,
+                    save_slot_hash,
+                    sim_time_sec,
+                    reply,
+                } => {
+                    let res = save_sidecar_atomic(&path, save_slot_hash, sim_time_sec, &sim.registry);
+                    let _ = reply.send(res);
+                }
+                WorkerRequest::LoadSidecar {
+                    path,
+                    current_tick,
+                    reply,
+                } => {
+                    let res = load_sidecar(&path).inspect(|env| {
+                        sim.load_from_sidecar(env, current_tick);
+                        if let Ok(mut rv) = shared.read_view.lock() {
+                            *rv = Arc::new(sim.snapshot_read_view());
+                        }
+                    });
+                    let _ = reply.send(res);
+                }
+                WorkerRequest::SetCustomMeter {
+                    actor_seed,
+                    key,
+                    state,
+                    reply,
+                } => {
+                    let id = sim.set_custom_meter(actor_seed, &key, state);
+                    if let Ok(mut rv) = shared.read_view.lock() {
+                        *rv = Arc::new(sim.snapshot_read_view());
+                    }
+                    let _ = reply.send(id);
+                }
+            }
+            continue;
+        }
+
+        if reader.refresh() {
+            worker_cmds.clear();
+            let (snap_tick, proposals) = reader.with_snapshot(|snap| {
+                let props = sim.tick_1hz(snap, &actors_buf, flag_tag, &mut worker_cmds);
+                (snap.tick, props)
+            });
+
+            for cmd in worker_cmds.drain(..) {
+                let _ = cmd_producer.push(snap_tick, cmd);
+            }
+            if !proposals.is_empty() {
+                if let Ok(mut pg) = shared.proposals.lock() {
+                    pg.extend(proposals);
+                }
+            }
+            if let Ok(mut rv) = shared.read_view.lock() {
+                *rv = Arc::new(sim.snapshot_read_view());
+            }
+        }
+
+        if let Ok(mut ctrl) = shared.control.lock() {
+            if target_epoch > ctrl.completed_epoch {
+                ctrl.completed_epoch = target_epoch;
+            }
+            shared.done.notify_all();
+        }
+    }
+}
+
+/// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
+/// `SceneRunner` (sync main tick), an off-thread `ActorSim` (1Hz over `SnapshotWriter` +
+/// `CommandConsumer`), `HookDispatcher`, `AlignmentNudgeStore`, and zero-alloc `CrashRingBuffer`.
+#[derive(Debug)]
+pub struct RuntimeHost<B: GameBridge> {
+    pub bridge: B,
+    pub manifests: ManifestManager,
+    pub runner: SceneRunner,
+    pub hooks: HookDispatcher,
+    pub crash_ring: CrashRingBuffer,
+    pub nudges: AlignmentNudgeStore,
+    snapshot_writer: SnapshotWriter,
+    cast_cmd_consumer: CommandConsumer,
+    cached_cast_view: Arc<CastReadView>,
+    main_snapshot: WorldSnapshot,
+    pending_init_cmds: Vec<SceneCommand>,
+    cmd_scratch: Vec<SceneCommand>,
+    stamped_scratch: Vec<StampedCommand>,
+    active_scene_ids_scratch: Vec<SceneInstanceId>,
+    post_tick_scene_ids_scratch: Vec<SceneInstanceId>,
+    abort_scenes_scratch: Vec<SceneInstanceId>,
+    proposals_scratch: Vec<SimProposal>,
+    last_1hz_sim_time_sec: Option<f64>,
+    last_tick: TickId,
+    worker_shared: Arc<CastWorkerShared>,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+impl<B: GameBridge> Drop for RuntimeHost<B> {
+    fn drop(&mut self) {
+        if let Ok(mut ctrl) = self.worker_shared.control.lock() {
+            ctrl.shutdown = true;
+            self.worker_shared.wake.notify_all();
+        }
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<B: GameBridge> RuntimeHost<B> {
+    pub fn new(bridge: B, initial_packs: &[PackManifest]) -> Self {
+        let mut init_cmds = Vec::new();
+        let manifests = ManifestManager::new(initial_packs, &mut init_cmds);
+        let (snapshot_writer, snapshot_reader) = triple_buffered_snapshot(64, 512, 32, 32);
+        let (cmd_producer, cast_cmd_consumer) = command_queue_pair(256, 256);
+        let initial_view = Arc::new(CastReadView::default());
+
+        let worker_shared = Arc::new(CastWorkerShared {
+            control: Mutex::new(WorkerControl {
+                requested_epoch: 0,
+                completed_epoch: 0,
+                shutdown: false,
+                active_actors: Vec::with_capacity(32),
+                active_flag_tag: None,
+                pending_requests: VecDeque::new(),
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            proposals: Mutex::new(Vec::with_capacity(16)),
+            read_view: Mutex::new(Arc::clone(&initial_view)),
+        });
+
+        let worker_ref = Arc::clone(&worker_shared);
+        let worker_handle = thread::spawn(move || {
+            run_cast_worker(worker_ref, snapshot_reader, cmd_producer);
+        });
+
+        Self {
+            bridge,
+            manifests,
+            runner: SceneRunner::default(),
+            hooks: HookDispatcher::default(),
+            crash_ring: CrashRingBuffer::default(),
+            nudges: AlignmentNudgeStore::default(),
+            snapshot_writer,
+            cast_cmd_consumer,
+            cached_cast_view: initial_view,
+            main_snapshot: WorldSnapshot::with_capacity(64, 512, 32, 32),
+            pending_init_cmds: init_cmds,
+            cmd_scratch: Vec::with_capacity(64),
+            stamped_scratch: Vec::with_capacity(128),
+            active_scene_ids_scratch: Vec::with_capacity(16),
+            post_tick_scene_ids_scratch: Vec::with_capacity(16),
+            abort_scenes_scratch: Vec::with_capacity(16),
+            proposals_scratch: Vec::with_capacity(16),
+            last_1hz_sim_time_sec: None,
+            last_tick: 0,
+            worker_shared,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    /// Block until the off-thread 1Hz `backlot-cast` worker finishes all requested ticks.
+    pub fn flush_cast_worker(&self) {
+        let mut ctrl = match self.worker_shared.control.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        while ctrl.completed_epoch < ctrl.requested_epoch {
+            ctrl = match self.worker_shared.done.wait(ctrl) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+        }
+    }
+
+    pub fn set_cast_custom_meter(
+        &self,
+        actor_seed: u64,
+        key: impl Into<String>,
+        state: CustomMeterState,
+    ) -> InternedId {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut ctrl = match self.worker_shared.control.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            ctrl.pending_requests.push_back(WorkerRequest::SetCustomMeter {
+                actor_seed,
+                key: key.into(),
+                state,
+                reply: tx,
+            });
+            self.worker_shared.wake.notify_all();
+        }
+        rx.recv().unwrap_or(0)
+    }
+
+    pub fn save_cast_sidecar(
+        &self,
+        path: &Path,
+        save_slot_hash: u64,
+    ) -> Result<SidecarEnvelope, PersistenceError> {
+        self.flush_cast_worker();
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut ctrl = match self.worker_shared.control.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            ctrl.pending_requests.push_back(WorkerRequest::SaveSidecar {
+                path: path.to_path_buf(),
+                save_slot_hash,
+                sim_time_sec: self.main_snapshot.sim_time_sec,
+                reply: tx,
+            });
+            self.worker_shared.wake.notify_all();
+        }
+        rx.recv().unwrap_or_else(|_| {
+            Err(PersistenceError::InvalidData(
+                "cast worker unavailable".into(),
+            ))
+        })
+    }
+
+    pub fn load_cast_sidecar(&mut self, path: &Path) -> Result<SidecarEnvelope, PersistenceError> {
+        self.flush_cast_worker();
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut ctrl = match self.worker_shared.control.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            ctrl.pending_requests.push_back(WorkerRequest::LoadSidecar {
+                path: path.to_path_buf(),
+                current_tick: self.last_tick,
+                reply: tx,
+            });
+            self.worker_shared.wake.notify_all();
+        }
+        let env = rx.recv().unwrap_or_else(|_| {
+            Err(PersistenceError::InvalidData(
+                "cast worker unavailable".into(),
+            ))
+        })?;
+        if let Ok(rv) = self.worker_shared.read_view.lock() {
+            self.cached_cast_view = Arc::clone(&rv);
+        }
+        self.last_1hz_sim_time_sec = None;
+        Ok(env)
+    }
+
+    pub fn save_nudges(&self, path: &Path) -> std::io::Result<()> {
+        self.nudges.save_atomic(path)
+    }
+
+    pub fn load_nudges(&mut self, path: &Path) -> std::io::Result<()> {
+        self.nudges = AlignmentNudgeStore::load_or_default(path)?;
+        Ok(())
+    }
+
+    pub fn start_scene(
+        &mut self,
+        scene_hash: InternedId,
+        role_bindings: BTreeMap<String, EntityHandle>,
+        anchor_id: Option<u64>,
+    ) -> Option<SceneInstanceId> {
+        let sid = self.runner.start_scene(
+            &mut self.manifests,
+            scene_hash,
+            role_bindings,
+            anchor_id,
+            &mut self.pending_init_cmds,
+        )?;
+        let ev = HookEvent {
+            kind: HookKind::OnSceneStart,
+            _pad: 0,
+            tick: self.last_tick,
+            scene_handle: sid,
+            actor_handle: 0,
+            param_hash: scene_hash,
+        };
+        let _ = self.dispatch_hook(&ev);
+        if self.runner.scene_phase(sid).is_some() {
+            Some(sid)
+        } else {
+            None
+        }
+    }
+
+    pub fn abort_scene(&mut self, instance_id: SceneInstanceId) -> bool {
+        let removed = self.runner.abort_scene(
+            &mut self.manifests,
+            instance_id,
+            &mut self.pending_init_cmds,
+        );
+        if removed {
+            self.dispatch_scene_end(instance_id, self.last_tick);
+        }
+        removed
+    }
+
+    pub fn dispatch_hook(&mut self, event: &HookEvent) -> Result<HookResult, SdkStatus> {
+        self.runner
+            .active_scene_ids(&mut self.active_scene_ids_scratch);
+        let mut hctx = HookDispatchContext::new(self.active_scene_ids_scratch.clone());
+        let res = self.hooks.dispatch(event, &mut hctx);
+        let actions = hctx.drain_actions();
+        self.apply_deferred_actions(actions, event.tick);
+        res
+    }
+
+    fn dispatch_scene_end(&mut self, scene_id: SceneInstanceId, tick: TickId) {
+        self.runner
+            .active_scene_ids(&mut self.active_scene_ids_scratch);
+        let mut hctx = HookDispatchContext::new(self.active_scene_ids_scratch.clone());
+        let ev = HookEvent {
+            kind: HookKind::OnSceneEnd,
+            _pad: 0,
+            tick,
+            scene_handle: scene_id,
+            actor_handle: 0,
+            param_hash: 0,
+        };
+        let _ = self.hooks.dispatch(&ev, &mut hctx);
+        let actions = hctx.drain_actions();
+        self.apply_deferred_actions(actions, tick);
+    }
+
+    fn apply_deferred_actions(&mut self, actions: Vec<DeferredPluginAction>, tick: TickId) {
+        for action in actions {
+            match action {
+                DeferredPluginAction::AbortScene { scene_id } => {
+                    if self.runner.abort_scene(
+                        &mut self.manifests,
+                        scene_id,
+                        &mut self.cmd_scratch,
+                    ) {
+                        self.crash_ring
+                            .push(tick, "plugin_abort_scene", "backlot-sdk");
+                        self.dispatch_scene_end(scene_id, tick);
+                    }
+                }
+                DeferredPluginAction::TriggerScene {
+                    scene_hash,
+                    actor_handle,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor = EntityHandle::new(raw, gen);
+                    let mut bindings = BTreeMap::new();
+                    bindings.insert("initiator".to_string(), actor);
+                    let _ = self.runner.start_scene(
+                        &mut self.manifests,
+                        scene_hash,
+                        bindings,
+                        None,
+                        &mut self.cmd_scratch,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute one host simulation tick wrapped in `catch_unwind` so a panic inside any
+    /// subsystem or plugin never aborts the host game process.
+    pub fn guarded_tick(&mut self, tick: TickId) -> bool {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            self.last_tick = tick;
+            self.cmd_scratch.clear();
+            self.stamped_scratch.clear();
+            if !self.pending_init_cmds.is_empty() {
+                self.cmd_scratch.append(&mut self.pending_init_cmds);
+            }
+
+            self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
+            self.crash_ring.push(tick, "tick_start", "backlot-asi");
+
+            // Drain any commands emitted asynchronously by the off-thread 1Hz cast worker.
+            self.cast_cmd_consumer
+                .drain_into(&mut self.stamped_scratch);
+
+            // Non-blocking refresh of the latest CastReadView + SimProposals.
+            if let Ok(rv) = self.worker_shared.read_view.try_lock() {
+                self.cached_cast_view = Arc::clone(&rv);
+            }
+            self.proposals_scratch.clear();
+            if let Ok(mut props) = self.worker_shared.proposals.try_lock() {
+                self.proposals_scratch.extend(props.drain(..));
+            }
+            for idx in 0..self.proposals_scratch.len() {
+                if let SimProposal::EmergencyAbortActor { actor, .. } = &self.proposals_scratch[idx] {
+                    let actor = *actor;
+                    self.runner
+                        .scene_ids_for_actor(actor, &mut self.abort_scenes_scratch);
+                    for i in 0..self.abort_scenes_scratch.len() {
+                        let sid = self.abort_scenes_scratch[i];
+                        if self.runner.abort_scene(
+                            &mut self.manifests,
+                            sid,
+                            &mut self.cmd_scratch,
+                        ) {
+                            self.crash_ring
+                                .push(tick, "cast_emergency_abort", "backlot-cast");
+                            self.dispatch_scene_end(sid, tick);
+                        }
+                    }
+                }
+            }
+
+            // Trigger off-thread 1Hz sweep via triple-buffered snapshot using sim_time_sec.
+            let due_1hz = match self.last_1hz_sim_time_sec {
+                None => true,
+                Some(prev) => {
+                    self.main_snapshot.sim_time_sec + 1e-6 < prev
+                        || (self.main_snapshot.sim_time_sec - prev) >= 1.0 - 1e-6
+                        || (self.main_snapshot.sim_time_sec == prev && tick.is_multiple_of(60))
+                }
+            };
+            if due_1hz {
+                self.last_1hz_sim_time_sec = Some(self.main_snapshot.sim_time_sec);
+                let src = &self.main_snapshot;
+                self.snapshot_writer.write_and_publish(|dst| {
+                    dst.clone_from(src);
+                });
+
+                let flag_tag = self.runner.active_flag_tag();
+                {
+                    let mut ctrl = match self.worker_shared.control.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    self.runner.active_scene_actors(&mut ctrl.active_actors);
+                    ctrl.active_flag_tag = flag_tag;
+                    ctrl.requested_epoch += 1;
+                    self.worker_shared.wake.notify_all();
+                }
+
+                let ev = HookEvent {
+                    kind: HookKind::OnTick1Hz,
+                    _pad: 0,
+                    tick,
+                    scene_handle: 0,
+                    actor_handle: 0,
+                    param_hash: 0,
+                };
+                let _ = self.dispatch_hook(&ev);
+            }
+
+            // Advance synchronous Stage 2 scenes and emit OnSceneEnd for any completed/aborted scenes.
+            self.runner
+                .active_scene_ids(&mut self.active_scene_ids_scratch);
+            self.runner.tick_with_nudges(
+                &mut self.manifests,
+                &self.main_snapshot,
+                self.cached_cast_view.as_ref(),
+                Some(&self.nudges),
+                &mut self.cmd_scratch,
+            );
+            self.runner
+                .active_scene_ids(&mut self.post_tick_scene_ids_scratch);
+            for i in 0..self.active_scene_ids_scratch.len() {
+                let sid = self.active_scene_ids_scratch[i];
+                if !self.post_tick_scene_ids_scratch.contains(&sid) {
+                    self.dispatch_scene_end(sid, tick);
+                }
+            }
+
+            for command in self.cmd_scratch.drain(..) {
+                self.stamped_scratch.push(StampedCommand {
+                    issued_tick: tick,
+                    command,
+                });
+            }
+            self.bridge.execute_commands(tick, &self.stamped_scratch);
+        }));
+
+        if res.is_err() {
+            self.cmd_scratch.clear();
+            self.stamped_scratch.clear();
+            warn!(tick, "trapped panic at backlot-asi FFI boundary");
+            self.crash_ring.push(tick, "panic_caught", "backlot-asi");
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use backlot_bridge::{
+        hash_canonical_str, ActorStateFlags, MockBridge, SkeletonMetrics, TransformPod,
+        WitnessEvent,
+    };
+    use backlot_sdk::pack_opaque_handle;
+    use backlot_stage::{parse_manifest_toml, ActorContextView, AlignmentNudge, NudgeKey};
+
+    use super::*;
+
+    const SAMPLE_PACK: &str = include_str!("../../../templates/sample-anim-pack/manifest.toml");
+
+    #[test]
+    fn crash_ring_wraps_at_capacity_and_serializes_json() {
+        let mut ring = CrashRingBuffer::new(3);
+        let events = ["ev_1", "ev_2", "ev_3", "ev_4", "ev_5"];
+        for (idx, &ev) in events.iter().enumerate() {
+            ring.push((idx + 1) as u64, ev, "test");
+        }
+        assert_eq!(ring.len(), 3);
+        let json = ring.to_json_pretty();
+        assert!(json.contains("ev_5"));
+        assert!(!json.contains("ev_1"));
+    }
+
+    #[test]
+    fn runtime_host_isolates_panicking_plugin_and_keeps_ticking() {
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        host.hooks.register(
+            HookKind::OnTick1Hz,
+            "bad_plugin",
+            42,
+            100,
+            Box::new(|_, _| panic!("plugin boom")),
+        );
+
+        assert!(host.guarded_tick(1));
+        assert!(host.guarded_tick(61));
+        assert!(host.guarded_tick(121));
+        // After 3 consecutive panics, `bad_plugin` is auto-disabled by the circuit breaker.
+        assert!(host
+            .hooks
+            .is_plugin_disabled(HookKind::OnTick1Hz, "bad_plugin"));
+        assert!(!host.crash_ring.is_empty());
+    }
+
+    #[test]
+    fn off_thread_cast_worker_handles_witness_and_emergency_combat_abort() {
+        let pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let mut bridge = MockBridge::default();
+        bridge.enable_trace_recording();
+        let a = bridge.spawn_actor(101, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge.spawn_actor(
+            202,
+            TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let bystander = bridge.spawn_actor(
+            303,
+            TransformPod {
+                position: [4.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut host = RuntimeHost::new(bridge, std::slice::from_ref(&pack));
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), a);
+        roles.insert("target".into(), b);
+        let scene_hash = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        let sid = host.start_scene(scene_hash, roles, None).unwrap();
+
+        // Tick 1..3: stream dicts & enter Playing, plus queue a bystander witness alert.
+        assert!(host.guarded_tick(1));
+        host.flush_cast_worker();
+        assert!(host.guarded_tick(2));
+        host.bridge.push_witness_event(WitnessEvent {
+            witness: bystander,
+            subject: b,
+            distance_m: 6.0,
+            line_of_sight: true,
+        });
+        assert!(host.guarded_tick(61));
+        host.flush_cast_worker();
+        assert!(host.guarded_tick(62)); // Drains witness command emitted by worker
+        assert_eq!(host.runner.active_count(), 1);
+
+        let trace = host.bridge.trace_recorder().unwrap();
+        assert!(trace.frames().iter().any(|f| {
+            f.commands.iter().any(|sc| {
+                matches!(
+                    sc.command,
+                    SceneCommand::TriggerNativeWitnessAlert { witness, subject, .. }
+                        if witness == bystander && subject == b
+                )
+            })
+        }));
+
+        // Flip target into IN_COMBAT -> SceneRunner aborts synchronously AND worker also flags it cleanly.
+        assert!(host.bridge.set_actor_flags(b, ActorStateFlags::IN_COMBAT));
+        assert!(host.guarded_tick(120));
+        host.flush_cast_worker();
+        assert_eq!(host.runner.active_count(), 0);
+        assert!(host.runner.scene_phase(sid).is_none());
+        assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
+    }
+
+    #[test]
+    fn plugin_deferred_abort_action_aborts_active_scene_and_fires_on_scene_end() {
+        let pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let mut bridge = MockBridge::default();
+        let a = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        let end_calls = Arc::new(Mutex::new(Vec::new()));
+        let end_ref = Arc::clone(&end_calls);
+        host.hooks.register(
+            HookKind::OnSceneEnd,
+            "end_observer",
+            1,
+            50,
+            Box::new(move |ev, _| {
+                end_ref.lock().unwrap().push(ev.scene_handle);
+                Ok(HookResult::PassThrough)
+            }),
+        );
+        host.hooks.register(
+            HookKind::OnInputOverride,
+            "abort_trigger",
+            2,
+            100,
+            Box::new(|ev, ctx| {
+                assert_eq!(ctx.queue_abort_scene(ev.scene_handle), SdkStatus::Ok);
+                Ok(HookResult::Handled)
+            }),
+        );
+
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), a);
+        roles.insert("target".into(), b);
+        let sid = host
+            .start_scene(
+                hash_canonical_str("acme.grappling-core:cqc_wall_pin"),
+                roles,
+                None,
+            )
+            .unwrap();
+        assert!(host.guarded_tick(1));
+        assert_eq!(host.runner.active_count(), 1);
+
+        let ev = HookEvent {
+            kind: HookKind::OnInputOverride,
+            _pad: 0,
+            tick: 2,
+            scene_handle: sid,
+            actor_handle: pack_opaque_handle(a.raw, a.gen),
+            param_hash: 0,
+        };
+        assert_eq!(host.dispatch_hook(&ev), Ok(HookResult::Handled));
+        assert_eq!(host.runner.active_count(), 0);
+        assert_eq!(*end_calls.lock().unwrap(), vec![sid]);
+    }
+
+    #[test]
+    fn runtime_host_sidecar_and_nudge_persistence_roundtrip() {
+        let mut bridge = MockBridge::default();
+        bridge.spawn_actor(
+            777,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut host = RuntimeHost::new(bridge, &[]);
+        let meter_id = host.set_cast_custom_meter(
+            777,
+            "needs:composure",
+            CustomMeterState {
+                value: 0.72,
+                decay_per_sec: 0.0,
+                min: 0.0,
+                max: 1.0,
+            },
+        );
+        assert!(host.guarded_tick(1));
+        host.flush_cast_worker();
+
+        let key = NudgeKey {
+            scene_hash: 0x1111,
+            skel_a: 0x2222,
+            skel_b: 0x3333,
+        };
+        host.nudges.set(
+            key,
+            AlignmentNudge {
+                dx_m: 0.03,
+                dy_m: -0.05,
+                dz_m: 0.01,
+                yaw_rad: 0.0,
+            },
+        );
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let sidecar_path = dir.join(format!("backlot_asi_cast_{pid}.simstate"));
+        let nudge_path = dir.join(format!("backlot_asi_nudges_{pid}.json"));
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(&nudge_path);
+
+        let saved = host.save_cast_sidecar(&sidecar_path, 0xCAFE).unwrap();
+        assert_eq!(saved.payload.profiles.len(), 1);
+        host.save_nudges(&nudge_path).unwrap();
+
+        let mut host2 = RuntimeHost::new(MockBridge::default(), &[]);
+        host2.load_cast_sidecar(&sidecar_path).unwrap();
+        host2.load_nudges(&nudge_path).unwrap();
+        assert!((host2.nudges.get(key).dy_m + 0.05).abs() < 1e-5);
+
+        let mut b2 = MockBridge::default();
+        let p2 = b2.spawn_actor(
+            777,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        host2.bridge = b2;
+        assert!(host2.guarded_tick(1));
+        host2.flush_cast_worker();
+        assert!(host2.guarded_tick(2));
+        assert!((host2.cached_cast_view.custom_meter(p2, meter_id).unwrap() - 0.72).abs() < 1e-5);
+
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(dir.join(format!("backlot_asi_cast_{pid}.simstate.bak")));
+        let _ = std::fs::remove_file(&nudge_path);
+    }
+}

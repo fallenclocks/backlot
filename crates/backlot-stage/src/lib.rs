@@ -1,0 +1,678 @@
+//! Content-agnostic N-actor scene graphs, generational `ManifestSnapshot`,
+//! `AnimStreamLedger`, semantic linter, and 6-step analytic Two-Bone IK solver.
+
+pub mod ik;
+pub mod linter;
+pub mod manifest;
+pub mod nudge;
+pub mod runner;
+pub mod snapshot;
+
+use backlot_bridge::{EntityHandle, InternedId, TickId};
+use serde::{Deserialize, Serialize};
+
+pub use ik::{
+    solve_pair_alignment_probe, solve_two_bone_ik, AlignmentProbeReport, ProportionCache,
+    ProportionPairKey, TwoBoneIkResult,
+};
+pub use linter::{lint_manifest, lint_pack_set, LintIssue, LintSeverity};
+pub use manifest::{
+    parse_manifest_toml, ApproachSpec, ApproachSpeed, ManifestParseError, PackManifest,
+    PostureState,
+};
+pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey};
+pub use runner::{
+    compute_capture_radius_m, find_posture_transition_path, sample_weight_curve, ActiveScene,
+    ActiveWindow, ScenePhase, SceneRunner,
+};
+pub use snapshot::{AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot};
+
+/// Core normalized NPC meters (0.0..=1.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CoreMeter {
+    Stamina,
+    Comfort,
+    Stress,
+    Engagement,
+}
+
+/// Pairwise relationship memory metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RelMetric {
+    Familiarity,
+    Trust,
+    Grudge,
+}
+
+/// Result of querying whether an NPC is willing to participate in a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WillingnessResult {
+    pub accepted: bool,
+    pub score: f32,
+    pub reason_tag: InternedId,
+}
+
+/// Read-only, deterministic query surface passed to `backlot-stage` transition conditions
+/// and exposed via `backlot-sdk` without creating a circular dependency on `backlot-cast`.
+pub trait ActorContextView {
+    fn tick(&self) -> TickId;
+    fn core_meter(&self, actor: EntityHandle, meter: CoreMeter) -> Option<f32>;
+    fn custom_meter(&self, actor: EntityHandle, key: InternedId) -> Option<f32>;
+    fn has_status_tag(&self, actor: EntityHandle, tag: InternedId) -> bool;
+    fn relationship(&self, a: EntityHandle, b: EntityHandle, metric: RelMetric) -> f32;
+    fn evaluate_willingness(
+        &self,
+        actor: EntityHandle,
+        partners: &[EntityHandle],
+        scene_tags: &[InternedId],
+    ) -> WillingnessResult;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use backlot_bridge::{
+        hash_canonical_str, joaat, EntityHandle, GameBridge, SceneCommand, SkeletonMetrics,
+        WorldSnapshot,
+    };
+
+    use super::*;
+
+    struct DummyCtx;
+    impl ActorContextView for DummyCtx {
+        fn tick(&self) -> TickId { 1 }
+        fn core_meter(&self, _: EntityHandle, _: CoreMeter) -> Option<f32> { Some(0.8) }
+        fn custom_meter(&self, _: EntityHandle, _: InternedId) -> Option<f32> { None }
+        fn has_status_tag(&self, _: EntityHandle, _: InternedId) -> bool { false }
+        fn relationship(&self, _: EntityHandle, _: EntityHandle, _: RelMetric) -> f32 { 0.5 }
+        fn evaluate_willingness(&self, _: EntityHandle, _: &[EntityHandle], _: &[InternedId]) -> WillingnessResult {
+            WillingnessResult { accepted: true, score: 1.0, reason_tag: 0 }
+        }
+    }
+
+    const SAMPLE_PACK_V1: &str = r#"
+schema_version = 1
+
+[pack]
+id = "acme.grappling-core"
+name = "Acme Grappling"
+version = "1.0.0"
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "wall_pin"
+display_name = "Wall Pin"
+entry_node = "grab"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "grab"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cqc@v1"
+  anim_clip = "grab_a"
+  bone_mask = "full_body"
+"#;
+
+    const SAMPLE_PACK_V2: &str = r#"
+schema_version = 1
+
+[pack]
+id = "acme.grappling-core"
+name = "Acme Grappling"
+version = "1.1.0"
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "wall_pin"
+display_name = "Wall Pin"
+entry_node = "grab"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "grab"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@cqc@v2"
+  anim_clip = "grab_a"
+  bone_mask = "full_body"
+"#;
+
+    #[test]
+    fn rapid_three_generation_hot_reload_has_zero_streaming_leaks() {
+        let p1 = parse_manifest_toml(SAMPLE_PACK_V1).unwrap();
+        let p2 = parse_manifest_toml(SAMPLE_PACK_V2).unwrap();
+        assert!(lint_manifest(&p1).is_empty());
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[p1], &mut cmds);
+        let mut runner = SceneRunner::default();
+
+        let dict_v1 = joaat("acme@cqc@v1") as u64;
+        let dict_v2 = joaat("acme@cqc@v2") as u64;
+        assert_eq!(manager.ledger.refcount(dict_v1).manifest_refs, 1);
+
+        // Start a scene pinned to Gen 1.
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), EntityHandle::new(1, 1));
+        roles.insert("target".into(), EntityHandle::new(2, 1));
+        let scene_hash = hash_canonical_str("acme.grappling-core:wall_pin");
+        let sid = runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut cmds)
+            .unwrap();
+        assert_eq!(manager.ledger.refcount(dict_v1).active_scene_refs, 1);
+
+        // Hot-reload Gen 1 -> Gen 2 while Gen 1 scene is still active!
+        manager.swap_packs(&[p2], &mut cmds);
+        assert_eq!(manager.retired_generation_count(), 1);
+        // dict_v1 MUST still be pinned by active_scene_refs == 1 (never prematurely unloaded).
+        assert_eq!(manager.ledger.refcount(dict_v1).manifest_refs, 0);
+        assert_eq!(manager.ledger.refcount(dict_v1).active_scene_refs, 1);
+        assert_eq!(manager.ledger.refcount(dict_v2).manifest_refs, 1);
+
+        // Hot-reload Gen 2 -> Gen 3 (empty packs).
+        manager.swap_packs(&[], &mut cmds);
+        assert_eq!(manager.ledger.refcount(dict_v2).total(), 0);
+        assert_eq!(manager.ledger.refcount(dict_v1).active_scene_refs, 1);
+
+        // Advance time until Gen 1 scene finishes cleanly.
+        let world = WorldSnapshot {
+            delta_sec: 0.6,
+            ..Default::default()
+        };
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+
+        assert_eq!(runner.active_count(), 0);
+        assert_eq!(manager.retired_generation_count(), 0);
+        assert_eq!(manager.ledger.active_dict_count(), 0, "zero RAGE streaming leaks");
+        assert!(cmds.iter().any(|c| matches!(c, SceneCommand::RestoreActorAppearance { scene, .. } if *scene == sid)));
+    }
+
+    #[test]
+    fn height_delta_ik_probe_6ft5_to_5ft0_respects_knee_and_ground_invariants() {
+        let tall = SkeletonMetrics::preset_6ft5();
+        let short = SkeletonMetrics::preset_5ft0();
+        let report = solve_pair_alignment_probe(tall, short, 0.55, 0.0, true, 48.0, [0.0, 0.0, 0.0]);
+
+        assert!(report.pelvis_drop_mm > 50.0, "taller actor should lower pelvis");
+        assert!(report.knee_flex_deg <= 48.5, "knee flex must stay within configured limit");
+        assert!(report.foot_penetration_mm < 1.0, "feet must not penetrate ground");
+        assert!(!report.pole_flip_detected, "bone-local pole vector must not flip");
+        assert!(report.hand_error_mm < 5.0, "hand should reach partner target cleanly");
+    }
+
+    #[test]
+    fn stage1_locomotion_auto_derives_capture_radius_and_walks_actor_in() {
+        let p1 = parse_manifest_toml(SAMPLE_PACK_V1).unwrap();
+        let spec = &p1.scenes[0];
+
+        // Auto-derived capture radius scales naturally with actor arm span (6'5" > 5'0").
+        let r_tall = compute_capture_radius_m(spec, SkeletonMetrics::preset_6ft5());
+        let r_short = compute_capture_radius_m(spec, SkeletonMetrics::preset_5ft0());
+        assert!(r_tall > r_short && r_short >= 0.45 && r_tall <= 0.75);
+
+        let mut bridge = backlot_bridge::MockBridge::default();
+        let init = bridge.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, SkeletonMetrics::preset_6ft5(), true);
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod { position: [0.0, 1.40, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            SkeletonMetrics::preset_5ft0(),
+            false,
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[p1], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("acme.grappling-core:wall_pin");
+        let sid = runner.start_scene(&mut manager, scene_hash, roles, None, &mut cmds).unwrap();
+
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        let mut saw_nav = false;
+        let mut entered_playing = false;
+
+        for tick in 1..=90u64 {
+            bridge.capture_snapshot(tick, &mut snap);
+            let mut tick_cmds = Vec::new();
+            runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
+            if tick_cmds.iter().any(|c| matches!(c, SceneCommand::NavigateToAnchor { .. })) {
+                saw_nav = true;
+            }
+            if matches!(runner.scene_phase(sid), Some(ScenePhase::Playing)) {
+                entered_playing = true;
+            }
+            let stamped: Vec<_> = tick_cmds
+                .into_iter()
+                .map(|command| backlot_bridge::StampedCommand { issued_tick: tick, command })
+                .collect();
+            bridge.execute_commands(tick, &stamped);
+        }
+
+        assert!(saw_nav, "large separation must trigger Stage 1 NavigateToAnchor");
+        assert!(entered_playing, "actor must walk into capture radius and hand off to Stage 2");
+    }
+
+    #[test]
+    fn posture_bfs_slope_rejection_and_intensity_scaling_work() {
+        let sample = include_str!("../../../templates/sample-anim-pack/manifest.toml");
+        let pack = parse_manifest_toml(sample).unwrap();
+        let wall_pin = pack.scenes.iter().find(|s| s.id == "cqc_wall_pin").unwrap();
+        let path = find_posture_transition_path(wall_pin, PostureState::Standing, PostureState::Wall).unwrap();
+        assert_eq!(path, vec!["approach_grab".to_string()]);
+
+        // Steep slope (25 deg > 15 deg) aborts cleanly with zero dict/outfit leaks.
+        let mut bridge = backlot_bridge::MockBridge::default();
+        let rad = 25.0f32.to_radians();
+        let init = bridge.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let targ = bridge.spawn_actor(2, backlot_bridge::TransformPod { position: [0.0, 0.50, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] }, SkeletonMetrics::preset_average(), false);
+        bridge.set_ground_normal([rad.sin(), 0.0, rad.cos()]);
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        let sid = runner.start_scene(&mut manager, scene_hash, roles.clone(), None, &mut cmds).unwrap();
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        bridge.capture_snapshot(1, &mut snap);
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+        assert_eq!(runner.active_count(), 0, "steep slope must abort cleanly");
+        assert!(cmds.iter().any(|c| matches!(c, SceneCommand::RestoreActorAppearance { scene, .. } if *scene == sid)));
+
+        // On flat ground, intensity scaling emits SetPlaybackRate and SetFacialExpression.
+        bridge.set_ground_normal([0.0, 0.0, 1.0]);
+        let sid2 = runner.start_scene(&mut manager, scene_hash, roles, None, &mut cmds).unwrap();
+        let mut icmds = Vec::new();
+        assert!(runner.set_scene_intensity(sid2, 0.85, &mut icmds));
+        assert!(icmds.iter().any(|c| matches!(c, SceneCommand::SetPlaybackRate { .. })));
+        assert!(icmds.iter().any(|c| matches!(c, SceneCommand::SetFacialExpression { .. })));
+    }
+
+    #[test]
+    fn scenerunner_aborts_on_despawn_emits_stop_clip_and_ik_handles_degenerate_and_equal_heights() {
+        // 1. Degenerate bone lengths do not panic or produce NaN.
+        let zero_ik = solve_two_bone_ik(
+            glam::Vec3::ZERO,
+            glam::Vec3::Y,
+            glam::Vec3::Z,
+            0.0,
+            0.5,
+        );
+        assert!(zero_ik.end_effector.iter().all(|v| v.is_finite()));
+        let tiny_ik = solve_two_bone_ik(
+            glam::Vec3::ZERO,
+            glam::Vec3::new(0.0, 0.01, 0.0),
+            glam::Vec3::Z,
+            0.005,
+            0.005,
+        );
+        assert!(tiny_ik.end_effector.iter().all(|v| v.is_finite()));
+
+        // 2. Equal-height standing alignment rests cleanly at heel height (no 55-65mm float).
+        let avg = SkeletonMetrics::preset_average();
+        let eq = solve_pair_alignment_probe(avg, avg, 0.55, 0.0, true, 48.0, [0.0; 3]);
+        assert!(eq.actor_a_joints_2d[0].1[1] <= 0.035);
+        assert!(eq.foot_penetration_mm < 1.0);
+
+        // 3. Looping scene aborts immediately on actor despawn and emits StopLayeredClip.
+        let sample = include_str!("../../../templates/sample-anim-pack/manifest.toml");
+        let pack = parse_manifest_toml(sample).unwrap();
+        let mut bridge = backlot_bridge::MockBridge::default();
+        let init = bridge.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, avg, true);
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod { position: [0.0, 0.45, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            avg,
+            false,
+        );
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        runner.start_scene(&mut manager, scene_hash, roles, None, &mut cmds).unwrap();
+
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        for t in 1..=3 {
+            bridge.capture_snapshot(t, &mut snap);
+            runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+            let stamped: Vec<_> = cmds
+                .drain(..)
+                .map(|command| backlot_bridge::StampedCommand { issued_tick: t, command })
+                .collect();
+            bridge.execute_commands(t, &stamped);
+        }
+        assert_eq!(runner.active_count(), 1);
+
+        // Despawn target mid-scene -> next tick must abort and emit StopLayeredClip.
+        assert!(bridge.despawn_actor(targ));
+        bridge.capture_snapshot(4, &mut snap);
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+        assert_eq!(runner.active_count(), 0);
+        assert!(cmds.iter().any(|c| matches!(c, SceneCommand::StopLayeredClip { .. })));
+        let wall_dict = joaat("acme@cqc@wall") as u64;
+        assert_eq!(manager.ledger.refcount(wall_dict).active_scene_refs, 0);
+        manager.swap_packs(&[], &mut cmds);
+        assert_eq!(manager.ledger.active_dict_count(), 0);
+
+        // 4. Explicit capture_radius_m = 0.25 converges cleanly in Stage 1.
+        let tight_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.tight-cap"
+name = "Tight Cap"
+version = "0.1.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "tight"
+display_name = "Tight"
+entry_node = "n1"
+[scenes.approach]
+capture_radius_m = 0.25
+timeout_sec = 3.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.2
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@tight"
+  anim_clip = "c1"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+        let mut b2 = backlot_bridge::MockBridge::default();
+        let a = b2.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, avg, true);
+        let b = b2.spawn_actor(
+            2,
+            backlot_bridge::TransformPod { position: [0.0, 0.80, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            avg,
+            false,
+        );
+        let mut c2 = Vec::new();
+        let mut m2 = ManifestManager::new(&[tight_pack], &mut c2);
+        let mut r2 = SceneRunner::default();
+        let mut roles2 = BTreeMap::new();
+        roles2.insert("initiator".into(), a);
+        roles2.insert("target".into(), b);
+        let sid2 = r2.start_scene(&mut m2, hash_canonical_str("test.tight-cap:tight"), roles2, None, &mut c2).unwrap();
+        let mut s2 = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        let mut played = false;
+        for t in 1..=90 {
+            b2.capture_snapshot(t, &mut s2);
+            r2.tick(&mut m2, &s2, &DummyCtx, &mut c2);
+            if matches!(r2.scene_phase(sid2), Some(ScenePhase::Playing)) {
+                played = true;
+            }
+            let st: Vec<_> = c2.drain(..).map(|command| backlot_bridge::StampedCommand { issued_tick: t, command }).collect();
+            b2.execute_commands(t, &st);
+        }
+        assert!(played, "capture_radius_m=0.25 must enter Playing cleanly");
+    }
+
+    #[test]
+    fn scenerunner_executes_keyframes_additive_masks_and_ik_pins_with_nudges() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.exec-4a"
+name = "Exec 4A"
+version = "0.1.0"
+[bone_masks.upper]
+mode = "additive"
+bones = ["SKEL_Spine3"]
+[[scenes]]
+id = "combo"
+display_name = "Combo"
+entry_node = "strike"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "strike"
+duration_sec = 1.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@exec"
+  anim_clip = "strike_a"
+  bone_mask = "upper"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine3"
+  offset_local = [0.0, 0.0, 0.0]
+  weight_curve = [[0.0, 0.0], [0.5, 1.0], [1.0, 1.0]]
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.2
+  kind = "audio_cue"
+  role = "target"
+  params = { cue = "punch_hit", volume = 0.75 }
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.25
+  kind = "variation_swap"
+  role = "initiator"
+  params = { slot = 11, drawable = 4, texture = 1 }
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.3
+  kind = "euphoria_pulse"
+  role = "target"
+  params = { stiffness = 0.45, damping = 0.6 }
+"#,
+        )
+        .unwrap();
+
+        assert!((sample_weight_curve(&[[0.0, 0.0], [0.5, 1.0]], 0.25) - 0.5).abs() < 1e-5);
+
+        let avg = SkeletonMetrics::preset_average();
+        let mut bridge = backlot_bridge::MockBridge::new(0.1);
+        let init = bridge.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, avg, true);
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod {
+                position: [0.0, 0.50, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            avg,
+            false,
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("test.exec-4a:combo");
+        runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut cmds)
+            .unwrap();
+
+        let mut nudges = AlignmentNudgeStore::default();
+        nudges.set(
+            NudgeKey {
+                scene_hash,
+                skel_a: avg.hash,
+                skel_b: avg.hash,
+            },
+            AlignmentNudge {
+                dx_m: 0.05,
+                dy_m: -0.02,
+                dz_m: 0.03,
+                yaw_rad: 0.0,
+            },
+        );
+
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        let mut all_cmds = Vec::new();
+        for t in 1..=6u64 {
+            bridge.capture_snapshot(t, &mut snap);
+            runner.tick_with_nudges(&mut manager, &snap, &DummyCtx, Some(&nudges), &mut cmds);
+            let st: Vec<_> = cmds
+                .iter()
+                .cloned()
+                .map(|command| backlot_bridge::StampedCommand {
+                    issued_tick: t,
+                    command,
+                })
+                .collect();
+            all_cmds.append(&mut cmds);
+            bridge.execute_commands(t, &st);
+        }
+
+        assert!(all_cmds
+            .iter()
+            .any(|c| matches!(c, SceneCommand::PlayLayeredClip { additive: true, .. })));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::TriggerAudioCue { cue, volume, .. }
+                if *cue == hash_canonical_str("punch_hit") && (*volume - 0.75).abs() < 1e-5
+        )));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SwapVariation { slot: 11, drawable: 4, texture: 1, .. }
+        )));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetEuphoriaStiffness { actor, stiffness, .. }
+                if *actor == targ && (*stiffness - 0.45).abs() < 1e-5
+        )));
+        let expected_y = 0.50 - 0.02;
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetTwoBoneIkPin { target_world, weight, .. }
+                if *weight > 0.4 && (target_world[0] - 0.05).abs() < 1e-4 && (target_world[1] - expected_y).abs() < 1e-4
+        )));
+    }
+
+    #[test]
+    fn scenerunner_branches_on_window_input_and_meter_triggers() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.branch-4a"
+name = "Branch 4A"
+version = "0.1.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "branch"
+display_name = "Branch"
+entry_node = "open"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "open"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@b"
+  anim_clip = "open_a"
+  bone_mask = "full"
+  [[scenes.nodes.windows]]
+  kind = "parry"
+  role = "initiator"
+  start_sec = 0.1
+  end_sec = 1.0
+  input_action = "counter"
+[[scenes.nodes]]
+id = "countered"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@b"
+  anim_clip = "counter_a"
+  bone_mask = "full"
+[[scenes.nodes]]
+id = "exhausted"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "test@b"
+  anim_clip = "ex_a"
+  bone_mask = "full"
+[[scenes.edges]]
+from = "open"
+to = "countered"
+trigger = "on_window"
+[[scenes.edges]]
+from = "countered"
+to = "exhausted"
+trigger = "on_meter"
+conditions = [{ kind = "meter_gte", role = "initiator", meter = "stamina", value = 0.5 }]
+"#,
+        )
+        .unwrap();
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), EntityHandle::new(1, 1));
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.branch-4a:branch"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+
+        let world = WorldSnapshot {
+            delta_sec: 0.2,
+            ..Default::default()
+        };
+        // Tick 1 opens parry window [0.1, 1.0].
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        assert_eq!(runner.current_node_id(sid), Some("open"));
+        assert_eq!(runner.active_windows(sid).len(), 1);
+
+        // Submitting matching counter input triggers OnWindow -> countered!
+        assert!(runner.submit_input(sid, "initiator", "counter"));
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        // DummyCtx returns stamina = 0.8 >= 0.5, so countered -> OnMeter -> exhausted on subsequent tick.
+        assert!(matches!(
+            runner.current_node_id(sid),
+            Some("countered") | Some("exhausted")
+        ));
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        assert_eq!(runner.current_node_id(sid), Some("exhausted"));
+    }
+}

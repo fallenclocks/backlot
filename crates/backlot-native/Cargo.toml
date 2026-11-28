@@ -1,0 +1,13 @@
+[package]
+name = "backlot-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+backlot-bridge.workspace = true
+backlot-scan.workspace = true
+thiserror.workspace = true

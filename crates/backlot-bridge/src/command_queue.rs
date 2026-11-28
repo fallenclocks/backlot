@@ -1,0 +1,295 @@
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc,
+};
+
+use ringbuf::{
+    traits::{Consumer, Observer, Producer, Split},
+    HeapCons, HeapProd, HeapRb,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::types::{
+    AnimClipHash, AnimDictHash, EntityHandle, InternedId, LimbSlot, SceneInstanceId, TickId,
+};
+
+/// Separates guaranteed lifecycle commands from droppable per-frame procedural updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandChannel {
+    /// Lossless: streaming dict requests/releases, outfit restore, collision & AI locks.
+    Lifecycle,
+    /// Lossy under backpressure: Two-Bone IK pins, pelvis offsets, gaze, Euphoria stiffness.
+    PerFrame,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SceneCommand {
+    // --- Lifecycle / Streaming (Lossless) ---
+    RequestAnimDict {
+        dict: AnimDictHash,
+    },
+    ReleaseAnimDict {
+        dict: AnimDictHash,
+    },
+    SnapshotActorAppearance {
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+    },
+    RestoreActorAppearance {
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+    },
+    SetPairwiseNoCollision {
+        a: EntityHandle,
+        b: EntityHandle,
+        suppress: bool,
+    },
+    SetAmbientAiLock {
+        actor: EntityHandle,
+        locked: bool,
+    },
+    ReserveAnchor {
+        anchor_id: u64,
+        scene: Option<SceneInstanceId>,
+    },
+    /// Stage 1 native locomotion handoff (`TASK_NAV_TO_COORD` / `TASK_GO_TO_ENTITY` in RAGE 9).
+    NavigateToAnchor {
+        actor: EntityHandle,
+        target_world: [f32; 3],
+        heading_rad: f32,
+        stop_radius_m: f32,
+        speed_mps: f32,
+    },
+    /// Cancel any active Stage 1 locomotion task on arrival or scene abort.
+    CancelNavigation {
+        actor: EntityHandle,
+    },
+
+    // --- Playback & Procedural Layering ---
+    PlayLayeredClip {
+        actor: EntityHandle,
+        dict: AnimDictHash,
+        clip: AnimClipHash,
+        bone_mask: InternedId,
+        blend_in_sec: f32,
+        blend_out_sec: f32,
+        rate: f32,
+        phase: f32,
+        additive: bool,
+        locomotion_exit_hint: [f32; 3],
+    },
+    StopLayeredClip {
+        actor: EntityHandle,
+        bone_mask: InternedId,
+        blend_out_sec: f32,
+    },
+
+    // --- Per-Frame Procedural Overrides (Lossy) ---
+    SetTwoBoneIkPin {
+        actor: EntityHandle,
+        limb: LimbSlot,
+        target_world: [f32; 3],
+        pole_world: [f32; 3],
+        weight: f32,
+    },
+    SetPelvisOffset {
+        actor: EntityHandle,
+        delta_world: [f32; 3],
+        weight: f32,
+    },
+    SetEuphoriaStiffness {
+        actor: EntityHandle,
+        body_part_mask: u32,
+        stiffness: f32,
+        damping: f32,
+    },
+    SetGazeTarget {
+        actor: EntityHandle,
+        target_world: [f32; 3],
+        weight: f32,
+    },
+    /// Additive facial expression weight (0.0..=1.0) scaled dynamically by scene intensity.
+    SetFacialExpression {
+        actor: EntityHandle,
+        expression: InternedId,
+        weight: f32,
+    },
+    /// Smoothly adjust playback rate of an active layered clip without hard-cutting.
+    SetPlaybackRate {
+        actor: EntityHandle,
+        bone_mask: InternedId,
+        rate: f32,
+    },
+
+    // --- World / Native Integration ---
+    TriggerNativeWitnessAlert {
+        witness: EntityHandle,
+        subject: EntityHandle,
+        tag: InternedId,
+    },
+    TriggerAudioCue {
+        actor: EntityHandle,
+        cue: InternedId,
+        volume: f32,
+    },
+    SwapVariation {
+        actor: EntityHandle,
+        slot: u16,
+        drawable: i32,
+        texture: i32,
+    },
+}
+
+impl SceneCommand {
+    pub const fn channel(&self) -> CommandChannel {
+        match self {
+            Self::SetTwoBoneIkPin { .. }
+            | Self::SetPelvisOffset { .. }
+            | Self::SetEuphoriaStiffness { .. }
+            | Self::SetGazeTarget { .. }
+            | Self::SetFacialExpression { .. }
+            | Self::SetPlaybackRate { .. } => CommandChannel::PerFrame,
+            _ => CommandChannel::Lifecycle,
+        }
+    }
+}
+
+/// Command stamped with the simulation tick at which it was issued.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StampedCommand {
+    pub issued_tick: TickId,
+    pub command: SceneCommand,
+}
+
+#[derive(Debug, Error)]
+pub enum CommandQueueError {
+    #[error("lossless lifecycle command queue full (capacity {capacity})")]
+    LifecycleQueueFull { capacity: usize },
+}
+
+#[derive(Debug, Default)]
+pub struct QueueTelemetry {
+    pub dropped_per_frame: AtomicU64,
+    pub lifecycle_high_water: AtomicUsize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTelemetrySnapshot {
+    pub dropped_per_frame: u64,
+    pub lifecycle_high_water: usize,
+}
+
+pub struct CommandProducer {
+    lifecycle: HeapProd<StampedCommand>,
+    per_frame: HeapProd<StampedCommand>,
+    lifecycle_cap: usize,
+    telemetry: Arc<QueueTelemetry>,
+}
+
+impl std::fmt::Debug for CommandProducer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandProducer")
+            .field("lifecycle_cap", &self.lifecycle_cap)
+            .field("telemetry", &self.telemetry_snapshot())
+            .finish()
+    }
+}
+
+pub struct CommandConsumer {
+    lifecycle: HeapCons<StampedCommand>,
+    per_frame: HeapCons<StampedCommand>,
+    telemetry: Arc<QueueTelemetry>,
+}
+
+impl std::fmt::Debug for CommandConsumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandConsumer")
+            .field("telemetry", &self.telemetry_snapshot())
+            .finish()
+    }
+}
+
+/// Construct a dual-channel wait-free SPSC command queue pair.
+pub fn command_queue_pair(
+    lifecycle_capacity: usize,
+    per_frame_capacity: usize,
+) -> (CommandProducer, CommandConsumer) {
+    let (l_prod, l_cons) = HeapRb::<StampedCommand>::new(lifecycle_capacity).split();
+    let (p_prod, p_cons) = HeapRb::<StampedCommand>::new(per_frame_capacity).split();
+    let telemetry = Arc::new(QueueTelemetry::default());
+
+    (
+        CommandProducer {
+            lifecycle: l_prod,
+            per_frame: p_prod,
+            lifecycle_cap: lifecycle_capacity,
+            telemetry: Arc::clone(&telemetry),
+        },
+        CommandConsumer {
+            lifecycle: l_cons,
+            per_frame: p_cons,
+            telemetry,
+        },
+    )
+}
+
+impl CommandProducer {
+    /// Route a command into its appropriate channel (`Lifecycle` vs `PerFrame`).
+    /// `Lifecycle` commands return an explicit error on overflow; `PerFrame` commands
+    /// drop cleanly and increment telemetry so critical state restores are never crowded out.
+    pub fn push(&mut self, issued_tick: TickId, command: SceneCommand) -> Result<(), CommandQueueError> {
+        let channel = command.channel();
+        let stamped = StampedCommand {
+            issued_tick,
+            command,
+        };
+        match channel {
+            CommandChannel::Lifecycle => {
+                self.lifecycle
+                    .try_push(stamped)
+                    .map_err(|_| CommandQueueError::LifecycleQueueFull {
+                        capacity: self.lifecycle_cap,
+                    })?;
+                let occupied = self.lifecycle.occupied_len();
+                self.telemetry
+                    .lifecycle_high_water
+                    .fetch_max(occupied, Ordering::Relaxed);
+                Ok(())
+            }
+            CommandChannel::PerFrame => {
+                if self.per_frame.try_push(stamped).is_err() {
+                    self.telemetry
+                        .dropped_per_frame
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn telemetry_snapshot(&self) -> QueueTelemetrySnapshot {
+        QueueTelemetrySnapshot {
+            dropped_per_frame: self.telemetry.dropped_per_frame.load(Ordering::Relaxed),
+            lifecycle_high_water: self.telemetry.lifecycle_high_water.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl CommandConsumer {
+    /// Drain all pending commands into `out`, executing `Lifecycle` commands strictly
+    /// before `PerFrame` procedural overrides on the host simulation tick.
+    pub fn drain_into(&mut self, out: &mut Vec<StampedCommand>) -> usize {
+        let start_len = out.len();
+        out.extend(self.lifecycle.pop_iter());
+        out.extend(self.per_frame.pop_iter());
+        out.len() - start_len
+    }
+
+    pub fn telemetry_snapshot(&self) -> QueueTelemetrySnapshot {
+        QueueTelemetrySnapshot {
+            dropped_per_frame: self.telemetry.dropped_per_frame.load(Ordering::Relaxed),
+            lifecycle_high_water: self.telemetry.lifecycle_high_water.load(Ordering::Relaxed),
+        }
+    }
+}

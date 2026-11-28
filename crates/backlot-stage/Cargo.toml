@@ -1,0 +1,20 @@
+[package]
+name = "backlot-stage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+backlot-bridge.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+semver.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+backlot-bridge = { workspace = true, features = ["mock"] }

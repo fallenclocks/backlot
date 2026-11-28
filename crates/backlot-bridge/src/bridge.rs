@@ -1,0 +1,77 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    command_queue::StampedCommand,
+    types::{AnimDictHash, EntityHandle, SpatialClearance, SurfaceHit, TickId, WorldSnapshot},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeCapabilities {
+    pub supports_additive_bone_masks: bool,
+    pub supports_two_bone_ik: bool,
+    pub supports_continuous_euphoria: bool,
+    pub supports_scaleform_hud: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimDictStatus {
+    Unloaded,
+    Loading,
+    Loaded,
+    Missing,
+}
+
+/// Engine-agnostic contract implemented by `MockBridge` (headless CI/macOS)
+/// and `backlot-native` (Windows RAGE 8/9 script fiber).
+pub trait GameBridge: Send + 'static {
+    fn capabilities(&self) -> BridgeCapabilities;
+
+    /// Populate `out` in-place (reusing existing Vec capacities).
+    /// Must be called strictly on the host simulation tick.
+    fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot);
+
+    /// Drain and execute a batch of validated commands on the host simulation tick.
+    /// Returns the number of commands dropped due to stale/invalid entity handles.
+    fn execute_commands(&mut self, tick: TickId, cmds: &[StampedCommand]) -> u32;
+
+    /// Query streaming readiness for a requested animation dictionary.
+    fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
+
+    /// Synchronous ground/surface raycast for anchor resolution (main tick only).
+    fn raycast_surface(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore: &[EntityHandle],
+    ) -> Option<SurfaceHit>;
+
+    /// Synchronous ground-slope & bounding clearance probe before entering Stage 2.
+    fn check_spatial_clearance(
+        &self,
+        origin: [f32; 3],
+        _radius_m: f32,
+        max_slope_deg: f32,
+        ignore: &[EntityHandle],
+    ) -> SpatialClearance {
+        if let Some(hit) = self.raycast_surface(
+            [origin[0], origin[1], origin[2] + 1.0],
+            [0.0, 0.0, -1.0],
+            3.0,
+            ignore,
+        ) {
+            let slope_deg = hit.normal[2].clamp(-1.0, 1.0).acos().to_degrees();
+            SpatialClearance {
+                clear: slope_deg <= max_slope_deg,
+                ground_slope_deg: slope_deg,
+                obstruction_dist_m: None,
+            }
+        } else {
+            SpatialClearance {
+                clear: false,
+                ground_slope_deg: 90.0,
+                obstruction_dist_m: None,
+            }
+        }
+    }
+}

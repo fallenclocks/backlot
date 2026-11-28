@@ -1,0 +1,15 @@
+[package]
+name = "backlot-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+backlot-bridge.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+mlua.workspace = true
+libloading.workspace = true

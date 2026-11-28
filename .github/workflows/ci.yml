@@ -1,0 +1,79 @@
+name: Backlot CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Run strict clippy checks
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release backlot-asi (production cdylib without mock)
+        run: cargo build --release -p backlot-asi
+
+      - name: Setup MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and verify C++17 native plugin conformance (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o "${{ runner.temp }}/sample_cpp_plugin.dylib"
+          cargo run -p backlot-cli -- conformance "${{ runner.temp }}/sample_cpp_plugin.dylib" --format json
+
+      - name: Build and verify C++17 native plugin conformance (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          cl /nologo /LD /std:c++17 /Iinclude templates\sample-plugin-cpp\plugin.cpp /Fe:"${{ runner.temp }}\sample_cpp_plugin.dll"
+          cargo run -p backlot-cli -- conformance "${{ runner.temp }}\sample_cpp_plugin.dll" --format json
+
+      - name: Build and verify standalone Rust plugin conformance (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml
+          cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/libsample_plugin_rust.dylib --format json
+
+      - name: Build and verify standalone Rust plugin conformance (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml
+          cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/sample_plugin_rust.dll --format json
+
+      - name: Verify Lua 5.4 plugin conformance
+        run: cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
+
+      - name: Verify Blender exporter CLI -> backlot-cli lint (macOS)
+        if: runner.os == 'macOS'
+        run: python3 tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
+
+      - name: Verify Blender exporter CLI -> backlot-cli lint (Windows)
+        if: runner.os == 'Windows'
+        run: python tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint

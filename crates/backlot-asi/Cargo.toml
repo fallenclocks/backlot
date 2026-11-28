@@ -1,0 +1,24 @@
+[package]
+name = "backlot-asi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+backlot-bridge.workspace = true
+backlot-native.workspace = true
+backlot-stage.workspace = true
+backlot-cast.workspace = true
+backlot-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+backlot-bridge = { workspace = true, features = ["mock"] }

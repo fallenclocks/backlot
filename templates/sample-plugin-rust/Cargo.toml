@@ -1,0 +1,11 @@
+[package]
+name = "sample-plugin-rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+backlot-sdk = { path = "../../crates/backlot-sdk" }
+backlot-bridge = { path = "../../crates/backlot-bridge" }

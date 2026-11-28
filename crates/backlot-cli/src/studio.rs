@@ -1,0 +1,822 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+use backlot_bridge::{
+    hash_canonical_str, ActorStateFlags, GameBridge, MockBridge, SceneCommand, SkeletonMetrics,
+    StampedCommand, TransformPod, WitnessEvent, WorldSnapshot,
+};
+use backlot_cast::{ActorSim, CustomMeterState, SimProposal};
+use backlot_stage::{
+    compute_capture_radius_m, lint_manifest, manifest::ActionWindowKind,
+    parse_manifest_toml, sample_weight_curve, solve_pair_alignment_probe, AlignmentNudge,
+    AlignmentNudgeStore, AlignmentProbeReport, LintIssue, ManifestManager, NudgeKey, ScenePhase,
+    SceneRunner,
+};
+use serde::{Deserialize, Serialize};
+
+const STUDIO_HTML: &str = include_str!("studio_ui.html");
+
+#[derive(Debug, Deserialize)]
+pub struct IkRequest {
+    pub actor_a_cm: f32,
+    pub actor_b_cm: f32,
+    pub separation_m: f32,
+    pub max_knee_flex_deg: f32,
+    pub allow_pelvis_compensation: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IkResponse {
+    pub report: AlignmentProbeReport,
+    pub hash_a: String,
+    pub hash_b: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SimRequest {
+    #[serde(default = "default_scene_id")]
+    pub scene_id: String,
+    pub hot_reload: bool,
+    pub witness_alert: bool,
+    pub combat_interrupt: bool,
+    #[serde(default = "default_a_cm")]
+    pub actor_a_cm: f32,
+    #[serde(default = "default_b_cm")]
+    pub actor_b_cm: f32,
+    #[serde(default = "default_sep")]
+    pub separation_m: f32,
+    #[serde(default = "default_knee")]
+    pub max_knee_flex_deg: f32,
+    #[serde(default = "default_true")]
+    pub allow_pelvis_compensation: bool,
+    #[serde(default = "default_intensity")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub nudge_dy_mm: f32,
+    #[serde(default)]
+    pub nudge_dz_mm: f32,
+}
+
+fn default_scene_id() -> String {
+    "cqc_wall_pin".into()
+}
+fn default_a_cm() -> f32 {
+    196.0
+}
+fn default_b_cm() -> f32 {
+    152.0
+}
+fn default_sep() -> f32 {
+    0.55
+}
+fn default_knee() -> f32 {
+    48.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_intensity() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Serialize)]
+pub struct SimFrameView {
+    pub tick: u64,
+    pub sim_time_sec: f64,
+    pub active_node: String,
+    pub posture: String,
+    pub generation: u64,
+    pub loaded_dicts: usize,
+    pub witness_active: bool,
+    pub combat_aborted: bool,
+    pub hit_flash: bool,
+    pub outfit_swapped: bool,
+    pub ik_weight: f32,
+    pub ik_report: AlignmentProbeReport,
+    pub commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SimResponse {
+    pub scene_id: String,
+    pub capture_radius_m: f32,
+    pub capture_radius_auto: bool,
+    pub frames: Vec<SimFrameView>,
+    pub hash_a: String,
+    pub hash_b: String,
+    pub final_leaked_dicts: usize,
+    pub final_unclosed_outfits: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PackSceneEntry {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PackStatusResponse {
+    pub mtime_ms: u64,
+    pub ok: bool,
+    pub pack_id: String,
+    pub pack_version: String,
+    pub scenes: Vec<PackSceneEntry>,
+    pub parse_error: Option<String>,
+    pub issues: Vec<LintIssue>,
+}
+
+pub fn handle_pack_api(pack_path: &PathBuf) -> PackStatusResponse {
+    let mtime_ms = fs::metadata(pack_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let text = match fs::read_to_string(pack_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return PackStatusResponse {
+                mtime_ms,
+                ok: false,
+                pack_id: "<unreadable>".into(),
+                pack_version: "0.0.0".into(),
+                scenes: Vec::new(),
+                parse_error: Some(e.to_string()),
+                issues: Vec::new(),
+            };
+        }
+    };
+
+    match parse_manifest_toml(&text) {
+        Ok(m) => {
+            let issues = lint_manifest(&m);
+            let ok = issues
+                .iter()
+                .all(|i| i.severity != backlot_stage::LintSeverity::Error);
+            let scenes = m
+                .scenes
+                .iter()
+                .map(|s| PackSceneEntry {
+                    id: s.id.clone(),
+                    display_name: s.display_name.clone(),
+                })
+                .collect();
+            PackStatusResponse {
+                mtime_ms,
+                ok,
+                pack_id: m.pack.id,
+                pack_version: m.pack.version,
+                scenes,
+                parse_error: None,
+                issues,
+            }
+        }
+        Err(e) => PackStatusResponse {
+            mtime_ms,
+            ok: false,
+            pack_id: "<parse-error>".into(),
+            pack_version: "0.0.0".into(),
+            scenes: Vec::new(),
+            parse_error: Some(e.to_string()),
+            issues: Vec::new(),
+        },
+    }
+}
+
+fn metrics_from_height_cm(cm: f32) -> SkeletonMetrics {
+    let h_mm = (cm.clamp(80.0, 240.0) * 10.0) as u16;
+    let upper_leg = (h_mm as f32 * 0.268) as u16;
+    let lower_leg = (h_mm as f32 * 0.262) as u16;
+    // Slight 1% natural standing micro-flex keeps feet planted on ground without triggering 0.995 clamp.
+    let pelvis = ((upper_leg + lower_leg) as f32 * 0.99) as u16;
+    let shoulder = (h_mm as f32 * 0.822) as u16;
+    let arm_span = (h_mm as f32 * 1.005) as u16;
+    SkeletonMetrics::from_measurements_mm(pelvis, shoulder, arm_span, upper_leg, lower_leg, 25)
+}
+
+pub fn handle_ik_api(req: IkRequest) -> IkResponse {
+    let a = metrics_from_height_cm(req.actor_a_cm);
+    let b = metrics_from_height_cm(req.actor_b_cm);
+    let report = solve_pair_alignment_probe(
+        a,
+        b,
+        req.separation_m,
+        0.0,
+        req.allow_pelvis_compensation,
+        req.max_knee_flex_deg,
+        [0.0, 0.0, 0.0],
+    );
+    IkResponse {
+        report,
+        hash_a: format!("{:08x}", a.hash & 0xFFFF_FFFF),
+        hash_b: format!("{:08x}", b.hash & 0xFFFF_FFFF),
+    }
+}
+
+pub fn handle_sim_api(pack_path: &PathBuf, req: SimRequest) -> Result<SimResponse, String> {
+    let text = fs::read_to_string(pack_path).map_err(|e| e.to_string())?;
+    let manifest = parse_manifest_toml(&text).map_err(|e| e.to_string())?;
+
+    let Some(first_scene) = manifest.scenes.first() else {
+        return Err("pack defines no scenes".into());
+    };
+    let chosen_scene = manifest
+        .scenes
+        .iter()
+        .find(|s| s.id == req.scene_id)
+        .unwrap_or(first_scene);
+    let scene_id = chosen_scene.id.clone();
+    let witness_tag = chosen_scene
+        .visibility_tags
+        .first()
+        .map(String::as_str)
+        .unwrap_or("public_disturbance");
+
+    let skel_a = metrics_from_height_cm(req.actor_a_cm);
+    let skel_b = metrics_from_height_cm(req.actor_b_cm);
+    let capture_radius_m = compute_capture_radius_m(chosen_scene, skel_a);
+    let capture_radius_auto = chosen_scene.approach.capture_radius_m.is_none();
+
+    let mut bridge = MockBridge::default();
+    let initiator = bridge.spawn_actor(421, TransformPod::IDENTITY, skel_a, true);
+    let target = bridge.spawn_actor(
+        422,
+        TransformPod {
+            position: [0.0, req.separation_m, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        },
+        skel_b,
+        false,
+    );
+    let witness = bridge.spawn_actor(
+        423,
+        TransformPod {
+            position: [5.0, 5.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        },
+        SkeletonMetrics::preset_average(),
+        false,
+    );
+
+    let mut init_cmds = Vec::new();
+    let mut manager = ManifestManager::new(std::slice::from_ref(&manifest), &mut init_cmds);
+    let mut runner = SceneRunner::default();
+    let mut sim = ActorSim::new(64);
+    sim.set_custom_meter(
+        422,
+        "needs:composure",
+        CustomMeterState {
+            value: 0.9,
+            decay_per_sec: 0.05,
+            min: 0.0,
+            max: 1.0,
+        },
+    );
+
+    let scene_full_id = format!("{}:{}", manifest.pack.id, scene_id);
+    let scene_hash = hash_canonical_str(&scene_full_id);
+    let mut active_scene_id = None;
+    let mut snap = WorldSnapshot::with_capacity(8, 32, 4, 4);
+    let mut frames = Vec::with_capacity(180);
+    let mut current_gen = 1u64;
+    let mut witness_seen = false;
+    let mut combat_aborted = false;
+    let mut outfit_swapped = false;
+    let mut play_start_tick: Option<u64> = None;
+    let mut arrived_sep: Option<f32> = None;
+
+    let mut nudges = AlignmentNudgeStore::default();
+    nudges.set(
+        NudgeKey {
+            scene_hash,
+            skel_a: skel_a.hash,
+            skel_b: skel_b.hash,
+        },
+        AlignmentNudge {
+            dx_m: 0.0,
+            dy_m: req.nudge_dy_mm / 1000.0,
+            dz_m: req.nudge_dz_mm / 1000.0,
+            yaw_rad: 0.0,
+        },
+    );
+    let mut intensity_applied = false;
+
+    for tick in 1..=180u64 {
+        bridge.capture_snapshot(tick, &mut snap);
+        if req.witness_alert && tick == 60 {
+            snap.witnesses.push(WitnessEvent {
+                witness,
+                subject: initiator,
+                distance_m: 11.0,
+                line_of_sight: true,
+            });
+            witness_seen = true;
+        }
+        if req.combat_interrupt && tick == 120 {
+            if let Some(a) = snap.actors.iter_mut().find(|a| a.handle == target) {
+                a.flags.insert(ActorStateFlags::IN_COMBAT);
+            }
+        }
+
+        let mut tick_cmds = Vec::new();
+        if tick == 1 {
+            tick_cmds.append(&mut init_cmds);
+        }
+
+        if tick == 1 || tick.is_multiple_of(60) {
+            let active_actors = if active_scene_id.is_some() {
+                vec![initiator, target]
+            } else {
+                vec![]
+            };
+            let proposals = sim.tick_1hz(
+                &snap,
+                &active_actors,
+                Some(hash_canonical_str(witness_tag)),
+                &mut tick_cmds,
+            );
+            for p in proposals {
+                if let SimProposal::EmergencyAbortActor { .. } = p {
+                    if let Some(sid) = active_scene_id.take() {
+                        runner.abort_scene(&mut manager, sid, &mut tick_cmds);
+                        combat_aborted = true;
+                        outfit_swapped = false;
+                    }
+                }
+            }
+        }
+
+        if tick == 5 {
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), initiator);
+            roles.insert("target".into(), target);
+            active_scene_id = runner.start_scene(&mut manager, scene_hash, roles, None, &mut tick_cmds);
+        }
+
+        if req.hot_reload && tick == 45 {
+            current_gen = manager.swap_packs(std::slice::from_ref(&manifest), &mut tick_cmds);
+        }
+
+        runner.tick_with_nudges(&mut manager, &snap, &sim, Some(&nudges), &mut tick_cmds);
+        if let Some(sid) = active_scene_id {
+            if runner.scene_phase(sid).is_none() {
+                active_scene_id = None;
+                outfit_swapped = false;
+            } else if !intensity_applied
+                && matches!(runner.scene_phase(sid), Some(ScenePhase::Playing))
+            {
+                runner.set_scene_intensity(sid, req.intensity, &mut tick_cmds);
+                intensity_applied = true;
+            }
+        }
+
+        if tick == 178 {
+            if let Some(sid) = active_scene_id.take() {
+                runner.abort_scene(&mut manager, sid, &mut tick_cmds);
+                outfit_swapped = false;
+            }
+            current_gen = manager.swap_packs(&[], &mut tick_cmds);
+        }
+
+        for cmd in &tick_cmds {
+            match cmd {
+                SceneCommand::SwapVariation { .. } => outfit_swapped = true,
+                SceneCommand::RestoreActorAppearance { .. } => outfit_swapped = false,
+                _ => {}
+            }
+        }
+
+        let cmd_strings: Vec<String> = tick_cmds.iter().map(|c| format!("{c:?}")).collect();
+        let stamped: Vec<StampedCommand> = tick_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: tick,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(tick, &stamped);
+
+        let init_y = snap
+            .actors
+            .iter()
+            .find(|a| a.handle == initiator)
+            .map(|a| a.root.position[1])
+            .unwrap_or(0.0);
+        let targ_y = snap
+            .actors
+            .iter()
+            .find(|a| a.handle == target)
+            .map(|a| a.root.position[1])
+            .unwrap_or(req.separation_m);
+        let live_sep = (targ_y - init_y).max(0.24);
+
+        let is_approaching = active_scene_id
+            .and_then(|sid| runner.scene_phase(sid))
+            .is_some_and(|p| matches!(p, ScenePhase::Approaching { .. }));
+
+        if active_scene_id.is_some() && !is_approaching {
+            play_start_tick.get_or_insert(tick);
+            arrived_sep.get_or_insert(live_sep);
+        }
+        let play_tick = play_start_tick.map_or(0, |s| tick.saturating_sub(s));
+        let base_sep = arrived_sep.unwrap_or(live_sep);
+
+        let active_node = match active_scene_id {
+            None => {
+                if combat_aborted {
+                    "aborted (combat)".to_string()
+                } else {
+                    "idle / restored".to_string()
+                }
+            }
+            Some(_) if is_approaching => "stage1: walk_approach".to_string(),
+            Some(sid) => runner
+                .current_node_id(sid)
+                .unwrap_or("idle / restored")
+                .to_string(),
+        };
+        let node_t = active_scene_id
+            .and_then(|sid| runner.node_elapsed_sec(sid))
+            .unwrap_or(0.0);
+        let current_spec_node = chosen_scene.nodes.iter().find(|n| n.id == active_node);
+
+        let posture = current_spec_node
+            .map(|n| match (n.posture_in, n.posture_out) {
+                (Some(a), Some(b)) if a != b => format!("{a:?} -> {b:?}").to_lowercase(),
+                (Some(a), _) => format!("{a:?}").to_lowercase(),
+                _ => "standing".to_string(),
+            })
+            .unwrap_or_else(|| {
+                if active_node.starts_with("stage1") {
+                    "locomotion".to_string()
+                } else {
+                    "standing".to_string()
+                }
+            });
+
+        // Drive live procedural motion & IK weight curve scaled by scene intensity (0.7x..=1.5x).
+        let rate_scale = 0.70 + 0.80 * req.intensity.clamp(0.0, 1.0);
+        let t_sec = (snap.sim_time_sec as f32) * rate_scale;
+        let mut hit_flash = active_scene_id.is_some_and(|sid| {
+            runner
+                .active_windows(sid)
+                .iter()
+                .any(|w| w.kind == ActionWindowKind::Hit)
+        });
+        let (frame_sep, ik_weight, target_offset, comp_enabled) = match active_node.as_str() {
+            "stage1: walk_approach" => (live_sep, 0.0, [0.0, -0.32, -0.40], false),
+            // --- Wall Pin ---
+            "approach_grab" => {
+                let p = (play_tick as f32 / 35.0).clamp(0.0, 1.0);
+                let ease = p * p * (3.0 - 2.0 * p);
+                let hand_z_off = -0.35 * (1.0 - ease);
+                let hand_y_off = -0.22 * (1.0 - ease);
+                (base_sep, ease, [0.0, hand_y_off, hand_z_off], req.allow_pelvis_compensation && ease > 0.15)
+            }
+            "pin_hold" => {
+                let osc_y = 0.025 * (t_sec * 4.2).sin();
+                let osc_z = 0.020 * (t_sec * 3.1).cos();
+                (base_sep + osc_y, 1.0, [0.0, 0.0, osc_z], req.allow_pelvis_compensation)
+            }
+            // --- 3-Hit Punch Combo ---
+            "jab_lead" => {
+                let phase = (play_tick as f32 / 48.0).clamp(0.0, 1.0);
+                let strike = (phase * std::f32::consts::PI).sin().powf(2.0);
+                hit_flash = hit_flash || (20..=28).contains(&play_tick);
+                let recoil = if (23..=37).contains(&play_tick) { 0.08 * ((37 - play_tick) as f32 / 14.0) } else { 0.0 };
+                let hand_y = -0.35 * (1.0 - strike);
+                let hand_z = -0.10 * (1.0 - strike) + 0.18 * strike;
+                (base_sep + 0.06 + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation)
+            }
+            "cross_body" => {
+                let phase = ((play_tick.saturating_sub(48)) as f32 / 54.0).clamp(0.0, 1.0);
+                let strike = (phase * std::f32::consts::PI).sin().powf(2.0);
+                hit_flash = hit_flash || (70..=79).contains(&play_tick);
+                let recoil = if (73..=91).contains(&play_tick) { 0.14 * ((91 - play_tick) as f32 / 18.0) } else { 0.0 };
+                let hand_y = -0.40 * (1.0 - strike);
+                let hand_z = -0.18 * (1.0 - strike) - 0.06 * strike;
+                (base_sep + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation)
+            }
+            "uppercut_finish" => {
+                let phase = ((play_tick.saturating_sub(102)) as f32 / 66.0).clamp(0.0, 1.0);
+                let strike = (phase * std::f32::consts::PI).sin().powf(1.6);
+                hit_flash = hit_flash || (125..=137).contains(&play_tick);
+                let recoil = if (129..=160).contains(&play_tick) { 0.22 * ((160 - play_tick) as f32 / 31.0) } else { 0.0 };
+                let hand_y = -0.30 * (1.0 - strike);
+                let hand_z = -0.42 * (1.0 - strike) + 0.22 * strike;
+                (base_sep - 0.04 + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation)
+            }
+            _ => {
+                if let Some(node) = current_spec_node {
+                    let w = node
+                        .ik_pins
+                        .first()
+                        .map_or(0.0, |p| sample_weight_curve(&p.weight_curve, node_t));
+                    let off = node
+                        .ik_pins
+                        .first()
+                        .map_or([0.0, -0.04, -0.25], |p| p.offset_local);
+                    (base_sep.max(0.30), w, off, req.allow_pelvis_compensation && w > 0.1)
+                } else {
+                    let idle_bob = 0.01 * (t_sec * 2.0).sin();
+                    (live_sep, 0.0, [0.0, -0.32, -0.40 + idle_bob], false)
+                }
+            }
+        };
+
+        let mut ik_report = solve_pair_alignment_probe(
+            skel_a,
+            skel_b,
+            frame_sep,
+            0.0,
+            comp_enabled,
+            req.max_knee_flex_deg,
+            target_offset,
+        );
+
+        // Stage 1: animate a natural walking stride for Actor A while MockBridge advances init_y.
+        if active_node == "stage1: walk_approach" {
+            let stride = init_y * 6.0;
+            let a_leg_l = skel_a.lower_leg_mm as f32 / 1000.0;
+            let a_stand_p = skel_a.pelvis_height_mm as f32 / 1000.0;
+            let a_stand_s = skel_a.shoulder_height_mm as f32 / 1000.0;
+            let a_arm_u = (skel_a.arm_span_mm as f32 / 1000.0) * 0.185;
+            let a_arm_l = (skel_a.arm_span_mm as f32 / 1000.0) * 0.175;
+
+            let foot_swing = stride.cos() * 0.22;
+            let foot_lift = stride.sin().max(0.0) * 0.13;
+            let knee_y = foot_swing * 0.55 + 0.07;
+            let knee_z = (a_leg_l + foot_lift * 0.65).min(a_stand_p - 0.15);
+            let pelvis_bob = (stride * 2.0).sin().abs() * 0.025;
+            let pelvis_z = a_stand_p + pelvis_bob;
+            let shoulder_z = a_stand_s + pelvis_bob;
+            let arm_swing = -stride.cos() * 0.22;
+            let elbow_y = arm_swing * 0.55;
+            let elbow_z = shoulder_z - a_arm_u * 0.92;
+            let hand_y = arm_swing + 0.06;
+            let hand_z = elbow_z - a_arm_l * 0.88;
+
+            ik_report.pelvis_drop_mm = 0.0;
+            ik_report.knee_flex_deg = 18.0 + stride.sin().max(0.0) * 28.0;
+            ik_report.foot_penetration_mm = 0.0;
+            ik_report.hand_error_mm = 0.0;
+            ik_report.hyperextension_clamped = false;
+            ik_report.pole_flip_detected = false;
+            ik_report.actor_a_joints_2d = vec![
+                ("foot".into(), [foot_swing, 0.025 + foot_lift]),
+                ("knee".into(), [knee_y, knee_z]),
+                ("pelvis".into(), [0.0, pelvis_z]),
+                ("shoulder".into(), [0.03, shoulder_z]),
+                ("head".into(), [0.05, shoulder_z + 0.24]),
+                ("elbow".into(), [elbow_y, elbow_z]),
+                ("hand".into(), [hand_y, hand_z]),
+            ];
+        }
+
+        // Apply live per-pair alignment nudge (dY, dZ) to Actor A during Stage 2.
+        let nudge_dy = (req.nudge_dy_mm / 1000.0).clamp(-0.35, 0.35);
+        let nudge_dz = (req.nudge_dz_mm / 1000.0).clamp(-0.35, 0.35);
+        if active_scene_id.is_some() && !is_approaching && (nudge_dy.abs() > 1e-4 || nudge_dz.abs() > 1e-4) {
+            for (_, pt) in &mut ik_report.actor_a_joints_2d {
+                pt[0] += nudge_dy;
+                pt[1] = (pt[1] + nudge_dz).max(0.0);
+            }
+        }
+
+        // Place both rigs in world Y coordinates so Stage 1 walking hands off seamlessly into Stage 2.
+        if init_y.abs() > 1e-4 {
+            for (_, pt) in &mut ik_report.actor_a_joints_2d {
+                pt[0] += init_y;
+            }
+            for (_, pt) in &mut ik_report.actor_b_joints_2d {
+                pt[0] += init_y;
+            }
+        }
+
+        frames.push(SimFrameView {
+            tick,
+            sim_time_sec: snap.sim_time_sec,
+            active_node,
+            posture,
+            generation: current_gen,
+            loaded_dicts: bridge.loaded_dict_count(),
+            witness_active: witness_seen && active_scene_id.is_some(),
+            combat_aborted,
+            hit_flash,
+            outfit_swapped,
+            ik_weight,
+            ik_report,
+            commands: cmd_strings,
+        });
+    }
+
+    Ok(SimResponse {
+        scene_id,
+        capture_radius_m,
+        capture_radius_auto,
+        frames,
+        hash_a: format!("{:08x}", skel_a.hash & 0xFFFF_FFFF),
+        hash_b: format!("{:08x}", skel_b.hash & 0xFFFF_FFFF),
+        final_leaked_dicts: bridge.loaded_dict_count(),
+        final_unclosed_outfits: bridge.unclosed_appearance_snapshots(),
+    })
+}
+
+fn write_http(mut stream: TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn handle_connection(stream: TcpStream, pack_path: &PathBuf) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let method = parts.first().copied().unwrap_or("");
+    let raw_target = parts.get(1).copied().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+    let mut content_length = 0usize;
+    let mut header_lines = 0usize;
+    loop {
+        header_lines += 1;
+        if header_lines > 64 {
+            write_http(stream, "431 Request Header Fields Too Large", "text/plain", b"too many headers");
+            return;
+        }
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = match v.trim().parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        write_http(stream, "400 Bad Request", "text/plain", b"invalid Content-Length");
+                        return;
+                    }
+                };
+            }
+        }
+    }
+
+    if content_length > 1024 * 1024 {
+        write_http(stream, "413 Payload Too Large", "text/plain", b"payload too large");
+        return;
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        write_http(stream, "400 Bad Request", "text/plain", b"truncated body");
+        return;
+    }
+
+    match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_http(stream, "200 OK", "text/html; charset=utf-8", STUDIO_HTML.as_bytes());
+        }
+        ("GET", "/api/pack") => {
+            let resp = handle_pack_api(pack_path);
+            let json = serde_json::to_vec(&resp).unwrap_or_default();
+            write_http(stream, "200 OK", "application/json", &json);
+        }
+        ("POST", "/api/ik") => match serde_json::from_slice::<IkRequest>(&body) {
+            Ok(req) => {
+                let json = serde_json::to_vec(&handle_ik_api(req)).unwrap_or_default();
+                write_http(stream, "200 OK", "application/json", &json);
+            }
+            Err(e) => {
+                write_http(stream, "400 Bad Request", "text/plain", e.to_string().as_bytes());
+            }
+        },
+        ("POST", "/api/sim") => match serde_json::from_slice::<SimRequest>(&body) {
+            Ok(req) => match handle_sim_api(pack_path, req) {
+                Ok(resp) => {
+                    let json = serde_json::to_vec(&resp).unwrap_or_default();
+                    write_http(stream, "200 OK", "application/json", &json);
+                }
+                Err(e) => write_http(stream, "500 Internal Server Error", "text/plain", e.as_bytes()),
+            },
+            Err(e) => {
+                write_http(stream, "400 Bad Request", "text/plain", e.to_string().as_bytes());
+            }
+        },
+        _ => write_http(stream, "404 Not Found", "text/plain", b"not found"),
+    }
+}
+
+pub fn cmd_studio(args: &[String]) -> ExitCode {
+    let mut port: u16 = 7878;
+    let mut pack = PathBuf::from("templates/sample-anim-pack/manifest.toml");
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == "--port" {
+            port = args[i + 1].parse().unwrap_or(7878);
+            i += 2;
+        } else if args[i] == "--pack" {
+            pack = PathBuf::from(&args[i + 1]);
+            if pack.is_dir() {
+                pack.push("manifest.toml");
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let addr = format!("127.0.0.1:{port}");
+    let listener = match TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[backlot-cli studio] failed to bind {addr}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("[backlot-cli studio] Backlot Live Studio running at http://{addr}");
+    println!("  Pack: {}", pack.display());
+    println!("  Press Ctrl+C to stop.");
+
+    for stream in listener.incoming().flatten() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_connection(stream, &pack);
+        }));
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_ik_and_sample_scenes_return_valid_invariants() {
+        let pack = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../templates/sample-anim-pack/manifest.toml");
+
+        for scene_id in [
+            "cqc_wall_pin",
+            "cqc_punch_combo",
+        ] {
+            let sim = handle_sim_api(
+                &pack,
+                SimRequest {
+                    scene_id: scene_id.into(),
+                    hot_reload: true,
+                    witness_alert: true,
+                    combat_interrupt: true,
+                    actor_a_cm: 196.0,
+                    actor_b_cm: 152.0,
+                    separation_m: 0.55,
+                    max_knee_flex_deg: 48.0,
+                    allow_pelvis_compensation: true,
+                    intensity: 0.5,
+                    nudge_dy_mm: 0.0,
+                    nudge_dz_mm: 0.0,
+                },
+            )
+            .unwrap();
+            assert_eq!(sim.frames.len(), 180);
+            assert_eq!(sim.final_leaked_dicts, 0, "dict leak in {scene_id}");
+            assert_eq!(sim.final_unclosed_outfits, 0, "outfit leak in {scene_id}");
+            // Standing foot on tick 1 must rest at heel height (~25mm), never float at 90mm.
+            let foot_z = sim.frames[0].ik_report.actor_a_joints_2d[0].1[1];
+            assert!(foot_z <= 0.035, "standing foot floated at {foot_z}m in {scene_id}");
+            assert!(
+                sim.frames.iter().all(|f| !f.ik_report.pole_flip_detected),
+                "pole flip detected in {scene_id}"
+            );
+        }
+
+        // Extreme stress test: 7'0" (213 cm) reaching 3'0" (91 cm) stays clamped & stable.
+        let extreme = handle_ik_api(IkRequest {
+            actor_a_cm: 213.0,
+            actor_b_cm: 91.0,
+            separation_m: 0.55,
+            max_knee_flex_deg: 65.0,
+            allow_pelvis_compensation: true,
+        });
+        assert!(extreme.report.foot_penetration_mm < 1.0);
+        assert!(extreme.report.knee_flex_deg <= 65.5);
+        assert!(!extreme.report.pole_flip_detected);
+    }
+}

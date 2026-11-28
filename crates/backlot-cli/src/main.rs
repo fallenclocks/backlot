@@ -1,0 +1,801 @@
+mod conformance;
+mod diagnostics;
+mod studio;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufReader, BufWriter},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use backlot_cast::{
+    load_sidecar, save_sidecar_atomic, ActorSim, CustomMeterState, SimProposal,
+};
+use diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
+use backlot_bridge::{
+    diff_traces, hash_canonical_str, GameBridge, MockBridge, SceneCommand, SkeletonMetrics,
+    StampedCommand, TraceRecorder, TransformPod, WorldSnapshot,
+};
+use backlot_stage::{
+    lint_manifest, parse_manifest_toml, solve_pair_alignment_probe, AlignmentProbeReport,
+    LintSeverity, ManifestManager, SceneRunner,
+};
+
+fn parse_format(args: &[String]) -> OutputFormat {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--format" && i + 1 < args.len() && args[i + 1] == "json" {
+            return OutputFormat::Json;
+        }
+        i += 1;
+    }
+    OutputFormat::Human
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return Some(args[i + 1].as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("lint");
+    let target = args
+        .iter()
+        .find(|a| !a.starts_with("--") && a.as_str() != "json" && a.as_str() != "human");
+
+    let Some(target) = target else {
+        report.push(Diagnostic {
+            code: "E0002".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli lint <manifest.toml | pack_dir> [--format human|json]".into(),
+            hint: Some("Try `backlot-cli lint templates/sample-anim-pack`.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+
+    let mut path = PathBuf::from(target);
+    if path.is_dir() {
+        path.push("manifest.toml");
+    }
+    let path_str = path.display().to_string();
+
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0003".into(),
+                severity: Severity::Error,
+                path: Some(path_str),
+                field: None,
+                message: format!("failed to read manifest: {e}"),
+                hint: Some("Pass a path to `manifest.toml` or a pack directory containing one.".into()),
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let manifest = match parse_manifest_toml(&content) {
+        Ok(m) => m,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0200".into(),
+                severity: Severity::Error,
+                path: Some(path_str),
+                field: None,
+                message: e.to_string(),
+                hint: Some("Check TOML syntax and ensure all keys match `schemas/manifest.schema.json`.".into()),
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let issues = lint_manifest(&manifest);
+    if issues.is_empty() {
+        report.push(Diagnostic {
+            code: "I0200".into(),
+            severity: Severity::Info,
+            path: Some(path_str),
+            field: None,
+            message: format!(
+                "pack `{}@{}` passed linting ({} scene(s), {} bone mask(s))",
+                manifest.pack.id,
+                manifest.pack.version,
+                manifest.scenes.len(),
+                manifest.bone_masks.len()
+            ),
+            hint: None,
+        });
+    } else {
+        for issue in issues {
+            report.push(Diagnostic {
+                code: issue.code.into(),
+                severity: match issue.severity {
+                    LintSeverity::Error => Severity::Error,
+                    LintSeverity::Warning => Severity::Warning,
+                },
+                path: Some(path_str.clone()),
+                field: Some(issue.field),
+                message: issue.message,
+                hint: issue.hint,
+            });
+        }
+    }
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn render_ik_svg(probe: &AlignmentProbeReport) -> String {
+    let to_px = |p: [f32; 2]| -> (f32, f32) { (120.0 + p[0] * 240.0, 520.0 - p[1] * 240.0) };
+    let draw_actor = |joints: &[(String, [f32; 2])], color: &str| -> String {
+        let mut s = String::new();
+        let mut push_chain = |indices: &[usize]| {
+            let pts: Vec<String> = indices
+                .iter()
+                .filter_map(|&idx| joints.get(idx))
+                .map(|(_, p)| {
+                    let (x, y) = to_px(*p);
+                    format!("{x:.1},{y:.1}")
+                })
+                .collect();
+            if pts.len() >= 2 {
+                s.push_str(&format!(
+                    "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"4\" points=\"{}\" />\n",
+                    pts.join(" ")
+                ));
+            }
+        };
+        if joints.len() >= 7 {
+            // Actor A: foot -> knee -> pelvis -> shoulder -> head, plus shoulder -> elbow -> hand.
+            push_chain(&[0, 1, 2, 3, 4]);
+            push_chain(&[3, 5, 6]);
+        } else {
+            let all: Vec<usize> = (0..joints.len()).collect();
+            push_chain(&all);
+        }
+        for (name, p) in joints {
+            let (x, y) = to_px(*p);
+            s.push_str(&format!(
+                "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"5\" fill=\"{color}\" /><text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#222\">{name}</text>\n",
+                x + 7.0,
+                y - 4.0
+            ));
+        }
+        s
+    };
+
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"560\" viewBox=\"0 0 480 560\" style=\"background:#fafafa;font-family:monospace\">\n\
+         <line x1=\"20\" y1=\"520\" x2=\"460\" y2=\"520\" stroke=\"#888\" stroke-dasharray=\"4,4\" />\n\
+         <text x=\"20\" y=\"24\" font-size=\"13\" fill=\"#111\">IK Probe: pelvis_drop={:.1}mm knee={:.1}deg hand_err={:.2}mm</text>\n\
+         {}{}</svg>\n",
+        probe.pelvis_drop_mm,
+        probe.knee_flex_deg,
+        probe.hand_error_mm,
+        draw_actor(&probe.actor_a_joints_2d, "#1d4ed8"),
+        draw_actor(&probe.actor_b_joints_2d, "#b91c1c"),
+    )
+}
+
+fn cmd_ik_probe(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("ik-probe");
+    let preset = flag_value(args, "--preset").unwrap_or("6ft5-to-5ft0");
+    let sep: f32 = flag_value(args, "--sep")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.55);
+    let svg_path = flag_value(args, "--svg");
+
+    let (actor_a, actor_b) = match preset {
+        "6ft5-to-5ft0" => (SkeletonMetrics::preset_6ft5(), SkeletonMetrics::preset_5ft0()),
+        "5ft0-to-6ft5" => (SkeletonMetrics::preset_5ft0(), SkeletonMetrics::preset_6ft5()),
+        "avg-to-avg" => (SkeletonMetrics::preset_average(), SkeletonMetrics::preset_average()),
+        other => {
+            report.push(Diagnostic {
+                code: "E0301".into(),
+                severity: Severity::Error,
+                path: None,
+                field: Some("--preset".into()),
+                message: format!("unknown preset `{other}`"),
+                hint: Some("Use `6ft5-to-5ft0`, `5ft0-to-6ft5`, or `avg-to-avg`.".into()),
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let probe = solve_pair_alignment_probe(actor_a, actor_b, sep, 0.0, true, 48.0, [0.0, 0.0, 0.0]);
+
+    if probe.pole_flip_detected {
+        report.push(Diagnostic {
+            code: "E0302".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some("pole_hint".into()),
+            message: "pole-vector flip detected during IK solve".into(),
+            hint: Some("Adjust bone-local pole_hint_bone offset away from limb axis.".into()),
+        });
+    }
+    if probe.foot_penetration_mm > 1.0 {
+        report.push(Diagnostic {
+            code: "E0303".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some("foot_penetration_mm".into()),
+            message: format!(
+                "foot ground penetration {:.2} mm exceeds 1.0 mm tolerance",
+                probe.foot_penetration_mm
+            ),
+            hint: None,
+        });
+    }
+
+    if let Some(svg_out) = svg_path {
+        let svg = render_ik_svg(&probe);
+        match fs::write(svg_out, svg) {
+            Ok(()) => report.push(Diagnostic {
+                code: "I0301".into(),
+                severity: Severity::Info,
+                path: Some(svg_out.into()),
+                field: None,
+                message: "exported 2D sagittal IK stick-figure SVG".into(),
+                hint: None,
+            }),
+            Err(e) => report.push(Diagnostic {
+                code: "E0004".into(),
+                severity: Severity::Error,
+                path: Some(svg_out.into()),
+                field: None,
+                message: format!("failed to write SVG: {e}"),
+                hint: None,
+            }),
+        }
+    }
+
+    report.push(Diagnostic {
+        code: "I0300".into(),
+        severity: Severity::Info,
+        path: None,
+        field: Some(preset.into()),
+        message: format!(
+            "pelvis_drop={:.1}mm knee_flex={:.1}deg foot_pen={:.2}mm hand_err={:.2}mm clamped={} pole_flip={}",
+            probe.pelvis_drop_mm,
+            probe.knee_flex_deg,
+            probe.foot_penetration_mm,
+            probe.hand_error_mm,
+            probe.hyperextension_clamped,
+            probe.pole_flip_detected
+        ),
+        hint: None,
+    });
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("sim");
+    let seed: u64 = flag_value(args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(42);
+    let ticks: u64 = flag_value(args, "--ticks")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(180);
+    let pack_arg = flag_value(args, "--pack").unwrap_or("templates/sample-anim-pack/manifest.toml");
+    let out_trace = flag_value(args, "--out-trace");
+    let out_save = flag_value(args, "--out-save");
+
+    let mut pack_path = PathBuf::from(pack_arg);
+    if pack_path.is_dir() {
+        pack_path.push("manifest.toml");
+    }
+
+    let manifest = match fs::read_to_string(&pack_path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| parse_manifest_toml(&s).map_err(|e| e.to_string()))
+    {
+        Ok(m) => m,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0401".into(),
+                severity: Severity::Error,
+                path: Some(pack_path.display().to_string()),
+                field: None,
+                message: format!("failed to load pack for simulation: {e}"),
+                hint: Some("Pass `--pack templates/sample-anim-pack/manifest.toml`.".into()),
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut bridge = MockBridge::default();
+    bridge.enable_trace_recording();
+
+    let initiator = bridge.spawn_actor(
+        seed.wrapping_mul(10) + 1,
+        TransformPod::IDENTITY,
+        SkeletonMetrics::preset_6ft5(),
+        true,
+    );
+    let target = bridge.spawn_actor(
+        seed.wrapping_mul(10) + 2,
+        TransformPod {
+            position: [0.0, 0.55, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        },
+        SkeletonMetrics::preset_5ft0(),
+        false,
+    );
+
+    let mut init_cmds = Vec::new();
+    let mut manager = ManifestManager::new(std::slice::from_ref(&manifest), &mut init_cmds);
+    let mut runner = SceneRunner::default();
+    let mut sim = ActorSim::new(64);
+    sim.set_custom_meter(
+        seed.wrapping_mul(10) + 2,
+        "needs:composure",
+        CustomMeterState {
+            value: 0.9,
+            decay_per_sec: 0.05,
+            min: 0.0,
+            max: 1.0,
+        },
+    );
+
+    let Some(first_scene) = manifest.scenes.first() else {
+        report.push(Diagnostic {
+            code: "E0203".into(),
+            severity: Severity::Error,
+            path: Some(pack_path.display().to_string()),
+            field: Some("scenes".into()),
+            message: "pack defines no scenes".into(),
+            hint: Some("Add at least one `[[scenes]]` entry.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+    let scene_full_id = format!("{}:{}", manifest.pack.id, first_scene.id);
+    let scene_hash = hash_canonical_str(&scene_full_id);
+    let mut active_scene_id = None;
+    let mut snap = WorldSnapshot::with_capacity(8, 32, 4, 4);
+    let mut abort_count = 0u32;
+
+    for tick in 1..=ticks {
+        bridge.capture_snapshot(tick, &mut snap);
+        let mut tick_cmds = Vec::new();
+        if tick == 1 {
+            tick_cmds.append(&mut init_cmds);
+        }
+
+        // Run 1Hz ActorSim every 60 ticks (and tick 1 to seed handle->seed table).
+        if tick == 1 || tick % 60 == 0 {
+            let active_actors = if active_scene_id.is_some() {
+                vec![initiator, target]
+            } else {
+                vec![]
+            };
+            let proposals = sim.tick_1hz(
+                &snap,
+                &active_actors,
+                Some(hash_canonical_str("combat_assault")),
+                &mut tick_cmds,
+            );
+            for p in proposals {
+                if let SimProposal::EmergencyAbortActor { .. } = p {
+                    if let Some(sid) = active_scene_id.take() {
+                        runner.abort_scene(&mut manager, sid, &mut tick_cmds);
+                        abort_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Start sample scene on tick 5.
+        if tick == 5 {
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), initiator);
+            roles.insert("target".into(), target);
+            active_scene_id = runner.start_scene(&mut manager, scene_hash, roles, None, &mut tick_cmds);
+        }
+
+        // Simulate live hot-reload swap mid-scene at tick 45.
+        if tick == 45 {
+            manager.swap_packs(std::slice::from_ref(&manifest), &mut tick_cmds);
+        }
+
+        // Advance active scene runner synchronously on main tick.
+        runner.tick(&mut manager, &snap, &sim, &mut tick_cmds);
+
+        // Cleanly abort looping pin_hold near end of simulation to verify state restoration.
+        if tick == ticks.saturating_sub(2) {
+            if let Some(sid) = active_scene_id.take() {
+                runner.abort_scene(&mut manager, sid, &mut tick_cmds);
+                sim.record_outcome(target, initiator, 0.25, -0.20, 0.35);
+            }
+            manager.swap_packs(&[], &mut tick_cmds);
+        }
+
+        let stamped: Vec<StampedCommand> = tick_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: tick,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(tick, &stamped);
+    }
+
+    if let Some(trace_path) = out_trace {
+        match File::create(trace_path)
+            .and_then(|f| bridge.trace_recorder().unwrap().write_jsonl(BufWriter::new(f)))
+        {
+            Ok(()) => report.push(Diagnostic {
+                code: "I0401".into(),
+                severity: Severity::Info,
+                path: Some(trace_path.into()),
+                field: None,
+                message: format!("wrote {} deterministic simulation frames (seed={seed})", ticks),
+                hint: None,
+            }),
+            Err(e) => report.push(Diagnostic {
+                code: "E0004".into(),
+                severity: Severity::Error,
+                path: Some(trace_path.into()),
+                field: None,
+                message: format!("failed to write trace: {e}"),
+                hint: None,
+            }),
+        }
+    }
+
+    if let Some(save_path) = out_save {
+        match save_sidecar_atomic(Path::new(save_path), seed, snap.sim_time_sec, &sim.registry) {
+            Ok(env) => report.push(Diagnostic {
+                code: "I0402".into(),
+                severity: Severity::Info,
+                path: Some(save_path.into()),
+                field: None,
+                message: format!(
+                    "saved atomic sidecar ({} profile(s), checksum=0x{:08x})",
+                    env.payload.profiles.len(),
+                    env.checksum
+                ),
+                hint: None,
+            }),
+            Err(e) => report.push(Diagnostic {
+                code: "E0402".into(),
+                severity: Severity::Error,
+                path: Some(save_path.into()),
+                field: None,
+                message: format!("failed to save sidecar: {e}"),
+                hint: None,
+            }),
+        }
+    }
+
+    if bridge.loaded_dict_count() != 0 || bridge.unclosed_appearance_snapshots() != 0 {
+        report.push(Diagnostic {
+            code: "E0403".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: format!(
+                "resource leak detected: loaded_dicts={}, unclosed_outfits={}",
+                bridge.loaded_dict_count(),
+                bridge.unclosed_appearance_snapshots()
+            ),
+            hint: None,
+        });
+    }
+
+    report.push(Diagnostic {
+        code: "I0400".into(),
+        severity: Severity::Info,
+        path: None,
+        field: None,
+        message: format!(
+            "sim complete (seed={seed}, ticks={ticks}, profiles={}, emergency_aborts={abort_count}, leaked_dicts={}, unclosed_outfits={})",
+            sim.registry.len(),
+            bridge.loaded_dict_count(),
+            bridge.unclosed_appearance_snapshots()
+        ),
+        hint: None,
+    });
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn cmd_inspect_save(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("inspect-save");
+    let target = args
+        .iter()
+        .find(|a| !a.starts_with("--") && a.as_str() != "json" && a.as_str() != "human");
+    let filter_seed: Option<u64> = flag_value(args, "--actor-seed").and_then(|s| s.parse().ok());
+
+    let Some(target) = target else {
+        report.push(Diagnostic {
+            code: "E0002".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli inspect-save <file.simstate> [--actor-seed N] [--format human|json]".into(),
+            hint: Some("Generate one via `backlot-cli sim --out-save /tmp/slot1.simstate`.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+
+    match load_sidecar(Path::new(target)) {
+        Ok(env) => {
+            report.push(Diagnostic {
+                code: "I0500".into(),
+                severity: Severity::Info,
+                path: Some(target.clone()),
+                field: None,
+                message: format!(
+                    "valid sidecar {} v{} (slot=0x{:x}, sim_sec={:.2}, checksum=0x{:08x}, profiles={})",
+                    env.magic,
+                    env.schema_version,
+                    env.save_slot_hash,
+                    env.saved_at_sim_sec,
+                    env.checksum,
+                    env.payload.profiles.len()
+                ),
+                hint: None,
+            });
+            for prof in env
+                .payload
+                .profiles
+                .iter()
+                .filter(|p| filter_seed.is_none_or(|s| s == p.actor_seed))
+            {
+                report.push(Diagnostic {
+                    code: "I0501".into(),
+                    severity: Severity::Info,
+                    path: Some(target.clone()),
+                    field: Some(format!("actor_seed={}", prof.actor_seed)),
+                    message: format!(
+                        "stamina={:.2} comfort={:.2} stress={:.2} custom_meters={} tags={} relationships={}",
+                        prof.stamina,
+                        prof.comfort,
+                        prof.stress,
+                        prof.custom_meters.len(),
+                        prof.status_tags.len(),
+                        prof.relationships.len()
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0501".into(),
+                severity: Severity::Error,
+                path: Some(target.clone()),
+                field: None,
+                message: format!("sidecar validation failed: {e}"),
+                hint: Some("Restore from the `.simstate.bak` backup if the file was corrupted.".into()),
+            });
+        }
+    }
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn cmd_diff(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("diff");
+    let positional: Vec<&String> = args
+        .iter()
+        .filter(|a| !a.starts_with("--") && a.as_str() != "json" && a.as_str() != "human")
+        .collect();
+
+    if positional.len() < 2 {
+        report.push(Diagnostic {
+            code: "E0002".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli diff <baseline.trace.jsonl> <candidate.trace.jsonl> [--format human|json]".into(),
+            hint: Some("Generate traces via `backlot-cli sim --out-trace baseline.trace.jsonl`.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+
+    let read_file = |p: &str| -> std::io::Result<_> {
+        let f = File::open(p)?;
+        TraceRecorder::read_jsonl(BufReader::new(f))
+    };
+
+    let (base, cand) = match (read_file(positional[0]), read_file(positional[1])) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            report.push(Diagnostic {
+                code: "E0003".into(),
+                severity: Severity::Error,
+                path: Some(positional[0].clone()),
+                field: None,
+                message: format!("failed to read trace file: {e}"),
+                hint: Some("Verify both `.trace.jsonl` files exist and are valid JSON Lines.".into()),
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let diffs = diff_traces(&base, &cand);
+    if diffs.is_empty() {
+        report.push(Diagnostic {
+            code: "I0001".into(),
+            severity: Severity::Info,
+            path: None,
+            field: None,
+            message: format!("traces match identically across {} ticks", base.len()),
+            hint: None,
+        });
+    } else {
+        for d in diffs {
+            report.push(Diagnostic {
+                code: "E0101".into(),
+                severity: Severity::Error,
+                path: None,
+                field: Some(format!("tick[{}].{}", d.tick, d.field)),
+                message: format!("divergence: baseline={} vs candidate={}", d.baseline, d.candidate),
+                hint: Some("Inspect command ordering or RNG seed changes at this tick.".into()),
+            });
+        }
+    }
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn cmd_smoke_mock(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("smoke-mock");
+    let out_path = flag_value(args, "--out").map(str::to_string);
+    let ticks: u64 = flag_value(args, "--ticks")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+
+    let mut bridge = MockBridge::default();
+    bridge.enable_trace_recording();
+    let short_actor = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_5ft0(), true);
+    let tall_actor = bridge.spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_6ft5(), false);
+    let dict = hash_canonical_str("sample@demo@handshake");
+    let mut snap = WorldSnapshot::with_capacity(8, 32, 4, 4);
+
+    for tick in 1..=ticks {
+        bridge.capture_snapshot(tick, &mut snap);
+        let mut cmds = Vec::new();
+        if tick == 1 {
+            cmds.push(StampedCommand {
+                issued_tick: tick,
+                command: SceneCommand::RequestAnimDict { dict },
+            });
+            cmds.push(StampedCommand {
+                issued_tick: tick,
+                command: SceneCommand::SnapshotActorAppearance {
+                    actor: short_actor,
+                    scene: 1,
+                },
+            });
+            cmds.push(StampedCommand {
+                issued_tick: tick,
+                command: SceneCommand::SetPairwiseNoCollision {
+                    a: short_actor,
+                    b: tall_actor,
+                    suppress: true,
+                },
+            });
+        }
+        if tick == ticks {
+            cmds.push(StampedCommand {
+                issued_tick: tick,
+                command: SceneCommand::SetPairwiseNoCollision {
+                    a: short_actor,
+                    b: tall_actor,
+                    suppress: false,
+                },
+            });
+            cmds.push(StampedCommand {
+                issued_tick: tick,
+                command: SceneCommand::RestoreActorAppearance {
+                    actor: short_actor,
+                    scene: 1,
+                },
+            });
+            cmds.push(StampedCommand {
+                issued_tick: tick,
+                command: SceneCommand::ReleaseAnimDict { dict },
+            });
+        }
+        bridge.execute_commands(tick, &cmds);
+    }
+
+    if let Some(path) = &out_path {
+        match File::create(path)
+            .and_then(|f| bridge.trace_recorder().unwrap().write_jsonl(BufWriter::new(f)))
+        {
+            Ok(()) => report.push(Diagnostic {
+                code: "I0002".into(),
+                severity: Severity::Info,
+                path: Some(path.clone()),
+                field: None,
+                message: format!("wrote {} deterministic trace frames", ticks),
+                hint: None,
+            }),
+            Err(e) => report.push(Diagnostic {
+                code: "E0004".into(),
+                severity: Severity::Error,
+                path: Some(path.clone()),
+                field: None,
+                message: format!("failed to write trace: {e}"),
+                hint: None,
+            }),
+        }
+    }
+
+    report.push(Diagnostic {
+        code: "I0003".into(),
+        severity: Severity::Info,
+        path: None,
+        field: None,
+        message: format!(
+            "completed {} ticks (5'0\" hash=0x{:016x}, 6'5\" hash=0x{:016x}, leaked_dicts={}, unclosed_outfits={})",
+            ticks,
+            SkeletonMetrics::preset_5ft0().hash,
+            SkeletonMetrics::preset_6ft5().hash,
+            bridge.loaded_dict_count(),
+            bridge.unclosed_appearance_snapshots(),
+        ),
+        hint: None,
+    });
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let format = parse_format(&args);
+
+    match args.first().map(String::as_str) {
+        Some("lint") => cmd_lint(&args[1..], format),
+        Some("ik-probe") => cmd_ik_probe(&args[1..], format),
+        Some("sim") => cmd_sim(&args[1..], format),
+        Some("inspect-save") => cmd_inspect_save(&args[1..], format),
+        Some("diff") => cmd_diff(&args[1..], format),
+        Some("smoke-mock") => cmd_smoke_mock(&args[1..], format),
+        Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
+        Some("conformance") => conformance::cmd_conformance(&args[1..], format),
+        Some("studio") => studio::cmd_studio(&args[1..]),
+        _ => {
+            let mut report = DiagnosticReport::new("help");
+            report.push(Diagnostic {
+                code: "I0000".into(),
+                severity: Severity::Info,
+                path: None,
+                field: None,
+                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, smoke-mock, diff, abi-check, conformance".into(),
+                hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
+            });
+            println!("{}", report.render(format));
+            ExitCode::SUCCESS
+        }
+    }
+}

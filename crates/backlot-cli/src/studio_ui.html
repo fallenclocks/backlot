@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Backlot Live Studio</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131824;
+    --border: #232b3e;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #ff4d94;
+    --cyan: #22d3ee;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 14px 22px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(90deg, #121725, #1b1326);
+  }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.08em; }
+  header h1 span { color: var(--accent); }
+  .pill {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(34,211,238,0.12);
+    color: var(--cyan);
+    border: 1px solid rgba(34,211,238,0.3);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 16px;
+    padding: 16px;
+    max-width: 1440px;
+    margin: 0 auto;
+  }
+  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+  }
+  canvas {
+    width: 100%;
+    height: 390px;
+    background: #080b10;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .controls {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px 14px;
+  }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  label span.val { color: var(--text); font-weight: 600; float: right; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  select {
+    background: #1c2436;
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button {
+    background: #1c2436;
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 7px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary {
+    background: linear-gradient(90deg, #db2777, #9333ea);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .metric {
+    background: #0d111a;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .metric .k { font-size: 11px; color: var(--muted); }
+  .metric .v { font-size: 15px; font-weight: 700; margin-top: 2px; }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .err { color: var(--err); }
+  .log-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 4px;
+  }
+  .log {
+    background: #080b10;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px;
+    height: 220px;
+    overflow-y: auto;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .cmd-line { border-bottom: 1px solid #151b29; padding: 3px 0; }
+  .tick-badge { color: var(--accent); font-weight: 700; margin-right: 6px; }
+  .check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>BACKLOT <span>LIVE STUDIO</span></h1>
+  <div class="row" style="gap:8px;">
+    <div class="pill" id="packStatusPill">Loading manifest.toml…</div>
+    <div class="pill">Backed by Rust: backlot-stage · backlot-cast · backlot-bridge</div>
+  </div>
+</header>
+<div id="lintBanner" style="display:none; padding:10px 22px; background:rgba(248,113,113,0.12); border-bottom:1px solid rgba(248,113,113,0.4); color:#fecaca; font-size:12px;"></div>
+
+<div class="grid">
+  <!-- LEFT: Live Two-Bone IK & Height-Delta Retargeting -->
+  <section class="card">
+    <h2>1. Live Two-Bone IK &amp; Scene Viewport</h2>
+    <canvas id="ikCanvas" width="640" height="390"></canvas>
+
+    <div class="row">
+      <button onclick="applyPreset(196, 152, 0.55)">6'5" &rarr; 5'0"</button>
+      <button onclick="applyPreset(152, 196, 0.55)">5'0" &rarr; 6'5"</button>
+      <button onclick="applyPreset(213, 91, 0.55)">7'0" &rarr; 3'0"</button>
+      <button onclick="applyPreset(178, 178, 0.60)">5'10" &rarr; 5'10"</button>
+      <label class="check" style="margin-left:auto; flex-direction:row;">
+        <input type="checkbox" id="pelvisComp" checked onchange="onSliderChange()" />
+        Pelvis Compensation
+      </label>
+    </div>
+
+    <div class="controls">
+      <label>
+        <div>Actor A Height (Cyan) <span class="val" id="valA">196 cm (6'5")</span></div>
+        <input type="range" id="heightA" min="85" max="230" value="196" oninput="updateIkPreview()" onchange="runSim(true)" />
+      </label>
+      <label>
+        <div>Actor B Height (Pink) <span class="val" id="valB">152 cm (5'0")</span></div>
+        <input type="range" id="heightB" min="85" max="230" value="152" oninput="updateIkPreview()" onchange="runSim(true)" />
+      </label>
+      <label>
+        <div>Target Separation <span class="val" id="valSep">0.55 m</span></div>
+        <input type="range" id="sep" min="0.35" max="1.80" step="0.01" value="0.55" oninput="updateIkPreview()" onchange="runSim(true)" />
+      </label>
+      <label>
+        <div>Max Knee Flex <span class="val" id="valKnee">48&deg;</span></div>
+        <input type="range" id="maxKnee" min="5" max="75" value="48" oninput="updateIkPreview()" onchange="runSim(true)" />
+      </label>
+    </div>
+
+    <div class="metrics" id="ikMetrics"></div>
+  </section>
+
+  <!-- RIGHT: Director Mode Scene Graph & ActorSim Timeline -->
+  <section class="card">
+    <h2>2. Director Mode Timeline (backlot-stage + backlot-cast)</h2>
+
+    <div class="row">
+      <select id="sceneSelect" onchange="runSim(false)">
+        <option value="cqc_wall_pin">Wall Pin Takedown (Grappling)</option>
+        <option value="cqc_punch_combo">3-Hit Punch Combo (Jab / Cross / Uppercut)</option>
+      </select>
+      <button class="primary" onclick="runSim(false)" style="margin-left:auto;">Re-Run Sim</button>
+    </div>
+
+    <div class="row">
+      <label class="check"><input type="checkbox" id="optHotReload" checked onchange="runSim(false)" /> Hot-Reload @ T45</label>
+      <label class="check"><input type="checkbox" id="optWitness" checked onchange="runSim(false)" /> Witness @ T60</label>
+      <label class="check"><input type="checkbox" id="optCombat" onchange="runSim(false)" /> Combat Abort @ T120</label>
+    </div>
+
+    <div class="controls">
+      <label>
+        <div>Scene Intensity <span class="val" id="valInt">50%</span></div>
+        <input type="range" id="optIntensity" min="0" max="100" value="50" oninput="document.getElementById('valInt').textContent=this.value+'%'" onchange="runSim(true)" />
+      </label>
+      <label>
+        <div>Live Nudge (dY / dZ) <span class="val" id="valNudge">0 mm / 0 mm</span></div>
+        <div class="row" style="gap:6px;">
+          <input type="range" id="nudgeDy" min="-150" max="150" step="5" value="0" style="flex:1;" oninput="updateNudgeLabel()" onchange="runSim(true)" />
+          <input type="range" id="nudgeDz" min="-150" max="150" step="5" value="0" style="flex:1;" oninput="updateNudgeLabel()" onchange="runSim(true)" />
+        </div>
+      </label>
+    </div>
+
+    <div class="row">
+      <button id="playBtn" onclick="togglePlay()">Play</button>
+      <label class="check"><input type="checkbox" id="optLoop" checked /> Loop</label>
+      <input type="range" id="tickSlider" min="0" max="179" value="0" style="flex:1;" oninput="renderTick(+this.value)" />
+      <span id="tickLabel" style="font-size:12px; min-width:95px; text-align:right;">Tick 1 / 180</span>
+    </div>
+
+    <div class="metrics" id="simMetrics"></div>
+
+    <div>
+      <div class="log-header">
+        <span style="font-size:11px; color:var(--muted);">Emitted SceneCommand Stream (Current &amp; Recent Ticks)</span>
+        <div class="row" style="gap:6px;">
+          <button id="copyAiBtn" onclick="copyLogsForAi()" style="padding:4px 10px; font-size:11px;">Copy Logs for AI</button>
+          <button id="runAllCopyBtn" class="primary" onclick="runAllAndCopyForAi()" style="padding:4px 10px; font-size:11px;">Run All &amp; Copy All</button>
+        </div>
+      </div>
+      <div class="log" id="cmdLog"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+let simData = null;
+let playing = false;
+let playTimer = null;
+
+function cmToFeet(cm) {
+  const inches = Math.round(cm / 2.54);
+  return `${Math.floor(inches / 12)}'${inches % 12}"`;
+}
+
+function readSliderParams() {
+  const heightA = +document.getElementById('heightA').value;
+  const heightB = +document.getElementById('heightB').value;
+  const sep = +document.getElementById('sep').value;
+  const maxKnee = +document.getElementById('maxKnee').value;
+  const pelvisComp = document.getElementById('pelvisComp').checked;
+
+  document.getElementById('valA').textContent = `${heightA} cm (${cmToFeet(heightA)})`;
+  document.getElementById('valB').textContent = `${heightB} cm (${cmToFeet(heightB)})`;
+  document.getElementById('valSep').textContent = `${sep.toFixed(2)} m`;
+  document.getElementById('valKnee').textContent = `${maxKnee}°`;
+
+  return {
+    actor_a_cm: heightA,
+    actor_b_cm: heightB,
+    separation_m: sep,
+    max_knee_flex_deg: maxKnee,
+    allow_pelvis_compensation: pelvisComp
+  };
+}
+
+function applyPreset(a, b, s) {
+  document.getElementById('heightA').value = a;
+  document.getElementById('heightB').value = b;
+  document.getElementById('sep').value = s;
+  runSim(true);
+}
+
+function onSliderChange() {
+  runSim(true);
+}
+
+async function updateIkPreview() {
+  const params = readSliderParams();
+  const res = await fetch('/api/ik', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params)
+  });
+  const data = await res.json();
+  drawRigScene(data.report, { node: 'live slider preview', ikWeight: 1.0, gen: 1, witness: false, aborted: false, hitFlash: false, outfitSwapped: false });
+  renderIkMetrics(data.report, data.hash_a, data.hash_b);
+}
+
+function drawRigScene(report, overlay) {
+  const c = document.getElementById('ikCanvas');
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+
+  const scale = 135;
+  const ox = 180;
+  const oy = 355;
+  const toPx = ([y, z]) => [ox + y * scale, oy - z * scale];
+
+  // Grid & ground line
+  ctx.strokeStyle = '#182032';
+  ctx.lineWidth = 1;
+  for (let m = 0; m <= 2.2; m += 0.5) {
+    const [, py] = toPx([0, m]);
+    ctx.beginPath(); ctx.moveTo(20, py); ctx.lineTo(c.width - 20, py); ctx.stroke();
+    ctx.fillStyle = '#53627c'; ctx.font = '11px monospace';
+    ctx.fillText(`${m.toFixed(1)}m`, 24, py - 4);
+  }
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(20, oy); ctx.lineTo(c.width - 20, oy); ctx.stroke();
+
+  // HUD overlay badges on canvas
+  ctx.fillStyle = '#22d3ee';
+  ctx.font = 'bold 12px monospace';
+  const capText = overlay.captureRadius ? `  |  CAP: ${overlay.captureRadius.toFixed(2)}m (${overlay.captureAuto ? 'auto' : 'pack'})` : '';
+  const posText = overlay.posture ? `  |  ${overlay.posture.toUpperCase()}` : '';
+  ctx.fillText(`NODE: ${overlay.node.toUpperCase()}  |  IK: ${(overlay.ikWeight * 100).toFixed(0)}%${capText}${posText}`, 24, 22);
+
+  let badgeY = 40;
+  if (overlay.hitFlash) {
+    ctx.fillStyle = '#fb923c';
+    ctx.fillText('⚡ HIT WINDOW IMPACT', 24, badgeY);
+    badgeY += 18;
+  }
+  if (overlay.outfitSwapped) {
+    ctx.fillStyle = '#c084fc';
+    ctx.fillText('👕 VARIATION SWAPPED (PRE-SCENE OUTFIT SNAPSHOTTED)', 24, badgeY);
+    badgeY += 18;
+  }
+  if (overlay.witness) {
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText('⚠ WITNESS ALERT ACTIVE (NATIVE DISPATCH)', 24, badgeY);
+    badgeY += 18;
+  }
+  if (overlay.aborted) {
+    ctx.fillStyle = '#f87171';
+    ctx.fillText('✖ EMERGENCY COMBAT ABORT — OUTFITS & COLLISIONS RESTORED', 24, badgeY);
+  }
+
+  const drawRig = (joints, color) => {
+    const byName = Object.fromEntries(joints);
+    const drawSeg = (a, b) => {
+      if (!byName[a] || !byName[b]) return;
+      const [x1, y1] = toPx(byName[a]);
+      const [x2, y2] = toPx(byName[b]);
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    };
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Draw anatomical branches so head connects to shoulder (never to hand).
+    if (byName.knee) {
+      drawSeg('foot', 'knee');
+      drawSeg('knee', 'pelvis');
+    } else {
+      drawSeg('foot', 'pelvis');
+    }
+    drawSeg('pelvis', 'shoulder');
+    if (byName.head) drawSeg('shoulder', 'head');
+    if (byName.elbow) {
+      drawSeg('shoulder', 'elbow');
+      drawSeg('elbow', 'hand');
+    } else if (byName.hand) {
+      drawSeg('shoulder', 'hand');
+    }
+
+    joints.forEach(([name, p]) => {
+      const [x, y] = toPx(p);
+      ctx.fillStyle = '#0b0e14';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '11px monospace';
+      ctx.fillText(name, x + 8, y + 3);
+    });
+  };
+
+  drawRig(report.actor_a_joints_2d, '#22d3ee');
+  drawRig(report.actor_b_joints_2d, '#ff4d94');
+
+  // Highlight active Two-Bone IK contact pin lock or hit impact burst
+  if (overlay.ikWeight > 0.5) {
+    const hand = report.actor_a_joints_2d.find(([n]) => n === 'hand');
+    if (hand) {
+      const [hx, hy] = toPx(hand[1]);
+      ctx.strokeStyle = overlay.hitFlash ? '#fb923c' : '#34d399';
+      ctx.lineWidth = overlay.hitFlash ? 3 : 2;
+      ctx.beginPath(); ctx.arc(hx, hy, overlay.hitFlash ? 16 : 11, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+}
+
+function renderIkMetrics(r, hashA, hashB) {
+  const errClass = r.hand_error_mm < 5 ? 'ok' : (r.hand_error_mm < 40 ? 'warn' : 'err');
+  const penClass = r.foot_penetration_mm < 1 ? 'ok' : 'err';
+  document.getElementById('ikMetrics').innerHTML = `
+    <div class="metric"><div class="k">Pelvis Drop</div><div class="v">${r.pelvis_drop_mm.toFixed(1)} mm</div></div>
+    <div class="metric"><div class="k">Knee Flex</div><div class="v">${r.knee_flex_deg.toFixed(1)}&deg;</div></div>
+    <div class="metric"><div class="k">Hand Pin Error</div><div class="v ${errClass}">${r.hand_error_mm.toFixed(2)} mm</div></div>
+    <div class="metric"><div class="k">Foot Penetration</div><div class="v ${penClass}">${r.foot_penetration_mm.toFixed(2)} mm</div></div>
+    <div class="metric"><div class="k">Soft-Stretch Clamp</div><div class="v ${r.hyperextension_clamped ? 'warn' : 'ok'}">${r.hyperextension_clamped}</div></div>
+    <div class="metric"><div class="k">Skeleton Hashes</div><div class="v" style="font-size:11px;">A:${hashA}<br/>B:${hashB}</div></div>
+  `;
+}
+
+function updateNudgeLabel() {
+  const dy = +document.getElementById('nudgeDy').value;
+  const dz = +document.getElementById('nudgeDz').value;
+  document.getElementById('valNudge').textContent = `${dy} mm / ${dz} mm`;
+}
+
+async function runSim(keepTick) {
+  const prevIdx = +document.getElementById('tickSlider').value;
+  if (!keepTick) stopPlay();
+  const params = readSliderParams();
+  const sceneId = document.getElementById('sceneSelect').value;
+  const res = await fetch('/api/sim', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...params,
+      scene_id: sceneId,
+      intensity: (+document.getElementById('optIntensity').value) / 100.0,
+      nudge_dy_mm: +document.getElementById('nudgeDy').value,
+      nudge_dz_mm: +document.getElementById('nudgeDz').value,
+      hot_reload: document.getElementById('optHotReload').checked,
+      witness_alert: document.getElementById('optWitness').checked,
+      combat_interrupt: document.getElementById('optCombat').checked
+    })
+  });
+  simData = await res.json();
+  const slider = document.getElementById('tickSlider');
+  slider.max = Math.max(0, simData.frames.length - 1);
+  const idx = keepTick ? Math.min(prevIdx, simData.frames.length - 1) : 0;
+  slider.value = idx;
+  renderTick(idx);
+}
+
+function renderTick(idx) {
+  if (!simData || !simData.frames.length) return;
+  const f = simData.frames[idx];
+  document.getElementById('tickLabel').textContent = `Tick ${f.tick} / ${simData.frames.length}`;
+
+  drawRigScene(f.ik_report, {
+    node: f.active_node,
+    posture: f.posture,
+    ikWeight: f.ik_weight,
+    gen: f.generation,
+    witness: f.witness_active,
+    aborted: f.combat_aborted,
+    hitFlash: f.hit_flash,
+    outfitSwapped: f.outfit_swapped,
+    captureRadius: simData.capture_radius_m,
+    captureAuto: simData.capture_radius_auto
+  });
+  renderIkMetrics(f.ik_report, simData.hash_a, simData.hash_b);
+
+  const leakClass = (simData.final_leaked_dicts === 0 && simData.final_unclosed_outfits === 0) ? 'ok' : 'err';
+  document.getElementById('simMetrics').innerHTML = `
+    <div class="metric"><div class="k">Sim Time</div><div class="v">${f.sim_time_sec.toFixed(2)} s</div></div>
+    <div class="metric"><div class="k">Active Node</div><div class="v" style="color:var(--cyan);">${f.active_node}</div></div>
+    <div class="metric"><div class="k">Loaded Dicts</div><div class="v">${f.loaded_dicts}</div></div>
+    <div class="metric"><div class="k">Cmds This Tick</div><div class="v">${f.commands.length}</div></div>
+    <div class="metric"><div class="k">Final Dict Leaks</div><div class="v ${leakClass}">${simData.final_leaked_dicts}</div></div>
+    <div class="metric"><div class="k">Final Unclosed Outfits</div><div class="v ${leakClass}">${simData.final_unclosed_outfits}</div></div>
+  `;
+
+  const lines = [];
+  for (let i = idx; i >= 0 && lines.length < 50; i--) {
+    const fr = simData.frames[i];
+    for (const c of fr.commands) {
+      lines.push(`<div class="cmd-line"><span class="tick-badge">T${fr.tick}</span>${escapeHtml(c)}</div>`);
+    }
+  }
+  document.getElementById('cmdLog').innerHTML = lines.length
+    ? lines.join('')
+    : '<div style="color:var(--muted);">No commands emitted yet. Press Play or scrub forward.</div>';
+}
+
+async function writeClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+}
+
+function summarizeSceneRun(data, upToIdx) {
+  const limit = upToIdx ?? (data.frames.length - 1);
+  const events = [];
+  let maxPelvis = 0, maxKnee = 0, maxHandErr = 0, maxFootPen = 0;
+  let anyClamped = false, anyPoleFlip = false;
+  for (let i = 0; i <= limit; i++) {
+    const fr = data.frames[i];
+    const r = fr.ik_report;
+    maxPelvis = Math.max(maxPelvis, r.pelvis_drop_mm);
+    maxKnee = Math.max(maxKnee, r.knee_flex_deg);
+    maxFootPen = Math.max(maxFootPen, r.foot_penetration_mm);
+    if (fr.ik_weight >= 0.5) {
+      maxHandErr = Math.max(maxHandErr, r.hand_error_mm);
+      anyClamped ||= r.hyperextension_clamped;
+    }
+    anyPoleFlip ||= r.pole_flip_detected;
+    if (fr.commands.length) {
+      events.push({ scene_id: data.scene_id, tick: fr.tick, node: fr.active_node, commands: fr.commands });
+    }
+  }
+  const cur = data.frames[limit];
+  const sampleIndices = [...new Set([0, Math.floor(limit * 0.25), Math.floor(limit * 0.5), Math.floor(limit * 0.75), limit])];
+  const roundJoints = (js) => Object.fromEntries(js.map(([k, [y, z]]) => [k, [+y.toFixed(3), +z.toFixed(3)]]));
+  const sampled_poses = sampleIndices.map(idx => {
+    const fr = data.frames[idx];
+    return {
+      tick: fr.tick,
+      node: fr.active_node,
+      actor_a: roundJoints(fr.ik_report.actor_a_joints_2d),
+      actor_b: roundJoints(fr.ik_report.actor_b_joints_2d)
+    };
+  });
+  return {
+    scene_id: data.scene_id,
+    capture_radius_m: +data.capture_radius_m.toFixed(3),
+    capture_radius_auto: data.capture_radius_auto,
+    tick_count: limit + 1,
+    final_node: cur.active_node,
+    final_generation: cur.generation,
+    peak_ik_invariants: {
+      max_pelvis_drop_mm: +maxPelvis.toFixed(2),
+      max_knee_flex_deg: +maxKnee.toFixed(2),
+      max_hand_error_mm: +maxHandErr.toFixed(2),
+      max_foot_penetration_mm: +maxFootPen.toFixed(2),
+      any_hyperextension_clamped: anyClamped,
+      any_pole_flip: anyPoleFlip
+    },
+    resource_leaks: {
+      final_leaked_dicts: data.final_leaked_dicts,
+      final_unclosed_outfits: data.final_unclosed_outfits
+    },
+    sampled_poses,
+    emitted_events: events
+  };
+}
+
+async function copyLogsForAi() {
+  if (!simData) return;
+  const idx = +document.getElementById('tickSlider').value;
+  const bundle = {
+    tool: "backlot-live-studio",
+    mode: "single_scene",
+    params: readSliderParams(),
+    toggles: {
+      hot_reload: document.getElementById('optHotReload').checked,
+      witness_alert: document.getElementById('optWitness').checked,
+      combat_interrupt: document.getElementById('optCombat').checked
+    },
+    result: summarizeSceneRun(simData, idx)
+  };
+  await writeClipboard(JSON.stringify(bundle, null, 2));
+  const btn = document.getElementById('copyAiBtn');
+  btn.textContent = 'Copied JSON!';
+  setTimeout(() => { btn.textContent = 'Copy Logs for AI'; }, 1500);
+}
+
+async function runAllAndCopyForAi() {
+  const btn = document.getElementById('runAllCopyBtn');
+  btn.textContent = 'Running all...';
+  const params = readSliderParams();
+  const toggles = {
+    hot_reload: document.getElementById('optHotReload').checked,
+    witness_alert: document.getElementById('optWitness').checked,
+    combat_interrupt: document.getElementById('optCombat').checked
+  };
+  const options = Array.from(document.getElementById('sceneSelect').options).map(o => o.value);
+  const results = [];
+  for (const sceneId of options) {
+    const res = await fetch('/api/sim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...params, ...toggles, scene_id: sceneId })
+    });
+    const data = await res.json();
+    results.push(summarizeSceneRun(data));
+  }
+  const bundle = {
+    tool: "backlot-live-studio",
+    mode: "all_scenes",
+    params,
+    toggles,
+    scenes_run: results.length,
+    results
+  };
+  await writeClipboard(JSON.stringify(bundle, null, 2));
+  btn.textContent = `Copied ${results.length} Scenes!`;
+  setTimeout(() => { btn.textContent = 'Run All & Copy All'; }, 1800);
+}
+
+function togglePlay() {
+  if (playing) { stopPlay(); return; }
+  if (!simData) return;
+  const slider = document.getElementById('tickSlider');
+  if (+slider.value >= simData.frames.length - 1) {
+    slider.value = 0;
+    renderTick(0);
+  }
+  playing = true;
+  document.getElementById('playBtn').textContent = 'Pause';
+  playTimer = setInterval(() => {
+    const loop = document.getElementById('optLoop').checked;
+    let next = +slider.value + 1;
+    if (next >= simData.frames.length) {
+      if (loop) {
+        next = 0;
+      } else {
+        stopPlay();
+        return;
+      }
+    }
+    slider.value = next;
+    renderTick(next);
+  }, 33);
+}
+
+function stopPlay() {
+  playing = false;
+  document.getElementById('playBtn').textContent = 'Play';
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+}
+
+let lastPackMtime = null;
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
+async function pollPackStatus(initial) {
+  try {
+    const res = await fetch('/api/pack');
+    if (!res.ok) return;
+    const pack = await res.json();
+    const pill = document.getElementById('packStatusPill');
+    const banner = document.getElementById('lintBanner');
+
+    if (pack.parse_error) {
+      pill.textContent = 'Pack: PARSE ERROR (keeping last valid gen)';
+      pill.style.color = 'var(--err)';
+      pill.style.borderColor = 'rgba(248,113,113,0.5)';
+      banner.style.display = 'block';
+      banner.style.background = '';
+      banner.style.color = '';
+      banner.innerHTML = `<strong>manifest.toml parse error:</strong> ${escapeHtml(pack.parse_error)}`;
+      lastPackMtime = pack.mtime_ms;
+      return;
+    }
+
+    const errors = (pack.issues || []).filter(i => i.severity === 'error');
+    const warns = (pack.issues || []).filter(i => i.severity === 'warning');
+    if (errors.length) {
+      pill.textContent = `${pack.pack_id} v${pack.pack_version} · ${errors.length} lint error(s)`;
+      pill.style.color = 'var(--err)';
+      pill.style.borderColor = 'rgba(248,113,113,0.5)';
+      banner.style.display = 'block';
+      banner.style.background = '';
+      banner.style.color = '';
+      banner.innerHTML = `<strong>Lint Errors (live gen preserved):</strong> ` + errors.map(e => `[${escapeHtml(e.code)}] ${escapeHtml(e.message)}`).join(' · ');
+    } else if (warns.length) {
+      pill.textContent = `${pack.pack_id} v${pack.pack_version} · ${pack.scenes.length} scenes (${warns.length} warn)`;
+      pill.style.color = 'var(--warn)';
+      pill.style.borderColor = 'rgba(251,191,36,0.4)';
+      banner.style.display = 'block';
+      banner.style.background = 'rgba(251,191,36,0.10)';
+      banner.style.color = '#fde68a';
+      banner.innerHTML = `<strong>Lint Warnings:</strong> ` + warns.map(w => `[${escapeHtml(w.code)}] ${escapeHtml(w.message)}`).join(' · ');
+    } else {
+      pill.textContent = `Live: ${pack.pack_id} v${pack.pack_version} · ${pack.scenes.length} scenes`;
+      pill.style.color = 'var(--ok)';
+      pill.style.borderColor = 'rgba(52,211,153,0.4)';
+      banner.style.display = 'none';
+      banner.style.background = '';
+      banner.style.color = '';
+    }
+
+    if (pack.scenes && pack.scenes.length) {
+      const sel = document.getElementById('sceneSelect');
+      const cur = sel.value;
+      const existing = Array.from(sel.options).map(o => `${o.value}|${o.textContent}`).join(';');
+      const next = pack.scenes.map(s => `${s.id}|${s.display_name}`).join(';');
+      if (existing !== next) {
+        sel.innerHTML = pack.scenes.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.display_name)}</option>`).join('');
+        if (pack.scenes.some(s => s.id === cur)) sel.value = cur;
+      }
+    }
+
+    const changed = lastPackMtime !== null && pack.mtime_ms !== lastPackMtime;
+    lastPackMtime = pack.mtime_ms;
+    if (initial) {
+      runSim(false);
+    } else if (changed && pack.ok) {
+      runSim(true);
+    }
+  } catch (_) {
+    // Studio server offline or restarting; keep polling.
+  }
+}
+
+pollPackStatus(true);
+setInterval(() => pollPackStatus(false), 1200);
+</script>
+</body>
+</html>
