@@ -4,12 +4,13 @@ use std::{
 };
 
 use backlot_bridge::{
-    hash_canonical_str, joaat, ActorStateFlags, EntityHandle, InternedId, LimbSlot, SceneCommand,
-    SceneInstanceId, SkeletonMetrics, WorldSnapshot,
+    bone_name_to_id, bones::SKEL_R_HAND, hash_canonical_str, joaat, ActorStateFlags, EntityHandle,
+    InternedId, LimbSlot, SceneCommand, SceneInstanceId, SkeletonMetrics, WorldSnapshot,
 };
 use glam::{Quat, Vec3};
 
 use crate::{
+    bclip::{BclipFlags, BclipLibrary},
     manifest::{
         ActionWindowKind, BoneMaskMode, ClipSpec, ConditionKind, ConditionSpec, EdgeTrigger,
         IkLimb, IkPinSpec, IkTargetKind, KeyframeKind, KeyframeSpec, NodeSpec, PartialOverrideSpec,
@@ -241,6 +242,10 @@ pub struct ActiveScene {
     pub euphoria_actors: BTreeSet<EntityHandle>,
     /// Currently non-zero Two-Bone IK pins keyed by `(actor, limb as u32)` so they can be zeroed cleanly.
     pub active_ik_pins: BTreeMap<(EntityHandle, u32), LimbSlot>,
+    /// Attached props `(actor, prop_model_hash)` tracked for guaranteed teardown.
+    pub attached_props: Vec<(EntityHandle, InternedId)>,
+    /// Active `.bclip` pose override streams `(actor, clip_hash)` tracked for teardown zeroing.
+    pub active_bclips: Vec<(EntityHandle, InternedId)>,
     pub camera_active: bool,
     pub pending_inputs: Vec<(String, String)>,
     pub active_windows: Vec<ActiveWindow>,
@@ -523,6 +528,8 @@ impl SceneRunner {
                 active_override_id: None,
                 euphoria_actors: BTreeSet::new(),
                 active_ik_pins: BTreeMap::new(),
+                attached_props: Vec::new(),
+                active_bclips: Vec::new(),
                 camera_active: false,
                 pending_inputs: Vec::new(),
                 active_windows: Vec::new(),
@@ -559,7 +566,7 @@ impl SceneRunner {
         ctx: &dyn ActorContextView,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
-        self.tick_with_nudges(manager, world, ctx, None, out_cmds);
+        self.tick_with_clips(world, manager, ctx, None, None, out_cmds);
     }
 
     /// Advance all active scenes synchronously on the main tick with optional alignment nudges.
@@ -569,6 +576,20 @@ impl SceneRunner {
         world: &WorldSnapshot,
         ctx: &dyn ActorContextView,
         nudges: Option<&AlignmentNudgeStore>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        self.tick_with_clips(world, manager, ctx, nudges, None, out_cmds);
+    }
+
+    /// Advance all active scenes synchronously on the main tick with optional alignment nudges
+    /// and a `.bclip` library for dual-path runtime pose overrides.
+    pub fn tick_with_clips(
+        &mut self,
+        world: &WorldSnapshot,
+        manager: &mut ManifestManager,
+        ctx: &dyn ActorContextView,
+        nudges: Option<&AlignmentNudgeStore>,
+        clips: Option<&BclipLibrary>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let mut finished = Vec::new();
@@ -787,6 +808,7 @@ impl SceneRunner {
             });
 
             Self::emit_node_keyframes(
+                id,
                 node,
                 active_ov,
                 scene.node_elapsed_sec,
@@ -794,8 +816,21 @@ impl SceneRunner {
                 &mut scene.fired_override_keyframes,
                 &scene.role_bindings,
                 &mut scene.euphoria_actors,
+                &mut scene.attached_props,
                 out_cmds,
             );
+            if let Some(clip_lib) = clips {
+                Self::emit_node_bclip_overrides(
+                    node,
+                    active_ov,
+                    &scene.snapshot,
+                    scene.node_elapsed_sec,
+                    &scene.role_bindings,
+                    clip_lib,
+                    &mut scene.active_bclips,
+                    out_cmds,
+                );
+            }
             Self::emit_node_ik_pins(
                 node,
                 scene.scene_hash,
@@ -979,6 +1014,24 @@ impl SceneRunner {
                     weight: 0.0,
                 });
             }
+        }
+
+        for (actor, prop_model_hash) in scene.attached_props {
+            out_cmds.push(SceneCommand::DetachProp {
+                actor,
+                scene: instance_id,
+                prop_model_hash,
+            });
+        }
+        for (actor, clip_hash) in scene.active_bclips {
+            out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash,
+                bone_mask: 0,
+                additive: false,
+                weight: 0.0,
+                overrides: Vec::new(),
+            });
         }
 
         if scene.camera_active {
@@ -1220,10 +1273,26 @@ impl SceneRunner {
         }
     }
 
+    fn param_vec3(params: &BTreeMap<String, toml::Value>, key: &str) -> Option<[f32; 3]> {
+        let arr = params.get(key)?.as_array()?;
+        if arr.len() < 3 {
+            return None;
+        }
+        let f = |v: &toml::Value| -> f32 {
+            v.as_float()
+                .map(|x| x as f32)
+                .or_else(|| v.as_integer().map(|x| x as f32))
+                .unwrap_or(0.0)
+        };
+        Some([f(&arr[0]), f(&arr[1]), f(&arr[2])])
+    }
+
     fn emit_single_keyframe(
+        scene_id: SceneInstanceId,
         kf: &KeyframeSpec,
         roles: &BTreeMap<String, EntityHandle>,
         euphoria_actors: &mut BTreeSet<EntityHandle>,
+        attached_props: &mut Vec<(EntityHandle, InternedId)>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let Some(&actor) = roles.get(&kf.role) else {
@@ -1264,12 +1333,74 @@ impl SceneRunner {
                     damping,
                 });
             }
-            KeyframeKind::PropAttach => {}
+            KeyframeKind::PropAttach => {
+                let detach = kf
+                    .params
+                    .get("detach")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let prop_str = kf.params.get("prop").and_then(|v| v.as_str()).unwrap_or("");
+                if detach {
+                    if !prop_str.is_empty() {
+                        let prop_hash = hash_canonical_str(prop_str);
+                        attached_props.retain(|&(a, p)| !(a == actor && p == prop_hash));
+                        out_cmds.push(SceneCommand::DetachProp {
+                            actor,
+                            scene: scene_id,
+                            prop_model_hash: prop_hash,
+                        });
+                    } else {
+                        let mut to_detach = Vec::new();
+                        attached_props.retain(|&(a, p)| {
+                            if a == actor {
+                                to_detach.push(p);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        for prop_model_hash in to_detach {
+                            out_cmds.push(SceneCommand::DetachProp {
+                                actor,
+                                scene: scene_id,
+                                prop_model_hash,
+                            });
+                        }
+                    }
+                } else if !prop_str.is_empty() {
+                    let prop_hash = hash_canonical_str(prop_str);
+                    let bone_name = kf
+                        .params
+                        .get("bone")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("SKEL_R_Hand");
+                    let bone_id = bone_name_to_id(bone_name).unwrap_or(SKEL_R_HAND);
+                    let offset_local = Self::param_vec3(&kf.params, "offset").unwrap_or([
+                        Self::param_f32(&kf.params, "offset_x", 0.0),
+                        Self::param_f32(&kf.params, "offset_y", 0.0),
+                        Self::param_f32(&kf.params, "offset_z", 0.0),
+                    ]);
+                    let rotation_local_euler_deg =
+                        Self::param_vec3(&kf.params, "rot_deg").unwrap_or([0.0; 3]);
+                    if !attached_props.contains(&(actor, prop_hash)) {
+                        attached_props.push((actor, prop_hash));
+                    }
+                    out_cmds.push(SceneCommand::AttachProp {
+                        actor,
+                        scene: scene_id,
+                        prop_model_hash: prop_hash,
+                        bone_id,
+                        offset_local,
+                        rotation_local_euler_deg,
+                    });
+                }
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn emit_node_keyframes(
+        scene_id: SceneInstanceId,
         node: &NodeSpec,
         ov: Option<&PartialOverrideSpec>,
         elapsed_sec: f32,
@@ -1277,6 +1408,7 @@ impl SceneRunner {
         fired_override: &mut BTreeSet<usize>,
         roles: &BTreeMap<String, EntityHandle>,
         euphoria_actors: &mut BTreeSet<EntityHandle>,
+        attached_props: &mut Vec<(EntityHandle, InternedId)>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         for (idx, kf) in node.keyframes.iter().enumerate() {
@@ -1284,7 +1416,14 @@ impl SceneRunner {
                 continue;
             }
             fired.insert(idx);
-            Self::emit_single_keyframe(kf, roles, euphoria_actors, out_cmds);
+            Self::emit_single_keyframe(
+                scene_id,
+                kf,
+                roles,
+                euphoria_actors,
+                attached_props,
+                out_cmds,
+            );
         }
         if let Some(o) = ov {
             for (idx, kf) in o.audio_cues.iter().enumerate() {
@@ -1293,7 +1432,71 @@ impl SceneRunner {
                 }
                 fired_override.insert(idx);
                 if kf.kind == KeyframeKind::AudioCue {
-                    Self::emit_single_keyframe(kf, roles, euphoria_actors, out_cmds);
+                    Self::emit_single_keyframe(
+                        scene_id,
+                        kf,
+                        roles,
+                        euphoria_actors,
+                        attached_props,
+                        out_cmds,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_node_bclip_overrides(
+        node: &NodeSpec,
+        ov: Option<&PartialOverrideSpec>,
+        snapshot: &ManifestSnapshot,
+        elapsed_sec: f32,
+        roles: &BTreeMap<String, EntityHandle>,
+        clips: &BclipLibrary,
+        active_bclips: &mut Vec<(EntityHandle, InternedId)>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        let mut emit_clip = |clip: &ClipSpec| {
+            let Some(bclip_path) = &clip.bclip_path else {
+                return;
+            };
+            let Some(bclip) = clips.get(bclip_path) else {
+                return;
+            };
+            let Some(&actor) = roles.get(&clip.role) else {
+                return;
+            };
+            let sampled = bclip.sample(elapsed_sec);
+            let clip_hash = joaat(&clip.anim_clip) as u64;
+            let bone_mask = hash_canonical_str(&clip.bone_mask);
+            let additive = bclip.header.flags.contains(BclipFlags::ADDITIVE)
+                || snapshot
+                    .bone_masks
+                    .get(&clip.bone_mask)
+                    .is_some_and(|m| m.mode == BoneMaskMode::Additive);
+            if !active_bclips.contains(&(actor, clip_hash)) {
+                active_bclips.push((actor, clip_hash));
+            }
+            out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight: 1.0,
+                overrides: sampled.bone_poses,
+            });
+        };
+
+        for clip in &node.clips {
+            let eff = ov
+                .and_then(|o| o.clip_replacements.iter().find(|r| r.role == clip.role))
+                .unwrap_or(clip);
+            emit_clip(eff);
+        }
+        if let Some(o) = ov {
+            for rep in &o.clip_replacements {
+                if !node.clips.iter().any(|c| c.role == rep.role) {
+                    emit_clip(rep);
                 }
             }
         }
@@ -1356,23 +1559,33 @@ impl SceneRunner {
                     world,
                     nudges,
                 );
-                let pole_local = match limb {
-                    LimbSlot::LeftHand | LimbSlot::RightHand => {
-                        let sh_z = (src_actor.skeleton.shoulder_height_mm as u32
-                            + src_actor.skeleton.heel_offset_mm as u32)
-                            as f32
-                            / 1000.0;
-                        Vec3::new(0.0, -0.15, sh_z - 0.35)
-                    }
-                    LimbSlot::LeftFoot | LimbSlot::RightFoot => {
-                        let pel_z = (src_actor.skeleton.pelvis_height_mm as u32
-                            + src_actor.skeleton.heel_offset_mm as u32)
-                            as f32
-                            / 1000.0;
-                        Vec3::new(0.0, 0.40, pel_z * 0.5)
-                    }
-                };
-                let pole_world = (src_pos + src_rot * pole_local).to_array();
+                let src_bones = world.bones_for(src_actor);
+                let pole_bone_id = pin.pole_hint_bone.as_deref().and_then(bone_name_to_id);
+                let pole_world = pole_bone_id
+                    .and_then(|bid| {
+                        src_bones
+                            .iter()
+                            .find_map(|&(id, tf)| (id == bid).then_some(tf.position_vec3().to_array()))
+                    })
+                    .unwrap_or_else(|| {
+                        let pole_local = match limb {
+                            LimbSlot::LeftHand | LimbSlot::RightHand => {
+                                let sh_z = (src_actor.skeleton.shoulder_height_mm as u32
+                                    + src_actor.skeleton.heel_offset_mm as u32)
+                                    as f32
+                                    / 1000.0;
+                                Vec3::new(0.0, -0.15, sh_z - 0.35)
+                            }
+                            LimbSlot::LeftFoot | LimbSlot::RightFoot => {
+                                let pel_z = (src_actor.skeleton.pelvis_height_mm as u32
+                                    + src_actor.skeleton.heel_offset_mm as u32)
+                                    as f32
+                                    / 1000.0;
+                                Vec3::new(0.0, 0.40, pel_z * 0.5)
+                            }
+                        };
+                        (src_pos + src_rot * pole_local).to_array()
+                    });
 
                 current_pins.insert((src_h, limb as u32), limb);
                 out_cmds.push(SceneCommand::SetTwoBoneIkPin {
@@ -1420,7 +1633,6 @@ impl SceneRunner {
                     .and_then(|r| roles.get(r))
                     .and_then(|&h| world.actors.iter().find(|a| a.handle == h))
                 {
-                    let z_off = Self::bone_height_m(dst_actor.skeleton, pin.target_bone.as_deref());
                     let nudge = nudges.map_or_else(Default::default, |store| {
                         store.get(NudgeKey {
                             scene_hash,
@@ -1428,12 +1640,31 @@ impl SceneRunner {
                             skel_b: dst_actor.skeleton.hash,
                         })
                     });
-                    let rotated_offset = dst_actor.root.rotation_quat() * offset_local;
-                    [
-                        dst_actor.root.position[0] + rotated_offset.x + nudge.dx_m,
-                        dst_actor.root.position[1] + rotated_offset.y + nudge.dy_m,
-                        dst_actor.root.position[2] + z_off + rotated_offset.z + nudge.dz_m,
-                    ]
+                    if let Some(bone_tf) = pin
+                        .target_bone
+                        .as_deref()
+                        .and_then(bone_name_to_id)
+                        .and_then(|bone_id| {
+                            world
+                                .bones_for(dst_actor)
+                                .iter()
+                                .find_map(|&(id, tf)| (id == bone_id).then_some(tf))
+                        })
+                    {
+                        let target = bone_tf.position_vec3()
+                            + bone_tf.rotation_quat() * offset_local
+                            + Vec3::new(nudge.dx_m, nudge.dy_m, nudge.dz_m);
+                        target.to_array()
+                    } else {
+                        let z_off =
+                            Self::bone_height_m(dst_actor.skeleton, pin.target_bone.as_deref());
+                        let rotated_offset = dst_actor.root.rotation_quat() * offset_local;
+                        [
+                            dst_actor.root.position[0] + rotated_offset.x + nudge.dx_m,
+                            dst_actor.root.position[1] + rotated_offset.y + nudge.dy_m,
+                            dst_actor.root.position[2] + z_off + rotated_offset.z + nudge.dz_m,
+                        ]
+                    }
                 } else {
                     let rotated_offset = src_rot * offset_local;
                     (src_pos + rotated_offset).to_array()

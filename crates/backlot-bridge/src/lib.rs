@@ -1,6 +1,7 @@
 //! Engine-agnostic bridge contracts, zero-allocation triple-buffered `WorldSnapshot`,
 //! dual-channel wait-free SPSC `CommandQueue`, deterministic trace recorder, and `MockBridge`.
 
+pub mod bones;
 pub mod bridge;
 pub mod command_queue;
 pub mod fs_util;
@@ -11,6 +12,10 @@ pub mod snapshot_buffer;
 pub mod trace;
 pub mod types;
 
+pub use bones::{
+    bone_id_to_name, bone_name_to_id, default_biped_bones, limb_chain_bone_ids,
+    RAGE9_BIPED_V1_BONES,
+};
 pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
 pub use command_queue::{
     command_queue_pair, CommandChannel, CommandConsumer, CommandProducer, CommandQueueError,
@@ -24,9 +29,9 @@ pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWrit
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
     hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnchorSnapshot,
-    AnimClipHash, AnimDictHash, EntityHandle, InternedId, LimbSlot, SceneInstanceId, SkeletonHash,
-    SkeletonMetrics, SpatialClearance, SurfaceHit, TickId, TransformPod, WitnessEvent,
-    WorldSnapshot,
+    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
+    SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance, SurfaceHit, TickId,
+    TransformPod, WitnessEvent, WorldSnapshot,
 };
 
 #[cfg(test)]
@@ -402,5 +407,171 @@ mod tests {
         // A strictly newer tick re-enables the camera cleanly.
         assert_eq!(bridge.execute_commands(6, &[make_set(6)]), 0);
         assert_eq!(bridge.active_camera_count(), 1);
+    }
+
+    #[test]
+    fn canonical_bone_registry_and_limb_chains() {
+        assert_eq!(RAGE9_BIPED_V1_BONES.len(), 22);
+        for &(name, id) in RAGE9_BIPED_V1_BONES {
+            assert_eq!(bone_name_to_id(name), Some(id));
+            assert_eq!(bone_id_to_name(id), Some(name));
+        }
+        assert_eq!(bone_name_to_id("SKEL_NonExistent"), None);
+        assert_eq!(bone_id_to_name(65535), None);
+
+        assert_eq!(limb_chain_bone_ids(LimbSlot::LeftHand), (45509, 61163, 18905));
+        assert_eq!(limb_chain_bone_ids(LimbSlot::RightHand), (40269, 28252, 57005));
+        assert_eq!(limb_chain_bone_ids(LimbSlot::LeftFoot), (58271, 63931, 14201));
+        assert_eq!(limb_chain_bone_ids(LimbSlot::RightFoot), (51826, 36864, 52301));
+    }
+
+    #[test]
+    fn default_biped_bones_rotates_offsets_and_orientations_into_world_space() {
+        let skel = SkeletonMetrics::preset_average();
+        let identity_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+        assert_eq!(identity_bones.len(), 22);
+
+        let yaw_90 = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let root_pos = glam::Vec3::new(10.0, -5.0, 2.0);
+        let rotated_root = TransformPod::from_glam(root_pos, yaw_90);
+        let rotated_bones = default_biped_bones(rotated_root, skel);
+        assert_eq!(rotated_bones.len(), 22);
+
+        let r_hand_local = identity_bones
+            .iter()
+            .find(|(id, _)| *id == 57005)
+            .unwrap()
+            .1;
+        let r_hand_world = rotated_bones
+            .iter()
+            .find(|(id, _)| *id == 57005)
+            .unwrap()
+            .1;
+
+        let expected_pos = root_pos + yaw_90 * r_hand_local.position_vec3();
+        assert!((r_hand_world.position_vec3() - expected_pos).length() < 1e-5);
+        assert!(r_hand_world.rotation_quat().dot(yaw_90).abs() > 0.9999);
+    }
+
+    #[test]
+    fn pose_override_and_prop_commands_route_to_expected_channels() {
+        let actor = EntityHandle::new(1, 1);
+        let pose_cmd = SceneCommand::ApplyBonePoseOverrides {
+            actor,
+            clip_hash: 123,
+            bone_mask: 456,
+            additive: false,
+            weight: 1.0,
+            overrides: vec![BonePoseOverride {
+                bone_id: 31086,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                weight: 1.0,
+            }],
+        };
+        let attach_cmd = SceneCommand::AttachProp {
+            actor,
+            scene: 1,
+            prop_model_hash: 999,
+            bone_id: 57005,
+            offset_local: [0.05, 0.0, 0.0],
+            rotation_local_euler_deg: [0.0, 90.0, 0.0],
+        };
+        let detach_cmd = SceneCommand::DetachProp {
+            actor,
+            scene: 1,
+            prop_model_hash: 999,
+        };
+
+        assert_eq!(pose_cmd.channel(), CommandChannel::PerFrame);
+        assert_eq!(attach_cmd.channel(), CommandChannel::Lifecycle);
+        assert_eq!(detach_cmd.channel(), CommandChannel::Lifecycle);
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn mock_bridge_tracks_pose_overrides_props_and_despawn_cleanup() {
+        let mut bridge = MockBridge::default();
+        let a = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut snap = WorldSnapshot::with_capacity(4, 32, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+        assert_eq!(snap.bones_for(&snap.actors[0]).len(), 22);
+
+        let overrides = vec![BonePoseOverride {
+            bone_id: 57005,
+            local_translation: Some([0.0, 0.0, 0.05]),
+            local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+            weight: 0.85,
+        }];
+        let dropped = bridge.execute_commands(
+            1,
+            &[
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::ApplyBonePoseOverrides {
+                        actor: a,
+                        clip_hash: 10,
+                        bone_mask: 20,
+                        additive: false,
+                        weight: 0.85,
+                        overrides: overrides.clone(),
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::AttachProp {
+                        actor: a,
+                        scene: 7,
+                        prop_model_hash: 888,
+                        bone_id: 57005,
+                        offset_local: [0.0, 0.0, 0.0],
+                        rotation_local_euler_deg: [0.0, 0.0, 0.0],
+                    },
+                },
+            ],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(bridge.pose_override_apply_count(), 1);
+        assert_eq!(bridge.last_pose_overrides(a), Some(overrides.as_slice()));
+        assert_eq!(bridge.active_prop_count(), 1);
+
+        // Zero weight clears last_pose_overrides without incrementing apply count.
+        bridge.execute_commands(
+            2,
+            &[StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: a,
+                    clip_hash: 10,
+                    bone_mask: 20,
+                    additive: false,
+                    weight: 0.0,
+                    overrides: overrides.clone(),
+                },
+            }],
+        );
+        assert_eq!(bridge.pose_override_apply_count(), 1);
+        assert_eq!(bridge.last_pose_overrides(a), None);
+
+        // Re-apply overrides then despawn actor to verify cleanup of active_props and last_pose_overrides.
+        bridge.execute_commands(
+            3,
+            &[StampedCommand {
+                issued_tick: 3,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: a,
+                    clip_hash: 10,
+                    bone_mask: 20,
+                    additive: false,
+                    weight: 1.0,
+                    overrides,
+                },
+            }],
+        );
+        assert_eq!(bridge.pose_override_apply_count(), 2);
+        assert!(bridge.last_pose_overrides(a).is_some());
+        assert!(bridge.despawn_actor(a));
+        assert_eq!(bridge.active_prop_count(), 0);
+        assert_eq!(bridge.last_pose_overrides(a), None);
     }
 }

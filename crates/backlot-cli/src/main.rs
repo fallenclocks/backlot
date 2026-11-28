@@ -15,12 +15,12 @@ use backlot_cast::{
 };
 use diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
 use backlot_bridge::{
-    diff_traces, hash_canonical_str, GameBridge, MockBridge, SceneCommand, SkeletonMetrics,
-    StampedCommand, TraceRecorder, TransformPod, WorldSnapshot,
+    bone_id_to_name, diff_traces, hash_canonical_str, GameBridge, MockBridge, SceneCommand,
+    SkeletonMetrics, StampedCommand, TraceRecorder, TransformPod, WorldSnapshot,
 };
 use backlot_stage::{
     lint_manifest, load_packs_from_dir, parse_manifest_toml, solve_pair_alignment_probe,
-    AlignmentProbeReport, LintSeverity, ManifestManager, SceneRunner,
+    AlignmentProbeReport, Bclip, LintSeverity, ManifestManager, SceneRunner,
 };
 
 fn parse_format(args: &[String]) -> OutputFormat {
@@ -556,16 +556,20 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
         }
     }
 
-    if bridge.loaded_dict_count() != 0 || bridge.unclosed_appearance_snapshots() != 0 {
+    if bridge.loaded_dict_count() != 0
+        || bridge.unclosed_appearance_snapshots() != 0
+        || bridge.active_prop_count() != 0
+    {
         report.push(Diagnostic {
             code: "E0403".into(),
             severity: Severity::Error,
             path: None,
             field: None,
             message: format!(
-                "resource leak detected: loaded_dicts={}, unclosed_outfits={}",
+                "resource leak detected: loaded_dicts={}, unclosed_outfits={}, leaked_props={}",
                 bridge.loaded_dict_count(),
-                bridge.unclosed_appearance_snapshots()
+                bridge.unclosed_appearance_snapshots(),
+                bridge.active_prop_count()
             ),
             hint: None,
         });
@@ -577,10 +581,11 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
         path: None,
         field: None,
         message: format!(
-            "sim complete (seed={seed}, ticks={ticks}, profiles={}, emergency_aborts={abort_count}, leaked_dicts={}, unclosed_outfits={})",
+            "sim complete (seed={seed}, ticks={ticks}, profiles={}, emergency_aborts={abort_count}, leaked_dicts={}, unclosed_outfits={}, leaked_props={})",
             sim.registry.len(),
             bridge.loaded_dict_count(),
-            bridge.unclosed_appearance_snapshots()
+            bridge.unclosed_appearance_snapshots(),
+            bridge.active_prop_count()
         ),
         hint: None,
     });
@@ -840,6 +845,112 @@ fn cmd_smoke_mock(args: &[String], format: OutputFormat) -> ExitCode {
     if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
+fn cmd_inspect_clip(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("inspect-clip");
+    let mut target: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "--format" | "--time") {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with("--") {
+            target = Some(a);
+            break;
+        }
+        i += 1;
+    }
+
+    let Some(target) = target else {
+        report.push(Diagnostic {
+            code: "E0700".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli inspect-clip <clip.bclip> [--time SEC] [--format human|json]".into(),
+            hint: Some("Export demo clips with `python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-demo`.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+
+    let sample_time: f32 = flag_value(args, "--time")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+
+    match Bclip::load_from_file(Path::new(target)) {
+        Ok(clip) => {
+            let h = clip.header;
+            let track_names: Vec<String> = clip
+                .tracks
+                .iter()
+                .map(|t| {
+                    bone_id_to_name(t.bone_id)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("bone_{}", t.bone_id))
+                })
+                .collect();
+            report.push(Diagnostic {
+                code: "I0700".into(),
+                severity: Severity::Info,
+                path: Some(target.into()),
+                field: Some("header".into()),
+                message: format!(
+                    "BCLP v{} valid (fps={}, frames={}, duration_ms={}, bones={}, markers={}, flags=0x{:04x}, clip_hash=0x{:016x})",
+                    h.version,
+                    h.fps,
+                    h.frame_count,
+                    h.duration_ms,
+                    h.bone_count,
+                    h.marker_count,
+                    h.flags.bits(),
+                    h.clip_id_hash
+                ),
+                hint: Some(format!("tracks: {}", track_names.join(", "))),
+            });
+
+            let pose = clip.sample(sample_time);
+            let root_summary = pose
+                .root_motion_delta
+                .map(|rm| {
+                    format!(
+                        "root_delta=[{:.4},{:.4},{:.4}]m yaw={:.2}deg",
+                        rm.delta_m[0], rm.delta_m[1], rm.delta_m[2], rm.delta_yaw_deg
+                    )
+                })
+                .unwrap_or_else(|| "root_delta=none".into());
+            report.push(Diagnostic {
+                code: "I0701".into(),
+                severity: Severity::Info,
+                path: Some(target.into()),
+                field: Some(format!("sample@{:.3}s", pose.time_sec)),
+                message: format!(
+                    "sampled {} bone override(s) at t={:.3}s (phase={:.3}, {})",
+                    pose.bone_poses.len(),
+                    pose.time_sec,
+                    pose.normalized_phase,
+                    root_summary
+                ),
+                hint: None,
+            });
+        }
+        Err(err) => {
+            report.push(Diagnostic {
+                code: "E0701".into(),
+                severity: Severity::Error,
+                path: Some(target.into()),
+                field: None,
+                message: format!("failed to parse bclip: {err}"),
+                hint: Some("Verify magic `BCLP`, version 1, and FNV-1a 64-bit trailer checksum.".into()),
+            });
+        }
+    }
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let format = parse_format(&args);
@@ -849,6 +960,7 @@ fn main() -> ExitCode {
         Some("ik-probe") => cmd_ik_probe(&args[1..], format),
         Some("sim") => cmd_sim(&args[1..], format),
         Some("inspect-save") => cmd_inspect_save(&args[1..], format),
+        Some("inspect-clip") => cmd_inspect_clip(&args[1..], format),
         Some("diff") => cmd_diff(&args[1..], format),
         Some("smoke-mock") => cmd_smoke_mock(&args[1..], format),
         Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
@@ -861,7 +973,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, smoke-mock, diff, abi-check, conformance".into(),
+                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, smoke-mock, diff, abi-check, conformance".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));

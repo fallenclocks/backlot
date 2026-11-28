@@ -323,6 +323,26 @@ pub fn lint_manifest_with_bone_masks(
                         hint: None,
                     });
                 }
+                if let Some(bclip_path) = &clip.bclip_path {
+                    if bclip_path.trim().is_empty()
+                        || bclip_path.contains("..")
+                        || bclip_path.starts_with('/')
+                        || bclip_path.starts_with('\\')
+                        || !bclip_path.ends_with(".bclip")
+                    {
+                        issues.push(LintIssue {
+                            code: "E0219",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}].bclip_path"
+                            ),
+                            message: format!(
+                                "invalid bclip_path `{bclip_path}`: must be a relative `.bclip` path without `..`"
+                            ),
+                            hint: Some("Use a pack-relative path such as `clips/entry_initiator.bclip`.".into()),
+                        });
+                    }
+                }
             }
 
             for (p_idx, pin) in node.ik_pins.iter().enumerate() {
@@ -450,6 +470,28 @@ pub fn lint_manifest_with_bone_masks(
                         ),
                         hint: None,
                     });
+                }
+                if kf.kind == crate::manifest::KeyframeKind::PropAttach {
+                    let is_detach = kf
+                        .params
+                        .get("detach")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let has_prop = kf
+                        .params
+                        .get("prop")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !is_detach && !has_prop {
+                        issues.push(LintIssue {
+                            code: "E0219",
+                            severity: LintSeverity::Error,
+                            field: format!("scenes[{s_idx}].nodes[{n_idx}].keyframes[{k_idx}].params.prop"),
+                            message: "prop_attach keyframe requires a non-empty `prop` string param when `detach` is not true".into(),
+                            hint: Some("Set `params.prop = \"prop_cs_coffee_cup\"` or `params.detach = true`.".into()),
+                        });
+                    }
                 }
             }
         }

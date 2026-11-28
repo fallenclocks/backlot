@@ -1,4 +1,4 @@
-use backlot_bridge::SkeletonMetrics;
+use backlot_bridge::{limb_chain_bone_ids, LimbSlot, SkeletonMetrics, TransformPod};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
@@ -269,5 +269,121 @@ pub fn solve_pair_alignment_probe(
             ("shoulder".into(), [separation_m, b_shoulder_z]),
             ("head".into(), [separation_m, b_shoulder_z + 0.24]),
         ],
+    }
+}
+
+/// Input parameters for a true 3D bone-space Two-Bone IK solve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoneSpaceIkInput {
+    pub root_transform: TransformPod,
+    pub skeleton: SkeletonMetrics,
+    pub limb: LimbSlot,
+    pub target_world: Vec3,
+    pub pole_hint_bone: Option<u16>,
+}
+
+/// Output of `solve_bone_space_ik`, recording whether live bone transforms were used
+/// or the solver fell back to `SkeletonMetrics` estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BoneSpaceIkSolution {
+    pub used_live_bones: bool,
+    pub upper_bone_id: u16,
+    pub mid_bone_id: u16,
+    pub end_bone_id: u16,
+    pub root_world: [f32; 3],
+    pub pole_world: [f32; 3],
+    pub result: TwoBoneIkResult,
+}
+
+/// Solve Two-Bone IK in true 3D bone space using `actor_bones` (`WorldSnapshot::bones_for`),
+/// falling back cleanly to `SkeletonMetrics` estimates when live bone transforms are absent.
+pub fn solve_bone_space_ik(
+    input: &BoneSpaceIkInput,
+    actor_bones: &[(u16, TransformPod)],
+) -> BoneSpaceIkSolution {
+    let (upper_id, mid_id, end_id) = limb_chain_bone_ids(input.limb);
+    let find_bone = |id: u16| -> Option<TransformPod> {
+        actor_bones
+            .iter()
+            .find_map(|&(bone_id, tf)| (bone_id == id).then_some(tf))
+    };
+
+    if let (Some(upper_tf), Some(mid_tf), Some(end_tf)) =
+        (find_bone(upper_id), find_bone(mid_id), find_bone(end_id))
+    {
+        let root_world = upper_tf.position_vec3();
+        let mid_pos = mid_tf.position_vec3();
+        let end_pos = end_tf.position_vec3();
+        let upper_len = (mid_pos - root_world).length().max(0.05);
+        let lower_len = (end_pos - mid_pos).length().max(0.05);
+        let pole_world = input
+            .pole_hint_bone
+            .and_then(find_bone)
+            .map_or(mid_pos, |tf| tf.position_vec3());
+
+        let result = solve_two_bone_ik(
+            root_world,
+            input.target_world,
+            pole_world,
+            upper_len,
+            lower_len,
+        );
+        return BoneSpaceIkSolution {
+            used_live_bones: true,
+            upper_bone_id: upper_id,
+            mid_bone_id: mid_id,
+            end_bone_id: end_id,
+            root_world: root_world.to_array(),
+            pole_world: pole_world.to_array(),
+            result,
+        };
+    }
+
+    let root_pos = input.root_transform.position_vec3();
+    let root_rot = input.root_transform.rotation_quat();
+    let (root_local, pole_local, upper_len, lower_len) = match input.limb {
+        LimbSlot::LeftHand | LimbSlot::RightHand => {
+            let sh_z = (input.skeleton.shoulder_height_mm as u32
+                + input.skeleton.heel_offset_mm as u32) as f32
+                / 1000.0;
+            let arm_len = (input.skeleton.arm_span_mm as f32 / 1000.0) * 0.42;
+            (
+                Vec3::new(0.0, 0.0, sh_z),
+                Vec3::new(0.0, -0.15, sh_z - 0.35),
+                (arm_len * 0.52).max(0.10),
+                (arm_len * 0.48).max(0.10),
+            )
+        }
+        LimbSlot::LeftFoot | LimbSlot::RightFoot => {
+            let pel_z = (input.skeleton.pelvis_height_mm as u32
+                + input.skeleton.heel_offset_mm as u32) as f32
+                / 1000.0;
+            (
+                Vec3::new(0.0, 0.0, pel_z),
+                Vec3::new(0.0, 0.40, pel_z * 0.5),
+                (input.skeleton.upper_leg_mm as f32 / 1000.0).max(0.10),
+                (input.skeleton.lower_leg_mm as f32 / 1000.0).max(0.10),
+            )
+        }
+    };
+
+    let root_world = root_pos + root_rot * root_local;
+    let pole_world = root_pos + root_rot * pole_local;
+    let result = solve_two_bone_ik(
+        root_world,
+        input.target_world,
+        pole_world,
+        upper_len,
+        lower_len,
+    );
+
+    BoneSpaceIkSolution {
+        used_live_bones: false,
+        upper_bone_id: upper_id,
+        mid_bone_id: mid_id,
+        end_bone_id: end_id,
+        root_world: root_world.to_array(),
+        pole_world: pole_world.to_array(),
+        result,
     }
 }

@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
+    bones::default_biped_bones,
     bridge::{AnimDictStatus, BridgeCapabilities, GameBridge},
     command_queue::{SceneCommand, StampedCommand},
     trace::{TraceFrame, TraceRecorder},
     types::{
-        ActorSnapshot, ActorStateFlags, AnchorSnapshot, AnimDictHash, EntityHandle,
-        SceneInstanceId, SkeletonMetrics, SurfaceHit, TickId, TransformPod, WitnessEvent,
-        WorldSnapshot,
+        ActorSnapshot, ActorStateFlags, AnchorSnapshot, AnimDictHash, BonePoseOverride,
+        EntityHandle, InternedId, SceneInstanceId, SkeletonMetrics, SurfaceHit, TickId,
+        TransformPod, WitnessEvent, WorldSnapshot,
     },
 };
 
@@ -48,6 +49,12 @@ pub struct MockBridge {
     active_cameras: BTreeSet<SceneInstanceId>,
     /// High-water clear tick per scene instance to guard against out-of-order stale camera sets
     cleared_camera_ticks: BTreeMap<SceneInstanceId, TickId>,
+    /// Attached props keyed by `(actor_handle, scene_id, prop_model_hash)`
+    active_props: BTreeSet<(EntityHandle, SceneInstanceId, InternedId)>,
+    /// Total number of non-empty positive-weight pose override batches applied
+    pose_override_apply_count: u64,
+    /// Last applied pose overrides per actor
+    last_pose_overrides: BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
     ground_z: f32,
     ground_normal: [f32; 3],
     pending_witnesses: Vec<WitnessEvent>,
@@ -77,6 +84,9 @@ impl MockBridge {
             active_nav: BTreeMap::new(),
             active_cameras: BTreeSet::new(),
             cleared_camera_ticks: BTreeMap::new(),
+            active_props: BTreeSet::new(),
+            pose_override_apply_count: 0,
+            last_pose_overrides: BTreeMap::new(),
             ground_z: 0.0,
             ground_normal: [0.0, 0.0, 1.0],
             pending_witnesses: Vec::new(),
@@ -146,10 +156,25 @@ impl MockBridge {
             raw,
             MockActor {
                 snapshot,
-                bones: Vec::new(),
+                bones: default_biped_bones(root, skeleton),
             },
         );
         handle
+    }
+
+    /// Override an actor's bone transforms at runtime (debug test hook).
+    pub fn set_actor_bones(
+        &mut self,
+        handle: EntityHandle,
+        bones: Vec<(u16, TransformPod)>,
+    ) -> bool {
+        if let Some(actor) = self.actors.get_mut(&handle.raw) {
+            if actor.snapshot.handle.gen == handle.gen {
+                actor.bones = bones;
+                return true;
+            }
+        }
+        false
     }
 
     /// Override an actor's live skeleton proportions at runtime (debug test hook).
@@ -188,6 +213,8 @@ impl MockBridge {
                 self.active_nav.remove(&handle);
                 self.suppressed_collisions
                     .retain(|&(a, b)| a != handle && b != handle);
+                self.active_props.retain(|&(actor, _, _)| actor != handle);
+                self.last_pose_overrides.remove(&handle);
                 return true;
             }
         }
@@ -216,6 +243,18 @@ impl MockBridge {
 
     pub fn active_camera_count(&self) -> usize {
         self.active_cameras.len()
+    }
+
+    pub fn active_prop_count(&self) -> usize {
+        self.active_props.len()
+    }
+
+    pub fn pose_override_apply_count(&self) -> u64 {
+        self.pose_override_apply_count
+    }
+
+    pub fn last_pose_overrides(&self, handle: EntityHandle) -> Option<&[BonePoseOverride]> {
+        self.last_pose_overrides.get(&handle).map(Vec::as_slice)
     }
 
     fn is_valid_actor(&self, handle: EntityHandle) -> bool {
@@ -442,6 +481,45 @@ impl GameBridge for MockBridge {
                         .entry(*scene)
                         .and_modify(|prev| *prev = (*prev).max(stamped.issued_tick))
                         .or_insert(stamped.issued_tick);
+                }
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    weight,
+                    overrides,
+                    ..
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    if *weight <= 0.0 || overrides.is_empty() {
+                        self.last_pose_overrides.remove(actor);
+                    } else {
+                        self.pose_override_apply_count += 1;
+                        self.last_pose_overrides.insert(*actor, overrides.clone());
+                    }
+                }
+                SceneCommand::AttachProp {
+                    actor,
+                    scene,
+                    prop_model_hash,
+                    ..
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    self.active_props.insert((*actor, *scene, *prop_model_hash));
+                }
+                SceneCommand::DetachProp {
+                    actor,
+                    scene,
+                    prop_model_hash,
+                } => {
+                    self.active_props.remove(&(*actor, *scene, *prop_model_hash));
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                    }
                 }
             }
         }

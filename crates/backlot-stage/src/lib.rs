@@ -1,6 +1,7 @@
 //! Content-agnostic N-actor scene graphs, generational `ManifestSnapshot`,
 //! `AnimStreamLedger`, semantic linter, and 6-step analytic Two-Bone IK solver.
 
+pub mod bclip;
 pub mod ik;
 pub mod linter;
 pub mod manifest;
@@ -13,8 +14,14 @@ pub mod user_overrides;
 use backlot_bridge::{EntityHandle, InternedId, TickId};
 use serde::{Deserialize, Serialize};
 
+pub use bclip::{
+    Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary, BclipMarker, BclipMarkerKind,
+    BclipTrack, RootMotionSample, SampledClipPose, MAX_BCLIP_BONES, MAX_BCLIP_BYTES,
+    MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
+};
 pub use ik::{
-    solve_pair_alignment_probe, solve_two_bone_ik, AlignmentProbeReport, TwoBoneIkResult,
+    solve_bone_space_ik, solve_pair_alignment_probe, solve_two_bone_ik, AlignmentProbeReport,
+    BoneSpaceIkInput, BoneSpaceIkSolution, TwoBoneIkResult,
 };
 pub use linter::{
     lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
@@ -2052,6 +2059,356 @@ looping = true
         assert!(drain_cmds.iter().any(|c| matches!(
             c,
             SceneCommand::RestoreActorAppearance { scene, .. } if *scene == sid
+        )));
+    }
+
+    #[test]
+    fn bone_space_ik_target_and_pole_hint_bone_resolve_under_90deg_rotation() {
+        use backlot_bridge::{bone_name_to_id, default_biped_bones, LimbSlot, MockBridge, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let rot90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let src_root = TransformPod::from_glam(Vec3::new(1.0, 2.0, 0.0), rot90);
+        let dst_root = TransformPod::from_glam(Vec3::new(1.0, 2.2, 0.0), rot90);
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let src = bridge.spawn_actor(1, src_root, skel, false);
+        let dst = bridge.spawn_actor(2, dst_root, skel, false);
+
+        // Give dst a custom Spine3 bone transform shifted in local X so we verify true bone-space lookup.
+        let mut dst_bones = default_biped_bones(dst_root, skel);
+        let spine3_id = bone_name_to_id("SKEL_Spine3").unwrap();
+        let custom_spine3 = TransformPod::from_glam(Vec3::new(1.0, 2.2, 1.55), rot90);
+        for (id, tf) in &mut dst_bones {
+            if *id == spine3_id {
+                *tf = custom_spine3;
+            }
+        }
+        bridge.set_actor_bones(dst, dst_bones);
+
+        let src_bones = default_biped_bones(src_root, skel);
+        let forearm_id = bone_name_to_id("SKEL_R_Forearm").unwrap();
+        let expected_pole = src_bones
+            .iter()
+            .find_map(|&(id, tf)| (id == forearm_id).then_some(tf.position_vec3()))
+            .unwrap();
+
+        // Also test solve_bone_space_ik directly with live bones and empty-bones fallback.
+        let live_sol = solve_bone_space_ik(
+            &BoneSpaceIkInput {
+                root_transform: src_root,
+                skeleton: skel,
+                limb: LimbSlot::RightHand,
+                target_world: Vec3::new(1.2, 2.5, 1.4),
+                pole_hint_bone: Some(forearm_id),
+            },
+            &src_bones,
+        );
+        assert!(live_sol.used_live_bones);
+        assert!((Vec3::from_array(live_sol.pole_world) - expected_pole).length() < 1e-4);
+
+        let fallback_sol = solve_bone_space_ik(
+            &BoneSpaceIkInput {
+                root_transform: src_root,
+                skeleton: skel,
+                limb: LimbSlot::RightHand,
+                target_world: Vec3::new(1.2, 2.5, 1.4),
+                pole_hint_bone: Some(forearm_id),
+            },
+            &[],
+        );
+        assert!(!fallback_sol.used_live_bones);
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "test.bone-ik"
+name = "Bone IK"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+
+[[scenes]]
+id = "reach"
+display_name = "Reach"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 2.0
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "dict_a"
+anim_clip = "clip_a"
+bone_mask = "full"
+[[scenes.nodes.ik_pins]]
+source_role = "initiator"
+limb = "right_hand"
+target_kind = "role_bone"
+target_role = "target"
+target_bone = "SKEL_Spine3"
+offset_local = [0.0, 0.25, 0.0]
+pole_hint_bone = "SKEL_R_Forearm"
+weight_curve = [[0.0, 1.0]]
+"#;
+        let pack = parse_manifest_toml(toml).unwrap();
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), src);
+        roles.insert("target".into(), dst);
+        runner
+            .start_scene(&mut manager, hash_canonical_str("test.bone-ik:reach"), roles, None, &mut cmds)
+            .unwrap();
+
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut snap = WorldSnapshot::with_capacity(4, 64, 2, 2);
+        bridge.capture_snapshot(1, &mut snap);
+        let mut tick_cmds = Vec::new();
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
+
+        let (tw, pw) = tick_cmds
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::SetTwoBoneIkPin {
+                    limb: LimbSlot::RightHand,
+                    target_world,
+                    pole_world,
+                    ..
+                } => Some((*target_world, *pole_world)),
+                _ => None,
+            })
+            .expect("must emit RightHand IK pin");
+        // offset_local [0, 0.25, 0] rotated by +90 deg Z -> [-0.25, 0, 0] added to custom_spine3 (1.0, 2.2, 1.55)
+        assert!((tw[0] - 0.75).abs() < 1e-4 && (tw[1] - 2.2).abs() < 1e-4 && (tw[2] - 1.55).abs() < 1e-4);
+        assert!((Vec3::from_array(pw) - expected_pole).length() < 1e-4);
+    }
+
+    #[test]
+    fn prop_attach_and_guaranteed_detach_on_abort() {
+        use backlot_bridge::{bone_name_to_id, MockBridge, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "test.prop-pack"
+name = "Prop Pack"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+
+[[scenes]]
+id = "coffee"
+display_name = "Coffee"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "dict_a"
+anim_clip = "clip_a"
+bone_mask = "full"
+[[scenes.nodes.keyframes]]
+time_sec = 0.05
+kind = "prop_attach"
+role = "initiator"
+[scenes.nodes.keyframes.params]
+prop = "prop_cs_coffee_cup"
+bone = "SKEL_R_Hand"
+offset = [0.01, 0.02, 0.03]
+rot_deg = [10.0, 20.0, 30.0]
+"#;
+        let pack = parse_manifest_toml(toml).unwrap();
+        assert!(lint_manifest(&pack).is_empty());
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), actor);
+        let sid = runner
+            .start_scene(&mut manager, hash_canonical_str("test.prop-pack:coffee"), roles, None, &mut cmds)
+            .unwrap();
+
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        bridge.capture_snapshot(1, &mut snap);
+        snap.delta_sec = 0.1;
+        let mut tick_cmds = Vec::new();
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
+
+        let prop_hash = hash_canonical_str("prop_cs_coffee_cup");
+        let hand_id = bone_name_to_id("SKEL_R_Hand").unwrap();
+        assert!(tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::AttachProp {
+                actor: a,
+                scene,
+                prop_model_hash,
+                bone_id,
+                ..
+            } if *a == actor && *scene == sid && *prop_model_hash == prop_hash && *bone_id == hand_id
+        )));
+
+        let tick_st: Vec<_> = tick_cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 1, command })
+            .collect();
+        bridge.execute_commands(1, &tick_st);
+        assert_eq!(bridge.active_prop_count(), 1);
+
+        // Abort scene -> must emit DetachProp and clear MockBridge active_prop_count to 0
+        let mut abort_cmds = Vec::new();
+        assert!(runner.abort_scene(&mut manager, sid, &mut abort_cmds));
+        assert!(abort_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::DetachProp {
+                actor: a,
+                scene,
+                prop_model_hash,
+            } if *a == actor && *scene == sid && *prop_model_hash == prop_hash
+        )));
+        let abort_st: Vec<_> = abort_cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 2, command })
+            .collect();
+        bridge.execute_commands(2, &abort_st);
+        assert_eq!(bridge.active_prop_count(), 0);
+    }
+
+    #[test]
+    fn dual_path_bclip_playback_emits_pose_overrides_and_zeros_on_teardown() {
+        use std::sync::Arc;
+        use backlot_bridge::{MockBridge, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "test.bclip-play"
+name = "Bclip Play"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+
+[[scenes]]
+id = "greet"
+display_name = "Greet"
+entry_node = "wave"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "wave"
+duration_sec = 1.0
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "dict_a"
+anim_clip = "clip_wave"
+bone_mask = "full"
+bclip_path = "clips/wave_initiator.bclip"
+"#;
+        let pack = parse_manifest_toml(toml).unwrap();
+        assert!(lint_manifest(&pack).is_empty());
+
+        let bclip = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 1000,
+                clip_id_hash: bclip::fnv1a_64(b"clip_wave"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 57005,
+                translations: Some(vec![[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]]),
+                rotations: Some(vec![Quat::IDENTITY.to_array(), Quat::IDENTITY.to_array()]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert("clips/wave_initiator.bclip", Arc::new(bclip));
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), actor);
+        let sid = runner
+            .start_scene(&mut manager, hash_canonical_str("test.bclip-play:greet"), roles, None, &mut cmds)
+            .unwrap();
+
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        bridge.capture_snapshot(1, &mut snap);
+        snap.delta_sec = 0.25;
+        let mut tick_cmds = Vec::new();
+        runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut tick_cmds);
+
+        assert!(tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::ApplyBonePoseOverrides { actor: a, weight, overrides, .. }
+            if *a == actor && (*weight - 1.0).abs() < 1e-4 && !overrides.is_empty()
+        )));
+
+        let mut abort_cmds = Vec::new();
+        assert!(runner.abort_scene(&mut manager, sid, &mut abort_cmds));
+        assert!(abort_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::ApplyBonePoseOverrides { actor: a, weight, overrides, .. }
+            if *a == actor && *weight == 0.0 && overrides.is_empty()
         )));
     }
 }

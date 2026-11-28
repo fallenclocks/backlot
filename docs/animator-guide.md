@@ -246,7 +246,16 @@ cargo run --offline -p backlot-cli -- diff /tmp/run.trace.jsonl /tmp/run.trace.j
 
 # 5. Launch Backlot Live Studio (http://127.0.0.1:7878) with live manifest.toml hot-reload
 cargo run --offline -p backlot-cli -- studio --packs-dir templates --port 7878
+
+# 6. Inspect an exported .bclip keyframe file (header, canonical bones, and sampled pose)
+cargo run --offline -p backlot-cli -- inspect-clip /tmp/backlot-blender-demo/clips/pin_enter_initiator.bclip --time 0.5 --format json
 ```
+
+### Dual-Path `.bclip` + Native `.ycd` Clips, `PropAttach`, and 3D `pole_hint_bone`
+
+- **Dual-Path Custom Animations:** Set `bclip_path = "clips/<node>_<role>.bclip"` on `[[scenes.nodes.clips]]` alongside `anim_dict` / `anim_clip` (and `[assets] clips_dir = "clips"`). Backlot emits `ApplyBonePoseOverrides` per frame from the `.bclip` track while keeping native `.ycd` streaming 100% supported.
+- **True 3D Bone-Space IK:** When `WorldSnapshot.bones` is populated, `RoleBone` IK pins resolve `target_bone` and optional `pole_hint_bone` directly from live 3D bone transforms (with `SkeletonMetrics` fallback when bone slices are absent).
+- **`PropAttach` Keyframes:** Use `kind = "prop_attach"` with `params = { prop = "prop_bottle_01", bone = "SKEL_R_Hand" }` (and optional `detach = true`). `SceneRunner` guarantees `DetachProp` teardown on node completion or abort.
 
 Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`.
 
@@ -292,6 +301,7 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 | `E0216` | Error | Invalid `overrides[i].target_scene`; must use `<pack.id>:<scene_id>` format (e.g., `acme.grappling-core:cqc_wall_pin`). |
 | `E0217` | Error | Empty `overrides[i].target_node`. |
 | `E0218` | Error | Empty `anim_dict`, `anim_clip`, or `bone_mask` inside `overrides[i].clip_replacements`. |
+| `E0219` | Error | Invalid `bclip_path` (must be relative, non-empty, `.bclip` extension, no `..`) or `prop_attach` keyframe missing `prop` parameter. |
 | `E0220` | Error | Multi-pack loader (`load_packs_from_dir`): a pack's `[dependencies]` entry is missing from the packs directory. |
 | `E0221` | Error | Multi-pack loader: invalid SemVer version/requirement or installed dependency version does not satisfy the SemVer range. |
 | `E0222` | Error | Multi-pack loader: two installed packs match a `[conflicts]` SemVer range. |

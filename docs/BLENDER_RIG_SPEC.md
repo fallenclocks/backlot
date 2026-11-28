@@ -26,6 +26,24 @@ Backlot's Two-Bone IK solver, pelvis compensation, and bone masks reference thes
 * **Right Leg:** `SKEL_R_Thigh` → `SKEL_R_Calf` → `SKEL_R_Foot` → `SKEL_R_Toe0`
 * **Cloth & Hair Preservation:** Secondary physics bones (`PH_*`, `MH_*`, cloth/hair chains) should remain unkeyed on standard animation layers; Backlot sets `preserve_cloth_hair = true` by default on bone masks so RAGE 9's live cloth/hair simulation stays active.
 
+### Canonical `rage9_biped_v1` Bone IDs (`u16`)
+
+Binary `.bclip` tracks identify each bone by its canonical `u16` ID:
+
+| Bone Name | `u16` ID | Bone Name | `u16` ID |
+| :--- | :--- | :--- | :--- |
+| `SKEL_ROOT` | `0` | `SKEL_L_Hand` | `18905` |
+| `SKEL_Pelvis` | `11816` | `SKEL_R_Clavicle` | `10706` |
+| `SKEL_Spine0` | `23553` | `SKEL_R_UpperArm` | `40269` |
+| `SKEL_Spine1` | `24816` | `SKEL_R_Forearm` | `28252` |
+| `SKEL_Spine2` | `24817` | `SKEL_R_Hand` | `57005` |
+| `SKEL_Spine3` | `24818` | `SKEL_L_Thigh` | `58271` |
+| `SKEL_Neck_1` | `39317` | `SKEL_L_Calf` | `63931` |
+| `SKEL_Head` | `31086` | `SKEL_L_Foot` | `14201` |
+| `SKEL_L_Clavicle` | `64729` | `SKEL_R_Thigh` | `51826` |
+| `SKEL_L_UpperArm` | `45509` | `SKEL_R_Calf` | `36864` |
+| `SKEL_L_Forearm` | `61163` | `SKEL_R_Foot` | `52301` |
+
 ## 3. Authoring Backlot Metadata Inside Blender
 
 Instead of hand-editing `manifest.toml`, tag your Blender scene using these conventions and let `tools/blender/backlot_export.py` generate and lint the pack automatically.
@@ -79,3 +97,50 @@ During export, `backlot_export.py` also samples each role's `SKEL_ROOT` bone acr
    python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo --lint
    cargo run -p backlot-cli -- studio --pack /tmp/backlot-blender-demo/manifest.toml
    ```
+
+## 5. Binary `.bclip` Keyframe Format (`BCLP` v1)
+
+In addition to RAGE `.ycd` dictionary references (`anim_dict` + `anim_clip`), `backlot_export.py` exports self-contained binary `.bclip` keyframe files into `clips/<node_id>_<role>.bclip`. This enables dual-path playback across Backlot Live Studio, headless simulation, and RAGE 9 runtime loaders.
+
+All multi-byte integers in `.bclip` are **little-endian**.
+
+### Layout Overview
+
+1. **Header (32 bytes):**
+   * `[0..4]` `magic`: `b"BCLP"`
+   * `[4..6]` `version`: `u16 = 1`
+   * `[6..8]` `flags`: `u16` (`bit 0` = looping, `bit 1` = has_root_motion, `bit 2` = additive)
+   * `[8..10]` `fps`: `u16` (`1..=240`, typically `30`)
+   * `[10..12]` `bone_count`: `u16` (`0..=256`)
+   * `[12..16]` `frame_count`: `u32` (`1..=18000`)
+   * `[16..18]` `marker_count`: `u16` (`0..=512`)
+   * `[18..20]` `reserved`: `u16 = 0`
+   * `[20..24]` `duration_ms`: `u32`
+   * `[24..32]` `clip_id_hash`: `u64` (FNV-1a 64-bit hash of clip name; offset `0xcbf29ce484222325`, prime `0x00000100000001b3`)
+2. **Bone Track Descriptors (`bone_count * 4` bytes):**
+   * `bone_id: u16` (from `rage9_biped_v1` above)
+   * `track_flags: u16` (`bit 0` = has_translation, `bit 1` = has_rotation)
+3. **Bone Track Samples (in descriptor order):**
+   * If `has_translation`: `frame_count` × `[i16; 3]` (`tx, ty, tz` quantized in `0.5 mm` units: `round(meters * 2000.0).clamp(-32767, 32767)`).
+   * If `has_rotation`: `frame_count` × `[i16; 4]` (`qx, qy, qz, qw` normalized quaternion quantized via `round(component * 32767.0).clamp(-32767, 32767)`).
+4. **Root Motion Table (present only when `flags & 2 != 0`):**
+   * `frame_count` × `[i16; 4]` (`dx_half_mm, dy_half_mm, dz_half_mm, dyaw_centideg` where `100 = 1.0 deg`).
+5. **Marker Table (`marker_count` entries):**
+   * `time_ms: u32`, `kind: u16` (`0`=event, `1`=audio_cue, `2`=hit, `3`=parry, `4`=prop_attach), `name_len: u16` (`<= 128`), followed by `name_len` UTF-8 bytes.
+6. **Trailer (8 bytes):**
+   * `checksum_fnv1a64: u64` computed over all preceding bytes `0..(len - 8)` using FNV-1a 64-bit.
+
+### Pairing with `manifest.toml`
+
+Exported packs declare `[assets]` and per-clip `bclip_path` entries alongside `anim_dict` and `anim_clip`:
+
+```toml
+[assets]
+clips_dir = "clips"
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "studio@blender@demo"
+  anim_clip = "pin_enter_initiator"
+  bclip_path = "clips/pin_enter_initiator.bclip"
+```

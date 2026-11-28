@@ -21,6 +21,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 bl_info = {
     "name": "Backlot Scene Pack Exporter",
     "author": "Backlot Framework",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Backlot & File > Export",
     "description": "Export multi-actor Blender animations, IK weight curves, and root motion to Backlot manifest.toml",
@@ -70,6 +71,31 @@ REQUIRED_BIPED_BONES = (
     "SKEL_R_Foot",
 )
 
+RAGE9_BIPED_V1_BONE_IDS: Dict[str, int] = {
+    "SKEL_ROOT": 0,
+    "SKEL_Pelvis": 11816,
+    "SKEL_Spine0": 23553,
+    "SKEL_Spine1": 24816,
+    "SKEL_Spine2": 24817,
+    "SKEL_Spine3": 24818,
+    "SKEL_Neck_1": 39317,
+    "SKEL_Head": 31086,
+    "SKEL_L_Clavicle": 64729,
+    "SKEL_L_UpperArm": 45509,
+    "SKEL_L_Forearm": 61163,
+    "SKEL_L_Hand": 18905,
+    "SKEL_R_Clavicle": 10706,
+    "SKEL_R_UpperArm": 40269,
+    "SKEL_R_Forearm": 28252,
+    "SKEL_R_Hand": 57005,
+    "SKEL_L_Thigh": 58271,
+    "SKEL_L_Calf": 63931,
+    "SKEL_L_Foot": 14201,
+    "SKEL_R_Thigh": 51826,
+    "SKEL_R_Calf": 36864,
+    "SKEL_R_Foot": 52301,
+}
+
 _STUDIO_PROC: Optional[subprocess.Popen[Any]] = None
 _STUDIO_PORT: int = 7878
 _LAST_EXPORT_DIR: Optional[str] = None
@@ -83,6 +109,34 @@ class RoleData:
     allow_pelvis_compensation: bool = True
     max_knee_flex_deg: float = 48.0
     bones: List[str] = field(default_factory=list)
+    bclip_path: Optional[str] = None
+
+
+@dataclass
+class BclipBoneTrack:
+    bone_id: int
+    translations: Optional[List[Tuple[float, float, float]]] = None
+    rotations: Optional[List[Tuple[float, float, float, float]]] = None
+
+
+@dataclass
+class BclipMarker:
+    time_ms: int
+    kind: int
+    name: str
+
+
+@dataclass
+class BclipData:
+    clip_name: str
+    fps: int
+    frame_count: int
+    duration_ms: int
+    looping: bool = False
+    additive: bool = False
+    tracks: List[BclipBoneTrack] = field(default_factory=list)
+    root_motion: Optional[List[Tuple[float, float, float, float]]] = None
+    markers: List[BclipMarker] = field(default_factory=list)
 
 
 @dataclass
@@ -135,6 +189,7 @@ class NodeData:
     windows: List[WindowData] = field(default_factory=list)
     keyframes: List[KeyframeData] = field(default_factory=list)
     root_motion: Dict[str, RootMotionMetrics] = field(default_factory=dict)
+    bclips: Dict[str, BclipData] = field(default_factory=dict)
 
 
 @dataclass
@@ -176,6 +231,231 @@ def _toml_val(val: Any) -> str:
 
 def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
+
+
+_BCLIP_MAGIC = b"BCLP"
+_BCLIP_VERSION = 1
+_BCLIP_HEADER_STRUCT = struct.Struct("<4sHHHHHIHIQ")
+_BCLIP_TRACK_DESC_STRUCT = struct.Struct("<HH")
+_BCLIP_VEC3_I16_STRUCT = struct.Struct("<hhh")
+_BCLIP_VEC4_I16_STRUCT = struct.Struct("<hhhh")
+_BCLIP_MARKER_STRUCT = struct.Struct("<IHH")
+_BCLIP_TRAILER_STRUCT = struct.Struct("<Q")
+
+
+def _fnv1a_64(data: bytes) -> int:
+    """Compute 64-bit FNV-1a hash (offset 0xcbf29ce484222325, prime 0x00000100000001b3)."""
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _clamp_i16(val: int) -> int:
+    return max(-32767, min(32767, val))
+
+
+def _quantize_half_mm(meters: float) -> int:
+    return _clamp_i16(int(round(meters * 2000.0)))
+
+
+def _quantize_quat_i16(qx: float, qy: float, qz: float, qw: float) -> Tuple[int, int, int, int]:
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm < 1e-12:
+        qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+    else:
+        inv = 1.0 / norm
+        qx, qy, qz, qw = qx * inv, qy * inv, qz * inv, qw * inv
+    return (
+        _clamp_i16(int(round(qx * 32767.0))),
+        _clamp_i16(int(round(qy * 32767.0))),
+        _clamp_i16(int(round(qz * 32767.0))),
+        _clamp_i16(int(round(qw * 32767.0))),
+    )
+
+
+def _quantize_centideg(deg: float) -> int:
+    return _clamp_i16(int(round(deg * 100.0)))
+
+
+def serialize_bclip(clip: BclipData) -> bytes:
+    """Serialize a BclipData into canonical BCLP v1 binary bytes."""
+    if not (1 <= clip.fps <= 240):
+        raise ValueError(f"bclip fps out of range [1, 240]: {clip.fps}")
+    if not (0 <= len(clip.tracks) <= 256):
+        raise ValueError(f"bclip bone_count out of range [0, 256]: {len(clip.tracks)}")
+    if not (1 <= clip.frame_count <= 18000):
+        raise ValueError(f"bclip frame_count out of range [1, 18000]: {clip.frame_count}")
+    if not (0 <= len(clip.markers) <= 512):
+        raise ValueError(f"bclip marker_count out of range [0, 512]: {len(clip.markers)}")
+
+    has_root_motion = clip.root_motion is not None
+    flags = (
+        (1 if clip.looping else 0)
+        | (2 if has_root_motion else 0)
+        | (4 if clip.additive else 0)
+    )
+    clip_id_hash = _fnv1a_64(clip.clip_name.encode("utf-8"))
+
+    buf = bytearray()
+    buf.extend(
+        _BCLIP_HEADER_STRUCT.pack(
+            _BCLIP_MAGIC,
+            _BCLIP_VERSION,
+            flags,
+            clip.fps,
+            len(clip.tracks),
+            clip.frame_count,
+            len(clip.markers),
+            0,
+            clip.duration_ms,
+            clip_id_hash,
+        )
+    )
+
+    for track in clip.tracks:
+        track_flags = (
+            (1 if track.translations is not None else 0)
+            | (2 if track.rotations is not None else 0)
+        )
+        buf.extend(_BCLIP_TRACK_DESC_STRUCT.pack(track.bone_id, track_flags))
+
+    for track in clip.tracks:
+        if track.translations is not None:
+            if len(track.translations) != clip.frame_count:
+                raise ValueError(
+                    f"Track {track.bone_id} translation count {len(track.translations)} != {clip.frame_count}"
+                )
+            for tx, ty, tz in track.translations:
+                buf.extend(
+                    _BCLIP_VEC3_I16_STRUCT.pack(
+                        _quantize_half_mm(tx),
+                        _quantize_half_mm(ty),
+                        _quantize_half_mm(tz),
+                    )
+                )
+        if track.rotations is not None:
+            if len(track.rotations) != clip.frame_count:
+                raise ValueError(
+                    f"Track {track.bone_id} rotation count {len(track.rotations)} != {clip.frame_count}"
+                )
+            for qx, qy, qz, qw in track.rotations:
+                buf.extend(_BCLIP_VEC4_I16_STRUCT.pack(*_quantize_quat_i16(qx, qy, qz, qw)))
+
+    if clip.root_motion is not None:
+        if len(clip.root_motion) != clip.frame_count:
+            raise ValueError(
+                f"Root motion count {len(clip.root_motion)} != {clip.frame_count}"
+            )
+        for dx, dy, dz, dyaw in clip.root_motion:
+            buf.extend(
+                _BCLIP_VEC4_I16_STRUCT.pack(
+                    _quantize_half_mm(dx),
+                    _quantize_half_mm(dy),
+                    _quantize_half_mm(dz),
+                    _quantize_centideg(dyaw),
+                )
+            )
+
+    for marker in clip.markers:
+        name_bytes = marker.name.encode("utf-8")
+        if len(name_bytes) > 128:
+            raise ValueError(f"Marker name exceeds 128 UTF-8 bytes: {marker.name}")
+        buf.extend(_BCLIP_MARKER_STRUCT.pack(marker.time_ms, marker.kind, len(name_bytes)))
+        buf.extend(name_bytes)
+
+    checksum = _fnv1a_64(bytes(buf))
+    buf.extend(_BCLIP_TRAILER_STRUCT.pack(checksum))
+    return bytes(buf)
+
+
+def write_bclip(clip: BclipData, path: Path) -> Path:
+    """Serialize and write a BclipData file to `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(serialize_bclip(clip))
+    return path
+
+
+def verify_bclip_bytes(raw: bytes) -> Dict[str, Any]:
+    """Verify magic, version, structural offsets, and FNV-1a trailer checksum of a `.bclip` buffer."""
+    min_len = _BCLIP_HEADER_STRUCT.size + _BCLIP_TRAILER_STRUCT.size
+    if len(raw) < min_len:
+        raise ValueError(f"bclip buffer too short: {len(raw)} < {min_len}")
+
+    magic, version, flags, fps, bone_count, frame_count, marker_count, reserved, duration_ms, clip_id_hash = (
+        _BCLIP_HEADER_STRUCT.unpack_from(raw, 0)
+    )
+    if magic != _BCLIP_MAGIC:
+        raise ValueError(f"Invalid bclip magic: {magic!r}")
+    if version != _BCLIP_VERSION:
+        raise ValueError(f"Unsupported bclip version: {version}")
+
+    payload_end = len(raw) - _BCLIP_TRAILER_STRUCT.size
+    (stored_checksum,) = _BCLIP_TRAILER_STRUCT.unpack_from(raw, payload_end)
+    computed_checksum = _fnv1a_64(raw[:payload_end])
+    if stored_checksum != computed_checksum:
+        raise ValueError(
+            f"bclip checksum mismatch: stored=0x{stored_checksum:016x}, computed=0x{computed_checksum:016x}"
+        )
+
+    offset = _BCLIP_HEADER_STRUCT.size
+    tracks: List[Dict[str, int]] = []
+    for _ in range(bone_count):
+        if offset + _BCLIP_TRACK_DESC_STRUCT.size > payload_end:
+            raise ValueError("Truncated bclip track descriptors")
+        bone_id, track_flags = _BCLIP_TRACK_DESC_STRUCT.unpack_from(raw, offset)
+        offset += _BCLIP_TRACK_DESC_STRUCT.size
+        tracks.append({"bone_id": bone_id, "track_flags": track_flags})
+
+    for t in tracks:
+        tflags = t["track_flags"]
+        if tflags & 1:
+            offset += frame_count * _BCLIP_VEC3_I16_STRUCT.size
+        if tflags & 2:
+            offset += frame_count * _BCLIP_VEC4_I16_STRUCT.size
+        if offset > payload_end:
+            raise ValueError("Truncated bclip track sample data")
+
+    if flags & 2:
+        offset += frame_count * _BCLIP_VEC4_I16_STRUCT.size
+        if offset > payload_end:
+            raise ValueError("Truncated bclip root motion table")
+
+    markers: List[Dict[str, Any]] = []
+    for _ in range(marker_count):
+        if offset + _BCLIP_MARKER_STRUCT.size > payload_end:
+            raise ValueError("Truncated bclip marker header")
+        time_ms, kind, name_len = _BCLIP_MARKER_STRUCT.unpack_from(raw, offset)
+        offset += _BCLIP_MARKER_STRUCT.size
+        if name_len > 128 or offset + name_len > payload_end:
+            raise ValueError("Invalid or truncated bclip marker name")
+        name = raw[offset : offset + name_len].decode("utf-8")
+        offset += name_len
+        markers.append({"time_ms": time_ms, "kind": kind, "name": name})
+
+    if offset != payload_end:
+        raise ValueError(f"bclip payload size mismatch: parsed {offset} != {payload_end}")
+
+    return {
+        "magic": magic.decode("ascii"),
+        "version": version,
+        "flags": flags,
+        "looping": bool(flags & 1),
+        "has_root_motion": bool(flags & 2),
+        "additive": bool(flags & 4),
+        "fps": fps,
+        "bone_count": bone_count,
+        "frame_count": frame_count,
+        "marker_count": marker_count,
+        "reserved": reserved,
+        "duration_ms": duration_ms,
+        "clip_id_hash": clip_id_hash,
+        "tracks": tracks,
+        "markers": markers,
+        "checksum_fnv1a64": stored_checksum,
+        "byte_length": len(raw),
+    }
 
 
 def _parse_kv_params(raw: str) -> Dict[str, Any]:
@@ -306,6 +586,9 @@ def render_manifest_toml(data: SceneExportData) -> str:
         'rig_profile = "rage9_biped_v1"',
         'root_motion_bone = "SKEL_ROOT"',
         "",
+        "[assets]",
+        'clips_dir = "clips"',
+        "",
         "[bone_masks.full_body_locomotion]",
         'mode = "override"',
         'bones = ["SKEL_ROOT"]',
@@ -360,11 +643,13 @@ def render_manifest_toml(data: SceneExportData) -> str:
         ])
         for role in data.roles:
             clip_name = f"{node.id}_{role.slot}"
+            bclip_rel = role.bclip_path or f"clips/{clip_name}.bclip"
             lines.extend([
                 "  [[scenes.nodes.clips]]",
                 f"  role = {_toml_str(role.slot)}",
                 f"  anim_dict = {_toml_str(role.anim_dict)}",
                 f"  anim_clip = {_toml_str(clip_name)}",
+                f"  bclip_path = {_toml_str(bclip_rel)}",
                 f"  bone_mask = {_toml_str(role.bone_mask)}",
                 "  blend_in_sec = 0.20",
                 "  blend_out_sec = 0.20",
@@ -428,6 +713,12 @@ def write_export_bundle(data: SceneExportData, out_dir: Path) -> Tuple[Path, Pat
     if errors:
         raise ValueError("Blender export validation failed:\n  - " + "\n  - ".join(errors))
     out_dir.mkdir(parents=True, exist_ok=True)
+    written_bclips: List[str] = []
+    for node in data.nodes:
+        for role_slot, bclip in node.bclips.items():
+            bclip_rel = f"clips/{node.id}_{role_slot}.bclip"
+            write_bclip(bclip, out_dir / bclip_rel)
+            written_bclips.append(bclip_rel)
     manifest_path = out_dir / "manifest.toml"
     report_path = out_dir / "rig_export_report.json"
     manifest_path.write_text(render_manifest_toml(data), encoding="utf-8")
@@ -437,6 +728,7 @@ def write_export_bundle(data: SceneExportData, out_dir: Path) -> Tuple[Path, Pat
         "fps": data.fps,
         "unit_scale": data.unit_scale,
         "roles": [r.slot for r in data.roles],
+        "bclips": written_bclips,
         "nodes": [
             {
                 "id": n.id,
@@ -466,9 +758,128 @@ def write_export_bundle(data: SceneExportData, out_dir: Path) -> Tuple[Path, Pat
     return manifest_path, report_path
 
 
+def _truncate_utf8(text: str, max_bytes: int = 128) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _collect_bclip_markers(node: NodeData, role_slot: str) -> List[BclipMarker]:
+    markers: List[BclipMarker] = []
+    for win in node.windows:
+        if win.role != role_slot:
+            continue
+        kind = 2 if win.kind == "hit" else (3 if win.kind == "parry" else 0)
+        label = f"{win.kind}:{win.input_action}" if win.input_action else win.kind
+        markers.append(
+            BclipMarker(
+                time_ms=max(0, int(round(win.start_sec * 1000.0))),
+                kind=kind,
+                name=_truncate_utf8(label),
+            )
+        )
+    for kf in node.keyframes:
+        if kf.role != role_slot:
+            continue
+        kind = 1 if kf.kind == "audio_cue" else (4 if kf.kind == "prop_attach" else 0)
+        label = str(kf.params.get("cue") or kf.params.get("prop") or kf.kind)
+        markers.append(
+            BclipMarker(
+                time_ms=max(0, int(round(kf.time_sec * 1000.0))),
+                kind=kind,
+                name=_truncate_utf8(label),
+            )
+        )
+    markers.sort(key=lambda m: m.time_ms)
+    return markers
+
+
+def _euler_xyz_to_quat(rx: float, ry: float, rz: float) -> Tuple[float, float, float, float]:
+    cx, sx = math.cos(rx * 0.5), math.sin(rx * 0.5)
+    cy, sy = math.cos(ry * 0.5), math.sin(ry * 0.5)
+    cz, sz = math.cos(rz * 0.5), math.sin(rz * 0.5)
+    qx = sx * cy * cz - cx * sy * sz
+    qy = cx * sy * cz + sx * cy * sz
+    qz = cx * cy * sz - sx * sy * cz
+    qw = cx * cy * cz + sx * sy * sz
+    return (qx, qy, qz, qw)
+
+
+def _build_demo_bclip(node: NodeData, role_slot: str, fps: int) -> BclipData:
+    frame_count = max(1, node.end_frame - node.start_frame + 1)
+    duration_ms = max(1, int(round(node.duration_sec * 1000.0)))
+    is_initiator = role_slot == "initiator"
+    sign = 1.0 if is_initiator else -1.0
+
+    pelvis_t: List[Tuple[float, float, float]] = []
+    pelvis_r: List[Tuple[float, float, float, float]] = []
+    spine3_r: List[Tuple[float, float, float, float]] = []
+    head_r: List[Tuple[float, float, float, float]] = []
+    lhand_t: List[Tuple[float, float, float]] = []
+    lhand_r: List[Tuple[float, float, float, float]] = []
+    rhand_t: List[Tuple[float, float, float]] = []
+    rhand_r: List[Tuple[float, float, float, float]] = []
+
+    rm_metrics = node.root_motion.get(role_slot, RootMotionMetrics())
+    root_motion_frames: List[Tuple[float, float, float, float]] = []
+    prev_disp = (0.0, 0.0, 0.0, 0.0)
+
+    denom = float(max(1, frame_count - 1))
+    for i in range(frame_count):
+        u = i / denom
+        ease = 0.5 - 0.5 * math.cos(math.pi * u)
+        wave = math.sin(2.0 * math.pi * u)
+
+        pelvis_t.append((0.0, 0.02 * sign * ease, 0.94 + 0.025 * wave))
+        pelvis_r.append(_euler_xyz_to_quat(0.06 * sign * ease, 0.02 * wave, 0.04 * sign * ease))
+        spine3_r.append(_euler_xyz_to_quat(0.14 * sign * ease, 0.0, -0.08 * sign * ease))
+        head_r.append(_euler_xyz_to_quat(-0.08 * sign * ease, 0.03 * wave, 0.05 * sign * ease))
+
+        lhand_t.append((-0.24, -0.32 * ease if is_initiator else -0.18, 1.32 + 0.05 * wave))
+        lhand_r.append(_euler_xyz_to_quat(0.35 * ease, -0.15 * sign, 0.1 * wave))
+        rhand_t.append((0.22, -0.45 * ease if is_initiator else -0.15, 1.38 + 0.08 * ease))
+        rhand_r.append(_euler_xyz_to_quat(0.45 * ease, 0.20 * sign, -0.1 * wave))
+
+        cur_x = rm_metrics.displacement_m[0] * ease
+        cur_y = rm_metrics.displacement_m[1] * ease
+        cur_z = rm_metrics.displacement_m[2] * ease
+        cur_yaw = rm_metrics.yaw_delta_deg * ease
+        if i == 0:
+            root_motion_frames.append((0.0, 0.0, 0.0, 0.0))
+        else:
+            root_motion_frames.append((
+                cur_x - prev_disp[0],
+                cur_y - prev_disp[1],
+                cur_z - prev_disp[2],
+                cur_yaw - prev_disp[3],
+            ))
+        prev_disp = (cur_x, cur_y, cur_z, cur_yaw)
+
+    tracks = [
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Pelvis"], translations=pelvis_t, rotations=pelvis_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Spine3"], rotations=spine3_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Head"], rotations=head_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Hand"], translations=lhand_t, rotations=lhand_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_R_Hand"], translations=rhand_t, rotations=rhand_r),
+    ]
+
+    return BclipData(
+        clip_name=f"{node.id}_{role_slot}",
+        fps=fps,
+        frame_count=frame_count,
+        duration_ms=duration_ms,
+        looping=node.looping,
+        additive=False,
+        tracks=tracks,
+        root_motion=root_motion_frames,
+        markers=_collect_bclip_markers(node, role_slot),
+    )
+
+
 def build_demo_scene() -> SceneExportData:
     """Deterministic sample scene mirroring a multi-node Blender timeline export."""
-    return SceneExportData(
+    scene_data = SceneExportData(
         pack_id="studio.blender-demo",
         pack_name="Blender Exported Demo Pack",
         pack_version="0.1.0",
@@ -569,6 +980,10 @@ def build_demo_scene() -> SceneExportData:
         visibility_tags=["public_disturbance"],
         allowed_anchors=["wall", "open_ground"],
     )
+    for node in scene_data.nodes:
+        for role in scene_data.roles:
+            node.bclips[role.slot] = _build_demo_bclip(node, role.slot, scene_data.fps)
+    return scene_data
 
 
 def run_backlot_lint(manifest_path: Path, backlot_cli: Optional[str] = None) -> Tuple[bool, str]:
@@ -766,6 +1181,103 @@ def _extract_root_motion_for_node(
     return results
 
 
+def _extract_bclips_for_node(
+    scene: Any,
+    armatures_by_role: Dict[str, Any],
+    node: NodeData,
+    fps: int,
+    root_bone_name: str = "SKEL_ROOT",
+) -> Dict[str, BclipData]:
+    """Sample local canonical bone transforms, SKEL_ROOT deltas, and markers into BclipData."""
+    if not armatures_by_role:
+        return {}
+
+    frames = list(range(node.start_frame, max(node.start_frame, node.end_frame) + 1))
+    frame_count = len(frames)
+    duration_ms = max(1, int(round(node.duration_sec * 1000.0)))
+
+    present_bones: Dict[str, List[str]] = {}
+    trans_samples: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {}
+    rot_samples: Dict[str, Dict[str, List[Tuple[float, float, float, float]]]] = {}
+    root_world: Dict[str, List[Tuple[Tuple[float, float, float], float]]] = {}
+
+    for slot, arm_obj in armatures_by_role.items():
+        bones_present = [name for name in RAGE9_BIPED_V1_BONE_IDS if name in arm_obj.data.bones]
+        present_bones[slot] = bones_present
+        trans_samples[slot] = {b: [] for b in bones_present}
+        rot_samples[slot] = {b: [] for b in bones_present}
+        root_world[slot] = []
+
+    orig_frame = scene.frame_current
+    try:
+        for frame in frames:
+            scene.frame_set(frame)
+            depsgraph = (
+                bpy.context.evaluated_depsgraph_get()
+                if bpy is not None and getattr(bpy, "context", None)
+                else None
+            )
+            if depsgraph is not None:
+                depsgraph.update()
+            for slot, arm_obj in armatures_by_role.items():
+                arm_eval = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
+                pose_bones = getattr(arm_eval, "pose", None)
+
+                root_pbone = pose_bones.bones.get(root_bone_name) if pose_bones is not None else None
+                root_mat = (arm_eval.matrix_world @ root_pbone.matrix) if root_pbone is not None else arm_eval.matrix_world
+                rpos = root_mat.to_translation()
+                reuler = root_mat.to_euler("XYZ")
+                root_world[slot].append(((float(rpos.x), float(rpos.y), float(rpos.z)), float(reuler.z)))
+
+                for bone_name in present_bones[slot]:
+                    pbone = pose_bones.bones.get(bone_name) if pose_bones is not None else None
+                    if pbone is not None:
+                        local_mat = (
+                            pbone.parent.matrix.inverted() @ pbone.matrix
+                            if pbone.parent is not None
+                            else pbone.matrix
+                        )
+                        loc = local_mat.to_translation()
+                        quat = local_mat.to_quaternion().normalized()
+                        trans_samples[slot][bone_name].append((float(loc.x), float(loc.y), float(loc.z)))
+                        rot_samples[slot][bone_name].append((float(quat.x), float(quat.y), float(quat.z), float(quat.w)))
+                    else:
+                        trans_samples[slot][bone_name].append((0.0, 0.0, 0.0))
+                        rot_samples[slot][bone_name].append((0.0, 0.0, 0.0, 1.0))
+    finally:
+        scene.frame_set(orig_frame)
+
+    clips: Dict[str, BclipData] = {}
+    for slot in armatures_by_role:
+        tracks = [
+            BclipBoneTrack(
+                bone_id=RAGE9_BIPED_V1_BONE_IDS[bone_name],
+                translations=trans_samples[slot][bone_name],
+                rotations=rot_samples[slot][bone_name],
+            )
+            for bone_name in present_bones[slot]
+        ]
+
+        pts = root_world[slot]
+        root_deltas: List[Tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)]
+        for (p0, y0), (p1, y1) in zip(pts, pts[1:]):
+            dyaw = math.degrees(math.atan2(math.sin(y1 - y0), math.cos(y1 - y0)))
+            root_deltas.append((p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2], dyaw))
+
+        clips[slot] = BclipData(
+            clip_name=f"{node.id}_{slot}",
+            fps=fps,
+            frame_count=frame_count,
+            duration_ms=duration_ms,
+            looping=node.looping,
+            additive=False,
+            tracks=tracks,
+            root_motion=root_deltas,
+            markers=_collect_bclip_markers(node, slot),
+        )
+    return clips
+
+
 def _extract_windows_from_markers(markers: List[Any], nodes: List[NodeData], fps: int) -> None:
     """Pair `win:<kind>:<role>:start[:input_action]` and `win:<kind>:<role>:end` markers into nodes."""
     # Map (kind, role) -> (start_frame, input_action)
@@ -910,9 +1422,10 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 )
             )
 
-    # Extract SKEL_ROOT root-motion velocity telemetry per node.
+    # Extract SKEL_ROOT root-motion velocity telemetry and binary .bclip tracks per node.
     for node in nodes:
         node.root_motion = _extract_root_motion_for_node(scene, armatures_by_role, node, fps)
+        node.bclips = _extract_bclips_for_node(scene, armatures_by_role, node, fps)
 
     capture_raw = scene.get("backlot_capture_radius_m", None)
     capture_radius = float(capture_raw) if capture_raw is not None else None

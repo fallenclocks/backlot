@@ -243,6 +243,14 @@ pub enum LimbSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BonePoseOverride {
+    pub bone_id: u16,
+    pub local_translation: Option<[f32; 3]>,
+    pub local_rotation: Option<[f32; 4]>,
+    pub weight: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceHit {
     pub position: [f32; 3],
     pub normal: [f32; 3],

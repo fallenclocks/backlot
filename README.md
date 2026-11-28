@@ -87,6 +87,7 @@ cargo run -p backlot-cli -- studio --packs-dir templates
 
 # Try the Blender exporter pipeline (no Blender install required)
 python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo --lint
+cargo run -p backlot-cli -- inspect-clip /tmp/backlot-blender-demo/clips/pin_enter_initiator.bclip --time 0.5 --format json
 
 # Verify a plugin against the SDK contract
 cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
@@ -127,14 +128,14 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 | `crates/backlot-plugin-abi` | Zero-dependency pure `#[repr(C)]` C-ABI v0.3 contract for native Rust plugins |
 | `crates/backlot-menu` | Standalone `MenuHost` + `MenuFrontendBackend` (depends only on `serde`) |
 | `crates/backlot-menu-asi` | Optional standalone `BacklotMenu.asi` exporting `include/backlot_menu.h` |
-| `crates/backlot-stage` | Scene engine: `manifest.toml` parser and linter, N-actor `SceneRunner`, Two-Bone IK, conditional overrides, multi-pack loader and hot-reload watcher |
+| `crates/backlot-stage` | Scene engine: `manifest.toml` parser and linter, `.bclip` keyframe evaluator, N-actor `SceneRunner`, Two-Bone IK (3D bone-space + sagittal fallback), conditional overrides, multi-pack loader and hot-reload watcher |
 | `crates/backlot-cast` | Off-thread 1Hz NPC simulation: personality, custom meters, status tags, relationship memory, checksummed save sidecars |
 | `crates/backlot-sdk` | Plugin platform: versioned C-ABI, hardened Lua 5.4 sandbox, priority hook chains, `/plugins` loader, declarative UI registry |
 | `crates/backlot-bridge` | Engine-agnostic contracts: handles, world snapshots, command queue, `GameBridge`, headless `MockBridge` |
 | `crates/backlot-native` | RAGE 9 bridge (`Rage9Bridge`) with script-fiber guard, plus the signature table |
 | `crates/backlot-scan` | Update-resilient AoB signature scanner with PE timestamp caching |
 | `crates/backlot-asi` | Production `.asi` runtime host: hot-reload, save/load recovery, crash ring, Windows `DllMain` |
-| `crates/backlot-cli` | `lint`, `sim`, `ik-probe`, `diff`, `inspect-save`, `abi-check`, `conformance`, `smoke-mock`, `studio` |
+| `crates/backlot-cli` | `lint`, `sim`, `ik-probe`, `diff`, `inspect-save`, `inspect-clip`, `abi-check`, `conformance`, `smoke-mock`, `studio` |
 | `tools/blender/backlot_export.py` | Blender 4.x / 5.x add-on and standalone exporter |
 | `include/plugin_sdk.h` | Official C/C++ plugin header |
 | `schemas/manifest.schema.json` | JSON Schema for `manifest.toml` |

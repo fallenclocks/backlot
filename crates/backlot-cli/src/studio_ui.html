@@ -251,6 +251,16 @@
       </div>
       <div class="log" id="cmdLog"></div>
     </div>
+
+    <div style="border-top:1px solid var(--border); padding-top:10px;">
+      <div class="row" style="margin-bottom:8px;">
+        <strong style="font-size:12px;">.bclip Keyframe Inspector</strong>
+        <select id="clipSelect" onchange="sampleSelectedClip()" style="flex:1; min-width:140px;"></select>
+        <input type="range" id="clipTimeSlider" min="0" max="1" step="0.05" value="0" style="width:120px;" oninput="sampleSelectedClip()" />
+        <span id="clipTimeLabel" style="font-size:11px; color:var(--muted); min-width:52px;">0.00 s</span>
+      </div>
+      <div id="clipSummary" style="font-size:11px; color:var(--muted);">No .bclip files discovered in pack directory.</div>
+    </div>
   </section>
 </div>
 
@@ -481,7 +491,7 @@ function renderTick(idx) {
   });
   renderIkMetrics(f.ik_report, simData.hash_a, simData.hash_b);
 
-  const leakClass = (simData.final_leaked_dicts === 0 && simData.final_unclosed_outfits === 0) ? 'ok' : 'err';
+  const leakClass = (simData.final_leaked_dicts === 0 && simData.final_unclosed_outfits === 0 && simData.final_leaked_props === 0) ? 'ok' : 'err';
   document.getElementById('simMetrics').innerHTML = `
     <div class="metric"><div class="k">Sim Time</div><div class="v">${f.sim_time_sec.toFixed(2)} s</div></div>
     <div class="metric"><div class="k">Active Node</div><div class="v" style="color:var(--cyan);">${f.active_node}</div></div>
@@ -489,6 +499,7 @@ function renderTick(idx) {
     <div class="metric"><div class="k">Cmds This Tick</div><div class="v">${f.commands.length}</div></div>
     <div class="metric"><div class="k">Final Dict Leaks</div><div class="v ${leakClass}">${simData.final_leaked_dicts}</div></div>
     <div class="metric"><div class="k">Final Unclosed Outfits</div><div class="v ${leakClass}">${simData.final_unclosed_outfits}</div></div>
+    <div class="metric"><div class="k">Final Prop Leaks</div><div class="v ${leakClass}">${simData.final_leaked_props}</div></div>
   `;
 
   const lines = [];
@@ -565,7 +576,8 @@ function summarizeSceneRun(data, upToIdx) {
     },
     resource_leaks: {
       final_leaked_dicts: data.final_leaked_dicts,
-      final_unclosed_outfits: data.final_unclosed_outfits
+      final_unclosed_outfits: data.final_unclosed_outfits,
+      final_leaked_props: data.final_leaked_props
     },
     sampled_poses,
     emitted_events: events
@@ -739,7 +751,43 @@ async function pollPackStatus(initial) {
   }
 }
 
+async function refreshClipList() {
+  try {
+    const res = await fetch('/api/clips');
+    if (!res.ok) return;
+    const data = await res.json();
+    const sel = document.getElementById('clipSelect');
+    if (!data.clips || !data.clips.length) {
+      sel.innerHTML = '';
+      document.getElementById('clipSummary').textContent = 'No .bclip files discovered in pack directory.';
+      return;
+    }
+    const prev = sel.value;
+    sel.innerHTML = data.clips.map(c => `<option value="${escapeHtml(c.rel_path)}">${escapeHtml(c.rel_path)} (${c.frame_count}f @ ${c.fps}fps)</option>`).join('');
+    if (data.clips.some(c => c.rel_path === prev)) sel.value = prev;
+    await sampleSelectedClip();
+  } catch (_) {}
+}
+
+async function sampleSelectedClip() {
+  const sel = document.getElementById('clipSelect');
+  const rel = sel.value;
+  const slider = document.getElementById('clipTimeSlider');
+  const t = +slider.value;
+  document.getElementById('clipTimeLabel').textContent = `${t.toFixed(2)} s`;
+  if (!rel) return;
+  try {
+    const res = await fetch(`/api/clip-sample?path=${encodeURIComponent(rel)}&time=${encodeURIComponent(t)}`);
+    if (!res.ok) return;
+    const d = await res.json();
+    slider.max = Math.max(0.1, d.duration_ms / 1000.0).toFixed(2);
+    document.getElementById('clipSummary').textContent =
+      `tracks: ${d.track_names.join(', ')} · phase=${d.pose.normalized_phase.toFixed(3)} · overrides=${d.pose.bone_poses.length}`;
+  } catch (_) {}
+}
+
 pollPackStatus(true);
+refreshClipList();
 setInterval(() => pollPackStatus(false), 1200);
 </script>
 </body>

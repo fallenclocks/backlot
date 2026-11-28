@@ -361,6 +361,8 @@ pub struct ClipSpec {
     pub blend_out_sec: f32,
     #[serde(default = "default_rate")]
     pub rate: f32,
+    #[serde(default)]
+    pub bclip_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,15 +8,16 @@ use std::{
 };
 
 use backlot_bridge::{
-    hash_canonical_str, ActorStateFlags, GameBridge, MockBridge, SceneCommand, SkeletonMetrics,
-    StampedCommand, TransformPod, WitnessEvent, WorldSnapshot,
+    bone_id_to_name, hash_canonical_str, ActorStateFlags, GameBridge, MockBridge, SceneCommand,
+    SkeletonMetrics, StampedCommand, TransformPod, WitnessEvent, WorldSnapshot,
 };
 use backlot_cast::{ActorSim, CustomMeterState, SimProposal};
 use backlot_stage::{
     compute_capture_radius_m, discover_manifest_paths, lint_manifest, lint_pack_set,
     load_packs_from_dir, manifest::ActionWindowKind, parse_manifest_toml, sample_weight_curve,
-    solve_pair_alignment_probe, AlignmentNudge, AlignmentNudgeStore, AlignmentProbeReport,
-    LintIssue, LintSeverity, ManifestManager, NudgeKey, PackManifest, ScenePhase, SceneRunner,
+    solve_pair_alignment_probe, AlignmentNudge, AlignmentNudgeStore, AlignmentProbeReport, Bclip,
+    LintIssue, LintSeverity, ManifestManager, NudgeKey, PackManifest, SampledClipPose, ScenePhase,
+    SceneRunner,
 };
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +114,32 @@ pub struct SimResponse {
     pub final_leaked_dicts: usize,
     pub final_unclosed_outfits: usize,
     pub final_active_cameras: usize,
+    pub final_leaked_props: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClipListItem {
+    pub rel_path: String,
+    pub fps: u16,
+    pub frame_count: u32,
+    pub duration_ms: u32,
+    pub bone_count: u16,
+    pub marker_count: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClipListResponse {
+    pub clips: Vec<ClipListItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClipSampleResponse {
+    pub rel_path: String,
+    pub fps: u16,
+    pub frame_count: u32,
+    pub duration_ms: u32,
+    pub track_names: Vec<String>,
+    pub pose: SampledClipPose,
 }
 
 #[derive(Debug, Serialize)]
@@ -742,7 +769,145 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
         final_leaked_dicts: bridge.loaded_dict_count(),
         final_unclosed_outfits: bridge.unclosed_appearance_snapshots(),
         final_active_cameras: bridge.active_camera_count(),
+        final_leaked_props: bridge.active_prop_count(),
     })
+}
+
+fn studio_base_dir(pack_path: &Path) -> PathBuf {
+    if pack_path.is_file() {
+        pack_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        pack_path.to_path_buf()
+    }
+}
+
+fn collect_bclip_paths(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_bclip_paths(root, &path, depth + 1, out);
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bclip"))
+        {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+}
+
+pub fn handle_clips_api(pack_path: &Path) -> ClipListResponse {
+    let base = studio_base_dir(pack_path);
+    let mut rels = Vec::new();
+    collect_bclip_paths(&base, &base, 0, &mut rels);
+    rels.sort();
+
+    let mut clips = Vec::new();
+    for rel in rels {
+        let full = base.join(&rel);
+        if let Ok(clip) = Bclip::load_from_file(&full) {
+            clips.push(ClipListItem {
+                rel_path: rel.to_string_lossy().replace('\\', "/"),
+                fps: clip.header.fps,
+                frame_count: clip.header.frame_count,
+                duration_ms: clip.header.duration_ms,
+                bone_count: clip.header.bone_count,
+                marker_count: clip.header.marker_count,
+            });
+        }
+    }
+    ClipListResponse { clips }
+}
+
+pub fn handle_clip_sample_api(
+    pack_path: &Path,
+    rel_path: &str,
+    time_sec: f32,
+) -> Result<ClipSampleResponse, String> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.contains("..")
+    {
+        return Err("invalid clip path".into());
+    }
+    let base = fs::canonicalize(studio_base_dir(pack_path))
+        .map_err(|e| format!("failed to resolve base dir: {e}"))?;
+    let candidate = fs::canonicalize(base.join(rel_path))
+        .map_err(|e| format!("clip not found: {e}"))?;
+    if !candidate.starts_with(&base) {
+        return Err("clip path escapes pack directory".into());
+    }
+    let clip = Bclip::load_from_file(&candidate).map_err(|e| e.to_string())?;
+    let track_names = clip
+        .tracks
+        .iter()
+        .map(|t| {
+            bone_id_to_name(t.bone_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("bone_{}", t.bone_id))
+        })
+        .collect();
+    let pose = clip.sample(time_sec);
+    Ok(ClipSampleResponse {
+        rel_path: rel_path.to_string(),
+        fps: clip.header.fps,
+        frame_count: clip.header.frame_count,
+        duration_ms: clip.header.duration_ms,
+        track_names,
+        pose,
+    })
+}
+
+fn parse_query_param(raw_target: &str, key: &str) -> Option<String> {
+    let query = raw_target.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
@@ -854,6 +1019,24 @@ fn handle_connection(stream: TcpStream, pack_path: &Path) {
             let json = serde_json::to_vec(&resp).unwrap_or_default();
             write_http(stream, "200 OK", "application/json", &json);
         }
+        ("GET", "/api/clips") => {
+            let resp = handle_clips_api(pack_path);
+            let json = serde_json::to_vec(&resp).unwrap_or_default();
+            write_http(stream, "200 OK", "application/json", &json);
+        }
+        ("GET", "/api/clip-sample") => {
+            let rel = parse_query_param(raw_target, "path").unwrap_or_default();
+            let t = parse_query_param(raw_target, "time")
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            match handle_clip_sample_api(pack_path, &rel, t) {
+                Ok(resp) => {
+                    let json = serde_json::to_vec(&resp).unwrap_or_default();
+                    write_http(stream, "200 OK", "application/json", &json);
+                }
+                Err(e) => write_http(stream, "400 Bad Request", "text/plain", e.as_bytes()),
+            }
+        }
         ("POST", "/api/ik") => match serde_json::from_slice::<IkRequest>(&body) {
             Ok(req) => {
                 let json = serde_json::to_vec(&handle_ik_api(req)).unwrap_or_default();
@@ -957,6 +1140,7 @@ mod tests {
             assert_eq!(sim.final_leaked_dicts, 0, "dict leak in {scene_id}");
             assert_eq!(sim.final_unclosed_outfits, 0, "outfit leak in {scene_id}");
             assert_eq!(sim.final_active_cameras, 0, "camera leak in {scene_id}");
+            assert_eq!(sim.final_leaked_props, 0, "prop leak in {scene_id}");
             assert!(
                 sim.frames.iter().any(|f| f
                     .commands
@@ -1034,6 +1218,7 @@ mod tests {
         assert_eq!(sim.final_leaked_dicts, 0, "dict leak in multi-pack sim");
         assert_eq!(sim.final_unclosed_outfits, 0, "outfit leak in multi-pack sim");
         assert_eq!(sim.final_active_cameras, 0, "camera leak in multi-pack sim");
+        assert_eq!(sim.final_leaked_props, 0, "prop leak in multi-pack sim");
         assert!(
             sim.frames.iter().any(|f| f.generation == 2),
             "expected hot-reload generation 2 in multi-pack sim"
@@ -1067,5 +1252,53 @@ mod tests {
         let mut cur_giant = std::io::Cursor::new(giant.as_slice());
         assert!(!read_bounded_line(&mut cur_giant, &mut line, MAX_HTTP_LINE_BYTES).unwrap());
         assert!(line.len() <= MAX_HTTP_LINE_BYTES + 1);
+    }
+
+    #[test]
+    fn studio_clip_inspector_discovers_samples_and_rejects_traversal() {
+        use backlot_stage::{BclipFlags, BclipHeader, BclipTrack};
+
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_studio_clip_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let clips_dir = dir.join("clips");
+        fs::create_dir_all(&clips_dir).unwrap();
+
+        let clip = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 1,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 1000,
+                clip_id_hash: hash_canonical_str("studio_demo_clip"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 11816,
+                translations: Some(vec![[0.0, 0.0, 0.0], [0.0, 0.5, 0.0]]),
+                rotations: Some(vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+            }],
+            root_motion: None,
+            markers: Vec::new(),
+        };
+        fs::write(clips_dir.join("demo.bclip"), clip.to_bytes()).unwrap();
+
+        let list = handle_clips_api(&dir);
+        assert_eq!(list.clips.len(), 1);
+        assert_eq!(list.clips[0].rel_path, "clips/demo.bclip");
+
+        let sample = handle_clip_sample_api(&dir, "clips/demo.bclip", 0.5).unwrap();
+        assert_eq!(sample.track_names, vec!["SKEL_Pelvis"]);
+        assert_eq!(sample.pose.bone_poses.len(), 1);
+        let tr = sample.pose.bone_poses[0].local_translation.unwrap();
+        assert!((tr[1] - 0.25).abs() < 0.01);
+
+        assert!(handle_clip_sample_api(&dir, "../etc/passwd", 0.0).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

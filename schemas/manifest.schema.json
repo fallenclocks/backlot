@@ -211,7 +211,8 @@
         "bone_mask": { "type": "string", "pattern": "^(?:[a-z0-9-]+(?:\\.[a-z0-9-]+)+:)?[a-z0-9_]+$" },
         "blend_in_sec": { "type": "number", "minimum": 0.0, "default": 0.2 },
         "blend_out_sec": { "type": "number", "minimum": 0.0, "default": 0.2 },
-        "rate": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 4.0, "default": 1.0 }
+        "rate": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 4.0, "default": 1.0 },
+        "bclip_path": { "type": "string", "minLength": 1, "pattern": "\\.bclip$" }
       }
     },
     "IkPinSpec": {

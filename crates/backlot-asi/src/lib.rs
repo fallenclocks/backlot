@@ -33,7 +33,7 @@ use backlot_sdk::{
 };
 use backlot_stage::{
     apply_user_overrides, load_packs_quarantined, load_user_overrides, AlignmentNudgeStore,
-    ManifestManager, PackManifest, QuarantinedPack, SceneRunner, UserOverrides,
+    BclipLibrary, ManifestManager, PackManifest, QuarantinedPack, SceneRunner, UserOverrides,
 };
 use serde::Serialize;
 use tracing::warn;
@@ -456,6 +456,7 @@ pub struct RuntimeHost<B: GameBridge> {
     pub user_overrides: UserOverrides,
     pub crash_ring: CrashRingBuffer,
     pub nudges: AlignmentNudgeStore,
+    pub bclip_library: BclipLibrary,
     snapshot_writer: SnapshotWriter,
     cast_cmd_consumer: CommandConsumer,
     cached_cast_view: Arc<CastReadView>,
@@ -531,6 +532,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             user_overrides: UserOverrides::default(),
             crash_ring: CrashRingBuffer::default(),
             nudges: AlignmentNudgeStore::default(),
+            bclip_library: BclipLibrary::new(),
             snapshot_writer,
             cast_cmd_consumer,
             cached_cast_view: initial_view,
@@ -723,6 +725,16 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .map_err(|e| format!("failed to scan packs directory: {}", e.message))?;
             self.quarantined_packs = qset.quarantined;
             let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
+            self.bclip_library.clear();
+            for pack in &filtered {
+                if let Some(clips_dir) = &pack.assets.clips_dir {
+                    for mpath in &qset.loaded.manifest_paths {
+                        if let Some(base_dir) = mpath.parent() {
+                            let _ = self.bclip_library.load_dir(base_dir, clips_dir);
+                        }
+                    }
+                }
+            }
             self.swap_packs(&filtered, tick);
         }
 
@@ -732,6 +744,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         Ok(())
+    }
+
+    pub fn bclip_library_mut(&mut self) -> &mut BclipLibrary {
+        &mut self.bclip_library
     }
 
     /// Drain dynamic UI and menu updates produced by retained Lua plugins.
@@ -1099,11 +1115,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             // Advance synchronous Stage 2 scenes and emit OnSceneEnd for any completed/aborted scenes.
             self.runner
                 .active_scene_ids(&mut self.active_scene_ids_scratch);
-            self.runner.tick_with_nudges(
-                &mut self.manifests,
+            self.runner.tick_with_clips(
                 &self.main_snapshot,
+                &mut self.manifests,
                 self.cached_cast_view.as_ref(),
                 Some(&self.nudges),
+                Some(&self.bclip_library),
                 &mut self.cmd_scratch,
             );
             self.runner
@@ -2202,5 +2219,91 @@ entry = "plugin.lua"
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_host_loads_and_applies_bclip_pose_overrides() {
+        use backlot_bridge::{SkeletonMetrics, TransformPod};
+        use backlot_stage::{parse_manifest_toml, Bclip, BclipFlags, BclipHeader, BclipTrack};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "asi.bclip-test"
+name = "ASI Bclip Test"
+version = "0.1.0"
+
+[assets]
+clips_dir = "clips"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+
+[[scenes]]
+id = "wave"
+display_name = "Wave"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 1.0
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "dict_wave"
+anim_clip = "clip_wave"
+bone_mask = "full"
+bclip_path = "clips/n1_initiator.bclip"
+"#;
+        let pack = parse_manifest_toml(toml).unwrap();
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod {
+                position: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        let bclip = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 1000,
+                clip_id_hash: 0x1234,
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 57005,
+                translations: Some(vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]),
+                rotations: Some(vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        host.bclip_library_mut()
+            .insert("clips/n1_initiator.bclip", Arc::new(bclip));
+
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        host.start_scene(hash_canonical_str("asi.bclip-test:wave"), roles, None)
+            .unwrap();
+
+        for t in 1..=5 {
+            assert!(host.guarded_tick(t));
+        }
+        assert!(
+            host.bridge.pose_override_apply_count() > 0,
+            "RuntimeHost must forward .bclip pose overrides to bridge"
+        );
     }
 }

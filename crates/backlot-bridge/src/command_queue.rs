@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::types::{
-    AnimClipHash, AnimDictHash, EntityHandle, InternedId, LimbSlot, SceneInstanceId, TickId,
+    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
+    SceneInstanceId, TickId,
 };
 
 /// Separates guaranteed lifecycle commands from droppable per-frame procedural updates.
@@ -121,8 +122,30 @@ pub enum SceneCommand {
         bone_mask: InternedId,
         rate: f32,
     },
+    /// Per-frame procedural bone pose overrides (local translation / rotation + weight).
+    ApplyBonePoseOverrides {
+        actor: EntityHandle,
+        clip_hash: AnimClipHash,
+        bone_mask: InternedId,
+        additive: bool,
+        weight: f32,
+        overrides: Vec<BonePoseOverride>,
+    },
 
     // --- World / Native Integration ---
+    AttachProp {
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+        bone_id: u16,
+        offset_local: [f32; 3],
+        rotation_local_euler_deg: [f32; 3],
+    },
+    DetachProp {
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+    },
     TriggerNativeWitnessAlert {
         witness: EntityHandle,
         subject: EntityHandle,
@@ -165,6 +188,7 @@ impl SceneCommand {
             | Self::SetGazeTarget { .. }
             | Self::SetFacialExpression { .. }
             | Self::SetPlaybackRate { .. }
+            | Self::ApplyBonePoseOverrides { .. }
             | Self::SetCinematicCamera { .. } => CommandChannel::PerFrame,
             _ => CommandChannel::Lifecycle,
         }

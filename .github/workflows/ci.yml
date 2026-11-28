@@ -99,10 +99,14 @@ jobs:
       - name: Verify Lua 5.4 plugin conformance
         run: cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
 
-      - name: Verify Blender exporter CLI -> backlot-cli lint (macOS)
+      - name: Verify Blender exporter CLI -> backlot-cli lint & inspect-clip (macOS)
         if: runner.os == 'macOS'
-        run: python3 tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
+        run: |
+          python3 tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
+          cargo run -p backlot-cli -- inspect-clip "${{ runner.temp }}/blender-demo-out/clips/pin_enter_initiator.bclip" --time 0.5 --format json
 
-      - name: Verify Blender exporter CLI -> backlot-cli lint (Windows)
+      - name: Verify Blender exporter CLI -> backlot-cli lint & inspect-clip (Windows)
         if: runner.os == 'Windows'
-        run: python tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
+        run: |
+          python tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
+          cargo run -p backlot-cli -- inspect-clip "${{ runner.temp }}/blender-demo-out/clips/pin_enter_initiator.bclip" --time 0.5 --format json

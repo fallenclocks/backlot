@@ -7,10 +7,10 @@ use std::{
 };
 
 use backlot_bridge::{
-    ActorSnapshot, ActorStateFlags, AnimClipHash, AnimDictHash, AnimDictStatus,
-    BridgeCapabilities, EntityHandle, GameBridge, InternedId, LimbSlot, SceneCommand,
-    SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand, SurfaceHit, TickId,
-    TransformPod, WorldSnapshot,
+    default_biped_bones, ActorSnapshot, ActorStateFlags, AnimClipHash, AnimDictHash,
+    AnimDictStatus, BonePoseOverride, BridgeCapabilities, EntityHandle, GameBridge, InternedId,
+    LimbSlot, SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand,
+    SurfaceHit, TickId, TransformPod, WorldSnapshot,
 };
 use backlot_scan::SignatureChain;
 
@@ -154,7 +154,31 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         weight: f32,
     );
     fn set_playback_rate(&mut self, actor: EntityHandle, bone_mask: InternedId, rate: f32);
+    fn apply_bone_pose_overrides(
+        &mut self,
+        actor: EntityHandle,
+        clip_hash: AnimClipHash,
+        bone_mask: InternedId,
+        additive: bool,
+        weight: f32,
+        overrides: &[BonePoseOverride],
+    );
 
+    fn attach_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+        bone_id: u16,
+        offset_local: [f32; 3],
+        rotation_local_euler_deg: [f32; 3],
+    );
+    fn detach_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+    );
     fn trigger_witness_alert(
         &mut self,
         witness: EntityHandle,
@@ -247,6 +271,27 @@ pub enum RecordedNativeCall {
         actor: EntityHandle,
         bone_mask: InternedId,
         rate: f32,
+    },
+    ApplyBonePoseOverrides {
+        actor: EntityHandle,
+        clip_hash: AnimClipHash,
+        bone_mask: InternedId,
+        additive: bool,
+        weight: f32,
+        overrides: Vec<BonePoseOverride>,
+    },
+    AttachProp {
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+        bone_id: u16,
+        offset_local: [f32; 3],
+        rotation_local_euler_deg: [f32; 3],
+    },
+    DetachProp {
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
     },
     TriggerWitnessAlert {
         witness: EntityHandle,
@@ -496,7 +541,12 @@ impl Rage9NativeOps for StubNativeOps {
         out.delta_sec = 1.0 / 60.0;
         out.sim_time_sec = (tick as f64) * (out.delta_sec as f64);
         out.player_handle = self.player_handle;
-        for actor in self.actors.values() {
+        for actor in self.actors.values_mut() {
+            let bones = default_biped_bones(actor.root, actor.skeleton);
+            let start = out.bones.len() as u32;
+            let len = bones.len() as u16;
+            out.bones.extend(bones);
+            actor.bone_slice = (start, len);
             out.actors.push(actor.clone());
         }
         for (&dict, &(_refs, status)) in &self.dicts {
@@ -699,6 +749,58 @@ impl Rage9NativeOps for StubNativeOps {
                 bone_mask,
                 rate,
             });
+    }
+
+    fn apply_bone_pose_overrides(
+        &mut self,
+        actor: EntityHandle,
+        clip_hash: AnimClipHash,
+        bone_mask: InternedId,
+        additive: bool,
+        weight: f32,
+        overrides: &[BonePoseOverride],
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::ApplyBonePoseOverrides {
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight,
+                overrides: overrides.to_vec(),
+            });
+    }
+
+    fn attach_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+        bone_id: u16,
+        offset_local: [f32; 3],
+        rotation_local_euler_deg: [f32; 3],
+    ) {
+        self.recorded_calls.push(RecordedNativeCall::AttachProp {
+            actor,
+            scene,
+            prop_model_hash,
+            bone_id,
+            offset_local,
+            rotation_local_euler_deg,
+        });
+    }
+
+    fn detach_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+    ) {
+        self.recorded_calls.push(RecordedNativeCall::DetachProp {
+            actor,
+            scene,
+            prop_model_hash,
+        });
     }
 
     fn trigger_witness_alert(
@@ -912,6 +1014,53 @@ impl Rage9NativeOps for Win32Rage9Ops {
 
     fn set_playback_rate(&mut self, actor: EntityHandle, bone_mask: InternedId, rate: f32) {
         self.inner.set_playback_rate(actor, bone_mask, rate);
+    }
+
+    fn apply_bone_pose_overrides(
+        &mut self,
+        actor: EntityHandle,
+        clip_hash: AnimClipHash,
+        bone_mask: InternedId,
+        additive: bool,
+        weight: f32,
+        overrides: &[BonePoseOverride],
+    ) {
+        self.inner.apply_bone_pose_overrides(
+            actor,
+            clip_hash,
+            bone_mask,
+            additive,
+            weight,
+            overrides,
+        );
+    }
+
+    fn attach_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+        bone_id: u16,
+        offset_local: [f32; 3],
+        rotation_local_euler_deg: [f32; 3],
+    ) {
+        self.inner.attach_prop(
+            actor,
+            scene,
+            prop_model_hash,
+            bone_id,
+            offset_local,
+            rotation_local_euler_deg,
+        );
+    }
+
+    fn detach_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+    ) {
+        self.inner.detach_prop(actor, scene, prop_model_hash);
     }
 
     fn trigger_witness_alert(
@@ -1358,6 +1507,59 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                         continue;
                     }
                     self.ops.set_playback_rate(*actor, *bone_mask, *rate);
+                }
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash,
+                    bone_mask,
+                    additive,
+                    weight,
+                    overrides,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.apply_bone_pose_overrides(
+                        *actor,
+                        *clip_hash,
+                        *bone_mask,
+                        *additive,
+                        *weight,
+                        overrides,
+                    );
+                }
+                SceneCommand::AttachProp {
+                    actor,
+                    scene,
+                    prop_model_hash,
+                    bone_id,
+                    offset_local,
+                    rotation_local_euler_deg,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.attach_prop(
+                        *actor,
+                        *scene,
+                        *prop_model_hash,
+                        *bone_id,
+                        *offset_local,
+                        *rotation_local_euler_deg,
+                    );
+                }
+                SceneCommand::DetachProp {
+                    actor,
+                    scene,
+                    prop_model_hash,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.detach_prop(*actor, *scene, *prop_model_hash);
                 }
                 SceneCommand::TriggerNativeWitnessAlert {
                     witness,
@@ -2053,5 +2255,67 @@ mod tests {
         assert_eq!(bridge.execute_commands(11, &[make_set(11)]), 0);
         assert_eq!(bridge.active_camera_count(), 1);
         assert!(bridge.ops().active_cameras().contains_key(&scene_id));
+    }
+
+    #[test]
+    fn stub_native_ops_populates_default_biped_bones_and_dispatches_pose_and_prop_commands() {
+        let mut bridge = Rage9Bridge::default();
+        let a = bridge.ops_mut().spawn_actor(
+            1,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+
+        let mut snap = WorldSnapshot::with_capacity(4, 32, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(snap.actors[0].bone_slice, (0, 22));
+        assert_eq!(snap.bones_for(&snap.actors[0]).len(), 22);
+
+        let overrides = vec![backlot_bridge::BonePoseOverride {
+            bone_id: 57005,
+            local_translation: Some([0.01, 0.02, 0.03]),
+            local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+            weight: 1.0,
+        }];
+        let cmds = [
+            stamp(SceneCommand::ApplyBonePoseOverrides {
+                actor: a,
+                clip_hash: 101,
+                bone_mask: 202,
+                additive: true,
+                weight: 1.0,
+                overrides: overrides.clone(),
+            }),
+            stamp(SceneCommand::AttachProp {
+                actor: a,
+                scene: 55,
+                prop_model_hash: 777,
+                bone_id: 57005,
+                offset_local: [0.05, 0.0, 0.0],
+                rotation_local_euler_deg: [0.0, 90.0, 0.0],
+            }),
+            stamp(SceneCommand::DetachProp {
+                actor: a,
+                scene: 55,
+                prop_model_hash: 777,
+            }),
+        ];
+
+        assert_eq!(bridge.execute_commands(2, &cmds), 0);
+        assert_eq!(bridge.ops().recorded_calls().len(), 3);
+        assert!(matches!(
+            &bridge.ops().recorded_calls()[0],
+            RecordedNativeCall::ApplyBonePoseOverrides { actor, additive: true, .. } if *actor == a
+        ));
+        assert!(matches!(
+            &bridge.ops().recorded_calls()[1],
+            RecordedNativeCall::AttachProp { actor, bone_id: 57005, .. } if *actor == a
+        ));
+        assert!(matches!(
+            &bridge.ops().recorded_calls()[2],
+            RecordedNativeCall::DetachProp { actor, prop_model_hash: 777, .. } if *actor == a
+        ));
     }
 }

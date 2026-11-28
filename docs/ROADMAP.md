@@ -47,10 +47,10 @@
 
 ## Stage 7: Dual-Path Custom Animations (`.bclip`) & True 3D Bone-Space IK
 
-- [ ] Define compact binary `.bclip` keyframe format (bone track quantization, root motion, markers) and add keyframe sampling/export to `tools/blender/backlot_export.py`.
-- [ ] Implement runtime `.bclip` clip evaluator in `backlot-stage` and `ApplyBonePoseOverrides` command in `backlot-bridge` / `Rage9Bridge` (keeping native `.ycd` streaming 100% supported).
-- [ ] Upgrade Two-Bone IK to true 3D bone-space solving using `WorldSnapshot.bones`, `pole_hint_bone`, and `PropAttach` support.
-- [ ] Add `.bclip` round-trip tests, `backlot-cli` clip inspection/preview in Live Studio, and headless verification.
+- [x] Define compact binary `.bclip` keyframe format (bone track quantization, root motion, markers) and add keyframe sampling/export to `tools/blender/backlot_export.py`.
+- [x] Implement runtime `.bclip` clip evaluator in `backlot-stage` and `ApplyBonePoseOverrides` command in `backlot-bridge` / `Rage9Bridge` (keeping native `.ycd` streaming 100% supported).
+- [x] Upgrade Two-Bone IK to true 3D bone-space solving using `WorldSnapshot.bones`, `pole_hint_bone`, and `PropAttach` support.
+- [x] Add `.bclip` round-trip tests, `backlot-cli` clip inspection/preview in Live Studio, and headless verification.
 
 ---
 
