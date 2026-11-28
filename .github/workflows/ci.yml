@@ -32,15 +32,34 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
+      - name: Run backlot-bridge tests with all features
+        run: cargo test -p backlot-bridge --all-features
+
       - name: Run strict clippy checks
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build release backlot-asi (production cdylib without mock)
         run: cargo build --release -p backlot-asi
 
+      - name: Lint sample animation & OAR override packs
+        run: |
+          cargo run -p backlot-cli -- lint templates/sample-anim-pack/manifest.toml --format json
+          cargo run -p backlot-cli -- lint templates/sample-override-pack/manifest.toml --format json
+
+      - name: Run headless deterministic simulation
+        run: cargo run -p backlot-cli -- sim --pack templates/sample-anim-pack/manifest.toml --ticks 120 --format json
+
       - name: Setup MSVC developer environment (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Verify Windows backlot_asi.dll artifact and DllMain export
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          if not exist target\release\backlot_asi.dll exit /b 1
+          dumpbin /headers target\release\backlot_asi.dll | findstr /C:"DLL"
+          dumpbin /exports target\release\backlot_asi.dll | findstr /C:"DllMain"
 
       - name: Build and verify C++17 native plugin conformance (macOS)
         if: runner.os == 'macOS'

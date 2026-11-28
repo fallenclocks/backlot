@@ -112,6 +112,7 @@ pub struct SimResponse {
     pub hash_b: String,
     pub final_leaked_dicts: usize,
     pub final_unclosed_outfits: usize,
+    pub final_active_cameras: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -626,6 +627,7 @@ pub fn handle_sim_api(pack_path: &PathBuf, req: SimRequest) -> Result<SimRespons
         hash_b: format!("{:08x}", skel_b.hash & 0xFFFF_FFFF),
         final_leaked_dicts: bridge.loaded_dict_count(),
         final_unclosed_outfits: bridge.unclosed_appearance_snapshots(),
+        final_active_cameras: bridge.active_camera_count(),
     })
 }
 
@@ -798,6 +800,21 @@ mod tests {
             assert_eq!(sim.frames.len(), 180);
             assert_eq!(sim.final_leaked_dicts, 0, "dict leak in {scene_id}");
             assert_eq!(sim.final_unclosed_outfits, 0, "outfit leak in {scene_id}");
+            assert_eq!(sim.final_active_cameras, 0, "camera leak in {scene_id}");
+            assert!(
+                sim.frames.iter().any(|f| f
+                    .commands
+                    .iter()
+                    .any(|c| c.starts_with("SetCinematicCamera"))),
+                "expected SetCinematicCamera in {scene_id}"
+            );
+            assert!(
+                sim.frames.iter().any(|f| f
+                    .commands
+                    .iter()
+                    .any(|c| c.starts_with("ClearCinematicCamera"))),
+                "expected ClearCinematicCamera in {scene_id}"
+            );
             // Standing foot on tick 1 must rest at heel height (~25mm), never float at 90mm.
             let foot_z = sim.frames[0].ik_report.actor_a_joints_2d[0].1[1];
             assert!(foot_z <= 0.035, "standing foot floated at {foot_z}m in {scene_id}");

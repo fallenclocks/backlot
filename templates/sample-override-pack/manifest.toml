@@ -1,0 +1,38 @@
+schema_version = 1
+
+[pack]
+id = "acme.combat-overrides"
+name = "Acme OAR-Style Combat Overrides"
+version = "1.0.0"
+authors = ["Backlot Framework"]
+min_framework_version = "0.1.0"
+tags = ["combat", "override", "sample"]
+
+[dependencies]
+"acme.grappling-core" = "^1.0.0"
+
+[[overrides]]
+id = "low_stamina_wall_pin"
+target_scene = "acme.grappling-core:cqc_wall_pin"
+target_node = "approach_grab"
+priority = 80
+facial_expression = "strained_grit"
+camera_hint = "close_orbit_soft"
+conditions = [
+  { kind = "meter_lte", role = "initiator", meter = "stamina", value = 0.50 }
+]
+
+  [[overrides.clip_replacements]]
+  role = "initiator"
+  anim_dict = "acme@cqc@wall_fatigued"
+  anim_clip = "grab_heavy_a"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.25
+  blend_out_sec = 0.20
+  rate = 0.90
+
+  [[overrides.audio_cues]]
+  time_sec = 0.42
+  kind = "audio_cue"
+  role = "initiator"
+  params = { cue = "exertion_grunt_heavy", volume = 0.85 }
