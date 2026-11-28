@@ -418,7 +418,7 @@ pub struct EdgeSpec {
     pub conditions: Vec<ConditionSpec>,
 }
 
-/// OAR-style partial override targeting a specific `<pack.id>:<scene_id>` node.
+/// Conditional partial override targeting a specific `<pack.id>:<scene_id>` node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartialOverrideSpec {

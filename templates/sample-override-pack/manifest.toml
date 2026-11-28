@@ -2,7 +2,7 @@ schema_version = 1
 
 [pack]
 id = "acme.combat-overrides"
-name = "Acme OAR-Style Combat Overrides"
+name = "Acme Conditional Combat Overrides"
 version = "1.0.0"
 authors = ["Backlot Framework"]
 min_framework_version = "0.1.0"

@@ -41,7 +41,7 @@ jobs:
       - name: Build release backlot-asi (production cdylib without mock)
         run: cargo build --release -p backlot-asi
 
-      - name: Lint sample animation & OAR override packs
+      - name: Lint sample animation & override packs
         run: |
           cargo run -p backlot-cli -- lint templates/sample-anim-pack/manifest.toml --format json
           cargo run -p backlot-cli -- lint templates/sample-override-pack/manifest.toml --format json

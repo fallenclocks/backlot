@@ -700,7 +700,7 @@ conditions = [{ kind = "meter_gte", role = "initiator", meter = "stamina", value
     }
 
     #[test]
-    fn oar_partial_override_lints_streams_replaces_role_and_falls_back_by_priority() {
+    fn partial_override_lints_streams_replaces_role_and_falls_back_by_priority() {
         let base_pack = parse_manifest_toml(
             r#"
 schema_version = 1
@@ -750,8 +750,8 @@ duration_sec = 0.6
             r#"
 schema_version = 1
 [pack]
-id = "modder.clinch-oar"
-name = "Clinch OAR Overrides"
+id = "modder.clinch-overrides"
+name = "Clinch Partial Overrides"
 version = "1.0.0"
 
 [[overrides]]
@@ -764,7 +764,7 @@ camera_hint = "dynamic_combat_orbit"
 conditions = [{ kind = "has_tag", role = "initiator", tag = "heavy_brawler" }]
   [[overrides.clip_replacements]]
   role = "initiator"
-  anim_dict = "modder@oar@heavy"
+  anim_dict = "modder@override@heavy"
   anim_clip = "heavy_clinch_init"
   bone_mask = "upper_body"
   [[overrides.audio_cues]]
@@ -781,7 +781,7 @@ priority = 30
 conditions = [{ kind = "meter_gte", role = "initiator", meter = "stamina", value = 0.5 }]
   [[overrides.clip_replacements]]
   role = "initiator"
-  anim_dict = "modder@oar@light"
+  anim_dict = "modder@override@light"
   anim_clip = "light_clinch_init"
   bone_mask = "full_body"
 "#,
@@ -809,8 +809,8 @@ conditions = [{ kind = "meter_gte", role = "initiator", meter = "stamina", value
         let sid = runner
             .start_scene(&mut manager, scene_hash, roles.clone(), None, &mut cmds)
             .unwrap();
-        let heavy_dict = joaat("modder@oar@heavy") as u64;
-        let light_dict = joaat("modder@oar@light") as u64;
+        let heavy_dict = joaat("modder@override@heavy") as u64;
+        let light_dict = joaat("modder@override@light") as u64;
         let base_targ_dict = joaat("acme@base@targ") as u64;
         assert_eq!(manager.ledger.refcount(heavy_dict).active_scene_refs, 1);
         assert_eq!(manager.ledger.refcount(light_dict).active_scene_refs, 1);
@@ -896,7 +896,7 @@ conditions = [{ kind = "meter_gte", role = "initiator", meter = "stamina", value
     }
 
     #[test]
-    fn oar_linter_rejects_invalid_overrides_and_empty_packs() {
+    fn override_linter_rejects_invalid_overrides_and_empty_packs() {
         let empty_pack = parse_manifest_toml(
             r#"
 schema_version = 1
@@ -913,8 +913,8 @@ version = "1.0.0"
             r#"
 schema_version = 1
 [pack]
-id = "acme.bad-oar"
-name = "Bad OAR"
+id = "acme.bad-override"
+name = "Bad Override"
 version = "1.0.0"
 
 [[overrides]]

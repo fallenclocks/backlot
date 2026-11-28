@@ -27,10 +27,10 @@ We are designing an extensible, update-resilient, zero-allocation **Rust** behav
 - **Framework Requirement:** `GameBridge` must support **bone-masked additive playback**, **Two-Bone IK contact pins** (for height/proportion retargeting), **continuous Euphoria muscle/stiffness weights** (not just binary toggles), and **locomotion blend hints** (velocity/posture entry & exit curves).
 - **Note on Unofficial GTA 6 PC Ports:** Unofficial leaked Xbox-to-PC builds (e.g., CGBJ/Leonida) are subject to Take-Two DMCA takedowns and malware warnings ([PCMag](https://www.pcmag.com/news/gta-6-pc-modders-test-multiplayer-with-vehicle-syncing-proximity-chat), [OpenCritic](https://opencritic.com/news/40445/cgbj-gta-6-pc-project-goes-public-then-disappears-minutes-later)). All Phase 1 development targets the headless `MockBridge` rather than unofficial binaries.
 
-### 2.2 Lessons from Skyrim & GTA Modding Ecosystems
-- **Avoid Centralized Patchers (FNIS) & Global File Overwrites:** Adopt the [Open Animation Replacer (OAR)](https://www.reddit.com/r/skyrimmods/comments/1j7h6xf/most_significant_mods_in_skyrims_modding_history/) model—drop-in `/packs` folders evaluated at runtime with zero `.ymt` overwrites ([FNIS/Nemesis/Pandora comparison](https://www.reddit.com/r/skyrimmods/comments/1dci79g/fnis_or_nemesis_or_pandora_behavior/)).
-- **Decouple Offsets from Mod Logic:** Mirror [Address Library for SKSE Plugins](https://tes-mods.fandom.com/wiki/Address_Library_for_SKSE_Plugins) via `mem-scanner` AoB fallback chains + PE timestamp caching so game updates don't break downstream plugins ([SKSE update guide](https://www.reddit.com/r/skyrimmods/comments/1wojgmr/my_guide_to_fixing_your_skse_and_address_library/)).
-- **Avoid VM Polling Loops:** Move simulation and condition checks into native Rust rather than polling script VMs ([Nexus Forums](https://forums.nexusmods.com/topic/13527051-returning-to-skyrim-after-many-years-first-steps-in-a-modding-journey-requesting-help/)).
+### 2.2 Modding Architecture Principles (GTA Ecosystem)
+- **Avoid Centralized Patchers & Global File Overwrites:** Load drop-in `/packs` folders and conditional partial overrides at runtime with zero `.ymt` file overwrites.
+- **Decouple Offsets from Mod Logic:** Use `backlot-scan` AoB fallback chains + PE timestamp caching so game updates don't break downstream plugins.
+- **Avoid VM Polling Loops:** Move simulation and condition checks into native Rust rather than polling script VMs.
 - **Language Adoption:** Single-player GTA modding favors **C#** (`ScriptHookVDotNet`) and **C++** (`ScriptHookV`), while FiveM/RedM multiplayer favors **Lua 5.4** ([ModdingCommunity GTA V 2026 Guide](https://moddingcommunity.com/blog/how-to-install-mods-in-gta-v), [LemonUI](https://github.com/LemonUIbyLemon)). Supporting C-ABI + an embedded Lua adapter covers both audiences.
 
 ---
@@ -84,7 +84,7 @@ To eliminate circular dependencies between `scene-core`, `actor-sim`, and `plugi
    - **Proportion-Pair Caching:** Cache user-tweaked offset deltas in `scene-core` keyed by `(AnimID, ActorASkeletonHash, ActorBSkeletonHash)` so edge-case body pairs only need adjustment once.
 3. **Native Extensible NPC Status & Desire Channels (`actor-sim`):**
    - Alongside core traits and meters (`stamina`, `comfort`, `stress`, `engagement`, `familiarity`), provide a native `CustomMeter` / `StatusTag` registry keyed by interned `Ustr` IDs with optional decay/regen rates and timed modifiers.
-   - Enables third-party plugins (e.g., Skyrim-style needs, desires, injury, or reputation mods) to attach and query persistent NPC statuses in native Rust without script polling.
+   - Enables third-party plugins (e.g., needs, stamina, injury, or reputation mods) to attach and query persistent NPC statuses in native Rust without script polling.
 4. **Declarative HUD & UI Extension Layer (Follow-Up Core Module):**
    - Expose a lightweight UI/HUD API through `plugin-sdk` backed by `hudhook` (custom ImGui status bars, interaction prompts, radial menus, NPC inspectors) and future `rage-backend` Scaleform/HUD hooks (hiding, repositioning, or reskinning native HUD elements) so plugins never need to hook DirectX individually.
 5. **Expanded Creator Tooling & Post-MVP Modder Docs:**
