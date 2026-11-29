@@ -839,6 +839,36 @@ impl<B: GameBridge> RuntimeHost<B> {
                 vehicle_seat: None,
             });
         }
+        for tracked in &probe.tracked_actors {
+            if tracked.handle == 0
+                || tracked.handle == probe.player_ped_handle
+                || tracked.handle == probe.focused_entity_handle
+            {
+                continue;
+            }
+            let h = EntityHandle::new(tracked.handle, 0);
+            self.main_snapshot.actors.push(backlot_bridge::ActorSnapshot {
+                handle: h,
+                actor_seed: u64::from(tracked.handle),
+                archetype_hash: u64::from(tracked.model_hash),
+                root: backlot_bridge::TransformPod {
+                    position: tracked.coords,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                velocity: [0.0; 3],
+                ground_normal: [0.0, 0.0, 1.0],
+                skeleton: backlot_bridge::SkeletonMetrics::preset_average(),
+                bone_slice: (0, 0),
+                flags: ActorStateFlags::empty(),
+                wearables: backlot_bridge::WearableFlags::empty(),
+                outfit_hash: 0,
+                health_norm: tracked.health_norm,
+                stamina_norm: 1.0,
+                active_anchor_id: None,
+                vehicle_handle: None,
+                vehicle_seat: None,
+            });
+        }
         self.hook_query_cold_dirty = true;
     }
 
@@ -3404,6 +3434,7 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     pub overlay: Option<overlay::OverlayHost>,
     pub script_fiber: Option<backlot_native::LiveScriptFiberHost>,
     pub host: RuntimeHost<B>,
+    user_keybinds: overlay::UserKeybinds,
     script_fiber_enabled: bool,
     script_fiber_attempted: bool,
     last_synced_prompt_sig: u64,
@@ -3592,6 +3623,16 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         };
 
+        let keybinds_path = paths.user_dir.join("keybinds.json");
+        let user_keybinds = overlay::UserKeybinds::load_from_file(&keybinds_path);
+        for (hash_str, &vk) in &user_keybinds.hotkey_vks {
+            if let Ok(action_id_hash) = u64::from_str_radix(hash_str.trim_start_matches("0x"), 16) {
+                let _ = host
+                    .hotkeys
+                    .rebind(action_id_hash, backlot_menu::KeyChord::new(u32::from(vk), 0));
+            }
+        }
+
         let selftest_passed = boot_report.passed;
         let selftest_checks = boot_report.checks.len();
 
@@ -3603,6 +3644,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             overlay: None,
             script_fiber: None,
             host,
+            user_keybinds,
             script_fiber_enabled: false,
             script_fiber_attempted: false,
             last_synced_prompt_sig: 0,
@@ -3709,11 +3751,20 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             return;
         };
 
-        // Compute cheap signature of UiRegistry prompts so idle ticks allocate nothing.
+        // Compute cheap signature of UiRegistry prompts (including user key overrides)
+        // so idle ticks allocate nothing while key rebinds push to the fiber immediately.
         let prompts_raw = self.host.ui_registry.prompts();
         let mut sig = prompts_raw.len() as u64;
         for p in &prompts_raw {
-            sig = sig.wrapping_mul(1_099_511_628_211) ^ p.id_hash ^ (p.label.len() as u64);
+            let eff_hint = self
+                .user_keybinds
+                .prompt_key_for(p.id_hash)
+                .unwrap_or(p.input_hint.as_str());
+            sig = sig
+                .wrapping_mul(1_099_511_628_211)
+                ^ p.id_hash
+                ^ (p.label.len() as u64)
+                ^ hash_canonical_str(eff_hint);
         }
 
         let (triggered, probe_snap, first_active_probe) = {
@@ -3721,11 +3772,18 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             if sig != self.last_synced_prompt_sig {
                 let specs: Vec<backlot_native::NativePromptSpec> = prompts_raw
                     .iter()
-                    .map(|p| backlot_native::NativePromptSpec {
-                        id_hash: p.id_hash,
-                        label: p.label.clone(),
-                        input_hint: p.input_hint.clone(),
-                        priority: p.priority,
+                    .map(|p| {
+                        let eff_hint = self
+                            .user_keybinds
+                            .prompt_key_for(p.id_hash)
+                            .unwrap_or(p.input_hint.as_str())
+                            .to_string();
+                        backlot_native::NativePromptSpec {
+                            id_hash: p.id_hash,
+                            label: p.label.clone(),
+                            input_hint: eff_hint,
+                            priority: p.priority,
+                        }
                     })
                     .collect();
                 guard.sync_prompts(specs);
@@ -3902,7 +3960,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 .filter(|p| p.plugin_id_hash == t.owner_id)
                 .map(|p| overlay::OverlayPromptView {
                     id_hash: p.id_hash,
-                    input_hint: p.input_hint.clone(),
+                    input_hint: self
+                        .user_keybinds
+                        .prompt_key_for(p.id_hash)
+                        .unwrap_or(p.input_hint.as_str())
+                        .to_string(),
                     label: p.label.clone(),
                 })
                 .collect();
@@ -4004,7 +4066,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     .filter(|p| p.plugin_id_hash == rec.plugin_id_hash)
                     .map(|p| overlay::OverlayPromptView {
                         id_hash: p.id_hash,
-                        input_hint: p.input_hint.clone(),
+                        input_hint: self
+                            .user_keybinds
+                            .prompt_key_for(p.id_hash)
+                            .unwrap_or(p.input_hint.as_str())
+                            .to_string(),
                         label: p.label.clone(),
                     })
                     .collect();
@@ -4105,14 +4171,66 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             })
             .collect();
 
-        let prompts = prompts_raw
-            .into_iter()
+        let prompts: Vec<overlay::OverlayPromptView> = prompts_raw
+            .iter()
             .map(|p| overlay::OverlayPromptView {
                 id_hash: p.id_hash,
-                input_hint: p.input_hint.clone(),
+                input_hint: self
+                    .user_keybinds
+                    .prompt_key_for(p.id_hash)
+                    .unwrap_or(p.input_hint.as_str())
+                    .to_string(),
                 label: p.label.clone(),
             })
             .collect();
+
+        let mut keybinds = vec![
+            overlay::OverlayKeybindView {
+                target: overlay::KeybindTarget::Overlay(overlay::OverlayHotkeySlot::Drawer),
+                label: "Open Mod Manager".into(),
+                category: "Backlot Overlay".into(),
+                key_label: overlay::vk_display_name(self.user_keybinds.drawer_vk),
+            },
+            overlay::OverlayKeybindView {
+                target: overlay::KeybindTarget::Overlay(overlay::OverlayHotkeySlot::Hud),
+                label: "Toggle Gameplay HUD".into(),
+                category: "Backlot Overlay".into(),
+                key_label: overlay::vk_display_name(self.user_keybinds.hud_vk),
+            },
+            overlay::OverlayKeybindView {
+                target: overlay::KeybindTarget::Overlay(overlay::OverlayHotkeySlot::Reload),
+                label: "Hot-Reload Packs & Plugins".into(),
+                category: "Backlot Overlay".into(),
+                key_label: overlay::vk_display_name(self.user_keybinds.reload_vk),
+            },
+        ];
+        for p in &prompts {
+            let key_label = if p.input_hint.trim().is_empty() {
+                "Auto".into()
+            } else {
+                p.input_hint.clone()
+            };
+            keybinds.push(overlay::OverlayKeybindView {
+                target: overlay::KeybindTarget::Prompt {
+                    prompt_id_hash: p.id_hash,
+                    label: p.label.clone(),
+                },
+                label: p.label.clone(),
+                category: "NPC Focus Prompt".into(),
+                key_label,
+            });
+        }
+        for hk in self.host.hotkeys.all() {
+            keybinds.push(overlay::OverlayKeybindView {
+                target: overlay::KeybindTarget::PluginHotkey {
+                    action_id_hash: hk.action_id_hash,
+                    label: hk.label.clone(),
+                },
+                label: hk.label.clone(),
+                category: format!("Plugin Hotkey • {}", hk.owner_name),
+                key_label: overlay::vk_display_name(hk.active_chord.vk_code as u16),
+            });
+        }
 
         let profiler = profiler_raw
             .into_iter()
@@ -4138,6 +4256,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             hud_meters,
             prompts,
             profiler,
+            keybinds,
+            overlay_keys: self.user_keybinds.overlay_keys(),
         }
     }
 
@@ -4225,6 +4345,65 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         format!("Triggered prompt: {label}")
                     });
                 }
+                overlay::OverlayCommand::RebindOverlayKey { slot, vk } => {
+                    match slot {
+                        overlay::OverlayHotkeySlot::Drawer => self.user_keybinds.drawer_vk = vk,
+                        overlay::OverlayHotkeySlot::Hud => self.user_keybinds.hud_vk = vk,
+                        overlay::OverlayHotkeySlot::Reload => self.user_keybinds.reload_vk = vk,
+                    }
+                    let kb_path = self.paths.user_dir.join("keybinds.json");
+                    let _ = self.user_keybinds.save_to_file(&kb_path);
+                    let slot_name = match slot {
+                        overlay::OverlayHotkeySlot::Drawer => "Mod Manager",
+                        overlay::OverlayHotkeySlot::Hud => "Gameplay HUD",
+                        overlay::OverlayHotkeySlot::Reload => "Hot-Reload",
+                    };
+                    toast = Some(format!(
+                        "Bound {slot_name} -> [{}] (saved)",
+                        overlay::vk_display_name(vk)
+                    ));
+                }
+                overlay::OverlayCommand::RebindPromptKey {
+                    prompt_id_hash,
+                    label,
+                    key_hint,
+                } => {
+                    self.user_keybinds.set_prompt_key(prompt_id_hash, &key_hint);
+                    let kb_path = self.paths.user_dir.join("keybinds.json");
+                    let _ = self.user_keybinds.save_to_file(&kb_path);
+                    toast = Some(format!("Bound {label} -> [{key_hint}] (saved)"));
+                }
+                overlay::OverlayCommand::RebindPluginHotkey {
+                    action_id_hash,
+                    label,
+                    vk,
+                } => {
+                    let chord = backlot_menu::KeyChord::new(u32::from(vk), 0);
+                    let _ = self.host.hotkeys.rebind(action_id_hash, chord);
+                    self.user_keybinds.set_hotkey_vk(action_id_hash, vk);
+                    let kb_path = self.paths.user_dir.join("keybinds.json");
+                    let _ = self.user_keybinds.save_to_file(&kb_path);
+                    toast = Some(format!(
+                        "Bound {label} -> [{}] (saved)",
+                        overlay::vk_display_name(vk)
+                    ));
+                }
+                overlay::OverlayCommand::ResetKeybinds => {
+                    self.user_keybinds = overlay::UserKeybinds::default();
+                    let defaults: Vec<(u64, backlot_menu::KeyChord)> = self
+                        .host
+                        .hotkeys
+                        .all()
+                        .into_iter()
+                        .map(|h| (h.action_id_hash, h.default_chord))
+                        .collect();
+                    for (id, chord) in defaults {
+                        let _ = self.host.hotkeys.rebind(id, chord);
+                    }
+                    let kb_path = self.paths.user_dir.join("keybinds.json");
+                    let _ = self.user_keybinds.save_to_file(&kb_path);
+                    toast = Some("Reset all keybinds to defaults".into());
+                }
                 overlay::OverlayCommand::HotReloadPacks => {
                     match self.host.load_from_paths(&self.paths, self.tick) {
                         Ok(()) => {
@@ -4246,17 +4425,19 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     toast = Some("Queued live native dump...".into());
                 }
                 overlay::OverlayCommand::SaveSettings => {
+                    let kb_path = self.paths.user_dir.join("keybinds.json");
+                    let _ = self.user_keybinds.save_to_file(&kb_path);
                     #[cfg(feature = "menu")]
                     {
                         let settings_path = self.paths.user_dir.join("menu_settings.json");
                         match self.host.save_menu_settings(&settings_path) {
-                            Ok(()) => toast = Some("Saved menu_settings.json".into()),
+                            Ok(()) => toast = Some("Saved settings & keybinds".into()),
                             Err(e) => toast = Some(format!("Save failed: {e}")),
                         }
                     }
                     #[cfg(not(feature = "menu"))]
                     {
-                        toast = Some("Menu persistence disabled".into());
+                        toast = Some("Saved keybinds.json".into());
                     }
                 }
             }

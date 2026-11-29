@@ -26,8 +26,8 @@ pub use native_invoker::{
     extract_canonical_native_handlers_from_pe, probe_native_registration_table_candidates,
     walk_rage_native_registration_table, walk_rage_native_registration_table_auto,
     LiveNativeInvoker, LiveWorldProbeSnapshot, NativeHandlerTable, NativeNodeEncoding,
-    NativeTableCandidate, SafeNativeHandler, ScrNativeCallContext, MAX_NATIVE_ARGS,
-    MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT, RAGE_NATIVE_NODE_CAPACITY,
+    NativeTableCandidate, SafeNativeHandler, ScrNativeCallContext, TrackedActorProbe,
+    MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT, RAGE_NATIVE_NODE_CAPACITY,
 };
 pub use script_fiber::{
     rdr2_hashes, LiveScriptFiberHost, NativeFiberCommand, NativePromptBridgeState,

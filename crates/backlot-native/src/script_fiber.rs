@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::{LiveNativeInvoker, LiveWorldProbeSnapshot, ScrNativeCallContext};
+use crate::{LiveNativeInvoker, LiveWorldProbeSnapshot, ScrNativeCallContext, TrackedActorProbe};
 
 /// Declarative prompt pushed from `UiRegistry` into the live script-fiber native prompt bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +139,34 @@ pub mod rdr2_hashes {
         0x4CC0_E2FE, // INPUT_OPEN_SATCHEL_MENU (B)
     ];
 
+    /// Map a user-configured or plugin-suggested key hint (e.g. `"G"`, `"H"`, `"E"`, `"J"`, `"B"`,
+    /// `"Q"`, `"C"`, `"V"`, `"X"`, `"L"`, `"N"`, `"T"`, `"Z"`) to its non-clashing RDR2 native
+    /// control hash. Returns `None` for `"Auto"` or unrecognized hints so the adapter falls back
+    /// cleanly to the next unused slot in [`CONTROL_SLOTS`].
+    pub fn resolve_control_hash_for_hint(hint: &str) -> Option<u32> {
+        match hint.trim().to_ascii_uppercase().as_str() {
+            "G" => Some(0x760A_9C6F), // INPUT_INTERACT_OPTION1
+            "H" => Some(0x8454_3902), // INPUT_INTERACT_OPTION2
+            "E" => Some(0xD51B_784F), // INPUT_CONTEXT_Y
+            "J" => Some(0xF383_0D8E), // INPUT_OPEN_JOURNAL
+            "B" => Some(0x4CC0_E2FE), // INPUT_OPEN_SATCHEL_MENU
+            "Q" => Some(0xDE79_4E3E), // INPUT_COVER
+            "C" => Some(0x9959_A6F0), // INPUT_LOOK_BEHIND
+            "V" => Some(0x7F8D_09B8), // INPUT_NEXT_CAMERA
+            "X" => Some(0xD596_CFB0), // INPUT_GAME_MENU_EXTRA_OPTION
+            "L" => Some(0x80F2_8E95), // INPUT_PLAYER_MENU
+            "N" => Some(0x4BC9_DABB), // INPUT_PUSH_TO_TALK
+            "T" => Some(0x9720_FCEE), // INPUT_MP_TEXT_CHAT_ALL
+            "Z" => Some(0x5110_4035), // INPUT_FRONTEND_LT
+            _ => None,
+        }
+    }
+
+    /// Unbound controls used when a prompt names its own keyboard key.
+    /// They keep the prompt registered without taking a G/H/E/J/B slot.
+    pub const UNBOUND_CONTEXT: u32 = 0xB73B_CA77; // INPUT_CONTEXT
+    pub const UNBOUND_CONTEXT_SECONDARY: u32 = 0xF19B_E385; // INPUT_CONTEXT_SECONDARY
+
     pub const REQUIRED_NATIVES: &[u64] = &[
         PLAYER_ID,
         PLAYER_PED_ID,
@@ -164,8 +192,56 @@ pub mod rdr2_hashes {
 struct ActiveNativePrompt {
     prompt_id_hash: u64,
     native_handle: i32,
+    /// Windows virtual key polled directly when `input_hint` names `<` or `>`.
+    direct_vk: Option<i32>,
+    vk_was_down: bool,
     /// Null-terminated label kept alive for the lifetime of the native prompt.
     _label_cstr: Vec<u8>,
+}
+
+/// `<` / `,` is the comma key (Shift types `<`). `>` / `.` is the period key.
+fn direct_key_vk(hint: &str) -> Option<i32> {
+    match hint.trim() {
+        "<" | "," => Some(0xBC), // VK_OEM_COMMA
+        ">" | "." => Some(0xBE), // VK_OEM_PERIOD
+        _ => None,
+    }
+}
+
+fn control_hash_for(hint: &str, used_controls: &[u32]) -> Option<u32> {
+    match hint.trim() {
+        "<" | "," => Some(rdr2_hashes::UNBOUND_CONTEXT),
+        ">" | "." => Some(rdr2_hashes::UNBOUND_CONTEXT_SECONDARY),
+        other => {
+            if let Some(preferred) = rdr2_hashes::resolve_control_hash_for_hint(other) {
+                if !used_controls.contains(&preferred) {
+                    return Some(preferred);
+                }
+            }
+            rdr2_hashes::CONTROL_SLOTS
+                .iter()
+                .copied()
+                .find(|h| !used_controls.contains(h))
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn vk_is_down(vk: i32) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetAsyncKeyState(vkey: i32) -> i16;
+        }
+        let state = unsafe { GetAsyncKeyState(vk) };
+        (state as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -193,6 +269,9 @@ pub struct Rdr2NativePromptAdapter {
     cached_reputation: i32,
     active_prompts: Vec<ActiveNativePrompt>,
     pending_anims: Vec<PendingAnimRequest>,
+    /// Active NPCs currently tasked via `SetActorFollow`/`TaskGoToCoord`/`PlayNamedAnim`
+    /// so `host.query_actor(actor)` remains live even after the player stops focusing them.
+    tracked_actors: Vec<u32>,
     /// Keep the most recent subtitle C-string alive until replaced.
     last_subtitle_cstr: Vec<u8>,
 }
@@ -282,7 +361,34 @@ impl Rdr2NativePromptAdapter {
             ) {
                 refresh_stats_now = true;
             }
-            self.execute_command_on_fiber(invoker, cmd);
+            self.execute_command_on_fiber(invoker, cmd, player_ped_handle);
+        }
+
+        // Poll tracked active actors (e.g. followers) so Lua can query distance/health after lock-off.
+        state.probe.tracked_actors.clear();
+        let mut keep_idx = 0usize;
+        while keep_idx < self.tracked_actors.len() {
+            let ent = self.tracked_actors[keep_idx];
+            if ent == 0 || ent == player_ped_handle {
+                self.tracked_actors.swap_remove(keep_idx);
+                continue;
+            }
+            if ent as i32 == target_entity {
+                keep_idx += 1;
+                continue;
+            }
+            let (coords, model, health_norm) = self.query_entity_basics(invoker, ent as i32);
+            if model == 0 && coords == [0.0; 3] {
+                self.tracked_actors.swap_remove(keep_idx);
+                continue;
+            }
+            state.probe.tracked_actors.push(TrackedActorProbe {
+                handle: ent,
+                model_hash: model,
+                health_norm,
+                coords,
+            });
+            keep_idx += 1;
         }
 
         // Poll time-of-day, cash balance, and Story Honor at ~4 Hz (or immediately after mutations).
@@ -342,14 +448,16 @@ impl Rdr2NativePromptAdapter {
             self.active_group_id = group_id;
             self.applied_revision = state.prompts_revision;
 
-            for (slot_idx, spec) in state
-                .desired_prompts
-                .iter()
-                .take(rdr2_hashes::CONTROL_SLOTS.len())
-                .enumerate()
-            {
+            let mut used_controls: Vec<u32> = Vec::with_capacity(8);
+            for spec in state.desired_prompts.iter().take(8) {
+                let Some(control_hash) = control_hash_for(&spec.input_hint, &used_controls) else {
+                    continue;
+                };
+                if direct_key_vk(&spec.input_hint).is_none() {
+                    used_controls.push(control_hash);
+                }
                 if let Some(created) =
-                    self.register_single_prompt(invoker, spec, group_id, slot_idx)
+                    self.register_single_prompt(invoker, spec, group_id, control_hash)
                 {
                     self.active_prompts.push(created);
                 }
@@ -358,15 +466,23 @@ impl Rdr2NativePromptAdapter {
 
         // Poll each active native prompt for completion (player pressed the bottom-right key).
         if self.trigger_cooldown_frames == 0 {
-            for p in &self.active_prompts {
-                let mut chk_ctx = ScrNativeCallContext::new();
-                chk_ctx.push_i32(p.native_handle);
-                chk_ctx.push_i32(0);
-                if invoker.invoke_on_fiber(
-                    rdr2_hashes::UI_PROMPT_HAS_STANDARD_MODE_COMPLETED,
-                    &mut chk_ctx,
-                ) && chk_ctx.result_bool()
-                {
+            for p in &mut self.active_prompts {
+                let mut fired = false;
+                if let Some(vk) = p.direct_vk {
+                    let down = vk_is_down(vk);
+                    fired = down && !p.vk_was_down;
+                    p.vk_was_down = down;
+                }
+                if !fired {
+                    let mut chk_ctx = ScrNativeCallContext::new();
+                    chk_ctx.push_i32(p.native_handle);
+                    chk_ctx.push_i32(0);
+                    fired = invoker.invoke_on_fiber(
+                        rdr2_hashes::UI_PROMPT_HAS_STANDARD_MODE_COMPLETED,
+                        &mut chk_ctx,
+                    ) && chk_ctx.result_bool();
+                }
+                if fired {
                     state
                         .pending_triggered
                         .push((p.prompt_id_hash, target_entity as u32));
@@ -427,7 +543,7 @@ impl Rdr2NativePromptAdapter {
         invoker: &mut LiveNativeInvoker,
         spec: &NativePromptSpec,
         group_id: i32,
-        slot_idx: usize,
+        control_hash: u32,
     ) -> Option<ActiveNativePrompt> {
         let mut begin_ctx = ScrNativeCallContext::new();
         if !invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_REGISTER_BEGIN, &mut begin_ctx) {
@@ -438,7 +554,7 @@ impl Rdr2NativePromptAdapter {
             return None;
         }
 
-        let control_hash = rdr2_hashes::CONTROL_SLOTS[slot_idx % rdr2_hashes::CONTROL_SLOTS.len()];
+        let direct_vk = direct_key_vk(&spec.input_hint);
         let mut ctrl_ctx = ScrNativeCallContext::new();
         ctrl_ctx.push_i32(handle);
         ctrl_ctx.push_u64(u64::from(control_hash));
@@ -493,6 +609,8 @@ impl Rdr2NativePromptAdapter {
         Some(ActiveNativePrompt {
             prompt_id_hash: spec.id_hash,
             native_handle: handle,
+            direct_vk,
+            vk_was_down: direct_vk.is_some_and(vk_is_down),
             _label_cstr: label_cstr,
         })
     }
@@ -562,7 +680,22 @@ impl Rdr2NativePromptAdapter {
         }
     }
 
-    fn execute_command_on_fiber(&mut self, invoker: &mut LiveNativeInvoker, cmd: NativeFiberCommand) {
+    fn track_actor(&mut self, actor: u32, player_ped_handle: u32) {
+        if actor == 0 || actor == player_ped_handle || self.tracked_actors.contains(&actor) {
+            return;
+        }
+        if self.tracked_actors.len() >= 16 {
+            self.tracked_actors.remove(0);
+        }
+        self.tracked_actors.push(actor);
+    }
+
+    fn execute_command_on_fiber(
+        &mut self,
+        invoker: &mut LiveNativeInvoker,
+        cmd: NativeFiberCommand,
+        player_ped_handle: u32,
+    ) {
         match cmd {
             NativeFiberCommand::ShowSubtitle { text, duration_ms } => {
                 let mut cstr = text.into_bytes();
@@ -628,6 +761,7 @@ impl Rdr2NativePromptAdapter {
                 speed,
                 stop_dist_m,
             } => {
+                self.track_actor(actor, player_ped_handle);
                 let mut ctx = ScrNativeCallContext::new();
                 ctx.push_i32(actor as i32);
                 ctx.push_i32(target as i32);
@@ -653,6 +787,7 @@ impl Rdr2NativePromptAdapter {
                 z,
                 speed,
             } => {
+                self.track_actor(actor, player_ped_handle);
                 let mut ctx = ScrNativeCallContext::new();
                 ctx.push_i32(actor as i32);
                 ctx.push_f32(x);
@@ -666,6 +801,7 @@ impl Rdr2NativePromptAdapter {
                 let _ = invoker.invoke_on_fiber(rdr2_hashes::TASK_GO_TO_COORD_ANY_MEANS, &mut ctx);
             }
             NativeFiberCommand::ClearActorTasks { actor } => {
+                self.tracked_actors.retain(|&a| a != actor);
                 let mut ctx = ScrNativeCallContext::new();
                 ctx.push_i32(actor as i32);
                 ctx.push_bool(true);
@@ -679,6 +815,7 @@ impl Rdr2NativePromptAdapter {
                 duration_ms,
                 flags,
             } => {
+                self.track_actor(actor, player_ped_handle);
                 let mut dict_cstr = anim_dict.into_bytes();
                 dict_cstr.retain(|&b| b != 0);
                 let mut clip_cstr = anim_clip.into_bytes();
@@ -996,6 +1133,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
     use super::*;
+
+    #[test]
+    fn angle_bracket_hints_use_direct_keys_and_skip_control_slots() {
+        assert_eq!(direct_key_vk("<"), Some(0xBC));
+        assert_eq!(direct_key_vk(">"), Some(0xBE));
+        assert_eq!(direct_key_vk("E"), None);
+        assert_eq!(
+            control_hash_for("<", &[]),
+            Some(rdr2_hashes::UNBOUND_CONTEXT)
+        );
+        assert_eq!(
+            control_hash_for(">", &[]),
+            Some(rdr2_hashes::UNBOUND_CONTEXT_SECONDARY)
+        );
+        assert_eq!(
+            control_hash_for("E", &[]),
+            rdr2_hashes::resolve_control_hash_for_hint("E")
+        );
+        assert_eq!(
+            control_hash_for("Auto", &[]),
+            Some(rdr2_hashes::CONTROL_SLOTS[0])
+        );
+        assert_eq!(control_hash_for("R", &rdr2_hashes::CONTROL_SLOTS), None);
+    }
 
     static MOCK_FRAME: AtomicI32 = AtomicI32::new(1);
     static MOCK_TARGET_ENT: AtomicI32 = AtomicI32::new(777);

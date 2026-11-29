@@ -10,7 +10,201 @@
 //!   zero lag. Works identically over **Vulkan and DirectX 12** with zero graphics-API hooking
 //!   and zero game offsets (100% GTA VI Day-1 portable).
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_VK_DRAWER: u16 = 0x78; // F9
+pub const DEFAULT_VK_HUD: u16 = 0x79; // F10
+pub const DEFAULT_VK_RELOAD: u16 = 0x74; // F5
+
+/// Non-clashing RDR2/universal NPC focus prompt key choices (plus `"Auto"`).
+pub const PROMPT_KEY_CHOICES: &[&str] = &[
+    "Auto", "G", "H", "E", "J", "B", "Q", "C", "V", "X", "L", "N", "T", "Z", "<", ">",
+];
+
+/// Human-readable short key label for a Windows Virtual-Key code.
+pub fn vk_display_name(vk: u16) -> String {
+    match vk {
+        0 => "Unbound".into(),
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x30..=0x39 => format!("{}", (vk as u8) as char),
+        0x41..=0x5A => format!("{}", (vk as u8) as char),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".into(),
+        0x6B => "Num+".into(),
+        0x6D => "Num-".into(),
+        0x6E => "Num.".into(),
+        0x6F => "Num/".into(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => "<".into(),
+        0xBD => "-".into(),
+        0xBE => ">".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        other => format!("0x{other:02X}"),
+    }
+}
+
+/// Map a captured Windows Virtual-Key code to a supported non-clashing NPC focus prompt key hint.
+pub fn vk_to_prompt_hint(vk: u16) -> Option<&'static str> {
+    match vk {
+        0x47 => Some("G"),
+        0x48 => Some("H"),
+        0x45 => Some("E"),
+        0x4A => Some("J"),
+        0x42 => Some("B"),
+        0x51 => Some("Q"),
+        0x43 => Some("C"),
+        0x56 => Some("V"),
+        0x58 => Some("X"),
+        0x4C => Some("L"),
+        0x4E => Some("N"),
+        0x54 => Some("T"),
+        0x5A => Some("Z"),
+        0xBC => Some("<"),
+        0xBE => Some(">"),
+        _ => None,
+    }
+}
+
+/// Cycle a prompt key hint forward (`delta > 0`) or backward (`delta < 0`) through [`PROMPT_KEY_CHOICES`].
+pub fn cycle_prompt_key_hint(current: &str, delta: i32) -> &'static str {
+    let norm = current.trim();
+    let idx = PROMPT_KEY_CHOICES
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(norm))
+        .unwrap_or(0);
+    let len = PROMPT_KEY_CHOICES.len() as i32;
+    let next = (idx as i32 + delta).rem_euclid(len) as usize;
+    PROMPT_KEY_CHOICES[next]
+}
+
+/// Persistent user keybind overrides stored in `%LOCALAPPDATA%\Backlot\user\keybinds.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserKeybinds {
+    #[serde(default = "default_vk_drawer")]
+    pub drawer_vk: u16,
+    #[serde(default = "default_vk_hud")]
+    pub hud_vk: u16,
+    #[serde(default = "default_vk_reload")]
+    pub reload_vk: u16,
+    /// Map from hex prompt `id_hash` (`"0x..."`) to user key hint (`"G"`, `"J"`, `"<"`, etc.).
+    #[serde(default)]
+    pub prompt_keys: BTreeMap<String, String>,
+    /// Map from hex plugin hotkey `action_id_hash` (`"0x..."`) to overridden Windows VK code.
+    #[serde(default)]
+    pub hotkey_vks: BTreeMap<String, u16>,
+}
+
+fn default_vk_drawer() -> u16 {
+    DEFAULT_VK_DRAWER
+}
+fn default_vk_hud() -> u16 {
+    DEFAULT_VK_HUD
+}
+fn default_vk_reload() -> u16 {
+    DEFAULT_VK_RELOAD
+}
+
+impl Default for UserKeybinds {
+    fn default() -> Self {
+        Self {
+            drawer_vk: DEFAULT_VK_DRAWER,
+            hud_vk: DEFAULT_VK_HUD,
+            reload_vk: DEFAULT_VK_RELOAD,
+            prompt_keys: BTreeMap::new(),
+            hotkey_vks: BTreeMap::new(),
+        }
+    }
+}
+
+impl UserKeybinds {
+    pub fn prompt_key_for(&self, id_hash: u64) -> Option<&str> {
+        let k = format!("0x{id_hash:016x}");
+        self.prompt_keys.get(&k).map(String::as_str)
+    }
+
+    pub fn set_prompt_key(&mut self, id_hash: u64, key_hint: &str) {
+        let k = format!("0x{id_hash:016x}");
+        let trimmed = key_hint.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            self.prompt_keys.remove(&k);
+        } else {
+            self.prompt_keys.insert(k, trimmed.to_string());
+        }
+    }
+
+    pub fn set_hotkey_vk(&mut self, action_id_hash: u64, vk: u16) {
+        let k = format!("0x{action_id_hash:016x}");
+        self.hotkey_vks.insert(k, vk);
+    }
+
+    pub fn hotkey_vk_for(&self, action_id_hash: u64) -> Option<u16> {
+        let k = format!("0x{action_id_hash:016x}");
+        self.hotkey_vks.get(&k).copied()
+    }
+
+    pub fn overlay_keys(&self) -> [u16; 3] {
+        [self.drawer_vk, self.hud_vk, self.reload_vk]
+    }
+
+    pub fn load_from_file(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize keybinds failed: {e}"))?;
+        backlot_bridge::write_file_atomic(path, json.as_bytes())
+            .map_err(|e| format!("write keybinds failed: {e}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayHotkeySlot {
+    Drawer,
+    Hud,
+    Reload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeybindTarget {
+    Overlay(OverlayHotkeySlot),
+    Prompt { prompt_id_hash: u64, label: String },
+    PluginHotkey { action_id_hash: u64, label: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayKeybindView {
+    pub target: KeybindTarget,
+    pub label: String,
+    pub category: String,
+    pub key_label: String,
+}
 
 /// Interactive command queued by the overlay UI thread and drained by `LiveBootstrapSession`.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +213,10 @@ pub enum OverlayCommand {
     AdjustSlider { item_id_hash: u64, label: String, new_value: f32 },
     SelectChoice { item_id_hash: u64, label: String, selected: usize },
     TriggerPrompt { prompt_id_hash: u64, label: String },
+    RebindOverlayKey { slot: OverlayHotkeySlot, vk: u16 },
+    RebindPromptKey { prompt_id_hash: u64, label: String, key_hint: String },
+    RebindPluginHotkey { action_id_hash: u64, label: String, vk: u16 },
+    ResetKeybinds,
     HotReloadPacks,
     TriggerNativeDump,
     SaveSettings,
@@ -76,7 +274,7 @@ pub struct OverlayProfilerView {
 }
 
 /// Read-only snapshot published from `LiveBootstrapSession` for the overlay thread to draw.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OverlaySnapshot {
     pub game_build: String,
     pub tick: u64,
@@ -91,6 +289,30 @@ pub struct OverlaySnapshot {
     pub hud_meters: Vec<OverlayHudMeterView>,
     pub prompts: Vec<OverlayPromptView>,
     pub profiler: Vec<OverlayProfilerView>,
+    pub keybinds: Vec<OverlayKeybindView>,
+    pub overlay_keys: [u16; 3],
+}
+
+impl Default for OverlaySnapshot {
+    fn default() -> Self {
+        Self {
+            game_build: String::new(),
+            tick: 0,
+            loaded_packs: 0,
+            loaded_plugins: 0,
+            quarantined_packs: 0,
+            failed_plugins: 0,
+            selftest_passed: false,
+            selftest_checks: 0,
+            ipc_port: None,
+            mods: Vec::new(),
+            hud_meters: Vec::new(),
+            prompts: Vec::new(),
+            profiler: Vec::new(),
+            keybinds: Vec::new(),
+            overlay_keys: [DEFAULT_VK_DRAWER, DEFAULT_VK_HUD, DEFAULT_VK_RELOAD],
+        }
+    }
 }
 
 /// Shared synchronization state between the runtime tick loop and the overlay UI thread.
@@ -169,6 +391,8 @@ pub const SIDEBAR_ROW_H: usize = 44;
 pub const RIGHT_X: usize = SIDEBAR_W + 16;
 pub const RIGHT_W: usize = MANAGER_W - SIDEBAR_W - 32;
 pub const MOD_SETTINGS_Y: usize = HEADER_H + 146;
+pub const KEYBINDS_LIST_Y: usize = HEADER_H + 106;
+pub const KEYBINDS_VISIBLE_ROWS: usize = 8;
 pub const RUNTIME_ACTIONS_Y: usize = HEADER_H + 126;
 pub const SETTING_ROW_H: usize = 40;
 pub const SLIDER_TRACK_W: usize = 160;
@@ -197,20 +421,30 @@ pub struct OverlayController {
     pub dragging_slider_item: Option<usize>,
     /// Optimistic local slider value overrides `(item_id_hash, value)` for zero-lag 120 Hz dragging.
     pub optimistic_slider: Option<(u64, f32)>,
+    /// When `Some`, the next keyboard press is captured and bound to this target (Esc cancels).
+    pub capturing_keybind: Option<KeybindTarget>,
+    /// First visible row index when scrolling the `Keybinds` pane.
+    pub keybind_scroll: usize,
 }
 
 impl OverlayController {
-    /// Total left-sidebar entries including the built-in trailing `Backlot Runtime` entry.
+    /// Total left-sidebar entries including the built-in `Keybinds` and `Backlot Runtime` entries.
     pub fn total_sidebar_entries(snap: &OverlaySnapshot) -> usize {
-        snap.mods.len() + 1
+        snap.mods.len() + 2
+    }
+
+    pub fn is_keybinds_selected(&self, snap: &OverlaySnapshot) -> bool {
+        self.selected_mod == snap.mods.len()
     }
 
     pub fn is_runtime_selected(&self, snap: &OverlaySnapshot) -> bool {
-        self.selected_mod >= snap.mods.len()
+        self.selected_mod > snap.mods.len()
     }
 
     pub fn current_item_count(&self, snap: &OverlaySnapshot) -> usize {
-        if self.is_runtime_selected(snap) {
+        if self.is_keybinds_selected(snap) {
+            snap.keybinds.len() + 1 // +1 trailing "Reset All Keybinds to Defaults" row
+        } else if self.is_runtime_selected(snap) {
             4 // 0: Toggle Gameplay HUD, 1: Hot-Reload Mods, 2: Dump Live Natives, 3: Save Settings
         } else {
             snap.mods
@@ -228,8 +462,72 @@ impl OverlayController {
         let items = self.current_item_count(snap);
         if items == 0 {
             self.selected_item = 0;
-        } else if self.selected_item >= items {
-            self.selected_item = items - 1;
+            self.keybind_scroll = 0;
+        } else {
+            if self.selected_item >= items {
+                self.selected_item = items - 1;
+            }
+            if self.is_keybinds_selected(snap) {
+                if self.selected_item < self.keybind_scroll {
+                    self.keybind_scroll = self.selected_item;
+                } else if self.selected_item >= self.keybind_scroll + KEYBINDS_VISIBLE_ROWS {
+                    self.keybind_scroll = self.selected_item + 1 - KEYBINDS_VISIBLE_ROWS;
+                }
+                let max_scroll = items.saturating_sub(KEYBINDS_VISIBLE_ROWS);
+                if self.keybind_scroll > max_scroll {
+                    self.keybind_scroll = max_scroll;
+                }
+            } else {
+                self.keybind_scroll = 0;
+            }
+        }
+    }
+
+    /// Handle a raw Windows Virtual-Key press while [`Self::capturing_keybind`] is active.
+    pub fn handle_captured_vk(&mut self, vk: u16) -> Option<OverlayCommand> {
+        let target = self.capturing_keybind.as_ref()?.clone();
+        if vk == 0x1B {
+            // Escape cancels capture cleanly without closing the Mod Manager.
+            self.capturing_keybind = None;
+            return None;
+        }
+        match target {
+            KeybindTarget::Overlay(slot) => {
+                self.capturing_keybind = None;
+                Some(OverlayCommand::RebindOverlayKey { slot, vk })
+            }
+            KeybindTarget::PluginHotkey {
+                action_id_hash,
+                label,
+            } => {
+                self.capturing_keybind = None;
+                Some(OverlayCommand::RebindPluginHotkey {
+                    action_id_hash,
+                    label,
+                    vk,
+                })
+            }
+            KeybindTarget::Prompt {
+                prompt_id_hash,
+                label,
+            } => {
+                if vk == 0x08 || vk == 0x2E {
+                    // Backspace / Delete resets prompt key to Auto.
+                    self.capturing_keybind = None;
+                    return Some(OverlayCommand::RebindPromptKey {
+                        prompt_id_hash,
+                        label,
+                        key_hint: "Auto".into(),
+                    });
+                }
+                let hint = vk_to_prompt_hint(vk)?;
+                self.capturing_keybind = None;
+                Some(OverlayCommand::RebindPromptKey {
+                    prompt_id_hash,
+                    label,
+                    key_hint: hint.into(),
+                })
+            }
         }
     }
 
@@ -268,8 +566,10 @@ impl OverlayController {
             return ManagerHit::Inside;
         }
 
-        // Right pane interactive settings / actions
-        let list_y = if self.is_runtime_selected(snap) {
+        // Right pane interactive settings / keybinds / actions
+        let list_y = if self.is_keybinds_selected(snap) {
+            KEYBINDS_LIST_Y
+        } else if self.is_runtime_selected(snap) {
             RUNTIME_ACTIONS_Y
         } else {
             MOD_SETTINGS_Y
@@ -277,9 +577,14 @@ impl OverlayController {
         if (RIGHT_X..RIGHT_X + RIGHT_W).contains(&mx)
             && (list_y..MANAGER_H - FOOTER_H - 8).contains(&my)
         {
-            let idx = (my - list_y) / SETTING_ROW_H;
+            let rel_idx = (my - list_y) / SETTING_ROW_H;
+            let idx = if self.is_keybinds_selected(snap) {
+                self.keybind_scroll + rel_idx
+            } else {
+                rel_idx
+            };
             if idx < self.current_item_count(snap) {
-                if !self.is_runtime_selected(snap) {
+                if !self.is_runtime_selected(snap) && !self.is_keybinds_selected(snap) {
                     if let Some(item) = snap
                         .mods
                         .get(self.selected_mod)
@@ -320,18 +625,22 @@ impl OverlayController {
                 self.drawer_open = false;
                 self.dragging_slider_item = None;
                 self.optimistic_slider = None;
+                self.capturing_keybind = None;
                 None
             }
             ManagerHit::SidebarEntry(idx) => {
                 self.selected_mod = idx;
                 self.selected_item = 0;
+                self.keybind_scroll = 0;
                 self.dragging_slider_item = None;
                 self.optimistic_slider = None;
+                self.capturing_keybind = None;
                 None
             }
             ManagerHit::SliderTrack { idx, norm_bp } => {
                 self.selected_item = idx;
                 self.dragging_slider_item = Some(idx);
+                self.capturing_keybind = None;
                 self.slider_command_from_norm(snap, idx, norm_bp as f32 / 10_000.0)
             }
             ManagerHit::SettingItem(idx) => {
@@ -341,6 +650,7 @@ impl OverlayController {
             }
             ManagerHit::Inside => {
                 self.dragging_slider_item = None;
+                self.capturing_keybind = None;
                 None
             }
         }
@@ -436,6 +746,7 @@ impl OverlayController {
                 if !self.drawer_open {
                     self.dragging_slider_item = None;
                     self.optimistic_slider = None;
+                    self.capturing_keybind = None;
                 }
                 None
             }
@@ -444,6 +755,10 @@ impl OverlayController {
                 None
             }
             OverlayInput::CloseDrawer => {
+                if self.capturing_keybind.is_some() {
+                    self.capturing_keybind = None;
+                    return None;
+                }
                 self.drawer_open = false;
                 self.dragging_slider_item = None;
                 self.optimistic_slider = None;
@@ -454,7 +769,9 @@ impl OverlayController {
                 let total = Self::total_sidebar_entries(snap).max(1);
                 self.selected_mod = (self.selected_mod + 1) % total;
                 self.selected_item = 0;
+                self.keybind_scroll = 0;
                 self.optimistic_slider = None;
+                self.capturing_keybind = None;
                 None
             }
             OverlayInput::PrevMod if self.drawer_open => {
@@ -465,7 +782,9 @@ impl OverlayController {
                     self.selected_mod - 1
                 };
                 self.selected_item = 0;
+                self.keybind_scroll = 0;
                 self.optimistic_slider = None;
+                self.capturing_keybind = None;
                 None
             }
             OverlayInput::Up if self.drawer_open => {
@@ -476,6 +795,7 @@ impl OverlayController {
                     } else {
                         self.selected_item - 1
                     };
+                    self.clamp_selection(snap);
                 }
                 None
             }
@@ -483,64 +803,102 @@ impl OverlayController {
                 let count = self.current_item_count(snap);
                 if count > 0 {
                     self.selected_item = (self.selected_item + 1) % count;
+                    self.clamp_selection(snap);
                 }
                 None
             }
             OverlayInput::Left | OverlayInput::Right if self.drawer_open => {
-                let delta: f32 = if input == OverlayInput::Right { 1.0 } else { -1.0 };
+                let delta_i = if input == OverlayInput::Right { 1 } else { -1 };
+                let delta: f32 = delta_i as f32;
+                if self.is_keybinds_selected(snap) {
+                    if let Some(kb) = snap.keybinds.get(self.selected_item) {
+                        if let KeybindTarget::Prompt {
+                            prompt_id_hash,
+                            label,
+                        } = &kb.target
+                        {
+                            let next = cycle_prompt_key_hint(&kb.key_label, delta_i);
+                            return Some(OverlayCommand::RebindPromptKey {
+                                prompt_id_hash: *prompt_id_hash,
+                                label: label.clone(),
+                                key_hint: next.into(),
+                            });
+                        }
+                    }
+                    return None;
+                }
                 if self.is_runtime_selected(snap) {
                     if self.selected_item == 0 {
                         self.hud_visible = !self.hud_visible;
                     }
                     return None;
                 }
-                let item = snap
-                    .mods
-                    .get(self.selected_mod)
-                    .and_then(|m| m.items.get(self.selected_item))?;
-                match &item.kind {
-                    OverlayItemKind::Toggle(_) => Some(OverlayCommand::ActivateMenuItem {
-                        item_id_hash: item.id_hash,
-                        label: item.label.clone(),
-                    }),
-                    OverlayItemKind::Slider {
-                        value,
-                        min,
-                        max,
-                        step,
-                    } => {
-                        let cur = self.effective_slider_value(item.id_hash, *value);
-                        let st = if *step > 0.0 {
-                            *step
-                        } else {
-                            (*max - *min) / 20.0
-                        };
-                        let next = (cur + delta * st).clamp(*min, *max);
-                        self.optimistic_slider = Some((item.id_hash, next));
-                        Some(OverlayCommand::AdjustSlider {
+                let m = snap.mods.get(self.selected_mod)?;
+                if let Some(item) = m.items.get(self.selected_item) {
+                    return match &item.kind {
+                        OverlayItemKind::Toggle(_) => Some(OverlayCommand::ActivateMenuItem {
                             item_id_hash: item.id_hash,
                             label: item.label.clone(),
-                            new_value: next,
-                        })
-                    }
-                    OverlayItemKind::Choice { selected, options } if !options.is_empty() => {
-                        let next = if delta > 0.0 {
-                            (*selected + 1) % options.len()
-                        } else if *selected == 0 {
-                            options.len() - 1
-                        } else {
-                            *selected - 1
-                        };
-                        Some(OverlayCommand::SelectChoice {
-                            item_id_hash: item.id_hash,
-                            label: item.label.clone(),
-                            selected: next,
-                        })
-                    }
-                    _ => None,
+                        }),
+                        OverlayItemKind::Slider {
+                            value,
+                            min,
+                            max,
+                            step,
+                        } => {
+                            let cur = self.effective_slider_value(item.id_hash, *value);
+                            let st = if *step > 0.0 {
+                                *step
+                            } else {
+                                (*max - *min) / 20.0
+                            };
+                            let next = (cur + delta * st).clamp(*min, *max);
+                            self.optimistic_slider = Some((item.id_hash, next));
+                            Some(OverlayCommand::AdjustSlider {
+                                item_id_hash: item.id_hash,
+                                label: item.label.clone(),
+                                new_value: next,
+                            })
+                        }
+                        OverlayItemKind::Choice { selected, options } if !options.is_empty() => {
+                            let next = if delta > 0.0 {
+                                (*selected + 1) % options.len()
+                            } else if *selected == 0 {
+                                options.len() - 1
+                            } else {
+                                *selected - 1
+                            };
+                            Some(OverlayCommand::SelectChoice {
+                                item_id_hash: item.id_hash,
+                                label: item.label.clone(),
+                                selected: next,
+                            })
+                        }
+                        _ => None,
+                    };
                 }
+                let prompt_idx = self.selected_item.saturating_sub(m.items.len());
+                m.prompts.get(prompt_idx).map(|p| {
+                    let next = cycle_prompt_key_hint(&p.input_hint, delta_i);
+                    OverlayCommand::RebindPromptKey {
+                        prompt_id_hash: p.id_hash,
+                        label: p.label.clone(),
+                        key_hint: next.into(),
+                    }
+                })
             }
             OverlayInput::Activate if self.drawer_open => {
+                if self.is_keybinds_selected(snap) {
+                    if let Some(kb) = snap.keybinds.get(self.selected_item) {
+                        self.capturing_keybind = Some(kb.target.clone());
+                        return None;
+                    }
+                    if self.selected_item == snap.keybinds.len() {
+                        self.capturing_keybind = None;
+                        return Some(OverlayCommand::ResetKeybinds);
+                    }
+                    return None;
+                }
                 if self.is_runtime_selected(snap) {
                     return match self.selected_item {
                         0 => {
@@ -1154,30 +1512,71 @@ mod win32 {
 
     struct KeyEdgeState {
         prev: [bool; 11],
+        capture_prev: [bool; 256],
     }
 
-    impl KeyEdgeState {
-        const KEYS: [(i32, OverlayInput); 11] = [
-            (VK_F9, OverlayInput::ToggleDrawer),
-            (VK_F10, OverlayInput::ToggleHud),
-            (VK_ESCAPE, OverlayInput::CloseDrawer),
-            (VK_TAB, OverlayInput::NextMod),
-            (VK_UP, OverlayInput::Up),
-            (VK_DOWN, OverlayInput::Down),
-            (VK_LEFT, OverlayInput::Left),
-            (VK_RIGHT, OverlayInput::Right),
-            (VK_RETURN, OverlayInput::Activate),
-            (VK_F5, OverlayInput::HotReload),
-            (0x08, OverlayInput::CloseDrawer),
-        ];
+    /// Candidate Windows Virtual-Keys accepted during live "Press any key..." capture.
+    const CAPTURE_VKS: &[u16] = &[
+        0x1B, // Esc (cancel)
+        0x08, // Backspace (reset prompt -> Auto)
+        0x2E, // Delete (reset prompt -> Auto)
+        0x2D, 0x24, 0x23, 0x21, 0x22, // Insert, Home, End, PgUp, PgDn
+        // F1..F12
+        0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+        // 0..9
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+        // A..Z
+        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D,
+        0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A,
+        // Numpad 0..9
+        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+        // Punctuation / OEM (<, >, `, -, =, [, ], \, ;, ', /)
+        0xBC, 0xBE, 0xC0, 0xBD, 0xBB, 0xDB, 0xDD, 0xDC, 0xBA, 0xDE, 0xBF,
+    ];
 
+    impl KeyEdgeState {
         fn new() -> Self {
-            Self { prev: [false; 11] }
+            Self {
+                prev: [false; 11],
+                capture_prev: [false; 256],
+            }
         }
 
-        fn poll(&mut self) -> Vec<OverlayInput> {
+        fn key_table(overlay_keys: [u16; 3]) -> [(i32, OverlayInput); 11] {
+            let drawer = if overlay_keys[0] != 0 {
+                i32::from(overlay_keys[0])
+            } else {
+                VK_F9
+            };
+            let hud = if overlay_keys[1] != 0 {
+                i32::from(overlay_keys[1])
+            } else {
+                VK_F10
+            };
+            let reload = if overlay_keys[2] != 0 {
+                i32::from(overlay_keys[2])
+            } else {
+                VK_F5
+            };
+            [
+                (drawer, OverlayInput::ToggleDrawer),
+                (hud, OverlayInput::ToggleHud),
+                (VK_ESCAPE, OverlayInput::CloseDrawer),
+                (VK_TAB, OverlayInput::NextMod),
+                (VK_UP, OverlayInput::Up),
+                (VK_DOWN, OverlayInput::Down),
+                (VK_LEFT, OverlayInput::Left),
+                (VK_RIGHT, OverlayInput::Right),
+                (VK_RETURN, OverlayInput::Activate),
+                (reload, OverlayInput::HotReload),
+                (0x08, OverlayInput::CloseDrawer),
+            ]
+        }
+
+        fn poll(&mut self, overlay_keys: [u16; 3]) -> Vec<OverlayInput> {
+            let table = Self::key_table(overlay_keys);
             let mut out = Vec::new();
-            for (i, &(vk, inp)) in Self::KEYS.iter().enumerate() {
+            for (i, &(vk, inp)) in table.iter().enumerate() {
                 let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
                 if down && !self.prev[i] {
                     out.push(inp);
@@ -1187,11 +1586,33 @@ mod win32 {
             out
         }
 
-        /// Lightweight idle poll: only checks `F9`, `F10`, and `F5` when the Mod Manager is closed.
-        fn poll_idle_hotkeys(&mut self) -> Vec<OverlayInput> {
+        /// Snapshot currently held capture keys so Enter/Click doesn't immediately re-trigger.
+        fn prime_capture(&mut self) {
+            for &vk in CAPTURE_VKS {
+                let down = (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0;
+                self.capture_prev[vk as usize] = down;
+            }
+        }
+
+        /// Poll rising edge of any candidate key while in live keybind capture mode.
+        fn poll_capture_vk(&mut self) -> Option<u16> {
+            let mut captured = None;
+            for &vk in CAPTURE_VKS {
+                let down = (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0;
+                if down && !self.capture_prev[vk as usize] && captured.is_none() {
+                    captured = Some(vk);
+                }
+                self.capture_prev[vk as usize] = down;
+            }
+            captured
+        }
+
+        /// Lightweight idle poll: only checks bound Drawer, HUD, and Hot-Reload keys when closed.
+        fn poll_idle_hotkeys(&mut self, overlay_keys: [u16; 3]) -> Vec<OverlayInput> {
+            let table = Self::key_table(overlay_keys);
             let mut out = Vec::new();
             for &i in &[0usize, 1, 9] {
-                let (vk, inp) = Self::KEYS[i];
+                let (vk, inp) = table[i];
                 let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
                 if down && !self.prev[i] {
                     out.push(inp);
@@ -1371,7 +1792,15 @@ mod win32 {
                             last_game_hwnd,
                         );
                     }
-                    let idle_events = keys.poll_idle_hotkeys();
+                    let idle_keys = shared
+                        .try_lock()
+                        .map(|g| g.snapshot.overlay_keys)
+                        .unwrap_or([
+                            super::DEFAULT_VK_DRAWER,
+                            super::DEFAULT_VK_HUD,
+                            super::DEFAULT_VK_RELOAD,
+                        ]);
+                    let idle_events = keys.poll_idle_hotkeys(idle_keys);
                     let mut triggered_cmd = None;
                     for ev in idle_events {
                         match ev {
@@ -1447,15 +1876,30 @@ mod win32 {
                 }
 
                 let mut cmds = Vec::new();
-                let key_events = if ctrl.drawer_open {
-                    keys.poll()
+                let was_capturing = ctrl.capturing_keybind.is_some();
+                if was_capturing {
+                    if let Some(vk) = keys.poll_capture_vk() {
+                        dirty = true;
+                        if let Some(cmd) = ctrl.handle_captured_vk(vk) {
+                            cmds.push(cmd);
+                        }
+                        // Resync normal navigation key edge state after leaving capture mode.
+                        let _ = keys.poll(snap.overlay_keys);
+                    }
                 } else {
-                    keys.poll_idle_hotkeys()
-                };
-                for ev in key_events {
-                    dirty = true;
-                    if let Some(cmd) = ctrl.handle_input(ev, &snap) {
-                        cmds.push(cmd);
+                    let key_events = if ctrl.drawer_open {
+                        keys.poll(snap.overlay_keys)
+                    } else {
+                        keys.poll_idle_hotkeys(snap.overlay_keys)
+                    };
+                    for ev in key_events {
+                        dirty = true;
+                        if let Some(cmd) = ctrl.handle_input(ev, &snap) {
+                            cmds.push(cmd);
+                        }
+                    }
+                    if ctrl.capturing_keybind.is_some() {
+                        keys.prime_capture();
                     }
                 }
 
@@ -1568,8 +2012,12 @@ mod win32 {
                         let lbtn = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
                         if lbtn && !prev_lbtn {
                             dirty = true;
+                            let prev_cap = ctrl.capturing_keybind.is_some();
                             if let Some(cmd) = ctrl.handle_mouse_down(&snap, pt.x, pt.y) {
                                 cmds.push(cmd);
+                            }
+                            if !prev_cap && ctrl.capturing_keybind.is_some() {
+                                keys.prime_capture();
                             }
                         } else {
                             let (vis_changed, cmd) =
@@ -1637,6 +2085,22 @@ mod win32 {
                     .iter()
                     .map(|m| (m.value_norm.clamp(0.0, 1.0) * 100.0).round() as usize)
                     .fold(snap.hud_meters.len(), |acc, v| acc.wrapping_mul(131).wrapping_add(v));
+                let kb_sig = snap
+                    .keybinds
+                    .iter()
+                    .fold(snap.keybinds.len(), |acc, k| {
+                        let kh = k
+                            .key_label
+                            .bytes()
+                            .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+                        acc.wrapping_mul(131).wrapping_add(kh)
+                    })
+                    .wrapping_add(
+                        usize::from(snap.overlay_keys[0])
+                            .wrapping_mul(17)
+                            .wrapping_add(usize::from(snap.overlay_keys[1]).wrapping_mul(29))
+                            .wrapping_add(usize::from(snap.overlay_keys[2]).wrapping_mul(43)),
+                    );
                 let mods_sig = snap
                     .mods
                     .iter()
@@ -1644,7 +2108,8 @@ mod win32 {
                     .sum::<usize>()
                     .wrapping_mul(31)
                     .wrapping_add(meters_sig)
-                    .wrapping_add(snap.prompts.len().wrapping_mul(17));
+                    .wrapping_add(snap.prompts.len().wrapping_mul(17))
+                    .wrapping_add(kb_sig);
                 if tick_bucket != last_render_tick_bucket
                     || toast != last_rendered_toast
                     || mods_sig != last_rendered_mods_sig
@@ -1998,6 +2463,8 @@ mod win32 {
                     (226, 72, 72)
                 };
                 (m.title.as_str(), m.subtitle.as_str(), dot)
+            } else if idx == snap.mods.len() {
+                ("Keybinds", "Overlay, Prompts & Hotkeys", (126, 178, 228))
             } else {
                 let dot = if snap.selftest_passed {
                     (204, 166, 98)
@@ -2037,7 +2504,18 @@ mod win32 {
         }
 
         // Right detail & settings pane
-        if ctrl.is_runtime_selected(snap) {
+        if ctrl.is_keybinds_selected(snap) {
+            render_keybinds_pane(
+                surf,
+                scratch,
+                font_title,
+                font_section,
+                font_body,
+                font_small,
+                snap,
+                ctrl,
+            );
+        } else if ctrl.is_runtime_selected(snap) {
             render_runtime_pane(
                 surf,
                 scratch,
@@ -2066,10 +2544,30 @@ mod win32 {
         surf.fill_rect(1, foot_y, w - 2, FOOTER_H - 1, 14, 13, 13, 255);
         surf.fill_rect(1, foot_y, w - 2, 1, 76, 68, 62, 255);
         let mut rx = w.saturating_sub(12);
-        rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Back", "ESC");
-        rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "HUD", "F10");
-        rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Reload", "F5");
-        let _ = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Select", "ENTER");
+        if ctrl.capturing_keybind.is_some() {
+            rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Cancel", "ESC");
+            rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Auto", "DEL");
+            surf.draw_text(
+                scratch,
+                font_small,
+                "Press any key to bind...",
+                14,
+                foot_y + 7,
+                rx.saturating_sub(24),
+                16,
+                244,
+                194,
+                98,
+                false,
+            );
+        } else {
+            let hud_key = super::vk_display_name(snap.overlay_keys[1]).to_ascii_uppercase();
+            let reload_key = super::vk_display_name(snap.overlay_keys[2]).to_ascii_uppercase();
+            rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Back", "ESC");
+            rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "HUD", &hud_key);
+            rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Reload", &reload_key);
+            let _ = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Select", "ENTER");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2451,9 +2949,17 @@ mod win32 {
             false,
         );
 
-        let rows: [(&str, String, (u8, u8, u8)); 4] = [
+        let hud_label = format!(
+            "Show Gameplay Corner HUD ({})",
+            super::vk_display_name(snap.overlay_keys[1])
+        );
+        let reload_label = format!(
+            "Hot-Reload All Packs & Plugins ({})",
+            super::vk_display_name(snap.overlay_keys[2])
+        );
+        let rows: [(String, String, (u8, u8, u8)); 4] = [
             (
-                "Show Gameplay Corner HUD (F10)",
+                hud_label,
                 if ctrl.hud_visible { "ON".into() } else { "OFF".into() },
                 if ctrl.hud_visible {
                     (110, 224, 156)
@@ -2462,17 +2968,17 @@ mod win32 {
                 },
             ),
             (
-                "Hot-Reload All Packs & Plugins (F5)",
+                reload_label,
                 "Run".into(),
                 (244, 238, 228),
             ),
             (
-                "Dump Live RAGE Native Table",
+                "Dump Live RAGE Native Table".into(),
                 "Run".into(),
                 (244, 238, 228),
             ),
             (
-                "Save Mod Settings to Disk",
+                "Save Mod Settings & Keybinds".into(),
                 "Save".into(),
                 (224, 184, 112),
             ),
@@ -2556,6 +3062,173 @@ mod win32 {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_keybinds_pane(
+        surf: &mut DibSurface,
+        scratch: &mut DibSurface,
+        font_title: Hfont,
+        font_section: Hfont,
+        font_body: Hfont,
+        font_small: Hfont,
+        snap: &OverlaySnapshot,
+        ctrl: &OverlayController,
+    ) {
+        let rx = RIGHT_X;
+        let rw = RIGHT_W;
+        let top = HEADER_H + 14;
+
+        surf.fill_rect(rx, top, rw, 60, 26, 24, 24, 255);
+        surf.stroke_rect(rx, top, rw, 60, 62, 56, 52, 255);
+        surf.draw_text(
+            scratch,
+            font_title,
+            "Keybinds",
+            rx + 14,
+            top + 8,
+            240,
+            24,
+            246,
+            240,
+            230,
+            false,
+        );
+        surf.draw_text(
+            scratch,
+            font_small,
+            "Click or Enter to capture a new key  •  Left/Right cycles prompt keys  •  Saved to keybinds.json",
+            rx + 14,
+            top + 36,
+            rw - 28,
+            16,
+            188,
+            180,
+            170,
+            false,
+        );
+
+        let total_rows = snap.keybinds.len() + 1;
+        let header_txt = if total_rows > super::KEYBINDS_VISIBLE_ROWS {
+            format!(
+                "ACTIVE BINDINGS ({}-{} OF {})",
+                ctrl.keybind_scroll + 1,
+                (ctrl.keybind_scroll + super::KEYBINDS_VISIBLE_ROWS).min(total_rows),
+                total_rows
+            )
+        } else {
+            format!("ACTIVE BINDINGS ({})", snap.keybinds.len())
+        };
+        surf.draw_text(
+            scratch,
+            font_section,
+            &header_txt,
+            rx,
+            super::KEYBINDS_LIST_Y - 22,
+            280,
+            18,
+            196,
+            162,
+            104,
+            false,
+        );
+
+        let mut cy = super::KEYBINDS_LIST_Y;
+        let start = ctrl.keybind_scroll;
+        let end = (start + super::KEYBINDS_VISIBLE_ROWS).min(total_rows);
+        for row_idx in start..end {
+            let selected = row_idx == ctrl.selected_item;
+            let hovered = ctrl.hovered_item == Some(row_idx);
+            if selected {
+                surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 42, 34, 34, 255);
+                surf.fill_rect(rx, cy, 3, SETTING_ROW_H - 4, 204, 38, 38, 255);
+            } else if hovered {
+                surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 30, 28, 27, 255);
+            }
+
+            if let Some(kb) = snap.keybinds.get(row_idx) {
+                let is_capturing = ctrl.capturing_keybind.as_ref() == Some(&kb.target);
+                surf.draw_text(
+                    scratch,
+                    font_body,
+                    &kb.label,
+                    rx + 14,
+                    cy + 2,
+                    rw.saturating_sub(148),
+                    19,
+                    242,
+                    236,
+                    226,
+                    false,
+                );
+                surf.draw_text(
+                    scratch,
+                    font_small,
+                    &kb.category,
+                    rx + 14,
+                    cy + 20,
+                    rw.saturating_sub(148),
+                    14,
+                    152,
+                    144,
+                    136,
+                    false,
+                );
+
+                let pill_w = if is_capturing { 112 } else { 88 };
+                let pill_x = rx + rw - pill_w - 12;
+                let (bg, border, txt_rgb, pill_txt) = if is_capturing {
+                    ((168, 36, 36), (236, 186, 98), (255, 248, 232), "PRESS KEY...")
+                } else {
+                    ((48, 42, 40), (118, 92, 72), (244, 224, 178), kb.key_label.as_str())
+                };
+                surf.fill_rect(pill_x, cy + 7, pill_w, 22, bg.0, bg.1, bg.2, 255);
+                surf.stroke_rect(pill_x, cy + 7, pill_w, 22, border.0, border.1, border.2, 255);
+                surf.draw_text(
+                    scratch,
+                    font_small,
+                    pill_txt,
+                    pill_x + 2,
+                    cy + 8,
+                    pill_w - 4,
+                    20,
+                    txt_rgb.0,
+                    txt_rgb.1,
+                    txt_rgb.2,
+                    true,
+                );
+            } else {
+                surf.draw_text(
+                    scratch,
+                    font_body,
+                    "Reset All Keybinds to Defaults",
+                    rx + 14,
+                    cy + 7,
+                    rw - 110,
+                    22,
+                    228,
+                    174,
+                    112,
+                    false,
+                );
+                surf.fill_rect(rx + rw - 82, cy + 7, 70, 22, 54, 40, 38, 255);
+                surf.stroke_rect(rx + rw - 82, cy + 7, 70, 22, 168, 84, 72, 255);
+                surf.draw_text(
+                    scratch,
+                    font_small,
+                    "Reset",
+                    rx + rw - 80,
+                    cy + 8,
+                    66,
+                    20,
+                    244,
+                    230,
+                    216,
+                    true,
+                );
+            }
+            cy += SETTING_ROW_H;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2622,6 +3295,24 @@ mod tests {
                 label: "Greet & Check In".into(),
             }],
             profiler: Vec::new(),
+            keybinds: vec![
+                OverlayKeybindView {
+                    target: KeybindTarget::Overlay(OverlayHotkeySlot::Drawer),
+                    label: "Open Mod Manager".into(),
+                    category: "Backlot Overlay".into(),
+                    key_label: "F9".into(),
+                },
+                OverlayKeybindView {
+                    target: KeybindTarget::Prompt {
+                        prompt_id_hash: 500,
+                        label: "Greet & Check In".into(),
+                    },
+                    label: "Greet & Check In".into(),
+                    category: "NPC Focus Prompt".into(),
+                    key_label: "E".into(),
+                },
+            ],
+            overlay_keys: [DEFAULT_VK_DRAWER, DEFAULT_VK_HUD, DEFAULT_VK_RELOAD],
         }
     }
 
@@ -2676,9 +3367,40 @@ mod tests {
             })
         );
 
-        // Click sidebar entry 1 ("Backlot Runtime") and toggle Gameplay HUD (row 0)
+        // Click sidebar entry 1 ("Keybinds"), capture a new drawer key, and cycle prompt key
         let side1_y = (SIDEBAR_LIST_Y + SIDEBAR_ROW_H + 12) as i32;
         assert!(ctrl.handle_mouse_down(&snap, 50, side1_y).is_none());
+        assert!(ctrl.is_keybinds_selected(&snap));
+        let kb_row0_y = (KEYBINDS_LIST_Y + 12) as i32;
+        assert!(ctrl
+            .handle_mouse_down(&snap, (RIGHT_X + 20) as i32, kb_row0_y)
+            .is_none());
+        assert_eq!(
+            ctrl.capturing_keybind,
+            Some(KeybindTarget::Overlay(OverlayHotkeySlot::Drawer))
+        );
+        assert_eq!(
+            ctrl.handle_captured_vk(0x77), // F8
+            Some(OverlayCommand::RebindOverlayKey {
+                slot: OverlayHotkeySlot::Drawer,
+                vk: 0x77,
+            })
+        );
+        assert!(ctrl.capturing_keybind.is_none());
+        // Select prompt keybind row 1 and press Right -> cycles E -> J
+        ctrl.handle_input(OverlayInput::Down, &snap);
+        assert_eq!(
+            ctrl.handle_input(OverlayInput::Right, &snap),
+            Some(OverlayCommand::RebindPromptKey {
+                prompt_id_hash: 500,
+                label: "Greet & Check In".into(),
+                key_hint: "J".into(),
+            })
+        );
+
+        // Click sidebar entry 2 ("Backlot Runtime") and toggle Gameplay HUD (row 0)
+        let side2_y = (SIDEBAR_LIST_Y + 2 * SIDEBAR_ROW_H + 12) as i32;
+        assert!(ctrl.handle_mouse_down(&snap, 50, side2_y).is_none());
         assert!(ctrl.is_runtime_selected(&snap));
         let rt_row0_y = (RUNTIME_ACTIONS_Y + 12) as i32;
         assert!(ctrl

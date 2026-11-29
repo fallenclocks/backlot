@@ -554,6 +554,14 @@ pub fn probe_native_registration_table_candidates(
 /// Read-only live world telemetry snapshot populated on the host RAGE script fiber via
 /// [`LiveNativeInvoker`] (game-agnostic across RAGE 8 & RAGE 9).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TrackedActorProbe {
+    pub handle: u32,
+    pub model_hash: u32,
+    pub health_norm: f32,
+    pub coords: [f32; 3],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveWorldProbeSnapshot {
     pub is_pause_menu_active: bool,
     pub player_ped_handle: u32,
@@ -564,6 +572,8 @@ pub struct LiveWorldProbeSnapshot {
     pub focused_model_hash: u32,
     pub focused_health_norm: f32,
     pub focused_coords: [f32; 3],
+    #[serde(default)]
+    pub tracked_actors: Vec<TrackedActorProbe>,
     pub time_of_day_sec: u32,
     pub player_cash_cents: i64,
     pub world_reputation: i32,
