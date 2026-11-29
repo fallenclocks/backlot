@@ -90,17 +90,6 @@ pub unsafe extern "system" fn DllMain(
 unsafe extern "system" fn backlot_bootstrap_thread(_param: *mut c_void) -> u32 {
     let _ = std::panic::catch_unwind(|| {
         let controller = &crate::LIFECYCLE;
-        if !crate::is_single_player_safe_to_hook() {
-            return;
-        }
-        if controller.request_attach() != crate::AsiLifecycleState::Starting {
-            return;
-        }
-        if !controller.mark_running() {
-            controller.mark_stopped();
-            return;
-        }
-
         let exe_path = std::env::current_exe().ok();
         let game_root = exe_path
             .as_deref()
@@ -116,6 +105,28 @@ unsafe extern "system" fn backlot_bootstrap_thread(_param: *mut c_void) -> u32 {
 
         let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
         let _ = paths.ensure_dirs();
+
+        if !crate::is_single_player_safe_to_hook() {
+            if let Ok(log) = crate::StructuredFileLogger::new(
+                &paths.logs_dir,
+                crate::DEFAULT_MAX_LOG_BYTES,
+            ) {
+                let _ = log.log(
+                    "WARN",
+                    "bootstrap",
+                    "single-player gate blocked Backlot.asi bootstrap",
+                );
+            }
+            return;
+        }
+        if controller.request_attach() != crate::AsiLifecycleState::Starting {
+            return;
+        }
+        if !controller.mark_running() {
+            controller.mark_stopped();
+            return;
+        }
+
         let _ = crate::diagnostics::win32::install_veh_crash_handler(paths.logs_dir);
 
         let mut session = crate::LiveBootstrapSession::start(

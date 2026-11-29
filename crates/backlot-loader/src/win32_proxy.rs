@@ -353,6 +353,305 @@ pub unsafe extern "system" fn VerQueryValueW(
     f(p_block, lp_sub_block, lplp_buffer, pu_len)
 }
 
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoExA` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoExA(
+    dw_flags: u32,
+    lpwstr_filename: *const u8,
+    dw_handle: u32,
+    dw_len: u32,
+    lp_data: *mut c_void,
+) -> i32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"GetFileVersionInfoExA\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(u32, *const u8, u32, u32, *mut c_void) -> i32 =
+        core::mem::transmute(p);
+    f(dw_flags, lpwstr_filename, dw_handle, dw_len, lp_data)
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoExW` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoExW(
+    dw_flags: u32,
+    lpwstr_filename: *const u16,
+    dw_handle: u32,
+    dw_len: u32,
+    lp_data: *mut c_void,
+) -> i32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"GetFileVersionInfoExW\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(u32, *const u16, u32, u32, *mut c_void) -> i32 =
+        core::mem::transmute(p);
+    f(dw_flags, lpwstr_filename, dw_handle, dw_len, lp_data)
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoSizeExA` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoSizeExA(
+    dw_flags: u32,
+    lpwstr_filename: *const u8,
+    lpdw_handle: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(
+        &REAL_VERSION_DLL,
+        "version.dll",
+        b"GetFileVersionInfoSizeExA\0",
+    );
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(u32, *const u8, *mut u32) -> u32 = core::mem::transmute(p);
+    f(dw_flags, lpwstr_filename, lpdw_handle)
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoSizeExW` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoSizeExW(
+    dw_flags: u32,
+    lpwstr_filename: *const u16,
+    lpdw_handle: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(
+        &REAL_VERSION_DLL,
+        "version.dll",
+        b"GetFileVersionInfoSizeExW\0",
+    );
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(u32, *const u16, *mut u32) -> u32 = core::mem::transmute(p);
+    f(dw_flags, lpwstr_filename, lpdw_handle)
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoByHandle` handle and pointer contract.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoByHandle(
+    dw_flags: u32,
+    h_file: *mut c_void,
+    lplp_data: *mut *mut c_void,
+    pdw_len: *mut u32,
+) -> i32 {
+    let p = resolve_system_proc(
+        &REAL_VERSION_DLL,
+        "version.dll",
+        b"GetFileVersionInfoByHandle\0",
+    );
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(u32, *mut c_void, *mut *mut c_void, *mut u32) -> i32 =
+        core::mem::transmute(p);
+    f(dw_flags, h_file, lplp_data, pdw_len)
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `VerFindFileA` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "system" fn VerFindFileA(
+    u_flags: u32,
+    sz_file_name: *const u8,
+    sz_win_dir: *const u8,
+    sz_app_dir: *const u8,
+    sz_cur_dir: *mut u8,
+    pu_cur_dir_len: *mut u32,
+    sz_dest_dir: *mut u8,
+    pu_dest_dir_len: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerFindFileA\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(
+        u32,
+        *const u8,
+        *const u8,
+        *const u8,
+        *mut u8,
+        *mut u32,
+        *mut u8,
+        *mut u32,
+    ) -> u32 = core::mem::transmute(p);
+    f(
+        u_flags,
+        sz_file_name,
+        sz_win_dir,
+        sz_app_dir,
+        sz_cur_dir,
+        pu_cur_dir_len,
+        sz_dest_dir,
+        pu_dest_dir_len,
+    )
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `VerFindFileW` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "system" fn VerFindFileW(
+    u_flags: u32,
+    sz_file_name: *const u16,
+    sz_win_dir: *const u16,
+    sz_app_dir: *const u16,
+    sz_cur_dir: *mut u16,
+    pu_cur_dir_len: *mut u32,
+    sz_dest_dir: *mut u16,
+    pu_dest_dir_len: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerFindFileW\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        *const u16,
+        *mut u16,
+        *mut u32,
+        *mut u16,
+        *mut u32,
+    ) -> u32 = core::mem::transmute(p);
+    f(
+        u_flags,
+        sz_file_name,
+        sz_win_dir,
+        sz_app_dir,
+        sz_cur_dir,
+        pu_cur_dir_len,
+        sz_dest_dir,
+        pu_dest_dir_len,
+    )
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `VerInstallFileA` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "system" fn VerInstallFileA(
+    u_flags: u32,
+    sz_src_file_name: *const u8,
+    sz_dest_file_name: *const u8,
+    sz_src_dir: *const u8,
+    sz_dest_dir: *const u8,
+    sz_cur_dir: *const u8,
+    sz_tmp_file: *mut u8,
+    pu_tmp_file_len: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerInstallFileA\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(
+        u32,
+        *const u8,
+        *const u8,
+        *const u8,
+        *const u8,
+        *const u8,
+        *mut u8,
+        *mut u32,
+    ) -> u32 = core::mem::transmute(p);
+    f(
+        u_flags,
+        sz_src_file_name,
+        sz_dest_file_name,
+        sz_src_dir,
+        sz_dest_dir,
+        sz_cur_dir,
+        sz_tmp_file,
+        pu_tmp_file_len,
+    )
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `VerInstallFileW` pointer and buffer contract.
+#[no_mangle]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "system" fn VerInstallFileW(
+    u_flags: u32,
+    sz_src_file_name: *const u16,
+    sz_dest_file_name: *const u16,
+    sz_src_dir: *const u16,
+    sz_dest_dir: *const u16,
+    sz_cur_dir: *const u16,
+    sz_tmp_file: *mut u16,
+    pu_tmp_file_len: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerInstallFileW\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        *const u16,
+        *const u16,
+        *const u16,
+        *mut u16,
+        *mut u32,
+    ) -> u32 = core::mem::transmute(p);
+    f(
+        u_flags,
+        sz_src_file_name,
+        sz_dest_file_name,
+        sz_src_dir,
+        sz_dest_dir,
+        sz_cur_dir,
+        sz_tmp_file,
+        pu_tmp_file_len,
+    )
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `VerLanguageNameA` buffer contract.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn VerLanguageNameA(
+    w_lang: u32,
+    sz_lang: *mut u8,
+    cch_lang: u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerLanguageNameA\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(u32, *mut u8, u32) -> u32 = core::mem::transmute(p);
+    f(w_lang, sz_lang, cch_lang)
+}
+
+/// # Safety
+/// Caller must uphold the Win32 `VerLanguageNameW` buffer contract.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn VerLanguageNameW(
+    w_lang: u32,
+    sz_lang: *mut u16,
+    cch_lang: u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerLanguageNameW\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(u32, *mut u16, u32) -> u32 = core::mem::transmute(p);
+    f(w_lang, sz_lang, cch_lang)
+}
+
 // --- Lazy-forwarded System32\dinput8.dll export ---
 
 /// # Safety

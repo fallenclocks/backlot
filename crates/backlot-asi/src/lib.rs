@@ -130,12 +130,41 @@ pub fn is_single_player_safe_to_hook() -> bool {
 fn is_online_or_anticheat_active() -> bool {
     #[cfg(target_os = "windows")]
     {
-        // Conservative default until official PC single-player detector is wired.
-        true
+        win32_sp_gate::is_online_or_anticheat_active()
     }
     #[cfg(not(target_os = "windows"))]
     {
         false
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_sp_gate {
+    #![allow(unsafe_code)]
+    use core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+    }
+
+    pub fn is_online_or_anticheat_active() -> bool {
+        // SAFETY: Null-terminated static ASCII module names passed to `GetModuleHandleA`.
+        let anticheat_loaded = unsafe {
+            !GetModuleHandleA(c"BEClient_x64.dll".as_ptr().cast::<u8>()).is_null()
+                || !GetModuleHandleA(c"BEService_x64.dll".as_ptr().cast::<u8>()).is_null()
+                || !GetModuleHandleA(c"EasyAntiCheat_x64.dll".as_ptr().cast::<u8>()).is_null()
+                || !GetModuleHandleA(c"EasyAntiCheat_EOS_x64.dll".as_ptr().cast::<u8>()).is_null()
+        };
+        if anticheat_loaded {
+            return true;
+        }
+        std::env::args().any(|arg| {
+            matches!(
+                arg.to_ascii_lowercase().as_str(),
+                "-online" | "--online" | "-multiplayer" | "--multiplayer"
+            )
+        })
     }
 }
 
