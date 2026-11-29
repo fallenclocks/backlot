@@ -18,6 +18,14 @@ constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
     return h;
 }
 
+inline float event_delta_sec(const GtaHookEvent& ev) noexcept {
+    return static_cast<float>(static_cast<double>(ev.param_hash) * 1e-6);
+}
+
+inline float event_delta_ms(const GtaHookEvent& ev) noexcept {
+    return static_cast<float>(static_cast<double>(ev.param_hash) * 1e-3);
+}
+
 class HostApi {
 public:
     explicit HostApi(const GtaHostApiVTable* vtable) noexcept : vt_(vtable) {}

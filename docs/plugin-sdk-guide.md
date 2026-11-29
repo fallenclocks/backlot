@@ -6,7 +6,7 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 ## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
 
-The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.6** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 6`; `ABI_MAJOR = 0`, `ABI_MINOR = 6`).
+The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.7** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 7`; `ABI_MAJOR = 0`, `ABI_MINOR = 7`), maintaining full backward compatibility with compiled `v0.1`–`v0.6` native plugins.
 
 Ergonomic language wrappers are provided out of the box:
 - **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
@@ -84,9 +84,9 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 ---
 
-## 2. Priority Hook Chains, Panic Isolation & Deferred Actions
+## 2. Priority Hook Chains, Tiered Tick Rates, Panic Isolation & Deferred Actions
 
-`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across **15 hook kinds** (`GtaHookKind` / `HookKind`, `0..=14`) and collects per-plugin execution latency (`PluginProfileStats` exposed via `profiler_snapshot()`, Studio IPC `GetProfilerStats`, and `backlot-cli profile`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
+`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across **17 hook kinds** (`GtaHookKind` / `HookKind`, `0..=16`) and collects both per-plugin aggregate latency (`PluginProfileStats`) and per-hook-tier latency (`HookProfileStats`, surfaced in `backlot-cli profile` as `<plugin>::on_tick_sim` and `<plugin>::on_frame`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
 
 | Enum Value | C Constant | Rust Variant | Lua Callback |
 | :--- | :--- | :--- | :--- |
@@ -105,6 +105,16 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 | `12` | `GTA_HOOK_ON_HANDOFF` | `HookKind::OnHandoff` | `on_handoff(ev)` |
 | `13` | `GTA_HOOK_ON_GAME_TIMER` | `HookKind::OnGameTimer` | `on_game_timer(ev)` |
 | `14` | `GTA_HOOK_ON_HOTKEY` | `HookKind::OnHotkey` | `on_hotkey(ev)` |
+| `15` | `GTA_HOOK_ON_TICK_SIM` | `HookKind::OnTickSim` | `on_tick_sim(ev)` *(20 Hz fixed-step, `10,000` Lua instr cap)* |
+| `16` | `GTA_HOOK_ON_FRAME` | `HookKind::OnFrame` | `on_frame(ev)` *(opt-in via `capabilities = ["on_frame"]`, `3,000` Lua instr cap; native always allowed)* |
+
+### 3-Tier Periodic Tick Model & Performance Guardrails
+
+- **Tier 1 (`OnTick1Hz = 3`, `1 Hz`):** Survival/needs decay, economy, rumors, and slow ambient logic (`50,000` Lua instruction budget). The off-thread `backlot-cast` ambient NPC sim remains at `1 Hz`.
+- **Tier 2 (`OnTickSim = 15`, `20 Hz` default, configurable `10–30 Hz` via `RuntimeHost::set_sim_tick_hz`):** Fixed-timestep gameplay loop for combat parries, spell charging, telekinesis, dodge windows, and active companion micro-AI (`10,000` Lua instruction budget). Uses a hitch-clamped accumulator (`delta.min(0.1s)`) firing **at most 1 dispatch per frame** to prevent spiral-of-death catch-up bursts.
+- **Tier 3 (`OnFrame = 16`, `60+ Hz`):** Per-frame hook always available to native C++/Rust/C# plugins and opt-in for Lua plugins declaring `capabilities = ["on_frame"]` in `plugin.toml` (`3,000` Lua instruction budget).
+- **Zero-Cost Idle Skipping & Hot-Path Query Refresh:** Lua plugins only register hook callbacks they actually define, and `HookDispatcher::has_active_listeners(kind)` skips `HookQueryState` construction and dispatch completely when no active listeners exist. On `OnTickSim` and `OnFrame`, `RuntimeHost` shares an `Arc<HookQueryState>` across plugins and updates hot fields (`world_tick`, `delta_sec`, `player_handle`, `lock_on_target`, `wanted_level`, `police_bolo`, and live `actors`) in place without cloning cold scene catalogs, entity tags, or layer traces.
+- **Framerate-Independent Timing:** Periodic tick events pack quantized elapsed microseconds into `HookEvent::param_hash` (`ev.delta_sec()` / `gta_hook_event_delta_sec(&ev)` / `backlot::event_delta_sec(ev)` / `ev.DeltaSec` in native code; `ev.delta_sec`, `ev.delta_ms`, and `host.get_delta_sec()` in Lua).
 
 ### `PassThrough` vs. `Handled`
 
@@ -148,7 +158,7 @@ Native plugins invoke these functions during `plugin_init` or inside hook callba
 
 Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a Pause Menu tab, items (`toggle`, `slider`, `choice`, `action`, `read_only`), and `[[hotkeys]]` with zero code. `HotkeyRegistry` arbitrates collisions deterministically, and user changes persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
 
-### Lua 5.4 Host API Reference (45 `host.*` Functions)
+### Lua 5.4 Host API Reference (46 `host.*` Functions)
 
 - **Core / Config / Events / Cosave:**
   - `host.intern(s)`, `host.get_config(key)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB)*
@@ -170,7 +180,7 @@ Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a P
 - **World / Actors / Vehicles / Meters:**
   - `host.query_actor(actor_handle)`, `host.get_custom_meter(actor_handle, key_str)`, `host.set_custom_meter(actor_handle, key, value, decay_opt?, min_opt?, max_opt?)`
   - `host.get_player()`, `host.get_lock_on_target()`, `host.get_wanted_level()`, `host.find_nearby_actors(x, y, z, radius_m)`
-  - `host.get_vehicles()`, `host.get_game_clock()`
+  - `host.get_vehicles()`, `host.get_game_clock()`, `host.get_delta_sec()`
 - **Tags, Wearables, Police BOLO & Layer Traces:**
   - `host.add_status_tag(actor_handle, tag, duration_opt?)`, `host.remove_status_tag(actor_handle, tag)`
   - `host.get_entity_tags(actor_handle)`, `host.has_entity_tag(actor_handle, tag_str)`
@@ -193,10 +203,10 @@ Lua UI and menu calls are staged per script load or callback (`staged_prompts`, 
   - `io`, `os`, `package`, `debug`, `coroutine`, `require`, `dofile`, `loadfile`, `load`, `collectgarbage`, `pcall`, `xpcall`, and `warn` are all set to `nil`, along with `string.find`, `string.match`, `string.gmatch`, and `string.gsub`. Text-only chunks are enforced (`ChunkMode::Text`).
   - `setmetatable` is wrapped to reject tables defining `__gc` or `__close` metamethods.
 - **64-Bit Hash Preservation & Key Caps:** `host.intern(str)` losslessly bitcasts the 64-bit `u64` hash (`hash_canonical_str`) into a signed Lua 5.4 64-bit integer (`i64`) so high-bit hashes match `ev.param_hash` without float53 precision loss. `host.intern` and all Lua UI string keys (`id_str`, `scene_id_str`, `category_str`, `action_str`, `meter_key_str`) are capped at `MAX_INTERN_KEY_LEN` (`1024` bytes).
-- **Automatic Tick Epoch Enforcement:** Hook callbacks receive an epoch-enforced `HookEventView` userdata; reading any field (`ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`) outside the active tick epoch automatically raises a Lua runtime error. Scripts may also call `host.verify_view_epoch(ev.tick)` explicitly to assert the active tick epoch.
+- **Automatic Tick Epoch Enforcement:** Hook callbacks receive an epoch-enforced `HookEventView` userdata; reading any field (`ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.delta_sec`, `ev.delta_ms`) outside the active tick epoch automatically raises a Lua runtime error. Scripts may also call `host.verify_view_epoch(ev.tick)` explicitly to assert the active tick epoch.
 - **Instruction & Memory Budgets:**
   - `set_memory_limit` caps heap allocation using the unified `4 MiB` default (`DEFAULT_LUA_MEMORY_BYTES`) across `load_plugins_from_dir`, `backlot-cli abi-check`, and `backlot-cli conformance`.
-  - A persistent `LUA_MASKCOUNT` hook stays installed for the entire lifetime of the VM (including `Drop` / `lua_close`, with a `1,000`-instruction drop guard), checking execution every `1,000` instructions against `instruction_budget` (`DEFAULT_LUA_INSTRUCTION_BUDGET` = `50,000`; minimum floor `1,000`) and returning `SdkStatus::BudgetExceeded` (`5`) on runaway loops.
+  - A persistent `LUA_MASKCOUNT` hook stays installed for the entire lifetime of the VM (including `Drop` / `lua_close`, with a `1,000`-instruction drop guard), checking execution every `1,000` instructions against the per-hook budget (`DEFAULT_LUA_INSTRUCTION_BUDGET` = `50,000` for `OnTick1Hz` & event hooks, `DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET` = `10,000` for `OnTickSim`, `DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET` = `3,000` for opt-in `OnFrame`; minimum floor `1,000`) and returning `SdkStatus::BudgetExceeded` (`5`) on runaway loops.
 - **Staged Rollback on Failure:** If a Lua callback errors or exceeds its instruction/memory budget, `active_tick` resets to `u64::MAX` and all staged actions (`MAX_STAGED_ACTIONS = 64`) and staged UI registrations from that invocation are cleared rather than committed.
 
 ### Starter Lua 5.4 Example (`templates/sample-plugin-lua/plugin.lua`)
@@ -230,7 +240,7 @@ end
 `crates/backlot-sdk/src/plugin_dir.rs` provides automatic, fault-isolated discovery and loading for `/plugins` directories:
 
 - `discover_plugin_paths(dir)` scans `dir` and immediate subdirectories (`depth <= 1`) deterministically for `.lua` scripts and platform native plugin binaries (`.dll` on Windows, `.dylib` on macOS, `.so` on Linux). Missing directories return `Ok(vec![])`.
-- **Optional `plugin.toml` manifests (`plugin_manifest.rs`):** Subdirectories may include a `plugin.toml` (`id`, `name`, `version`, `entry`, `kind`, `enabled`, `dependencies`, `default_config`). `load_plugins_from_dir_with_config` topologically sorts manifested plugins by `dependencies`, merges `user/overrides.toml` `[plugin_config]` overrides, and wires `MenuHost` + `HookDispatcher` + `UiRegistry`.
+- **Optional `plugin.toml` manifests (`plugin_manifest.rs`):** Subdirectories may include a `plugin.toml` (`id`, `name`, `version`, `entry`, `kind`, `enabled`, `dependencies`, `capabilities`, `default_config`). Add `capabilities = ["on_frame"]` to opt a Lua plugin into per-frame `on_frame(ev)` callbacks. `load_plugins_from_dir_with_config` topologically sorts manifested plugins by `dependencies`, merges `user/overrides.toml` `[plugin_config]` overrides, and wires `MenuHost` + `HookDispatcher` + `UiRegistry`.
 - **Standalone `backlot-menu` (`include/backlot_menu.h` & `crates/backlot-menu-asi`):** Mods that only want a Pause Menu / settings drawer without full Backlot can target `include/backlot_menu.h` (`BacklotMenu.asi` or `backlot-asi` with `menu` feature enabled). See `templates/sample-menu-mod/menu_mod.cpp`.
 - **Lifetime retention & safe unload:** `LoadedPluginSet` retains loaded native plugin libraries (`native_plugins: Vec<LoadedNativePlugin>`) and Lua sandboxes, and `LoadedPluginSet::unload(&mut dispatcher)` unregisters hooks and invokes optional `plugin_shutdown()` before unloading dynamic libraries.
 - **Fault isolation:** Any script or native binary that exceeds size limits or fails ABI negotiation, dependency resolution, initialization, or Lua sandbox loading is recorded in `LoadedPluginSet.failures` without preventing healthy sibling plugins from loading.

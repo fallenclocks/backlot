@@ -1,16 +1,21 @@
 use std::ffi::c_void;
 
 use backlot_plugin_abi::{
-    hash_canonical_str, HostApiVTable, HookKind, HotkeyDesc, MenuItemDesc, MenuTabDesc,
+    hash_canonical_str, HostApiVTable, HookEvent, HookKind, HotkeyDesc, MenuItemDesc, MenuTabDesc,
     NativeHookFn, SdkStatus,
 };
 
-/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.6 for native `.dll` plugins.
+/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.7 for native `.dll` plugins.
 pub struct HostApi<'a> {
     vt: &'a HostApiVTable,
 }
 
 impl<'a> HostApi<'a> {
+    /// Decode quantized elapsed seconds from `HookEvent::param_hash` on periodic tick hooks
+    /// (`OnTick1Hz`, `OnTickSim`, `OnFrame`).
+    pub fn event_delta_sec(ev: &HookEvent) -> f32 {
+        ev.delta_sec()
+    }
     /// # Safety
     /// `vt` must remain valid for the duration of `'a`.
     pub unsafe fn from_raw(vt: &'a HostApiVTable) -> Self {

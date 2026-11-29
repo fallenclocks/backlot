@@ -40,12 +40,12 @@ use backlot_native::{AddressLib, GameTargetProfile, NativeCrossmap};
 #[cfg(feature = "menu")]
 use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
 use backlot_sdk::{
-    pack_opaque_handle, unpack_opaque_handle, ActorQuerySnapshot, ActorWearableSnapshot,
-    AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookDispatchContext, HookDispatcher,
-    HookEvent, HookKind, HookQueryState, HookResult, HotkeyRegistration, HotkeyRegistry,
-    InteractionPrompt, KeyChord, KeyModifiers, LayerTraceSummary, LoadedPluginSet,
-    PoliceBoloQuery, RadialMenuEntry, SceneCatalogItem, SdkStatus, UiRegistry,
-    VehicleQuerySnapshot,
+    pack_delta_us, pack_opaque_handle, unpack_opaque_handle, ActorQuerySnapshot,
+    ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry,
+    HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState, HookResult,
+    HotkeyRegistration, HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers,
+    LayerTraceSummary, LoadedPluginSet, PoliceBoloQuery, RadialMenuEntry, SceneCatalogItem,
+    SdkStatus, UiRegistry, VehicleQuerySnapshot,
 };
 use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
@@ -58,6 +58,14 @@ use serde::Serialize;
 use tracing::warn;
 
 pub const CRASH_RING_CAPACITY: usize = 256;
+/// Default Tier 2 fixed-timestep simulation hook frequency (`OnTickSim`, 20 Hz / 50ms).
+pub const DEFAULT_SIM_TICK_HZ: f32 = 20.0;
+/// Minimum configurable Tier 2 simulation hook frequency (`10 Hz`).
+pub const MIN_SIM_TICK_HZ: f32 = 10.0;
+/// Maximum configurable Tier 2 simulation hook frequency (`30 Hz`).
+pub const MAX_SIM_TICK_HZ: f32 = 30.0;
+/// Maximum frame delta accumulated into `OnTickSim` per frame (`100ms`), preventing spiral-of-death catch-up bursts.
+pub const MAX_SIM_TICK_ACCUM_DELTA_SEC: f64 = 0.1;
 
 /// Lightweight structured breadcrumb stored in the zero-allocation crash-blame ring buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -618,6 +626,15 @@ pub struct RuntimeHost<B: GameBridge> {
     abort_scenes_scratch: Vec<SceneInstanceId>,
     proposals_scratch: Vec<SimProposal>,
     last_1hz_sim_time_sec: Option<f64>,
+    last_frame_sim_time_sec: Option<f64>,
+    sim_tick_hz: f32,
+    sim_tick_accum_sec: f64,
+    cached_hook_query_state: Arc<HookQueryState>,
+    hook_query_initialized: bool,
+    hook_query_cold_dirty: bool,
+    hot_actor_handles_scratch: Vec<u64>,
+    hook_query_full_rebuilds: u64,
+    hook_query_hot_refreshes: u64,
     last_tick: TickId,
     crash_log_path: Option<std::path::PathBuf>,
     worker_shared: Arc<CastWorkerShared>,
@@ -700,6 +717,15 @@ impl<B: GameBridge> RuntimeHost<B> {
             abort_scenes_scratch: Vec::with_capacity(16),
             proposals_scratch: Vec::with_capacity(16),
             last_1hz_sim_time_sec: None,
+            last_frame_sim_time_sec: None,
+            sim_tick_hz: DEFAULT_SIM_TICK_HZ,
+            sim_tick_accum_sec: 0.0,
+            cached_hook_query_state: Arc::new(HookQueryState::default()),
+            hook_query_initialized: false,
+            hook_query_cold_dirty: true,
+            hot_actor_handles_scratch: Vec::with_capacity(64),
+            hook_query_full_rebuilds: 0,
+            hook_query_hot_refreshes: 0,
             last_tick: 0,
             crash_log_path: None,
             worker_shared,
@@ -711,6 +737,23 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// Configure an optional path where trapped FFI panics automatically flush the crash ring.
     pub fn set_crash_log_path(&mut self, path: impl Into<std::path::PathBuf>) {
         self.crash_log_path = Some(path.into());
+    }
+
+    /// Configure the Tier 2 fixed-timestep `OnTickSim` frequency in Hz (clamped to `10.0..=30.0`, default `20.0`).
+    pub fn set_sim_tick_hz(&mut self, hz: f32) {
+        if hz.is_finite() {
+            self.sim_tick_hz = hz.clamp(MIN_SIM_TICK_HZ, MAX_SIM_TICK_HZ);
+        }
+    }
+
+    /// Current Tier 2 fixed-timestep `OnTickSim` frequency in Hz.
+    pub fn sim_tick_hz(&self) -> f32 {
+        self.sim_tick_hz
+    }
+
+    /// Diagnostic counters `(full_query_rebuilds, hot_query_refreshes)` for hook dispatch profiling.
+    pub fn hook_query_counters(&self) -> (u64, u64) {
+        (self.hook_query_full_rebuilds, self.hook_query_hot_refreshes)
     }
 
     /// Block until the off-thread 1Hz `backlot-cast` worker finishes all requested ticks.
@@ -914,7 +957,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub fn sync_ipc_profiler(&self, ipc_state: &Mutex<LiveIpcState>) {
-        let entries: Vec<LivePluginProfileEntry> = self
+        let mut entries: Vec<LivePluginProfileEntry> = self
             .hooks
             .profiler_snapshot()
             .into_iter()
@@ -929,6 +972,28 @@ impl<B: GameBridge> RuntimeHost<B> {
                 disabled_hooks: p.disabled_hooks,
             })
             .collect();
+        for (kind, suffix) in [
+            (HookKind::OnTickSim, "on_tick_sim"),
+            (HookKind::OnFrame, "on_frame"),
+        ] {
+            for h in self.hooks.hook_profiler_snapshot_for_kind(kind) {
+                entries.push(LivePluginProfileEntry {
+                    avg_us: h.avg_us(),
+                    ema_us: h.ema_us(),
+                    max_us: h.max_us(),
+                    plugin_id: format!("{}::{suffix}", h.plugin_id),
+                    plugin_id_hash: h.plugin_id_hash,
+                    call_count: h.call_count,
+                    error_count: h.error_count,
+                    disabled_hooks: u32::from(h.disabled),
+                });
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.ema_us
+                .total_cmp(&a.ema_us)
+                .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+        });
         if let Ok(mut guard) = ipc_state.lock() {
             guard.profiler = entries;
         }
@@ -1014,6 +1079,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
     pub fn swap_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
         let next_gen = self.manifests.swap_packs(next_packs, &mut self.cmd_scratch);
+        self.hook_query_cold_dirty = true;
         self.register_pack_triggers();
         self.flush_pending_and_scratch_commands(tick);
         self.crash_ring.push(tick, "hot_reload_swap", "backlot-asi");
@@ -1204,27 +1270,51 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.dispatch_hook_into(event, false)
     }
 
-    fn build_hook_query_state(&self, tick: TickId) -> HookQueryState {
+    fn refresh_full_hook_query_state(&mut self, tick: TickId, delta_sec: f32) {
+        self.hook_query_full_rebuilds = self.hook_query_full_rebuilds.saturating_add(1);
         let snap = self.manifests.current();
-        let scenes = snap
-            .query_scenes(&backlot_stage::SceneCatalogQuery::default())
-            .into_iter()
-            .map(|e| SceneCatalogItem {
-                full_id: e.full_id,
-                scene_hash: e.scene_hash,
-                pack_id: e.pack_id,
-                display_name: e.display_name,
-                tags: e.tags,
-                role_count: e.role_count,
-                allowed_anchors: e.allowed_anchors,
-            })
-            .collect();
+        let qs = Arc::make_mut(&mut self.cached_hook_query_state);
 
-        let vehicles: Vec<VehicleQuerySnapshot> = self
+        qs.world_tick = tick;
+        qs.game_clock_sec = self.main_snapshot.game_clock_sec;
+        qs.delta_sec = delta_sec;
+        qs.player_handle = if self.main_snapshot.player_handle.is_valid() {
+            pack_opaque_handle(
+                self.main_snapshot.player_handle.raw,
+                self.main_snapshot.player_handle.gen,
+            )
+        } else {
+            0
+        };
+        qs.lock_on_target = self
             .main_snapshot
-            .vehicles
-            .iter()
-            .map(|v| VehicleQuerySnapshot {
+            .lock_on_target
+            .map_or(0, |h| pack_opaque_handle(h.raw, h.gen));
+        qs.wanted_level = self.main_snapshot.wanted_level;
+        qs.police_bolo = PoliceBoloQuery {
+            active: self.main_snapshot.police_bolo.active,
+            described_wearables: self.main_snapshot.police_bolo.described_wearables.bits(),
+            recognition_confidence: self.main_snapshot.police_bolo.recognition_confidence,
+        };
+
+        qs.scenes.clear();
+        qs.scenes.extend(
+            snap.query_scenes(&backlot_stage::SceneCatalogQuery::default())
+                .into_iter()
+                .map(|e| SceneCatalogItem {
+                    full_id: e.full_id,
+                    scene_hash: e.scene_hash,
+                    pack_id: e.pack_id,
+                    display_name: e.display_name,
+                    tags: e.tags,
+                    role_count: e.role_count,
+                    allowed_anchors: e.allowed_anchors,
+                }),
+        );
+
+        qs.vehicles.clear();
+        qs.vehicles
+            .extend(self.main_snapshot.vehicles.iter().map(|v| VehicleQuerySnapshot {
                 handle: pack_opaque_handle(v.handle.raw, v.handle.gen),
                 model_hash: v.model_hash,
                 class_hash: v.class_hash,
@@ -1233,35 +1323,16 @@ impl<B: GameBridge> RuntimeHost<B> {
                 pos_xyz: v.root.position,
                 engine_running: v.engine_running,
                 locked: v.locked,
-            })
-            .collect();
+            }));
 
-        let mut qs = HookQueryState {
-            world_tick: tick,
-            game_clock_sec: self.main_snapshot.game_clock_sec,
-            player_handle: if self.main_snapshot.player_handle.is_valid() {
-                pack_opaque_handle(
-                    self.main_snapshot.player_handle.raw,
-                    self.main_snapshot.player_handle.gen,
-                )
-            } else {
-                0
-            },
-            lock_on_target: self
-                .main_snapshot
-                .lock_on_target
-                .map_or(0, |h| pack_opaque_handle(h.raw, h.gen)),
-            wanted_level: self.main_snapshot.wanted_level,
-            police_bolo: PoliceBoloQuery {
-                active: self.main_snapshot.police_bolo.active,
-                described_wearables: self.main_snapshot.police_bolo.described_wearables.bits(),
-                recognition_confidence: self.main_snapshot.police_bolo.recognition_confidence,
-            },
-            vehicles,
-            scenes,
-            plugin_data: self.cached_cast_view.plugin_data().clone(),
-            ..HookQueryState::default()
-        };
+        qs.plugin_data.clone_from(self.cached_cast_view.plugin_data());
+        qs.actors.clear();
+        qs.actor_wearables.clear();
+        qs.entity_tags.clear();
+        qs.layer_traces.clear();
+        qs.core_meters.clear();
+        qs.custom_meters.clear();
+
         for actor in &self.main_snapshot.actors {
             let opaque = pack_opaque_handle(actor.handle.raw, actor.handle.gen);
             qs.actors.insert(
@@ -1330,7 +1401,66 @@ impl<B: GameBridge> RuntimeHost<B> {
                 qs.custom_meters.insert((opaque, k_hash), val);
             }
         }
-        qs
+        self.hook_query_initialized = true;
+        self.hook_query_cold_dirty = false;
+    }
+
+    /// Lightweight hot-path refresh for high-frequency hooks (`OnTickSim`, `OnFrame`):
+    /// updates only per-frame fields and live actor snapshots in place without cloning
+    /// cold scene catalogs, entity tags, layer traces, or plugin save data.
+    fn refresh_hot_hook_query_state(&mut self, tick: TickId, delta_sec: f32) {
+        if !self.hook_query_initialized || self.hook_query_cold_dirty {
+            self.refresh_full_hook_query_state(tick, delta_sec);
+            return;
+        }
+        self.hook_query_hot_refreshes = self.hook_query_hot_refreshes.saturating_add(1);
+        let qs = Arc::make_mut(&mut self.cached_hook_query_state);
+        qs.world_tick = tick;
+        qs.game_clock_sec = self.main_snapshot.game_clock_sec;
+        qs.delta_sec = delta_sec;
+        qs.player_handle = if self.main_snapshot.player_handle.is_valid() {
+            pack_opaque_handle(
+                self.main_snapshot.player_handle.raw,
+                self.main_snapshot.player_handle.gen,
+            )
+        } else {
+            0
+        };
+        qs.lock_on_target = self
+            .main_snapshot
+            .lock_on_target
+            .map_or(0, |h| pack_opaque_handle(h.raw, h.gen));
+        qs.wanted_level = self.main_snapshot.wanted_level;
+        qs.police_bolo = PoliceBoloQuery {
+            active: self.main_snapshot.police_bolo.active,
+            described_wearables: self.main_snapshot.police_bolo.described_wearables.bits(),
+            recognition_confidence: self.main_snapshot.police_bolo.recognition_confidence,
+        };
+
+        self.hot_actor_handles_scratch.clear();
+        for actor in &self.main_snapshot.actors {
+            let opaque = pack_opaque_handle(actor.handle.raw, actor.handle.gen);
+            self.hot_actor_handles_scratch.push(opaque);
+            let snap = ActorQuerySnapshot {
+                actor_handle: opaque,
+                health_norm: actor.health_norm,
+                stamina_norm: actor.stamina_norm,
+                in_scene: u32::from(self.runner.is_actor_in_scene(actor.handle)),
+                flags: actor.flags.bits(),
+                region_hash: self.main_snapshot.venue_tag,
+                pos_xyz: actor.root.position,
+                _pad: 0,
+            };
+            if let Some(existing) = qs.actors.get_mut(&opaque) {
+                *existing = snap;
+            } else {
+                qs.actors.insert(opaque, snap);
+            }
+        }
+        if qs.actors.len() != self.hot_actor_handles_scratch.len() {
+            let live = &self.hot_actor_handles_scratch;
+            qs.actors.retain(|handle, _| live.contains(handle));
+        }
     }
 
     fn dispatch_hook_into(
@@ -1338,7 +1468,16 @@ impl<B: GameBridge> RuntimeHost<B> {
         event: &HookEvent,
         in_tick: bool,
     ) -> Result<HookResult, SdkStatus> {
-        self.dispatch_hook_into_depth(event, in_tick, 0)
+        self.dispatch_hook_into_depth(event, in_tick, 0, false, 0.0)
+    }
+
+    fn dispatch_hook_into_hot(
+        &mut self,
+        event: &HookEvent,
+        in_tick: bool,
+        delta_sec: f32,
+    ) -> Result<HookResult, SdkStatus> {
+        self.dispatch_hook_into_depth(event, in_tick, 0, true, delta_sec)
     }
 
     fn dispatch_hook_into_depth(
@@ -1346,17 +1485,30 @@ impl<B: GameBridge> RuntimeHost<B> {
         event: &HookEvent,
         in_tick: bool,
         depth: u8,
+        hot_only: bool,
+        delta_sec: f32,
     ) -> Result<HookResult, SdkStatus> {
+        let Some(kind) = event.hook_kind() else {
+            return Err(SdkStatus::InvalidHandle);
+        };
+        if !self.hooks.has_active_listeners(kind) {
+            return Ok(HookResult::PassThrough);
+        }
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
-        let qs = self.build_hook_query_state(event.tick);
-        let mut hctx = HookDispatchContext::with_query_state(
+        if hot_only {
+            self.refresh_hot_hook_query_state(event.tick, delta_sec);
+        } else {
+            self.refresh_full_hook_query_state(event.tick, delta_sec);
+        }
+        let mut hctx = HookDispatchContext::with_shared_query_state(
             self.active_scene_ids_scratch.clone(),
-            qs,
+            Arc::clone(&self.cached_hook_query_state),
         );
         record_veh_breadcrumb(event.tick, "hook_dispatch", "backlot-sdk");
         let res = self.hooks.dispatch(event, &mut hctx);
         let actions = hctx.drain_actions();
+        drop(hctx);
         self.apply_deferred_actions_into_depth(actions, event.tick, in_tick, depth);
         self.drain_plugin_ui();
         res
@@ -1368,16 +1520,20 @@ impl<B: GameBridge> RuntimeHost<B> {
         tick: TickId,
         in_tick: bool,
     ) {
+        if !self.hooks.has_active_listeners(HookKind::OnSceneEnd) {
+            return;
+        }
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
-        let qs = self.build_hook_query_state(tick);
-        let mut hctx = HookDispatchContext::with_query_state(
+        self.refresh_full_hook_query_state(tick, 0.0);
+        let mut hctx = HookDispatchContext::with_shared_query_state(
             self.active_scene_ids_scratch.clone(),
-            qs,
+            Arc::clone(&self.cached_hook_query_state),
         );
         let ev = HookEvent::new(HookKind::OnSceneEnd, tick, scene_id, 0, 0);
         let _ = self.hooks.dispatch(&ev, &mut hctx);
         let actions = hctx.drain_actions();
+        drop(hctx);
         self.apply_deferred_actions_into(actions, tick, in_tick);
         self.drain_plugin_ui();
     }
@@ -1396,6 +1552,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     fn refresh_cached_cast_view(&mut self) {
         if let Ok(rv) = self.worker_shared.read_view.lock() {
             self.cached_cast_view = Arc::clone(&rv);
+            self.hook_query_cold_dirty = true;
         }
     }
 
@@ -1451,7 +1608,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         out_cmds,
                     ) {
                         let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, 0, scene_hash);
-                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1);
+                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
                     }
                 }
                 DeferredPluginAction::TriggerSceneMulti {
@@ -1502,7 +1659,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         out_cmds,
                     ) {
                         let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, 0, scene_hash);
-                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1);
+                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
                     }
                 }
                 DeferredPluginAction::SetSceneIntensity {
@@ -1848,7 +2005,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
         for ev in custom_events {
-            let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1);
+            let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
         }
     }
 
@@ -1985,8 +2142,26 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
 
+            // Compute frame delta for Tier 2 (OnTickSim) & Tier 3 (OnFrame) periodic hooks.
+            let frame_dt_sec = match self.last_frame_sim_time_sec {
+                None => 1.0 / 60.0,
+                Some(prev) => {
+                    let diff = self.main_snapshot.sim_time_sec - prev;
+                    if diff > 1e-9 {
+                        diff
+                    } else if diff.abs() <= 1e-9 {
+                        1.0 / 60.0
+                    } else {
+                        self.sim_tick_accum_sec = 0.0;
+                        1.0 / 60.0
+                    }
+                }
+            };
+            self.last_frame_sim_time_sec = Some(self.main_snapshot.sim_time_sec);
+
             // Trigger off-thread 1Hz sweep via triple-buffered snapshot using sim_time_sec.
-            let due_1hz = match self.last_1hz_sim_time_sec {
+            let prev_1hz = self.last_1hz_sim_time_sec;
+            let due_1hz = match prev_1hz {
                 None => true,
                 Some(prev) => {
                     self.main_snapshot.sim_time_sec + 1e-6 < prev
@@ -1995,7 +2170,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             };
             if due_1hz {
+                let dt_1hz_sec = match prev_1hz {
+                    Some(prev) if self.main_snapshot.sim_time_sec > prev => {
+                        (self.main_snapshot.sim_time_sec - prev) as f32
+                    }
+                    _ => 1.0,
+                };
                 self.last_1hz_sim_time_sec = Some(self.main_snapshot.sim_time_sec);
+                self.hook_query_cold_dirty = true;
                 let src = &self.main_snapshot;
                 self.snapshot_writer.write_and_publish(|dst| {
                     dst.clone_from(src);
@@ -2012,8 +2194,51 @@ impl<B: GameBridge> RuntimeHost<B> {
                     self.worker_shared.wake.notify_all();
                 }
 
-                let ev = HookEvent::new(HookKind::OnTick1Hz, tick, 0, 0, 0);
-                let _ = self.dispatch_hook_into(&ev, true);
+                if self.hooks.has_active_listeners(HookKind::OnTick1Hz) {
+                    let ev = HookEvent::new(
+                        HookKind::OnTick1Hz,
+                        tick,
+                        0,
+                        0,
+                        pack_delta_us(dt_1hz_sec),
+                    );
+                    let _ = self.dispatch_hook_into_depth(&ev, true, 0, false, dt_1hz_sec);
+                }
+            }
+
+            // Tier 2 (OnTickSim): fixed-timestep accumulator (default 20 Hz), capped to at most 1 fire/frame,
+            // zero-cost skipped when no active listeners are registered.
+            if self.hooks.has_active_listeners(HookKind::OnTickSim) {
+                let step_sec = 1.0 / (self.sim_tick_hz.clamp(MIN_SIM_TICK_HZ, MAX_SIM_TICK_HZ) as f64);
+                let clamped_dt = frame_dt_sec.min(MAX_SIM_TICK_ACCUM_DELTA_SEC);
+                self.sim_tick_accum_sec = (self.sim_tick_accum_sec + clamped_dt).min(step_sec * 2.0);
+                if self.sim_tick_accum_sec + 1e-6 >= step_sec {
+                    self.sim_tick_accum_sec = (self.sim_tick_accum_sec - step_sec).clamp(0.0, step_sec);
+                    let step_f32 = step_sec as f32;
+                    let ev = HookEvent::new(
+                        HookKind::OnTickSim,
+                        tick,
+                        0,
+                        0,
+                        pack_delta_us(step_f32),
+                    );
+                    let _ = self.dispatch_hook_into_hot(&ev, true, step_f32);
+                }
+            } else {
+                self.sim_tick_accum_sec = 0.0;
+            }
+
+            // Tier 3 (OnFrame): per-frame opt-in hook, zero-cost skipped when no active listeners are registered.
+            if self.hooks.has_active_listeners(HookKind::OnFrame) {
+                let clamped_frame_dt = frame_dt_sec.min(MAX_SIM_TICK_ACCUM_DELTA_SEC) as f32;
+                let ev = HookEvent::new(
+                    HookKind::OnFrame,
+                    tick,
+                    0,
+                    0,
+                    pack_delta_us(clamped_frame_dt),
+                );
+                let _ = self.dispatch_hook_into_hot(&ev, true, clamped_frame_dt);
             }
 
             // Advance synchronous Stage 2 scenes and emit OnSceneEnd for any completed/aborted scenes.
@@ -4407,6 +4632,254 @@ end
         let log_contents = std::fs::read_to_string(data_root.join("logs/backlot.log")).unwrap();
         assert!(log_contents.contains("rdr2_testbed"));
         assert!(log_contents.contains("loaded 1 pack(s)"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tiered_ticks_20hz_cadence_lag_clamp_zero_listener_skip_and_hot_refresh() {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+        // Custom step-controlled wrapper over MockBridge so we can drive exact 60 FPS deltas and lag spikes.
+        struct StepTimeBridge {
+            inner: backlot_bridge::MockBridge,
+            player: EntityHandle,
+            sim_time_sec: f64,
+            step_sec: f64,
+            player_health: f32,
+        }
+        impl StepTimeBridge {
+            fn new(step_sec: f64, player_health: f32) -> Self {
+                let mut inner = backlot_bridge::MockBridge::new(step_sec as f32);
+                let player = inner.spawn_actor(
+                    101,
+                    backlot_bridge::TransformPod::IDENTITY,
+                    backlot_bridge::SkeletonMetrics::preset_average(),
+                    true,
+                );
+                Self {
+                    inner,
+                    player,
+                    sim_time_sec: 0.0,
+                    step_sec,
+                    player_health,
+                }
+            }
+        }
+        impl GameBridge for StepTimeBridge {
+            fn capabilities(&self) -> backlot_bridge::BridgeCapabilities {
+                self.inner.capabilities()
+            }
+            fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
+                self.inner.capture_snapshot(tick, out);
+                self.sim_time_sec += self.step_sec;
+                out.sim_time_sec = self.sim_time_sec;
+                out.game_clock_sec = self.sim_time_sec;
+                if let Some(a) = out.actors.iter_mut().find(|a| a.handle == self.player) {
+                    a.health_norm = self.player_health;
+                }
+            }
+            fn execute_commands(&mut self, tick: TickId, cmds: &[StampedCommand]) -> u32 {
+                self.inner.execute_commands(tick, cmds)
+            }
+            fn anim_dict_status(&self, dict_hash: InternedId) -> backlot_bridge::AnimDictStatus {
+                self.inner.anim_dict_status(dict_hash)
+            }
+            fn raycast_surface(
+                &self,
+                origin: [f32; 3],
+                dir: [f32; 3],
+                max_dist: f32,
+                ignore: &[EntityHandle],
+            ) -> Option<backlot_bridge::SurfaceHit> {
+                self.inner.raycast_surface(origin, dir, max_dist, ignore)
+            }
+        }
+
+        // 1. Zero-listener fast path: 60 ticks with no registered hooks does 0 HookQueryState builds.
+        let mut idle_host = RuntimeHost::new(StepTimeBridge::new(1.0 / 60.0, 1.0), &[]);
+        for tick in 1..=60 {
+            assert!(idle_host.guarded_tick(tick));
+        }
+        assert_eq!(
+            idle_host.hook_query_counters(),
+            (0, 0),
+            "zero-listener ticks must skip HookQueryState construction completely"
+        );
+
+        // 2. Active 20 Hz OnTickSim + 60 Hz OnFrame cadence, lag-spike clamping (max 1 fire/frame),
+        //    and hot-path query refresh without rebuilding cold state on every frame.
+        let mut host = RuntimeHost::new(StepTimeBridge::new(1.0 / 60.0, 0.85), &[]);
+        let player_opaque = pack_opaque_handle(host.bridge.player.raw, host.bridge.player.gen);
+        assert_eq!(host.sim_tick_hz(), DEFAULT_SIM_TICK_HZ);
+        host.set_sim_tick_hz(100.0);
+        assert_eq!(host.sim_tick_hz(), MAX_SIM_TICK_HZ);
+        host.set_sim_tick_hz(1.0);
+        assert_eq!(host.sim_tick_hz(), MIN_SIM_TICK_HZ);
+        host.set_sim_tick_hz(20.0);
+
+        let sim_fires = Arc::new(AtomicU32::new(0));
+        let frame_fires = Arc::new(AtomicU32::new(0));
+        let last_seen_health = Arc::new(Mutex::new(0.0f32));
+        let last_sim_dt = Arc::new(Mutex::new(0.0f32));
+
+        let sf = Arc::clone(&sim_fires);
+        let ldt = Arc::clone(&last_sim_dt);
+        host.hooks.register(
+            HookKind::OnTickSim,
+            "combat_parry",
+            hash_canonical_str("combat_parry"),
+            10,
+            Box::new(move |ev, ctx| {
+                sf.fetch_add(1, AtomicOrdering::Relaxed);
+                *ldt.lock().unwrap() = ev.delta_sec();
+                assert!(ctx.query.delta_sec > 0.0);
+                Ok(HookResult::PassThrough)
+            }),
+        );
+        let ff = Arc::clone(&frame_fires);
+        let lsh = Arc::clone(&last_seen_health);
+        host.hooks.register(
+            HookKind::OnFrame,
+            "camera_track",
+            hash_canonical_str("camera_track"),
+            10,
+            Box::new(move |ev, ctx| {
+                ff.fetch_add(1, AtomicOrdering::Relaxed);
+                assert!(ev.delta_sec() > 0.0);
+                if let Some(a) = ctx.query_actor(player_opaque) {
+                    *lsh.lock().unwrap() = a.health_norm;
+                }
+                Ok(HookResult::PassThrough)
+            }),
+        );
+
+        // Run 60 ticks at 60 FPS (1.0 second): expect 20 OnTickSim fires and 60 OnFrame fires.
+        for tick in 1..=60 {
+            if tick == 45 {
+                host.bridge.player_health = 0.42;
+            }
+            assert!(host.guarded_tick(tick));
+        }
+        assert_eq!(sim_fires.load(AtomicOrdering::Relaxed), 20);
+        assert_eq!(frame_fires.load(AtomicOrdering::Relaxed), 60);
+        assert!((*last_sim_dt.lock().unwrap() - 0.05).abs() < 1e-4);
+        assert!(
+            (*last_seen_health.lock().unwrap() - 0.42).abs() < 1e-4,
+            "hot-path refresh must expose updated live actor health"
+        );
+
+        let (full_rebuilds, hot_refreshes) = host.hook_query_counters();
+        assert!(
+            full_rebuilds <= 2,
+            "expected at most 2 full query rebuilds across 1.0s (got {full_rebuilds})"
+        );
+        assert!(
+            hot_refreshes >= 70,
+            "expected hot-path refreshes for high-frequency ticks (got {hot_refreshes})"
+        );
+
+        // 3. Lag spike (1.5s hitch on a single frame): must fire OnTickSim AT MOST ONCE on that frame.
+        let before_hitch = sim_fires.load(AtomicOrdering::Relaxed);
+        host.bridge.step_sec = 1.5;
+        assert!(host.guarded_tick(61));
+        let after_hitch = sim_fires.load(AtomicOrdering::Relaxed);
+        assert!(
+            after_hitch - before_hitch <= 1,
+            "lag spike must fire OnTickSim at most once per frame (fired {})",
+            after_hitch - before_hitch
+        );
+
+        // 4. Studio IPC profiler reports separate OnTickSim and OnFrame entries.
+        let ipc_state = Arc::new(Mutex::new(LiveIpcState::default()));
+        host.sync_ipc_profiler(&ipc_state);
+        let entries = &ipc_state.lock().unwrap().profiler;
+        assert!(
+            entries.iter().any(|e| e.plugin_id == "combat_parry::on_tick_sim" && e.call_count >= 20),
+            "expected combat_parry::on_tick_sim profiler entry, got {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e.plugin_id == "camera_track::on_frame" && e.call_count == 61),
+            "expected camera_track::on_frame profiler entry, got {entries:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_host_isolates_runaway_lua_sim_and_frame_callbacks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_tiered_lua_isolation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let p_bad = tmp.join("bad_frame");
+        let p_good = tmp.join("good_sim");
+        std::fs::create_dir_all(&p_bad).unwrap();
+        std::fs::create_dir_all(&p_good).unwrap();
+
+        std::fs::write(
+            p_bad.join("plugin.toml"),
+            r#"
+            id = "community.bad_frame"
+            name = "Runaway Frame Plugin"
+            entry = "plugin.lua"
+            capabilities = ["on_frame"]
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_bad.join("plugin.lua"),
+            r#"
+            function on_frame(ev)
+                while true do end
+            end
+            "#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            p_good.join("plugin.toml"),
+            r#"
+            id = "community.good_sim"
+            name = "Healthy Sim Plugin"
+            entry = "plugin.lua"
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_good.join("plugin.lua"),
+            r#"
+            local ticks = 0
+            function on_tick_sim(ev)
+                ticks = ticks + 1
+                host.set_hud_meter("sim:ticks", "sim:ticks", "Sim Ticks", math.min(1.0, ticks / 10.0), true)
+                return "pass_through"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut host = RuntimeHost::new(backlot_bridge::MockBridge::new(1.0 / 60.0), &[]);
+        let loaded = host.load_plugins_from_dir(&tmp).unwrap();
+        assert!(loaded.failures.is_empty(), "{:?}", loaded.failures);
+        assert!(host.hooks.has_active_listeners(HookKind::OnFrame));
+        assert!(host.hooks.has_active_listeners(HookKind::OnTickSim));
+
+        for tick in 1..=15 {
+            assert!(host.guarded_tick(tick));
+        }
+
+        // Runaway on_frame tripped the circuit breaker (default 3 errors) and disabled itself.
+        assert!(host.hooks.is_plugin_disabled(HookKind::OnFrame, "community.bad_frame"));
+        assert!(!host.hooks.has_active_listeners(HookKind::OnFrame));
+        // Healthy on_tick_sim kept running and updated its HUD meter.
+        assert!(!host.hooks.is_plugin_disabled(HookKind::OnTickSim, "community.good_sim"));
+        assert!(
+            host.ui_registry
+                .hud_meters()
+                .iter()
+                .any(|m| m.label == "Sim Ticks" && m.value_norm >= 0.4),
+            "expected healthy on_tick_sim plugin to update HUD meter"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

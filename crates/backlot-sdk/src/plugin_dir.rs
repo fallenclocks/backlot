@@ -17,7 +17,7 @@ use crate::{
     },
     menu_manifest::{apply_menu_manifest, load_menu_manifest_bounded},
     plugin_manifest::{
-        load_plugin_manifest_bounded, sort_manifested_plugins, PluginManifest,
+        load_plugin_manifest_bounded, sort_manifested_plugins, PluginManifest, CAPABILITY_ON_FRAME,
     },
     ui::UiRegistry,
 };
@@ -227,11 +227,13 @@ fn read_bounded_lua_script(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("script is not valid UTF-8: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_lua_plugin(
     dir: &Path,
     path: &Path,
     name_override: Option<String>,
     config: BTreeMap<String, String>,
+    allow_on_frame: bool,
     dispatcher: &mut HookDispatcher,
     ui: &mut UiRegistry,
     menu: &mut MenuHost,
@@ -239,7 +241,7 @@ fn load_lua_plugin(
     let name = name_override.unwrap_or_else(|| lua_plugin_name(dir, path));
     let source = read_bounded_lua_script(path)?;
     let plugin_dir = path.parent().map(Path::to_path_buf);
-    let sandbox = LuaPluginSandbox::with_plugin_dir_and_config(
+    let mut sandbox = LuaPluginSandbox::with_plugin_dir_and_config(
         name.clone(),
         DEFAULT_LUA_MEMORY_BYTES,
         DEFAULT_LUA_INSTRUCTION_BUDGET,
@@ -247,13 +249,13 @@ fn load_lua_plugin(
         config,
     )
     .map_err(|e| e.to_string())?;
+    sandbox.set_allow_on_frame(allow_on_frame);
     sandbox.load_script(&source).map_err(|e| e.to_string())?;
     sandbox.drain_ui_into(ui);
     sandbox.drain_menu_into(menu);
 
     let plugin_id_hash = sandbox.plugin_id_hash();
-    let shared = Arc::new(Mutex::new(sandbox));
-    for kind in [
+    let defined_hooks: Vec<HookKind> = [
         HookKind::OnSceneStart,
         HookKind::OnSceneEnd,
         HookKind::OnInputOverride,
@@ -269,7 +271,15 @@ fn load_lua_plugin(
         HookKind::OnHandoff,
         HookKind::OnGameTimer,
         HookKind::OnHotkey,
-    ] {
+        HookKind::OnTickSim,
+        HookKind::OnFrame,
+    ]
+    .into_iter()
+    .filter(|&kind| sandbox.has_hook_callback(kind))
+    .collect();
+
+    let shared = Arc::new(Mutex::new(sandbox));
+    for kind in defined_hooks {
         let sb = Arc::clone(&shared);
         dispatcher.register(
             kind,
@@ -390,11 +400,13 @@ pub fn load_plugins_from_dir_with_config(
         }
         match kind {
             PluginKind::Lua54 => {
+                let allow_on_frame = manifest.has_capability(CAPABILITY_ON_FRAME);
                 match load_lua_plugin(
                     dir,
                     &entry_path,
                     Some(manifest.id.clone()),
                     merged_config,
+                    allow_on_frame,
                     dispatcher,
                     &mut set.ui,
                     menu,
@@ -491,7 +503,7 @@ pub fn load_plugins_from_dir_with_config(
             PluginKind::Lua54 => {
                 let name = lua_plugin_name(dir, &path);
                 let cfg = config_overrides.get(&name).cloned().unwrap_or_default();
-                match load_lua_plugin(dir, &path, None, cfg, dispatcher, &mut set.ui, menu) {
+                match load_lua_plugin(dir, &path, None, cfg, false, dispatcher, &mut set.ui, menu) {
                     Ok((record, sandbox)) => {
                         set.loaded.push(record);
                         set.lua_sandboxes.push(sandbox);

@@ -11,10 +11,10 @@ pub mod plugin_manifest;
 pub mod ui;
 
 pub use abi::{
-    pack_opaque_handle, unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, HookEvent,
-    HookKind, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc,
-    NativeHookFn, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR,
-    ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1,
+    pack_delta_us, pack_opaque_handle, unpack_delta_sec, unpack_opaque_handle, validate_plugin_abi,
+    ActorQuerySnapshot, HookEvent, HookKind, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc,
+    MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
+    TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1,
 };
 pub use backlot_menu::{
     HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuHost,
@@ -22,8 +22,8 @@ pub use backlot_menu::{
 };
 pub use hooks::{
     ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookCallback,
-    HookDispatchContext, HookDispatcher, HookQueryState, LayerTraceSummary, PluginProfileStats,
-    PoliceBoloQuery, SceneCatalogItem, VehicleQuerySnapshot,
+    HookDispatchContext, HookDispatcher, HookProfileStats, HookQueryState, LayerTraceSummary,
+    PluginProfileStats, PoliceBoloQuery, SceneCatalogItem, VehicleQuerySnapshot,
 };
 pub use menu_manifest::{
     apply_menu_manifest, load_menu_manifest_bounded, load_menu_settings, save_menu_settings_atomic,
@@ -35,8 +35,9 @@ pub use loader::{
     load_native_plugin_with_ui, LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
 };
 pub use lua_sandbox::{
-    LuaPluginSandbox, LuaSandboxError, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
-    MAX_IMPORT_BYTES, MAX_INTERN_KEY_LEN,
+    LuaPluginSandbox, LuaSandboxError, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
+    DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET, MAX_IMPORT_BYTES, MAX_INTERN_KEY_LEN,
 };
 pub use plugin_dir::{
     discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
@@ -44,7 +45,7 @@ pub use plugin_dir::{
 };
 pub use plugin_manifest::{
     load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,
-    PluginManifest, PluginManifestError, MAX_PLUGIN_MANIFEST_BYTES,
+    PluginManifest, PluginManifestError, CAPABILITY_ON_FRAME, MAX_PLUGIN_MANIFEST_BYTES,
 };
 pub use ui::{
     HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS, MAX_PROMPTS,
@@ -240,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v06_accepts_v01_through_v06_and_rejects_v07() {
+    fn abi_v07_accepts_v01_through_v07_and_rejects_v08() {
         let name = b"compat_plugin";
         let base = PluginInfo {
             abi_major: ABI_MAJOR,
@@ -250,14 +251,14 @@ mod tests {
             name_utf8: name.as_ptr(),
             name_len: name.len(),
         };
-        for minor in 1..=6 {
+        for minor in 1..=7 {
             assert_eq!(
                 validate_plugin_abi(&PluginInfo { abi_minor: minor, ..base }),
                 Ok(())
             );
         }
         assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 7, ..base }),
+            validate_plugin_abi(&PluginInfo { abi_minor: 8, ..base }),
             Err(SdkStatus::AbiMismatch)
         );
     }
@@ -1101,6 +1102,225 @@ end
         let prof = dispatcher.profiler_snapshot();
         assert_eq!(prof.len(), 1);
         assert_eq!(prof[0].call_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiered_tick_budgets_capability_gating_and_circuit_breaker_isolation() {
+        // 1. Per-tier Lua instruction budgets: a ~15k-instruction loop passes OnTick1Hz (50k),
+        //    trips OnTickSim (10k), while a ~5k-instruction loop passes OnTickSim (10k) and trips OnFrame (3k).
+        let mut sb = LuaPluginSandbox::new(
+            "tiered_budget_plugin",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        )
+        .unwrap();
+        sb.set_allow_on_frame(true);
+        sb.load_script(
+            r#"
+            last_sim_dt = 0.0
+            last_frame_dt = 0.0
+            function on_tick_1hz(ev)
+                local s = 0
+                for i = 1, 7000 do s = s + i end
+                return "pass_through"
+            end
+            function on_tick_sim(ev)
+                last_sim_dt = ev.delta_sec
+                assert(math.abs(ev.delta_ms - 50.0) < 0.01, "expected 50ms delta_ms")
+                assert(math.abs(host.get_delta_sec() - 0.05) < 0.001, "expected host.get_delta_sec")
+                local s = 0
+                for i = 1, 2500 do s = s + i end
+                return "pass_through"
+            end
+            function on_frame(ev)
+                last_frame_dt = ev.delta_sec
+                local s = 0
+                for i = 1, 2500 do s = s + i end
+                return "pass_through"
+            end
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            sb.instruction_budget_for_hook(HookKind::OnTick1Hz),
+            DEFAULT_LUA_INSTRUCTION_BUDGET
+        );
+        assert_eq!(
+            sb.instruction_budget_for_hook(HookKind::OnTickSim),
+            DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET
+        );
+        assert_eq!(
+            sb.instruction_budget_for_hook(HookKind::OnFrame),
+            DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET
+        );
+
+        let mut ctx = HookDispatchContext::with_query_state(
+            vec![],
+            HookQueryState {
+                delta_sec: 0.05,
+                ..HookQueryState::default()
+            },
+        );
+        let ev_1hz = HookEvent::new(HookKind::OnTick1Hz, 1, 0, 0, pack_delta_us(1.0));
+        assert_eq!(sb.invoke_hook(&ev_1hz, &mut ctx), Ok(HookResult::PassThrough));
+
+        let ev_sim = HookEvent::new(HookKind::OnTickSim, 2, 0, 0, pack_delta_us(0.05));
+        assert_eq!(sb.invoke_hook(&ev_sim, &mut ctx), Ok(HookResult::PassThrough));
+
+        // Same 1200-iter loop exceeds OnFrame's 3,000 instruction cap.
+        let ev_frame = HookEvent::new(HookKind::OnFrame, 3, 0, 0, pack_delta_us(1.0 / 60.0));
+        assert_eq!(sb.invoke_hook(&ev_frame, &mut ctx), Err(SdkStatus::BudgetExceeded));
+
+        // 2. Circuit breaker disables runaway on_tick_sim Lua plugin while healthy sibling keeps running,
+        //    and has_active_listeners reflects live (non-disabled) listeners accurately.
+        let mut dispatcher = HookDispatcher::new(2);
+        assert!(!dispatcher.has_active_listeners(HookKind::OnTickSim));
+
+        let runaway = std::sync::Arc::new(std::sync::Mutex::new(
+            LuaPluginSandbox::new(
+                "runaway_sim",
+                DEFAULT_LUA_MEMORY_BYTES,
+                DEFAULT_LUA_INSTRUCTION_BUDGET,
+            )
+            .unwrap(),
+        ));
+        runaway
+            .lock()
+            .unwrap()
+            .load_script("function on_tick_sim(ev) while true do end end")
+            .unwrap();
+        let runaway_ref = std::sync::Arc::clone(&runaway);
+        dispatcher.register(
+            HookKind::OnTickSim,
+            "runaway_sim",
+            10,
+            100,
+            Box::new(move |ev, c| runaway_ref.lock().unwrap().invoke_hook(ev, c)),
+        );
+
+        let healthy_calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let healthy_ref = std::sync::Arc::clone(&healthy_calls);
+        dispatcher.register(
+            HookKind::OnTickSim,
+            "healthy_sim",
+            20,
+            50,
+            Box::new(move |_, _| {
+                healthy_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(HookResult::PassThrough)
+            }),
+        );
+        assert!(dispatcher.has_active_listeners(HookKind::OnTickSim));
+
+        for t in 1..=3 {
+            let ev = HookEvent::new(HookKind::OnTickSim, t, 0, 0, pack_delta_us(0.05));
+            assert_eq!(dispatcher.dispatch(&ev, &mut ctx), Ok(HookResult::PassThrough));
+        }
+        assert!(dispatcher.is_plugin_disabled(HookKind::OnTickSim, "runaway_sim"));
+        assert!(!dispatcher.is_plugin_disabled(HookKind::OnTickSim, "healthy_sim"));
+        assert_eq!(healthy_calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert!(dispatcher.has_active_listeners(HookKind::OnTickSim));
+
+        let sim_prof = dispatcher.hook_profiler_snapshot_for_kind(HookKind::OnTickSim);
+        assert_eq!(sim_prof.len(), 2);
+        let runaway_stats = sim_prof.iter().find(|s| s.plugin_id == "runaway_sim").unwrap();
+        assert_eq!(runaway_stats.error_count, 2);
+        assert!(runaway_stats.disabled);
+
+        // Once the last active listener is unregistered, has_active_listeners returns false even though
+        // the disabled hook remains in the chain.
+        dispatcher.unregister_plugin(20);
+        assert!(!dispatcher.has_active_listeners(HookKind::OnTickSim));
+    }
+
+    #[test]
+    fn plugin_dir_registers_only_defined_callbacks_and_gates_lua_on_frame_capability() {
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_tiered_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p_default = dir.join("p_default");
+        let p_frame = dir.join("p_frame");
+        std::fs::create_dir_all(&p_default).unwrap();
+        std::fs::create_dir_all(&p_frame).unwrap();
+
+        // Plugin without capabilities: defines on_tick_1hz and on_frame; on_frame MUST NOT bind.
+        std::fs::write(
+            p_default.join("plugin.toml"),
+            r#"
+            id = "community.default_tick"
+            name = "Default Tick Plugin"
+            entry = "plugin.lua"
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_default.join("plugin.lua"),
+            r#"
+            function on_tick_1hz(ev) return "pass_through" end
+            function on_frame(ev) error("on_frame must never run without capability") end
+            "#,
+        )
+        .unwrap();
+
+        let mut dispatcher = HookDispatcher::default();
+        let mut menu = MenuHost::new();
+        let set1 = load_plugins_from_dir_with_config(
+            &dir,
+            &mut dispatcher,
+            &mut menu,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(set1.failures.is_empty(), "{:?}", set1.failures);
+        assert!(dispatcher.has_active_listeners(HookKind::OnTick1Hz));
+        assert!(!dispatcher.has_active_listeners(HookKind::OnTickSim));
+        assert!(!dispatcher.has_active_listeners(HookKind::OnFrame));
+
+        // Now add a plugin that opts into capabilities = ["on_frame"] and defines on_tick_sim + on_frame.
+        std::fs::write(
+            p_frame.join("plugin.toml"),
+            r#"
+            id = "community.frame_optin"
+            name = "Frame Opt-In Plugin"
+            entry = "plugin.lua"
+            capabilities = ["on_frame"]
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_frame.join("plugin.lua"),
+            r#"
+            function on_tick_sim(ev) return "handled" end
+            function on_frame(ev) return "handled" end
+            "#,
+        )
+        .unwrap();
+
+        let mut dispatcher2 = HookDispatcher::default();
+        let mut menu2 = MenuHost::new();
+        let set2 = load_plugins_from_dir_with_config(
+            &dir,
+            &mut dispatcher2,
+            &mut menu2,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(set2.failures.is_empty(), "{:?}", set2.failures);
+        assert!(dispatcher2.has_active_listeners(HookKind::OnTickSim));
+        assert!(dispatcher2.has_active_listeners(HookKind::OnFrame));
+
+        let mut ctx = HookDispatchContext::default();
+        let ev_sim = HookEvent::new(HookKind::OnTickSim, 1, 0, 0, pack_delta_us(0.05));
+        let ev_frame = HookEvent::new(HookKind::OnFrame, 1, 0, 0, pack_delta_us(1.0 / 60.0));
+        assert_eq!(dispatcher2.dispatch(&ev_sim, &mut ctx), Ok(HookResult::Handled));
+        assert_eq!(dispatcher2.dispatch(&ev_frame, &mut ctx), Ok(HookResult::Handled));
+        // Default plugin's forbidden on_frame did not fire or error.
+        assert!(!dispatcher2.is_plugin_disabled(HookKind::OnFrame, "community.default_tick"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

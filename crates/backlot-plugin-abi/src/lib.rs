@@ -1,4 +1,4 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.6).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.7).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 6;
+pub const ABI_MINOR: u16 = 7;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -75,7 +75,7 @@ impl HookResult {
     }
 }
 
-/// Hook event kind discriminants across C-ABI v0.1–v0.6.
+/// Hook event kind discriminants across C-ABI v0.1–v0.7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum HookKind {
@@ -94,6 +94,12 @@ pub enum HookKind {
     OnHandoff = 12,
     OnGameTimer = 13,
     OnHotkey = 14,
+    /// Fixed-timestep gameplay simulation tick (default 20 Hz, configurable 10–30 Hz).
+    /// `HookEvent::param_hash` carries quantized elapsed microseconds (`pack_delta_us`).
+    OnTickSim = 15,
+    /// Per-frame main-thread tick (60+ Hz; always available to native plugins, capability-gated for Lua).
+    /// `HookEvent::param_hash` carries quantized frame delta microseconds (`pack_delta_us`).
+    OnFrame = 16,
 }
 
 impl HookKind {
@@ -114,6 +120,8 @@ impl HookKind {
             12 => Some(Self::OnHandoff),
             13 => Some(Self::OnGameTimer),
             14 => Some(Self::OnHotkey),
+            15 => Some(Self::OnTickSim),
+            16 => Some(Self::OnFrame),
             _ => None,
         }
     }
@@ -171,6 +179,17 @@ impl HookEvent {
 
     pub const fn hook_kind(&self) -> Option<HookKind> {
         HookKind::from_u32(self.kind)
+    }
+
+    /// Decode `param_hash` as elapsed seconds for periodic tick hooks
+    /// (`OnTick1Hz`, `OnTickSim`, `OnFrame`), where `param_hash` carries quantized microseconds.
+    pub fn delta_sec(&self) -> f32 {
+        unpack_delta_sec(self.param_hash)
+    }
+
+    /// Decode `param_hash` as elapsed milliseconds for periodic tick hooks.
+    pub fn delta_ms(&self) -> f32 {
+        (self.param_hash as f64 * 1e-3) as f32
     }
 }
 
@@ -382,6 +401,21 @@ pub const fn unpack_opaque_handle(handle: u64) -> (u32, u32) {
     ((handle & 0xFFFF_FFFF) as u32, (handle >> 32) as u32)
 }
 
+/// Quantize a positive frame/sim delta in seconds into integer microseconds for
+/// `HookEvent::param_hash` on `OnTick1Hz`, `OnTickSim`, and `OnFrame` events.
+pub fn pack_delta_us(delta_sec: f32) -> u64 {
+    if !delta_sec.is_finite() || delta_sec <= 0.0 {
+        return 0;
+    }
+    let us = (delta_sec as f64) * 1_000_000.0;
+    us.round().clamp(0.0, u32::MAX as f64) as u64
+}
+
+/// Decode quantized microseconds from `HookEvent::param_hash` back to seconds.
+pub fn unpack_delta_sec(delta_us: u64) -> f32 {
+    (delta_us as f64 * 1e-6) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,11 +442,20 @@ mod tests {
         assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
         assert_eq!(HookResult::from_u32(2), None);
 
-        for raw in 0..=14 {
+        for raw in 0..=16 {
             let kind = HookKind::from_u32(raw).expect("valid HookKind");
             assert_eq!(kind as u32, raw);
         }
-        assert_eq!(HookKind::from_u32(15), None);
+        assert_eq!(HookKind::from_u32(17), None);
+
+        let dt_us = pack_delta_us(0.05);
+        assert_eq!(dt_us, 50_000);
+        assert!((unpack_delta_sec(dt_us) - 0.05).abs() < 1e-6);
+        assert_eq!(pack_delta_us(-1.0), 0);
+        assert_eq!(pack_delta_us(f32::NAN), 0);
+        let sim_ev = HookEvent::new(HookKind::OnTickSim, 10, 0, 0, dt_us);
+        assert!((sim_ev.delta_sec() - 0.05).abs() < 1e-6);
+        assert!((sim_ev.delta_ms() - 50.0).abs() < 1e-4);
     }
 
     #[test]

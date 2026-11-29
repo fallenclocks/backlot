@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
 };
 
 use backlot_bridge::SceneInstanceId;
@@ -177,6 +178,40 @@ impl PluginProfileStats {
     }
 }
 
+/// Per-plugin, per-`HookKind` execution latency & error stats collected by [`HookDispatcher`].
+/// Allows profiling high-frequency tiers (`OnTickSim`, `OnFrame`) separately from 1 Hz / event hooks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookProfileStats {
+    pub plugin_id: String,
+    pub plugin_id_hash: u64,
+    pub kind: HookKind,
+    pub call_count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+    pub last_ns: u64,
+    pub ema_ns: f64,
+    pub error_count: u64,
+    pub disabled: bool,
+}
+
+impl HookProfileStats {
+    pub fn avg_us(&self) -> f64 {
+        if self.call_count == 0 {
+            0.0
+        } else {
+            (self.total_ns as f64 / self.call_count as f64) / 1_000.0
+        }
+    }
+
+    pub fn ema_us(&self) -> f64 {
+        self.ema_ns / 1_000.0
+    }
+
+    pub fn max_us(&self) -> u64 {
+        self.max_ns / 1_000
+    }
+}
+
 /// Lightweight summary of a loaded scene exposed to plugins via `HookQueryState`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SceneCatalogItem {
@@ -243,6 +278,7 @@ pub struct VehicleQuerySnapshot {
 pub struct HookQueryState {
     pub world_tick: u64,
     pub game_clock_sec: f64,
+    pub delta_sec: f32,
     pub player_handle: u64,
     pub lock_on_target: u64,
     pub wanted_level: u8,
@@ -264,7 +300,7 @@ pub struct HookQueryState {
 pub struct HookDispatchContext {
     deferred: Vec<DeferredPluginAction>,
     valid_scenes: Vec<SceneInstanceId>,
-    pub query: HookQueryState,
+    pub query: Arc<HookQueryState>,
 }
 
 impl HookDispatchContext {
@@ -272,11 +308,18 @@ impl HookDispatchContext {
         Self {
             deferred: Vec::new(),
             valid_scenes,
-            query: HookQueryState::default(),
+            query: Arc::new(HookQueryState::default()),
         }
     }
 
     pub fn with_query_state(valid_scenes: Vec<SceneInstanceId>, query: HookQueryState) -> Self {
+        Self::with_shared_query_state(valid_scenes, Arc::new(query))
+    }
+
+    pub fn with_shared_query_state(
+        valid_scenes: Vec<SceneInstanceId>,
+        query: Arc<HookQueryState>,
+    ) -> Self {
         Self {
             deferred: Vec::new(),
             valid_scenes,
@@ -551,6 +594,7 @@ impl std::fmt::Debug for RegisteredHook {
 pub struct HookDispatcher {
     chains: BTreeMap<HookKind, Vec<RegisteredHook>>,
     profiler: BTreeMap<u64, PluginProfileStats>,
+    hook_profiler: BTreeMap<(u64, HookKind), HookProfileStats>,
     max_consecutive_errors: u32,
     in_dispatch: bool,
 }
@@ -566,9 +610,18 @@ impl HookDispatcher {
         Self {
             chains: BTreeMap::new(),
             profiler: BTreeMap::new(),
+            hook_profiler: BTreeMap::new(),
             max_consecutive_errors: max_consecutive_errors.max(1),
             in_dispatch: false,
         }
+    }
+
+    /// Returns `true` if at least one non-disabled listener is registered for `kind`.
+    /// Used by `RuntimeHost` for zero-cost idle skipping on high-frequency ticks (`OnTickSim`, `OnFrame`).
+    pub fn has_active_listeners(&self, kind: HookKind) -> bool {
+        self.chains
+            .get(&kind)
+            .is_some_and(|chain| chain.iter().any(|h| !h.disabled))
     }
 
     pub fn register(
@@ -602,6 +655,8 @@ impl HookDispatcher {
             chain.retain(|h| h.plugin_id_hash != plugin_id_hash);
         }
         self.profiler.remove(&plugin_id_hash);
+        self.hook_profiler
+            .retain(|(id_hash, _), _| *id_hash != plugin_id_hash);
     }
 
     pub fn profiler_snapshot(&self) -> Vec<PluginProfileStats> {
@@ -614,8 +669,35 @@ impl HookDispatcher {
         out
     }
 
+    pub fn hook_profiler_snapshot(&self) -> Vec<HookProfileStats> {
+        let mut out: Vec<HookProfileStats> = self.hook_profiler.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.ema_ns
+                .total_cmp(&a.ema_ns)
+                .then_with(|| a.plugin_id_hash.cmp(&b.plugin_id_hash))
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
+        out
+    }
+
+    pub fn hook_profiler_snapshot_for_kind(&self, kind: HookKind) -> Vec<HookProfileStats> {
+        let mut out: Vec<HookProfileStats> = self
+            .hook_profiler
+            .values()
+            .filter(|s| s.kind == kind)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.ema_ns
+                .total_cmp(&a.ema_ns)
+                .then_with(|| a.plugin_id_hash.cmp(&b.plugin_id_hash))
+        });
+        out
+    }
+
     pub fn reset_profiler(&mut self) {
         self.profiler.clear();
+        self.hook_profiler.clear();
     }
 
     pub fn is_plugin_disabled(&self, kind: HookKind, plugin_id: &str) -> bool {
@@ -673,6 +755,31 @@ impl HookDispatcher {
                     0.8 * entry.ema_ns + 0.2 * (elapsed_ns as f64)
                 };
 
+                let hook_entry = self
+                    .hook_profiler
+                    .entry((hook.plugin_id_hash, kind))
+                    .or_insert_with(|| HookProfileStats {
+                        plugin_id: hook.plugin_id.clone(),
+                        plugin_id_hash: hook.plugin_id_hash,
+                        kind,
+                        call_count: 0,
+                        total_ns: 0,
+                        max_ns: 0,
+                        last_ns: 0,
+                        ema_ns: elapsed_ns as f64,
+                        error_count: 0,
+                        disabled: false,
+                    });
+                hook_entry.call_count += 1;
+                hook_entry.total_ns = hook_entry.total_ns.saturating_add(elapsed_ns);
+                hook_entry.max_ns = hook_entry.max_ns.max(elapsed_ns);
+                hook_entry.last_ns = elapsed_ns;
+                hook_entry.ema_ns = if hook_entry.call_count == 1 {
+                    elapsed_ns as f64
+                } else {
+                    0.8 * hook_entry.ema_ns + 0.2 * (elapsed_ns as f64)
+                };
+
                 match call_res {
                     Ok(Ok(HookResult::Handled)) => {
                         hook.consecutive_errors = 0;
@@ -684,10 +791,12 @@ impl HookDispatcher {
                     }
                     Ok(Err(_)) | Err(_) => {
                         entry.error_count += 1;
+                        hook_entry.error_count += 1;
                         hook.consecutive_errors += 1;
                         if hook.consecutive_errors >= self.max_consecutive_errors {
                             hook.disabled = true;
                             entry.disabled_hooks += 1;
+                            hook_entry.disabled = true;
                         }
                     }
                 }

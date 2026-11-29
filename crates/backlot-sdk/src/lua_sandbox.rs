@@ -28,6 +28,10 @@ use crate::{
 
 pub const DEFAULT_LUA_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_LUA_INSTRUCTION_BUDGET: u64 = 50_000;
+/// Tighter instruction budget for Tier 2 fixed-timestep simulation hooks (`OnTickSim`, default 20 Hz).
+pub const DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET: u64 = 10_000;
+/// Strict instruction budget for opt-in Tier 3 per-frame hooks (`OnFrame`, 60+ Hz).
+pub const DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET: u64 = 3_000;
 pub const MAX_INTERN_KEY_LEN: usize = 1024;
 pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -167,6 +171,8 @@ struct HookEventView {
     scene_handle: u64,
     actor_handle: u64,
     param_hash: u64,
+    delta_sec: f32,
+    delta_ms: f32,
     active_tick: Arc<AtomicU64>,
 }
 
@@ -200,6 +206,14 @@ impl UserData for HookEventView {
             this.check_epoch()?;
             Ok(this.param_hash as i64)
         });
+        fields.add_field_method_get("delta_sec", |_, this| {
+            this.check_epoch()?;
+            Ok(this.delta_sec)
+        });
+        fields.add_field_method_get("delta_ms", |_, this| {
+            this.check_epoch()?;
+            Ok(this.delta_ms)
+        });
     }
 }
 
@@ -216,11 +230,13 @@ pub struct LuaPluginSandbox {
     plugin_id_hash: u64,
     lua: Lua,
     instruction_budget: u64,
+    allow_on_frame: bool,
     hook_counter: Arc<AtomicU64>,
     hook_budget: Arc<AtomicU64>,
     hook_tripped: Arc<AtomicBool>,
     active_tick: Arc<AtomicU64>,
-    query_state: Arc<Mutex<HookQueryState>>,
+    empty_query_state: Arc<HookQueryState>,
+    query_state: Arc<Mutex<Arc<HookQueryState>>>,
     staged_aborts: Arc<Mutex<Vec<u64>>>,
     staged_triggers: Arc<Mutex<Vec<DeferredPluginAction>>>,
     staged_prompts: Arc<Mutex<Vec<InteractionPrompt>>>,
@@ -317,7 +333,8 @@ impl LuaPluginSandbox {
         }
 
         let active_tick = Arc::new(AtomicU64::new(u64::MAX));
-        let query_state = Arc::new(Mutex::new(HookQueryState::default()));
+        let empty_query_state = Arc::new(HookQueryState::default());
+        let query_state = Arc::new(Mutex::new(Arc::clone(&empty_query_state)));
         let config = Arc::new(config);
         let staged_aborts = Arc::new(Mutex::new(Vec::new()));
         let staged_triggers = Arc::new(Mutex::new(Vec::new()));
@@ -772,6 +789,17 @@ impl LuaPluginSandbox {
         )?;
 
         // --- Stage 10A Framework Engine APIs ---
+        let qs_delta = Arc::clone(&query_state);
+        host.set(
+            "get_delta_sec",
+            lua.create_function(move |_, ()| {
+                let qs = qs_delta
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.delta_sec)
+            })?,
+        )?;
+
         let qs_player = Arc::clone(&query_state);
         host.set(
             "get_player",
@@ -1663,10 +1691,12 @@ impl LuaPluginSandbox {
             plugin_id_hash,
             lua,
             instruction_budget: instruction_budget.max(1_000),
+            allow_on_frame: false,
             hook_counter,
             hook_budget,
             hook_tripped,
             active_tick,
+            empty_query_state,
             query_state,
             staged_aborts,
             staged_triggers,
@@ -1686,6 +1716,58 @@ impl LuaPluginSandbox {
 
     pub fn plugin_id_hash(&self) -> u64 {
         self.plugin_id_hash
+    }
+
+    /// Enable or disable the opt-in Tier 3 `on_frame(ev)` callback for this Lua sandbox.
+    pub fn set_allow_on_frame(&mut self, allow: bool) {
+        self.allow_on_frame = allow;
+    }
+
+    pub fn allow_on_frame(&self) -> bool {
+        self.allow_on_frame
+    }
+
+    /// Map a `HookKind` to its canonical Lua global callback function name.
+    pub const fn lua_callback_name(kind: HookKind) -> &'static str {
+        match kind {
+            HookKind::OnSceneStart => "on_scene_start",
+            HookKind::OnSceneEnd => "on_scene_end",
+            HookKind::OnInputOverride => "on_input_override",
+            HookKind::OnTick1Hz => "on_tick_1hz",
+            HookKind::OnL2Prompt => "on_l2_prompt",
+            HookKind::OnPromptSelected => "on_prompt_selected",
+            HookKind::OnRadialSelected => "on_radial_selected",
+            HookKind::OnMenuAction => "on_menu_action",
+            HookKind::OnCustomEvent => "on_custom_event",
+            HookKind::OnWitnessAlert => "on_witness_alert",
+            HookKind::OnPreDeath => "on_pre_death",
+            HookKind::OnConsequenceResolve => "on_consequence_resolve",
+            HookKind::OnHandoff => "on_handoff",
+            HookKind::OnGameTimer => "on_game_timer",
+            HookKind::OnHotkey => "on_hotkey",
+            HookKind::OnTickSim => "on_tick_sim",
+            HookKind::OnFrame => "on_frame",
+        }
+    }
+
+    /// Effective instruction budget enforced for `kind` (tighter caps for `OnTickSim` and `OnFrame`).
+    pub fn instruction_budget_for_hook(&self, kind: HookKind) -> u64 {
+        let tier_cap = match kind {
+            HookKind::OnTickSim => DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET,
+            HookKind::OnFrame => DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
+            _ => self.instruction_budget,
+        };
+        self.instruction_budget.min(tier_cap).max(1_000)
+    }
+
+    /// Returns `true` if the loaded Lua script defines the global function for `kind`
+    /// (and, for `HookKind::OnFrame`, has the `on_frame` capability enabled).
+    pub fn has_hook_callback(&self, kind: HookKind) -> bool {
+        if kind == HookKind::OnFrame && !self.allow_on_frame {
+            return false;
+        }
+        let fn_name = Self::lua_callback_name(kind);
+        self.lua.globals().get::<Function>(fn_name).is_ok()
     }
 
     fn clear_staged_ui_and_menu(&self) {
@@ -1779,8 +1861,9 @@ impl LuaPluginSandbox {
         }
     }
 
-    /// Invoke a named Lua event callback (e.g., `on_scene_start`, `on_tick_1hz`),
-    /// returning `HookResult::Handled` if the script returns `"handled"`, else `PassThrough`.
+    /// Invoke a named Lua event callback (e.g., `on_scene_start`, `on_tick_1hz`, `on_tick_sim`,
+    /// opt-in `on_frame`), returning `HookResult::Handled` if the script returns `"handled"`,
+    /// else `PassThrough`.
     pub fn invoke_hook(
         &self,
         event: &HookEvent,
@@ -1789,27 +1872,29 @@ impl LuaPluginSandbox {
         let Some(kind) = event.hook_kind() else {
             return Err(SdkStatus::InvalidHandle);
         };
-        let fn_name = match kind {
-            HookKind::OnSceneStart => "on_scene_start",
-            HookKind::OnSceneEnd => "on_scene_end",
-            HookKind::OnInputOverride => "on_input_override",
-            HookKind::OnTick1Hz => "on_tick_1hz",
-            HookKind::OnL2Prompt => "on_l2_prompt",
-            HookKind::OnPromptSelected => "on_prompt_selected",
-            HookKind::OnRadialSelected => "on_radial_selected",
-            HookKind::OnMenuAction => "on_menu_action",
-            HookKind::OnCustomEvent => "on_custom_event",
-            HookKind::OnWitnessAlert => "on_witness_alert",
-            HookKind::OnPreDeath => "on_pre_death",
-            HookKind::OnConsequenceResolve => "on_consequence_resolve",
-            HookKind::OnHandoff => "on_handoff",
-            HookKind::OnGameTimer => "on_game_timer",
-            HookKind::OnHotkey => "on_hotkey",
+        if kind == HookKind::OnFrame && !self.allow_on_frame {
+            return Ok(HookResult::PassThrough);
+        }
+        let fn_name = Self::lua_callback_name(kind);
+        let budget = self.instruction_budget_for_hook(kind);
+        let is_periodic = matches!(
+            kind,
+            HookKind::OnTick1Hz | HookKind::OnTickSim | HookKind::OnFrame
+        );
+        let delta_sec = if is_periodic && event.param_hash != 0 {
+            event.delta_sec()
+        } else {
+            ctx.query.delta_sec
+        };
+        let delta_ms = if is_periodic && event.param_hash != 0 {
+            event.delta_ms()
+        } else {
+            delta_sec * 1_000.0
         };
 
         self.active_tick.store(event.tick, Ordering::Release);
         if let Ok(mut qs) = self.query_state.lock() {
-            *qs = ctx.query.clone();
+            *qs = Arc::clone(&ctx.query);
         }
         if let Ok(mut g) = self.staged_aborts.lock() {
             g.clear();
@@ -1819,7 +1904,7 @@ impl LuaPluginSandbox {
         }
         self.clear_staged_ui_and_menu();
 
-        let res = self.with_instruction_budget(|| {
+        let res = self.with_instruction_budget_limit(budget, || {
             let globals = self.lua.globals();
             let Ok(func) = globals.get::<Function>(fn_name) else {
                 return Ok(HookResult::PassThrough);
@@ -1829,6 +1914,8 @@ impl LuaPluginSandbox {
                 scene_handle: event.scene_handle,
                 actor_handle: event.actor_handle,
                 param_hash: event.param_hash,
+                delta_sec,
+                delta_ms,
                 active_tick: Arc::clone(&self.active_tick),
             };
 
@@ -1840,8 +1927,11 @@ impl LuaPluginSandbox {
             }
         });
 
-        // Invalidate epoch after callback completes so stashed views cannot be reused.
+        // Invalidate epoch and release the shared query snapshot so host Arc refcount returns to 1.
         self.active_tick.store(u64::MAX, Ordering::Release);
+        if let Ok(mut qs) = self.query_state.lock() {
+            *qs = Arc::clone(&self.empty_query_state);
+        }
 
         match res {
             Ok(hook_res) => {
@@ -1879,6 +1969,13 @@ impl LuaPluginSandbox {
     where
         F: FnOnce() -> Result<T, mlua::Error>,
     {
+        self.with_instruction_budget_limit(self.instruction_budget, f)
+    }
+
+    fn with_instruction_budget_limit<T, F>(&self, budget: u64, f: F) -> Result<T, LuaSandboxError>
+    where
+        F: FnOnce() -> Result<T, mlua::Error>,
+    {
         struct DropBudgetGuard<'a> {
             counter: &'a AtomicU64,
             budget: &'a AtomicU64,
@@ -1891,7 +1988,6 @@ impl LuaPluginSandbox {
             }
         }
 
-        let budget = self.instruction_budget;
         let plugin = self.plugin_name.clone();
         self.hook_counter.store(0, Ordering::Release);
         self.hook_tripped.store(false, Ordering::Release);

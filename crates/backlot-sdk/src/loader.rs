@@ -66,7 +66,8 @@ struct HostTrampolineState {
     ui: Mutex<UiRegistry>,
     menu: Mutex<MenuHost>,
     hooks: Mutex<Vec<NativeRegisteredHook>>,
-    query_state: Mutex<HookQueryState>,
+    empty_query_state: Arc<HookQueryState>,
+    query_state: Mutex<Arc<HookQueryState>>,
     deferred_actions: Mutex<Vec<DeferredPluginAction>>,
     address_table: Mutex<Arc<AddressLookupTable>>,
     hotkeys: Mutex<HotkeyRegistry>,
@@ -725,6 +726,10 @@ pub fn load_native_plugin_full(
     let lib = unsafe { Library::new(path)? };
     let alive = Arc::new(AtomicBool::new(true));
 
+    let empty_query_state = Arc::new(HookQueryState {
+        config: config.clone(),
+        ..HookQueryState::default()
+    });
     let state_ptr = Box::into_raw(Box::new(HostTrampolineState {
         intern_calls: AtomicU64::new(0),
         abort_calls: AtomicU64::new(0),
@@ -733,10 +738,8 @@ pub fn load_native_plugin_full(
         ui: Mutex::new(UiRegistry::default()),
         menu: Mutex::new(MenuHost::new()),
         hooks: Mutex::new(Vec::new()),
-        query_state: Mutex::new(HookQueryState {
-            config: config.clone(),
-            ..HookQueryState::default()
-        }),
+        query_state: Mutex::new(Arc::clone(&empty_query_state)),
+        empty_query_state,
         deferred_actions: Mutex::new(Vec::new()),
         address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
         hotkeys: Mutex::new(HotkeyRegistry::new()),
@@ -874,7 +877,7 @@ pub fn load_native_plugin_full(
                     // dropping and `state_addr` still points to the live `HostTrampolineState`.
                     let st = unsafe { &*(state_addr as *const HostTrampolineState) };
                     if let Ok(mut qs) = st.query_state.lock() {
-                        *qs = ctx.query.clone();
+                        *qs = Arc::clone(&ctx.query);
                     }
                     if let Ok(mut da) = st.deferred_actions.lock() {
                         da.clear();
@@ -882,6 +885,9 @@ pub fn load_native_plugin_full(
 
                     let raw_res = unsafe { cb(user_ctx as *mut c_void, ev as *const HookEvent) };
 
+                    if let Ok(mut qs) = st.query_state.lock() {
+                        *qs = Arc::clone(&st.empty_query_state);
+                    }
                     if let Ok(mut da) = st.deferred_actions.lock() {
                         for action in da.drain(..) {
                             let _ = ctx.queue_deferred_action(action);
@@ -995,7 +1001,8 @@ mod tests {
             ui: Mutex::new(UiRegistry::default()),
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
-            query_state: Mutex::new(qs),
+            empty_query_state: Arc::new(HookQueryState::default()),
+            query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
             address_table: Mutex::new(Arc::new(AddressLookupTable {
                 image_base: 0x7FF6_0000_0000,

@@ -2,9 +2,11 @@ use std::{fs, path::Path, process::ExitCode};
 
 use backlot_bridge::hash_canonical_str;
 use backlot_sdk::{
-    load_and_verify_native_plugin, pack_opaque_handle, validate_plugin_abi, HookDispatchContext,
-    HookDispatcher, HookEvent, HookKind, HookResult, LuaPluginSandbox, PluginInfo, SdkStatus,
-    ABI_MAJOR, ABI_MINOR, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    load_and_verify_native_plugin, pack_delta_us, pack_opaque_handle, validate_plugin_abi,
+    HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookResult, LuaPluginSandbox,
+    PluginInfo, SdkStatus, ABI_MAJOR, ABI_MINOR, CAPABILITY_ON_FRAME,
+    DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET,
 };
 
 use crate::diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
@@ -277,6 +279,77 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
         });
     }
 
+    // 3b. Tiered tick budgets (OnTickSim=10k, OnFrame=3k opt-in) & zero-listener circuit-breaker isolation
+    let tiered_ok = LuaPluginSandbox::new(
+        "tiered_conformance",
+        DEFAULT_LUA_MEMORY_BYTES,
+        DEFAULT_LUA_INSTRUCTION_BUDGET,
+    )
+    .and_then(|mut sb| {
+        sb.set_allow_on_frame(true);
+        sb.load_script(
+            r#"
+            function on_tick_sim(ev)
+                local s = 0
+                for i = 1, 2500 do s = s + i end
+                return "pass_through"
+            end
+            function on_frame(ev)
+                local s = 0
+                for i = 1, 2500 do s = s + i end
+                return "pass_through"
+            end
+            "#,
+        )?;
+        Ok(sb)
+    })
+    .is_ok_and(|sb| {
+        let budgets_match =
+            sb.instruction_budget_for_hook(HookKind::OnTickSim)
+                == DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET
+                && sb.instruction_budget_for_hook(HookKind::OnFrame)
+                    == DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET;
+        let mut tctx = HookDispatchContext::new(vec![]);
+        let sim_ev = HookEvent::new(HookKind::OnTickSim, 10, 0, 0, pack_delta_us(0.05));
+        let frame_ev = HookEvent::new(HookKind::OnFrame, 11, 0, 0, pack_delta_us(1.0 / 60.0));
+        let sim_ok = sb.invoke_hook(&sim_ev, &mut tctx) == Ok(HookResult::PassThrough);
+        let frame_tripped = sb.invoke_hook(&frame_ev, &mut tctx) == Err(SdkStatus::BudgetExceeded);
+
+        let mut td = HookDispatcher::new(1);
+        let sb_arc = std::sync::Arc::new(std::sync::Mutex::new(sb));
+        td.register(
+            HookKind::OnFrame,
+            "tiered_conformance",
+            99,
+            0,
+            Box::new(move |e, c| sb_arc.lock().unwrap().invoke_hook(e, c)),
+        );
+        let had_before = td.has_active_listeners(HookKind::OnFrame);
+        let _ = td.dispatch(&frame_ev, &mut tctx);
+        let disabled_after = td.is_plugin_disabled(HookKind::OnFrame, "tiered_conformance")
+            && !td.has_active_listeners(HookKind::OnFrame);
+        budgets_match && sim_ok && frame_tripped && had_before && disabled_after
+    });
+    if tiered_ok {
+        report.push(Diagnostic {
+            code: "I0615".into(),
+            severity: Severity::Info,
+            path: None,
+            field: Some("tiered_ticks".into()),
+            message: "PASS: OnTickSim (10k) and OnFrame (3k) instruction budgets, circuit breaker, and idle-listener tracking verified".into(),
+            hint: None,
+        });
+    } else {
+        report.push(Diagnostic {
+            code: "E0615".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some("tiered_ticks".into()),
+            message: "FAIL: tiered tick budget or circuit-breaker conformance check failed".into(),
+            hint: None,
+        });
+    }
+
     // 4. Optional user-supplied native or Lua plugin verification
     if let Some(path) = target_path {
         if is_native_lib(path) {
@@ -310,10 +383,12 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
         } else {
             let plugin_dir = std::path::Path::new(path).parent().map(std::path::PathBuf::from);
             let mut config = std::collections::BTreeMap::new();
+            let mut allow_on_frame = false;
             if let Some(dir) = &plugin_dir {
                 let manifest_path = dir.join("plugin.toml");
                 if manifest_path.is_file() {
                     if let Ok(m) = backlot_sdk::load_plugin_manifest_bounded(&manifest_path) {
+                        allow_on_frame = m.has_capability(CAPABILITY_ON_FRAME);
                         config = m.default_config;
                     }
                 }
@@ -326,7 +401,10 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                     plugin_dir,
                     config,
                 )
-                .and_then(|sb| sb.load_script(&src).map(|()| sb))
+                .and_then(|mut sb| {
+                    sb.set_allow_on_frame(allow_on_frame);
+                    sb.load_script(&src).map(|()| sb)
+                })
                 {
                     Ok(sb) => {
                         let mut pctx = HookDispatchContext::new(vec![1]);
@@ -341,6 +419,7 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                         let r3 = sb.invoke_hook(
                             &HookEvent {
                                 kind: HookKind::OnTick1Hz as u32,
+                                param_hash: pack_delta_us(1.0),
                                 ..ev
                             },
                             &mut pctx,
@@ -366,24 +445,49 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                             },
                             &mut pctx,
                         );
-                        match (r1, r2, r3, r4, r5, r6) {
-                            (Ok(s1), Ok(s2), Ok(s3), Ok(s4), Ok(s5), Ok(s6)) => report.push(Diagnostic {
+                        let r7 = sb.invoke_hook(
+                            &HookEvent {
+                                kind: HookKind::OnTickSim as u32,
+                                param_hash: pack_delta_us(0.05),
+                                ..ev
+                            },
+                            &mut pctx,
+                        );
+                        let r8 = sb.invoke_hook(
+                            &HookEvent {
+                                kind: HookKind::OnFrame as u32,
+                                param_hash: pack_delta_us(1.0 / 60.0),
+                                ..ev
+                            },
+                            &mut pctx,
+                        );
+                        match (r1, r2, r3, r4, r5, r6, r7, r8) {
+                            (
+                                Ok(s1),
+                                Ok(s2),
+                                Ok(s3),
+                                Ok(s4),
+                                Ok(s5),
+                                Ok(s6),
+                                Ok(s7),
+                                Ok(s8),
+                            ) => report.push(Diagnostic {
                                 code: "I0613".into(),
                                 severity: Severity::Info,
                                 path: Some(path.clone()),
                                 field: None,
                                 message: format!(
-                                    "PASS: plugin callbacks executed cleanly (start={s1:?}, input={s2:?}, tick1hz={s3:?}, prompt={s4:?}, radial={s5:?}, menu={s6:?})"
+                                    "PASS: plugin callbacks executed cleanly (start={s1:?}, input={s2:?}, tick1hz={s3:?}, tick_sim={s7:?}, frame={s8:?}, prompt={s4:?}, radial={s5:?}, menu={s6:?})"
                                 ),
                                 hint: None,
                             }),
-                            (e1, e2, e3, e4, e5, e6) => report.push(Diagnostic {
+                            (e1, e2, e3, e4, e5, e6, e7, e8) => report.push(Diagnostic {
                                 code: "E0613".into(),
                                 severity: Severity::Error,
                                 path: Some(path.clone()),
                                 field: None,
                                 message: format!(
-                                    "FAIL: plugin callback error (start={e1:?}, input={e2:?}, tick1hz={e3:?}, prompt={e4:?}, radial={e5:?}, menu={e6:?})"
+                                    "FAIL: plugin callback error (start={e1:?}, input={e2:?}, tick1hz={e3:?}, tick_sim={e7:?}, frame={e8:?}, prompt={e4:?}, radial={e5:?}, menu={e6:?})"
                                 ),
                                 hint: None,
                             }),

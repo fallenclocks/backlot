@@ -1,4 +1,4 @@
-// Ergonomic C# (.NET 8 NativeAOT) wrapper matching Backlot C-ABI v0.6 (`plugin_sdk.h`).
+// Ergonomic C# (.NET 8 NativeAOT) wrapper matching Backlot C-ABI v0.7 (`plugin_sdk.h`).
 
 using System;
 using System.Runtime.InteropServices;
@@ -9,10 +9,28 @@ namespace Backlot.Sdk
     public static class BacklotAbi
     {
         public const ushort AbiMajor = 0;
-        public const ushort AbiMinor = 6;
+        public const ushort AbiMinor = 7;
         public const uint SdkOk = 0;
         public const uint HookPassThrough = 0;
         public const uint HookHandled = 1;
+
+        public const uint HookOnSceneStart = 0;
+        public const uint HookOnSceneEnd = 1;
+        public const uint HookOnInputOverride = 2;
+        public const uint HookOnTick1Hz = 3;
+        public const uint HookOnL2Prompt = 4;
+        public const uint HookOnPromptSelected = 5;
+        public const uint HookOnRadialSelected = 6;
+        public const uint HookOnMenuAction = 7;
+        public const uint HookOnCustomEvent = 8;
+        public const uint HookOnWitnessAlert = 9;
+        public const uint HookOnPreDeath = 10;
+        public const uint HookOnConsequenceResolve = 11;
+        public const uint HookOnHandoff = 12;
+        public const uint HookOnGameTimer = 13;
+        public const uint HookOnHotkey = 14;
+        public const uint HookOnTickSim = 15;
+        public const uint HookOnFrame = 16;
 
         public static ulong Fnv1a64(string text)
         {
@@ -46,6 +64,9 @@ namespace Backlot.Sdk
         public ulong SceneHandle;
         public ulong ActorHandle;
         public ulong ParamHash;
+
+        public readonly float DeltaSec => (float)(ParamHash * 1e-6);
+        public readonly float DeltaMs => (float)(ParamHash * 1e-3);
     }
 
     [StructLayout(LayoutKind.Sequential)]

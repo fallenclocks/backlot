@@ -11,6 +11,9 @@ use thiserror::Error;
 /// Maximum permitted byte size of a `plugin.toml` file (256 KiB).
 pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024;
 
+/// Opt-in `plugin.toml` capability that enables per-frame `on_frame(ev)` Lua callbacks.
+pub const CAPABILITY_ON_FRAME: &str = "on_frame";
+
 #[derive(Debug, Error)]
 pub enum PluginManifestError {
     #[error("failed to read plugin.toml: {0}")]
@@ -47,7 +50,17 @@ pub struct PluginManifest {
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
     pub default_config: BTreeMap<String, String>,
+}
+
+impl PluginManifest {
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(cap))
+    }
 }
 
 pub fn validate_plugin_manifest(manifest: &PluginManifest) -> Result<(), PluginManifestError> {
@@ -93,6 +106,14 @@ pub fn validate_plugin_manifest(manifest: &PluginManifest) -> Result<(), PluginM
             return Err(PluginManifestError::InvalidField {
                 field: "kind",
                 reason: format!("unsupported kind `{kind}` (expected `lua` or `native`)"),
+            });
+        }
+    }
+    for cap in &manifest.capabilities {
+        if cap.trim().is_empty() || cap.chars().any(char::is_whitespace) {
+            return Err(PluginManifestError::InvalidField {
+                field: "capabilities",
+                reason: format!("invalid capability `{cap}` (must be non-empty without whitespace)"),
             });
         }
     }

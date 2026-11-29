@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 6
+#define GTA_SCENE_ABI_MINOR 7
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -51,7 +51,10 @@ enum {
     GTA_HOOK_ON_CONSEQUENCE_RESOLVE = 11,
     GTA_HOOK_ON_HANDOFF = 12,
     GTA_HOOK_ON_GAME_TIMER = 13,
-    GTA_HOOK_ON_HOTKEY = 14
+    GTA_HOOK_ON_HOTKEY = 14,
+    /* v0.7 tiered periodic hooks (param_hash carries quantized elapsed microseconds) */
+    GTA_HOOK_ON_TICK_SIM = 15,
+    GTA_HOOK_ON_FRAME = 16
 };
 
 typedef struct GtaPluginInfo {
@@ -71,6 +74,11 @@ typedef struct GtaHookEvent {
     uint64_t actor_handle;
     uint64_t param_hash;
 } GtaHookEvent;
+
+/* Decode quantized elapsed microseconds from param_hash on periodic tick hooks (v0.7+). */
+static inline float gta_hook_event_delta_sec(const GtaHookEvent* ev) {
+    return ev ? (float)((double)ev->param_hash * 1e-6) : 0.0f;
+}
 
 typedef uint32_t (*GtaNativeHookFn)(void* user_ctx, const GtaHookEvent* event);
 
