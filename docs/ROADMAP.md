@@ -113,19 +113,31 @@
 
 ---
 
-## Stage 10C: Post-Preview Modder DX Enhancements (Planned)
+## Stage 10C: Post-Preview Modder DX Enhancements (In Progress)
 
-- [ ] **In-game developer console & text prompt:** `m.console` / `m.command` with tab completion, built-ins (`help`, `mods`, `exports`, `emit`, `call`, `profile`), and `ask_text` input modals.
+- [x] **Tiered Plugin Tick Rates & C-ABI `v0.7` (`d290c0fd`):** `HookKind::OnTickSim = 15` (hitch-clamped 20 Hz fixed-step, 10k Lua budget) & `HookKind::OnFrame = 16` (60+ Hz, capability-gated `capabilities = ["on_frame"]` for Lua, 3k budget), `ev.delta_sec`/`ev.delta_ms`/`host.get_delta_sec()`, zero-cost idle skipping (`has_active_listeners`), `Arc<HookQueryState>` sharing, per-tier profiler entries, and `I0615`/`E0615` conformance checks.
+- [x] **Regional Body-Volume Retargeting, Contact Profiles, 3D Audit CLI, 3D Live Studio & 1-Click Blender UX (`72b4f68d`):** Asymmetric regional `SkeletonMetrics`, zero-offset surface IK pins, 2-iteration forearm/shin capsule push-out, `[contact_profiles]` / `[scenes.nodes.contact_anchor]` / `[[scenes.nodes.contact_rules]]` (`E0228`), rotation-only 256-track `.bclip` + `BoneMaskSpec` enforcement, `backlot-cli audit` (`E1001`–`E1007`, 4-panel SVG contact sheets), expanded `ik-probe`, overhauled offline 3D Live Studio, and 3-box 1-click Blender N-Panel.
+- [x] **Dual Human + AI Documentation Foundation:** Per-function Lua 5.4 API reference & 6-recipe Genre Cookbook (`docs/lua-api-reference.md`), LuaLS type stubs (`types/backlot.lua`), single-file AI context bundle (`docs/llms-full.txt`), and automated zero-drift API parity + executable cookbook tests.
+- [ ] **Auto-Boot Startup Self-Test & Detailed In-Game Diagnostic Suite (`backlot_selftest`):** Fast automatic boot check on init (< 5 ms → `%LOCALAPPDATA%\Backlot\logs\boot_selftest.json`, warning banner only on failure) plus an on-demand per-primitive Lua + native self-test suite (Pause Menu / console / Studio IPC) — see [`docs/sdk-primitives-roadmap.md`](sdk-primitives-roadmap.md).
+- [ ] **In-game developer console & text prompt:** `m.console` / `m.command` with tab completion, built-ins (`help`, `mods`, `exports`, `emit`, `call`, `profile`, `selftest`), and `ask_text` input modals.
 - [ ] **Synchronous inter-mod RPC:** `export` / `call_export` alongside async `OnCustomEvent` with typed `Args`, return values, and re-entrancy (`Busy`) guards.
 - [ ] **Gameplay & spatial event diffing:** Built-in `GameEvent` triggers (`PlayerDied`, `EnteredVehicle`/`LeftVehicle`, `WeaponChanged`, `InteriorChanged`), `Zone` (circle/sphere/box) enter/exit triggers, and entity pool created/removed hooks.
 - [ ] **Runtime-writable plugin settings & per-mod storage:** `settings.set` + atomic `settings.save` to per-mod `settings.toml`, plus sandboxed atomic per-mod file I/O (`read_mod_file` / `write_mod_file`).
 - [ ] **Signed Mod Store & CLI installer:** Signed `store/mods.toml` index (SHA-256, size, ABI version validation) + `backlot-cli install <id>`.
+- [ ] **SDK Primitives, Archetype Coverage & Dual Human/AI Docs:** Full primitive expansion covering adult/living-world, combat/martial-arts, status/survival, magic/abilities, and companion/economy mods (entity lifecycle, `base_signature`, appearance/decals, live scene/alignment control, social memory, micro-directing, actor-bound cosave, damage/impulse/VFX/time-scale/stat-modifiers, budgeted `OnTickSim`, spatial/LOS/AoE queries, managed spawning, economy/blips/modals), plus Blender/Lua ergonomics and single-source-of-truth docs (`types/backlot.lua`, `api-reference.md`, `llms-full.txt`, Genre Cookbooks) — see full specification in [`docs/sdk-primitives-roadmap.md`](sdk-primitives-roadmap.md) and tiered tick handoff in [`docs/internal/HANDOFF_TIERED_TICKS.md`](internal/HANDOFF_TIERED_TICKS.md).
+- [ ] **Day-1 RE & Tier 0→2 Accelerator Kit (Rehearsed on `rdr2_testbed`):**
+  - Upgrade `backlot-native/src/detour.rs` with a full x64 instruction decoder (`iced-x86` or `MinHook`/`safetyhook` backend) so retail LTCG/AVX function prologues relocate safely.
+  - Add `backlot-cli auto-sig <pe_dump> <rva>` to synthesize unique, update-resilient wildcarded AoB patterns and emit `SignatureChain` / `AddressLib` (`BLAL`) entries automatically.
+  - Add `backlot-cli dump-anchors` exporting `.rdata` strings, MSVC RTTI vtables, native handler RVAs, and 1-hop callees to JSON for AI-assisted decompilation workflows (Ghidra / Binary Ninja / IDA MCP + cross-gen BinDiff from RDR2).
+  - Add a live before/after struct-diff memory probe in `backlot-asi` (SEH-guarded `try_read_mem` + Studio IPC) for rapid `CPed` / `CWanted` / `Wearables` offset discovery, and validate the full inject → dump → invoke → bone-override loop live on `rdr2_testbed` (RAGE 8).
 
 ---
 
 ## Stage 11: GTA VI PC Launch — Live Leonida Wiring & In-Game Polish (Blocked on Game Release)
 
-- [ ] Populate `RAGE9_SIGNATURE_CHAINS` in `backlot-native`, wire `Win32Rage9Ops` script-fiber natives, and verify live `crSkeletonData` against `rage9_biped_v1` using Stage 8 dumpers.
+- [ ] **Tier 0 (Day-1 Native Floor):** Populate core `RAGE9_SIGNATURE_CHAINS` (`scrNativeRegistrationTable`, script fiber tick, pools), dump native table, and wire `Win32Rage9Ops` so living-world & Lua gameplay plugins run immediately.
+- [ ] **Tier 1 (Skeleton Pose Hook):** Hook post-animation / pre-render `crSkeleton` pose write, verify live `crSkeletonData` against `rage9_biped_v1` via Stage 8 dumpers, and activate Day-1 `.bclip` Blender playback + Two-Bone IK without `.rpf`/`.ycd` tools.
+- [ ] **Tier 2 (Capability-Gated Deep Detours):** Incrementally wire `OnEntityCreated`, native RAGE 9 `CEvent` / `CShockingEventsManager` (`on_shocking_event`), `OnActorDamaged`, and `PoliceBoloSnapshot` behind `GameBridge` capability flags into `AddressLib`.
 - [ ] Verify RAGE 9 bridge invariants against retail PC build: 16-byte `ScriptHandle` layout, 64-bit model / 32-bit weapon hashes, active script VM context (`run_as`) for script-owned resources, and shared outfit pool release.
 - [ ] Map official Leonida district hashes, audio cues, prop hashes, and tune rumor propagation / schedule coexistence against Rockstar's ambient NPC routines.
 - [ ] Wire `NativePauseMenuStubBackend` once GTA VI's native frontend/Scaleform pause tab is reverse-engineered (`DrawerMenuBackend` covers Day 1).

@@ -9,9 +9,13 @@
 
 - **Guides (Humans & Agents):**
   - `docs/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
-  - `docs/animator-guide.md` — `manifest.toml` v1, scenes, IK pins, `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `EntityLeaseRegistry`, `ConsequenceRegistry`, lint codes `E0200`–`E0227`.
+  - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[contact_profiles]`, `[scenes.nodes.contact_anchor]`, `[[scenes.nodes.contact_rules]]`, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0228` & `E1001`–`E1007`.
   - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
   - `docs/plugin-sdk-guide.md` — C-ABI `v0.7`, 17 `HookKind`s (tiered `OnTick1Hz` / `OnTickSim` / `OnFrame`), 46 Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust / C# wrappers.
+  - `docs/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and 6 copy-pasteable genre recipes.
+  - `docs/sdk-primitives-roadmap.md` — Stage 10C SDK primitives, RAGE 9 Native Partner architecture, auto-boot self-test, and dual Human/AI docs strategy.
+  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all 46 Lua APIs, 17 hooks, and C-ABI `v0.7`.
+  - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
   - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
   - `docs/ROADMAP.md` — Stage tracker (Stages 1–10B-2B complete; Stage 11 awaiting GTA VI PC release).
 - **Machine-Readable Schemas:**
@@ -33,19 +37,21 @@
 ## 2. `backlot-cli` Subcommands (Always pass `--format json` for structured output)
 
 1. `lint <manifest.toml | pack_dir> [--format json]`
-2. `ik-probe --preset <6ft5-to-5ft0|5ft0-to-6ft5|avg-to-avg> [--svg <out.svg>] [--format json]`
-3. `sim [--pack <manifest.toml> | --packs-dir <dir>] [--ticks N] [--seed N] [--out-trace <file>] [--out-save <file>] [--format json]`
-4. `diff <trace_a.jsonl> <trace_b.jsonl> [--format json]`
-5. `inspect-save <slot.simstate> [--format json]`
-6. `inspect-clip <clip.bclip> [--time <sec>] [--format json]`
-7. `inject [--dry-run] <pid> <dll_path> [--format json]`
-8. `package [--out <dir>] [--format json]`
-9. `smoke-mock [--format json]`
-10. `abi-check <plugin_path> [--format json]`
-11. `conformance <plugin_path> [--format json]`
-12. `addresslib <file.bin|file.json> [--format json]`
-13. `profile [--port 7879] [--format json]`
-14. `studio [--port 7878]`
+2. `audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--format human|json]`
+3. `ik-probe --preset <6ft5-to-5ft0|5ft0-to-6ft5|avg-to-avg|skinny-to-heavy|heavy-to-skinny|muscular-to-skinny> [--svg <out.svg>] [--format json]`
+4. `sim [--pack <manifest.toml> | --packs-dir <dir>] [--ticks N] [--seed N] [--out-trace <file>] [--out-save <file>] [--format json]`
+5. `diff <trace_a.jsonl> <trace_b.jsonl> [--format json]`
+6. `inspect-save <slot.simstate> [--format json]`
+7. `inspect-clip <clip.bclip> [--time <sec>] [--format json]`
+8. `inject [--dry-run] <pid> <dll_path> [--format json]`
+9. `package [--out <dir>] [--format json]`
+10. `smoke-mock [--format json]`
+11. `abi-check <plugin_path> [--format json]`
+12. `conformance <plugin_path> [--format json]`
+13. `addresslib <file.bin|file.json> [--format json]`
+14. `profile [--port 7879] [--format json]`
+15. `studio [--packs-dir <dir>] [--port 7878] [--ipc-port 7879]`
+16. `doctor [--format json]`
 
 ---
 
@@ -68,7 +74,7 @@
 
 ---
 
-## 5. C-ABI `v0.6` VTable (`HostApiVTable` / `GtaHostApiVTable`)
+## 5. C-ABI `v0.7` VTable (`HostApiVTable` / `GtaHostApiVTable`)
 
 - **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t)` and `plugin_init(const GtaHostApiVTable*)`; optional `plugin_shutdown(void)`. Never panic/unwind across `extern "C"`.
 - **vtable functions (18):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`.
@@ -78,6 +84,7 @@
 ## 6. Authoring Verification Checklist
 
 1. Validate `manifest.toml` with `cargo run -p backlot-cli -- lint <pack> --format json`.
-2. Simulate multi-pack behavior with `cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json`.
-3. Validate Lua/native plugins with `cargo run -p backlot-cli -- conformance <plugin> --format json`.
-4. Never use `io`, `os`, `package`, `debug`, `require`, `dofile`, `loadfile`, `pcall`, `__gc`, or `__close` in Lua plugins.
+2. Audit body-size retargeting across builds with `cargo run -p backlot-cli -- audit <pack> --matrix fast --format json`.
+3. Simulate multi-pack behavior with `cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json`.
+4. Validate Lua/native plugins with `cargo run -p backlot-cli -- conformance <plugin> --format json`.
+5. Never use `io`, `os`, `package`, `debug`, `require`, `dofile`, `loadfile`, `pcall`, `__gc`, or `__close` in Lua plugins.

@@ -160,6 +160,8 @@ Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a P
 
 ### Lua 5.4 Host API Reference (46 `host.*` Functions)
 
+> **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See [`docs/lua-api-reference.md`](lua-api-reference.md) for exact parameter types, return table schemas, and genre recipes, and drop [`types/backlot.lua`](../types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
+
 - **Core / Config / Events / Cosave:**
   - `host.intern(s)`, `host.get_config(key)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB)*
   - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*

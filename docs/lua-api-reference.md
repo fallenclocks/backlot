@@ -1,0 +1,315 @@
+# Backlot Lua 5.4 API Reference & Modder Cookbook
+
+> **SDK Version:** `v0.7` (46 `host.*` APIs · 17 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+>
+> Looking for C-ABI v0.7 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
+> Looking for planned Stage 10C primitives (damage/impulse/VFX, speech/AI-NPC bridge, auto-boot self-test)? See [`sdk-primitives-roadmap.md`](sdk-primitives-roadmap.md).
+
+---
+
+## Quick Setup for IDE Autocomplete (VS Code / Cursor / Neovim)
+
+Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.lua`](../types/backlot.lua) into your plugin workspace (or point `Lua.workspace.library` at Backlot's `types/` folder). Every `host.*` function, return table field, and `on_*` callback immediately gets inline docs, autocomplete, and type checks.
+
+---
+
+## Sandbox & Staging Rules at a Glance
+
+* **Available stdlibs:** `table`, `string` *(excluding pattern functions `find`/`match`/`gmatch`/`gsub`)*, `utf8`, `math`.
+* **Disabled globals:** `io`, `os`, `package`, `debug`, `coroutine`, `require`, `dofile`, `loadfile`, `load`, `collectgarbage`, `pcall`, `xpcall`, `warn`, plus `__gc` / `__close` metamethods. Use `host.import("rel/file.lua")` for multi-file plugins.
+* **Budgets & Caps:** `4 MiB` Lua heap limit · per-tier instruction budgets (**`50,000`** for `on_tick_1hz` & event hooks, **`10,000`** for 20 Hz `on_tick_sim`, **`3,000`** for opt-in `on_frame` requiring `capabilities = ["on_frame"]` in `plugin.toml`) · `64` staged actions per callback (`MAX_STAGED_ACTIONS`) · `1,024` bytes max key length (`MAX_INTERN_KEY_LEN`) · `4,096` bytes max cosave value.
+* **Transactional Rollback:** All mutating/UI calls (`queue_trigger_scene`, `set_custom_meter`, `register_*`, `acquire_lease`, etc.) are **staged** and only committed if the chunk or hook returns cleanly without error or budget exhaustion.
+* **Hook Return Values:** Return `"handled"` to stop lower-priority plugins from receiving the event, or `"pass_through"` (or `nil`) to continue propagation.
+* **Tick Epoch Guard:** Every hook receives `ev` (`ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.delta_sec`, `ev.delta_ms`). Never cache `ev` across ticks—reading a stale `ev` raises an error.
+
+---
+
+## 1. Core, Config, Imports, Events & Cosave
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.intern(s)` | `s: string` (`<= 1024 B`) | `integer` (`i64`) | Losslessly computes Backlot's 64-bit FNV-1a hash (`InternedId`). Cache hashes at top-level load time to compare against `ev.param_hash`. |
+| `host.get_config(key)` | `key: string` | `string \| nil` | Reads merged plugin settings from `plugin.toml` `[config]` overridden by `%LOCALAPPDATA%\Backlot\user\overrides.toml`. |
+| `host.verify_view_epoch(view_tick)` | `view_tick: integer` | `boolean` | Explicitly asserts `view_tick` matches the currently executing hook tick; throws a runtime error on stale ticks. |
+| `host.import(rel_path)` | `rel_path: string` | `any` | Loads and evaluates a sibling Lua file inside your plugin directory (`<= 2 MiB`, text-only, path-traversal blocked, circular imports rejected). |
+| `host.get_save_data(key)` | `key: string` | `string \| nil` | Reads a string from this plugin's isolated namespace in the current save slot's `GTASIM1` sidecar file. |
+| `host.set_save_data(key, value)` | `key: string`, `value: string` (`<= 4096 B`) | `boolean` | Persists a string in this plugin's `GTASIM1` cosave namespace (up to 256 keys per plugin). Returns `false` on empty key or oversized value. |
+| `host.emit_event(topic, actor?, payload?)` | `topic: string`, `actor?: integer`, `payload?: string \| integer` | `boolean` | Publishes an async inter-plugin event dispatched to all plugins defining `on_custom_event(ev)`. String payloads are interned into a 64-bit hash. |
+
+---
+
+## 2. UI, Pause Menu & Hotkeys
+
+> **Tip:** For static settings tabs and default hotkeys, you can also declare a zero-code `menu.toml` alongside `plugin.toml` (`schemas/menu.schema.json`). Use the Lua calls below when you want dynamic runtime menus or HUD updates.
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.register_prompt(id, scene_id, label, input_hint?, priority)` | `id, scene_id, label: string`, `input_hint?: string`, `priority: integer` | `boolean` | Registers/updates a contextual L2 focus prompt. Set `scene_id = ""` to handle selection manually in `on_prompt_selected(ev)`. |
+| `host.register_radial(id, category, action, label, priority)` | `id, category, action, label: string`, `priority: integer` | `boolean` | Adds/updates a Backlot radial wheel slice. Selection triggers `on_radial_selected(ev)` with `ev.param_hash == host.intern(action)`. |
+| `host.set_hud_meter(id, meter_key, label, value_norm, visible)` | `id, meter_key, label: string`, `value_norm: number`, `visible: boolean` | `boolean` | Displays or updates a normalized HUD bar (`0.0..=1.0`). Great for stamina, composure, suspicion, mana, or temperature widgets. |
+| `host.register_menu_tab(tab_id, title, priority)` | `tab_id, title: string`, `priority: integer` | `boolean` | Creates a plugin-owned tab in `BacklotMenu`. |
+| `host.register_menu_toggle(tab_id, item_id, label, default_bool, priority)` | `tab_id, item_id, label: string`, `default_bool: boolean`, `priority: integer` | `boolean` | Registers a persistent boolean toggle inside `tab_id` (user edits save to `menu_settings.json` and trigger `on_menu_action`). |
+| `host.register_menu_slider(tab_id, item_id, label, default, min, max, step, priority)` | `tab_id, item_id, label: string`, `default, min, max, step: number`, `priority: integer` | `boolean` | Registers a persistent numeric slider inside `tab_id`. |
+| `host.register_menu_action(tab_id, item_id, label, priority)` | `tab_id, item_id, label: string`, `priority: integer` | `boolean` | Registers a clickable button inside `tab_id` (triggers `on_menu_action(ev)` with `ev.param_hash == host.intern(item_id)`). |
+| `host.register_hotkey(action_id, label, vk_code, modifiers?, allow_conflict?)` | `action_id, label: string`, `vk_code: integer`, `modifiers?: string[]`, `allow_conflict?: boolean` | `boolean` | Registers a conflict-arbitrated Windows Virtual-Key binding (`modifiers` entries: `"shift"`, `"ctrl"`, `"alt"`). Fires `on_hotkey(ev)` with `ev.param_hash == host.intern(action_id)`. |
+
+---
+
+## 3. Scene Control & Catalog Queries
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.query_scenes(filter?)` | `filter?: { tags?, exclude_tags?, min_roles?, max_roles?, anchor? }` | `SceneCatalogEntry[]` | Dynamically discovers scenes across all installed packs (so your plugin works with *any* community animation pack without hardcoding pack IDs!). Each entry has `{ id, hash, pack_id, display_name, role_count, tags, allowed_anchors }`. |
+| `host.queue_trigger_scene(scene_id, actors, anchor?)` | `scene_id: string`, `actors: integer \| integer[]` (1..8), `anchor?: string` | `boolean` | Starts a single- or multi-actor choreographed scene by ID (e.g., `"acme.pack:wall_pin"`). Automatically runs Stage 1 approach, IK, and clean teardown. |
+| `host.queue_abort_scene(scene_handle)` | `scene_handle: integer` | `boolean` | Cleanly aborts an active scene, restoring outfits, collisions, AI locks, and cameras. |
+| `host.set_scene_intensity(scene_handle, intensity)` | `scene_handle: integer`, `intensity: number` | `boolean` | Smoothly scales active scene intensity (drives additive facial expressions and pacing curves). |
+| `host.submit_scene_input(scene_handle, role, action)` | `scene_handle: integer`, `role: string`, `action: string` | `boolean` | Submits a branch/window action (e.g., `"melee_counter"`, `"escalate"`, `"break_free"`) matching an active scene edge or `branch_input` window. |
+| `host.jump_to_node(scene_handle, node_id)` | `scene_handle: integer`, `node_id: string` | `boolean` | Transitions an active scene directly to a specific node ID with crossfade blending. |
+
+---
+
+## 4. World, Actors, Vehicles & Meters
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.get_player()` | *(none)* | `integer \| nil` | Returns the player's opaque 64-bit `EntityHandle`. |
+| `host.get_lock_on_target()` | *(none)* | `integer \| nil` | Returns the NPC the player is currently focusing/targeting (L2 lock-on). |
+| `host.get_wanted_level()` | *(none)* | `integer` (`0..=5`) | Returns the player's current police wanted level. |
+| `host.query_actor(actor_handle)` | `actor_handle: integer` | `ActorQueryResult \| nil` | Returns `{ actor_handle, health_norm, stamina_norm, in_scene, flags, region_hash, pos = { x, y, z } }`. `flags` bitmask: `1=IS_PLAYER`, `2=IN_COMBAT`, `4=RAGDOLL`, `8=IN_VEHICLE`, `16=DEAD`, `32=DOWNED`, `64=MASKED`, `128=LETHAL_PENDING`. |
+| `host.find_nearby_actors(x, y, z, radius_m)` | `x, y, z, radius_m: number` | `NearbyActorResult[]` | Returns up to **64** actors within `radius_m`, sorted closest-first. Each row has `{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, pos }`. |
+| `host.get_custom_meter(actor_handle, key)` | `actor_handle: integer`, `key: string` | `number \| nil` | Reads any `backlot-cast` custom meter (persisted across saves for Promoted/VIP actors). |
+| `host.set_custom_meter(actor_handle, key, value, decay?, min?, max?)` | `actor_handle: integer`, `key: string`, `value: number`, `decay?: number`, `min?: number`, `max?: number` | `boolean` | Creates or updates a custom meter (`decay` defaults to `0.0`, `min = 0.0`, `max = 1.0`). Great for composure, stamina, warmth, intoxication, mana, or trust gauges. |
+| `host.get_vehicles()` | *(none)* | `VehicleQueryResult[]` | Lists vehicles in the current snapshot: `{ handle, model_hash, class_hash, seat_count, occupant_count, x, y, z, engine_running, locked }`. |
+| `host.get_game_clock()` | *(none)* | `number` | Continuous in-game clock in seconds (survives save/load and advances across sleep/time-skips). |
+| `host.get_delta_sec()` | *(none)* | `number` | Returns the current tick's elapsed simulation delta in seconds (framerate-independent timing helper; also available as `ev.delta_sec` / `ev.delta_ms`). |
+
+---
+
+## 5. Tags, Distributions, Wearables, Police BOLO & Layer Traces
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.add_status_tag(actor_handle, tag, duration_sec?)` | `actor_handle: integer`, `tag: string`, `duration_sec?: number` | `boolean` | Adds a canonical tag to an actor (`nil` duration = permanent until removed). Tags automatically feed `[[anim_layers]]` and scene edge conditions! |
+| `host.remove_status_tag(actor_handle, tag)` | `actor_handle: integer`, `tag: string` | `boolean` | Removes an active status tag. |
+| `host.get_entity_tags(actor_handle)` | `actor_handle: integer` | `EntityTagEntry[]` | Returns all active tags on an actor with provenance: `{ tag, pack_id, rule_id }` (covering both `[[distributions]]` and `add_status_tag`). |
+| `host.has_entity_tag(actor_handle, tag)` | `actor_handle: integer`, `tag: string` | `boolean` | Fast O(N) membership check for a specific entity/status tag. |
+| `host.get_wearables(actor_handle)` | `actor_handle: integer` | `WearablesResult \| nil` | Returns `{ bits, hat, glasses, mask, jacket, gloves, bag, exposed_torso, exposed_lower, uniform, outfit_hash, bolo_match }`. |
+| `host.set_wearable(actor_handle, wearable_name, equipped, prop_hash?)` | `actor_handle: integer`, `wearable_name: string`, `equipped: boolean`, `prop_hash?: integer` | `boolean` | Runtime toggle for `"hat"`, `"glasses"`, `"mask"`, `"jacket"`, `"gloves"`, `"bag"`, `"exposed_torso"`, `"exposed_lower"`, `"uniform"`. Removing described items immediately reduces police BOLO recognition. |
+| `host.get_police_bolo(actor_opt?)` | `actor_opt?: integer` | `PoliceBoloResult` | Returns `{ active, described_wearables, recognition_confidence, match_score }` for `actor_opt` (defaults to the player). |
+| `host.trace_anim_layers(actor_handle)` | `actor_handle: integer` | `AnimLayerTraceEntry[]` | Debugging superpower: returns `{ pack_id, layer_id, slot, priority, matched, selected, reason }` explaining exactly why every `[[anim_layers]]` rule won or lost on this actor. |
+
+---
+
+## 6. Living-World Guardrails (Leases, Consequences, Pacify, VIPs & Timers)
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.acquire_lease(actor, scope, priority?, ttl_sec?, emergency_mask?)` | `actor: integer`, `scope: string \| 0..4`, `priority?: integer`, `ttl_sec?: number`, `emergency_mask?: integer` | `boolean` | Claims exclusive control of a channel in `EntityLeaseRegistry` (`"observe_only"`, `"gaze_and_speech"`, `"upper_body_gesture"`, `"full_body_scene"`, `"vehicle_seat"`). Default `emergency_mask = 0b111` auto-releases on combat/ragdoll/death. |
+| `host.release_leases()` | *(none)* | `boolean` | Releases all active leases owned by this plugin. |
+| `host.propose_consequence(target, category, consequence, priority, weight, handoff_scene?)` | `target: integer`, `category, consequence: string`, `priority: integer`, `weight: number`, `handoff_scene?: string` | `boolean` | Submits a candidate outcome to `ConsequenceRegistry` (e.g., inside `on_pre_death`). Highest priority tier wins, then weighted random selection picks the winner and dispatches `on_consequence_resolve` / `on_handoff`. |
+| `host.set_lethal_interception(actor, enabled, floor_norm?)` | `actor: integer`, `enabled: boolean`, `floor_norm?: number` | `boolean` | Arms pre-death defeat interception (`floor_norm` defaults to `0.05`). When `actor` reaches the floor, `on_pre_death(ev)` fires instead of instant death (Acheron defeat pattern). |
+| `host.set_pacified(actor_a, actor_b, pacified, clear_combat?)` | `actor_a, actor_b: integer`, `pacified: boolean`, `clear_combat?: boolean` | `boolean` | Mutually stops two actors from attacking each other (`clear_combat` defaults to `true`), preventing infinite AI re-aggro loops after defeat, surrender, or defusal. |
+| `host.promote_actor_vip(actor, alias?)` | `actor: integer`, `alias?: string` | `boolean` | Promotes an NPC to `ActorTier::Vip`, exempting their meters, tags, timers, and relationships from LRU eviction in save sidecars. |
+| `host.set_game_timer(actor, key, delay_game_sec, repeat_sec?)` | `actor: integer`, `key: string`, `delay_game_sec: number`, `repeat_sec?: number` | `boolean` | Schedules a persistent in-game clock timer that survives save/load and fires `on_game_timer(ev)` (`ev.param_hash == host.intern(key)`) even across multi-hour sleep/time-skips. |
+
+---
+
+## 7. Genre Cookbook: "Which Primitive Should I Use?"
+
+Every recipe below uses **only APIs shipped in SDK v0.7 today** and passes `backlot-cli conformance`.
+
+### Recipe 1: Dynamic Pack-Agnostic Scene Trigger (Combat, Social, or Adult)
+*Never hardcode another author's pack ID—query installed packs by tags and anchor so any compatible pack works automatically.*
+
+```lua
+local PROMPT_ID = "my_mod:greet_or_interact"
+local PROMPT_HASH = host.intern(PROMPT_ID)
+
+host.register_prompt(PROMPT_ID, "", "Interact", "INPUT_CONTEXT", 50)
+
+function on_prompt_selected(ev)
+    if ev.param_hash ~= PROMPT_HASH then
+        return "pass_through"
+    end
+    local player = host.get_player()
+    local target = host.get_lock_on_target()
+    if not player or not target then
+        return "pass_through"
+    end
+
+    local matches = host.query_scenes({
+        tags = { "social" },
+        exclude_tags = { "combat" },
+        min_roles = 2,
+        max_roles = 2,
+        anchor = "open_ground",
+    })
+    if #matches > 0 then
+        host.queue_trigger_scene(matches[1].id, { player, target }, "open_ground")
+        return "handled"
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 2: Defeat / Surrender Handoff Without Mod Conflicts (Acheron Pattern)
+*Multiple defeat, arrest, and robbery mods can coexist cleanly using `set_lethal_interception` + `propose_consequence` + `set_pacified`.*
+
+```lua
+local CONSEQ_MUG = host.intern("street_mug_handoff")
+
+function on_tick_1hz(ev)
+    local player = host.get_player()
+    if player then
+        host.set_lethal_interception(player, true, 0.05)
+    end
+    return "pass_through"
+end
+
+function on_pre_death(ev)
+    -- Propose a priority-10 outcome; other mods can compete cleanly without hardcoding overrides.
+    host.propose_consequence(
+        ev.actor_handle,
+        "defeat",
+        "street_mug_handoff",
+        10,
+        1.0,
+        "my_pack:street_surrender"
+    )
+    return "pass_through"
+end
+
+function on_consequence_resolve(ev)
+    if ev.param_hash == CONSEQ_MUG then
+        local p = host.query_actor(ev.actor_handle)
+        if p then
+            local nearby = host.find_nearby_actors(p.pos.x, p.pos.y, p.pos.z, 8.0)
+            for i = 1, #nearby do
+                local other = nearby[i].actor_handle
+                if other ~= ev.actor_handle then
+                    host.set_pacified(ev.actor_handle, other, true, true)
+                end
+            end
+        end
+        return "handled"
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 3: Survival / Status Effect Driven by Custom Meters + `[[anim_layers]]`
+*Combine `set_custom_meter` (automatic decay), `add_status_tag`, and a `manifest.toml` `[[anim_layers]]` rule so injured or exhausted actors automatically limp/shiver without fighting active scenes.*
+
+```lua
+function on_tick_1hz(ev)
+    local player = host.get_player()
+    if not player then return "pass_through" end
+
+    local fatigue = host.get_custom_meter(player, "survival:fatigue") or 0.0
+    -- Increase fatigue slightly; negative decay_opt means passive drain when idle
+    local next_fatigue = math.min(1.0, fatigue + 0.01)
+    host.set_custom_meter(player, "survival:fatigue", next_fatigue, 0.0, 0.0, 1.0)
+    host.set_hud_meter("hud:fatigue", "survival:fatigue", "Fatigue", next_fatigue, next_fatigue > 0.25)
+
+    if next_fatigue >= 0.75 then
+        -- Any [[anim_layers]] rule matching has_tag = "state:exhausted" activates automatically!
+        host.add_status_tag(player, "state:exhausted", 5.0)
+    else
+        host.remove_status_tag(player, "state:exhausted")
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 4: Disguise / Police BOLO Evasion via Wearables + Hotkey
+*Use `get_police_bolo`, `get_wearables`, and `set_wearable` so ditching a described hat/mask/jacket drops police recognition.*
+
+```lua
+local ACTION_DROP_DISGUISE = "disguise:drop_heat"
+local ACTION_HASH = host.intern(ACTION_DROP_DISGUISE)
+
+host.register_hotkey(ACTION_DROP_DISGUISE, "Drop BOLO Hat & Mask", 0x4B, { "ctrl" }, false) -- Ctrl+K
+
+function on_hotkey(ev)
+    if ev.param_hash ~= ACTION_HASH then return "pass_through" end
+    local player = host.get_player()
+    if not player then return "pass_through" end
+
+    local bolo = host.get_police_bolo(player)
+    local wear = host.get_wearables(player)
+    if bolo.active and wear then
+        if wear.mask then host.set_wearable(player, "mask", false) end
+        if wear.hat then host.set_wearable(player, "hat", false) end
+        if wear.jacket then host.set_wearable(player, "jacket", false) end
+        return "handled"
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 5: Persistent VIP Companion + Multi-Day In-Game Timer
+*Promote a memorable NPC to VIP so their profile never evicts, store custom state in cosave, and schedule an in-game clock callback that survives save/load and sleep time-skips.*
+
+```lua
+local TIMER_CHECKIN = "companion:daily_checkin"
+local TIMER_HASH = host.intern(TIMER_CHECKIN)
+
+function on_scene_end(ev)
+    if ev.actor_handle ~= 0 and ev.actor_handle ~= host.get_player() then
+        host.promote_actor_vip(ev.actor_handle, "alley_contact")
+        host.set_game_timer(ev.actor_handle, TIMER_CHECKIN, 86400.0, 86400.0) -- every 24h in-game
+        host.set_save_data("last_vip_seen", tostring(host.get_game_clock()))
+    end
+    return "pass_through"
+end
+
+function on_game_timer(ev)
+    if ev.param_hash == TIMER_HASH then
+        host.add_status_tag(ev.actor_handle, "vip:wants_to_meet", 7200.0)
+        return "handled"
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 6: Responsive 20 Hz Simulation Logic (`on_tick_sim` + `ev.delta_sec`)
+*Use `on_tick_sim` (fixed 20 Hz, `10,000` instruction budget) for responsive cooldowns, stamina regen, or smooth scene intensity ramping—keeping heavy ambient loops on `on_tick_1hz`. If you ever need true per-frame `on_frame` (`3,000` budget), opt in via `capabilities = ["on_frame"]` in `plugin.toml`.*
+
+```lua
+local active_scene = 0
+local smoothed_intensity = 0.25
+
+function on_scene_start(ev)
+    active_scene = ev.scene_handle
+    return "pass_through"
+end
+
+function on_scene_end(ev)
+    if ev.scene_handle == active_scene then
+        active_scene = 0
+    end
+    return "pass_through"
+end
+
+function on_tick_sim(ev)
+    if active_scene == 0 then
+        return "pass_through"
+    end
+    -- Framerate-independent ramp using ev.delta_sec (or host.get_delta_sec())
+    local dt = ev.delta_sec
+    if dt <= 0.0 then dt = host.get_delta_sec() end
+    smoothed_intensity = math.min(1.0, smoothed_intensity + dt * 0.15)
+    host.set_scene_intensity(active_scene, smoothed_intensity)
+    return "pass_through"
+end
+```
+
+---
+
+## 8. Verify Every Lua Plugin Before Launching the Game
+
+Run the Backlot conformance suite locally (or let your AI coding agent run it with `--format json`):
+
+```bash
+cargo run -p backlot-cli -- conformance path/to/your-plugin/plugin.lua --format json
+```

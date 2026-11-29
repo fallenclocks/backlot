@@ -124,8 +124,39 @@ preserve_cloth_hair = true
   * `max_slope_deg`: float `0.0..=45.0` (default `15.0`).
   * `clearance_radius_m`: float `0.25..=3.0` (default `0.65`).
 * **`[[scenes.roles]]`**: Declares `slot` (e.g., `"initiator"`, `"target"`), `required`, `skeleton_tags`, `archetype_tags`, `allow_pelvis_compensation` (default `true`), and `max_knee_flex_deg` (`0.0..=90.0`, default `45.0`).
-* **`[[scenes.nodes]]`**: Defines `id`, `duration_sec` (> 0), `looping`, optional `posture_in` / `posture_out` (`"standing"` | `"kneeling"` | `"seated"` | `"prone"` | `"wall"` | `"elevated"`), `euphoria_stiffness` map (`{ initiator = 0.85, target = 0.40 }`), `clips`, `ik_pins`, `windows` (`"hit"` | `"parry"` | `"branch_input"`), and `keyframes` (`"audio_cue"` | `"prop_attach"` | `"variation_swap"` | `"euphoria_pulse"`).
+* **`[[scenes.nodes]]`**: Defines `id`, `duration_sec` (> 0), `looping`, optional `posture_in` / `posture_out` (`"standing"` | `"kneeling"` | `"seated"` | `"prone"` | `"wall"` | `"elevated"`), `euphoria_stiffness` map (`{ initiator = 0.85, target = 0.40 }`), `clips`, `ik_pins`, `windows` (`"hit"` | `"parry"` | `"branch_input"`), `keyframes` (`"audio_cue"` | `"prop_attach"` | `"variation_swap"` | `"euphoria_pulse"`), optional `[scenes.nodes.contact_anchor]`, optional `contact_profile`, and optional `[[scenes.nodes.contact_rules]]`.
 * **`[[scenes.edges]]`**: Connects `from` -> `to` with `trigger` (`"on_complete"` | `"on_input"` | `"on_window"` | `"on_meter"`), `crossfade_sec` (default `0.15`), and `conditions` (`"meter_gte"`, `"meter_lte"`, `"has_tag"`, `"lacks_tag"`, `"rel_gte"`, `"rel_lte"`).
+
+### Author Once for Any Body Size: Regional Retargeting, Contact Anchors & Contact Profiles
+
+Backlot automatically retargets scenes authored once on the canonical `rage9_biped_v1` rig (`z_up_rh`, `-Y` forward, Left = `+X`, Right = `-X`) across any height or build (**5'0" Skinny** through **6'5" Heavy**):
+
+* **Asymmetric Regional Body Volumes (`SkeletonMetrics`):** Tracks 5 mm-quantized `chest_depth_mm`, `chest_width_mm`, `belly_depth_mm`, `waist_width_mm`, `pelvis_depth_mm`, `hip_width_mm`, `arm_radius_mm`, and `thigh_radius_mm` (folded into `SkeletonHash`).
+* **Zero-Offset IK Pins & Limb Wrap Push-Out:** Leaving `offset_local = [0, 0, 0]` on a `role_bone` IK pin automatically pushes the hand/foot onto the target bone's front/back/side surface along the approach vector (with wrist-to-knuckle clearance), while a 2-iteration forearm/shin capsule solver bows wrapping limbs (hugs, chokeholds, grapples) cleanly around wider chests and bellies via `pole_world` adjustment.
+* **Runtime Root/Pelvis Adaptation & Heading-Invariant Nudges:** Stage 1 approach pads capture radius and separation by combined torso depth (with a `dz` floor gate); Stage 2 emits `SetPelvisOffset` with clean teardown; saved `AlignmentNudgeStore` tweaks rotate into the target actor's heading automatically.
+* **Declarative Contact Anchor (`[scenes.nodes.contact_anchor]`):**
+
+  ```toml
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "chest_to_chest"    # "chest_to_chest" | "pelvis_to_pelvis" | "pelvis_to_thigh"
+  offset_local = [0.0, 0.0, 0.0]
+  ```
+
+* **Declarative Contact Profiles (`[contact_profiles.<name>]`) & Per-Node Rules (`contact_profile`, `[[scenes.nodes.contact_rules]]`):**
+  Define reusable contact budgets once and share them across packs using `<pack_id>:<name>` namespacing (the exact same rules drive runtime IK/separation in `runner.rs`, `backlot-cli audit`, and 3D Live Studio):
+
+  ```toml
+  [contact_profiles.deep_embrace]
+  rules = [
+    { part_a = "chest", part_b = "chest", mode = "surface_contact", max_depth_mm = 25.0 },
+    { part_a = "pelvis", part_b = "pelvis", mode = "allow_overlap" },
+  ]
+  ```
+
+  * **Modes:** `"forbid"` (default), `"surface_contact"` (optional `max_depth_mm`, default `25.0`), `"allow_overlap"`.
+  * **Valid Body-Proxy Parts (16 + wildcard):** `pelvis`, `belly`, `chest`, `head`, `l_upper_arm`, `l_forearm`, `l_hand`, `r_upper_arm`, `r_forearm`, `r_hand`, `l_thigh`, `l_calf`, `l_foot`, `r_thigh`, `r_calf`, `r_foot`, or `"*"`.
 
 See `templates/sample-anim-pack/manifest.toml` for a complete 2-scene reference (`cqc_wall_pin` and `cqc_punch_combo`).
 
@@ -135,26 +166,18 @@ See `templates/sample-anim-pack/manifest.toml` for a complete 2-scene reference 
 
 Instead of hand-writing `[[scenes.nodes]]`, `ik_pins`, and `windows` by hand, author scenes in **Blender 4.x / 5.x** using `tools/blender/backlot_export.py` and the canonical `rage9_biped_v1` rig documented in [docs/BLENDER_RIG_SPEC.md](BLENDER_RIG_SPEC.md).
 
-### Quick Workflow Inside Blender
+### 1-Click Workflow Inside Blender (3-Box N-Panel)
 
-1. Install and enable `tools/blender/backlot_export.py` via **Edit -> Preferences -> Add-ons -> Install...** (**Backlot Scene Pack Exporter**).
-2. Tag each participating `ARMATURE` with custom properties (`backlot_role`, `backlot_anim_dict`, `backlot_bone_mask`, `backlot_allow_pelvis_comp`, `backlot_max_knee_flex_deg`).
-3. Add **Timeline Markers** (`M`) to slice nodes, action windows, and event keyframes:
-   - Node boundary & postures:
-     `node:<id>:<posture_in>-><posture_out>[:loop]`
-     *(e.g., `node:approach_grab:standing->wall` and `node:pin_hold:wall->wall:loop`)*
-   - Action windows:
-     `win:<hit|parry|branch_input>:<role>:<start|end>[:input_action]`
-     *(e.g., `win:parry:target:start:melee_counter` and `win:parry:target:end`)*
-   - Keyframe events:
-     `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`
-     *(e.g., `kf:audio_cue:target:cue=impact_wall_heavy,volume=0.9`)*
-4. Add **Contact-Pin Empties** (`EMPTY`) for Two-Bone IK:
-   - Name the empty `IKPIN_<source_role>_<limb>_to_<target_role>_<target_bone>`
-     *(e.g., `IKPIN_initiator_right_hand_to_target_SKEL_Spine3`; `<limb>` is one of `left_hand`, `right_hand`, `left_foot`, `right_foot`).*
-   - Animate the empty's custom property `backlot_weight` (`0.0` to `1.0`). The exporter samples F-Curves across both Blender 4.x `Action.fcurves` and Blender 5.x slotted/layered Action channelbags into `weight_curve = [[t_sec, weight], ...]` and writes its local position as `offset_local`.
-5. **Root-motion telemetry (`SKEL_ROOT`)**: During export, `backlot_export.py` samples each role's `SKEL_ROOT` bone over every node range and writes `displacement_m`, `horizontal_distance_m`, `avg_speed_mps`, `peak_speed_mps`, and `yaw_delta_deg` into `rig_export_report.json`.
-6. Open **3D Viewport -> Sidebar (`N`) -> Backlot** (or **File -> Export -> Backlot Scene Pack (manifest.toml)**) and click **Export & Lint Pack** or **Preview in Backlot Studio** (which auto-launches `backlot-cli studio` on `http://127.0.0.1:7878`).
+1. Install and enable `tools/blender/backlot_export.py` via **Edit -> Preferences -> Add-ons -> Install...** (**Backlot Scene Pack Exporter**), then open **3D Viewport -> Sidebar (`N`) -> Backlot**.
+2. **Authoring Tools (1-Click — no manual marker syntax required):**
+   - **Setup Actor Role:** Tags the selected `ARMATURE` with `backlot_role`, `backlot_anim_dict`, `backlot_bone_mask`, `backlot_allow_pelvis_comp`, and `backlot_max_knee_flex_deg`.
+   - **Add Contact Pin:** Auto-creates and parents an `IKPIN_<src>_<limb>_to_<dst>_<bone>` Empty with `-Y` surface offset and a `0 -> 1 -> 1 -> 0` `backlot_weight` F-Curve (supports both Blender 4.x `Action.fcurves` and Blender 5.x slotted/layered Action channelbags).
+   - **Mark Node / Add Action Window / Add Event Keyframe:** Inserts canonical timeline markers (`node:<id>:<posture_in>-><posture_out>[:loop]`, `win:<hit|parry|branch_input>:<role>:<start|end>[:input_action]`, `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`, plus `anchor:<kind>:<src>-><dst>[:ox,oy,oz]` or `backlot_contact_anchor` custom properties for `[scenes.nodes.contact_anchor]`).
+3. **Export & Live Studio:**
+   - **Export & Lint Pack:** Exports rotation-only `.bclip` tracks (rest-relative `SKEL_Pelvis` delta, up to **256** keyed tracks including extra finger/face/prop bones; `PH_*`/`MH_*`/`CLOTH_*`/`HAIR_*` physics bones skipped unless opted in), `manifest.toml`, and `rig_export_report.json` (`SKEL_ROOT` displacement/speed/yaw telemetry).
+   - **Preview in Backlot Studio:** Launches `backlot-cli studio` (`http://127.0.0.1:7878`) or re-exports in place for instant hot-reload if Studio is already running (opens Studio even when lint warnings/errors exist so you can inspect visually).
+   - **Import Studio Nudges:** Reads `.backlot_studio_nudges.json` saved from Live Studio back onto your Blender `IKPIN_*` empties.
+4. **Scene Summary:** Displays live counts of detected roles, node markers, and IK pins directly in the sidebar.
 
 ### Headless Demo Export (No Blender Required)
 
@@ -234,30 +257,34 @@ Run all checks locally using `backlot-cli` (add `--format json` to any CLI comma
 cargo run --offline -p backlot-cli -- lint templates/sample-anim-pack --format human
 cargo run --offline -p backlot-cli -- lint templates --format json
 
-# 2. Probe Two-Bone IK proportion alignment and export a 2D sagittal stick-figure SVG
-cargo run --offline -p backlot-cli -- ik-probe --preset 6ft5-to-5ft0 --sep 0.55 --svg /tmp/ik_probe.svg
+# 2. Audit body-size retargeting across 5 canonical builds (fast=7 pairs, full=25 pairs) + 4-panel SVG contact sheets
+cargo run --offline -p backlot-cli -- audit templates/sample-anim-pack --matrix fast --profile auto --out-report /tmp/audit.json --render-sheet /tmp/audit_sheets --format json
 
-# 3. Run deterministic headless simulation (single pack or multi-pack directory)
+# 3. Probe Two-Bone IK proportion alignment and export a 2D sagittal stick-figure SVG
+cargo run --offline -p backlot-cli -- ik-probe --preset skinny-to-heavy --sep 0.55 --svg /tmp/ik_probe.svg
+
+# 4. Run deterministic headless simulation (single pack or multi-pack directory)
 cargo run --offline -p backlot-cli -- sim --packs-dir templates --ticks 180 --out-trace /tmp/run.trace.jsonl --out-save /tmp/slot1.simstate --format json
 
-# 4. Inspect saved NPC memory sidecar & diff deterministic traces
+# 5. Inspect saved NPC memory sidecar & diff deterministic traces
 cargo run --offline -p backlot-cli -- inspect-save /tmp/slot1.simstate --format human
 cargo run --offline -p backlot-cli -- diff /tmp/run.trace.jsonl /tmp/run.trace.jsonl --format json
 
-# 5. Launch Backlot Live Studio (http://127.0.0.1:7878) with live manifest.toml hot-reload
-cargo run --offline -p backlot-cli -- studio --packs-dir templates --port 7878
+# 6. Launch 3D Backlot Live Studio (http://127.0.0.1:7878) with hot-reload, Stress Matrix & live-game IPC (port 7879)
+cargo run --offline -p backlot-cli -- studio --packs-dir templates --port 7878 --ipc-port 7879
 
-# 6. Inspect an exported .bclip keyframe file (header, canonical bones, and sampled pose)
+# 7. Inspect an exported .bclip keyframe file (header, canonical + extra keyed bones, and sampled pose)
 cargo run --offline -p backlot-cli -- inspect-clip /tmp/backlot-blender-demo/clips/pin_enter_initiator.bclip --time 0.5 --format json
 ```
 
-### Dual-Path `.bclip` + Native `.ycd` Clips, `PropAttach`, and 3D `pole_hint_bone`
+### Dual-Path `.bclip` + Native `.ycd` Clips, `BoneMaskSpec`, 3D Live Studio & `backlot-cli audit`
 
-- **Dual-Path Custom Animations:** Set `bclip_path = "clips/<node>_<role>.bclip"` on `[[scenes.nodes.clips]]` alongside `anim_dict` / `anim_clip` (and `[assets] clips_dir = "clips"`). Backlot emits `ApplyBonePoseOverrides` per frame from the `.bclip` track while keeping native `.ycd` streaming 100% supported.
-- **True 3D Bone-Space IK:** When `WorldSnapshot.bones` is populated, `RoleBone` IK pins resolve `target_bone` and optional `pole_hint_bone` directly from live 3D bone transforms (with `SkeletonMetrics` fallback when bone slices are absent).
-- **`PropAttach` Keyframes:** Use `kind = "prop_attach"` with `params = { prop = "prop_bottle_01", bone = "SKEL_R_Hand" }` (and optional `detach = true`). `SceneRunner` guarantees `DetachProp` teardown on node completion or abort.
+- **Dual-Path Custom Animations & 256-Track Passthrough:** Set `bclip_path = "clips/<node>_<role>.bclip"` on `[[scenes.nodes.clips]]` alongside `anim_dict` / `anim_clip` (and `[assets] clips_dir = "clips"`). Only `SKEL_ROOT` and `SKEL_Pelvis` (rest-relative delta) carry `local_translation`; spine/head/limb chain bones export rotations only so 5'0"–6'5" rigs keep native limb lengths. Up to **256** tracks per `.bclip` are supported (22 canonical bones + deterministic `u16` IDs for extra keyed finger/face/prop bones), `BoneMaskSpec` (`bones`, `include_children`, `preserve_cloth_hair`, `blend_in_sec`/`blend_out_sec`) is enforced on `ApplyBonePoseOverrides`, and looping `.bclip`s smoothly slerp across `frame[N-1] -> frame[0]`.
+- **True 3D Bone-Space IK & `PropAttach`:** `RoleBone` IK pins resolve `target_bone` and optional `pole_hint_bone` from live 3D bone transforms (with asymmetric regional `SkeletonMetrics` surface fallback). `kind = "prop_attach"` with `params = { prop = "prop_bottle_01", bone = "SKEL_R_Hand" }` guarantees `DetachProp` teardown on node completion or abort.
+- **3D Body-Size Audit (`backlot-cli audit`):** Sweeps scenes across **5 canonical builds** (`5'0" Skinny`, `5'10" Average`, `6'2" Muscular`, `5'11" Heavy`, `6'5" Average`) in `--matrix fast` (7 extreme pairs) or `--matrix full` (25 pairs) using 22-bone 3D FK/IK + 16-volume watertight body proxies (3 torso ellipsoids + 13 limb/head capsules). Pass `--render-sheet <dir>` to export dark-themed 4-panel vector SVGs (Side, Front, Top-Down, 3/4 Isometric) with penetration witness arrows.
+- **3D Backlot Live Studio (`backlot-cli studio`):** 100% offline interactive 3D viewport (Orbit, Side, Front, Top-Down, Split 3D+Top) with real 22-bone rigs, translucent body volumes, red clipping markers, IK error vectors, 1-click **Body-Size Stress Matrix** tab (`POST /api/audit`), clickable SVG Scene State Graph, Parry/Branch triggers, Stamina/Tags/Wearables toggles, frame-exact `.bclip` stepper, compact AI JSON export, and persistent/live-game dX/dY/dZ/Yaw nudges (`.backlot_studio_nudges.json` & Studio IPC).
 
-Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`.
+Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`, `skinny-to-heavy`, `heavy-to-skinny`, `muscular-to-skinny` (reports `torso_clearance` mm and `eff_sep` m).
 
 ### Per-Pack Quarantine vs. Strict `backlot-cli lint`
 
@@ -289,7 +316,7 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 
 ---
 
-## 6. Lint & Pack-Loader Diagnostic Reference (`E0200`–`E0227`)
+## 6. Lint, Pack-Loader & Audit Diagnostic Reference (`E0200`–`E0228`, `E1001`–`E1007`)
 
 | Code | Severity | Meaning & Fix |
 | :--- | :--- | :--- |
@@ -318,6 +345,15 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 | `E0225` | Error | Multi-pack loader: no `manifest.toml` files found in directory, unreadable file, TOML parse error, or inner manifest lint error. |
 | `E0226` | Error | Invalid `[[distributions]]` rule (empty `id`, `chance` outside `[0.0, 1.0]`, invalid flag/wearable/archetype token, or empty `add_tags`). |
 | `E0227` | Error | Invalid `[[anim_layers]]` spec (empty `id`/clip/mask, non-positive `rate`, invalid condition operator/range, or nesting depth > 16). |
+| `E0228` | Error | Unknown `contact_profile` reference or invalid body-proxy part name in `[contact_profiles.<name>]` / `[[scenes.nodes.contact_rules]]`. |
+| `E1001` | Audit Error | `backlot-cli audit`: Unexpected inter-body penetration or over-budget `surface_contact` squish depth. |
+| `E1002` | Audit Error | `backlot-cli audit`: Ground sink violation (foot/pelvis penetrates below floor plane). |
+| `E1003` | Audit Error | `backlot-cli audit`: IK tracking error / hovering pin beyond tolerance. |
+| `E1004` | Audit Error | `backlot-cli audit`: Limb pole flip detected between frames. |
+| `E1005` | Audit Error | `backlot-cli audit`: Joint range-of-motion (ROM) violation. |
+| `E1006` | Audit Error | `backlot-cli audit`: Planted foot skate violation. |
+| `E1007` | Audit Error | `backlot-cli audit`: Angular velocity spike or looping clip seam discontinuity. |
+| `I1000`–`I1002` | Audit Info | `backlot-cli audit`: Summary metrics, JSON report output, and 4-panel SVG contact sheet export status. |
 | `W0201` | Warning | Orphaned graph node unreachable from `entry_node` via `[[scenes.edges]]`. |
 | `W0202` | Warning | Non-standard `[blender]` convention (recommended: `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`). |
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |

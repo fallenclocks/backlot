@@ -10,9 +10,12 @@
 - [Blender Rig & Export Spec (rage9_biped_v1)](BLENDER_RIG_SPEC.md)
 
 # For Plugin & Framework Developers
-- [Plugin & SDK Guide (Lua 5.4 & C-ABI v0.6)](plugin-sdk-guide.md)
+- [Plugin & SDK Guide (Lua 5.4 & C-ABI v0.7)](plugin-sdk-guide.md)
+- [Lua 5.4 API Reference & Cookbook](lua-api-reference.md)
+- [SDK Primitives Expansion Plan](sdk-primitives-roadmap.md)
 
 # Project & AI Agent Index
 - [Publishing & Release Plan](PUBLISHING.md)
 - [Roadmap & Stage Tracker](ROADMAP.md)
 - [AI Agent Index (llms.txt)](llms.txt)
+- [Complete AI Agent Bundle (llms-full.txt)](llms-full.txt)

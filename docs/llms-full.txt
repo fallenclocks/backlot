@@ -1,0 +1,171 @@
+# Backlot — Complete AI Agent Reference Bundle (`llms-full.txt`)
+
+> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI v0.7 plugins (C++17 / Rust / C#).
+> **Status:** `0.1.0-preview` · **C-ABI:** `v0.7` (`ABI_MAJOR=0`, `ABI_MINOR=7`, backward-compatible with `v0.1`–`v0.6`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
+
+---
+
+## 1. Layout & Storage Contract
+
+- **Mods & Packs (portable):** `<GTA6_ROOT>/Backlot/packs/<pack-id>/manifest.toml` and `<GTA6_ROOT>/Backlot/plugins/<plugin-id>/{plugin.toml, plugin.lua|*.dll, menu.toml}`
+- **Persistent User Data (Zero OneDrive locks):** `%LOCALAPPDATA%\Backlot\{user,saves,logs}` (`overrides.toml`, `menu_settings.json`, `GTASIM1` checksummed save sidecars)
+- **JSON Schemas:** `schemas/manifest.schema.json`, `schemas/plugin.schema.json`, `schemas/menu.schema.json`
+
+---
+
+## 2. Headless Verification Loop (ALWAYS run with `--format json`)
+
+```bash
+# Lint pack manifest(s)
+cargo run -p backlot-cli -- lint <manifest.toml | packs_dir> --format json
+
+# Audit scenes across 5 canonical body builds (fast=7 pairs, full=25 pairs) + optional 4-panel SVG sheets
+cargo run -p backlot-cli -- audit <pack_or_dir> --matrix fast --profile auto --format json
+
+# Simulate multi-pack runtime deterministically
+cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json
+
+# Verify Lua or native plugin against SDK v0.7 contract & per-tier sandbox budgets
+cargo run -p backlot-cli -- conformance <plugin.lua | plugin.dll | plugin.dylib> --format json
+
+# Inspect a .bclip animation file at timestamp t
+cargo run -p backlot-cli -- inspect-clip <clip.bclip> --time 0.5 --format json
+
+# Verify height & body-build IK solver presets (6ft5-to-5ft0, skinny-to-heavy, heavy-to-skinny, muscular-to-skinny)
+cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
+```
+
+---
+
+## 3. Lua 5.4 Plugin Sandbox & Rules
+
+- **Allowed stdlibs:** `table`, `string` *(NO pattern functions: `find`, `match`, `gmatch`, `gsub` are `nil`!)*, `utf8`, `math`.
+- **Blocked globals:** `io`, `os`, `package`, `debug`, `coroutine`, `require`, `dofile`, `loadfile`, `load`, `collectgarbage`, `pcall`, `xpcall`, `warn`, plus `__gc` / `__close` metamethods.
+- **Imports:** Use `host.import("rel_path.lua")` (relative to plugin dir, `<= 2 MiB`, text-only, cycle-checked).
+- **Budgets & Caps:** `4 MiB` heap · per-tier instruction budgets (**`50,000`** `on_tick_1hz`/event hooks, **`10,000`** 20 Hz `on_tick_sim`, **`3,000`** opt-in `on_frame` requiring `capabilities = ["on_frame"]` in `plugin.toml`) · `64` staged actions/hook · `1,024 B` max key len · `4,096 B` max cosave value · `256` cosave keys/plugin.
+- **Transactional staging:** Mutating/UI calls roll back if a hook errors or exceeds its instruction/memory budget.
+- **HookEventView (`ev`):** `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Never store `ev` across ticks. Return `"handled"` to stop propagation or `"pass_through"` (or `nil`) to continue.
+
+### All 17 Hook Callbacks (`HookKind` `0..=16`)
+
+| ID | C Constant | Lua Global Function | Typical `ev.param_hash` |
+| :--- | :--- | :--- | :--- |
+| `0` | `GTA_HOOK_ON_SCENE_START` | `on_scene_start(ev)` | Scene hash |
+| `1` | `GTA_HOOK_ON_SCENE_END` | `on_scene_end(ev)` | Scene hash / abort reason |
+| `2` | `GTA_HOOK_ON_INPUT_OVERRIDE` | `on_input_override(ev)` | Input action hash |
+| `3` | `GTA_HOOK_ON_TICK_1HZ` | `on_tick_1hz(ev)` | `0` |
+| `4` | `GTA_HOOK_ON_L2_PROMPT` | `on_l2_prompt(ev)` | Focus context hash |
+| `5` | `GTA_HOOK_ON_PROMPT_SELECTED` | `on_prompt_selected(ev)` | `host.intern(prompt_id)` |
+| `6` | `GTA_HOOK_ON_RADIAL_SELECTED` | `on_radial_selected(ev)` | `host.intern(action)` |
+| `7` | `GTA_HOOK_ON_MENU_ACTION` | `on_menu_action(ev)` | `host.intern(item_id)` |
+| `8` | `GTA_HOOK_ON_CUSTOM_EVENT` | `on_custom_event(ev)` | `host.intern(topic)` / payload hash |
+| `9` | `GTA_HOOK_ON_WITNESS_ALERT` | `on_witness_alert(ev)` | Witness tag hash |
+| `10` | `GTA_HOOK_ON_PRE_DEATH` | `on_pre_death(ev)` | `0` |
+| `11` | `GTA_HOOK_ON_CONSEQUENCE_RESOLVE` | `on_consequence_resolve(ev)` | `host.intern(consequence)` |
+| `12` | `GTA_HOOK_ON_HANDOFF` | `on_handoff(ev)` | Handoff scene/consequence hash |
+| `13` | `GTA_HOOK_ON_GAME_TIMER` | `on_game_timer(ev)` | `host.intern(timer_key)` |
+| `14` | `GTA_HOOK_ON_HOTKEY` | `on_hotkey(ev)` | `host.intern(action_id)` |
+| `15` | `GTA_HOOK_ON_TICK_SIM` | `on_tick_sim(ev)` | Microsecond delta (20 Hz fixed-step, 10k Lua budget) |
+| `16` | `GTA_HOOK_ON_FRAME` | `on_frame(ev)` | Microsecond delta (60+ Hz, 3k Lua budget; requires `capabilities = ["on_frame"]`) |
+
+---
+
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (46 Functions)
+
+### Core, Config, Imports, Events & Cosave
+- `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
+- `host.get_config(key: string) -> string | nil`
+- `host.verify_view_epoch(view_tick: integer) -> boolean` *(throws if stale)*
+- `host.import(rel_path: string) -> any`
+- `host.get_save_data(key: string) -> string | nil`
+- `host.set_save_data(key: string, value: string) -> boolean` *(value <= 4096 B)*
+- `host.emit_event(topic: string, actor?: integer, payload?: string | integer) -> boolean`
+
+### UI, Pause Menu & Hotkeys
+- `host.register_prompt(id, scene_id, label, input_hint?, priority) -> boolean`
+- `host.register_radial(id, category, action, label, priority) -> boolean`
+- `host.set_hud_meter(id, meter_key, label, value_norm, visible) -> boolean`
+- `host.register_menu_tab(tab_id, title, priority) -> boolean`
+- `host.register_menu_toggle(tab_id, item_id, label, default_bool, priority) -> boolean`
+- `host.register_menu_slider(tab_id, item_id, label, default, min, max, step, priority) -> boolean`
+- `host.register_menu_action(tab_id, item_id, label, priority) -> boolean`
+- `host.register_hotkey(action_id, label, vk_code, modifiers?: ("shift"|"ctrl"|"alt")[], allow_conflict?) -> boolean`
+
+### Scene Control & Queries
+- `host.query_scenes(filter?: { tags?, exclude_tags?, min_roles?, max_roles?, anchor? }) -> [{ id, hash, pack_id, display_name, role_count, tags, allowed_anchors }]`
+- `host.queue_trigger_scene(scene_id, actor_or_actor_array, anchor?) -> boolean`
+- `host.queue_abort_scene(scene_handle) -> boolean`
+- `host.set_scene_intensity(scene_handle, intensity) -> boolean`
+- `host.submit_scene_input(scene_handle, role, action) -> boolean`
+- `host.jump_to_node(scene_handle, node_id) -> boolean`
+
+### World, Actors, Vehicles & Meters
+- `host.get_player() -> integer | nil`
+- `host.get_lock_on_target() -> integer | nil`
+- `host.get_wanted_level() -> integer`
+- `host.query_actor(actor) -> { actor_handle, health_norm, stamina_norm, in_scene, flags, region_hash, pos = { x, y, z } } | nil`
+  - `flags` bitmask: `1=IS_PLAYER, 2=IN_COMBAT, 4=RAGDOLL, 8=IN_VEHICLE, 16=DEAD, 32=DOWNED, 64=MASKED, 128=LETHAL_PENDING`
+- `host.find_nearby_actors(x, y, z, radius_m) -> [{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, pos }]` *(max 64, sorted closest-first)*
+- `host.get_custom_meter(actor, key) -> number | nil`
+- `host.set_custom_meter(actor, key, value, decay?, min?, max?) -> boolean` *(defaults: `decay=0, min=0, max=1`)*
+- `host.get_vehicles() -> [{ handle, model_hash, class_hash, seat_count, occupant_count, x, y, z, engine_running, locked }]`
+- `host.get_game_clock() -> number` *(continuous in-game seconds)*
+- `host.get_delta_sec() -> number` *(elapsed delta seconds for current tick)*
+
+### Tags, Wearables, Police BOLO & Layer Traces
+- `host.add_status_tag(actor, tag, duration_sec?) -> boolean` *(`nil` = permanent)*
+- `host.remove_status_tag(actor, tag) -> boolean`
+- `host.get_entity_tags(actor) -> [{ tag, pack_id, rule_id }]`
+- `host.has_entity_tag(actor, tag) -> boolean`
+- `host.get_wearables(actor) -> { bits, hat, glasses, mask, jacket, gloves, bag, exposed_torso, exposed_lower, uniform, outfit_hash, bolo_match } | nil`
+- `host.set_wearable(actor, wearable_name, equipped, prop_hash?) -> boolean` *(`wearable_name`: `"hat"|"glasses"|"mask"|"jacket"|"gloves"|"bag"|"exposed_torso"|"exposed_lower"|"uniform"`)*
+- `host.get_police_bolo(actor_opt?) -> { active, described_wearables, recognition_confidence, match_score }`
+- `host.trace_anim_layers(actor) -> [{ pack_id, layer_id, slot, priority, matched, selected, reason }]`
+
+### Living-World Guardrails
+- `host.acquire_lease(actor, scope, priority?, ttl_sec?, emergency_mask?) -> boolean`
+  - `scope`: `"observe_only"` (`0`), `"gaze_and_speech"` (`1`), `"upper_body_gesture"` (`2`), `"full_body_scene"` (`3`), `"vehicle_seat"` (`4`); `emergency_mask` default `0b111`.
+- `host.release_leases() -> boolean`
+- `host.propose_consequence(target_actor, category, consequence, priority, weight, handoff_scene?) -> boolean`
+- `host.set_lethal_interception(actor, enabled, floor_norm?) -> boolean` *(default `floor_norm=0.05`)*
+- `host.set_pacified(actor_a, actor_b, pacified, clear_combat?) -> boolean` *(default `clear_combat=true`)*
+- `host.promote_actor_vip(actor, alias?) -> boolean`
+- `host.set_game_timer(actor, key, delay_game_sec, repeat_sec?) -> boolean`
+
+---
+
+## 5. `manifest.toml` v1 & Blender Rig Essentials
+
+- **Required top-level:** `schema_version = 1`, `[pack]` (`id`, `name`, `version`, `authors`, `min_framework_version`, `tags`), plus at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, or `[[anim_layers]]`.
+- **Canonical Rig (`rage9_biped_v1`):** `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`, Left = `+X`, Right = `-X`, `unit_scale = 1.0`, `root_motion_bone = "SKEL_ROOT"`, 22 canonical bones (`SKEL_ROOT`, `SKEL_Pelvis`, `SKEL_Spine0..3`, `SKEL_Neck_1`, `SKEL_Head`, `SKEL_L/R_Clavicle`, `UpperArm`, `Forearm`, `Hand`, `Thigh`, `Calf`, `Foot`).
+- **`.bclip` v1 Rules:** Only `SKEL_ROOT` and `SKEL_Pelvis` (rest-relative delta) carry `local_translation`; chain bones are rotation-only so 5'0"–6'5" rigs preserve native limb lengths. Up to **256** keyed tracks per `.bclip` (`>22` extra finger/face/prop bones supported); `BoneMaskSpec` (`bones`, `include_children`, `preserve_cloth_hair`, `blend_in_sec`/`blend_out_sec`) is enforced on `ApplyBonePoseOverrides`; looping clips slerp `frame[N-1] -> frame[0]`.
+- **Regional Body-Volume Retargeting & Contact Rules:**
+  - Zero-offset `role_bone` IK pins (`offset_local = [0, 0, 0]`) auto-push onto the target bone's surface along the approach vector; 2-iteration forearm/shin capsule push-out bows wrapping limbs around wider torsos.
+  - Node-level `[scenes.nodes.contact_anchor]`: `source_role`, `target_role`, `kind = "chest_to_chest" | "pelvis_to_pelvis" | "pelvis_to_thigh"`, `offset_local`.
+  - Top-level `[contact_profiles.<name>]` (`rules = [{ part_a, part_b, mode = "forbid" | "surface_contact" | "allow_overlap", max_depth_mm? }]`), referenced via node `contact_profile` (supports `<pack_id>:<name>` cross-pack namespacing) or per-node `[[scenes.nodes.contact_rules]]`. Valid parts (16 + `*`): `pelvis`, `belly`, `chest`, `head`, `l/r_upper_arm`, `l/r_forearm`, `l/r_hand`, `l/r_thigh`, `l/r_calf`, `l/r_foot`, `*`. Lint code: `E0228`.
+- **Blender Markers & 1-Click N-Panel (`tools/blender/backlot_export.py`):**
+  - `node:<id>:<posture_in>-><posture_out>[:loop]` (`standing|kneeling|seated|prone|wall|elevated`)
+  - `win:<hit|parry|branch_input>:<role>:<start|end>[:input_action]`
+  - `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`
+  - `anchor:<kind>:<src>-><dst>[:ox,oy,oz]` (or `backlot_contact_anchor` custom property)
+  - IK Pin Empties: `IKPIN_<source_role>_<left_hand|right_hand|left_foot|right_foot>_to_<target_role>_<target_bone>` with animated `backlot_weight` (`0.0..=1.0`).
+- **Audit Codes (`backlot-cli audit`):** `E1001` penetration/over-squish, `E1002` ground sink, `E1003` IK tracking error, `E1004` pole flip, `E1005` joint ROM, `E1006` foot skate, `E1007` angular velocity/loop seam spike; `I1000`–`I1002` summary/JSON/SVG contact sheets.
+- **Pack-Namespaced Bone Masks:** Prefer `"<pack.id>:<mask_name>"` to avoid `W0206` bare-name collision warnings.
+- **Declarative Trigger (`[scenes.trigger]`):** `mode = "manual" | "l2_prompt" | "radial" | "proximity"`, `prompt_label`, `input_hint`, `radial_category`, `max_distance_m`, `require_idle`, `cooldown_sec`.
+- **Edge Conditions (`[[scenes.edges]]`):** `trigger = "on_complete" | "on_input" | "on_window" | "on_meter"`; conditions: `meter_gte`, `meter_lte`, `has_tag`, `lacks_tag`, `rel_gte`, `rel_lte`.
+
+---
+
+## 6. Declarative `plugin.toml` & `menu.toml`
+
+- **`plugin.toml`:** `schema_version = 1`, `[plugin]` (`id`, `name`, `version`, `entry = "plugin.lua"` or native binary, `capabilities = []` — add `"on_frame"` to opt a Lua plugin into `on_frame(ev)`), `[config]` (default string key-values overridden by `user/overrides.toml`).
+- **`menu.toml`:** `schema_version = 1`, `[tab]` (`id`, `title`, `priority`), `[[items]]` (`kind = "toggle" | "slider" | "choice" | "action" | "read_only"`), `[[hotkeys]]` (`action_id`, `label`, `vk_code`, `modifiers`, `allow_conflict`). Changes persist automatically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
+
+---
+
+## 7. C-ABI `v0.7` Native Plugin Contract
+
+- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.7`, backward-compatible with `v0.1`–`v0.6`), `include/backlot_sdk.hpp` (C++17), `include/BacklotSdk.cs` (C# NativeAOT), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
+- **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t) -> uint32_t`, `plugin_init(const GtaHostApiVTable*) -> uint32_t`, optional `plugin_shutdown(void)`. Wrap exports in `catch_unwind` / `try-catch` (never unwind across `extern "C"`).
+- **VTable (`18` functions):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`.
+- **Status Codes (`GtaSdkStatus`):** `0=Ok`, `1=InvalidHandle`, `2=BufferTooSmall`, `3=AbiMismatch`, `4=ReentrancyDenied`, `5=BudgetExceeded`, `6=InternalError`, `7=NotFound`.
