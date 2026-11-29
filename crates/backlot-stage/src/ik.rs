@@ -205,8 +205,16 @@ pub fn solve_pair_alignment_probe(
     let standing_pelvis_z = a_pelvis_z.min(ground_z + heel_m + (upper_leg + lower_leg) * 0.99);
     let standing_drop = (a_pelvis_z - standing_pelvis_z).max(0.0);
 
+    let b_upper_leg = (actor_b.upper_leg_mm as f32 / 1000.0).max(0.05);
+    let b_lower_leg = (actor_b.lower_leg_mm as f32 / 1000.0).max(0.05);
+    let b_heel_m = actor_b.heel_offset_mm as f32 / 1000.0;
+    let b_standing_pelvis_z =
+        b_pelvis_z.min(ground_z + b_heel_m + (b_upper_leg + b_lower_leg) * 0.99);
+    let b_standing_drop = (b_pelvis_z - b_standing_pelvis_z).max(0.0);
+    let b_adjusted_shoulder_z = b_shoulder_z - b_standing_drop;
+
     // Step 1-2: Compute feasible pelvis drop clamped by max_knee_flex_deg relative to actual standing hip height.
-    let height_delta = (a_shoulder_z - b_shoulder_z).max(0.0);
+    let height_delta = (a_shoulder_z - standing_drop - b_adjusted_shoulder_z).max(0.0);
     let max_rad = max_knee_flex_deg.clamp(0.0, 85.0).to_radians();
     let min_hip_to_foot = (upper_leg * upper_leg + lower_leg * lower_leg
         - 2.0 * upper_leg * lower_leg * (std::f32::consts::PI - max_rad).cos())
@@ -239,11 +247,45 @@ pub fn solve_pair_alignment_probe(
     let partner_target = Vec3::new(
         cached_offset_m[0],
         separation_m + cached_offset_m[1],
-        b_shoulder_z + cached_offset_m[2],
+        b_adjusted_shoulder_z + cached_offset_m[2],
     );
     // Anatomically behind & below the shoulder so forward/upward reaches (like uppercuts) never go collinear.
     let elbow_pole = Vec3::new(0.0, -0.15, adjusted_shoulder_z - 0.35);
     let arm_ik = solve_two_bone_ik(shoulder_pos, partner_target, elbow_pole, upper_arm, lower_arm);
+
+    // Solve Actor B's standing leg and relaxed arm facing Actor A (-Y) so both rigs have full 7-joint chains.
+    let b_hip_pos = Vec3::new(0.0, separation_m, b_standing_pelvis_z);
+    let b_foot_target = Vec3::new(0.0, separation_m, ground_z + b_heel_m);
+    let b_knee_pole = Vec3::new(
+        0.0,
+        separation_m - 0.4,
+        ground_z + (b_standing_pelvis_z - ground_z) * 0.5,
+    );
+    let b_leg_ik = solve_two_bone_ik(
+        b_hip_pos,
+        b_foot_target,
+        b_knee_pole,
+        b_upper_leg,
+        b_lower_leg,
+    );
+
+    let b_arm_len = ((actor_b.arm_span_mm as f32 / 1000.0) * 0.42).max(0.10);
+    let b_upper_arm = b_arm_len * 0.52;
+    let b_lower_arm = b_arm_len * 0.48;
+    let b_shoulder_pos = Vec3::new(0.0, separation_m, b_adjusted_shoulder_z);
+    let b_hand_target = Vec3::new(
+        0.0,
+        separation_m - b_arm_len * 0.24,
+        b_adjusted_shoulder_z - b_arm_len * 0.82,
+    );
+    let b_elbow_pole = Vec3::new(0.0, separation_m + 0.15, b_adjusted_shoulder_z - 0.35);
+    let b_arm_ik = solve_two_bone_ik(
+        b_shoulder_pos,
+        b_hand_target,
+        b_elbow_pole,
+        b_upper_arm,
+        b_lower_arm,
+    );
 
     AlignmentProbeReport {
         actor_a_height_mm: actor_a.shoulder_height_mm.saturating_add(260),
@@ -264,10 +306,13 @@ pub fn solve_pair_alignment_probe(
             ("hand".into(), [arm_ik.end_effector[1], arm_ik.end_effector[2]]),
         ],
         actor_b_joints_2d: vec![
-            ("foot".into(), [separation_m, ground_z]),
-            ("pelvis".into(), [separation_m, b_pelvis_z]),
-            ("shoulder".into(), [separation_m, b_shoulder_z]),
-            ("head".into(), [separation_m, b_shoulder_z + 0.24]),
+            ("foot".into(), [b_leg_ik.end_effector[1], b_leg_ik.end_effector[2]]),
+            ("knee".into(), [b_leg_ik.mid_joint[1], b_leg_ik.mid_joint[2]]),
+            ("pelvis".into(), [separation_m, b_standing_pelvis_z]),
+            ("shoulder".into(), [separation_m, b_adjusted_shoulder_z]),
+            ("head".into(), [separation_m, b_adjusted_shoulder_z + 0.24]),
+            ("elbow".into(), [b_arm_ik.mid_joint[1], b_arm_ik.mid_joint[2]]),
+            ("hand".into(), [b_arm_ik.end_effector[1], b_arm_ik.end_effector[2]]),
         ],
     }
 }

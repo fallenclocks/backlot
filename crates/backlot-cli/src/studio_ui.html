@@ -370,7 +370,7 @@ function drawRigScene(report, overlay) {
     ctx.fillText('✖ EMERGENCY COMBAT ABORT — OUTFITS & COLLISIONS RESTORED', 24, badgeY);
   }
 
-  const drawRig = (joints, color) => {
+  const drawRig = (joints, color, labelRight) => {
     const byName = Object.fromEntries(joints);
     const drawSeg = (a, b) => {
       if (!byName[a] || !byName[b]) return;
@@ -400,6 +400,8 @@ function drawRigScene(report, overlay) {
       drawSeg('shoulder', 'hand');
     }
 
+    ctx.textAlign = labelRight ? 'left' : 'right';
+    const labelDx = labelRight ? 8 : -8;
     joints.forEach(([name, p]) => {
       const [x, y] = toPx(p);
       ctx.fillStyle = '#0b0e14';
@@ -408,12 +410,13 @@ function drawRigScene(report, overlay) {
       ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '11px monospace';
-      ctx.fillText(name, x + 8, y + 3);
+      ctx.fillText(name, x + labelDx, y + 3);
     });
+    ctx.textAlign = 'left';
   };
 
-  drawRig(report.actor_a_joints_2d, '#22d3ee');
-  drawRig(report.actor_b_joints_2d, '#ff4d94');
+  drawRig(report.actor_a_joints_2d, '#22d3ee', false);
+  drawRig(report.actor_b_joints_2d, '#ff4d94', true);
 
   // Highlight active Two-Bone IK contact pin lock or hit impact burst
   if (overlay.ikWeight > 0.5) {

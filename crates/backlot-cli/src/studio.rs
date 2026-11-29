@@ -390,6 +390,32 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
         })
         .unwrap_or((first_pack_id, first_scene));
     let scene_id = chosen_scene.id.clone();
+    let pack_root = if pack_path.is_file() {
+        pack_path.parent().unwrap_or(pack_path)
+    } else {
+        pack_path
+    };
+    let mut node_bclips: BTreeMap<String, Bclip> = BTreeMap::new();
+    for node in &chosen_scene.nodes {
+        if let Some(rel) = node
+            .clips
+            .iter()
+            .find(|c| c.role == "initiator")
+            .or_else(|| node.clips.first())
+            .and_then(|c| c.bclip_path.as_deref())
+        {
+            let direct = pack_root.join(rel);
+            let loaded = Bclip::load_from_file(&direct).ok().or_else(|| {
+                fs::read_dir(pack_root).ok()?.find_map(|entry| {
+                    let sub = entry.ok()?.path().join(rel);
+                    Bclip::load_from_file(&sub).ok()
+                })
+            });
+            if let Some(bclip) = loaded {
+                node_bclips.insert(node.id.clone(), bclip);
+            }
+        }
+    }
     let witness_tag = chosen_scene
         .visibility_tags
         .first()
@@ -687,63 +713,85 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                     };
                     let env = ease_in * ease_out;
 
-                    if let Some(pin) = node.ik_pins.first() {
-                        let w = sample_weight_curve(&pin.weight_curve, node_t).clamp(0.0, 1.0) * env;
-                        let off = lerp3(idle_offset, pin.offset_local, w);
-                        (base_sep.max(0.30), w, off, req.allow_pelvis_compensation && w > 0.1, 0.0)
-                    } else {
-                        let a_shoulder_z =
-                            (skel_a.shoulder_height_mm as u32 + skel_a.heel_offset_mm as u32) as f32
-                                / 1000.0;
-                        let b_shoulder_z =
-                            (skel_b.shoulder_height_mm as u32 + skel_b.heel_offset_mm as u32) as f32
-                                / 1000.0;
-                        let arm_len = (skel_a.arm_span_mm as f32 / 1000.0) * 0.42;
-                        let sep = base_sep.max(0.30);
-                        let max_clear_y = (sep - 0.16).max(0.14);
+                    let a_shoulder_z =
+                        (skel_a.shoulder_height_mm as u32 + skel_a.heel_offset_mm as u32) as f32
+                            / 1000.0;
+                    let b_shoulder_z =
+                        (skel_b.shoulder_height_mm as u32 + skel_b.heel_offset_mm as u32) as f32
+                            / 1000.0;
+                    let arm_len = (skel_a.arm_span_mm as f32 / 1000.0) * 0.42;
+                    let mut sep = base_sep.max(0.30);
+                    if let Some(bclip) = node_bclips.get(&node.id) {
+                        if let Some(rm) = &bclip.root_motion {
+                            let fps = bclip.header.fps.max(1) as f32;
+                            let frame_idx =
+                                ((node_t * fps).floor() as usize).min(rm.len().saturating_sub(1));
+                            let root_y_disp: f32 =
+                                rm.iter().take(frame_idx + 1).map(|s| s.delta_m[1]).sum();
+                            sep = (sep - root_y_disp).max(0.32);
+                        }
+                    }
+                    let max_clear_y = (sep - 0.16).max(0.14);
 
-                        let node_lower = node.id.to_ascii_lowercase();
-                        let clip_lower = node
-                            .clips
-                            .first()
-                            .map(|c| c.anim_clip.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let has_tag = |tags: &[&str]| {
-                            tags.iter()
-                                .any(|tag| node_lower.contains(tag) || clip_lower.contains(tag))
+                    let node_lower = node.id.to_ascii_lowercase();
+                    let clip_lower = node
+                        .clips
+                        .first()
+                        .map(|c| c.anim_clip.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let has_tag = |tags: &[&str]| {
+                        tags.iter()
+                            .any(|tag| node_lower.contains(tag) || clip_lower.contains(tag))
+                    };
+
+                    let (hand_y, hand_z, sep_out) =
+                        if has_tag(&["greet", "wave", "nod", "hello", "checkin"]) {
+                            let wave = (node_t * 6.5).sin();
+                            (
+                                (arm_len * 0.34).min(max_clear_y) + 0.055 * wave,
+                                a_shoulder_z + 0.06 + 0.045 * (node_t * 6.5 + 0.8).sin(),
+                                sep,
+                            )
+                        } else if has_tag(&["deescalate", "calm", "hands_up", "surrender"]) {
+                            (
+                                (arm_len * 0.30).min(max_clear_y) + 0.02 * (node_t * 3.0).sin(),
+                                a_shoulder_z + 0.04 + 0.025 * (node_t * 2.4).cos(),
+                                sep + 0.08 * env,
+                            )
+                        } else if has_tag(&["standoff", "confront", "guard", "threat"]) {
+                            (
+                                (arm_len * 0.38).min(max_clear_y) + 0.025 * (node_t * 3.4).sin(),
+                                a_shoulder_z - 0.14 + 0.025 * (node_t * 2.6).cos(),
+                                sep,
+                            )
+                        } else {
+                            (
+                                (arm_len * 0.34).min(max_clear_y) + 0.035 * (node_t * 4.0).sin(),
+                                a_shoulder_z - 0.22 + 0.04 * (node_t * 3.2).cos(),
+                                sep,
+                            )
                         };
 
-                        let (hand_y, hand_z, sep_out) =
-                            if has_tag(&["greet", "wave", "nod", "hello", "checkin"]) {
-                                let wave = (node_t * 6.5).sin();
-                                (
-                                    (arm_len * 0.34).min(max_clear_y) + 0.055 * wave,
-                                    a_shoulder_z + 0.06 + 0.045 * (node_t * 6.5 + 0.8).sin(),
-                                    sep,
-                                )
-                            } else if has_tag(&["deescalate", "calm", "hands_up", "surrender"]) {
-                                (
-                                    (arm_len * 0.30).min(max_clear_y) + 0.02 * (node_t * 3.0).sin(),
-                                    a_shoulder_z + 0.04 + 0.025 * (node_t * 2.4).cos(),
-                                    sep + 0.08 * env,
-                                )
-                            } else if has_tag(&["standoff", "confront", "guard", "threat"]) {
-                                (
-                                    (arm_len * 0.38).min(max_clear_y) + 0.025 * (node_t * 3.4).sin(),
-                                    a_shoulder_z - 0.14 + 0.025 * (node_t * 2.6).cos(),
-                                    sep,
-                                )
-                            } else {
-                                (
-                                    (arm_len * 0.34).min(max_clear_y) + 0.035 * (node_t * 4.0).sin(),
-                                    a_shoulder_z - 0.22 + 0.04 * (node_t * 3.2).cos(),
-                                    sep,
-                                )
-                            };
+                    let goal_off = [0.0, hand_y - sep_out, hand_z - b_shoulder_z];
+                    let base_off = lerp3(idle_offset, goal_off, env);
 
-                        let goal_off = [0.0, hand_y - sep_out, hand_z - b_shoulder_z];
-                        let off = lerp3(idle_offset, goal_off, env);
-                        (sep_out, 0.0, off, false, env)
+                    if let Some(pin) = node.ik_pins.first() {
+                        let raw_w = sample_weight_curve(&pin.weight_curve, node_t).clamp(0.0, 1.0);
+                        let start_w = sample_weight_curve(&pin.weight_curve, 0.0).clamp(0.0, 1.0);
+                        let end_w = sample_weight_curve(&pin.weight_curve, dur).clamp(0.0, 1.0);
+                        let pin_ease_in = if start_w > 0.5 { ease_in } else { 1.0 };
+                        let pin_ease_out = if !node.looping && end_w > 0.5 { ease_out } else { 1.0 };
+                        let w = raw_w * pin_ease_in * pin_ease_out;
+                        let off = lerp3(base_off, pin.offset_local, w);
+                        (
+                            sep_out,
+                            w,
+                            off,
+                            req.allow_pelvis_compensation && w > 0.1,
+                            env * (1.0 - w),
+                        )
+                    } else {
+                        (sep_out, 0.0, base_off, false, env)
                     }
                 } else {
                     (live_sep, 0.0, idle_offset, false, 0.0)

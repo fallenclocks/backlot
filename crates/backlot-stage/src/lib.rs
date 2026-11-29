@@ -256,6 +256,10 @@ duration_sec = 0.5
         assert!(report.foot_penetration_mm < 1.0, "feet must not penetrate ground");
         assert!(!report.pole_flip_detected, "bone-local pole vector must not flip");
         assert!(report.hand_error_mm < 5.0, "hand should reach partner target cleanly");
+        assert_eq!(report.actor_b_joints_2d.len(), 7, "actor B should expose full 7-joint rig");
+        assert!(report.actor_b_joints_2d.iter().any(|(n, _)| n == "knee"));
+        assert!(report.actor_b_joints_2d.iter().any(|(n, _)| n == "elbow"));
+        assert!(report.actor_b_joints_2d.iter().any(|(n, _)| n == "hand"));
     }
 
     #[test]
@@ -1851,6 +1855,11 @@ duration_sec = 0.5
         assert!(report.hand_error_mm.is_finite());
         assert!(report
             .actor_a_joints_2d
+            .iter()
+            .all(|(_, xy)| xy[0].is_finite() && xy[1].is_finite()));
+        assert_eq!(report.actor_b_joints_2d.len(), 7);
+        assert!(report
+            .actor_b_joints_2d
             .iter()
             .all(|(_, xy)| xy[0].is_finite() && xy[1].is_finite()));
     }

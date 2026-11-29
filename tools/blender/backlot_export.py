@@ -235,7 +235,7 @@ def _clamp(value: float, lo: float, hi: float) -> float:
 
 _BCLIP_MAGIC = b"BCLP"
 _BCLIP_VERSION = 1
-_BCLIP_HEADER_STRUCT = struct.Struct("<4sHHHHHIHIQ")
+_BCLIP_HEADER_STRUCT = struct.Struct("<4sHHHHIHHIQ")
 _BCLIP_TRACK_DESC_STRUCT = struct.Struct("<HH")
 _BCLIP_VEC3_I16_STRUCT = struct.Struct("<hhh")
 _BCLIP_VEC4_I16_STRUCT = struct.Struct("<hhhh")

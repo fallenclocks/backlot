@@ -182,7 +182,7 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
 
 fn render_ik_svg(probe: &AlignmentProbeReport) -> String {
     let to_px = |p: [f32; 2]| -> (f32, f32) { (120.0 + p[0] * 240.0, 520.0 - p[1] * 240.0) };
-    let draw_actor = |joints: &[(String, [f32; 2])], color: &str| -> String {
+    let draw_actor = |joints: &[(String, [f32; 2])], color: &str, label_right: bool| -> String {
         let mut s = String::new();
         let mut push_chain = |indices: &[usize]| {
             let pts: Vec<String> = indices
@@ -201,19 +201,22 @@ fn render_ik_svg(probe: &AlignmentProbeReport) -> String {
             }
         };
         if joints.len() >= 7 {
-            // Actor A: foot -> knee -> pelvis -> shoulder -> head, plus shoulder -> elbow -> hand.
+            // Actor rig: foot -> knee -> pelvis -> shoulder -> head, plus shoulder -> elbow -> hand.
             push_chain(&[0, 1, 2, 3, 4]);
             push_chain(&[3, 5, 6]);
         } else {
             let all: Vec<usize> = (0..joints.len()).collect();
             push_chain(&all);
         }
+        let anchor = if label_right { "start" } else { "end" };
+        let dx = if label_right { 8.0 } else { -8.0 };
         for (name, p) in joints {
             let (x, y) = to_px(*p);
+            let dy = if !label_right && name == "hand" { -6.0 } else { 3.0 };
             s.push_str(&format!(
-                "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"5\" fill=\"{color}\" /><text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#222\">{name}</text>\n",
-                x + 7.0,
-                y - 4.0
+                "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"5\" fill=\"{color}\" /><text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" font-size=\"11\" fill=\"#222\">{name}</text>\n",
+                x + dx,
+                y + dy
             ));
         }
         s
@@ -227,8 +230,8 @@ fn render_ik_svg(probe: &AlignmentProbeReport) -> String {
         probe.pelvis_drop_mm,
         probe.knee_flex_deg,
         probe.hand_error_mm,
-        draw_actor(&probe.actor_a_joints_2d, "#1d4ed8"),
-        draw_actor(&probe.actor_b_joints_2d, "#b91c1c"),
+        draw_actor(&probe.actor_a_joints_2d, "#1d4ed8", false),
+        draw_actor(&probe.actor_b_joints_2d, "#b91c1c", true),
     )
 }
 

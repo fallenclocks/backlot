@@ -113,9 +113,20 @@
 
 ---
 
+## Stage 10C: Post-Preview Modder DX Enhancements (Planned)
+
+- [ ] **In-game developer console & text prompt:** `m.console` / `m.command` with tab completion, built-ins (`help`, `mods`, `exports`, `emit`, `call`, `profile`), and `ask_text` input modals.
+- [ ] **Synchronous inter-mod RPC:** `export` / `call_export` alongside async `OnCustomEvent` with typed `Args`, return values, and re-entrancy (`Busy`) guards.
+- [ ] **Gameplay & spatial event diffing:** Built-in `GameEvent` triggers (`PlayerDied`, `EnteredVehicle`/`LeftVehicle`, `WeaponChanged`, `InteriorChanged`), `Zone` (circle/sphere/box) enter/exit triggers, and entity pool created/removed hooks.
+- [ ] **Runtime-writable plugin settings & per-mod storage:** `settings.set` + atomic `settings.save` to per-mod `settings.toml`, plus sandboxed atomic per-mod file I/O (`read_mod_file` / `write_mod_file`).
+- [ ] **Signed Mod Store & CLI installer:** Signed `store/mods.toml` index (SHA-256, size, ABI version validation) + `backlot-cli install <id>`.
+
+---
+
 ## Stage 11: GTA VI PC Launch — Live Leonida Wiring & In-Game Polish (Blocked on Game Release)
 
 - [ ] Populate `RAGE9_SIGNATURE_CHAINS` in `backlot-native`, wire `Win32Rage9Ops` script-fiber natives, and verify live `crSkeletonData` against `rage9_biped_v1` using Stage 8 dumpers.
+- [ ] Verify RAGE 9 bridge invariants against retail PC build: 16-byte `ScriptHandle` layout, 64-bit model / 32-bit weapon hashes, active script VM context (`run_as`) for script-owned resources, and shared outfit pool release.
 - [ ] Map official Leonida district hashes, audio cues, prop hashes, and tune rumor propagation / schedule coexistence against Rockstar's ambient NPC routines.
 - [ ] Wire `NativePauseMenuStubBackend` once GTA VI's native frontend/Scaleform pause tab is reverse-engineered (`DrawerMenuBackend` covers Day 1).
 - [ ] Cut final signed Windows release archives (`Backlot-AllInOne-FOMOD` + standalone optional files) and publish.
