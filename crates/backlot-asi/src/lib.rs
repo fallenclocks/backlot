@@ -165,8 +165,8 @@ mod win32_menu_probe {
     pub fn is_loaded() -> bool {
         // SAFETY: Null-terminated static ASCII module names passed to `GetModuleHandleA`.
         unsafe {
-            !GetModuleHandleA(b"BacklotMenu.asi\0".as_ptr()).is_null()
-                || !GetModuleHandleA(b"backlot_menu_asi.dll\0".as_ptr()).is_null()
+            !GetModuleHandleA(c"BacklotMenu.asi".as_ptr().cast::<u8>()).is_null()
+                || !GetModuleHandleA(c"backlot_menu_asi.dll".as_ptr().cast::<u8>()).is_null()
         }
     }
 }
