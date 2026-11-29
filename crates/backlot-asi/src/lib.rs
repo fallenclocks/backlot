@@ -2057,6 +2057,229 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         true
     }
+
+    pub fn loaded_pack_count(&self) -> usize {
+        self.manifests
+            .current()
+            .scene_packs
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    pub fn loaded_plugin_count(&self) -> usize {
+        self.loaded_plugins.iter().map(|s| s.loaded.len()).sum()
+    }
+}
+
+/// Detect the active `GameTargetProfile` from the host executable name.
+/// Defaults to GTA VI (`rage9`) for all executables except the RDR2 (`rage8`) testbed.
+pub fn detect_target_profile(exe_name: &str) -> GameTargetProfile {
+    let lower = std::path::Path::new(exe_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe_name)
+        .to_ascii_lowercase();
+    if lower == "rdr2.exe" || lower == "rdr2" {
+        GameTargetProfile::rdr2_testbed()
+    } else {
+        GameTargetProfile::gta6_default()
+    }
+}
+
+fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
+    let blal = backlot_root.join("addresslib.blal");
+    if blal.is_file() {
+        if let Ok(bytes) = std::fs::read(&blal) {
+            if let Ok(lib) = AddressLib::from_bytes(&bytes) {
+                return Some(lib);
+            }
+        }
+    }
+    let json = backlot_root.join("addresslib.json");
+    if json.is_file() {
+        if let Ok(bytes) = std::fs::read(&json) {
+            if let Ok(lib) = serde_json::from_slice::<AddressLib>(&bytes) {
+                return Some(lib);
+            }
+        }
+    }
+    None
+}
+
+fn load_optional_crossmap(backlot_root: &Path, game_id: &str) -> Option<NativeCrossmap> {
+    let blcm = backlot_root.join("crossmap.blcm");
+    if blcm.is_file() {
+        if let Ok(bytes) = std::fs::read(&blcm) {
+            if let Ok(cm) = NativeCrossmap::from_bytes(&bytes) {
+                return Some(cm);
+            }
+        }
+    }
+    let txt = backlot_root.join("crossmap.txt");
+    if txt.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&txt) {
+            if let Ok(cm) = NativeCrossmap::from_text(game_id, "auto", &raw) {
+                return Some(cm);
+            }
+        }
+    }
+    None
+}
+
+/// Game-agnostic live runtime bootstrap session shared by Windows `DllMain` and headless
+/// integration tests (detects target profile, resolves split paths, opens `Backlot.log`,
+/// loads optional AddressLib/NativeCrossmap, loads packs/plugins, and serves Studio IPC).
+#[derive(Debug)]
+pub struct LiveBootstrapSession<B: GameBridge> {
+    pub paths: BacklotPaths,
+    pub profile: GameTargetProfile,
+    pub logger: Option<StructuredFileLogger>,
+    pub ipc: Option<StudioIpcServer>,
+    pub host: RuntimeHost<B>,
+    tick: TickId,
+}
+
+impl<B: GameBridge> LiveBootstrapSession<B> {
+    pub fn start(
+        bridge: B,
+        game_root: impl Into<std::path::PathBuf>,
+        exe_name: &str,
+        ipc_port: u16,
+        data_root_override: Option<std::path::PathBuf>,
+    ) -> Self {
+        let profile = detect_target_profile(exe_name);
+        let paths = BacklotPaths::resolve(game_root, data_root_override);
+        let _ = paths.ensure_dirs();
+
+        let logger = StructuredFileLogger::new(&paths.logs_dir, DEFAULT_MAX_LOG_BYTES).ok();
+        if let Some(log) = &logger {
+            let _ = log.log(
+                "INFO",
+                "bootstrap",
+                &format!(
+                    "starting Backlot (target={}, engine={}, game_root={}, data_root={})",
+                    profile.game_id,
+                    profile.engine_gen,
+                    paths.game_root.display(),
+                    paths.data_root.display()
+                ),
+            );
+        }
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.target_profile = profile.clone();
+        host.set_crash_log_path(paths.logs_dir.join("BacklotCrash.json"));
+
+        let addr_lib = load_optional_address_lib(&paths.backlot_root);
+        let crossmap = load_optional_crossmap(&paths.backlot_root, &profile.game_id);
+        if addr_lib.is_some() || crossmap.is_some() {
+            host.set_address_lib_and_crossmap(0, addr_lib.as_ref(), crossmap.as_ref());
+            host.target_profile.address_lib = addr_lib;
+            host.target_profile.crossmap = crossmap;
+            if let Some(log) = &logger {
+                let _ = log.log(
+                    "INFO",
+                    "bootstrap",
+                    &format!(
+                        "loaded lookup tables (addresslib={}, crossmap={})",
+                        host.target_profile.address_lib.is_some(),
+                        host.target_profile.crossmap.is_some()
+                    ),
+                );
+            }
+        }
+
+        match host.load_from_paths(&paths, 0) {
+            Ok(()) => {
+                if let Some(log) = &logger {
+                    let _ = log.log(
+                        "INFO",
+                        "bootstrap",
+                        &format!(
+                            "loaded {} pack(s), {} plugin(s), {} quarantined",
+                            host.loaded_pack_count(),
+                            host.loaded_plugin_count(),
+                            host.quarantined_packs.len()
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                if let Some(log) = &logger {
+                    let _ = log.log("WARN", "bootstrap", &format!("load_from_paths error: {err}"));
+                }
+            }
+        }
+
+        let ipc = match StudioIpcServer::bind(ipc_port) {
+            Ok(server) => {
+                if let Ok(mut guard) = server.state().lock() {
+                    guard.status = backlot_bridge::LiveSessionStatus {
+                        attached: true,
+                        single_player_safe: true,
+                        game_build: format!("{}:{}", profile.game_id, profile.engine_gen),
+                        tick: 0,
+                        active_scenes: host.runner.active_count(),
+                        loaded_packs: host.loaded_pack_count(),
+                        loaded_plugins: host.loaded_plugin_count(),
+                    };
+                }
+                host.sync_ipc_profiler(server.state());
+                if let Some(log) = &logger {
+                    let _ = log.log(
+                        "INFO",
+                        "ipc",
+                        &format!("Studio IPC listening on 127.0.0.1:{}", server.port()),
+                    );
+                }
+                Some(server)
+            }
+            Err(err) => {
+                if let Some(log) = &logger {
+                    let _ = log.log("WARN", "ipc", &format!("failed to bind Studio IPC: {err}"));
+                }
+                None
+            }
+        };
+
+        Self {
+            paths,
+            profile,
+            logger,
+            ipc,
+            host,
+            tick: 0,
+        }
+    }
+
+    pub fn ipc_port(&self) -> Option<u16> {
+        self.ipc.as_ref().map(StudioIpcServer::port)
+    }
+
+    pub fn step_once(&mut self) {
+        self.tick = self.tick.saturating_add(1);
+        let _ = self.host.guarded_tick(self.tick);
+        if let Some(server) = &self.ipc {
+            if let Ok(mut guard) = server.state().lock() {
+                guard.status.tick = self.tick;
+                guard.status.active_scenes = self.host.runner.active_count();
+                guard.status.loaded_packs = self.host.loaded_pack_count();
+                guard.status.loaded_plugins = self.host.loaded_plugin_count();
+            }
+            self.host.sync_ipc_profiler(server.state());
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(log) = &self.logger {
+            let _ = log.log("INFO", "bootstrap", "shutting down Backlot runtime");
+        }
+        self.host.flush_cast_worker();
+        if let Some(mut server) = self.ipc.take() {
+            server.stop();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4094,6 +4317,67 @@ end
             }
             other => panic!("unexpected IPC response: {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_bootstrap_session_detects_profile_loads_packs_and_serves_ipc() {
+        assert_eq!(detect_target_profile("RDR2.exe").game_id, "rdr2_testbed");
+        assert_eq!(detect_target_profile("RDR2.exe").engine_gen, "rage8");
+        assert_eq!(detect_target_profile("GTA6.exe").game_id, "gta6");
+        assert_eq!(detect_target_profile("GTA6.exe").engine_gen, "rage9");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_live_bootstrap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let pack_dir = game_root.join("Backlot/packs/backlot.living-world");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let src_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/living-world/packs/backlot.living-world/manifest.toml");
+        std::fs::copy(&src_manifest, pack_dir.join("manifest.toml")).unwrap();
+
+        let mut session = LiveBootstrapSession::start(
+            backlot_native::Rage9Bridge::default(),
+            &game_root,
+            "RDR2.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        session.step_once();
+
+        if let Some(ipc) = &session.ipc {
+            let req = String::from_utf8(
+                backlot_bridge::encode_ipc_line(&backlot_bridge::StudioIpcRequest::GetStatus)
+                    .unwrap(),
+            )
+            .unwrap();
+            let resp_line = dispatch_ipc_line(&req, ipc.state());
+            let resp: backlot_bridge::StudioIpcResponse =
+                backlot_bridge::decode_ipc_line(&resp_line).unwrap();
+            match resp {
+                backlot_bridge::StudioIpcResponse::Status(status) => {
+                    assert!(status.attached);
+                    assert!(status.single_player_safe);
+                    assert_eq!(status.game_build, "rdr2_testbed:rage8");
+                    assert_eq!(status.tick, 1);
+                    assert_eq!(status.loaded_packs, 1);
+                }
+                other => panic!("unexpected IPC response: {other:?}"),
+            }
+        }
+        assert_eq!(session.host.loaded_pack_count(), 1);
+        assert_eq!(session.host.target_profile.game_id, "rdr2_testbed");
+
+        session.shutdown();
+        let log_contents = std::fs::read_to_string(data_root.join("logs/backlot.log")).unwrap();
+        assert!(log_contents.contains("rdr2_testbed"));
+        assert!(log_contents.contains("loaded 1 pack(s)"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

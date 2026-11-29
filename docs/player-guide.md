@@ -13,11 +13,19 @@ Backlot ships in two modular `.asi` configurations so you only install what you 
 | **`Backlot.asi`** *(Full Runtime)* | Complete scene & IK engine (`backlot-stage`), ambient NPC simulation (`backlot-cast`), C-ABI/Lua plugin host (`backlot-sdk`), and Pause Menu / settings drawer (`backlot-menu`). | Players running animation packs, Living-World mods, and gameplay plugins. |
 | **`BacklotMenu.asi`** *(Standalone Menu)* | Lightweight Pause Menu / settings drawer, radial wheel, and interaction prompt host (`backlot-menu` only — zero simulation or Lua dependencies). | Players and modders who **only** want the Pause Menu / settings UI for menu-driven mods. |
 
-### Installation Steps
-1. Place `Backlot.asi` (or `BacklotMenu.asi`) in your `<GTA6_ROOT>/` folder alongside a compatible ASI loader or Backlot's proxy loader (`backlot_loader.dll` renamed to `version.dll` or `dinput8.dll`, configured via optional `BacklotLoader.toml` with `enabled`, `asi_dirs` defaulting to `[".", "Backlot", "scripts"]`, `allow_list`, `deny_list`, `require_single_player_gate`, and `log_file`).
-2. Create (or extract mod archives into) `<GTA6_ROOT>/Backlot/packs/` and `<GTA6_ROOT>/Backlot/plugins/`.
-3. Or use `backlot-cli package` to generate turnkey modular bundles (`Backlot-AllInOne-FOMOD`, `Backlot-Core`, `BacklotMenu-Standalone`, `Backlot-LivingWorld-Showcase`, `Backlot-Creator-SDK`) for MO2/Vortex.
-4. Launch **Single-Player Story Mode**.
+### Installing with Vortex (Recommended — "Install From File")
+1. Download **`Backlot-AllInOne-FOMOD.zip`** from the GitHub Release (or Nexus Mods once public).
+2. In **Vortex**, go to **Mods** and drag **`Backlot-AllInOne-FOMOD.zip`** onto the **"Drop File(s)"** area (or click **Install From File**).
+3. In the FOMOD installer wizard:
+   - **Runtime Selection:** Keep **Backlot Core Platform (Recommended)** checked.
+   - **ASI Proxy Loader:** Choose **Install Backlot Proxy Loader (`version.dll`)** if you don't already have an ASI loader, or **Skip Proxy Loader** if you already use ScriptHook / another loader.
+   - **Optional Modules:** Check **Flagship Living World Showcase** to include the sample encounters and chronicle.
+4. Click **Enable** and **Deploy Mods** in Vortex, then launch **Single-Player Story Mode**.
+
+### Manual Installation Steps
+1. Place `Backlot.asi` (or `BacklotMenu.asi`) in your `<GAME_ROOT>/Backlot/` folder alongside a compatible ASI loader or Backlot's proxy loader (`version.dll` + optional `BacklotLoader.toml` in `<GAME_ROOT>/`).
+2. Create (or extract mod archives into) `<GAME_ROOT>/Backlot/packs/` and `<GAME_ROOT>/Backlot/plugins/`.
+3. Launch **Single-Player Story Mode**.
 
 > [!NOTE]
 > **Using Both Together:** If you already have `BacklotMenu.asi` installed and later add `Backlot.asi`, `Backlot.asi` automatically detects the already-loaded `BacklotMenu.asi` at runtime and attaches to it rather than spawning a duplicate menu host.

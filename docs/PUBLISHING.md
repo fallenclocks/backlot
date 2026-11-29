@@ -19,8 +19,13 @@ Backlot follows a two-phase release strategy designed around **Grand Theft Auto 
     1. `backlot-cli-windows-x86_64.zip` and `backlot-cli-macos.tar.gz`
     2. `backlot-blender-addon.zip` (`tools/blender/backlot_export.py` + `docs/BLENDER_RIG_SPEC.md`)
     3. `Backlot-Creator-SDK.zip` (`include/`, `templates/`, `schemas/`, `docs/llms.txt`)
-    4. Modular `backlot-cli package` staging archives (`Backlot-Core`, `BacklotMenu-Standalone`, `Backlot-LivingWorld-Showcase`, `Backlot-Creator-SDK`, `Backlot-AllInOne-FOMOD`).
+    4. Vortex/MO2-ready FOMOD & modular archives (`Backlot-AllInOne-FOMOD.zip`, `Backlot-Core.zip`, `BacklotMenu-Standalone.zip`, `Backlot-LivingWorld-Showcase.zip`)
 - **Optional RAGE 8 (RDR2) Pre-Launch Testbed:** `GameTargetProfile::rdr2_testbed()` exists strictly as a dev-only validation harness for `AddressLib`, `NativeCrossmap`, VEH dumps, and loader plumbing ahead of GTA VI PC launch. Public positioning and defaults remain 100% GTA VI (`rage9`).
+
+### RAGE 8 (RDR2) Testbed Isolation & GTA VI Portability Rule
+
+> [!IMPORTANT]
+> Every RDR2 testbed addition **must** remain strictly isolated inside `GameTargetProfile::rdr2_testbed()`, external data files (`addresslib.blal`, `crossmap.blcm`), and internal testbed adapters — **never** hardcoded into `backlot-stage`, `backlot-cast`, `backlot-sdk`, `backlot-bridge`, or public C-ABI/Lua APIs. Moving from RDR2 to GTA VI PC must require zero changes to core engine crates or mod packs.
 
 ---
 

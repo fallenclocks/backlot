@@ -100,9 +100,36 @@ unsafe extern "system" fn backlot_bootstrap_thread(_param: *mut c_void) -> u32 {
             controller.mark_stopped();
             return;
         }
+
+        let exe_path = std::env::current_exe().ok();
+        let game_root = exe_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let exe_name = exe_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("GTA6.exe")
+            .to_string();
+
+        let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
+        let _ = paths.ensure_dirs();
+        let _ = crate::diagnostics::win32::install_veh_crash_handler(paths.logs_dir);
+
+        let mut session = crate::LiveBootstrapSession::start(
+            backlot_native::Rage9Bridge::new(backlot_native::Win32Rage9Ops::default()),
+            game_root,
+            &exe_name,
+            backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
+            None,
+        );
         while !controller.is_shutdown_requested() {
+            session.step_once();
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        session.shutdown();
         controller.mark_stopped();
     });
     0

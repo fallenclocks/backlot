@@ -29,7 +29,7 @@ flowchart TD
 | `backlot-loader` | Proxy DLL loader (`version.dll` / `dinput8.dll`) | Fail-closed single-player gate |
 | `backlot-bridge` | `WorldSnapshot`, `VehicleSnapshot`, `GameBridge`, IPC | `mock` feature for headless testing |
 | `backlot-scan` | PE32+/RTTI/AoB scanner, `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`) | Offline & live memory safe readers |
-| `backlot-native` | `Rage9Bridge`, `GameTargetProfile`, x64 detours, `ScrNativeCallContext`, dumpers | GTA VI (`rage9`) + dev `rdr2_testbed` |
+| `backlot-native` | `Rage9Bridge`, `GameTargetProfile`, x64 detours, `ScrNativeCallContext`, dumpers | GTA VI (`rage9`) + isolated dev `rdr2_testbed` (zero RDR2 assumptions in core crates) |
 | `backlot-stage` | `manifest.toml`, `.bclip`, `SceneRunner`, Two-Bone IK, `[[distributions]]`, `[[anim_layers]]`, leases & consequences | Deterministic, zero-unsafe |
 | `backlot-cast` | 1Hz `ActorSim`, 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, `GTASIM1` sidecars | Off-thread simulation |
 | `backlot-sdk` | C-ABI `v0.6` loader, Lua 5.4 sandbox, latency profiler, `menu.toml`, `UiRegistry` | Circuit breaker & epoch guard |

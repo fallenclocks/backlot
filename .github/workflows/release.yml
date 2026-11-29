@@ -44,6 +44,10 @@ jobs:
           Copy-Item target/release/backlot-cli.exe dist/cli/
           Compress-Archive -Path dist/cli/* -DestinationPath dist/backlot-cli-windows-x86_64.zip -Force
           cargo run --release -p backlot-cli -- package --out dist/modular --format json
+          Compress-Archive -Path dist/modular/Backlot-AllInOne-FOMOD/* -DestinationPath dist/Backlot-AllInOne-FOMOD.zip -Force
+          Compress-Archive -Path dist/modular/Backlot-Core/* -DestinationPath dist/Backlot-Core.zip -Force
+          Compress-Archive -Path dist/modular/BacklotMenu-Standalone/* -DestinationPath dist/BacklotMenu-Standalone.zip -Force
+          Compress-Archive -Path dist/modular/Backlot-LivingWorld-Showcase/* -DestinationPath dist/Backlot-LivingWorld-Showcase.zip -Force
           Compress-Archive -Path tools/blender/backlot_export.py,docs/BLENDER_RIG_SPEC.md -DestinationPath dist/backlot-blender-addon.zip -Force
           New-Item -ItemType Directory -Force -Path dist/sdk_stage | Out-Null
           Copy-Item -Recurse include,templates,schemas dist/sdk_stage/

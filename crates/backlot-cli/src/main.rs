@@ -1094,18 +1094,34 @@ fn copy_if_exists(src: &Path, dst: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-fn copy_release_artifact_variants(release_dir: &Path, stem: &str, dest_dir: &Path) -> usize {
+fn copy_named_binary(
+    release_dir: &Path,
+    stem: &str,
+    windows_target_name: &str,
+    dest_dir: &Path,
+) -> std::io::Result<usize> {
     let mut copied = 0usize;
-    for ext in ["dll", "asi", "dylib", "so"] {
+    let win_src = release_dir.join(format!("{stem}.dll"));
+    if copy_if_exists(&win_src, &dest_dir.join(windows_target_name))? {
+        copied += 1;
+    }
+    for ext in ["asi", "dylib", "so"] {
         for prefix in ["", "lib"] {
             let name = format!("{prefix}{stem}.{ext}");
-            if copy_if_exists(&release_dir.join(&name), &dest_dir.join(&name)).unwrap_or(false) {
+            if copy_if_exists(&release_dir.join(&name), &dest_dir.join(&name))? {
                 copied += 1;
             }
         }
     }
-    copied
+    Ok(copied)
 }
+
+const DEFAULT_LOADER_TOML: &str = r#"# Backlot Proxy Loader (version.dll / dinput8.dll)
+enabled = true
+asi_dirs = [".", "Backlot", "scripts"]
+require_single_player_gate = true
+log_file = "BacklotLoader.log"
+"#;
 
 fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
     let mut report = DiagnosticReport::new("package");
@@ -1139,12 +1155,13 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
         fs::create_dir_all(core_dir.join("Backlot/plugins"))?;
         fs::write(core_dir.join("Backlot/packs/.gitkeep"), b"")?;
         fs::write(core_dir.join("Backlot/plugins/.gitkeep"), b"")?;
+        fs::write(core_dir.join("BacklotLoader.toml"), DEFAULT_LOADER_TOML)?;
         fs::write(
             core_dir.join("README.txt"),
-            format!("Backlot Core Runtime v{version}\nExtract into <GTA6_ROOT>/.\n"),
+            format!("Backlot Core Runtime v{version}\nExtract into <GAME_ROOT>/ (GTA VI or RDR2 RAGE 8 testbed).\n"),
         )?;
-        let _ = copy_release_artifact_variants(&release_dir, "backlot_asi", &core_dir.join("Backlot"));
-        let _ = copy_release_artifact_variants(&release_dir, "backlot_loader", &core_dir);
+        let _ = copy_named_binary(&release_dir, "backlot_asi", "Backlot.asi", &core_dir.join("Backlot"))?;
+        let _ = copy_named_binary(&release_dir, "backlot_loader", "version.dll", &core_dir)?;
 
         // 2. BacklotMenu-Standalone
         fs::create_dir_all(menu_dir.join("include"))?;
@@ -1152,14 +1169,15 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
             &repo_root.join("include/backlot_menu.h"),
             &menu_dir.join("include/backlot_menu.h"),
         )?;
-        let _ = copy_release_artifact_variants(
+        let _ = copy_named_binary(
             &release_dir,
             "backlot_menu_asi",
+            "BacklotMenu.asi",
             &menu_dir.join("Backlot"),
-        );
+        )?;
         fs::write(
             menu_dir.join("README.txt"),
-            format!("BacklotMenu Standalone v{version}\nDrop BacklotMenu.asi into <GTA6_ROOT>/Backlot/.\n"),
+            format!("BacklotMenu Standalone v{version}\nDrop Backlot/BacklotMenu.asi into <GAME_ROOT>/.\n"),
         )?;
 
         // 3. Backlot-LivingWorld-Showcase
@@ -1212,7 +1230,7 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
         fs::write(
             fomod_dir.join("fomod/info.xml"),
             format!(
-                "<fomod>\n  <Name>Backlot Modding Platform</Name>\n  <Author>Backlot Framework</Author>\n  <Version>{version}</Version>\n  <Description>Modular single-player modding platform for GTA VI (Core, Standalone Menu, Proxy Loader, and Living World Showcase).</Description>\n</fomod>\n"
+                "<fomod>\n  <Name>Backlot Modding Platform</Name>\n  <Author>Backlot Framework</Author>\n  <Version>{version}</Version>\n  <Description>Modular single-player modding platform for GTA VI (primary RAGE 9 target) and RDR2 (RAGE 8 pre-launch testbed).</Description>\n</fomod>\n"
             ),
         )?;
         fs::write(
@@ -1225,13 +1243,27 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
         <group name="Runtime Selection" type="SelectAtLeastOne">
           <plugins order="Explicit">
             <plugin name="Backlot Core Platform (Recommended)">
-              <description>Full Backlot runtime (scenes, IK, NPC memory, plugins, and menu).</description>
+              <description>Full Backlot runtime (scenes, IK, NPC memory, plugins, and menu) in Backlot/Backlot.asi.</description>
               <files><folder source="00-Core" destination="" priority="0"/></files>
               <typeDescriptor><type name="Recommended"/></typeDescriptor>
             </plugin>
             <plugin name="BacklotMenu Standalone Only">
               <description>Lightweight Pause Menu / settings drawer library without the full Backlot runtime.</description>
               <files><folder source="01-MenuStandalone" destination="" priority="1"/></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="ASI Proxy Loader" type="SelectAtMostOne">
+          <plugins order="Explicit">
+            <plugin name="Install Backlot Proxy Loader (version.dll)">
+              <description>Installs BacklotLoader (version.dll + BacklotLoader.toml) with single-player anti-cheat gate. Recommended if you do not already have an ASI loader.</description>
+              <files><folder source="03-ProxyLoader" destination="" priority="1"/></files>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Skip Proxy Loader (Use Existing ASI Loader)">
+              <description>Choose this if you already use ScriptHook or another version.dll/dinput8.dll ASI loader.</description>
+              <files/>
               <typeDescriptor><type name="Optional"/></typeDescriptor>
             </plugin>
           </plugins>
@@ -1252,7 +1284,25 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
 "#,
         )?;
         fs::create_dir_all(fomod_dir.join("00-Core/Backlot/packs"))?;
+        fs::create_dir_all(fomod_dir.join("00-Core/Backlot/plugins"))?;
+        fs::write(fomod_dir.join("00-Core/Backlot/packs/.gitkeep"), b"")?;
+        fs::write(fomod_dir.join("00-Core/Backlot/plugins/.gitkeep"), b"")?;
+        let _ = copy_named_binary(&release_dir, "backlot_asi", "Backlot.asi", &fomod_dir.join("00-Core/Backlot"))?;
         fs::create_dir_all(fomod_dir.join("01-MenuStandalone/Backlot"))?;
+        let _ = copy_named_binary(
+            &release_dir,
+            "backlot_menu_asi",
+            "BacklotMenu.asi",
+            &fomod_dir.join("01-MenuStandalone/Backlot"),
+        )?;
+        fs::create_dir_all(fomod_dir.join("03-ProxyLoader"))?;
+        fs::write(fomod_dir.join("03-ProxyLoader/BacklotLoader.toml"), DEFAULT_LOADER_TOML)?;
+        let _ = copy_named_binary(
+            &release_dir,
+            "backlot_loader",
+            "version.dll",
+            &fomod_dir.join("03-ProxyLoader"),
+        )?;
         fs::create_dir_all(fomod_dir.join("02-LivingWorld/Backlot/packs/backlot.living-world"))?;
         fs::create_dir_all(fomod_dir.join("02-LivingWorld/Backlot/plugins/living-world"))?;
         let _ = copy_if_exists(
