@@ -85,7 +85,7 @@ pub mod win32 {
     use super::{MemoryReader, MemoryRegion};
 
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy)]
     struct MemoryBasicInformation {
         base_address: *mut c_void,
         allocation_base: *mut c_void,
@@ -96,6 +96,22 @@ pub mod win32 {
         state: u32,
         protect: u32,
         ty: u32,
+    }
+
+    impl Default for MemoryBasicInformation {
+        fn default() -> Self {
+            Self {
+                base_address: core::ptr::null_mut(),
+                allocation_base: core::ptr::null_mut(),
+                allocation_protect: 0,
+                partition_id: 0,
+                _pad: 0,
+                region_size: 0,
+                state: 0,
+                protect: 0,
+                ty: 0,
+            }
+        }
     }
 
     #[link(name = "kernel32")]

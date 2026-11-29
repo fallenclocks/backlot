@@ -104,7 +104,7 @@ pub fn try_read_bytes(addr: usize, out: &mut [u8]) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        return win32::try_read_process_bytes(addr, out);
+        win32::try_read_process_bytes(addr, out)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -115,18 +115,12 @@ pub fn try_read_bytes(addr: usize, out: &mut [u8]) -> bool {
 
 /// Safely attempt to read a `Copy` POD value from `addr`.
 pub fn try_read_pod<T: Copy + Default>(addr: usize) -> Option<T> {
-    let size = core::mem::size_of::<T>();
-    if size == 0 || addr == 0 {
+    if core::mem::size_of::<T>() == 0 || addr == 0 {
         return None;
     }
-    let mut buf = vec![0u8; size];
-    if !try_read_bytes(addr, &mut buf) {
-        return None;
-    }
-    // SAFETY: `buf` has exact size of `T` and `read_unaligned` handles arbitrary alignment.
     #[cfg(target_os = "windows")]
     {
-        return Some(unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const T) });
+        win32::try_read_process_pod(addr)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -157,14 +151,14 @@ pub mod win32 {
 
     use core::ffi::c_void;
     use std::{
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{Mutex, OnceLock},
     };
 
     use super::{build_crash_report, now_unix_ms, write_crash_report_atomic};
 
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy)]
     struct MemoryBasicInformation {
         base_address: *mut c_void,
         allocation_base: *mut c_void,
@@ -175,6 +169,22 @@ pub mod win32 {
         state: u32,
         protect: u32,
         ty: u32,
+    }
+
+    impl Default for MemoryBasicInformation {
+        fn default() -> Self {
+            Self {
+                base_address: core::ptr::null_mut(),
+                allocation_base: core::ptr::null_mut(),
+                allocation_protect: 0,
+                partition_id: 0,
+                _pad: 0,
+                region_size: 0,
+                state: 0,
+                protect: 0,
+                ty: 0,
+            }
+        }
     }
 
     #[repr(C)]
@@ -261,6 +271,19 @@ pub mod win32 {
         ok != 0 && read == out.len()
     }
 
+    pub fn try_read_process_pod<T: Copy>(addr: usize) -> Option<T> {
+        let size = core::mem::size_of::<T>();
+        if size == 0 || addr == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        if !try_read_process_bytes(addr, &mut buf) {
+            return None;
+        }
+        // SAFETY: `buf` has exact size of `T` and `read_unaligned` handles arbitrary alignment.
+        Some(unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const T) })
+    }
+
     /// Install a process-wide Vectored Exception Handler that records crash reports & minidumps
     /// into `logs_dir`.
     pub fn install_veh_crash_handler(logs_dir: PathBuf) -> bool {
@@ -308,7 +331,7 @@ pub mod win32 {
         EXCEPTION_CONTINUE_SEARCH
     }
 
-    unsafe fn write_minidump_best_effort(path: &PathBuf, _info: *mut ExceptionPointers) -> bool {
+    unsafe fn write_minidump_best_effort(path: &Path, _info: *mut ExceptionPointers) -> bool {
         use std::os::windows::ffi::OsStrExt;
         let dbghelp = LoadLibraryA(b"dbghelp.dll\0".as_ptr());
         if dbghelp.is_null() {

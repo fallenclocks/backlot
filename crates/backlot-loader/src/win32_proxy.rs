@@ -6,7 +6,7 @@ use core::{
 };
 use std::{
     ffi::OsStr,
-    os::windows::ffi::OsStrExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     sync::OnceLock,
 };
