@@ -196,6 +196,7 @@ pub fn dump_filename(kind: DumpKind) -> &'static str {
         DumpKind::Natives => "natives_dump.json",
         DumpKind::Skeleton => "skeleton_dump.json",
         DumpKind::AnimDicts => "anim_dicts_dump.json",
+        DumpKind::ModuleProbe => "module_probe.json",
     }
 }
 

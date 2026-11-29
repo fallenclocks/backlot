@@ -186,6 +186,15 @@ impl<'a> PeImageView<'a> {
         self.sections.iter().find(|s| s.name == name)
     }
 
+    /// Override `image_base` with the live ASLR-relocated module base address when scanning
+    /// an in-memory mapped process image.
+    pub const fn with_runtime_image_base(mut self, runtime_base: u64) -> Self {
+        if runtime_base != 0 {
+            self.image_base = runtime_base;
+        }
+        self
+    }
+
     /// Translate an RVA to an index into `self.bytes`.
     pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
         if self.is_mapped {

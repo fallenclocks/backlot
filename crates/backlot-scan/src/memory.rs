@@ -69,9 +69,24 @@ pub fn dump_pe_module(reader: &dyn MemoryReader, base_addr: u64) -> Result<Vec<u
     let mut out = vec![0u8; total];
     let mut offset = 0usize;
     while offset < total {
-        let chunk = (total - offset).min(0x1000);
-        let _ = reader.read_bytes(base_addr.wrapping_add(offset as u64), &mut out[offset..offset + chunk]);
-        offset += chunk;
+        let big_chunk = (total - offset).min(0x10000);
+        if reader.read_bytes(
+            base_addr.wrapping_add(offset as u64),
+            &mut out[offset..offset + big_chunk],
+        ) {
+            offset += big_chunk;
+            continue;
+        }
+        // Fallback to 4 KiB page-by-page reads when a guard/unmapped page sits inside the 64 KiB span.
+        let span_end = offset + big_chunk;
+        while offset < span_end {
+            let chunk = (span_end - offset).min(0x1000);
+            let _ = reader.read_bytes(
+                base_addr.wrapping_add(offset as u64),
+                &mut out[offset..offset + chunk],
+            );
+            offset += chunk;
+        }
     }
     Ok(out)
 }
@@ -117,6 +132,7 @@ pub mod win32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn VirtualQuery(
             lp_address: *const c_void,
             lp_buffer: *mut MemoryBasicInformation,
@@ -143,6 +159,16 @@ pub mod win32 {
 
     #[derive(Debug, Default, Clone, Copy)]
     pub struct Win32ProcessMemoryReader;
+
+    /// Return the live ASLR-relocated base address of the current host executable (`GetModuleHandleW(NULL)`).
+    pub fn current_exe_image_base() -> Option<u64> {
+        let handle = unsafe { GetModuleHandleW(core::ptr::null()) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(handle as usize as u64)
+        }
+    }
 
     impl MemoryReader for Win32ProcessMemoryReader {
         fn read_bytes(&self, addr: u64, out: &mut [u8]) -> bool {

@@ -1354,6 +1354,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                     let dump = self.build_anim_dict_dump();
                     write_anim_dict_dump(&out_path, &dump)
                 }
+                DumpKind::ModuleProbe => {
+                    let report = self.build_module_probe_report();
+                    match serde_json::to_vec_pretty(&report) {
+                        Ok(json) => backlot_bridge::write_file_atomic(&out_path, &json),
+                        Err(e) => Err(std::io::Error::other(e)),
+                    }
+                }
             };
             if res.is_ok() {
                 self.crash_ring
@@ -1362,6 +1369,57 @@ impl<B: GameBridge> RuntimeHost<B> {
             results.push((kind, res.map(|()| out_path)));
         }
         results
+    }
+
+    fn build_module_probe_report(&self) -> backlot_scan::ModuleProbeReport {
+        let sig_chains = if self.target_profile.game_id == "rdr2_testbed" {
+            backlot_native::RDR2_TESTBED_SIGNATURE_CHAINS
+        } else {
+            backlot_native::RAGE9_SIGNATURE_CHAINS
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(base) = backlot_scan::memory::win32::current_exe_image_base() {
+                let reader = backlot_scan::memory::win32::Win32ProcessMemoryReader;
+                if let Ok(image) = backlot_scan::dump_pe_module(&reader, base) {
+                    if let Ok(pe) = backlot_scan::PeImageView::parse(&image, true) {
+                        return backlot_scan::build_module_probe_report(
+                            &pe,
+                            &self.target_profile.module_name,
+                            base,
+                            backlot_scan::DEFAULT_RAGE_RTTI_QUERIES,
+                            backlot_scan::DEFAULT_RAGE_STRING_ANCHORS,
+                            sig_chains,
+                            64,
+                        );
+                    }
+                }
+            }
+        }
+
+        backlot_scan::ModuleProbeReport {
+            module_name: self.target_profile.module_name.clone(),
+            live_image_base: 0,
+            preferred_image_base: 0,
+            entry_point_rva: 0,
+            time_date_stamp: 0,
+            size_of_image: 0,
+            dumped_bytes: 0,
+            elapsed_ms: 0,
+            sections: Vec::new(),
+            rtti_hits: Vec::new(),
+            string_anchors: Vec::new(),
+            signatures: sig_chains
+                .iter()
+                .map(|c| backlot_scan::SignatureProbeEntry {
+                    symbol: c.symbol.to_string(),
+                    status: "unavailable".into(),
+                    rva: None,
+                    detail: "live PE dump unavailable on this host".into(),
+                })
+                .collect(),
+        }
     }
 
     fn build_native_table_dump(&self) -> NativeTableDump {
@@ -3089,10 +3147,44 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         host.target_profile = profile.clone();
         host.set_crash_log_path(paths.logs_dir.join("BacklotCrash.json"));
 
+        #[cfg(target_os = "windows")]
+        let live_image_base = {
+            let base = backlot_scan::memory::win32::current_exe_image_base().unwrap_or(0);
+            if base != 0 {
+                let reader = backlot_scan::memory::win32::Win32ProcessMemoryReader;
+                if let Ok(hdr) = backlot_scan::probe_pe_header_only(&reader, base, exe_name) {
+                    if let Some(log) = &logger {
+                        let sec_names: Vec<&str> =
+                            hdr.sections.iter().map(|s| s.name.as_str()).collect();
+                        let _ = log.log(
+                            "INFO",
+                            "probe",
+                            &format!(
+                                "live PE header (exe={}, base=0x{:x}, preferred=0x{:x}, timestamp=0x{:x}, size=0x{:x}, sections=[{}])",
+                                hdr.module_name,
+                                hdr.live_image_base,
+                                hdr.preferred_image_base,
+                                hdr.time_date_stamp,
+                                hdr.size_of_image,
+                                sec_names.join(",")
+                            ),
+                        );
+                    }
+                }
+            }
+            base
+        };
+        #[cfg(not(target_os = "windows"))]
+        let live_image_base: u64 = 0;
+
         let addr_lib = load_optional_address_lib(&paths.backlot_root);
         let crossmap = load_optional_crossmap(&paths.backlot_root, &profile.game_id);
         if addr_lib.is_some() || crossmap.is_some() {
-            host.set_address_lib_and_crossmap(0, addr_lib.as_ref(), crossmap.as_ref());
+            host.set_address_lib_and_crossmap(
+                live_image_base,
+                addr_lib.as_ref(),
+                crossmap.as_ref(),
+            );
             host.target_profile.address_lib = addr_lib;
             host.target_profile.crossmap = crossmap;
             if let Some(log) = &logger {
@@ -3100,7 +3192,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     "INFO",
                     "bootstrap",
                     &format!(
-                        "loaded lookup tables (addresslib={}, crossmap={})",
+                        "loaded lookup tables (base=0x{:x}, addresslib={}, crossmap={})",
+                        live_image_base,
                         host.target_profile.address_lib.is_some(),
                         host.target_profile.crossmap.is_some()
                     ),
@@ -5895,8 +5988,13 @@ end
             other => panic!("expected LiveSnapshot, got {other:?}"),
         }
 
-        // 3. Send TriggerDump requests for all 3 DumpKinds -> step_once -> verify drained & files written.
-        for kind in [DumpKind::Natives, DumpKind::Skeleton, DumpKind::AnimDicts] {
+        // 3. Send TriggerDump requests for all 4 DumpKinds -> step_once -> verify drained & files written.
+        for kind in [
+            DumpKind::Natives,
+            DumpKind::Skeleton,
+            DumpKind::AnimDicts,
+            DumpKind::ModuleProbe,
+        ] {
             let dump_resp = send_req(&session, &StudioIpcRequest::TriggerDump { kind });
             assert!(matches!(
                 dump_resp,
@@ -5910,17 +6008,22 @@ end
                 ipc.state().lock().unwrap().dump_requests.is_empty(),
                 "LiveIpcState.dump_requests must be drained after step_once"
             );
-            assert_eq!(session.processed_dump_count(), 3);
-            assert_eq!(session.recent_dumps().len(), 3);
+            assert_eq!(session.processed_dump_count(), 4);
+            assert_eq!(session.recent_dumps().len(), 4);
         } else {
             let res = session
                 .host
                 .process_ipc_dumps(&fallback_state, &session.paths.logs_dir);
-            assert_eq!(res.len(), 3);
+            assert_eq!(res.len(), 4);
             assert!(fallback_state.lock().unwrap().dump_requests.is_empty());
         }
 
-        // Verify all 3 structured JSON dump files exist and deserialize cleanly.
+        // Verify all 4 structured JSON dump files exist and deserialize cleanly.
+        let probe_json =
+            std::fs::read_to_string(data_root.join("logs/module_probe.json")).unwrap();
+        let probe_report: backlot_scan::ModuleProbeReport =
+            serde_json::from_str(&probe_json).unwrap();
+        assert_eq!(probe_report.module_name, "GTA6.exe");
         let natives_json =
             std::fs::read_to_string(data_root.join("logs/natives_dump.json")).unwrap();
         let natives_dump: NativeTableDump = serde_json::from_str(&natives_json).unwrap();

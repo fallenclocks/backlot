@@ -5,6 +5,7 @@
 pub mod address_lib;
 pub mod memory;
 pub mod pe;
+pub mod probe;
 pub mod rtti;
 
 use std::collections::BTreeMap;
@@ -18,6 +19,11 @@ pub use memory::{dump_pe_module, MemoryReader, MemoryRegion, SliceMemoryReader, 
 pub use pe::{
     PeImageView, PeSection, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
     IMAGE_SCN_MEM_WRITE,
+};
+pub use probe::{
+    build_module_probe_report, probe_pe_header_only, ModuleProbeHeader, ModuleProbeReport,
+    ModuleSectionSummary, RttiProbeEntry, SignatureProbeEntry, StringAnchorEntry,
+    DEFAULT_RAGE_RTTI_QUERIES, DEFAULT_RAGE_STRING_ANCHORS,
 };
 pub use rtti::{
     find_all_fast, find_ascii_string_rvas, find_msvc_rtti_vtables, find_rip_xrefs,
