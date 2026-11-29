@@ -3286,6 +3286,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
         match host.load_from_paths(&paths, 0) {
             Ok(()) => {
+                #[cfg(feature = "menu")]
+                {
+                    let settings_path = paths.user_dir.join("menu_settings.json");
+                    if settings_path.is_file() {
+                        let _ = host.load_menu_settings(&settings_path);
+                    }
+                }
                 if let Some(log) = &logger {
                     let _ = log.log(
                         "INFO",
@@ -3390,77 +3397,187 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         {
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             guard.snapshot = self.build_overlay_snapshot();
-            guard.set_toast("Backlot ready — press F9 for Menu", self.tick);
+            guard.set_toast("Backlot Ready  •  Press F9 for Mod Manager", self.tick);
         }
         self.overlay = Some(overlay::OverlayHost::start(shared));
         if let Some(log) = &self.logger {
             let _ = log.log(
                 "INFO",
                 "overlay",
-                "started Backlot in-game overlay (F9 menu, F10 HUD)",
+                "started Backlot Mod Manager overlay (F9 Mod Manager, F10 HUD)",
             );
         }
     }
 
     fn build_overlay_snapshot(&self) -> overlay::OverlaySnapshot {
+        let hud_meters_raw = self.host.ui_registry.hud_meters();
+        let prompts_raw = self.host.ui_registry.prompts();
+        let profiler_raw = self.host.hooks.profiler_snapshot();
+
+        // Count scenes per loaded pack id for rich pack metadata.
+        let mut pack_scene_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for pack_id in self.host.manifests.current().scene_packs.values() {
+            *pack_scene_counts.entry(pack_id.clone()).or_insert(0) += 1;
+        }
+
+        let mut mods: Vec<overlay::OverlayModEntry> = Vec::new();
+        let mut represented_owners = std::collections::BTreeSet::new();
+
         #[cfg(feature = "menu")]
-        let tabs: Vec<overlay::OverlayTabView> = self
-            .host
-            .menu_host
-            .tabs()
-            .iter()
-            .map(|t| {
-                let items = self
-                    .host
-                    .menu_host
-                    .items_for_tab(t.id_hash)
-                    .into_iter()
-                    .map(|item| {
-                        let kind = match &item.value {
-                            backlot_menu::MenuValue::Toggle(v) => overlay::OverlayItemKind::Toggle(*v),
-                            backlot_menu::MenuValue::Slider {
-                                value,
-                                min,
-                                max,
-                                step,
-                            } => overlay::OverlayItemKind::Slider {
-                                value: *value,
-                                min: *min,
-                                max: *max,
-                                step: *step,
-                            },
-                            backlot_menu::MenuValue::Choice { selected, options } => {
-                                overlay::OverlayItemKind::Choice {
-                                    selected: *selected,
-                                    options: options.clone(),
-                                }
+        for t in self.host.menu_host.tabs() {
+            represented_owners.insert(t.owner_id);
+            let items: Vec<overlay::OverlayItemView> = self
+                .host
+                .menu_host
+                .items_for_tab(t.id_hash)
+                .into_iter()
+                .map(|item| {
+                    let kind = match &item.value {
+                        backlot_menu::MenuValue::Toggle(v) => overlay::OverlayItemKind::Toggle(*v),
+                        backlot_menu::MenuValue::Slider {
+                            value,
+                            min,
+                            max,
+                            step,
+                        } => overlay::OverlayItemKind::Slider {
+                            value: *value,
+                            min: *min,
+                            max: *max,
+                            step: *step,
+                        },
+                        backlot_menu::MenuValue::Choice { selected, options } => {
+                            overlay::OverlayItemKind::Choice {
+                                selected: *selected,
+                                options: options.clone(),
                             }
-                            backlot_menu::MenuValue::Action => overlay::OverlayItemKind::Action,
-                            backlot_menu::MenuValue::ReadOnly(s) => {
-                                overlay::OverlayItemKind::ReadOnly(s.clone())
-                            }
-                        };
-                        overlay::OverlayItemView {
-                            id_hash: item.id_hash,
-                            label: item.label.clone(),
-                            kind,
                         }
+                        backlot_menu::MenuValue::Action => overlay::OverlayItemKind::Action,
+                        backlot_menu::MenuValue::ReadOnly(s) => {
+                            overlay::OverlayItemKind::ReadOnly(s.clone())
+                        }
+                    };
+                    overlay::OverlayItemView {
+                        id_hash: item.id_hash,
+                        label: item.label.clone(),
+                        kind,
+                    }
+                })
+                .collect();
+
+            let owner_meters: Vec<overlay::OverlayHudMeterView> = hud_meters_raw
+                .iter()
+                .filter(|m| m.visible && m.plugin_id_hash == t.owner_id)
+                .map(|m| overlay::OverlayHudMeterView {
+                    label: m.label.clone(),
+                    value_norm: m.value_norm,
+                })
+                .collect();
+
+            let owner_prompts: Vec<(String, String)> = prompts_raw
+                .iter()
+                .filter(|p| p.plugin_id_hash == t.owner_id)
+                .map(|p| (p.input_hint.clone(), p.label.clone()))
+                .collect();
+
+            let mut detail_lines = Vec::new();
+            if let Some(prof) = profiler_raw.iter().find(|p| p.plugin_id_hash == t.owner_id) {
+                detail_lines.push(format!(
+                    "Plugin: {}  •  {} calls ({:.0} us avg, {} errs)",
+                    prof.plugin_id,
+                    prof.call_count,
+                    prof.avg_us(),
+                    prof.error_count
+                ));
+            } else {
+                detail_lines.push(format!("Plugin settings tab ({} item(s))", items.len()));
+            }
+            if !owner_prompts.is_empty() {
+                let ps: Vec<String> = owner_prompts
+                    .iter()
+                    .take(3)
+                    .map(|(h, l)| format!("[{h}] {l}"))
+                    .collect();
+                detail_lines.push(format!("Prompts: {}", ps.join("  •  ")));
+            }
+            if !pack_scene_counts.is_empty() {
+                let total_scenes: usize = pack_scene_counts.values().sum();
+                detail_lines.push(format!(
+                    "Active packs: {} ({} scene(s) loaded)",
+                    pack_scene_counts.len(),
+                    total_scenes
+                ));
+            }
+
+            let subtitle = format!("Plugin  •  {} setting(s)", items.len());
+            mods.push(overlay::OverlayModEntry {
+                id_hash: t.id_hash,
+                title: t.title.clone(),
+                subtitle,
+                kind_badge: "ACTIVE".into(),
+                healthy: true,
+                detail_lines,
+                items,
+                meters: owner_meters,
+                prompts: owner_prompts,
+            });
+        }
+
+        // Also list any loaded plugins without a menu tab so every installed mod is visible.
+        for set in &self.host.loaded_plugins {
+            for rec in &set.loaded {
+                if represented_owners.contains(&rec.plugin_id_hash) {
+                    continue;
+                }
+                represented_owners.insert(rec.plugin_id_hash);
+                let owner_meters: Vec<overlay::OverlayHudMeterView> = hud_meters_raw
+                    .iter()
+                    .filter(|m| m.visible && m.plugin_id_hash == rec.plugin_id_hash)
+                    .map(|m| overlay::OverlayHudMeterView {
+                        label: m.label.clone(),
+                        value_norm: m.value_norm,
                     })
                     .collect();
-                overlay::OverlayTabView {
-                    id_hash: t.id_hash,
-                    title: t.title.clone(),
-                    items,
-                }
-            })
-            .collect();
-        #[cfg(not(feature = "menu"))]
-        let tabs = Vec::new();
+                mods.push(overlay::OverlayModEntry {
+                    id_hash: rec.plugin_id_hash,
+                    title: rec.name.clone(),
+                    subtitle: format!("{:?} plugin", rec.kind),
+                    kind_badge: "ACTIVE".into(),
+                    healthy: true,
+                    detail_lines: vec![
+                        format!("Path: {}", rec.path.display()),
+                        "No configurable settings registered.".into(),
+                    ],
+                    items: Vec::new(),
+                    meters: owner_meters,
+                    prompts: Vec::new(),
+                });
+            }
+        }
 
-        let hud_meters = self
-            .host
-            .ui_registry
-            .hud_meters()
+        // List any quarantined packs with clear error diagnostics.
+        for qp in &self.host.quarantined_packs {
+            let title = qp
+                .pack_id
+                .clone()
+                .unwrap_or_else(|| qp.path.display().to_string());
+            let mut details = vec![format!("Path: {}", qp.path.display())];
+            for iss in qp.issues.iter().take(2) {
+                details.push(format!("[{}] {}", iss.code, iss.message));
+            }
+            mods.push(overlay::OverlayModEntry {
+                id_hash: hash_canonical_str(&title),
+                title,
+                subtitle: format!("Quarantined ({} issue(s))", qp.issues.len()),
+                kind_badge: "QUARANTINED".into(),
+                healthy: false,
+                detail_lines: details,
+                items: Vec::new(),
+                meters: Vec::new(),
+                prompts: Vec::new(),
+            });
+        }
+
+        let hud_meters = hud_meters_raw
             .into_iter()
             .filter(|m| m.visible)
             .map(|m| overlay::OverlayHudMeterView {
@@ -3469,18 +3586,12 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             })
             .collect();
 
-        let prompts = self
-            .host
-            .ui_registry
-            .prompts()
+        let prompts = prompts_raw
             .into_iter()
             .map(|p| (p.input_hint.clone(), p.label.clone()))
             .collect();
 
-        let profiler = self
-            .host
-            .hooks
-            .profiler_snapshot()
+        let profiler = profiler_raw
             .into_iter()
             .map(|p| overlay::OverlayProfilerView {
                 plugin_id: p.plugin_id.clone(),
@@ -3499,7 +3610,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             selftest_passed: self.selftest_passed,
             selftest_checks: self.selftest_checks,
             ipc_port: self.ipc_port(),
-            tabs,
+            mods,
             hud_meters,
             prompts,
             profiler,
@@ -3578,6 +3689,20 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         g.dump_requests.push(DumpKind::Natives);
                     }
                     toast = Some("Queued live native dump...".into());
+                }
+                overlay::OverlayCommand::SaveSettings => {
+                    #[cfg(feature = "menu")]
+                    {
+                        let settings_path = self.paths.user_dir.join("menu_settings.json");
+                        match self.host.save_menu_settings(&settings_path) {
+                            Ok(()) => toast = Some("Saved menu_settings.json".into()),
+                            Err(e) => toast = Some(format!("Save failed: {e}")),
+                        }
+                    }
+                    #[cfg(not(feature = "menu"))]
+                    {
+                        toast = Some("Menu persistence disabled".into());
+                    }
                 }
             }
         }
