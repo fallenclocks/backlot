@@ -11,7 +11,10 @@ use std::{
     sync::OnceLock,
 };
 
-use crate::{discover_asi_modules, evaluate_single_player_gate, load_loader_config};
+use crate::{
+    append_loader_log, discover_asi_modules, evaluate_single_player_gate, load_loader_config,
+    resolve_log_path, LoaderConfig,
+};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -35,6 +38,7 @@ extern "system" {
     fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
     fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
     fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    fn GetLastError() -> u32;
 }
 
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -130,8 +134,36 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
             return;
         };
 
-        let cfg = load_loader_config(&root_dir.join("BacklotLoader.toml")).unwrap_or_default();
+        let cfg_path = root_dir.join("BacklotLoader.toml");
+        let (cfg, cfg_note) = match load_loader_config(&cfg_path) {
+            Ok(c) => (
+                c,
+                if cfg_path.is_file() {
+                    "loaded BacklotLoader.toml".to_string()
+                } else {
+                    "BacklotLoader.toml absent; using defaults".to_string()
+                },
+            ),
+            Err(err) => (
+                LoaderConfig::default(),
+                format!("failed to parse BacklotLoader.toml ({err}); using defaults"),
+            ),
+        };
+        let log_path = resolve_log_path(root_dir, &cfg);
+        let log_ref = log_path.as_deref();
+        append_loader_log(
+            log_ref,
+            "INFO",
+            &format!(
+                "BacklotLoader starting (dll={}, root={}, {})",
+                dll_path.display(),
+                root_dir.display(),
+                cfg_note
+            ),
+        );
+
         if !cfg.enabled {
+            append_loader_log(log_ref, "INFO", "loader disabled in BacklotLoader.toml; exiting");
             return;
         }
 
@@ -149,15 +181,62 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
             }
             let args: Vec<String> = std::env::args().collect();
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            if !evaluate_single_player_gate(&detected, &arg_refs).allowed {
+            let verdict = evaluate_single_player_gate(&detected, &arg_refs);
+            if !verdict.allowed {
+                append_loader_log(
+                    log_ref,
+                    "WARN",
+                    verdict
+                        .reason
+                        .as_deref()
+                        .unwrap_or("single-player gate blocked loading"),
+                );
                 return;
             }
+            append_loader_log(log_ref, "INFO", "single-player gate passed");
+        } else {
+            append_loader_log(log_ref, "WARN", "single-player gate disabled in config");
         }
 
-        if let Ok(modules) = discover_asi_modules(root_dir, &cfg) {
-            for asi_path in modules {
-                let wide = to_wide_null(asi_path.as_os_str());
-                let _ = LoadLibraryW(wide.as_ptr());
+        match discover_asi_modules(root_dir, &cfg) {
+            Ok(modules) => {
+                append_loader_log(
+                    log_ref,
+                    "INFO",
+                    &format!("discovered {} .asi module(s)", modules.len()),
+                );
+                for asi_path in modules {
+                    let wide = to_wide_null(asi_path.as_os_str());
+                    let handle = LoadLibraryW(wide.as_ptr());
+                    if handle.is_null() {
+                        let err = GetLastError();
+                        append_loader_log(
+                            log_ref,
+                            "ERROR",
+                            &format!(
+                                "LoadLibraryW failed for {} (GetLastError={err})",
+                                asi_path.display()
+                            ),
+                        );
+                    } else {
+                        append_loader_log(
+                            log_ref,
+                            "INFO",
+                            &format!(
+                                "loaded {} (handle=0x{:x})",
+                                asi_path.display(),
+                                handle as usize
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                append_loader_log(
+                    log_ref,
+                    "ERROR",
+                    &format!("discover_asi_modules failed: {err}"),
+                );
             }
         }
     });

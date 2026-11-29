@@ -1382,6 +1382,7 @@ fn main() -> ExitCode {
         Some("conformance") => conformance::cmd_conformance(&args[1..], format),
         Some("addresslib") => cmd_addresslib(&args[1..], format),
         Some("profile") => cmd_profile(&args[1..], format),
+        Some("doctor") => cmd_doctor(&args[1..], format),
         Some("studio") => studio::cmd_studio(&args[1..]),
         _ => {
             let mut report = DiagnosticReport::new("help");
@@ -1390,7 +1391,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, profile".into(),
+                message: "subcommands: studio, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, profile".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));
@@ -1529,5 +1530,254 @@ fn cmd_profile(args: &[String], format: OutputFormat) -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => ExitCode::FAILURE,
+    }
+}
+
+fn read_tail_lines(path: &Path, max_lines: usize) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].to_vec())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DoctorSnapshot {
+    game_root: String,
+    data_root: String,
+    present_files: Vec<String>,
+    missing_files: Vec<String>,
+    pack_count: usize,
+    plugin_count: usize,
+    loader_log_tail: Option<Vec<String>>,
+    runtime_log_tail: Option<Vec<String>>,
+    latest_crash_path: Option<String>,
+    latest_crash_excerpt: Option<String>,
+}
+
+fn collect_doctor_snapshot(
+    game_root: &Path,
+    data_root_override: Option<PathBuf>,
+    tail_lines: usize,
+) -> DoctorSnapshot {
+    let paths = backlot_bridge::BacklotPaths::resolve(game_root, data_root_override);
+    let checks = [
+        ("version.dll", paths.game_root.join("version.dll")),
+        ("dinput8.dll", paths.game_root.join("dinput8.dll")),
+        (
+            "BacklotLoader.toml",
+            paths.game_root.join("BacklotLoader.toml"),
+        ),
+        (
+            "Backlot/Backlot.asi",
+            paths.backlot_root.join("Backlot.asi"),
+        ),
+        (
+            "Backlot/BacklotMenu.asi",
+            paths.backlot_root.join("BacklotMenu.asi"),
+        ),
+        (
+            "Backlot/addresslib.blal",
+            paths.backlot_root.join("addresslib.blal"),
+        ),
+        (
+            "Backlot/addresslib.json",
+            paths.backlot_root.join("addresslib.json"),
+        ),
+        (
+            "Backlot/crossmap.blcm",
+            paths.backlot_root.join("crossmap.blcm"),
+        ),
+        (
+            "Backlot/crossmap.txt",
+            paths.backlot_root.join("crossmap.txt"),
+        ),
+    ];
+    let mut present_files = Vec::new();
+    let mut missing_files = Vec::new();
+    for (label, p) in checks {
+        if p.is_file() {
+            present_files.push(label.to_string());
+        } else {
+            missing_files.push(label.to_string());
+        }
+    }
+
+    let pack_count = fs::read_dir(&paths.packs_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().join("manifest.toml").is_file())
+                .count()
+        })
+        .unwrap_or(0);
+    let plugin_count = fs::read_dir(&paths.plugins_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let p = e.path();
+                    p.is_dir() || p.extension().is_some_and(|x| x == "lua" || x == "dll")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let loader_log_tail = read_tail_lines(&paths.game_root.join("BacklotLoader.log"), tail_lines);
+    let runtime_log_tail = read_tail_lines(&paths.logs_dir.join("backlot.log"), tail_lines);
+
+    let mut crash_candidates: Vec<PathBuf> = Vec::new();
+    let panic_crash = paths.logs_dir.join("BacklotCrash.json");
+    if panic_crash.is_file() {
+        crash_candidates.push(panic_crash);
+    }
+    if let Ok(rd) = fs::read_dir(&paths.logs_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("crash_") && name.ends_with(".json") && p.is_file() {
+                crash_candidates.push(p);
+            }
+        }
+    }
+    crash_candidates.sort();
+    let latest_crash_path = crash_candidates.last().map(|p| p.display().to_string());
+    let latest_crash_excerpt = crash_candidates.last().and_then(|p| {
+        fs::read_to_string(p).ok().map(|s| {
+            let max = 4096.min(s.len());
+            s[..max].to_string()
+        })
+    });
+
+    DoctorSnapshot {
+        game_root: paths.game_root.display().to_string(),
+        data_root: paths.data_root.display().to_string(),
+        present_files,
+        missing_files,
+        pack_count,
+        plugin_count,
+        loader_log_tail,
+        runtime_log_tail,
+        latest_crash_path,
+        latest_crash_excerpt,
+    }
+}
+
+fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("doctor");
+    let game_root = PathBuf::from(flag_value(args, "--game-root").unwrap_or("."));
+    let data_root_override = flag_value(args, "--data-root").map(PathBuf::from);
+    let port: u16 = flag_value(args, "--port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(backlot_bridge::DEFAULT_STUDIO_IPC_PORT);
+    let tail_lines: usize = flag_value(args, "--lines")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+
+    let snap = collect_doctor_snapshot(&game_root, data_root_override, tail_lines);
+    let live_ipc = studio::handle_live_status_api(port);
+
+    report.push(Diagnostic {
+        code: "I0950".into(),
+        severity: Severity::Info,
+        path: Some(snap.game_root.clone()),
+        field: Some("install".into()),
+        message: format!(
+            "present=[{}] packs={} plugins={} data_root={}",
+            snap.present_files.join(", "),
+            snap.pack_count,
+            snap.plugin_count,
+            snap.data_root
+        ),
+        hint: if !snap.present_files.iter().any(|f| f == "Backlot/Backlot.asi") {
+            Some("Pass `--game-root <GAME_DIR>` pointing to your GTA6.exe / RDR2.exe folder.".into())
+        } else {
+            None
+        },
+    });
+
+    report.push(Diagnostic {
+        code: "I0951".into(),
+        severity: Severity::Info,
+        path: None,
+        field: Some("ipc".into()),
+        message: if let Some(st) = &live_ipc.status {
+            format!(
+                "connected=true port={} target={} tick={} active_scenes={} packs={} plugins={}",
+                live_ipc.port, st.game_build, st.tick, st.active_scenes, st.loaded_packs, st.loaded_plugins
+            )
+        } else {
+            format!("connected=false port={} (game offline)", live_ipc.port)
+        },
+        hint: None,
+    });
+
+    if let Some(lines) = &snap.loader_log_tail {
+        report.push(Diagnostic {
+            code: "I0952".into(),
+            severity: Severity::Info,
+            path: Some(format!("{}/BacklotLoader.log", snap.game_root)),
+            field: Some("loader_log".into()),
+            message: lines.join("\n"),
+            hint: None,
+        });
+    }
+    if let Some(lines) = &snap.runtime_log_tail {
+        report.push(Diagnostic {
+            code: "I0953".into(),
+            severity: Severity::Info,
+            path: Some(format!("{}/logs/backlot.log", snap.data_root)),
+            field: Some("runtime_log".into()),
+            message: lines.join("\n"),
+            hint: None,
+        });
+    }
+    if let (Some(cpath), Some(excerpt)) = (&snap.latest_crash_path, &snap.latest_crash_excerpt) {
+        report.push(Diagnostic {
+            code: "W0954".into(),
+            severity: Severity::Warning,
+            path: Some(cpath.clone()),
+            field: Some("crash_report".into()),
+            message: excerpt.clone(),
+            hint: Some("Share this crash report along with loader_log and runtime_log.".into()),
+        });
+    }
+
+    println!("{}", report.render(format));
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_collects_files_logs_and_crash_summary() {
+        let dir = std::env::temp_dir().join(format!("backlot_doctor_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        let data = dir.join("data");
+        fs::create_dir_all(game.join("Backlot/packs/demo")).unwrap();
+        fs::create_dir_all(data.join("logs")).unwrap();
+        fs::write(game.join("Backlot/Backlot.asi"), b"asi").unwrap();
+        fs::write(game.join("Backlot/packs/demo/manifest.toml"), b"schema_version = 1\n").unwrap();
+        fs::write(game.join("BacklotLoader.log"), "[1] [INFO] loaded Backlot.asi\n").unwrap();
+        fs::write(data.join("logs/backlot.log"), "{\"msg\":\"ok\"}\n").unwrap();
+        fs::write(data.join("logs/crash_123.json"), "{\"exception_code\":0}").unwrap();
+
+        let snap = collect_doctor_snapshot(&game, Some(data.clone()), 10);
+        assert!(snap.present_files.iter().any(|f| f == "Backlot/Backlot.asi"));
+        assert_eq!(snap.pack_count, 1);
+        assert_eq!(
+            snap.loader_log_tail.as_ref().unwrap()[0],
+            "[1] [INFO] loaded Backlot.asi"
+        );
+        assert_eq!(snap.runtime_log_tail.as_ref().unwrap()[0], "{\"msg\":\"ok\"}");
+        assert!(snap
+            .latest_crash_path
+            .as_deref()
+            .unwrap()
+            .ends_with("crash_123.json"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

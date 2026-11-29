@@ -212,6 +212,34 @@ pub struct LoaderReport {
     pub errors: Vec<String>,
 }
 
+/// Resolve `config.log_file` safely inside `root`, rejecting traversal or absolute paths.
+pub fn resolve_log_path(root: &Path, config: &LoaderConfig) -> Option<PathBuf> {
+    let raw = config.log_file.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let rel = validate_rel_dir(raw).ok()?;
+    Some(root.join(rel))
+}
+
+/// Append a single timestamped line to `BacklotLoader.log` (best-effort, never panics).
+pub fn append_loader_log(log_path: Option<&Path>, level: &str, message: &str) {
+    use std::io::Write;
+    let Some(path) = log_path else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{ts_ms}] [{level}] {message}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +321,34 @@ require_single_player_gate = true
         let parsed = load_loader_config(&cfg_path).unwrap();
         assert_eq!(parsed.asi_dirs, vec!["Backlot"]);
         assert_eq!(parsed.allow_list.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_log_resolves_safely_and_appends_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_loader_log_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = LoaderConfig::default();
+        let log_path = resolve_log_path(&dir, &cfg).expect("default log path");
+        assert_eq!(log_path, dir.join("BacklotLoader.log"));
+
+        append_loader_log(Some(&log_path), "INFO", "loader initialized");
+        append_loader_log(Some(&log_path), "ERROR", "sample error");
+        let text = fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("[INFO] loader initialized"));
+        assert!(text.contains("[ERROR] sample error"));
+
+        let bad_cfg = LoaderConfig {
+            log_file: Some("../escape.log".into()),
+            ..LoaderConfig::default()
+        };
+        assert!(resolve_log_path(&dir, &bad_cfg).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
