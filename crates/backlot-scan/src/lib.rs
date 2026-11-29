@@ -2,7 +2,21 @@
 //! with uniqueness enforcement, fallback chains, RIP-relative resolution, and
 //! PE timestamp offset caching. Fully testable offline against byte slices.
 
+pub mod memory;
+pub mod pe;
+pub mod rtti;
+
 use std::collections::BTreeMap;
+
+pub use memory::{dump_pe_module, MemoryReader, MemoryRegion, SliceMemoryReader, MAX_PE_DUMP_BYTES};
+pub use pe::{
+    PeImageView, PeSection, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+    IMAGE_SCN_MEM_WRITE,
+};
+pub use rtti::{
+    find_all_fast, find_ascii_string_rvas, find_msvc_rtti_vtables, find_rip_xrefs,
+    scan_unique_fast, RttiVtableHit, XrefHit, XrefKind,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,6 +42,10 @@ pub struct AobPattern {
 }
 
 impl AobPattern {
+    pub fn tokens(&self) -> &[Option<u8>] {
+        &self.bytes
+    }
+
     pub fn parse(ida_pattern: &str) -> Result<Self, ScanError> {
         let mut bytes = Vec::new();
         for tok in ida_pattern.split_whitespace() {
@@ -289,5 +307,104 @@ mod tests {
         assert_eq!(off, 0x200 + 10);
         let target = resolve_rel32(&pe, off, 3, 7).unwrap();
         assert_eq!(target, off + 7 + 0x10);
+    }
+
+    #[test]
+    fn pe_sections_xrefs_rtti_vtable_and_memory_dump_work_offline() {
+        // Build a synthetic mapped PE32+ image (0x4000 bytes) with .text (0x1000..0x2000) and .rdata (0x2000..0x3000).
+        let image_base: u64 = 0x0000_7FF7_0000_0000;
+        let mut img = vec![0u8; 0x4000];
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // NumberOfSections = 2, TimeDateStamp, SizeOfOptionalHeader = 0xF0
+        img[0x84 + 2..0x84 + 4].copy_from_slice(&2u16.to_le_bytes());
+        img[0x84 + 4..0x84 + 8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        img[0x84 + 16..0x84 + 18].copy_from_slice(&0x00F0u16.to_le_bytes());
+
+        let opt = 0x84 + 20;
+        img[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        img[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+        img[opt + 0x38..opt + 0x3c].copy_from_slice(&0x4000u32.to_le_bytes());
+        img[opt + 0x3c..opt + 0x40].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // Section 0: .text
+        let sec0 = opt + 0xF0;
+        img[sec0..sec0 + 5].copy_from_slice(b".text");
+        img[sec0 + 8..sec0 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 16..sec0 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 20..sec0 + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 36..sec0 + 40].copy_from_slice(&(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ).to_le_bytes());
+
+        // Section 1: .rdata
+        let sec1 = sec0 + 40;
+        img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        img[sec1 + 8..sec1 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec1 + 16..sec1 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec1 + 20..sec1 + 24].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec1 + 36..sec1 + 40].copy_from_slice(&IMAGE_SCN_MEM_READ.to_le_bytes());
+
+        // Place string at .rdata + 0x10 (RVA 0x2010)
+        img[0x2010..0x201E].copy_from_slice(b"rage_ped_pool\0");
+        // Place LEA rax, [rip + disp32] at RVA 0x1020 targeting 0x2010 (next_rip = 0x1027 -> disp = 0x2010 - 0x1027 = 0x0FE9)
+        img[0x1020..0x1023].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        img[0x1023..0x1027].copy_from_slice(&0x0FE9i32.to_le_bytes());
+        // Place CALL rel32 at RVA 0x1040 targeting 0x1100 (next_rip = 0x1045 -> disp = 0xBB)
+        img[0x1040] = 0xE8;
+        img[0x1041..0x1045].copy_from_slice(&0x00BBi32.to_le_bytes());
+
+        // Place MSVC TypeDescriptor at RVA 0x2100 (name at 0x2110: ".?AVCPed@@\0")
+        img[0x2110..0x211B].copy_from_slice(b".?AVCPed@@\0");
+        // Place RTTICompleteObjectLocator at RVA 0x2200
+        img[0x2200..0x2204].copy_from_slice(&1u32.to_le_bytes()); // signature = 1
+        img[0x220C..0x2210].copy_from_slice(&0x2100u32.to_le_bytes()); // pTypeDescriptor
+        img[0x2214..0x2218].copy_from_slice(&0x2200u32.to_le_bytes()); // pSelf
+        // Place vtable meta ptr at RVA 0x2300, method[0] at 0x2308 -> 0x1100
+        img[0x2300..0x2308].copy_from_slice(&(image_base + 0x2200).to_le_bytes());
+        img[0x2308..0x2310].copy_from_slice(&(image_base + 0x1100).to_le_bytes());
+
+        let reader = SliceMemoryReader {
+            base_addr: image_base,
+            bytes: &img,
+        };
+        let dumped = dump_pe_module(&reader, image_base).unwrap();
+        assert_eq!(dumped.len(), 0x4000);
+
+        let pe = PeImageView::parse(&dumped, true).unwrap();
+        assert_eq!(pe.sections.len(), 2);
+        assert!(pe.section_by_name(".text").unwrap().is_executable());
+
+        let str_rvas = find_ascii_string_rvas(&pe, "rage_ped_pool");
+        assert_eq!(str_rvas, vec![0x2010]);
+        let xrefs = find_rip_xrefs(&pe, 0x2010);
+        assert_eq!(
+            xrefs,
+            vec![XrefHit {
+                instr_rva: 0x1020,
+                target_rva: 0x2010,
+                kind: XrefKind::Lea,
+            }]
+        );
+        let call_xrefs = find_rip_xrefs(&pe, 0x1100);
+        assert_eq!(
+            call_xrefs,
+            vec![XrefHit {
+                instr_rva: 0x1040,
+                target_rva: 0x1100,
+                kind: XrefKind::Call,
+            }]
+        );
+
+        let vtables = find_msvc_rtti_vtables(&pe, "CPed", 8);
+        assert_eq!(vtables.len(), 1);
+        assert_eq!(vtables[0].type_name, ".?AVCPed@@");
+        assert_eq!(vtables[0].vtable_rva, 0x2308);
+        assert_eq!(vtables[0].method_rvas, vec![0x1100]);
+
+        let pat = AobPattern::parse("48 8D 05 ? ? ? ?").unwrap();
+        assert_eq!(scan_unique_fast(&pat, "lea_ped", &dumped).unwrap(), 0x1020);
     }
 }

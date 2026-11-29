@@ -10,4 +10,6 @@ workspace = true
 [dependencies]
 backlot-bridge.workspace = true
 backlot-scan.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true

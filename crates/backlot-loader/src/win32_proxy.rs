@@ -1,0 +1,288 @@
+#![allow(unsafe_code)]
+
+use core::{
+    ffi::c_void,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use std::{
+    ffi::OsStr,
+    os::windows::ffi::OsStrExt,
+    path::PathBuf,
+    sync::OnceLock,
+};
+
+use crate::{discover_asi_modules, evaluate_single_player_gate, load_loader_config};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn DisableThreadLibraryCalls(hinst_dll: *mut c_void) -> i32;
+    fn GetModuleHandleExW(
+        dw_flags: u32,
+        lp_module_name: *const c_void,
+        ph_module: *mut *mut c_void,
+    ) -> i32;
+    fn CreateThread(
+        lp_thread_attributes: *mut c_void,
+        dw_stack_size: usize,
+        lp_start_address: unsafe extern "system" fn(*mut c_void) -> u32,
+        lp_parameter: *mut c_void,
+        dw_creation_flags: u32,
+        lp_thread_id: *mut u32,
+    ) -> *mut c_void;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+    fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+}
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+static ATTACH_ONCE: AtomicBool = AtomicBool::new(false);
+static REAL_VERSION_DLL: OnceLock<usize> = OnceLock::new();
+static REAL_DINPUT8_DLL: OnceLock<usize> = OnceLock::new();
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(core::iter::once(0)).collect()
+}
+
+fn system_dll_handle(slot: &OnceLock<usize>, dll_name: &str) -> *mut c_void {
+    let addr = *slot.get_or_init(|| {
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() {
+            return 0;
+        }
+        let sys_dir = std::ffi::OsString::from_wide(&buf[..len]);
+        let full = PathBuf::from(sys_dir).join(dll_name);
+        let wide = to_wide_null(full.as_os_str());
+        unsafe { LoadLibraryW(wide.as_ptr()) as usize }
+    });
+    addr as *mut c_void
+}
+
+unsafe fn resolve_system_proc(
+    slot: &OnceLock<usize>,
+    dll_name: &str,
+    proc_name: &[u8],
+) -> *mut c_void {
+    let h = system_dll_handle(slot, dll_name);
+    if h.is_null() {
+        core::ptr::null_mut()
+    } else {
+        GetProcAddress(h, proc_name.as_ptr())
+    }
+}
+
+/// Loader-lock-safe Windows `DllMain` for `backlot_loader.dll` (`version.dll` / `dinput8.dll`).
+///
+/// # Safety
+/// Invoked by the Windows PE loader.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn DllMain(
+    hinst_dll: *mut c_void,
+    fdw_reason: u32,
+    _lpv_reserved: *mut c_void,
+) -> i32 {
+    if fdw_reason == DLL_PROCESS_ATTACH {
+        let _ = DisableThreadLibraryCalls(hinst_dll);
+        if ATTACH_ONCE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut pinned: *mut c_void = core::ptr::null_mut();
+            let pinned_ok = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                DllMain as *const c_void,
+                &mut pinned,
+            ) != 0;
+            if pinned_ok {
+                let th = CreateThread(
+                    core::ptr::null_mut(),
+                    0,
+                    loader_bootstrap_thread,
+                    hinst_dll,
+                    0,
+                    core::ptr::null_mut(),
+                );
+                if !th.is_null() {
+                    let _ = CloseHandle(th);
+                }
+            }
+        }
+    }
+    1
+}
+
+unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32 {
+    let _ = std::panic::catch_unwind(|| {
+        let mut buf = [0u16; 1024];
+        let len = GetModuleFileNameW(hinst_dll, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if len == 0 || len >= buf.len() {
+            return;
+        }
+        let dll_path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        let Some(root_dir) = dll_path.parent() else {
+            return;
+        };
+
+        let cfg = load_loader_config(&root_dir.join("BacklotLoader.toml")).unwrap_or_default();
+        if !cfg.enabled {
+            return;
+        }
+
+        if cfg.require_single_player_gate {
+            let mut detected = Vec::new();
+            for probe in [
+                "BEClient_x64.dll\0",
+                "BEService_x64.dll\0",
+                "EasyAntiCheat_x64.dll\0",
+                "EasyAntiCheat_EOS_x64.dll\0",
+            ] {
+                if !GetModuleHandleA(probe.as_ptr()).is_null() {
+                    detected.push(probe.trim_end_matches('\0'));
+                }
+            }
+            let args: Vec<String> = std::env::args().collect();
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if !evaluate_single_player_gate(&detected, &arg_refs).allowed {
+                return;
+            }
+        }
+
+        if let Ok(modules) = discover_asi_modules(root_dir, &cfg) {
+            for asi_path in modules {
+                let wide = to_wide_null(asi_path.as_os_str());
+                let _ = LoadLibraryW(wide.as_ptr());
+            }
+        }
+    });
+    0
+}
+
+// --- Lazy-forwarded System32\version.dll exports ---
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoSizeA(
+    lptstr_filename: *const u8,
+    lpdw_handle: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"GetFileVersionInfoSizeA\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(*const u8, *mut u32) -> u32 = core::mem::transmute(p);
+    f(lptstr_filename, lpdw_handle)
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoSizeW(
+    lptstr_filename: *const u16,
+    lpdw_handle: *mut u32,
+) -> u32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"GetFileVersionInfoSizeW\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(*const u16, *mut u32) -> u32 = core::mem::transmute(p);
+    f(lptstr_filename, lpdw_handle)
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoA(
+    lptstr_filename: *const u8,
+    dw_handle: u32,
+    dw_len: u32,
+    lp_data: *mut c_void,
+) -> i32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"GetFileVersionInfoA\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(*const u8, u32, u32, *mut c_void) -> i32 =
+        core::mem::transmute(p);
+    f(lptstr_filename, dw_handle, dw_len, lp_data)
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn GetFileVersionInfoW(
+    lptstr_filename: *const u16,
+    dw_handle: u32,
+    dw_len: u32,
+    lp_data: *mut c_void,
+) -> i32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"GetFileVersionInfoW\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(*const u16, u32, u32, *mut c_void) -> i32 =
+        core::mem::transmute(p);
+    f(lptstr_filename, dw_handle, dw_len, lp_data)
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn VerQueryValueA(
+    p_block: *const c_void,
+    lp_sub_block: *const u8,
+    lplp_buffer: *mut *mut c_void,
+    pu_len: *mut u32,
+) -> i32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerQueryValueA\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(*const c_void, *const u8, *mut *mut c_void, *mut u32) -> i32 =
+        core::mem::transmute(p);
+    f(p_block, lp_sub_block, lplp_buffer, pu_len)
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn VerQueryValueW(
+    p_block: *const c_void,
+    lp_sub_block: *const u16,
+    lplp_buffer: *mut *mut c_void,
+    pu_len: *mut u32,
+) -> i32 {
+    let p = resolve_system_proc(&REAL_VERSION_DLL, "version.dll", b"VerQueryValueW\0");
+    if p.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "system" fn(*const c_void, *const u16, *mut *mut c_void, *mut u32) -> i32 =
+        core::mem::transmute(p);
+    f(p_block, lp_sub_block, lplp_buffer, pu_len)
+}
+
+// --- Lazy-forwarded System32\dinput8.dll export ---
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn DirectInput8Create(
+    hinst: *mut c_void,
+    dw_version: u32,
+    riidltf: *const c_void,
+    ppv_out: *mut *mut c_void,
+    punk_outer: *mut c_void,
+) -> i32 {
+    let p = resolve_system_proc(&REAL_DINPUT8_DLL, "dinput8.dll", b"DirectInput8Create\0");
+    if p.is_null() {
+        return -2147467259; // E_FAIL
+    }
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const c_void,
+        *mut *mut c_void,
+        *mut c_void,
+    ) -> i32 = core::mem::transmute(p);
+    f(hinst, dw_version, riidltf, ppv_out, punk_outer)
+}

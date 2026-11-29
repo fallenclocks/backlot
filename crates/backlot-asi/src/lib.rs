@@ -14,8 +14,16 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+pub mod diagnostics;
+pub mod ipc_server;
 #[cfg(target_os = "windows")]
 mod win32_entry;
+
+pub use diagnostics::{
+    build_crash_report, now_unix_ms, try_read_bytes, try_read_pod, write_crash_report_atomic,
+    CrashReport, StructuredFileLogger, DEFAULT_MAX_LOG_BYTES,
+};
+pub use ipc_server::{dispatch_ipc_line, send_ipc_request, LiveIpcState, StudioIpcServer};
 
 use backlot_bridge::{
     command_queue_pair, triple_buffered_snapshot, BacklotPaths, CommandConsumer, CommandProducer,
@@ -2305,5 +2313,62 @@ bclip_path = "clips/n1_initiator.bclip"
             host.bridge.pose_override_apply_count() > 0,
             "RuntimeHost must forward .bclip pose overrides to bridge"
         );
+    }
+
+    #[test]
+    fn crash_diagnostics_logger_and_studio_ipc_loopback_work_offline() {
+        use backlot_bridge::{DumpKind, StudioIpcRequest, StudioIpcResponse};
+
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_asi_diag_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let logger = StructuredFileLogger::new(&dir, 4096).unwrap();
+        logger.log("INFO", "backlot::boot", "runtime initialized").unwrap();
+        let log_txt = std::fs::read_to_string(logger.path()).unwrap();
+        assert!(log_txt.contains("runtime initialized"));
+
+        let report = build_crash_report(0xC000_0005, 0x7FF7_1234, "test access violation", &[], None);
+        let crash_path = write_crash_report_atomic(&dir, &report).unwrap();
+        assert!(crash_path.exists());
+
+        let mut scratch = [0u8; 8];
+        assert!(!try_read_bytes(0, &mut scratch));
+
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.status.attached = true;
+            st.status.tick = 42;
+            st.status.active_scenes = 1;
+        }
+
+        let ping_req = serde_json::to_string(&StudioIpcRequest::Ping).unwrap();
+        let pong_line = dispatch_ipc_line(&ping_req, &state);
+        let pong: StudioIpcResponse = backlot_bridge::decode_ipc_line(&pong_line).unwrap();
+        assert_eq!(pong, StudioIpcResponse::Pong { version: 1 });
+
+        let st_req = serde_json::to_string(&StudioIpcRequest::GetStatus).unwrap();
+        let st_line = dispatch_ipc_line(&st_req, &state);
+        let st_resp: StudioIpcResponse = backlot_bridge::decode_ipc_line(&st_line).unwrap();
+        assert!(matches!(
+            st_resp,
+            StudioIpcResponse::Status(s) if s.attached && s.tick == 42
+        ));
+
+        let dump_req = serde_json::to_string(&StudioIpcRequest::TriggerDump {
+            kind: DumpKind::Skeleton,
+        })
+        .unwrap();
+        let dump_line = dispatch_ipc_line(&dump_req, &state);
+        let dump_resp: StudioIpcResponse = backlot_bridge::decode_ipc_line(&dump_line).unwrap();
+        assert!(matches!(
+            dump_resp,
+            StudioIpcResponse::DumpQueued { dump: DumpKind::Skeleton, .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

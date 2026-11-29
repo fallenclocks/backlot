@@ -4,6 +4,7 @@ members = [
     "crates/backlot-plugin-abi",
     "crates/backlot-menu",
     "crates/backlot-menu-asi",
+    "crates/backlot-loader",
     "crates/backlot-scan",
     "crates/backlot-bridge",
     "crates/backlot-native",

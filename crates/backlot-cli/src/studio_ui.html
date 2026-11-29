@@ -155,6 +155,7 @@
 <header>
   <h1>BACKLOT <span>LIVE STUDIO</span></h1>
   <div class="row" style="gap:8px;">
+    <div class="pill" id="liveIpcPill">IPC: Offline Mock Mode</div>
     <div class="pill" id="packStatusPill">Loading manifest.toml…</div>
     <div class="pill">Backed by Rust: backlot-stage · backlot-cast · backlot-bridge</div>
   </div>
@@ -786,9 +787,29 @@ async function sampleSelectedClip() {
   } catch (_) {}
 }
 
+async function pollLiveIpc() {
+  try {
+    const res = await fetch('/api/live-status');
+    if (!res.ok) return;
+    const d = await res.json();
+    const pill = document.getElementById('liveIpcPill');
+    if (d.connected && d.status) {
+      pill.textContent = `IPC Live (tick ${d.status.tick}, scenes=${d.status.active_scenes})`;
+      pill.style.color = 'var(--ok)';
+      pill.style.borderColor = 'rgba(52,211,153,0.4)';
+    } else {
+      pill.textContent = 'IPC: Offline Mock Mode';
+      pill.style.color = '';
+      pill.style.borderColor = '';
+    }
+  } catch (_) {}
+}
+
 pollPackStatus(true);
 refreshClipList();
+pollLiveIpc();
 setInterval(() => pollPackStatus(false), 1200);
+setInterval(pollLiveIpc, 2000);
 </script>
 </body>
 </html>

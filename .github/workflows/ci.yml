@@ -41,10 +41,11 @@ jobs:
       - name: Run strict clippy checks
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build release backlot-asi and backlot-menu-asi (production cdylib without mock)
+      - name: Build release backlot-asi, backlot-menu-asi, and backlot-loader (production cdylib without mock)
         run: |
           cargo build --release -p backlot-asi
           cargo build --release -p backlot-menu-asi
+          cargo build --release -p backlot-loader
 
       - name: Lint sample animation & override packs
         run: |
@@ -61,13 +62,19 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Verify Windows backlot_asi.dll artifact and DllMain export
+      - name: Verify Windows backlot_asi.dll and backlot_loader.dll exports
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           if not exist target\release\backlot_asi.dll exit /b 1
+          if not exist target\release\backlot_loader.dll exit /b 1
           dumpbin /headers target\release\backlot_asi.dll | findstr /C:"DLL"
           dumpbin /exports target\release\backlot_asi.dll | findstr /C:"DllMain"
+          dumpbin /exports target\release\backlot_loader.dll | findstr /C:"DllMain"
+          dumpbin /exports target\release\backlot_loader.dll | findstr /C:"GetFileVersionInfoW"
+
+      - name: Verify backlot-cli inject dry-run gate
+        run: cargo run -p backlot-cli -- inject --dry-run 1234 Backlot.asi --format json
 
       - name: Build and verify C++17 native plugin & menu mod conformance (macOS)
         if: runner.os == 'macOS'

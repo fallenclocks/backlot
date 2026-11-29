@@ -56,12 +56,12 @@
 
 ## Stage 8: Self-Reliant Day-1 RE, Loader, Crash Diagnostics & Live Studio IPC Kit
 
-- [ ] Standalone `crates/backlot-loader` proxy DLL (`version.dll` / `dinput8.dll`) that loads `Backlot.asi`, `BacklotMenu.asi`, or third-party `.asi` modules cleanly with single-player fail-closed gating.
-- [ ] `backlot-cli inject` Windows dev injector for fast local iteration without restarting the game.
-- [ ] `backlot-scan` v2: PE section tables, live `VirtualQuery` memory reader / PE dumper, SIMD AoB scanning, `.rdata` string + MSVC RTTI/vtable + `LEA`/`CALL` xref resolver.
-- [ ] Windows VEH + minidump crash handler, SEH-guarded `try_read_mem`, and structured file/console `tracing` subscriber writing to `%LOCALAPPDATA%\Backlot\logs`.
-- [ ] `backlot-native` x64 detour engine, `scrNativeCallContext` invoker, and Day-1 runtime dumpers (native hash table, live `crSkeletonData` rig dumper, anim dict table).
-- [ ] Localhost IPC bridge attaching **Backlot Live Studio** (`127.0.0.1:7878`) to a live game session for real-time bone/IK/scene inspection.
+- [x] Standalone `crates/backlot-loader` proxy DLL (`version.dll` / `dinput8.dll`) that loads `Backlot.asi`, `BacklotMenu.asi`, or third-party `.asi` modules cleanly with single-player fail-closed gating.
+- [x] `backlot-cli inject` Windows dev injector for fast local iteration without restarting the game.
+- [x] `backlot-scan` v2: PE section tables, live `VirtualQuery` memory reader / PE dumper, SIMD AoB scanning, `.rdata` string + MSVC RTTI/vtable + `LEA`/`CALL` xref resolver.
+- [x] Windows VEH + minidump crash handler, SEH-guarded `try_read_mem`, and structured file/console `tracing` subscriber writing to `%LOCALAPPDATA%\Backlot\logs`.
+- [x] `backlot-native` x64 detour engine, `scrNativeCallContext` invoker, and Day-1 runtime dumpers (native hash table, live `crSkeletonData` rig dumper, anim dict table).
+- [x] Localhost IPC bridge attaching **Backlot Live Studio** (`127.0.0.1:7878`) to a live game session for real-time bone/IK/scene inspection.
 
 ---
 

@@ -951,6 +951,135 @@ fn cmd_inspect_clip(args: &[String], format: OutputFormat) -> ExitCode {
     if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
+fn cmd_inject(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("inject");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--format" {
+            i += 2;
+            continue;
+        }
+        if a == "--dry-run" {
+            i += 1;
+            continue;
+        }
+        if !a.starts_with("--") {
+            positional.push(a);
+        }
+        i += 1;
+    }
+
+    if positional.len() < 2 {
+        report.push(Diagnostic {
+            code: "E0800".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli inject <pid|process_name> <dll_or_asi_path> [--dry-run] [--format human|json]".into(),
+            hint: Some("Pass `--dry-run` to validate injection preconditions without touching a process.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+
+    let target = positional[0];
+    let dll_path = Path::new(positional[1]);
+    let target_lower = target.to_ascii_lowercase();
+    if ["beservice", "beclient", "easyanticheat", "vgk", "battleye"]
+        .iter()
+        .any(|&ac| target_lower.contains(ac))
+    {
+        report.push(Diagnostic {
+            code: "E0801".into(),
+            severity: Severity::Error,
+            path: Some(dll_path.display().to_string()),
+            field: Some("target".into()),
+            message: format!("refused to inject into protected/anti-cheat process `{target}`"),
+            hint: Some("Backlot only supports single-player game processes.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+
+    let valid_ext = dll_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("asi"));
+    if !valid_ext {
+        report.push(Diagnostic {
+            code: "E0802".into(),
+            severity: Severity::Error,
+            path: Some(dll_path.display().to_string()),
+            field: Some("dll_path".into()),
+            message: "module path must have a `.dll` or `.asi` extension".into(),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+
+    if !dry_run && !dll_path.is_file() {
+        report.push(Diagnostic {
+            code: "E0803".into(),
+            severity: Severity::Error,
+            path: Some(dll_path.display().to_string()),
+            field: Some("dll_path".into()),
+            message: "module file does not exist on disk".into(),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+
+    if dry_run {
+        report.push(Diagnostic {
+            code: "I0800".into(),
+            severity: Severity::Info,
+            path: Some(dll_path.display().to_string()),
+            field: Some("dry_run".into()),
+            message: format!(
+                "dry-run validated injection target `{target}` for module `{}`",
+                dll_path.display()
+            ),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        report.push(Diagnostic {
+            code: "E0804".into(),
+            severity: Severity::Error,
+            path: Some(dll_path.display().to_string()),
+            field: None,
+            message: format!(
+                "live Win32 remote-thread injection into `{target}` requires a running single-player target; use proxy loader `backlot_loader.dll` or attach via `LoadLibraryW`"
+            ),
+            hint: Some("Pass `--dry-run` in CI or drop `backlot_loader.dll` next to the game executable.".into()),
+        });
+        println!("{}", report.render(format));
+        ExitCode::FAILURE
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        report.push(Diagnostic {
+            code: "E0804".into(),
+            severity: Severity::Error,
+            path: Some(dll_path.display().to_string()),
+            field: None,
+            message: "live process injection is only supported on Windows targets (use `--dry-run` on macOS/Linux)".into(),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let format = parse_format(&args);
@@ -961,6 +1090,7 @@ fn main() -> ExitCode {
         Some("sim") => cmd_sim(&args[1..], format),
         Some("inspect-save") => cmd_inspect_save(&args[1..], format),
         Some("inspect-clip") => cmd_inspect_clip(&args[1..], format),
+        Some("inject") => cmd_inject(&args[1..], format),
         Some("diff") => cmd_diff(&args[1..], format),
         Some("smoke-mock") => cmd_smoke_mock(&args[1..], format),
         Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
@@ -973,7 +1103,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, smoke-mock, diff, abi-check, conformance".into(),
+                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, inject, smoke-mock, diff, abi-check, conformance".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));

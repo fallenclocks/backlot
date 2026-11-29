@@ -5,6 +5,7 @@ pub mod bones;
 pub mod bridge;
 pub mod command_queue;
 pub mod fs_util;
+pub mod ipc;
 #[cfg(feature = "mock")]
 pub mod mock;
 pub mod paths;
@@ -22,6 +23,11 @@ pub use command_queue::{
     QueueTelemetrySnapshot, SceneCommand, StampedCommand,
 };
 pub use fs_util::{backup_path_for, write_file_atomic, write_file_atomic_with_backup};
+pub use ipc::{
+    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveSessionStatus,
+    LiveWorldSummary, StudioIpcRequest, StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT,
+    MAX_IPC_LINE_BYTES,
+};
 #[cfg(feature = "mock")]
 pub use mock::MockBridge;
 pub use paths::BacklotPaths;

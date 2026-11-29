@@ -1,6 +1,24 @@
 //! Isolated RAGE 8/9 FFI backend (strictly bound to the host RAGE script fiber).
 //! All Windows-specific hooking lives behind `#[cfg(target_os = "windows")]`.
 
+pub mod detour;
+pub mod dumpers;
+pub mod native_invoker;
+
+pub use detour::{
+    analyze_x64_prologue, build_abs_jmp_detour, encode_abs_jmp, DecodedInsn, DetourError,
+    DetourPatch, X64_ABS_JMP_LEN,
+};
+pub use dumpers::{
+    validate_rig_dump_against_biped_v1, write_anim_dict_dump, write_native_table_dump,
+    write_skeleton_rig_dump, AnimDictDumpEntry, AnimDictTableDump, NativeDumpEntry,
+    NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
+};
+pub use native_invoker::{
+    NativeHandlerTable, SafeNativeHandler, ScrNativeCallContext, MAX_NATIVE_ARGS,
+    MAX_NATIVE_RESULTS,
+};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     thread::ThreadId,
@@ -2317,5 +2335,75 @@ mod tests {
             &bridge.ops().recorded_calls()[2],
             RecordedNativeCall::DetachProp { actor, prop_model_hash: 777, .. } if *actor == a
         ));
+    }
+
+    #[test]
+    fn x64_detour_relocates_rip_calls_and_restores_cleanly() {
+        let code: [u8; 17] = [
+            0x53,
+            0x48, 0x83, 0xEC, 0x20,
+            0x48, 0x8D, 0x05, 0x00, 0x01, 0x00, 0x00,
+            0xE8, 0x40, 0x00, 0x00, 0x00,
+        ];
+        let target_addr = 0x7FF7_0010_0000u64;
+        let hook_addr = 0x7FF8_0020_0000u64;
+        let trampoline_addr = 0x7FF7_0012_0000u64;
+
+        let patch = build_abs_jmp_detour(target_addr, hook_addr, &code, trampoline_addr).unwrap();
+        assert_eq!(patch.stolen_len, 17);
+        assert_eq!(patch.original_bytes, code);
+        assert_eq!(&patch.patch_bytes[0..2], &[0xFF, 0x25]);
+        assert_eq!(&patch.patch_bytes[14..17], &[0x90, 0x90, 0x90]);
+
+        let relocated_lea_disp =
+            i32::from_le_bytes(patch.trampoline_bytes[8..12].try_into().unwrap());
+        let expected_lea_abs = target_addr + 12 + 0x100;
+        let actual_lea_abs = (trampoline_addr + 12).wrapping_add_signed(relocated_lea_disp as i64);
+        assert_eq!(actual_lea_abs, expected_lea_abs);
+    }
+
+    #[test]
+    fn scr_native_call_context_and_day1_dumpers_work_offline() {
+        let mut table = NativeHandlerTable::default();
+        table.register(0xDEAD_BEEF, |ctx| {
+            let a = ctx.arg_f32(0).unwrap_or(0.0);
+            let b = ctx.arg_f32(1).unwrap_or(0.0);
+            ctx.set_result_f32(a + b);
+        });
+
+        let mut ctx = ScrNativeCallContext::new();
+        assert!(ctx.push_f32(1.5));
+        assert!(ctx.push_f32(2.25));
+        assert!(table.invoke(0xDEAD_BEEF, &mut ctx));
+        assert!((ctx.result_f32() - 3.75).abs() < 1e-5);
+        assert!(!table.invoke(0xBAD_C0DE, &mut ctx));
+
+        let full_bones: Vec<SkeletonBoneDump> = backlot_bridge::RAGE9_BIPED_V1_BONES
+            .iter()
+            .enumerate()
+            .map(|(idx, &(name, bone_id))| SkeletonBoneDump {
+                bone_id,
+                index: idx as u16,
+                parent_index: if idx == 0 { -1 } else { 0 },
+                name: name.into(),
+            })
+            .collect();
+        let rig = SkeletonRigDump {
+            schema_version: 1,
+            rig_name: "rage9_biped_v1".into(),
+            bones: full_bones,
+        };
+        assert!(validate_rig_dump_against_biped_v1(&rig).is_empty());
+
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_native_dumper_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rig_path = dir.join("rig.json");
+        write_skeleton_rig_dump(&rig_path, &rig).unwrap();
+        assert!(rig_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

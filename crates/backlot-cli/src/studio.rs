@@ -8,8 +8,10 @@ use std::{
 };
 
 use backlot_bridge::{
-    bone_id_to_name, hash_canonical_str, ActorStateFlags, GameBridge, MockBridge, SceneCommand,
-    SkeletonMetrics, StampedCommand, TransformPod, WitnessEvent, WorldSnapshot,
+    bone_id_to_name, decode_ipc_line, encode_ipc_line, hash_canonical_str, ActorStateFlags,
+    GameBridge, LiveSessionStatus, MockBridge, SceneCommand, SkeletonMetrics, StampedCommand,
+    StudioIpcRequest, StudioIpcResponse, TransformPod, WitnessEvent, WorldSnapshot,
+    DEFAULT_STUDIO_IPC_PORT,
 };
 use backlot_cast::{ActorSim, CustomMeterState, SimProposal};
 use backlot_stage::{
@@ -874,6 +876,49 @@ pub fn handle_clip_sample_api(
     })
 }
 
+#[derive(Debug, Serialize)]
+pub struct LiveIpcStatusResponse {
+    pub connected: bool,
+    pub port: u16,
+    pub status: Option<LiveSessionStatus>,
+}
+
+pub fn handle_live_status_api(port: u16) -> LiveIpcStatusResponse {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = std::time::Duration::from_millis(150);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return LiveIpcStatusResponse {
+            connected: false,
+            port,
+            status: None,
+        };
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if let Ok(req) = encode_ipc_line(&StudioIpcRequest::GetStatus) {
+        if stream.write_all(&req).is_ok() {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                if let Ok(StudioIpcResponse::Status(status)) =
+                    decode_ipc_line::<StudioIpcResponse>(&line)
+                {
+                    return LiveIpcStatusResponse {
+                        connected: true,
+                        port,
+                        status: Some(status),
+                    };
+                }
+            }
+        }
+    }
+    LiveIpcStatusResponse {
+        connected: false,
+        port,
+        status: None,
+    }
+}
+
 fn parse_query_param(raw_target: &str, key: &str) -> Option<String> {
     let query = raw_target.split_once('?')?.1;
     for pair in query.split('&') {
@@ -1016,6 +1061,14 @@ fn handle_connection(stream: TcpStream, pack_path: &Path) {
         }
         ("GET", "/api/pack") => {
             let resp = handle_pack_api(pack_path);
+            let json = serde_json::to_vec(&resp).unwrap_or_default();
+            write_http(stream, "200 OK", "application/json", &json);
+        }
+        ("GET", "/api/live-status") => {
+            let port = parse_query_param(raw_target, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_STUDIO_IPC_PORT);
+            let resp = handle_live_status_api(port);
             let json = serde_json::to_vec(&resp).unwrap_or_default();
             write_http(stream, "200 OK", "application/json", &json);
         }
