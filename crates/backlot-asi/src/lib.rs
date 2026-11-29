@@ -618,6 +618,8 @@ pub struct RuntimeHost<B: GameBridge> {
     pub hotkeys: HotkeyRegistry,
     pub address_table: Arc<AddressLookupTable>,
     pub target_profile: GameTargetProfile,
+    pub live_image_base: u64,
+    pub live_image_size: u64,
     #[cfg(feature = "menu")]
     pub menu_host: backlot_menu::MenuHost,
     pub quarantined_packs: Vec<QuarantinedPack>,
@@ -710,6 +712,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             hotkeys: HotkeyRegistry::new(),
             address_table: Arc::new(AddressLookupTable::default()),
             target_profile: GameTargetProfile::gta6_default(),
+            live_image_base: 0,
+            live_image_size: 0,
             #[cfg(feature = "menu")]
             menu_host: backlot_menu::MenuHost::new(),
             quarantined_packs: Vec::new(),
@@ -1441,28 +1445,81 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     fn build_native_table_dump(&self) -> NativeTableDump {
         let mut natives = Vec::new();
-        if !self.address_table.native_crossmap.is_empty() {
-            for (&canonical_hash, &current_hash) in &self.address_table.native_crossmap {
-                let handler_rva = self
-                    .address_table
-                    .rvas
-                    .get(&current_hash)
-                    .copied()
-                    .or_else(|| self.address_table.rvas.get(&canonical_hash).copied())
-                    .unwrap_or(0);
-                natives.push(NativeDumpEntry {
-                    hash: current_hash,
-                    handler_rva,
-                    name: Some(format!("0x{canonical_hash:016x}")),
-                });
+
+        // 1. Live read-only RAGE native registration table walk (works generically for RAGE 8 & 9):
+        //    First honor an explicit `rage_native_registration_table` entry in external AddressLib;
+        //    otherwise run the read-only structural `.data` table probe on Windows.
+        #[cfg(target_os = "windows")]
+        if self.live_image_base != 0 && self.live_image_size != 0 {
+            let reader = backlot_scan::memory::win32::Win32ProcessMemoryReader;
+            let sym_id = joaat(backlot_native::SYM_NATIVE_REGISTRATION_TABLE) as u64;
+            if let Some(table_va) = self.address_table.resolve_va(sym_id) {
+                let (_enc, live_entries) = backlot_native::walk_rage_native_registration_table_auto(
+                    &reader,
+                    table_va,
+                    self.live_image_base,
+                    self.live_image_size,
+                    16_384,
+                );
+                if !live_entries.is_empty() {
+                    natives = live_entries;
+                }
             }
-        } else {
-            for (&id, &rva) in &self.address_table.rvas {
-                natives.push(NativeDumpEntry {
-                    hash: id,
-                    handler_rva: rva,
-                    name: None,
-                });
+            if natives.is_empty() {
+                if let Ok(image) = backlot_scan::dump_pe_module(&reader, self.live_image_base) {
+                    if let Ok(pe) = backlot_scan::PeImageView::parse(&image, true) {
+                        let candidates = backlot_native::probe_native_registration_table_candidates(
+                            &pe,
+                            &reader,
+                            self.live_image_base,
+                            4,
+                        );
+                        if let Some(best) = candidates
+                            .iter()
+                            .max_by_key(|c| (c.sample_native_count, c.verified_buckets))
+                        {
+                            let (_enc, live_entries) =
+                                backlot_native::walk_rage_native_registration_table_auto(
+                                    &reader,
+                                    best.table_va,
+                                    self.live_image_base,
+                                    self.live_image_size,
+                                    16_384,
+                                );
+                            if !live_entries.is_empty() {
+                                natives = live_entries;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback / enrichment from loaded crossmap or AddressLib RVAs (cross-platform offline path).
+        if natives.is_empty() {
+            if !self.address_table.native_crossmap.is_empty() {
+                for (&canonical_hash, &current_hash) in &self.address_table.native_crossmap {
+                    let handler_rva = self
+                        .address_table
+                        .rvas
+                        .get(&current_hash)
+                        .copied()
+                        .or_else(|| self.address_table.rvas.get(&canonical_hash).copied())
+                        .unwrap_or(0);
+                    natives.push(NativeDumpEntry {
+                        hash: current_hash,
+                        handler_rva,
+                        name: Some(format!("0x{canonical_hash:016x}")),
+                    });
+                }
+            } else {
+                for (&id, &rva) in &self.address_table.rvas {
+                    natives.push(NativeDumpEntry {
+                        hash: id,
+                        handler_rva: rva,
+                        name: None,
+                    });
+                }
             }
         }
         NativeTableDump {
@@ -3165,11 +3222,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         host.set_crash_log_path(paths.logs_dir.join("BacklotCrash.json"));
 
         #[cfg(target_os = "windows")]
-        let live_image_base = {
+        let (live_image_base, live_image_size) = {
             let base = backlot_scan::memory::win32::current_exe_image_base().unwrap_or(0);
+            let mut img_size = 0u64;
             if base != 0 {
                 let reader = backlot_scan::memory::win32::Win32ProcessMemoryReader;
                 if let Ok(hdr) = backlot_scan::probe_pe_header_only(&reader, base, exe_name) {
+                    img_size = hdr.size_of_image as u64;
                     if let Some(log) = &logger {
                         let sec_names: Vec<&str> =
                             hdr.sections.iter().map(|s| s.name.as_str()).collect();
@@ -3189,10 +3248,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     }
                 }
             }
-            base
+            (base, img_size)
         };
         #[cfg(not(target_os = "windows"))]
-        let live_image_base: u64 = 0;
+        let (live_image_base, live_image_size): (u64, u64) = (0, 0);
+
+        host.live_image_base = live_image_base;
+        host.live_image_size = live_image_size;
 
         let addr_lib = load_optional_address_lib(&paths.backlot_root);
         let crossmap = load_optional_crossmap(&paths.backlot_root, &profile.game_id);

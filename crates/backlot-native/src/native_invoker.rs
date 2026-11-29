@@ -177,16 +177,33 @@ pub const RAGE_NATIVE_BUCKET_COUNT: usize = 256;
 pub const RAGE_NATIVE_NODE_CAPACITY: usize = 7;
 
 /// Layout variant describing how `scrNativeRegistrationNode` stores its `next`, `num_entries`,
-/// and `hashes` fields across RAGE builds (plain vs XOR-obfuscated pointers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// and `hashes` fields across RAGE builds (plain vs obfuscated pointers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NativeNodeEncoding {
     /// Unobfuscated layout:
     /// `[0x00] next: u64`, `[0x08..0x40] handlers: [u64; 7]`, `[0x40] num_entries: u32`,
     /// `[0x48..0x80] hashes: [u64; 7]`.
     Plain,
-    /// RAGE 8/9 obfuscated node layout where `next` and `num_entries` are XOR-encoded with their
-    /// own virtual addresses (`raw_next ^ node_va`, `raw_count ^ (node_va + count_off)`).
+    /// RAGE 8/9 self-address XOR layout where `next`, `num_entries`, and `hashes` are XORed with
+    /// their own virtual addresses.
     XorSelfAddress,
+    /// RAGE 8/9 split-32 obfuscated layout (`scrNativeRegistrationNode` with 16-byte obfuscated
+    /// `next` at `+0x00`, `handlers[7]` at `+0x10`, obfuscated `num_entries` at `+0x48`, and
+    /// 16-byte obfuscated `hashes[7]` at `+0x58`).
+    SplitXor32,
+}
+
+/// Read-only structural candidate discovered in `.data` by [`probe_native_registration_table_candidates`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeTableCandidate {
+    pub data_rva: u32,
+    pub table_va: u64,
+    pub indirect_pointer: bool,
+    pub non_null_buckets: usize,
+    pub verified_buckets: usize,
+    pub detected_encoding: Option<NativeNodeEncoding>,
+    pub sample_native_count: usize,
 }
 
 fn read_u64_mem(reader: &dyn backlot_scan::MemoryReader, addr: u64) -> Option<u64> {
@@ -197,6 +214,26 @@ fn read_u64_mem(reader: &dyn backlot_scan::MemoryReader, addr: u64) -> Option<u6
 fn read_u32_mem(reader: &dyn backlot_scan::MemoryReader, addr: u64) -> Option<u32> {
     let mut buf = [0u8; 4];
     reader.read_bytes(addr, &mut buf).then(|| u32::from_le_bytes(buf))
+}
+
+fn decode_split_xor_u64(reader: &dyn backlot_scan::MemoryReader, addr: u64) -> Option<u64> {
+    let a = read_u32_mem(reader, addr)?;
+    let b = read_u32_mem(reader, addr.wrapping_add(4))?;
+    let c = read_u32_mem(reader, addr.wrapping_add(8))?;
+    let key = c ^ (addr as u32);
+    let lo = a ^ key;
+    let hi = b ^ key;
+    Some((u64::from(hi) << 32) | u64::from(lo))
+}
+
+fn decode_split_xor_u32(reader: &dyn backlot_scan::MemoryReader, addr: u64) -> Option<u32> {
+    let a = read_u32_mem(reader, addr)?;
+    let b = read_u32_mem(reader, addr.wrapping_add(4))?;
+    Some(a ^ b ^ (addr as u32))
+}
+
+fn is_plausible_usermode_ptr(va: u64) -> bool {
+    (0x0001_0000..0x0000_7FFF_FFFF_0000).contains(&va) && (va & 0x7) == 0
 }
 
 /// Read-only, cycle-guarded walker over a RAGE `scrNativeRegistrationTable` (256 buckets).
@@ -233,27 +270,48 @@ pub fn walk_rage_native_registration_table(
 
         let mut hops = 0usize;
         while node_va != 0 && hops < 4096 && entries.len() < max_entries {
-            if !visited_nodes.insert(node_va) {
+            if !is_plausible_usermode_ptr(node_va) || !visited_nodes.insert(node_va) {
                 break;
             }
             hops += 1;
 
-            let Some(raw_next) = read_u64_mem(reader, node_va) else {
-                break;
-            };
-            let next_va = match encoding {
-                NativeNodeEncoding::Plain => raw_next,
-                NativeNodeEncoding::XorSelfAddress => raw_next ^ node_va,
+            let (next_va, handlers_off, count, hashes_off, hash_stride) = match encoding {
+                NativeNodeEncoding::Plain => {
+                    let Some(next) = read_u64_mem(reader, node_va) else {
+                        break;
+                    };
+                    let Some(cnt) = read_u32_mem(reader, node_va.wrapping_add(0x40)) else {
+                        break;
+                    };
+                    (next, 0x08u64, cnt as usize, 0x48u64, 8u64)
+                }
+                NativeNodeEncoding::XorSelfAddress => {
+                    let Some(raw_next) = read_u64_mem(reader, node_va) else {
+                        break;
+                    };
+                    let count_addr = node_va.wrapping_add(0x40);
+                    let Some(raw_cnt) = read_u32_mem(reader, count_addr) else {
+                        break;
+                    };
+                    (
+                        raw_next ^ node_va,
+                        0x08u64,
+                        (raw_cnt ^ (count_addr as u32)) as usize,
+                        0x48u64,
+                        8u64,
+                    )
+                }
+                NativeNodeEncoding::SplitXor32 => {
+                    let Some(next) = decode_split_xor_u64(reader, node_va) else {
+                        break;
+                    };
+                    let Some(cnt) = decode_split_xor_u32(reader, node_va.wrapping_add(0x48)) else {
+                        break;
+                    };
+                    (next, 0x10u64, cnt as usize, 0x58u64, 16u64)
+                }
             };
 
-            let count_addr = node_va.wrapping_add(0x40);
-            let Some(raw_count) = read_u32_mem(reader, count_addr) else {
-                break;
-            };
-            let count = match encoding {
-                NativeNodeEncoding::Plain => raw_count as usize,
-                NativeNodeEncoding::XorSelfAddress => (raw_count ^ (count_addr as u32)) as usize,
-            };
             if count > RAGE_NATIVE_NODE_CAPACITY {
                 break;
             }
@@ -262,16 +320,19 @@ pub fn walk_rage_native_registration_table(
                 if entries.len() >= max_entries {
                     break;
                 }
-                let handler_addr = node_va.wrapping_add(0x08 + (slot as u64) * 8);
-                let hash_addr = node_va.wrapping_add(0x48 + (slot as u64) * 8);
-                let (Some(handler_va), Some(raw_hash)) =
-                    (read_u64_mem(reader, handler_addr), read_u64_mem(reader, hash_addr))
-                else {
+                let handler_addr = node_va.wrapping_add(handlers_off + (slot as u64) * 8);
+                let hash_addr = node_va.wrapping_add(hashes_off + (slot as u64) * hash_stride);
+                let Some(handler_va) = read_u64_mem(reader, handler_addr) else {
                     break;
                 };
-                let hash = match encoding {
-                    NativeNodeEncoding::Plain => raw_hash,
-                    NativeNodeEncoding::XorSelfAddress => raw_hash ^ hash_addr,
+                let Some(hash) = (match encoding {
+                    NativeNodeEncoding::Plain => read_u64_mem(reader, hash_addr),
+                    NativeNodeEncoding::XorSelfAddress => {
+                        read_u64_mem(reader, hash_addr).map(|h| h ^ hash_addr)
+                    }
+                    NativeNodeEncoding::SplitXor32 => decode_split_xor_u64(reader, hash_addr),
+                }) else {
+                    break;
                 };
                 if handler_va >= image_base
                     && handler_va < image_end
@@ -291,6 +352,195 @@ pub fn walk_rage_native_registration_table(
     }
 
     entries
+}
+
+/// Try all supported RAGE `scrNativeRegistrationNode` encodings and return the encoding yielding
+/// the richest valid set of in-image native handlers.
+pub fn walk_rage_native_registration_table_auto(
+    reader: &dyn backlot_scan::MemoryReader,
+    table_va: u64,
+    image_base: u64,
+    image_size: u64,
+    max_entries: usize,
+) -> (Option<NativeNodeEncoding>, Vec<crate::NativeDumpEntry>) {
+    let mut best_enc = None;
+    let mut best_entries = Vec::new();
+    for enc in [
+        NativeNodeEncoding::SplitXor32,
+        NativeNodeEncoding::XorSelfAddress,
+        NativeNodeEncoding::Plain,
+    ] {
+        let entries = walk_rage_native_registration_table(
+            reader,
+            table_va,
+            image_base,
+            image_size,
+            enc,
+            max_entries,
+        );
+        if entries.len() > best_entries.len() {
+            best_enc = Some(enc);
+            best_entries = entries;
+        }
+    }
+    (best_enc, best_entries)
+}
+
+fn is_va_in_exec_sections(pe: &backlot_scan::PeImageView<'_>, live_base: u64, va: u64) -> bool {
+    if va < live_base {
+        return false;
+    }
+    let Some(rva) = u32::try_from(va - live_base).ok() else {
+        return false;
+    };
+    pe.sections.iter().any(|s| {
+        s.is_executable()
+            && rva >= s.virtual_address
+            && rva < s.virtual_address.saturating_add(s.mapped_len())
+    })
+}
+
+fn verify_bucket_table(
+    pe: &backlot_scan::PeImageView<'_>,
+    reader: &dyn backlot_scan::MemoryReader,
+    live_base: u64,
+    table_va: u64,
+) -> Option<(usize, usize, Option<NativeNodeEncoding>, usize)> {
+    let mut buf = [0u8; RAGE_NATIVE_BUCKET_COUNT * 8];
+    if !reader.read_bytes(table_va, &mut buf) {
+        return None;
+    }
+    let mut non_null = 0usize;
+    let mut unique_ptrs = std::collections::BTreeSet::new();
+    let mut sample_nodes = Vec::with_capacity(12);
+    for b in 0..RAGE_NATIVE_BUCKET_COUNT {
+        let off = b * 8;
+        let ptr = u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]);
+        if ptr == 0 {
+            continue;
+        }
+        if !is_plausible_usermode_ptr(ptr) {
+            return None;
+        }
+        non_null += 1;
+        unique_ptrs.insert(ptr);
+        if sample_nodes.len() < 12 {
+            sample_nodes.push(ptr);
+        }
+    }
+    // A populated 256-bucket RAGE native table has many distinct non-null bucket heads.
+    if non_null < 64 || unique_ptrs.len() < 64 {
+        return None;
+    }
+
+    let mut verified_buckets = 0usize;
+    for node_va in &sample_nodes {
+        // Check handler[0] at +0x08 (Plain/XorSelfAddress) or +0x10 (SplitXor32).
+        let h0_plain = read_u64_mem(reader, node_va.wrapping_add(0x08)).unwrap_or(0);
+        let h0_split = read_u64_mem(reader, node_va.wrapping_add(0x10)).unwrap_or(0);
+        if is_va_in_exec_sections(pe, live_base, h0_plain)
+            || is_va_in_exec_sections(pe, live_base, h0_split)
+        {
+            verified_buckets += 1;
+        }
+    }
+    if verified_buckets < 4 {
+        return None;
+    }
+
+    let (enc, sample) = walk_rage_native_registration_table_auto(
+        reader,
+        table_va,
+        live_base,
+        pe.size_of_image as u64,
+        256,
+    );
+    Some((non_null, verified_buckets, enc, sample.len()))
+}
+
+/// Game-agnostic, read-only structural scanner locating live 256-bucket RAGE
+/// `scrNativeRegistrationTable` candidates inside writable `.data` sections (both inline tables
+/// and single pointers to heap-allocated bucket tables).
+pub fn probe_native_registration_table_candidates(
+    pe: &backlot_scan::PeImageView<'_>,
+    reader: &dyn backlot_scan::MemoryReader,
+    live_base: u64,
+    max_candidates: usize,
+) -> Vec<NativeTableCandidate> {
+    if live_base == 0 || max_candidates == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen_tables = std::collections::BTreeSet::new();
+
+    for sec in &pe.sections {
+        if !sec.is_readable() || !sec.is_writable() || sec.is_executable() {
+            continue;
+        }
+        let Some((base_rva, slice)) = pe.section_slice(sec) else {
+            continue;
+        };
+        if slice.len() < 2048 {
+            continue;
+        }
+
+        // Fast linear pass over `.data`: detect runs of plausible user-mode pointers (inline
+        // 256-bucket table) without issuing MemoryReader syscalls on non-matching bytes.
+        let mut run_len = 0usize;
+        let mut off = 0usize;
+        while off + 8 <= slice.len() && out.len() < max_candidates {
+            let val = u64::from_le_bytes([
+                slice[off],
+                slice[off + 1],
+                slice[off + 2],
+                slice[off + 3],
+                slice[off + 4],
+                slice[off + 5],
+                slice[off + 6],
+                slice[off + 7],
+            ]);
+            if is_plausible_usermode_ptr(val) {
+                run_len += 1;
+                if run_len == 64 {
+                    let cand_start = off.saturating_sub(63 * 8);
+                    let data_rva = base_rva.wrapping_add(cand_start as u32);
+                    let table_va = live_base.wrapping_add(data_rva as u64);
+                    if seen_tables.insert(table_va) {
+                        if let Some((non_null, verified, enc, count)) =
+                            verify_bucket_table(pe, reader, live_base, table_va)
+                        {
+                            out.push(NativeTableCandidate {
+                                data_rva,
+                                table_va,
+                                indirect_pointer: false,
+                                non_null_buckets: non_null,
+                                verified_buckets: verified,
+                                detected_encoding: enc,
+                                sample_native_count: count,
+                            });
+                            off = cand_start + RAGE_NATIVE_BUCKET_COUNT * 8;
+                            run_len = 0;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                run_len = 0;
+            }
+            off += 8;
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -352,5 +602,78 @@ mod tests {
         assert_eq!(found[0].handler_rva, 0x1234);
         assert_eq!(found[2].hash, 0xDEAD_BEEF_0000_0003);
         assert_eq!(found[2].handler_rva, 0x9ABC);
+
+        // Auto-detect encoding without specifying XorSelfAddress explicitly.
+        let (enc, auto_found) = walk_rage_native_registration_table_auto(
+            &reader,
+            base + table_off as u64,
+            base,
+            0x20000,
+            100,
+        );
+        assert_eq!(enc, Some(NativeNodeEncoding::XorSelfAddress));
+        assert_eq!(auto_found.len(), 3);
+    }
+
+    #[test]
+    fn structural_probe_discovers_inline_native_registration_table_in_data() {
+        use backlot_scan::{
+            PeImageView, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+            IMAGE_SCN_MEM_WRITE,
+        };
+
+        let base = 0x7FF6_1000_0000u64;
+        let mut img = vec![0u8; 0x10000];
+        // Minimal mapped PE32+ with .text (0x1000..0x2000) and .data (0x2000..0x10000)
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        img[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+        img[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = coff + 20;
+        img[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        img[opt + 24..opt + 32].copy_from_slice(&base.to_le_bytes());
+        img[opt + 0x38..opt + 0x3c].copy_from_slice(&0x10000u32.to_le_bytes());
+        img[opt + 0x3c..opt + 0x40].copy_from_slice(&0x400u32.to_le_bytes());
+
+        let sec0 = opt + 0xF0;
+        img[sec0..sec0 + 5].copy_from_slice(b".text");
+        img[sec0 + 8..sec0 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 36..sec0 + 40].copy_from_slice(
+            &(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ).to_le_bytes(),
+        );
+
+        let sec1 = sec0 + 40;
+        img[sec1..sec1 + 5].copy_from_slice(b".data");
+        img[sec1 + 8..sec1 + 12].copy_from_slice(&0xE000u32.to_le_bytes());
+        img[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec1 + 36..sec1 + 40]
+            .copy_from_slice(&(IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE).to_le_bytes());
+
+        // Place 256-bucket table at RVA 0x2100 and 80 plain nodes starting at RVA 0x4000.
+        let table_rva = 0x2100usize;
+        for b in 0..80usize {
+            let node_rva = 0x4000 + b * 0x80;
+            let node_va = base + node_rva as u64;
+            img[table_rva + b * 8..table_rva + (b + 1) * 8].copy_from_slice(&node_va.to_le_bytes());
+            let handler_va = base + 0x1020 + (b as u64) * 4;
+            img[node_rva + 0x08..node_rva + 0x10].copy_from_slice(&handler_va.to_le_bytes());
+            img[node_rva + 0x40..node_rva + 0x44].copy_from_slice(&1u32.to_le_bytes());
+            let hash = 0x1111_2222_0000_0001u64 + b as u64;
+            img[node_rva + 0x48..node_rva + 0x50].copy_from_slice(&hash.to_le_bytes());
+        }
+
+        let pe = PeImageView::parse(&img, true).unwrap();
+        let reader = SliceMemoryReader {
+            base_addr: base,
+            bytes: &img,
+        };
+        let cands = probe_native_registration_table_candidates(&pe, &reader, base, 4);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].data_rva, 0x2100);
+        assert_eq!(cands[0].detected_encoding, Some(NativeNodeEncoding::Plain));
+        assert_eq!(cands[0].sample_native_count, 80);
     }
 }

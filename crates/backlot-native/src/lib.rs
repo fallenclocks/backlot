@@ -22,10 +22,19 @@ pub use dumpers::{
     NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
 };
 pub use native_invoker::{
-    walk_rage_native_registration_table, NativeHandlerTable, NativeNodeEncoding, SafeNativeHandler,
-    ScrNativeCallContext, MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT,
-    RAGE_NATIVE_NODE_CAPACITY,
+    probe_native_registration_table_candidates, walk_rage_native_registration_table,
+    walk_rage_native_registration_table_auto, NativeHandlerTable, NativeNodeEncoding,
+    NativeTableCandidate, SafeNativeHandler, ScrNativeCallContext, MAX_NATIVE_ARGS,
+    MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT, RAGE_NATIVE_NODE_CAPACITY,
 };
+
+/// Canonical game-agnostic `AddressLib` symbol names shared across RAGE 8 (`rdr2_testbed`)
+/// and RAGE 9 (`gta6`) so moving from RDR2 to GTA VI requires only external `addresslib.blal`.
+pub const SYM_NATIVE_REGISTRATION_TABLE: &str = "rage_native_registration_table";
+pub const SYM_SCRIPT_FIBER_TICK: &str = "rage_script_fiber_tick";
+pub const SYM_PED_POOL: &str = "rage_ped_pool";
+pub const SYM_GAME_WORLD: &str = "rage_game_world";
+pub const SYM_CR_SKELETON_UPDATE: &str = "rage_cr_skeleton_update";
 
 use std::{
     collections::{BTreeMap, BTreeSet},
