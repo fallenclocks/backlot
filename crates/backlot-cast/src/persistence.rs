@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::Read,
     path::Path,
@@ -14,6 +15,9 @@ pub const SIDECAR_MAGIC: &str = "GTASIM1";
 pub const SIDECAR_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SIDECAR_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SIDECAR_PROFILES: usize = 16_384;
+pub const MAX_PLUGIN_COSAVE_PLUGINS: usize = 64;
+pub const MAX_PLUGIN_COSAVE_KEYS: usize = 256;
+pub const MAX_PLUGIN_COSAVE_VAL_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum PersistenceError {
@@ -34,6 +38,8 @@ pub enum PersistenceError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SidecarPayload {
     pub profiles: Vec<ActorProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// Versioned, checksummed UTF-8 JSON sidecar envelope isolated per native game save slot.
@@ -128,6 +134,18 @@ fn validate_profile(p: &ActorProfile) -> Result<(), PersistenceError> {
             )));
         }
     }
+    for (tname, timer) in &p.game_timers {
+        if !timer.expires_at_game_sec.is_finite()
+            || timer
+                .repeat_interval_sec
+                .is_some_and(|r| !r.is_finite() || r <= 0.0)
+        {
+            return Err(PersistenceError::InvalidData(format!(
+                "invalid game_timer `{tname}` on actor {}",
+                p.actor_seed
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -138,14 +156,33 @@ pub fn save_sidecar_atomic(
     saved_at_sim_sec: f64,
     registry: &ProfileRegistry,
 ) -> Result<SidecarEnvelope, PersistenceError> {
+    save_sidecar_atomic_with_plugin_data(
+        path,
+        save_slot_hash,
+        saved_at_sim_sec,
+        registry,
+        &BTreeMap::new(),
+    )
+}
+
+/// Atomically write the sidecar JSON file including namespaced per-plugin cosave data.
+pub fn save_sidecar_atomic_with_plugin_data(
+    path: &Path,
+    save_slot_hash: u64,
+    saved_at_sim_sec: f64,
+    registry: &ProfileRegistry,
+    plugin_data: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<SidecarEnvelope, PersistenceError> {
     if !saved_at_sim_sec.is_finite() {
         return Err(PersistenceError::InvalidData(
             "saved_at_sim_sec must be finite".into(),
         ));
     }
+    validate_plugin_data(plugin_data)?;
 
     let mut profiles: Vec<ActorProfile> = registry
         .values()
+        .filter(|p| p.tier != crate::profile::ActorTier::Ephemeral)
         .cloned()
         .map(|mut p| {
             p.last_touched_tick = 0;
@@ -158,7 +195,10 @@ pub fn save_sidecar_atomic(
         validate_profile(p)?;
     }
 
-    let payload = SidecarPayload { profiles };
+    let payload = SidecarPayload {
+        profiles,
+        plugin_data: plugin_data.clone(),
+    };
     let checksum = compute_envelope_checksum(
         SIDECAR_SCHEMA_VERSION,
         save_slot_hash,
@@ -257,7 +297,45 @@ pub fn load_sidecar(path: &Path) -> Result<SidecarEnvelope, PersistenceError> {
     for p in &env.payload.profiles {
         validate_profile(p)?;
     }
+    validate_plugin_data(&env.payload.plugin_data)?;
     Ok(env)
+}
+
+fn validate_plugin_data(
+    plugin_data: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<(), PersistenceError> {
+    if plugin_data.len() > MAX_PLUGIN_COSAVE_PLUGINS {
+        return Err(PersistenceError::InvalidData(format!(
+            "plugin_data plugin count {} exceeds limit of {MAX_PLUGIN_COSAVE_PLUGINS}",
+            plugin_data.len()
+        )));
+    }
+    for (plugin_id, kv) in plugin_data {
+        if plugin_id.is_empty() || plugin_id.len() > 128 {
+            return Err(PersistenceError::InvalidData(
+                "plugin_data plugin_id must be 1..=128 bytes".into(),
+            ));
+        }
+        if kv.len() > MAX_PLUGIN_COSAVE_KEYS {
+            return Err(PersistenceError::InvalidData(format!(
+                "plugin_data key count {} for `{plugin_id}` exceeds limit of {MAX_PLUGIN_COSAVE_KEYS}",
+                kv.len()
+            )));
+        }
+        for (k, v) in kv {
+            if k.is_empty() || k.len() > 256 {
+                return Err(PersistenceError::InvalidData(format!(
+                    "plugin_data key for `{plugin_id}` must be 1..=256 bytes"
+                )));
+            }
+            if v.len() > MAX_PLUGIN_COSAVE_VAL_BYTES {
+                return Err(PersistenceError::InvalidData(format!(
+                    "plugin_data value for `{plugin_id}:{k}` exceeds limit of {MAX_PLUGIN_COSAVE_VAL_BYTES} bytes"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Load a sidecar from `path`, falling back to `<file_name>.bak` on failure.

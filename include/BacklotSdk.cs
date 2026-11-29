@@ -1,0 +1,89 @@
+// Ergonomic C# (.NET 8 NativeAOT) wrapper matching Backlot C-ABI v0.6 (`plugin_sdk.h`).
+
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Backlot.Sdk
+{
+    public static class BacklotAbi
+    {
+        public const ushort AbiMajor = 0;
+        public const ushort AbiMinor = 6;
+        public const uint SdkOk = 0;
+        public const uint HookPassThrough = 0;
+        public const uint HookHandled = 1;
+
+        public static ulong Fnv1a64(string text)
+        {
+            ulong h = 0xcbf29ce484222325UL;
+            foreach (byte b in Encoding.UTF8.GetBytes(text))
+            {
+                h ^= b;
+                h *= 0x00000100000001b3UL;
+            }
+            return h;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GtaPluginInfo
+    {
+        public ushort AbiMajor;
+        public ushort AbiMinor;
+        public uint StructSize;
+        public ulong PluginIdHash;
+        public IntPtr NameUtf8;
+        public nuint NameLen;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GtaHookEvent
+    {
+        public uint Kind;
+        public uint Pad;
+        public ulong Tick;
+        public ulong SceneHandle;
+        public ulong ActorHandle;
+        public ulong ParamHash;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GtaHotkeyDesc
+    {
+        public ulong ActionIdHash;
+        public uint DefaultVk;
+        public uint Modifiers;
+        public IntPtr LabelUtf8;
+        public nuint LabelLen;
+        public uint AllowConflict;
+        public uint Pad;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct GtaHostApiVTable
+    {
+        public ushort AbiMajor;
+        public ushort AbiMinor;
+        public uint StructSize;
+        public IntPtr HostCtx;
+        public delegate* unmanaged[Cdecl]<IntPtr, byte*, nuint, ulong> InternStr;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, uint, float*, uint> GetCoreMeter;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, uint> QueueAbortScene;
+        public delegate* unmanaged[Cdecl]<IntPtr, byte*, nuint, nuint, void> FreeBytes;
+        public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> RegisterPrompt;
+        public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> RegisterRadialEntry;
+        public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> SetHudMeter;
+        public delegate* unmanaged[Cdecl]<IntPtr, uint, int, delegate* unmanaged[Cdecl]<IntPtr, GtaHookEvent*, uint>, IntPtr, uint> RegisterHook;
+        public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> QueueTriggerScene;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, IntPtr, uint> QueryActor;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong, float*, uint> GetCustomMeter;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong> GetWorldTick;
+        public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> RegisterMenuTab;
+        public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> RegisterMenuItem;
+        public delegate* unmanaged[Cdecl]<IntPtr, byte*, nuint, byte*, nuint, nuint*, uint> GetConfigStr;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong*, uint> ResolveAddressId;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong*, uint> ResolveNativeHash;
+        public delegate* unmanaged[Cdecl]<IntPtr, GtaHotkeyDesc*, uint> RegisterHotkey;
+    }
+}

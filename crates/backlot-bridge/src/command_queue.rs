@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::types::{
     AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
-    SceneInstanceId, TickId,
+    SceneInstanceId, TickId, WearableFlags,
 };
 
 /// Separates guaranteed lifecycle commands from droppable per-frame procedural updates.
@@ -161,6 +161,26 @@ pub enum SceneCommand {
         slot: u16,
         drawable: i32,
         texture: i32,
+    },
+    /// Equip or remove a tracked RAGE 9 wearable/prop (hat, glasses, mask, jacket, etc.).
+    SetWearableProp {
+        actor: EntityHandle,
+        wearable: WearableFlags,
+        equipped: bool,
+        prop_hash: InternedId,
+    },
+    /// Enable/disable pre-death lethal damage interception for an actor (Acheron defeat pattern).
+    SetLethalInterception {
+        actor: EntityHandle,
+        enabled: bool,
+        floor_health_norm: f32,
+    },
+    /// Mutually pacify or clear pacification between two actors (preventing AI re-aggro loops).
+    SetBidirectionalPacify {
+        a: EntityHandle,
+        b: EntityHandle,
+        pacified: bool,
+        clear_combat: bool,
     },
 
     // --- Cinematic Spring-Arm Camera ---

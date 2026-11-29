@@ -11,8 +11,8 @@ use std::{
 };
 
 use backlot_bridge::{
-    decode_ipc_line, encode_ipc_line, DumpKind, LiveSessionStatus, LiveWorldSummary,
-    StudioIpcRequest, StudioIpcResponse, MAX_IPC_LINE_BYTES,
+    decode_ipc_line, encode_ipc_line, DumpKind, LivePluginProfileEntry, LiveSessionStatus,
+    LiveWorldSummary, StudioIpcRequest, StudioIpcResponse, MAX_IPC_LINE_BYTES,
 };
 
 #[derive(Debug, Default)]
@@ -21,6 +21,7 @@ pub struct LiveIpcState {
     pub snapshot: LiveWorldSummary,
     pub nudges: BTreeMap<String, (f32, f32)>,
     pub dump_requests: Vec<DumpKind>,
+    pub profiler: Vec<LivePluginProfileEntry>,
 }
 
 /// Localhost-only NDJSON IPC server attaching **Backlot Live Studio** to a live session.
@@ -131,6 +132,9 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
         StudioIpcRequest::Ping => StudioIpcResponse::Pong { version: 1 },
         StudioIpcRequest::GetStatus => StudioIpcResponse::Status(guard.status.clone()),
         StudioIpcRequest::GetLiveSnapshot => StudioIpcResponse::LiveSnapshot(guard.snapshot.clone()),
+        StudioIpcRequest::GetProfilerStats => StudioIpcResponse::ProfilerStats {
+            entries: guard.profiler.clone(),
+        },
         StudioIpcRequest::SetNudge {
             scene_id,
             dy_mm,

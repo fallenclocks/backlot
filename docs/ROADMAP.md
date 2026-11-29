@@ -1,7 +1,7 @@
 # Backlot Roadmap & Stage Tracker
 
-**Baseline Commit:** `70dda9a` (`Address code review findings (C1-C5, H1-H11, M1-M12, L1-L2) and add docs/CODE_REVIEW.md`)  
-**Verification Baseline:** `85/85` workspace unit tests + `9/9` `backlot-bridge --all-features` tests passing, `0` clippy warnings (`-D warnings`).  
+**Baseline Commit:** `2d7d3c1` (`Fix Windows-only compilation and clippy issues in loader, scan, and diagnostics`)  
+**Verification Baseline:** `150/150` workspace unit tests + `18/18` `backlot-bridge --all-features` tests passing, `0` clippy warnings (`-D warnings`).  
 **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned  
 
 > **Maintenance Rule:** Update the checkboxes and baseline commit above as each stage or sprint completes so any new session can resume immediately with full context.
@@ -22,6 +22,10 @@
 - **RAGE 9 Coexistence ("Observe & Layer, Never Hijack"):** Never overwrite Rockstar's native daily NPC schedules/routines; lock ambient AI only during active player scenes and release immediately. Use world-wide `RegionId` / district tags for rumors and `WorldChronicle`.
 - **Self-Reliant Day-1 Tooling:** Assume zero third-party GTA VI PC modding tools at launch — ship our own proxy DLL loader, dev injector, PE/RTTI/SIMD/xref scanner, VEH crash/minidump + `try_read_mem`, x64 detour engine, runtime native/skeleton/anim-dict dumpers, and localhost Studio IPC.
 - **Safety & Hygiene:** Single-player only (fail-closed anti-cheat/Online gate), checksummed sidecars (native saves untouched), panic/error containment, clean teardown, and strictly Backlot-native, patent-safe terminology throughout.
+- **Full Living-World & Scene Kernel (Neutral Foundation):** Open-source, neutral core powering both SFW and NSFW mod ecosystems without breaking GTA VI's native world realism.
+- **Lean Core + Optional Extension Modules:** Keep `Backlot.asi` lean; package specialized heavy layers (`BacklotMenu`, future `BacklotAudio`, `BacklotCombat`, `BacklotVisuals`) as optional standalone modules.
+- **Capability-Gated Lua + Ergonomic Native SDKs:** Lua 5.4 remains zero-I/O by default; optional declared capabilities (e.g., `localhost_ipc`) require explicit user opt-in; heavy hooks use ergonomic Rust/C++/C# SDKs.
+- **RAGE 9 Appearance & Police BOLO Alignment:** First-class `WearableFlags` (hat, glasses, mask, jacket, gloves, etc.) and `PoliceBoloSnapshot` recognition matching so removing/swapping distinctive wearables seamlessly integrates with GTA VI's police description system and drives conditional animations/tags.
 
 ---
 
@@ -30,7 +34,7 @@
 - [x] **Stages 1–3 — Core Foundation:** Acyclic crate DAG (`backlot-scan`, `backlot-bridge`, `backlot-stage`, `backlot-cast`, `backlot-sdk`, `backlot-asi`, `backlot-cli`), `manifest.toml` parser/linter, N-actor `SceneRunner` + Two-Bone IK + posture BFS + `AlignmentNudgeStore`, `1Hz` `ActorSim` + `GTASIM1` checksummed sidecars, C-ABI v0.1 + Lua 5.4 sandbox, Blender 4.x/5.x add-on (`tools/blender/backlot_export.py`), Backlot Live Studio (`127.0.0.1:7878`), and dual-OS CI (`macos-latest` + `windows-latest`).
 - [x] **Stage 4 (Sprints 4B & 4C) — Conditional Overrides, Camera & `Rage9Bridge`:** Conditional partial overrides (`[[overrides]]` / `PartialOverrideSpec`), spring-arm `SetCinematicCamera` / `ClearCinematicCamera`, `Rage9Bridge<O: Rage9NativeOps>` + `StubNativeOps` + `Win32Rage9Ops`, `AsiLifecycleController`, atomic `CrashRingBuffer` flush, and loader-lock-safe Windows `DllMain`.
 - [x] **Stage 5 (Sprints 5A, 5B & 5C) — Multi-Pack Loader, Save/Load Recovery & UI SDK v0.2:** Dependency-ordered multi-pack loader & `PackDirWatcher` (`E0220`–`E0225`), `RuntimeHost<Rage9Bridge>` hot-reload & save/load recovery, C-ABI v0.2 declarative `UiRegistry` + Lua `host.*` UI bindings + fault-isolated `/plugins` loader, adoption-focused `README.md`, `docs/animator-guide.md`, and `docs/plugin-sdk-guide.md`.
-- [x] **Hardening Pass — Code Review Remediation (`70dda9a`):** All `C1–C5`, `H1–H11`, `M1–M12`, and `L1–L2` findings resolved and documented in [`docs/CODE_REVIEW.md`](CODE_REVIEW.md) (`85/85` workspace tests + `9/9` `backlot-bridge --all-features`, `0` clippy warnings).
+- [x] **Hardening Pass — Code Review Remediation (`70dda9a`):** All `C1–C5`, `H1–H11`, `M1–M12`, and `L1–L2` findings resolved and documented in [`docs/internal/CODE_REVIEW.md`](internal/CODE_REVIEW.md) (`85/85` workspace tests + `9/9` `backlot-bridge --all-features`, `0` clippy warnings).
 
 ---
 
@@ -73,7 +77,43 @@
 
 ---
 
-## Stage 9B: GTA VI PC Launch — Live Leonida Wiring & In-Game Polish (Blocked on Game Release)
+## Stage 10A: Framework Engine Foundation (P0 Pack/SDK Fixes + Engine API v0.4)
+
+- [x] Pack-namespaced `.bclip` storage, optional `anim_dict` for `.bclip`-only packs, `PackDirWatcher` `.bclip` & quarantined hot-reload, and `[scenes.trigger]` auto-registration into `UiRegistry`.
+- [x] Scene catalog & tag search (`SceneSpec.tags`, `allow_combat_or_downed`, `EdgeSpec.input_action`, `ManifestSnapshot::query_scenes`, `SceneRunner::jump_to_node`), plus full `HookQueryState` (`player_handle`, `lock_on_target`, `wanted_level`, `core_meters`, `custom_meters`, `in_scene`, `scenes`, `plugin_data`).
+- [x] Cast & Cosave v0.4: namespaced `plugin_data` in `GTASIM1` sidecars, real `venue_tag` district keys in witness chronicle, and plugin read/write APIs (`set_custom_meter`, `add_status_tag`, `remove_status_tag`, `get_save_data`, `set_save_data`).
+- [x] Plugin ABI & Lua 5.4 SDK v0.4: `OnCustomEvent` inter-plugin pub/sub bus, `OnWitnessAlert` & `OnMenuAction` dispatch, `OnSceneStart` on plugin-triggered scenes, `host_get_core_meter` fix, native post-init UI/menu drain, and `backlot-cli conformance` `plugin_dir` fix.
+
+---
+
+## Stage 10B-1: RAGE 9 Wearables/BOLO, Declarative Entity Tagging (SPID/KID) & Conditional Animation Layer (OAR)
+
+- [x] First-class `WearableFlags`, `PoliceBoloSnapshot` recognition matching (removing hat/glasses/mask drops police recognition), `SceneCommand::SetWearableProp`, and RAGE 9 signature placeholders (`rage_ped_wearables_mgr`, `rage_wanted_bolo_tracker`).
+- [x] Declarative Entity Tagging & Distribution rules (`[[distributions]]` for ped archetypes, flags, wearables, regions) with per-tag provenance tracking (`pack_id`, `rule_id`).
+- [x] Always-on Conditional Animation Layer (`[[anim_layers]]`) with nested `AND`/`OR`/`NOT` boolean condition trees, `.bclip` + native clip support, automatic yielding to active scenes, and structured `ActorLayerEvalTrace` ("why didn't my animation play?").
+- [x] Lua 5.4 SDK & `RuntimeHost` integration (`host.get_entity_tags`, `host.has_entity_tag`, `host.get_wearables`, `host.get_police_bolo`, `host.set_wearable`, `host.trace_anim_layers`).
+
+---
+
+## Stage 10B-2A: Living-World Guardrails, Consequence Registry, VIP Identity & Vehicles
+
+- [x] Scoped Entity Leases (`EntityLeaseRegistry`: `ObserveOnly`, `GazeAndSpeech`, `UpperBodyGesture`, `FullBodyScene`, `VehicleSeat`) with TTL, priority preemption, edge-triggered ambient AI locks, and `EmergencyReleaseMask`.
+- [x] Prioritized/Weighted Consequence & Handoff Registry (`ConsequenceRegistry`) + pre-death lethal interception (`ActorStateFlags::LETHAL_PENDING`, `SceneCommand::SetLethalInterception`) + bidirectional pacification (`SceneCommand::SetBidirectionalPacify`).
+- [x] Three-Tier Actor Identity (`ActorTier::{Ephemeral, Promoted, Vip}` with VIP LRU exemption & `ActorSignature`) + persistent `GameClockTimer` (`SimProposal::GameTimerFired` across time skips) + first-class `VehicleSnapshot` & `game_clock_sec` context.
+- [x] ABI v0.5 (`OnPreDeath`, `OnConsequenceResolve`, `OnHandoff`, `OnGameTimer`), Lua 5.4 `host.*` APIs (`get_vehicles`, `get_game_clock`, `acquire_lease`, `release_leases`, `propose_consequence`, `set_lethal_interception`, `set_pacified`, `promote_actor_vip`, `set_game_timer`), and `RuntimeHost` integration.
+
+---
+
+## Stage 10B-2B: AddressLib, Crossmap, VEH Hardening, Profiler & Modder DX
+
+- [x] Disk-backed `AddressLib` (`BLAL` binary + JSON + FNV-1a checksum) + `NativeCrossmap` (`BLCM` binary + text crossmap parser) + `GameTargetProfile` (`gta6_default` RAGE 9 primary target + optional `rdr2_testbed` RAGE 8 profile for pre-launch validation) + C-ABI v0.6 lookup (`resolve_address_id`, `resolve_native_hash`).
+- [x] VEH crash handler hardening (lock-free atomic `VEH_SLOTS` breadcrumb ring, `attribute_crash_blame`, real `MinidumpExceptionInformation` + `RtlCaptureStackBackTrace` on Windows) + per-plugin latency profiler (`HookDispatcher::profiler_snapshot`, Studio IPC `GetProfilerStats`, `backlot-cli profile`/`addresslib`).
+- [x] Centralized conflict-aware `HotkeyRegistry` (`OnHotkey = 14`, `host.register_hotkey`, C-ABI `register_hotkey`) + declarative `menu.toml` + atomic `menu_settings.json` persistence (`save_menu_settings_atomic` / `load_menu_settings`).
+- [x] Ergonomic C++17 (`include/backlot_sdk.hpp`), Rust (`templates/sample-plugin-rust/src/backlot_wrapper.rs`), and C# (`include/BacklotSdk.cs`) wrapper SDKs + updated starter templates.
+
+---
+
+## Stage 11: GTA VI PC Launch — Live Leonida Wiring & In-Game Polish (Blocked on Game Release)
 
 - [ ] Populate `RAGE9_SIGNATURE_CHAINS` in `backlot-native`, wire `Win32Rage9Ops` script-fiber natives, and verify live `crSkeletonData` against `rage9_biped_v1` using Stage 8 dumpers.
 - [ ] Map official Leonida district hashes, audio cues, prop hashes, and tune rumor propagation / schedule coexistence against Rockstar's ambient NPC routines.

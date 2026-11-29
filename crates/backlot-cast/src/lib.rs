@@ -14,11 +14,13 @@ pub use chronicle::{
 
 pub use persistence::{
     compute_envelope_checksum, compute_payload_checksum, load_sidecar, load_sidecar_with_backup,
-    save_sidecar_atomic, PersistenceError, SidecarEnvelope, SidecarPayload, MAX_SIDECAR_BYTES,
-    MAX_SIDECAR_PROFILES, SIDECAR_MAGIC, SIDECAR_SCHEMA_VERSION,
+    save_sidecar_atomic, save_sidecar_atomic_with_plugin_data, PersistenceError, SidecarEnvelope,
+    SidecarPayload, MAX_PLUGIN_COSAVE_KEYS, MAX_PLUGIN_COSAVE_PLUGINS, MAX_PLUGIN_COSAVE_VAL_BYTES,
+    MAX_SIDECAR_BYTES, MAX_SIDECAR_PROFILES, SIDECAR_MAGIC, SIDECAR_SCHEMA_VERSION,
 };
 pub use profile::{
-    ActorProfile, CustomMeterState, PersonalityTraits, ProfileRegistry, RelationshipMemory,
+    ActorProfile, ActorSignature, ActorTier, CustomMeterState, GameClockTimer, PersonalityTraits,
+    ProfileRegistry, RelationshipMemory,
 };
 pub use sim::{ActorSim, CastReadView, LodRing, SimProposal};
 
@@ -43,9 +45,13 @@ mod tests {
             skeleton: SkeletonMetrics::preset_average(),
             bone_slice: (0, 0),
             flags,
+            wearables: backlot_bridge::WearableFlags::empty(),
+            outfit_hash: 0,
             health_norm: 1.0,
             stamina_norm: 0.9,
             active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
         }
     }
 
@@ -442,6 +448,7 @@ mod tests {
         );
         let payload = SidecarPayload {
             profiles: vec![prof],
+            plugin_data: Default::default(),
         };
         let env = SidecarEnvelope {
             magic: SIDECAR_MAGIC.to_string(),
@@ -487,7 +494,10 @@ mod tests {
         let profiles: Vec<ActorProfile> = (0..=(MAX_SIDECAR_PROFILES as u64))
             .map(|seed| ActorProfile::new(seed, 0))
             .collect();
-        let payload = SidecarPayload { profiles };
+        let payload = SidecarPayload {
+            profiles,
+            plugin_data: Default::default(),
+        };
         let checksum =
             compute_envelope_checksum(SIDECAR_SCHEMA_VERSION, 7, 1.0, &payload).unwrap();
         let env = SidecarEnvelope {
@@ -600,6 +610,161 @@ mod tests {
             load_chronicle(&path),
             Err(ChronicleError::ChecksumMismatch { .. })
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_cosave_data_and_venue_region_witness_roundtrip() {
+        let mut sim = ActorSim::default();
+        assert!(sim.set_plugin_data("mod.ostim", "last_stage", "climax".to_string()));
+        assert_eq!(sim.get_plugin_data("mod.ostim", "last_stage"), Some("climax"));
+
+        let mut world = WorldSnapshot::with_capacity(4, 32, 1, 1);
+        world.tick = 1;
+        world.sim_time_sec = 5.0;
+        world.venue_tag = 0xCAFE_BABE;
+        let witness = EntityHandle::new(10, 1);
+        let subject = EntityHandle::new(11, 1);
+        world.actors.push(ActorSnapshot {
+            handle: witness,
+            actor_seed: 1001,
+            archetype_hash: 0,
+            flags: ActorStateFlags::empty(),
+            wearables: backlot_bridge::WearableFlags::empty(),
+            outfit_hash: 0,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            root: TransformPod::IDENTITY,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: SkeletonMetrics::preset_average(),
+            active_anchor_id: None,
+            bone_slice: (0, 0),
+            vehicle_handle: None,
+            vehicle_seat: None,
+        });
+        world.actors.push(ActorSnapshot {
+            handle: subject,
+            actor_seed: 2002,
+            archetype_hash: 0,
+            flags: ActorStateFlags::empty(),
+            wearables: backlot_bridge::WearableFlags::empty(),
+            outfit_hash: 0,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            root: TransformPod::IDENTITY,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: SkeletonMetrics::preset_average(),
+            active_anchor_id: None,
+            bone_slice: (0, 0),
+            vehicle_handle: None,
+            vehicle_seat: None,
+        });
+        world.witnesses.push(WitnessEvent {
+            witness,
+            subject,
+            distance_m: 3.0,
+            line_of_sight: true,
+        });
+        let mut cmds = Vec::new();
+        let _ = sim.tick_1hz_with_actor_tags(
+            &world,
+            &[(subject, Some(hash_canonical_str("public_disturbance")))],
+            &mut cmds,
+        );
+        let expected_region = hash_canonical_str("region:00000000cafebabe");
+        assert!(sim.chronicle.region_reputation(expected_region).is_some());
+
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_plugin_cosave_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slot.simstate");
+        save_sidecar_atomic_with_plugin_data(&path, 42, 5.0, &sim.registry, &sim.plugin_data)
+            .unwrap();
+        let (env, _) = load_sidecar_with_backup(&path).unwrap();
+        let mut sim2 = ActorSim::default();
+        sim2.load_from_sidecar(&env, 2);
+        assert_eq!(sim2.get_plugin_data("mod.ostim", "last_stage"), Some("climax"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vip_actor_pinning_survives_lru_and_game_clock_timers_fire_across_skips() {
+        let mut sim = ActorSim::new(2);
+        sim.promote_actor(
+            101,
+            ActorTier::Vip,
+            Some(ActorSignature {
+                archetype_hash: 0xAA,
+                skeleton_hash: 0,
+                outfit_hash: 0xBB,
+                wearables_bits: 3,
+                alias: Some("LuciaContact".into()),
+            }),
+        );
+        // Fill past capacity=2 with Ephemeral and Promoted actors; VIP 101 must survive LRU!
+        sim.registry.get_or_create_ephemeral_mut(202, 1);
+        sim.registry.get_or_create_mut(303, 2);
+        sim.registry.get_or_create_mut(404, 3);
+        assert!(sim.registry.get(101).is_some(), "VIP actor must be exempt from LRU eviction");
+        assert_eq!(sim.registry.get(101).unwrap().tier, ActorTier::Vip);
+
+        // Schedule a repeating game-clock timer on VIP 101.
+        let mut world = WorldSnapshot::with_capacity(4, 4, 2, 2);
+        world.tick = 1;
+        world.game_clock_sec = 1000.0;
+        world.actors.push(ActorSnapshot {
+            handle: EntityHandle::new(1, 1),
+            actor_seed: 101,
+            archetype_hash: 0xAA,
+            flags: ActorStateFlags::empty(),
+            wearables: backlot_bridge::WearableFlags::empty(),
+            outfit_hash: 0xBB,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            root: TransformPod::IDENTITY,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: SkeletonMetrics::preset_average(),
+            active_anchor_id: None,
+            bone_slice: (0, 0),
+            vehicle_handle: None,
+            vehicle_seat: None,
+        });
+        let mut cmds = Vec::new();
+        let _ = sim.tick_1hz_with_actor_tags(&world, &[], &mut cmds);
+        assert!(sim.set_game_timer(101, "rent_due", 3600.0, Some(3600.0)));
+
+        // Save sidecar -> Ephemeral 202 excluded, VIP 101 & game_timers persisted.
+        let dir = std::env::temp_dir().join(format!("backlot_vip_timer_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vip.simstate");
+        save_sidecar_atomic_with_plugin_data(&path, 1, 10.0, &sim.registry, &sim.plugin_data).unwrap();
+        let (env, _) = load_sidecar_with_backup(&path).unwrap();
+        assert!(env.payload.profiles.iter().any(|p| p.actor_seed == 101 && p.tier == ActorTier::Vip));
+        assert!(!env.payload.profiles.iter().any(|p| p.actor_seed == 202));
+
+        // Time-skip 4000 game seconds -> GameTimerFired proposal emitted and rescheduled for repeat.
+        world.tick = 2;
+        world.game_clock_sec = 5000.0;
+        let props = sim.tick_1hz_with_actor_tags(&world, &[], &mut cmds);
+        assert!(props.iter().any(|p| matches!(
+            p,
+            SimProposal::GameTimerFired { actor_seed: 101, timer_key } if timer_key == "rent_due"
+        )));
+        let timer = sim
+            .registry
+            .get(101)
+            .unwrap()
+            .game_timers
+            .get("rent_due")
+            .unwrap();
+        assert!(timer.expires_at_game_sec > 5000.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

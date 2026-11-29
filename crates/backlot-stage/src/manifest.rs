@@ -40,6 +40,10 @@ pub struct PackManifest {
     pub scenes: Vec<SceneSpec>,
     #[serde(default)]
     pub overrides: Vec<PartialOverrideSpec>,
+    #[serde(default)]
+    pub distributions: Vec<DistributionRuleSpec>,
+    #[serde(default)]
+    pub anim_layers: Vec<AnimLayerSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,7 +297,11 @@ pub struct SceneSpec {
     #[serde(default = "default_priority")]
     pub priority: u8,
     #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub visibility_tags: Vec<String>,
+    #[serde(default)]
+    pub allow_combat_or_downed: bool,
     #[serde(default)]
     pub wanted_escalation: WantedEscalation,
     #[serde(default = "default_anchors")]
@@ -352,7 +360,9 @@ pub struct NodeSpec {
 #[serde(deny_unknown_fields)]
 pub struct ClipSpec {
     pub role: String,
+    #[serde(default)]
     pub anim_dict: String,
+    #[serde(default)]
     pub anim_clip: String,
     pub bone_mask: String,
     #[serde(default = "default_blend_sec")]
@@ -479,6 +489,8 @@ pub struct EdgeSpec {
     pub from: String,
     pub to: String,
     pub trigger: EdgeTrigger,
+    #[serde(default)]
+    pub input_action: Option<String>,
     #[serde(default = "default_crossfade_sec")]
     pub crossfade_sec: f32,
     #[serde(default)]
@@ -504,6 +516,97 @@ pub struct PartialOverrideSpec {
     pub facial_expression: Option<String>,
     #[serde(default)]
     pub camera_hint: Option<String>,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistributionTargetKind {
+    #[default]
+    Actor,
+    Anchor,
+    Region,
+}
+
+/// Declarative SPID/KID-style entity tagging rule applied non-destructively at runtime.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistributionRuleSpec {
+    pub id: String,
+    #[serde(default)]
+    pub target_kind: DistributionTargetKind,
+    #[serde(default)]
+    pub match_archetypes: Vec<String>,
+    #[serde(default)]
+    pub match_flags: Vec<String>,
+    #[serde(default)]
+    pub match_wearables: Vec<String>,
+    #[serde(default)]
+    pub match_regions: Vec<String>,
+    #[serde(default = "default_one_f32")]
+    pub chance: f32,
+    pub add_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimLayerSlot {
+    IdleFull,
+    #[default]
+    IdleUpper,
+    Locomotion,
+    Seated,
+    VehiclePassenger,
+    Custom,
+}
+
+/// Nested boolean condition tree for OAR-style conditional animation layers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LayerConditionNode {
+    And { children: Vec<LayerConditionNode> },
+    Or { children: Vec<LayerConditionNode> },
+    Not { child: Box<LayerConditionNode> },
+    HasTag { tag: String },
+    WearablePresent { wearable: String },
+    FlagSet { flag: String },
+    FlagClear { flag: String },
+    MeterGte { meter: String, value: f32 },
+    MeterLte { meter: String, value: f32 },
+    WeatherIn { values: Vec<String> },
+    WantedGte { level: u8 },
+    WantedLte { level: u8 },
+    BoloMatchGte { value: f32 },
+    BoloMatchLte { value: f32 },
+    TimeRange { start_sec: u32, end_sec: u32 },
+}
+
+/// Always-on conditional animation replacement rule (OAR-style), automatically yielding to active scenes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnimLayerSpec {
+    pub id: String,
+    #[serde(default)]
+    pub slot: AnimLayerSlot,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    pub bone_mask: String,
+    #[serde(default)]
+    pub anim_dict: String,
+    #[serde(default)]
+    pub anim_clip: String,
+    #[serde(default)]
+    pub bclip_path: Option<String>,
+    #[serde(default = "default_blend_sec")]
+    pub blend_in_sec: f32,
+    #[serde(default = "default_blend_sec")]
+    pub blend_out_sec: f32,
+    #[serde(default = "default_rate")]
+    pub rate: f32,
+    pub condition: LayerConditionNode,
 }
 
 pub fn parse_manifest_toml(input: &str) -> Result<PackManifest, ManifestParseError> {

@@ -225,13 +225,99 @@ impl SkeletonMetrics {
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct ActorStateFlags: u32 {
-        const IS_PLAYER  = 1 << 0;
-        const IN_COMBAT  = 1 << 1;
-        const RAGDOLL    = 1 << 2;
-        const IN_VEHICLE = 1 << 3;
-        const DEAD       = 1 << 4;
-        const DOWNED     = 1 << 5;
-        const MASKED     = 1 << 6;
+        const IS_PLAYER      = 1 << 0;
+        const IN_COMBAT      = 1 << 1;
+        const RAGDOLL        = 1 << 2;
+        const IN_VEHICLE     = 1 << 3;
+        const DEAD           = 1 << 4;
+        const DOWNED         = 1 << 5;
+        const MASKED         = 1 << 6;
+        const LETHAL_PENDING = 1 << 7;
+    }
+}
+
+bitflags! {
+    /// RAGE 9 wearable/accessory slots observed by police BOLO descriptions and conditional layers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+    pub struct WearableFlags: u32 {
+        const HAT           = 1 << 0;
+        const GLASSES       = 1 << 1;
+        const MASK          = 1 << 2;
+        const JACKET        = 1 << 3;
+        const GLOVES        = 1 << 4;
+        const BAG           = 1 << 5;
+        const EXPOSED_TORSO = 1 << 6;
+        const EXPOSED_LOWER = 1 << 7;
+        const UNIFORM       = 1 << 8;
+    }
+}
+
+impl WearableFlags {
+    pub fn from_canonical_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "hat" => Some(Self::HAT),
+            "glasses" => Some(Self::GLASSES),
+            "mask" => Some(Self::MASK),
+            "jacket" => Some(Self::JACKET),
+            "gloves" => Some(Self::GLOVES),
+            "bag" => Some(Self::BAG),
+            "exposed_torso" => Some(Self::EXPOSED_TORSO),
+            "exposed_lower" => Some(Self::EXPOSED_LOWER),
+            "uniform" => Some(Self::UNIFORM),
+            _ => None,
+        }
+    }
+}
+
+/// RAGE 9 police BOLO ("Be On the Lookout") visual description snapshot for the player.
+/// Removing distinctive items (hat, glasses, jacket) or swapping outfits reduces recognition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoliceBoloSnapshot {
+    pub active: bool,
+    pub described_wearables: WearableFlags,
+    pub described_outfit_hash: u64,
+    pub described_vehicle_hash: u64,
+    pub recognition_confidence: f32,
+}
+
+impl PoliceBoloSnapshot {
+    /// Compute updated police recognition confidence in `[0.10, 1.0]` (or `0.0` when inactive)
+    /// given the actor's current `WearableFlags` and `outfit_hash`.
+    pub fn compute_recognition_match(
+        self,
+        current_wearables: WearableFlags,
+        current_outfit_hash: u64,
+    ) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let mut score = 1.0f32;
+        if self.described_outfit_hash != 0 && current_outfit_hash != self.described_outfit_hash {
+            score -= 0.25;
+        }
+        for w in [
+            WearableFlags::HAT,
+            WearableFlags::GLASSES,
+            WearableFlags::JACKET,
+            WearableFlags::BAG,
+            WearableFlags::UNIFORM,
+        ] {
+            if self.described_wearables.contains(w) && !current_wearables.contains(w) {
+                score -= 0.22;
+            } else if !self.described_wearables.contains(w) && current_wearables.contains(w) {
+                score -= 0.10;
+            }
+        }
+        if self.described_wearables.contains(WearableFlags::MASK)
+            && !current_wearables.contains(WearableFlags::MASK)
+        {
+            score = (score - 0.55).min(0.25);
+        } else if !self.described_wearables.contains(WearableFlags::MASK)
+            && current_wearables.contains(WearableFlags::MASK)
+        {
+            score -= 0.30;
+        }
+        score.clamp(0.10, 1.0)
     }
 }
 
@@ -287,9 +373,34 @@ pub struct ActorSnapshot {
     pub skeleton: SkeletonMetrics,
     pub bone_slice: (u32, u16),
     pub flags: ActorStateFlags,
+    #[serde(default)]
+    pub wearables: WearableFlags,
+    #[serde(default)]
+    pub outfit_hash: u64,
     pub health_norm: f32,
     pub stamina_norm: f32,
     pub active_anchor_id: Option<u64>,
+    #[serde(default)]
+    pub vehicle_handle: Option<EntityHandle>,
+    #[serde(default)]
+    pub vehicle_seat: Option<i8>,
+}
+
+/// First-class RAGE 9 vehicle snapshot with seat/occupant graph for moving-frame interactions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VehicleSnapshot {
+    pub handle: EntityHandle,
+    pub model_hash: u64,
+    pub class_hash: InternedId,
+    pub root: TransformPod,
+    pub velocity: [f32; 3],
+    pub bounds_half_extents: [f32; 3],
+    pub seat_count: u8,
+    pub occupants: Vec<(i8, EntityHandle)>,
+    pub engine_running: bool,
+    pub locked: bool,
+    pub health_norm: f32,
+    pub plate_hash: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,15 +425,21 @@ pub struct WorldSnapshot {
     pub tick: TickId,
     pub sim_time_sec: f64,
     pub delta_sec: f32,
+    #[serde(default)]
+    pub game_clock_sec: f64,
     pub player_handle: EntityHandle,
     pub lock_on_target: Option<EntityHandle>,
     pub wanted_level: u8,
+    #[serde(default)]
+    pub police_bolo: PoliceBoloSnapshot,
     pub time_of_day_sec: u32,
     pub weather_hash: InternedId,
     pub venue_tag: InternedId,
     pub beat_bpm: f32,
     pub beat_phase: f32,
     pub actors: Vec<ActorSnapshot>,
+    #[serde(default)]
+    pub vehicles: Vec<VehicleSnapshot>,
     pub bones: Vec<(u16, TransformPod)>,
     pub anchors: Vec<AnchorSnapshot>,
     pub witnesses: Vec<WitnessEvent>,
@@ -335,6 +452,7 @@ impl WorldSnapshot {
     pub fn with_capacity(actors: usize, bones: usize, anchors: usize, witnesses: usize) -> Self {
         Self {
             actors: Vec::with_capacity(actors),
+            vehicles: Vec::with_capacity(16),
             bones: Vec::with_capacity(bones),
             anchors: Vec::with_capacity(anchors),
             witnesses: Vec::with_capacity(witnesses),
@@ -348,15 +466,18 @@ impl WorldSnapshot {
         self.tick = 0;
         self.sim_time_sec = 0.0;
         self.delta_sec = 0.0;
+        self.game_clock_sec = 0.0;
         self.player_handle = EntityHandle::INVALID;
         self.lock_on_target = None;
         self.wanted_level = 0;
+        self.police_bolo = PoliceBoloSnapshot::default();
         self.time_of_day_sec = 0;
         self.weather_hash = 0;
         self.venue_tag = 0;
         self.beat_bpm = 0.0;
         self.beat_phase = 0.0;
         self.actors.clear();
+        self.vehicles.clear();
         self.bones.clear();
         self.anchors.clear();
         self.witnesses.clear();

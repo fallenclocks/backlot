@@ -12,5 +12,6 @@ backlot-bridge = { workspace = true, features = ["mock"] }
 backlot-stage.workspace = true
 backlot-cast.workspace = true
 backlot-sdk.workspace = true
+backlot-scan.workspace = true
 serde.workspace = true
 serde_json.workspace = true

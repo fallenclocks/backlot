@@ -28,9 +28,45 @@ use backlot_bridge::{
     default_biped_bones, ActorSnapshot, ActorStateFlags, AnimClipHash, AnimDictHash,
     AnimDictStatus, BonePoseOverride, BridgeCapabilities, EntityHandle, GameBridge, InternedId,
     LimbSlot, SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand,
-    SurfaceHit, TickId, TransformPod, WorldSnapshot,
+    SurfaceHit, TickId, TransformPod, WearableFlags, WorldSnapshot,
 };
-use backlot_scan::SignatureChain;
+pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
+
+/// Data-driven engine target profile separating game-specific AddressLib and NativeCrossmap
+/// tables from the core engine. Defaults to GTA VI (`rage9`), with an optional RDR2 (`rage8`)
+/// testbed constructor for validating hooks ahead of GTA VI PC launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameTargetProfile {
+    pub game_id: String,
+    pub engine_gen: String,
+    pub module_name: String,
+    pub address_lib: Option<AddressLib>,
+    pub crossmap: Option<NativeCrossmap>,
+}
+
+impl GameTargetProfile {
+    pub fn gta6_default() -> Self {
+        Self {
+            game_id: "gta6".into(),
+            engine_gen: "rage9".into(),
+            module_name: "GTA6.exe".into(),
+            address_lib: None,
+            crossmap: None,
+        }
+    }
+
+    /// Optional RDR2 (RAGE 8) testbed profile strictly for validating AddressLib, crossmap,
+    /// VEH, and native-invoker plumbing ahead of GTA VI PC launch.
+    pub fn rdr2_testbed() -> Self {
+        Self {
+            game_id: "rdr2_testbed".into(),
+            engine_gen: "rage8".into(),
+            module_name: "RDR2.exe".into(),
+            address_lib: None,
+            crossmap: None,
+        }
+    }
+}
 
 /// Placeholder AoB signature table for future official GTA VI PC RAGE 9 hooking.
 /// Every offset must pass `SignatureChain::resolve` (unique match) before any hook activates.
@@ -57,6 +93,14 @@ pub const RAGE9_SIGNATURE_CHAINS: &[SignatureChain] = &[
     },
     SignatureChain {
         symbol: "rage_camera_director",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_ped_wearables_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_wanted_bolo_tracker",
         patterns: &[],
     },
 ];
@@ -205,6 +249,26 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     );
     fn trigger_audio_cue(&mut self, actor: EntityHandle, cue: InternedId, volume: f32);
     fn swap_variation(&mut self, actor: EntityHandle, slot: u16, drawable: i32, texture: i32);
+    fn set_wearable_prop(
+        &mut self,
+        actor: EntityHandle,
+        wearable: WearableFlags,
+        equipped: bool,
+        prop_hash: InternedId,
+    );
+    fn set_lethal_interception(
+        &mut self,
+        actor: EntityHandle,
+        enabled: bool,
+        floor_health_norm: f32,
+    );
+    fn set_bidirectional_pacify(
+        &mut self,
+        a: EntityHandle,
+        b: EntityHandle,
+        pacified: bool,
+        clear_combat: bool,
+    );
 
     fn set_cinematic_camera(&mut self, params: CinematicCameraParams);
     fn clear_cinematic_camera(&mut self, scene: SceneInstanceId, blend_out_sec: f32);
@@ -327,6 +391,23 @@ pub enum RecordedNativeCall {
         drawable: i32,
         texture: i32,
     },
+    SetWearableProp {
+        actor: EntityHandle,
+        wearable: WearableFlags,
+        equipped: bool,
+        prop_hash: InternedId,
+    },
+    SetLethalInterception {
+        actor: EntityHandle,
+        enabled: bool,
+        floor_health_norm: f32,
+    },
+    SetBidirectionalPacify {
+        a: EntityHandle,
+        b: EntityHandle,
+        pacified: bool,
+        clear_combat: bool,
+    },
     SetCinematicCamera(CinematicCameraParams),
     ClearCinematicCamera {
         scene: SceneInstanceId,
@@ -390,9 +471,13 @@ impl StubNativeOps {
                 skeleton,
                 bone_slice: (0, 0),
                 flags,
+                wearables: WearableFlags::empty(),
+                outfit_hash: 0,
                 health_norm: 1.0,
                 stamina_norm: 1.0,
                 active_anchor_id: None,
+                vehicle_handle: None,
+                vehicle_seat: None,
             },
         );
         handle
@@ -434,9 +519,13 @@ impl StubNativeOps {
                 skeleton,
                 bone_slice: (0, 0),
                 flags: ActorStateFlags::empty(),
+                wearables: WearableFlags::empty(),
+                outfit_hash: 0,
                 health_norm: 1.0,
                 stamina_norm: 1.0,
                 active_anchor_id: None,
+                vehicle_handle: None,
+                vehicle_seat: None,
             },
         );
         handle
@@ -850,6 +939,52 @@ impl Rage9NativeOps for StubNativeOps {
             });
     }
 
+    fn set_wearable_prop(
+        &mut self,
+        actor: EntityHandle,
+        wearable: WearableFlags,
+        equipped: bool,
+        prop_hash: InternedId,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetWearableProp {
+                actor,
+                wearable,
+                equipped,
+                prop_hash,
+            });
+    }
+
+    fn set_lethal_interception(
+        &mut self,
+        actor: EntityHandle,
+        enabled: bool,
+        floor_health_norm: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetLethalInterception {
+                actor,
+                enabled,
+                floor_health_norm,
+            });
+    }
+
+    fn set_bidirectional_pacify(
+        &mut self,
+        a: EntityHandle,
+        b: EntityHandle,
+        pacified: bool,
+        clear_combat: bool,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetBidirectionalPacify {
+                a,
+                b,
+                pacified,
+                clear_combat,
+            });
+    }
+
     fn set_cinematic_camera(&mut self, params: CinematicCameraParams) {
         self.active_cameras.insert(params.scene, params);
         self.recorded_calls
@@ -1098,6 +1233,38 @@ impl Rage9NativeOps for Win32Rage9Ops {
         self.inner.swap_variation(actor, slot, drawable, texture);
     }
 
+    fn set_wearable_prop(
+        &mut self,
+        actor: EntityHandle,
+        wearable: WearableFlags,
+        equipped: bool,
+        prop_hash: InternedId,
+    ) {
+        self.inner
+            .set_wearable_prop(actor, wearable, equipped, prop_hash);
+    }
+
+    fn set_lethal_interception(
+        &mut self,
+        actor: EntityHandle,
+        enabled: bool,
+        floor_health_norm: f32,
+    ) {
+        self.inner
+            .set_lethal_interception(actor, enabled, floor_health_norm);
+    }
+
+    fn set_bidirectional_pacify(
+        &mut self,
+        a: EntityHandle,
+        b: EntityHandle,
+        pacified: bool,
+        clear_combat: bool,
+    ) {
+        self.inner
+            .set_bidirectional_pacify(a, b, pacified, clear_combat);
+    }
+
     fn set_cinematic_camera(&mut self, params: CinematicCameraParams) {
         self.inner.set_cinematic_camera(params);
     }
@@ -1314,6 +1481,10 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         for actor in &out.actors {
             self.known_generations
                 .insert(actor.handle.raw, actor.handle.gen);
+        }
+        for vehicle in &out.vehicles {
+            self.known_generations
+                .insert(vehicle.handle.raw, vehicle.handle.gen);
         }
         for (&dict, status) in &mut self.dict_states {
             *status = self.ops.anim_dict_status(dict);
@@ -1609,6 +1780,44 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     }
                     self.ops
                         .swap_variation(*actor, *slot, *drawable, *texture);
+                }
+                SceneCommand::SetWearableProp {
+                    actor,
+                    wearable,
+                    equipped,
+                    prop_hash,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_wearable_prop(*actor, *wearable, *equipped, *prop_hash);
+                }
+                SceneCommand::SetLethalInterception {
+                    actor,
+                    enabled,
+                    floor_health_norm,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_lethal_interception(*actor, *enabled, *floor_health_norm);
+                }
+                SceneCommand::SetBidirectionalPacify {
+                    a,
+                    b,
+                    pacified,
+                    clear_combat,
+                } => {
+                    if !self.is_valid_entity(*a) || !self.is_valid_entity(*b) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_bidirectional_pacify(*a, *b, *pacified, *clear_combat);
                 }
                 SceneCommand::SetCinematicCamera {
                     scene,
@@ -2405,5 +2614,32 @@ mod tests {
         write_skeleton_rig_dump(&rig_path, &rig).unwrap();
         assert!(rig_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_handler_table_resolves_via_crossmap_and_game_profiles() {
+        let gta6 = GameTargetProfile::gta6_default();
+        assert_eq!(gta6.game_id, "gta6");
+        assert_eq!(gta6.engine_gen, "rage9");
+
+        let mut rdr2 = GameTargetProfile::rdr2_testbed();
+        assert_eq!(rdr2.game_id, "rdr2_testbed");
+        assert_eq!(rdr2.engine_gen, "rage8");
+
+        let mut cm = NativeCrossmap::new("rdr2_testbed", "1491.50");
+        cm.insert(0x1111_2222_3333_4444, 0x9999_8888_7777_6666);
+        rdr2.crossmap = Some(cm.clone());
+
+        let mut table = NativeHandlerTable::default();
+        table.register(0x9999_8888_7777_6666, |ctx| {
+            let a = ctx.arg_u64(0).unwrap_or(0);
+            ctx.set_result_u64(a + 42);
+        });
+
+        let mut ctx = ScrNativeCallContext::new();
+        assert!(ctx.push_u64(8));
+        assert!(table.invoke_canonical(&cm, 0x1111_2222_3333_4444, &mut ctx));
+        assert_eq!(ctx.result_u64(), 50);
+        assert!(!table.invoke_canonical(&cm, 0xDEAD, &mut ctx));
     }
 }

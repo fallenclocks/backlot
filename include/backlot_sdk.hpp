@@ -1,0 +1,186 @@
+#pragma once
+
+#include "plugin_sdk.h"
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace backlot {
+
+constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 0x00000100000001b3ULL;
+    }
+    return h;
+}
+
+class HostApi {
+public:
+    explicit HostApi(const GtaHostApiVTable* vtable) noexcept : vt_(vtable) {}
+
+    bool valid() const noexcept { return vt_ != nullptr; }
+    const GtaHostApiVTable* raw() const noexcept { return vt_; }
+
+    uint64_t intern(std::string_view s) const noexcept {
+        if (!vt_ || !vt_->intern_str) return 0;
+        return vt_->intern_str(
+            vt_->host_ctx,
+            reinterpret_cast<const uint8_t*>(s.data()),
+            s.size()
+        );
+    }
+
+    uint64_t world_tick() const noexcept {
+        return (vt_ && vt_->get_world_tick) ? vt_->get_world_tick(vt_->host_ctx) : 0;
+    }
+
+    GtaSdkStatus register_hook(
+        GtaHookKind kind,
+        int32_t priority,
+        GtaNativeHookFn cb,
+        void* user_ctx = nullptr
+    ) const noexcept {
+        if (!vt_ || !vt_->register_hook) return GTA_SDK_ABI_MISMATCH;
+        return vt_->register_hook(vt_->host_ctx, kind, priority, cb, user_ctx);
+    }
+
+    std::optional<GtaActorQuerySnapshot> query_actor(uint64_t actor_handle) const noexcept {
+        if (!vt_ || !vt_->query_actor) return std::nullopt;
+        GtaActorQuerySnapshot snap{};
+        if (vt_->query_actor(vt_->host_ctx, actor_handle, &snap) == GTA_SDK_OK) {
+            return snap;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<uint64_t> resolve_address(uint64_t address_id) const noexcept {
+        if (!vt_ || !vt_->resolve_address_id) return std::nullopt;
+        uint64_t va = 0;
+        if (vt_->resolve_address_id(vt_->host_ctx, address_id, &va) == GTA_SDK_OK) {
+            return va;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<uint64_t> resolve_native(uint64_t canonical_hash) const noexcept {
+        if (!vt_ || !vt_->resolve_native_hash) return std::nullopt;
+        uint64_t current = 0;
+        if (vt_->resolve_native_hash(vt_->host_ctx, canonical_hash, &current) == GTA_SDK_OK) {
+            return current;
+        }
+        return std::nullopt;
+    }
+
+    GtaSdkStatus register_hotkey(
+        std::string_view action_id,
+        std::string_view label,
+        uint32_t default_vk,
+        uint32_t modifiers = 0,
+        bool allow_conflict = false
+    ) const noexcept {
+        if (!vt_ || !vt_->register_hotkey) return GTA_SDK_ABI_MISMATCH;
+        GtaHotkeyDesc desc{};
+        desc.action_id_hash = fnv1a_64(action_id);
+        desc.default_vk = default_vk;
+        desc.modifiers = modifiers;
+        desc.label_utf8 = reinterpret_cast<const uint8_t*>(label.data());
+        desc.label_len = label.size();
+        desc.allow_conflict = allow_conflict ? 1u : 0u;
+        return vt_->register_hotkey(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus register_menu_tab(
+        std::string_view tab_id,
+        std::string_view title,
+        int32_t priority = 0
+    ) const noexcept {
+        if (!vt_ || !vt_->register_menu_tab) return GTA_SDK_ABI_MISMATCH;
+        GtaMenuTabDesc desc{};
+        desc.tab_id_hash = fnv1a_64(tab_id);
+        desc.title_utf8 = reinterpret_cast<const uint8_t*>(title.data());
+        desc.title_len = title.size();
+        desc.priority = priority;
+        return vt_->register_menu_tab(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus register_menu_toggle(
+        std::string_view tab_id,
+        std::string_view item_id,
+        std::string_view label,
+        bool default_val,
+        int32_t priority = 0
+    ) const noexcept {
+        if (!vt_ || !vt_->register_menu_item) return GTA_SDK_ABI_MISMATCH;
+        GtaMenuItemDesc desc{};
+        desc.item_id_hash = fnv1a_64(item_id);
+        desc.tab_id_hash = fnv1a_64(tab_id);
+        desc.label_utf8 = reinterpret_cast<const uint8_t*>(label.data());
+        desc.label_len = label.size();
+        desc.kind = 1;
+        desc.default_bool = default_val ? 1u : 0u;
+        desc.priority = priority;
+        return vt_->register_menu_item(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus register_menu_slider(
+        std::string_view tab_id,
+        std::string_view item_id,
+        std::string_view label,
+        float default_val,
+        float min_val,
+        float max_val,
+        float step_val,
+        int32_t priority = 0
+    ) const noexcept {
+        if (!vt_ || !vt_->register_menu_item) return GTA_SDK_ABI_MISMATCH;
+        GtaMenuItemDesc desc{};
+        desc.item_id_hash = fnv1a_64(item_id);
+        desc.tab_id_hash = fnv1a_64(tab_id);
+        desc.label_utf8 = reinterpret_cast<const uint8_t*>(label.data());
+        desc.label_len = label.size();
+        desc.kind = 2;
+        desc.default_f32 = default_val;
+        desc.min_f32 = min_val;
+        desc.max_f32 = max_val;
+        desc.step_f32 = step_val;
+        desc.priority = priority;
+        return vt_->register_menu_item(vt_->host_ctx, &desc);
+    }
+
+    std::optional<std::string> get_config(std::string_view key) const {
+        if (!vt_ || !vt_->get_config_str) return std::nullopt;
+        std::string buf(256, '\0');
+        size_t written = 0;
+        auto status = vt_->get_config_str(
+            vt_->host_ctx,
+            reinterpret_cast<const uint8_t*>(key.data()),
+            key.size(),
+            reinterpret_cast<uint8_t*>(buf.data()),
+            buf.size(),
+            &written
+        );
+        if (status == GTA_SDK_BUFFER_TOO_SMALL && written > buf.size()) {
+            buf.resize(written);
+            status = vt_->get_config_str(
+                vt_->host_ctx,
+                reinterpret_cast<const uint8_t*>(key.data()),
+                key.size(),
+                reinterpret_cast<uint8_t*>(buf.data()),
+                buf.size(),
+                &written
+            );
+        }
+        if (status != GTA_SDK_OK) return std::nullopt;
+        buf.resize(written);
+        return buf;
+    }
+
+private:
+    const GtaHostApiVTable* vt_;
+};
+
+} // namespace backlot

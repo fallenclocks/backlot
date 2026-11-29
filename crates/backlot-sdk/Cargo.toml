@@ -12,6 +12,7 @@ backlot-plugin-abi.workspace = true
 backlot-menu.workspace = true
 backlot-bridge.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 mlua.workspace = true

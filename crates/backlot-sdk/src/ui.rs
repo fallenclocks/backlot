@@ -150,6 +150,10 @@ impl UiRegistry {
             .retain(|m| m.plugin_id_hash != plugin_id_hash);
     }
 
+    pub fn clear_owner(&mut self, owner_hash: u64) {
+        self.clear_plugin(owner_hash);
+    }
+
     pub fn prompts(&self) -> Vec<&InteractionPrompt> {
         let mut out: Vec<&InteractionPrompt> = self.prompts.iter().collect();
         out.sort_by(|a, b| {

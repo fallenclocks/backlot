@@ -1,4 +1,4 @@
-// Starter C# (.NET 8 NativeAOT / P/Invoke) plugin targeting `plugin_sdk.h` (C-ABI v0.3).
+// Starter C# (.NET 8 NativeAOT / P/Invoke) plugin targeting `include/BacklotSdk.cs` + `plugin_sdk.h` (C-ABI v0.6).
 // Compile with NativeAOT `PublishAot=true` to export unmanaged C-ABI entry points.
 
 using System;

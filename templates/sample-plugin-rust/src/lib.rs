@@ -1,5 +1,7 @@
-//! Starter Rust `cdylib` plugin targeting the zero-dependency `backlot-plugin-abi` C-ABI v0.3.
+//! Starter Rust `cdylib` plugin targeting the zero-dependency `backlot-plugin-abi` C-ABI v0.6.
 //! Export `plugin_query_info`, `plugin_init`, and optional `plugin_shutdown` with `extern "C"`.
+
+pub mod backlot_wrapper;
 
 use std::ffi::c_void;
 
@@ -151,6 +153,15 @@ pub unsafe extern "C" fn plugin_init(host: *const HostApiVTable) -> u32 {
         if s5 != SdkStatus::Ok as u32 {
             return s5;
         }
+
+        let wrapper = unsafe { backlot_wrapper::HostApi::from_raw(&api) };
+        let _ = wrapper.register_hotkey(
+            "acme.rust.quick_action",
+            "Sample Rust Hotkey (F6)",
+            0x75,
+            0,
+            false,
+        );
 
         unsafe {
             (api.register_hook)(

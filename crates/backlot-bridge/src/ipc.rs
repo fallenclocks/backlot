@@ -56,11 +56,24 @@ pub struct LiveWorldSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LivePluginProfileEntry {
+    pub plugin_id: String,
+    pub plugin_id_hash: u64,
+    pub call_count: u64,
+    pub avg_us: f64,
+    pub ema_us: f64,
+    pub max_us: u64,
+    pub error_count: u64,
+    pub disabled_hooks: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum StudioIpcRequest {
     Ping,
     GetStatus,
     GetLiveSnapshot,
+    GetProfilerStats,
     SetNudge {
         scene_id: String,
         dy_mm: f32,
@@ -79,6 +92,9 @@ pub enum StudioIpcResponse {
     },
     Status(LiveSessionStatus),
     LiveSnapshot(LiveWorldSummary),
+    ProfilerStats {
+        entries: Vec<LivePluginProfileEntry>,
+    },
     NudgeAck {
         scene_id: String,
         dy_mm: f32,

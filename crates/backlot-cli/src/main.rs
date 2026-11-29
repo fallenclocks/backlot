@@ -1327,6 +1327,8 @@ fn main() -> ExitCode {
         Some("smoke-mock") => cmd_smoke_mock(&args[1..], format),
         Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
         Some("conformance") => conformance::cmd_conformance(&args[1..], format),
+        Some("addresslib") => cmd_addresslib(&args[1..], format),
+        Some("profile") => cmd_profile(&args[1..], format),
         Some("studio") => studio::cmd_studio(&args[1..]),
         _ => {
             let mut report = DiagnosticReport::new("help");
@@ -1335,11 +1337,144 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance".into(),
+                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, profile".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::SUCCESS
         }
+    }
+}
+
+fn cmd_addresslib(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("addresslib");
+    let Some(target) = args.iter().find(|a| !a.starts_with("--") && a.as_str() != "json" && a.as_str() != "human") else {
+        report.push(Diagnostic {
+            code: "E0701".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli addresslib <file.bin|file.json> [--format human|json]".into(),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+    let bytes = match fs::read(target) {
+        Ok(b) => b,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0702".into(),
+                severity: Severity::Error,
+                path: Some(target.clone()),
+                field: None,
+                message: format!("failed to read file: {e}"),
+                hint: None,
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Ok(lib) = backlot_scan::AddressLib::from_bytes(&bytes) {
+        report.push(Diagnostic {
+            code: "I0700".into(),
+            severity: Severity::Info,
+            path: Some(target.clone()),
+            field: None,
+            message: format!(
+                "AddressLib valid: game={} build={} module={} entries={}",
+                lib.header.game_id, lib.header.build_version, lib.header.module_name, lib.len()
+            ),
+            hint: None,
+        });
+    } else if let Ok(cm) = backlot_scan::NativeCrossmap::from_bytes(&bytes) {
+        report.push(Diagnostic {
+            code: "I0701".into(),
+            severity: Severity::Info,
+            path: Some(target.clone()),
+            field: None,
+            message: format!(
+                "NativeCrossmap valid: game={} build={} entries={}",
+                cm.game_id, cm.build_version, cm.len()
+            ),
+            hint: None,
+        });
+    } else if let Ok(lib) = serde_json::from_slice::<backlot_scan::AddressLib>(&bytes) {
+        report.push(Diagnostic {
+            code: "I0702".into(),
+            severity: Severity::Info,
+            path: Some(target.clone()),
+            field: None,
+            message: format!(
+                "AddressLib JSON valid: game={} build={} entries={}",
+                lib.header.game_id, lib.header.build_version, lib.len()
+            ),
+            hint: None,
+        });
+    } else {
+        report.push(Diagnostic {
+            code: "E0703".into(),
+            severity: Severity::Error,
+            path: Some(target.clone()),
+            field: None,
+            message: "unrecognized or corrupted AddressLib/NativeCrossmap file".into(),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+    println!("{}", report.render(format));
+    ExitCode::SUCCESS
+}
+
+fn cmd_profile(args: &[String], format: OutputFormat) -> ExitCode {
+    use std::io::{BufRead, BufReader, Write};
+    let mut report = DiagnosticReport::new("profile");
+    let port: u16 = flag_value(args, "--port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(backlot_bridge::DEFAULT_STUDIO_IPC_PORT);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)) else {
+        report.push(Diagnostic {
+            code: "E0801".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: format!("failed to connect to Studio IPC on 127.0.0.1:{port}"),
+            hint: Some("Start a live Backlot session before querying profiler stats.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+    let Ok(bytes) = backlot_bridge::encode_ipc_line(&backlot_bridge::StudioIpcRequest::GetProfilerStats) else {
+        return ExitCode::FAILURE;
+    };
+    if stream.write_all(&bytes).is_err() {
+        return ExitCode::FAILURE;
+    }
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    if reader.read_line(&mut line).is_err() {
+        return ExitCode::FAILURE;
+    }
+    match backlot_bridge::decode_ipc_line::<backlot_bridge::StudioIpcResponse>(&line) {
+        Ok(backlot_bridge::StudioIpcResponse::ProfilerStats { entries }) => {
+            for e in entries {
+                report.push(Diagnostic {
+                    code: "I0800".into(),
+                    severity: Severity::Info,
+                    path: None,
+                    field: Some(e.plugin_id.clone()),
+                    message: format!(
+                        "{}: calls={} ema={:.2}us avg={:.2}us max={}us errors={}",
+                        e.plugin_id, e.call_count, e.ema_us, e.avg_us, e.max_us, e.error_count
+                    ),
+                    hint: None,
+                });
+            }
+            println!("{}", report.render(format));
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::FAILURE,
     }
 }

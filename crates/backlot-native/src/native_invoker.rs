@@ -147,4 +147,26 @@ impl NativeHandlerTable {
         handler(ctx);
         true
     }
+
+    pub fn resolve_canonical(
+        &self,
+        crossmap: &backlot_scan::NativeCrossmap,
+        canonical_hash: u64,
+    ) -> Option<SafeNativeHandler> {
+        let current = crossmap.translate(canonical_hash)?;
+        self.handlers.get(&current).copied()
+    }
+
+    pub fn invoke_canonical(
+        &self,
+        crossmap: &backlot_scan::NativeCrossmap,
+        canonical_hash: u64,
+        ctx: &mut ScrNativeCallContext,
+    ) -> bool {
+        let Some(handler) = self.resolve_canonical(crossmap, canonical_hash) else {
+            return false;
+        };
+        handler(ctx);
+        true
+    }
 }

@@ -161,6 +161,16 @@
       "type": "array",
       "items": { "$ref": "#/$defs/PartialOverrideSpec" },
       "default": []
+    },
+    "distributions": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "anim_layers": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
     }
   },
   "$defs": {
@@ -203,11 +213,11 @@
     "ClipSpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["role", "anim_dict", "anim_clip", "bone_mask"],
+      "required": ["role", "bone_mask"],
       "properties": {
         "role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
-        "anim_dict": { "type": "string", "minLength": 1 },
-        "anim_clip": { "type": "string", "minLength": 1 },
+        "anim_dict": { "type": "string", "default": "" },
+        "anim_clip": { "type": "string", "default": "" },
         "bone_mask": { "type": "string", "pattern": "^(?:[a-z0-9-]+(?:\\.[a-z0-9-]+)+:)?[a-z0-9_]+$" },
         "blend_in_sec": { "type": "number", "minimum": 0.0, "default": 0.2 },
         "blend_out_sec": { "type": "number", "minimum": 0.0, "default": 0.2 },
@@ -343,6 +353,7 @@
           "type": "string",
           "enum": ["on_complete", "on_input", "on_window", "on_meter"]
         },
+        "input_action": { "type": "string", "minLength": 1 },
         "crossfade_sec": { "type": "number", "minimum": 0.0, "default": 0.15 },
         "conditions": {
           "type": "array",
@@ -386,12 +397,19 @@
         "display_name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "entry_node": { "type": "string", "pattern": "^[a-z0-9_]+$" },
         "priority": { "type": "integer", "minimum": 0, "maximum": 100, "default": 50 },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9_:-]+$" },
+          "uniqueItems": true,
+          "default": []
+        },
         "visibility_tags": {
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9_:-]+$" },
           "uniqueItems": true,
           "default": []
         },
+        "allow_combat_or_downed": { "type": "boolean", "default": false },
         "wanted_escalation": {
           "type": "string",
           "enum": ["none", "native_witness", "silent"],

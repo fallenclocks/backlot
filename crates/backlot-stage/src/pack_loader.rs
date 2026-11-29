@@ -785,6 +785,16 @@ impl PackDirWatcher {
         self.last_fingerprints = current;
         Some(load_packs_from_dir(&self.dir))
     }
+
+    pub fn poll_reload_quarantined(&mut self) -> Option<Result<QuarantinedPackSet, PackLoadIssue>> {
+        let current = collect_fingerprints(&self.dir);
+        if self.has_polled && current == self.last_fingerprints {
+            return None;
+        }
+        self.has_polled = true;
+        self.last_fingerprints = current;
+        Some(load_packs_quarantined(&self.dir))
+    }
 }
 
 fn collect_fingerprints(dir: &Path) -> BTreeMap<PathBuf, (u128, u64)> {
@@ -793,21 +803,48 @@ fn collect_fingerprints(dir: &Path) -> BTreeMap<PathBuf, (u128, u64)> {
         return map;
     };
     for path in paths {
-        let fp = match fs::metadata(&path) {
-            Ok(meta) => {
-                let mtime_ns = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                (mtime_ns, meta.len())
+        record_file_fingerprint(&path, &mut map);
+        if let Some(pack_dir) = path.parent() {
+            let clips_dir = pack_dir.join("clips");
+            if fs::symlink_metadata(&clips_dir).is_ok_and(|m| m.is_dir()) {
+                collect_bclip_fingerprints(&clips_dir, &mut map);
             }
-            Err(_) => (0, 0),
-        };
-        map.insert(path, fp);
+        }
     }
     map
+}
+
+fn collect_bclip_fingerprints(dir: &Path, map: &mut BTreeMap<PathBuf, (u128, u64)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_bclip_fingerprints(&path, map);
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("bclip") {
+            record_file_fingerprint(&path, map);
+        }
+    }
+}
+
+fn record_file_fingerprint(path: &Path, map: &mut BTreeMap<PathBuf, (u128, u64)>) {
+    let fp = match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (mtime_ns, meta.len())
+        }
+        Err(_) => (0, 0),
+    };
+    map.insert(path.to_path_buf(), fp);
 }
 
 #[cfg(test)]

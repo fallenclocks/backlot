@@ -5,19 +5,30 @@ pub mod abi;
 pub mod hooks;
 pub mod loader;
 pub mod lua_sandbox;
+pub mod menu_manifest;
 pub mod plugin_dir;
 pub mod plugin_manifest;
 pub mod ui;
 
 pub use abi::{
     pack_opaque_handle, unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, HookEvent,
-    HookKind, HookResult, HostApiVTable, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn,
-    PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR,
-    MIN_PLUGIN_INFO_SIZE_V0_1,
+    HookKind, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc,
+    NativeHookFn, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR,
+    ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1,
 };
-pub use backlot_menu::MenuHost;
+pub use backlot_menu::{
+    HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuHost,
+    MenuSettingsSnapshot, PersistedMenuValue,
+};
 pub use hooks::{
-    DeferredPluginAction, HookCallback, HookDispatchContext, HookDispatcher, HookQueryState,
+    ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookCallback,
+    HookDispatchContext, HookDispatcher, HookQueryState, LayerTraceSummary, PluginProfileStats,
+    PoliceBoloQuery, SceneCatalogItem, VehicleQuerySnapshot,
+};
+pub use menu_manifest::{
+    apply_menu_manifest, load_menu_manifest_bounded, load_menu_settings, save_menu_settings_atomic,
+    HotkeyManifest, MenuItemManifest, MenuManifest, MenuManifestError, MenuTabManifest,
+    MAX_MENU_MANIFEST_BYTES,
 };
 pub use loader::{
     load_and_verify_native_plugin, load_native_plugin_full, load_native_plugin_retained,
@@ -229,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v03_accepts_v01_v02_v03_and_rejects_v04() {
+    fn abi_v06_accepts_v01_through_v06_and_rejects_v07() {
         let name = b"compat_plugin";
         let base = PluginInfo {
             abi_major: ABI_MAJOR,
@@ -239,17 +250,14 @@ mod tests {
             name_utf8: name.as_ptr(),
             name_len: name.len(),
         };
-        assert_eq!(validate_plugin_abi(&base), Ok(()));
+        for minor in 1..=6 {
+            assert_eq!(
+                validate_plugin_abi(&PluginInfo { abi_minor: minor, ..base }),
+                Ok(())
+            );
+        }
         assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 2, ..base }),
-            Ok(())
-        );
-        assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 3, ..base }),
-            Ok(())
-        );
-        assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 4, ..base }),
+            validate_plugin_abi(&PluginInfo { abi_minor: 7, ..base }),
             Err(SdkStatus::AbiMismatch)
         );
     }
@@ -999,5 +1007,101 @@ enabled = false
         assert!(set.loaded.is_empty());
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn menu_toml_settings_persistence_and_profiler_work() {
+        let dir = std::env::temp_dir().join(format!("backlot_menu_toml_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pdir = dir.join("acme_mod");
+        std::fs::create_dir_all(&pdir).unwrap();
+
+        std::fs::write(
+            pdir.join("plugin.toml"),
+            r#"id = "acme.menu_mod"
+name = "Menu Mod"
+version = "1.0.0"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("menu.toml"),
+            r#"[tab]
+id = "acme.tab"
+title = "Acme Settings"
+priority = 10
+
+[[items]]
+id = "acme.enabled"
+label = "Enabled"
+kind = "toggle"
+default_bool = true
+
+[[items]]
+id = "acme.scale"
+label = "Scale"
+kind = "slider"
+default_f32 = 1.5
+min = 0.5
+max = 3.0
+step = 0.25
+
+[[hotkeys]]
+id = "acme.toggle_key"
+label = "Toggle Acme"
+vk = 0x74
+modifiers = ["ctrl", "shift"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            r#"function on_hotkey(ev)
+  return "handled"
+end
+"#,
+        )
+        .unwrap();
+
+        let mut dispatcher = HookDispatcher::new(3);
+        let mut menu = MenuHost::new();
+        let set = load_plugins_from_dir_with_config(
+            &dir,
+            &mut dispatcher,
+            &mut menu,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(set.failures.is_empty(), "{:?}", set.failures);
+        assert_eq!(menu.tab_count(), 1);
+        assert_eq!(menu.item_count(), 2);
+        assert_eq!(set.hotkeys.len(), 1);
+
+        let settings_path = dir.join("menu_settings.json");
+        let item_id = backlot_plugin_abi::hash_canonical_str("acme.enabled");
+        menu.set_toggle(item_id, false).unwrap();
+        save_menu_settings_atomic(&settings_path, &menu, &set.hotkeys).unwrap();
+        let loaded_snap = load_menu_settings(&settings_path).unwrap();
+        assert_eq!(
+            loaded_snap.item_values.get(&item_id),
+            Some(&PersistedMenuValue::Toggle(false))
+        );
+
+        let ev = HookEvent::new(
+            HookKind::OnHotkey,
+            1,
+            0,
+            0,
+            backlot_plugin_abi::hash_canonical_str("acme.toggle_key"),
+        );
+        let mut ctx = HookDispatchContext::default();
+        assert_eq!(dispatcher.dispatch(&ev, &mut ctx), Ok(HookResult::Handled));
+        let prof = dispatcher.profiler_snapshot();
+        assert_eq!(prof.len(), 1);
+        assert_eq!(prof[0].call_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

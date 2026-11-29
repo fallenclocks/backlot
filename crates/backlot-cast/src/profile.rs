@@ -94,12 +94,47 @@ pub struct RelationshipMemory {
     pub grudge: f32,
 }
 
+/// 3-tier actor identity model:
+/// - `Ephemeral`: transient crowd peds (never persisted to sidecars, evicted first).
+/// - `Promoted`: remembered NPCs persisted to sidecars with an `ActorSignature`.
+/// - `Vip`: pinned companions/story NPCs exempt from LRU eviction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorTier {
+    Ephemeral,
+    #[default]
+    Promoted,
+    Vip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActorSignature {
+    pub archetype_hash: u64,
+    pub skeleton_hash: u64,
+    pub outfit_hash: u64,
+    pub wearables_bits: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+/// Persistent in-game clock timer that survives save/load and advances across time-skips.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GameClockTimer {
+    pub expires_at_game_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_interval_sec: Option<f64>,
+}
+
 /// Persistent NPC profile stored in the bounded LRU registry and serialized to JSON sidecars.
 /// Custom meters and status tags serialize by canonical UTF-8 key (never raw interned integers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorProfile {
     pub actor_seed: u64,
     pub personality: PersonalityTraits,
+    #[serde(default = "default_promoted_tier")]
+    pub tier: ActorTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<ActorSignature>,
     #[serde(default = "default_one")]
     pub stamina: f32,
     #[serde(default = "default_half")]
@@ -113,6 +148,9 @@ pub struct ActorProfile {
     /// Canonical tag name -> optional expiry simulation timestamp (`None` = permanent).
     #[serde(default)]
     pub status_tags: BTreeMap<String, Option<f64>>,
+    /// In-game clock timers keyed by canonical timer name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub game_timers: BTreeMap<String, GameClockTimer>,
     /// Partner `actor_seed` -> pairwise relationship memory.
     #[serde(default)]
     pub relationships: BTreeMap<u64, RelationshipMemory>,
@@ -120,6 +158,9 @@ pub struct ActorProfile {
     pub last_touched_tick: TickId,
 }
 
+fn default_promoted_tier() -> ActorTier {
+    ActorTier::Promoted
+}
 fn default_one() -> f32 {
     1.0
 }
@@ -132,12 +173,15 @@ impl ActorProfile {
         Self {
             actor_seed,
             personality: PersonalityTraits::from_seed(actor_seed),
+            tier: ActorTier::Promoted,
+            signature: None,
             stamina: 1.0,
             comfort: 0.6,
             stress: 0.1,
             engagement: 0.5,
             custom_meters: BTreeMap::new(),
             status_tags: BTreeMap::new(),
+            game_timers: BTreeMap::new(),
             relationships: BTreeMap::new(),
             last_touched_tick: tick,
         }
@@ -192,6 +236,12 @@ impl ProfileRegistry {
         self.profiles.get(&actor_seed)
     }
 
+    pub fn get_mut(&mut self, actor_seed: u64, tick: TickId) -> Option<&mut ActorProfile> {
+        let prof = self.profiles.get_mut(&actor_seed)?;
+        prof.last_touched_tick = tick;
+        Some(prof)
+    }
+
     pub fn get_or_create_mut(&mut self, actor_seed: u64, tick: TickId) -> &mut ActorProfile {
         if !self.profiles.contains_key(&actor_seed) {
             self.evict_if_full();
@@ -201,6 +251,49 @@ impl ProfileRegistry {
         let prof = self.profiles.get_mut(&actor_seed).expect("just inserted");
         prof.last_touched_tick = tick;
         prof
+    }
+
+    pub fn get_or_create_ephemeral_mut(
+        &mut self,
+        actor_seed: u64,
+        tick: TickId,
+    ) -> &mut ActorProfile {
+        if !self.profiles.contains_key(&actor_seed) {
+            self.evict_if_full();
+            let mut p = ActorProfile::new(actor_seed, tick);
+            p.tier = ActorTier::Ephemeral;
+            self.profiles.insert(actor_seed, p);
+        }
+        let prof = self.profiles.get_mut(&actor_seed).expect("just inserted");
+        prof.last_touched_tick = tick;
+        prof
+    }
+
+    pub fn promote_actor(
+        &mut self,
+        actor_seed: u64,
+        tier: ActorTier,
+        signature: Option<ActorSignature>,
+        tick: TickId,
+    ) {
+        let prof = self.get_or_create_mut(actor_seed, tick);
+        prof.tier = tier;
+        if let Some(sig) = signature {
+            prof.signature = Some(sig);
+        }
+    }
+
+    pub fn find_by_signature(&self, sig: &ActorSignature) -> Option<u64> {
+        self.profiles
+            .values()
+            .find(|p| {
+                p.signature.as_ref().is_some_and(|s| {
+                    s.archetype_hash == sig.archetype_hash
+                        && s.skeleton_hash == sig.skeleton_hash
+                        && s.outfit_hash == sig.outfit_hash
+                })
+            })
+            .map(|p| p.actor_seed)
     }
 
     pub fn insert_loaded(&mut self, mut profile: ActorProfile, tick: TickId) {
@@ -270,11 +363,19 @@ impl ProfileRegistry {
     fn evict_if_full(&mut self) {
         let mut evicted = false;
         while self.profiles.len() >= self.max_profiles {
-            // Deterministic LRU eviction: oldest `last_touched_tick`, tie-broken by lowest `actor_seed`.
+            // Deterministic 3-tier LRU eviction: Ephemeral before Promoted, never evict Vip.
             if let Some((&oldest_seed, _)) = self
                 .profiles
                 .iter()
-                .min_by_key(|(seed, p)| (p.last_touched_tick, **seed))
+                .filter(|(_, p)| p.tier != ActorTier::Vip)
+                .min_by_key(|(seed, p)| {
+                    let tier_rank = match p.tier {
+                        ActorTier::Ephemeral => 0u8,
+                        ActorTier::Promoted => 1u8,
+                        ActorTier::Vip => 2u8,
+                    };
+                    (tier_rank, p.last_touched_tick, **seed)
+                })
             {
                 self.profiles.remove(&oldest_seed);
                 evicted = true;

@@ -87,11 +87,23 @@ pub fn cmd_abi_check(args: &[String], format: OutputFormat) -> ExitCode {
                 }),
             }
         } else {
+            let plugin_dir = std::path::Path::new(path).parent().map(std::path::PathBuf::from);
+            let mut config = std::collections::BTreeMap::new();
+            if let Some(dir) = &plugin_dir {
+                let manifest_path = dir.join("plugin.toml");
+                if manifest_path.is_file() {
+                    if let Ok(m) = backlot_sdk::load_plugin_manifest_bounded(&manifest_path) {
+                        config = m.default_config;
+                    }
+                }
+            }
             match fs::read_to_string(path) {
-                Ok(src) => match LuaPluginSandbox::new(
-                    path,
+                Ok(src) => match LuaPluginSandbox::with_plugin_dir_and_config(
+                    path.clone(),
                     DEFAULT_LUA_MEMORY_BYTES,
                     DEFAULT_LUA_INSTRUCTION_BUDGET,
+                    plugin_dir,
+                    config,
                 )
                 .and_then(|sb| sb.load_script(&src).map(|()| sb))
                 {
@@ -296,11 +308,23 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                 }),
             }
         } else {
+            let plugin_dir = std::path::Path::new(path).parent().map(std::path::PathBuf::from);
+            let mut config = std::collections::BTreeMap::new();
+            if let Some(dir) = &plugin_dir {
+                let manifest_path = dir.join("plugin.toml");
+                if manifest_path.is_file() {
+                    if let Ok(m) = backlot_sdk::load_plugin_manifest_bounded(&manifest_path) {
+                        config = m.default_config;
+                    }
+                }
+            }
             match fs::read_to_string(path) {
-                Ok(src) => match LuaPluginSandbox::new(
-                    path,
+                Ok(src) => match LuaPluginSandbox::with_plugin_dir_and_config(
+                    path.clone(),
                     DEFAULT_LUA_MEMORY_BYTES,
                     DEFAULT_LUA_INSTRUCTION_BUDGET,
+                    plugin_dir,
+                    config,
                 )
                 .and_then(|sb| sb.load_script(&src).map(|()| sb))
                 {

@@ -13,18 +13,22 @@ use std::{
 };
 
 use backlot_bridge::hash_canonical_str;
-use backlot_menu::{MenuError, MenuHost, MenuItem, MenuTab, MenuValue};
+use backlot_menu::{
+    HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuError, MenuHost, MenuItem,
+    MenuTab, MenuValue,
+};
 use libloading::{Library, Symbol};
 use thiserror::Error;
 
 use crate::{
     abi::{
         validate_plugin_abi, ActorQuerySnapshot, HostApiVTable, HookEvent, HookKind, HookResult,
-        HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc,
+        HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc,
         RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR,
     },
     hooks::{
-        DeferredPluginAction, HookDispatcher, HookQueryState, MAX_TRIGGER_SCENE_ACTORS,
+        AddressLookupTable, DeferredPluginAction, HookDispatcher, HookQueryState,
+        MAX_TRIGGER_SCENE_ACTORS,
     },
     ui::{HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_UI_LABEL_LEN},
 };
@@ -64,6 +68,8 @@ struct HostTrampolineState {
     hooks: Mutex<Vec<NativeRegisteredHook>>,
     query_state: Mutex<HookQueryState>,
     deferred_actions: Mutex<Vec<DeferredPluginAction>>,
+    address_table: Mutex<Arc<AddressLookupTable>>,
+    hotkeys: Mutex<HotkeyRegistry>,
     config: BTreeMap<String, String>,
 }
 
@@ -498,6 +504,76 @@ unsafe extern "C" fn host_get_config_str(
     })
 }
 
+unsafe extern "C" fn host_resolve_address_id(
+    ctx: *mut c_void,
+    address_id: u64,
+    out_va: *mut u64,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if out_va.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(tbl) = state.address_table.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some(va) = tbl.resolve_va(address_id) else {
+            return SdkStatus::NotFound as u32;
+        };
+        unsafe { out_va.write_unaligned(va) };
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_resolve_native_hash(
+    ctx: *mut c_void,
+    canonical_hash: u64,
+    out_current_hash: *mut u64,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if out_current_hash.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(tbl) = state.address_table.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some(mapped) = tbl.resolve_native(canonical_hash) else {
+            return SdkStatus::NotFound as u32;
+        };
+        unsafe { out_current_hash.write_unaligned(mapped) };
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_register_hotkey(ctx: *mut c_void, desc: *const HotkeyDesc) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { desc.read_unaligned() };
+        let label = match unsafe { read_c_utf8(d.label_utf8, d.label_len, false) } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let owner_id = state.plugin_id_hash.load(Ordering::Acquire);
+        let chord = KeyChord::new(d.default_vk, KeyModifiers::from_bits_truncate(d.modifiers).bits());
+        let Ok(mut hk) = state.hotkeys.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        match hk.register(HotkeyRegistration {
+            action_id_hash: d.action_id_hash,
+            owner_id,
+            owner_name: format!("native:{owner_id:#x}"),
+            label,
+            default_chord: chord,
+            active_chord: chord,
+            allow_conflict: d.allow_conflict != 0,
+        }) {
+            Ok(_) => SdkStatus::Ok as u32,
+            Err(e) => map_menu_err(e) as u32,
+        }
+    })
+}
+
 /// Ensures `Library` unloads BEFORE the host `vtable` and raw `state` it may reference.
 /// Storing `state` as a raw pointer created via `Box::into_raw` avoids Stacked Borrows /
 /// `noalias` invalidation when `HostApiVTable::host_ctx` aliases the same allocation.
@@ -581,6 +657,58 @@ impl LoadedNativePlugin {
     pub fn summary(&self) -> &LoadedNativePluginSummary {
         &self.summary
     }
+
+    /// Drain dynamic UI entries staged by this native plugin during hook callbacks.
+    pub fn drain_ui_into(&self, target: &mut UiRegistry) {
+        if !self._guard.alive.load(Ordering::Acquire) || self._guard.state.is_null() {
+            return;
+        }
+        let st = unsafe { &*(self._guard.state as *const HostTrampolineState) };
+        if let Ok(mut ui) = st.ui.lock() {
+            let drained = std::mem::take(&mut *ui);
+            target.merge_from(drained);
+        }
+    }
+
+    /// Drain dynamic menu tabs/items staged by this native plugin during hook callbacks.
+    pub fn drain_menu_into(&self, target: &mut MenuHost) {
+        if !self._guard.alive.load(Ordering::Acquire) || self._guard.state.is_null() {
+            return;
+        }
+        let st = unsafe { &*(self._guard.state as *const HostTrampolineState) };
+        if let Ok(mut menu) = st.menu.lock() {
+            for tab in menu.tabs().iter().cloned() {
+                let _ = target.register_tab(tab);
+            }
+            for item in menu.items().iter().cloned() {
+                let _ = target.register_item(item);
+            }
+            *menu = MenuHost::new();
+        }
+    }
+
+    pub fn set_address_table(&self, table: Arc<AddressLookupTable>) {
+        if !self._guard.alive.load(Ordering::Acquire) || self._guard.state.is_null() {
+            return;
+        }
+        let st = unsafe { &*(self._guard.state as *const HostTrampolineState) };
+        if let Ok(mut tbl) = st.address_table.lock() {
+            *tbl = table;
+        }
+    }
+
+    pub fn drain_hotkeys_into(&self, target: &mut HotkeyRegistry) {
+        if !self._guard.alive.load(Ordering::Acquire) || self._guard.state.is_null() {
+            return;
+        }
+        let st = unsafe { &*(self._guard.state as *const HostTrampolineState) };
+        if let Ok(mut hk) = st.hotkeys.lock() {
+            let drained = std::mem::take(&mut *hk);
+            for reg in drained.all() {
+                let _ = target.register(reg.clone());
+            }
+        }
+    }
 }
 
 /// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
@@ -610,6 +738,8 @@ pub fn load_native_plugin_full(
             ..HookQueryState::default()
         }),
         deferred_actions: Mutex::new(Vec::new()),
+        address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
+        hotkeys: Mutex::new(HotkeyRegistry::new()),
         config,
     }));
 
@@ -633,6 +763,9 @@ pub fn load_native_plugin_full(
         register_menu_tab: host_register_menu_tab,
         register_menu_item: host_register_menu_item,
         get_config_str: host_get_config_str,
+        resolve_address_id: host_resolve_address_id,
+        resolve_native_hash: host_resolve_native_hash,
+        register_hotkey: host_register_hotkey,
     });
 
     let guard = LoadedLibGuard {
@@ -751,28 +884,7 @@ pub fn load_native_plugin_full(
 
                     if let Ok(mut da) = st.deferred_actions.lock() {
                         for action in da.drain(..) {
-                            match action {
-                                DeferredPluginAction::AbortScene { scene_id } => {
-                                    let _ = ctx.queue_abort_scene(scene_id);
-                                }
-                                DeferredPluginAction::TriggerScene {
-                                    scene_hash,
-                                    actor_handle,
-                                } => {
-                                    let _ = ctx.queue_trigger_scene(scene_hash, actor_handle);
-                                }
-                                DeferredPluginAction::TriggerSceneMulti {
-                                    scene_hash,
-                                    actor_handles,
-                                    anchor_hash,
-                                } => {
-                                    let _ = ctx.queue_trigger_scene_multi(
-                                        scene_hash,
-                                        actor_handles,
-                                        anchor_hash,
-                                    );
-                                }
-                            }
+                            let _ = ctx.queue_deferred_action(action);
                         }
                     }
 
@@ -885,6 +997,12 @@ mod tests {
             hooks: Mutex::new(Vec::new()),
             query_state: Mutex::new(qs),
             deferred_actions: Mutex::new(Vec::new()),
+            address_table: Mutex::new(Arc::new(AddressLookupTable {
+                image_base: 0x7FF6_0000_0000,
+                rvas: BTreeMap::from([(1001, 0x12_3400)]),
+                native_crossmap: BTreeMap::from([(0x1111, 0x2222)]),
+            })),
+            hotkeys: Mutex::new(HotkeyRegistry::new()),
             config: cfg,
         });
         let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
@@ -941,6 +1059,28 @@ mod tests {
                 _pad: 0,
             };
             assert_eq!(host_register_menu_tab(ctx, &tab_desc), SdkStatus::Ok as u32);
+
+            let mut va = 0u64;
+            assert_eq!(host_resolve_address_id(ctx, 1001, &mut va), SdkStatus::Ok as u32);
+            assert_eq!(va, 0x7FF6_0012_3400);
+            assert_eq!(host_resolve_address_id(ctx, 9999, &mut va), SdkStatus::NotFound as u32);
+
+            let mut mapped_hash = 0u64;
+            assert_eq!(host_resolve_native_hash(ctx, 0x1111, &mut mapped_hash), SdkStatus::Ok as u32);
+            assert_eq!(mapped_hash, 0x2222);
+
+            let hk_lbl = b"Quick Action";
+            let hk_desc = HotkeyDesc {
+                action_id_hash: 555,
+                default_vk: 0x74,
+                modifiers: 1,
+                label_utf8: hk_lbl.as_ptr(),
+                label_len: hk_lbl.len(),
+                allow_conflict: 0,
+                _pad: 0,
+            };
+            assert_eq!(host_register_hotkey(ctx, &hk_desc), SdkStatus::Ok as u32);
+            assert_eq!(state.hotkeys.lock().unwrap().len(), 1);
 
             let item_lbl = b"Native Toggle";
             let item_desc = MenuItemDesc {

@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 3
+#define GTA_SCENE_ABI_MINOR 6
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -44,7 +44,14 @@ enum {
     GTA_HOOK_ON_L2_PROMPT = 4,
     GTA_HOOK_ON_PROMPT_SELECTED = 5,
     GTA_HOOK_ON_RADIAL_SELECTED = 6,
-    GTA_HOOK_ON_MENU_ACTION = 7
+    GTA_HOOK_ON_MENU_ACTION = 7,
+    GTA_HOOK_ON_CUSTOM_EVENT = 8,
+    GTA_HOOK_ON_WITNESS_ALERT = 9,
+    GTA_HOOK_ON_PRE_DEATH = 10,
+    GTA_HOOK_ON_CONSEQUENCE_RESOLVE = 11,
+    GTA_HOOK_ON_HANDOFF = 12,
+    GTA_HOOK_ON_GAME_TIMER = 13,
+    GTA_HOOK_ON_HOTKEY = 14
 };
 
 typedef struct GtaPluginInfo {
@@ -139,6 +146,16 @@ typedef struct GtaMenuItemDesc {
     int32_t _pad;
 } GtaMenuItemDesc;
 
+typedef struct GtaHotkeyDesc {
+    uint64_t action_id_hash;
+    uint32_t default_vk;
+    uint32_t modifiers;
+    const uint8_t* label_utf8;
+    size_t label_len;
+    uint32_t allow_conflict;
+    uint32_t _pad;
+} GtaHotkeyDesc;
+
 typedef struct GtaHostApiVTable {
     /* v0.1 prefix */
     uint16_t abi_major;
@@ -184,6 +201,10 @@ typedef struct GtaHostApiVTable {
         size_t out_cap,
         size_t* out_written
     );
+    /* v0.6 additions */
+    uint32_t (*resolve_address_id)(void* ctx, uint64_t address_id, uint64_t* out_va);
+    uint32_t (*resolve_native_hash)(void* ctx, uint64_t canonical_hash, uint64_t* out_current_hash);
+    uint32_t (*register_hotkey)(void* ctx, const GtaHotkeyDesc* desc);
 } GtaHostApiVTable;
 
 /* Required plugin exports */

@@ -102,13 +102,17 @@ pub fn lint_manifest_with_bone_masks(
         });
     }
 
-    if manifest.scenes.is_empty() && manifest.overrides.is_empty() {
+    if manifest.scenes.is_empty()
+        && manifest.overrides.is_empty()
+        && manifest.distributions.is_empty()
+        && manifest.anim_layers.is_empty()
+    {
         issues.push(LintIssue {
             code: "E0203",
             severity: LintSeverity::Error,
             field: "scenes".into(),
-            message: "pack must define at least one scene or override".into(),
-            hint: Some("Add at least one `[[scenes]]` or `[[overrides]]` entry.".into()),
+            message: "pack must define at least one scene, override, distribution, or anim_layer".into(),
+            hint: Some("Add at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, or `[[anim_layers]]` entry.".into()),
         });
     }
 
@@ -342,6 +346,14 @@ pub fn lint_manifest_with_bone_masks(
                             hint: Some("Use a pack-relative path such as `clips/entry_initiator.bclip`.".into()),
                         });
                     }
+                } else if clip.anim_dict.trim().is_empty() || clip.anim_clip.trim().is_empty() {
+                    issues.push(LintIssue {
+                        code: "E0219",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}]"),
+                        message: "clip must define either `bclip_path` or both non-empty `anim_dict` and `anim_clip`".into(),
+                        hint: Some("Set `bclip_path = \"clips/...bclip\"` or provide `anim_dict` and `anim_clip`.".into()),
+                    });
                 }
             }
 
@@ -679,22 +691,15 @@ pub fn lint_manifest_with_bone_masks(
         }
 
         for (c_idx, clip) in ov.clip_replacements.iter().enumerate() {
-            if clip.anim_dict.trim().is_empty() {
+            if clip.bclip_path.is_none()
+                && (clip.anim_dict.trim().is_empty() || clip.anim_clip.trim().is_empty())
+            {
                 issues.push(LintIssue {
-                    code: "E0218",
+                    code: "E0219",
                     severity: LintSeverity::Error,
-                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].anim_dict"),
-                    message: "override clip_replacement anim_dict must not be empty".into(),
-                    hint: None,
-                });
-            }
-            if clip.anim_clip.trim().is_empty() {
-                issues.push(LintIssue {
-                    code: "E0218",
-                    severity: LintSeverity::Error,
-                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}].anim_clip"),
-                    message: "override clip_replacement anim_clip must not be empty".into(),
-                    hint: None,
+                    field: format!("overrides[{o_idx}].clip_replacements[{c_idx}]"),
+                    message: "override clip_replacement must define either `bclip_path` or both non-empty `anim_dict` and `anim_clip`".into(),
+                    hint: Some("Set `bclip_path = \"clips/...bclip\"` or provide `anim_dict` and `anim_clip`.".into()),
                 });
             }
             if clip.bone_mask.trim().is_empty() {
@@ -757,7 +762,178 @@ pub fn lint_manifest_with_bone_masks(
         }
     }
 
+    let mut seen_dists = BTreeSet::new();
+    for (d_idx, dist) in manifest.distributions.iter().enumerate() {
+        if !seen_dists.insert(dist.id.as_str()) {
+            issues.push(LintIssue {
+                code: "E0226",
+                severity: LintSeverity::Error,
+                field: format!("distributions[{d_idx}].id"),
+                message: format!("duplicate distribution id `{}`", dist.id),
+                hint: None,
+            });
+        }
+        if !dist.chance.is_finite() || !(0.0..=1.0).contains(&dist.chance) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("distributions[{d_idx}].chance"),
+                message: format!("distribution chance {} out of [0.0, 1.0]", dist.chance),
+                hint: None,
+            });
+        }
+        if dist.add_tags.is_empty() {
+            issues.push(LintIssue {
+                code: "E0226",
+                severity: LintSeverity::Error,
+                field: format!("distributions[{d_idx}].add_tags"),
+                message: "distribution rule must specify at least one tag in `add_tags`".into(),
+                hint: None,
+            });
+        }
+        for flag in &dist.match_flags {
+            let name = flag.trim().strip_prefix('!').unwrap_or(flag.trim());
+            if crate::distribution::parse_actor_flag(name).is_none() {
+                issues.push(LintIssue {
+                    code: "E0226",
+                    severity: LintSeverity::Error,
+                    field: format!("distributions[{d_idx}].match_flags"),
+                    message: format!("unknown actor flag `{flag}`"),
+                    hint: None,
+                });
+            }
+        }
+        for w in &dist.match_wearables {
+            let name = w.trim().strip_prefix('!').unwrap_or(w.trim());
+            if backlot_bridge::WearableFlags::from_canonical_name(name).is_none() {
+                issues.push(LintIssue {
+                    code: "E0226",
+                    severity: LintSeverity::Error,
+                    field: format!("distributions[{d_idx}].match_wearables"),
+                    message: format!("unknown wearable `{w}`"),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    let mut seen_layers = BTreeSet::new();
+    for (l_idx, layer) in manifest.anim_layers.iter().enumerate() {
+        if !seen_layers.insert(layer.id.as_str()) {
+            issues.push(LintIssue {
+                code: "E0227",
+                severity: LintSeverity::Error,
+                field: format!("anim_layers[{l_idx}].id"),
+                message: format!("duplicate anim_layer id `{}`", layer.id),
+                hint: None,
+            });
+        }
+        let local_bare = layer
+            .bone_mask
+            .strip_prefix(&format!("{}:", manifest.pack.id))
+            .unwrap_or(&layer.bone_mask);
+        if !manifest.bone_masks.contains_key(&layer.bone_mask)
+            && !manifest.bone_masks.contains_key(local_bare)
+            && !external_masks.contains(&layer.bone_mask)
+        {
+            issues.push(LintIssue {
+                code: "E0206",
+                severity: LintSeverity::Error,
+                field: format!("anim_layers[{l_idx}].bone_mask"),
+                message: format!("anim_layer references unknown bone_mask `{}`", layer.bone_mask),
+                hint: Some("Define `[bone_masks.<name>]` in manifest.toml.".into()),
+            });
+        }
+        if layer.bclip_path.is_none()
+            && (layer.anim_dict.trim().is_empty() || layer.anim_clip.trim().is_empty())
+        {
+            issues.push(LintIssue {
+                code: "E0219",
+                severity: LintSeverity::Error,
+                field: format!("anim_layers[{l_idx}]"),
+                message: "anim_layer must define either `bclip_path` or both non-empty `anim_dict` and `anim_clip`".into(),
+                hint: None,
+            });
+        }
+        if !layer.rate.is_finite() || layer.rate <= 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("anim_layers[{l_idx}].rate"),
+                message: format!("anim_layer rate {} must be finite and > 0", layer.rate),
+                hint: None,
+            });
+        }
+        lint_layer_condition(&layer.condition, l_idx, 0, &mut issues);
+    }
+
     issues
+}
+
+fn lint_layer_condition(
+    node: &crate::manifest::LayerConditionNode,
+    layer_idx: usize,
+    depth: usize,
+    issues: &mut Vec<LintIssue>,
+) {
+    use crate::manifest::LayerConditionNode;
+    if depth > 16 {
+        issues.push(LintIssue {
+            code: "E0227",
+            severity: LintSeverity::Error,
+            field: format!("anim_layers[{layer_idx}].condition"),
+            message: "condition tree exceeds maximum depth of 16".into(),
+            hint: None,
+        });
+        return;
+    }
+    match node {
+        LayerConditionNode::And { children } | LayerConditionNode::Or { children } => {
+            for c in children {
+                lint_layer_condition(c, layer_idx, depth + 1, issues);
+            }
+        }
+        LayerConditionNode::Not { child } => {
+            lint_layer_condition(child, layer_idx, depth + 1, issues);
+        }
+        LayerConditionNode::WearablePresent { wearable } => {
+            if backlot_bridge::WearableFlags::from_canonical_name(wearable).is_none() {
+                issues.push(LintIssue {
+                    code: "E0227",
+                    severity: LintSeverity::Error,
+                    field: format!("anim_layers[{layer_idx}].condition"),
+                    message: format!("unknown wearable `{wearable}`"),
+                    hint: None,
+                });
+            }
+        }
+        LayerConditionNode::FlagSet { flag } | LayerConditionNode::FlagClear { flag } => {
+            if crate::distribution::parse_actor_flag(flag).is_none() {
+                issues.push(LintIssue {
+                    code: "E0227",
+                    severity: LintSeverity::Error,
+                    field: format!("anim_layers[{layer_idx}].condition"),
+                    message: format!("unknown actor flag `{flag}`"),
+                    hint: None,
+                });
+            }
+        }
+        LayerConditionNode::MeterGte { value, .. }
+        | LayerConditionNode::MeterLte { value, .. }
+        | LayerConditionNode::BoloMatchGte { value }
+        | LayerConditionNode::BoloMatchLte { value }
+            if !value.is_finite() =>
+        {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("anim_layers[{layer_idx}].condition"),
+                message: "condition threshold value must be finite".into(),
+                hint: None,
+            });
+        }
+        _ => {}
+    }
 }
 
 /// Cross-pack SemVer dependency, conflict, duplicate-ID, cycle, and shared bone-mask validator.

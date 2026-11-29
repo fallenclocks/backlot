@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use backlot_bridge::{
     hash_canonical_str, ActorStateFlags, EntityHandle, InternedId, SceneCommand, TickId,
-    WorldSnapshot,
+    WearableFlags, WorldSnapshot,
 };
 use glam::Vec3;
 use backlot_stage::{ActorContextView, CoreMeter, RelMetric, WillingnessResult};
@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     chronicle::WorldChronicle,
+    persistence::{
+        MAX_PLUGIN_COSAVE_KEYS, MAX_PLUGIN_COSAVE_PLUGINS, MAX_PLUGIN_COSAVE_VAL_BYTES,
+    },
     profile::{CustomMeterState, ProfileRegistry},
 };
 
@@ -32,6 +35,11 @@ pub enum SimProposal {
         witness: EntityHandle,
         subject: EntityHandle,
         tag: InternedId,
+    },
+    /// In-game clock timer fired (survives save/load and multi-hour time skips).
+    GameTimerFired {
+        actor_seed: u64,
+        timer_key: String,
     },
 }
 
@@ -63,8 +71,10 @@ fn sanitize_meter_state(mut state: CustomMeterState) -> CustomMeterState {
 pub struct ActorSim {
     pub registry: ProfileRegistry,
     pub chronicle: WorldChronicle,
+    pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
     last_tick: TickId,
     last_sim_time_sec: Option<f64>,
+    last_game_clock_sec: Option<f64>,
     handle_to_seed: BTreeMap<EntityHandle, u64>,
     witness_cooldowns: BTreeMap<(EntityHandle, EntityHandle, InternedId), f64>,
 }
@@ -80,8 +90,10 @@ impl ActorSim {
         Self {
             registry: ProfileRegistry::new(max_profiles),
             chronicle: WorldChronicle::default(),
+            plugin_data: BTreeMap::new(),
             last_tick: 0,
             last_sim_time_sec: None,
+            last_game_clock_sec: None,
             handle_to_seed: BTreeMap::new(),
             witness_cooldowns: BTreeMap::new(),
         }
@@ -119,6 +131,7 @@ impl ActorSim {
         } else {
             None
         };
+        self.plugin_data = env.payload.plugin_data.clone();
         self.handle_to_seed.clear();
         self.witness_cooldowns.clear();
     }
@@ -129,6 +142,7 @@ impl ActorSim {
             last_sim_time_sec: self.last_sim_time_sec,
             registry: self.registry.clone(),
             handle_to_seed: self.handle_to_seed.clone(),
+            plugin_data: self.plugin_data.clone(),
         }
     }
 
@@ -142,6 +156,81 @@ impl ActorSim {
         prof.status_tags
             .insert(canonical_tag.to_string(), expires_at_sim_sec);
         self.registry.register_key(canonical_tag)
+    }
+
+    pub fn remove_status_tag(&mut self, actor_seed: u64, canonical_tag: &str) -> bool {
+        self.registry
+            .get_mut(actor_seed, self.last_tick)
+            .is_some_and(|prof| prof.status_tags.remove(canonical_tag).is_some())
+    }
+
+    pub fn set_plugin_data(&mut self, plugin_id: &str, key: &str, value: String) -> bool {
+        if plugin_id.is_empty()
+            || plugin_id.len() > 128
+            || key.is_empty()
+            || key.len() > 256
+            || value.len() > MAX_PLUGIN_COSAVE_VAL_BYTES
+        {
+            return false;
+        }
+        if !self.plugin_data.contains_key(plugin_id)
+            && self.plugin_data.len() >= MAX_PLUGIN_COSAVE_PLUGINS
+        {
+            return false;
+        }
+        let kv = self.plugin_data.entry(plugin_id.to_string()).or_default();
+        if !kv.contains_key(key) && kv.len() >= MAX_PLUGIN_COSAVE_KEYS {
+            return false;
+        }
+        kv.insert(key.to_string(), value);
+        true
+    }
+
+    pub fn get_plugin_data(&self, plugin_id: &str, key: &str) -> Option<&str> {
+        self.plugin_data
+            .get(plugin_id)
+            .and_then(|kv| kv.get(key))
+            .map(String::as_str)
+    }
+
+    pub fn actor_seed_for_handle(&self, actor: EntityHandle) -> Option<u64> {
+        self.handle_to_seed.get(&actor).copied()
+    }
+
+    pub fn promote_actor(
+        &mut self,
+        actor_seed: u64,
+        tier: crate::profile::ActorTier,
+        signature: Option<crate::profile::ActorSignature>,
+    ) {
+        self.registry
+            .promote_actor(actor_seed, tier, signature, self.last_tick);
+    }
+
+    pub fn set_game_timer(
+        &mut self,
+        actor_seed: u64,
+        key: &str,
+        delay_game_sec: f64,
+        repeat_interval_sec: Option<f64>,
+    ) -> bool {
+        if key.is_empty()
+            || !delay_game_sec.is_finite()
+            || delay_game_sec <= 0.0
+            || repeat_interval_sec.is_some_and(|r| !r.is_finite() || r <= 0.0)
+        {
+            return false;
+        }
+        let base = self.last_game_clock_sec.unwrap_or(0.0);
+        let prof = self.registry.get_or_create_mut(actor_seed, self.last_tick);
+        prof.game_timers.insert(
+            key.to_string(),
+            crate::profile::GameClockTimer {
+                expires_at_game_sec: base + delay_game_sec,
+                repeat_interval_sec,
+            },
+        );
+        true
     }
 
     pub fn record_outcome(
@@ -211,6 +300,9 @@ impl ActorSim {
         };
         self.last_tick = world.tick;
         self.last_sim_time_sec = Some(now_sec);
+        if world.game_clock_sec.is_finite() && world.game_clock_sec > 0.0 {
+            self.last_game_clock_sec = Some(world.game_clock_sec);
+        }
 
         self.handle_to_seed.clear();
         let mut proposals = Vec::new();
@@ -234,6 +326,30 @@ impl ActorSim {
             }
             prof.status_tags
                 .retain(|_, exp| exp.is_none_or(|t| now_sec < t));
+
+            if let Some(now_game) = self.last_game_clock_sec {
+                let mut fired = Vec::new();
+                for (tkey, timer) in &mut prof.game_timers {
+                    if timer.expires_at_game_sec <= now_game {
+                        fired.push((tkey.clone(), timer.repeat_interval_sec));
+                    }
+                }
+                for (tkey, rep) in fired {
+                    proposals.push(SimProposal::GameTimerFired {
+                        actor_seed: actor.actor_seed,
+                        timer_key: tkey.clone(),
+                    });
+                    if let Some(interval) = rep {
+                        if let Some(t) = prof.game_timers.get_mut(&tkey) {
+                            while t.expires_at_game_sec <= now_game {
+                                t.expires_at_game_sec += interval;
+                            }
+                        }
+                    } else {
+                        prof.game_timers.remove(&tkey);
+                    }
+                }
+            }
 
             // Emergency interrupt check for any actor currently participating in a scene.
             if active_actor_tags.iter().any(|(h, _)| *h == actor.handle) {
@@ -327,13 +443,29 @@ impl ActorSim {
             });
 
             if let Some(subj) = world.actors.iter().find(|a| a.handle == w.subject) {
-                let is_masked = subj.flags.contains(ActorStateFlags::MASKED);
+                let is_masked = subj.flags.contains(ActorStateFlags::MASKED)
+                    || subj.wearables.contains(WearableFlags::MASK);
+                let has_hat_or_glasses = subj
+                    .wearables
+                    .intersects(WearableFlags::HAT | WearableFlags::GLASSES);
+                let heat = if is_masked {
+                    0.35
+                } else if has_hat_or_glasses {
+                    0.45
+                } else {
+                    0.65
+                };
+                let region_key = if world.venue_tag == 0 {
+                    "active_district".to_string()
+                } else {
+                    format!("region:{:016x}", world.venue_tag)
+                };
                 self.chronicle.record_witnessed_event(
-                    "active_district",
+                    &region_key,
                     subj.actor_seed,
                     is_masked,
                     "witness_alert",
-                    0.65,
+                    heat,
                     now_sec,
                     300.0,
                 );
@@ -352,6 +484,36 @@ pub struct CastReadView {
     last_sim_time_sec: Option<f64>,
     registry: ProfileRegistry,
     handle_to_seed: BTreeMap<EntityHandle, u64>,
+    plugin_data: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl CastReadView {
+    pub fn core_meters_for_handle(&self, actor: EntityHandle) -> Option<[f32; 3]> {
+        let &seed = self.handle_to_seed.get(&actor)?;
+        let prof = self.registry.get(seed)?;
+        Some([prof.comfort, prof.stress, prof.engagement])
+    }
+
+    pub fn custom_meters_for_handle(&self, actor: EntityHandle) -> Vec<(InternedId, f32)> {
+        let Some(&seed) = self.handle_to_seed.get(&actor) else {
+            return Vec::new();
+        };
+        let Some(prof) = self.registry.get(seed) else {
+            return Vec::new();
+        };
+        prof.custom_meters
+            .iter()
+            .map(|(k, m)| (hash_canonical_str(k), m.value))
+            .collect()
+    }
+
+    pub fn plugin_data(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
+        &self.plugin_data
+    }
+
+    pub fn actor_seed_for_handle(&self, actor: EntityHandle) -> Option<u64> {
+        self.handle_to_seed.get(&actor).copied()
+    }
 }
 
 fn query_core_meter(

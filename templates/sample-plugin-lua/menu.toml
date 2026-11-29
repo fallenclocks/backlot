@@ -1,0 +1,25 @@
+[tab]
+id = "acme.sample_lua.tab"
+title = "Sample Lua Mod"
+priority = 10
+
+[[items]]
+id = "acme.sample_lua.enabled"
+label = "Enable Sample Mod"
+kind = "toggle"
+default_bool = true
+
+[[items]]
+id = "acme.sample_lua.intensity"
+label = "Default Intensity"
+kind = "slider"
+default_f32 = 0.75
+min = 0.0
+max = 1.0
+step = 0.05
+
+[[hotkeys]]
+id = "acme.sample_lua.quick_toggle"
+label = "Quick Toggle (F6)"
+vk = 0x75
+modifiers = ["ctrl"]

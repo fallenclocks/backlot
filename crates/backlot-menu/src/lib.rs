@@ -1,5 +1,11 @@
 //! Bounded, deterministic mod menu host and pluggable frontend abstraction for Backlot.
 
+pub mod hotkeys;
+
+pub use hotkeys::{
+    HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MAX_HOTKEYS,
+};
+
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
@@ -201,6 +207,25 @@ pub enum MenuConfigValue {
     Toggle(bool),
     Slider(f32),
     Choice(usize),
+}
+
+pub type PersistedMenuValue = MenuConfigValue;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MenuSettingsSnapshot {
+    pub version: u32,
+    pub item_values: BTreeMap<u64, PersistedMenuValue>,
+    pub hotkey_overrides: BTreeMap<u64, KeyChord>,
+}
+
+impl Default for MenuSettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            item_values: BTreeMap::new(),
+            hotkey_overrides: BTreeMap::new(),
+        }
+    }
 }
 
 /// Immutable render snapshot passed to [`MenuFrontendBackend::render`].
@@ -503,6 +528,14 @@ impl MenuHost {
             .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id_hash.cmp(&b.id_hash)));
     }
 
+    pub fn export_item_values(&self) -> BTreeMap<u64, PersistedMenuValue> {
+        self.export_config_map()
+    }
+
+    pub fn apply_item_values(&mut self, values: &BTreeMap<u64, PersistedMenuValue>) -> usize {
+        self.apply_config_map(values)
+    }
+
     fn push_action(&mut self, ev: MenuActionEvent) {
         if self.action_queue.len() < MAX_ACTION_QUEUE {
             self.action_queue.push(ev);
@@ -758,5 +791,63 @@ mod tests {
         let mut stub = NativePauseMenuStubBackend::new();
         assert!(!stub.is_available());
         assert!(stub.render(&snap).is_err());
+    }
+
+    #[test]
+    fn hotkey_registry_detects_conflicts_rebinds_and_roundtrips_settings() {
+        let mut hk = HotkeyRegistry::new();
+        let chord_f5 = KeyChord::new(0x74, KeyModifiers::NONE.bits());
+        let chord_f6 = KeyChord::new(0x75, KeyModifiers::CTRL.bits());
+
+        assert!(hk
+            .register(HotkeyRegistration {
+                action_id_hash: 101,
+                owner_id: 1,
+                owner_name: "mod_a".into(),
+                label: "Open A".into(),
+                default_chord: chord_f5,
+                active_chord: chord_f5,
+                allow_conflict: false,
+            })
+            .unwrap()
+            .is_none());
+
+        // Second mod requesting the same F5 chord triggers a conflict and is unbound.
+        let conflict = hk
+            .register(HotkeyRegistration {
+                action_id_hash: 202,
+                owner_id: 2,
+                owner_name: "mod_b".into(),
+                label: "Open B".into(),
+                default_chord: chord_f5,
+                active_chord: chord_f5,
+                allow_conflict: false,
+            })
+            .unwrap();
+        assert!(conflict.is_some());
+        assert_eq!(hk.conflicts().len(), 1);
+        assert!(!hk.get(202).unwrap().active_chord.is_bound());
+        assert_eq!(hk.dispatch_key_press(chord_f5), vec![101]);
+
+        // Rebind 202 to Ctrl+F6 -> succeeds without conflict.
+        assert!(hk.rebind(202, chord_f6).unwrap().is_none());
+        assert_eq!(hk.dispatch_key_press(chord_f6), vec![202]);
+
+        let overrides = hk.export_user_overrides();
+        assert_eq!(overrides.get(&202), Some(&chord_f6));
+
+        let mut hk2 = HotkeyRegistry::new();
+        hk2.register(HotkeyRegistration {
+            action_id_hash: 202,
+            owner_id: 2,
+            owner_name: "mod_b".into(),
+            label: "Open B".into(),
+            default_chord: chord_f5,
+            active_chord: chord_f5,
+            allow_conflict: false,
+        })
+        .unwrap();
+        hk2.apply_user_overrides(&overrides);
+        assert_eq!(hk2.dispatch_key_press(chord_f6), vec![202]);
     }
 }

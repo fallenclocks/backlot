@@ -1,7 +1,7 @@
-// Starter C++17 plugin targeting `include/plugin_sdk.h` (C-ABI v0.3).
+// Starter C++17 plugin targeting `include/backlot_sdk.hpp` + `include/plugin_sdk.h` (C-ABI v0.6).
 // Build on Windows (MSVC): cl /LD /std:c++17 /I../../include plugin.cpp
 
-#include "plugin_sdk.h"
+#include "backlot_sdk.hpp"
 #include <cstring>
 
 static const char* kPluginName = "acme.sample-cpp-plugin";

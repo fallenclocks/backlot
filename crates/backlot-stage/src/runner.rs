@@ -251,6 +251,17 @@ pub struct ActiveScene {
     pub active_windows: Vec<ActiveWindow>,
 }
 
+/// Lightweight read-only summary of a currently active scene instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveSceneInfo {
+    pub instance_id: SceneInstanceId,
+    pub scene_hash: InternedId,
+    pub current_node_id: String,
+    pub intensity: f32,
+    pub phase: ScenePhase,
+    pub role_bindings: BTreeMap<String, EntityHandle>,
+}
+
 /// Synchronous main-tick runner managing 1–10 high-fidelity concurrent N-actor scenes.
 #[derive(Debug)]
 pub struct SceneRunner {
@@ -368,6 +379,138 @@ impl SceneRunner {
         }
     }
 
+    pub fn is_actor_in_scene(&self, actor: EntityHandle) -> bool {
+        self.active
+            .values()
+            .any(|s| s.role_bindings.values().any(|&h| h == actor))
+    }
+
+    pub fn scene_allows_combat_or_downed(&self, id: SceneInstanceId) -> bool {
+        self.active
+            .get(&id)
+            .and_then(|s| s.snapshot.scenes.get(&s.scene_hash))
+            .is_some_and(|spec| spec.allow_combat_or_downed)
+    }
+
+    pub fn active_scene_info(&self, id: SceneInstanceId) -> Option<ActiveSceneInfo> {
+        let s = self.active.get(&id)?;
+        Some(ActiveSceneInfo {
+            instance_id: s.instance_id,
+            scene_hash: s.scene_hash,
+            current_node_id: s.current_node_id.clone(),
+            intensity: s.intensity,
+            phase: s.phase.clone(),
+            role_bindings: s.role_bindings.clone(),
+        })
+    }
+
+    /// Imperatively jump an active `Playing` scene to `target_node_id`, tearing down dropped
+    /// clips, IK pins, and `.bclip` streams cleanly before starting the target node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn jump_to_node(
+        &mut self,
+        id: SceneInstanceId,
+        target_node_id: &str,
+        world: &WorldSnapshot,
+        ctx: &dyn ActorContextView,
+        nudges: Option<&AlignmentNudgeStore>,
+        clips: Option<&BclipLibrary>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> bool {
+        let Some(scene) = self.active.get_mut(&id) else {
+            return false;
+        };
+        if !matches!(scene.phase, ScenePhase::Playing) {
+            return false;
+        }
+        let Some(spec) = scene.snapshot.scenes.get(&scene.scene_hash) else {
+            return false;
+        };
+        let Some(next_node) = spec.nodes.iter().find(|n| n.id == target_node_id) else {
+            return false;
+        };
+
+        // Zero any active IK pins and `.bclip` streams from the previous node.
+        for (&(actor, _), &limb) in &scene.active_ik_pins {
+            out_cmds.push(SceneCommand::SetTwoBoneIkPin {
+                actor,
+                limb,
+                target_world: [0.0, 0.0, 0.0],
+                pole_world: [0.0, 0.0, 0.0],
+                weight: 0.0,
+            });
+        }
+        scene.active_ik_pins.clear();
+
+        for (actor, clip_hash) in scene.active_bclips.drain(..) {
+            out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash,
+                bone_mask: 0,
+                additive: false,
+                weight: 0.0,
+                overrides: Vec::new(),
+            });
+        }
+
+        scene.current_node_id = target_node_id.to_string();
+        scene.node_elapsed_sec = 0.0;
+        scene.fired_keyframes.clear();
+        scene.fired_override_keyframes.clear();
+        scene.active_windows.clear();
+        scene.pending_inputs.clear();
+
+        let next_ov = resolve_active_override(
+            &scene.snapshot,
+            scene.scene_hash,
+            &next_node.id,
+            &scene.role_bindings,
+            ctx,
+        );
+        scene.active_override_id = next_ov.map(|o| o.id.clone());
+        Self::emit_node_start(
+            next_node,
+            next_ov,
+            &scene.snapshot,
+            scene.intensity,
+            &scene.role_bindings,
+            &mut scene.active_clips,
+            &mut scene.active_facial_expr,
+            &mut scene.euphoria_actors,
+            out_cmds,
+        );
+        let pack_id = scene
+            .snapshot
+            .scene_packs
+            .get(&scene.scene_hash)
+            .map(String::as_str);
+        if let Some(clip_lib) = clips {
+            Self::emit_node_bclip_overrides(
+                next_node,
+                next_ov,
+                &scene.snapshot,
+                pack_id,
+                0.0,
+                &scene.role_bindings,
+                clip_lib,
+                &mut scene.active_bclips,
+                out_cmds,
+            );
+        }
+        Self::emit_node_ik_pins(
+            next_node,
+            scene.scene_hash,
+            scene.anchor_id,
+            0.0,
+            &scene.role_bindings,
+            world,
+            nudges,
+            &mut scene.active_ik_pins,
+            out_cmds,
+        );
+        true
+    }
+
     /// Smoothly adjust live scene intensity (0.0..=1.0), scaling clip rate and facial expression weight.
     pub fn set_scene_intensity(
         &mut self,
@@ -459,20 +602,24 @@ impl SceneRunner {
         let mut pinned_dicts = Vec::new();
         for node in &spec.nodes {
             for clip in &node.clips {
-                let d = joaat(&clip.anim_dict) as u64;
-                if !pinned_dicts.contains(&d) {
-                    manager.ledger.retain_scene_dict(d, out_cmds);
-                    pinned_dicts.push(d);
+                if clip.bclip_path.is_none() && !clip.anim_dict.is_empty() {
+                    let d = joaat(&clip.anim_dict) as u64;
+                    if !pinned_dicts.contains(&d) {
+                        manager.ledger.retain_scene_dict(d, out_cmds);
+                        pinned_dicts.push(d);
+                    }
                 }
             }
         }
         if let Some(ov_list) = snapshot.overrides.get(&scene_hash) {
             for ov in ov_list {
                 for clip in &ov.clip_replacements {
-                    let d = joaat(&clip.anim_dict) as u64;
-                    if !pinned_dicts.contains(&d) {
-                        manager.ledger.retain_scene_dict(d, out_cmds);
-                        pinned_dicts.push(d);
+                    if clip.bclip_path.is_none() && !clip.anim_dict.is_empty() {
+                        let d = joaat(&clip.anim_dict) as u64;
+                        if !pinned_dicts.contains(&d) {
+                            manager.ledger.retain_scene_dict(d, out_cmds);
+                            pinned_dicts.push(d);
+                        }
                     }
                 }
             }
@@ -608,20 +755,25 @@ impl SceneRunner {
                 continue;
             };
 
-            // Abort immediately if any bound actor despawned or entered combat/ragdoll/downed/dead.
+            // Abort immediately if any bound actor despawned or entered a disallowed state.
             // Only permit an empty actor list on synthetic minimal unit-test snapshots (`tick == 0`).
+            let disallowed_flags = if spec.allow_combat_or_downed {
+                ActorStateFlags::DEAD
+            } else {
+                ActorStateFlags::DEAD
+                    | ActorStateFlags::RAGDOLL
+                    | ActorStateFlags::DOWNED
+                    | ActorStateFlags::IN_COMBAT
+            };
             let actors_healthy = if world.tick == 0 && world.actors.is_empty() {
                 true
             } else {
                 scene.role_bindings.values().all(|&h| {
-                    world.actors.iter().find(|a| a.handle == h).is_some_and(|a| {
-                        !a.flags.intersects(
-                            ActorStateFlags::DEAD
-                                | ActorStateFlags::RAGDOLL
-                                | ActorStateFlags::DOWNED
-                                | ActorStateFlags::IN_COMBAT,
-                        )
-                    })
+                    world
+                        .actors
+                        .iter()
+                        .find(|a| a.handle == h)
+                        .is_some_and(|a| !a.flags.intersects(disallowed_flags))
                 })
             };
             if !actors_healthy {
@@ -819,11 +971,17 @@ impl SceneRunner {
                 &mut scene.attached_props,
                 out_cmds,
             );
+            let pack_id = scene
+                .snapshot
+                .scene_packs
+                .get(&scene.scene_hash)
+                .map(String::as_str);
             if let Some(clip_lib) = clips {
                 Self::emit_node_bclip_overrides(
                     node,
                     active_ov,
                     &scene.snapshot,
+                    pack_id,
                     scene.node_elapsed_sec,
                     &scene.role_bindings,
                     clip_lib,
@@ -1139,6 +1297,9 @@ impl SceneRunner {
         active_clips: &mut Vec<(EntityHandle, InternedId, f32, f32)>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
+        if clip.anim_dict.is_empty() || clip.anim_clip.is_empty() {
+            return;
+        }
         if let Some(&actor) = roles.get(&clip.role) {
             let additive = snapshot
                 .bone_masks
@@ -1450,6 +1611,7 @@ impl SceneRunner {
         node: &NodeSpec,
         ov: Option<&PartialOverrideSpec>,
         snapshot: &ManifestSnapshot,
+        pack_id: Option<&str>,
         elapsed_sec: f32,
         roles: &BTreeMap<String, EntityHandle>,
         clips: &BclipLibrary,
@@ -1460,14 +1622,18 @@ impl SceneRunner {
             let Some(bclip_path) = &clip.bclip_path else {
                 return;
             };
-            let Some(bclip) = clips.get(bclip_path) else {
+            let Some(bclip) = clips.get_for_pack(pack_id, bclip_path) else {
                 return;
             };
             let Some(&actor) = roles.get(&clip.role) else {
                 return;
             };
             let sampled = bclip.sample(elapsed_sec);
-            let clip_hash = joaat(&clip.anim_clip) as u64;
+            let clip_hash = if clip.anim_clip.is_empty() {
+                hash_canonical_str(bclip_path)
+            } else {
+                joaat(&clip.anim_clip) as u64
+            };
             let bone_mask = hash_canonical_str(&clip.bone_mask);
             let additive = bclip.header.flags.contains(BclipFlags::ADDITIVE)
                 || snapshot
@@ -1712,7 +1878,10 @@ impl SceneRunner {
                                 .is_none_or(|expected| expected == in_action)
                     })
                 }),
-                EdgeTrigger::OnInput => !pending_inputs.is_empty(),
+                EdgeTrigger::OnInput => match edge.input_action.as_deref() {
+                    Some(expected) => pending_inputs.iter().any(|(_, act)| act == expected),
+                    None => !pending_inputs.is_empty(),
+                },
                 EdgeTrigger::OnMeter => !edge.conditions.is_empty(),
             };
             if triggered && eval_conditions(&edge.conditions, roles, ctx) {

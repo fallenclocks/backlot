@@ -20,28 +20,37 @@ pub mod ipc_server;
 mod win32_entry;
 
 pub use diagnostics::{
-    build_crash_report, now_unix_ms, try_read_bytes, try_read_pod, write_crash_report_atomic,
-    CrashReport, StructuredFileLogger, DEFAULT_MAX_LOG_BYTES,
+    attribute_crash_blame, build_crash_report, build_crash_report_with_frames, now_unix_ms,
+    record_veh_breadcrumb, snapshot_veh_breadcrumbs, try_read_bytes, try_read_pod,
+    write_crash_report_atomic, CrashReport, StructuredFileLogger, DEFAULT_MAX_LOG_BYTES,
 };
 pub use ipc_server::{dispatch_ipc_line, send_ipc_request, LiveIpcState, StudioIpcServer};
 
 use backlot_bridge::{
-    command_queue_pair, triple_buffered_snapshot, BacklotPaths, CommandConsumer, CommandProducer,
-    EntityHandle, GameBridge, InternedId, SceneCommand, SceneInstanceId, SnapshotReader,
-    SnapshotWriter, StampedCommand, TickId, WorldSnapshot,
+    command_queue_pair, hash_canonical_str, triple_buffered_snapshot, ActorStateFlags,
+    BacklotPaths, CommandConsumer, CommandProducer, EntityHandle, GameBridge, InternedId,
+    LivePluginProfileEntry, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
+    StampedCommand, TickId, WearableFlags, WorldSnapshot,
 };
 use backlot_cast::{
-    load_sidecar_with_backup, save_sidecar_atomic, ActorSim, CastReadView, CustomMeterState,
-    PersistenceError, SidecarEnvelope, SimProposal,
+    load_sidecar_with_backup, save_sidecar_atomic_with_plugin_data, ActorSignature, ActorSim,
+    ActorTier, CastReadView, CustomMeterState, PersistenceError, SidecarEnvelope, SimProposal,
 };
+use backlot_native::{AddressLib, GameTargetProfile, NativeCrossmap};
 use backlot_sdk::{
-    pack_opaque_handle, unpack_opaque_handle, ActorQuerySnapshot, DeferredPluginAction,
-    HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState, HookResult,
-    LoadedPluginSet, SdkStatus, UiRegistry,
+    load_menu_settings, pack_opaque_handle, save_menu_settings_atomic, unpack_opaque_handle,
+    ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction,
+    EntityTagEntry, HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState,
+    HookResult, HotkeyRegistration, HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers,
+    LayerTraceSummary, LoadedPluginSet, PoliceBoloQuery, RadialMenuEntry, SceneCatalogItem,
+    SdkStatus, UiRegistry, VehicleQuerySnapshot,
 };
 use backlot_stage::{
-    apply_user_overrides, load_packs_quarantined, load_user_overrides, AlignmentNudgeStore,
-    BclipLibrary, ManifestManager, PackManifest, QuarantinedPack, SceneRunner, UserOverrides,
+    apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
+    load_user_overrides, AlignmentNudgeStore, BclipLibrary, ConditionalLayerRunner,
+    ConsequenceProposal, ConsequenceRegistry, EmergencyReleaseMask, EntityLeaseRegistry,
+    LeaseScope, ManifestManager, PackManifest, QuarantinedPack, SceneRunner, TriggerMode,
+    UserOverrides,
 };
 use serde::Serialize;
 use tracing::warn;
@@ -298,6 +307,36 @@ enum WorkerRequest {
         state: CustomMeterState,
         reply: mpsc::SyncSender<InternedId>,
     },
+    AddStatusTag {
+        actor_seed: u64,
+        tag: String,
+        expires_at_sim_sec: Option<f64>,
+        reply: mpsc::SyncSender<InternedId>,
+    },
+    RemoveStatusTag {
+        actor_seed: u64,
+        tag: String,
+        reply: mpsc::SyncSender<bool>,
+    },
+    SetPluginData {
+        plugin_id: String,
+        key: String,
+        value: String,
+        reply: mpsc::SyncSender<bool>,
+    },
+    PromoteActorVip {
+        actor_seed: u64,
+        tier: ActorTier,
+        signature: Option<ActorSignature>,
+        reply: mpsc::SyncSender<()>,
+    },
+    SetGameTimer {
+        actor_seed: u64,
+        key: String,
+        delay_game_sec: f64,
+        repeat_sec: Option<f64>,
+        reply: mpsc::SyncSender<bool>,
+    },
 }
 
 #[derive(Debug)]
@@ -380,8 +419,13 @@ fn run_cast_worker(
                         sim_time_sec,
                         reply,
                     } => {
-                        let res =
-                            save_sidecar_atomic(&path, save_slot_hash, sim_time_sec, &sim.registry);
+                        let res = save_sidecar_atomic_with_plugin_data(
+                            &path,
+                            save_slot_hash,
+                            sim_time_sec,
+                            &sim.registry,
+                            &sim.plugin_data,
+                        );
                         let _ = reply.send(res);
                     }
                     WorkerRequest::LoadSidecar {
@@ -410,6 +454,66 @@ fn run_cast_worker(
                             *rv = Arc::new(sim.snapshot_read_view());
                         }
                         let _ = reply.send(id);
+                    }
+                    WorkerRequest::AddStatusTag {
+                        actor_seed,
+                        tag,
+                        expires_at_sim_sec,
+                        reply,
+                    } => {
+                        let id = sim.add_status_tag(actor_seed, &tag, expires_at_sim_sec);
+                        if let Ok(mut rv) = shared.read_view.lock() {
+                            *rv = Arc::new(sim.snapshot_read_view());
+                        }
+                        let _ = reply.send(id);
+                    }
+                    WorkerRequest::RemoveStatusTag {
+                        actor_seed,
+                        tag,
+                        reply,
+                    } => {
+                        let removed = sim.remove_status_tag(actor_seed, &tag);
+                        if let Ok(mut rv) = shared.read_view.lock() {
+                            *rv = Arc::new(sim.snapshot_read_view());
+                        }
+                        let _ = reply.send(removed);
+                    }
+                    WorkerRequest::SetPluginData {
+                        plugin_id,
+                        key,
+                        value,
+                        reply,
+                    } => {
+                        let ok = sim.set_plugin_data(&plugin_id, &key, value);
+                        if let Ok(mut rv) = shared.read_view.lock() {
+                            *rv = Arc::new(sim.snapshot_read_view());
+                        }
+                        let _ = reply.send(ok);
+                    }
+                    WorkerRequest::PromoteActorVip {
+                        actor_seed,
+                        tier,
+                        signature,
+                        reply,
+                    } => {
+                        sim.promote_actor(actor_seed, tier, signature);
+                        if let Ok(mut rv) = shared.read_view.lock() {
+                            *rv = Arc::new(sim.snapshot_read_view());
+                        }
+                        let _ = reply.send(());
+                    }
+                    WorkerRequest::SetGameTimer {
+                        actor_seed,
+                        key,
+                        delay_game_sec,
+                        repeat_sec,
+                        reply,
+                    } => {
+                        let ok = sim.set_game_timer(actor_seed, &key, delay_game_sec, repeat_sec);
+                        if let Ok(mut rv) = shared.read_view.lock() {
+                            *rv = Arc::new(sim.snapshot_read_view());
+                        }
+                        let _ = reply.send(ok);
                     }
                 }
                 continue;
@@ -456,8 +560,14 @@ pub struct RuntimeHost<B: GameBridge> {
     pub bridge: B,
     pub manifests: ManifestManager,
     pub runner: SceneRunner,
+    pub layer_runner: ConditionalLayerRunner,
+    pub leases: EntityLeaseRegistry,
+    pub consequences: ConsequenceRegistry,
     pub hooks: HookDispatcher,
     pub ui_registry: UiRegistry,
+    pub hotkeys: HotkeyRegistry,
+    pub address_table: Arc<AddressLookupTable>,
+    pub target_profile: GameTargetProfile,
     #[cfg(feature = "menu")]
     pub menu_host: backlot_menu::MenuHost,
     pub quarantined_packs: Vec<QuarantinedPack>,
@@ -532,8 +642,14 @@ impl<B: GameBridge> RuntimeHost<B> {
             bridge,
             manifests,
             runner: SceneRunner::default(),
+            layer_runner: ConditionalLayerRunner::default(),
+            leases: EntityLeaseRegistry::new(),
+            consequences: ConsequenceRegistry::new(),
             hooks: HookDispatcher::default(),
             ui_registry: UiRegistry::default(),
+            hotkeys: HotkeyRegistry::new(),
+            address_table: Arc::new(AddressLookupTable::default()),
+            target_profile: GameTargetProfile::gta6_default(),
             #[cfg(feature = "menu")]
             menu_host: backlot_menu::MenuHost::new(),
             quarantined_packs: Vec::new(),
@@ -713,6 +829,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             )?
         };
         self.ui_registry.merge_from(set.ui.clone());
+        set.set_address_table(Arc::clone(&self.address_table));
+        for reg in set.hotkeys.all() {
+            let _ = self.hotkeys.register(reg.clone());
+        }
         self.loaded_plugins.push(set);
         self.crash_ring
             .push(self.last_tick, "plugins_loaded", "backlot-sdk");
@@ -720,6 +840,67 @@ impl<B: GameBridge> RuntimeHost<B> {
             .loaded_plugins
             .last()
             .expect("loaded_plugins cannot be empty after push"))
+    }
+
+    pub fn set_address_lib_and_crossmap(
+        &mut self,
+        image_base: u64,
+        addr_lib: Option<&AddressLib>,
+        crossmap: Option<&NativeCrossmap>,
+    ) {
+        let table = Arc::new(AddressLookupTable {
+            image_base,
+            rvas: addr_lib.map(|l| l.entries().clone()).unwrap_or_default(),
+            native_crossmap: crossmap.map(|c| c.entries().clone()).unwrap_or_default(),
+        });
+        self.address_table = Arc::clone(&table);
+        for set in &self.loaded_plugins {
+            set.set_address_table(Arc::clone(&table));
+        }
+    }
+
+    pub fn dispatch_key_press(&mut self, chord: KeyChord, tick: TickId) -> usize {
+        let actions = self.hotkeys.dispatch_key_press(chord);
+        let count = actions.len();
+        for action_id_hash in actions {
+            let ev = HookEvent::new(HookKind::OnHotkey, tick, 0, 0, action_id_hash);
+            let _ = self.dispatch_hook_into(&ev, false);
+        }
+        count
+    }
+
+    #[cfg(feature = "menu")]
+    pub fn save_menu_settings(&self, path: &Path) -> std::io::Result<()> {
+        save_menu_settings_atomic(path, &self.menu_host, &self.hotkeys)
+    }
+
+    #[cfg(feature = "menu")]
+    pub fn load_menu_settings(&mut self, path: &Path) -> std::io::Result<usize> {
+        let snap = load_menu_settings(path)?;
+        let count = self.menu_host.apply_item_values(&snap.item_values);
+        self.hotkeys.apply_user_overrides(&snap.hotkey_overrides);
+        Ok(count)
+    }
+
+    pub fn sync_ipc_profiler(&self, ipc_state: &Mutex<LiveIpcState>) {
+        let entries: Vec<LivePluginProfileEntry> = self
+            .hooks
+            .profiler_snapshot()
+            .into_iter()
+            .map(|p| LivePluginProfileEntry {
+                avg_us: p.avg_us(),
+                ema_us: p.ema_us(),
+                max_us: p.max_us(),
+                plugin_id: p.plugin_id,
+                plugin_id_hash: p.plugin_id_hash,
+                call_count: p.call_count,
+                error_count: p.error_count,
+                disabled_hooks: p.disabled_hooks,
+            })
+            .collect();
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.profiler = entries;
+        }
     }
 
     /// Load `UserOverrides`, quarantined packs (applying overrides), and plugins from
@@ -732,14 +913,25 @@ impl<B: GameBridge> RuntimeHost<B> {
             let qset = load_packs_quarantined(&paths.packs_dir)
                 .map_err(|e| format!("failed to scan packs directory: {}", e.message))?;
             self.quarantined_packs = qset.quarantined;
+            let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
+                .loaded
+                .packs
+                .iter()
+                .zip(&qset.loaded.manifest_paths)
+                .filter_map(|(p, mpath)| {
+                    mpath
+                        .parent()
+                        .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
+                })
+                .collect();
             let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
             self.bclip_library.clear();
             for pack in &filtered {
                 if let Some(clips_dir) = &pack.assets.clips_dir {
-                    for mpath in &qset.loaded.manifest_paths {
-                        if let Some(base_dir) = mpath.parent() {
-                            let _ = self.bclip_library.load_dir(base_dir, clips_dir);
-                        }
+                    if let Some(base_dir) = pack_dirs.get(&pack.pack.id) {
+                        let _ = self
+                            .bclip_library
+                            .load_dir_for_pack(&pack.pack.id, base_dir, clips_dir);
                     }
                 }
             }
@@ -751,6 +943,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .map_err(|e| format!("failed to load plugins: {e}"))?;
         }
 
+        #[cfg(feature = "menu")]
+        {
+            let menu_settings = paths.user_dir.join("menu_settings.json");
+            if menu_settings.is_file() {
+                let _ = self.load_menu_settings(&menu_settings);
+            }
+        }
+
         Ok(())
     }
 
@@ -758,12 +958,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         &mut self.bclip_library
     }
 
-    /// Drain dynamic UI and menu updates produced by retained Lua plugins.
+    /// Drain dynamic UI and menu updates produced by retained Lua and native plugins.
     pub fn drain_plugin_ui(&mut self) {
         for set in &self.loaded_plugins {
-            set.drain_lua_ui_into(&mut self.ui_registry);
+            set.drain_all_ui_into(&mut self.ui_registry);
             #[cfg(feature = "menu")]
-            set.drain_lua_menu_into(&mut self.menu_host);
+            set.drain_all_menu_into(&mut self.menu_host);
         }
     }
 
@@ -783,9 +983,54 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
     pub fn swap_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
         let next_gen = self.manifests.swap_packs(next_packs, &mut self.cmd_scratch);
+        self.register_pack_triggers();
         self.flush_pending_and_scratch_commands(tick);
         self.crash_ring.push(tick, "hot_reload_swap", "backlot-asi");
         next_gen
+    }
+
+    fn register_pack_triggers(&mut self) {
+        let owner_hash = hash_canonical_str("__backlot_pack_triggers__");
+        self.ui_registry.clear_owner(owner_hash);
+        let snap = self.manifests.current();
+        for (&scene_hash, spec) in &snap.scenes {
+            let Some(trig) = &spec.trigger else {
+                continue;
+            };
+            let full_id = snap
+                .scene_full_ids
+                .get(&scene_hash)
+                .map(String::as_str)
+                .unwrap_or(&spec.id);
+            let label = trig
+                .prompt_label
+                .clone()
+                .unwrap_or_else(|| spec.display_name.clone());
+            match trig.mode {
+                TriggerMode::L2Prompt => {
+                    let _ = self.ui_registry.register_prompt(InteractionPrompt {
+                        id_hash: hash_canonical_str(&format!("trigger:{full_id}")),
+                        plugin_id_hash: owner_hash,
+                        scene_hash,
+                        label,
+                        input_hint: trig.input_hint.clone().unwrap_or_default(),
+                        priority: spec.priority as i32,
+                    });
+                }
+                TriggerMode::Radial => {
+                    let cat = trig.radial_category.as_deref().unwrap_or("scenes");
+                    let _ = self.ui_registry.register_radial_entry(RadialMenuEntry {
+                        id_hash: hash_canonical_str(&format!("radial:{full_id}")),
+                        plugin_id_hash: owner_hash,
+                        category_hash: hash_canonical_str(cat),
+                        action_hash: scene_hash,
+                        label,
+                        priority: spec.priority as i32,
+                    });
+                }
+                TriggerMode::Manual | TriggerMode::Proximity => {}
+            }
+        }
     }
 
     /// Poll a pack directory watcher and hot-swap active packs when manifests change.
@@ -798,6 +1043,43 @@ impl<B: GameBridge> RuntimeHost<B> {
             Ok(loaded) => Some(Ok(self.swap_packs(&loaded.packs, tick))),
             Err(issues) => Some(Err(issues)),
         }
+    }
+
+    /// Fault-tolerant hot-reload polling: quarantines broken packs, re-applies `user_overrides`,
+    /// reloads `.bclip` libraries per pack, and swaps healthy packs.
+    pub fn poll_pack_watcher_quarantined(
+        &mut self,
+        watcher: &mut backlot_stage::PackDirWatcher,
+        tick: TickId,
+    ) -> Option<Result<u64, backlot_stage::PackLoadIssue>> {
+        let qset = match watcher.poll_reload_quarantined()? {
+            Ok(q) => q,
+            Err(e) => return Some(Err(e)),
+        };
+        self.quarantined_packs = qset.quarantined;
+        let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
+            .loaded
+            .packs
+            .iter()
+            .zip(&qset.loaded.manifest_paths)
+            .filter_map(|(p, mpath)| {
+                mpath
+                    .parent()
+                    .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
+            })
+            .collect();
+        let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
+        self.bclip_library.clear();
+        for pack in &filtered {
+            if let Some(clips_dir) = &pack.assets.clips_dir {
+                if let Some(base_dir) = pack_dirs.get(&pack.pack.id) {
+                    let _ = self
+                        .bclip_library
+                        .load_dir_for_pack(&pack.pack.id, base_dir, clips_dir);
+                }
+            }
+        }
+        Some(Ok(self.swap_packs(&filtered, tick)))
     }
 
     /// Deterministically abort all active scenes and flush restoration commands before native save/load.
@@ -818,6 +1100,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.dispatch_scene_end_into(sid, tick, true);
             }
         }
+        self.leases.clear_all(&mut self.cmd_scratch);
         self.flush_pending_and_scratch_commands(tick);
         self.flush_cast_worker();
         self.discard_stale_cast_outputs();
@@ -891,8 +1174,61 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn build_hook_query_state(&self, tick: TickId) -> HookQueryState {
+        let snap = self.manifests.current();
+        let scenes = snap
+            .query_scenes(&backlot_stage::SceneCatalogQuery::default())
+            .into_iter()
+            .map(|e| SceneCatalogItem {
+                full_id: e.full_id,
+                scene_hash: e.scene_hash,
+                pack_id: e.pack_id,
+                display_name: e.display_name,
+                tags: e.tags,
+                role_count: e.role_count,
+                allowed_anchors: e.allowed_anchors,
+            })
+            .collect();
+
+        let vehicles: Vec<VehicleQuerySnapshot> = self
+            .main_snapshot
+            .vehicles
+            .iter()
+            .map(|v| VehicleQuerySnapshot {
+                handle: pack_opaque_handle(v.handle.raw, v.handle.gen),
+                model_hash: v.model_hash,
+                class_hash: v.class_hash,
+                seat_count: v.seat_count,
+                occupant_count: v.occupants.len(),
+                pos_xyz: v.root.position,
+                engine_running: v.engine_running,
+                locked: v.locked,
+            })
+            .collect();
+
         let mut qs = HookQueryState {
             world_tick: tick,
+            game_clock_sec: self.main_snapshot.game_clock_sec,
+            player_handle: if self.main_snapshot.player_handle.is_valid() {
+                pack_opaque_handle(
+                    self.main_snapshot.player_handle.raw,
+                    self.main_snapshot.player_handle.gen,
+                )
+            } else {
+                0
+            },
+            lock_on_target: self
+                .main_snapshot
+                .lock_on_target
+                .map_or(0, |h| pack_opaque_handle(h.raw, h.gen)),
+            wanted_level: self.main_snapshot.wanted_level,
+            police_bolo: PoliceBoloQuery {
+                active: self.main_snapshot.police_bolo.active,
+                described_wearables: self.main_snapshot.police_bolo.described_wearables.bits(),
+                recognition_confidence: self.main_snapshot.police_bolo.recognition_confidence,
+            },
+            vehicles,
+            scenes,
+            plugin_data: self.cached_cast_view.plugin_data().clone(),
             ..HookQueryState::default()
         };
         for actor in &self.main_snapshot.actors {
@@ -903,13 +1239,65 @@ impl<B: GameBridge> RuntimeHost<B> {
                     actor_handle: opaque,
                     health_norm: actor.health_norm,
                     stamina_norm: actor.stamina_norm,
-                    in_scene: 0,
+                    in_scene: u32::from(self.runner.is_actor_in_scene(actor.handle)),
                     flags: actor.flags.bits(),
                     region_hash: self.main_snapshot.venue_tag,
                     pos_xyz: actor.root.position,
                     _pad: 0,
                 },
             );
+            let bolo_match = self
+                .main_snapshot
+                .police_bolo
+                .compute_recognition_match(actor.wearables, actor.outfit_hash);
+            qs.actor_wearables.insert(
+                opaque,
+                ActorWearableSnapshot {
+                    wearables_bits: actor.wearables.bits(),
+                    outfit_hash: actor.outfit_hash,
+                    bolo_match,
+                },
+            );
+            let tags_src = self
+                .layer_runner
+                .tags_for_actor(actor.handle)
+                .cloned()
+                .unwrap_or_else(|| evaluate_actor_distributions(&snap, &self.main_snapshot, actor));
+            qs.entity_tags.insert(
+                opaque,
+                tags_src
+                    .tags
+                    .into_iter()
+                    .map(|t| EntityTagEntry {
+                        tag: t.tag,
+                        pack_id: t.pack_id,
+                        rule_id: t.rule_id,
+                    })
+                    .collect(),
+            );
+            if let Some(tr) = self.layer_runner.trace_for_actor(actor.handle) {
+                qs.layer_traces.insert(
+                    opaque,
+                    tr.candidates
+                        .iter()
+                        .map(|c| LayerTraceSummary {
+                            pack_id: c.pack_id.clone(),
+                            layer_id: c.layer_id.clone(),
+                            slot: format!("{:?}", c.slot),
+                            priority: c.priority,
+                            matched: c.matched,
+                            selected: c.selected,
+                            reason: c.condition_trace.detail.clone(),
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(core) = self.cached_cast_view.core_meters_for_handle(actor.handle) {
+                qs.core_meters.insert(opaque, core);
+            }
+            for (k_hash, val) in self.cached_cast_view.custom_meters_for_handle(actor.handle) {
+                qs.custom_meters.insert((opaque, k_hash), val);
+            }
         }
         qs
     }
@@ -919,6 +1307,15 @@ impl<B: GameBridge> RuntimeHost<B> {
         event: &HookEvent,
         in_tick: bool,
     ) -> Result<HookResult, SdkStatus> {
+        self.dispatch_hook_into_depth(event, in_tick, 0)
+    }
+
+    fn dispatch_hook_into_depth(
+        &mut self,
+        event: &HookEvent,
+        in_tick: bool,
+        depth: u8,
+    ) -> Result<HookResult, SdkStatus> {
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
         let qs = self.build_hook_query_state(event.tick);
@@ -926,9 +1323,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.active_scene_ids_scratch.clone(),
             qs,
         );
+        record_veh_breadcrumb(event.tick, "hook_dispatch", "backlot-sdk");
         let res = self.hooks.dispatch(event, &mut hctx);
         let actions = hctx.drain_actions();
-        self.apply_deferred_actions_into(actions, event.tick, in_tick);
+        self.apply_deferred_actions_into_depth(actions, event.tick, in_tick, depth);
         self.drain_plugin_ui();
         res
     }
@@ -953,12 +1351,40 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.drain_plugin_ui();
     }
 
+    fn resolve_actor_seed_from_opaque(&self, opaque: u64) -> Option<u64> {
+        let (raw, gen) = unpack_opaque_handle(opaque);
+        let handle = EntityHandle::new(raw, gen);
+        self.main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == handle)
+            .map(|a| a.actor_seed)
+            .or_else(|| self.cached_cast_view.actor_seed_for_handle(handle))
+    }
+
+    fn refresh_cached_cast_view(&mut self) {
+        if let Ok(rv) = self.worker_shared.read_view.lock() {
+            self.cached_cast_view = Arc::clone(&rv);
+        }
+    }
+
     fn apply_deferred_actions_into(
         &mut self,
         actions: Vec<DeferredPluginAction>,
         tick: TickId,
         in_tick: bool,
     ) {
+        self.apply_deferred_actions_into_depth(actions, tick, in_tick, 0);
+    }
+
+    fn apply_deferred_actions_into_depth(
+        &mut self,
+        actions: Vec<DeferredPluginAction>,
+        tick: TickId,
+        in_tick: bool,
+        depth: u8,
+    ) {
+        let mut custom_events = Vec::new();
         for action in actions {
             match action {
                 DeferredPluginAction::AbortScene { scene_id } => {
@@ -986,13 +1412,16 @@ impl<B: GameBridge> RuntimeHost<B> {
                     } else {
                         &mut self.pending_init_cmds
                     };
-                    let _ = self.runner.start_scene(
+                    if let Some(sid) = self.runner.start_scene(
                         &mut self.manifests,
                         scene_hash,
                         bindings,
                         None,
                         out_cmds,
-                    );
+                    ) {
+                        let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, 0, scene_hash);
+                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1);
+                    }
                 }
                 DeferredPluginAction::TriggerSceneMulti {
                     scene_hash,
@@ -1034,15 +1463,361 @@ impl<B: GameBridge> RuntimeHost<B> {
                     } else {
                         &mut self.pending_init_cmds
                     };
-                    let _ = self.runner.start_scene(
+                    if let Some(sid) = self.runner.start_scene(
                         &mut self.manifests,
                         scene_hash,
                         bindings,
                         anchor_id,
                         out_cmds,
+                    ) {
+                        let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, 0, scene_hash);
+                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1);
+                    }
+                }
+                DeferredPluginAction::SetSceneIntensity {
+                    scene_id,
+                    intensity,
+                } => {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    let _ = self.runner.set_scene_intensity(scene_id, intensity, out_cmds);
+                }
+                DeferredPluginAction::SubmitSceneInput {
+                    scene_id,
+                    role,
+                    action,
+                } => {
+                    let _ = self.runner.submit_input(scene_id, role, action);
+                }
+                DeferredPluginAction::JumpToSceneNode { scene_id, node_id } => {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    let _ = self.runner.jump_to_node(
+                        scene_id,
+                        &node_id,
+                        &self.main_snapshot,
+                        self.cached_cast_view.as_ref(),
+                        Some(&self.nudges),
+                        Some(&self.bclip_library),
+                        out_cmds,
                     );
                 }
+                DeferredPluginAction::SetCustomMeter {
+                    actor_handle,
+                    key,
+                    value,
+                    decay_per_sec,
+                    min,
+                    max,
+                } => {
+                    if let Some(seed) = self.resolve_actor_seed_from_opaque(actor_handle) {
+                        let _ = self.set_cast_custom_meter(
+                            seed,
+                            key,
+                            CustomMeterState {
+                                value,
+                                decay_per_sec,
+                                min,
+                                max,
+                            },
+                        );
+                        self.refresh_cached_cast_view();
+                    }
+                }
+                DeferredPluginAction::AddStatusTag {
+                    actor_handle,
+                    tag,
+                    duration_sec,
+                } => {
+                    if let Some(seed) = self.resolve_actor_seed_from_opaque(actor_handle) {
+                        let expires_at = duration_sec.map(|d| self.main_snapshot.sim_time_sec + d);
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        {
+                            let mut ctrl = match self.worker_shared.control.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            ctrl.pending_requests.push_back(WorkerRequest::AddStatusTag {
+                                actor_seed: seed,
+                                tag,
+                                expires_at_sim_sec: expires_at,
+                                reply: tx,
+                            });
+                            self.worker_shared.wake.notify_all();
+                        }
+                        let _ = rx.recv();
+                        self.refresh_cached_cast_view();
+                    }
+                }
+                DeferredPluginAction::RemoveStatusTag { actor_handle, tag } => {
+                    if let Some(seed) = self.resolve_actor_seed_from_opaque(actor_handle) {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        {
+                            let mut ctrl = match self.worker_shared.control.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            ctrl.pending_requests
+                                .push_back(WorkerRequest::RemoveStatusTag {
+                                    actor_seed: seed,
+                                    tag,
+                                    reply: tx,
+                                });
+                            self.worker_shared.wake.notify_all();
+                        }
+                        let _ = rx.recv();
+                        self.refresh_cached_cast_view();
+                    }
+                }
+                DeferredPluginAction::SetPluginData {
+                    plugin_id,
+                    key,
+                    value,
+                } => {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    {
+                        let mut ctrl = match self.worker_shared.control.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        ctrl.pending_requests
+                            .push_back(WorkerRequest::SetPluginData {
+                                plugin_id,
+                                key,
+                                value,
+                                reply: tx,
+                            });
+                        self.worker_shared.wake.notify_all();
+                    }
+                    let _ = rx.recv();
+                    self.refresh_cached_cast_view();
+                }
+                DeferredPluginAction::EmitCustomEvent {
+                    sender_hash,
+                    topic_hash,
+                    actor_handle,
+                    payload_hash: _,
+                } => {
+                    if depth < 4 {
+                        custom_events.push(HookEvent::new(
+                            HookKind::OnCustomEvent,
+                            tick,
+                            sender_hash,
+                            actor_handle,
+                            topic_hash,
+                        ));
+                    }
+                }
+                DeferredPluginAction::SetWearableProp {
+                    actor_handle,
+                    wearable_bits,
+                    equipped,
+                    prop_hash,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor = EntityHandle::new(raw, gen);
+                    let wearable = WearableFlags::from_bits_truncate(wearable_bits);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::SetWearableProp {
+                        actor,
+                        wearable,
+                        equipped,
+                        prop_hash,
+                    });
+                }
+                DeferredPluginAction::AcquireLease {
+                    actor_handle,
+                    owner_hash,
+                    scope,
+                    priority,
+                    ttl_sec,
+                    emergency_mask,
+                } => {
+                    if let Some(parsed_scope) = LeaseScope::from_u8(scope) {
+                        let (raw, gen) = unpack_opaque_handle(actor_handle);
+                        let entity = EntityHandle::new(raw, gen);
+                        let out_cmds = if in_tick {
+                            &mut self.cmd_scratch
+                        } else {
+                            &mut self.pending_init_cmds
+                        };
+                        let _ = self.leases.acquire(
+                            entity,
+                            owner_hash,
+                            parsed_scope,
+                            priority,
+                            ttl_sec,
+                            EmergencyReleaseMask::from_bits_truncate(emergency_mask),
+                            out_cmds,
+                        );
+                    }
+                }
+                DeferredPluginAction::ReleaseOwnerLeases { owner_hash } => {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    let _ = self.leases.release_owner(owner_hash, out_cmds);
+                }
+                DeferredPluginAction::ProposeConsequence {
+                    plugin_id_hash,
+                    target_actor,
+                    category_hash,
+                    consequence_hash,
+                    priority,
+                    weight,
+                    handoff_scene_hash,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(target_actor);
+                    let target = EntityHandle::new(raw, gen);
+                    let _ = self.consequences.submit(ConsequenceProposal {
+                        plugin_id_hash,
+                        target_actor: target,
+                        category_hash,
+                        consequence_hash,
+                        priority,
+                        weight,
+                        handoff_scene_hash,
+                    });
+                }
+                DeferredPluginAction::SetLethalInterception {
+                    actor_handle,
+                    enabled,
+                    floor_health_norm,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor = EntityHandle::new(raw, gen);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::SetLethalInterception {
+                        actor,
+                        enabled,
+                        floor_health_norm,
+                    });
+                }
+                DeferredPluginAction::SetBidirectionalPacify {
+                    actor_a,
+                    actor_b,
+                    pacified,
+                    clear_combat,
+                } => {
+                    let (ra, ga) = unpack_opaque_handle(actor_a);
+                    let (rb, gb) = unpack_opaque_handle(actor_b);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::SetBidirectionalPacify {
+                        a: EntityHandle::new(ra, ga),
+                        b: EntityHandle::new(rb, gb),
+                        pacified,
+                        clear_combat,
+                    });
+                }
+                DeferredPluginAction::PromoteActorVip {
+                    actor_handle,
+                    alias,
+                } => {
+                    if let Some(seed) = self.resolve_actor_seed_from_opaque(actor_handle) {
+                        let (raw, gen) = unpack_opaque_handle(actor_handle);
+                        let handle = EntityHandle::new(raw, gen);
+                        let sig = self
+                            .main_snapshot
+                            .actors
+                            .iter()
+                            .find(|a| a.handle == handle)
+                            .map(|a| ActorSignature {
+                                archetype_hash: a.archetype_hash,
+                                skeleton_hash: 0,
+                                outfit_hash: a.outfit_hash,
+                                wearables_bits: a.wearables.bits(),
+                                alias,
+                            });
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        {
+                            let mut ctrl = match self.worker_shared.control.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            ctrl.pending_requests
+                                .push_back(WorkerRequest::PromoteActorVip {
+                                    actor_seed: seed,
+                                    tier: ActorTier::Vip,
+                                    signature: sig,
+                                    reply: tx,
+                                });
+                            self.worker_shared.wake.notify_all();
+                        }
+                        let _ = rx.recv();
+                        self.refresh_cached_cast_view();
+                    }
+                }
+                DeferredPluginAction::SetGameTimer {
+                    actor_handle,
+                    key,
+                    delay_game_sec,
+                    repeat_sec,
+                } => {
+                    if let Some(seed) = self.resolve_actor_seed_from_opaque(actor_handle) {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        {
+                            let mut ctrl = match self.worker_shared.control.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            ctrl.pending_requests.push_back(WorkerRequest::SetGameTimer {
+                                actor_seed: seed,
+                                key,
+                                delay_game_sec,
+                                repeat_sec,
+                                reply: tx,
+                            });
+                            self.worker_shared.wake.notify_all();
+                        }
+                        let _ = rx.recv();
+                        self.refresh_cached_cast_view();
+                    }
+                }
+                DeferredPluginAction::RegisterHotkey {
+                    owner_id,
+                    owner_name,
+                    action_id_hash,
+                    label,
+                    vk_code,
+                    modifiers,
+                    allow_conflict,
+                } => {
+                    let chord =
+                        KeyChord::new(vk_code, KeyModifiers::from_bits_truncate(modifiers).bits());
+                    let _ = self.hotkeys.register(HotkeyRegistration {
+                        action_id_hash,
+                        owner_id,
+                        owner_name,
+                        label,
+                        default_chord: chord,
+                        active_chord: chord,
+                        allow_conflict,
+                    });
+                }
             }
+        }
+        for ev in custom_events {
+            let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1);
         }
     }
 
@@ -1056,6 +1831,44 @@ impl<B: GameBridge> RuntimeHost<B> {
 
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
             self.crash_ring.push(tick, "tick_start", "backlot-asi");
+            record_veh_breadcrumb(tick, "tick_start", "backlot-asi");
+
+            // Intercept lethal damage for actors flagged LETHAL_PENDING and resolve defeat consequences.
+            let lethal_actors: Vec<(EntityHandle, u64)> = self
+                .main_snapshot
+                .actors
+                .iter()
+                .filter(|a| a.flags.contains(ActorStateFlags::LETHAL_PENDING))
+                .map(|a| (a.handle, a.actor_seed))
+                .collect();
+            for (handle, actor_seed) in lethal_actors {
+                let opaque = pack_opaque_handle(handle.raw, handle.gen);
+                let pre_ev = HookEvent::new(HookKind::OnPreDeath, tick, 0, opaque, 0);
+                if self.dispatch_hook_into(&pre_ev, true) != Ok(HookResult::Handled) {
+                    let defeat_cat = hash_canonical_str("defeat");
+                    let resolve_ev = HookEvent::new(
+                        HookKind::OnConsequenceResolve,
+                        tick,
+                        0,
+                        opaque,
+                        defeat_cat,
+                    );
+                    let _ = self.dispatch_hook_into(&resolve_ev, true);
+                    if let Some(res) =
+                        self.consequences
+                            .resolve_for(handle, defeat_cat, tick ^ actor_seed)
+                    {
+                        let handoff_ev = HookEvent::new(
+                            HookKind::OnHandoff,
+                            tick,
+                            res.winner.handoff_scene_hash,
+                            opaque,
+                            res.winner.consequence_hash,
+                        );
+                        let _ = self.dispatch_hook_into(&handoff_ev, true);
+                    }
+                }
+            }
 
             // Drain any commands emitted asynchronously by the off-thread 1Hz cast worker.
             self.cast_cmd_consumer
@@ -1070,22 +1883,74 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.proposals_scratch.extend(props.drain(..));
             }
             for idx in 0..self.proposals_scratch.len() {
-                if let SimProposal::EmergencyAbortActor { actor, .. } = &self.proposals_scratch[idx] {
-                    let actor = *actor;
-                    self.runner
-                        .scene_ids_for_actor(actor, &mut self.abort_scenes_scratch);
-                    for i in 0..self.abort_scenes_scratch.len() {
-                        let sid = self.abort_scenes_scratch[i];
-                        if self.runner.abort_scene(
-                            &mut self.manifests,
-                            sid,
-                            &mut self.cmd_scratch,
-                        ) {
-                            self.crash_ring
-                                .push(tick, "cast_emergency_abort", "backlot-cast");
-                            self.dispatch_scene_end_into(sid, tick, true);
+                match self.proposals_scratch[idx].clone() {
+                    SimProposal::EmergencyAbortActor { actor, .. } => {
+                        let is_dead = self
+                            .main_snapshot
+                            .actors
+                            .iter()
+                            .find(|a| a.handle == actor)
+                            .is_some_and(|a| a.flags.contains(ActorStateFlags::DEAD));
+                        self.runner
+                            .scene_ids_for_actor(actor, &mut self.abort_scenes_scratch);
+                        for i in 0..self.abort_scenes_scratch.len() {
+                            let sid = self.abort_scenes_scratch[i];
+                            if !is_dead && self.runner.scene_allows_combat_or_downed(sid) {
+                                continue;
+                            }
+                            if self.runner.abort_scene(
+                                &mut self.manifests,
+                                sid,
+                                &mut self.cmd_scratch,
+                            ) {
+                                self.crash_ring
+                                    .push(tick, "cast_emergency_abort", "backlot-cast");
+                                self.dispatch_scene_end_into(sid, tick, true);
+                            }
                         }
                     }
+                    SimProposal::WitnessReported {
+                        witness,
+                        subject,
+                        tag,
+                    } => {
+                        let ev = HookEvent::new(
+                            HookKind::OnWitnessAlert,
+                            tick,
+                            pack_opaque_handle(witness.raw, witness.gen),
+                            pack_opaque_handle(subject.raw, subject.gen),
+                            tag,
+                        );
+                        let _ = self.dispatch_hook_into(&ev, true);
+                    }
+                    SimProposal::GameTimerFired {
+                        actor_seed,
+                        timer_key,
+                    } => {
+                        let actor_opaque = self
+                            .main_snapshot
+                            .actors
+                            .iter()
+                            .find(|a| a.actor_seed == actor_seed)
+                            .map_or(actor_seed, |a| pack_opaque_handle(a.handle.raw, a.handle.gen));
+                        let ev = HookEvent::new(
+                            HookKind::OnGameTimer,
+                            tick,
+                            0,
+                            actor_opaque,
+                            hash_canonical_str(&timer_key),
+                        );
+                        let _ = self.dispatch_hook_into(&ev, true);
+                    }
+                }
+            }
+
+            #[cfg(feature = "menu")]
+            {
+                let menu_actions = self.menu_host.drain_actions();
+                for act in menu_actions {
+                    let ev = HookEvent::new(HookKind::OnMenuAction, tick, 0, 0, act.item_id_hash);
+                    let _ = self.dispatch_hook_into(&ev, true);
                 }
             }
 
@@ -1129,6 +1994,29 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.cached_cast_view.as_ref(),
                 Some(&self.nudges),
                 Some(&self.bclip_library),
+                &mut self.cmd_scratch,
+            );
+            {
+                let cur_snap = self.manifests.current();
+                self.layer_runner.tick(
+                    &self.main_snapshot,
+                    &cur_snap,
+                    self.cached_cast_view.as_ref(),
+                    &self.runner,
+                    Some(&self.bclip_library),
+                    &mut self.cmd_scratch,
+                );
+            }
+            let active_scene_actors: Vec<EntityHandle> = self
+                .main_snapshot
+                .actors
+                .iter()
+                .filter(|a| self.runner.is_actor_in_scene(a.handle))
+                .map(|a| a.handle)
+                .collect();
+            let _ = self.leases.tick(
+                &self.main_snapshot,
+                &active_scene_actors,
                 &mut self.cmd_scratch,
             );
             self.runner
@@ -2444,5 +3332,763 @@ bclip_path = "clips/n1_initiator.bclip"
         assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
         assert_eq!(host.bridge.active_prop_count(), 0);
         assert_eq!(host.bridge.active_camera_count(), 0);
+    }
+
+    #[test]
+    fn stage10a_framework_and_addon_lua_mods_run_end_to_end() {
+        use backlot_stage::{Bclip, BclipFlags, BclipHeader, BclipTrack};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_stage10a_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = BacklotPaths::resolve(&tmp, Some(tmp.clone()));
+        paths.ensure_dirs().unwrap();
+
+        let pack_dir = paths.packs_dir.join("defeat_pack");
+        let clips_dir = pack_dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "community.defeat-pack"
+name = "Community Defeat Pack"
+version = "1.0.0"
+
+[assets]
+clips_dir = "clips"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "downed_capture"
+display_name = "Downed Capture"
+entry_node = "hold"
+tags = ["defeat", "grapple"]
+allow_combat_or_downed = true
+allowed_anchors = ["open_ground"]
+
+[scenes.trigger]
+mode = "l2_prompt"
+prompt_label = "Capture Target"
+input_hint = "E"
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "full"
+  bclip_path = "clips/entry.bclip"
+  [[scenes.nodes.clips]]
+  role = "target"
+  bone_mask = "full"
+  bclip_path = "clips/entry.bclip"
+
+[[scenes.nodes]]
+id = "branch_alt"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "full"
+  bclip_path = "clips/entry.bclip"
+
+[[scenes.nodes]]
+id = "jumped_end"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "full"
+  bclip_path = "clips/entry.bclip"
+
+[[scenes.edges]]
+from = "hold"
+to = "branch_alt"
+trigger = "on_input"
+input_action = "next_stage"
+"#,
+        )
+        .unwrap();
+
+        let bclip = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 1000,
+                clip_id_hash: 0xABCD,
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 57005,
+                translations: Some(vec![[0.0; 3], [0.1, 0.0, 0.0]]),
+                rotations: Some(vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        std::fs::write(clips_dir.join("entry.bclip"), bclip.to_bytes()).unwrap();
+
+        // Framework Lua plugin (like OStim/SexLab/Acheron) + Addon Lua plugin listening to custom events.
+        let fw_dir = paths.plugins_dir.join("01_framework");
+        let addon_dir = paths.plugins_dir.join("02_addon");
+        std::fs::create_dir_all(&fw_dir).unwrap();
+        std::fs::create_dir_all(&addon_dir).unwrap();
+        std::fs::write(
+            fw_dir.join("plugin.toml"),
+            r#"
+id = "community.framework"
+name = "Framework"
+version = "0.4.0"
+entry = "plugin.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fw_dir.join("plugin.lua"),
+            r#"
+local triggered = false
+local active_sid = 0
+
+function on_tick_1hz(ev)
+    if triggered then
+        return "pass_through"
+    end
+    local player = host.get_player()
+    if not player then return "pass_through" end
+    local p_snap = host.query_actor(player)
+    local nearby = host.find_nearby_actors(p_snap.pos.x, p_snap.pos.y, p_snap.pos.z, 10.0)
+    local scenes = host.query_scenes({ tags = { "defeat" }, min_roles = 2 })
+    if #nearby >= 2 and #scenes >= 1 then
+        local target = nearby[2].actor_handle
+        host.set_custom_meter(target, "arousal", 0.77, 0.0, 0.0, 1.0)
+        host.add_status_tag(target, "defeated", 60.0)
+        host.set_save_data("framework_state", "active_ok")
+        host.queue_trigger_scene(scenes[1].id, { player, target }, "open_ground")
+        host.emit_event("fw:scene_requested", target, scenes[1].id)
+        triggered = true
+    end
+    return "pass_through"
+end
+
+function on_scene_start(ev)
+    active_sid = ev.scene_handle
+    local player = host.get_player()
+    if player then
+        local ps = host.query_actor(player)
+        if ps and ps.in_scene then
+            host.set_save_data("in_scene_verified", "yes")
+        end
+    end
+    host.set_scene_intensity(active_sid, 0.9)
+    host.submit_scene_input(active_sid, "initiator", "next_stage")
+    return "pass_through"
+end
+
+function on_menu_action(ev)
+    if active_sid ~= 0 then
+        host.jump_to_node(active_sid, "jumped_end")
+    end
+    return "pass_through"
+end
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            addon_dir.join("plugin.toml"),
+            r#"
+id = "community.addon"
+name = "Addon"
+version = "0.1.0"
+entry = "plugin.lua"
+kind = "lua"
+dependencies = ["community.framework"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            addon_dir.join("plugin.lua"),
+            r#"
+function on_custom_event(ev)
+    local target = ev.actor_handle
+    local meter = host.get_custom_meter(target, "arousal")
+    if meter and meter > 0.7 then
+        host.set_save_data("addon_saw_meter", "yes")
+    end
+    return "pass_through"
+end
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let _player = bridge.spawn_actor(
+            1,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let npc = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, 0.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        // Set NPC DOWNED to verify defeat scenes stay alive.
+        bridge.set_actor_flags(npc, ActorStateFlags::DOWNED);
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_from_paths(&paths, 0).unwrap();
+
+        // Stage 9 auto-registered the pack's [scenes.trigger] into UiRegistry.
+        assert_eq!(host.ui_registry.prompts().len(), 1);
+        assert_eq!(host.ui_registry.prompts()[0].label, "Capture Target");
+
+        // Tick 1 triggers 1Hz -> framework queries scenes + nearby actors, sets meter/tag/save_data,
+        // triggers defeat scene (firing OnSceneStart), and emits custom event to addon.
+        for t in 1..=3 {
+            assert!(host.guarded_tick(t));
+        }
+
+        // Verify scene is active on DOWNED NPC and branched via input_action = "next_stage".
+        assert_eq!(host.runner.active_count(), 1);
+        let mut sids = Vec::new();
+        host.runner.active_scene_ids(&mut sids);
+        let sid = sids[0];
+        assert_eq!(host.runner.current_node_id(sid), Some("branch_alt"));
+
+        // Verify addon observed custom event & custom meter, and framework observed in_scene == 1.
+        assert_eq!(
+            host.cached_cast_view
+                .plugin_data()
+                .get("community.framework")
+                .and_then(|m| m.get("in_scene_verified"))
+                .map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            host.cached_cast_view
+                .plugin_data()
+                .get("community.addon")
+                .and_then(|m| m.get("addon_saw_meter"))
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Trigger MenuHost action -> OnMenuAction -> host.jump_to_node("jumped_end").
+        #[cfg(feature = "menu")]
+        {
+            host.menu_host
+                .register_tab(backlot_menu::MenuTab {
+                    id_hash: hash_canonical_str("fw.tab"),
+                    owner_id: 1,
+                    title: "FW".into(),
+                    priority: 1,
+                })
+                .unwrap();
+            host.menu_host
+                .register_item(backlot_menu::MenuItem {
+                    id_hash: hash_canonical_str("fw.jump"),
+                    tab_id_hash: hash_canonical_str("fw.tab"),
+                    owner_id: 1,
+                    label: "Jump".into(),
+                    value: backlot_menu::MenuValue::Action,
+                    priority: 1,
+                })
+                .unwrap();
+            host.menu_host
+                .activate_item(hash_canonical_str("fw.jump"))
+                .unwrap();
+            assert!(host.guarded_tick(4));
+            assert_eq!(host.runner.current_node_id(sid), Some("jumped_end"));
+        }
+
+        // Save sidecar -> recover_after_load -> verify plugin_data persists across reload.
+        let sidecar_path = paths.saves_dir.join("e2e_slot.simstate");
+        host.save_cast_sidecar(&sidecar_path, 77).unwrap();
+        host.recover_after_load(10, &sidecar_path, None).unwrap();
+        assert_eq!(
+            host.cached_cast_view
+                .plugin_data()
+                .get("community.framework")
+                .and_then(|m| m.get("framework_state"))
+                .map(String::as_str),
+            Some("active_ok")
+        );
+        assert_eq!(
+            host.cached_cast_view
+                .plugin_data()
+                .get("community.addon")
+                .and_then(|m| m.get("addon_saw_meter"))
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage10b1_rage9_bolo_disguise_distributions_and_conditional_layers_e2e() {
+        use backlot_stage::{Bclip, BclipFlags, BclipHeader, BclipTrack};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_stage10b1_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = BacklotPaths::resolve(&tmp, Some(tmp.clone()));
+        paths.ensure_dirs().unwrap();
+
+        let pack_dir = paths.packs_dir.join("bolo_reactive");
+        let clips_dir = pack_dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "community.bolo-reactive"
+name = "BOLO Reactive"
+version = "1.0.0"
+
+[assets]
+clips_dir = "clips"
+
+[bone_masks.upper]
+mode = "additive"
+bones = ["SKEL_Spine3"]
+
+[[distributions]]
+id = "tag_suspect_hat"
+target_kind = "actor"
+match_wearables = ["hat"]
+chance = 1.0
+add_tags = ["suspect:hatted"]
+
+[[anim_layers]]
+id = "nervous_bolo_idle"
+slot = "idle_upper"
+priority = 90
+bone_mask = "upper"
+bclip_path = "clips/nervous.bclip"
+[anim_layers.condition]
+op = "and"
+children = [
+  { op = "bolo_match_gte", value = 0.65 },
+  { op = "wearable_present", wearable = "hat" }
+]
+"#,
+        )
+        .unwrap();
+
+        let bclip = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::ADDITIVE,
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 1000,
+                clip_id_hash: 0x77,
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 24818,
+                translations: Some(vec![[0.0; 3], [0.02, 0.0, 0.0]]),
+                rotations: Some(vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        std::fs::write(clips_dir.join("nervous.bclip"), bclip.to_bytes()).unwrap();
+
+        let plugin_dir = paths.plugins_dir.join("disguise_mod");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            r#"
+id = "community.disguise"
+name = "Disguise"
+version = "0.1.0"
+entry = "plugin.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.lua"),
+            r#"
+local step = 0
+function on_tick_1hz(ev)
+    local player = host.get_player()
+    if not player then return "pass_through" end
+    step = step + 1
+    if step == 1 then
+        if host.has_entity_tag(player, "bolo:recognized") and host.has_entity_tag(player, "suspect:hatted") then
+            host.set_save_data("saw_recognized", "yes")
+            host.set_wearable(player, "hat", false)
+            host.set_wearable(player, "glasses", false)
+        end
+    elseif step >= 2 then
+        local bolo = host.get_police_bolo(player)
+        local traces = host.trace_anim_layers(player)
+        if host.has_entity_tag(player, "bolo:disguise_reduced") and bolo.match_score < 0.65 then
+            host.set_save_data("saw_disguise_reduced", "yes")
+        end
+        if #traces == 1 and not traces[1].matched then
+            host.set_save_data("saw_layer_disabled", "yes")
+        end
+    end
+    return "pass_through"
+end
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        bridge.set_actor_wearables(player, WearableFlags::HAT | WearableFlags::GLASSES);
+        bridge.record_police_sighting(player);
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_from_paths(&paths, 0).unwrap();
+
+        // Tick 1 (1Hz fires): player recognized, layer active, Lua removes hat + glasses.
+        assert!(host.guarded_tick(1));
+        assert_eq!(host.layer_runner.active_layer_count(), 1);
+
+        // Advance >= 1 sim second so 1Hz fires again with updated wearables & BOLO score.
+        for t in 2..=65 {
+            assert!(host.guarded_tick(t));
+        }
+
+        assert_eq!(host.layer_runner.active_layer_count(), 0);
+        let pdata = host.cached_cast_view.plugin_data().get("community.disguise").unwrap();
+        assert_eq!(pdata.get("saw_recognized").map(String::as_str), Some("yes"));
+        assert_eq!(pdata.get("saw_disguise_reduced").map(String::as_str), Some("yes"));
+        assert_eq!(pdata.get("saw_layer_disabled").map(String::as_str), Some("yes"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage10b2a_acheron_defeat_handoff_leases_vip_and_game_clock_e2e() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_stage10b2a_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = BacklotPaths::resolve(&tmp, Some(tmp.join("data")));
+        std::fs::create_dir_all(&paths.packs_dir).unwrap();
+        std::fs::create_dir_all(&paths.plugins_dir).unwrap();
+
+        // Plugin 1: Defeat coordinator (enables lethal interception, leases actor, promotes VIP,
+        // schedules game-clock timer, handles on_handoff & pacifies combatants, handles on_game_timer).
+        let coord_dir = paths.plugins_dir.join("defeat_coordinator");
+        std::fs::create_dir_all(&coord_dir).unwrap();
+        std::fs::write(
+            coord_dir.join("plugin.toml"),
+            r#"id = "community.defeat_coordinator"
+name = "Defeat Coordinator"
+version = "0.1.0"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            coord_dir.join("main.lua"),
+            r#"local initialized = false
+function on_tick_1hz(ev)
+  if not initialized then
+    initialized = true
+    local p = host.get_player()
+    local vehicles = host.get_vehicles()
+    local clk = host.get_game_clock()
+    if #vehicles == 1 and clk >= 1000 then
+      host.set_save_data("saw_vehicle_and_clock", "yes")
+    end
+    host.set_lethal_interception(p, true, 0.08)
+    host.acquire_lease(p, "gaze_and_speech", 10, 5.0)
+    for _, a in ipairs(host.find_nearby_actors(0, 0, 0, 100.0)) do
+      if a.actor_handle ~= p then
+        host.promote_actor_vip(a.actor_handle, "Rival")
+        host.set_game_timer(a.actor_handle, "payback", 1800.0)
+      end
+    end
+  end
+end
+
+function on_handoff(ev)
+  if ev.scene_handle == host.intern("community.defeat:mugged_scene") and ev.param_hash == host.intern("mugged_and_left") then
+    host.set_save_data("handoff_consequence", "mugged_and_left")
+  end
+  local p = host.get_player()
+  for _, a in ipairs(host.find_nearby_actors(0, 0, 0, 100.0)) do
+    if a.actor_handle ~= p then
+      host.set_pacified(p, a.actor_handle, true, true)
+    end
+  end
+  return "handled"
+end
+
+function on_game_timer(ev)
+  if ev.param_hash == host.intern("payback") then
+    host.set_save_data("game_timer_fired", "yes")
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        // Plugin 2: Consequence provider (proposes defeat consequence during on_consequence_resolve).
+        let prov_dir = paths.plugins_dir.join("defeat_provider");
+        std::fs::create_dir_all(&prov_dir).unwrap();
+        std::fs::write(
+            prov_dir.join("plugin.toml"),
+            r#"id = "community.defeat_provider"
+name = "Defeat Provider"
+version = "0.1.0"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            prov_dir.join("main.lua"),
+            r#"function on_consequence_resolve(ev)
+  host.propose_consequence(ev.actor_handle, "defeat", "mugged_and_left", 50, 1.0, "community.defeat:mugged_scene")
+end
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let rival = bridge.spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        bridge.set_actor_flags(rival, ActorStateFlags::IN_COMBAT);
+        let car = bridge.spawn_vehicle(0x1234, hash_canonical_str("coupe"), TransformPod::IDENTITY, 2);
+        bridge.set_actor_vehicle_seat(player, Some((car, -1)));
+        bridge.set_game_clock_sec(1200.0);
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_from_paths(&paths, 0).unwrap();
+
+        // Tick 1: on_tick_1hz runs, sets lethal interception, acquires lease, promotes VIP & sets game timer.
+        assert!(host.guarded_tick(1));
+        host.flush_cast_worker();
+        assert_eq!(host.leases.leases_for(player).len(), 1);
+
+        // Apply lethal damage on tick 2 -> MockBridge clamps & flags LETHAL_PENDING.
+        assert!(host.bridge.apply_damage(player, 2.0));
+        // Tick 3: guarded_tick sees LETHAL_PENDING -> OnPreDeath -> OnConsequenceResolve -> OnHandoff -> set_pacified.
+        assert!(host.guarded_tick(3));
+        // Tick 4 executes set_pacified command queued by on_handoff on tick 3.
+        assert!(host.guarded_tick(4));
+        assert!(host.bridge.is_pacified(player, rival));
+
+        // Advance game clock by 2000s and advance sim_time >= 1s (tick 70) so 1Hz cast worker fires GameTimerFired.
+        host.bridge.advance_game_clock_sec(2000.0);
+        for t in 5..=70 {
+            assert!(host.guarded_tick(t));
+        }
+        host.flush_cast_worker();
+        // Tick 71 drains SimProposal::GameTimerFired and dispatches on_game_timer.
+        assert!(host.guarded_tick(71));
+        host.flush_cast_worker();
+        assert!(host.guarded_tick(72));
+
+        let pdata = host
+            .cached_cast_view
+            .plugin_data()
+            .get("community.defeat_coordinator")
+            .unwrap();
+        assert_eq!(pdata.get("saw_vehicle_and_clock").map(String::as_str), Some("yes"));
+        assert_eq!(
+            pdata.get("handoff_consequence").map(String::as_str),
+            Some("mugged_and_left")
+        );
+        assert_eq!(pdata.get("game_timer_fired").map(String::as_str), Some("yes"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage10b2b_addresslib_crossmap_veh_ring_profiler_hotkeys_and_menu_toml_e2e() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_stage10b2b_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = BacklotPaths::resolve(&tmp, Some(tmp.join("data")));
+        std::fs::create_dir_all(&paths.packs_dir).unwrap();
+        std::fs::create_dir_all(&paths.plugins_dir).unwrap();
+        std::fs::create_dir_all(&paths.user_dir).unwrap();
+
+        let mod_a = paths.plugins_dir.join("mod_a");
+        std::fs::create_dir_all(&mod_a).unwrap();
+        std::fs::write(
+            mod_a.join("plugin.toml"),
+            r#"id = "community.mod_a"
+name = "Mod A"
+version = "1.0.0"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_a.join("menu.toml"),
+            r#"[tab]
+id = "mod_a.tab"
+title = "Mod A"
+priority = 10
+
+[[items]]
+id = "mod_a.enabled"
+label = "Enabled"
+kind = "toggle"
+default_bool = true
+
+[[hotkeys]]
+id = "mod_a.open"
+label = "Open Mod A"
+vk = 0x74
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_a.join("main.lua"),
+            r#"function on_hotkey(ev)
+  if ev.param_hash == host.intern("mod_a.open") then
+    host.set_save_data("hotkey_pressed", "yes")
+    return "handled"
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        // Second plugin registering the same F5 (0x74) hotkey -> conflict detected.
+        let mod_b = paths.plugins_dir.join("mod_b");
+        std::fs::create_dir_all(&mod_b).unwrap();
+        std::fs::write(
+            mod_b.join("plugin.toml"),
+            r#"id = "community.mod_b"
+name = "Mod B"
+version = "1.0.0"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_b.join("main.lua"),
+            r#"local ran = false
+function on_tick_1hz(ev)
+  if not ran then
+    ran = true
+    host.register_hotkey("mod_b.open", "Open Mod B", 0x74)
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut host = RuntimeHost::new(bridge, &[]);
+
+        // Wire an AddressLib + NativeCrossmap (using RDR2 testbed profile to verify game-agnostic wiring).
+        host.target_profile = GameTargetProfile::rdr2_testbed();
+        let mut addr_lib = AddressLib::new(backlot_native::AddressLibHeader {
+            game_id: "rdr2_testbed".into(),
+            build_version: "1491.50".into(),
+            pe_timestamp: 0x1234_5678,
+            module_name: "RDR2.exe".into(),
+        });
+        addr_lib.insert(42, 0x10_2000, Some("ped_pool".into()));
+        let mut cm = NativeCrossmap::new("rdr2_testbed", "1491.50");
+        cm.insert(0xAAAA_BBBB, 0xCCCC_DDDD);
+        host.set_address_lib_and_crossmap(0x7FF6_0000_0000, Some(&addr_lib), Some(&cm));
+        assert_eq!(host.address_table.resolve_va(42), Some(0x7FF6_0010_2000));
+        assert_eq!(host.address_table.resolve_native(0xAAAA_BBBB), Some(0xCCCC_DDDD));
+
+        host.load_from_paths(&paths, 0).unwrap();
+        assert_eq!(host.menu_host.tab_count(), 1);
+        assert_eq!(host.menu_host.item_count(), 1);
+
+        // Save & reload menu settings roundtrip.
+        let toggle_id = hash_canonical_str("mod_a.enabled");
+        host.menu_host.set_toggle(toggle_id, false).unwrap();
+        let settings_path = paths.user_dir.join("menu_settings.json");
+        host.save_menu_settings(&settings_path).unwrap();
+        host.menu_host.set_toggle(toggle_id, true).unwrap();
+        assert_eq!(host.load_menu_settings(&settings_path).unwrap(), 1);
+
+        // Tick 1 runs on_tick_1hz -> mod_b attempts to register conflicting 0x74 hotkey.
+        assert!(host.guarded_tick(1));
+        assert_eq!(host.hotkeys.conflicts().len(), 1);
+
+        // Dispatch F5 (0x74) -> invokes mod_a's on_hotkey and sets save data.
+        assert_eq!(host.dispatch_key_press(KeyChord::new(0x74, 0), 2), 1);
+        assert!(host.guarded_tick(2));
+        host.flush_cast_worker();
+        assert!(host.guarded_tick(3));
+
+        let pdata = host.cached_cast_view.plugin_data().get("community.mod_a").unwrap();
+        assert_eq!(pdata.get("hotkey_pressed").map(String::as_str), Some("yes"));
+
+        // Lock-free VEH breadcrumb ring & blame attribution.
+        let veh_crumbs = snapshot_veh_breadcrumbs();
+        assert!(!veh_crumbs.is_empty());
+        let blamed = attribute_crash_blame(
+            &veh_crumbs,
+            &["ntdll.dll+0x10".into(), "my_combat_mod.dll+0x420".into()],
+        );
+        assert_eq!(blamed.as_deref(), Some("my_combat_mod.dll+0x420"));
+
+        // Studio IPC profiler query.
+        let ipc_state = Arc::new(Mutex::new(LiveIpcState::default()));
+        host.sync_ipc_profiler(&ipc_state);
+        let req = String::from_utf8(
+            backlot_bridge::encode_ipc_line(&backlot_bridge::StudioIpcRequest::GetProfilerStats)
+                .unwrap(),
+        )
+        .unwrap();
+        let resp_line = dispatch_ipc_line(&req, &ipc_state);
+        let resp: backlot_bridge::StudioIpcResponse =
+            backlot_bridge::decode_ipc_line(&resp_line).unwrap();
+        match resp {
+            backlot_bridge::StudioIpcResponse::ProfilerStats { entries } => {
+                assert!(!entries.is_empty());
+            }
+            other => panic!("unexpected IPC response: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

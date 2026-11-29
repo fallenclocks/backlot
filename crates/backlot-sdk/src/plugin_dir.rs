@@ -6,15 +6,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use backlot_menu::MenuHost;
+use backlot_menu::{HotkeyConflict, HotkeyRegistry, MenuHost};
 
 use crate::{
     abi::{HookKind, SdkStatus},
-    hooks::HookDispatcher,
+    hooks::{AddressLookupTable, HookDispatcher},
     loader::{load_native_plugin_full, LoadedNativePlugin},
     lua_sandbox::{
         LuaPluginSandbox, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
     },
+    menu_manifest::{apply_menu_manifest, load_menu_manifest_bounded},
     plugin_manifest::{
         load_plugin_manifest_bounded, sort_manifested_plugins, PluginManifest,
     },
@@ -50,6 +51,8 @@ pub struct LoadedPluginSet {
     pub loaded: Vec<LoadedPluginRecord>,
     pub failures: Vec<PluginLoadFailure>,
     pub ui: UiRegistry,
+    pub hotkeys: HotkeyRegistry,
+    pub hotkey_conflicts: Vec<HotkeyConflict>,
     pub native_plugins: Vec<LoadedNativePlugin>,
     lua_sandboxes: Vec<Arc<Mutex<LuaPluginSandbox>>>,
 }
@@ -71,6 +74,44 @@ impl LoadedPluginSet {
             if let Ok(guard) = sandbox.lock() {
                 guard.drain_menu_into(target);
             }
+        }
+    }
+
+    /// Drain dynamic UI updates produced by retained native C-ABI plugins into `target`.
+    pub fn drain_native_ui_into(&self, target: &mut UiRegistry) {
+        for native in &self.native_plugins {
+            native.drain_ui_into(target);
+        }
+    }
+
+    /// Drain dynamic menu tabs/items produced by retained native C-ABI plugins into `target`.
+    pub fn drain_native_menu_into(&self, target: &mut MenuHost) {
+        for native in &self.native_plugins {
+            native.drain_menu_into(target);
+        }
+    }
+
+    /// Drain dynamic UI updates from both Lua and native plugins into `target`.
+    pub fn drain_all_ui_into(&self, target: &mut UiRegistry) {
+        self.drain_lua_ui_into(target);
+        self.drain_native_ui_into(target);
+    }
+
+    /// Drain dynamic menu tabs/items from both Lua and native plugins into `target`.
+    pub fn drain_all_menu_into(&self, target: &mut MenuHost) {
+        self.drain_lua_menu_into(target);
+        self.drain_native_menu_into(target);
+    }
+
+    pub fn set_address_table(&self, table: Arc<AddressLookupTable>) {
+        for native in &self.native_plugins {
+            native.set_address_table(Arc::clone(&table));
+        }
+    }
+
+    pub fn drain_native_hotkeys_into(&self, target: &mut HotkeyRegistry) {
+        for native in &self.native_plugins {
+            native.drain_hotkeys_into(target);
         }
     }
 
@@ -221,6 +262,13 @@ fn load_lua_plugin(
         HookKind::OnPromptSelected,
         HookKind::OnRadialSelected,
         HookKind::OnMenuAction,
+        HookKind::OnCustomEvent,
+        HookKind::OnWitnessAlert,
+        HookKind::OnPreDeath,
+        HookKind::OnConsequenceResolve,
+        HookKind::OnHandoff,
+        HookKind::OnGameTimer,
+        HookKind::OnHotkey,
     ] {
         let sb = Arc::clone(&shared);
         dispatcher.register(
@@ -352,6 +400,29 @@ pub fn load_plugins_from_dir_with_config(
                     menu,
                 ) {
                     Ok((record, sandbox)) => {
+                        let plugin_hash = record.plugin_id_hash;
+                        if let Some(plugin_folder) = entry_path.parent() {
+                            let menu_toml = plugin_folder.join("menu.toml");
+                            if menu_toml.is_file() {
+                                match load_menu_manifest_bounded(&menu_toml) {
+                                    Ok(mm) => {
+                                        let conflicts = apply_menu_manifest(
+                                            &manifest.id,
+                                            plugin_hash,
+                                            &mm,
+                                            menu,
+                                            &mut set.hotkeys,
+                                        );
+                                        set.hotkey_conflicts.extend(conflicts);
+                                    }
+                                    Err(err) => set.failures.push(PluginLoadFailure {
+                                        path: menu_toml,
+                                        kind,
+                                        error: err.to_string(),
+                                    }),
+                                }
+                            }
+                        }
                         set.loaded.push(record);
                         set.lua_sandboxes.push(sandbox);
                     }
@@ -372,11 +443,36 @@ pub fn load_plugins_from_dir_with_config(
                 ) {
                     Ok(plugin) => {
                         let summary = plugin.summary();
+                        let plugin_hash = summary.plugin_id_hash;
+                        let plugin_name = summary.name.clone();
+                        plugin.drain_hotkeys_into(&mut set.hotkeys);
+                        if let Some(plugin_folder) = entry_path.parent() {
+                            let menu_toml = plugin_folder.join("menu.toml");
+                            if menu_toml.is_file() {
+                                match load_menu_manifest_bounded(&menu_toml) {
+                                    Ok(mm) => {
+                                        let conflicts = apply_menu_manifest(
+                                            &manifest.id,
+                                            plugin_hash,
+                                            &mm,
+                                            menu,
+                                            &mut set.hotkeys,
+                                        );
+                                        set.hotkey_conflicts.extend(conflicts);
+                                    }
+                                    Err(err) => set.failures.push(PluginLoadFailure {
+                                        path: menu_toml,
+                                        kind,
+                                        error: err.to_string(),
+                                    }),
+                                }
+                            }
+                        }
                         set.loaded.push(LoadedPluginRecord {
-                            name: summary.name.clone(),
+                            name: plugin_name,
                             path: entry_path,
                             kind,
-                            plugin_id_hash: summary.plugin_id_hash,
+                            plugin_id_hash: plugin_hash,
                         });
                         set.native_plugins.push(plugin);
                     }

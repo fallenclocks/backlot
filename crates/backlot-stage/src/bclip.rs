@@ -641,8 +641,24 @@ impl BclipLibrary {
         self.clips.insert(normalize_clip_key(&key.into()), clip);
     }
 
+    pub fn insert_for_pack(&mut self, pack_id: &str, rel_key: &str, clip: Arc<Bclip>) {
+        let key = format!("{pack_id}:{}", normalize_clip_key(rel_key));
+        self.clips.insert(key, clip);
+    }
+
     pub fn get(&self, key: &str) -> Option<&Arc<Bclip>> {
         self.clips.get(&normalize_clip_key(key))
+    }
+
+    pub fn get_for_pack(&self, pack_id: Option<&str>, key: &str) -> Option<&Arc<Bclip>> {
+        let norm = normalize_clip_key(key);
+        if let Some(pid) = pack_id {
+            let scoped = format!("{pid}:{norm}");
+            if let Some(c) = self.clips.get(&scoped) {
+                return Some(c);
+            }
+        }
+        self.clips.get(&norm)
     }
 
     pub fn len(&self) -> usize {
@@ -668,6 +684,26 @@ impl BclipLibrary {
     /// Load all `.bclip` files under `base_dir.join(clips_dir)`, storing each under its
     /// `base_dir`-relative forward-slash path (e.g. `"clips/entry_initiator.bclip"`).
     pub fn load_dir(&mut self, base_dir: &Path, clips_dir: &str) -> Result<usize, BclipError> {
+        self.load_dir_internal(None, base_dir, clips_dir)
+    }
+
+    /// Load all `.bclip` files under `base_dir.join(clips_dir)` scoped to `pack_id`
+    /// (keyed as `"<pack_id>:<rel_path>"`) so multiple packs never collide.
+    pub fn load_dir_for_pack(
+        &mut self,
+        pack_id: &str,
+        base_dir: &Path,
+        clips_dir: &str,
+    ) -> Result<usize, BclipError> {
+        self.load_dir_internal(Some(pack_id), base_dir, clips_dir)
+    }
+
+    fn load_dir_internal(
+        &mut self,
+        pack_id: Option<&str>,
+        base_dir: &Path,
+        clips_dir: &str,
+    ) -> Result<usize, BclipError> {
         let dir = base_dir.join(clips_dir);
         if !dir.exists() || !dir.is_dir() {
             return Ok(0);
@@ -688,7 +724,10 @@ impl BclipLibrary {
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    self.insert(rel, Arc::new(clip));
+                    match pack_id {
+                        Some(pid) => self.insert_for_pack(pid, &rel, Arc::new(clip)),
+                        None => self.insert(rel, Arc::new(clip)),
+                    }
                     loaded += 1;
                 }
             }

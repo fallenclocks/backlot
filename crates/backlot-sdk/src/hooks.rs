@@ -12,7 +12,7 @@ pub const MAX_TRIGGER_SCENE_ACTORS: usize = 32;
 
 /// Mutations requested by plugins during hook callbacks are staged here and drained
 /// after the hook chain finishes, preventing re-entrancy hazards.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DeferredPluginAction {
     AbortScene {
         scene_id: SceneInstanceId,
@@ -26,14 +26,236 @@ pub enum DeferredPluginAction {
         actor_handles: Vec<u64>,
         anchor_hash: u64,
     },
+    SetSceneIntensity {
+        scene_id: SceneInstanceId,
+        intensity: f32,
+    },
+    SubmitSceneInput {
+        scene_id: SceneInstanceId,
+        role: String,
+        action: String,
+    },
+    JumpToSceneNode {
+        scene_id: SceneInstanceId,
+        node_id: String,
+    },
+    SetCustomMeter {
+        actor_handle: u64,
+        key: String,
+        value: f32,
+        decay_per_sec: f32,
+        min: f32,
+        max: f32,
+    },
+    AddStatusTag {
+        actor_handle: u64,
+        tag: String,
+        duration_sec: Option<f64>,
+    },
+    RemoveStatusTag {
+        actor_handle: u64,
+        tag: String,
+    },
+    EmitCustomEvent {
+        sender_hash: u64,
+        topic_hash: u64,
+        actor_handle: u64,
+        payload_hash: u64,
+    },
+    SetPluginData {
+        plugin_id: String,
+        key: String,
+        value: String,
+    },
+    SetWearableProp {
+        actor_handle: u64,
+        wearable_bits: u32,
+        equipped: bool,
+        prop_hash: u64,
+    },
+    AcquireLease {
+        actor_handle: u64,
+        owner_hash: u64,
+        scope: u8,
+        priority: i32,
+        ttl_sec: Option<f32>,
+        emergency_mask: u32,
+    },
+    ReleaseOwnerLeases {
+        owner_hash: u64,
+    },
+    ProposeConsequence {
+        plugin_id_hash: u64,
+        target_actor: u64,
+        category_hash: u64,
+        consequence_hash: u64,
+        priority: i32,
+        weight: f32,
+        handoff_scene_hash: u64,
+    },
+    SetLethalInterception {
+        actor_handle: u64,
+        enabled: bool,
+        floor_health_norm: f32,
+    },
+    SetBidirectionalPacify {
+        actor_a: u64,
+        actor_b: u64,
+        pacified: bool,
+        clear_combat: bool,
+    },
+    PromoteActorVip {
+        actor_handle: u64,
+        alias: Option<String>,
+    },
+    SetGameTimer {
+        actor_handle: u64,
+        key: String,
+        delay_game_sec: f64,
+        repeat_sec: Option<f64>,
+    },
+    RegisterHotkey {
+        owner_id: u64,
+        owner_name: String,
+        action_id_hash: u64,
+        label: String,
+        vk_code: u32,
+        modifiers: u32,
+        allow_conflict: bool,
+    },
 }
 
-/// Read-only world, actor, custom-meter, and config snapshot exposed to hooks during dispatch.
+/// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddressLookupTable {
+    pub image_base: u64,
+    pub rvas: BTreeMap<u64, u64>,
+    pub native_crossmap: BTreeMap<u64, u64>,
+}
+
+impl AddressLookupTable {
+    pub fn resolve_va(&self, address_id: u64) -> Option<u64> {
+        self.rvas
+            .get(&address_id)
+            .and_then(|&rva| self.image_base.checked_add(rva))
+    }
+
+    pub fn resolve_native(&self, canonical_hash: u64) -> Option<u64> {
+        self.native_crossmap.get(&canonical_hash).copied()
+    }
+}
+
+/// Per-plugin hook execution latency & error stats collected by [`HookDispatcher`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginProfileStats {
+    pub plugin_id: String,
+    pub plugin_id_hash: u64,
+    pub call_count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+    pub last_ns: u64,
+    pub ema_ns: f64,
+    pub error_count: u64,
+    pub disabled_hooks: u32,
+}
+
+impl PluginProfileStats {
+    pub fn avg_us(&self) -> f64 {
+        if self.call_count == 0 {
+            0.0
+        } else {
+            (self.total_ns as f64 / self.call_count as f64) / 1_000.0
+        }
+    }
+
+    pub fn ema_us(&self) -> f64 {
+        self.ema_ns / 1_000.0
+    }
+
+    pub fn max_us(&self) -> u64 {
+        self.max_ns / 1_000
+    }
+}
+
+/// Lightweight summary of a loaded scene exposed to plugins via `HookQueryState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneCatalogItem {
+    pub full_id: String,
+    pub scene_hash: u64,
+    pub pack_id: String,
+    pub display_name: String,
+    pub tags: Vec<String>,
+    pub role_count: usize,
+    pub allowed_anchors: Vec<String>,
+}
+
+/// Provenance-annotated entity tag exposed to plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityTagEntry {
+    pub tag: String,
+    pub pack_id: String,
+    pub rule_id: String,
+}
+
+/// Per-actor RAGE 9 wearable & BOLO recognition summary exposed to plugins.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ActorWearableSnapshot {
+    pub wearables_bits: u32,
+    pub outfit_hash: u64,
+    pub bolo_match: f32,
+}
+
+/// Active police BOLO summary exposed to plugins.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PoliceBoloQuery {
+    pub active: bool,
+    pub described_wearables: u32,
+    pub recognition_confidence: f32,
+}
+
+/// Flattened conditional animation layer trace entry exposed to plugins for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerTraceSummary {
+    pub pack_id: String,
+    pub layer_id: String,
+    pub slot: String,
+    pub priority: u8,
+    pub matched: bool,
+    pub selected: bool,
+    pub reason: String,
+}
+
+/// First-class vehicle summary exposed to plugins via `HookQueryState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VehicleQuerySnapshot {
+    pub handle: u64,
+    pub model_hash: u64,
+    pub class_hash: u64,
+    pub seat_count: u8,
+    pub occupant_count: usize,
+    pub pos_xyz: [f32; 3],
+    pub engine_running: bool,
+    pub locked: bool,
+}
+
+/// Read-only world, actor, vehicle, custom-meter, scene catalog, wearables, tags, and config snapshot exposed to hooks during dispatch.
 #[derive(Debug, Clone, Default)]
 pub struct HookQueryState {
     pub world_tick: u64,
+    pub game_clock_sec: f64,
+    pub player_handle: u64,
+    pub lock_on_target: u64,
+    pub wanted_level: u8,
+    pub police_bolo: PoliceBoloQuery,
     pub actors: BTreeMap<u64, ActorQuerySnapshot>,
+    pub vehicles: Vec<VehicleQuerySnapshot>,
+    pub actor_wearables: BTreeMap<u64, ActorWearableSnapshot>,
+    pub entity_tags: BTreeMap<u64, Vec<EntityTagEntry>>,
+    pub layer_traces: BTreeMap<u64, Vec<LayerTraceSummary>>,
+    pub core_meters: BTreeMap<u64, [f32; 3]>,
     pub custom_meters: BTreeMap<(u64, u64), f32>,
+    pub scenes: Vec<SceneCatalogItem>,
+    pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
     pub config: BTreeMap<String, String>,
 }
 
@@ -102,6 +324,184 @@ impl HookDispatchContext {
         SdkStatus::Ok
     }
 
+    pub fn queue_deferred_action(&mut self, action: DeferredPluginAction) -> SdkStatus {
+        match &action {
+            DeferredPluginAction::AbortScene { scene_id } => {
+                return self.queue_abort_scene(*scene_id);
+            }
+            DeferredPluginAction::TriggerScene {
+                scene_hash,
+                actor_handle,
+            } => {
+                return self.queue_trigger_scene(*scene_hash, *actor_handle);
+            }
+            DeferredPluginAction::TriggerSceneMulti {
+                scene_hash,
+                actor_handles,
+                anchor_hash,
+            } => {
+                return self.queue_trigger_scene_multi(
+                    *scene_hash,
+                    actor_handles.clone(),
+                    *anchor_hash,
+                );
+            }
+            DeferredPluginAction::SetSceneIntensity {
+                scene_id,
+                intensity,
+            } => {
+                if !self.valid_scenes.contains(scene_id) || !intensity.is_finite() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SubmitSceneInput {
+                scene_id, action, ..
+            } => {
+                if !self.valid_scenes.contains(scene_id) || action.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::JumpToSceneNode { scene_id, node_id } => {
+                if !self.valid_scenes.contains(scene_id) || node_id.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetCustomMeter {
+                actor_handle,
+                key,
+                value,
+                decay_per_sec,
+                min,
+                max,
+            } => {
+                if *actor_handle == 0
+                    || key.is_empty()
+                    || !value.is_finite()
+                    || !decay_per_sec.is_finite()
+                    || !min.is_finite()
+                    || !max.is_finite()
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AddStatusTag {
+                actor_handle,
+                tag,
+                duration_sec,
+            } => {
+                if *actor_handle == 0
+                    || tag.is_empty()
+                    || duration_sec.is_some_and(|d| !d.is_finite() || d <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RemoveStatusTag { actor_handle, tag } => {
+                if *actor_handle == 0 || tag.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::EmitCustomEvent { topic_hash, .. } => {
+                if *topic_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetPluginData { plugin_id, key, .. } => {
+                if plugin_id.is_empty() || key.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetWearableProp {
+                actor_handle,
+                wearable_bits,
+                ..
+            } => {
+                if *actor_handle == 0 || *wearable_bits == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AcquireLease {
+                actor_handle,
+                owner_hash,
+                ttl_sec,
+                ..
+            } => {
+                if *actor_handle == 0
+                    || *owner_hash == 0
+                    || ttl_sec.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ReleaseOwnerLeases { owner_hash } => {
+                if *owner_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ProposeConsequence {
+                target_actor,
+                consequence_hash,
+                weight,
+                ..
+            } => {
+                if *target_actor == 0
+                    || *consequence_hash == 0
+                    || !weight.is_finite()
+                    || *weight <= 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetLethalInterception {
+                actor_handle,
+                floor_health_norm,
+                ..
+            } => {
+                if *actor_handle == 0 || !floor_health_norm.is_finite() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetBidirectionalPacify {
+                actor_a, actor_b, ..
+            } => {
+                if *actor_a == 0 || *actor_b == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::PromoteActorVip { actor_handle, .. } => {
+                if *actor_handle == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetGameTimer {
+                actor_handle,
+                key,
+                delay_game_sec,
+                repeat_sec,
+            } => {
+                if *actor_handle == 0
+                    || key.is_empty()
+                    || !delay_game_sec.is_finite()
+                    || *delay_game_sec <= 0.0
+                    || repeat_sec.is_some_and(|r| !r.is_finite() || r <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RegisterHotkey {
+                action_id_hash,
+                label,
+                ..
+            } => {
+                if *action_id_hash == 0 || label.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+        }
+        self.deferred.push(action);
+        SdkStatus::Ok
+    }
+
     pub fn query_actor(&self, actor_handle: u64) -> Option<ActorQuerySnapshot> {
         self.query.actors.get(&actor_handle).copied()
     }
@@ -150,6 +550,7 @@ impl std::fmt::Debug for RegisteredHook {
 #[derive(Debug)]
 pub struct HookDispatcher {
     chains: BTreeMap<HookKind, Vec<RegisteredHook>>,
+    profiler: BTreeMap<u64, PluginProfileStats>,
     max_consecutive_errors: u32,
     in_dispatch: bool,
 }
@@ -164,6 +565,7 @@ impl HookDispatcher {
     pub fn new(max_consecutive_errors: u32) -> Self {
         Self {
             chains: BTreeMap::new(),
+            profiler: BTreeMap::new(),
             max_consecutive_errors: max_consecutive_errors.max(1),
             in_dispatch: false,
         }
@@ -199,6 +601,21 @@ impl HookDispatcher {
         for chain in self.chains.values_mut() {
             chain.retain(|h| h.plugin_id_hash != plugin_id_hash);
         }
+        self.profiler.remove(&plugin_id_hash);
+    }
+
+    pub fn profiler_snapshot(&self) -> Vec<PluginProfileStats> {
+        let mut out: Vec<PluginProfileStats> = self.profiler.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.ema_ns
+                .total_cmp(&a.ema_ns)
+                .then_with(|| a.plugin_id_hash.cmp(&b.plugin_id_hash))
+        });
+        out
+    }
+
+    pub fn reset_profiler(&mut self) {
+        self.profiler.clear();
     }
 
     pub fn is_plugin_disabled(&self, kind: HookKind, plugin_id: &str) -> bool {
@@ -229,7 +646,33 @@ impl HookDispatcher {
                 if hook.disabled {
                     continue;
                 }
+                let start = std::time::Instant::now();
                 let call_res = catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)));
+                let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let entry = self
+                    .profiler
+                    .entry(hook.plugin_id_hash)
+                    .or_insert_with(|| PluginProfileStats {
+                        plugin_id: hook.plugin_id.clone(),
+                        plugin_id_hash: hook.plugin_id_hash,
+                        call_count: 0,
+                        total_ns: 0,
+                        max_ns: 0,
+                        last_ns: 0,
+                        ema_ns: elapsed_ns as f64,
+                        error_count: 0,
+                        disabled_hooks: 0,
+                    });
+                entry.call_count += 1;
+                entry.total_ns = entry.total_ns.saturating_add(elapsed_ns);
+                entry.max_ns = entry.max_ns.max(elapsed_ns);
+                entry.last_ns = elapsed_ns;
+                entry.ema_ns = if entry.call_count == 1 {
+                    elapsed_ns as f64
+                } else {
+                    0.8 * entry.ema_ns + 0.2 * (elapsed_ns as f64)
+                };
+
                 match call_res {
                     Ok(Ok(HookResult::Handled)) => {
                         hook.consecutive_errors = 0;
@@ -240,9 +683,11 @@ impl HookDispatcher {
                         hook.consecutive_errors = 0;
                     }
                     Ok(Err(_)) | Err(_) => {
+                        entry.error_count += 1;
                         hook.consecutive_errors += 1;
                         if hook.consecutive_errors >= self.max_consecutive_errors {
                             hook.disabled = true;
+                            entry.disabled_hooks += 1;
                         }
                     }
                 }

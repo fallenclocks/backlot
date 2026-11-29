@@ -2,11 +2,17 @@
 //! with uniqueness enforcement, fallback chains, RIP-relative resolution, and
 //! PE timestamp offset caching. Fully testable offline against byte slices.
 
+pub mod address_lib;
 pub mod memory;
 pub mod pe;
 pub mod rtti;
 
 use std::collections::BTreeMap;
+
+pub use address_lib::{
+    AddressLib, AddressLibError, AddressLibHeader, NativeCrossmap, ADDRESS_LIB_MAGIC,
+    ADDRESS_LIB_VERSION, CROSSMAP_MAGIC, MAX_ADDRESS_LIB_ENTRIES,
+};
 
 pub use memory::{dump_pe_module, MemoryReader, MemoryRegion, SliceMemoryReader, MAX_PE_DUMP_BYTES};
 pub use pe::{
@@ -406,5 +412,48 @@ mod tests {
 
         let pat = AobPattern::parse("48 8D 05 ? ? ? ?").unwrap();
         assert_eq!(scan_unique_fast(&pat, "lea_ped", &dumped).unwrap(), 0x1020);
+    }
+
+    #[test]
+    fn address_lib_binary_json_and_native_crossmap_roundtrip() {
+        let mut lib = AddressLib::new(AddressLibHeader {
+            game_id: "gta6".into(),
+            build_version: "1.0.0.1".into(),
+            pe_timestamp: 0x6789_ABCD,
+            module_name: "GTA6.exe".into(),
+        });
+        lib.insert(1001, 0x12_3450, Some("rage_ped_pool".into()));
+        lib.insert(1002, 0x45_6780, None);
+        assert_eq!(lib.resolve_va(0x7FF6_0000_0000, 1001), Some(0x7FF6_0012_3450));
+        assert_eq!(lib.resolve_rva_by_name("rage_ped_pool"), Some(0x12_3450));
+        assert!(lib.verify_build("gta6", 0x6789_ABCD).is_ok());
+        assert!(matches!(
+            lib.verify_build("rdr2_testbed", 0x6789_ABCD),
+            Err(AddressLibError::BuildMismatch { .. })
+        ));
+
+        let bin = lib.to_bytes();
+        let decoded = AddressLib::from_bytes(&bin).unwrap();
+        assert_eq!(decoded, lib);
+
+        // Corrupting a byte must fail checksum verification.
+        let mut bad = bin.clone();
+        bad[10] ^= 0xFF;
+        assert_eq!(AddressLib::from_bytes(&bad), Err(AddressLibError::ChecksumMismatch));
+
+        let json = serde_json::to_string(&lib).unwrap();
+        let from_json: AddressLib = serde_json::from_str(&json).unwrap();
+        assert_eq!(from_json, lib);
+
+        let cm = NativeCrossmap::from_text(
+            "rdr2_testbed",
+            "1491.50",
+            "# canonical, current\n0x4F0E000100000001, 0xAA00000000000001 // PLAYER_PED_ID\n0x4F0E000100000002 0xAA00000000000002\n",
+        )
+        .unwrap();
+        assert_eq!(cm.translate(0x4F0E_0001_0000_0001), Some(0xAA00_0000_0000_0001));
+        assert_eq!(cm.reverse_lookup(0xAA00_0000_0000_0002), Some(0x4F0E_0001_0000_0002));
+        let cm_bin = cm.to_bytes();
+        assert_eq!(NativeCrossmap::from_bytes(&cm_bin).unwrap(), cm);
     }
 }

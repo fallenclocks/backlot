@@ -771,6 +771,868 @@ impl LuaPluginSandbox {
             })?,
         )?;
 
+        // --- Stage 10A Framework Engine APIs ---
+        let qs_player = Arc::clone(&query_state);
+        host.set(
+            "get_player",
+            lua.create_function(move |_, ()| {
+                let qs = qs_player
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                if qs.player_handle == 0 {
+                    Ok(None::<i64>)
+                } else {
+                    Ok(Some(qs.player_handle as i64))
+                }
+            })?,
+        )?;
+
+        let qs_lockon = Arc::clone(&query_state);
+        host.set(
+            "get_lock_on_target",
+            lua.create_function(move |_, ()| {
+                let qs = qs_lockon
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                if qs.lock_on_target == 0 {
+                    Ok(None::<i64>)
+                } else {
+                    Ok(Some(qs.lock_on_target as i64))
+                }
+            })?,
+        )?;
+
+        let qs_wanted = Arc::clone(&query_state);
+        host.set(
+            "get_wanted_level",
+            lua.create_function(move |_, ()| {
+                let qs = qs_wanted
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.wanted_level as i64)
+            })?,
+        )?;
+
+        let qs_nearby = Arc::clone(&query_state);
+        host.set(
+            "find_nearby_actors",
+            lua.create_function(move |lua, (x, y, z, radius_m): (f32, f32, f32, f32)| {
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() || !radius_m.is_finite() || radius_m < 0.0 {
+                    return Err(mlua::Error::RuntimeError("invalid coordinates or radius".into()));
+                }
+                let qs = qs_nearby
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let r2 = radius_m * radius_m;
+                let mut hits: Vec<(f32, &crate::abi::ActorQuerySnapshot)> = qs
+                    .actors
+                    .values()
+                    .filter_map(|a| {
+                        let dx = a.pos_xyz[0] - x;
+                        let dy = a.pos_xyz[1] - y;
+                        let dz = a.pos_xyz[2] - z;
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 <= r2 {
+                            Some((d2.sqrt(), a))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.actor_handle.cmp(&b.1.actor_handle)));
+                let out = lua.create_table()?;
+                for (idx, (dist_m, snap)) in hits.into_iter().take(64).enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("actor_handle", snap.actor_handle as i64)?;
+                    row.set("dist_m", dist_m)?;
+                    row.set("health_norm", snap.health_norm)?;
+                    row.set("stamina_norm", snap.stamina_norm)?;
+                    row.set("in_scene", snap.in_scene != 0)?;
+                    row.set("flags", snap.flags)?;
+                    let pos = lua.create_table()?;
+                    pos.set("x", snap.pos_xyz[0])?;
+                    pos.set("y", snap.pos_xyz[1])?;
+                    pos.set("z", snap.pos_xyz[2])?;
+                    row.set("pos", pos)?;
+                    out.set(idx + 1, row)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let qs_scenes = Arc::clone(&query_state);
+        host.set(
+            "query_scenes",
+            lua.create_function(move |lua, filter: Option<mlua::Table>| {
+                let mut req_tags = Vec::new();
+                let mut exc_tags = Vec::new();
+                let mut min_roles: Option<usize> = None;
+                let mut max_roles: Option<usize> = None;
+                let mut anchor: Option<String> = None;
+                if let Some(tbl) = filter {
+                    if let Ok(t) = tbl.get::<mlua::Table>("tags") {
+                        for v in t.sequence_values::<String>() {
+                            req_tags.push(v?);
+                        }
+                    }
+                    if let Ok(t) = tbl.get::<mlua::Table>("exclude_tags") {
+                        for v in t.sequence_values::<String>() {
+                            exc_tags.push(v?);
+                        }
+                    }
+                    if let Ok(Some(v)) = tbl.get::<Option<usize>>("min_roles") {
+                        min_roles = Some(v);
+                    }
+                    if let Ok(Some(v)) = tbl.get::<Option<usize>>("max_roles") {
+                        max_roles = Some(v);
+                    }
+                    if let Ok(Some(v)) = tbl.get::<Option<String>>("anchor") {
+                        anchor = Some(v);
+                    }
+                }
+                let qs = qs_scenes
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let out = lua.create_table()?;
+                let mut out_idx = 1usize;
+                for scene in &qs.scenes {
+                    if let Some(min_r) = min_roles {
+                        if scene.role_count < min_r {
+                            continue;
+                        }
+                    }
+                    if let Some(max_r) = max_roles {
+                        if scene.role_count > max_r {
+                            continue;
+                        }
+                    }
+                    if let Some(ref anc) = anchor {
+                        if !scene.allowed_anchors.iter().any(|a| a == anc) {
+                            continue;
+                        }
+                    }
+                    if !req_tags.iter().all(|t| scene.tags.iter().any(|st| st == t)) {
+                        continue;
+                    }
+                    if exc_tags.iter().any(|t| scene.tags.iter().any(|st| st == t)) {
+                        continue;
+                    }
+                    let row = lua.create_table()?;
+                    row.set("id", scene.full_id.clone())?;
+                    row.set("hash", scene.scene_hash as i64)?;
+                    row.set("pack_id", scene.pack_id.clone())?;
+                    row.set("display_name", scene.display_name.clone())?;
+                    row.set("role_count", scene.role_count)?;
+                    let tags_tbl = lua.create_table()?;
+                    for (i, t) in scene.tags.iter().enumerate() {
+                        tags_tbl.set(i + 1, t.clone())?;
+                    }
+                    row.set("tags", tags_tbl)?;
+                    let anc_tbl = lua.create_table()?;
+                    for (i, a) in scene.allowed_anchors.iter().enumerate() {
+                        anc_tbl.set(i + 1, a.clone())?;
+                    }
+                    row.set("allowed_anchors", anc_tbl)?;
+                    out.set(out_idx, row)?;
+                    out_idx += 1;
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let st_intensity = Arc::clone(&staged_triggers);
+        host.set(
+            "set_scene_intensity",
+            lua.create_function(move |_, (scene_handle, intensity): (i64, f32)| {
+                if scene_handle == 0 || !intensity.is_finite() {
+                    return Ok(false);
+                }
+                let mut guard = st_intensity
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("staged_triggers lock poisoned".into()))?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::SetSceneIntensity {
+                    scene_id: scene_handle as u64,
+                    intensity,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_input = Arc::clone(&staged_triggers);
+        host.set(
+            "submit_scene_input",
+            lua.create_function(move |_, (scene_handle, role, action): (i64, String, String)| {
+                if scene_handle == 0 || action.is_empty() {
+                    return Ok(false);
+                }
+                validate_key_len(&role, "role")?;
+                validate_key_len(&action, "action")?;
+                let mut guard = st_input
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("staged_triggers lock poisoned".into()))?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::SubmitSceneInput {
+                    scene_id: scene_handle as u64,
+                    role,
+                    action,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_jump = Arc::clone(&staged_triggers);
+        host.set(
+            "jump_to_node",
+            lua.create_function(move |_, (scene_handle, node_id): (i64, String)| {
+                if scene_handle == 0 || node_id.is_empty() {
+                    return Ok(false);
+                }
+                validate_key_len(&node_id, "node_id")?;
+                let mut guard = st_jump
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("staged_triggers lock poisoned".into()))?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::JumpToSceneNode {
+                    scene_id: scene_handle as u64,
+                    node_id,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_meter = Arc::clone(&staged_triggers);
+        host.set(
+            "set_custom_meter",
+            lua.create_function(
+                move |_,
+                      (actor_handle, key, value, decay_opt, min_opt, max_opt): (
+                    i64,
+                    String,
+                    f32,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                )| {
+                    if actor_handle == 0 || key.is_empty() || !value.is_finite() {
+                        return Ok(false);
+                    }
+                    validate_key_len(&key, "meter key")?;
+                    let decay_per_sec = decay_opt.unwrap_or(0.0);
+                    let min = min_opt.unwrap_or(0.0);
+                    let max = max_opt.unwrap_or(1.0);
+                    if !decay_per_sec.is_finite() || !min.is_finite() || !max.is_finite() {
+                        return Ok(false);
+                    }
+                    let mut guard = st_meter.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::SetCustomMeter {
+                        actor_handle: actor_handle as u64,
+                        key,
+                        value,
+                        decay_per_sec,
+                        min,
+                        max,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_add_tag = Arc::clone(&staged_triggers);
+        host.set(
+            "add_status_tag",
+            lua.create_function(
+                move |_, (actor_handle, tag, duration_opt): (i64, String, Option<f64>)| {
+                    if actor_handle == 0 || tag.is_empty() {
+                        return Ok(false);
+                    }
+                    if duration_opt.is_some_and(|d| !d.is_finite() || d <= 0.0) {
+                        return Ok(false);
+                    }
+                    validate_key_len(&tag, "tag")?;
+                    let mut guard = st_add_tag.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::AddStatusTag {
+                        actor_handle: actor_handle as u64,
+                        tag,
+                        duration_sec: duration_opt,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_rem_tag = Arc::clone(&staged_triggers);
+        host.set(
+            "remove_status_tag",
+            lua.create_function(move |_, (actor_handle, tag): (i64, String)| {
+                if actor_handle == 0 || tag.is_empty() {
+                    return Ok(false);
+                }
+                validate_key_len(&tag, "tag")?;
+                let mut guard = st_rem_tag.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::RemoveStatusTag {
+                    actor_handle: actor_handle as u64,
+                    tag,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_emit = Arc::clone(&staged_triggers);
+        host.set(
+            "emit_event",
+            lua.create_function(
+                move |_, (topic_str, actor_opt, payload_opt): (String, Option<i64>, Option<mlua::Value>)| {
+                    if topic_str.is_empty() {
+                        return Ok(false);
+                    }
+                    validate_key_len(&topic_str, "topic")?;
+                    let payload_hash = match payload_opt {
+                        Some(mlua::Value::String(s)) => {
+                            let s_ref = s.to_str()?;
+                            validate_key_len(&s_ref, "payload")?;
+                            hash_canonical_str(&s_ref)
+                        }
+                        Some(mlua::Value::Integer(n)) => n as u64,
+                        _ => 0,
+                    };
+                    let mut guard = st_emit.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::EmitCustomEvent {
+                        sender_hash: plugin_id_hash,
+                        topic_hash: hash_canonical_str(&topic_str),
+                        actor_handle: actor_opt.unwrap_or(0) as u64,
+                        payload_hash,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let qs_save_read = Arc::clone(&query_state);
+        let save_plugin_id = plugin_name.clone();
+        host.set(
+            "get_save_data",
+            lua.create_function(move |_, key: String| {
+                validate_key_len(&key, "save key")?;
+                let qs = qs_save_read
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs
+                    .plugin_data
+                    .get(&save_plugin_id)
+                    .and_then(|kv| kv.get(&key))
+                    .cloned())
+            })?,
+        )?;
+
+        let st_save_write = Arc::clone(&staged_triggers);
+        let save_plugin_id_w = plugin_name.clone();
+        host.set(
+            "set_save_data",
+            lua.create_function(move |_, (key, value): (String, String)| {
+                if key.is_empty() || value.len() > 4096 {
+                    return Ok(false);
+                }
+                validate_key_len(&key, "save key")?;
+                let mut guard = st_save_write.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::SetPluginData {
+                    plugin_id: save_plugin_id_w.clone(),
+                    key,
+                    value,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        // --- Stage 10B-1 Entity Tagging, Wearables, Police BOLO & Live Layer Trace ---
+        let qs_tags = Arc::clone(&query_state);
+        host.set(
+            "get_entity_tags",
+            lua.create_function(move |lua, actor_handle: i64| {
+                let out = lua.create_table()?;
+                let h = actor_handle as u64;
+                if h == 0 {
+                    return Ok(out);
+                }
+                let qs = qs_tags
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                if let Some(tags) = qs.entity_tags.get(&h) {
+                    for (idx, t) in tags.iter().enumerate() {
+                        let row = lua.create_table()?;
+                        row.set("tag", t.tag.clone())?;
+                        row.set("pack_id", t.pack_id.clone())?;
+                        row.set("rule_id", t.rule_id.clone())?;
+                        out.set(idx + 1, row)?;
+                    }
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let qs_has_tag = Arc::clone(&query_state);
+        host.set(
+            "has_entity_tag",
+            lua.create_function(move |_, (actor_handle, tag_str): (i64, String)| {
+                let h = actor_handle as u64;
+                if h == 0 || tag_str.is_empty() {
+                    return Ok(false);
+                }
+                let qs = qs_has_tag
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs
+                    .entity_tags
+                    .get(&h)
+                    .is_some_and(|list| list.iter().any(|t| t.tag == tag_str)))
+            })?,
+        )?;
+
+        let qs_wear = Arc::clone(&query_state);
+        host.set(
+            "get_wearables",
+            lua.create_function(move |lua, actor_handle: i64| {
+                let h = actor_handle as u64;
+                if h == 0 {
+                    return Ok(mlua::Value::Nil);
+                }
+                let qs = qs_wear
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let Some(w) = qs.actor_wearables.get(&h) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("bits", w.wearables_bits)?;
+                tbl.set("hat", (w.wearables_bits & (1 << 0)) != 0)?;
+                tbl.set("glasses", (w.wearables_bits & (1 << 1)) != 0)?;
+                tbl.set("mask", (w.wearables_bits & (1 << 2)) != 0)?;
+                tbl.set("jacket", (w.wearables_bits & (1 << 3)) != 0)?;
+                tbl.set("gloves", (w.wearables_bits & (1 << 4)) != 0)?;
+                tbl.set("bag", (w.wearables_bits & (1 << 5)) != 0)?;
+                tbl.set("exposed_torso", (w.wearables_bits & (1 << 6)) != 0)?;
+                tbl.set("exposed_lower", (w.wearables_bits & (1 << 7)) != 0)?;
+                tbl.set("uniform", (w.wearables_bits & (1 << 8)) != 0)?;
+                tbl.set("outfit_hash", w.outfit_hash as i64)?;
+                tbl.set("bolo_match", w.bolo_match)?;
+                Ok(mlua::Value::Table(tbl))
+            })?,
+        )?;
+
+        let qs_bolo = Arc::clone(&query_state);
+        host.set(
+            "get_police_bolo",
+            lua.create_function(move |lua, actor_opt: Option<i64>| {
+                let qs = qs_bolo
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let tbl = lua.create_table()?;
+                tbl.set("active", qs.police_bolo.active)?;
+                tbl.set("described_wearables", qs.police_bolo.described_wearables)?;
+                tbl.set("recognition_confidence", qs.police_bolo.recognition_confidence)?;
+                let target = actor_opt.map(|h| h as u64).unwrap_or(qs.player_handle);
+                let match_score = qs
+                    .actor_wearables
+                    .get(&target)
+                    .map_or(qs.police_bolo.recognition_confidence, |w| w.bolo_match);
+                tbl.set("match_score", match_score)?;
+                Ok(tbl)
+            })?,
+        )?;
+
+        let st_wear = Arc::clone(&staged_triggers);
+        host.set(
+            "set_wearable",
+            lua.create_function(
+                move |_, (actor_handle, wearable_name, equipped, prop_hash_opt): (i64, String, bool, Option<i64>)| {
+                    if actor_handle == 0 || wearable_name.is_empty() {
+                        return Ok(false);
+                    }
+                    let bit = match wearable_name.trim().to_ascii_lowercase().as_str() {
+                        "hat" => 1u32 << 0,
+                        "glasses" => 1u32 << 1,
+                        "mask" => 1u32 << 2,
+                        "jacket" => 1u32 << 3,
+                        "gloves" => 1u32 << 4,
+                        "bag" => 1u32 << 5,
+                        "exposed_torso" => 1u32 << 6,
+                        "exposed_lower" => 1u32 << 7,
+                        "uniform" => 1u32 << 8,
+                        _ => return Ok(false),
+                    };
+                    let mut guard = st_wear.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::SetWearableProp {
+                        actor_handle: actor_handle as u64,
+                        wearable_bits: bit,
+                        equipped,
+                        prop_hash: prop_hash_opt.unwrap_or(0) as u64,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let qs_trace = Arc::clone(&query_state);
+        host.set(
+            "trace_anim_layers",
+            lua.create_function(move |lua, actor_handle: i64| {
+                let out = lua.create_table()?;
+                let h = actor_handle as u64;
+                if h == 0 {
+                    return Ok(out);
+                }
+                let qs = qs_trace
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                if let Some(entries) = qs.layer_traces.get(&h) {
+                    for (idx, tr) in entries.iter().enumerate() {
+                        let row = lua.create_table()?;
+                        row.set("pack_id", tr.pack_id.clone())?;
+                        row.set("layer_id", tr.layer_id.clone())?;
+                        row.set("slot", tr.slot.clone())?;
+                        row.set("priority", tr.priority)?;
+                        row.set("matched", tr.matched)?;
+                        row.set("selected", tr.selected)?;
+                        row.set("reason", tr.reason.clone())?;
+                        out.set(idx + 1, row)?;
+                    }
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let qs_vehicles = Arc::clone(&query_state);
+        host.set(
+            "get_vehicles",
+            lua.create_function(move |lua, ()| {
+                let qs = qs_vehicles
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let out = lua.create_table()?;
+                for (idx, v) in qs.vehicles.iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("handle", v.handle as i64)?;
+                    row.set("model_hash", v.model_hash as i64)?;
+                    row.set("class_hash", v.class_hash as i64)?;
+                    row.set("seat_count", v.seat_count)?;
+                    row.set("occupant_count", v.occupant_count)?;
+                    row.set("x", v.pos_xyz[0])?;
+                    row.set("y", v.pos_xyz[1])?;
+                    row.set("z", v.pos_xyz[2])?;
+                    row.set("engine_running", v.engine_running)?;
+                    row.set("locked", v.locked)?;
+                    out.set(idx + 1, row)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let qs_clock = Arc::clone(&query_state);
+        host.set(
+            "get_game_clock",
+            lua.create_function(move |_, ()| {
+                let qs = qs_clock
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.game_clock_sec)
+            })?,
+        )?;
+
+        let st_acq_lease = Arc::clone(&staged_triggers);
+        host.set(
+            "acquire_lease",
+            lua.create_function(
+                move |_,
+                      (actor_handle, scope_val, priority_opt, ttl_opt, mask_opt): (
+                    i64,
+                    mlua::Value,
+                    Option<i32>,
+                    Option<f32>,
+                    Option<u32>,
+                )| {
+                    if actor_handle == 0 {
+                        return Ok(false);
+                    }
+                    let scope: u8 = match scope_val {
+                        mlua::Value::Integer(i) if (0..=4).contains(&i) => i as u8,
+                        mlua::Value::Number(n) if (0.0..=4.0).contains(&n) => n as u8,
+                        mlua::Value::String(s) => {
+                            let s = s.to_str().map_err(|e| {
+                                mlua::Error::RuntimeError(format!("invalid scope string: {e}"))
+                            })?;
+                            match s.trim().to_ascii_lowercase().as_str() {
+                                "observe_only" | "observe" => 0,
+                                "gaze_and_speech" | "gaze" | "speech" => 1,
+                                "upper_body_gesture" | "upper_body" => 2,
+                                "full_body_scene" | "full_body" => 3,
+                                "vehicle_seat" | "vehicle" => 4,
+                                _ => return Ok(false),
+                            }
+                        }
+                        _ => return Ok(false),
+                    };
+                    let mut guard = st_acq_lease.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::AcquireLease {
+                        actor_handle: actor_handle as u64,
+                        owner_hash: plugin_id_hash,
+                        scope,
+                        priority: priority_opt.unwrap_or(0),
+                        ttl_sec: ttl_opt,
+                        emergency_mask: mask_opt.unwrap_or(0b111),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_rel_lease = Arc::clone(&staged_triggers);
+        host.set(
+            "release_leases",
+            lua.create_function(move |_, ()| {
+                let mut guard = st_rel_lease.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::ReleaseOwnerLeases {
+                    owner_hash: plugin_id_hash,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_conseq = Arc::clone(&staged_triggers);
+        host.set(
+            "propose_consequence",
+            lua.create_function(
+                move |_,
+                      (target_actor, category, consequence, priority, weight, handoff_scene_opt): (
+                    i64,
+                    String,
+                    String,
+                    i32,
+                    f32,
+                    Option<String>,
+                )| {
+                    if target_actor == 0
+                        || category.is_empty()
+                        || consequence.is_empty()
+                        || !weight.is_finite()
+                        || weight <= 0.0
+                    {
+                        return Ok(false);
+                    }
+                    let mut guard = st_conseq.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    let handoff_scene_hash = handoff_scene_opt
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(hash_canonical_str)
+                        .unwrap_or(0);
+                    guard.push(DeferredPluginAction::ProposeConsequence {
+                        plugin_id_hash,
+                        target_actor: target_actor as u64,
+                        category_hash: hash_canonical_str(&category),
+                        consequence_hash: hash_canonical_str(&consequence),
+                        priority,
+                        weight,
+                        handoff_scene_hash,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_lethal = Arc::clone(&staged_triggers);
+        host.set(
+            "set_lethal_interception",
+            lua.create_function(
+                move |_, (actor_handle, enabled, floor_opt): (i64, bool, Option<f32>)| {
+                    let floor = floor_opt.unwrap_or(0.05);
+                    if actor_handle == 0 || !floor.is_finite() {
+                        return Ok(false);
+                    }
+                    let mut guard = st_lethal.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::SetLethalInterception {
+                        actor_handle: actor_handle as u64,
+                        enabled,
+                        floor_health_norm: floor.clamp(0.0, 1.0),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_pacify = Arc::clone(&staged_triggers);
+        host.set(
+            "set_pacified",
+            lua.create_function(
+                move |_, (actor_a, actor_b, pacified, clear_combat_opt): (i64, i64, bool, Option<bool>)| {
+                    if actor_a == 0 || actor_b == 0 {
+                        return Ok(false);
+                    }
+                    let mut guard = st_pacify.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::SetBidirectionalPacify {
+                        actor_a: actor_a as u64,
+                        actor_b: actor_b as u64,
+                        pacified,
+                        clear_combat: clear_combat_opt.unwrap_or(true),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_vip = Arc::clone(&staged_triggers);
+        host.set(
+            "promote_actor_vip",
+            lua.create_function(move |_, (actor_handle, alias_opt): (i64, Option<String>)| {
+                if actor_handle == 0 {
+                    return Ok(false);
+                }
+                let mut guard = st_vip.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::PromoteActorVip {
+                    actor_handle: actor_handle as u64,
+                    alias: alias_opt.filter(|s| !s.is_empty()),
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_gtimer = Arc::clone(&staged_triggers);
+        host.set(
+            "set_game_timer",
+            lua.create_function(
+                move |_, (actor_handle, key, delay_game_sec, repeat_opt): (i64, String, f64, Option<f64>)| {
+                    if actor_handle == 0
+                        || key.is_empty()
+                        || !delay_game_sec.is_finite()
+                        || delay_game_sec < 0.0
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(r) = repeat_opt {
+                        if !r.is_finite() || r <= 0.0 {
+                            return Ok(false);
+                        }
+                    }
+                    let mut guard = st_gtimer.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::SetGameTimer {
+                        actor_handle: actor_handle as u64,
+                        key,
+                        delay_game_sec,
+                        repeat_sec: repeat_opt,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_hotkey = Arc::clone(&staged_triggers);
+        host.set(
+            "register_hotkey",
+            lua.create_function(
+                move |_,
+                      (action_id, label, vk_code, modifiers_opt, allow_conflict_opt): (
+                    String,
+                    String,
+                    u32,
+                    Option<Vec<String>>,
+                    Option<bool>,
+                )| {
+                    if action_id.is_empty() || label.is_empty() || vk_code == 0 {
+                        return Ok(false);
+                    }
+                    let mut guard = st_hotkey.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    let mods = modifiers_opt
+                        .as_deref()
+                        .map(backlot_menu::KeyModifiers::from_names)
+                        .unwrap_or(backlot_menu::KeyModifiers::NONE);
+                    guard.push(DeferredPluginAction::RegisterHotkey {
+                        owner_id: plugin_id_hash,
+                        owner_name: format!("lua:{plugin_id_hash:#x}"),
+                        action_id_hash: hash_canonical_str(&action_id),
+                        label,
+                        vk_code,
+                        modifiers: mods.bits(),
+                        allow_conflict: allow_conflict_opt.unwrap_or(false),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
         globals.set("host", host)?;
 
         // Install a persistent instruction-budget hook for the entire lifetime of `lua`
@@ -936,6 +1798,13 @@ impl LuaPluginSandbox {
             HookKind::OnPromptSelected => "on_prompt_selected",
             HookKind::OnRadialSelected => "on_radial_selected",
             HookKind::OnMenuAction => "on_menu_action",
+            HookKind::OnCustomEvent => "on_custom_event",
+            HookKind::OnWitnessAlert => "on_witness_alert",
+            HookKind::OnPreDeath => "on_pre_death",
+            HookKind::OnConsequenceResolve => "on_consequence_resolve",
+            HookKind::OnHandoff => "on_handoff",
+            HookKind::OnGameTimer => "on_game_timer",
+            HookKind::OnHotkey => "on_hotkey",
         };
 
         self.active_tick.store(event.tick, Ordering::Release);
@@ -984,15 +1853,7 @@ impl LuaPluginSandbox {
                 }
                 if let Ok(mut g) = self.staged_triggers.lock() {
                     for action in g.drain(..) {
-                        if let DeferredPluginAction::TriggerSceneMulti {
-                            scene_hash,
-                            actor_handles,
-                            anchor_hash,
-                        } = action
-                        {
-                            let _ =
-                                ctx.queue_trigger_scene_multi(scene_hash, actor_handles, anchor_hash);
-                        }
+                        let _ = ctx.queue_deferred_action(action);
                     }
                 }
                 self.commit_staged_ui_and_menu();

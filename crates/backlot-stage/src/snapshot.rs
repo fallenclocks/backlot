@@ -4,8 +4,33 @@ use std::{
 };
 
 use backlot_bridge::{hash_canonical_str, joaat, AnimDictHash, InternedId, SceneCommand};
+use serde::{Deserialize, Serialize};
 
-use crate::manifest::{BoneMaskSpec, PackManifest, PartialOverrideSpec, SceneSpec};
+use crate::manifest::{
+    AnimLayerSpec, BoneMaskSpec, DistributionRuleSpec, PackManifest, PartialOverrideSpec, SceneSpec,
+};
+
+/// Filter criteria for enumerating loaded scenes by tags, role count, and anchor type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneCatalogQuery {
+    pub required_tags: Vec<String>,
+    pub excluded_tags: Vec<String>,
+    pub min_roles: Option<usize>,
+    pub max_roles: Option<usize>,
+    pub anchor_type: Option<String>,
+}
+
+/// Summary metadata for a loaded scene returned by [`ManifestSnapshot::query_scenes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneCatalogEntry {
+    pub full_id: String,
+    pub scene_hash: InternedId,
+    pub pack_id: String,
+    pub display_name: String,
+    pub tags: Vec<String>,
+    pub role_count: usize,
+    pub allowed_anchors: Vec<String>,
+}
 
 /// Immutable, `Arc`-shared generation of compiled scene definitions.
 #[derive(Debug)]
@@ -13,20 +38,32 @@ pub struct ManifestSnapshot {
     pub generation: u64,
     /// Global scene hash (`<pack.id>:<scene.id>`) -> SceneSpec
     pub scenes: BTreeMap<InternedId, SceneSpec>,
+    /// Global scene hash (`<pack.id>:<scene.id>`) -> owning `pack.id`
+    pub scene_packs: BTreeMap<InternedId, String>,
+    /// Global scene hash (`<pack.id>:<scene.id>`) -> canonical `"<pack.id>:<scene.id>"`
+    pub scene_full_ids: BTreeMap<InternedId, String>,
     /// Global target scene hash (`<pack.id>:<scene.id>`) -> priority-sorted partial overrides.
     pub overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>>,
     /// Reusable bone masks aggregated from active packs.
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
     /// All unique animation dictionaries referenced by this generation.
     pub required_dicts: BTreeSet<AnimDictHash>,
+    /// Declarative entity tagging rules (`(pack_id, rule)`).
+    pub distributions: Vec<(String, DistributionRuleSpec)>,
+    /// Priority-sorted conditional animation layers (`(pack_id, layer)`).
+    pub anim_layers: Vec<(String, AnimLayerSpec)>,
 }
 
 impl ManifestSnapshot {
     pub fn compile(generation: u64, packs: &[PackManifest]) -> Arc<Self> {
         let mut scenes = BTreeMap::new();
+        let mut scene_packs = BTreeMap::new();
+        let mut scene_full_ids = BTreeMap::new();
         let mut overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>> = BTreeMap::new();
         let mut bone_masks = BTreeMap::new();
         let mut required_dicts = BTreeSet::new();
+        let mut distributions = Vec::new();
+        let mut anim_layers = Vec::new();
 
         for pack in packs {
             for (mask_name, mask_spec) in &pack.bone_masks {
@@ -38,34 +75,118 @@ impl ManifestSnapshot {
                 let scene_hash = hash_canonical_str(&full_id);
                 for node in &scene.nodes {
                     for clip in &node.clips {
-                        // Store 32-bit RAGE JOAAT zero-extended into AnimDictHash (u64).
-                        let dict_hash = joaat(&clip.anim_dict) as u64;
-                        required_dicts.insert(dict_hash);
+                        // `.bclip`-only clips do not require RAGE anim_dict pre-streaming.
+                        if clip.bclip_path.is_none() && !clip.anim_dict.is_empty() {
+                            // Store 32-bit RAGE JOAAT zero-extended into AnimDictHash (u64).
+                            let dict_hash = joaat(&clip.anim_dict) as u64;
+                            required_dicts.insert(dict_hash);
+                        }
                     }
                 }
+                scene_packs.insert(scene_hash, pack.pack.id.clone());
+                scene_full_ids.insert(scene_hash, full_id);
                 scenes.insert(scene_hash, scene.clone());
             }
             for ov in &pack.overrides {
                 let scene_hash = hash_canonical_str(&ov.target_scene);
                 for clip in &ov.clip_replacements {
-                    let dict_hash = joaat(&clip.anim_dict) as u64;
-                    required_dicts.insert(dict_hash);
+                    if clip.bclip_path.is_none() && !clip.anim_dict.is_empty() {
+                        let dict_hash = joaat(&clip.anim_dict) as u64;
+                        required_dicts.insert(dict_hash);
+                    }
                 }
                 overrides.entry(scene_hash).or_default().push(ov.clone());
+            }
+            for dist in &pack.distributions {
+                distributions.push((pack.pack.id.clone(), dist.clone()));
+            }
+            for layer in &pack.anim_layers {
+                if layer.bclip_path.is_none() && !layer.anim_dict.is_empty() {
+                    let dict_hash = joaat(&layer.anim_dict) as u64;
+                    required_dicts.insert(dict_hash);
+                }
+                anim_layers.push((pack.pack.id.clone(), layer.clone()));
             }
         }
 
         for list in overrides.values_mut() {
             list.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
         }
+        anim_layers.sort_by(|a, b| {
+            b.1.priority
+                .cmp(&a.1.priority)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
 
         Arc::new(Self {
             generation,
             scenes,
+            scene_packs,
+            scene_full_ids,
             overrides,
             bone_masks,
             required_dicts,
+            distributions,
+            anim_layers,
         })
+    }
+
+    /// Enumerate loaded scenes matching `query` filters in deterministic `full_id` order.
+    pub fn query_scenes(&self, query: &SceneCatalogQuery) -> Vec<SceneCatalogEntry> {
+        let mut results = Vec::new();
+        for (&scene_hash, spec) in &self.scenes {
+            let role_count = spec.roles.len();
+            if let Some(min_r) = query.min_roles {
+                if role_count < min_r {
+                    continue;
+                }
+            }
+            if let Some(max_r) = query.max_roles {
+                if role_count > max_r {
+                    continue;
+                }
+            }
+            if let Some(anchor) = &query.anchor_type {
+                if !spec.allowed_anchors.iter().any(|a| a == anchor) {
+                    continue;
+                }
+            }
+            let has_tag = |needle: &str| {
+                spec.tags.iter().any(|t| t == needle)
+                    || spec.visibility_tags.iter().any(|t| t == needle)
+            };
+            if !query.required_tags.iter().all(|t| has_tag(t)) {
+                continue;
+            }
+            if query.excluded_tags.iter().any(|t| has_tag(t)) {
+                continue;
+            }
+
+            let mut combined_tags = spec.tags.clone();
+            for vt in &spec.visibility_tags {
+                if !combined_tags.contains(vt) {
+                    combined_tags.push(vt.clone());
+                }
+            }
+            let pack_id = self.scene_packs.get(&scene_hash).cloned().unwrap_or_default();
+            let full_id = self
+                .scene_full_ids
+                .get(&scene_hash)
+                .cloned()
+                .unwrap_or_else(|| spec.id.clone());
+            results.push(SceneCatalogEntry {
+                full_id,
+                scene_hash,
+                pack_id,
+                display_name: spec.display_name.clone(),
+                tags: combined_tags,
+                role_count,
+                allowed_anchors: spec.allowed_anchors.clone(),
+            });
+        }
+        results.sort_by(|a, b| a.full_id.cmp(&b.full_id));
+        results
     }
 }
 

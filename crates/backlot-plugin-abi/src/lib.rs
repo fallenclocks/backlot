@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 3;
+pub const ABI_MINOR: u16 = 6;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -75,7 +75,7 @@ impl HookResult {
     }
 }
 
-/// Hook event kind discriminants across C-ABI v0.1–v0.3.
+/// Hook event kind discriminants across C-ABI v0.1–v0.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum HookKind {
@@ -87,6 +87,13 @@ pub enum HookKind {
     OnPromptSelected = 5,
     OnRadialSelected = 6,
     OnMenuAction = 7,
+    OnCustomEvent = 8,
+    OnWitnessAlert = 9,
+    OnPreDeath = 10,
+    OnConsequenceResolve = 11,
+    OnHandoff = 12,
+    OnGameTimer = 13,
+    OnHotkey = 14,
 }
 
 impl HookKind {
@@ -100,6 +107,13 @@ impl HookKind {
             5 => Some(Self::OnPromptSelected),
             6 => Some(Self::OnRadialSelected),
             7 => Some(Self::OnMenuAction),
+            8 => Some(Self::OnCustomEvent),
+            9 => Some(Self::OnWitnessAlert),
+            10 => Some(Self::OnPreDeath),
+            11 => Some(Self::OnConsequenceResolve),
+            12 => Some(Self::OnHandoff),
+            13 => Some(Self::OnGameTimer),
+            14 => Some(Self::OnHotkey),
             _ => None,
         }
     }
@@ -257,6 +271,19 @@ pub struct MenuItemDesc {
     pub _pad: i32,
 }
 
+/// Declarative hotkey descriptor passed across C-ABI v0.6+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct HotkeyDesc {
+    pub action_id_hash: u64,
+    pub default_vk: u32,
+    pub modifiers: u32,
+    pub label_utf8: *const u8,
+    pub label_len: usize,
+    pub allow_conflict: u32,
+    pub _pad: u32,
+}
+
 /// Host-provided versioned vtable passed to `plugin_init(const HostApiVTable*)`.
 /// Trailing function pointers may be appended in future minor ABI versions while
 /// keeping `struct_size` backward-compatible.
@@ -315,6 +342,16 @@ pub struct HostApiVTable {
         out_cap: usize,
         out_written: *mut usize,
     ) -> u32,
+    // v0.6 additions
+    pub resolve_address_id:
+        unsafe extern "C" fn(ctx: *mut c_void, address_id: u64, out_va: *mut u64) -> u32,
+    pub resolve_native_hash: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        canonical_hash: u64,
+        out_current_hash: *mut u64,
+    ) -> u32,
+    pub register_hotkey:
+        unsafe extern "C" fn(ctx: *mut c_void, desc: *const HotkeyDesc) -> u32,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
@@ -371,11 +408,11 @@ mod tests {
         assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
         assert_eq!(HookResult::from_u32(2), None);
 
-        for raw in 0..=7 {
+        for raw in 0..=14 {
             let kind = HookKind::from_u32(raw).expect("valid HookKind");
             assert_eq!(kind as u32, raw);
         }
-        assert_eq!(HookKind::from_u32(8), None);
+        assert_eq!(HookKind::from_u32(15), None);
     }
 
     #[test]

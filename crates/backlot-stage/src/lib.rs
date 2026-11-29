@@ -1,8 +1,12 @@
 //! Content-agnostic N-actor scene graphs, generational `ManifestSnapshot`,
 //! `AnimStreamLedger`, semantic linter, and 6-step analytic Two-Bone IK solver.
 
+pub mod anim_layer;
 pub mod bclip;
+pub mod consequence;
+pub mod distribution;
 pub mod ik;
+pub mod lease;
 pub mod linter;
 pub mod manifest;
 pub mod nudge;
@@ -14,11 +18,21 @@ pub mod user_overrides;
 use backlot_bridge::{EntityHandle, InternedId, TickId};
 use serde::{Deserialize, Serialize};
 
+pub use anim_layer::{
+    ActorLayerEvalTrace, ConditionTraceNode, ConditionalLayerRunner, LayerCandidateTrace,
+};
 pub use bclip::{
     Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary, BclipMarker, BclipMarkerKind,
     BclipTrack, RootMotionSample, SampledClipPose, MAX_BCLIP_BONES, MAX_BCLIP_BYTES,
     MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
 };
+pub use consequence::{
+    ConsequenceProposal, ConsequenceRegistry, ResolvedConsequence, MAX_PENDING_CONSEQUENCES,
+};
+pub use distribution::{
+    evaluate_actor_distributions, parse_actor_flag, EffectiveEntityTags, EntityTagProvenance,
+};
+pub use lease::{EmergencyReleaseMask, EntityLease, EntityLeaseRegistry, LeaseScope};
 pub use ik::{
     solve_bone_space_ik, solve_pair_alignment_probe, solve_two_bone_ik, AlignmentProbeReport,
     BoneSpaceIkInput, BoneSpaceIkSolution, TwoBoneIkResult,
@@ -27,8 +41,10 @@ pub use linter::{
     lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
 };
 pub use manifest::{
-    parse_manifest_toml, ApproachSpec, ApproachSpeed, ManifestParseError, PackAssetsSpec,
-    PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec, TriggerMode,
+    parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
+    DistributionRuleSpec, DistributionTargetKind, LayerConditionNode, ManifestParseError,
+    PackAssetsSpec, PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec,
+    TriggerMode,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{
@@ -38,11 +54,12 @@ pub use pack_loader::{
 };
 pub use runner::{
     compute_capture_radius_m, eval_conditions, find_posture_transition_path,
-    resolve_active_override, resolve_camera_preset, sample_weight_curve, ActiveScene, ActiveWindow,
-    ScenePhase, SceneRunner,
+    resolve_active_override, resolve_camera_preset, sample_weight_curve, ActiveScene,
+    ActiveSceneInfo, ActiveWindow, ScenePhase, SceneRunner,
 };
 pub use snapshot::{
-    AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, MAX_RETIRED_GENERATIONS,
+    AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, SceneCatalogEntry,
+    SceneCatalogQuery, MAX_RETIRED_GENERATIONS,
 };
 pub use user_overrides::{
     apply_user_overrides, load_user_overrides, save_user_overrides_atomic, UserOverrides,
@@ -2410,5 +2427,440 @@ bclip_path = "clips/wave_initiator.bclip"
             SceneCommand::ApplyBonePoseOverrides { actor: a, weight, overrides, .. }
             if *a == actor && *weight == 0.0 && overrides.is_empty()
         )));
+    }
+
+    #[test]
+    fn stage10a_namespaced_bclip_catalog_branching_jump_and_defeat_flag() {
+        // 1. Pack-namespaced .bclip keys do not collide across packs.
+        let mut lib = BclipLibrary::new();
+        let make_clip = |id_hash: u64| {
+            std::sync::Arc::new(Bclip {
+                header: BclipHeader {
+                    version: 1,
+                    flags: BclipFlags::empty(),
+                    fps: 30,
+                    bone_count: 1,
+                    frame_count: 2,
+                    marker_count: 0,
+                    reserved: 0,
+                    duration_ms: 1000,
+                    clip_id_hash: id_hash,
+                },
+                tracks: vec![BclipTrack {
+                    bone_id: 57005,
+                    translations: Some(vec![[0.0; 3], [0.1, 0.0, 0.0]]),
+                    rotations: Some(vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+                }],
+                root_motion: None,
+                markers: vec![],
+            })
+        };
+        lib.insert_for_pack("pack.alpha", "clips/entry.bclip", make_clip(0xAA));
+        lib.insert_for_pack("pack.beta", "clips/entry.bclip", make_clip(0xBB));
+        assert_eq!(
+            lib.get_for_pack(Some("pack.alpha"), "clips/entry.bclip")
+                .unwrap()
+                .header
+                .clip_id_hash,
+            0xAA
+        );
+        assert_eq!(
+            lib.get_for_pack(Some("pack.beta"), "clips/entry.bclip")
+                .unwrap()
+                .header
+                .clip_id_hash,
+            0xBB
+        );
+
+        // 2. .bclip-only scene (empty anim_dict) lints cleanly, supports tags/defeat/input_action, and plays with empty loaded_anim_dicts.
+        let defeat_pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "mod.defeat-pack"
+name = "Defeat Pack"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "surrender_grapple"
+display_name = "Surrender Grapple"
+entry_node = "hold"
+tags = ["defeat", "combat"]
+allow_combat_or_downed = true
+allowed_anchors = ["open_ground", "wall"]
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "full"
+  bclip_path = "clips/entry.bclip"
+
+[[scenes.nodes]]
+id = "branch_a"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "full"
+  bclip_path = "clips/entry.bclip"
+
+[[scenes.nodes]]
+id = "branch_b"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "full"
+  bclip_path = "clips/entry.bclip"
+
+[[scenes.edges]]
+from = "hold"
+to = "branch_a"
+trigger = "on_input"
+input_action = "choose_a"
+
+[[scenes.edges]]
+from = "hold"
+to = "branch_b"
+trigger = "on_input"
+input_action = "choose_b"
+"#,
+        )
+        .unwrap();
+        assert!(
+            lint_manifest(&defeat_pack).is_empty(),
+            "bclip-only pack should lint cleanly: {:?}",
+            lint_manifest(&defeat_pack)
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&defeat_pack), &mut cmds);
+        assert_eq!(manager.ledger.active_dict_count(), 0);
+
+        let hits = manager.current().query_scenes(&SceneCatalogQuery {
+            required_tags: vec!["defeat".into()],
+            excluded_tags: vec!["blocked".into()],
+            min_roles: Some(1),
+            max_roles: Some(2),
+            anchor_type: Some("wall".into()),
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].full_id, "mod.defeat-pack:surrender_grapple");
+
+        let mut bridge = backlot_bridge::MockBridge::default();
+        let actor = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        // Put actor in DOWNED | IN_COMBAT state.
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), actor);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("mod.defeat-pack:surrender_grapple"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        bridge.capture_snapshot(1, &mut snap);
+        snap.actors[0].flags = backlot_bridge::ActorStateFlags::DOWNED | backlot_bridge::ActorStateFlags::IN_COMBAT;
+        snap.delta_sec = 0.1;
+
+        let mut tcmds = Vec::new();
+        runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&lib), &mut tcmds);
+        assert_eq!(runner.scene_phase(sid), Some(&ScenePhase::Playing));
+        assert!(runner.is_actor_in_scene(actor));
+
+        // Discriminated input_action selects branch_b instead of branch_a.
+        assert!(runner.submit_input(sid, "initiator", "choose_b"));
+        runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&lib), &mut tcmds);
+        assert_eq!(runner.current_node_id(sid), Some("branch_b"));
+
+        // Imperative jump_to_node transitions directly to branch_a.
+        assert!(runner.jump_to_node(sid, "branch_a", &snap, &DummyCtx, None, Some(&lib), &mut tcmds));
+        assert_eq!(runner.current_node_id(sid), Some("branch_a"));
+
+        // DEAD flag still aborts even when allow_combat_or_downed = true.
+        snap.actors[0].flags = backlot_bridge::ActorStateFlags::DEAD;
+        runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&lib), &mut tcmds);
+        assert_eq!(runner.active_count(), 0);
+    }
+
+    #[test]
+    fn distributions_assign_tags_with_provenance_and_conditional_layers_trace_and_yield() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "community.living-idles"
+name = "Living Idles"
+version = "1.0.0"
+
+[bone_masks.upper_body]
+mode = "additive"
+bones = ["SKEL_Spine3"]
+
+[[distributions]]
+id = "tag_rain_wearer"
+target_kind = "actor"
+match_wearables = ["hat"]
+chance = 1.0
+add_tags = ["role:hatted_suspect"]
+
+[[anim_layers]]
+id = "nervous_bolo_idle"
+slot = "idle_upper"
+priority = 90
+bone_mask = "upper_body"
+bclip_path = "clips/nervous.bclip"
+[anim_layers.condition]
+op = "and"
+children = [
+  { op = "bolo_match_gte", value = 0.65 },
+  { op = "wearable_present", wearable = "hat" },
+  { op = "not", child = { op = "flag_set", flag = "in_vehicle" } }
+]
+
+[[anim_layers]]
+id = "shiver_in_rain"
+slot = "idle_upper"
+priority = 50
+bone_mask = "upper_body"
+anim_dict = "amb@rain"
+anim_clip = "shiver"
+[anim_layers.condition]
+op = "weather_in"
+values = ["rain"]
+
+[[scenes]]
+id = "quick_talk"
+display_name = "Quick Talk"
+entry_node = "talk"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "talk"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "upper_body"
+  bclip_path = "clips/nervous.bclip"
+"#,
+        )
+        .unwrap();
+        assert!(
+            lint_manifest(&pack).is_empty(),
+            "distributions + anim_layers pack must lint cleanly: {:?}",
+            lint_manifest(&pack)
+        );
+
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert_for_pack(
+            "community.living-idles",
+            "clips/nervous.bclip",
+            std::sync::Arc::new(Bclip {
+                header: BclipHeader {
+                    version: 1,
+                    flags: BclipFlags::ADDITIVE,
+                    fps: 30,
+                    bone_count: 1,
+                    frame_count: 2,
+                    marker_count: 0,
+                    reserved: 0,
+                    duration_ms: 1000,
+                    clip_id_hash: 0x55,
+                },
+                tracks: vec![BclipTrack {
+                    bone_id: 24818,
+                    translations: Some(vec![[0.0; 3], [0.02, 0.0, 0.0]]),
+                    rotations: Some(vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+                }],
+                root_motion: None,
+                markers: vec![],
+            }),
+        );
+
+        let mut bridge = backlot_bridge::MockBridge::default();
+        let player = bridge.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        bridge.set_actor_wearables(player, backlot_bridge::WearableFlags::HAT | backlot_bridge::WearableFlags::GLASSES);
+        bridge.record_police_sighting(player);
+        bridge.set_weather_hash(hash_canonical_str("rain"));
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let runner = SceneRunner::default();
+        let mut layer_runner = ConditionalLayerRunner::new();
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+
+        bridge.capture_snapshot(1, &mut snap);
+        layer_runner.tick(&snap, &manager.current(), &DummyCtx, &runner, Some(&clip_lib), &mut cmds);
+
+        let tags = layer_runner.tags_for_actor(player).unwrap();
+        assert!(tags.has_tag("wearable:hat"));
+        assert!(tags.has_tag("bolo:recognized"));
+        assert!(tags.tags.iter().any(|t| t.tag == "role:hatted_suspect" && t.pack_id == "community.living-idles" && t.rule_id == "tag_rain_wearer"));
+
+        // Higher-priority nervous_bolo_idle (90) wins over shiver_in_rain (50), and emits bclip overrides.
+        let tr = layer_runner.trace_for_actor(player).unwrap();
+        assert!(!tr.yielded_to_scene);
+        assert_eq!(tr.active_layers.get(&AnimLayerSlot::IdleUpper).map(|(_, l)| l.as_str()), Some("nervous_bolo_idle"));
+        assert!(cmds.iter().any(|c| matches!(c, SceneCommand::ApplyBonePoseOverrides { actor, weight, .. } if *actor == player && *weight > 0.5)));
+
+        // Remove hat + glasses -> BOLO drops < 0.65, nervous_bolo_idle fails, shiver_in_rain takes over!
+        cmds.clear();
+        bridge.set_actor_wearables(player, backlot_bridge::WearableFlags::empty());
+        bridge.capture_snapshot(2, &mut snap);
+        layer_runner.tick(&snap, &manager.current(), &DummyCtx, &runner, Some(&clip_lib), &mut cmds);
+        let tr2 = layer_runner.trace_for_actor(player).unwrap();
+        assert_eq!(tr2.active_layers.get(&AnimLayerSlot::IdleUpper).map(|(_, l)| l.as_str()), Some("shiver_in_rain"));
+        assert!(!tr2.candidates[0].matched);
+        assert!(cmds.iter().any(|c| matches!(c, SceneCommand::PlayLayeredClip { actor, .. } if *actor == player)));
+
+        // Entering a SceneRunner scene yields conditional layers and stops the native clip cleanly.
+        cmds.clear();
+        let mut s_runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), player);
+        s_runner.start_scene(&mut manager, hash_canonical_str("community.living-idles:quick_talk"), roles, None, &mut cmds).unwrap();
+        layer_runner.tick(&snap, &manager.current(), &DummyCtx, &s_runner, Some(&clip_lib), &mut cmds);
+        let tr3 = layer_runner.trace_for_actor(player).unwrap();
+        assert!(tr3.yielded_to_scene);
+        assert_eq!(layer_runner.active_layer_count(), 0);
+        assert!(cmds.iter().any(|c| matches!(c, SceneCommand::StopLayeredClip { actor, .. } if *actor == player)));
+    }
+
+    #[test]
+    fn entity_lease_registry_and_weighted_consequence_resolution() {
+        let mut reg = EntityLeaseRegistry::new();
+        let actor = EntityHandle::new(10, 1);
+        let mut cmds = Vec::new();
+        let all_mask = EmergencyReleaseMask::from_bits_truncate(0x3F);
+
+        // Compatible scopes (GazeAndSpeech + UpperBodyGesture) coexist without ambient AI lock.
+        let l1 = reg.acquire(
+            actor,
+            100,
+            LeaseScope::GazeAndSpeech,
+            10,
+            Some(2.0),
+            all_mask,
+            &mut cmds,
+        );
+        let l2 = reg.acquire(
+            actor,
+            200,
+            LeaseScope::UpperBodyGesture,
+            10,
+            Some(2.0),
+            all_mask,
+            &mut cmds,
+        );
+        assert!(l1.is_some() && l2.is_some());
+        assert!(cmds.is_empty());
+
+        // Higher-priority FullBodyScene preempts conflicting leases and emits SetAmbientAiLock(true) once.
+        let l3 = reg
+            .acquire(
+                actor,
+                300,
+                LeaseScope::FullBodyScene,
+                50,
+                Some(1.0),
+                EmergencyReleaseMask::IN_COMBAT.union(EmergencyReleaseMask::DEAD),
+                &mut cmds,
+            )
+            .unwrap();
+        assert_eq!(reg.leases_for(actor).len(), 1);
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, SceneCommand::SetAmbientAiLock { locked: true, .. }))
+                .count(),
+            1
+        );
+
+        // If actor is in active_scene_actors, TTL expiry does not unlock ambient AI yet.
+        cmds.clear();
+        let mut snap = WorldSnapshot::with_capacity(4, 4, 2, 2);
+        snap.delta_sec = 1.5;
+        snap.actors.push(backlot_bridge::ActorSnapshot {
+            handle: actor,
+            actor_seed: 10,
+            archetype_hash: 1,
+            root: backlot_bridge::TransformPod::IDENTITY,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: SkeletonMetrics::preset_average(),
+            bone_slice: (0, 0),
+            flags: backlot_bridge::ActorStateFlags::empty(),
+            wearables: backlot_bridge::WearableFlags::empty(),
+            outfit_hash: 0,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
+        });
+        let expired = reg.tick(&snap, &[actor], &mut cmds);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].lease_id, l3);
+        assert!(cmds.is_empty());
+
+        // Re-acquire and expire when NOT in active_scene_actors -> emits SetAmbientAiLock(false).
+        let _ = reg.acquire(
+            actor,
+            300,
+            LeaseScope::FullBodyScene,
+            50,
+            Some(0.5),
+            all_mask,
+            &mut cmds,
+        );
+        cmds.clear();
+        let expired2 = reg.tick(&snap, &[], &mut cmds);
+        assert_eq!(expired2.len(), 1);
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, SceneCommand::SetAmbientAiLock { actor: a, locked: false } if *a == actor)));
+
+        // ConsequenceRegistry honors priority tiers, then deterministic weighted choice.
+        let mut cres = ConsequenceRegistry::new();
+        let cat = hash_canonical_str("defeat");
+        assert!(cres.submit(ConsequenceProposal {
+            plugin_id_hash: 1,
+            target_actor: actor,
+            category_hash: cat,
+            consequence_hash: hash_canonical_str("low_prio"),
+            priority: 10,
+            weight: 100.0,
+            handoff_scene_hash: 1,
+        }));
+        assert!(cres.submit(ConsequenceProposal {
+            plugin_id_hash: 2,
+            target_actor: actor,
+            category_hash: cat,
+            consequence_hash: hash_canonical_str("high_prio"),
+            priority: 50,
+            weight: 1.0,
+            handoff_scene_hash: 2,
+        }));
+        let win = cres.resolve_for(actor, cat, 42).unwrap();
+        assert_eq!(win.winner.consequence_hash, hash_canonical_str("high_prio"));
+        assert_eq!(win.candidate_count, 2);
+        assert_eq!(cres.pending_count(), 0);
     }
 }

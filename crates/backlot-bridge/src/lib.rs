@@ -24,9 +24,9 @@ pub use command_queue::{
 };
 pub use fs_util::{backup_path_for, write_file_atomic, write_file_atomic_with_backup};
 pub use ipc::{
-    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveSessionStatus,
-    LiveWorldSummary, StudioIpcRequest, StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT,
-    MAX_IPC_LINE_BYTES,
+    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LivePluginProfileEntry,
+    LiveSessionStatus, LiveWorldSummary, StudioIpcRequest, StudioIpcResponse,
+    DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,
 };
 #[cfg(feature = "mock")]
 pub use mock::MockBridge;
@@ -35,9 +35,9 @@ pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWrit
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
     hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnchorSnapshot,
-    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot, RegionId,
-    SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance, SurfaceHit, TickId,
-    TransformPod, WitnessEvent, WorldSnapshot,
+    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
+    PoliceBoloSnapshot, RegionId, SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance,
+    SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldSnapshot,
 };
 
 #[cfg(test)]
@@ -579,5 +579,118 @@ mod tests {
         assert!(bridge.despawn_actor(a));
         assert_eq!(bridge.active_prop_count(), 0);
         assert_eq!(bridge.last_pose_overrides(a), None);
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn police_bolo_recognition_drops_when_removing_hat_glasses_or_mask() {
+        let mut bridge = MockBridge::default();
+        let player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        assert!(bridge.set_actor_wearables(player, WearableFlags::HAT | WearableFlags::GLASSES));
+        assert!(bridge.record_police_sighting(player));
+
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        bridge.capture_snapshot(1, &mut snap);
+        assert!(snap.police_bolo.active);
+        assert!((snap.police_bolo.recognition_confidence - 1.0).abs() < 1e-5);
+
+        // Removing hat drops recognition confidence.
+        bridge.execute_commands(
+            2,
+            &[StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::SetWearableProp {
+                    actor: player,
+                    wearable: WearableFlags::HAT,
+                    equipped: false,
+                    prop_hash: 0,
+                },
+            }],
+        );
+        bridge.capture_snapshot(2, &mut snap);
+        let after_hat = snap.police_bolo.recognition_confidence;
+        assert!(after_hat < 0.85, "removing hat must reduce BOLO recognition: {after_hat}");
+
+        // Removing glasses drops recognition confidence further.
+        bridge.execute_commands(
+            3,
+            &[StampedCommand {
+                issued_tick: 3,
+                command: SceneCommand::SetWearableProp {
+                    actor: player,
+                    wearable: WearableFlags::GLASSES,
+                    equipped: false,
+                    prop_hash: 0,
+                },
+            }],
+        );
+        bridge.capture_snapshot(3, &mut snap);
+        assert!(
+            snap.police_bolo.recognition_confidence < after_hat,
+            "removing glasses must reduce BOLO recognition further"
+        );
+
+        // If police only saw a masked suspect, removing the mask drops recognition sharply.
+        assert!(bridge.set_actor_wearables(player, WearableFlags::MASK));
+        assert!(bridge.record_police_sighting(player));
+        assert!(bridge.set_actor_wearables(player, WearableFlags::empty()));
+        bridge.capture_snapshot(4, &mut snap);
+        assert!(snap.police_bolo.recognition_confidence <= 0.25);
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn vehicles_lethal_interception_and_bidirectional_pacify_work() {
+        let mut bridge = MockBridge::default();
+        let player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let guard = bridge.spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        bridge.set_actor_flags(guard, ActorStateFlags::IN_COMBAT);
+
+        let car = bridge.spawn_vehicle(0xCAFE, hash_canonical_str("sedan"), TransformPod::IDENTITY, 4);
+        assert!(bridge.set_actor_vehicle_seat(player, Some((car, -1))));
+        assert!(bridge.record_police_sighting(player));
+        bridge.set_game_clock_sec(3600.0);
+
+        let mut snap = WorldSnapshot::with_capacity(8, 16, 4, 4);
+        bridge.capture_snapshot(1, &mut snap);
+        assert!(snap.game_clock_sec >= 3600.0 && (snap.game_clock_sec - 3600.0).abs() < 0.05);
+        assert_eq!(snap.vehicles.len(), 1);
+        assert_eq!(snap.vehicles[0].occupants, vec![(-1, player)]);
+        assert_eq!(snap.police_bolo.described_vehicle_hash, 0xCAFE);
+
+        // Enable lethal interception and apply lethal damage -> clamped to floor + LETHAL_PENDING.
+        bridge.execute_commands(
+            2,
+            &[
+                StampedCommand {
+                    issued_tick: 2,
+                    command: SceneCommand::SetLethalInterception {
+                        actor: player,
+                        enabled: true,
+                        floor_health_norm: 0.1,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 2,
+                    command: SceneCommand::SetBidirectionalPacify {
+                        a: player,
+                        b: guard,
+                        pacified: true,
+                        clear_combat: true,
+                    },
+                },
+            ],
+        );
+        assert!(bridge.apply_damage(player, 2.5));
+        assert!(bridge.is_pacified(player, guard));
+        assert!(bridge.is_pacified(guard, player));
+
+        bridge.capture_snapshot(3, &mut snap);
+        let p_snap = snap.actors.iter().find(|a| a.handle == player).unwrap();
+        let g_snap = snap.actors.iter().find(|a| a.handle == guard).unwrap();
+        assert!((p_snap.health_norm - 0.1).abs() < 1e-5);
+        assert!(p_snap.flags.contains(ActorStateFlags::LETHAL_PENDING));
+        assert!(!p_snap.flags.contains(ActorStateFlags::DEAD));
+        assert!(!g_snap.flags.contains(ActorStateFlags::IN_COMBAT));
     }
 }
