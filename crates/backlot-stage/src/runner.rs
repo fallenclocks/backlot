@@ -4,7 +4,7 @@ use std::{
 };
 
 use backlot_bridge::{
-    bone_name_to_id, bones::SKEL_R_HAND, hash_canonical_str, joaat, limb_chain_bone_ids,
+    bones::SKEL_R_HAND, hash_canonical_str, joaat, limb_chain_bone_ids, resolve_bone_id,
     ActorSnapshot, ActorStateFlags, EntityHandle, InternedId, LimbSlot, SceneCommand,
     SceneInstanceId, SkeletonMetrics, WorldSnapshot,
 };
@@ -309,6 +309,193 @@ impl Default for SceneRunner {
     }
 }
 
+fn bone_height_m(skel: SkeletonMetrics, bone: Option<&str>) -> f32 {
+    let pelvis = (skel.pelvis_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0;
+    let shoulder = (skel.shoulder_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0;
+    let span = (shoulder - pelvis).max(0.15);
+    match bone {
+        Some("SKEL_Head") => shoulder + 0.24,
+        Some("SKEL_Neck_1") => shoulder + 0.08,
+        Some("SKEL_Pelvis") => pelvis,
+        Some("SKEL_Spine0") => pelvis + span * 0.20,
+        Some("SKEL_Spine1") => pelvis + span * 0.45,
+        Some("SKEL_Spine2") => pelvis + span * 0.70,
+        _ => shoulder,
+    }
+}
+
+fn lookup_actor_bone_world_pos(
+    world: &WorldSnapshot,
+    actor: &ActorSnapshot,
+    bone_name: &str,
+) -> Vec3 {
+    let bid = resolve_bone_id(bone_name);
+    if let Some(tf) = world
+        .bones_for(actor)
+        .iter()
+        .find_map(|&(id, tf)| (id == bid).then_some(tf))
+    {
+        let p = tf.position_vec3();
+        if p.is_finite() {
+            return p;
+        }
+    }
+    let rp = actor.root.position_vec3();
+    let safe_root = if rp.is_finite() { rp } else { Vec3::ZERO };
+    safe_root + Vec3::new(0.0, 0.0, bone_height_m(actor.skeleton, Some(bone_name)))
+}
+
+/// Resolve a bone name (canonical or custom extra bone) or named `[sockets.<name>]` on `actor`,
+/// returning `(world_pos, resolved_bone_name, resolved_proxy_part)`.
+pub fn resolve_actor_bone_or_socket<'a>(
+    actor: &ActorSnapshot,
+    bone_or_socket_name: &'a str,
+    pack_id: &str,
+    snapshot: &'a ManifestSnapshot,
+    world: &WorldSnapshot,
+) -> (Vec3, Option<&'a str>, Option<&'a str>) {
+    if let Some(socket) = snapshot.resolve_socket(pack_id, bone_or_socket_name) {
+        let base_world = lookup_actor_bone_world_pos(world, actor, &socket.parent_bone);
+        let off = Vec3::from_array(socket.offset_local);
+        let safe_off = if off.is_finite() { off } else { Vec3::ZERO };
+        let world_pos = base_world + actor.root.rotation_quat() * safe_off;
+        return (
+            world_pos,
+            Some(socket.parent_bone.as_str()),
+            socket.proxy_part.as_deref(),
+        );
+    }
+    let world_pos = lookup_actor_bone_world_pos(world, actor, bone_or_socket_name);
+    (world_pos, Some(bone_or_socket_name), None)
+}
+
+fn directional_bone_radius_m(skel: SkeletonMetrics, bone: Option<&str>, dir_local: Vec3) -> f32 {
+    let ant = skel.region_anterior_mm(bone) as f32 / 1000.0;
+    let post = skel.region_posterior_mm(bone) as f32 / 1000.0;
+    let half_w = (skel.region_width_mm(bone) as f32 * 0.5) / 1000.0;
+    let hx = dir_local.x;
+    let hy = dir_local.y;
+    let len_sq = hx * hx + hy * hy;
+    if len_sq <= 1e-8 {
+        return ant.max(0.01);
+    }
+    let inv_len = 1.0 / len_sq.sqrt();
+    let dx = hx * inv_len;
+    let dy = hy * inv_len;
+    let ry = if dy < 0.0 { ant } else { post }.max(0.01);
+    let rx = half_w.max(0.01);
+    let denom_sq = (dx / rx) * (dx / rx) + (dy / ry) * (dy / ry);
+    if denom_sq > 1e-8 {
+        1.0 / denom_sq.sqrt()
+    } else {
+        ry
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_bone_to_bone_pelvis_delta(
+    src_actor: &ActorSnapshot,
+    dst_actor: &ActorSnapshot,
+    anchor: &crate::manifest::ContactAnchorSpec,
+    pack_id: &str,
+    snapshot: &ManifestSnapshot,
+    contact_rules: &[ContactRuleSpec],
+    world: &WorldSnapshot,
+) -> Vec3 {
+    let Some(src_name) = anchor
+        .source_bone
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Vec3::ZERO;
+    };
+    let Some(dst_name) = anchor
+        .target_bone
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Vec3::ZERO;
+    };
+
+    let (src_world, src_bone, src_proxy) =
+        resolve_actor_bone_or_socket(src_actor, src_name, pack_id, snapshot, world);
+    let (dst_world, dst_bone, dst_proxy) =
+        resolve_actor_bone_or_socket(dst_actor, dst_name, pack_id, snapshot, world);
+    let src_part = src_proxy.unwrap_or_else(|| target_bone_to_proxy_parts(src_bone)[0]);
+    let dst_part = dst_proxy.unwrap_or_else(|| target_bone_to_proxy_parts(dst_bone)[0]);
+    let rule = effective_contact_rule_for_pair(contact_rules, src_part, dst_part);
+    let allow_overlap = rule.is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap);
+
+    let dst_rot = dst_actor.root.rotation_quat();
+    let off_local = Vec3::from_array(anchor.offset_local);
+    let safe_off = if off_local.is_finite() {
+        off_local
+    } else {
+        Vec3::ZERO
+    };
+    let rotated_off = dst_rot * safe_off;
+    let raw_delta = dst_world - src_world + rotated_off;
+
+    let delta = if allow_overlap {
+        raw_delta
+    } else {
+        let src_pos = src_actor.root.position_vec3();
+        let dst_pos = dst_actor.root.position_vec3();
+        let sep_xy = Vec3::new(src_world.x - dst_world.x, src_world.y - dst_world.y, 0.0);
+        let root_sep_xy = Vec3::new(src_pos.x - dst_pos.x, src_pos.y - dst_pos.y, 0.0);
+        let approach_world = if sep_xy.length_squared() > 1e-6 {
+            sep_xy.normalize()
+        } else if root_sep_xy.length_squared() > 1e-6 {
+            root_sep_xy.normalize()
+        } else {
+            let fwd = dst_rot * Vec3::NEG_Y;
+            Vec3::new(fwd.x, fwd.y, 0.0).normalize_or(Vec3::NEG_Y)
+        };
+
+        let src_rot = src_actor.root.rotation_quat();
+        let src_parent_world = src_bone
+            .map(|b| lookup_actor_bone_world_pos(world, src_actor, b))
+            .unwrap_or(src_world);
+        let dst_parent_world = dst_bone
+            .map(|b| lookup_actor_bone_world_pos(world, dst_actor, b))
+            .unwrap_or(dst_world);
+
+        let src_r = directional_bone_radius_m(
+            src_actor.skeleton,
+            src_bone,
+            src_rot.inverse() * (-approach_world),
+        );
+        let dst_r = directional_bone_radius_m(
+            dst_actor.skeleton,
+            dst_bone,
+            dst_rot.inverse() * approach_world,
+        );
+        let src_existing = (src_world - src_parent_world)
+            .dot(-approach_world)
+            .max(0.0);
+        let dst_existing = ((dst_world + rotated_off) - dst_parent_world)
+            .dot(approach_world)
+            .max(0.0);
+        let mut clearance_m =
+            (src_r - src_existing).max(0.0) + (dst_r - dst_existing).max(0.0);
+        if let Some(r) = rule {
+            if r.mode == ContactRuleMode::SurfaceContact {
+                if let Some(d) = r.max_depth_mm.filter(|d| d.is_finite() && *d > 0.0) {
+                    let press_m = (d * 0.25).min(10.0) / 1000.0;
+                    clearance_m = (clearance_m - press_m).max(0.0);
+                }
+            }
+        }
+        raw_delta + approach_world * clearance_m
+    };
+
+    Vec3::new(
+        delta.x.clamp(-0.85, 0.85),
+        delta.y.clamp(-0.85, 0.85),
+        delta.z.clamp(-0.85, 0.85),
+    )
+}
+
 impl SceneRunner {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
@@ -539,6 +726,8 @@ impl SceneRunner {
         Self::emit_node_pelvis_offsets(
             spec,
             next_node,
+            pack_id.unwrap_or(""),
+            &scene.snapshot,
             &contact_rules,
             0.0,
             0.0,
@@ -549,6 +738,8 @@ impl SceneRunner {
         );
         Self::emit_node_ik_pins(
             next_node,
+            pack_id.unwrap_or(""),
+            &scene.snapshot,
             &contact_rules,
             scene.scene_hash,
             scene.anchor_id,
@@ -1073,6 +1264,8 @@ impl SceneRunner {
             Self::emit_node_pelvis_offsets(
                 spec,
                 node,
+                pack_id.unwrap_or(""),
+                &scene.snapshot,
                 &contact_rules,
                 scene.node_elapsed_sec,
                 scene.node_total_elapsed_sec,
@@ -1083,6 +1276,8 @@ impl SceneRunner {
             );
             Self::emit_node_ik_pins(
                 node,
+                pack_id.unwrap_or(""),
+                &scene.snapshot,
                 &contact_rules,
                 scene.scene_hash,
                 scene.anchor_id,
@@ -1634,7 +1829,11 @@ impl SceneRunner {
                         .get("bone")
                         .and_then(|v| v.as_str())
                         .unwrap_or("SKEL_R_Hand");
-                    let bone_id = bone_name_to_id(bone_name).unwrap_or(SKEL_R_HAND);
+                    let bone_id = if bone_name.trim().is_empty() {
+                        SKEL_R_HAND
+                    } else {
+                        resolve_bone_id(bone_name)
+                    };
                     let offset_local = Self::param_vec3(&kf.params, "offset").unwrap_or([
                         Self::param_f32(&kf.params, "offset_x", 0.0),
                         Self::param_f32(&kf.params, "offset_y", 0.0),
@@ -1776,19 +1975,7 @@ impl SceneRunner {
     }
 
     fn bone_height_m(skel: SkeletonMetrics, bone: Option<&str>) -> f32 {
-        let pelvis = (skel.pelvis_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0;
-        let shoulder =
-            (skel.shoulder_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0;
-        let span = (shoulder - pelvis).max(0.15);
-        match bone {
-            Some("SKEL_Head") => shoulder + 0.24,
-            Some("SKEL_Neck_1") => shoulder + 0.08,
-            Some("SKEL_Pelvis") => pelvis,
-            Some("SKEL_Spine0") => pelvis + span * 0.20,
-            Some("SKEL_Spine1") => pelvis + span * 0.45,
-            Some("SKEL_Spine2") => pelvis + span * 0.70,
-            _ => shoulder,
-        }
+        bone_height_m(skel, bone)
     }
 
     fn zero_pelvis_offsets(
@@ -1810,17 +1997,7 @@ impl SceneRunner {
         actor: &ActorSnapshot,
         bone_name: &str,
     ) -> Vec3 {
-        if let Some(bid) = bone_name_to_id(bone_name) {
-            if let Some(tf) = world
-                .bones_for(actor)
-                .iter()
-                .find_map(|&(id, tf)| (id == bid).then_some(tf))
-            {
-                return tf.position_vec3();
-            }
-        }
-        actor.root.position_vec3()
-            + Vec3::new(0.0, 0.0, Self::bone_height_m(actor.skeleton, Some(bone_name)))
+        lookup_actor_bone_world_pos(world, actor, bone_name)
     }
 
     fn max_pelvis_drop_from_knee_m(skel: SkeletonMetrics, max_knee_flex_deg: f32) -> f32 {
@@ -1840,6 +2017,8 @@ impl SceneRunner {
     fn emit_node_pelvis_offsets(
         spec: &SceneSpec,
         node: &NodeSpec,
+        pack_id: &str,
+        snapshot: &ManifestSnapshot,
         contact_rules: &[ContactRuleSpec],
         elapsed_sec: f32,
         total_elapsed_sec: f32,
@@ -1879,6 +2058,7 @@ impl SceneRunner {
                                     )
                                     .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
                             }
+                            ContactAnchorKind::BoneToBone => false,
                         };
                         let src_role_spec = spec.roles.iter().find(|r| r.slot == anchor.source_role);
                         let allow_comp =
@@ -2014,6 +2194,15 @@ impl SceneRunner {
                                     d.z.clamp(-0.60, 0.60),
                                 )
                             }
+                            ContactAnchorKind::BoneToBone => compute_bone_to_bone_pelvis_delta(
+                                src_actor,
+                                dst_actor,
+                                anchor,
+                                pack_id,
+                                snapshot,
+                                contact_rules,
+                                world,
+                            ),
                         };
 
                         if delta_v.length_squared() > 1e-8 {
@@ -2075,8 +2264,13 @@ impl SceneRunner {
                     else {
                         continue;
                     };
-                    let src_z = Self::bone_height_m(src_actor.skeleton, pin.target_bone.as_deref());
-                    let dst_z = Self::bone_height_m(dst_actor.skeleton, pin.target_bone.as_deref());
+                    let effective_bone = pin.target_bone.as_deref().map(|n| {
+                        snapshot
+                            .resolve_socket(pack_id, n)
+                            .map_or(n, |s| s.parent_bone.as_str())
+                    });
+                    let src_z = Self::bone_height_m(src_actor.skeleton, effective_bone);
+                    let dst_z = Self::bone_height_m(dst_actor.skeleton, effective_bone);
                     let height_delta = (src_z - dst_z).max(0.0);
                     let drop = (height_delta * 0.55).min(max_drop).max(0.0);
                     if drop > best_drop || (drop > 1e-4 && w > best_w) {
@@ -2112,6 +2306,8 @@ impl SceneRunner {
     #[allow(clippy::too_many_arguments)]
     fn emit_node_ik_pins(
         node: &NodeSpec,
+        pack_id: &str,
+        snapshot: &ManifestSnapshot,
         contact_rules: &[ContactRuleSpec],
         scene_hash: InternedId,
         anchor_id: Option<u64>,
@@ -2147,6 +2343,8 @@ impl SceneRunner {
                 let target_world = Self::resolve_pin_target(
                     pin,
                     limb,
+                    pack_id,
+                    snapshot,
                     contact_rules,
                     scene_hash,
                     anchor_id,
@@ -2156,7 +2354,11 @@ impl SceneRunner {
                     nudges,
                 );
                 let src_bones = world.bones_for(src_actor);
-                let pole_bone_id = pin.pole_hint_bone.as_deref().and_then(bone_name_to_id);
+                let pole_bone_id = pin
+                    .pole_hint_bone
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(resolve_bone_id);
                 let dst_actor = if matches!(pin.target_kind, IkTargetKind::RoleBone) {
                     pin.target_role
                         .as_deref()
@@ -2165,13 +2367,20 @@ impl SceneRunner {
                 } else {
                     None
                 };
+                let resolved_socket = pin
+                    .target_bone
+                    .as_deref()
+                    .and_then(|n| snapshot.resolve_socket(pack_id, n));
+                let effective_target_bone = resolved_socket
+                    .map(|s| s.parent_bone.as_str())
+                    .or(pin.target_bone.as_deref());
                 let pole_push_world = dst_actor.map_or(Vec3::ZERO, |dst| {
                     src_rot
                         * compute_pole_pushout_offset_for_pair_m(
                             limb,
                             src_actor.skeleton,
                             dst.skeleton,
-                            pin.target_bone.as_deref(),
+                            effective_target_bone,
                         )
                 });
                 let pole_world_base = pole_bone_id
@@ -2203,7 +2412,9 @@ impl SceneRunner {
                 let initial_pole = pole_world_base + pole_push_world;
                 let pole_world = if let Some(dst) = dst_actor {
                     let (_, lower_limb_part) = limb_part_names(limb);
-                    let target_part = target_bone_to_proxy_parts(pin.target_bone.as_deref())[0];
+                    let target_part = resolved_socket
+                        .and_then(|s| s.proxy_part.as_deref())
+                        .unwrap_or_else(|| target_bone_to_proxy_parts(effective_target_bone)[0]);
                     let allow_limb_overlap = if matches!(target_part, "pelvis" | "belly" | "chest") {
                         effective_contact_rule_for_pair(contact_rules, lower_limb_part, target_part)
                             .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
@@ -2340,6 +2551,8 @@ impl SceneRunner {
     fn resolve_pin_target(
         pin: &IkPinSpec,
         limb: LimbSlot,
+        pack_id: &str,
+        snapshot: &ManifestSnapshot,
         contact_rules: &[ContactRuleSpec],
         scene_hash: InternedId,
         anchor_id: Option<u64>,
@@ -2367,21 +2580,31 @@ impl SceneRunner {
                         })
                     });
                     let dst_rot = dst_actor.root.rotation_quat();
-                    let anchor_world = pin
-                        .target_bone
-                        .as_deref()
-                        .and_then(bone_name_to_id)
-                        .and_then(|bone_id| {
-                            world
-                                .bones_for(dst_actor)
-                                .iter()
-                                .find_map(|&(id, tf)| (id == bone_id).then_some(tf.position_vec3()))
-                        })
-                        .unwrap_or_else(|| {
-                            let z_off =
-                                Self::bone_height_m(dst_actor.skeleton, pin.target_bone.as_deref());
-                            dst_actor.root.position_vec3() + Vec3::new(0.0, 0.0, z_off)
-                        });
+                    let target_name = pin.target_bone.as_deref().unwrap_or("");
+                    let (anchor_world, resolved_bone, resolved_proxy_part, socket_has_offset) =
+                        if target_name.is_empty() {
+                            let z_off = bone_height_m(dst_actor.skeleton, None);
+                            (
+                                dst_actor.root.position_vec3() + Vec3::new(0.0, 0.0, z_off),
+                                None,
+                                None,
+                                false,
+                            )
+                        } else {
+                            let (pos, bone, proxy) = resolve_actor_bone_or_socket(
+                                dst_actor,
+                                target_name,
+                                pack_id,
+                                snapshot,
+                                world,
+                            );
+                            let has_socket_off =
+                                snapshot.resolve_socket(pack_id, target_name).is_some_and(|s| {
+                                    let v = Vec3::from_array(s.offset_local);
+                                    v.is_finite() && v.length_squared() > 1e-8
+                                });
+                            (pos, bone, proxy, has_socket_off)
+                        };
 
                     let (upper_id, _, _) = limb_chain_bone_ids(limb);
                     let src_origin = world
@@ -2398,16 +2621,19 @@ impl SceneRunner {
                         .then(|| dst_rot.inverse() * approach_world);
 
                     let (end_part, _) = limb_part_names(limb);
-                    let target_part = target_bone_to_proxy_parts(pin.target_bone.as_deref())[0];
+                    let target_part = resolved_proxy_part
+                        .unwrap_or_else(|| target_bone_to_proxy_parts(resolved_bone)[0]);
                     let rule =
                         effective_contact_rule_for_pair(contact_rules, end_part, target_part);
                     let cleared_offset =
-                        if rule.is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap) {
+                        if socket_has_offset
+                            || rule.is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                        {
                             offset_local
                         } else {
                             let mut c = compute_region_surface_clearance_with_context_m(
                                 dst_actor.skeleton,
-                                pin.target_bone.as_deref(),
+                                resolved_bone,
                                 offset_local,
                                 Some(src_actor.skeleton),
                                 Some(limb),

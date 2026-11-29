@@ -16,6 +16,7 @@ use crate::{
     ik::solve_two_bone_ik,
     manifest::{ContactProfileSpec, ContactRuleMode, ContactRuleSpec, NodeSpec},
     pose_eval::ActorRigPose,
+    snapshot::ManifestSnapshot,
 };
 
 /// Canonical body-proxy part names exposed by [`ActorBodyVolume`] (3 torso ellipsoids + 13 capsules).
@@ -53,10 +54,11 @@ pub const fn limb_part_names(limb: LimbSlot) -> (&'static str, &'static str) {
     }
 }
 
-/// Map a canonical skeleton bone name to matching body-proxy part names (primary region first).
+/// Map a canonical (or recognized extra) skeleton bone name to matching body-proxy part names (primary region first).
 pub fn target_bone_to_proxy_parts(bone_name: Option<&str>) -> &'static [&'static str] {
     match bone_name {
         Some("SKEL_Head" | "SKEL_Neck_1") => &["head"],
+        Some(b) if b.starts_with("FACIAL_") => &["head"],
         Some("SKEL_Spine3" | "SKEL_Spine2" | "SKEL_L_Clavicle" | "SKEL_R_Clavicle") => {
             &["chest", "belly"]
         }
@@ -65,9 +67,11 @@ pub fn target_bone_to_proxy_parts(bone_name: Option<&str>) -> &'static [&'static
         Some("SKEL_L_UpperArm") => &["l_upper_arm", "chest"],
         Some("SKEL_L_Forearm") => &["l_forearm"],
         Some("SKEL_L_Hand") => &["l_hand"],
+        Some(b) if b.starts_with("SKEL_L_Finger") => &["l_hand"],
         Some("SKEL_R_UpperArm") => &["r_upper_arm", "chest"],
         Some("SKEL_R_Forearm") => &["r_forearm"],
         Some("SKEL_R_Hand") => &["r_hand"],
+        Some(b) if b.starts_with("SKEL_R_Finger") => &["r_hand"],
         Some("SKEL_L_Thigh") => &["l_thigh"],
         Some("SKEL_L_Calf") => &["l_calf"],
         Some("SKEL_L_Foot") => &["l_foot"],
@@ -76,6 +80,48 @@ pub fn target_bone_to_proxy_parts(bone_name: Option<&str>) -> &'static [&'static
         Some("SKEL_R_Foot") => &["r_foot"],
         _ => &["chest", "belly"],
     }
+}
+
+fn canonical_proxy_part_slice(part: &str) -> Option<&'static [&'static str]> {
+    match part {
+        "pelvis" => Some(&["pelvis"]),
+        "belly" => Some(&["belly"]),
+        "chest" => Some(&["chest"]),
+        "head" => Some(&["head"]),
+        "l_upper_arm" => Some(&["l_upper_arm"]),
+        "l_forearm" => Some(&["l_forearm"]),
+        "l_hand" => Some(&["l_hand"]),
+        "r_upper_arm" => Some(&["r_upper_arm"]),
+        "r_forearm" => Some(&["r_forearm"]),
+        "r_hand" => Some(&["r_hand"]),
+        "l_thigh" => Some(&["l_thigh"]),
+        "l_calf" => Some(&["l_calf"]),
+        "l_foot" => Some(&["l_foot"]),
+        "r_thigh" => Some(&["r_thigh"]),
+        "r_calf" => Some(&["r_calf"]),
+        "r_foot" => Some(&["r_foot"]),
+        _ => None,
+    }
+}
+
+/// Resolve a bone name or `[sockets.<name>]` reference into candidate canonical body-proxy part names.
+///
+/// Prefers `SocketSpec::proxy_part` when declared on a resolved socket, falling back to
+/// `target_bone_to_proxy_parts(&socket.parent_bone)` or `target_bone_to_proxy_parts(bone_or_socket)`.
+pub fn target_bone_or_socket_to_proxy_parts(
+    bone_or_socket: Option<&str>,
+    pack_id: &str,
+    snapshot: Option<&ManifestSnapshot>,
+) -> &'static [&'static str] {
+    if let (Some(name), Some(snap)) = (bone_or_socket, snapshot) {
+        if let Some(socket) = snap.resolve_socket(pack_id, name) {
+            if let Some(slice) = socket.proxy_part.as_deref().and_then(canonical_proxy_part_slice) {
+                return slice;
+            }
+            return target_bone_to_proxy_parts(Some(&socket.parent_bone));
+        }
+    }
+    target_bone_to_proxy_parts(bone_or_socket)
 }
 
 /// World-space swept-sphere capsule volume (`start` to `end` with `radius` in meters).
@@ -390,10 +436,19 @@ impl ActorBodyVolume {
         };
 
         let make_calf = |p_calf: Vec3, p_foot: Vec3| -> OrientedCapsule {
-            let up_dir = (p_calf - p_foot).normalize_or(Vec3::Z);
+            let delta = p_calf - p_foot;
+            let len = delta.length();
+            let up_dir = if len > 1e-6 { delta / len } else { Vec3::Z };
+            // Keep the fat calf capsule's lower endpoint above the foot sole when the shin tilts
+            // during standing knee flexion without inflating kneeling/prone shins.
+            let trim = if p_calf.z > p_foot.z + calf_r && up_dir.z > 0.25 {
+                ((calf_r - foot_r).max(0.0) / up_dir.z).min(len * 0.5)
+            } else {
+                calf_ankle_trim
+            };
             OrientedCapsule {
                 start: p_calf.to_array(),
-                end: (p_foot + up_dir * calf_ankle_trim).to_array(),
+                end: (p_foot + up_dir * trim).to_array(),
                 radius: calf_r,
             }
         };

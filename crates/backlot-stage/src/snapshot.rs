@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::{
     AnimLayerSpec, BoneMaskSpec, ContactProfileSpec, DistributionRuleSpec, PackManifest,
-    PartialOverrideSpec, SceneSpec,
+    PartialOverrideSpec, SceneSpec, SocketSpec,
 };
 
 /// Filter criteria for enumerating loaded scenes by tags, role count, and anchor type.
@@ -47,6 +47,8 @@ pub struct ManifestSnapshot {
     pub overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>>,
     /// Reusable bone masks aggregated from active packs.
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
+    /// Reusable named mesh/bone sockets aggregated from active packs (later packs override bare or matching keys).
+    pub sockets: BTreeMap<String, SocketSpec>,
     /// Reusable declarative contact profiles aggregated from active packs.
     pub contact_profiles: BTreeMap<String, ContactProfileSpec>,
     /// All unique animation dictionaries referenced by this generation.
@@ -64,6 +66,7 @@ impl ManifestSnapshot {
         let mut scene_full_ids = BTreeMap::new();
         let mut overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>> = BTreeMap::new();
         let mut bone_masks = BTreeMap::new();
+        let mut sockets = BTreeMap::new();
         let mut contact_profiles = BTreeMap::new();
         let mut required_dicts = BTreeSet::new();
         let mut distributions = Vec::new();
@@ -73,6 +76,15 @@ impl ManifestSnapshot {
             for (mask_name, mask_spec) in &pack.bone_masks {
                 bone_masks.insert(format!("{}:{mask_name}", pack.pack.id), mask_spec.clone());
                 bone_masks.insert(mask_name.clone(), mask_spec.clone());
+            }
+            for (socket_name, socket_spec) in &pack.sockets {
+                if !socket_name.contains(':') {
+                    sockets.insert(
+                        format!("{}:{socket_name}", pack.pack.id),
+                        socket_spec.clone(),
+                    );
+                }
+                sockets.insert(socket_name.clone(), socket_spec.clone());
             }
             for (profile_name, profile_spec) in &pack.contact_profiles {
                 contact_profiles.insert(
@@ -137,6 +149,7 @@ impl ManifestSnapshot {
             scene_full_ids,
             overrides,
             bone_masks,
+            sockets,
             contact_profiles,
             required_dicts,
             distributions,
@@ -210,6 +223,19 @@ impl ManifestSnapshot {
             }
         }
         self.contact_profiles.get(name)
+    }
+
+    /// Resolve a `SocketSpec` checking exact `name` first (so later body-mod packs overriding bare
+    /// `<name>` or `<pack_id>:<name>` win), then falling back to `<pack_id>:<name>`.
+    pub fn resolve_socket(&self, pack_id: &str, name: &str) -> Option<&SocketSpec> {
+        if let Some(spec) = self.sockets.get(name) {
+            return Some(spec);
+        }
+        if !name.contains(':') && !pack_id.is_empty() {
+            let scoped = format!("{pack_id}:{name}");
+            return self.sockets.get(&scoped);
+        }
+        None
     }
 }
 
@@ -504,5 +530,85 @@ contact_profile = "acme.first:close"
             .unwrap();
         assert_eq!(r_cross.rules[0].part_a, "pelvis");
         assert!(snap.resolve_contact_profile("acme.first", "missing").is_none());
+    }
+
+    #[test]
+    fn snapshot_indexes_sockets_and_allows_body_mod_override_precedence() {
+        let framework = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "my.framework"
+name = "Framework"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.09, -0.04]
+proxy_part = "head"
+[sockets.pelvis_target]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.11, 0.0]
+proxy_part = "pelvis"
+[[scenes]]
+id = "base_scene"
+display_name = "Base"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c1"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let bodymod = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.bodymod"
+name = "Body Mod"
+version = "1.0.0"
+[dependencies]
+"my.framework" = "^1.0.0"
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.12, -0.05]
+rotation_deg = [5.0, 0.0, 0.0]
+proxy_part = "head"
+[sockets."my.framework:pelvis_target"]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.16, 0.02]
+proxy_part = "pelvis"
+"#,
+        )
+        .unwrap();
+
+        let snap = ManifestSnapshot::compile(1, &[framework, bodymod]);
+
+        // Bare socket overridden by later body-mod pack even when queried from base framework pack_id!
+        let mouth_from_fw = snap.resolve_socket("my.framework", "mouth_center").unwrap();
+        assert!((mouth_from_fw.offset_local[1] - (-0.12)).abs() < 1e-6);
+        assert_eq!(mouth_from_fw.rotation_deg, [5.0, 0.0, 0.0]);
+
+        // Explicitly namespaced socket preserved unless body-mod explicitly overrides `<pack.id>:<name>`.
+        let mouth_ns_fw = snap
+            .resolve_socket("acme.bodymod", "my.framework:mouth_center")
+            .unwrap();
+        assert!((mouth_ns_fw.offset_local[1] - (-0.09)).abs() < 1e-6);
+
+        let pelvis_ns_override = snap
+            .resolve_socket("acme.bodymod", "my.framework:pelvis_target")
+            .unwrap();
+        assert!((pelvis_ns_override.offset_local[1] - (-0.16)).abs() < 1e-6);
+        assert!(snap.resolve_socket("my.framework", "nonexistent").is_none());
     }
 }

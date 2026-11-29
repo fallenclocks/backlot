@@ -65,6 +65,26 @@ pub fn bone_id_to_name(id: u16) -> Option<&'static str> {
         .find_map(|&(bone_name, bone_id)| (bone_id == id).then_some(bone_name))
 }
 
+/// Resolve any skeleton bone name to a deterministic `u16` bone ID.
+///
+/// Returns the canonical `rage9_biped_v1` ID when matched; otherwise computes the
+/// exact same folded 64-bit FNV-1a ID (skipping `0` and all 22 canonical IDs) as
+/// `tools/blender/backlot_export.py::resolve_bclip_bone_id`.
+pub fn resolve_bone_id(name: &str) -> u16 {
+    if let Some(canonical) = bone_name_to_id(name) {
+        return canonical;
+    }
+    let h = crate::types::hash_canonical_str(name);
+    let mut cand = (((h >> 48) ^ (h >> 32) ^ (h >> 16) ^ h) & 0xFFFF) as u16;
+    for _ in 0..=u16::MAX {
+        if cand != 0 && !is_canonical_biped_bone(cand) {
+            return cand;
+        }
+        cand = cand.wrapping_add(1);
+    }
+    cand
+}
+
 /// Return the canonical `(upper, mid, end)` bone IDs for a 3-bone IK limb chain.
 pub const fn limb_chain_bone_ids(limb: LimbSlot) -> (u16, u16, u16) {
     match limb {

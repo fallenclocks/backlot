@@ -20,16 +20,16 @@ use crate::{
     body_proxy::{
         apply_contact_rules_to_expected, capsule_vs_capsule, capsule_vs_ellipsoid,
         check_actor_pair_penetrations, ground_penetration_mm, limb_part_names,
-        resolve_node_contact_rules, target_bone_to_proxy_parts, ActorBodyVolume, ExpectedContact,
-        PenetrationSample,
+        resolve_node_contact_rules, target_bone_or_socket_to_proxy_parts, ActorBodyVolume,
+        ExpectedContact, PenetrationSample,
     },
     manifest::{
-        ActionWindowKind, ContactAnchorKind, ContactProfileSpec, IkLimb, IkTargetKind, NodeSpec,
-        PackManifest, PostureState, SceneSpec,
+        ActionWindowKind, ContactAnchorKind, IkLimb, IkTargetKind, NodeSpec, PackManifest,
+        PostureState, SceneSpec,
     },
     pose_eval::{evaluate_actor_rig_pose_with_layers, ActorRigPose, PoseOverrideLayer},
     runner::{ActiveWindow, ScenePhase, SceneRunner},
-    snapshot::ManifestManager,
+    snapshot::{ManifestManager, ManifestSnapshot},
     ActorContextView, CoreMeter, RelMetric, WillingnessResult,
 };
 
@@ -453,7 +453,7 @@ type ActiveActorIkMap = BTreeMap<EntityHandle, BTreeMap<u32, ActiveIkPinTuple>>;
 #[allow(clippy::too_many_arguments)]
 fn build_expected_contacts(
     node: Option<&NodeSpec>,
-    contact_profiles: &BTreeMap<String, ContactProfileSpec>,
+    snapshot: &ManifestSnapshot,
     pack_id: &str,
     active_windows: &[ActiveWindow],
     profile: AuditSceneProfile,
@@ -493,7 +493,11 @@ fn build_expected_contacts(
                 continue;
             }
             let (end_part, mid_part) = limb_part_names(slot);
-            for &dst_part in target_bone_to_proxy_parts(pin.target_bone.as_deref()) {
+            for &dst_part in target_bone_or_socket_to_proxy_parts(
+                pin.target_bone.as_deref(),
+                pack_id,
+                Some(snapshot),
+            ) {
                 push(&pin.source_role, end_part, dst_role, dst_part, "ik_pin");
                 if matches!(profile, AuditSceneProfile::Grapple | AuditSceneProfile::Hug) {
                     push(
@@ -552,6 +556,29 @@ fn build_expected_contacts(
                         "contact_anchor_pelvis_thigh",
                     );
                 }
+                ContactAnchorKind::BoneToBone => {
+                    let src_parts = target_bone_or_socket_to_proxy_parts(
+                        anchor.source_bone.as_deref(),
+                        pack_id,
+                        Some(snapshot),
+                    );
+                    let dst_parts = target_bone_or_socket_to_proxy_parts(
+                        anchor.target_bone.as_deref(),
+                        pack_id,
+                        Some(snapshot),
+                    );
+                    for &sp in src_parts {
+                        for &dp in dst_parts {
+                            push(
+                                &anchor.source_role,
+                                sp,
+                                &anchor.target_role,
+                                dp,
+                                "contact_anchor_bone_to_bone",
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -581,7 +608,7 @@ fn build_expected_contacts(
     }
 
     if let Some(n) = node {
-        let rules = resolve_node_contact_rules(n, contact_profiles, Some(pack_id));
+        let rules = resolve_node_contact_rules(n, &snapshot.contact_profiles, Some(pack_id));
         if !rules.is_empty() {
             for i in 0..roles_order.len() {
                 for j in (i + 1)..roles_order.len() {
@@ -784,13 +811,15 @@ fn pin_hover_gap_mm(
     dst_vol: &ActorBodyVolume,
     limb: LimbSlot,
     target_bone: Option<&str>,
+    pack_id: &str,
+    snapshot: &ManifestSnapshot,
 ) -> f32 {
     let (end_part, _) = limb_part_names(limb);
     let Some(cap) = src_vol.capsule_by_name(end_part) else {
         return 0.0;
     };
     let mut best_gap = f32::INFINITY;
-    for &dst_part in target_bone_to_proxy_parts(target_bone) {
+    for &dst_part in target_bone_or_socket_to_proxy_parts(target_bone, pack_id, Some(snapshot)) {
         if let Some(ell) = dst_vol.ellipsoid_by_name(dst_part) {
             best_gap = best_gap.min(capsule_vs_ellipsoid(cap, ell).signed_distance_m.max(0.0) * 1000.0);
         } else if let Some(dcap) = dst_vol.capsule_by_name(dst_part) {
@@ -893,7 +922,7 @@ fn audit_single_pair(
 
     let mut init_cmds = Vec::new();
     let mut manager = ManifestManager::new(packs, &mut init_cmds);
-    let contact_profiles = manager.current().contact_profiles.clone();
+    let snapshot = manager.current();
     let mut runner = SceneRunner::default();
     let ctx = AuditActorContext;
 
@@ -1210,7 +1239,7 @@ fn audit_single_pair(
         // Pairwise body-volume penetrations and hovering pinned hands.
         let expected_contacts = build_expected_contacts(
             node_spec,
-            &contact_profiles,
+            &snapshot,
             pack_id,
             &active_windows,
             profile,
@@ -1278,7 +1307,14 @@ fn audit_single_pair(
                                 .as_deref()
                                 .and_then(|tr| volumes.iter().find(|v| v.role == tr)),
                         ) {
-                            let gap = pin_hover_gap_mm(sv, dv, slot, pin.target_bone.as_deref());
+                            let gap = pin_hover_gap_mm(
+                                sv,
+                                dv,
+                                slot,
+                                pin.target_bone.as_deref(),
+                                pack_id,
+                                &snapshot,
+                            );
                             max_hover_gap_mm = max_hover_gap_mm.max(gap);
                         }
                     }
@@ -2003,5 +2039,90 @@ contact_rules = [
             has_forearm_or_hand_clip,
             "expected unexpected forearm/hand vs belly/chest penetration sample: {clip_res:?}"
         );
+    }
+
+    #[test]
+    fn audit_scene_handles_bone_to_bone_sockets_and_allow_overlap_cleanly() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.bone-to-bone-audit"
+name = "Bone To Bone Audit"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.pelvis_front]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.10, 0.0]
+proxy_part = "pelvis"
+
+[sockets.chest_target]
+parent_bone = "SKEL_Spine3"
+offset_local = [0.0, -0.14, 0.0]
+proxy_part = "chest"
+
+[[scenes]]
+id = "socket_embrace"
+display_name = "Socket Embrace"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.25
+
+[[scenes.roles]]
+slot = "initiator"
+max_knee_flex_deg = 85.0
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.5
+contact_anchor = { source_role = "initiator", target_role = "target", kind = "bone_to_bone", source_bone = "pelvis_front", target_bone = "pelvis_front" }
+contact_rules = [
+  { part_a = "*", part_b = "*", mode = "allow_overlap" },
+]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@socket"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+  blend_in_sec = 0.25
+  blend_out_sec = 0.0
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "chest_target"
+  offset_local = [0.0, 0.0, 0.0]
+  weight_curve = [[0.0, 0.0], [0.25, 1.0], [0.5, 1.0]]
+"#,
+        )
+        .unwrap();
+
+        let cfg = AuditConfig {
+            mode: AuditMatrixMode::Fast,
+            initial_separation_m: 0.25,
+            ..Default::default()
+        };
+        let res = audit_scene(
+            std::slice::from_ref(&pack),
+            "test.bone-to-bone-audit",
+            &pack.scenes[0],
+            None,
+            &cfg,
+        );
+        assert!(
+            res.passed,
+            "bone_to_bone + [sockets] + allow_overlap audit must pass cleanly: {res:?}"
+        );
+        assert_eq!(res.passed_pairs, res.total_pairs);
+        assert!(res.worst_unexpected_penetration_mm <= 15.0);
+        assert!(res.worst_hovering_pin_gap_mm <= 65.0);
     }
 }

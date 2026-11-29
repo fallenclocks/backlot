@@ -4,8 +4,8 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    body_proxy::is_valid_contact_part,
-    manifest::{ContactRuleSpec, IkTargetKind, PackManifest},
+    body_proxy::{is_valid_contact_part, CANONICAL_BODY_PROXY_PARTS},
+    manifest::{ContactAnchorKind, ContactRuleSpec, IkTargetKind, PackManifest},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,9 +74,42 @@ fn lint_contact_rule(rule: &ContactRuleSpec, field_prefix: &str, issues: &mut Ve
     }
 }
 
+fn lint_bone_or_socket_ref(
+    name: &str,
+    manifest: &PackManifest,
+    external_sockets: &BTreeSet<String>,
+    field: &str,
+    issues: &mut Vec<LintIssue>,
+) {
+    if name.contains(':') {
+        let local_bare = name
+            .strip_prefix(&format!("{}:", manifest.pack.id))
+            .unwrap_or(name);
+        if !manifest.sockets.contains_key(name)
+            && !manifest.sockets.contains_key(local_bare)
+            && !external_sockets.contains(name)
+        {
+            issues.push(LintIssue {
+                code: "E0229",
+                severity: LintSeverity::Error,
+                field: field.to_string(),
+                message: format!("unknown namespaced socket reference `{name}`"),
+                hint: Some(
+                    "Declare `[sockets.<name>]` in this pack or a dependency pack.".into(),
+                ),
+            });
+        }
+    }
+}
+
 /// Lint a single pack manifest for structural, SemVer, graph, IK, and Blender invariants.
 pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
-    lint_manifest_with_externals(manifest, &BTreeSet::new(), &BTreeSet::new())
+    lint_manifest_with_externals(
+        manifest,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
 }
 
 /// Lint a pack manifest while also permitting `bone_masks` declared by already-loaded dependency packs.
@@ -84,14 +117,20 @@ pub fn lint_manifest_with_bone_masks(
     manifest: &PackManifest,
     external_masks: &BTreeSet<String>,
 ) -> Vec<LintIssue> {
-    lint_manifest_with_externals(manifest, external_masks, &BTreeSet::new())
+    lint_manifest_with_externals(
+        manifest,
+        external_masks,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
 }
 
-/// Lint a pack manifest while permitting `bone_masks` and `contact_profiles` from dependency packs.
+/// Lint a pack manifest while permitting `bone_masks`, `contact_profiles`, and `sockets` from dependency packs.
 pub fn lint_manifest_with_externals(
     manifest: &PackManifest,
     external_masks: &BTreeSet<String>,
     external_contact_profiles: &BTreeSet<String>,
+    external_sockets: &BTreeSet<String>,
 ) -> Vec<LintIssue> {
     let mut issues = Vec::new();
 
@@ -156,13 +195,14 @@ pub fn lint_manifest_with_externals(
         && manifest.overrides.is_empty()
         && manifest.distributions.is_empty()
         && manifest.anim_layers.is_empty()
+        && manifest.sockets.is_empty()
     {
         issues.push(LintIssue {
             code: "E0203",
             severity: LintSeverity::Error,
             field: "scenes".into(),
-            message: "pack must define at least one scene, override, distribution, or anim_layer".into(),
-            hint: Some("Add at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, or `[[anim_layers]]` entry.".into()),
+            message: "pack must define at least one scene, override, distribution, anim_layer, or socket".into(),
+            hint: Some("Add at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, or `[sockets.<name>]` entry.".into()),
         });
     }
 
@@ -180,6 +220,66 @@ pub fn lint_manifest_with_externals(
                     manifest.pack.id
                 )),
             });
+        }
+    }
+
+    for (socket_name, socket) in &manifest.sockets {
+        if socket_name.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "E0229",
+                severity: LintSeverity::Error,
+                field: "sockets".into(),
+                message: "socket name must not be empty".into(),
+                hint: Some("Declare named sockets as `[sockets.<name>]`.".into()),
+            });
+        }
+        if socket.parent_bone.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "E0229",
+                severity: LintSeverity::Error,
+                field: format!("sockets.{socket_name}.parent_bone"),
+                message: format!("socket `{socket_name}` requires a non-empty `parent_bone`"),
+                hint: Some(
+                    "Set `parent_bone` to a skeleton bone name such as `SKEL_Head` or `SKEL_Pelvis`."
+                        .into(),
+                ),
+            });
+        }
+        if !socket.offset_local.iter().all(|v| v.is_finite()) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("sockets.{socket_name}.offset_local"),
+                message: format!(
+                    "socket `{socket_name}` offset_local must contain only finite values"
+                ),
+                hint: None,
+            });
+        }
+        if !socket.rotation_deg.iter().all(|v| v.is_finite()) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("sockets.{socket_name}.rotation_deg"),
+                message: format!(
+                    "socket `{socket_name}` rotation_deg must contain only finite values"
+                ),
+                hint: None,
+            });
+        }
+        if let Some(part) = &socket.proxy_part {
+            if !CANONICAL_BODY_PROXY_PARTS.contains(&part.as_str()) {
+                issues.push(LintIssue {
+                    code: "E0229",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.proxy_part"),
+                    message: format!("socket `{socket_name}` has invalid proxy_part `{part}`"),
+                    hint: Some(
+                        "Use a canonical body-proxy part (`pelvis`, `belly`, `chest`, `head`, `l_upper_arm`, `l_forearm`, `l_hand`, `r_upper_arm`, `r_forearm`, `r_hand`, `l_thigh`, `l_calf`, `l_foot`, `r_thigh`, `r_calf`, `r_foot`)."
+                            .into(),
+                    ),
+                });
+            }
         }
     }
 
@@ -478,6 +578,48 @@ pub fn lint_manifest_with_externals(
                         hint: None,
                     });
                 }
+                if ca.kind == ContactAnchorKind::BoneToBone {
+                    let src_bone = ca.source_bone.as_deref().unwrap_or("").trim();
+                    if src_bone.is_empty() {
+                        issues.push(LintIssue {
+                            code: "E0229",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.source_bone"
+                            ),
+                            message: "contact_anchor with kind=`bone_to_bone` requires non-empty `source_bone`".into(),
+                            hint: Some("Specify a bone name (e.g. `SKEL_Head`, `FACIAL_jaw`) or declared `[sockets.<name>]`.".into()),
+                        });
+                    } else {
+                        lint_bone_or_socket_ref(
+                            src_bone,
+                            manifest,
+                            external_sockets,
+                            &format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor.source_bone"),
+                            &mut issues,
+                        );
+                    }
+                    let dst_bone = ca.target_bone.as_deref().unwrap_or("").trim();
+                    if dst_bone.is_empty() {
+                        issues.push(LintIssue {
+                            code: "E0229",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.target_bone"
+                            ),
+                            message: "contact_anchor with kind=`bone_to_bone` requires non-empty `target_bone`".into(),
+                            hint: Some("Specify a bone name (e.g. `SKEL_Pelvis`, `SKEL_L_Finger11`) or declared `[sockets.<name>]`.".into()),
+                        });
+                    } else {
+                        lint_bone_or_socket_ref(
+                            dst_bone,
+                            manifest,
+                            external_sockets,
+                            &format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor.target_bone"),
+                            &mut issues,
+                        );
+                    }
+                }
             }
 
             for (p_idx, pin) in node.ik_pins.iter().enumerate() {
@@ -519,7 +661,8 @@ pub fn lint_manifest_with_externals(
                             hint: None,
                         }),
                     }
-                    if pin.target_bone.as_deref().unwrap_or("").is_empty() {
+                    let target_bone = pin.target_bone.as_deref().unwrap_or("").trim();
+                    if target_bone.is_empty() {
                         issues.push(LintIssue {
                             code: "E0207",
                             severity: LintSeverity::Error,
@@ -527,6 +670,14 @@ pub fn lint_manifest_with_externals(
                             message: "IK pin with target_kind=`role_bone` requires `target_bone`".into(),
                             hint: None,
                         });
+                    } else {
+                        lint_bone_or_socket_ref(
+                            target_bone,
+                            manifest,
+                            external_sockets,
+                            &format!("scenes[{s_idx}].nodes[{n_idx}].ik_pins[{p_idx}].target_bone"),
+                            &mut issues,
+                        );
                     }
                 }
                 let mut prev_t = -1.0f32;
@@ -1059,18 +1210,20 @@ fn lint_layer_condition(
     }
 }
 
-/// Cross-pack SemVer dependency, conflict, duplicate-ID, cycle, and shared bone-mask/contact-profile validator.
+/// Cross-pack SemVer dependency, conflict, duplicate-ID, cycle, and shared bone-mask/contact-profile/socket validator.
 pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
     let mut issues = Vec::new();
     match crate::pack_loader::resolve_pack_load_order(packs.to_vec()) {
         Ok(ordered) => {
             let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
             let mut accumulated_profiles: BTreeSet<String> = BTreeSet::new();
+            let mut accumulated_sockets: BTreeSet<String> = BTreeSet::new();
             for pack in &ordered {
                 issues.extend(lint_manifest_with_externals(
                     pack,
                     &accumulated_masks,
                     &accumulated_profiles,
+                    &accumulated_sockets,
                 ));
                 for mask_name in pack.bone_masks.keys() {
                     accumulated_masks.insert(format!("{}:{mask_name}", pack.pack.id));
@@ -1079,6 +1232,12 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
                 for profile_name in pack.contact_profiles.keys() {
                     accumulated_profiles.insert(format!("{}:{profile_name}", pack.pack.id));
                     accumulated_profiles.insert(profile_name.clone());
+                }
+                for socket_name in pack.sockets.keys() {
+                    if !socket_name.contains(':') {
+                        accumulated_sockets.insert(format!("{}:{socket_name}", pack.pack.id));
+                    }
+                    accumulated_sockets.insert(socket_name.clone());
                 }
             }
         }
@@ -1108,7 +1267,28 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
                         })
                     })
                     .collect();
-                issues.extend(lint_manifest_with_externals(p, &other_masks, &other_profiles));
+                let other_sockets: BTreeSet<String> = packs
+                    .iter()
+                    .filter(|other| other.pack.id != p.pack.id)
+                    .flat_map(|other| {
+                        other.sockets.keys().flat_map(|socket_name| {
+                            if socket_name.contains(':') {
+                                vec![socket_name.clone()]
+                            } else {
+                                vec![
+                                    format!("{}:{socket_name}", other.pack.id),
+                                    socket_name.clone(),
+                                ]
+                            }
+                        })
+                    })
+                    .collect();
+                issues.extend(lint_manifest_with_externals(
+                    p,
+                    &other_masks,
+                    &other_profiles,
+                    &other_sockets,
+                ));
             }
             for li in load_issues {
                 issues.push(LintIssue {
@@ -1333,6 +1513,182 @@ contact_rules = [{ part_a = "r_hand", part_b = "unknown_part", mode = "surface_c
                 .iter()
                 .any(|i| i.severity == LintSeverity::Error && i.field.ends_with(".max_depth_mm")),
             "expected error on negative max_depth_mm: {bad_issues:?}"
+        );
+    }
+
+    #[test]
+    fn linter_validates_sockets_bone_to_bone_and_accepts_custom_extra_bones() {
+        let base = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "my.framework"
+name = "Framework"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT", "FACIAL_jaw", "SKEL_L_Finger11"]
+
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.09, -0.04]
+rotation_deg = [0.0, 0.0, 0.0]
+proxy_part = "head"
+
+[sockets.jaw_tip]
+parent_bone = "FACIAL_jaw"
+offset_local = [0.0, -0.02, 0.0]
+
+[[scenes]]
+id = "custom_bones_and_sockets"
+display_name = "Custom Bones And Sockets"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.8
+contact_anchor = { source_role = "initiator", target_role = "target", kind = "bone_to_bone", source_bone = "mouth_center", target_bone = "SKEL_L_Finger11" }
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c1"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "FACIAL_jaw"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "left_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "my.framework:mouth_center"
+"#,
+        )
+        .unwrap();
+
+        let bodymod_socket_only = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.bodymod"
+name = "Body Mod"
+version = "1.0.0"
+[dependencies]
+"my.framework" = "^1.0.0"
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.11, -0.03]
+proxy_part = "head"
+"#,
+        )
+        .unwrap();
+
+        let addon_using_cross_pack_socket = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.addon"
+name = "Addon"
+version = "1.0.0"
+[dependencies]
+"my.framework" = "^1.0.0"
+[bone_masks.addon_full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "addon_s"
+display_name = "Addon"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+contact_anchor = { source_role = "initiator", target_role = "target", kind = "bone_to_bone", source_bone = "my.framework:mouth_center", target_bone = "SKEL_Pelvis" }
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c2"
+  bone_mask = "addon_full"
+"#,
+        )
+        .unwrap();
+
+        let issues = lint_pack_set(&[base, bodymod_socket_only, addon_using_cross_pack_socket]);
+        assert!(
+            issues.is_empty(),
+            "valid sockets, socket-only bodymod override, cross-pack socket refs, and custom extra bones must lint cleanly: {issues:?}"
+        );
+
+        let invalid = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.badsockets"
+name = "Bad Sockets"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[sockets.bad_sock]
+parent_bone = ""
+proxy_part = "not_a_proxy_part"
+[[scenes]]
+id = "s1"
+display_name = "S1"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+contact_anchor = { source_role = "initiator", target_role = "target", kind = "bone_to_bone", source_bone = "missing.pack:nope" }
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c1"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = ""
+"#,
+        )
+        .unwrap();
+
+        let bad = lint_manifest(&invalid);
+        assert!(
+            bad.iter().any(|i| i.code == "E0229" && i.field == "sockets.bad_sock.parent_bone"),
+            "expected E0229 for empty parent_bone: {bad:?}"
+        );
+        assert!(
+            bad.iter().any(|i| i.code == "E0229" && i.field == "sockets.bad_sock.proxy_part"),
+            "expected E0229 for invalid proxy_part: {bad:?}"
+        );
+        assert!(
+            bad.iter().any(|i| i.code == "E0229" && i.field.ends_with("contact_anchor.source_bone")),
+            "expected E0229 for unresolved namespaced socket on source_bone: {bad:?}"
+        );
+        assert!(
+            bad.iter().any(|i| i.code == "E0229" && i.field.ends_with("contact_anchor.target_bone")),
+            "expected E0229 for missing target_bone on bone_to_bone: {bad:?}"
+        );
+        assert!(
+            bad.iter().any(|i| i.code == "E0207" && i.field.ends_with(".target_bone")),
+            "expected E0207 for empty RoleBone ik_pin target_bone: {bad:?}"
         );
     }
 }

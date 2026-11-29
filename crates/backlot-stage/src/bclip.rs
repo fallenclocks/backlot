@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use backlot_bridge::{
-    bone_name_to_id, canonical_bone_children, is_canonical_biped_bone, BonePoseOverride,
+    bone_name_to_id, canonical_bone_children, is_canonical_biped_bone, resolve_bone_id,
+    BonePoseOverride,
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -793,6 +794,8 @@ pub fn filter_pose_overrides_by_mask(
             } else if allowed_canonical.insert(raw_id) {
                 queue.push_back(raw_id);
             }
+        } else if !name.trim().is_empty() {
+            explicit_non_canonical.insert(resolve_bone_id(name.trim()));
         }
     }
 
@@ -814,10 +817,13 @@ pub fn filter_pose_overrides_by_mask(
         .into_iter()
         .filter(|pose| {
             if !is_canonical_biped_bone(pose.bone_id) {
+                if explicit_non_canonical.contains(&pose.bone_id) {
+                    return true;
+                }
                 if spec.preserve_cloth_hair {
                     return false;
                 }
-                return explicit_non_canonical.contains(&pose.bone_id) || allow_secondary_children;
+                return allow_secondary_children;
             }
             allowed_canonical.contains(&pose.bone_id)
         })

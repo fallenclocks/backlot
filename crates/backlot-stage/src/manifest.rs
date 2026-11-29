@@ -37,6 +37,8 @@ pub struct PackManifest {
     #[serde(default)]
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
     #[serde(default)]
+    pub sockets: BTreeMap<String, SocketSpec>,
+    #[serde(default)]
     pub contact_profiles: BTreeMap<String, ContactProfileSpec>,
     #[serde(default)]
     pub scenes: Vec<SceneSpec>,
@@ -363,12 +365,26 @@ pub struct ContactProfileSpec {
     pub rules: Vec<ContactRuleSpec>,
 }
 
+/// Named mesh/bone socket declared in `[sockets.<name>]` for anatomical or prop contact targeting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocketSpec {
+    pub parent_bone: String,
+    #[serde(default)]
+    pub offset_local: [f32; 3],
+    #[serde(default)]
+    pub rotation_deg: [f32; 3],
+    #[serde(default)]
+    pub proxy_part: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactAnchorKind {
     ChestToChest,
     PelvisToPelvis,
     PelvisToThigh,
+    BoneToBone,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -377,6 +393,10 @@ pub struct ContactAnchorSpec {
     pub source_role: String,
     pub target_role: String,
     pub kind: ContactAnchorKind,
+    #[serde(default)]
+    pub source_bone: Option<String>,
+    #[serde(default)]
+    pub target_bone: Option<String>,
     #[serde(default)]
     pub offset_local: [f32; 3],
 }

@@ -55,6 +55,8 @@ Instead of hand-editing `manifest.toml` or memorizing marker strings, use the **
 | :--- | :--- | :--- |
 | **Setup Actor Role** | `backlot.setup_role` | Tags the active `ARMATURE` with `backlot_role`, `backlot_anim_dict`, `backlot_bone_mask`, `backlot_allow_pelvis_comp`, and `backlot_max_knee_flex_deg` (and warns if required `rage9_biped_v1` bones are missing). |
 | **Add Contact Pin** | `backlot.add_contact_pin` | Dropdowns for `source_role`, `limb`, `target_role`, all 22 canonical `rage9_biped_v1` `target_bone`s, `ramp_frames` (default `6`), `hold_frames` (default `18`), and `surface_offset_y` (default `-0.17` m along `-Y` forward). Creates and parents the `IKPIN_*` Empty at the target bone + canonical front offset and keys a `0.0 → 1.0 → 1.0 → 0.0` `backlot_weight` F-Curve around `scene.frame_current` (Blender 4.x & 5.x compatible). |
+| **Add Mesh Socket** | `backlot.add_socket` | Dialog for `socket_name`, `target_role`, free-text `parent_bone` (defaults to active pose bone or `SKEL_Head`; accepts any canonical or custom bone name), `offset_y` (default `-0.10` m along `-Y` forward), and optional `proxy_part` (`auto`, `head`, `chest`, `belly`, `pelvis`, etc.). Creates and parents a `SOCKET_<name>` Empty with `backlot_parent_bone` and optional `backlot_proxy_part`, exported as `[sockets.<name>]`. |
+| **Set Contact Anchor** | `backlot.set_contact_anchor` | Dialog for `kind` (`bone_to_bone`, `chest_to_chest`, `pelvis_to_pelvis`, `pelvis_to_thigh`), `source_role`, `target_role`, and—for `bone_to_bone`—free-text `source_bone` and `target_bone` (accepting any bone name OR local/namespaced socket name like `my_framework:mouth_center`). Drops the canonical `anchor:...` marker at `scene.frame_current`. |
 | **Mark Node** | `backlot.mark_node` | Inserts `node:<id>:<posture_in>-><posture_out>[:loop]` at `scene.frame_current`. |
 | **Add Action Window** | `backlot.add_window` | Inserts matching `win:<kind>:<role>:start[:input_action]` and `win:<kind>:<role>:end` markers spanning `duration_frames`. |
 | **Add Event Keyframe** | `backlot.add_keyframe` | Inserts `kf:<kind>:<role>:<params>` at `scene.frame_current`. |
@@ -82,9 +84,13 @@ Placed at Blender timeline frames by **Mark Node**, **Add Action Window**, **Add
 * **Event keyframes (Audio / Outfit Swap / Prop / Euphoria):**
   `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`
   *Example:* `kf:audio_cue:target:cue=impact_wall_heavy,volume=0.9`
-* **Contact anchors (Optional body-to-body alignment):**
-  `anchor:<chest_to_chest|pelvis_to_pelvis|pelvis_to_thigh>:<source_role>-><target_role>[:ox,oy,oz]`
-  *Example:* `anchor:chest_to_chest:initiator->target` (or custom property `backlot_contact_anchor` on the Scene or source Armature) exports `[scenes.nodes.contact_anchor]` in `manifest.toml`.
+* **Contact anchors (Optional body-to-body or bone/socket-to-bone/socket alignment):**
+  * **Preset anchors:** `anchor:<chest_to_chest|pelvis_to_pelvis|pelvis_to_thigh>:<source_role>-><target_role>[:ox,oy,oz]`
+    *Example:* `anchor:chest_to_chest:initiator->target`
+  * **Generic `bone_to_bone` anchors:** `anchor:bone_to_bone:<source_role>:<source_bone>-><target_role>:<target_bone>[:ox,oy,oz]`
+    Placed by **Set Contact Anchor** (`backlot.set_contact_anchor`) or manually. `<source_bone>` and `<target_bone>` accept any canonical/custom bone name (e.g. `SKEL_Head`, `SKEL_Pelvis`) **or** local/namespaced named mesh socket (e.g. `mouth_center`, `my_framework:mouth_center`).
+    *Examples:* `anchor:bone_to_bone:initiator:SKEL_Head->target:SKEL_Pelvis`, `anchor:bone_to_bone:initiator:my_framework:mouth_center->target:SKEL_Pelvis:0.0,-0.02,0.01`.
+  * Exports `[scenes.nodes.contact_anchor]` in `manifest.toml` (including `source_bone` and `target_bone` when present). A scene or source-armature custom property `backlot_contact_anchor` acts as a fallback for nodes without an explicit `anchor:` marker.
 
 #### C. Contact-Pin Empties (Two-Bone IK Pins)
 Created by **Add Contact Pin** (or manually as an `EMPTY` object parented to the target bone/armature) named:
@@ -93,12 +99,29 @@ Created by **Add Contact Pin** (or manually as an `EMPTY` object parented to the
 
 Animate the Empty's custom property `backlot_weight` (`0.0` to `1.0`) over the node's frame range; the exporter samples its F-Curve keyframes (supporting both Blender 4.x `Action.fcurves` and Blender 5.x slotted/layered Action channelbags) directly into `weight_curve = [[t_sec, weight], ...]`. `offset_local` is computed in the target armature's canonical (character-root-aligned) frame relative to `target_bone`'s world position at peak contact weight, so pins work identically whether parented to a bone, parented to the armature, or unparented in world space. On multi-node timelines, pins are emitted only on nodes where their sampled weight curve reaches `> 1e-4` (falling back to all nodes when given a constant non-zero weight).
 
-#### D. Scene Custom Properties & Root Motion Telemetry
+#### D. Named Mesh Sockets (`SOCKET_*` Empties → `[sockets.<name>]`)
+Created by **Add Mesh Socket** (`backlot.add_socket`) or manually as an `EMPTY` object named:
+`SOCKET_<socket_name>`
+*Example:* `SOCKET_mouth_center`
+
+Parent the Empty directly to an armature bone (`parent_type = "BONE"`) or set the `backlot_parent_bone` custom property (plus optional `backlot_proxy_part` such as `head`, `chest`, `belly`, or `pelvis`). During export, `backlot_export.py` computes `offset_local` (and optional `rotation_deg`, omitted when zero) in the parent armature's canonical root-aligned frame relative to `parent_bone` and emits a top-level `[sockets.<name>]` table in `manifest.toml`:
+
+```toml
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0000, -0.1000, -0.0400]
+proxy_part = "head"
+```
+
+Named sockets can then be referenced directly as `source_bone` or `target_bone` in generic `bone_to_bone` contact anchors (either bare within the same pack, e.g. `mouth_center`, or cross-pack namespaced, e.g. `my_framework:mouth_center`).
+
+#### E. Scene Custom Properties & Root Motion Telemetry
 Optional scene-level custom properties override exported pack/approach defaults:
 * `backlot_pack_id`, `backlot_pack_name`, `backlot_pack_version`
 * `backlot_move_speed` (`walk` | `jog` | `sprint`), `backlot_max_slope_deg` (float), `backlot_capture_radius_m` (optional float override)
 * `backlot_allowed_anchors`, `backlot_visibility_tags` (comma-separated strings)
-* `backlot_contact_anchor` *(optional string fallback applied to nodes without an explicit `anchor:` marker)*
+* `backlot_contact_anchor` *(optional string fallback applied to nodes without an explicit `anchor:` marker; supports presets and `bone_to_bone`)*
+* `backlot_auto_contact_anchor` *(optional bool, default `false`)*: when enabled on nodes without an explicit contact anchor, scans non-limb anchor bones (`SKEL_Head`, `SKEL_Spine3`, `SKEL_Spine1`, `SKEL_Pelvis`) between roles and automatically suggests a `bone_to_bone` contact anchor when two bones stay within `0.22 m` (`backlot_auto_contact_anchor_threshold_m`) across the node.
 
 During export, `backlot_export.py` also samples each role's `SKEL_ROOT` bone across every node's frame range (restoring the playhead afterward) and records `displacement_m`, `horizontal_distance_m`, `avg_speed_mps`, `peak_speed_mps`, and `yaw_delta_deg` into `rig_export_report.json`.
 
@@ -108,10 +131,10 @@ During export, `backlot_export.py` also samples each role's `SKEL_ROOT` bone acr
    * `Edit → Preferences → Add-ons → Install…` → select `tools/blender/backlot_export.py` and enable **Backlot Scene Pack Exporter**.
    * *(Optional)* Set a custom `backlot-cli` path or Studio port in the Add-on Preferences; otherwise the add-on auto-discovers `backlot-cli` from `PATH`, `BACKLOT_CLI`, or the repo's `target/{release,debug}/` directory.
    * Open the 3D Viewport `N-Panel → Backlot` tab (`VIEW3D_PT_backlot_export`), organized into three compact sections:
-     1. **1. Authoring Tools (1-Click):** **Setup Actor Role**, **Add Contact Pin**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
+     1. **1. Authoring Tools (1-Click):** **Setup Actor Role**, **Add Contact Pin**, **Add Mesh Socket**, **Set Contact Anchor**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
      2. **2. Export & Live Studio:** Set the scene **Dir** (`scene.backlot_export_dir`), then click **Export & Lint Pack** (or `File → Export → Backlot Scene Pack (manifest.toml)`) to generate `manifest.toml` + `rig_export_report.json` + `.bclip` files and run `backlot-cli lint`, or click **Preview in Backlot Studio** to launch/hot-reload Backlot Live Studio (`http://127.0.0.1:7878`). If Studio is already running on the configured port, the exporter writes in place so Studio's hot-reload picks up updates without respawning or opening duplicate browser tabs; lint errors are surfaced in Studio's live lint banner rather than blocking launch.
      3. **Import Studio Nudges (`backlot.import_studio_nudges`):** Reads `<export_dir>/.backlot_studio_nudges.json` saved by Backlot Studio (`AlignmentNudgeStore::save_atomic`), displays a summary of saved pair nudges in Blender's Info bar and dialog, and optionally applies the chosen `(dx_m, dy_m, dz_m)` delta (in the target armature's canonical root frame) directly onto the active `IKPIN_*` Empty so Studio alignment fixes round-trip straight back into your `.blend` scene.
-     4. **3. Scene Summary:** Live pre-export checklist showing detected Backlot armatures/roles, node markers, `IKPIN_*` / window / keyframe counts, FPS, and unit scale validation status.
+     4. **3. Scene Summary:** Live pre-export checklist showing detected Backlot armatures/roles, node markers, `IKPIN_*` / `SOCKET_*` / window / keyframe counts, FPS, and unit scale validation status.
 2. **Headless CLI / CI Mode (no Blender required):**
    ```bash
    python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo --lint

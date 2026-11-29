@@ -362,6 +362,7 @@ impl SkeletonMetrics {
             Some("SKEL_Spine0" | "SKEL_Spine1") => nonzero(self.belly_depth_mm),
             Some("SKEL_Pelvis") => nonzero(self.pelvis_depth_mm),
             Some("SKEL_Head" | "SKEL_Neck_1") => 185,
+            Some(b) if b.starts_with("FACIAL_") => 185,
             Some(
                 "SKEL_L_UpperArm"
                 | "SKEL_L_Forearm"
@@ -370,6 +371,11 @@ impl SkeletonMetrics {
                 | "SKEL_R_Forearm"
                 | "SKEL_R_Hand",
             ) => self.effective_arm_radius_mm().saturating_mul(2),
+            Some(b)
+                if b.starts_with("SKEL_L_Finger") || b.starts_with("SKEL_R_Finger") =>
+            {
+                self.effective_arm_radius_mm().saturating_mul(2)
+            }
             Some(
                 "SKEL_L_Thigh"
                 | "SKEL_L_Calf"
@@ -405,6 +411,7 @@ impl SkeletonMetrics {
             }
             Some("SKEL_Pelvis") => (total * 0.55).round(),
             Some("SKEL_Head" | "SKEL_Neck_1") => (total * 0.60).round(),
+            Some(b) if b.starts_with("FACIAL_") => (total * 0.60).round(),
             Some(
                 "SKEL_L_UpperArm"
                 | "SKEL_L_Forearm"
@@ -419,6 +426,11 @@ impl SkeletonMetrics {
                 | "SKEL_R_Calf"
                 | "SKEL_R_Foot",
             ) => (total * 0.50).round(),
+            Some(b)
+                if b.starts_with("SKEL_L_Finger") || b.starts_with("SKEL_R_Finger") =>
+            {
+                (total * 0.50).round()
+            }
             _ => (total * 0.70).round(),
         };
         ant.clamp(0.0, total) as u16
@@ -446,6 +458,7 @@ impl SkeletonMetrics {
             Some("SKEL_Spine0" | "SKEL_Spine1") => nonzero(self.waist_width_mm),
             Some("SKEL_Pelvis") => nonzero(self.hip_width_mm),
             Some("SKEL_Head" | "SKEL_Neck_1") => 160,
+            Some(b) if b.starts_with("FACIAL_") => 160,
             Some(
                 "SKEL_L_UpperArm"
                 | "SKEL_L_Forearm"
@@ -454,6 +467,11 @@ impl SkeletonMetrics {
                 | "SKEL_R_Forearm"
                 | "SKEL_R_Hand",
             ) => self.effective_arm_radius_mm().saturating_mul(2),
+            Some(b)
+                if b.starts_with("SKEL_L_Finger") || b.starts_with("SKEL_R_Finger") =>
+            {
+                self.effective_arm_radius_mm().saturating_mul(2)
+            }
             Some(
                 "SKEL_L_Thigh"
                 | "SKEL_L_Calf"

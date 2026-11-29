@@ -16,7 +16,7 @@ pub mod types;
 pub use bones::{
     bone_id_to_name, bone_name_to_id, bone_parent_id, canonical_bone_children,
     default_biped_bones, default_biped_local_bones, is_canonical_biped_bone,
-    limb_chain_bone_ids, solve_fk_world_bones, solve_fk_world_bones_layered,
+    limb_chain_bone_ids, resolve_bone_id, solve_fk_world_bones, solve_fk_world_bones_layered,
     solve_fk_world_bones_with_mode, BIPED_V1_PARENTS, RAGE9_BIPED_V1_BONES,
 };
 pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
@@ -928,6 +928,37 @@ mod tests {
             assert!(
                 (posed_hand - rest_hand).length() > 0.20,
                 "MockBridge ApplyBonePoseOverrides must update actor.bones via FK"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_bone_id_matches_canonical_and_python_extra_bone_hashes() {
+        for &(name, expected_id) in RAGE9_BIPED_V1_BONES {
+            assert_eq!(resolve_bone_id(name), expected_id);
+        }
+
+        // Exact parity with `tools/blender/backlot_export.py::resolve_bclip_bone_id`.
+        let jaw = resolve_bone_id("FACIAL_jaw");
+        let finger = resolve_bone_id("SKEL_L_Finger11");
+        assert_eq!(jaw, 28589);
+        assert_eq!(finger, 4769);
+        assert_eq!(resolve_bone_id("FACIAL_jaw"), jaw);
+        assert_eq!(resolve_bone_id("SKEL_L_Finger11"), finger);
+
+        for extra in [
+            "FACIAL_jaw",
+            "SKEL_L_Finger11",
+            "FACIAL_lipUpper",
+            "SKEL_R_Toe0",
+            "PH_R_Hand",
+            "MH_L_Elbow",
+        ] {
+            let id = resolve_bone_id(extra);
+            assert_ne!(id, 0, "custom bone `{extra}` must not collide with SKEL_ROOT (0)");
+            assert!(
+                !is_canonical_biped_bone(id),
+                "custom bone `{extra}` id {id} must not collide with canonical biped bones"
             );
         }
     }

@@ -48,7 +48,26 @@ VALID_LIMBS = {"left_hand", "right_hand", "left_foot", "right_foot"}
 VALID_WINDOWS = {"hit", "parry", "branch_input"}
 VALID_KEYFRAMES = {"audio_cue", "prop_attach", "variation_swap", "euphoria_pulse"}
 VALID_MOVE_SPEEDS = {"walk", "jog", "sprint"}
-VALID_CONTACT_ANCHORS = {"chest_to_chest", "pelvis_to_pelvis", "pelvis_to_thigh"}
+VALID_CONTACT_ANCHORS = {"chest_to_chest", "pelvis_to_pelvis", "pelvis_to_thigh", "bone_to_bone"}
+VALID_PROXY_PARTS = {
+    "pelvis",
+    "belly",
+    "chest",
+    "head",
+    "l_upper_arm",
+    "l_forearm",
+    "l_hand",
+    "r_upper_arm",
+    "r_forearm",
+    "r_hand",
+    "l_thigh",
+    "l_calf",
+    "l_foot",
+    "r_thigh",
+    "r_calf",
+    "r_foot",
+}
+CONTACT_ANCHOR_CANDIDATE_BONES = ("SKEL_Head", "SKEL_Spine3", "SKEL_Spine1", "SKEL_Pelvis")
 STUDIO_NUDGE_FILENAME = ".backlot_studio_nudges.json"
 MAX_NUDGE_BYTES = 4 * 1024 * 1024
 _IK_PIN_NAME_RE = re.compile(
@@ -194,11 +213,22 @@ class RootMotionMetrics:
 
 
 @dataclass
+class SocketData:
+    name: str
+    parent_bone: str
+    offset_local: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rotation_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    proxy_part: Optional[str] = None
+
+
+@dataclass
 class ContactAnchorData:
     source_role: str
     target_role: str
     kind: str
     offset_local: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    source_bone: Optional[str] = None
+    target_bone: Optional[str] = None
 
 
 @dataclass
@@ -229,6 +259,7 @@ class SceneExportData:
     unit_scale: float
     roles: List[RoleData]
     nodes: List[NodeData]
+    sockets: List[SocketData] = field(default_factory=list)
     capture_radius_m: Optional[float] = None
     move_speed: str = "walk"
     max_slope_deg: float = 15.0
@@ -600,13 +631,73 @@ def build_ik_pin_name(source_role: str, limb: str, target_role: str, target_bone
     return f"IKPIN_{src}_{clean_limb}_to_{dst}_{bone}"
 
 
+def _sanitize_socket_name(socket_name: str) -> str:
+    raw = str(socket_name).strip()
+    if raw.startswith("SOCKET_"):
+        raw = raw[len("SOCKET_") :]
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", raw.lower()).strip("_")
+    if not cleaned:
+        raise ValueError("Socket name must not be empty")
+    return cleaned
+
+
+def build_socket_empty_name(socket_name: str) -> str:
+    """Build a canonical `SOCKET_<socket_name>` Empty object name."""
+    return f"SOCKET_{_sanitize_socket_name(socket_name)}"
+
+
+def parse_socket_empty_name(obj_name: str) -> Optional[str]:
+    """Parse a `SOCKET_<socket_name>` Empty object name into its canonical socket name."""
+    text = str(obj_name).strip()
+    if not text.startswith("SOCKET_"):
+        return None
+    suffix = text[len("SOCKET_") :]
+    if not suffix or not re.fullmatch(r"[A-Za-z0-9_]+", suffix):
+        return None
+    return suffix.lower()
+
+
+def _validate_anchor_bone_or_socket(raw: str, label: str = "bone/socket") -> str:
+    text = str(raw).strip()
+    if not text or any(ch.isspace() for ch in text) or "," in text or "->" in text:
+        raise ValueError(f"Invalid {label} '{raw}'")
+    colon_count = text.count(":")
+    if colon_count > 1:
+        raise ValueError(f"Invalid {label} '{raw}'; at most one ':' namespace separator is allowed")
+    if colon_count == 1:
+        ns, sock = text.split(":", 1)
+        if not ns or not sock:
+            raise ValueError(f"Invalid namespaced socket '{raw}'")
+    return text
+
+
+def _parse_offset_csv(raw: str) -> Optional[List[float]]:
+    coords = [c.strip() for c in raw.split(",")]
+    if len(coords) != 3:
+        return None
+    try:
+        parsed = [float(c) for c in coords]
+    except ValueError:
+        return None
+    if not all(math.isfinite(v) for v in parsed):
+        return None
+    return parsed
+
+
 def build_contact_anchor_marker_name(
     kind: str,
     source_role: str,
     target_role: str,
     offset_local: Optional[Tuple[float, float, float]] = None,
+    source_bone: Optional[str] = None,
+    target_bone: Optional[str] = None,
 ) -> str:
-    """Build a canonical contact-anchor marker name (`anchor:<kind>:<src>-><dst>[:ox,oy,oz]`)."""
+    """Build a canonical contact-anchor marker name.
+
+    Supports preset anchors (`anchor:<kind>:<src>-><dst>[:ox,oy,oz]`) and generic
+    `bone_to_bone` anchors (`anchor:bone_to_bone:<src>:<src_bone>-><dst>:<dst_bone>[:ox,oy,oz]`),
+    where `<src_bone>` / `<dst_bone>` may be any bone name or local/namespaced socket name.
+    """
     clean_kind = str(kind).strip().lower()
     if clean_kind not in VALID_CONTACT_ANCHORS:
         raise ValueError(
@@ -614,7 +705,14 @@ def build_contact_anchor_marker_name(
         )
     src = _sanitize_role_slot(source_role)
     dst = _sanitize_role_slot(target_role)
-    base = f"anchor:{clean_kind}:{src}->{dst}"
+    if clean_kind == "bone_to_bone":
+        if source_bone is None or target_bone is None:
+            raise ValueError("bone_to_bone contact anchor requires both source_bone and target_bone")
+        clean_src_bone = _validate_anchor_bone_or_socket(source_bone, "source_bone")
+        clean_dst_bone = _validate_anchor_bone_or_socket(target_bone, "target_bone")
+        base = f"anchor:{clean_kind}:{src}:{clean_src_bone}->{dst}:{clean_dst_bone}"
+    else:
+        base = f"anchor:{clean_kind}:{src}->{dst}"
     if offset_local is not None:
         if len(offset_local) != 3 or not all(math.isfinite(float(v)) for v in offset_local):
             raise ValueError("offset_local must be 3 finite floats")
@@ -624,20 +722,71 @@ def build_contact_anchor_marker_name(
 
 
 def parse_contact_anchor_marker(raw: str, default_source_role: Optional[str] = None) -> Optional[ContactAnchorData]:
-    """Parse `anchor:<kind>:<src>-><dst>[:ox,oy,oz]` or property shorthand into ContactAnchorData."""
+    """Parse preset (`anchor:<kind>:<src>-><dst>[:ox,oy,oz]`) or generic
+    `bone_to_bone` (`anchor:bone_to_bone:<src>:<src_bone>-><dst>:<dst_bone>[:ox,oy,oz]`)
+    markers (including namespaced sockets such as `my_framework:mouth_center`) into ContactAnchorData.
+    """
     text = str(raw).strip()
     if not text:
         return None
     if text.startswith("anchor:"):
         text = text[len("anchor:") :]
-    parts = text.split(":")
-    if len(parts) < 2:
+    kind_raw, sep, rest = text.partition(":")
+    if not sep:
         return None
-    kind = parts[0].strip().lower()
+    kind = kind_raw.strip().lower()
     if kind not in VALID_CONTACT_ANCHORS:
         return None
 
-    roles_part = parts[1].strip()
+    if kind == "bone_to_bone":
+        if "->" not in rest:
+            return None
+        lhs, rhs = rest.split("->", 1)
+        lhs = lhs.strip()
+        rhs = rhs.strip()
+        if ":" in lhs:
+            src_raw, src_bone_raw = lhs.split(":", 1)
+        elif default_source_role is not None:
+            src_raw, src_bone_raw = default_source_role, lhs
+        else:
+            return None
+
+        if ":" not in rhs:
+            return None
+        dst_raw, dst_tail = rhs.split(":", 1)
+
+        offset = [0.0, 0.0, 0.0]
+        dst_bone_raw = dst_tail
+        if ":" in dst_tail:
+            maybe_bone, maybe_offset = dst_tail.rsplit(":", 1)
+            if "," in maybe_offset:
+                parsed_offset = _parse_offset_csv(maybe_offset)
+                if parsed_offset is None:
+                    return None
+                offset = parsed_offset
+                dst_bone_raw = maybe_bone
+
+        try:
+            src = _sanitize_role_slot(src_raw)
+            dst = _sanitize_role_slot(dst_raw)
+            src_bone = _validate_anchor_bone_or_socket(src_bone_raw, "source_bone")
+            dst_bone = _validate_anchor_bone_or_socket(dst_bone_raw, "target_bone")
+        except ValueError:
+            return None
+
+        return ContactAnchorData(
+            source_role=src,
+            target_role=dst,
+            kind=kind,
+            offset_local=offset,
+            source_bone=src_bone,
+            target_bone=dst_bone,
+        )
+
+    parts = rest.split(":")
+    if not parts:
+        return None
+    roles_part = parts[0].strip()
     if "->" in roles_part:
         src_raw, dst_raw = roles_part.split("->", 1)
     elif default_source_role is not None:
@@ -652,19 +801,130 @@ def parse_contact_anchor_marker(raw: str, default_source_role: Optional[str] = N
         return None
 
     offset = [0.0, 0.0, 0.0]
-    if len(parts) >= 3 and parts[2].strip():
-        coords = [c.strip() for c in parts[2].split(",")]
-        if len(coords) != 3:
+    if len(parts) >= 2 and parts[1].strip():
+        parsed_offset = _parse_offset_csv(parts[1])
+        if parsed_offset is None:
             return None
-        try:
-            parsed = [float(c) for c in coords]
-        except ValueError:
-            return None
-        if not all(math.isfinite(v) for v in parsed):
-            return None
-        offset = parsed
+        offset = parsed_offset
 
     return ContactAnchorData(source_role=src, target_role=dst, kind=kind, offset_local=offset)
+
+
+def _normalize_role_bone_positions(
+    role_bone_positions_by_frame: Any,
+) -> Dict[str, Dict[str, List[Tuple[float, float, float]]]]:
+    """Normalize per-frame role/bone position samples into `{role: {bone: [(x,y,z), ...]}}`."""
+    normalized: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {}
+    if isinstance(role_bone_positions_by_frame, (list, tuple)):
+        for frame_entry in role_bone_positions_by_frame:
+            if not isinstance(frame_entry, dict):
+                continue
+            for role, bones in frame_entry.items():
+                if not isinstance(bones, dict):
+                    continue
+                role_map = normalized.setdefault(str(role), {})
+                for bone, pos in bones.items():
+                    if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                        role_map.setdefault(str(bone), []).append((float(pos[0]), float(pos[1]), float(pos[2])))
+        return normalized
+
+    if isinstance(role_bone_positions_by_frame, dict):
+        for role, val in role_bone_positions_by_frame.items():
+            role_key = str(role)
+            if isinstance(val, dict):
+                role_map: Dict[str, List[Tuple[float, float, float]]] = {}
+                for bone, samples in val.items():
+                    if isinstance(samples, (list, tuple)):
+                        if len(samples) == 3 and all(isinstance(c, (int, float)) for c in samples):
+                            role_map[str(bone)] = [(float(samples[0]), float(samples[1]), float(samples[2]))]
+                        else:
+                            pts = [
+                                (float(p[0]), float(p[1]), float(p[2]))
+                                for p in samples
+                                if isinstance(p, (list, tuple)) and len(p) == 3
+                            ]
+                            if pts:
+                                role_map[str(bone)] = pts
+                normalized[role_key] = role_map
+            elif isinstance(val, (list, tuple)):
+                role_map = {}
+                for frame_bones in val:
+                    if not isinstance(frame_bones, dict):
+                        continue
+                    for bone, pos in frame_bones.items():
+                        if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                            role_map.setdefault(str(bone), []).append((float(pos[0]), float(pos[1]), float(pos[2])))
+                normalized[role_key] = role_map
+    return normalized
+
+
+def detect_closest_contact_anchor_bones(
+    role_bone_positions_by_frame: Any,
+    threshold_m: float = 0.22,
+) -> Optional[ContactAnchorData]:
+    """Scan non-limb anchor bones (`SKEL_Head`, `SKEL_Spine3`, `SKEL_Spine1`, `SKEL_Pelvis`)
+    between two roles and suggest a `bone_to_bone` ContactAnchorData when a pair stays within
+    `threshold_m` across all sampled frames of a node.
+    """
+    if not math.isfinite(float(threshold_m)) or float(threshold_m) <= 0.0:
+        return None
+    by_role = _normalize_role_bone_positions(role_bone_positions_by_frame)
+    role_names = list(by_role.keys())
+    if len(role_names) < 2:
+        return None
+
+    best_score: Optional[Tuple[float, float]] = None
+    best_match: Optional[Tuple[str, str, str, str]] = None
+
+    for i in range(len(role_names)):
+        for j in range(i + 1, len(role_names)):
+            src_role = role_names[i]
+            dst_role = role_names[j]
+            src_bones = by_role[src_role]
+            dst_bones = by_role[dst_role]
+            for src_bone in CONTACT_ANCHOR_CANDIDATE_BONES:
+                pts_a = src_bones.get(src_bone)
+                if not pts_a:
+                    continue
+                for dst_bone in CONTACT_ANCHOR_CANDIDATE_BONES:
+                    pts_b = dst_bones.get(dst_bone)
+                    if not pts_b:
+                        continue
+                    n = min(len(pts_a), len(pts_b))
+                    if n == 0:
+                        continue
+                    max_dist = 0.0
+                    total_dist = 0.0
+                    valid = True
+                    for k in range(n):
+                        ax, ay, az = pts_a[k]
+                        bx, by, bz = pts_b[k]
+                        d = math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2)
+                        if not math.isfinite(d) or d > threshold_m:
+                            valid = False
+                            break
+                        if d > max_dist:
+                            max_dist = d
+                        total_dist += d
+                    if not valid:
+                        continue
+                    mean_dist = total_dist / float(n)
+                    score = (mean_dist, max_dist)
+                    if best_score is None or score < best_score:
+                        best_score = score
+                        best_match = (src_role, src_bone, dst_role, dst_bone)
+
+    if best_match is None:
+        return None
+    src_role, src_bone, dst_role, dst_bone = best_match
+    return ContactAnchorData(
+        source_role=src_role,
+        target_role=dst_role,
+        kind="bone_to_bone",
+        offset_local=[0.0, 0.0, 0.0],
+        source_bone=src_bone,
+        target_bone=dst_bone,
+    )
 
 
 def load_studio_nudges_json(path: Path) -> List[Dict[str, Any]]:
@@ -789,6 +1049,25 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
                 errors.append(
                     f"Role '{role.slot}' missing canonical rage9_biped_v1 bones: {', '.join(missing[:5])}"
                 )
+    seen_sockets: Set[str] = set()
+    for sock in data.sockets:
+        if not sock.name or not re.fullmatch(r"[a-z0-9_]+", sock.name):
+            errors.append(f"Socket '{sock.name}' has invalid name (expected [a-z0-9_]+)")
+        elif sock.name in seen_sockets:
+            errors.append(f"Duplicate socket name '{sock.name}'")
+        else:
+            seen_sockets.add(sock.name)
+        if not sock.parent_bone or any(ch.isspace() for ch in sock.parent_bone):
+            errors.append(f"Socket '{sock.name}' has invalid parent_bone '{sock.parent_bone}'")
+        if len(sock.offset_local) != 3 or not all(math.isfinite(float(v)) for v in sock.offset_local):
+            errors.append(f"Socket '{sock.name}' offset_local must contain 3 finite floats")
+        if len(sock.rotation_deg) != 3 or not all(math.isfinite(float(v)) for v in sock.rotation_deg):
+            errors.append(f"Socket '{sock.name}' rotation_deg must contain 3 finite floats")
+        if sock.proxy_part is not None and sock.proxy_part not in VALID_PROXY_PARTS:
+            errors.append(
+                f"Socket '{sock.name}' has invalid proxy_part '{sock.proxy_part}'; expected one of {sorted(VALID_PROXY_PARTS)}"
+            )
+
     for node in data.nodes:
         if node.duration_sec <= 0.0:
             errors.append(f"Node '{node.id}' has non-positive duration {node.duration_sec}")
@@ -810,6 +1089,17 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
                 errors.append(
                     f"Node '{node.id}' contact_anchor references unknown target_role '{ca.target_role}'"
                 )
+            if ca.kind == "bone_to_bone":
+                if not ca.source_bone or not ca.target_bone:
+                    errors.append(
+                        f"Node '{node.id}' bone_to_bone contact_anchor requires source_bone and target_bone"
+                    )
+                else:
+                    for lbl, bval in (("source_bone", ca.source_bone), ("target_bone", ca.target_bone)):
+                        try:
+                            _validate_anchor_bone_or_socket(bval, lbl)
+                        except ValueError as exc:
+                            errors.append(f"Node '{node.id}' contact_anchor: {exc}")
             if len(ca.offset_local) != 3 or not all(math.isfinite(float(v)) for v in ca.offset_local):
                 errors.append(
                     f"Node '{node.id}' contact_anchor offset_local must contain 3 finite floats"
@@ -870,6 +1160,23 @@ def render_manifest_toml(data: SceneExportData) -> str:
         'bones = ["SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_L_UpperArm", "SKEL_R_UpperArm"]',
         "preserve_cloth_hair = true",
         "",
+    ]
+
+    for sock in data.sockets:
+        off = ", ".join(f"{float(v):.4f}" for v in sock.offset_local)
+        lines.extend([
+            f"[sockets.{sock.name}]",
+            f"parent_bone = {_toml_str(sock.parent_bone)}",
+            f"offset_local = [{off}]",
+        ])
+        if any(abs(float(v)) > 1e-4 for v in sock.rotation_deg):
+            rot = ", ".join(f"{float(v):.2f}" for v in sock.rotation_deg)
+            lines.append(f"rotation_deg = [{rot}]")
+        if sock.proxy_part:
+            lines.append(f"proxy_part = {_toml_str(sock.proxy_part)}")
+        lines.append("")
+
+    lines.extend([
         "[[scenes]]",
         f"id = {_toml_str(data.scene_id)}",
         f"display_name = {_toml_str(data.display_name)}",
@@ -880,7 +1187,7 @@ def render_manifest_toml(data: SceneExportData) -> str:
         f"allowed_anchors = {_toml_val(data.allowed_anchors)}",
         "",
         "[scenes.approach]",
-    ]
+    ])
     if data.capture_radius_m is not None:
         lines.append(f"capture_radius_m = {data.capture_radius_m:.3f}")
     lines.extend([
@@ -919,6 +1226,12 @@ def render_manifest_toml(data: SceneExportData) -> str:
                 f"  source_role = {_toml_str(ca.source_role)}",
                 f"  target_role = {_toml_str(ca.target_role)}",
                 f"  kind = {_toml_str(ca.kind)}",
+            ])
+            if ca.source_bone:
+                lines.append(f"  source_bone = {_toml_str(ca.source_bone)}")
+            if ca.target_bone:
+                lines.append(f"  target_bone = {_toml_str(ca.target_bone)}")
+            lines.extend([
                 f"  offset_local = [{ca_off}]",
                 "",
             ])
@@ -1009,6 +1322,7 @@ def write_export_bundle(data: SceneExportData, out_dir: Path) -> Tuple[Path, Pat
         "fps": data.fps,
         "unit_scale": data.unit_scale,
         "roles": [r.slot for r in data.roles],
+        "sockets": [s.name for s in data.sockets],
         "bclips": written_bclips,
         "nodes": [
             {
@@ -1780,8 +2094,113 @@ def _compute_ik_pin_offset_local(
         scene.frame_set(orig_frame)
 
 
+def _compute_socket_transform_local(
+    scene: Any,
+    sock_obj: Any,
+    parent_arm: Optional[Any],
+    parent_bone: str,
+    sample_frame: int,
+    root_bone_name: str = "SKEL_ROOT",
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Compute a `SOCKET_*` Empty's `(offset_local, rotation_deg)` in the armature's canonical
+    character-root-aligned frame relative to `parent_bone`.
+    """
+    if parent_arm is None:
+        loc = sock_obj.location
+        rot_e = getattr(sock_obj, "rotation_euler", None)
+        rot_deg = (
+            (math.degrees(float(rot_e.x)), math.degrees(float(rot_e.y)), math.degrees(float(rot_e.z)))
+            if rot_e is not None
+            else (0.0, 0.0, 0.0)
+        )
+        return ((float(loc.x), float(loc.y), float(loc.z)), rot_deg)
+
+    orig_frame = scene.frame_current
+    try:
+        scene.frame_set(sample_frame)
+        depsgraph = (
+            bpy.context.evaluated_depsgraph_get()
+            if bpy is not None and getattr(bpy, "context", None)
+            else None
+        )
+        if depsgraph is not None:
+            depsgraph.update()
+
+        sock_eval = sock_obj.evaluated_get(depsgraph) if depsgraph is not None else sock_obj
+        arm_eval = parent_arm.evaluated_get(depsgraph) if depsgraph is not None else parent_arm
+
+        sock_world_pos = sock_eval.matrix_world.to_translation()
+        pose_bones = getattr(arm_eval, "pose", None)
+        parent_pbone = pose_bones.bones.get(parent_bone) if pose_bones is not None else None
+        if parent_pbone is not None:
+            bone_world_pos = (arm_eval.matrix_world @ parent_pbone.matrix).to_translation()
+        else:
+            bone_world_pos = arm_eval.matrix_world.to_translation()
+
+        canonical_rot = _canonical_root_rotation(arm_eval, root_bone_name=root_bone_name)
+        delta_world = sock_world_pos - bone_world_pos
+        offset_local = canonical_rot.inverted() @ delta_world
+
+        sock_world_rot = sock_eval.matrix_world.to_quaternion().normalized()
+        local_rot = canonical_rot.inverted() @ sock_world_rot
+        euler = local_rot.to_euler("XYZ")
+        rot_deg = (
+            math.degrees(float(euler.x)),
+            math.degrees(float(euler.y)),
+            math.degrees(float(euler.z)),
+        )
+        return (
+            (float(offset_local.x), float(offset_local.y), float(offset_local.z)),
+            rot_deg,
+        )
+    finally:
+        scene.frame_set(orig_frame)
+
+
+def _sample_contact_anchor_bones_for_node(
+    scene: Any,
+    armatures_by_role: Dict[str, Any],
+    node: NodeData,
+) -> Dict[str, Dict[str, List[Tuple[float, float, float]]]]:
+    """Sample world-space positions of non-limb contact-anchor candidate bones across a node."""
+    samples: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {
+        slot: {} for slot in armatures_by_role
+    }
+    if len(armatures_by_role) < 2:
+        return samples
+
+    frames = list(range(node.start_frame, max(node.start_frame, node.end_frame) + 1))
+    orig_frame = scene.frame_current
+    try:
+        for frame in frames:
+            scene.frame_set(frame)
+            depsgraph = (
+                bpy.context.evaluated_depsgraph_get()
+                if bpy is not None and getattr(bpy, "context", None)
+                else None
+            )
+            if depsgraph is not None:
+                depsgraph.update()
+            for slot, arm_obj in armatures_by_role.items():
+                arm_eval = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
+                pose_bones = getattr(arm_eval, "pose", None)
+                if pose_bones is None:
+                    continue
+                for bone_name in CONTACT_ANCHOR_CANDIDATE_BONES:
+                    pbone = pose_bones.bones.get(bone_name)
+                    if pbone is None:
+                        continue
+                    pos = (arm_eval.matrix_world @ pbone.matrix).to_translation()
+                    samples[slot].setdefault(bone_name, []).append(
+                        (float(pos.x), float(pos.y), float(pos.z))
+                    )
+    finally:
+        scene.frame_set(orig_frame)
+    return samples
+
+
 def extract_from_blender_scene(scene: Any) -> SceneExportData:
-    """Extract Backlot roles, timeline markers, IKPIN_* curves, and SKEL_ROOT motion from Blender."""
+    """Extract Backlot roles, sockets, timeline markers, IKPIN_* curves, and SKEL_ROOT motion from Blender."""
     fps = int(scene.render.fps)
     unit_scale = float(scene.unit_settings.scale_length)
 
@@ -1859,7 +2278,7 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                         )
                         break
 
-    # Parse `anchor:<kind>:<source_role>-><target_role>[:ox,oy,oz]` markers into matching nodes.
+    # Parse `anchor:<kind>:...` markers (presets and `bone_to_bone`) into matching nodes.
     for m in markers:
         if m.name.startswith("anchor:"):
             parsed_anchor = parse_contact_anchor_marker(m.name)
@@ -1889,7 +2308,70 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                     target_role=fallback_anchor.target_role,
                     kind=fallback_anchor.kind,
                     offset_local=list(fallback_anchor.offset_local),
+                    source_bone=fallback_anchor.source_bone,
+                    target_bone=fallback_anchor.target_bone,
                 )
+
+    # Optional auto-detection of close torso/head/pelvis contact anchors when enabled on the scene.
+    if bool(scene.get("backlot_auto_contact_anchor", False)) and len(armatures_by_role) >= 2:
+        auto_threshold = float(scene.get("backlot_auto_contact_anchor_threshold_m", 0.22))
+        for node in nodes:
+            if node.contact_anchor is not None:
+                continue
+            bone_samples = _sample_contact_anchor_bones_for_node(scene, armatures_by_role, node)
+            suggested = detect_closest_contact_anchor_bones(bone_samples, threshold_m=auto_threshold)
+            if suggested is not None:
+                node.contact_anchor = suggested
+
+    # Extract named mesh sockets from `SOCKET_*` Empties parented to an armature bone
+    # or tagged with a `backlot_parent_bone` custom property.
+    sockets: List[SocketData] = []
+    seen_sockets: Set[str] = set()
+    socket_sample_frame = nodes[0].start_frame if nodes else int(scene.frame_current)
+    for obj in scene.objects:
+        if obj.type != "EMPTY":
+            continue
+        sock_name = parse_socket_empty_name(obj.name)
+        if sock_name is None or sock_name in seen_sockets:
+            continue
+
+        parent_bone = ""
+        if getattr(obj, "parent_type", None) == "BONE" and getattr(obj, "parent_bone", ""):
+            parent_bone = str(obj.parent_bone).strip()
+        if not parent_bone:
+            parent_bone = str(obj.get("backlot_parent_bone", "")).strip()
+        if not parent_bone:
+            continue
+
+        parent_arm = None
+        if getattr(obj, "parent", None) is not None and getattr(obj.parent, "type", None) == "ARMATURE":
+            parent_arm = obj.parent
+        else:
+            role_hint = str(obj.get("backlot_target_role", "")).strip()
+            if role_hint and role_hint in armatures_by_role:
+                parent_arm = armatures_by_role[role_hint]
+            else:
+                for arm_obj in armatures_by_role.values():
+                    if parent_bone in arm_obj.data.bones:
+                        parent_arm = arm_obj
+                        break
+
+        off_local, rot_deg = _compute_socket_transform_local(
+            scene, obj, parent_arm, parent_bone, socket_sample_frame
+        )
+        raw_proxy = str(obj.get("backlot_proxy_part", "")).strip().lower()
+        proxy_part = raw_proxy if (raw_proxy and raw_proxy != "auto" and raw_proxy in VALID_PROXY_PARTS) else None
+
+        sockets.append(
+            SocketData(
+                name=sock_name,
+                parent_bone=parent_bone,
+                offset_local=off_local,
+                rotation_deg=rot_deg,
+                proxy_part=proxy_part,
+            )
+        )
+        seen_sockets.add(sock_name)
 
     # Extract `IKPIN_<src>_<limb>_to_<dst>_<bone>` empties with animated `backlot_weight` curves.
     for obj in scene.objects:
@@ -1940,6 +2422,7 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
         unit_scale=unit_scale,
         roles=roles,
         nodes=nodes,
+        sockets=sockets,
         capture_radius_m=capture_radius,
         move_speed=str(scene.get("backlot_move_speed", "walk")),
         max_slope_deg=float(scene.get("backlot_max_slope_deg", 15.0)),
@@ -2016,6 +2499,33 @@ if HAS_BPY:
     _CANONICAL_BONE_ITEMS: Tuple[Tuple[str, str, str], ...] = tuple(
         (bone_name, bone_name, f"Canonical rage9_biped_v1 bone (ID {bone_id})")
         for bone_name, bone_id in RAGE9_BIPED_V1_BONE_IDS.items()
+    )
+
+    _PROXY_PART_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("auto", "Auto (None)", "Do not force a contact proxy part override"),
+        ("head", "Head", "Head contact proxy capsule"),
+        ("chest", "Chest", "Upper torso / chest contact proxy capsule"),
+        ("belly", "Belly", "Mid-torso / belly contact proxy capsule"),
+        ("pelvis", "Pelvis", "Pelvis / hip contact proxy capsule"),
+        ("l_upper_arm", "Left Upper Arm", "Left upper arm contact proxy"),
+        ("l_forearm", "Left Forearm", "Left forearm contact proxy"),
+        ("l_hand", "Left Hand", "Left hand contact proxy"),
+        ("r_upper_arm", "Right Upper Arm", "Right upper arm contact proxy"),
+        ("r_forearm", "Right Forearm", "Right forearm contact proxy"),
+        ("r_hand", "Right Hand", "Right hand contact proxy"),
+        ("l_thigh", "Left Thigh", "Left thigh contact proxy"),
+        ("l_calf", "Left Calf", "Left calf contact proxy"),
+        ("l_foot", "Left Foot", "Left foot contact proxy"),
+        ("r_thigh", "Right Thigh", "Right thigh contact proxy"),
+        ("r_calf", "Right Calf", "Right calf contact proxy"),
+        ("r_foot", "Right Foot", "Right foot contact proxy"),
+    )
+
+    _CONTACT_ANCHOR_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("bone_to_bone", "Bone / Socket to Bone / Socket", "Generic alignment between any two bones or named sockets"),
+        ("chest_to_chest", "Chest to Chest", "Align source chest to target chest"),
+        ("pelvis_to_pelvis", "Pelvis to Pelvis", "Align source pelvis to target pelvis"),
+        ("pelvis_to_thigh", "Pelvis to Thigh", "Align source pelvis to target thigh"),
     )
 
     def _collect_scene_roles(scene: Any) -> List[str]:
@@ -2464,6 +2974,203 @@ if HAS_BPY:
             self.report({"INFO"}, f"Added event marker '{marker_name}' at frame {frame}")
             return {"FINISHED"}
 
+    class BACKLOT_OT_add_socket(bpy.types.Operator):
+        bl_idname = "backlot.add_socket"
+        bl_label = "Add Mesh Socket"
+        bl_description = "Create a named SOCKET_<name> Empty parented to any armature bone for [sockets.<name>] export"
+        bl_options = {"REGISTER", "UNDO"}
+
+        socket_name: bpy.props.StringProperty(  # type: ignore
+            name="Socket Name",
+            description="Canonical socket identifier exported as [sockets.<name>] (e.g. mouth_center)",
+            default="mouth_center",
+        )
+        target_role: bpy.props.EnumProperty(  # type: ignore
+            name="Target Role",
+            description="Actor role whose armature owns this socket",
+            items=_role_enum_items,
+        )
+        parent_bone: bpy.props.StringProperty(  # type: ignore
+            name="Parent Bone",
+            description="Any bone name on the rig (canonical or custom, e.g. SKEL_Head)",
+            default="SKEL_Head",
+        )
+        offset_y: bpy.props.FloatProperty(  # type: ignore
+            name="Front Offset Y (m)",
+            description="Initial offset along target -Y forward axis in meters (default -0.10m)",
+            default=-0.10,
+            min=-2.0,
+            max=2.0,
+            precision=3,
+        )
+        proxy_part: bpy.props.EnumProperty(  # type: ignore
+            name="Proxy Part",
+            description="Optional contact proxy capsule part associated with this socket",
+            items=_PROXY_PART_ITEMS,
+            default="auto",
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            roles = _collect_scene_roles(context.scene)
+            active_arm = _find_active_armature(context)
+            if active_arm is not None and "backlot_role" in active_arm:
+                active_role = str(active_arm["backlot_role"]).strip()
+                if active_role in roles:
+                    self.target_role = active_role
+            elif roles:
+                self.target_role = roles[0]
+
+            active_pbone = getattr(context, "active_pose_bone", None)
+            if active_pbone is not None and getattr(active_pbone, "name", ""):
+                self.parent_bone = str(active_pbone.name)
+            elif active_arm is not None and getattr(active_arm.data.bones, "active", None) is not None:
+                self.parent_bone = str(active_arm.data.bones.active.name)
+            else:
+                self.parent_bone = "SKEL_Head"
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            scene = context.scene
+            try:
+                empty_name = build_socket_empty_name(self.socket_name)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+
+            bone_name = self.parent_bone.strip()
+            if not bone_name or any(ch.isspace() for ch in bone_name):
+                self.report({"ERROR"}, f"Invalid parent_bone '{self.parent_bone}'")
+                return {"CANCELLED"}
+
+            sock_obj = scene.objects.get(empty_name)
+            if sock_obj is None or sock_obj.type != "EMPTY":
+                sock_obj = bpy.data.objects.new(empty_name, None)
+                sock_obj.empty_display_type = "PLAIN_AXES"
+                sock_obj.empty_display_size = 0.05
+                target_collection = getattr(context, "collection", None) or scene.collection
+                target_collection.objects.link(sock_obj)
+
+            target_arm = None
+            for obj in scene.objects:
+                if obj.type == "ARMATURE" and str(obj.get("backlot_role", "")) == self.target_role:
+                    target_arm = obj
+                    break
+
+            if target_arm is not None:
+                depsgraph = context.evaluated_depsgraph_get()
+                depsgraph.update()
+                arm_eval = target_arm.evaluated_get(depsgraph)
+                pose_bones = getattr(arm_eval, "pose", None)
+                parent_pbone = pose_bones.bones.get(bone_name) if pose_bones is not None else None
+                if parent_pbone is not None:
+                    bone_world_pos = (arm_eval.matrix_world @ parent_pbone.matrix).to_translation()
+                else:
+                    bone_world_pos = arm_eval.matrix_world.to_translation()
+                canonical_rot = _canonical_root_rotation(arm_eval)
+                world_pos = bone_world_pos + (canonical_rot @ Vector((0.0, float(self.offset_y), 0.0)))
+
+                sock_obj.parent = target_arm
+                if bone_name in target_arm.data.bones:
+                    sock_obj.parent_type = "BONE"
+                    sock_obj.parent_bone = bone_name
+                else:
+                    sock_obj.parent_type = "OBJECT"
+                sock_obj.matrix_parent_inverse = Matrix.Identity(4)
+                context.view_layer.update()
+                sock_obj.matrix_world = Matrix.Translation(world_pos) @ canonical_rot.to_matrix().to_4x4()
+            else:
+                sock_obj.parent = None
+                sock_obj.location = (0.0, float(self.offset_y), 1.55)
+
+            sock_obj["backlot_parent_bone"] = bone_name
+            sock_obj["backlot_target_role"] = self.target_role
+            if self.proxy_part != "auto":
+                sock_obj["backlot_proxy_part"] = self.proxy_part
+            elif "backlot_proxy_part" in sock_obj:
+                del sock_obj["backlot_proxy_part"]
+
+            try:
+                for obj in context.selected_objects:
+                    obj.select_set(False)
+                sock_obj.select_set(True)
+                context.view_layer.objects.active = sock_obj
+            except Exception:
+                pass
+
+            proxy_note = f", proxy_part={self.proxy_part}" if self.proxy_part != "auto" else ""
+            self.report({"INFO"}, f"Created {empty_name} parented to {bone_name}{proxy_note}")
+            return {"FINISHED"}
+
+    class BACKLOT_OT_set_contact_anchor(bpy.types.Operator):
+        bl_idname = "backlot.set_contact_anchor"
+        bl_label = "Set Contact Anchor"
+        bl_description = "Insert a contact-anchor timeline marker (preset or generic bone_to_bone / socket_to_socket) at the current frame"
+        bl_options = {"REGISTER", "UNDO"}
+
+        kind: bpy.props.EnumProperty(  # type: ignore
+            name="Anchor Kind",
+            description="Contact anchor alignment mode",
+            items=_CONTACT_ANCHOR_ITEMS,
+            default="bone_to_bone",
+        )
+        source_role: bpy.props.EnumProperty(  # type: ignore
+            name="Source Role",
+            description="Actor role aligned onto the target",
+            items=_role_enum_items,
+        )
+        source_bone: bpy.props.StringProperty(  # type: ignore
+            name="Source Bone / Socket",
+            description="Any bone name (e.g. SKEL_Head) or socket (e.g. my_framework:mouth_center)",
+            default="SKEL_Head",
+        )
+        target_role: bpy.props.EnumProperty(  # type: ignore
+            name="Target Role",
+            description="Reference actor role receiving the alignment",
+            items=_role_enum_items,
+        )
+        target_bone: bpy.props.StringProperty(  # type: ignore
+            name="Target Bone / Socket",
+            description="Any bone name (e.g. SKEL_Pelvis) or socket (e.g. my_framework:hip_front)",
+            default="SKEL_Pelvis",
+        )
+
+        def draw(self, _context: Any) -> None:
+            layout = self.layout
+            layout.prop(self, "kind")
+            layout.prop(self, "source_role")
+            if self.kind == "bone_to_bone":
+                layout.prop(self, "source_bone")
+            layout.prop(self, "target_role")
+            if self.kind == "bone_to_bone":
+                layout.prop(self, "target_bone")
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            roles = _collect_scene_roles(context.scene)
+            if len(roles) >= 2:
+                self.source_role = roles[0]
+                self.target_role = roles[1]
+            elif len(roles) == 1:
+                self.source_role = roles[0]
+                self.target_role = roles[0]
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            try:
+                marker_name = build_contact_anchor_marker_name(
+                    self.kind,
+                    self.source_role,
+                    self.target_role,
+                    source_bone=self.source_bone if self.kind == "bone_to_bone" else None,
+                    target_bone=self.target_bone if self.kind == "bone_to_bone" else None,
+                )
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            frame = int(context.scene.frame_current)
+            context.scene.timeline_markers.new(marker_name, frame=frame)
+            self.report({"INFO"}, f"Added contact anchor marker '{marker_name}' at frame {frame}")
+            return {"FINISHED"}
+
     class BACKLOT_OT_import_studio_nudges(bpy.types.Operator):
         bl_idname = "backlot.import_studio_nudges"
         bl_label = "Import Studio Nudges"
@@ -2736,6 +3443,8 @@ if HAS_BPY:
             author_col = author_box.column(align=True)
             author_col.operator("backlot.setup_role", text="Setup Actor Role", icon="ARMATURE_DATA")
             author_col.operator("backlot.add_contact_pin", text="Add Contact Pin", icon="EMPTY_AXIS")
+            author_col.operator("backlot.add_socket", text="Add Mesh Socket", icon="EMPTY_ARROWS")
+            author_col.operator("backlot.set_contact_anchor", text="Set Contact Anchor", icon="LINKED")
             author_col.operator("backlot.mark_node", text="Mark Node", icon="MARKER_HLT")
             author_col.operator("backlot.add_window", text="Add Action Window", icon="TIME")
             author_col.operator("backlot.add_keyframe", text="Add Event Keyframe", icon="KEYFRAME_HLT")
@@ -2763,6 +3472,9 @@ if HAS_BPY:
                 if m.name.startswith("node:") and len(m.name.split(":")) >= 2
             ]
             pin_count = sum(1 for o in scene.objects if o.type == "EMPTY" and o.name.startswith("IKPIN_"))
+            socket_count = sum(
+                1 for o in scene.objects if o.type == "EMPTY" and parse_socket_empty_name(o.name) is not None
+            )
             win_count = sum(1 for m in sorted_markers if m.name.startswith("win:"))
             kf_count = sum(1 for m in sorted_markers if m.name.startswith("kf:"))
 
@@ -2770,7 +3482,10 @@ if HAS_BPY:
             nodes_text = ", ".join(node_ids[:4]) + ("..." if len(node_ids) > 4 else "") if node_ids else "Auto (main_loop)"
             summary_box.label(text=f"Armatures ({len(role_names)}): {roles_text}", icon="ARMATURE_DATA")
             summary_box.label(text=f"Nodes ({len(node_ids)}): {nodes_text}", icon="MARKER_HLT")
-            summary_box.label(text=f"IK Pins: {pin_count}  |  Win: {win_count}  |  KF: {kf_count}", icon="CONSTRAINT")
+            summary_box.label(
+                text=f"IK Pins: {pin_count}  |  Sockets: {socket_count}  |  Win: {win_count}  |  KF: {kf_count}",
+                icon="CONSTRAINT",
+            )
             scale_ok = abs(float(scene.unit_settings.scale_length) - 1.0) <= 1e-4
             fps_ok = int(scene.render.fps) in (24, 30, 60)
             summary_box.label(
@@ -2785,6 +3500,8 @@ if HAS_BPY:
         BacklotAddonPreferences,
         BACKLOT_OT_setup_role,
         BACKLOT_OT_add_contact_pin,
+        BACKLOT_OT_add_socket,
+        BACKLOT_OT_set_contact_anchor,
         BACKLOT_OT_mark_node,
         BACKLOT_OT_add_window,
         BACKLOT_OT_add_keyframe,

@@ -21,21 +21,22 @@ use backlot_bridge::{
 use backlot_cast::{ActorSim, CustomMeterState, SimProposal};
 use backlot_stage::{
     apply_contact_rules_to_expected, audit_pack_set, audit_scene,
-    body_proxy::{limb_part_names, target_bone_to_proxy_parts},
+    body_proxy::{limb_part_names, target_bone_or_socket_to_proxy_parts},
     check_actor_pair_penetrations, compute_pair_capture_radius_m,
     compute_region_surface_clearance_with_context_m, discover_manifest_paths,
     evaluate_actor_rig_pose_with_layers, lint_manifest, lint_pack_set, load_packs_quarantined,
     manifest::{
-        ActionWindowKind, ContactAnchorKind, ContactProfileSpec, EdgeSpec, IkLimb, IkTargetKind,
-        NodeSpec, PackManifest, PostureState, SceneSpec,
+        ActionWindowKind, ContactAnchorKind, EdgeSpec, IkLimb, IkTargetKind, NodeSpec,
+        PackManifest, PostureState, SceneSpec,
     },
     parse_manifest_toml, posture_base_pose_overrides, resolve_active_override,
     resolve_node_contact_rules, resolve_scene_profile, sample_weight_curve,
     solve_pair_alignment_probe, ActorBodyVolume, ActorRigPose, AlignmentNudge, AlignmentNudgeStore,
     AlignmentProbeReport, AuditBudgets, AuditConfig, AuditMatrixMode, AuditReport,
     AuditSceneProfile, Bclip, BclipFlags, BclipLibrary, BclipMarker, ConditionalLayerRunner,
-    ExpectedContact, LintIssue, LintSeverity, ManifestManager, NudgeKey, PenetrationSample,
-    PoseOverrideLayer, QuarantinedPack, RootMotionSample, SampledClipPose, ScenePhase, SceneRunner,
+    ExpectedContact, LintIssue, LintSeverity, ManifestManager, ManifestSnapshot, NudgeKey,
+    PenetrationSample, PoseOverrideLayer, QuarantinedPack, RootMotionSample, SampledClipPose,
+    ScenePhase, SceneRunner,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1376,7 +1377,7 @@ type ActiveActorIkMap = BTreeMap<EntityHandle, BTreeMap<u32, ActiveIkPinTuple>>;
 #[allow(clippy::too_many_arguments)]
 fn build_studio_expected_contacts(
     node: Option<&NodeSpec>,
-    contact_profiles: &BTreeMap<String, ContactProfileSpec>,
+    snapshot: &ManifestSnapshot,
     pack_id: &str,
     active_windows: &[backlot_stage::ActiveWindow],
     profile: AuditSceneProfile,
@@ -1416,7 +1417,11 @@ fn build_studio_expected_contacts(
                 continue;
             }
             let (end_part, mid_part) = limb_part_names(slot);
-            for &dst_part in target_bone_to_proxy_parts(pin.target_bone.as_deref()) {
+            for &dst_part in target_bone_or_socket_to_proxy_parts(
+                pin.target_bone.as_deref(),
+                pack_id,
+                Some(snapshot),
+            ) {
                 push(&pin.source_role, end_part, dst_role, dst_part, "ik_pin");
                 if matches!(profile, AuditSceneProfile::Grapple | AuditSceneProfile::Hug) {
                     push(
@@ -1466,6 +1471,29 @@ fn build_studio_expected_contacts(
                         "contact_anchor_pelvis_thigh",
                     );
                 }
+                ContactAnchorKind::BoneToBone => {
+                    let src_parts = target_bone_or_socket_to_proxy_parts(
+                        anchor.source_bone.as_deref(),
+                        pack_id,
+                        Some(snapshot),
+                    );
+                    let dst_parts = target_bone_or_socket_to_proxy_parts(
+                        anchor.target_bone.as_deref(),
+                        pack_id,
+                        Some(snapshot),
+                    );
+                    for &sp in src_parts {
+                        for &dp in dst_parts {
+                            push(
+                                &anchor.source_role,
+                                sp,
+                                &anchor.target_role,
+                                dp,
+                                "contact_anchor_bone_to_bone",
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1486,7 +1514,7 @@ fn build_studio_expected_contacts(
     }
 
     if let Some(n) = node {
-        let rules = resolve_node_contact_rules(n, contact_profiles, Some(pack_id));
+        let rules = resolve_node_contact_rules(n, &snapshot.contact_profiles, Some(pack_id));
         if !rules.is_empty() {
             for i in 0..roles_order.len() {
                 for j in (i + 1)..roles_order.len() {
@@ -1780,7 +1808,7 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
 
     let mut init_cmds = Vec::new();
     let mut manager = ManifestManager::new(&loaded.packs, &mut init_cmds);
-    let studio_contact_profiles = manager.current().contact_profiles.clone();
+    let studio_snapshot = manager.current();
     let mut runner = SceneRunner::default();
     let mut layer_runner = ConditionalLayerRunner::new();
     let mut sim = ActorSim::new(64);
@@ -2322,7 +2350,7 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
 
         let expected_contacts = build_studio_expected_contacts(
             current_spec_node,
-            &studio_contact_profiles,
+            &studio_snapshot,
             chosen_pack_id,
             &runner_windows,
             scene_profile,
@@ -4500,5 +4528,106 @@ contact_rules = [
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_studio_expected_contacts_resolves_sockets_and_bone_to_bone() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.studio-sockets"
+name = "Studio Sockets"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.09, -0.04]
+proxy_part = "head"
+
+[sockets.pelvis_target]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.12, 0.0]
+proxy_part = "pelvis"
+
+[[scenes]]
+id = "socket_scene"
+display_name = "Socket Scene"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.5
+contact_anchor = { source_role = "initiator", target_role = "target", kind = "bone_to_bone", source_bone = "mouth_center", target_bone = "pelvis_target" }
+contact_rules = [
+  { part_a = "head", part_b = "pelvis", mode = "allow_overlap" },
+]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@s"
+  anim_clip = "c"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "left_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "pelvis_target"
+  weight_curve = [[0.0, 1.0]]
+"#,
+        )
+        .unwrap();
+
+        let mut cmds = Vec::new();
+        let manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let snap = manager.current();
+        let node = &pack.scenes[0].nodes[0];
+
+        let init = EntityHandle::new(1, 1);
+        let targ = EntityHandle::new(2, 1);
+        let mut role_handles = BTreeMap::new();
+        role_handles.insert("initiator".to_string(), init);
+        role_handles.insert("target".to_string(), targ);
+
+        let mut active_pins: ActiveActorIkMap = BTreeMap::new();
+        active_pins
+            .entry(init)
+            .or_default()
+            .insert(LimbSlot::LeftHand as u32, (LimbSlot::LeftHand, [0.0; 3], [0.0; 3], 1.0));
+
+        let expected = build_studio_expected_contacts(
+            Some(node),
+            &snap,
+            "test.studio-sockets",
+            &[],
+            AuditSceneProfile::Grapple,
+            &["initiator".to_string(), "target".to_string()],
+            &active_pins,
+            &role_handles,
+        );
+
+        assert!(
+            expected
+                .iter()
+                .any(|e| e.role_a == "initiator" && e.part_a == "l_hand" && e.role_b == "target" && e.part_b == "pelvis"),
+            "socket-targeted IK pin must map to socket's proxy_part (`pelvis`): {expected:?}"
+        );
+        assert!(
+            expected.iter().any(|e| {
+                e.role_a == "initiator"
+                    && e.part_a == "head"
+                    && e.role_b == "target"
+                    && e.part_b == "pelvis"
+                    && e.allow_overlap
+            }),
+            "BoneToBone + AllowOverlap must produce allow_overlap ExpectedContact(head <-> pelvis): {expected:?}"
+        );
     }
 }

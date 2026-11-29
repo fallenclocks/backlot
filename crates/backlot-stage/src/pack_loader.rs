@@ -383,16 +383,21 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
         resolve_issues
     })?;
 
-    // Lint packs in dependency order, accumulating bone_masks and contact_profiles from already-loaded packs.
+    // Lint packs in dependency order, accumulating bone_masks, contact_profiles, and sockets from already-loaded packs.
     let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
     let mut accumulated_profiles: BTreeSet<String> = BTreeSet::new();
+    let mut accumulated_sockets: BTreeSet<String> = BTreeSet::new();
     let mut lint_issues = Vec::new();
     for manifest in &sorted {
         let path_str = id_to_path
             .get(&manifest.pack.id)
             .map(|p| p.display().to_string());
-        for li in lint_manifest_with_externals(manifest, &accumulated_masks, &accumulated_profiles)
-        {
+        for li in lint_manifest_with_externals(
+            manifest,
+            &accumulated_masks,
+            &accumulated_profiles,
+            &accumulated_sockets,
+        ) {
             if li.severity == LintSeverity::Error {
                 lint_issues.push(PackLoadIssue {
                     code: "E0225",
@@ -410,6 +415,12 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
         for profile_name in manifest.contact_profiles.keys() {
             accumulated_profiles.insert(format!("{}:{profile_name}", manifest.pack.id));
             accumulated_profiles.insert(profile_name.clone());
+        }
+        for socket_name in manifest.sockets.keys() {
+            if !socket_name.contains(':') {
+                accumulated_sockets.insert(format!("{}:{socket_name}", manifest.pack.id));
+            }
+            accumulated_sockets.insert(socket_name.clone());
         }
     }
 
@@ -696,6 +707,7 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
         // Lint in topological order; quarantine any pack with LintSeverity::Error.
         let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
         let mut accumulated_profiles: BTreeSet<String> = BTreeSet::new();
+        let mut accumulated_sockets: BTreeSet<String> = BTreeSet::new();
         let mut lint_failed: BTreeMap<String, Vec<PackLoadIssue>> = BTreeMap::new();
         for id in &ordered_ids {
             if let Some((path, manifest)) = candidates.get(id) {
@@ -705,6 +717,7 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
                     manifest,
                     &accumulated_masks,
                     &accumulated_profiles,
+                    &accumulated_sockets,
                 ) {
                     if li.severity == LintSeverity::Error {
                         err_issues.push(PackLoadIssue {
@@ -726,6 +739,12 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
                     for profile_name in manifest.contact_profiles.keys() {
                         accumulated_profiles.insert(format!("{}:{profile_name}", manifest.pack.id));
                         accumulated_profiles.insert(profile_name.clone());
+                    }
+                    for socket_name in manifest.sockets.keys() {
+                        if !socket_name.contains(':') {
+                            accumulated_sockets.insert(format!("{}:{socket_name}", manifest.pack.id));
+                        }
+                        accumulated_sockets.insert(socket_name.clone());
                     }
                 }
             }
@@ -981,6 +1000,115 @@ duration_sec = 0.5
         assert!(q_ids.contains("acme.bad-base"));
         assert!(q_ids.contains("acme.dependent"));
         assert_eq!(q_ids.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_packs_from_dir_accumulates_external_sockets_and_allows_bodymod_override() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_sockets_loader_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("framework")).unwrap();
+        fs::create_dir_all(tmp.join("bodymod")).unwrap();
+        fs::create_dir_all(tmp.join("addon")).unwrap();
+
+        fs::write(
+            tmp.join("framework/manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "my.framework"
+name = "Framework"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.09, -0.04]
+proxy_part = "head"
+[[scenes]]
+id = "base"
+display_name = "Base"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("bodymod/manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "acme.bodymod"
+name = "Body Mod"
+version = "1.0.0"
+[dependencies]
+"my.framework" = "^1.0.0"
+[sockets.mouth_center]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.12, -0.04]
+proxy_part = "head"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("addon/manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "acme.addon"
+name = "Addon"
+version = "1.0.0"
+[dependencies]
+"my.framework" = "^1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "addon"
+display_name = "Addon"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c2"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "left_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "my.framework:mouth_center"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_packs_from_dir(&tmp).expect("cross-pack sockets and bodymod override must load");
+        assert_eq!(loaded.packs.len(), 3);
+        let snap = crate::ManifestSnapshot::compile(1, &loaded.packs);
+        assert!((snap.resolve_socket("my.framework", "mouth_center").unwrap().offset_local[1] - (-0.12)).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&tmp);
     }
