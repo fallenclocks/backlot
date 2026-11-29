@@ -107,7 +107,7 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.acquire_lease(actor, scope, priority?, ttl_sec?, emergency_mask?)` | `actor: integer`, `scope: string \| 0..4`, `priority?: integer`, `ttl_sec?: number`, `emergency_mask?: integer` | `boolean` | Claims exclusive control of a channel in `EntityLeaseRegistry` (`"observe_only"`, `"gaze_and_speech"`, `"upper_body_gesture"`, `"full_body_scene"`, `"vehicle_seat"`). Default `emergency_mask = 0b111` auto-releases on combat/ragdoll/death. |
 | `host.release_leases()` | *(none)* | `boolean` | Releases all active leases owned by this plugin. |
 | `host.propose_consequence(target, category, consequence, priority, weight, handoff_scene?)` | `target: integer`, `category, consequence: string`, `priority: integer`, `weight: number`, `handoff_scene?: string` | `boolean` | Submits a candidate outcome to `ConsequenceRegistry` (e.g., inside `on_pre_death`). Highest priority tier wins, then weighted random selection picks the winner and dispatches `on_consequence_resolve` / `on_handoff`. |
-| `host.set_lethal_interception(actor, enabled, floor_norm?)` | `actor: integer`, `enabled: boolean`, `floor_norm?: number` | `boolean` | Arms pre-death defeat interception (`floor_norm` defaults to `0.05`). When `actor` reaches the floor, `on_pre_death(ev)` fires instead of instant death (Acheron defeat pattern). |
+| `host.set_lethal_interception(actor, enabled, floor_norm?)` | `actor: integer`, `enabled: boolean`, `floor_norm?: number` | `boolean` | Arms pre-death defeat interception (`floor_norm` defaults to `0.05`). When `actor` reaches the floor, `on_pre_death(ev)` fires instead of instant death. |
 | `host.set_pacified(actor_a, actor_b, pacified, clear_combat?)` | `actor_a, actor_b: integer`, `pacified: boolean`, `clear_combat?: boolean` | `boolean` | Mutually stops two actors from attacking each other (`clear_combat` defaults to `true`), preventing infinite AI re-aggro loops after defeat, surrender, or defusal. |
 | `host.promote_actor_vip(actor, alias?)` | `actor: integer`, `alias?: string` | `boolean` | Promotes an NPC to `ActorTier::Vip`, exempting their meters, tags, timers, and relationships from LRU eviction in save sidecars. |
 | `host.set_game_timer(actor, key, delay_game_sec, repeat_sec?)` | `actor: integer`, `key: string`, `delay_game_sec: number`, `repeat_sec?: number` | `boolean` | Schedules a persistent in-game clock timer that survives save/load and fires `on_game_timer(ev)` (`ev.param_hash == host.intern(key)`) even across multi-hour sleep/time-skips. |
@@ -118,7 +118,7 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 Every recipe below uses **only APIs shipped in SDK v0.7 today** and passes `backlot-cli conformance`.
 
-### Recipe 1: Dynamic Pack-Agnostic Scene Trigger (Combat, Social, or Adult)
+### Recipe 1: Dynamic Pack-Agnostic Scene Trigger (Social, Choreographed, or Combat)
 *Never hardcode another author's pack ID—query installed packs by tags and anchor so any compatible pack works automatically.*
 
 ```lua
@@ -152,7 +152,7 @@ function on_prompt_selected(ev)
 end
 ```
 
-### Recipe 2: Defeat / Surrender Handoff Without Mod Conflicts (Acheron Pattern)
+### Recipe 2: Defeat / Surrender Handoff Without Mod Conflicts
 *Multiple defeat, arrest, and robbery mods can coexist cleanly using `set_lethal_interception` + `propose_consequence` + `set_pacified`.*
 
 ```lua

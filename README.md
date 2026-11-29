@@ -25,7 +25,7 @@
 
 | I am a... | Start here | You get |
 | :--- | :--- | :--- |
-| **Animator / pack maker** | [Animator & Pack Creator Guide](docs/animator-guide.md) | 1-click Blender exporter, `manifest.toml` scenes, `[contact_profiles]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `backlot-cli audit`, 3D **Backlot Live Studio** |
+| **Animator / pack maker** | [Animator & Pack Creator Guide](docs/animator-guide.md) | 1-click Blender exporter, `manifest.toml` scenes, `[sockets]`, `[contact_profiles]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `backlot-cli audit`, 3D **Backlot Live Studio** |
 | **Lua / framework modder** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Lua Reference](docs/lua-api-reference.md) | Sandboxed Lua 5.4 (`46` `host.*` APIs, `17` tiered hooks, `types/backlot.lua`), `plugin.toml`, declarative `menu.toml`, scoped leases & consequences, `conformance` |
 | **Native C++ / Rust / C# dev** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Headers](include/README.md) | C-ABI `v0.7` (`plugin_sdk.h`, `backlot_sdk.hpp`, `BacklotSdk.cs`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
 | **Player / modpack curator** | [Player & Modpack Guide](docs/player-guide.md) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
@@ -117,7 +117,7 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 - [Publishing & Release Plan](docs/PUBLISHING.md): Pre-Launch Creator Preview (`0.1.0-preview`) & GTA VI PC (`1.0.0`) rollout
 - [Roadmap & Stage Tracker](docs/ROADMAP.md): completed foundations (Stages 1–10B-2B) and Stage 11 launch targets
 - [Player & Modpack Guide](docs/player-guide.md): `backlot-loader`, split storage layout, `overrides.toml`, `menu_settings.json`, logs & crash reports
-- [Animator & Pack Creator Guide](docs/animator-guide.md): `manifest.toml`, regional body-volume retargeting, `[contact_profiles]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender pipeline, `backlot-cli audit`, 3D Live Studio, lint/audit codes
+- [Animator & Pack Creator Guide](docs/animator-guide.md): `manifest.toml`, regional body-volume retargeting, `[sockets]`, `[contact_profiles]`, `bone_to_bone` anchors, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender pipeline, `backlot-cli audit`, 3D Live Studio, lint/audit codes (`E0200`–`E0229`, `E1001`–`E1007`)
 - [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.7, 17 tiered hooks (`OnTick1Hz` / `OnTickSim` / `OnFrame`), 46 Lua `host.*` APIs, `menu.toml`, hotkeys, C++17/Rust/C# wrappers
 - [Lua 5.4 API Reference & Cookbook](docs/lua-api-reference.md) · [LuaLS Types (`types/backlot.lua`)](types/backlot.lua): per-function parameter/return-table reference, 6 genre recipes, and IDE autocomplete
 - [SDK Primitives Expansion Plan](docs/sdk-primitives-roadmap.md): Stage 10C primitives, RAGE 9 Native Partner architecture, and dual Human/AI docs strategy

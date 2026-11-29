@@ -134,15 +134,42 @@ Backlot automatically retargets scenes authored once on the canonical `rage9_bip
 * **Asymmetric Regional Body Volumes (`SkeletonMetrics`):** Tracks 5 mm-quantized `chest_depth_mm`, `chest_width_mm`, `belly_depth_mm`, `waist_width_mm`, `pelvis_depth_mm`, `hip_width_mm`, `arm_radius_mm`, and `thigh_radius_mm` (folded into `SkeletonHash`).
 * **Zero-Offset IK Pins & Limb Wrap Push-Out:** Leaving `offset_local = [0, 0, 0]` on a `role_bone` IK pin automatically pushes the hand/foot onto the target bone's front/back/side surface along the approach vector (with wrist-to-knuckle clearance), while a 2-iteration forearm/shin capsule solver bows wrapping limbs (hugs, chokeholds, grapples) cleanly around wider chests and bellies via `pole_world` adjustment.
 * **Runtime Root/Pelvis Adaptation & Heading-Invariant Nudges:** Stage 1 approach pads capture radius and separation by combined torso depth (with a `dz` floor gate); Stage 2 emits `SetPelvisOffset` with clean teardown; saved `AlignmentNudgeStore` tweaks rotate into the target actor's heading automatically.
+* **Named Mesh Sockets (`[sockets.<name>]`):**
+  Framework packs and custom body mods can declare reusable mesh-surface points attached to any bone without hardcoding offsets in every scene. Later-loaded packs (e.g., a custom body-mesh override pack) can override a framework's socket using either its bare name or `<pack_id>:<name>` — **socket-only override packs are valid manifests** (`E0203`).
+
+  ```toml
+  # Framework pack (e.g. id = "my.framework")
+  [sockets.mouth_center]
+  parent_bone = "SKEL_Head"
+  offset_local = [0.0, -0.095, -0.025] # canonical z_up_rh (-Y forward, +X left, +Z up)
+  rotation_deg = [0.0, 0.0, 0.0]       # optional
+  proxy_part = "head"                  # optional: maps to 16-part body proxy for audit/Studio
+
+  # Downstream custom body-mesh pack overrides the socket without editing scenes:
+  [sockets."my.framework:mouth_center"]
+  parent_bone = "SKEL_Head"
+  offset_local = [0.0, -0.105, -0.020]
+  proxy_part = "head"
+  ```
+
+  * **Where sockets work:** Anywhere a bone name is accepted in `ik_pins.target_bone` and `contact_anchor.source_bone` / `target_bone`.
+  * **Surface-clearance behavior:** When an IK pin targets a socket with a non-zero `offset_local`, Backlot treats it as an exact mesh-surface point and skips redundant torso/limb push-out.
+  * **Arbitrary bone name lookup (`resolve_bone_id`):** Beyond the 22 canonical `rage9_biped_v1` bones, `ik_pins`, `contact_anchor`, `PropAttach`, `pole_hint_bone`, and `[bone_masks]` resolve arbitrary keyed bones (`FACIAL_*`, `SKEL_*_Finger*`, custom rig bones) using the same deterministic XOR-folded FNV-1a `u16` ID as `.bclip` tracks.
+
 * **Declarative Contact Anchor (`[scenes.nodes.contact_anchor]`):**
+  Supports built-in presets (`"chest_to_chest"`, `"pelvis_to_pelvis"`, `"pelvis_to_thigh"`) and generic **`"bone_to_bone"`** alignment between *any* bone or named socket on `source_role` and `target_role` (resolved at runtime into `SceneCommand::SetPelvisOffset` with clean `0.0` weight teardown):
 
   ```toml
   [scenes.nodes.contact_anchor]
-  source_role = "initiator"
-  target_role = "target"
-  kind = "chest_to_chest"    # "chest_to_chest" | "pelvis_to_pelvis" | "pelvis_to_thigh"
+  kind = "bone_to_bone"                      # or "chest_to_chest" | "pelvis_to_pelvis" | "pelvis_to_thigh"
+  source_role = "actor_a"
+  source_bone = "my.framework:mouth_center"  # required for bone_to_bone; any bone or socket
+  target_role = "actor_b"
+  target_bone = "SKEL_L_Foot"                # required for bone_to_bone; any bone or socket
   offset_local = [0.0, 0.0, 0.0]
   ```
+
+  * **Respects `[contact_profiles]` / `contact_rules`:** Under `allow_overlap`, `bone_to_bone` solves directly to `target - source + offset_local` (clamped to `[-0.85, 0.85]` m) without fighting collision push-out; under `surface_contact` / default, it applies directional body-volume clearance (`region_anterior_mm` / `region_posterior_mm` / limb radius) across body builds.
 
 * **Declarative Contact Profiles (`[contact_profiles.<name>]`) & Per-Node Rules (`contact_profile`, `[[scenes.nodes.contact_rules]]`):**
   Define reusable contact budgets once and share them across packs using `<pack_id>:<name>` namespacing (the exact same rules drive runtime IK/separation in `runner.rs`, `backlot-cli audit`, and 3D Live Studio):
@@ -172,7 +199,9 @@ Instead of hand-writing `[[scenes.nodes]]`, `ik_pins`, and `windows` by hand, au
 2. **Authoring Tools (1-Click — no manual marker syntax required):**
    - **Setup Actor Role:** Tags the selected `ARMATURE` with `backlot_role`, `backlot_anim_dict`, `backlot_bone_mask`, `backlot_allow_pelvis_comp`, and `backlot_max_knee_flex_deg`.
    - **Add Contact Pin:** Auto-creates and parents an `IKPIN_<src>_<limb>_to_<dst>_<bone>` Empty with `-Y` surface offset and a `0 -> 1 -> 1 -> 0` `backlot_weight` F-Curve (supports both Blender 4.x `Action.fcurves` and Blender 5.x slotted/layered Action channelbags).
-   - **Mark Node / Add Action Window / Add Event Keyframe:** Inserts canonical timeline markers (`node:<id>:<posture_in>-><posture_out>[:loop]`, `win:<hit|parry|branch_input>:<role>:<start|end>[:input_action]`, `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`, plus `anchor:<kind>:<src>-><dst>[:ox,oy,oz]` or `backlot_contact_anchor` custom properties for `[scenes.nodes.contact_anchor]`).
+   - **Add Mesh Socket (`backlot.add_socket`):** Spawns a `SOCKET_<name>` Empty parented to the active pose/selected bone and exports its canonical root-aligned `offset_local`, `rotation_deg`, and optional `proxy_part` directly into `[sockets.<name>]`.
+   - **Set Contact Anchor (`backlot.set_contact_anchor`):** Adds a preset or `anchor:bone_to_bone:<src>:<src_bone>-><dst>:<dst_bone>[:ox,oy,oz]` timeline marker (supporting arbitrary bones and local/namespaced sockets). Optional auto-detection: set `scene["backlot_auto_contact_anchor"] = True` to auto-detect the closest non-limb contact bone pair (`SKEL_Head`, `SKEL_Spine3`, `SKEL_Spine1`, `SKEL_Pelvis`) on nodes without an explicit anchor.
+   - **Mark Node / Add Action Window / Add Event Keyframe:** Inserts canonical timeline markers (`node:<id>:<posture_in>-><posture_out>[:loop]`, `win:<hit|parry|branch_input>:<role>:<start|end>[:input_action]`, `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`).
 3. **Export & Live Studio:**
    - **Export & Lint Pack:** Exports rotation-only `.bclip` tracks (rest-relative `SKEL_Pelvis` delta, up to **256** keyed tracks including extra finger/face/prop bones; `PH_*`/`MH_*`/`CLOTH_*`/`HAIR_*` physics bones skipped unless opted in), `manifest.toml`, and `rig_export_report.json` (`SKEL_ROOT` displacement/speed/yaw telemetry).
    - **Preview in Backlot Studio:** Launches `backlot-cli studio` (`http://127.0.0.1:7878`) or re-exports in place for instant hot-reload if Studio is already running (opens Studio even when lint warnings/errors exist so you can inspect visually).
@@ -316,14 +345,14 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 
 ---
 
-## 6. Lint, Pack-Loader & Audit Diagnostic Reference (`E0200`–`E0228`, `E1001`–`E1007`)
+## 6. Lint, Pack-Loader & Audit Diagnostic Reference (`E0200`–`E0229`, `E1001`–`E1007`)
 
 | Code | Severity | Meaning & Fix |
 | :--- | :--- | :--- |
 | `E0200` | Error | TOML syntax error or unsupported `schema_version` (expected `1`). Validate against `schemas/manifest.schema.json`. |
 | `E0201` | Error | Invalid `pack.id`. Must be dot-namespaced lowercase ASCII/digits/hyphens (e.g., `acme.grappling-core`). |
 | `E0202` | Error | Invalid SemVer 2.0.0 string in `pack.version`, `dependencies.*`, or `conflicts.*` (e.g., use `1.0.0`, `^1.0.0`, `>=0.1.0`). |
-| `E0203` | Error | Pack defines neither `[[scenes]]` nor `[[overrides]]`, or `scenes[i].entry_node` does not match any node ID in `[[scenes.nodes]]`. |
+| `E0203` | Error | Pack defines no content (`[[scenes]]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `[contact_profiles]`, or `[sockets]`), or `scenes[i].entry_node` does not match any node ID in `[[scenes.nodes]]`. |
 | `E0204` | Error | Edge `from` or `to` references an unknown node ID. |
 | `E0205` | Error | Clip, IK pin (`source_role` / `target_role`), or window references a role slot not declared under `[[scenes.roles]]`. |
 | `E0206` | Error | Clip references an undefined `bone_mask` key. Define `[bone_masks.<name>]` in `manifest.toml`. |
@@ -346,6 +375,7 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 | `E0226` | Error | Invalid `[[distributions]]` rule (empty `id`, `chance` outside `[0.0, 1.0]`, invalid flag/wearable/archetype token, or empty `add_tags`). |
 | `E0227` | Error | Invalid `[[anim_layers]]` spec (empty `id`/clip/mask, non-positive `rate`, invalid condition operator/range, or nesting depth > 16). |
 | `E0228` | Error | Unknown `contact_profile` reference or invalid body-proxy part name in `[contact_profiles.<name>]` / `[[scenes.nodes.contact_rules]]`. |
+| `E0229` | Error | Invalid `[sockets.<name>]` definition (empty socket name/`parent_bone` or invalid `proxy_part`) or `kind = "bone_to_bone"` contact anchor missing `source_bone`/`target_bone`. Arbitrary non-canonical bone names and cross-pack socket references are allowed. |
 | `E1001` | Audit Error | `backlot-cli audit`: Unexpected inter-body penetration or over-budget `surface_contact` squish depth. |
 | `E1002` | Audit Error | `backlot-cli audit`: Ground sink violation (foot/pelvis penetrates below floor plane). |
 | `E1003` | Audit Error | `backlot-cli audit`: IK tracking error / hovering pin beyond tolerance. |

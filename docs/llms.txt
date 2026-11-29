@@ -9,7 +9,7 @@
 
 - **Guides (Humans & Agents):**
   - `docs/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
-  - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[contact_profiles]`, `[scenes.nodes.contact_anchor]`, `[[scenes.nodes.contact_rules]]`, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0228` & `E1001`–`E1007`.
+  - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
   - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
   - `docs/plugin-sdk-guide.md` — C-ABI `v0.7`, 17 `HookKind`s (tiered `OnTick1Hz` / `OnTickSim` / `OnFrame`), 46 Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust / C# wrappers.
   - `docs/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and 6 copy-pasteable genre recipes.
