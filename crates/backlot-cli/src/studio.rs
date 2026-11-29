@@ -339,6 +339,19 @@ fn metrics_from_height_cm(cm: f32) -> SkeletonMetrics {
     SkeletonMetrics::from_measurements_mm(pelvis, shoulder, arm_span, upper_leg, lower_leg, 25)
 }
 
+fn smoothstep(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
 pub fn handle_ik_api(req: IkRequest) -> IkResponse {
     let a = metrics_from_height_cm(req.actor_a_cm);
     let b = metrics_from_height_cm(req.actor_b_cm);
@@ -608,26 +621,28 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
         // Drive live procedural motion & IK weight curve scaled by scene intensity (0.7x..=1.5x).
         let rate_scale = 0.70 + 0.80 * req.intensity.clamp(0.0, 1.0);
         let t_sec = (snap.sim_time_sec as f32) * rate_scale;
+        let idle_bob = 0.01 * (t_sec * 2.0).sin();
+        let idle_offset = [0.0, -0.32, -0.40 + idle_bob];
         let mut hit_flash = active_scene_id.is_some_and(|sid| {
             runner
                 .active_windows(sid)
                 .iter()
                 .any(|w| w.kind == ActionWindowKind::Hit)
         });
-        let (frame_sep, ik_weight, target_offset, comp_enabled) = match active_node.as_str() {
-            "stage1: walk_approach" => (live_sep, 0.0, [0.0, -0.32, -0.40], false),
+        let (frame_sep, ik_weight, target_offset, comp_enabled, generic_env) = match active_node.as_str() {
+            "stage1: walk_approach" => (live_sep, 0.0, [0.0, -0.32, -0.40], false, 0.0),
             // --- Wall Pin ---
             "approach_grab" => {
                 let p = (play_tick as f32 / 35.0).clamp(0.0, 1.0);
                 let ease = p * p * (3.0 - 2.0 * p);
                 let hand_z_off = -0.35 * (1.0 - ease);
                 let hand_y_off = -0.22 * (1.0 - ease);
-                (base_sep, ease, [0.0, hand_y_off, hand_z_off], req.allow_pelvis_compensation && ease > 0.15)
+                (base_sep, ease, [0.0, hand_y_off, hand_z_off], req.allow_pelvis_compensation && ease > 0.15, 0.0)
             }
             "pin_hold" => {
                 let osc_y = 0.025 * (t_sec * 4.2).sin();
                 let osc_z = 0.020 * (t_sec * 3.1).cos();
-                (base_sep + osc_y, 1.0, [0.0, 0.0, osc_z], req.allow_pelvis_compensation)
+                (base_sep + osc_y, 1.0, [0.0, 0.0, osc_z], req.allow_pelvis_compensation, 0.0)
             }
             // --- 3-Hit Punch Combo ---
             "jab_lead" => {
@@ -637,7 +652,7 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                 let recoil = if (23..=37).contains(&play_tick) { 0.08 * ((37 - play_tick) as f32 / 14.0) } else { 0.0 };
                 let hand_y = -0.35 * (1.0 - strike);
                 let hand_z = -0.10 * (1.0 - strike) + 0.18 * strike;
-                (base_sep + 0.06 + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation)
+                (base_sep + 0.06 + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation, 0.0)
             }
             "cross_body" => {
                 let phase = ((play_tick.saturating_sub(48)) as f32 / 54.0).clamp(0.0, 1.0);
@@ -646,7 +661,7 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                 let recoil = if (73..=91).contains(&play_tick) { 0.14 * ((91 - play_tick) as f32 / 18.0) } else { 0.0 };
                 let hand_y = -0.40 * (1.0 - strike);
                 let hand_z = -0.18 * (1.0 - strike) - 0.06 * strike;
-                (base_sep + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation)
+                (base_sep + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation, 0.0)
             }
             "uppercut_finish" => {
                 let phase = ((play_tick.saturating_sub(102)) as f32 / 66.0).clamp(0.0, 1.0);
@@ -655,22 +670,83 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                 let recoil = if (129..=160).contains(&play_tick) { 0.22 * ((160 - play_tick) as f32 / 31.0) } else { 0.0 };
                 let hand_y = -0.30 * (1.0 - strike);
                 let hand_z = -0.42 * (1.0 - strike) + 0.22 * strike;
-                (base_sep - 0.04 + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation)
+                (base_sep - 0.04 + recoil, strike, [0.0, hand_y, hand_z], req.allow_pelvis_compensation, 0.0)
             }
             _ => {
                 if let Some(node) = current_spec_node {
-                    let w = node
-                        .ik_pins
-                        .first()
-                        .map_or(0.0, |p| sample_weight_curve(&p.weight_curve, node_t));
-                    let off = node
-                        .ik_pins
-                        .first()
-                        .map_or([0.0, -0.04, -0.25], |p| p.offset_local);
-                    (base_sep.max(0.30), w, off, req.allow_pelvis_compensation && w > 0.1)
+                    let dur = node.duration_sec.max(0.1);
+                    let clip_in = node.clips.first().map_or(0.25, |c| c.blend_in_sec);
+                    let clip_out = node.clips.first().map_or(0.25, |c| c.blend_out_sec);
+                    let blend_in = clip_in.max(0.45).min(dur * 0.42);
+                    let blend_out = clip_out.max(0.45).min(dur * 0.42);
+                    let ease_in = smoothstep(node_t / blend_in);
+                    let ease_out = if node.looping {
+                        1.0
+                    } else {
+                        smoothstep((dur - node_t).max(0.0) / blend_out)
+                    };
+                    let env = ease_in * ease_out;
+
+                    if let Some(pin) = node.ik_pins.first() {
+                        let w = sample_weight_curve(&pin.weight_curve, node_t).clamp(0.0, 1.0) * env;
+                        let off = lerp3(idle_offset, pin.offset_local, w);
+                        (base_sep.max(0.30), w, off, req.allow_pelvis_compensation && w > 0.1, 0.0)
+                    } else {
+                        let a_shoulder_z =
+                            (skel_a.shoulder_height_mm as u32 + skel_a.heel_offset_mm as u32) as f32
+                                / 1000.0;
+                        let b_shoulder_z =
+                            (skel_b.shoulder_height_mm as u32 + skel_b.heel_offset_mm as u32) as f32
+                                / 1000.0;
+                        let arm_len = (skel_a.arm_span_mm as f32 / 1000.0) * 0.42;
+                        let sep = base_sep.max(0.30);
+                        let max_clear_y = (sep - 0.16).max(0.14);
+
+                        let node_lower = node.id.to_ascii_lowercase();
+                        let clip_lower = node
+                            .clips
+                            .first()
+                            .map(|c| c.anim_clip.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let has_tag = |tags: &[&str]| {
+                            tags.iter()
+                                .any(|tag| node_lower.contains(tag) || clip_lower.contains(tag))
+                        };
+
+                        let (hand_y, hand_z, sep_out) =
+                            if has_tag(&["greet", "wave", "nod", "hello", "checkin"]) {
+                                let wave = (node_t * 6.5).sin();
+                                (
+                                    (arm_len * 0.34).min(max_clear_y) + 0.055 * wave,
+                                    a_shoulder_z + 0.06 + 0.045 * (node_t * 6.5 + 0.8).sin(),
+                                    sep,
+                                )
+                            } else if has_tag(&["deescalate", "calm", "hands_up", "surrender"]) {
+                                (
+                                    (arm_len * 0.30).min(max_clear_y) + 0.02 * (node_t * 3.0).sin(),
+                                    a_shoulder_z + 0.04 + 0.025 * (node_t * 2.4).cos(),
+                                    sep + 0.08 * env,
+                                )
+                            } else if has_tag(&["standoff", "confront", "guard", "threat"]) {
+                                (
+                                    (arm_len * 0.38).min(max_clear_y) + 0.025 * (node_t * 3.4).sin(),
+                                    a_shoulder_z - 0.14 + 0.025 * (node_t * 2.6).cos(),
+                                    sep,
+                                )
+                            } else {
+                                (
+                                    (arm_len * 0.34).min(max_clear_y) + 0.035 * (node_t * 4.0).sin(),
+                                    a_shoulder_z - 0.22 + 0.04 * (node_t * 3.2).cos(),
+                                    sep,
+                                )
+                            };
+
+                        let goal_off = [0.0, hand_y - sep_out, hand_z - b_shoulder_z];
+                        let off = lerp3(idle_offset, goal_off, env);
+                        (sep_out, 0.0, off, false, env)
+                    }
                 } else {
-                    let idle_bob = 0.01 * (t_sec * 2.0).sin();
-                    (live_sep, 0.0, [0.0, -0.32, -0.40 + idle_bob], false)
+                    (live_sep, 0.0, idle_offset, false, 0.0)
                 }
             }
         };
@@ -684,6 +760,29 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
             req.max_knee_flex_deg,
             target_offset,
         );
+
+        if generic_env > 0.0 {
+            if let Some(node) = current_spec_node {
+                let node_lower = node.id.to_ascii_lowercase();
+                let is_greeting = node_lower.contains("greet")
+                    || node_lower.contains("nod")
+                    || node.clips.iter().any(|c| {
+                        let cl = c.anim_clip.to_ascii_lowercase();
+                        cl.contains("greet") || cl.contains("nod")
+                    });
+                if is_greeting {
+                    let nod = (node_t * 4.5).sin().max(0.0) * generic_env;
+                    if let Some((_, head)) = ik_report
+                        .actor_b_joints_2d
+                        .iter_mut()
+                        .find(|(name, _)| name == "head")
+                    {
+                        head[0] -= 0.03 * nod;
+                        head[1] -= 0.025 * nod;
+                    }
+                }
+            }
+        }
 
         // Stage 1: animate a natural walking stride for Actor A while MockBridge advances init_y.
         if active_node == "stage1: walk_approach" {
@@ -1353,5 +1452,105 @@ mod tests {
 
         assert!(handle_clip_sample_api(&dir, "../etc/passwd", 0.0).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_living_world_scenes_animate_smoothly_without_snaps() {
+        let packs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/living-world/packs");
+
+        for scene_id in ["street_greeting_favor", "tense_confrontation"] {
+            let sim = handle_sim_api(
+                &packs_dir,
+                SimRequest {
+                    scene_id: scene_id.into(),
+                    hot_reload: true,
+                    witness_alert: true,
+                    combat_interrupt: false,
+                    actor_a_cm: 196.0,
+                    actor_b_cm: 152.0,
+                    separation_m: 0.55,
+                    max_knee_flex_deg: 48.0,
+                    allow_pelvis_compensation: true,
+                    intensity: 0.5,
+                    nudge_dy_mm: 0.0,
+                    nudge_dz_mm: 0.0,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(sim.frames.len(), 180);
+            assert_eq!(sim.final_leaked_dicts, 0, "dict leak in {scene_id}");
+            assert_eq!(sim.final_unclosed_outfits, 0, "outfit leak in {scene_id}");
+            assert_eq!(sim.final_active_cameras, 0, "camera leak in {scene_id}");
+            assert_eq!(sim.final_leaked_props, 0, "prop leak in {scene_id}");
+
+            let mut prev_hand: Option<[f32; 2]> = None;
+            let mut max_step = 0.0_f32;
+            let mut greet_min_y = f32::INFINITY;
+            let mut greet_max_y = f32::NEG_INFINITY;
+            let mut greet_min_z = f32::INFINITY;
+            let mut greet_max_z = f32::NEG_INFINITY;
+
+            for f in &sim.frames {
+                assert!(
+                    !f.ik_report.pole_flip_detected,
+                    "pole flip in {scene_id} tick {}",
+                    f.tick
+                );
+                assert!(
+                    !f.ik_report.hyperextension_clamped,
+                    "hyperextension clamped in {scene_id} tick {}",
+                    f.tick
+                );
+
+                let hand = f
+                    .ik_report
+                    .actor_a_joints_2d
+                    .iter()
+                    .find(|(name, _)| name == "hand")
+                    .map(|(_, pt)| *pt)
+                    .expect("actor_a hand joint");
+
+                if let Some(prev) = prev_hand {
+                    let step = (hand[0] - prev[0]).hypot(hand[1] - prev[1]);
+                    max_step = max_step.max(step);
+                }
+                prev_hand = Some(hand);
+
+                if scene_id == "street_greeting_favor" && f.active_node == "greet_nod" {
+                    assert!(
+                        hand[0] < 0.43,
+                        "greeting hand touched actor B at y={} on tick {}",
+                        hand[0],
+                        f.tick
+                    );
+                    greet_min_y = greet_min_y.min(hand[0]);
+                    greet_max_y = greet_max_y.max(hand[0]);
+                    greet_min_z = greet_min_z.min(hand[1]);
+                    greet_max_z = greet_max_z.max(hand[1]);
+                }
+            }
+
+            assert!(
+                max_step < 0.07,
+                "single-tick hand snap in {scene_id}: max_step={max_step:.4}m"
+            );
+
+            if scene_id == "street_greeting_favor" {
+                assert!(
+                    greet_max_y - greet_min_y > 0.05,
+                    "greet_nod hand Y did not animate: {}..{}",
+                    greet_min_y,
+                    greet_max_y
+                );
+                assert!(
+                    greet_max_z - greet_min_z > 0.20,
+                    "greet_nod hand Z did not animate: {}..{}",
+                    greet_min_z,
+                    greet_max_z
+                );
+            }
+        }
     }
 }
