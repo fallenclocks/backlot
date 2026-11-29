@@ -23,9 +23,10 @@ pub use dumpers::{
 };
 pub use native_invoker::{
     probe_native_registration_table_candidates, walk_rage_native_registration_table,
-    walk_rage_native_registration_table_auto, NativeHandlerTable, NativeNodeEncoding,
-    NativeTableCandidate, SafeNativeHandler, ScrNativeCallContext, MAX_NATIVE_ARGS,
-    MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT, RAGE_NATIVE_NODE_CAPACITY,
+    walk_rage_native_registration_table_auto, LiveNativeInvoker, LiveWorldProbeSnapshot,
+    NativeHandlerTable, NativeNodeEncoding, NativeTableCandidate, SafeNativeHandler,
+    ScrNativeCallContext, MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT,
+    RAGE_NATIVE_NODE_CAPACITY,
 };
 
 /// Canonical game-agnostic `AddressLib` symbol names shared across RAGE 8 (`rdr2_testbed`)

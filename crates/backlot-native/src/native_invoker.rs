@@ -105,6 +105,14 @@ impl ScrNativeCallContext {
     pub fn result_f32(&self) -> f32 {
         f32::from_bits(self.result_storage[0] as u32)
     }
+
+    pub fn result_vec3(&self) -> [f32; 3] {
+        [
+            f32::from_bits(self.result_storage[0] as u32),
+            f32::from_bits(self.result_storage[1] as u32),
+            f32::from_bits(self.result_storage[2] as u32),
+        ]
+    }
 }
 
 pub type SafeNativeHandler = fn(&mut ScrNativeCallContext);
@@ -543,6 +551,129 @@ pub fn probe_native_registration_table_candidates(
     out
 }
 
+/// Read-only live world telemetry snapshot populated on the host RAGE script fiber via
+/// [`LiveNativeInvoker`] (game-agnostic across RAGE 8 & RAGE 9).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LiveWorldProbeSnapshot {
+    pub is_pause_menu_active: bool,
+    pub player_ped_handle: u32,
+    pub player_coords: [f32; 3],
+    pub game_timer_ms: u32,
+    pub invoked_ticks: u64,
+}
+
+/// Game-agnostic Tier 0B script-fiber native invoker.
+///
+/// Consumes handler RVAs discovered by [`walk_rage_native_registration_table_auto`] together with
+/// an optional external [`backlot_scan::NativeCrossmap`] (`crossmap.blcm`), and strictly refuses
+/// any native call attempted off the bound host script-fiber thread.
+#[derive(Debug, Default)]
+pub struct LiveNativeInvoker {
+    handlers: BTreeMap<u64, u64>,
+    crossmap: Option<backlot_scan::NativeCrossmap>,
+    fiber_thread: Option<std::thread::ThreadId>,
+    fiber_violations: u64,
+    invoke_count: u64,
+}
+
+impl LiveNativeInvoker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Populate handler VAs from live [`crate::NativeDumpEntry`] records relative to `image_base`.
+    pub fn load_from_dump_entries(
+        &mut self,
+        image_base: u64,
+        entries: &[crate::NativeDumpEntry],
+    ) -> usize {
+        if image_base == 0 {
+            return 0;
+        }
+        let mut loaded = 0usize;
+        for entry in entries {
+            if entry.hash != 0 && entry.handler_rva != 0 {
+                self.handlers
+                    .insert(entry.hash, image_base.wrapping_add(entry.handler_rva));
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    /// Register a single resolved native handler VA (primarily for targeted tests/overrides).
+    pub fn register_handler_va(&mut self, hash: u64, handler_va: u64) {
+        if hash != 0 && handler_va != 0 {
+            self.handlers.insert(hash, handler_va);
+        }
+    }
+
+    /// Attach an external canonical-to-current-build [`backlot_scan::NativeCrossmap`].
+    pub fn set_crossmap(&mut self, crossmap: backlot_scan::NativeCrossmap) {
+        self.crossmap = Some(crossmap);
+    }
+
+    pub fn handler_count(&self) -> usize {
+        self.handlers.len()
+    }
+
+    pub fn fiber_violations(&self) -> u64 {
+        self.fiber_violations
+    }
+
+    pub fn invoke_count(&self) -> u64 {
+        self.invoke_count
+    }
+
+    /// Pin this invoker to the calling thread (must be called on the hooked RAGE script fiber).
+    pub fn bind_current_thread_as_fiber(&mut self) {
+        self.fiber_thread = Some(std::thread::current().id());
+    }
+
+    /// Returns `true` iff this invoker has been bound and is currently executing on that fiber.
+    pub fn is_on_fiber(&self) -> bool {
+        self.fiber_thread == Some(std::thread::current().id())
+    }
+
+    /// Resolve a canonical (via crossmap) or direct current-build native hash to its handler VA.
+    pub fn resolve_handler_va(&self, hash: u64) -> Option<u64> {
+        if let Some(cm) = &self.crossmap {
+            if let Some(current) = cm.translate(hash) {
+                if let Some(&va) = self.handlers.get(&current) {
+                    return Some(va);
+                }
+            }
+        }
+        self.handlers.get(&hash).copied()
+    }
+
+    /// Invoke a resolved RAGE script native strictly on the bound script fiber.
+    ///
+    /// Fails closed (increments `fiber_violations` and returns `false` without jumping) if called
+    /// before [`Self::bind_current_thread_as_fiber`] or from any other OS thread.
+    #[allow(unsafe_code)]
+    pub fn invoke_on_fiber(&mut self, hash: u64, ctx: &mut ScrNativeCallContext) -> bool {
+        if !self.is_on_fiber() {
+            self.fiber_violations = self.fiber_violations.saturating_add(1);
+            return false;
+        }
+        let Some(va) = self.resolve_handler_va(hash) else {
+            return false;
+        };
+        ctx.return_value = ctx.result_storage.as_mut_ptr();
+        ctx.args = ctx.arg_storage.as_mut_ptr();
+        // SAFETY: Caller has bound the active RAGE script fiber thread and `va` was validated as
+        // an in-image `scrNativeHandler` (`extern "C" fn(*mut ScrNativeCallContext)`).
+        unsafe {
+            let handler: extern "C" fn(*mut ScrNativeCallContext) =
+                core::mem::transmute::<usize, extern "C" fn(*mut ScrNativeCallContext)>(va as usize);
+            handler(ctx as *mut ScrNativeCallContext);
+        }
+        self.invoke_count = self.invoke_count.saturating_add(1);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +806,62 @@ mod tests {
         assert_eq!(cands[0].data_rva, 0x2100);
         assert_eq!(cands[0].detected_encoding, Some(NativeNodeEncoding::Plain));
         assert_eq!(cands[0].sample_native_count, 80);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_rage_add_and_vec3_handler(ctx_ptr: *mut ScrNativeCallContext) {
+        let ctx = unsafe { &mut *ctx_ptr };
+        let a = unsafe { *ctx.args } as i32;
+        let b = unsafe { *ctx.args.add(1) } as i32;
+        unsafe {
+            *ctx.return_value = (a + b) as i64 as u64;
+        }
+    }
+
+    #[test]
+    fn live_native_invoker_enforces_fiber_and_translates_crossmap() {
+        let mut invoker = LiveNativeInvoker::new();
+        let canonical_hash = 0x1111_2222_3333_4444u64;
+        let current_hash = 0x9999_AAAA_BBBB_CCCCu64;
+
+        let handler_va = mock_rage_add_and_vec3_handler as *const () as usize as u64;
+        invoker.register_handler_va(current_hash, handler_va);
+
+        let cm = backlot_scan::NativeCrossmap::from_text(
+            "test_game",
+            "1.0",
+            "0x1111222233334444 0x9999AAAABBBBCCCC\n",
+        )
+        .unwrap();
+        invoker.set_crossmap(cm);
+
+        // Before fiber binding, invocation must fail closed and record a violation.
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(17);
+        ctx.push_i32(25);
+        assert!(!invoker.invoke_on_fiber(canonical_hash, &mut ctx));
+        assert_eq!(invoker.fiber_violations(), 1);
+        assert_eq!(invoker.invoke_count(), 0);
+
+        // Bind current thread as the script fiber and invoke via canonical hash.
+        invoker.bind_current_thread_as_fiber();
+        assert!(invoker.is_on_fiber());
+        assert!(invoker.invoke_on_fiber(canonical_hash, &mut ctx));
+        assert_eq!(ctx.result_i32(), 42);
+        assert_eq!(invoker.invoke_count(), 1);
+        assert_eq!(invoker.fiber_violations(), 1);
+
+        // Invoking from a different OS thread must fail closed and increment fiber_violations.
+        let handle = std::thread::spawn(move || {
+            let mut off_ctx = ScrNativeCallContext::new();
+            off_ctx.push_i32(1);
+            off_ctx.push_i32(2);
+            let ok = invoker.invoke_on_fiber(canonical_hash, &mut off_ctx);
+            (ok, invoker.fiber_violations(), invoker.invoke_count())
+        });
+        let (ok, violations, invokes) = handle.join().unwrap();
+        assert!(!ok);
+        assert_eq!(violations, 2);
+        assert_eq!(invokes, 1);
     }
 }

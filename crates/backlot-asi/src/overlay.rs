@@ -18,6 +18,7 @@ pub enum OverlayCommand {
     ActivateMenuItem { item_id_hash: u64, label: String },
     AdjustSlider { item_id_hash: u64, label: String, new_value: f32 },
     SelectChoice { item_id_hash: u64, label: String, selected: usize },
+    TriggerPrompt { prompt_id_hash: u64, label: String },
     HotReloadPacks,
     TriggerNativeDump,
     SaveSettings,
@@ -39,6 +40,13 @@ pub struct OverlayItemView {
     pub kind: OverlayItemKind,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayPromptView {
+    pub id_hash: u64,
+    pub input_hint: String,
+    pub label: String,
+}
+
 /// One mod entry displayed in the left sidebar of the 2-column Mod Manager.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayModEntry {
@@ -50,7 +58,7 @@ pub struct OverlayModEntry {
     pub detail_lines: Vec<String>,
     pub items: Vec<OverlayItemView>,
     pub meters: Vec<OverlayHudMeterView>,
-    pub prompts: Vec<(String, String)>,
+    pub prompts: Vec<OverlayPromptView>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +88,7 @@ pub struct OverlaySnapshot {
     pub ipc_port: Option<u16>,
     pub mods: Vec<OverlayModEntry>,
     pub hud_meters: Vec<OverlayHudMeterView>,
-    pub prompts: Vec<(String, String)>,
+    pub prompts: Vec<OverlayPromptView>,
     pub profiler: Vec<OverlayProfilerView>,
 }
 
@@ -201,7 +209,7 @@ impl OverlayController {
         } else {
             snap.mods
                 .get(self.selected_mod)
-                .map(|m| m.items.len())
+                .map(|m| m.items.len() + m.prompts.len())
                 .unwrap_or(0)
         }
     }
@@ -539,26 +547,30 @@ impl OverlayController {
                         _ => None,
                     };
                 }
-                let item = snap
-                    .mods
-                    .get(self.selected_mod)
-                    .and_then(|m| m.items.get(self.selected_item))?;
-                match &item.kind {
-                    OverlayItemKind::Toggle(_) | OverlayItemKind::Action => {
-                        Some(OverlayCommand::ActivateMenuItem {
-                            item_id_hash: item.id_hash,
-                            label: item.label.clone(),
-                        })
-                    }
-                    OverlayItemKind::Choice { selected, options } if !options.is_empty() => {
-                        Some(OverlayCommand::SelectChoice {
-                            item_id_hash: item.id_hash,
-                            label: item.label.clone(),
-                            selected: (*selected + 1) % options.len(),
-                        })
-                    }
-                    _ => None,
+                let m = snap.mods.get(self.selected_mod)?;
+                if let Some(item) = m.items.get(self.selected_item) {
+                    return match &item.kind {
+                        OverlayItemKind::Toggle(_) | OverlayItemKind::Action => {
+                            Some(OverlayCommand::ActivateMenuItem {
+                                item_id_hash: item.id_hash,
+                                label: item.label.clone(),
+                            })
+                        }
+                        OverlayItemKind::Choice { selected, options } if !options.is_empty() => {
+                            Some(OverlayCommand::SelectChoice {
+                                item_id_hash: item.id_hash,
+                                label: item.label.clone(),
+                                selected: (*selected + 1) % options.len(),
+                            })
+                        }
+                        _ => None,
+                    };
                 }
+                let prompt_idx = self.selected_item.saturating_sub(m.items.len());
+                m.prompts.get(prompt_idx).map(|p| OverlayCommand::TriggerPrompt {
+                    prompt_id_hash: p.id_hash,
+                    label: p.label.clone(),
+                })
             }
             _ => None,
         }
@@ -1375,12 +1387,13 @@ mod win32 {
                     let py = game_rect.top + (gh - ph) / 2;
                     (px, py, pw as usize, ph as usize)
                 } else if ctrl.hud_visible {
-                    let pw = 300usize;
-                    let meter_count = snap.hud_meters.len().min(4);
+                    // Compact Rockstar-native bottom-right prompt + meter HUD bar
+                    let pw = 360usize;
+                    let meter_count = snap.hud_meters.len().min(3);
                     let toast_h = if toast.is_some() { 26 } else { 0 };
-                    let ph = 58 + meter_count * 32 + toast_h;
-                    let px = game_rect.right - (pw as i32) - 20;
-                    let py = game_rect.top + 20;
+                    let ph = 38 + meter_count * 28 + toast_h;
+                    let px = game_rect.right - (pw as i32) - 28;
+                    let py = game_rect.bottom - (ph as i32) - 52;
                     (px, py, pw, ph)
                 } else if show_toast_only {
                     let pw = 300usize;
@@ -1484,7 +1497,7 @@ mod win32 {
                 let mods_sig = snap
                     .mods
                     .iter()
-                    .map(|m| m.items.len())
+                    .map(|m| m.items.len() + m.prompts.len() * 7)
                     .sum::<usize>()
                     .wrapping_mul(31)
                     .wrapping_add(snap.hud_meters.len());
@@ -1623,10 +1636,55 @@ mod win32 {
     }
 
     #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_keycap_hint(
+        surf: &mut DibSurface,
+        scratch: &mut DibSurface,
+        font_small: Hfont,
+        right_edge_x: usize,
+        y: usize,
+        label: &str,
+        key: &str,
+    ) -> usize {
+        let key_w = (key.len() * 8 + 10).max(20);
+        let label_w = (label.len() * 7 + 8).min(150);
+        let key_x = right_edge_x.saturating_sub(key_w);
+        let label_x = key_x.saturating_sub(label_w + 4);
+        // White keycap badge with dark black key letter (Rockstar native prompt style)
+        surf.fill_rect(key_x, y + 2, key_w, 17, 240, 236, 228, 255);
+        surf.draw_text(
+            scratch,
+            font_small,
+            key,
+            key_x + 4,
+            y + 1,
+            key_w.saturating_sub(8),
+            19,
+            14,
+            14,
+            14,
+            false,
+        );
+        surf.draw_text(
+            scratch,
+            font_small,
+            label,
+            label_x,
+            y + 1,
+            label_w,
+            19,
+            238,
+            234,
+            226,
+            true,
+        );
+        label_x.saturating_sub(14)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn render_hud_pill(
         surf: &mut DibSurface,
         scratch: &mut DibSurface,
-        font_title: Hfont,
+        _font_title: Hfont,
         font_body: Hfont,
         font_small: Hfont,
         snap: &OverlaySnapshot,
@@ -1634,114 +1692,78 @@ mod win32 {
     ) {
         let w = surf.width;
         let h = surf.height;
-        surf.fill_solid(14, 14, 16, 212);
-        surf.stroke_rect(0, 0, w, h, 72, 68, 64, 220);
-        surf.fill_rect(0, 0, 3, h, 196, 36, 36, 255);
+        // Subtle matte scrim so white text & keycaps stay crisp over bright sky/snow
+        surf.fill_solid(10, 10, 12, 172);
+        surf.fill_rect(0, 0, w, 1, 90, 82, 76, 180);
+        surf.fill_rect(0, h.saturating_sub(1), w, 1, 90, 82, 76, 180);
 
-        surf.draw_text(
-            scratch,
-            font_title,
-            "BACKLOT",
-            12,
-            6,
-            110,
-            22,
-            238,
-            232,
-            220,
-            false,
-        );
-        surf.draw_text(
-            scratch,
-            font_small,
-            "[F9] Mods  [F10] Hide",
-            118,
-            7,
-            w.saturating_sub(130),
-            20,
-            168,
-            162,
-            154,
-            true,
-        );
-
-        let status = format!(
-            "{}  •  {} pack(s)  •  {} plugin(s)",
-            if snap.selftest_passed { "OK" } else { "WARN" },
-            snap.loaded_packs,
-            snap.loaded_plugins,
-        );
-        let (sr, sg, sb) = if snap.selftest_passed {
-            (110, 210, 150)
-        } else {
-            (235, 95, 95)
-        };
-        surf.draw_text(
-            scratch,
-            font_small,
-            &status,
-            12,
-            29,
-            w.saturating_sub(24),
-            18,
-            sr,
-            sg,
-            sb,
-            false,
-        );
-
-        let mut cy = 54usize;
-        for meter in snap.hud_meters.iter().take(4) {
+        let mut cy = 6usize;
+        for meter in snap.hud_meters.iter().take(3) {
             let pct = (meter.value_norm.clamp(0.0, 1.0) * 100.0).round() as u32;
             surf.draw_text(
                 scratch,
                 font_small,
                 &meter.label,
-                12,
+                10,
                 cy,
-                w.saturating_sub(74),
-                16,
+                w.saturating_sub(70),
+                15,
+                232,
                 228,
-                222,
-                212,
+                220,
                 false,
             );
             surf.draw_text(
                 scratch,
                 font_small,
                 &format!("{pct}%"),
-                w.saturating_sub(56),
+                w.saturating_sub(54),
                 cy,
                 44,
-                16,
+                15,
                 224,
-                180,
-                96,
+                184,
+                112,
                 true,
             );
-            let bar_w = w.saturating_sub(24);
+            let bar_w = w.saturating_sub(20);
             let fill_w = ((bar_w as f32) * meter.value_norm.clamp(0.0, 1.0)) as usize;
-            surf.fill_rect(12, cy + 18, bar_w, 6, 38, 36, 34, 240);
+            surf.fill_rect(10, cy + 17, bar_w, 4, 48, 44, 42, 220);
             if fill_w > 0 {
-                surf.fill_rect(12, cy + 18, fill_w, 6, 196, 36, 36, 255);
+                surf.fill_rect(10, cy + 17, fill_w, 4, 196, 36, 36, 255);
             }
-            cy += 32;
+            cy += 28;
         }
 
         if let Some(msg) = toast {
-            surf.fill_rect(10, cy + 2, w.saturating_sub(20), 20, 42, 36, 32, 230);
             surf.draw_text(
                 scratch,
                 font_body,
                 msg,
-                16,
-                cy + 2,
-                w.saturating_sub(32),
+                10,
+                cy,
+                w.saturating_sub(20),
                 20,
-                240,
-                234,
-                224,
-                false,
+                242,
+                236,
+                226,
+                true,
+            );
+            cy += 24;
+        }
+
+        // Bottom-right Rockstar-style keycap prompt strip
+        let mut rx = w.saturating_sub(10);
+        rx = draw_keycap_hint(surf, scratch, font_small, rx, cy + 2, "Mods", "F9");
+        if let Some(p) = snap.prompts.first() {
+            let _ = draw_keycap_hint(
+                surf,
+                scratch,
+                font_small,
+                rx,
+                cy + 2,
+                &p.label,
+                &p.input_hint,
             );
         }
     }
@@ -1921,23 +1943,15 @@ mod win32 {
             );
         }
 
-        // Footer bar
+        // Footer bar with Rockstar-style white keycap legend
         let foot_y = h - FOOTER_H;
-        surf.fill_rect(1, foot_y, w - 2, FOOTER_H - 1, 21, 19, 19, 255);
-        surf.fill_rect(1, foot_y, w - 2, 1, 60, 54, 50, 255);
-        surf.draw_text(
-            scratch,
-            font_small,
-            "Click / Drag Controls  •  Arrows + Enter  •  Tab Switch Mod  •  F5 Reload  •  F10 HUD  •  F9 / Esc Close",
-            14,
-            foot_y + 5,
-            w - 28,
-            20,
-            156,
-            148,
-            140,
-            false,
-        );
+        surf.fill_rect(1, foot_y, w - 2, FOOTER_H - 1, 14, 13, 13, 255);
+        surf.fill_rect(1, foot_y, w - 2, 1, 76, 68, 62, 255);
+        let mut rx = w.saturating_sub(12);
+        rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Back", "ESC");
+        rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "HUD", "F10");
+        rx = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Reload", "F5");
+        let _ = draw_keycap_hint(surf, scratch, font_small, rx, foot_y + 4, "Select", "ENTER");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2024,7 +2038,7 @@ mod win32 {
         );
 
         let mut cy = MOD_SETTINGS_Y;
-        if m.items.is_empty() {
+        if m.items.is_empty() && m.prompts.is_empty() {
             surf.draw_text(
                 scratch,
                 font_body,
@@ -2123,6 +2137,51 @@ mod win32 {
                 );
                 cy += SETTING_ROW_H;
             }
+        }
+
+        // Clickable registered prompts (fire real HookKind::OnPromptSelected into Lua!)
+        for (p_idx, prompt) in m.prompts.iter().enumerate() {
+            if cy + SETTING_ROW_H > surf.height - FOOTER_H - 46 {
+                break;
+            }
+            let row_idx = m.items.len() + p_idx;
+            let selected = row_idx == ctrl.selected_item;
+            let hovered = ctrl.hovered_item == Some(row_idx);
+            if selected {
+                surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 42, 34, 34, 255);
+                surf.fill_rect(rx, cy, 3, SETTING_ROW_H - 4, 204, 38, 38, 255);
+            } else if hovered {
+                surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 30, 28, 27, 255);
+            }
+            surf.draw_text(
+                scratch,
+                font_body,
+                &format!("Prompt: {} [{}]", prompt.label, prompt.input_hint),
+                rx + 14,
+                cy + 7,
+                rw.saturating_sub(110),
+                22,
+                224,
+                218,
+                208,
+                false,
+            );
+            surf.fill_rect(rx + rw - 76, cy + 7, 64, 22, 54, 44, 42, 255);
+            surf.stroke_rect(rx + rw - 76, cy + 7, 64, 22, 132, 94, 72, 255);
+            surf.draw_text(
+                scratch,
+                font_small,
+                "Trigger",
+                rx + rw - 74,
+                cy + 8,
+                60,
+                20,
+                244,
+                238,
+                228,
+                true,
+            );
+            cy += SETTING_ROW_H;
         }
 
         // Live meters owned by this mod
@@ -2419,13 +2478,21 @@ mod tests {
                     label: "District Standing".into(),
                     value_norm: 0.72,
                 }],
-                prompts: vec![("E".into(), "Greet & Check In".into())],
+                prompts: vec![OverlayPromptView {
+                    id_hash: 500,
+                    input_hint: "E".into(),
+                    label: "Greet & Check In".into(),
+                }],
             }],
             hud_meters: vec![OverlayHudMeterView {
                 label: "District Standing".into(),
                 value_norm: 0.72,
             }],
-            prompts: vec![("E".into(), "Greet & Check In".into())],
+            prompts: vec![OverlayPromptView {
+                id_hash: 500,
+                input_hint: "E".into(),
+                label: "Greet & Check In".into(),
+            }],
             profiler: Vec::new(),
         }
     }
@@ -2469,6 +2536,17 @@ mod tests {
             }
             other => panic!("expected AdjustSlider from drag, got {other:?}"),
         }
+
+        // Click prompt row (index 3, right after the 3 settings items) -> emits TriggerPrompt
+        let prompt_row_y = (MOD_SETTINGS_Y + 3 * SETTING_ROW_H + 12) as i32;
+        let prompt_cmd = ctrl.handle_mouse_down(&snap, (RIGHT_X + 30) as i32, prompt_row_y);
+        assert_eq!(
+            prompt_cmd,
+            Some(OverlayCommand::TriggerPrompt {
+                prompt_id_hash: 500,
+                label: "Greet & Check In".into(),
+            })
+        );
 
         // Click sidebar entry 1 ("Backlot Runtime") and toggle Gameplay HUD (row 0)
         let side1_y = (SIDEBAR_LIST_Y + SIDEBAR_ROW_H + 12) as i32;

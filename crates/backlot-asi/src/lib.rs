@@ -961,6 +961,42 @@ impl<B: GameBridge> RuntimeHost<B> {
         count
     }
 
+    /// Dispatch a live interaction prompt selection (`HookKind::OnPromptSelected`) to all
+    /// subscribed Lua / C-ABI plugins, returning `true` if a plugin handled or observed it.
+    pub fn dispatch_prompt_selected(
+        &mut self,
+        prompt_id_hash: u64,
+        actor_handle: u64,
+        tick: TickId,
+    ) -> bool {
+        let ev = HookEvent::new(
+            HookKind::OnPromptSelected,
+            tick,
+            0,
+            actor_handle,
+            prompt_id_hash,
+        );
+        matches!(self.dispatch_hook_into(&ev, false), Ok(HookResult::Handled))
+    }
+
+    /// Dispatch a live radial menu selection (`HookKind::OnRadialSelected`) to all
+    /// subscribed Lua / C-ABI plugins.
+    pub fn dispatch_radial_selected(
+        &mut self,
+        entry_id_hash: u64,
+        actor_handle: u64,
+        tick: TickId,
+    ) -> bool {
+        let ev = HookEvent::new(
+            HookKind::OnRadialSelected,
+            tick,
+            0,
+            actor_handle,
+            entry_id_hash,
+        );
+        matches!(self.dispatch_hook_into(&ev, false), Ok(HookResult::Handled))
+    }
+
     #[cfg(feature = "menu")]
     pub fn save_menu_settings(&self, path: &Path) -> std::io::Result<()> {
         save_menu_settings_atomic(path, &self.menu_host, &self.hotkeys)
@@ -3473,10 +3509,14 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 })
                 .collect();
 
-            let owner_prompts: Vec<(String, String)> = prompts_raw
+            let owner_prompts: Vec<overlay::OverlayPromptView> = prompts_raw
                 .iter()
                 .filter(|p| p.plugin_id_hash == t.owner_id)
-                .map(|p| (p.input_hint.clone(), p.label.clone()))
+                .map(|p| overlay::OverlayPromptView {
+                    id_hash: p.id_hash,
+                    input_hint: p.input_hint.clone(),
+                    label: p.label.clone(),
+                })
                 .collect();
 
             let mut detail_lines = Vec::new();
@@ -3495,7 +3535,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 let ps: Vec<String> = owner_prompts
                     .iter()
                     .take(3)
-                    .map(|(h, l)| format!("[{h}] {l}"))
+                    .map(|p| format!("[{}] {}", p.input_hint, p.label))
                     .collect();
                 detail_lines.push(format!("Prompts: {}", ps.join("  •  ")));
             }
@@ -3537,6 +3577,15 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         value_norm: m.value_norm,
                     })
                     .collect();
+                let owner_prompts: Vec<overlay::OverlayPromptView> = prompts_raw
+                    .iter()
+                    .filter(|p| p.plugin_id_hash == rec.plugin_id_hash)
+                    .map(|p| overlay::OverlayPromptView {
+                        id_hash: p.id_hash,
+                        input_hint: p.input_hint.clone(),
+                        label: p.label.clone(),
+                    })
+                    .collect();
                 mods.push(overlay::OverlayModEntry {
                     id_hash: rec.plugin_id_hash,
                     title: rec.name.clone(),
@@ -3545,11 +3594,15 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     healthy: true,
                     detail_lines: vec![
                         format!("Path: {}", rec.path.display()),
-                        "No configurable settings registered.".into(),
+                        if owner_prompts.is_empty() {
+                            "No configurable settings registered.".into()
+                        } else {
+                            format!("{} registered prompt(s)", owner_prompts.len())
+                        },
                     ],
                     items: Vec::new(),
                     meters: owner_meters,
-                    prompts: Vec::new(),
+                    prompts: owner_prompts,
                 });
             }
         }
@@ -3588,7 +3641,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
         let prompts = prompts_raw
             .into_iter()
-            .map(|p| (p.input_hint.clone(), p.label.clone()))
+            .map(|p| overlay::OverlayPromptView {
+                id_hash: p.id_hash,
+                input_hint: p.input_hint.clone(),
+                label: p.label.clone(),
+            })
             .collect();
 
         let profiler = profiler_raw
@@ -3669,6 +3726,26 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     {
                         let _ = (item_id_hash, label, selected);
                     }
+                }
+                overlay::OverlayCommand::TriggerPrompt {
+                    prompt_id_hash,
+                    label,
+                } => {
+                    let actor_handle = self
+                        .host
+                        .main_snapshot
+                        .actors
+                        .first()
+                        .map(|a| pack_opaque_handle(a.handle.raw, a.handle.gen))
+                        .unwrap_or(0);
+                    let handled =
+                        self.host
+                            .dispatch_prompt_selected(prompt_id_hash, actor_handle, self.tick);
+                    toast = Some(if handled {
+                        format!("Prompt handled: {label}")
+                    } else {
+                        format!("Triggered prompt: {label}")
+                    });
                 }
                 overlay::OverlayCommand::HotReloadPacks => {
                     match self.host.load_from_paths(&self.paths, self.tick) {
