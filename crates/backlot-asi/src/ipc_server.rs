@@ -81,7 +81,7 @@ impl StudioIpcServer {
                             }));
                         }
                         Err(ref e) if is_transient_accept_error(e.kind()) => {
-                            thread::sleep(Duration::from_millis(15));
+                            thread::sleep(Duration::from_millis(100));
                         }
                         Err(e) => {
                             if let Ok(mut guard) = le.lock() {

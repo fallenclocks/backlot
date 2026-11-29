@@ -899,6 +899,20 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.stamped_scratch.clear();
     }
 
+    /// Unload all currently retained Lua/native plugins and clear their hooks, UI entries,
+    /// menu tabs, and hotkeys (used before `F5` hot-reload so plugins never duplicate).
+    pub fn unload_all_plugins(&mut self) {
+        for mut set in self.loaded_plugins.drain(..) {
+            for rec in &set.loaded {
+                self.ui_registry.clear_owner(rec.plugin_id_hash);
+                #[cfg(feature = "menu")]
+                self.menu_host.clear_owner(rec.plugin_id_hash);
+                self.hotkeys.clear_owner(rec.plugin_id_hash);
+            }
+            set.unload(&mut self.hooks);
+        }
+    }
+
     /// Load `.lua` and native C-ABI plugins from `dir`, wiring hooks, retaining loaded
     /// native libraries and Lua sandboxes for the lifetime of the host, and merging
     /// declarative UI and menu entries.
@@ -1727,6 +1741,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         if paths.plugins_dir.exists() {
+            self.unload_all_plugins();
             self.load_plugins_from_dir(&paths.plugins_dir)
                 .map_err(|e| format!("failed to load plugins: {e}"))?;
         }
@@ -3433,7 +3448,6 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         {
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             guard.snapshot = self.build_overlay_snapshot();
-            guard.set_toast("Backlot Ready  •  Press F9 for Mod Manager", self.tick);
         }
         self.overlay = Some(overlay::OverlayHost::start(shared));
         if let Some(log) = &self.logger {
@@ -6774,6 +6788,13 @@ kind = "lua"
         assert!(session
             .host
             .dispatch_prompt_selected(good.prompts[0].id_hash, 0, 1));
+
+        // Verify hot-reloading (`F5`) unloads prior plugins cleanly instead of duplicating them
+        session.host.load_from_paths(&session.paths, 2).unwrap();
+        assert_eq!(session.host.loaded_plugin_count(), 1);
+        let snap_after_reload = session.build_overlay_snapshot();
+        assert_eq!(snap_after_reload.loaded_plugins, 1);
+        assert_eq!(snap_after_reload.failed_plugins, 1);
 
         session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

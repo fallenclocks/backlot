@@ -855,7 +855,6 @@ mod win32 {
     const VK_LBUTTON: i32 = 0x01;
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const PM_REMOVE: u32 = 0x0001;
-    const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const HWND_TOPMOST: Hwnd = (-1isize) as Hwnd;
     const SWP_NOACTIVATE: u32 = 0x0010;
@@ -1269,30 +1268,15 @@ mod win32 {
             let ex_interactive = (WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW) as isize;
 
             let title = wide_null("Backlot Mod Manager");
-            let hwnd = CreateWindowExW(
-                ex_passthrough as u32,
-                class_name.as_ptr(),
-                title.as_ptr(),
-                WS_POPUP,
-                0,
-                0,
-                MANAGER_W as i32,
-                MANAGER_H as i32,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                hinst,
-                core::ptr::null_mut(),
-            );
-            if hwnd.is_null() {
-                return;
-            }
+            // On-demand HWND: keep `hwnd` completely null during gameplay so Windows DWM never
+            // drops Vulkan/DX12 Independent Flip (DirectFlip/MPO) due to a layered popup window.
+            let mut hwnd: Hwnd = core::ptr::null_mut();
 
             let font_title = create_font(17, 700);
             let font_section = create_font(12, 700);
             let font_body = create_font(14, 500);
             let font_small = create_font(12, 400);
             let Some(mut scratch) = DibSurface::new(600, 48) else {
-                let _ = DestroyWindow(hwnd);
                 return;
             };
 
@@ -1309,11 +1293,31 @@ mod win32 {
             let mut dirty = true;
             let self_pid = GetCurrentProcessId();
 
+            let destroy_hwnd = |hwnd: &mut Hwnd,
+                                canvas: &mut Option<DibSurface>,
+                                is_shown: &mut bool,
+                                interactive_mode: &mut bool,
+                                restore_fg: Hwnd| {
+                let was_interactive = *interactive_mode;
+                if !hwnd.is_null() {
+                    let _ = DestroyWindow(*hwnd);
+                    *hwnd = core::ptr::null_mut();
+                }
+                *canvas = None;
+                *is_shown = false;
+                *interactive_mode = false;
+                if was_interactive && !restore_fg.is_null() {
+                    let _ = SetForegroundWindow(restore_fg);
+                }
+            };
+
             while !shutdown.load(Ordering::Acquire) {
-                let mut msg = Msg::default();
-                while PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                    let _ = TranslateMessage(&msg);
-                    let _ = DispatchMessageW(&msg);
+                if !hwnd.is_null() {
+                    let mut msg = Msg::default();
+                    while PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
                 }
 
                 let fg = GetForegroundWindow();
@@ -1327,17 +1331,16 @@ mod win32 {
                 let game_active = fg_pid == self_pid;
 
                 if !game_active {
-                    if interactive_mode {
-                        set_window_mode(hwnd, ex_passthrough, 0, 0, 1, 1, false);
-                        interactive_mode = false;
-                        ctrl.drawer_open = false;
-                        ctrl.dragging_slider_item = None;
-                        ctrl.optimistic_slider = None;
-                    }
-                    if is_shown {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        is_shown = false;
-                    }
+                    ctrl.drawer_open = false;
+                    ctrl.dragging_slider_item = None;
+                    ctrl.optimistic_slider = None;
+                    destroy_hwnd(
+                        &mut hwnd,
+                        &mut canvas,
+                        &mut is_shown,
+                        &mut interactive_mode,
+                        core::ptr::null_mut(),
+                    );
                     {
                         let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                         guard.overlay_visible = false;
@@ -1349,13 +1352,25 @@ mod win32 {
                 }
 
                 // If the user clicked directly onto the game outside our compact 780x520 panel,
-                // close the drawer gracefully and return to click-through mode.
+                // close the drawer gracefully and destroy the layered window immediately.
                 if interactive_mode && fg != hwnd {
                     ctrl.drawer_open = false;
                 }
 
-                // Fast zero-allocation idle path when both Mod Manager and gameplay HUD are hidden.
-                if !ctrl.drawer_open && !ctrl.hud_visible && !interactive_mode {
+                // Fast zero-window, zero-allocation idle path when both Mod Manager and HUD are closed.
+                if !ctrl.drawer_open && !ctrl.hud_visible {
+                    if !hwnd.is_null() {
+                        ctrl.hovered_sidebar = None;
+                        ctrl.hovered_item = None;
+                        ctrl.dragging_slider_item = None;
+                        destroy_hwnd(
+                            &mut hwnd,
+                            &mut canvas,
+                            &mut is_shown,
+                            &mut interactive_mode,
+                            last_game_hwnd,
+                        );
+                    }
                     let idle_events = keys.poll_idle_hotkeys();
                     let mut triggered_cmd = None;
                     for ev in idle_events {
@@ -1374,7 +1389,7 @@ mod win32 {
                             _ => {}
                         }
                     }
-                    let has_toast = {
+                    if triggered_cmd.is_some() || ctrl.drawer_open || ctrl.hud_visible {
                         let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                         if let Some(cmd) = triggered_cmd {
                             guard.push_command_coalesced(cmd);
@@ -1382,17 +1397,9 @@ mod win32 {
                         if ctrl.drawer_open || ctrl.hud_visible {
                             guard.overlay_visible = true;
                             guard.force_snapshot_refresh = true;
-                            true
-                        } else {
-                            guard.overlay_visible = false;
-                            guard.active_toast().is_some()
                         }
-                    };
-                    if !ctrl.drawer_open && !ctrl.hud_visible && !has_toast {
-                        if is_shown {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                            is_shown = false;
-                        }
+                    }
+                    if !ctrl.drawer_open && !ctrl.hud_visible {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
@@ -1453,7 +1460,6 @@ mod win32 {
                 }
 
                 // Compute exact compact panel rect (only as large as the visible panel!).
-                let show_toast_only = !ctrl.drawer_open && !ctrl.hud_visible && toast.is_some();
                 let (win_x, win_y, win_w, win_h) = if ctrl.drawer_open {
                     let pw = (MANAGER_W as i32).min(gw - 24);
                     let ph = (MANAGER_H as i32).min(gh - 24);
@@ -1469,17 +1475,63 @@ mod win32 {
                     let px = game_rect.right - (pw as i32) - 28;
                     let py = game_rect.bottom - (ph as i32) - 52;
                     (px, py, pw, ph)
-                } else if show_toast_only {
-                    let pw = 300usize;
-                    let ph = 34usize;
-                    let px = game_rect.right - (pw as i32) - 20;
-                    let py = game_rect.bottom - (ph as i32) - 52;
-                    (px, py, pw, ph)
                 } else {
                     (0, 0, 0, 0)
                 };
 
-                // Handle transitions between interactive F9 Mod Manager and click-through HUD/hidden.
+                if win_w == 0 || win_h == 0 {
+                    if !cmds.is_empty() {
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        for c in cmds {
+                            guard.push_command_coalesced(c);
+                        }
+                        guard.overlay_visible = false;
+                    }
+                    ctrl.hovered_sidebar = None;
+                    ctrl.hovered_item = None;
+                    ctrl.dragging_slider_item = None;
+                    destroy_hwnd(
+                        &mut hwnd,
+                        &mut canvas,
+                        &mut is_shown,
+                        &mut interactive_mode,
+                        last_game_hwnd,
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+
+                // Lazily create the Win32 layered window only while F9 or F10 is open.
+                if hwnd.is_null() {
+                    let initial_ex = if ctrl.drawer_open {
+                        ex_interactive
+                    } else {
+                        ex_passthrough
+                    };
+                    hwnd = CreateWindowExW(
+                        initial_ex as u32,
+                        class_name.as_ptr(),
+                        title.as_ptr(),
+                        WS_POPUP,
+                        win_x,
+                        win_y,
+                        win_w as i32,
+                        win_h as i32,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        hinst,
+                        core::ptr::null_mut(),
+                    );
+                    if hwnd.is_null() {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    is_shown = false;
+                    interactive_mode = false;
+                    dirty = true;
+                }
+
+                // Handle transitions between interactive F9 Mod Manager and click-through HUD.
                 if ctrl.drawer_open && !interactive_mode {
                     set_window_mode(
                         hwnd,
@@ -1532,19 +1584,29 @@ mod win32 {
                         prev_lbtn = lbtn;
 
                         if !ctrl.drawer_open {
-                            set_window_mode(
-                                hwnd,
-                                ex_passthrough,
-                                win_x,
-                                win_y,
-                                win_w as i32,
-                                win_h as i32,
-                                false,
-                            );
-                            interactive_mode = false;
-                            dirty = true;
-                            if !last_game_hwnd.is_null() {
-                                let _ = SetForegroundWindow(last_game_hwnd);
+                            if !ctrl.hud_visible {
+                                destroy_hwnd(
+                                    &mut hwnd,
+                                    &mut canvas,
+                                    &mut is_shown,
+                                    &mut interactive_mode,
+                                    last_game_hwnd,
+                                );
+                            } else {
+                                set_window_mode(
+                                    hwnd,
+                                    ex_passthrough,
+                                    win_x,
+                                    win_y,
+                                    win_w as i32,
+                                    win_h as i32,
+                                    false,
+                                );
+                                interactive_mode = false;
+                                dirty = true;
+                                if !last_game_hwnd.is_null() {
+                                    let _ = SetForegroundWindow(last_game_hwnd);
+                                }
                             }
                         }
                     }
@@ -1557,12 +1619,8 @@ mod win32 {
                     }
                 }
 
-                if win_w == 0 || win_h == 0 {
-                    if is_shown {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        is_shown = false;
-                    }
-                    thread::sleep(Duration::from_millis(25));
+                if hwnd.is_null() {
+                    thread::sleep(Duration::from_millis(50));
                     continue;
                 }
 
@@ -1629,8 +1687,6 @@ mod win32 {
                                 &snap,
                                 toast.as_deref(),
                             );
-                        } else if let Some(msg) = toast.as_deref() {
-                            render_toast_badge(surf, &mut scratch, font_small, msg);
                         }
 
                         let dst_pt = Point { x: win_x, y: win_y };
@@ -1691,34 +1747,10 @@ mod win32 {
             let _ = DeleteObject(font_section);
             let _ = DeleteObject(font_body);
             let _ = DeleteObject(font_small);
-            let _ = DestroyWindow(hwnd);
+            if !hwnd.is_null() {
+                let _ = DestroyWindow(hwnd);
+            }
         }
-    }
-
-    unsafe fn render_toast_badge(
-        surf: &mut DibSurface,
-        scratch: &mut DibSurface,
-        font_small: Hfont,
-        msg: &str,
-    ) {
-        let w = surf.width;
-        let h = surf.height;
-        surf.fill_solid(14, 14, 16, 215);
-        surf.stroke_rect(0, 0, w, h, 185, 36, 36, 220);
-        surf.fill_rect(0, 0, 3, h, 200, 38, 38, 255);
-        surf.draw_text(
-            scratch,
-            font_small,
-            msg,
-            12,
-            0,
-            w.saturating_sub(20),
-            h,
-            238,
-            232,
-            220,
-            false,
-        );
     }
 
     #[allow(clippy::too_many_arguments)]
