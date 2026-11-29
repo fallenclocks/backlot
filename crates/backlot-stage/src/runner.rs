@@ -303,6 +303,14 @@ pub struct SceneRunner {
     active: BTreeMap<SceneInstanceId, ActiveScene>,
 }
 
+struct ApproachPair {
+    mover: EntityHandle,
+    init_pos: [f32; 3],
+    init_skel: SkeletonMetrics,
+    targ_pos: [f32; 3],
+    targ_skel: SkeletonMetrics,
+}
+
 impl Default for SceneRunner {
     fn default() -> Self {
         Self::new(10)
@@ -934,26 +942,20 @@ impl SceneRunner {
         spec: &SceneSpec,
         roles: &BTreeMap<String, EntityHandle>,
         world: &WorldSnapshot,
-    ) -> Option<(
-        EntityHandle,
-        [f32; 3],
-        SkeletonMetrics,
-        [f32; 3],
-        SkeletonMetrics,
-    )> {
+    ) -> Option<ApproachPair> {
         let initiator_slot = spec.roles.first().map(|r| r.slot.as_str())?;
         let target_slot = spec.roles.get(1).map(|r| r.slot.as_str())?;
         let &init_h = roles.get(initiator_slot)?;
         let &targ_h = roles.get(target_slot)?;
         let init_a = world.actors.iter().find(|a| a.handle == init_h)?;
         let targ_a = world.actors.iter().find(|a| a.handle == targ_h)?;
-        Some((
-            init_h,
-            init_a.root.position,
-            init_a.skeleton,
-            targ_a.root.position,
-            targ_a.skeleton,
-        ))
+        Some(ApproachPair {
+            mover: init_h,
+            init_pos: init_a.root.position,
+            init_skel: init_a.skeleton,
+            targ_pos: targ_a.root.position,
+            targ_skel: targ_a.skeleton,
+        })
     }
 
     /// Advance all active scenes synchronously on the main tick.
@@ -1061,8 +1063,13 @@ impl SceneRunner {
                         finished.push(id);
                         continue;
                     }
-                    if let Some((mover, init_pos, init_skel, targ_pos, targ_skel)) =
-                        Self::resolve_approach_pair(spec, &scene.role_bindings, world)
+                    if let Some(ApproachPair {
+                        mover,
+                        init_pos,
+                        init_skel,
+                        targ_pos,
+                        targ_skel,
+                    }) = Self::resolve_approach_pair(spec, &scene.role_bindings, world)
                     {
                         let capture_radius_m =
                             compute_pair_capture_radius_m(spec, init_skel, targ_skel);
@@ -1163,10 +1170,10 @@ impl SceneRunner {
                         true
                     } else {
                         Self::resolve_approach_pair(spec, &scene.role_bindings, world)
-                            .is_some_and(|(_, init_pos, _, targ_pos, _)| {
-                                let dist =
-                                    (targ_pos[0] - init_pos[0]).hypot(targ_pos[1] - init_pos[1]);
-                                let dz = (targ_pos[2] - init_pos[2]).abs();
+                            .is_some_and(|pair| {
+                                let dist = (pair.targ_pos[0] - pair.init_pos[0])
+                                    .hypot(pair.targ_pos[1] - pair.init_pos[1]);
+                                let dz = (pair.targ_pos[2] - pair.init_pos[2]).abs();
                                 dist <= cap_r + 0.02 && dz <= 1.5
                             })
                     };
