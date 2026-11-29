@@ -622,6 +622,7 @@ pub struct RuntimeHost<B: GameBridge> {
     pub live_image_base: u64,
     pub live_image_size: u64,
     live_world_probe: Option<backlot_native::LiveWorldProbeSnapshot>,
+    snapshot_from_live_probe: bool,
     pending_fiber_commands: Vec<backlot_native::NativeFiberCommand>,
     #[cfg(feature = "menu")]
     pub menu_host: backlot_menu::MenuHost,
@@ -718,6 +719,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             live_image_base: 0,
             live_image_size: 0,
             live_world_probe: None,
+            snapshot_from_live_probe: false,
             pending_fiber_commands: Vec::new(),
             #[cfg(feature = "menu")]
             menu_host: backlot_menu::MenuHost::new(),
@@ -775,13 +777,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         if probe.invoked_ticks == 0 || probe.player_ped_handle == 0 {
             return;
         }
-        // Only overlay onto `main_snapshot` when the active bridge is a stub (empty actors),
-        // keeping offline MockBridge snapshots untouched.
-        if !self.main_snapshot.actors.is_empty()
-            && self.main_snapshot.player_handle.raw != probe.player_ped_handle
-        {
+        // Only overlay onto `main_snapshot` when the active bridge is a stub (empty actors)
+        // or the snapshot was previously populated from the live probe, keeping MockBridge untouched.
+        if !self.main_snapshot.actors.is_empty() && !self.snapshot_from_live_probe {
             return;
         }
+        self.snapshot_from_live_probe = true;
         self.main_snapshot.time_of_day_sec = probe.time_of_day_sec;
         self.main_snapshot.player_cash_cents = probe.player_cash_cents;
         self.main_snapshot.world_reputation = probe.world_reputation;
@@ -2976,6 +2977,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.stamped_scratch.clear();
 
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
+            self.snapshot_from_live_probe = self.main_snapshot.actors.is_empty();
             self.apply_live_world_probe_to_snapshot();
             self.crash_ring.push(tick, "tick_start", "backlot-asi");
             record_veh_breadcrumb(tick, "tick_start", "backlot-asi");
@@ -3762,16 +3764,34 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         }
 
         for (prompt_id_hash, target_ent) in triggered {
+            let prompt_label = self
+                .host
+                .ui_registry
+                .prompts()
+                .into_iter()
+                .find(|p| p.id_hash == prompt_id_hash)
+                .map(|p| p.label.clone())
+                .unwrap_or_else(|| "unknown".into());
+            let cmds_before = self.host.pending_fiber_commands.len();
             let actor_handle = pack_opaque_handle(target_ent, 0);
             let handled = self
                 .host
                 .dispatch_prompt_selected(prompt_id_hash, actor_handle, self.tick);
+            let cmds_queued = self
+                .host
+                .pending_fiber_commands
+                .len()
+                .saturating_sub(cmds_before);
             if let Some(log) = &self.logger {
                 let _ = log.log(
                     "INFO",
                     "fiber",
                     &format!(
-                        "native NPC prompt completed (prompt_id=0x{prompt_id_hash:016x}, target_entity={target_ent}, handled={handled})"
+                        "native NPC prompt completed (label={prompt_label:?}, prompt_id=0x{prompt_id_hash:016x}, target_entity={target_ent}, handled={handled}, cmds_queued={cmds_queued}, player_ped={}, tod_sec={}, cash_cents={}, rep={})",
+                        self.host.main_snapshot.player_handle.raw,
+                        self.host.main_snapshot.time_of_day_sec,
+                        self.host.main_snapshot.player_cash_cents,
+                        self.host.main_snapshot.world_reputation,
                     ),
                 );
             }

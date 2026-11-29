@@ -130,12 +130,13 @@ pub mod rdr2_hashes {
     pub const UI_PROMPT_HAS_STANDARD_MODE_COMPLETED: u64 = 0xC92A_C953_F0A9_82AE;
     pub const UI_PROMPT_DELETE: u64 = 0x00ED_E88D_4D13_CF59;
 
-    /// Non-clashing RDR2 focus-NPC control hashes (keeps native Greet/Antagonize intact).
-    pub const CONTROL_SLOTS: [u32; 4] = [
+    /// Non-clashing RDR2 focus-NPC control hashes (keeps native Greet [R] & Antagonize [F] intact).
+    pub const CONTROL_SLOTS: [u32; 5] = [
         0x760A_9C6F, // INPUT_INTERACT_OPTION1 (G)
         0x8454_3902, // INPUT_INTERACT_OPTION2 (H)
         0xD51B_784F, // INPUT_CONTEXT_Y (E)
-        0xE3BF_959B, // INPUT_CONTEXT_X (R)
+        0xF383_0D8E, // INPUT_OPEN_JOURNAL (J)
+        0x4CC0_E2FE, // INPUT_OPEN_SATCHEL_MENU (B)
     ];
 
     pub const REQUIRED_NATIVES: &[u64] = &[

@@ -34,7 +34,7 @@ allowed_anchors = ["open_ground"]
 camera_hint = "close_orbit_soft"
 
   [scenes.trigger]
-  mode = "l2_prompt"
+  mode = "manual"
   prompt_label = "Greet & Check In"
   input_hint = "E"
   max_distance_m = 3.0
