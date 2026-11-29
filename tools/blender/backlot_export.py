@@ -26,18 +26,20 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 bl_info = {
     "name": "Backlot Scene Pack Exporter",
     "author": "Backlot Framework",
-    "version": (0, 3, 0),
+    "version": (0, 4, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Backlot & File > Export",
-    "description": "Export multi-actor Blender animations, IK weight curves, and root motion to Backlot manifest.toml",
+    "description": "1-click Backlot authoring tools, IK weight curve export, Studio nudge import, and manifest.toml pack exporter",
     "category": "Import-Export",
 }
 
@@ -46,6 +48,12 @@ VALID_LIMBS = {"left_hand", "right_hand", "left_foot", "right_foot"}
 VALID_WINDOWS = {"hit", "parry", "branch_input"}
 VALID_KEYFRAMES = {"audio_cue", "prop_attach", "variation_swap", "euphoria_pulse"}
 VALID_MOVE_SPEEDS = {"walk", "jog", "sprint"}
+VALID_CONTACT_ANCHORS = {"chest_to_chest", "pelvis_to_pelvis", "pelvis_to_thigh"}
+STUDIO_NUDGE_FILENAME = ".backlot_studio_nudges.json"
+MAX_NUDGE_BYTES = 4 * 1024 * 1024
+_IK_PIN_NAME_RE = re.compile(
+    r"^IKPIN_([a-z0-9_]+)_(left_hand|right_hand|left_foot|right_foot)_to_([a-z0-9_]+)_(.+)$"
+)
 POLE_HINT_FOR_LIMB = {
     "left_hand": "SKEL_L_Forearm",
     "right_hand": "SKEL_R_Forearm",
@@ -95,6 +103,15 @@ RAGE9_BIPED_V1_BONE_IDS: Dict[str, int] = {
     "SKEL_R_Calf": 36864,
     "SKEL_R_Foot": 52301,
 }
+
+MAX_BCLIP_BONES = 256
+TRANSLATION_ENABLED_BONES = frozenset({"SKEL_ROOT", "SKEL_Pelvis"})
+SECONDARY_PHYSICS_BONE_PREFIXES = ("PH_", "MH_", "CLOTH_", "HAIR_")
+_CANONICAL_BONE_IDS = frozenset(RAGE9_BIPED_V1_BONE_IDS.values()) | {0}
+_POSE_BONE_FPATH_RE = re.compile(
+    r'^pose\.bones\[(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')\]\.'
+    r"(location|rotation_quaternion|rotation_euler|rotation_axis_angle|scale)\b"
+)
 
 _STUDIO_PROC: Optional[subprocess.Popen[Any]] = None
 _STUDIO_PORT: int = 7878
@@ -177,6 +194,14 @@ class RootMotionMetrics:
 
 
 @dataclass
+class ContactAnchorData:
+    source_role: str
+    target_role: str
+    kind: str
+    offset_local: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+
+
+@dataclass
 class NodeData:
     id: str
     start_frame: int
@@ -185,6 +210,7 @@ class NodeData:
     looping: bool = False
     posture_in: str = "standing"
     posture_out: str = "standing"
+    contact_anchor: Optional[ContactAnchorData] = None
     ik_pins: List[IkPinData] = field(default_factory=list)
     windows: List[WindowData] = field(default_factory=list)
     keyframes: List[KeyframeData] = field(default_factory=list)
@@ -252,6 +278,30 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
+def resolve_bclip_bone_id(bone_name: str, used_ids: Optional[Set[int]] = None) -> int:
+    """Return canonical u16 ID for rage9_biped_v1 bones, or a deterministic non-colliding u16 ID."""
+    canonical = RAGE9_BIPED_V1_BONE_IDS.get(bone_name)
+    if canonical is not None:
+        if used_ids is not None:
+            used_ids.add(canonical)
+        return canonical
+
+    h = _fnv1a_64(bone_name.encode("utf-8"))
+    cand = ((h >> 48) ^ (h >> 32) ^ (h >> 16) ^ h) & 0xFFFF
+    blocked = _CANONICAL_BONE_IDS | (used_ids if used_ids is not None else set())
+    for _ in range(0x10000):
+        if cand != 0 and cand not in blocked:
+            if used_ids is not None:
+                used_ids.add(cand)
+            return cand
+        cand = (cand + 1) & 0xFFFF
+    raise ValueError(f"Exhausted u16 bone_id space while resolving '{bone_name}'")
+
+
+def _is_secondary_physics_bone(bone_name: str) -> bool:
+    return bone_name.upper().startswith(SECONDARY_PHYSICS_BONE_PREFIXES)
+
+
 def _clamp_i16(val: int) -> int:
     return max(-32767, min(32767, val))
 
@@ -283,8 +333,8 @@ def serialize_bclip(clip: BclipData) -> bytes:
     """Serialize a BclipData into canonical BCLP v1 binary bytes."""
     if not (1 <= clip.fps <= 240):
         raise ValueError(f"bclip fps out of range [1, 240]: {clip.fps}")
-    if not (0 <= len(clip.tracks) <= 256):
-        raise ValueError(f"bclip bone_count out of range [0, 256]: {len(clip.tracks)}")
+    if not (0 <= len(clip.tracks) <= MAX_BCLIP_BONES):
+        raise ValueError(f"bclip bone_count out of range [0, {MAX_BCLIP_BONES}]: {len(clip.tracks)}")
     if not (1 <= clip.frame_count <= 18000):
         raise ValueError(f"bclip frame_count out of range [1, 18000]: {clip.frame_count}")
     if not (0 <= len(clip.markers) <= 512):
@@ -489,6 +539,208 @@ def _parse_csv_list(raw: Any, default: List[str]) -> List[str]:
     return list(default)
 
 
+def _sanitize_role_slot(role: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", str(role).strip().lower()).strip("_")
+    if not cleaned:
+        raise ValueError("Role slot must not be empty")
+    return cleaned
+
+
+def build_node_marker_name(node_id: str, posture_in: str, posture_out: str, looping: bool) -> str:
+    """Build a canonical Backlot node timeline marker name (`node:<id>:<in>-><out>[:loop]`)."""
+    clean_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(node_id).strip()).strip("_")
+    if not clean_id:
+        raise ValueError("node_id must not be empty")
+    p_in = str(posture_in).strip().lower()
+    p_out = str(posture_out).strip().lower()
+    if p_in not in VALID_POSTURES:
+        raise ValueError(f"Invalid posture_in '{posture_in}'; expected one of {sorted(VALID_POSTURES)}")
+    if p_out not in VALID_POSTURES:
+        raise ValueError(f"Invalid posture_out '{posture_out}'; expected one of {sorted(VALID_POSTURES)}")
+    suffix = ":loop" if looping else ""
+    return f"node:{clean_id}:{p_in}->{p_out}{suffix}"
+
+
+def build_window_marker_names(kind: str, role: str, input_action: str = "") -> Tuple[str, str]:
+    """Build matching `(start, end)` Backlot action window marker names."""
+    clean_kind = str(kind).strip().lower()
+    if clean_kind not in VALID_WINDOWS:
+        raise ValueError(f"Invalid window kind '{kind}'; expected one of {sorted(VALID_WINDOWS)}")
+    clean_role = _sanitize_role_slot(role)
+    clean_action = re.sub(r"[:\s]+", "_", str(input_action).strip()).strip("_")
+    start_name = (
+        f"win:{clean_kind}:{clean_role}:start:{clean_action}"
+        if clean_action
+        else f"win:{clean_kind}:{clean_role}:start"
+    )
+    end_name = f"win:{clean_kind}:{clean_role}:end"
+    return start_name, end_name
+
+
+def build_keyframe_marker_name(kind: str, role: str, params_csv: str) -> str:
+    """Build a canonical Backlot event keyframe marker name (`kf:<kind>:<role>:<k=v,...>`)."""
+    clean_kind = str(kind).strip().lower()
+    if clean_kind not in VALID_KEYFRAMES:
+        raise ValueError(f"Invalid keyframe kind '{kind}'; expected one of {sorted(VALID_KEYFRAMES)}")
+    clean_role = _sanitize_role_slot(role)
+    clean_params = str(params_csv).strip()
+    return f"kf:{clean_kind}:{clean_role}:{clean_params}"
+
+
+def build_ik_pin_name(source_role: str, limb: str, target_role: str, target_bone: str) -> str:
+    """Build a canonical `IKPIN_<src>_<limb>_to_<dst>_<bone>` Empty object name."""
+    src = _sanitize_role_slot(source_role)
+    clean_limb = str(limb).strip().lower()
+    if clean_limb not in VALID_LIMBS:
+        raise ValueError(f"Invalid limb '{limb}'; expected one of {sorted(VALID_LIMBS)}")
+    dst = _sanitize_role_slot(target_role)
+    bone = str(target_bone).strip()
+    if not bone or any(ch.isspace() for ch in bone):
+        raise ValueError(f"Invalid target_bone '{target_bone}'")
+    return f"IKPIN_{src}_{clean_limb}_to_{dst}_{bone}"
+
+
+def build_contact_anchor_marker_name(
+    kind: str,
+    source_role: str,
+    target_role: str,
+    offset_local: Optional[Tuple[float, float, float]] = None,
+) -> str:
+    """Build a canonical contact-anchor marker name (`anchor:<kind>:<src>-><dst>[:ox,oy,oz]`)."""
+    clean_kind = str(kind).strip().lower()
+    if clean_kind not in VALID_CONTACT_ANCHORS:
+        raise ValueError(
+            f"Invalid contact_anchor kind '{kind}'; expected one of {sorted(VALID_CONTACT_ANCHORS)}"
+        )
+    src = _sanitize_role_slot(source_role)
+    dst = _sanitize_role_slot(target_role)
+    base = f"anchor:{clean_kind}:{src}->{dst}"
+    if offset_local is not None:
+        if len(offset_local) != 3 or not all(math.isfinite(float(v)) for v in offset_local):
+            raise ValueError("offset_local must be 3 finite floats")
+        ox, oy, oz = (float(v) for v in offset_local)
+        return f"{base}:{ox:.4f},{oy:.4f},{oz:.4f}"
+    return base
+
+
+def parse_contact_anchor_marker(raw: str, default_source_role: Optional[str] = None) -> Optional[ContactAnchorData]:
+    """Parse `anchor:<kind>:<src>-><dst>[:ox,oy,oz]` or property shorthand into ContactAnchorData."""
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.startswith("anchor:"):
+        text = text[len("anchor:") :]
+    parts = text.split(":")
+    if len(parts) < 2:
+        return None
+    kind = parts[0].strip().lower()
+    if kind not in VALID_CONTACT_ANCHORS:
+        return None
+
+    roles_part = parts[1].strip()
+    if "->" in roles_part:
+        src_raw, dst_raw = roles_part.split("->", 1)
+    elif default_source_role is not None:
+        src_raw, dst_raw = default_source_role, roles_part
+    else:
+        return None
+
+    try:
+        src = _sanitize_role_slot(src_raw)
+        dst = _sanitize_role_slot(dst_raw)
+    except ValueError:
+        return None
+
+    offset = [0.0, 0.0, 0.0]
+    if len(parts) >= 3 and parts[2].strip():
+        coords = [c.strip() for c in parts[2].split(",")]
+        if len(coords) != 3:
+            return None
+        try:
+            parsed = [float(c) for c in coords]
+        except ValueError:
+            return None
+        if not all(math.isfinite(v) for v in parsed):
+            return None
+        offset = parsed
+
+    return ContactAnchorData(source_role=src, target_role=dst, kind=kind, offset_local=offset)
+
+
+def load_studio_nudges_json(path: Path) -> List[Dict[str, Any]]:
+    """Read & validate `.backlot_studio_nudges.json` written by `AlignmentNudgeStore::save_atomic`."""
+    nudge_path = Path(path)
+    if not nudge_path.exists():
+        return []
+    if not nudge_path.is_file():
+        raise ValueError(f"Nudge store path is not a file: {nudge_path}")
+    size = nudge_path.stat().st_size
+    if size > MAX_NUDGE_BYTES:
+        raise ValueError(f"Nudge store exceeds maximum size of {MAX_NUDGE_BYTES} bytes ({size})")
+
+    try:
+        raw_obj = json.loads(nudge_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {nudge_path}: {exc}") from exc
+
+    if not isinstance(raw_obj, dict):
+        raise ValueError("Nudge store root must be a JSON object")
+
+    version = raw_obj.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError(f"Unsupported nudge store version: {version!r} (expected 1)")
+
+    entries = raw_obj.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError("Nudge store 'entries' must be a JSON list")
+
+    def _require_u64(container: Dict[str, Any], key: str, idx: int) -> int:
+        val = container.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"Nudge entry {idx} key '{key}' must be a non-negative integer")
+        return int(val)
+
+    def _read_finite_float(container: Dict[str, Any], key: str, lo: float, hi: float, idx: int) -> float:
+        val = container.get(key, 0.0)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"Nudge entry {idx} value '{key}' must be numeric")
+        fval = float(val)
+        if not math.isfinite(fval):
+            return 0.0
+        return _clamp(fval, lo, hi)
+
+    parsed: List[Dict[str, Any]] = []
+    for idx, item in enumerate(entries):
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError(f"Nudge entry {idx} must be a [key, nudge] pair")
+        key_obj, nudge_obj = item
+        if not isinstance(key_obj, dict) or not isinstance(nudge_obj, dict):
+            raise ValueError(f"Nudge entry {idx} key and nudge must be JSON objects")
+
+        scene_hash = _require_u64(key_obj, "scene_hash", idx)
+        skel_a = _require_u64(key_obj, "skel_a", idx)
+        skel_b = _require_u64(key_obj, "skel_b", idx)
+
+        dx_m = _read_finite_float(nudge_obj, "dx_m", -0.35, 0.35, idx)
+        dy_m = _read_finite_float(nudge_obj, "dy_m", -0.35, 0.35, idx)
+        dz_m = _read_finite_float(nudge_obj, "dz_m", -0.35, 0.35, idx)
+        yaw_rad = _read_finite_float(nudge_obj, "yaw_rad", -math.pi, math.pi, idx)
+
+        parsed.append(
+            {
+                "scene_hash": scene_hash,
+                "skel_a": skel_a,
+                "skel_b": skel_b,
+                "dx_m": dx_m,
+                "dy_m": dy_m,
+                "dz_m": dz_m,
+                "yaw_rad": yaw_rad,
+                "yaw_deg": round(math.degrees(yaw_rad), 2),
+            }
+        )
+    return parsed
+
+
 def discover_backlot_cli(explicit: Optional[str] = None) -> Optional[str]:
     """Locate `backlot-cli` via explicit path, env var, PATH, or repo-relative target dirs."""
     candidates: List[Path] = []
@@ -544,6 +796,24 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
             errors.append(
                 f"Node '{node.id}' has invalid posture ({node.posture_in} -> {node.posture_out})"
             )
+        if node.contact_anchor is not None:
+            ca = node.contact_anchor
+            if ca.kind not in VALID_CONTACT_ANCHORS:
+                errors.append(
+                    f"Node '{node.id}' has invalid contact_anchor kind '{ca.kind}'; expected one of {sorted(VALID_CONTACT_ANCHORS)}"
+                )
+            if ca.source_role not in role_slots:
+                errors.append(
+                    f"Node '{node.id}' contact_anchor references unknown source_role '{ca.source_role}'"
+                )
+            if ca.target_role not in role_slots:
+                errors.append(
+                    f"Node '{node.id}' contact_anchor references unknown target_role '{ca.target_role}'"
+                )
+            if len(ca.offset_local) != 3 or not all(math.isfinite(float(v)) for v in ca.offset_local):
+                errors.append(
+                    f"Node '{node.id}' contact_anchor offset_local must contain 3 finite floats"
+                )
         for win in node.windows:
             if win.kind not in VALID_WINDOWS:
                 errors.append(f"Node '{node.id}' has invalid window kind '{win.kind}'")
@@ -641,6 +911,17 @@ def render_manifest_toml(data: SceneExportData) -> str:
             f"posture_out = {_toml_str(node.posture_out)}",
             "",
         ])
+        if node.contact_anchor is not None:
+            ca = node.contact_anchor
+            ca_off = ", ".join(f"{float(v):.4f}" for v in ca.offset_local)
+            lines.extend([
+                "  [scenes.nodes.contact_anchor]",
+                f"  source_role = {_toml_str(ca.source_role)}",
+                f"  target_role = {_toml_str(ca.target_role)}",
+                f"  kind = {_toml_str(ca.kind)}",
+                f"  offset_local = [{ca_off}]",
+                "",
+            ])
         for role in data.roles:
             clip_name = f"{node.id}_{role.slot}"
             bclip_rel = role.bclip_path or f"clips/{clip_name}.bclip"
@@ -736,6 +1017,7 @@ def write_export_bundle(data: SceneExportData, out_dir: Path) -> Tuple[Path, Pat
                 "end_frame": n.end_frame,
                 "duration_sec": round(n.duration_sec, 4),
                 "posture": f"{n.posture_in} -> {n.posture_out}",
+                "contact_anchor": n.contact_anchor.kind if n.contact_anchor is not None else None,
                 "ik_pin_count": len(n.ik_pins),
                 "window_count": len(n.windows),
                 "keyframe_count": len(n.keyframes),
@@ -807,6 +1089,12 @@ def _euler_xyz_to_quat(rx: float, ry: float, rz: float) -> Tuple[float, float, f
 
 
 def _build_demo_bclip(node: NodeData, role_slot: str, fps: int) -> BclipData:
+    """Build a deterministic demo clip in `z_up_rh` (`-Y` forward, `+Z` up, `Left = +X`, `Right = -X`).
+
+    Only root/pelvis tracks carry local translations; all rotational chain bones
+    (spine, head, arms, hands) export clean rotations only so height-delta retargeting
+    never bakes fixed rig bone lengths into target skeletons.
+    """
     frame_count = max(1, node.end_frame - node.start_frame + 1)
     duration_ms = max(1, int(round(node.duration_sec * 1000.0)))
     is_initiator = role_slot == "initiator"
@@ -816,9 +1104,11 @@ def _build_demo_bclip(node: NodeData, role_slot: str, fps: int) -> BclipData:
     pelvis_r: List[Tuple[float, float, float, float]] = []
     spine3_r: List[Tuple[float, float, float, float]] = []
     head_r: List[Tuple[float, float, float, float]] = []
-    lhand_t: List[Tuple[float, float, float]] = []
+    l_upper_arm_r: List[Tuple[float, float, float, float]] = []
+    l_forearm_r: List[Tuple[float, float, float, float]] = []
     lhand_r: List[Tuple[float, float, float, float]] = []
-    rhand_t: List[Tuple[float, float, float]] = []
+    r_upper_arm_r: List[Tuple[float, float, float, float]] = []
+    r_forearm_r: List[Tuple[float, float, float, float]] = []
     rhand_r: List[Tuple[float, float, float, float]] = []
 
     rm_metrics = node.root_motion.get(role_slot, RootMotionMetrics())
@@ -828,18 +1118,35 @@ def _build_demo_bclip(node: NodeData, role_slot: str, fps: int) -> BclipData:
     denom = float(max(1, frame_count - 1))
     for i in range(frame_count):
         u = i / denom
-        ease = 0.5 - 0.5 * math.cos(math.pi * u)
+        # Looping hold nodes stay at steady hold (`ease = 1.0`) with periodic `wave` so frame[0] == frame[N-1].
+        ease = 1.0 if node.looping else (0.5 - 0.5 * math.cos(math.pi * u))
         wave = math.sin(2.0 * math.pi * u)
 
-        pelvis_t.append((0.0, 0.02 * sign * ease, 0.94 + 0.025 * wave))
+        # z_up_rh with -Y forward, +Z up, Left = +X, Right = -X:
+        # SKEL_Pelvis translation is exported as a rest-relative delta (`0.0` = standing pelvis height)
+        # so 5'0"/6'5" peds preserve their own rest height instead of baking 5'10".
+        pelvis_t.append((0.0, -0.02 * sign * ease, 0.015 * wave))
         pelvis_r.append(_euler_xyz_to_quat(0.06 * sign * ease, 0.02 * wave, 0.04 * sign * ease))
         spine3_r.append(_euler_xyz_to_quat(0.14 * sign * ease, 0.0, -0.08 * sign * ease))
         head_r.append(_euler_xyz_to_quat(-0.08 * sign * ease, 0.03 * wave, 0.05 * sign * ease))
 
-        lhand_t.append((-0.24, -0.32 * ease if is_initiator else -0.18, 1.32 + 0.05 * wave))
-        lhand_r.append(_euler_xyz_to_quat(0.35 * ease, -0.15 * sign, 0.1 * wave))
-        rhand_t.append((0.22, -0.45 * ease if is_initiator else -0.15, 1.38 + 0.08 * ease))
-        rhand_r.append(_euler_xyz_to_quat(0.45 * ease, 0.20 * sign, -0.1 * wave))
+        # Arms/hands are rotation-only with mirrored Y/Z signs for Left (+X) vs Right (-X).
+        # Negative rx raises a hanging (-Z) arm forward toward -Y.
+        l_upper_arm_r.append(
+            _euler_xyz_to_quat((-0.45 if is_initiator else -0.20) * ease, -0.12 * ease, -0.10 * ease)
+        )
+        l_forearm_r.append(
+            _euler_xyz_to_quat((-0.35 if is_initiator else -0.25) * ease, 0.0, -0.05 * wave)
+        )
+        lhand_r.append(_euler_xyz_to_quat(-0.20 * ease, 0.15 * sign, -0.10 * wave))
+
+        r_upper_arm_r.append(
+            _euler_xyz_to_quat((-0.65 if is_initiator else -0.18) * ease, 0.12 * ease, 0.12 * ease)
+        )
+        r_forearm_r.append(
+            _euler_xyz_to_quat((-0.40 if is_initiator else -0.22) * ease, 0.0, 0.05 * wave)
+        )
+        rhand_r.append(_euler_xyz_to_quat(-0.25 * ease, -0.20 * sign, 0.10 * wave))
 
         cur_x = rm_metrics.displacement_m[0] * ease
         cur_y = rm_metrics.displacement_m[1] * ease
@@ -860,8 +1167,12 @@ def _build_demo_bclip(node: NodeData, role_slot: str, fps: int) -> BclipData:
         BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Pelvis"], translations=pelvis_t, rotations=pelvis_r),
         BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Spine3"], rotations=spine3_r),
         BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Head"], rotations=head_r),
-        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Hand"], translations=lhand_t, rotations=lhand_r),
-        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_R_Hand"], translations=rhand_t, rotations=rhand_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_L_UpperArm"], rotations=l_upper_arm_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Forearm"], rotations=l_forearm_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Hand"], rotations=lhand_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_R_UpperArm"], rotations=r_upper_arm_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_R_Forearm"], rotations=r_forearm_r),
+        BclipBoneTrack(bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_R_Hand"], rotations=rhand_r),
     ]
 
     return BclipData(
@@ -1006,6 +1317,8 @@ try:
     import bpy  # type: ignore
 except ImportError:
     bpy = None
+
+HAS_BPY = bpy is not None
 
 
 def _iter_action_fcurves(obj: Any) -> Iterable[Any]:
@@ -1181,6 +1494,70 @@ def _extract_root_motion_for_node(
     return results
 
 
+def _collect_keyed_pose_bones(arm_obj: Any) -> Set[str]:
+    """Return pose bone names that have at least one keyed transform F-Curve on `arm_obj`."""
+    keyed: Set[str] = set()
+    for fc in _iter_action_fcurves(arm_obj):
+        kps = getattr(fc, "keyframe_points", None)
+        if not kps or len(kps) == 0:
+            continue
+        dp = getattr(fc, "data_path", "")
+        m = _POSE_BONE_FPATH_RE.match(dp)
+        if not m:
+            continue
+        raw_name = m.group(1) if m.group(1) is not None else m.group(2)
+        if raw_name is None:
+            continue
+        bone_name = raw_name.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+        keyed.add(bone_name)
+    return keyed
+
+
+def _select_bclip_bones_for_armature(arm_obj: Any) -> List[Tuple[str, int]]:
+    """Select canonical rage9_biped_v1 bones plus explicitly keyed non-canonical bones (capped at MAX_BCLIP_BONES)."""
+    data_bones = arm_obj.data.bones
+    pose_bones = getattr(getattr(arm_obj, "pose", None), "bones", None)
+    include_physics = bool(arm_obj.get("backlot_export_physics_bones", False))
+    keyed_bones = _collect_keyed_pose_bones(arm_obj)
+
+    selected: List[Tuple[str, int]] = []
+    used_ids: Set[int] = set()
+    seen_names: Set[str] = set()
+
+    # 1. Keep all present canonical rage9_biped_v1 bones with their exact u16 IDs.
+    for bone_name in RAGE9_BIPED_V1_BONE_IDS:
+        if bone_name in data_bones:
+            bone_id = resolve_bclip_bone_id(bone_name, used_ids)
+            selected.append((bone_name, bone_id))
+            seen_names.add(bone_name)
+
+    # 2. Include additional explicitly keyed pose bones (fingers, toes, face, props, etc.),
+    #    skipping unkeyed bones and PH_/MH_/CLOTH_/HAIR_ physics bones unless explicitly opted in.
+    extra_candidates: List[str] = []
+    for dbone in data_bones:
+        bname = dbone.name
+        if bname in seen_names:
+            continue
+        pbone = pose_bones.get(bname) if pose_bones is not None else None
+        explicit_opt_in = bool(
+            (hasattr(dbone, "get") and dbone.get("backlot_export", False))
+            or (pbone is not None and hasattr(pbone, "get") and pbone.get("backlot_export", False))
+        )
+        if _is_secondary_physics_bone(bname) and not (include_physics or explicit_opt_in):
+            continue
+        if bname in keyed_bones or explicit_opt_in:
+            extra_candidates.append(bname)
+
+    for bname in sorted(extra_candidates):
+        if len(selected) >= MAX_BCLIP_BONES:
+            break
+        bone_id = resolve_bclip_bone_id(bname, used_ids)
+        selected.append((bname, bone_id))
+        seen_names.add(bname)
+
+    return selected
+
+
 def _extract_bclips_for_node(
     scene: Any,
     armatures_by_role: Dict[str, Any],
@@ -1188,24 +1565,31 @@ def _extract_bclips_for_node(
     fps: int,
     root_bone_name: str = "SKEL_ROOT",
 ) -> Dict[str, BclipData]:
-    """Sample local canonical bone transforms, SKEL_ROOT deltas, and markers into BclipData."""
+    """Sample local canonical + keyed extra bone transforms, SKEL_ROOT deltas, and markers into BclipData.
+
+    Only root/pelvis bones (`SKEL_ROOT`, `SKEL_Pelvis`) emit local translation tracks; all rotational
+    chain bones emit rotations only so height-delta retargeting preserves each RAGE ped's native
+    rest bone lengths.
+    """
     if not armatures_by_role:
         return {}
 
     frames = list(range(node.start_frame, max(node.start_frame, node.end_frame) + 1))
     frame_count = len(frames)
     duration_ms = max(1, int(round(node.duration_sec * 1000.0)))
+    translation_bones = set(TRANSLATION_ENABLED_BONES)
+    translation_bones.add(root_bone_name)
 
-    present_bones: Dict[str, List[str]] = {}
+    selected_bones: Dict[str, List[Tuple[str, int]]] = {}
     trans_samples: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {}
     rot_samples: Dict[str, Dict[str, List[Tuple[float, float, float, float]]]] = {}
     root_world: Dict[str, List[Tuple[Tuple[float, float, float], float]]] = {}
 
     for slot, arm_obj in armatures_by_role.items():
-        bones_present = [name for name in RAGE9_BIPED_V1_BONE_IDS if name in arm_obj.data.bones]
-        present_bones[slot] = bones_present
-        trans_samples[slot] = {b: [] for b in bones_present}
-        rot_samples[slot] = {b: [] for b in bones_present}
+        bones_with_ids = _select_bclip_bones_for_armature(arm_obj)
+        selected_bones[slot] = bones_with_ids
+        trans_samples[slot] = {b: [] for b, _ in bones_with_ids if b in translation_bones}
+        rot_samples[slot] = {b: [] for b, _ in bones_with_ids}
         root_world[slot] = []
 
     orig_frame = scene.frame_current
@@ -1229,20 +1613,38 @@ def _extract_bclips_for_node(
                 reuler = root_mat.to_euler("XYZ")
                 root_world[slot].append(((float(rpos.x), float(rpos.y), float(rpos.z)), float(reuler.z)))
 
-                for bone_name in present_bones[slot]:
+                for bone_name, _bone_id in selected_bones[slot]:
                     pbone = pose_bones.bones.get(bone_name) if pose_bones is not None else None
+                    wants_trans = bone_name in translation_bones
                     if pbone is not None:
                         local_mat = (
                             pbone.parent.matrix.inverted() @ pbone.matrix
                             if pbone.parent is not None
                             else pbone.matrix
                         )
-                        loc = local_mat.to_translation()
+                        if wants_trans:
+                            loc = local_mat.to_translation()
+                            if bone_name == "SKEL_Pelvis":
+                                rest_bone = getattr(pbone, "bone", None)
+                                rest_mat = getattr(rest_bone, "matrix_local", None) if rest_bone is not None else None
+                                if rest_mat is not None:
+                                    parent_rest = (
+                                        getattr(getattr(pbone.parent, "bone", None), "matrix_local", None)
+                                        if pbone.parent is not None
+                                        else None
+                                    )
+                                    rest_local = (
+                                        (parent_rest.inverted() @ rest_mat).to_translation()
+                                        if parent_rest is not None
+                                        else rest_mat.to_translation()
+                                    )
+                                    loc = loc - rest_local
+                            trans_samples[slot][bone_name].append((float(loc.x), float(loc.y), float(loc.z)))
                         quat = local_mat.to_quaternion().normalized()
-                        trans_samples[slot][bone_name].append((float(loc.x), float(loc.y), float(loc.z)))
                         rot_samples[slot][bone_name].append((float(quat.x), float(quat.y), float(quat.z), float(quat.w)))
                     else:
-                        trans_samples[slot][bone_name].append((0.0, 0.0, 0.0))
+                        if wants_trans:
+                            trans_samples[slot][bone_name].append((0.0, 0.0, 0.0))
                         rot_samples[slot][bone_name].append((0.0, 0.0, 0.0, 1.0))
     finally:
         scene.frame_set(orig_frame)
@@ -1251,11 +1653,11 @@ def _extract_bclips_for_node(
     for slot in armatures_by_role:
         tracks = [
             BclipBoneTrack(
-                bone_id=RAGE9_BIPED_V1_BONE_IDS[bone_name],
-                translations=trans_samples[slot][bone_name],
+                bone_id=bone_id,
+                translations=trans_samples[slot].get(bone_name),
                 rotations=rot_samples[slot][bone_name],
             )
-            for bone_name in present_bones[slot]
+            for bone_name, bone_id in selected_bones[slot]
         ]
 
         pts = root_world[slot]
@@ -1318,6 +1720,64 @@ def _extract_windows_from_markers(markers: List[Any], nodes: List[NodeData], fps
                             )
                         )
                     break
+
+
+def _canonical_root_rotation(arm_eval: Any, root_bone_name: str = "SKEL_ROOT") -> Any:
+    """Return the target armature's canonical (z_up_rh, -Y forward) root-aligned rotation quaternion."""
+    pose_bones = getattr(arm_eval, "pose", None)
+    root_pbone = pose_bones.bones.get(root_bone_name) if pose_bones is not None else None
+    root_rest_mat = (
+        getattr(getattr(root_pbone, "bone", None), "matrix_local", None)
+        if root_pbone is not None
+        else None
+    )
+    if root_pbone is not None and root_rest_mat is not None:
+        canonical_world_mat = arm_eval.matrix_world @ (root_pbone.matrix @ root_rest_mat.inverted())
+    else:
+        canonical_world_mat = arm_eval.matrix_world
+    return canonical_world_mat.to_quaternion().normalized()
+
+
+def _compute_ik_pin_offset_local(
+    scene: Any,
+    pin_obj: Any,
+    dst_arm: Optional[Any],
+    dst_bone: str,
+    sample_frame: int,
+    root_bone_name: str = "SKEL_ROOT",
+) -> List[float]:
+    """Compute IK pin offset in target armature's canonical character-root-aligned frame relative to `dst_bone`."""
+    if dst_arm is None:
+        return [float(pin_obj.location.x), float(pin_obj.location.y), float(pin_obj.location.z)]
+
+    orig_frame = scene.frame_current
+    try:
+        scene.frame_set(sample_frame)
+        depsgraph = (
+            bpy.context.evaluated_depsgraph_get()
+            if bpy is not None and getattr(bpy, "context", None)
+            else None
+        )
+        if depsgraph is not None:
+            depsgraph.update()
+
+        pin_eval = pin_obj.evaluated_get(depsgraph) if depsgraph is not None else pin_obj
+        arm_eval = dst_arm.evaluated_get(depsgraph) if depsgraph is not None else dst_arm
+
+        pin_world_pos = pin_eval.matrix_world.to_translation()
+        pose_bones = getattr(arm_eval, "pose", None)
+        dst_pbone = pose_bones.bones.get(dst_bone) if pose_bones is not None else None
+        if dst_pbone is not None:
+            bone_world_pos = (arm_eval.matrix_world @ dst_pbone.matrix).to_translation()
+        else:
+            bone_world_pos = arm_eval.matrix_world.to_translation()
+
+        canonical_rot = _canonical_root_rotation(arm_eval, root_bone_name=root_bone_name)
+        delta_world = pin_world_pos - bone_world_pos
+        offset_local = canonical_rot.inverted() @ delta_world
+        return [float(offset_local.x), float(offset_local.y), float(offset_local.z)]
+    finally:
+        scene.frame_set(orig_frame)
 
 
 def extract_from_blender_scene(scene: Any) -> SceneExportData:
@@ -1399,18 +1859,58 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                         )
                         break
 
+    # Parse `anchor:<kind>:<source_role>-><target_role>[:ox,oy,oz]` markers into matching nodes.
+    for m in markers:
+        if m.name.startswith("anchor:"):
+            parsed_anchor = parse_contact_anchor_marker(m.name)
+            if parsed_anchor is not None:
+                for node in nodes:
+                    if node.start_frame <= m.frame <= node.end_frame:
+                        node.contact_anchor = parsed_anchor
+                        break
+
+    # Optional scene/armature custom property fallback for `contact_anchor`.
+    fallback_anchor: Optional[ContactAnchorData] = None
+    scene_anchor_raw = scene.get("backlot_contact_anchor", None)
+    if scene_anchor_raw is not None:
+        fallback_anchor = parse_contact_anchor_marker(str(scene_anchor_raw))
+    if fallback_anchor is None:
+        for slot, arm_obj in armatures_by_role.items():
+            arm_anchor_raw = arm_obj.get("backlot_contact_anchor", None)
+            if arm_anchor_raw is not None:
+                fallback_anchor = parse_contact_anchor_marker(str(arm_anchor_raw), default_source_role=slot)
+                if fallback_anchor is not None:
+                    break
+    if fallback_anchor is not None:
+        for node in nodes:
+            if node.contact_anchor is None:
+                node.contact_anchor = ContactAnchorData(
+                    source_role=fallback_anchor.source_role,
+                    target_role=fallback_anchor.target_role,
+                    kind=fallback_anchor.kind,
+                    offset_local=list(fallback_anchor.offset_local),
+                )
+
     # Extract `IKPIN_<src>_<limb>_to_<dst>_<bone>` empties with animated `backlot_weight` curves.
-    pin_re = re.compile(r"^IKPIN_([a-z0-9_]+)_(left_hand|right_hand|left_foot|right_foot)_to_([a-z0-9_]+)_(.+)$")
     for obj in scene.objects:
         if obj.type != "EMPTY":
             continue
-        match = pin_re.match(obj.name)
+        match = _IK_PIN_NAME_RE.match(obj.name)
         if not match:
             continue
         src_role, limb, dst_role, dst_bone = match.groups()
-        off = [float(obj.location.x), float(obj.location.y), float(obj.location.z)]
+        dst_arm = armatures_by_role.get(dst_role)
         for node in nodes:
             curve = _sample_ik_weight_curve(obj, node.start_frame, node.end_frame, fps, node.duration_sec)
+            max_w = max((w for _, w in curve), default=0.0)
+            if max_w <= 1e-4:
+                continue
+            best_t, _ = max(curve, key=lambda pt: pt[1])
+            sample_frame = max(
+                node.start_frame,
+                min(node.end_frame, int(round(node.start_frame + best_t * fps))),
+            )
+            off = _compute_ik_pin_offset_local(scene, obj, dst_arm, dst_bone, sample_frame)
             node.ik_pins.append(
                 IkPinData(
                     source_role=src_role,
@@ -1448,6 +1948,18 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
     )
 
 
+def _probe_studio_running(port: int, timeout_sec: float = 0.3) -> bool:
+    """Probe `http://127.0.0.1:<port>/api/pack` to check if Backlot Studio is already serving."""
+    url = f"http://127.0.0.1:{port}/api/pack"
+    req = urllib.request.Request(url, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
 def _stop_studio_process() -> bool:
     global _STUDIO_PROC
     if _STUDIO_PROC is not None and _STUDIO_PROC.poll() is None:
@@ -1462,7 +1974,71 @@ def _stop_studio_process() -> bool:
     return False
 
 
-if bpy is not None:
+if HAS_BPY:
+    from mathutils import Matrix, Vector  # type: ignore
+
+    _ROLE_ENUM_CACHE: List[Tuple[str, str, str]] = []
+
+    _POSTURE_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("standing", "Standing", "Upright standing posture"),
+        ("kneeling", "Kneeling", "Kneeling posture"),
+        ("seated", "Seated", "Seated posture"),
+        ("prone", "Prone", "Prone / ground posture"),
+        ("wall", "Wall", "Wall-braced or pinned posture"),
+        ("elevated", "Elevated", "Elevated surface posture"),
+    )
+
+    _LIMB_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("left_hand", "Left Hand", "Pin source actor's left hand"),
+        ("right_hand", "Right Hand", "Pin source actor's right hand"),
+        ("left_foot", "Left Foot", "Pin source actor's left foot"),
+        ("right_foot", "Right Foot", "Pin source actor's right foot"),
+    )
+
+    _WINDOW_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("hit", "Hit", "Active strike / contact hit window"),
+        ("parry", "Parry", "Defensive parry / counter window"),
+        ("branch_input", "Branch Input", "Interactive branch input window"),
+    )
+
+    _KEYFRAME_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("audio_cue", "Audio Cue", "Trigger sound cue (e.g. cue=impact_heavy,volume=0.9)"),
+        ("variation_swap", "Variation Swap", "Swap actor clothing / component variation"),
+        ("prop_attach", "Prop Attach", "Attach or detach prop on a role"),
+        ("euphoria_pulse", "Euphoria Pulse", "Trigger NM/Euphoria physics impulse"),
+    )
+
+    _BONE_MASK_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("full_body_locomotion", "Full Body Locomotion", "Override full skeleton from SKEL_ROOT"),
+        ("upper_body_additive", "Upper Body Additive", "Additive upper spine and arms"),
+    )
+
+    _CANONICAL_BONE_ITEMS: Tuple[Tuple[str, str, str], ...] = tuple(
+        (bone_name, bone_name, f"Canonical rage9_biped_v1 bone (ID {bone_id})")
+        for bone_name, bone_id in RAGE9_BIPED_V1_BONE_IDS.items()
+    )
+
+    def _collect_scene_roles(scene: Any) -> List[str]:
+        roles: List[str] = []
+        seen: Set[str] = set()
+        if scene is None:
+            return roles
+        for obj in getattr(scene, "objects", []):
+            if getattr(obj, "type", None) == "ARMATURE" and "backlot_role" in obj:
+                slot = str(obj["backlot_role"]).strip()
+                if slot and slot not in seen:
+                    roles.append(slot)
+                    seen.add(slot)
+        return roles
+
+    def _role_enum_items(_self: Any, context: Any) -> List[Tuple[str, str, str]]:
+        global _ROLE_ENUM_CACHE
+        scene = getattr(context, "scene", None) if context is not None else None
+        roles = _collect_scene_roles(scene)
+        if not roles:
+            roles = ["initiator", "target"]
+        _ROLE_ENUM_CACHE = [(r, r, f"Backlot role '{r}'") for r in roles]
+        return _ROLE_ENUM_CACHE
 
     def _get_addon_prefs(context: Any) -> Any:
         addons = getattr(getattr(context, "preferences", None), "addons", None)
@@ -1470,6 +2046,40 @@ if bpy is not None:
             return None
         addon = addons.get(__name__)
         return getattr(addon, "preferences", None) if addon is not None else None
+
+    def _resolve_export_dir(context: Any, explicit_dir: str = "", default_leaf: str = "backlot-export") -> Path:
+        if explicit_dir and explicit_dir.strip():
+            return Path(bpy.path.abspath(explicit_dir.strip()))
+        scene = getattr(context, "scene", None)
+        scene_dir = str(getattr(scene, "backlot_export_dir", "") or "").strip() if scene is not None else ""
+        if scene_dir:
+            return Path(bpy.path.abspath(scene_dir))
+        if _LAST_EXPORT_DIR:
+            return Path(_LAST_EXPORT_DIR)
+        return Path(tempfile.gettempdir()) / default_leaf
+
+    def _sync_export_dir(context: Any, out_dir: Path) -> None:
+        global _LAST_EXPORT_DIR
+        _LAST_EXPORT_DIR = str(out_dir)
+        scene = getattr(context, "scene", None)
+        if scene is not None and hasattr(scene, "backlot_export_dir"):
+            scene.backlot_export_dir = str(out_dir)
+
+    def _find_active_armature(context: Any) -> Optional[Any]:
+        active = getattr(context, "active_object", None)
+        if active is not None and getattr(active, "type", None) == "ARMATURE":
+            return active
+        for obj in getattr(context, "selected_objects", []) or []:
+            if getattr(obj, "type", None) == "ARMATURE":
+                return obj
+        return None
+
+    def _format_nudge_entry(idx: int, entry: Dict[str, Any]) -> str:
+        return (
+            f"#{idx} scene=0x{entry['scene_hash']:x} "
+            f"d=({entry['dx_m'] * 1000.0:+.1f}, {entry['dy_m'] * 1000.0:+.1f}, {entry['dz_m'] * 1000.0:+.1f})mm "
+            f"yaw={entry['yaw_deg']:+.1f}deg"
+        )
 
     class BacklotAddonPreferences(bpy.types.AddonPreferences):
         bl_idname = __name__
@@ -1495,19 +2105,496 @@ if bpy is not None:
             detected = discover_backlot_cli(self.backlot_cli_path or None)
             layout.label(text=f"Resolved CLI: {detected or 'Not found'}", icon="CHECKMARK" if detected else "ERROR")
 
+    class BACKLOT_OT_setup_role(bpy.types.Operator):
+        bl_idname = "backlot.setup_role"
+        bl_label = "Setup Actor Role"
+        bl_description = "Tag the active armature with Backlot role and retargeting metadata"
+        bl_options = {"REGISTER", "UNDO"}
+
+        role: bpy.props.StringProperty(  # type: ignore
+            name="Role Slot",
+            description="Role identifier (e.g. initiator, target)",
+            default="initiator",
+        )
+        anim_dict: bpy.props.StringProperty(  # type: ignore
+            name="Anim Dict",
+            description="Target RAGE anim dictionary name (auto-generated when blank)",
+            default="",
+        )
+        bone_mask: bpy.props.EnumProperty(  # type: ignore
+            name="Bone Mask",
+            description="Exported bone mask profile",
+            items=_BONE_MASK_ITEMS,
+            default="full_body_locomotion",
+        )
+        allow_pelvis_comp: bpy.props.BoolProperty(  # type: ignore
+            name="Allow Pelvis Compensation",
+            description="Allow automatic height-delta pelvis drop during IK retargeting",
+            default=True,
+        )
+        max_knee_flex_deg: bpy.props.FloatProperty(  # type: ignore
+            name="Max Knee Flex (deg)",
+            description="Maximum knee flex angle allowed during pelvis height compensation",
+            default=48.0,
+            min=0.0,
+            max=120.0,
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            arm_obj = _find_active_armature(context)
+            if arm_obj is None:
+                self.report({"ERROR"}, "Select an Armature object first to assign a Backlot role")
+                return {"CANCELLED"}
+
+            existing_roles = set(_collect_scene_roles(context.scene))
+            if "backlot_role" in arm_obj:
+                self.role = str(arm_obj["backlot_role"])
+            else:
+                self.role = "target" if "initiator" in existing_roles else "initiator"
+
+            default_dict = f"custom@{re.sub(r'[^a-z0-9_]+', '_', context.scene.name.lower()).strip('_') or 'scene'}"
+            self.anim_dict = str(arm_obj.get("backlot_anim_dict", default_dict))
+            existing_mask = str(arm_obj.get("backlot_bone_mask", "full_body_locomotion"))
+            if existing_mask in {"full_body_locomotion", "upper_body_additive"}:
+                self.bone_mask = existing_mask
+            self.allow_pelvis_comp = bool(arm_obj.get("backlot_allow_pelvis_comp", True))
+            self.max_knee_flex_deg = float(arm_obj.get("backlot_max_knee_flex_deg", 48.0))
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            arm_obj = _find_active_armature(context)
+            if arm_obj is None:
+                self.report({"ERROR"}, "No active or selected Armature object")
+                return {"CANCELLED"}
+            try:
+                role_slot = _sanitize_role_slot(self.role)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+
+            scene_slug = re.sub(r"[^a-z0-9_]+", "_", context.scene.name.lower()).strip("_") or "scene"
+            anim_dict = self.anim_dict.strip() or f"custom@{scene_slug}"
+            arm_obj["backlot_role"] = role_slot
+            arm_obj["backlot_anim_dict"] = anim_dict
+            arm_obj["backlot_bone_mask"] = self.bone_mask
+            arm_obj["backlot_allow_pelvis_comp"] = bool(self.allow_pelvis_comp)
+            arm_obj["backlot_max_knee_flex_deg"] = float(self.max_knee_flex_deg)
+
+            bone_names = {b.name for b in arm_obj.data.bones}
+            missing = [b for b in REQUIRED_BIPED_BONES if b not in bone_names]
+            if missing:
+                self.report(
+                    {"WARNING"},
+                    f"Tagged '{arm_obj.name}' as role '{role_slot}' (missing {len(missing)} canonical bones: {', '.join(missing[:4])})",
+                )
+            else:
+                self.report(
+                    {"INFO"},
+                    f"Tagged '{arm_obj.name}' as role '{role_slot}' (dict={anim_dict}, mask={self.bone_mask})",
+                )
+            return {"FINISHED"}
+
+    class BACKLOT_OT_add_contact_pin(bpy.types.Operator):
+        bl_idname = "backlot.add_contact_pin"
+        bl_label = "Add Contact Pin"
+        bl_description = "Create an IKPIN_* contact Empty at the target bone with a keyed backlot_weight curve"
+        bl_options = {"REGISTER", "UNDO"}
+
+        source_role: bpy.props.EnumProperty(  # type: ignore
+            name="Source Role",
+            description="Actor role whose limb is pinned",
+            items=_role_enum_items,
+        )
+        limb: bpy.props.EnumProperty(  # type: ignore
+            name="Limb",
+            description="Source actor limb to pin",
+            items=_LIMB_ITEMS,
+            default="right_hand",
+        )
+        target_role: bpy.props.EnumProperty(  # type: ignore
+            name="Target Role",
+            description="Actor role receiving the contact pin",
+            items=_role_enum_items,
+        )
+        target_bone: bpy.props.EnumProperty(  # type: ignore
+            name="Target Bone",
+            description="Canonical rage9_biped_v1 target bone",
+            items=_CANONICAL_BONE_ITEMS,
+            default="SKEL_Spine3",
+        )
+        ramp_frames: bpy.props.IntProperty(  # type: ignore
+            name="Ramp Frames",
+            description="Frames to ramp weight 0 -> 1 and 1 -> 0",
+            default=6,
+            min=1,
+            max=300,
+        )
+        hold_frames: bpy.props.IntProperty(  # type: ignore
+            name="Hold Frames",
+            description="Frames to hold full 1.0 contact weight",
+            default=18,
+            min=1,
+            max=1800,
+        )
+        surface_offset_y: bpy.props.FloatProperty(  # type: ignore
+            name="Front Surface Offset Y (m)",
+            description="Canonical front offset along target -Y forward axis (default -0.17m)",
+            default=-0.17,
+            min=-1.0,
+            max=1.0,
+            precision=3,
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            roles = _collect_scene_roles(context.scene)
+            if len(roles) >= 2:
+                self.source_role = roles[0]
+                self.target_role = roles[1]
+            elif len(roles) == 1:
+                self.source_role = roles[0]
+                self.target_role = roles[0]
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            scene = context.scene
+            try:
+                pin_name = build_ik_pin_name(self.source_role, self.limb, self.target_role, self.target_bone)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+
+            pin_obj = scene.objects.get(pin_name)
+            if pin_obj is None or pin_obj.type != "EMPTY":
+                pin_obj = bpy.data.objects.new(pin_name, None)
+                pin_obj.empty_display_type = "SPHERE"
+                pin_obj.empty_display_size = 0.06
+                target_collection = getattr(context, "collection", None) or scene.collection
+                target_collection.objects.link(pin_obj)
+
+            # Find target armature and position at target bone world pos + canonical front offset (-Y).
+            target_arm = None
+            for obj in scene.objects:
+                if obj.type == "ARMATURE" and str(obj.get("backlot_role", "")) == self.target_role:
+                    target_arm = obj
+                    break
+
+            if target_arm is not None:
+                depsgraph = context.evaluated_depsgraph_get()
+                depsgraph.update()
+                arm_eval = target_arm.evaluated_get(depsgraph)
+                pose_bones = getattr(arm_eval, "pose", None)
+                dst_pbone = pose_bones.bones.get(self.target_bone) if pose_bones is not None else None
+                if dst_pbone is not None:
+                    bone_world_pos = (arm_eval.matrix_world @ dst_pbone.matrix).to_translation()
+                else:
+                    bone_world_pos = arm_eval.matrix_world.to_translation()
+                canonical_rot = _canonical_root_rotation(arm_eval)
+                world_pos = bone_world_pos + (canonical_rot @ Vector((0.0, float(self.surface_offset_y), 0.0)))
+
+                pin_obj.parent = target_arm
+                if self.target_bone in target_arm.data.bones:
+                    pin_obj.parent_type = "BONE"
+                    pin_obj.parent_bone = self.target_bone
+                else:
+                    pin_obj.parent_type = "OBJECT"
+                pin_obj.matrix_parent_inverse = Matrix.Identity(4)
+                context.view_layer.update()
+                pin_obj.matrix_world = Matrix.Translation(world_pos)
+            else:
+                pin_obj.parent = None
+                pin_obj.location = (0.0, float(self.surface_offset_y), 1.25)
+
+            # Configure `backlot_weight` custom property and key 0 -> 1 -> 1 -> 0 F-curve.
+            pin_obj["backlot_weight"] = 0.0
+            try:
+                ui = pin_obj.id_properties_ui("backlot_weight")
+                ui.update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0, description="Backlot Two-Bone IK pin weight")
+            except Exception:
+                pass
+
+            f0 = int(scene.frame_current)
+            f1 = f0 + int(self.ramp_frames)
+            f2 = f1 + int(self.hold_frames)
+            f3 = f2 + int(self.ramp_frames)
+            for frame, weight in ((f0, 0.0), (f1, 1.0), (f2, 1.0), (f3, 0.0)):
+                pin_obj["backlot_weight"] = float(weight)
+                pin_obj.keyframe_insert(data_path='["backlot_weight"]', frame=frame)
+            pin_obj["backlot_weight"] = 0.0
+
+            # Select and make active so the author can immediately tweak placement.
+            try:
+                for obj in context.selected_objects:
+                    obj.select_set(False)
+                pin_obj.select_set(True)
+                context.view_layer.objects.active = pin_obj
+            except Exception:
+                pass
+
+            self.report(
+                {"INFO"},
+                f"Created {pin_name} keyed 0->1->1->0 across frames [{f0}, {f1}, {f2}, {f3}]",
+            )
+            return {"FINISHED"}
+
+    class BACKLOT_OT_mark_node(bpy.types.Operator):
+        bl_idname = "backlot.mark_node"
+        bl_label = "Mark Node"
+        bl_description = "Insert a Backlot node boundary timeline marker at the current frame"
+        bl_options = {"REGISTER", "UNDO"}
+
+        node_id: bpy.props.StringProperty(  # type: ignore
+            name="Node ID",
+            description="Unique node identifier (e.g. pin_enter, pin_hold)",
+            default="node_01",
+        )
+        posture_in: bpy.props.EnumProperty(  # type: ignore
+            name="Posture In",
+            description="Posture entering this node",
+            items=_POSTURE_ITEMS,
+            default="standing",
+        )
+        posture_out: bpy.props.EnumProperty(  # type: ignore
+            name="Posture Out",
+            description="Posture exiting this node",
+            items=_POSTURE_ITEMS,
+            default="standing",
+        )
+        looping: bpy.props.BoolProperty(  # type: ignore
+            name="Looping",
+            description="Loop this node continuously until a branch or exit triggers",
+            default=False,
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            existing_nodes = sum(1 for m in context.scene.timeline_markers if m.name.startswith("node:"))
+            self.node_id = f"node_{existing_nodes + 1:02d}"
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            try:
+                marker_name = build_node_marker_name(self.node_id, self.posture_in, self.posture_out, self.looping)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            frame = int(context.scene.frame_current)
+            context.scene.timeline_markers.new(marker_name, frame=frame)
+            self.report({"INFO"}, f"Added marker '{marker_name}' at frame {frame}")
+            return {"FINISHED"}
+
+    class BACKLOT_OT_add_window(bpy.types.Operator):
+        bl_idname = "backlot.add_window"
+        bl_label = "Add Action Window"
+        bl_description = "Insert matching start and end Backlot action window markers"
+        bl_options = {"REGISTER", "UNDO"}
+
+        kind: bpy.props.EnumProperty(  # type: ignore
+            name="Window Kind",
+            description="Gameplay window type",
+            items=_WINDOW_ITEMS,
+            default="hit",
+        )
+        role: bpy.props.EnumProperty(  # type: ignore
+            name="Role",
+            description="Actor role owning this action window",
+            items=_role_enum_items,
+        )
+        duration_frames: bpy.props.IntProperty(  # type: ignore
+            name="Duration (Frames)",
+            description="Length of the action window in frames",
+            default=12,
+            min=1,
+            max=1800,
+        )
+        input_action: bpy.props.StringProperty(  # type: ignore
+            name="Input Action",
+            description="Optional input action identifier (e.g. melee_counter)",
+            default="",
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            try:
+                start_name, end_name = build_window_marker_names(self.kind, self.role, self.input_action)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            f_start = int(context.scene.frame_current)
+            f_end = f_start + int(self.duration_frames)
+            context.scene.timeline_markers.new(start_name, frame=f_start)
+            context.scene.timeline_markers.new(end_name, frame=f_end)
+            self.report({"INFO"}, f"Added '{start_name}' (f{f_start}) .. '{end_name}' (f{f_end})")
+            return {"FINISHED"}
+
+    class BACKLOT_OT_add_keyframe(bpy.types.Operator):
+        bl_idname = "backlot.add_keyframe"
+        bl_label = "Add Event Keyframe"
+        bl_description = "Insert a Backlot event keyframe marker at the current frame"
+        bl_options = {"REGISTER", "UNDO"}
+
+        kind: bpy.props.EnumProperty(  # type: ignore
+            name="Event Kind",
+            description="Event keyframe category",
+            items=_KEYFRAME_ITEMS,
+            default="audio_cue",
+        )
+        role: bpy.props.EnumProperty(  # type: ignore
+            name="Role",
+            description="Actor role emitting this event keyframe",
+            items=_role_enum_items,
+        )
+        params: bpy.props.StringProperty(  # type: ignore
+            name="Params (k=v,...)",
+            description="Comma-separated key=value event parameters",
+            default="cue=impact_heavy,volume=0.9",
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            try:
+                marker_name = build_keyframe_marker_name(self.kind, self.role, self.params)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            frame = int(context.scene.frame_current)
+            context.scene.timeline_markers.new(marker_name, frame=frame)
+            self.report({"INFO"}, f"Added event marker '{marker_name}' at frame {frame}")
+            return {"FINISHED"}
+
+    class BACKLOT_OT_import_studio_nudges(bpy.types.Operator):
+        bl_idname = "backlot.import_studio_nudges"
+        bl_label = "Import Studio Nudges"
+        bl_description = "Load .backlot_studio_nudges.json from the export directory and optionally apply a nudge to the active IKPIN_* Empty"
+        bl_options = {"REGISTER", "UNDO"}
+
+        nudge_index: bpy.props.IntProperty(  # type: ignore
+            name="Nudge Entry Index",
+            description="0-based index of the saved Studio nudge entry to apply",
+            default=0,
+            min=0,
+        )
+        apply_to_active_pin: bpy.props.BoolProperty(  # type: ignore
+            name="Apply to Active IKPIN Empty",
+            description="Add the selected nudge (dx_m, dy_m, dz_m) onto the active IKPIN_* Empty",
+            default=True,
+        )
+
+        _loaded_preview: List[Dict[str, Any]] = []
+
+        def _nudge_path(self, context: Any) -> Path:
+            return _resolve_export_dir(context, default_leaf="backlot-studio-preview") / STUDIO_NUDGE_FILENAME
+
+        def draw(self, context: Any) -> None:
+            layout = self.layout
+            if not self._loaded_preview:
+                layout.label(text="No saved nudges loaded.", icon="INFO")
+                return
+            box = layout.box()
+            box.label(text=f"Saved Studio Nudges ({len(self._loaded_preview)}):", icon="PRESET")
+            for idx, entry in enumerate(self._loaded_preview[:6]):
+                box.label(text=_format_nudge_entry(idx, entry))
+            if len(self._loaded_preview) > 6:
+                box.label(text=f"... and {len(self._loaded_preview) - 6} more")
+            layout.prop(self, "nudge_index")
+            active = getattr(context, "active_object", None)
+            has_pin = active is not None and active.type == "EMPTY" and active.name.startswith("IKPIN_")
+            row = layout.row()
+            row.enabled = has_pin
+            row.prop(self, "apply_to_active_pin")
+            if not has_pin:
+                layout.label(text="Select an IKPIN_* Empty to apply delta.", icon="INFO")
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            nudge_path = self._nudge_path(context)
+            if not nudge_path.is_file():
+                self.report({"INFO"}, f"No {STUDIO_NUDGE_FILENAME} found in {nudge_path.parent}")
+                return {"CANCELLED"}
+            try:
+                entries = load_studio_nudges_json(nudge_path)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            self._loaded_preview = entries
+            if not entries:
+                self.report({"INFO"}, f"{nudge_path.name} contains 0 saved pair nudges")
+                return {"FINISHED"}
+            self.nudge_index = min(self.nudge_index, len(entries) - 1)
+            return context.window_manager.invoke_props_dialog(self, width=380)
+
+        def execute(self, context: Any) -> set:
+            nudge_path = self._nudge_path(context)
+            if not nudge_path.is_file():
+                self.report({"INFO"}, f"No {STUDIO_NUDGE_FILENAME} found in {nudge_path.parent}")
+                return {"CANCELLED"}
+            try:
+                entries = load_studio_nudges_json(nudge_path)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            if not entries:
+                self.report({"INFO"}, f"{nudge_path.name} contains 0 saved pair nudges")
+                return {"FINISHED"}
+
+            summary = "; ".join(_format_nudge_entry(i, e) for i, e in enumerate(entries[:3]))
+            if len(entries) > 3:
+                summary += f" (+{len(entries) - 3} more)"
+
+            active = getattr(context, "active_object", None)
+            if (
+                self.apply_to_active_pin
+                and active is not None
+                and active.type == "EMPTY"
+                and active.name.startswith("IKPIN_")
+            ):
+                idx = min(max(0, int(self.nudge_index)), len(entries) - 1)
+                chosen = entries[idx]
+                delta_canonical = Vector((chosen["dx_m"], chosen["dy_m"], chosen["dz_m"]))
+
+                # Transform canonical delta into world space via target armature's root frame when available.
+                delta_world = delta_canonical
+                match = _IK_PIN_NAME_RE.match(active.name)
+                if match:
+                    dst_role = match.group(3)
+                    dst_arm = next(
+                        (
+                            o
+                            for o in context.scene.objects
+                            if o.type == "ARMATURE" and str(o.get("backlot_role", "")) == dst_role
+                        ),
+                        None,
+                    )
+                    if dst_arm is not None:
+                        depsgraph = context.evaluated_depsgraph_get()
+                        depsgraph.update()
+                        arm_eval = dst_arm.evaluated_get(depsgraph)
+                        delta_world = _canonical_root_rotation(arm_eval) @ delta_canonical
+
+                new_world_pos = active.matrix_world.to_translation() + delta_world
+                active.matrix_world = Matrix.Translation(new_world_pos)
+                self.report(
+                    {"INFO"},
+                    f"Applied nudge #{idx} ({chosen['dx_m']:+.4f}, {chosen['dy_m']:+.4f}, {chosen['dz_m']:+.4f})m to {active.name} | {len(entries)} total: {summary}",
+                )
+            else:
+                self.report({"INFO"}, f"Loaded {len(entries)} Studio nudge(s): {summary}")
+            return {"FINISHED"}
+
     class EXPORT_SCENE_OT_backlot_pack(bpy.types.Operator):
         bl_idname = "export_scene.backlot_pack"
         bl_label = "Export Backlot Scene Pack (manifest.toml)"
         bl_description = "Export roles, timeline markers, IK weight curves, and root motion to manifest.toml"
         directory: bpy.props.StringProperty(subtype="DIR_PATH")  # type: ignore
+        use_scene_dir: bpy.props.BoolProperty(default=False, options={"SKIP_SAVE"})  # type: ignore
 
         def execute(self, context: Any) -> set:
-            global _LAST_EXPORT_DIR
             try:
-                out_dir = Path(bpy.path.abspath(self.directory)) if self.directory else Path(tempfile.gettempdir()) / "backlot-export"
+                out_dir = _resolve_export_dir(context, explicit_dir=self.directory, default_leaf="backlot-export")
                 data = extract_from_blender_scene(context.scene)
                 manifest_path, _ = write_export_bundle(data, out_dir)
-                _LAST_EXPORT_DIR = str(out_dir)
+                _sync_export_dir(context, out_dir)
                 prefs = _get_addon_prefs(context)
                 cli_override = getattr(prefs, "backlot_cli_path", None) or None
                 ok, msg = run_backlot_lint(manifest_path, cli_override)
@@ -1518,48 +2605,105 @@ if bpy is not None:
                 return {"CANCELLED"}
 
         def invoke(self, context: Any, _event: Any) -> set:
+            scene_dir = str(getattr(context.scene, "backlot_export_dir", "") or "").strip()
+            if self.use_scene_dir and scene_dir:
+                self.directory = scene_dir
+                return self.execute(context)
+            if not self.directory and scene_dir:
+                self.directory = scene_dir
+            elif not self.directory and _LAST_EXPORT_DIR:
+                self.directory = _LAST_EXPORT_DIR
             context.window_manager.fileselect_add(self)
             return {"RUNNING_MODAL"}
 
     class BACKLOT_OT_preview_studio(bpy.types.Operator):
         bl_idname = "backlot.preview_studio"
         bl_label = "Preview in Backlot Studio"
-        bl_description = "Export current scene, lint it, and launch Backlot Live Studio in your browser"
+        bl_description = "Export current scene, lint it, and launch or hot-reload Backlot Live Studio"
         open_browser: bpy.props.BoolProperty(default=True)  # type: ignore
 
         def execute(self, context: Any) -> set:
-            global _STUDIO_PROC, _STUDIO_PORT, _LAST_EXPORT_DIR
+            global _STUDIO_PROC, _STUDIO_PORT
             try:
                 prefs = _get_addon_prefs(context)
                 cli_override = getattr(prefs, "backlot_cli_path", None) or None
                 port = int(getattr(prefs, "studio_port", 7878))
                 cli_bin = discover_backlot_cli(cli_override)
-                if not cli_bin:
+                studio_already_running = _probe_studio_running(port, timeout_sec=0.3)
+
+                if not studio_already_running and not cli_bin:
                     self.report({"ERROR"}, "backlot-cli not found; build it (`cargo build -p backlot-cli`) or set path in Add-on Preferences")
                     return {"CANCELLED"}
 
-                out_dir = Path(_LAST_EXPORT_DIR) if _LAST_EXPORT_DIR else (Path(tempfile.gettempdir()) / "backlot-studio-preview")
+                out_dir = _resolve_export_dir(context, default_leaf="backlot-studio-preview")
                 data = extract_from_blender_scene(context.scene)
                 manifest_path, _ = write_export_bundle(data, out_dir)
-                _LAST_EXPORT_DIR = str(out_dir)
+                _sync_export_dir(context, out_dir)
 
-                ok, lint_msg = run_backlot_lint(manifest_path, cli_bin)
-                if not ok:
-                    self.report({"WARNING"}, f"Lint failed before Studio launch: {lint_msg[:140]}")
-                    return {"CANCELLED"}
+                lint_ok, lint_msg = run_backlot_lint(manifest_path, cli_bin) if cli_bin else (True, "")
+                url = f"http://127.0.0.1:{port}"
 
+                # If Studio is already running on this port, finish exporting in place so its
+                # hot-reload picks up the updated manifest/.bclip files without respawning or
+                # opening duplicate browser tabs.
+                if studio_already_running:
+                    _STUDIO_PORT = port
+                    if not lint_ok:
+                        self.report(
+                            {"WARNING"},
+                            f"Exported {manifest_path.name} for hot-reload at {url} (lint issues visible in Studio banner: {lint_msg[:120]})",
+                        )
+                    else:
+                        self.report({"INFO"}, f"Updated {manifest_path.name} in place for running Backlot Studio at {url}")
+                    return {"FINISHED"}
+
+                # Do NOT abort on lint errors: Studio displays a live lint banner so authors
+                # can inspect and fix issues visually.
                 _stop_studio_process()
                 _STUDIO_PORT = port
-                _STUDIO_PROC = subprocess.Popen(
-                    [cli_bin, "studio", "--pack", str(manifest_path), "--port", str(port)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                time.sleep(0.25)
-                url = f"http://127.0.0.1:{port}"
+                stderr_log_path = Path(tempfile.gettempdir()) / f"backlot-studio-{port}.stderr.log"
+                stderr_file = open(stderr_log_path, "w+b")
+                try:
+                    _STUDIO_PROC = subprocess.Popen(
+                        [cli_bin, "studio", "--pack", str(manifest_path), "--port", str(port)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=stderr_file,
+                    )
+                except OSError as spawn_exc:
+                    stderr_file.close()
+                    _STUDIO_PROC = None
+                    self.report({"WARNING"}, f"Failed to spawn Backlot Studio ({cli_bin}): {spawn_exc}")
+                    return {"CANCELLED"}
+
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    if _STUDIO_PROC.poll() is not None:
+                        break
+                    if _probe_studio_running(port, timeout_sec=0.15):
+                        break
+                    time.sleep(0.05)
+
+                exit_code = _STUDIO_PROC.poll()
+                if exit_code is not None:
+                    stderr_file.flush()
+                    stderr_file.seek(0)
+                    err_text = stderr_file.read().decode("utf-8", errors="replace").strip()
+                    stderr_file.close()
+                    _STUDIO_PROC = None
+                    detail = err_text[-240:] if err_text else f"exited with status {exit_code}"
+                    self.report({"WARNING"}, f"Backlot Studio exited early (code {exit_code}): {detail}")
+                    return {"CANCELLED"}
+
+                stderr_file.close()
                 if self.open_browser:
                     webbrowser.open(url)
-                self.report({"INFO"}, f"Backlot Studio serving {manifest_path.name} at {url}")
+                if not lint_ok:
+                    self.report(
+                        {"WARNING"},
+                        f"Backlot Studio serving {manifest_path.name} at {url} (lint issues visible in Studio banner: {lint_msg[:120]})",
+                    )
+                else:
+                    self.report({"INFO"}, f"Backlot Studio serving {manifest_path.name} at {url}")
                 return {"FINISHED"}
             except Exception as exc:
                 self.report({"ERROR"}, str(exc))
@@ -1575,9 +2719,9 @@ if bpy is not None:
             self.report({"INFO"}, "Stopped Backlot Studio server" if stopped else "Backlot Studio was not running")
             return {"FINISHED"}
 
-    class VIEW3D_PT_backlot_panel(bpy.types.Panel):
-        bl_label = "Backlot Exporter"
-        bl_idname = "VIEW3D_PT_backlot_panel"
+    class VIEW3D_PT_backlot_export(bpy.types.Panel):
+        bl_label = "Backlot Scene Pack"
+        bl_idname = "VIEW3D_PT_backlot_export"
         bl_space_type = "VIEW_3D"
         bl_region_type = "UI"
         bl_category = "Backlot"
@@ -1585,35 +2729,81 @@ if bpy is not None:
         def draw(self, context: Any) -> None:
             layout = self.layout
             scene = context.scene
-            role_count = sum(1 for o in scene.objects if o.type == "ARMATURE" and "backlot_role" in o)
-            pin_count = sum(1 for o in scene.objects if o.type == "EMPTY" and o.name.startswith("IKPIN_"))
-            node_count = sum(1 for m in scene.timeline_markers if m.name.startswith("node:"))
-            win_count = sum(1 for m in scene.timeline_markers if m.name.startswith("win:"))
 
-            box = layout.box()
-            box.label(text=f"Roles: {role_count}  |  Nodes: {node_count}", icon="ARMATURE_DATA")
-            box.label(text=f"IK Pins: {pin_count}  |  Win Markers: {win_count}", icon="CONSTRAINT")
-            box.label(text=f"FPS: {scene.render.fps}  |  Scale: {scene.unit_settings.scale_length:.2f}m")
+            # 1. Authoring Tools (1-Click)
+            author_box = layout.box()
+            author_box.label(text="1. Authoring Tools (1-Click)", icon="TOOL_SETTINGS")
+            author_col = author_box.column(align=True)
+            author_col.operator("backlot.setup_role", text="Setup Actor Role", icon="ARMATURE_DATA")
+            author_col.operator("backlot.add_contact_pin", text="Add Contact Pin", icon="EMPTY_AXIS")
+            author_col.operator("backlot.mark_node", text="Mark Node", icon="MARKER_HLT")
+            author_col.operator("backlot.add_window", text="Add Action Window", icon="TIME")
+            author_col.operator("backlot.add_keyframe", text="Add Event Keyframe", icon="KEYFRAME_HLT")
 
-            layout.separator()
-            layout.operator("export_scene.backlot_pack", text="Export & Lint Pack", icon="EXPORT")
-            layout.operator("backlot.preview_studio", text="Preview in Backlot Studio", icon="PLAY")
+            # 2. Export & Live Studio
+            export_box = layout.box()
+            export_box.label(text="2. Export & Live Studio", icon="EXPORT")
+            export_box.prop(scene, "backlot_export_dir", text="Dir")
+            export_col = export_box.column(align=True)
+            export_op = export_col.operator("export_scene.backlot_pack", text="Export & Lint Pack", icon="EXPORT")
+            export_op.use_scene_dir = True
+            export_col.operator("backlot.preview_studio", text="Preview in Backlot Studio", icon="PLAY")
+            export_col.operator("backlot.import_studio_nudges", text="Import Studio Nudges", icon="IMPORT")
             if _STUDIO_PROC is not None and _STUDIO_PROC.poll() is None:
-                layout.operator("backlot.stop_studio", text=f"Stop Studio (:{_STUDIO_PORT})", icon="CANCEL")
+                export_col.operator("backlot.stop_studio", text=f"Stop Studio (:{_STUDIO_PORT})", icon="CANCEL")
+
+            # 3. Scene Summary
+            summary_box = layout.box()
+            summary_box.label(text="3. Scene Summary", icon="INFO")
+            role_names = _collect_scene_roles(scene)
+            sorted_markers = sorted(scene.timeline_markers, key=lambda m: m.frame)
+            node_ids = [
+                m.name.split(":")[1]
+                for m in sorted_markers
+                if m.name.startswith("node:") and len(m.name.split(":")) >= 2
+            ]
+            pin_count = sum(1 for o in scene.objects if o.type == "EMPTY" and o.name.startswith("IKPIN_"))
+            win_count = sum(1 for m in sorted_markers if m.name.startswith("win:"))
+            kf_count = sum(1 for m in sorted_markers if m.name.startswith("kf:"))
+
+            roles_text = ", ".join(role_names[:4]) + ("..." if len(role_names) > 4 else "") if role_names else "None"
+            nodes_text = ", ".join(node_ids[:4]) + ("..." if len(node_ids) > 4 else "") if node_ids else "Auto (main_loop)"
+            summary_box.label(text=f"Armatures ({len(role_names)}): {roles_text}", icon="ARMATURE_DATA")
+            summary_box.label(text=f"Nodes ({len(node_ids)}): {nodes_text}", icon="MARKER_HLT")
+            summary_box.label(text=f"IK Pins: {pin_count}  |  Win: {win_count}  |  KF: {kf_count}", icon="CONSTRAINT")
+            scale_ok = abs(float(scene.unit_settings.scale_length) - 1.0) <= 1e-4
+            fps_ok = int(scene.render.fps) in (24, 30, 60)
+            summary_box.label(
+                text=f"FPS: {scene.render.fps}  |  Scale: {scene.unit_settings.scale_length:.2f}m",
+                icon="CHECKMARK" if (scale_ok and fps_ok) else "ERROR",
+            )
 
     def menu_func_export(self: Any, _context: Any) -> None:
         self.layout.operator(EXPORT_SCENE_OT_backlot_pack.bl_idname, text="Backlot Scene Pack (manifest.toml)")
 
-    _CLASSES = (
+    classes = (
         BacklotAddonPreferences,
+        BACKLOT_OT_setup_role,
+        BACKLOT_OT_add_contact_pin,
+        BACKLOT_OT_mark_node,
+        BACKLOT_OT_add_window,
+        BACKLOT_OT_add_keyframe,
+        BACKLOT_OT_import_studio_nudges,
         EXPORT_SCENE_OT_backlot_pack,
         BACKLOT_OT_preview_studio,
         BACKLOT_OT_stop_studio,
-        VIEW3D_PT_backlot_panel,
+        VIEW3D_PT_backlot_export,
     )
+    _CLASSES = classes
 
     def register() -> None:
-        for cls in _CLASSES:
+        bpy.types.Scene.backlot_export_dir = bpy.props.StringProperty(
+            name="Export Directory",
+            description="Target directory for Backlot manifest.toml export and Studio nudge sync",
+            subtype="DIR_PATH",
+            default="",
+        )
+        for cls in classes:
             bpy.utils.register_class(cls)
         bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
@@ -1623,8 +2813,10 @@ if bpy is not None:
             bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
         except Exception:
             pass
-        for cls in reversed(_CLASSES):
+        for cls in reversed(classes):
             bpy.utils.unregister_class(cls)
+        if hasattr(bpy.types.Scene, "backlot_export_dir"):
+            del bpy.types.Scene.backlot_export_dir
 
 
 def main(argv: Optional[List[str]] = None) -> int:

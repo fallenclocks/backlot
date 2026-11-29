@@ -10,7 +10,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    linter::{lint_manifest_with_bone_masks, LintSeverity},
+    linter::{lint_manifest_with_externals, LintSeverity},
     manifest::{parse_manifest_toml, PackManifest},
 };
 
@@ -383,14 +383,16 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
         resolve_issues
     })?;
 
-    // Lint packs in dependency order, accumulating bone_masks from already-loaded packs.
+    // Lint packs in dependency order, accumulating bone_masks and contact_profiles from already-loaded packs.
     let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
+    let mut accumulated_profiles: BTreeSet<String> = BTreeSet::new();
     let mut lint_issues = Vec::new();
     for manifest in &sorted {
         let path_str = id_to_path
             .get(&manifest.pack.id)
             .map(|p| p.display().to_string());
-        for li in lint_manifest_with_bone_masks(manifest, &accumulated_masks) {
+        for li in lint_manifest_with_externals(manifest, &accumulated_masks, &accumulated_profiles)
+        {
             if li.severity == LintSeverity::Error {
                 lint_issues.push(PackLoadIssue {
                     code: "E0225",
@@ -404,6 +406,10 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
         for mask_name in manifest.bone_masks.keys() {
             accumulated_masks.insert(format!("{}:{mask_name}", manifest.pack.id));
             accumulated_masks.insert(mask_name.clone());
+        }
+        for profile_name in manifest.contact_profiles.keys() {
+            accumulated_profiles.insert(format!("{}:{profile_name}", manifest.pack.id));
+            accumulated_profiles.insert(profile_name.clone());
         }
     }
 
@@ -689,12 +695,17 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
 
         // Lint in topological order; quarantine any pack with LintSeverity::Error.
         let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
+        let mut accumulated_profiles: BTreeSet<String> = BTreeSet::new();
         let mut lint_failed: BTreeMap<String, Vec<PackLoadIssue>> = BTreeMap::new();
         for id in &ordered_ids {
             if let Some((path, manifest)) = candidates.get(id) {
                 let path_str = path.display().to_string();
                 let mut err_issues = Vec::new();
-                for li in lint_manifest_with_bone_masks(manifest, &accumulated_masks) {
+                for li in lint_manifest_with_externals(
+                    manifest,
+                    &accumulated_masks,
+                    &accumulated_profiles,
+                ) {
                     if li.severity == LintSeverity::Error {
                         err_issues.push(PackLoadIssue {
                             code: "E0225",
@@ -711,6 +722,10 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
                     for mask_name in manifest.bone_masks.keys() {
                         accumulated_masks.insert(format!("{}:{mask_name}", manifest.pack.id));
                         accumulated_masks.insert(mask_name.clone());
+                    }
+                    for profile_name in manifest.contact_profiles.keys() {
+                        accumulated_profiles.insert(format!("{}:{profile_name}", manifest.pack.id));
+                        accumulated_profiles.insert(profile_name.clone());
                     }
                 }
             }

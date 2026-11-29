@@ -26,9 +26,9 @@ Backlot's Two-Bone IK solver, pelvis compensation, and bone masks reference thes
 * **Right Leg:** `SKEL_R_Thigh` → `SKEL_R_Calf` → `SKEL_R_Foot` *(optional child: `SKEL_R_Toe0`)*
 * **Cloth & Hair Preservation:** Secondary physics bones (`PH_*`, `MH_*`, cloth/hair chains) should remain unkeyed on standard animation layers; Backlot sets `preserve_cloth_hair = true` by default on bone masks so RAGE 9's live cloth/hair simulation stays active.
 
-### Canonical `rage9_biped_v1` Bone IDs (`u16`)
+### Canonical `rage9_biped_v1` Bone IDs (`u16`) & Extra-Bone Passthrough
 
-Binary `.bclip` tracks identify each of the **22 canonical** `rage9_biped_v1` bones by its `u16` ID (`SKEL_L_Toe0`/`SKEL_R_Toe0` are optional Blender child bones not exported as `.bclip` tracks):
+Binary `.bclip` tracks identify each of the **22 canonical** `rage9_biped_v1` bones by its exact `u16` ID below:
 
 | Bone Name | `u16` ID | Bone Name | `u16` ID |
 | :--- | :--- | :--- | :--- |
@@ -44,20 +44,33 @@ Binary `.bclip` tracks identify each of the **22 canonical** `rage9_biped_v1` bo
 | `SKEL_L_UpperArm` | `45509` | `SKEL_R_Calf` | `36864` |
 | `SKEL_L_Forearm` | `61163` | `SKEL_R_Foot` | `52301` |
 
+* **Extra Keyed Non-Canonical Bones (up to `MAX_BCLIP_BONES = 256`):** Any additional pose bone with explicit transform keyframes (fingers, toes such as `SKEL_L_Toe0`/`SKEL_R_Toe0`, face, prop/attachment bones, or anatomical bones) is automatically exported using a deterministic, non-colliding `u16` ID (XOR-folded 64-bit FNV-1a hash avoiding `0` and canonical IDs). Unkeyed extra bones and secondary physics bones (`PH_*`, `MH_*`, `CLOTH_*`, `HAIR_*`) are skipped by default unless explicitly opted in via `backlot_export_physics_bones = true` on the armature or `backlot_export = true` on the bone.
+* **Rotation-Only Chain Tracks:** Only root/pelvis bones (`SKEL_ROOT`, `SKEL_Pelvis`) emit `has_translation` (`track_flags = 3`). All rotational chain bones (`SKEL_Spine0..3`, `SKEL_Neck_1`, `SKEL_Head`, clavicles, arms, hands, thighs, calves, feet, and all extra non-canonical child bones) emit **rotations only** (`track_flags = 2`, `translations = None`) so height-delta retargeting never bakes the Blender rig's rest bone lengths into shorter or taller RAGE peds.
+
 ## 3. Authoring Backlot Metadata Inside Blender
 
-Instead of hand-editing `manifest.toml`, tag your Blender scene using these conventions and let `tools/blender/backlot_export.py` generate and lint the pack automatically.
+Instead of hand-editing `manifest.toml` or memorizing marker strings, use the **1-Click Authoring Tools** in the 3D Viewport sidebar (`N-Panel → Backlot`). Each button opens a compact dialog and writes the exact canonical custom properties, timeline markers, and `IKPIN_*` Empties listed below:
 
-### A. Armature Custom Properties (Roles)
-Add these custom properties on each participating `ARMATURE` object:
+| 1-Click Button | Operator ID | What It Authors |
+| :--- | :--- | :--- |
+| **Setup Actor Role** | `backlot.setup_role` | Tags the active `ARMATURE` with `backlot_role`, `backlot_anim_dict`, `backlot_bone_mask`, `backlot_allow_pelvis_comp`, and `backlot_max_knee_flex_deg` (and warns if required `rage9_biped_v1` bones are missing). |
+| **Add Contact Pin** | `backlot.add_contact_pin` | Dropdowns for `source_role`, `limb`, `target_role`, all 22 canonical `rage9_biped_v1` `target_bone`s, `ramp_frames` (default `6`), `hold_frames` (default `18`), and `surface_offset_y` (default `-0.17` m along `-Y` forward). Creates and parents the `IKPIN_*` Empty at the target bone + canonical front offset and keys a `0.0 → 1.0 → 1.0 → 0.0` `backlot_weight` F-Curve around `scene.frame_current` (Blender 4.x & 5.x compatible). |
+| **Mark Node** | `backlot.mark_node` | Inserts `node:<id>:<posture_in>-><posture_out>[:loop]` at `scene.frame_current`. |
+| **Add Action Window** | `backlot.add_window` | Inserts matching `win:<kind>:<role>:start[:input_action]` and `win:<kind>:<role>:end` markers spanning `duration_frames`. |
+| **Add Event Keyframe** | `backlot.add_keyframe` | Inserts `kf:<kind>:<role>:<params>` at `scene.frame_current`. |
+
+### Underlying Conventions (Generated Automatically by the 1-Click Tools)
+
+#### A. Armature Custom Properties (Roles)
+Written on each participating `ARMATURE` object by **Setup Actor Role** (or manually):
 * `backlot_role` *(string, required)*: Role slot name (e.g., `initiator`, `target`).
 * `backlot_anim_dict` *(string)*: Target RAGE anim dictionary name (e.g., `acme@cqc@wall`).
 * `backlot_bone_mask` *(string, default `full_body_locomotion`)*: Bone mask key.
 * `backlot_allow_pelvis_comp` *(bool, default `true`)*: Allow automatic height-delta pelvis drop.
 * `backlot_max_knee_flex_deg` *(float, default `48.0`)*: Maximum knee bend allowed during IK compensation.
 
-### B. Timeline Markers (Nodes, Postures, Windows & Keyframes)
-Place Blender timeline markers (`M` in Timeline / Dope Sheet) to slice a multi-stage animation into scene graph nodes:
+#### B. Timeline Markers (Nodes, Postures, Windows, Keyframes & Contact Anchors)
+Placed at Blender timeline frames by **Mark Node**, **Add Action Window**, **Add Event Keyframe**, or manually (`M` in Timeline / Dope Sheet):
 
 * **Node boundary + posture tags:**
   `node:<id>:<posture_in>-><posture_out>[:loop]`
@@ -69,19 +82,23 @@ Place Blender timeline markers (`M` in Timeline / Dope Sheet) to slice a multi-s
 * **Event keyframes (Audio / Outfit Swap / Prop / Euphoria):**
   `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`
   *Example:* `kf:audio_cue:target:cue=impact_wall_heavy,volume=0.9`
+* **Contact anchors (Optional body-to-body alignment):**
+  `anchor:<chest_to_chest|pelvis_to_pelvis|pelvis_to_thigh>:<source_role>-><target_role>[:ox,oy,oz]`
+  *Example:* `anchor:chest_to_chest:initiator->target` (or custom property `backlot_contact_anchor` on the Scene or source Armature) exports `[scenes.nodes.contact_anchor]` in `manifest.toml`.
 
-### C. Contact-Pin Empties (Two-Bone IK Pins)
-Create an `EMPTY` object parented to the target bone (or positioned at the contact offset) named:
+#### C. Contact-Pin Empties (Two-Bone IK Pins)
+Created by **Add Contact Pin** (or manually as an `EMPTY` object parented to the target bone/armature) named:
 `IKPIN_<source_role>_<limb>_to_<target_role>_<target_bone>`
 *Example:* `IKPIN_initiator_right_hand_to_target_SKEL_Spine3`
 
-Animate the Empty's custom property `backlot_weight` (`0.0` to `1.0`) over the node's frame range; the exporter samples its F-Curve keyframes (supporting both Blender 4.x `Action.fcurves` and Blender 5.x slotted/layered Action channelbags) directly into `weight_curve = [[t_sec, weight], ...]` and exports its local position as `offset_local`.
+Animate the Empty's custom property `backlot_weight` (`0.0` to `1.0`) over the node's frame range; the exporter samples its F-Curve keyframes (supporting both Blender 4.x `Action.fcurves` and Blender 5.x slotted/layered Action channelbags) directly into `weight_curve = [[t_sec, weight], ...]`. `offset_local` is computed in the target armature's canonical (character-root-aligned) frame relative to `target_bone`'s world position at peak contact weight, so pins work identically whether parented to a bone, parented to the armature, or unparented in world space. On multi-node timelines, pins are emitted only on nodes where their sampled weight curve reaches `> 1e-4` (falling back to all nodes when given a constant non-zero weight).
 
-### D. Scene Custom Properties & Root Motion Telemetry
+#### D. Scene Custom Properties & Root Motion Telemetry
 Optional scene-level custom properties override exported pack/approach defaults:
 * `backlot_pack_id`, `backlot_pack_name`, `backlot_pack_version`
 * `backlot_move_speed` (`walk` | `jog` | `sprint`), `backlot_max_slope_deg` (float), `backlot_capture_radius_m` (optional float override)
 * `backlot_allowed_anchors`, `backlot_visibility_tags` (comma-separated strings)
+* `backlot_contact_anchor` *(optional string fallback applied to nodes without an explicit `anchor:` marker)*
 
 During export, `backlot_export.py` also samples each role's `SKEL_ROOT` bone across every node's frame range (restoring the playhead afterward) and records `displacement_m`, `horizontal_distance_m`, `avg_speed_mps`, `peak_speed_mps`, and `yaw_delta_deg` into `rig_export_report.json`.
 
@@ -90,8 +107,11 @@ During export, `backlot_export.py` also samples each role's `SKEL_ROOT` bone acr
 1. **Inside Blender 4.x / 5.x (macOS or Windows):**
    * `Edit → Preferences → Add-ons → Install…` → select `tools/blender/backlot_export.py` and enable **Backlot Scene Pack Exporter**.
    * *(Optional)* Set a custom `backlot-cli` path or Studio port in the Add-on Preferences; otherwise the add-on auto-discovers `backlot-cli` from `PATH`, `BACKLOT_CLI`, or the repo's `target/{release,debug}/` directory.
-   * Open the 3D Viewport `N-Panel → Backlot` tab (or `File → Export → Backlot Scene Pack (manifest.toml)`).
-   * Click **Export & Lint Pack** to generate `manifest.toml` + `rig_export_report.json` and run `backlot-cli lint`, or click **Preview in Backlot Studio** to export, lint, and open the pack directly in Backlot Live Studio (`http://127.0.0.1:7878`).
+   * Open the 3D Viewport `N-Panel → Backlot` tab (`VIEW3D_PT_backlot_export`), organized into three compact sections:
+     1. **1. Authoring Tools (1-Click):** **Setup Actor Role**, **Add Contact Pin**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
+     2. **2. Export & Live Studio:** Set the scene **Dir** (`scene.backlot_export_dir`), then click **Export & Lint Pack** (or `File → Export → Backlot Scene Pack (manifest.toml)`) to generate `manifest.toml` + `rig_export_report.json` + `.bclip` files and run `backlot-cli lint`, or click **Preview in Backlot Studio** to launch/hot-reload Backlot Live Studio (`http://127.0.0.1:7878`). If Studio is already running on the configured port, the exporter writes in place so Studio's hot-reload picks up updates without respawning or opening duplicate browser tabs; lint errors are surfaced in Studio's live lint banner rather than blocking launch.
+     3. **Import Studio Nudges (`backlot.import_studio_nudges`):** Reads `<export_dir>/.backlot_studio_nudges.json` saved by Backlot Studio (`AlignmentNudgeStore::save_atomic`), displays a summary of saved pair nudges in Blender's Info bar and dialog, and optionally applies the chosen `(dx_m, dy_m, dz_m)` delta (in the target armature's canonical root frame) directly onto the active `IKPIN_*` Empty so Studio alignment fixes round-trip straight back into your `.blend` scene.
+     4. **3. Scene Summary:** Live pre-export checklist showing detected Backlot armatures/roles, node markers, `IKPIN_*` / window / keyframe counts, FPS, and unit scale validation status.
 2. **Headless CLI / CI Mode (no Blender required):**
    ```bash
    python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo --lint
@@ -118,8 +138,8 @@ All multi-byte integers in `.bclip` are **little-endian**.
    * `[20..24]` `duration_ms`: `u32`
    * `[24..32]` `clip_id_hash`: `u64` (FNV-1a 64-bit hash of clip name; offset `0xcbf29ce484222325`, prime `0x00000100000001b3`)
 2. **Bone Track Descriptors (`bone_count * 4` bytes):**
-   * `bone_id: u16` (from `rage9_biped_v1` above)
-   * `track_flags: u16` (`bit 0` = has_translation, `bit 1` = has_rotation)
+   * `bone_id: u16` (canonical `rage9_biped_v1` IDs for the 22 core bones; deterministic folded FNV-1a `u16` IDs avoiding `0` and canonical IDs for extra keyed bones)
+   * `track_flags: u16` (`bit 0` = has_translation, `bit 1` = has_rotation; only `SKEL_ROOT` / `SKEL_Pelvis` emit `has_translation`, while rotational chain and extra child bones emit `has_rotation` only)
 3. **Bone Track Samples (in descriptor order):**
    * If `has_translation`: `frame_count` × `[i16; 3]` (`tx, ty, tz` quantized in `0.5 mm` units: `round(meters * 2000.0).clamp(-32767, 32767)`).
    * If `has_rotation`: `frame_count` × `[i16; 4]` (`qx, qy, qz, qw` normalized quaternion quantized via `round(component * 32767.0).clamp(-32767, 32767)`).

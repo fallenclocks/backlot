@@ -37,6 +37,8 @@ pub struct PackManifest {
     #[serde(default)]
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
     #[serde(default)]
+    pub contact_profiles: BTreeMap<String, ContactProfileSpec>,
+    #[serde(default)]
     pub scenes: Vec<SceneSpec>,
     #[serde(default)]
     pub overrides: Vec<PartialOverrideSpec>,
@@ -334,6 +336,51 @@ pub struct RoleSpec {
     pub max_knee_flex_deg: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactRuleMode {
+    #[default]
+    Forbid,
+    SurfaceContact,
+    AllowOverlap,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactRuleSpec {
+    pub part_a: String,
+    pub part_b: String,
+    #[serde(default)]
+    pub mode: ContactRuleMode,
+    #[serde(default)]
+    pub max_depth_mm: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactProfileSpec {
+    #[serde(default)]
+    pub rules: Vec<ContactRuleSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactAnchorKind {
+    ChestToChest,
+    PelvisToPelvis,
+    PelvisToThigh,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactAnchorSpec {
+    pub source_role: String,
+    pub target_role: String,
+    pub kind: ContactAnchorKind,
+    #[serde(default)]
+    pub offset_local: [f32; 3],
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSpec {
@@ -347,6 +394,12 @@ pub struct NodeSpec {
     pub posture_out: Option<PostureState>,
     #[serde(default)]
     pub euphoria_stiffness: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub contact_anchor: Option<ContactAnchorSpec>,
+    #[serde(default)]
+    pub contact_profile: Option<String>,
+    #[serde(default)]
+    pub contact_rules: Vec<ContactRuleSpec>,
     pub clips: Vec<ClipSpec>,
     #[serde(default)]
     pub ik_pins: Vec<IkPinSpec>,

@@ -154,6 +154,13 @@
       },
       "default": {}
     },
+    "contact_profiles": {
+      "type": "object",
+      "description": "Reusable named declarative contact rule profiles referenced by scene nodes.",
+      "propertyNames": { "pattern": "^[a-z0-9_]+$" },
+      "additionalProperties": { "$ref": "#/$defs/ContactProfileSpec" },
+      "default": {}
+    },
     "scenes": {
       "type": "array",
       "minItems": 1,
@@ -290,6 +297,55 @@
       "type": "string",
       "enum": ["standing", "kneeling", "seated", "prone", "wall", "elevated"]
     },
+    "ContactProxyPart": {
+      "type": "string",
+      "enum": [
+        "pelvis",
+        "belly",
+        "chest",
+        "head",
+        "l_upper_arm",
+        "l_forearm",
+        "l_hand",
+        "r_upper_arm",
+        "r_forearm",
+        "r_hand",
+        "l_thigh",
+        "l_calf",
+        "l_foot",
+        "r_thigh",
+        "r_calf",
+        "r_foot",
+        "*"
+      ]
+    },
+    "ContactRuleMode": {
+      "type": "string",
+      "enum": ["forbid", "surface_contact", "allow_overlap"],
+      "default": "forbid"
+    },
+    "ContactRuleSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["part_a", "part_b"],
+      "properties": {
+        "part_a": { "$ref": "#/$defs/ContactProxyPart" },
+        "part_b": { "$ref": "#/$defs/ContactProxyPart" },
+        "mode": { "$ref": "#/$defs/ContactRuleMode" },
+        "max_depth_mm": { "type": "number", "minimum": 0.0 }
+      }
+    },
+    "ContactProfileSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContactRuleSpec" },
+          "default": []
+        }
+      }
+    },
     "NodeSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -305,6 +361,15 @@
           "propertyNames": { "pattern": "^[a-z0-9_]+$" },
           "additionalProperties": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
           "default": {}
+        },
+        "contact_profile": {
+          "type": "string",
+          "pattern": "^(?:[a-z0-9-]+(?:\\.[a-z0-9-]+)+:)?[a-z0-9_]+$"
+        },
+        "contact_rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContactRuleSpec" },
+          "default": []
         },
         "clips": {
           "type": "array",

@@ -1,0 +1,2007 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
+};
+
+use backlot_bridge::{
+    bones::{
+        SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM,
+        SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH,
+        SKEL_R_UPPER_ARM, SKEL_SPINE3,
+    },
+    BodyBuild, EntityHandle, GameBridge, LimbSlot, MockBridge, SceneCommand, SkeletonMetrics,
+    StampedCommand, TickId, TransformPod, WorldSnapshot,
+};
+use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    bclip::{BclipFlags, BclipLibrary},
+    body_proxy::{
+        apply_contact_rules_to_expected, capsule_vs_capsule, capsule_vs_ellipsoid,
+        check_actor_pair_penetrations, ground_penetration_mm, limb_part_names,
+        resolve_node_contact_rules, target_bone_to_proxy_parts, ActorBodyVolume, ExpectedContact,
+        PenetrationSample,
+    },
+    manifest::{
+        ActionWindowKind, ContactAnchorKind, ContactProfileSpec, IkLimb, IkTargetKind, NodeSpec,
+        PackManifest, PostureState, SceneSpec,
+    },
+    pose_eval::{evaluate_actor_rig_pose_with_layers, ActorRigPose, PoseOverrideLayer},
+    runner::{ActiveWindow, ScenePhase, SceneRunner},
+    snapshot::ManifestManager,
+    ActorContextView, CoreMeter, RelMetric, WillingnessResult,
+};
+
+/// High-level scene archetype used to configure audit contact allowlists & approach spacing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditSceneProfile {
+    #[default]
+    Auto,
+    Standoff,
+    Strike,
+    Grapple,
+    Hug,
+    Seated,
+    Prone,
+}
+
+/// Matrix coverage preset for multi-build body/height stress testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditMatrixMode {
+    /// 7 canonical extreme height/build combinations.
+    #[default]
+    Fast,
+    /// Full 5x5 = 25 Cartesian combinations across all canonical builds.
+    Full,
+}
+
+/// Biomechanical & collision pass/fail thresholds for scene auditing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditBudgets {
+    pub max_unexpected_penetration_mm: f32,
+    pub max_expected_contact_squish_mm: f32,
+    pub max_hovering_pin_gap_mm: f32,
+    pub max_foot_ground_penetration_mm: f32,
+    pub max_ik_error_mm: f32,
+    pub max_angular_velocity_deg_s: f32,
+    pub max_loop_seam_deg: f32,
+    pub max_loop_seam_mm: f32,
+    pub max_foot_skate_mm_s: f32,
+    pub min_elbow_flex_deg: f32,
+    pub max_elbow_flex_deg: f32,
+    pub min_knee_flex_deg: f32,
+    pub max_knee_flex_cap_deg: f32,
+    pub max_shoulder_angle_deg: f32,
+    pub max_spine_bend_deg: f32,
+    pub allow_pole_flips: bool,
+}
+
+impl Default for AuditBudgets {
+    fn default() -> Self {
+        Self {
+            max_unexpected_penetration_mm: 15.0,
+            max_expected_contact_squish_mm: 45.0,
+            max_hovering_pin_gap_mm: 65.0,
+            max_foot_ground_penetration_mm: 5.0,
+            max_ik_error_mm: 35.0,
+            max_angular_velocity_deg_s: 720.0,
+            max_loop_seam_deg: 20.0,
+            max_loop_seam_mm: 25.0,
+            max_foot_skate_mm_s: 85.0,
+            min_elbow_flex_deg: 0.0,
+            max_elbow_flex_deg: 155.0,
+            min_knee_flex_deg: 0.0,
+            max_knee_flex_cap_deg: 145.0,
+            max_shoulder_angle_deg: 175.0,
+            max_spine_bend_deg: 95.0,
+            allow_pole_flips: false,
+        }
+    }
+}
+
+/// Canonical skeleton build preset participating in the audit stress matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildPreset {
+    pub label: String,
+    pub build: BodyBuild,
+    pub skeleton: SkeletonMetrics,
+}
+
+/// Return the 5 canonical body/height presets (`5'0" Skinny`, `5'10" Average`, `6'2" Muscular`,
+/// `5'11" Heavy`, `6'5" Average`) used by `AuditMatrixMode`.
+pub fn canonical_audit_builds() -> [BuildPreset; 5] {
+    [
+        BuildPreset {
+            label: "5'0\" Skinny".to_string(),
+            build: BodyBuild::Skinny,
+            skeleton: SkeletonMetrics::preset_5ft0().with_body_build(BodyBuild::Skinny),
+        },
+        BuildPreset {
+            label: "5'10\" Average".to_string(),
+            build: BodyBuild::Average,
+            skeleton: SkeletonMetrics::preset_average(),
+        },
+        BuildPreset {
+            label: "6'2\" Muscular".to_string(),
+            build: BodyBuild::Muscular,
+            skeleton: SkeletonMetrics::preset_muscular(),
+        },
+        BuildPreset {
+            label: "5'11\" Heavy".to_string(),
+            build: BodyBuild::Heavy,
+            skeleton: SkeletonMetrics::preset_heavy(),
+        },
+        BuildPreset {
+            label: "6'5\" Average".to_string(),
+            build: BodyBuild::Average,
+            skeleton: SkeletonMetrics::preset_6ft5(),
+        },
+    ]
+}
+
+/// Return `(initiator_index, target_index)` pairs into [`canonical_audit_builds`] for `mode`.
+///
+/// - `Fast` = 7 extreme height/build combinations.
+/// - `Full` = all 25 Cartesian pairs.
+pub fn build_matrix_pairs(mode: AuditMatrixMode) -> Vec<(usize, usize)> {
+    match mode {
+        AuditMatrixMode::Fast => vec![
+            (4, 0), // 6'5" Average -> 5'0" Skinny
+            (0, 4), // 5'0" Skinny -> 6'5" Average
+            (2, 0), // 6'2" Muscular -> 5'0" Skinny
+            (3, 0), // 5'11" Heavy -> 5'0" Skinny
+            (0, 3), // 5'0" Skinny -> 5'11" Heavy
+            (3, 3), // 5'11" Heavy -> 5'11" Heavy
+            (1, 1), // 5'10" Average -> 5'10" Average
+        ],
+        AuditMatrixMode::Full => {
+            let mut pairs = Vec::with_capacity(25);
+            for i in 0..5 {
+                for j in 0..5 {
+                    pairs.push((i, j));
+                }
+            }
+            pairs
+        }
+    }
+}
+
+/// Anatomical Range-of-Motion violation observed on a specific joint and tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RomViolation {
+    pub tick: TickId,
+    pub role: String,
+    pub joint: String,
+    pub angle_deg: f32,
+    pub min_deg: f32,
+    pub max_deg: f32,
+}
+
+/// Classification tag for highlighted simulation ticks in an [`AuditPairResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditFlagKind {
+    WorstPenetration,
+    WorstIkError,
+    PeakContactOrHit,
+    WorstVelocitySpike,
+    WorstGroundPenetration,
+    PoleFlip,
+    RomViolation,
+}
+
+/// Summary marker pointing to a critical or worst-case tick inside a simulated run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlaggedTick {
+    pub kind: AuditFlagKind,
+    pub tick: TickId,
+    pub time_sec: f32,
+    pub node_id: String,
+    pub value: f32,
+    pub detail: String,
+}
+
+/// Full 3D snapshot captured at a flagged or sampled simulation tick for Studio / `--render-sheet`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditKeyFrame {
+    pub tick: TickId,
+    pub time_sec: f32,
+    pub node_id: String,
+    pub reason: String,
+    pub poses: Vec<ActorRigPose>,
+    pub volumes: Vec<ActorBodyVolume>,
+    pub penetrations: Vec<PenetrationSample>,
+}
+
+/// Audit metrics and flagged keyframes for a single `(scene, initiator_build, target_build)` run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditPairResult {
+    pub initiator_build: String,
+    pub target_build: String,
+    pub passed: bool,
+    pub ticks_simulated: u64,
+    pub max_unexpected_penetration_mm: f32,
+    pub max_expected_contact_squish_mm: f32,
+    pub max_hovering_pin_gap_mm: f32,
+    pub max_foot_ground_penetration_mm: f32,
+    pub max_ik_error_mm: f32,
+    pub pole_flips: u32,
+    pub max_angular_velocity_deg_s: f32,
+    pub max_loop_seam_deg: f32,
+    pub max_loop_seam_mm: f32,
+    pub max_foot_skate_mm_s: f32,
+    pub rom_violations: Vec<RomViolation>,
+    pub rom_violation_count: usize,
+    pub flagged_ticks: Vec<FlaggedTick>,
+    pub keyframes: Vec<AuditKeyFrame>,
+    pub issues: Vec<String>,
+}
+
+/// Aggregated audit summary across all tested `(initiator, target)` build pairs for one scene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditSceneResult {
+    pub pack_id: String,
+    pub scene_id: String,
+    pub profile: AuditSceneProfile,
+    pub passed: bool,
+    pub total_pairs: usize,
+    pub passed_pairs: usize,
+    pub worst_unexpected_penetration_mm: f32,
+    pub worst_expected_contact_squish_mm: f32,
+    pub worst_hovering_pin_gap_mm: f32,
+    pub worst_foot_ground_penetration_mm: f32,
+    pub worst_ik_error_mm: f32,
+    pub worst_angular_velocity_deg_s: f32,
+    pub worst_loop_seam_deg: f32,
+    pub worst_foot_skate_mm_s: f32,
+    pub total_pole_flips: u32,
+    pub total_rom_violations: usize,
+    pub pairs: Vec<AuditPairResult>,
+}
+
+/// Top-level biomechanical & collision audit report across a pack set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub mode: AuditMatrixMode,
+    pub budgets: AuditBudgets,
+    pub passed: bool,
+    pub total_scenes: usize,
+    pub total_pairs: usize,
+    pub passed_pairs: usize,
+    pub failed_pairs: usize,
+    pub scenes: Vec<AuditSceneResult>,
+}
+
+/// Configuration for [`audit_scene`] and [`audit_pack_set`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditConfig {
+    pub mode: AuditMatrixMode,
+    pub profile: AuditSceneProfile,
+    pub budgets: AuditBudgets,
+    pub fps: u32,
+    pub initial_separation_m: f32,
+    pub max_ticks: u64,
+    pub capture_keyframes: bool,
+    pub sample_stride_ticks: u64,
+    pub pack_base_dirs: BTreeMap<String, PathBuf>,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            mode: AuditMatrixMode::Fast,
+            profile: AuditSceneProfile::Auto,
+            budgets: AuditBudgets::default(),
+            fps: 60,
+            initial_separation_m: 1.15,
+            max_ticks: 600,
+            capture_keyframes: true,
+            sample_stride_ticks: 20,
+            pack_base_dirs: BTreeMap::new(),
+        }
+    }
+}
+
+struct AuditActorContext;
+
+impl ActorContextView for AuditActorContext {
+    fn tick(&self) -> TickId {
+        0
+    }
+    fn core_meter(&self, _: EntityHandle, meter: CoreMeter) -> Option<f32> {
+        Some(match meter {
+            CoreMeter::Stamina => 0.95,
+            CoreMeter::Comfort => 0.85,
+            CoreMeter::Stress => 0.10,
+            CoreMeter::Engagement => 0.85,
+        })
+    }
+    fn custom_meter(&self, _: EntityHandle, _: u64) -> Option<f32> {
+        Some(0.5)
+    }
+    fn has_status_tag(&self, _: EntityHandle, _: u64) -> bool {
+        false
+    }
+    fn relationship(&self, _: EntityHandle, _: EntityHandle, _: RelMetric) -> f32 {
+        0.5
+    }
+    fn evaluate_willingness(
+        &self,
+        _: EntityHandle,
+        _: &[EntityHandle],
+        _: &[u64],
+    ) -> WillingnessResult {
+        WillingnessResult {
+            accepted: true,
+            score: 1.0,
+            reason_tag: 0,
+        }
+    }
+}
+
+/// Infer [`AuditSceneProfile`] from scene nodes, contact anchors, action windows, and tags
+/// when `requested == AuditSceneProfile::Auto`.
+pub fn resolve_scene_profile(
+    scene: &SceneSpec,
+    requested: AuditSceneProfile,
+) -> AuditSceneProfile {
+    if requested != AuditSceneProfile::Auto {
+        return requested;
+    }
+    let has_posture = |p: PostureState| {
+        scene
+            .nodes
+            .iter()
+            .any(|n| n.posture_in == Some(p) || n.posture_out == Some(p))
+    };
+    if has_posture(PostureState::Prone) {
+        return AuditSceneProfile::Prone;
+    }
+    if has_posture(PostureState::Seated) {
+        return AuditSceneProfile::Seated;
+    }
+    if let Some(anchor) = scene.nodes.iter().find_map(|n| n.contact_anchor.as_ref()) {
+        return match anchor.kind {
+            ContactAnchorKind::ChestToChest => AuditSceneProfile::Hug,
+            _ => AuditSceneProfile::Grapple,
+        };
+    }
+    let id_lower = scene.id.to_ascii_lowercase();
+    let has_tag = |words: &[&str]| {
+        words.iter().any(|w| {
+            id_lower.contains(w)
+                || scene
+                    .tags
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(w))
+        })
+    };
+    if scene
+        .nodes
+        .iter()
+        .any(|n| n.windows.iter().any(|w| w.kind == ActionWindowKind::Hit))
+        || has_tag(&["punch", "strike", "jab", "kick", "combo", "boxing"])
+    {
+        return AuditSceneProfile::Strike;
+    }
+    if scene.nodes.iter().any(|n| !n.ik_pins.is_empty())
+        || has_posture(PostureState::Wall)
+        || has_tag(&["grapple", "pin", "grab", "takedown"])
+    {
+        return AuditSceneProfile::Grapple;
+    }
+    if has_tag(&["hug", "embrace", "cuddle"]) {
+        return AuditSceneProfile::Hug;
+    }
+    AuditSceneProfile::Standoff
+}
+
+fn ik_limb_to_slot(limb: IkLimb) -> LimbSlot {
+    match limb {
+        IkLimb::LeftHand => LimbSlot::LeftHand,
+        IkLimb::RightHand => LimbSlot::RightHand,
+        IkLimb::LeftFoot => LimbSlot::LeftFoot,
+        IkLimb::RightFoot => LimbSlot::RightFoot,
+    }
+}
+
+fn compute_dynamic_tick_cap(scene: &SceneSpec, fps: u32, initial_sep_m: f32, max_ticks: u64) -> u64 {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(scene.entry_node.as_str());
+    let mut scene_sec = 0.0f32;
+
+    while let Some(nid) = queue.pop_front() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(node) = scene.nodes.iter().find(|n| n.id == nid) else {
+            continue;
+        };
+        let dur = if node.duration_sec.is_finite() {
+            node.duration_sec.max(0.1)
+        } else {
+            1.0
+        };
+        if node.looping {
+            scene_sec += dur.clamp(0.5, 2.5);
+        } else {
+            scene_sec += dur;
+        }
+        for edge in &scene.edges {
+            if edge.from == nid {
+                queue.push_back(edge.to.as_str());
+            }
+        }
+    }
+
+    let move_speed = scene.approach.move_speed.speed_mps().max(0.5);
+    let approach_sec = ((initial_sep_m - 0.35).max(0.0) / move_speed) + 0.5;
+    let total_sec = scene_sec.max(0.5) + approach_sec + 0.25;
+    let ticks = (total_sec * fps as f32).ceil() as u64;
+    ticks.clamp(60, max_ticks.max(60))
+}
+
+type ActiveIkPinTuple = (LimbSlot, [f32; 3], [f32; 3], f32);
+type ActiveActorIkMap = BTreeMap<EntityHandle, BTreeMap<u32, ActiveIkPinTuple>>;
+
+#[allow(clippy::too_many_arguments)]
+fn build_expected_contacts(
+    node: Option<&NodeSpec>,
+    contact_profiles: &BTreeMap<String, ContactProfileSpec>,
+    pack_id: &str,
+    active_windows: &[ActiveWindow],
+    profile: AuditSceneProfile,
+    roles_order: &[String],
+    active_pins: &ActiveActorIkMap,
+    role_handles: &BTreeMap<String, EntityHandle>,
+    max_squish_mm: f32,
+) -> Vec<ExpectedContact> {
+    let mut out = Vec::new();
+    let mut push = |ra: &str, pa: &str, rb: &str, pb: &str, reason: &str| {
+        out.push(ExpectedContact {
+            role_a: ra.to_string(),
+            part_a: pa.to_string(),
+            role_b: rb.to_string(),
+            part_b: pb.to_string(),
+            max_squish_mm,
+            allow_overlap: false,
+            reason: reason.to_string(),
+        });
+    };
+
+    if let Some(n) = node {
+        for pin in &n.ik_pins {
+            if pin.target_kind != IkTargetKind::RoleBone {
+                continue;
+            }
+            let Some(dst_role) = pin.target_role.as_deref() else {
+                continue;
+            };
+            let slot = ik_limb_to_slot(pin.limb);
+            let is_active = role_handles
+                .get(&pin.source_role)
+                .and_then(|h| active_pins.get(h))
+                .and_then(|m| m.get(&(slot as u32)))
+                .is_some_and(|&(_, _, _, w)| w > 0.1);
+            if !is_active {
+                continue;
+            }
+            let (end_part, mid_part) = limb_part_names(slot);
+            for &dst_part in target_bone_to_proxy_parts(pin.target_bone.as_deref()) {
+                push(&pin.source_role, end_part, dst_role, dst_part, "ik_pin");
+                if matches!(profile, AuditSceneProfile::Grapple | AuditSceneProfile::Hug) {
+                    push(
+                        &pin.source_role,
+                        mid_part,
+                        dst_role,
+                        dst_part,
+                        "ik_pin_wrap",
+                    );
+                }
+            }
+        }
+
+        if let Some(anchor) = &n.contact_anchor {
+            match anchor.kind {
+                ContactAnchorKind::ChestToChest => {
+                    push(
+                        &anchor.source_role,
+                        "chest",
+                        &anchor.target_role,
+                        "chest",
+                        "contact_anchor_chest",
+                    );
+                    if profile == AuditSceneProfile::Hug {
+                        push(
+                            &anchor.source_role,
+                            "belly",
+                            &anchor.target_role,
+                            "belly",
+                            "contact_anchor_hug_belly",
+                        );
+                    }
+                }
+                ContactAnchorKind::PelvisToPelvis => {
+                    push(
+                        &anchor.source_role,
+                        "pelvis",
+                        &anchor.target_role,
+                        "pelvis",
+                        "contact_anchor_pelvis",
+                    );
+                }
+                ContactAnchorKind::PelvisToThigh => {
+                    push(
+                        &anchor.source_role,
+                        "pelvis",
+                        &anchor.target_role,
+                        "l_thigh",
+                        "contact_anchor_pelvis_thigh",
+                    );
+                    push(
+                        &anchor.source_role,
+                        "pelvis",
+                        &anchor.target_role,
+                        "r_thigh",
+                        "contact_anchor_pelvis_thigh",
+                    );
+                }
+            }
+        }
+    }
+
+    if roles_order.len() >= 2 {
+        let r0 = &roles_order[0];
+        let r1 = &roles_order[1];
+        for win in active_windows {
+            if win.kind == ActionWindowKind::Hit {
+                let target_role = if &win.role == r0 { r1 } else { r0 };
+                for limb in ["l_hand", "r_hand", "l_forearm", "r_forearm", "l_foot", "r_foot"] {
+                    for target_part in ["head", "chest", "belly", "l_upper_arm", "r_upper_arm"] {
+                        push(&win.role, limb, target_role, target_part, "hit_window");
+                    }
+                }
+            }
+        }
+        if profile == AuditSceneProfile::Hug {
+            push(r0, "chest", r1, "chest", "hug_profile");
+            for arm in ["l_hand", "r_hand", "l_forearm", "r_forearm"] {
+                for torso in ["chest", "belly", "l_upper_arm", "r_upper_arm"] {
+                    push(r0, arm, r1, torso, "hug_arm_wrap");
+                    push(r1, arm, r0, torso, "hug_arm_wrap");
+                }
+            }
+        }
+    }
+
+    if let Some(n) = node {
+        let rules = resolve_node_contact_rules(n, contact_profiles, Some(pack_id));
+        if !rules.is_empty() {
+            for i in 0..roles_order.len() {
+                for j in (i + 1)..roles_order.len() {
+                    apply_contact_rules_to_expected(
+                        &rules,
+                        &roles_order[i],
+                        &roles_order[j],
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn bone_pos(bones: &[(u16, TransformPod)], id: u16) -> Option<Vec3> {
+    bones
+        .iter()
+        .find_map(|&(bid, tf)| (bid == id).then_some(tf.position_vec3()))
+}
+
+fn bone_rot(bones: &[(u16, TransformPod)], id: u16) -> Option<Quat> {
+    bones
+        .iter()
+        .find_map(|&(bid, tf)| (bid == id).then_some(tf.rotation_quat()))
+}
+
+fn evaluate_pose_rom(
+    tick: TickId,
+    pose: &ActorRigPose,
+    role_max_knee_flex_deg: f32,
+    budgets: &AuditBudgets,
+    violations_out: &mut Vec<RomViolation>,
+    violation_count: &mut usize,
+) {
+    let mut record = |joint: &str, angle_deg: f32, min_deg: f32, max_deg: f32| {
+        if !angle_deg.is_finite() {
+            return;
+        }
+        if angle_deg < min_deg - 0.1 || angle_deg > max_deg + 0.1 {
+            *violation_count += 1;
+            if violations_out.len() < 64 {
+                violations_out.push(RomViolation {
+                    tick,
+                    role: pose.role.clone(),
+                    joint: joint.to_string(),
+                    angle_deg,
+                    min_deg,
+                    max_deg,
+                });
+            }
+        }
+    };
+
+    // Elbows [0, 155]
+    if let (Some(u), Some(m), Some(e)) = (
+        bone_pos(&pose.bones, SKEL_L_UPPER_ARM),
+        bone_pos(&pose.bones, SKEL_L_FOREARM),
+        bone_pos(&pose.bones, SKEL_L_HAND),
+    ) {
+        let deg = (m - u)
+            .normalize_or(Vec3::NEG_Z)
+            .angle_between((e - m).normalize_or(Vec3::NEG_Z))
+            .to_degrees();
+        record("left_elbow", deg, budgets.min_elbow_flex_deg, budgets.max_elbow_flex_deg);
+    }
+    if let (Some(u), Some(m), Some(e)) = (
+        bone_pos(&pose.bones, SKEL_R_UPPER_ARM),
+        bone_pos(&pose.bones, SKEL_R_FOREARM),
+        bone_pos(&pose.bones, SKEL_R_HAND),
+    ) {
+        let deg = (m - u)
+            .normalize_or(Vec3::NEG_Z)
+            .angle_between((e - m).normalize_or(Vec3::NEG_Z))
+            .to_degrees();
+        record("right_elbow", deg, budgets.min_elbow_flex_deg, budgets.max_elbow_flex_deg);
+    }
+
+    // Knees [0, min(145, max_knee_flex + 1)] for standing/wall/elevated; full cap for kneeling/seated/prone.
+    let knee_max = if matches!(
+        pose.posture,
+        PostureState::Seated | PostureState::Kneeling | PostureState::Prone
+    ) {
+        budgets.max_knee_flex_cap_deg
+    } else {
+        budgets
+            .max_knee_flex_cap_deg
+            .min(role_max_knee_flex_deg + 1.0)
+    };
+    if let (Some(u), Some(m), Some(e)) = (
+        bone_pos(&pose.bones, SKEL_L_THIGH),
+        bone_pos(&pose.bones, SKEL_L_CALF),
+        bone_pos(&pose.bones, SKEL_L_FOOT),
+    ) {
+        let deg = (m - u)
+            .normalize_or(Vec3::NEG_Z)
+            .angle_between((e - m).normalize_or(Vec3::NEG_Z))
+            .to_degrees();
+        record("left_knee", deg, budgets.min_knee_flex_deg, knee_max);
+    }
+    if let (Some(u), Some(m), Some(e)) = (
+        bone_pos(&pose.bones, SKEL_R_THIGH),
+        bone_pos(&pose.bones, SKEL_R_CALF),
+        bone_pos(&pose.bones, SKEL_R_FOOT),
+    ) {
+        let deg = (m - u)
+            .normalize_or(Vec3::NEG_Z)
+            .angle_between((e - m).normalize_or(Vec3::NEG_Z))
+            .to_degrees();
+        record("right_knee", deg, budgets.min_knee_flex_deg, knee_max);
+    }
+
+    // Shoulders & Spine.
+    if let (Some(r_pelvis), Some(r_spine3)) = (
+        bone_rot(&pose.bones, SKEL_PELVIS),
+        bone_rot(&pose.bones, SKEL_SPINE3),
+    ) {
+        let spine_deg = r_pelvis.angle_between(r_spine3).to_degrees();
+        record("spine", spine_deg, 0.0, budgets.max_spine_bend_deg);
+
+        let down = r_spine3 * Vec3::NEG_Z;
+        if let (Some(u), Some(m)) = (
+            bone_pos(&pose.bones, SKEL_L_UPPER_ARM),
+            bone_pos(&pose.bones, SKEL_L_FOREARM),
+        ) {
+            let deg = down
+                .normalize_or(Vec3::NEG_Z)
+                .angle_between((m - u).normalize_or(Vec3::NEG_Z))
+                .to_degrees();
+            record("left_shoulder", deg, 0.0, budgets.max_shoulder_angle_deg);
+        }
+        if let (Some(u), Some(m)) = (
+            bone_pos(&pose.bones, SKEL_R_UPPER_ARM),
+            bone_pos(&pose.bones, SKEL_R_FOREARM),
+        ) {
+            let deg = down
+                .normalize_or(Vec3::NEG_Z)
+                .angle_between((m - u).normalize_or(Vec3::NEG_Z))
+                .to_degrees();
+            record("right_shoulder", deg, 0.0, budgets.max_shoulder_angle_deg);
+        }
+    }
+}
+
+fn check_static_bclip_loop_seams(
+    pack_id: &str,
+    scene: &SceneSpec,
+    clips: Option<&BclipLibrary>,
+) -> (f32, f32) {
+    let Some(lib) = clips else {
+        return (0.0, 0.0);
+    };
+    let mut max_deg = 0.0f32;
+    let mut max_mm = 0.0f32;
+    for node in &scene.nodes {
+        if !node.looping {
+            continue;
+        }
+        for clip_spec in &node.clips {
+            let Some(path) = clip_spec.bclip_path.as_deref() else {
+                continue;
+            };
+            let Some(bclip) = lib.get_for_pack(Some(pack_id), path) else {
+                continue;
+            };
+            if bclip.header.frame_count < 2
+                && !bclip.header.flags.contains(BclipFlags::LOOPING)
+            {
+                continue;
+            }
+            for tr in &bclip.tracks {
+                if let Some(rots) = &tr.rotations {
+                    if let (Some(r0), Some(rn)) = (rots.first(), rots.last()) {
+                        let q0 = Quat::from_xyzw(r0[0], r0[1], r0[2], r0[3]).normalize();
+                        let qn = Quat::from_xyzw(rn[0], rn[1], rn[2], rn[3]).normalize();
+                        let deg = q0.angle_between(qn).to_degrees();
+                        if deg.is_finite() {
+                            max_deg = max_deg.max(deg);
+                        }
+                    }
+                }
+                if let Some(ts) = &tr.translations {
+                    if let (Some(t0), Some(tn)) = (ts.first(), ts.last()) {
+                        let mm = (Vec3::from_array(*t0) - Vec3::from_array(*tn)).length() * 1000.0;
+                        if mm.is_finite() {
+                            max_mm = max_mm.max(mm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (max_deg, max_mm)
+}
+
+fn pin_hover_gap_mm(
+    src_vol: &ActorBodyVolume,
+    dst_vol: &ActorBodyVolume,
+    limb: LimbSlot,
+    target_bone: Option<&str>,
+) -> f32 {
+    let (end_part, _) = limb_part_names(limb);
+    let Some(cap) = src_vol.capsule_by_name(end_part) else {
+        return 0.0;
+    };
+    let mut best_gap = f32::INFINITY;
+    for &dst_part in target_bone_to_proxy_parts(target_bone) {
+        if let Some(ell) = dst_vol.ellipsoid_by_name(dst_part) {
+            best_gap = best_gap.min(capsule_vs_ellipsoid(cap, ell).signed_distance_m.max(0.0) * 1000.0);
+        } else if let Some(dcap) = dst_vol.capsule_by_name(dst_part) {
+            best_gap = best_gap.min(capsule_vs_capsule(cap, dcap).signed_distance_m.max(0.0) * 1000.0);
+        }
+    }
+    if best_gap.is_finite() { best_gap } else { 0.0 }
+}
+
+fn build_missing_scene_pair_result(
+    init_label: &str,
+    targ_label: &str,
+    msg: String,
+) -> AuditPairResult {
+    AuditPairResult {
+        initiator_build: init_label.to_string(),
+        target_build: targ_label.to_string(),
+        passed: false,
+        ticks_simulated: 0,
+        max_unexpected_penetration_mm: 0.0,
+        max_expected_contact_squish_mm: 0.0,
+        max_hovering_pin_gap_mm: 0.0,
+        max_foot_ground_penetration_mm: 0.0,
+        max_ik_error_mm: 0.0,
+        pole_flips: 0,
+        max_angular_velocity_deg_s: 0.0,
+        max_loop_seam_deg: 0.0,
+        max_loop_seam_mm: 0.0,
+        max_foot_skate_mm_s: 0.0,
+        rom_violations: Vec::new(),
+        rom_violation_count: 0,
+        flagged_ticks: Vec::new(),
+        keyframes: Vec::new(),
+        issues: vec![msg],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_single_pair(
+    packs: &[PackManifest],
+    pack_id: &str,
+    scene: &SceneSpec,
+    profile: AuditSceneProfile,
+    clips: Option<&BclipLibrary>,
+    init_build: &BuildPreset,
+    targ_build: Option<&BuildPreset>,
+    config: &AuditConfig,
+) -> AuditPairResult {
+    let fps = config.fps.max(1);
+    let dt = 1.0 / fps as f32;
+    let init_sep = if config.initial_separation_m.is_finite() {
+        config.initial_separation_m.clamp(0.25, 4.0)
+    } else {
+        1.15
+    };
+    let targ_label = targ_build.map_or("(solo)", |b| b.label.as_str());
+
+    let mut bridge = MockBridge::new(dt);
+    let mut role_order: Vec<String> = Vec::new();
+    let mut role_handles: BTreeMap<String, EntityHandle> = BTreeMap::new();
+    let mut role_skels: BTreeMap<EntityHandle, SkeletonMetrics> = BTreeMap::new();
+    let mut role_max_knee: BTreeMap<String, f32> = BTreeMap::new();
+
+    for (idx, role_spec) in scene.roles.iter().enumerate() {
+        let skel = match idx {
+            0 => init_build.skeleton,
+            1 => targ_build.map_or(init_build.skeleton, |b| b.skeleton),
+            _ => SkeletonMetrics::preset_average(),
+        };
+        let root = match idx {
+            0 => {
+                // Initiator faces +Y toward target at (0, init_sep, 0) in canonical -Y forward space.
+                let rot = if scene.roles.len() > 1 {
+                    Quat::from_rotation_z(std::f32::consts::PI)
+                } else {
+                    Quat::IDENTITY
+                };
+                TransformPod::from_glam(Vec3::ZERO, rot)
+            }
+            1 => TransformPod::from_glam(Vec3::new(0.0, init_sep, 0.0), Quat::IDENTITY),
+            _ => {
+                let side = if idx % 2 == 0 { 0.85 } else { -0.85 };
+                TransformPod::from_glam(Vec3::new(side, init_sep * 0.5, 0.0), Quat::IDENTITY)
+            }
+        };
+        let handle = bridge.spawn_actor(100 + idx as u64, root, skel, idx == 0);
+        role_order.push(role_spec.slot.clone());
+        role_handles.insert(role_spec.slot.clone(), handle);
+        role_skels.insert(handle, skel);
+        role_max_knee.insert(role_spec.slot.clone(), role_spec.max_knee_flex_deg);
+    }
+
+    if role_handles.is_empty() {
+        return build_missing_scene_pair_result(
+            &init_build.label,
+            targ_label,
+            format!("scene `{}` defines no roles", scene.id),
+        );
+    }
+
+    let mut init_cmds = Vec::new();
+    let mut manager = ManifestManager::new(packs, &mut init_cmds);
+    let contact_profiles = manager.current().contact_profiles.clone();
+    let mut runner = SceneRunner::default();
+    let ctx = AuditActorContext;
+
+    let scene_full_id = format!("{pack_id}:{}", scene.id);
+    let scene_hash = backlot_bridge::hash_canonical_str(&scene_full_id);
+    let Some(scene_id) = runner.start_scene(
+        &mut manager,
+        scene_hash,
+        role_handles.clone(),
+        None,
+        &mut init_cmds,
+    ) else {
+        return build_missing_scene_pair_result(
+            &init_build.label,
+            targ_label,
+            format!("failed to start scene `{scene_full_id}`"),
+        );
+    };
+
+    let init_stamped: Vec<StampedCommand> = init_cmds
+        .into_iter()
+        .map(|command| StampedCommand {
+            issued_tick: 0,
+            command,
+        })
+        .collect();
+    bridge.execute_commands(0, &init_stamped);
+
+    let total_ticks = compute_dynamic_tick_cap(scene, fps, init_sep, config.max_ticks);
+    let mut snap = WorldSnapshot::with_capacity(role_handles.len() + 2, 128, 4, 4);
+
+    let mut active_pelvis: BTreeMap<EntityHandle, [f32; 3]> = BTreeMap::new();
+    let mut active_ik: ActiveActorIkMap = BTreeMap::new();
+    let mut active_layers: BTreeMap<EntityHandle, BTreeMap<u64, PoseOverrideLayer>> = BTreeMap::new();
+
+    let (mut max_loop_seam_deg, mut max_loop_seam_mm) =
+        check_static_bclip_loop_seams(pack_id, scene, clips);
+    let mut max_unexpected_pen_mm = 0.0f32;
+    let mut max_expected_squish_mm = 0.0f32;
+    let mut max_rule_squish_excess: Option<(String, f32, f32)> = None;
+    let mut max_hover_gap_mm = 0.0f32;
+    let mut max_ground_pen_mm = 0.0f32;
+    let mut max_ik_err_mm = 0.0f32;
+    let mut pole_flips = 0u32;
+    let mut max_ang_vel_deg_s = 0.0f32;
+    let mut max_foot_skate_mm_s = 0.0f32;
+    let mut rom_violations = Vec::new();
+    let mut rom_violation_count = 0usize;
+
+    let mut worst_pen_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
+    let mut worst_ik_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
+    let mut peak_contact_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
+    let mut worst_vel_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
+    let mut worst_ground_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
+    let mut sampled_frames: Vec<AuditKeyFrame> = Vec::new();
+
+    let mut prev_poses: BTreeMap<EntityHandle, (String, PostureState, f32, ActorRigPose)> =
+        BTreeMap::new();
+    let mut ticks_simulated = 0u64;
+    let mut entered_playing = false;
+
+    for tick in 1..=total_ticks {
+        ticks_simulated = tick;
+        bridge.capture_snapshot(tick, &mut snap);
+
+        let mut tick_cmds = Vec::new();
+        runner.tick_with_clips(&snap, &mut manager, &ctx, None, clips, &mut tick_cmds);
+
+        // Update tracked procedural state from commands emitted for this tick.
+        for cmd in &tick_cmds {
+            match cmd {
+                SceneCommand::SetPelvisOffset {
+                    actor,
+                    delta_world,
+                    weight,
+                } => {
+                    if *weight > 1e-4 && weight.is_finite() {
+                        let w = weight.clamp(0.0, 1.0);
+                        active_pelvis.insert(
+                            *actor,
+                            [
+                                delta_world[0] * w,
+                                delta_world[1] * w,
+                                delta_world[2] * w,
+                            ],
+                        );
+                    } else {
+                        active_pelvis.remove(actor);
+                    }
+                }
+                SceneCommand::SetTwoBoneIkPin {
+                    actor,
+                    limb,
+                    target_world,
+                    pole_world,
+                    weight,
+                } => {
+                    let entry = active_ik.entry(*actor).or_default();
+                    if *weight > 1e-4 && weight.is_finite() {
+                        entry.insert(*limb as u32, (*limb, *target_world, *pole_world, *weight));
+                    } else {
+                        entry.remove(&(*limb as u32));
+                    }
+                }
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash,
+                    additive,
+                    weight,
+                    overrides,
+                    ..
+                } => {
+                    let entry = active_layers.entry(*actor).or_default();
+                    if *weight > 1e-4 && weight.is_finite() && !overrides.is_empty() {
+                        entry.insert(
+                            *clip_hash,
+                            PoseOverrideLayer {
+                                additive: *additive,
+                                weight: *weight,
+                                overrides: overrides.clone(),
+                            },
+                        );
+                    } else {
+                        entry.remove(clip_hash);
+                    }
+                }
+                SceneCommand::RestoreActorAppearance { actor, .. } => {
+                    active_pelvis.remove(actor);
+                    active_ik.remove(actor);
+                    active_layers.remove(actor);
+                }
+                _ => {}
+            }
+        }
+
+        let phase = runner.scene_phase(scene_id).cloned();
+        let stamped: Vec<StampedCommand> = tick_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: tick,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(tick, &stamped);
+
+        let is_playing = matches!(phase, Some(ScenePhase::Playing));
+        if is_playing {
+            entered_playing = true;
+        }
+        if phase.is_none() && entered_playing {
+            break;
+        }
+
+        let node_id = match &phase {
+            Some(ScenePhase::Approaching { .. }) => "stage1:approach".to_string(),
+            Some(ScenePhase::Playing) => runner
+                .current_node_id(scene_id)
+                .unwrap_or(scene.entry_node.as_str())
+                .to_string(),
+            _ => "idle".to_string(),
+        };
+        let node_elapsed = runner.node_elapsed_sec(scene_id).unwrap_or(0.0);
+        let node_spec = if is_playing {
+            scene.nodes.iter().find(|n| n.id == node_id)
+        } else {
+            None
+        };
+        let active_windows = runner.active_windows(scene_id).to_vec();
+
+        let mut poses = Vec::with_capacity(role_order.len());
+        let mut volumes = Vec::with_capacity(role_order.len());
+        let mut tick_max_vel = 0.0f32;
+        let mut tick_max_ground = 0.0f32;
+        let mut tick_max_ik_err = 0.0f32;
+        let mut tick_peak_contact = 0.0f32;
+
+        for role_name in &role_order {
+            let Some(&actor_h) = role_handles.get(role_name) else {
+                continue;
+            };
+            let Some(actor_snap) = snap.actors.iter().find(|a| a.handle == actor_h) else {
+                continue;
+            };
+            let skel = *role_skels.get(&actor_h).unwrap_or(&actor_snap.skeleton);
+            let posture = if let Some(n) = node_spec {
+                let p_in = n.posture_in.unwrap_or(PostureState::Standing);
+                let p_out = n.posture_out.unwrap_or(p_in);
+                if node_elapsed >= n.duration_sec * 0.5 {
+                    p_out
+                } else {
+                    p_in
+                }
+            } else {
+                PostureState::Standing
+            };
+            let layers: Vec<PoseOverrideLayer> = active_layers
+                .get(&actor_h)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            let pelvis_off = active_pelvis.get(&actor_h).copied().unwrap_or([0.0; 3]);
+            let pins: Vec<(LimbSlot, [f32; 3], [f32; 3], f32)> = active_ik
+                .get(&actor_h)
+                .map(|m| m.values().copied().collect())
+                .unwrap_or_default();
+
+            let pose = evaluate_actor_rig_pose_with_layers(
+                role_name,
+                actor_h,
+                actor_snap.root,
+                skel,
+                posture,
+                &layers,
+                pelvis_off,
+                &pins,
+            );
+            let vol = ActorBodyVolume::from_rig_pose(&pose, skel);
+
+            let gp = ground_penetration_mm(&vol, 0.0);
+            if gp > max_ground_pen_mm {
+                max_ground_pen_mm = gp;
+            }
+            tick_max_ground = tick_max_ground.max(gp);
+
+            if is_playing {
+                for pin in &pose.ik_pins_applied {
+                    // Only enforce strict pin tracking error once the weight curve reaches contact
+                    // (ramp-in/ramp-out ticks intentionally blend away from the target).
+                    if pin.weight >= 0.85 {
+                        tick_max_ik_err = tick_max_ik_err.max(pin.error_mm);
+                        max_ik_err_mm = max_ik_err_mm.max(pin.error_mm);
+                    }
+                    tick_peak_contact = tick_peak_contact.max(pin.weight);
+                    if pin.weight > 0.05 && pin.pole_flip_detected {
+                        pole_flips += 1;
+                    }
+                }
+                let max_knee = *role_max_knee.get(role_name).unwrap_or(&45.0);
+                evaluate_pose_rom(
+                    tick,
+                    &pose,
+                    max_knee,
+                    &config.budgets,
+                    &mut rom_violations,
+                    &mut rom_violation_count,
+                );
+
+                // Velocity spikes, loop-seam discontinuity, and foot skate inside continuous node.
+                if let Some((prev_nid, prev_posture, prev_el, prev_pose)) = prev_poses.get(&actor_h)
+                {
+                    let wrapped = node_spec.is_some_and(|n| n.looping)
+                        && prev_nid == &node_id
+                        && node_elapsed + 1e-4 < *prev_el;
+                    if prev_nid == &node_id && *prev_posture == posture {
+                        let mut frame_rot_diff_deg = 0.0f32;
+                        let mut frame_pos_diff_mm = 0.0f32;
+                        for (i, &(_, cur_tf)) in pose.bones.iter().enumerate() {
+                            if let Some(&(_, prev_tf)) = prev_pose.bones.get(i) {
+                                let ang_deg = prev_tf
+                                    .rotation_quat()
+                                    .angle_between(cur_tf.rotation_quat())
+                                    .to_degrees();
+                                let pos_mm = (cur_tf.position_vec3() - prev_tf.position_vec3())
+                                    .length()
+                                    * 1000.0;
+                                if ang_deg.is_finite() {
+                                    frame_rot_diff_deg = frame_rot_diff_deg.max(ang_deg);
+                                }
+                                if pos_mm.is_finite() {
+                                    frame_pos_diff_mm = frame_pos_diff_mm.max(pos_mm);
+                                }
+                            }
+                        }
+                        if wrapped {
+                            max_loop_seam_deg = max_loop_seam_deg.max(frame_rot_diff_deg);
+                            max_loop_seam_mm = max_loop_seam_mm.max(frame_pos_diff_mm);
+                        } else {
+                            let vel = frame_rot_diff_deg / dt;
+                            if vel.is_finite() {
+                                tick_max_vel = tick_max_vel.max(vel);
+                                max_ang_vel_deg_s = max_ang_vel_deg_s.max(vel);
+                            }
+                        }
+
+                        if matches!(
+                            posture,
+                            PostureState::Standing | PostureState::Wall | PostureState::Seated
+                        ) {
+                            let heel_m = skel.heel_offset_mm as f32 / 1000.0;
+                            for foot_id in [SKEL_L_FOOT, SKEL_R_FOOT] {
+                                if let (Some(p_now), Some(p_prev)) = (
+                                    bone_pos(&pose.bones, foot_id),
+                                    bone_pos(&prev_pose.bones, foot_id),
+                                ) {
+                                    if p_now.z <= heel_m + 0.035 && p_prev.z <= heel_m + 0.035 {
+                                        let skate = (p_now.x - p_prev.x).hypot(p_now.y - p_prev.y)
+                                            * 1000.0
+                                            / dt;
+                                        if skate.is_finite() {
+                                            max_foot_skate_mm_s = max_foot_skate_mm_s.max(skate);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            prev_poses.insert(actor_h, (node_id.clone(), posture, node_elapsed, pose.clone()));
+            poses.push(pose);
+            volumes.push(vol);
+        }
+
+        // Pairwise body-volume penetrations and hovering pinned hands.
+        let expected_contacts = build_expected_contacts(
+            node_spec,
+            &contact_profiles,
+            pack_id,
+            &active_windows,
+            profile,
+            &role_order,
+            &active_ik,
+            &role_handles,
+            config.budgets.max_expected_contact_squish_mm,
+        );
+        let mut tick_penetrations: Vec<PenetrationSample> = Vec::new();
+        for i in 0..volumes.len() {
+            for j in (i + 1)..volumes.len() {
+                tick_penetrations.extend(check_actor_pair_penetrations(
+                    &volumes[i],
+                    &volumes[j],
+                    &expected_contacts,
+                ));
+            }
+        }
+        tick_penetrations.sort_by(|a, b| b.depth_mm.total_cmp(&a.depth_mm));
+
+        let mut tick_max_unexp_pen = 0.0f32;
+        for pen in &tick_penetrations {
+            if pen.expected {
+                if pen.allowed_squish_mm.is_finite() {
+                    max_expected_squish_mm = max_expected_squish_mm.max(pen.depth_mm);
+                    if pen.allowed_squish_mm < config.budgets.max_expected_contact_squish_mm
+                        && pen.depth_mm > pen.allowed_squish_mm
+                        && max_rule_squish_excess
+                            .as_ref()
+                            .is_none_or(|(_, prev_depth, _)| pen.depth_mm > *prev_depth)
+                    {
+                        max_rule_squish_excess = Some((
+                            format!(
+                                "{}.{} <-> {}.{}",
+                                pen.role_a, pen.part_a, pen.role_b, pen.part_b
+                            ),
+                            pen.depth_mm,
+                            pen.allowed_squish_mm,
+                        ));
+                    }
+                }
+                tick_peak_contact = tick_peak_contact.max(1.0 + pen.depth_mm * 0.01);
+            } else {
+                max_unexpected_pen_mm = max_unexpected_pen_mm.max(pen.depth_mm);
+                tick_max_unexp_pen = tick_max_unexp_pen.max(pen.depth_mm);
+            }
+        }
+
+        if is_playing {
+            if let Some(n) = node_spec {
+                for pin in &n.ik_pins {
+                    if pin.target_kind != IkTargetKind::RoleBone {
+                        continue;
+                    }
+                    let slot = ik_limb_to_slot(pin.limb);
+                    let active_w = role_handles
+                        .get(&pin.source_role)
+                        .and_then(|h| active_ik.get(h))
+                        .and_then(|m| m.get(&(slot as u32)))
+                        .map_or(0.0, |&(_, _, _, w)| w);
+                    if active_w >= 0.80 {
+                        if let (Some(sv), Some(dv)) = (
+                            volumes.iter().find(|v| v.role == pin.source_role),
+                            pin.target_role
+                                .as_deref()
+                                .and_then(|tr| volumes.iter().find(|v| v.role == tr)),
+                        ) {
+                            let gap = pin_hover_gap_mm(sv, dv, slot, pin.target_bone.as_deref());
+                            max_hover_gap_mm = max_hover_gap_mm.max(gap);
+                        }
+                    }
+                }
+            }
+            if active_windows.iter().any(|w| w.kind == ActionWindowKind::Hit) {
+                tick_peak_contact = tick_peak_contact.max(1.5);
+            }
+        }
+
+        if config.capture_keyframes {
+            let make_kf = |reason: &str| AuditKeyFrame {
+                tick,
+                time_sec: snap.sim_time_sec as f32,
+                node_id: node_id.clone(),
+                reason: reason.to_string(),
+                poses: poses.clone(),
+                volumes: volumes.clone(),
+                penetrations: tick_penetrations.clone(),
+            };
+
+            let pen_score = if tick_max_unexp_pen > 0.0 {
+                tick_max_unexp_pen
+            } else {
+                tick_penetrations.first().map_or(0.0, |p| p.depth_mm)
+            };
+            if pen_score > 0.0
+                && worst_pen_frame
+                    .as_ref()
+                    .is_none_or(|(f, _)| pen_score > f.value)
+            {
+                let part_desc = tick_penetrations
+                    .first()
+                    .map(|p| format!("{}.{} <-> {}.{}", p.role_a, p.part_a, p.role_b, p.part_b))
+                    .unwrap_or_default();
+                worst_pen_frame = Some((
+                    FlaggedTick {
+                        kind: AuditFlagKind::WorstPenetration,
+                        tick,
+                        time_sec: snap.sim_time_sec as f32,
+                        node_id: node_id.clone(),
+                        value: pen_score,
+                        detail: part_desc,
+                    },
+                    make_kf("worst_penetration"),
+                ));
+            }
+
+            if tick_max_ik_err > 0.0
+                && worst_ik_frame
+                    .as_ref()
+                    .is_none_or(|(f, _)| tick_max_ik_err > f.value)
+            {
+                worst_ik_frame = Some((
+                    FlaggedTick {
+                        kind: AuditFlagKind::WorstIkError,
+                        tick,
+                        time_sec: snap.sim_time_sec as f32,
+                        node_id: node_id.clone(),
+                        value: tick_max_ik_err,
+                        detail: format!("max IK error {tick_max_ik_err:.2} mm"),
+                    },
+                    make_kf("worst_ik_error"),
+                ));
+            }
+
+            if tick_peak_contact > 0.0
+                && peak_contact_frame
+                    .as_ref()
+                    .is_none_or(|(f, _)| tick_peak_contact > f.value)
+            {
+                peak_contact_frame = Some((
+                    FlaggedTick {
+                        kind: AuditFlagKind::PeakContactOrHit,
+                        tick,
+                        time_sec: snap.sim_time_sec as f32,
+                        node_id: node_id.clone(),
+                        value: tick_peak_contact,
+                        detail: "peak IK contact / Hit window".to_string(),
+                    },
+                    make_kf("peak_contact_or_hit"),
+                ));
+            }
+
+            if tick_max_vel > 0.0
+                && worst_vel_frame
+                    .as_ref()
+                    .is_none_or(|(f, _)| tick_max_vel > f.value)
+            {
+                worst_vel_frame = Some((
+                    FlaggedTick {
+                        kind: AuditFlagKind::WorstVelocitySpike,
+                        tick,
+                        time_sec: snap.sim_time_sec as f32,
+                        node_id: node_id.clone(),
+                        value: tick_max_vel,
+                        detail: format!("peak bone angular velocity {tick_max_vel:.1} deg/s"),
+                    },
+                    make_kf("worst_velocity_spike"),
+                ));
+            }
+
+            if tick_max_ground > 0.0
+                && worst_ground_frame
+                    .as_ref()
+                    .is_none_or(|(f, _)| tick_max_ground > f.value)
+            {
+                worst_ground_frame = Some((
+                    FlaggedTick {
+                        kind: AuditFlagKind::WorstGroundPenetration,
+                        tick,
+                        time_sec: snap.sim_time_sec as f32,
+                        node_id: node_id.clone(),
+                        value: tick_max_ground,
+                        detail: format!("ground penetration {tick_max_ground:.2} mm"),
+                    },
+                    make_kf("worst_ground_penetration"),
+                ));
+            }
+
+            let stride = config.sample_stride_ticks.max(1);
+            if tick == 1 || tick % stride == 0 {
+                sampled_frames.push(make_kf("sampled"));
+            }
+        }
+    }
+
+    let b = &config.budgets;
+    let mut issues = Vec::new();
+    if max_unexpected_pen_mm > b.max_unexpected_penetration_mm {
+        issues.push(format!(
+            "unexpected penetration {max_unexpected_pen_mm:.1} mm > {:.1} mm",
+            b.max_unexpected_penetration_mm
+        ));
+    }
+    if max_expected_squish_mm > b.max_expected_contact_squish_mm {
+        issues.push(format!(
+            "expected contact squish {max_expected_squish_mm:.1} mm > {:.1} mm",
+            b.max_expected_contact_squish_mm
+        ));
+    }
+    if let Some((pair_desc, depth_mm, limit_mm)) = max_rule_squish_excess {
+        issues.push(format!(
+            "contact rule squish {pair_desc} = {depth_mm:.1} mm > {limit_mm:.1} mm"
+        ));
+    }
+    if max_hover_gap_mm > b.max_hovering_pin_gap_mm {
+        issues.push(format!(
+            "hovering IK pin gap {max_hover_gap_mm:.1} mm > {:.1} mm",
+            b.max_hovering_pin_gap_mm
+        ));
+    }
+    if max_ground_pen_mm > b.max_foot_ground_penetration_mm {
+        issues.push(format!(
+            "ground penetration {max_ground_pen_mm:.1} mm > {:.1} mm",
+            b.max_foot_ground_penetration_mm
+        ));
+    }
+    if max_ik_err_mm > b.max_ik_error_mm {
+        issues.push(format!(
+            "IK tracking error {max_ik_err_mm:.1} mm > {:.1} mm",
+            b.max_ik_error_mm
+        ));
+    }
+    if !b.allow_pole_flips && pole_flips > 0 {
+        issues.push(format!("{pole_flips} IK pole flip(s) detected"));
+    }
+    if max_ang_vel_deg_s > b.max_angular_velocity_deg_s {
+        issues.push(format!(
+            "angular velocity spike {max_ang_vel_deg_s:.1} deg/s > {:.1} deg/s",
+            b.max_angular_velocity_deg_s
+        ));
+    }
+    if max_loop_seam_deg > b.max_loop_seam_deg || max_loop_seam_mm > b.max_loop_seam_mm {
+        issues.push(format!(
+            "loop seam discontinuity ({max_loop_seam_deg:.1} deg, {max_loop_seam_mm:.1} mm)"
+        ));
+    }
+    if max_foot_skate_mm_s > b.max_foot_skate_mm_s {
+        issues.push(format!(
+            "foot skate {max_foot_skate_mm_s:.1} mm/s > {:.1} mm/s",
+            b.max_foot_skate_mm_s
+        ));
+    }
+    if rom_violation_count > 0 {
+        issues.push(format!("{rom_violation_count} joint ROM violation(s)"));
+    }
+
+    let mut flagged_ticks = Vec::new();
+    let mut keyframes = sampled_frames;
+    let mut seen_ticks: BTreeSet<TickId> = keyframes.iter().map(|k| k.tick).collect();
+
+    for opt in [
+        worst_pen_frame,
+        worst_ik_frame,
+        peak_contact_frame,
+        worst_vel_frame,
+        worst_ground_frame,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        flagged_ticks.push(opt.0);
+        if seen_ticks.insert(opt.1.tick) {
+            keyframes.push(opt.1);
+        }
+    }
+    keyframes.sort_by_key(|k| k.tick);
+
+    AuditPairResult {
+        initiator_build: init_build.label.clone(),
+        target_build: targ_label.to_string(),
+        passed: issues.is_empty(),
+        ticks_simulated,
+        max_unexpected_penetration_mm: max_unexpected_pen_mm,
+        max_expected_contact_squish_mm: max_expected_squish_mm,
+        max_hovering_pin_gap_mm: max_hover_gap_mm,
+        max_foot_ground_penetration_mm: max_ground_pen_mm,
+        max_ik_error_mm: max_ik_err_mm,
+        pole_flips,
+        max_angular_velocity_deg_s: max_ang_vel_deg_s,
+        max_loop_seam_deg,
+        max_loop_seam_mm,
+        max_foot_skate_mm_s,
+        rom_violations,
+        rom_violation_count,
+        flagged_ticks,
+        keyframes,
+        issues,
+    }
+}
+
+/// Audit a single [`SceneSpec`] across the height/build stress matrix defined by `config.mode`.
+pub fn audit_scene(
+    packs: &[PackManifest],
+    pack_id: &str,
+    scene: &SceneSpec,
+    clips: Option<&BclipLibrary>,
+    config: &AuditConfig,
+) -> AuditSceneResult {
+    let profile = resolve_scene_profile(scene, config.profile);
+    let builds = canonical_audit_builds();
+    let pairs = if scene.roles.len() <= 1 {
+        let mut solo = Vec::new();
+        for (i, b) in builds.iter().enumerate() {
+            let _ = b;
+            solo.push(audit_single_pair(
+                packs,
+                pack_id,
+                scene,
+                profile,
+                clips,
+                &builds[i],
+                None,
+                config,
+            ));
+        }
+        solo
+    } else {
+        build_matrix_pairs(config.mode)
+            .into_iter()
+            .map(|(i, j)| {
+                audit_single_pair(
+                    packs,
+                    pack_id,
+                    scene,
+                    profile,
+                    clips,
+                    &builds[i],
+                    Some(&builds[j]),
+                    config,
+                )
+            })
+            .collect()
+    };
+
+    let total_pairs = pairs.len();
+    let passed_pairs = pairs.iter().filter(|p| p.passed).count();
+    let worst = |f: fn(&AuditPairResult) -> f32| -> f32 {
+        pairs.iter().map(f).fold(0.0f32, f32::max)
+    };
+
+    AuditSceneResult {
+        pack_id: pack_id.to_string(),
+        scene_id: scene.id.clone(),
+        profile,
+        passed: passed_pairs == total_pairs,
+        total_pairs,
+        passed_pairs,
+        worst_unexpected_penetration_mm: worst(|p| p.max_unexpected_penetration_mm),
+        worst_expected_contact_squish_mm: worst(|p| p.max_expected_contact_squish_mm),
+        worst_hovering_pin_gap_mm: worst(|p| p.max_hovering_pin_gap_mm),
+        worst_foot_ground_penetration_mm: worst(|p| p.max_foot_ground_penetration_mm),
+        worst_ik_error_mm: worst(|p| p.max_ik_error_mm),
+        worst_angular_velocity_deg_s: worst(|p| p.max_angular_velocity_deg_s),
+        worst_loop_seam_deg: worst(|p| p.max_loop_seam_deg),
+        worst_foot_skate_mm_s: worst(|p| p.max_foot_skate_mm_s),
+        total_pole_flips: pairs.iter().map(|p| p.pole_flips).sum(),
+        total_rom_violations: pairs.iter().map(|p| p.rom_violation_count).sum(),
+        pairs,
+    }
+}
+
+/// Audit all scenes across `packs`, auto-loading `.bclip` files from `config.pack_base_dirs`
+/// when `clips` is `None`.
+pub fn audit_pack_set(
+    packs: &[PackManifest],
+    clips: Option<&BclipLibrary>,
+    config: &AuditConfig,
+) -> AuditReport {
+    let owned_lib = if clips.is_none() && !config.pack_base_dirs.is_empty() {
+        let mut lib = BclipLibrary::new();
+        for pack in packs {
+            if let Some(dir) = config.pack_base_dirs.get(&pack.pack.id) {
+                let clips_dir = pack.assets.clips_dir.as_deref().unwrap_or("clips");
+                let _ = lib.load_dir_for_pack(&pack.pack.id, dir, clips_dir);
+            }
+        }
+        Some(lib)
+    } else {
+        None
+    };
+    let effective_clips = clips.or(owned_lib.as_ref());
+
+    let mut scenes = Vec::new();
+    for pack in packs {
+        for scene in &pack.scenes {
+            scenes.push(audit_scene(
+                packs,
+                &pack.pack.id,
+                scene,
+                effective_clips,
+                config,
+            ));
+        }
+    }
+
+    let total_scenes = scenes.len();
+    let total_pairs: usize = scenes.iter().map(|s| s.total_pairs).sum();
+    let passed_pairs: usize = scenes.iter().map(|s| s.passed_pairs).sum();
+    let failed_pairs = total_pairs.saturating_sub(passed_pairs);
+
+    AuditReport {
+        mode: config.mode,
+        budgets: config.budgets.clone(),
+        passed: failed_pairs == 0,
+        total_scenes,
+        total_pairs,
+        passed_pairs,
+        failed_pairs,
+        scenes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        bclip::{fnv1a_64, Bclip, BclipHeader, BclipTrack, BCLIP_VERSION},
+        manifest::parse_manifest_toml,
+    };
+    use backlot_bridge::bones::SKEL_SPINE3 as BONE_SPINE3;
+
+    #[test]
+    fn canonical_builds_and_matrix_counts_match_spec() {
+        let builds = canonical_audit_builds();
+        assert_eq!(builds.len(), 5);
+        assert_eq!(build_matrix_pairs(AuditMatrixMode::Fast).len(), 7);
+        assert_eq!(build_matrix_pairs(AuditMatrixMode::Full).len(), 25);
+    }
+
+    #[test]
+    fn audit_pack_set_runs_cleanly_on_sample_anim_pack_in_fast_mode() {
+        let sample = include_str!("../../../templates/sample-anim-pack/manifest.toml");
+        let pack = parse_manifest_toml(sample).unwrap();
+        let report = audit_pack_set(&[pack], None, &AuditConfig::default());
+
+        assert_eq!(report.mode, AuditMatrixMode::Fast);
+        assert_eq!(report.total_scenes, 2);
+        assert_eq!(report.total_pairs, 14);
+        assert_eq!(report.scenes[0].scene_id, "cqc_wall_pin");
+        assert_eq!(report.scenes[0].profile, AuditSceneProfile::Grapple);
+        assert_eq!(report.scenes[1].scene_id, "cqc_punch_combo");
+        assert_eq!(report.scenes[1].profile, AuditSceneProfile::Strike);
+
+        for scene in &report.scenes {
+            assert_eq!(scene.pairs.len(), 7);
+            assert!(scene.worst_unexpected_penetration_mm.is_finite());
+            assert!(scene.worst_expected_contact_squish_mm.is_finite());
+            assert!(scene.worst_foot_ground_penetration_mm.is_finite());
+            assert!(scene.worst_ik_error_mm.is_finite());
+            assert!(scene.worst_angular_velocity_deg_s.is_finite());
+            assert!(scene.worst_foot_skate_mm_s.is_finite());
+            for pair in &scene.pairs {
+                assert!(pair.ticks_simulated > 60);
+                assert!(!pair.flagged_ticks.is_empty(), "expected flagged ticks");
+                assert!(!pair.keyframes.is_empty(), "expected sampled/worst keyframes");
+                assert!(pair.keyframes.iter().all(|kf| kf.poses.len() == 2 && kf.volumes.len() == 2));
+            }
+        }
+    }
+
+    #[test]
+    fn audit_passes_clean_standoff_and_flags_bad_overlap_and_loop_seam() {
+        let clean_toml = r#"
+schema_version = 1
+[pack]
+id = "test.audit-clean"
+name = "Clean Standoff"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "standoff_idle"
+display_name = "Standoff Idle"
+entry_node = "idle"
+[scenes.approach]
+capture_radius_m = 0.85
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "idle"
+duration_sec = 0.6
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@clean"
+  anim_clip = "idle_a"
+  bone_mask = "full"
+"#;
+        let clean_pack = parse_manifest_toml(clean_toml).unwrap();
+        let clean_report = audit_pack_set(&[clean_pack], None, &AuditConfig::default());
+        assert!(clean_report.passed, "clean standoff should pass all pairs: {clean_report:?}");
+
+        // Deliberate loop-seam jump (90 deg between frame 0 and frame N-1) + severe chest overlap via contact_anchor.
+        let bad_toml = r#"
+schema_version = 1
+[pack]
+id = "test.audit-bad"
+name = "Bad Scene"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "bad_loop"
+display_name = "Bad Loop"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.45
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.5
+looping = true
+contact_anchor = { source_role = "initiator", target_role = "target", kind = "pelvis_to_pelvis", offset_local = [0.0, 0.30, 0.0] }
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "full"
+  bclip_path = "clips/bad.bclip"
+"#;
+        let bad_pack = parse_manifest_toml(bad_toml).unwrap();
+        let bad_clip = Arc::new(Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: BclipFlags::LOOPING,
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 500,
+                clip_id_hash: fnv1a_64(b"bad"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: BONE_SPINE3,
+                translations: None,
+                rotations: Some(vec![
+                    Quat::IDENTITY.to_array(),
+                    Quat::from_rotation_x(std::f32::consts::FRAC_PI_2).to_array(),
+                ]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        });
+        let mut lib = BclipLibrary::new();
+        lib.insert_for_pack("test.audit-bad", "clips/bad.bclip", bad_clip);
+        let bad_report = audit_pack_set(&[bad_pack], Some(&lib), &AuditConfig::default());
+        assert!(!bad_report.passed);
+        assert!(bad_report.scenes[0].worst_loop_seam_deg > 80.0);
+        assert!(bad_report.scenes[0].worst_unexpected_penetration_mm > 50.0);
+    }
+
+    #[test]
+    fn audit_scene_contact_rules_allow_deliberate_pelvis_overlap_while_flagging_forearm_clip() {
+        let base_toml = |extra_node_lines: &str, profile_toml: &str| -> String {
+            format!(
+                r#"
+schema_version = 1
+[pack]
+id = "test.contact-audit"
+name = "Contact Audit"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+{profile_toml}
+
+[[scenes]]
+id = "pelvis_embrace"
+display_name = "Pelvis Embrace"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.25
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.5
+contact_anchor = {{ source_role = "initiator", target_role = "target", kind = "pelvis_to_pelvis", offset_local = [0.0, -0.11, 0.0] }}
+{extra_node_lines}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@audit"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+"#
+            )
+        };
+
+        let mut cfg = AuditConfig {
+            mode: AuditMatrixMode::Fast,
+            initial_separation_m: 0.25,
+            ..Default::default()
+        };
+        cfg.budgets.max_expected_contact_squish_mm = 45.0;
+        let avg_pair_cfg = AuditConfig {
+            mode: AuditMatrixMode::Fast,
+            initial_separation_m: 0.25,
+            ..Default::default()
+        };
+
+        // 1. By default / Forbid, deliberate pelvis<->pelvis overlap at -0.11m fails audit.
+        let forbid_pack = parse_manifest_toml(&base_toml(
+            r#"contact_rules = [{ part_a = "pelvis", part_b = "pelvis", mode = "forbid" }]"#,
+            "",
+        ))
+        .unwrap();
+        let forbid_res = audit_scene(
+            std::slice::from_ref(&forbid_pack),
+            "test.contact-audit",
+            &forbid_pack.scenes[0],
+            None,
+            &avg_pair_cfg,
+        );
+        assert!(
+            !forbid_res.passed && forbid_res.worst_unexpected_penetration_mm > 15.0,
+            "forbidding pelvis<->pelvis on overlapping contact_anchor must fail audit: {forbid_res:?}"
+        );
+
+        // 2. With contact_profile allowing close-embrace overlap on `* <-> *`, audit passes!
+        let profile_toml = r#"
+[contact_profiles.pelvis_embrace]
+rules = [
+  { part_a = "*", part_b = "*", mode = "allow_overlap" },
+]
+"#;
+        let allow_pack =
+            parse_manifest_toml(&base_toml(r#"contact_profile = "pelvis_embrace""#, profile_toml))
+                .unwrap();
+        let allow_res = audit_scene(
+            std::slice::from_ref(&allow_pack),
+            "test.contact-audit",
+            &allow_pack.scenes[0],
+            None,
+            &cfg,
+        );
+        // Check specifically the 5'10" Average -> 5'10" Average pair (index 6 in Fast mode):
+        let avg_pair = allow_res
+            .pairs
+            .iter()
+            .find(|p| p.initiator_build.contains("Average") && p.target_build.contains("Average"))
+            .unwrap();
+        assert!(
+            avg_pair.passed,
+            "AllowOverlap profile must pass deliberate pelvis/torso overlap without triggering max_expected_contact_squish_mm: {avg_pair:?}"
+        );
+        assert!(
+            avg_pair.max_expected_contact_squish_mm <= cfg.budgets.max_expected_contact_squish_mm,
+            "AllowOverlap (!is_finite allowed_squish_mm) must not inflate max_expected_contact_squish_mm: {}",
+            avg_pair.max_expected_contact_squish_mm
+        );
+        // Verify AuditSceneResult with AllowOverlap round-trips through JSON cleanly:
+        let json = serde_json::to_string(&allow_res).unwrap();
+        let roundtrip: AuditSceneResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.passed_pairs, allow_res.passed_pairs);
+
+        // 3. Now add a forearm-clipping bclip override (right arm rotated forward + inward across partner's belly)
+        // WITH AllowOverlap on `* <-> *` EXCEPT `Forbid` on `r_forearm <-> belly`, and verify the forearm<->belly clip STILL fails!
+        let clip_pack_toml = r#"
+schema_version = 1
+[pack]
+id = "test.forearm-clip"
+name = "Forearm Clip"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[bone_masks.arm]
+mode = "override"
+bones = ["SKEL_R_UpperArm", "SKEL_R_Forearm", "SKEL_R_Hand"]
+include_children = false
+
+[contact_profiles.pelvis_only]
+rules = [
+  { part_a = "*", part_b = "*", mode = "allow_overlap" },
+]
+
+[[scenes]]
+id = "pelvis_plus_clip"
+display_name = "Pelvis Plus Clip"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.35
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.4
+contact_profile = "pelvis_only"
+contact_rules = [
+  { part_a = "r_forearm", part_b = "belly", mode = "forbid" },
+]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "arm"
+  bclip_path = "clips/arm_clip.bclip"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+"#;
+        let clip_pack = parse_manifest_toml(clip_pack_toml).unwrap();
+        let clip_rot = (Quat::from_rotation_y(-0.65) * Quat::from_rotation_x(-1.15)).to_array();
+        let arm_clip = Arc::new(Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 400,
+                clip_id_hash: fnv1a_64(b"arm_clip"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: SKEL_R_UPPER_ARM,
+                translations: None,
+                rotations: Some(vec![clip_rot, clip_rot]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        });
+        let mut lib = BclipLibrary::new();
+        lib.insert_for_pack("test.forearm-clip", "clips/arm_clip.bclip", arm_clip);
+        let clip_cfg = AuditConfig {
+            mode: AuditMatrixMode::Fast,
+            initial_separation_m: 0.30,
+            ..Default::default()
+        };
+        let clip_res = audit_scene(
+            std::slice::from_ref(&clip_pack),
+            "test.forearm-clip",
+            &clip_pack.scenes[0],
+            Some(&lib),
+            &clip_cfg,
+        );
+        assert!(
+            !clip_res.passed && clip_res.worst_unexpected_penetration_mm > 15.0,
+            "even with pelvis/torso AllowOverlap, a forearm/hand clip into partner torso must still fail audit: {clip_res:?}"
+        );
+        let has_forearm_or_hand_clip = clip_res.pairs.iter().any(|p| {
+            p.keyframes.iter().any(|kf| {
+                kf.penetrations.iter().any(|pen| {
+                    !pen.expected
+                        && (pen.part_a.contains("forearm") || pen.part_a.contains("hand"))
+                        && (pen.part_b == "belly" || pen.part_b == "chest")
+                })
+            })
+        });
+        assert!(
+            has_forearm_or_hand_clip,
+            "expected unexpected forearm/hand vs belly/chest penetration sample: {clip_res:?}"
+        );
+    }
+}

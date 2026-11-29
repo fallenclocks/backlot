@@ -6,7 +6,10 @@ use backlot_bridge::{
 };
 
 use crate::{
-    bclip::{BclipFlags, BclipLibrary},
+    bclip::{
+        compute_clip_blend_weight, filter_pose_overrides_by_mask, resolve_bone_mask, BclipFlags,
+        BclipLibrary,
+    },
     distribution::{evaluate_actor_distributions, parse_actor_flag, EffectiveEntityTags},
     manifest::{AnimLayerSlot, AnimLayerSpec, BoneMaskMode, LayerConditionNode},
     runner::SceneRunner,
@@ -227,7 +230,7 @@ impl ConditionalLayerRunner {
                             layer_id: spec.id.clone(),
                             bone_mask_hash,
                             blend_out_sec: spec.blend_out_sec,
-                            elapsed_sec: 0.0,
+                            elapsed_sec: dt * spec.rate,
                             bclip_hash,
                             has_native_clip,
                         },
@@ -240,6 +243,27 @@ impl ConditionalLayerRunner {
                     if let Some(bclip) = clip_lib.get_for_pack(Some(pack_id), bclip_path) {
                         let elapsed = self.active.get(&key).map_or(0.0, |st| st.elapsed_sec);
                         let sampled = bclip.sample(elapsed);
+                        let mask_spec = resolve_bone_mask(snapshot, Some(pack_id), &spec.bone_mask);
+                        let filtered_overrides =
+                            filter_pose_overrides_by_mask(sampled.bone_poses, mask_spec);
+                        let looping = bclip.header.flags.contains(BclipFlags::LOOPING);
+                        let clip_dur = if bclip.header.duration_ms > 0 {
+                            Some(bclip.header.duration_ms as f32 / 1000.0)
+                        } else if bclip.header.frame_count > 1 {
+                            let f = bclip.header.frame_count as f32;
+                            let span = if looping { f } else { f - 1.0 };
+                            Some(span / bclip.header.fps.max(1) as f32)
+                        } else {
+                            None
+                        };
+                        let weight = compute_clip_blend_weight(
+                            elapsed,
+                            elapsed,
+                            clip_dur,
+                            spec.blend_in_sec,
+                            spec.blend_out_sec,
+                            looping,
+                        );
                         let clip_hash = self
                             .active
                             .get(&key)
@@ -250,8 +274,8 @@ impl ConditionalLayerRunner {
                             clip_hash,
                             bone_mask: bone_mask_hash,
                             additive: additive || bclip.header.flags.contains(BclipFlags::ADDITIVE),
-                            weight: 1.0,
-                            overrides: sampled.bone_poses,
+                            weight,
+                            overrides: filtered_overrides,
                         });
                     }
                 }

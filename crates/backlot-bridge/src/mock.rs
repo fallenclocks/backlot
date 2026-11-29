@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    bones::default_biped_bones,
+    bones::{default_biped_bones, solve_fk_world_bones_with_mode},
     bridge::{AnimDictStatus, BridgeCapabilities, GameBridge},
     command_queue::{SceneCommand, StampedCommand},
     trace::{TraceFrame, TraceRecorder},
@@ -538,8 +538,14 @@ impl GameBridge for MockBridge {
                     let step = (goal.speed_mps * dt).min(dist);
                     let ux = dx / dist;
                     let uy = dy / dist;
-                    actor.snapshot.root.position[0] += ux * step;
-                    actor.snapshot.root.position[1] += uy * step;
+                    let step_x = ux * step;
+                    let step_y = uy * step;
+                    actor.snapshot.root.position[0] += step_x;
+                    actor.snapshot.root.position[1] += step_y;
+                    for (_, tf) in &mut actor.bones {
+                        tf.position[0] += step_x;
+                        tf.position[1] += step_y;
+                    }
                     actor.snapshot.velocity = [ux * goal.speed_mps, uy * goal.speed_mps, 0.0];
                 }
             } else {
@@ -795,6 +801,7 @@ impl GameBridge for MockBridge {
                 }
                 SceneCommand::ApplyBonePoseOverrides {
                     actor,
+                    additive,
                     weight,
                     overrides,
                     ..
@@ -803,11 +810,23 @@ impl GameBridge for MockBridge {
                         dropped_stale += 1;
                         continue;
                     }
-                    if *weight <= 0.0 || overrides.is_empty() {
+                    if *weight <= 0.0 || !weight.is_finite() || overrides.is_empty() {
                         self.last_pose_overrides.remove(actor);
+                        if let Some(a) = self.actors.get_mut(&actor.raw) {
+                            a.bones = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
+                        }
                     } else {
                         self.pose_override_apply_count += 1;
                         self.last_pose_overrides.insert(*actor, overrides.clone());
+                        if let Some(a) = self.actors.get_mut(&actor.raw) {
+                            a.bones = solve_fk_world_bones_with_mode(
+                                a.snapshot.root,
+                                a.snapshot.skeleton,
+                                overrides,
+                                *additive,
+                                *weight,
+                            );
+                        }
                     }
                 }
                 SceneCommand::AttachProp {

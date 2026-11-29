@@ -1,12 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{BitOr, BitOrAssign};
 use std::path::Path;
 use std::sync::Arc;
 
-use backlot_bridge::BonePoseOverride;
+use backlot_bridge::{
+    bone_name_to_id, canonical_bone_children, is_canonical_biped_bone, BonePoseOverride,
+};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::{manifest::BoneMaskSpec, snapshot::ManifestSnapshot};
 
 pub const BCLIP_MAGIC: [u8; 4] = *b"BCLP";
 pub const BCLIP_VERSION: u16 = 1;
@@ -525,16 +529,20 @@ impl Bclip {
     pub fn sample(&self, time_sec: f32) -> SampledClipPose {
         let frames = self.header.frame_count as usize;
         let fps = self.header.fps.max(1) as f32;
+        let looping = self.header.flags.contains(BclipFlags::LOOPING);
         let dur_sec = if self.header.duration_ms > 0 {
             self.header.duration_ms as f32 / 1000.0
         } else if frames > 1 {
-            (frames - 1) as f32 / fps
+            if looping {
+                frames as f32 / fps
+            } else {
+                (frames - 1) as f32 / fps
+            }
         } else {
             0.0
         };
 
         let safe_time = if time_sec.is_finite() { time_sec } else { 0.0 };
-        let looping = self.header.flags.contains(BclipFlags::LOOPING);
 
         let wrapped_time = if dur_sec > 0.0 {
             if looping {
@@ -554,16 +562,18 @@ impl Bclip {
 
         let (f0, f1, alpha) = if frames <= 1 {
             (0usize, 0usize, 0.0f32)
+        } else if looping {
+            // Allow `frame_pos` to advance across `[frames - 1, frames)` so the wrap interval
+            // smoothly slerps from frame `N - 1` back to frame `0` instead of clamping flat.
+            let frame_pos = (wrapped_time * fps).clamp(0.0, frames as f32);
+            let idx0 = (frame_pos.floor() as usize).min(frames - 1);
+            let idx1 = if idx0 + 1 < frames { idx0 + 1 } else { 0 };
+            let a = (frame_pos - idx0 as f32).clamp(0.0, 1.0);
+            (idx0, idx1, a)
         } else {
             let frame_pos = (wrapped_time * fps).clamp(0.0, (frames - 1) as f32);
             let idx0 = (frame_pos.floor() as usize).min(frames - 1);
-            let idx1 = if idx0 + 1 < frames {
-                idx0 + 1
-            } else if looping {
-                0
-            } else {
-                idx0
-            };
+            let idx1 = (idx0 + 1).min(frames - 1);
             let a = (frame_pos - idx0 as f32).clamp(0.0, 1.0);
             (idx0, idx1, a)
         };
@@ -738,6 +748,125 @@ impl BclipLibrary {
 
 fn normalize_clip_key(key: &str) -> String {
     key.trim().replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+/// Resolve a `BoneMaskSpec` from `snapshot`, preferring `<pack_id>:<mask_name>` when `mask_name`
+/// is unqualified.
+pub fn resolve_bone_mask<'a>(
+    snapshot: &'a ManifestSnapshot,
+    pack_id: Option<&str>,
+    mask_name: &str,
+) -> Option<&'a BoneMaskSpec> {
+    if !mask_name.contains(':') {
+        if let Some(pid) = pack_id {
+            let scoped = format!("{pid}:{mask_name}");
+            if let Some(spec) = snapshot.bone_masks.get(&scoped) {
+                return Some(spec);
+            }
+        }
+    }
+    snapshot.bone_masks.get(mask_name)
+}
+
+/// Filter `poses` according to `BoneMaskSpec` (`bones`, `include_children` via canonical biped
+/// hierarchy, and stripping secondary/non-canonical physics bones when `preserve_cloth_hair = true`).
+pub fn filter_pose_overrides_by_mask(
+    poses: Vec<BonePoseOverride>,
+    mask: Option<&BoneMaskSpec>,
+) -> Vec<BonePoseOverride> {
+    let Some(spec) = mask else {
+        return poses;
+    };
+
+    let mut allowed_canonical = BTreeSet::new();
+    let mut explicit_non_canonical = BTreeSet::new();
+    let mut queue = VecDeque::new();
+
+    for name in &spec.bones {
+        if let Some(id) = bone_name_to_id(name) {
+            if allowed_canonical.insert(id) {
+                queue.push_back(id);
+            }
+        } else if let Ok(raw_id) = name.trim().parse::<u16>() {
+            if !is_canonical_biped_bone(raw_id) {
+                explicit_non_canonical.insert(raw_id);
+            } else if allowed_canonical.insert(raw_id) {
+                queue.push_back(raw_id);
+            }
+        }
+    }
+
+    if spec.include_children {
+        while let Some(id) = queue.pop_front() {
+            for &child in canonical_bone_children(id) {
+                if allowed_canonical.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+
+    let allow_secondary_children = !spec.preserve_cloth_hair
+        && spec.include_children
+        && !spec.bones.is_empty();
+
+    poses
+        .into_iter()
+        .filter(|pose| {
+            if !is_canonical_biped_bone(pose.bone_id) {
+                if spec.preserve_cloth_hair {
+                    return false;
+                }
+                return explicit_non_canonical.contains(&pose.bone_id) || allow_secondary_children;
+            }
+            allowed_canonical.contains(&pose.bone_id)
+        })
+        .collect()
+}
+
+/// Compute smooth `blend_in_sec` / `blend_out_sec` weight ramp in `[0.0, 1.0]`.
+pub fn compute_clip_blend_weight(
+    elapsed_in_node: f32,
+    elapsed_in_cycle: f32,
+    duration_sec: Option<f32>,
+    blend_in_sec: f32,
+    blend_out_sec: f32,
+    looping: bool,
+) -> f32 {
+    let smoothstep = |x: f32| -> f32 {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut in_dur = if blend_in_sec.is_finite() {
+        blend_in_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let mut out_dur = if !looping && blend_out_sec.is_finite() {
+        blend_out_sec.max(0.0)
+    } else {
+        0.0
+    };
+    if let Some(dur) = duration_sec {
+        if dur.is_finite() && dur > 0.0 && in_dur + out_dur > dur {
+            let scale = dur / (in_dur + out_dur);
+            in_dur *= scale;
+            out_dur *= scale;
+        }
+    }
+
+    let w_in = if in_dur > 1e-4 {
+        smoothstep(elapsed_in_node.max(0.0) / in_dur)
+    } else {
+        1.0
+    };
+    let w_out = match duration_sec {
+        Some(dur) if dur.is_finite() && dur > 0.0 && out_dur > 1e-4 && !looping => {
+            smoothstep((dur - elapsed_in_cycle).max(0.0) / out_dur)
+        }
+        _ => 1.0,
+    };
+    (w_in * w_out).clamp(0.0, 1.0)
 }
 
 fn quantize_half_mm(meters: f32) -> i16 {
@@ -937,6 +1066,43 @@ mod tests {
         assert!((wrapped.time_sec - 0.25).abs() < 1e-5);
         let wrapped_tx = wrapped.bone_poses[0].local_translation.unwrap()[0];
         assert!((wrapped_tx - 0.25).abs() < 1e-3);
+
+        // Looping wrap-around interpolation across frame (N-1) -> frame 0 when duration spans N / fps.
+        let q_end = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let full_cycle = Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: BclipFlags::LOOPING,
+                fps: 2,
+                bone_count: 1,
+                frame_count: 3,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 1500, // 3 frames / 2 fps = 1.5s
+                clip_id_hash: fnv1a_64(b"slerp_loop_wrap_segment"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 57005,
+                translations: Some(vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+                rotations: Some(vec![q0.to_array(), q1.to_array(), q_end.to_array()]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        // At 1.25s (frame_pos = 2.5): halfway from frame 2 (1.0, 90deg) back to frame 0 (0.0, 0deg).
+        let wrap_mid = full_cycle.sample(1.25);
+        let wrap_tx = wrap_mid.bone_poses[0].local_translation.unwrap()[0];
+        assert!(
+            (wrap_tx - 0.5).abs() < 1e-3,
+            "expected wrap midpoint tx ~0.5, got {wrap_tx}"
+        );
+        let wrap_rot = Quat::from_array(wrap_mid.bone_poses[0].local_rotation.unwrap());
+        let expected_quarter_pi = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        assert!(
+            wrap_rot.angle_between(expected_quarter_pi) < 1e-3,
+            "expected wrap midpoint slerp (~45 deg), diff = {}",
+            wrap_rot.angle_between(expected_quarter_pi)
+        );
     }
 
     #[test]

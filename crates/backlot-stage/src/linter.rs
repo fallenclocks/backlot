@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{IkTargetKind, PackManifest};
+use crate::{
+    body_proxy::is_valid_contact_part,
+    manifest::{ContactRuleSpec, IkTargetKind, PackManifest},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,15 +36,62 @@ fn is_valid_pack_id(id: &str) -> bool {
     })
 }
 
+fn lint_contact_rule(rule: &ContactRuleSpec, field_prefix: &str, issues: &mut Vec<LintIssue>) {
+    if !is_valid_contact_part(&rule.part_a) {
+        issues.push(LintIssue {
+            code: "E0228",
+            severity: LintSeverity::Error,
+            field: format!("{field_prefix}.part_a"),
+            message: format!("invalid contact rule part_a `{}`", rule.part_a),
+            hint: Some(
+                "Use a canonical body-proxy part (`pelvis`, `belly`, `chest`, `head`, `l_upper_arm`, `l_forearm`, `l_hand`, `r_upper_arm`, `r_forearm`, `r_hand`, `l_thigh`, `l_calf`, `l_foot`, `r_thigh`, `r_calf`, `r_foot`) or `*`."
+                    .into(),
+            ),
+        });
+    }
+    if !is_valid_contact_part(&rule.part_b) {
+        issues.push(LintIssue {
+            code: "E0228",
+            severity: LintSeverity::Error,
+            field: format!("{field_prefix}.part_b"),
+            message: format!("invalid contact rule part_b `{}`", rule.part_b),
+            hint: Some(
+                "Use a canonical body-proxy part (`pelvis`, `belly`, `chest`, `head`, `l_upper_arm`, `l_forearm`, `l_hand`, `r_upper_arm`, `r_forearm`, `r_hand`, `l_thigh`, `l_calf`, `l_foot`, `r_thigh`, `r_calf`, `r_foot`) or `*`."
+                    .into(),
+            ),
+        });
+    }
+    if let Some(d) = rule.max_depth_mm {
+        if !d.is_finite() || d < 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{field_prefix}.max_depth_mm"),
+                message: format!("contact rule max_depth_mm {d} must be finite and >= 0"),
+                hint: None,
+            });
+        }
+    }
+}
+
 /// Lint a single pack manifest for structural, SemVer, graph, IK, and Blender invariants.
 pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
-    lint_manifest_with_bone_masks(manifest, &BTreeSet::new())
+    lint_manifest_with_externals(manifest, &BTreeSet::new(), &BTreeSet::new())
 }
 
 /// Lint a pack manifest while also permitting `bone_masks` declared by already-loaded dependency packs.
 pub fn lint_manifest_with_bone_masks(
     manifest: &PackManifest,
     external_masks: &BTreeSet<String>,
+) -> Vec<LintIssue> {
+    lint_manifest_with_externals(manifest, external_masks, &BTreeSet::new())
+}
+
+/// Lint a pack manifest while permitting `bone_masks` and `contact_profiles` from dependency packs.
+pub fn lint_manifest_with_externals(
+    manifest: &PackManifest,
+    external_masks: &BTreeSet<String>,
+    external_contact_profiles: &BTreeSet<String>,
 ) -> Vec<LintIssue> {
     let mut issues = Vec::new();
 
@@ -130,6 +180,16 @@ pub fn lint_manifest_with_bone_masks(
                     manifest.pack.id
                 )),
             });
+        }
+    }
+
+    for (profile_name, profile) in &manifest.contact_profiles {
+        for (r_idx, rule) in profile.rules.iter().enumerate() {
+            lint_contact_rule(
+                rule,
+                &format!("contact_profiles.{profile_name}.rules[{r_idx}]"),
+                &mut issues,
+            );
         }
     }
 
@@ -353,6 +413,69 @@ pub fn lint_manifest_with_bone_masks(
                         field: format!("scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}]"),
                         message: "clip must define either `bclip_path` or both non-empty `anim_dict` and `anim_clip`".into(),
                         hint: Some("Set `bclip_path = \"clips/...bclip\"` or provide `anim_dict` and `anim_clip`.".into()),
+                    });
+                }
+            }
+
+            if let Some(profile_name) = &node.contact_profile {
+                let local_bare = profile_name
+                    .strip_prefix(&format!("{}:", manifest.pack.id))
+                    .unwrap_or(profile_name);
+                if !manifest.contact_profiles.contains_key(profile_name)
+                    && !manifest.contact_profiles.contains_key(local_bare)
+                    && !external_contact_profiles.contains(profile_name)
+                {
+                    issues.push(LintIssue {
+                        code: "E0228",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].contact_profile"),
+                        message: format!("node references unknown contact_profile `{profile_name}`"),
+                        hint: Some("Define `[contact_profiles.<name>]` in manifest.toml.".into()),
+                    });
+                }
+            }
+
+            for (r_idx, rule) in node.contact_rules.iter().enumerate() {
+                lint_contact_rule(
+                    rule,
+                    &format!("scenes[{s_idx}].nodes[{n_idx}].contact_rules[{r_idx}]"),
+                    &mut issues,
+                );
+            }
+
+            if let Some(ca) = &node.contact_anchor {
+                if !roles.contains(ca.source_role.as_str()) {
+                    issues.push(LintIssue {
+                        code: "E0205",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor.source_role"),
+                        message: format!(
+                            "contact_anchor references unknown source_role `{}`",
+                            ca.source_role
+                        ),
+                        hint: None,
+                    });
+                }
+                if !roles.contains(ca.target_role.as_str()) {
+                    issues.push(LintIssue {
+                        code: "E0205",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor.target_role"),
+                        message: format!(
+                            "contact_anchor references unknown target_role `{}`",
+                            ca.target_role
+                        ),
+                        hint: None,
+                    });
+                }
+                if !ca.offset_local.iter().all(|v| v.is_finite()) {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor.offset_local"),
+                        message: "contact_anchor offset_local must contain only finite values"
+                            .into(),
+                        hint: None,
                     });
                 }
             }
@@ -936,17 +1059,26 @@ fn lint_layer_condition(
     }
 }
 
-/// Cross-pack SemVer dependency, conflict, duplicate-ID, cycle, and shared bone-mask validator.
+/// Cross-pack SemVer dependency, conflict, duplicate-ID, cycle, and shared bone-mask/contact-profile validator.
 pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
     let mut issues = Vec::new();
     match crate::pack_loader::resolve_pack_load_order(packs.to_vec()) {
         Ok(ordered) => {
             let mut accumulated_masks: BTreeSet<String> = BTreeSet::new();
+            let mut accumulated_profiles: BTreeSet<String> = BTreeSet::new();
             for pack in &ordered {
-                issues.extend(lint_manifest_with_bone_masks(pack, &accumulated_masks));
+                issues.extend(lint_manifest_with_externals(
+                    pack,
+                    &accumulated_masks,
+                    &accumulated_profiles,
+                ));
                 for mask_name in pack.bone_masks.keys() {
                     accumulated_masks.insert(format!("{}:{mask_name}", pack.pack.id));
                     accumulated_masks.insert(mask_name.clone());
+                }
+                for profile_name in pack.contact_profiles.keys() {
+                    accumulated_profiles.insert(format!("{}:{profile_name}", pack.pack.id));
+                    accumulated_profiles.insert(profile_name.clone());
                 }
             }
         }
@@ -964,7 +1096,19 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
                         })
                     })
                     .collect();
-                issues.extend(lint_manifest_with_bone_masks(p, &other_masks));
+                let other_profiles: BTreeSet<String> = packs
+                    .iter()
+                    .filter(|other| other.pack.id != p.pack.id)
+                    .flat_map(|other| {
+                        other.contact_profiles.keys().flat_map(|profile_name| {
+                            [
+                                format!("{}:{profile_name}", other.pack.id),
+                                profile_name.clone(),
+                            ]
+                        })
+                    })
+                    .collect();
+                issues.extend(lint_manifest_with_externals(p, &other_masks, &other_profiles));
             }
             for li in load_issues {
                 issues.push(LintIssue {
@@ -1056,6 +1200,139 @@ duration_sec = 0.5
             w0206.hint.as_deref().unwrap_or("").contains("acme.addon:upper"),
             "expected namespaced hint, got {:?}",
             w0206.hint
+        );
+    }
+
+    #[test]
+    fn linter_validates_contact_profiles_and_node_contact_rules() {
+        let base = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.base"
+name = "Base"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[contact_profiles.intimate_hug]
+rules = [
+  { part_a = "pelvis", part_b = "pelvis", mode = "allow_overlap" },
+  { part_a = "r_hand", part_b = "*", mode = "surface_contact", max_depth_mm = 18.0 },
+]
+[[scenes]]
+id = "s1"
+display_name = "S1"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+contact_profile = "intimate_hug"
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c1"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let addon = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.addon"
+name = "Addon"
+version = "1.0.0"
+[dependencies]
+"acme.base" = "^1.0.0"
+[bone_masks.full_addon]
+mode = "additive"
+bones = ["SKEL_Spine3"]
+[[scenes]]
+id = "s2"
+display_name = "S2"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+contact_profile = "acme.base:intimate_hug"
+contact_rules = [{ part_a = "r_forearm", part_b = "belly", mode = "forbid" }]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c2"
+  bone_mask = "full_addon"
+"#,
+        )
+        .unwrap();
+
+        let issues = lint_pack_set(&[base, addon]);
+        assert!(
+            issues.is_empty(),
+            "valid namespaced contact_profile and node contact_rules should lint cleanly: {issues:?}"
+        );
+
+        let bad_part = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.badpart"
+name = "Bad Part"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[contact_profiles.bad_prof]
+rules = [{ part_a = "bogus_part", part_b = "chest", mode = "forbid" }]
+[[scenes]]
+id = "s1"
+display_name = "S1"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+contact_profile = "missing_prof"
+contact_rules = [{ part_a = "r_hand", part_b = "unknown_part", mode = "surface_contact", max_depth_mm = -5.0 }]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c1"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let bad_issues = lint_manifest(&bad_part);
+        assert!(
+            bad_issues
+                .iter()
+                .any(|i| i.severity == LintSeverity::Error && i.field.contains("contact_profiles.bad_prof")),
+            "expected error on invalid profile part name: {bad_issues:?}"
+        );
+        assert!(
+            bad_issues
+                .iter()
+                .any(|i| i.severity == LintSeverity::Error && i.field.ends_with(".contact_profile")),
+            "expected error on missing contact_profile: {bad_issues:?}"
+        );
+        assert!(
+            bad_issues
+                .iter()
+                .any(|i| i.severity == LintSeverity::Error && i.field.ends_with(".part_b")),
+            "expected error on invalid node contact_rule part_b: {bad_issues:?}"
+        );
+        assert!(
+            bad_issues
+                .iter()
+                .any(|i| i.severity == LintSeverity::Error && i.field.ends_with(".max_depth_mm")),
+            "expected error on negative max_depth_mm: {bad_issues:?}"
         );
     }
 }

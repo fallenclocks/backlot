@@ -2,7 +2,9 @@
 //! `AnimStreamLedger`, semantic linter, and 6-step analytic Two-Bone IK solver.
 
 pub mod anim_layer;
+pub mod audit;
 pub mod bclip;
+pub mod body_proxy;
 pub mod consequence;
 pub mod distribution;
 pub mod ik;
@@ -11,6 +13,7 @@ pub mod linter;
 pub mod manifest;
 pub mod nudge;
 pub mod pack_loader;
+pub mod pose_eval;
 pub mod runner;
 pub mod snapshot;
 pub mod user_overrides;
@@ -21,10 +24,23 @@ use serde::{Deserialize, Serialize};
 pub use anim_layer::{
     ActorLayerEvalTrace, ConditionTraceNode, ConditionalLayerRunner, LayerCandidateTrace,
 };
+pub use audit::{
+    audit_pack_set, audit_scene, build_matrix_pairs, canonical_audit_builds,
+    resolve_scene_profile, AuditBudgets, AuditConfig, AuditFlagKind, AuditKeyFrame,
+    AuditMatrixMode, AuditPairResult, AuditReport, AuditSceneProfile, AuditSceneResult,
+    BuildPreset, FlaggedTick, RomViolation,
+};
 pub use bclip::{
     Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary, BclipMarker, BclipMarkerKind,
     BclipTrack, RootMotionSample, SampledClipPose, MAX_BCLIP_BONES, MAX_BCLIP_BYTES,
     MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
+};
+pub use body_proxy::{
+    apply_contact_rules_to_expected, build_actor_torso_ellipsoids, capsule_vs_capsule,
+    capsule_vs_ellipsoid, check_actor_pair_penetrations, ellipsoid_vs_ellipsoid,
+    ground_penetration_mm, push_limb_pole_out_of_torso, resolve_node_contact_rules,
+    ActorBodyVolume, ExpectedContact, OrientedCapsule, OrientedEllipsoid, PenetrationSample,
+    VolumePairContact,
 };
 pub use consequence::{
     ConsequenceProposal, ConsequenceRegistry, ResolvedConsequence, MAX_PENDING_CONSEQUENCES,
@@ -34,17 +50,20 @@ pub use distribution::{
 };
 pub use lease::{EmergencyReleaseMask, EntityLease, EntityLeaseRegistry, LeaseScope};
 pub use ik::{
-    solve_bone_space_ik, solve_pair_alignment_probe, solve_two_bone_ik, AlignmentProbeReport,
-    BoneSpaceIkInput, BoneSpaceIkSolution, TwoBoneIkResult,
+    compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
+    compute_pole_pushout_offset_m, compute_region_surface_clearance_m,
+    compute_region_surface_clearance_with_context_m, solve_bone_space_ik,
+    solve_bone_space_ik_with_pole, solve_pair_alignment_probe, solve_two_bone_ik,
+    AlignmentProbeReport, BoneSpaceIkInput, BoneSpaceIkSolution, TwoBoneIkResult,
 };
 pub use linter::{
     lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
 };
 pub use manifest::{
     parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
+    ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec, ContactRuleMode, ContactRuleSpec,
     DistributionRuleSpec, DistributionTargetKind, LayerConditionNode, ManifestParseError,
-    PackAssetsSpec, PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec,
-    TriggerMode,
+    PackAssetsSpec, PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec, TriggerMode,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{
@@ -52,10 +71,14 @@ pub use pack_loader::{
     LoadedPackSet, PackDirWatcher, PackLoadIssue, QuarantinedPack, QuarantinedPackSet,
     MAX_MANIFEST_BYTES,
 };
+pub use pose_eval::{
+    evaluate_actor_rig_pose, evaluate_actor_rig_pose_with_layers, posture_base_pose_overrides,
+    ActorRigPose, EvaluatedIkPin, PoseOverrideLayer,
+};
 pub use runner::{
-    compute_capture_radius_m, eval_conditions, find_posture_transition_path,
-    resolve_active_override, resolve_camera_preset, sample_weight_curve, ActiveScene,
-    ActiveSceneInfo, ActiveWindow, ScenePhase, SceneRunner,
+    compute_capture_radius_m, compute_pair_capture_radius_m, eval_conditions,
+    find_posture_transition_path, resolve_active_override, resolve_camera_preset,
+    sample_weight_curve, ActiveScene, ActiveSceneInfo, ActiveWindow, ScenePhase, SceneRunner,
 };
 pub use snapshot::{
     AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, SceneCatalogEntry,
@@ -627,11 +650,39 @@ duration_sec = 1.0
             SceneCommand::SetEuphoriaStiffness { actor, stiffness, .. }
                 if *actor == targ && (*stiffness - 0.45).abs() < 1e-5
         )));
-        let expected_y = 0.50 - 0.02;
+        // Verify bone-center [0, 0, 0] pin pushes outward onto target's front chest surface
+        // along the right-shoulder -> Spine3 approach vector, and applies the (+0.05, -0.02) nudge.
+        let r_shoulder = snap
+            .bones_for(snap.actors.iter().find(|a| a.handle == init).unwrap())
+            .iter()
+            .find_map(|&(id, tf)| (id == backlot_bridge::bones::SKEL_R_UPPER_ARM).then_some(tf.position_vec3()))
+            .unwrap();
+        let spine3 = snap
+            .bones_for(snap.actors.iter().find(|a| a.handle == targ).unwrap())
+            .iter()
+            .find_map(|&(id, tf)| (id == backlot_bridge::bones::SKEL_SPINE3).then_some(tf.position_vec3()))
+            .unwrap();
+        let approach = glam::Vec3::new(r_shoulder.x - spine3.x, r_shoulder.y - spine3.y, 0.0);
+        let auto_cleared = compute_region_surface_clearance_with_context_m(
+            avg,
+            Some("SKEL_Spine3"),
+            glam::Vec3::ZERO,
+            Some(avg),
+            Some(backlot_bridge::LimbSlot::RightHand),
+            Some(approach),
+        );
+        assert!(
+            auto_cleared.y < -0.18,
+            "zero-offset bone-center pin on Average should push out to front chest surface, got {auto_cleared:?}"
+        );
+        let expected_x = spine3.x + auto_cleared.x + 0.05;
+        let expected_y = spine3.y + auto_cleared.y - 0.02;
         assert!(all_cmds.iter().any(|c| matches!(
             c,
             SceneCommand::SetTwoBoneIkPin { target_world, weight, .. }
-                if *weight > 0.4 && (target_world[0] - 0.05).abs() < 1e-4 && (target_world[1] - expected_y).abs() < 1e-4
+                if *weight > 0.4
+                    && (target_world[0] - expected_x).abs() < 1e-4
+                    && (target_world[1] - expected_y).abs() < 1e-4
         )));
     }
 
@@ -1837,6 +1888,15 @@ duration_sec = 0.5
             lower_leg_mm: u16::MAX,
             heel_offset_mm: u16::MAX,
             torso_depth_mm: u16::MAX,
+            chest_depth_mm: u16::MAX,
+            chest_width_mm: u16::MAX,
+            belly_depth_mm: u16::MAX,
+            waist_width_mm: u16::MAX,
+            pelvis_depth_mm: u16::MAX,
+            hip_width_mm: u16::MAX,
+            limb_radius_mm: u16::MAX,
+            arm_radius_mm: u16::MAX,
+            thigh_radius_mm: u16::MAX,
             hash: 0xDEAD,
         };
         let report = solve_pair_alignment_probe(
@@ -1958,7 +2018,8 @@ duration_sec = 1.0
         let mut tick_cmds = Vec::new();
         runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
 
-        // +90 deg around Z maps local (0, +y, z) -> (-y, 0, z) and local (0, -0.15, z) -> (+0.15, 0, z).
+        // Canonical z_up_rh (-Y forward): hand elbow pole is local (0, +0.15, z), knee pole is local (0, -0.40, z).
+        // +90 deg around Z maps local (0, +y, z) -> (-y, 0, z) and local (0, -y, z) -> (+y, 0, z).
         let hand_pin = tick_cmds.iter().find_map(|c| match c {
             SceneCommand::SetTwoBoneIkPin {
                 limb: backlot_bridge::LimbSlot::RightHand,
@@ -1974,7 +2035,7 @@ duration_sec = 1.0
             "role_bone offset_local must rotate by target orientation, got {hand_target:?}"
         );
         assert!(
-            (hand_pole[0] - 0.15).abs() < 1e-4 && hand_pole[1].abs() < 1e-4,
+            (hand_pole[0] - (-0.15)).abs() < 1e-4 && hand_pole[1].abs() < 1e-4,
             "hand pole must rotate with source actor orientation, got {hand_pole:?}"
         );
 
@@ -1995,7 +2056,7 @@ duration_sec = 1.0
             "world_ground target must rotate offset and preserve src_pos.z, got {foot_target:?}"
         );
         assert!(
-            (foot_pole[0] - (-0.40)).abs() < 1e-4 && foot_pole[1].abs() < 1e-4,
+            (foot_pole[0] - 0.40).abs() < 1e-4 && foot_pole[1].abs() < 1e-4,
             "foot pole must rotate with source actor orientation, got {foot_pole:?}"
         );
     }
@@ -2157,6 +2218,7 @@ version = "0.1.0"
 [bone_masks.full]
 mode = "override"
 bones = ["SKEL_Pelvis"]
+include_children = true
 
 [[scenes]]
 id = "reach"
@@ -2239,6 +2301,7 @@ version = "0.1.0"
 [bone_masks.full]
 mode = "override"
 bones = ["SKEL_Pelvis"]
+include_children = true
 
 [[scenes]]
 id = "coffee"
@@ -2351,6 +2414,7 @@ version = "0.1.0"
 [bone_masks.full]
 mode = "override"
 bones = ["SKEL_Pelvis"]
+include_children = true
 
 [[scenes]]
 id = "greet"
@@ -2724,10 +2788,18 @@ duration_sec = 2.0
         assert!(tags.has_tag("bolo:recognized"));
         assert!(tags.tags.iter().any(|t| t.tag == "role:hatted_suspect" && t.pack_id == "community.living-idles" && t.rule_id == "tag_rain_wearer"));
 
-        // Higher-priority nervous_bolo_idle (90) wins over shiver_in_rain (50), and emits bclip overrides.
+        // Higher-priority nervous_bolo_idle (90) wins over shiver_in_rain (50), and ramps blend_in cleanly.
         let tr = layer_runner.trace_for_actor(player).unwrap();
         assert!(!tr.yielded_to_scene);
         assert_eq!(tr.active_layers.get(&AnimLayerSlot::IdleUpper).map(|(_, l)| l.as_str()), Some("nervous_bolo_idle"));
+        assert!(cmds.iter().any(|c| matches!(c, SceneCommand::ApplyBonePoseOverrides { actor, weight, .. } if *actor == player && *weight > 0.0 && *weight < 1.0)));
+
+        // Advance past default blend_in_sec (0.2s) -> weight reaches > 0.5 (1.0).
+        for tick in 2..=15u64 {
+            cmds.clear();
+            bridge.capture_snapshot(tick, &mut snap);
+            layer_runner.tick(&snap, &manager.current(), &DummyCtx, &runner, Some(&clip_lib), &mut cmds);
+        }
         assert!(cmds.iter().any(|c| matches!(c, SceneCommand::ApplyBonePoseOverrides { actor, weight, .. } if *actor == player && *weight > 0.5)));
 
         // Remove hat + glasses -> BOLO drops < 0.65, nervous_bolo_idle fails, shiver_in_rain takes over!
@@ -2871,5 +2943,956 @@ duration_sec = 2.0
         assert_eq!(win.winner.consequence_hash, hash_canonical_str("high_prio"));
         assert_eq!(win.candidate_count, 2);
         assert_eq!(cres.pending_count(), 0);
+    }
+
+    #[test]
+    fn regional_body_volume_clearance_and_pole_pushout_adapt_skinny_to_heavy() {
+        let avg = SkeletonMetrics::preset_average();
+        let skinny = SkeletonMetrics::preset_skinny();
+        let heavy = SkeletonMetrics::preset_heavy();
+
+        let base_off = glam::Vec3::new(0.0, -0.10, 0.0);
+        let avg_off = compute_region_surface_clearance_m(avg, Some("SKEL_Spine1"), base_off);
+        let heavy_off = compute_region_surface_clearance_m(heavy, Some("SKEL_Spine1"), base_off);
+        let skinny_off = compute_region_surface_clearance_m(skinny, Some("SKEL_Spine1"), base_off);
+        assert!((avg_off.y - base_off.y).abs() < 1e-5);
+        assert!(
+            heavy_off.y < base_off.y - 0.04,
+            "heavy belly should push front (-Y) contact outward, got {heavy_off:?}"
+        );
+        assert!(
+            skinny_off.y > base_off.y + 0.01,
+            "skinny belly should pull front (-Y) contact inward, got {skinny_off:?}"
+        );
+
+        let left_push = compute_pole_pushout_offset_m(
+            backlot_bridge::LimbSlot::LeftHand,
+            heavy,
+            Some("SKEL_Spine2"),
+        );
+        let right_push = compute_pole_pushout_offset_m(
+            backlot_bridge::LimbSlot::RightHand,
+            heavy,
+            Some("SKEL_Spine2"),
+        );
+        // Canonical -Y forward: Left = +X, Right = -X.
+        assert!(left_push.x > 0.02 && right_push.x < -0.02);
+        assert_eq!(
+            compute_pole_pushout_offset_m(
+                backlot_bridge::LimbSlot::RightHand,
+                skinny,
+                Some("SKEL_Spine2")
+            )
+            .x,
+            0.0
+        );
+
+        let probe = solve_pair_alignment_probe(skinny, heavy, 0.55, 0.0, true, 48.0, [0.0; 3]);
+        assert!(
+            probe.torso_clearance_mm > 30.0,
+            "skinny-to-heavy should add positive torso clearance, got {}",
+            probe.torso_clearance_mm
+        );
+        assert!(probe.effective_separation_m > 0.55);
+        assert!(probe.foot_penetration_mm < 1.0);
+        assert!(!probe.pole_flip_detected);
+    }
+
+    #[test]
+    fn asymmetric_clearance_no_zero_crossing_and_directional_approach() {
+        let avg = SkeletonMetrics::preset_average();
+        let skinny = SkeletonMetrics::preset_skinny();
+        let heavy = SkeletonMetrics::preset_heavy();
+        let muscular = SkeletonMetrics::preset_muscular();
+
+        // 1. Asymmetric anterior (-Y) vs posterior (+Y) clearance on Heavy belly.
+        let front_heavy = compute_region_surface_clearance_m(
+            heavy,
+            Some("SKEL_Spine1"),
+            glam::Vec3::new(0.0, -0.10, 0.0),
+        );
+        let rear_heavy = compute_region_surface_clearance_m(
+            heavy,
+            Some("SKEL_Spine1"),
+            glam::Vec3::new(0.0, 0.10, 0.0),
+        );
+        let front_push = (-front_heavy.y) - 0.10;
+        let rear_push = rear_heavy.y - 0.10;
+        assert!(
+            front_push > rear_push * 2.5,
+            "Heavy belly anterior push ({front_push}) must exceed posterior push ({rear_push})"
+        );
+
+        // 2. Zero-crossing prevention on Skinny builds: never flip sign across 0, clamp >= 0.005 m.
+        let small_front = compute_region_surface_clearance_m(
+            skinny,
+            Some("SKEL_Spine1"),
+            glam::Vec3::new(0.0, -0.02, 0.0),
+        );
+        assert!(
+            (small_front.y - (-0.005)).abs() < 1e-5,
+            "small negative Y offset on Skinny must clamp to -0.005, got {}",
+            small_front.y
+        );
+        let small_rear = compute_region_surface_clearance_m(
+            skinny,
+            Some("SKEL_Spine1"),
+            glam::Vec3::new(0.0, 0.02, 0.0),
+        );
+        assert!(
+            (small_rear.y - 0.005).abs() < 1e-5,
+            "small positive Y offset on Skinny must clamp to +0.005, got {}",
+            small_rear.y
+        );
+
+        // 3. Approach-direction awareness for near-zero Y offsets (rear grab vs front grab vs side grab).
+        let rear_grab = compute_region_surface_clearance_with_context_m(
+            heavy,
+            Some("SKEL_Spine1"),
+            glam::Vec3::ZERO,
+            Some(avg),
+            Some(backlot_bridge::LimbSlot::RightHand),
+            Some(glam::Vec3::new(0.0, 1.0, 0.0)),
+        );
+        assert!(rear_grab.y > 0.02, "rear grab must push +Y toward rear attacker: {rear_grab:?}");
+
+        let front_grab = compute_region_surface_clearance_with_context_m(
+            heavy,
+            Some("SKEL_Spine1"),
+            glam::Vec3::ZERO,
+            Some(avg),
+            Some(backlot_bridge::LimbSlot::RightHand),
+            Some(glam::Vec3::new(0.0, -1.0, 0.0)),
+        );
+        assert!(front_grab.y < -0.08, "front grab must push -Y toward front attacker: {front_grab:?}");
+
+        let side_grab = compute_region_surface_clearance_with_context_m(
+            heavy,
+            Some("SKEL_Spine1"),
+            glam::Vec3::ZERO,
+            Some(avg),
+            Some(backlot_bridge::LimbSlot::RightHand),
+            Some(glam::Vec3::new(1.0, 0.0, 0.0)),
+        );
+        assert!(side_grab.x > 0.02 && side_grab.y.abs() < 1e-4, "side grab must push +X: {side_grab:?}");
+
+        // 4. Source arm/thigh radius delta adds clearance & pole pushout for muscular arms.
+        let thick_src = compute_region_surface_clearance_with_context_m(
+            avg,
+            Some("SKEL_Spine2"),
+            glam::Vec3::new(0.0, -0.10, 0.0),
+            Some(muscular),
+            Some(backlot_bridge::LimbSlot::RightHand),
+            None,
+        );
+        assert!(thick_src.y < -0.105, "muscular source arm should increase surface clearance");
+
+        let push_avg_src = compute_pole_pushout_offset_for_pair_m(
+            backlot_bridge::LimbSlot::LeftHand,
+            avg,
+            avg.with_torso_depth_mm(320),
+            Some("SKEL_Spine1"),
+        );
+        let push_musc_src = compute_pole_pushout_offset_for_pair_m(
+            backlot_bridge::LimbSlot::LeftHand,
+            muscular,
+            avg.with_torso_depth_mm(320),
+            Some("SKEL_Spine1"),
+        );
+        assert!(push_avg_src.x > 0.02, "deep belly alone must trigger pole pushout: {}", push_avg_src.x);
+        assert!(push_musc_src.x > push_avg_src.x, "thicker source arm must increase pole pushout");
+    }
+
+    #[test]
+    fn resolve_pin_target_ignores_bone_roll_and_rotates_nudges_by_target_heading() {
+        use backlot_bridge::{bone_name_to_id, default_biped_bones, LimbSlot, MockBridge, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.roll-nudge"
+name = "Roll Nudge"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+[[scenes]]
+id = "grab"
+display_name = "Grab"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 1.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@rn"
+  anim_clip = "c"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine3"
+  offset_local = [0.0, -0.10, 0.0]
+  weight_curve = [[0.0, 1.0], [1.0, 1.0]]
+"#,
+        )
+        .unwrap();
+
+        let avg = SkeletonMetrics::preset_average();
+        let scene_hash = hash_canonical_str("test.roll-nudge:grab");
+        let mut nudges = AlignmentNudgeStore::default();
+        nudges.set(
+            NudgeKey {
+                scene_hash,
+                skel_a: avg.hash,
+                skel_b: avg.hash,
+            },
+            AlignmentNudge {
+                dx_m: 0.04,
+                dy_m: -0.05,
+                dz_m: 0.02,
+                yaw_rad: 0.0,
+            },
+        );
+
+        let rot_90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut bridge = MockBridge::new(0.1);
+        let src = bridge.spawn_actor(1, TransformPod::from_glam(Vec3::new(0.5, 0.0, 0.0), rot_90), avg, true);
+        let dst = bridge.spawn_actor(2, TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.0), rot_90), avg, false);
+
+        // Give SKEL_Spine3 arbitrary bone roll (180 deg around Y + 90 deg around X) while keeping its position fixed.
+        let mut dst_bones = default_biped_bones(TransformPod::from_glam(Vec3::ZERO, rot_90), avg);
+        let spine3_id = bone_name_to_id("SKEL_Spine3").unwrap();
+        let arbitrary_roll = Quat::from_euler(glam::EulerRot::YXZ, 1.7, -0.9, 2.3);
+        let spine3_pos = dst_bones
+            .iter()
+            .find_map(|&(id, tf)| (id == spine3_id).then_some(tf.position_vec3()))
+            .unwrap();
+        for (id, tf) in &mut dst_bones {
+            if *id == spine3_id {
+                *tf = TransformPod::from_glam(spine3_pos, arbitrary_roll);
+            }
+        }
+        bridge.set_actor_bones(dst, dst_bones);
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), src);
+        roles.insert("target".into(), dst);
+        runner.start_scene(&mut manager, scene_hash, roles, None, &mut cmds).unwrap();
+
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut snap = WorldSnapshot::with_capacity(4, 32, 2, 2);
+        bridge.capture_snapshot(1, &mut snap);
+        let mut tcmds = Vec::new();
+        runner.tick_with_nudges(&mut manager, &snap, &DummyCtx, Some(&nudges), &mut tcmds);
+
+        let target_world = tcmds
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::SetTwoBoneIkPin {
+                    limb: LimbSlot::RightHand,
+                    target_world,
+                    ..
+                } => Some(Vec3::from_array(*target_world)),
+                _ => None,
+            })
+            .expect("must emit IK pin");
+
+        // Total local offset = cleared_offset (0, -0.10, 0) + nudge (0.04, -0.05, 0.02) = (0.04, -0.15, 0.02).
+        // Under +90 deg Z root rotation, (x, y, z) -> (-y, x, z) = (+0.15, +0.04, +0.02).
+        let expected = spine3_pos + rot_90 * Vec3::new(0.04, -0.15, 0.02);
+        assert!(
+            (target_world - expected).length() < 1e-4,
+            "target_world {target_world:?} must ignore bone roll and rotate nudge by dst root rot; expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn stage1_torso_padded_separation_canonical_heading_and_dz_floor_gate() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.stage1-checks"
+name = "Stage 1 Checks"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+[[scenes]]
+id = "approach"
+display_name = "Approach"
+entry_node = "hold"
+[scenes.approach]
+timeout_sec = 2.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@s1"
+  anim_clip = "c"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let heavy = SkeletonMetrics::preset_heavy();
+        let skinny = SkeletonMetrics::preset_skinny();
+        let spec = &pack.scenes[0];
+        let r_heavy = compute_pair_capture_radius_m(spec, heavy, heavy);
+        let r_skinny = compute_pair_capture_radius_m(spec, skinny, skinny);
+        assert!(
+            r_heavy > r_skinny + 0.10,
+            "heavy pair capture radius ({r_heavy}) must pad beyond skinny pair ({r_skinny})"
+        );
+
+        // 1. Canonical heading check (-Y forward): target at (+3, 0, 0) => +PI/2 rad.
+        let mut bridge = backlot_bridge::MockBridge::new(0.1);
+        let init = bridge.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, heavy, true);
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod {
+                position: [3.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            heavy,
+            false,
+        );
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let scene_hash = hash_canonical_str("test.stage1-checks:approach");
+        let sid = runner.start_scene(&mut manager, scene_hash, roles, None, &mut cmds).unwrap();
+
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut snap = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        bridge.capture_snapshot(1, &mut snap);
+        let mut tcmds = Vec::new();
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut tcmds);
+
+        let heading = tcmds
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::NavigateToAnchor { heading_rad, .. } => Some(*heading_rad),
+                _ => None,
+            })
+            .expect("must emit NavigateToAnchor");
+        assert!(
+            (heading - std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "canonical -Y forward heading toward +X target must be +PI/2, got {heading}"
+        );
+        assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
+
+        // 2. Vertical floor separation (dz = 4.0m > 1.5m) must NOT enter Playing even when XY dist is 0.2m.
+        let mut b2 = backlot_bridge::MockBridge::new(0.1);
+        let a2 = b2.spawn_actor(1, backlot_bridge::TransformPod::IDENTITY, heavy, true);
+        let b_up = b2.spawn_actor(
+            2,
+            backlot_bridge::TransformPod {
+                position: [0.0, 0.2, 4.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            heavy,
+            false,
+        );
+        let mut c2 = Vec::new();
+        let mut r2 = SceneRunner::default();
+        let mut roles2 = BTreeMap::new();
+        roles2.insert("initiator".into(), a2);
+        roles2.insert("target".into(), b_up);
+        let mut m2 = ManifestManager::new(std::slice::from_ref(&pack), &mut c2);
+        let sid2 = r2.start_scene(&mut m2, scene_hash, roles2, None, &mut c2).unwrap();
+        let st2: Vec<_> = c2
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        b2.execute_commands(0, &st2);
+
+        let mut snap2 = WorldSnapshot::with_capacity(4, 16, 2, 2);
+        b2.capture_snapshot(1, &mut snap2);
+        r2.tick(&mut m2, &snap2, &DummyCtx, &mut c2);
+        assert!(
+            matches!(r2.scene_phase(sid2), Some(ScenePhase::Approaching { .. })),
+            "different-floor dz=4.0m must stay in Stage 1 Approaching, got {:?}",
+            r2.scene_phase(sid2)
+        );
+        assert!(r2.abort_scene(&mut m2, sid2, &mut c2));
+    }
+
+    #[test]
+    fn stage2_pelvis_offset_contact_anchor_and_clean_teardown() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.pelvis-anchor"
+name = "Pelvis Anchor"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "lap_sit"
+display_name = "Lap Sit"
+entry_node = "sit"
+
+[[scenes.roles]]
+slot = "initiator"
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+[[scenes.roles]]
+slot = "target"
+allow_pelvis_compensation = false
+
+[[scenes.nodes]]
+id = "sit"
+duration_sec = 0.4
+contact_anchor = { source_role = "initiator", target_role = "target", kind = "pelvis_to_thigh", offset_local = [0.0, -0.05, 0.02] }
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@lap"
+  anim_clip = "sit_a"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+
+[[scenes.nodes]]
+id = "stand"
+duration_sec = 0.4
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@lap"
+  anim_clip = "stand_a"
+  bone_mask = "full"
+
+[[scenes.edges]]
+from = "sit"
+to = "stand"
+trigger = "on_complete"
+"#,
+        )
+        .unwrap();
+        assert!(lint_manifest(&pack).is_empty(), "lint: {:?}", lint_manifest(&pack));
+
+        let mut bridge = backlot_bridge::MockBridge::new(0.25);
+        let init = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            SkeletonMetrics::preset_6ft5(),
+            true,
+        );
+        let targ = bridge.spawn_actor(
+            2,
+            backlot_bridge::TransformPod {
+                position: [0.0, 0.20, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_heavy(),
+            false,
+        );
+
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), init);
+        roles.insert("target".into(), targ);
+        let sid = runner
+            .start_scene(&mut manager, hash_canonical_str("test.pelvis-anchor:lap_sit"), roles, None, &mut cmds)
+            .unwrap();
+        let st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &st);
+
+        let mut snap = WorldSnapshot::with_capacity(4, 32, 2, 2);
+        // Tick 1 (Playing, node = "sit"): must emit non-zero SetPelvisOffset for initiator.
+        bridge.capture_snapshot(1, &mut snap);
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetPelvisOffset { actor, delta_world, weight }
+                if *actor == init && *weight > 0.5 && (delta_world[0].abs() + delta_world[1].abs() + delta_world[2].abs()) > 1e-3
+        )));
+
+        // Tick 2 (elapsed = 0.5 >= 0.4 -> transitions to "stand"): must zero pelvis offset on transition!
+        cmds.clear();
+        bridge.capture_snapshot(2, &mut snap);
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
+        assert_eq!(runner.current_node_id(sid), Some("stand"));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetPelvisOffset { actor, delta_world, weight }
+                if *actor == init && *weight == 0.0 && *delta_world == [0.0, 0.0, 0.0]
+        )));
+
+        // Verify abort also zeros any active SetPelvisOffset cleanly.
+        assert!(runner.jump_to_node(sid, "sit", &snap, &DummyCtx, None, None, &mut cmds));
+        cmds.clear();
+        assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetPelvisOffset { actor, delta_world, weight }
+                if *actor == init && *weight == 0.0 && *delta_world == [0.0, 0.0, 0.0]
+        )));
+    }
+
+    #[test]
+    fn bone_mask_filtering_preserve_cloth_hair_and_blend_ramps_enforced() {
+        use std::sync::Arc;
+        use backlot_bridge::bones::{SKEL_HEAD, SKEL_PELVIS, SKEL_R_HAND, SKEL_SPINE3};
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.mask-enforce"
+name = "Mask Enforce"
+version = "1.0.0"
+
+[bone_masks.spine_only]
+mode = "override"
+bones = ["SKEL_Spine3"]
+include_children = false
+preserve_cloth_hair = true
+
+[bone_masks.upper_children]
+mode = "override"
+bones = ["SKEL_Spine3"]
+include_children = true
+preserve_cloth_hair = true
+
+[bone_masks.full_with_physics]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+preserve_cloth_hair = false
+
+[[scenes]]
+id = "blend_scene"
+display_name = "Blend Scene"
+entry_node = "only"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "only"
+duration_sec = 1.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bone_mask = "upper_children"
+  bclip_path = "clips/multi.bclip"
+  blend_in_sec = 0.2
+  blend_out_sec = 0.2
+"#,
+        )
+        .unwrap();
+
+        let bclip = Arc::new(Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 5,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 1000,
+                clip_id_hash: 0x99,
+            },
+            tracks: vec![
+                BclipTrack { bone_id: SKEL_PELVIS, translations: None, rotations: Some(vec![[0.0, 0.0, 0.0, 1.0]; 2]) },
+                BclipTrack { bone_id: SKEL_SPINE3, translations: None, rotations: Some(vec![[0.0, 0.0, 0.0, 1.0]; 2]) },
+                BclipTrack { bone_id: SKEL_HEAD, translations: None, rotations: Some(vec![[0.0, 0.0, 0.0, 1.0]; 2]) },
+                BclipTrack { bone_id: SKEL_R_HAND, translations: None, rotations: Some(vec![[0.0, 0.0, 0.0, 1.0]; 2]) },
+                BclipTrack { bone_id: 9999, translations: None, rotations: Some(vec![[0.0, 0.0, 0.0, 1.0]; 2]) }, // secondary cloth/hair
+            ],
+            root_motion: None,
+            markers: vec![],
+        });
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert_for_pack("test.mask-enforce", "clips/multi.bclip", bclip.clone());
+
+        // Direct mask filter checks:
+        let sampled = bclip.sample(0.5);
+        let spine_only = bclip::filter_pose_overrides_by_mask(
+            sampled.bone_poses.clone(),
+            pack.bone_masks.get("spine_only"),
+        );
+        let ids_spine: Vec<u16> = spine_only.iter().map(|p| p.bone_id).collect();
+        assert_eq!(ids_spine, vec![SKEL_SPINE3]);
+
+        let upper_children = bclip::filter_pose_overrides_by_mask(
+            sampled.bone_poses.clone(),
+            pack.bone_masks.get("upper_children"),
+        );
+        let ids_upper: Vec<u16> = upper_children.iter().map(|p| p.bone_id).collect();
+        assert_eq!(ids_upper, vec![SKEL_SPINE3, SKEL_HEAD, SKEL_R_HAND]);
+        assert!(!ids_upper.contains(&9999), "preserve_cloth_hair=true must strip bone 9999");
+
+        let full_phys = bclip::filter_pose_overrides_by_mask(
+            sampled.bone_poses,
+            pack.bone_masks.get("full_with_physics"),
+        );
+        assert!(full_phys.iter().any(|p| p.bone_id == 9999), "preserve_cloth_hair=false keeps bone 9999");
+
+        // Runtime SceneRunner blend_in / steady / blend_out weight ramp + bone mask filtering:
+        let mut bridge = backlot_bridge::MockBridge::new(0.05);
+        let actor = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), actor);
+        runner
+            .start_scene(&mut manager, hash_canonical_str("test.mask-enforce:blend_scene"), roles, None, &mut cmds)
+            .unwrap();
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+
+        let mut weights = Vec::new();
+        for t in 1..=18u64 {
+            cmds.clear();
+            bridge.capture_snapshot(t, &mut snap);
+            runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
+            if let Some((w, ovs)) = cmds.iter().find_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides { weight, overrides, .. } => {
+                    Some((*weight, overrides.clone()))
+                }
+                _ => None,
+            }) {
+                let b_ids: Vec<u16> = ovs.iter().map(|o| o.bone_id).collect();
+                assert_eq!(b_ids, vec![SKEL_SPINE3, SKEL_HEAD, SKEL_R_HAND]);
+                weights.push(w);
+            }
+        }
+        assert!(weights.first().copied().unwrap() > 0.0 && weights.first().copied().unwrap() < 0.8);
+        assert!(weights.iter().any(|&w| (w - 1.0).abs() < 1e-4));
+        assert!(weights.last().copied().unwrap() < 0.9);
+    }
+
+    #[test]
+    fn runtime_contact_rules_control_zero_offset_pin_pelvis_anchor_and_pole_pushout() {
+        use backlot_bridge::{bone_name_to_id, LimbSlot, MockBridge, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let make_pack = |contact_block: &str| {
+            parse_manifest_toml(&format!(
+                r#"
+schema_version = 1
+[pack]
+id = "test.rt-contact"
+name = "RT Contact"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[contact_profiles.tight]
+rules = [
+  {{ part_a = "r_hand", part_b = "chest", mode = "allow_overlap" }},
+  {{ part_a = "pelvis", part_b = "pelvis", mode = "allow_overlap" }},
+  {{ part_a = "r_forearm", part_b = "chest", mode = "allow_overlap" }},
+  {{ part_a = "r_forearm", part_b = "belly", mode = "allow_overlap" }},
+]
+
+[[scenes]]
+id = "contact_test"
+display_name = "Contact Test"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.60
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 1.0
+contact_anchor = {{ source_role = "initiator", target_role = "target", kind = "pelvis_to_pelvis", offset_local = [0.0, -0.05, 0.0] }}
+{contact_block}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@rt"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine3"
+  offset_local = [0.0, 0.0, 0.0]
+  weight_curve = [[0.0, 1.0], [1.0, 1.0]]
+"#
+            ))
+            .unwrap()
+        };
+
+        let run_once = |contact_block: &str| -> (Vec3, Vec3, Vec3, Vec3) {
+            let pack = make_pack(contact_block);
+            let heavy = SkeletonMetrics::preset_heavy();
+            let mut bridge = MockBridge::new(0.1);
+            let init = bridge.spawn_actor(
+                1,
+                TransformPod::from_glam(Vec3::ZERO, Quat::from_rotation_z(std::f32::consts::PI)),
+                heavy,
+                true,
+            );
+            let targ = bridge.spawn_actor(
+                2,
+                TransformPod::from_glam(Vec3::new(0.0, 0.35, 0.0), Quat::IDENTITY),
+                heavy,
+                false,
+            );
+
+            let mut cmds = Vec::new();
+            let mut manager = ManifestManager::new(&[pack], &mut cmds);
+            let mut runner = SceneRunner::default();
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), init);
+            roles.insert("target".into(), targ);
+            runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("test.rt-contact:contact_test"),
+                    roles,
+                    None,
+                    &mut cmds,
+                )
+                .unwrap();
+            let init_st: Vec<_> = cmds
+                .drain(..)
+                .map(|command| backlot_bridge::StampedCommand {
+                    issued_tick: 0,
+                    command,
+                })
+                .collect();
+            bridge.execute_commands(0, &init_st);
+
+            let mut snap = WorldSnapshot::with_capacity(4, 32, 2, 2);
+            bridge.capture_snapshot(1, &mut snap);
+            let mut tick_cmds = Vec::new();
+            runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
+
+            let spine3_pos = snap
+                .bones_for(snap.actors.iter().find(|a| a.handle == targ).unwrap())
+                .iter()
+                .find_map(|&(id, tf)| {
+                    (id == bone_name_to_id("SKEL_Spine3").unwrap()).then_some(tf.position_vec3())
+                })
+                .unwrap();
+            let (pin_target, pin_pole) = tick_cmds
+                .iter()
+                .find_map(|c| match c {
+                    SceneCommand::SetTwoBoneIkPin {
+                        actor,
+                        limb: LimbSlot::RightHand,
+                        target_world,
+                        pole_world,
+                        ..
+                    } if *actor == init => {
+                        Some((Vec3::from_array(*target_world), Vec3::from_array(*pole_world)))
+                    }
+                    _ => None,
+                })
+                .expect("expected SetTwoBoneIkPin");
+            let pelvis_delta = tick_cmds
+                .iter()
+                .find_map(|c| match c {
+                    SceneCommand::SetPelvisOffset {
+                        actor, delta_world, ..
+                    } if *actor == init => Some(Vec3::from_array(*delta_world)),
+                    _ => None,
+                })
+                .expect("expected SetPelvisOffset");
+            (spine3_pos, pin_target, pin_pole, pelvis_delta)
+        };
+
+        let (spine3_forbid, target_forbid, _pole_forbid, pelvis_forbid) =
+            run_once(r#"contact_rules = [{ part_a = "r_hand", part_b = "chest", mode = "forbid" }, { part_a = "pelvis", part_b = "pelvis", mode = "forbid" }]"#);
+        let (spine3_allow, target_allow, _pole_allow, pelvis_allow) =
+            run_once(r#"contact_profile = "tight""#);
+        let (spine3_surface, target_surface, _, _) = run_once(
+            r#"contact_rules = [{ part_a = "r_hand", part_b = "chest", mode = "surface_contact", max_depth_mm = 20.0 }]"#,
+        );
+
+        // 1. AllowOverlap skips auto-surface pushout on zero-offset pin -> targets exact Spine3 bone!
+        assert!(
+            (target_allow - spine3_allow).length() < 1e-4,
+            "AllowOverlap zero-offset pin must target Spine3 directly: target={target_allow:?}, spine3={spine3_allow:?}"
+        );
+        // Forbid/default pushes out to the target's surface (> 0.15 m away from Spine3 centerline).
+        assert!(
+            (target_forbid - spine3_forbid).length() > 0.15,
+            "Forbid zero-offset pin must push out to torso surface: dist={}",
+            (target_forbid - spine3_forbid).length()
+        );
+        // SurfaceContact(20mm) pulls inward by min(20*0.25, 10) = 5mm relative to Forbid surface clearance.
+        let forbid_dist = (target_forbid - spine3_forbid).length();
+        let surface_dist = (target_surface - spine3_surface).length();
+        assert!(
+            surface_dist < forbid_dist - 0.003 && surface_dist > forbid_dist - 0.012,
+            "SurfaceContact(20mm) must apply ~5mm gentle press: forbid={forbid_dist:.4}m, surface={surface_dist:.4}m"
+        );
+
+        // 2. AllowOverlap skips exterior torso-depth pushout on PelvisToPelvis contact_anchor:
+        // Target at y=0.35 with offset_local=[0,-0.05,0] -> aligned y = 0.30 (delta_y = +0.30).
+        // Forbid pushes initiator outward away from target (< 0.15).
+        assert!(
+            (pelvis_allow.y - 0.30).abs() < 1e-4,
+            "AllowOverlap PelvisToPelvis must align directly to y=0.30, got {:?}",
+            pelvis_allow
+        );
+        assert!(
+            pelvis_forbid.y < pelvis_allow.y - 0.08,
+            "Forbid PelvisToPelvis must push outward to torso surface: forbid={:?}, allow={:?}",
+            pelvis_forbid,
+            pelvis_allow
+        );
+
+        // 3. Verify emit_node_ik_pins runs push_limb_pole_out_of_torso for RoleBone wrapping pins
+        // unless AllowOverlap is set on (r_forearm, belly).
+        let run_wrap = |rules_line: &str| -> Vec3 {
+            let wrap_pack = parse_manifest_toml(&format!(
+                r#"
+schema_version = 1
+[pack]
+id = "test.rt-wrap"
+name = "RT Wrap"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+[[scenes]]
+id = "wrap"
+display_name = "Wrap"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.60
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 1.0
+{rules_line}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@wrap"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Spine1"
+  offset_local = [-0.20, -0.05, -0.10]
+  pole_hint_bone = "SKEL_Spine0"
+  weight_curve = [[0.0, 1.0], [1.0, 1.0]]
+"#
+            ))
+            .unwrap();
+            let heavy = SkeletonMetrics::preset_heavy();
+            let mut bridge = MockBridge::new(0.1);
+            let init = bridge.spawn_actor(
+                1,
+                TransformPod::from_glam(Vec3::ZERO, Quat::from_rotation_z(std::f32::consts::PI)),
+                heavy,
+                true,
+            );
+            let targ = bridge.spawn_actor(
+                2,
+                TransformPod::from_glam(Vec3::new(0.0, 0.35, 0.0), Quat::IDENTITY),
+                heavy,
+                false,
+            );
+            let mut cmds = Vec::new();
+            let mut manager = ManifestManager::new(&[wrap_pack], &mut cmds);
+            let mut runner = SceneRunner::default();
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), init);
+            roles.insert("target".into(), targ);
+            runner
+                .start_scene(&mut manager, hash_canonical_str("test.rt-wrap:wrap"), roles, None, &mut cmds)
+                .unwrap();
+            let init_st: Vec<_> = cmds
+                .drain(..)
+                .map(|command| backlot_bridge::StampedCommand { issued_tick: 0, command })
+                .collect();
+            bridge.execute_commands(0, &init_st);
+            let mut snap = WorldSnapshot::with_capacity(4, 32, 2, 2);
+            bridge.capture_snapshot(1, &mut snap);
+            let mut tick_cmds = Vec::new();
+            runner.tick(&mut manager, &snap, &DummyCtx, &mut tick_cmds);
+            tick_cmds
+                .iter()
+                .find_map(|c| match c {
+                    SceneCommand::SetTwoBoneIkPin {
+                        actor,
+                        limb: LimbSlot::RightHand,
+                        pole_world,
+                        ..
+                    } if *actor == init => Some(Vec3::from_array(*pole_world)),
+                    _ => None,
+                })
+                .expect("expected RightHand IK pin")
+        };
+
+        let pole_default = run_wrap("");
+        let pole_allow_forearm = run_wrap(
+            r#"contact_rules = [{ part_a = "r_forearm", part_b = "belly", mode = "allow_overlap" }]"#,
+        );
+        assert!(
+            (pole_default - pole_allow_forearm).length() > 0.02,
+            "emit_node_ik_pins must push pole outward around heavy belly unless AllowOverlap is set on (r_forearm, belly): default={pole_default:?}, allow={pole_allow_forearm:?}"
+        );
     }
 }

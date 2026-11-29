@@ -24,19 +24,26 @@ pub use diagnostics::{
     record_veh_breadcrumb, snapshot_veh_breadcrumbs, try_read_bytes, try_read_pod,
     write_crash_report_atomic, CrashReport, StructuredFileLogger, DEFAULT_MAX_LOG_BYTES,
 };
-pub use ipc_server::{dispatch_ipc_line, send_ipc_request, LiveIpcState, StudioIpcServer};
+pub use ipc_server::{
+    dispatch_ipc_line, dump_filename, send_ipc_request, LiveIpcState, StudioIpcServer,
+};
 
 use backlot_bridge::{
-    command_queue_pair, hash_canonical_str, triple_buffered_snapshot, ActorStateFlags,
-    BacklotPaths, CommandConsumer, CommandProducer, EntityHandle, GameBridge, InternedId,
-    LivePluginProfileEntry, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
-    StampedCommand, TickId, WearableFlags, WorldSnapshot,
+    bone_id_to_name, canonical_bone_children, command_queue_pair, hash_canonical_str, joaat,
+    triple_buffered_snapshot, ActorStateFlags, BacklotPaths, CommandConsumer, CommandProducer,
+    DumpKind, EntityHandle, GameBridge, InternedId, LiveActorSummary, LivePluginProfileEntry,
+    LiveWorldSummary, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
+    StampedCommand, TickId, WearableFlags, WorldSnapshot, RAGE9_BIPED_V1_BONES,
 };
 use backlot_cast::{
     load_sidecar_with_backup, save_sidecar_atomic_with_plugin_data, ActorSignature, ActorSim,
     ActorTier, CastReadView, CustomMeterState, PersistenceError, SidecarEnvelope, SimProposal,
 };
-use backlot_native::{AddressLib, GameTargetProfile, NativeCrossmap};
+use backlot_native::{
+    write_anim_dict_dump, write_native_table_dump, write_skeleton_rig_dump, AddressLib,
+    AnimDictDumpEntry, AnimDictTableDump, GameTargetProfile, NativeCrossmap, NativeDumpEntry,
+    NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
+};
 #[cfg(feature = "menu")]
 use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
 use backlot_sdk::{
@@ -51,7 +58,7 @@ use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
     load_user_overrides, AlignmentNudgeStore, BclipLibrary, ConditionalLayerRunner,
     ConsequenceProposal, ConsequenceRegistry, EmergencyReleaseMask, EntityLeaseRegistry,
-    LeaseScope, ManifestManager, PackManifest, QuarantinedPack, SceneRunner, TriggerMode,
+    LeaseScope, ManifestManager, NudgeKey, PackManifest, QuarantinedPack, SceneRunner, TriggerMode,
     UserOverrides,
 };
 use serde::Serialize;
@@ -996,6 +1003,375 @@ impl<B: GameBridge> RuntimeHost<B> {
         });
         if let Ok(mut guard) = ipc_state.lock() {
             guard.profiler = entries;
+        }
+    }
+
+    /// Resolve a Studio IPC `scene_id` (canonical `<pack>:<scene>` or short `<scene>`) to a
+    /// [`NudgeKey`] using the matching active scene's actor pair if running, falling back to the
+    /// primary actor pair in the current world snapshot (or `(0, 0)` when no actors are present).
+    pub fn resolve_nudge_key(&self, scene_id: &str) -> NudgeKey {
+        let snap = self.manifests.current();
+        let direct_hash = hash_canonical_str(scene_id);
+        let scene_hash = if snap.scenes.contains_key(&direct_hash) {
+            direct_hash
+        } else {
+            snap.scenes
+                .iter()
+                .find_map(|(&h, spec)| (spec.id == scene_id).then_some(h))
+                .unwrap_or(direct_hash)
+        };
+
+        let actor_skel = |handle: EntityHandle| -> Option<u64> {
+            self.main_snapshot
+                .actors
+                .iter()
+                .find(|a| a.handle == handle)
+                .map(|a| a.skeleton.hash)
+        };
+
+        // 1. Prefer an active scene matching `scene_hash`.
+        let mut active_ids = Vec::new();
+        self.runner.active_scene_ids(&mut active_ids);
+        for sid in active_ids {
+            let Some(info) = self.runner.active_scene_info(sid) else {
+                continue;
+            };
+            if info.scene_hash != scene_hash {
+                continue;
+            }
+            let mut ordered_handles: Vec<EntityHandle> = Vec::with_capacity(2);
+            let mut ordered_skels: Vec<u64> = Vec::with_capacity(2);
+            {
+                let mut push_handle = |h: EntityHandle| {
+                    if ordered_skels.len() < 2 && !ordered_handles.contains(&h) {
+                        if let Some(sk) = actor_skel(h) {
+                            ordered_handles.push(h);
+                            ordered_skels.push(sk);
+                        }
+                    }
+                };
+
+                if let Some(spec) = snap.scenes.get(&scene_hash) {
+                    for role in &spec.roles {
+                        if let Some(&h) = info.role_bindings.get(&role.slot) {
+                            push_handle(h);
+                        }
+                    }
+                }
+                for slot in ["initiator", "target"] {
+                    if let Some(&h) = info.role_bindings.get(slot) {
+                        push_handle(h);
+                    }
+                }
+                for &h in info.role_bindings.values() {
+                    push_handle(h);
+                }
+            }
+            if !ordered_skels.is_empty() {
+                return NudgeKey {
+                    scene_hash,
+                    skel_a: ordered_skels[0],
+                    skel_b: ordered_skels.get(1).copied().unwrap_or(0),
+                };
+            }
+        }
+
+        // 2. Fall back to the primary actor pair in the current world snapshot.
+        let (skel_a, skel_b) = if self.main_snapshot.actors.len() >= 2 {
+            let primary = self
+                .main_snapshot
+                .actors
+                .iter()
+                .find(|a| a.handle == self.main_snapshot.player_handle)
+                .unwrap_or(&self.main_snapshot.actors[0]);
+            let secondary = self
+                .main_snapshot
+                .lock_on_target
+                .and_then(|target| {
+                    self.main_snapshot
+                        .actors
+                        .iter()
+                        .find(|a| a.handle == target && a.handle != primary.handle)
+                })
+                .or_else(|| {
+                    self.main_snapshot
+                        .actors
+                        .iter()
+                        .find(|a| a.handle != primary.handle)
+                })
+                .unwrap_or(&self.main_snapshot.actors[1]);
+            (primary.skeleton.hash, secondary.skeleton.hash)
+        } else if let Some(only) = self.main_snapshot.actors.first() {
+            (only.skeleton.hash, 0)
+        } else {
+            (0, 0)
+        };
+
+        NudgeKey {
+            scene_hash,
+            skel_a,
+            skel_b,
+        }
+    }
+
+    /// Drain all pending alignment nudges queued over Studio IPC into `self.nudges`.
+    /// Returns the number of nudge updates applied.
+    pub fn sync_ipc_nudges(&mut self, ipc_state: &Mutex<LiveIpcState>) -> usize {
+        let pending = match ipc_state.lock() {
+            Ok(mut guard) => std::mem::take(&mut guard.nudges),
+            Err(poisoned) => std::mem::take(&mut poisoned.into_inner().nudges),
+        };
+        let count = pending.len();
+        for (scene_id, (dy_mm, dz_mm)) in pending {
+            let key = self.resolve_nudge_key(&scene_id);
+            let mut nudge = self.nudges.get(key);
+            nudge.dy_m = dy_mm / 1000.0;
+            nudge.dz_m = dz_mm / 1000.0;
+            self.nudges.set(key, nudge);
+        }
+        if count > 0 {
+            self.crash_ring
+                .push(self.last_tick, "ipc_nudges_applied", "backlot-asi");
+        }
+        count
+    }
+
+    /// Build a live Studio world summary from the most recently captured `WorldSnapshot`.
+    pub fn live_world_summary(&self) -> LiveWorldSummary {
+        let actors = self
+            .main_snapshot
+            .actors
+            .iter()
+            .map(|actor| LiveActorSummary {
+                handle_raw: actor.handle.raw,
+                handle_gen: actor.handle.gen,
+                pos: actor.root.position,
+                bone_count: actor.bone_slice.1,
+                in_combat: actor.flags.contains(ActorStateFlags::IN_COMBAT),
+            })
+            .collect();
+        LiveWorldSummary {
+            tick: self.main_snapshot.tick,
+            sim_time_sec: self.main_snapshot.sim_time_sec,
+            actors,
+            loaded_dict_count: self.main_snapshot.loaded_anim_dicts.len(),
+        }
+    }
+
+    /// Publish the latest `LiveWorldSummary` into `LiveIpcState.snapshot`.
+    pub fn sync_ipc_snapshot(&self, ipc_state: &Mutex<LiveIpcState>) {
+        let summary = self.live_world_summary();
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.snapshot = summary;
+        }
+    }
+
+    /// Drain pending Studio `TriggerDump` requests from `LiveIpcState.dump_requests` and write
+    /// structured JSON diagnostics atomically into `logs_dir`.
+    pub fn process_ipc_dumps(
+        &mut self,
+        ipc_state: &Mutex<LiveIpcState>,
+        logs_dir: &Path,
+    ) -> Vec<(DumpKind, std::io::Result<std::path::PathBuf>)> {
+        let pending = match ipc_state.lock() {
+            Ok(mut guard) => std::mem::take(&mut guard.dump_requests),
+            Err(poisoned) => std::mem::take(&mut poisoned.into_inner().dump_requests),
+        };
+        if pending.is_empty() {
+            return Vec::new();
+        }
+
+        let _ = std::fs::create_dir_all(logs_dir);
+
+        // Deduplicate repeated dump kinds queued within the same tick while preserving order.
+        let mut unique = Vec::with_capacity(pending.len());
+        for kind in pending {
+            if !unique.contains(&kind) {
+                unique.push(kind);
+            }
+        }
+
+        let mut results = Vec::with_capacity(unique.len());
+        for kind in unique {
+            let out_path = logs_dir.join(dump_filename(kind));
+            let res = match kind {
+                DumpKind::Natives => {
+                    let dump = self.build_native_table_dump();
+                    write_native_table_dump(&out_path, &dump)
+                }
+                DumpKind::Skeleton => {
+                    let dump = self.build_skeleton_rig_dump();
+                    write_skeleton_rig_dump(&out_path, &dump)
+                }
+                DumpKind::AnimDicts => {
+                    let dump = self.build_anim_dict_dump();
+                    write_anim_dict_dump(&out_path, &dump)
+                }
+            };
+            if res.is_ok() {
+                self.crash_ring
+                    .push(self.last_tick, "ipc_dump_written", "backlot-asi");
+            }
+            results.push((kind, res.map(|()| out_path)));
+        }
+        results
+    }
+
+    fn build_native_table_dump(&self) -> NativeTableDump {
+        let mut natives = Vec::new();
+        if !self.address_table.native_crossmap.is_empty() {
+            for (&canonical_hash, &current_hash) in &self.address_table.native_crossmap {
+                let handler_rva = self
+                    .address_table
+                    .rvas
+                    .get(&current_hash)
+                    .copied()
+                    .or_else(|| self.address_table.rvas.get(&canonical_hash).copied())
+                    .unwrap_or(0);
+                natives.push(NativeDumpEntry {
+                    hash: current_hash,
+                    handler_rva,
+                    name: Some(format!("0x{canonical_hash:016x}")),
+                });
+            }
+        } else {
+            for (&id, &rva) in &self.address_table.rvas {
+                natives.push(NativeDumpEntry {
+                    hash: id,
+                    handler_rva: rva,
+                    name: None,
+                });
+            }
+        }
+        NativeTableDump {
+            schema_version: 1,
+            game_build: format!(
+                "{}:{}",
+                self.target_profile.game_id, self.target_profile.engine_gen
+            ),
+            natives,
+        }
+    }
+
+    fn build_skeleton_rig_dump(&self) -> SkeletonRigDump {
+        let primary_actor = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.main_snapshot.player_handle)
+            .or_else(|| self.main_snapshot.actors.first());
+
+        let (rig_name, bone_ids): (String, Vec<u16>) = if let Some(actor) = primary_actor {
+            let live_bones = self.main_snapshot.bones_for(actor);
+            if !live_bones.is_empty() {
+                (
+                    format!("actor_{}_skel_{:016x}", actor.handle.raw, actor.skeleton.hash),
+                    live_bones.iter().map(|&(id, _)| id).collect(),
+                )
+            } else {
+                (
+                    format!("actor_{}_skel_{:016x}", actor.handle.raw, actor.skeleton.hash),
+                    RAGE9_BIPED_V1_BONES.iter().map(|&(_, id)| id).collect(),
+                )
+            }
+        } else {
+            (
+                "rage9_biped_v1".into(),
+                RAGE9_BIPED_V1_BONES.iter().map(|&(_, id)| id).collect(),
+            )
+        };
+
+        let mut parent_by_bone: BTreeMap<u16, i16> = BTreeMap::new();
+        for (idx, &bone_id) in bone_ids.iter().enumerate() {
+            for &child in canonical_bone_children(bone_id) {
+                parent_by_bone.insert(child, idx as i16);
+            }
+        }
+
+        let bones = bone_ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, bone_id)| SkeletonBoneDump {
+                bone_id,
+                index: idx as u16,
+                parent_index: parent_by_bone.get(&bone_id).copied().unwrap_or(-1),
+                name: bone_id_to_name(bone_id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("bone_{bone_id}")),
+            })
+            .collect();
+
+        SkeletonRigDump {
+            schema_version: 1,
+            rig_name,
+            bones,
+        }
+    }
+
+    fn build_anim_dict_dump(&self) -> AnimDictTableDump {
+        let mut dict_clips: BTreeMap<u64, (String, std::collections::BTreeSet<String>)> =
+            BTreeMap::new();
+        let snap = self.manifests.current();
+
+        for spec in snap.scenes.values() {
+            for node in &spec.nodes {
+                for clip in &node.clips {
+                    if !clip.anim_dict.is_empty() {
+                        let hash = joaat(&clip.anim_dict) as u64;
+                        let entry = dict_clips
+                            .entry(hash)
+                            .or_insert_with(|| (clip.anim_dict.clone(), Default::default()));
+                        if !clip.anim_clip.is_empty() {
+                            entry.1.insert(clip.anim_clip.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for ov_list in snap.overrides.values() {
+            for ov in ov_list {
+                for clip in &ov.clip_replacements {
+                    if !clip.anim_dict.is_empty() {
+                        let hash = joaat(&clip.anim_dict) as u64;
+                        let entry = dict_clips
+                            .entry(hash)
+                            .or_insert_with(|| (clip.anim_dict.clone(), Default::default()));
+                        if !clip.anim_clip.is_empty() {
+                            entry.1.insert(clip.anim_clip.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for (_, layer) in &snap.anim_layers {
+            if !layer.anim_dict.is_empty() {
+                let hash = joaat(&layer.anim_dict) as u64;
+                let entry = dict_clips
+                    .entry(hash)
+                    .or_insert_with(|| (layer.anim_dict.clone(), Default::default()));
+                if !layer.anim_clip.is_empty() {
+                    entry.1.insert(layer.anim_clip.clone());
+                }
+            }
+        }
+        for &dict_hash in &self.main_snapshot.loaded_anim_dicts {
+            dict_clips
+                .entry(dict_hash)
+                .or_insert_with(|| (format!("0x{dict_hash:08x}"), Default::default()));
+        }
+
+        let dicts = dict_clips
+            .into_iter()
+            .map(|(dict_hash, (dict_name, clips))| AnimDictDumpEntry {
+                dict_hash,
+                dict_name,
+                clip_count: clips.len() as u32,
+            })
+            .collect();
+
+        AnimDictTableDump {
+            schema_version: 1,
+            dicts,
         }
     }
 
@@ -2392,6 +2768,9 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     pub ipc: Option<StudioIpcServer>,
     pub host: RuntimeHost<B>,
     tick: TickId,
+    applied_nudges_count: u64,
+    processed_dump_count: u64,
+    recent_dumps: Vec<(DumpKind, std::path::PathBuf)>,
 }
 
 impl<B: GameBridge> LiveBootstrapSession<B> {
@@ -2479,6 +2858,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         loaded_plugins: host.loaded_plugin_count(),
                     };
                 }
+                host.sync_ipc_snapshot(server.state());
                 host.sync_ipc_profiler(server.state());
                 if let Some(log) = &logger {
                     let _ = log.log(
@@ -2504,6 +2884,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             ipc,
             host,
             tick: 0,
+            applied_nudges_count: 0,
+            processed_dump_count: 0,
+            recent_dumps: Vec::new(),
         }
     }
 
@@ -2511,17 +2894,100 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         self.ipc.as_ref().map(StudioIpcServer::port)
     }
 
+    /// Total number of Studio IPC `SetNudge` entries drained and applied into `host.nudges`.
+    pub fn applied_nudges_count(&self) -> u64 {
+        self.applied_nudges_count
+    }
+
+    /// Total number of Studio IPC `TriggerDump` requests executed and written to disk.
+    pub fn processed_dump_count(&self) -> u64 {
+        self.processed_dump_count
+    }
+
+    /// Bounded log (most recent 64 entries) of completed Studio diagnostic dumps.
+    pub fn recent_dumps(&self) -> &[(DumpKind, std::path::PathBuf)] {
+        &self.recent_dumps
+    }
+
     pub fn step_once(&mut self) {
         self.tick = self.tick.saturating_add(1);
-        let _ = self.host.guarded_tick(self.tick);
+
+        // When a world snapshot is already available (tick 2+), apply pending Studio nudges
+        // before ticking so IK retargeting reflects them on this tick immediately.
         if let Some(server) = &self.ipc {
+            if !self.host.main_snapshot.actors.is_empty() {
+                let applied = self.host.sync_ipc_nudges(server.state());
+                if applied > 0 {
+                    self.applied_nudges_count =
+                        self.applied_nudges_count.saturating_add(applied as u64);
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "INFO",
+                            "ipc",
+                            &format!("applied {applied} Studio alignment nudge(s)"),
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = self.host.guarded_tick(self.tick);
+
+        if let Some(server) = &self.ipc {
+            // Drain any remaining nudges (including tick-1 nudges now that `main_snapshot` is
+            // populated, or nudges that arrived during `guarded_tick`).
+            let applied = self.host.sync_ipc_nudges(server.state());
+            if applied > 0 {
+                self.applied_nudges_count =
+                    self.applied_nudges_count.saturating_add(applied as u64);
+                if let Some(log) = &self.logger {
+                    let _ = log.log(
+                        "INFO",
+                        "ipc",
+                        &format!("applied {applied} Studio alignment nudge(s)"),
+                    );
+                }
+            }
+
             if let Ok(mut guard) = server.state().lock() {
                 guard.status.tick = self.tick;
                 guard.status.active_scenes = self.host.runner.active_count();
                 guard.status.loaded_packs = self.host.loaded_pack_count();
                 guard.status.loaded_plugins = self.host.loaded_plugin_count();
             }
+            self.host.sync_ipc_snapshot(server.state());
             self.host.sync_ipc_profiler(server.state());
+
+            let completed_dumps = self
+                .host
+                .process_ipc_dumps(server.state(), &self.paths.logs_dir);
+            for (kind, res) in completed_dumps {
+                match res {
+                    Ok(path) => {
+                        self.processed_dump_count = self.processed_dump_count.saturating_add(1);
+                        if self.recent_dumps.len() >= 64 {
+                            self.recent_dumps.remove(0);
+                        }
+                        self.recent_dumps.push((kind, path.clone()));
+                        if let Some(log) = &self.logger {
+                            let _ = log.log(
+                                "INFO",
+                                "ipc",
+                                &format!("wrote {kind:?} dump to {}", path.display()),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(log) = &self.logger {
+                            let _ = log.log(
+                                "WARN",
+                                "ipc",
+                                &format!("failed to write {kind:?} dump: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3615,6 +4081,7 @@ clips_dir = "clips"
 [bone_masks.full]
 mode = "override"
 bones = ["SKEL_Pelvis"]
+include_children = true
 
 [[scenes]]
 id = "wave"
@@ -4881,6 +5348,237 @@ end
             "expected healthy on_tick_sim plugin to update HUD meter"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_bootstrap_session_ipc_nudges_snapshot_and_dumps_e2e() {
+        use std::time::Duration;
+
+        use backlot_bridge::{StudioIpcRequest, StudioIpcResponse};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_live_ipc_e2e_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let pack_dir = game_root.join("Backlot/packs/acme.grappling-core");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("manifest.toml"), SAMPLE_PACK).unwrap();
+
+        let mut bridge = MockBridge::default();
+        bridge.set_streaming_delay_ticks(0);
+        let skel_a = SkeletonMetrics::preset_average();
+        let skel_b = SkeletonMetrics::preset_5ft0();
+        let initiator = bridge.spawn_actor(
+            101,
+            TransformPod {
+                position: [1.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            skel_a,
+            true,
+        );
+        let target = bridge.spawn_actor(
+            202,
+            TransformPod {
+                position: [1.0, 2.45, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            skel_b,
+            false,
+        );
+
+        let mut session = LiveBootstrapSession::start(
+            bridge,
+            &game_root,
+            "GTA6.exe",
+            0,
+            Some(data_root.clone()),
+        );
+
+        // Start an active scene so SetNudge resolves the active scene's (skel_a, skel_b) pair.
+        let scene_id = "acme.grappling-core:cqc_wall_pin";
+        let scene_hash = hash_canonical_str(scene_id);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), initiator);
+        roles.insert("target".into(), target);
+        session
+            .host
+            .start_scene(scene_hash, roles, None)
+            .expect("sample pack scene should start");
+
+        // Use real TCP loopback when `StudioIpcServer` is reachable, or fall back to
+        // `dispatch_ipc_line` against `session.ipc.state()` if running in a socket-restricted sandbox.
+        let fallback_state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let port_opt = session.ipc_port();
+        let send_req = |session: &LiveBootstrapSession<MockBridge>,
+                        req: &StudioIpcRequest|
+         -> StudioIpcResponse {
+            if let Some(port) = port_opt {
+                if let Ok(resp) = send_ipc_request(port, req, Duration::from_secs(2)) {
+                    return resp;
+                }
+            }
+            let state = session
+                .ipc
+                .as_ref()
+                .map(StudioIpcServer::state)
+                .unwrap_or(&fallback_state);
+            let line = String::from_utf8(backlot_bridge::encode_ipc_line(req).unwrap()).unwrap();
+            let resp_line = dispatch_ipc_line(&line, state);
+            backlot_bridge::decode_ipc_line(&resp_line).unwrap()
+        };
+
+        // 1. Send SetNudge over IPC -> step_once -> verify host.nudges updated & state drained.
+        let nudge_resp = send_req(
+            &session,
+            &StudioIpcRequest::SetNudge {
+                scene_id: scene_id.into(),
+                dy_mm: 25.0,
+                dz_mm: -15.0,
+            },
+        );
+        assert_eq!(
+            nudge_resp,
+            StudioIpcResponse::NudgeAck {
+                scene_id: scene_id.into(),
+                dy_mm: 25.0,
+                dz_mm: -15.0,
+            }
+        );
+
+        session.step_once();
+        if session.ipc.is_none() {
+            assert_eq!(session.host.sync_ipc_nudges(&fallback_state), 1);
+            session.host.sync_ipc_snapshot(&fallback_state);
+        }
+
+        let expected_key = NudgeKey {
+            scene_hash,
+            skel_a: skel_a.hash,
+            skel_b: skel_b.hash,
+        };
+        let applied = session.host.nudges.get(expected_key);
+        assert!(
+            (applied.dy_m - 0.025).abs() < 1e-5,
+            "expected dy_m=0.025, got {}",
+            applied.dy_m
+        );
+        assert!(
+            (applied.dz_m + 0.015).abs() < 1e-5,
+            "expected dz_m=-0.015, got {}",
+            applied.dz_m
+        );
+        if let Some(ipc) = &session.ipc {
+            assert!(
+                ipc.state().lock().unwrap().nudges.is_empty(),
+                "LiveIpcState.nudges must be drained after step_once"
+            );
+            assert_eq!(session.applied_nudges_count(), 1);
+        }
+
+        // Verify persisted nudges round-trip via `save_nudges`.
+        let nudge_file = data_root.join("user/nudges.json");
+        session.host.save_nudges(&nudge_file).unwrap();
+        let reloaded_nudges = AlignmentNudgeStore::load_or_default(&nudge_file).unwrap();
+        assert!((reloaded_nudges.get(expected_key).dy_m - 0.025).abs() < 1e-5);
+
+        // 2. Query GetLiveSnapshot after step_once -> verify live actors and tick populated.
+        let snap_resp = send_req(&session, &StudioIpcRequest::GetLiveSnapshot);
+        match snap_resp {
+            StudioIpcResponse::LiveSnapshot(world) => {
+                assert_eq!(world.tick, 1);
+                assert_eq!(world.actors.len(), 2);
+                let live_a = world
+                    .actors
+                    .iter()
+                    .find(|a| a.handle_raw == initiator.raw && a.handle_gen == initiator.gen)
+                    .expect("initiator actor must appear in LiveWorldSummary");
+                assert!((live_a.pos[0] - 1.0).abs() < 1e-4);
+                assert!((live_a.pos[1] - 2.0).abs() < 1e-4);
+                assert!(live_a.bone_count > 0);
+                assert!(!live_a.in_combat);
+                let live_b = world
+                    .actors
+                    .iter()
+                    .find(|a| a.handle_raw == target.raw && a.handle_gen == target.gen)
+                    .expect("target actor must appear in LiveWorldSummary");
+                assert!((live_b.pos[1] - 2.45).abs() < 1e-4);
+            }
+            other => panic!("expected LiveSnapshot, got {other:?}"),
+        }
+
+        // 3. Send TriggerDump requests for all 3 DumpKinds -> step_once -> verify drained & files written.
+        for kind in [DumpKind::Natives, DumpKind::Skeleton, DumpKind::AnimDicts] {
+            let dump_resp = send_req(&session, &StudioIpcRequest::TriggerDump { kind });
+            assert!(matches!(
+                dump_resp,
+                StudioIpcResponse::DumpQueued { dump, .. } if dump == kind
+            ));
+        }
+
+        session.step_once();
+        if let Some(ipc) = &session.ipc {
+            assert!(
+                ipc.state().lock().unwrap().dump_requests.is_empty(),
+                "LiveIpcState.dump_requests must be drained after step_once"
+            );
+            assert_eq!(session.processed_dump_count(), 3);
+            assert_eq!(session.recent_dumps().len(), 3);
+        } else {
+            let res = session
+                .host
+                .process_ipc_dumps(&fallback_state, &session.paths.logs_dir);
+            assert_eq!(res.len(), 3);
+            assert!(fallback_state.lock().unwrap().dump_requests.is_empty());
+        }
+
+        // Verify all 3 structured JSON dump files exist and deserialize cleanly.
+        let natives_json =
+            std::fs::read_to_string(data_root.join("logs/natives_dump.json")).unwrap();
+        let natives_dump: NativeTableDump = serde_json::from_str(&natives_json).unwrap();
+        assert_eq!(natives_dump.schema_version, 1);
+        assert_eq!(natives_dump.game_build, "gta6:rage9");
+
+        let skel_json =
+            std::fs::read_to_string(data_root.join("logs/skeleton_dump.json")).unwrap();
+        let skel_dump: SkeletonRigDump = serde_json::from_str(&skel_json).unwrap();
+        assert_eq!(skel_dump.schema_version, 1);
+        assert!(!skel_dump.bones.is_empty());
+        assert!(backlot_native::validate_rig_dump_against_biped_v1(&skel_dump).is_empty());
+
+        let dicts_json =
+            std::fs::read_to_string(data_root.join("logs/anim_dicts_dump.json")).unwrap();
+        let dicts_dump: AnimDictTableDump = serde_json::from_str(&dicts_json).unwrap();
+        assert_eq!(dicts_dump.schema_version, 1);
+        assert!(
+            !dicts_dump.dicts.is_empty(),
+            "loaded sample pack anim dicts must appear in anim_dicts_dump.json"
+        );
+
+        // 4. Verify tick-2+ SetNudge updates immediately (pre-tick) and supports short scene id lookup.
+        let nudge_resp2 = send_req(
+            &session,
+            &StudioIpcRequest::SetNudge {
+                scene_id: "cqc_wall_pin".into(),
+                dy_mm: -40.0,
+                dz_mm: 10.0,
+            },
+        );
+        assert!(matches!(nudge_resp2, StudioIpcResponse::NudgeAck { .. }));
+        session.step_once();
+        if session.ipc.is_none() {
+            assert_eq!(session.host.sync_ipc_nudges(&fallback_state), 1);
+            session.host.sync_ipc_snapshot(&fallback_state);
+        }
+        let updated = session.host.nudges.get(expected_key);
+        assert!((updated.dy_m + 0.040).abs() < 1e-5);
+        assert!((updated.dz_m - 0.010).abs() < 1e-5);
+
+        session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

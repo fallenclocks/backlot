@@ -6,13 +6,15 @@
 <title>Backlot Live Studio</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --panel: #131824;
-    --border: #232b3e;
+    --bg: #080b11;
+    --panel: #111622;
+    --panel2: #0c1019;
+    --border: #222c42;
     --text: #e6edf7;
     --muted: #8b9bb4;
     --accent: #ff4d94;
     --cyan: #22d3ee;
+    --purple: #a855f7;
     --ok: #34d399;
     --warn: #fbbf24;
     --err: #f87171;
@@ -20,264 +22,754 @@
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, ui-monospace, monospace;
     background: var(--bg);
     color: var(--text);
+    font-size: 12px;
   }
   header {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 14px 22px;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 20px;
     border-bottom: 1px solid var(--border);
-    background: linear-gradient(90deg, #121725, #1b1326);
+    background: linear-gradient(90deg, #101625, #1b1228);
   }
-  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.08em; }
+  header h1 { margin: 0; font-size: 17px; letter-spacing: 0.08em; }
   header h1 span { color: var(--accent); }
   .pill {
-    font-size: 12px;
+    font-size: 11px;
     padding: 4px 10px;
     border-radius: 999px;
-    background: rgba(34,211,238,0.12);
+    background: rgba(34,211,238,0.10);
     color: var(--cyan);
     border: 1px solid rgba(34,211,238,0.3);
+    white-space: nowrap;
   }
-  .grid {
+  .banner {
+    display: none;
+    padding: 9px 20px;
+    font-size: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .banner.err {
+    background: rgba(248,113,113,0.13);
+    border-color: rgba(248,113,113,0.45);
+    color: #fecaca;
+  }
+  .banner.warn {
+    background: rgba(251,191,36,0.11);
+    border-color: rgba(251,191,36,0.40);
+    color: #fde68a;
+  }
+  .banner.info {
+    background: rgba(34,211,238,0.10);
+    border-color: rgba(34,211,238,0.35);
+    color: #bae6fd;
+  }
+  .workspace {
     display: grid;
-    grid-template-columns: 1.15fr 1fr;
-    gap: 16px;
-    padding: 16px;
-    max-width: 1440px;
+    grid-template-columns: 1.12fr 1fr;
+    gap: 14px;
+    padding: 14px;
+    max-width: 1560px;
     margin: 0 auto;
+    align-items: start;
   }
-  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  @media (max-width: 1120px) { .workspace { grid-template-columns: 1fr; } }
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 16px;
+    padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 11px;
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
   }
   .card h2 {
     margin: 0;
-    font-size: 14px;
+    font-size: 13px;
     text-transform: uppercase;
     letter-spacing: 0.08em;
     color: var(--cyan);
   }
-  canvas {
+  .viewport-wrap {
+    position: relative;
     width: 100%;
-    height: 390px;
-    background: #080b10;
+    height: 430px;
+    background: #06090e;
     border: 1px solid var(--border);
     border-radius: 8px;
+    overflow: hidden;
   }
+  canvas#ikCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  canvas#ikCanvas:active { cursor: grabbing; }
+  .canvas-hint {
+    position: absolute;
+    bottom: 7px;
+    right: 10px;
+    font-size: 10px;
+    color: #64748b;
+    pointer-events: none;
+    background: rgba(6,9,14,0.75);
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .controls {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 10px 14px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px 14px;
   }
-  label {
+  .controls-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px 10px;
+  }
+  @media (max-width: 720px) { .controls, .controls-4 { grid-template-columns: 1fr; } }
+  label.ctrl {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    font-size: 12px;
+    gap: 3px;
+    font-size: 11px;
     color: var(--muted);
   }
-  label span.val { color: var(--text); font-weight: 600; float: right; }
-  input[type="range"] { width: 100%; accent-color: var(--accent); }
-  select {
-    background: #1c2436;
+  label.ctrl span.val { color: var(--text); font-weight: 600; float: right; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); margin: 0; }
+  input[type="text"], input[type="number"], select {
+    background: #171f30;
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  button {
+    background: #182133;
     color: var(--text);
     border: 1px solid var(--border);
     padding: 6px 10px;
     border-radius: 6px;
-    font-size: 12px;
-    font-family: inherit;
-  }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  button {
-    background: #1c2436;
-    color: var(--text);
-    border: 1px solid var(--border);
-    padding: 7px 12px;
-    border-radius: 6px;
     cursor: pointer;
-    font-size: 12px;
+    font-size: 11px;
     font-family: inherit;
+    transition: border-color 0.12s, background 0.12s;
   }
-  button:hover { border-color: var(--accent); }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.active {
+    background: rgba(34,211,238,0.18);
+    border-color: var(--cyan);
+    color: var(--cyan);
+    font-weight: 600;
+  }
   button.primary {
     background: linear-gradient(90deg, #db2777, #9333ea);
     border-color: transparent;
     font-weight: 600;
   }
+  button.warn-btn {
+    background: rgba(251,191,36,0.15);
+    border-color: rgba(251,191,36,0.5);
+    color: var(--warn);
+  }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    padding: 6px 11px;
+    border-radius: 6px;
+    background: var(--panel2);
+    color: var(--muted);
+  }
+  .tab-btn.active {
+    background: rgba(255,77,148,0.16);
+    border-color: var(--accent);
+    color: var(--text);
+  }
+  .tab-pane { display: none; flex-direction: column; gap: 10px; }
+  .tab-pane.active { display: flex; }
   .metrics {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 7px;
   }
+  @media (max-width: 720px) { .metrics { grid-template-columns: repeat(2, 1fr); } }
   .metric {
-    background: #0d111a;
+    background: var(--panel2);
     border: 1px solid var(--border);
     border-radius: 6px;
-    padding: 8px 10px;
+    padding: 7px 9px;
   }
-  .metric .k { font-size: 11px; color: var(--muted); }
-  .metric .v { font-size: 15px; font-weight: 700; margin-top: 2px; }
+  .metric .k { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .metric .v { font-size: 13px; font-weight: 700; margin-top: 2px; word-break: break-word; }
   .ok { color: var(--ok); }
   .warn { color: var(--warn); }
   .err { color: var(--err); }
-  .log-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 4px;
+  .check { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text); cursor: pointer; }
+  .svg-graph-box {
+    background: #070a10;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px;
+    overflow-x: auto;
   }
-  .log {
-    background: #080b10;
+  .timeline-box {
+    background: #070a10;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  canvas#timelineCanvas {
+    width: 100%;
+    height: 60px;
+    display: block;
+    cursor: pointer;
+  }
+  .log-box {
+    background: #070a10;
     border: 1px solid var(--border);
     border-radius: 6px;
-    padding: 10px;
-    height: 220px;
+    padding: 8px 10px;
+    height: 195px;
     overflow-y: auto;
-    font-size: 12px;
-    line-height: 1.5;
+    font-size: 11px;
+    line-height: 1.45;
   }
-  .cmd-line { border-bottom: 1px solid #151b29; padding: 3px 0; }
+  .cmd-line { border-bottom: 1px solid #141b2b; padding: 3px 0; }
   .tick-badge { color: var(--accent); font-weight: 700; margin-right: 6px; }
-  .check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; }
+  .cat-badge {
+    display: inline-block;
+    font-size: 9px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    margin-right: 6px;
+    background: #1b2436;
+    color: var(--cyan);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 7px;
+    border-bottom: 1px solid #1a2335;
+  }
+  th { color: var(--muted); font-weight: 600; background: var(--panel2); position: sticky; top: 0; }
+  .table-wrap {
+    max-height: 280px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #080c13;
+  }
+  .tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    font-size: 11px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .tag-chip.on {
+    background: rgba(168,85,247,0.22);
+    border-color: var(--purple);
+    color: #e9d5ff;
+  }
+  .sub-box {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>BACKLOT <span>LIVE STUDIO</span></h1>
-  <div class="row" style="gap:8px;">
+  <div class="row">
     <div class="pill" id="liveIpcPill">IPC: Offline Mock Mode</div>
-    <div class="pill" id="packStatusPill">Loading manifest.toml…</div>
-    <div class="pill">Backed by Rust: backlot-stage · backlot-cast · backlot-bridge</div>
+    <div class="pill" id="packStatusPill">Loading pack…</div>
+    <div class="pill" id="packCountsPill">0 scenes · 0 overrides</div>
   </div>
 </header>
-<div id="lintBanner" style="display:none; padding:10px 22px; background:rgba(248,113,113,0.12); border-bottom:1px solid rgba(248,113,113,0.4); color:#fecaca; font-size:12px;"></div>
 
-<div class="grid">
-  <!-- LEFT: Live Two-Bone IK & Height-Delta Retargeting -->
+<div id="lintBanner" class="banner"></div>
+<div id="errorBanner" class="banner err"></div>
+
+<div class="workspace">
+  <!-- LEFT: Interactive 3D Multi-View Viewport + Body Size Controls -->
   <section class="card">
-    <h2>1. Live Two-Bone IK &amp; Scene Viewport</h2>
-    <canvas id="ikCanvas" width="640" height="390"></canvas>
+    <div class="card-head">
+      <h2>1. 3D 22-Bone &amp; 14-Volume Viewport</h2>
+      <div class="row" id="viewModeBtns">
+        <button class="active" data-view="orbit" onclick="setViewMode('orbit')">3D Orbit</button>
+        <button data-view="side" onclick="setViewMode('side')">Side (Y-Z)</button>
+        <button data-view="front" onclick="setViewMode('front')">Front (X-Z)</button>
+        <button data-view="top" onclick="setViewMode('top')">Top-Down (X-Y)</button>
+        <button data-view="split" onclick="setViewMode('split')">Split (3D + Top)</button>
+      </div>
+    </div>
+
+    <div class="viewport-wrap">
+      <canvas id="ikCanvas"></canvas>
+      <div class="canvas-hint">Drag: Orbit · Shift+Drag: Pan · Scroll: Zoom · Double-Click: Reset</div>
+    </div>
 
     <div class="row">
-      <button onclick="applyPreset(196, 152, 0.55)">6'5" &rarr; 5'0"</button>
-      <button onclick="applyPreset(152, 196, 0.55)">5'0" &rarr; 6'5"</button>
-      <button onclick="applyPreset(213, 91, 0.55)">7'0" &rarr; 3'0"</button>
-      <button onclick="applyPreset(178, 178, 0.60)">5'10" &rarr; 5'10"</button>
-      <label class="check" style="margin-left:auto; flex-direction:row;">
+      <button onclick="applyPreset(196, 152, 0.55, 'average', 'average')">6'5" &rarr; 5'0"</button>
+      <button onclick="applyPreset(152, 196, 0.55, 'average', 'average')">5'0" &rarr; 6'5"</button>
+      <button onclick="applyPreset(178, 178, 0.55, 'average', 'average')">5'10" &rarr; 5'10"</button>
+      <button onclick="applyPreset(173, 180, 0.55, 'skinny', 'heavy')">Skinny &rarr; Heavy</button>
+      <button onclick="applyPreset(180, 180, 0.65, 'heavy', 'heavy')">Heavy &rarr; Heavy</button>
+      <button onclick="applyPreset(188, 173, 0.55, 'muscular', 'skinny')">Muscular &rarr; Skinny</button>
+      <label class="check" style="margin-left:auto;">
         <input type="checkbox" id="pelvisComp" checked onchange="onSliderChange()" />
-        Pelvis Compensation
+        Pelvis Comp
       </label>
     </div>
 
     <div class="controls">
-      <label>
+      <label class="ctrl">
         <div>Actor A Height (Cyan) <span class="val" id="valA">196 cm (6'5")</span></div>
-        <input type="range" id="heightA" min="85" max="230" value="196" oninput="updateIkPreview()" onchange="runSim(true)" />
+        <input type="range" id="heightA" min="85" max="230" value="196" oninput="updateIkPreview()" onchange="onBodyChanged()" />
       </label>
-      <label>
+      <label class="ctrl">
         <div>Actor B Height (Pink) <span class="val" id="valB">152 cm (5'0")</span></div>
-        <input type="range" id="heightB" min="85" max="230" value="152" oninput="updateIkPreview()" onchange="runSim(true)" />
+        <input type="range" id="heightB" min="85" max="230" value="152" oninput="updateIkPreview()" onchange="onBodyChanged()" />
       </label>
-      <label>
+      <label class="ctrl">
+        <div>Actor A Build</div>
+        <select id="buildA" onchange="onBodyChanged()">
+          <option value="skinny">Skinny</option>
+          <option value="average" selected>Average</option>
+          <option value="muscular">Muscular</option>
+          <option value="heavy">Heavy</option>
+        </select>
+      </label>
+      <label class="ctrl">
+        <div>Actor B Build</div>
+        <select id="buildB" onchange="onBodyChanged()">
+          <option value="skinny">Skinny</option>
+          <option value="average" selected>Average</option>
+          <option value="muscular">Muscular</option>
+          <option value="heavy">Heavy</option>
+        </select>
+      </label>
+      <label class="ctrl">
         <div>Target Separation <span class="val" id="valSep">0.55 m</span></div>
-        <input type="range" id="sep" min="0.35" max="1.80" step="0.01" value="0.55" oninput="updateIkPreview()" onchange="runSim(true)" />
+        <input type="range" id="sep" min="0.30" max="1.80" step="0.01" value="0.55" oninput="updateIkPreview()" onchange="runSim(true)" />
       </label>
-      <label>
+      <label class="ctrl">
         <div>Max Knee Flex <span class="val" id="valKnee">48&deg;</span></div>
-        <input type="range" id="maxKnee" min="5" max="75" value="48" oninput="updateIkPreview()" onchange="runSim(true)" />
+        <input type="range" id="maxKnee" min="5" max="85" value="48" oninput="updateIkPreview()" onchange="runSim(true)" />
       </label>
     </div>
 
     <div class="metrics" id="ikMetrics"></div>
   </section>
 
-  <!-- RIGHT: Director Mode Scene Graph & ActorSim Timeline -->
+  <!-- RIGHT: Multi-Tab Authoring & Audit Workspace -->
   <section class="card">
-    <h2>2. Director Mode Timeline (backlot-stage + backlot-cast)</h2>
-
-    <div class="row">
-      <select id="sceneSelect" onchange="runSim(false)">
-        <option value="cqc_wall_pin">Wall Pin Takedown (Grappling)</option>
-        <option value="cqc_punch_combo">3-Hit Punch Combo (Jab / Cross / Uppercut)</option>
-      </select>
-      <button class="primary" onclick="runSim(false)" style="margin-left:auto;">Re-Run Sim</button>
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="director" onclick="switchTab('director')">Director &amp; Graph</button>
+      <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">Body Matrix Audit</button>
+      <button class="tab-btn" data-tab="context" onclick="switchTab('context')">Nudges, Context &amp; Layers</button>
+      <button class="tab-btn" data-tab="clips" onclick="switchTab('clips')">.bclip &amp; Live IPC</button>
     </div>
 
-    <div class="row">
-      <label class="check"><input type="checkbox" id="optHotReload" checked onchange="runSim(false)" /> Hot-Reload @ T45</label>
-      <label class="check"><input type="checkbox" id="optWitness" checked onchange="runSim(false)" /> Witness @ T60</label>
-      <label class="check"><input type="checkbox" id="optCombat" onchange="runSim(false)" /> Combat Abort @ T120</label>
-    </div>
+    <!-- TAB 1: DIRECTOR & SCENE GRAPH -->
+    <div class="tab-pane active" id="tab-director">
+      <div class="row">
+        <select id="sceneSelect" onchange="onSceneSelected()" style="flex:1; min-width:190px;"></select>
+        <select id="anchorSelect" onchange="runSim(false)" title="Anchor Override" style="min-width:110px;">
+          <option value="">Auto Anchor</option>
+        </select>
+        <button class="primary" id="reRunBtn" onclick="runSim(false)">Re-Run Sim</button>
+      </div>
 
-    <div class="controls">
-      <label>
-        <div>Scene Intensity <span class="val" id="valInt">50%</span></div>
-        <input type="range" id="optIntensity" min="0" max="100" value="50" oninput="document.getElementById('valInt').textContent=this.value+'%'" onchange="runSim(true)" />
-      </label>
-      <label>
-        <div>Live Nudge (dY / dZ) <span class="val" id="valNudge">0 mm / 0 mm</span></div>
-        <div class="row" style="gap:6px;">
-          <input type="range" id="nudgeDy" min="-150" max="150" step="5" value="0" style="flex:1;" oninput="updateNudgeLabel()" onchange="runSim(true)" />
-          <input type="range" id="nudgeDz" min="-150" max="150" step="5" value="0" style="flex:1;" oninput="updateNudgeLabel()" onchange="runSim(true)" />
+      <div id="overrideOnlyNotice" class="sub-box" style="display:none; color:#bae6fd;">
+        <strong>Override / Layer-Only Pack</strong>
+        <div id="overrideTargetsList" style="font-size:11px; color:var(--muted);"></div>
+      </div>
+
+      <!-- Visual SVG Scene State Graph -->
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:11px; color:var(--cyan);">Scene State Graph (Click Node to Jump)</strong>
+          <div class="row" id="directorActionBar"></div>
         </div>
-      </label>
-    </div>
-
-    <div class="row">
-      <button id="playBtn" onclick="togglePlay()">Play</button>
-      <label class="check"><input type="checkbox" id="optLoop" checked /> Loop</label>
-      <input type="range" id="tickSlider" min="0" max="179" value="0" style="flex:1;" oninput="renderTick(+this.value)" />
-      <span id="tickLabel" style="font-size:12px; min-width:95px; text-align:right;">Tick 1 / 180</span>
-    </div>
-
-    <div class="metrics" id="simMetrics"></div>
-
-    <div>
-      <div class="log-header">
-        <span style="font-size:11px; color:var(--muted);">Emitted SceneCommand Stream (Current &amp; Recent Ticks)</span>
-        <div class="row" style="gap:6px;">
-          <button id="copyAiBtn" onclick="copyLogsForAi()" style="padding:4px 10px; font-size:11px;">Copy Logs for AI</button>
-          <button id="runAllCopyBtn" class="primary" onclick="runAllAndCopyForAi()" style="padding:4px 10px; font-size:11px;">Run All &amp; Copy All</button>
+        <div class="svg-graph-box" id="sceneGraphSvg">
+          <div style="color:var(--muted); padding:10px;">Select a scene to visualize its node graph.</div>
         </div>
       </div>
-      <div class="log" id="cmdLog"></div>
+
+      <!-- Toggles & Intensity -->
+      <div class="row" style="justify-content:space-between;">
+        <div class="row">
+          <label class="check"><input type="checkbox" id="optHotReload" checked onchange="runSim(false)" /> Hot-Reload @ T45</label>
+          <label class="check"><input type="checkbox" id="optWitness" checked onchange="runSim(false)" /> Witness @ T60</label>
+          <label class="check"><input type="checkbox" id="optCombat" onchange="runSim(false)" /> Combat Abort @ T120</label>
+        </div>
+        <div class="row" style="min-width:170px;">
+          <span style="font-size:11px; color:var(--muted);">Intensity:</span>
+          <input type="range" id="optIntensity" min="0" max="100" value="50" style="width:90px;" oninput="document.getElementById('valInt').textContent=this.value+'%'" onchange="runSim(true)" />
+          <span id="valInt" style="font-size:11px; font-weight:600;">50%</span>
+        </div>
+      </div>
+
+      <!-- Multi-track Timeline Bar + Playback -->
+      <div class="timeline-box">
+        <canvas id="timelineCanvas"></canvas>
+        <div class="row">
+          <button id="playBtn" onclick="togglePlay()">Play</button>
+          <button onclick="stepTick(-1)">&lt;</button>
+          <button onclick="stepTick(1)">&gt;</button>
+          <label class="check"><input type="checkbox" id="optLoop" checked /> Loop</label>
+          <input type="range" id="tickSlider" min="0" max="0" value="0" style="flex:1;" oninput="renderTick(+this.value)" />
+          <span id="tickLabel" style="font-size:11px; min-width:105px; text-align:right;">Tick 0 / 0</span>
+        </div>
+      </div>
+
+      <div class="metrics" id="simMetrics"></div>
+
+      <!-- Command Stream with Filters -->
+      <div>
+        <div class="row" style="justify-content:space-between; margin-bottom:5px;">
+          <div class="row" id="cmdFilterBtns">
+            <button class="active" data-cat="all" onclick="setCmdFilter('all')">All</button>
+            <button data-cat="lifecycle" onclick="setCmdFilter('lifecycle')">Lifecycle</button>
+            <button data-cat="clips" onclick="setCmdFilter('clips')">Clips &amp; Windows</button>
+            <button data-cat="ik" onclick="setCmdFilter('ik')">IK &amp; Pose</button>
+          </div>
+          <div class="row">
+            <button id="copyAiBtn" onclick="copyLogsForAi()">Copy JSON</button>
+            <button id="runAllCopyBtn" class="primary" onclick="runAllAndCopyForAi()">Run All &amp; Copy All</button>
+          </div>
+        </div>
+        <div class="log-box" id="cmdLog"></div>
+      </div>
     </div>
 
-    <div style="border-top:1px solid var(--border); padding-top:10px;">
-      <div class="row" style="margin-bottom:8px;">
-        <strong style="font-size:12px;">.bclip Keyframe Inspector</strong>
-        <select id="clipSelect" onchange="sampleSelectedClip()" style="flex:1; min-width:140px;"></select>
-        <input type="range" id="clipTimeSlider" min="0" max="1" step="0.05" value="0" style="width:120px;" oninput="sampleSelectedClip()" />
-        <span id="clipTimeLabel" style="font-size:11px; color:var(--muted); min-width:52px;">0.00 s</span>
+    <!-- TAB 2: BODY-SIZE STRESS MATRIX AUDIT -->
+    <div class="tab-pane" id="tab-audit">
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:12px; color:var(--cyan);">1-Click Body-Size Stress Matrix</strong>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="auditAllScenes" /> All Pack Scenes</label>
+            <button class="primary" id="auditFastBtn" onclick="runMatrixAudit('fast')">Run Fast (7-Pair)</button>
+            <button id="auditFullBtn" onclick="runMatrixAudit('full')">Run Full (25-Pair)</button>
+          </div>
+        </div>
+        <div id="auditSummaryBar" style="font-size:11px; color:var(--muted);">
+          Evaluates 22-bone FK/IK + 14-volume penetrations + ROM + foot skate across body builds.
+        </div>
       </div>
-      <div id="clipSummary" style="font-size:11px; color:var(--muted);">No .bclip files discovered in pack directory.</div>
+      <div id="auditResultsWrap" class="table-wrap" style="max-height:460px;">
+        <div style="padding:14px; color:var(--muted);">Click "Run Fast (7-Pair)" or "Run Full (25-Pair)" to stress-test all body combinations.</div>
+      </div>
+    </div>
+
+    <!-- TAB 3: NUDGES, ACTOR/WORLD CONTEXT & CONDITIONAL LAYERS -->
+    <div class="tab-pane" id="tab-context">
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:12px; color:var(--cyan);">Pre-IK Persistent Alignment Nudges</strong>
+          <span id="nudgeStatusText" style="font-size:11px; color:var(--muted);">Not saved yet</span>
+        </div>
+        <div class="controls-4">
+          <label class="ctrl">
+            <div>dX <span class="val" id="valNudgeX">0 mm</span></div>
+            <input type="range" id="nudgeDx" min="-150" max="150" step="5" value="0" oninput="updateNudgeLabel()" onchange="runSim(true)" />
+          </label>
+          <label class="ctrl">
+            <div>dY <span class="val" id="valNudgeY">0 mm</span></div>
+            <input type="range" id="nudgeDy" min="-150" max="150" step="5" value="0" oninput="updateNudgeLabel()" onchange="runSim(true)" />
+          </label>
+          <label class="ctrl">
+            <div>dZ <span class="val" id="valNudgeZ">0 mm</span></div>
+            <input type="range" id="nudgeDz" min="-150" max="150" step="5" value="0" oninput="updateNudgeLabel()" onchange="runSim(true)" />
+          </label>
+          <label class="ctrl">
+            <div>Yaw <span class="val" id="valNudgeYaw">0&deg;</span></div>
+            <input type="range" id="nudgeYaw" min="-45" max="45" step="1" value="0" oninput="updateNudgeLabel()" onchange="runSim(true)" />
+          </label>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="saveNudges(false)">Save Nudges</button>
+          <button onclick="saveNudges(true)">Push to Live Game (IPC)</button>
+          <button onclick="loadSavedNudge(true)">Load Saved</button>
+          <button onclick="resetNudges()">Reset</button>
+        </div>
+      </div>
+
+      <div class="sub-box">
+        <strong style="font-size:12px; color:var(--cyan);">Actor &amp; World Context (Live Test Overrides &amp; Layers)</strong>
+        <div class="controls">
+          <label class="ctrl">
+            <div>Actor A Stamina <span class="val" id="valStamA">Default (100%)</span></div>
+            <input type="range" id="stamA" min="0" max="100" value="100" oninput="updateContextLabels()" onchange="runSim(true)" />
+          </label>
+          <label class="ctrl">
+            <div>Actor B Stamina <span class="val" id="valStamB">Default (100%)</span></div>
+            <input type="range" id="stamB" min="0" max="100" value="100" oninput="updateContextLabels()" onchange="runSim(true)" />
+          </label>
+          <label class="ctrl">
+            <div>Actor A Status Tags (comma-separated)</div>
+            <input type="text" id="tagsA" placeholder="e.g. injured, fatigued" onchange="runSim(true)" />
+          </label>
+          <label class="ctrl">
+            <div>Actor B Status Tags (comma-separated)</div>
+            <input type="text" id="tagsB" placeholder="e.g. scared, drunk" onchange="runSim(true)" />
+          </label>
+        </div>
+        <div style="font-size:11px; color:var(--muted);">Actor A Wearables (Click to toggle):</div>
+        <div class="row" id="wearablesBar"></div>
+        <div class="controls" style="margin-top:4px;">
+          <label class="ctrl">
+            <div>World Weather</div>
+            <select id="worldWeather" onchange="runSim(true)">
+              <option value="">Default</option>
+              <option value="CLEAR">CLEAR</option>
+              <option value="RAIN">RAIN</option>
+              <option value="THUNDER">THUNDER</option>
+              <option value="FOGGY">FOGGY</option>
+            </select>
+          </label>
+          <label class="ctrl">
+            <div>Wanted Level</div>
+            <select id="wantedLevel" onchange="runSim(true)">
+              <option value="">Default</option>
+              <option value="0">0 (None)</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div class="sub-box">
+        <strong style="font-size:12px; color:var(--cyan);">Fired Overrides &amp; Conditional Layer Traces</strong>
+        <div id="overridesTraceBox" style="font-size:11px; color:var(--muted);">Run simulation to inspect fired overrides &amp; anim_layers.</div>
+      </div>
+    </div>
+
+    <!-- TAB 4: .BCLIP INSPECTOR & LIVE IPC -->
+    <div class="tab-pane" id="tab-clips">
+      <div class="sub-box">
+        <strong style="font-size:12px; color:var(--cyan);">.bclip Frame-by-Frame Inspector</strong>
+        <div class="row">
+          <select id="clipSelect" onchange="onSelectClip()" style="flex:1; min-width:160px;"></select>
+          <button onclick="stepClipFrame(-1)">&lt; Prev</button>
+          <input type="range" id="clipFrameSlider" min="0" max="0" step="1" value="0" style="width:130px;" oninput="sampleSelectedClip()" />
+          <button onclick="stepClipFrame(1)">Next &gt;</button>
+          <span id="clipFrameLabel" style="font-size:11px; color:var(--text); min-width:92px;">Frame 0 / 0</span>
+        </div>
+        <div id="clipSummary" style="font-size:11px; color:var(--muted);">No .bclip files discovered in pack directory.</div>
+        <div id="clipMarkersBar" class="row"></div>
+        <div class="table-wrap" style="max-height:200px;" id="clipBonesTable"></div>
+      </div>
+
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:12px; color:var(--cyan);">Live Game IPC Diagnostics</strong>
+          <div class="row">
+            <button onclick="fetchLiveSnapshot()">Refresh Live Snapshot</button>
+            <button onclick="triggerLiveDump('natives')">Dump Natives</button>
+            <button onclick="triggerLiveDump('skeleton')">Dump Skeleton</button>
+            <button onclick="triggerLiveDump('anim_dicts')">Dump AnimDicts</button>
+          </div>
+        </div>
+        <div id="liveSnapshotBox" style="font-size:11px; color:var(--muted);">
+          Live IPC offline (or click "Refresh Live Snapshot" when game is attached).
+        </div>
+      </div>
     </div>
   </section>
 </div>
 
 <script>
+// Canonical RAGE 9 22-bone hierarchy (BIPED_V1_PARENTS)
+const BIPED_EDGES = [
+  [11816, 0], [23553, 11816], [24816, 23553], [24817, 24816], [24818, 24817],
+  [39317, 24818], [31086, 39317],
+  [64729, 24818], [45509, 64729], [61163, 45509], [18905, 61163],
+  [10706, 24818], [40269, 10706], [28252, 40269], [57005, 28252],
+  [58271, 11816], [63931, 58271], [14201, 63931],
+  [51826, 11816], [36864, 51826], [52301, 36864]
+];
+const LIMB_END_BONE = {
+  LeftHand: 18905,
+  RightHand: 57005,
+  LeftFoot: 14201,
+  RightFoot: 52301
+};
+const WEARABLE_NAMES = ['hat','glasses','mask','jacket','gloves','bag','exposed_torso','exposed_lower','uniform'];
+const BUILD_PRESET_MAP = {
+  '5\'0" Skinny': { cm: 152, build: 'skinny' },
+  '5\'10" Average': { cm: 178, build: 'average' },
+  '6\'2" Muscular': { cm: 188, build: 'muscular' },
+  '5\'11" Heavy': { cm: 180, build: 'heavy' },
+  '6\'5" Average': { cm: 196, build: 'average' }
+};
+
+let packData = null;
 let simData = null;
+let ikPreviewData = null;
+let auditData = null;
 let playing = false;
 let playTimer = null;
+let lastPackMtime = null;
+let viewMode = 'orbit';
+let cmdFilter = 'all';
+let startNode = null;
+let triggerAction = null;
+let selectedWearables = new Set();
+let liveIpcPort = 7879;
+let currentClipMeta = new Map();
+
+const cam = {
+  yaw: 0.44,
+  pitch: 0.23,
+  dist: 3.15,
+  panX: 0.0,
+  panY: 0.0,
+  panZ: 0.0
+};
+
+function resetCamera() {
+  cam.yaw = 0.44;
+  cam.pitch = 0.23;
+  cam.dist = 3.15;
+  cam.panX = 0.0;
+  cam.panY = 0.0;
+  cam.panZ = 0.0;
+  redrawCurrentCanvas();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
+function showError(msg) {
+  const b = document.getElementById('errorBanner');
+  if (!msg) {
+    b.style.display = 'none';
+    b.textContent = '';
+  } else {
+    b.style.display = 'block';
+    b.textContent = `Studio Error: ${msg}`;
+  }
+}
+
+async function fetchJson(url, opts) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+  }
+  if (!res.ok) {
+    throw new Error((data && data.error) ? data.error : `HTTP ${res.status} ${res.statusText}`);
+  }
+  return data;
+}
 
 function cmToFeet(cm) {
   const inches = Math.round(cm / 2.54);
   return `${Math.floor(inches / 12)}'${inches % 12}"`;
 }
 
+function switchTab(name) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === `tab-${name}`));
+}
+
+function setViewMode(mode) {
+  viewMode = mode;
+  document.querySelectorAll('#viewModeBtns button').forEach(b => b.classList.toggle('active', b.dataset.view === mode));
+  redrawCurrentCanvas();
+}
+
+function setCmdFilter(cat) {
+  cmdFilter = cat;
+  document.querySelectorAll('#cmdFilterBtns button').forEach(b => b.classList.toggle('active', b.dataset.cat === cat));
+  if (simData) renderCommandLog(+document.getElementById('tickSlider').value);
+}
+
+function renderWearablesBar() {
+  const bar = document.getElementById('wearablesBar');
+  bar.innerHTML = WEARABLE_NAMES.map(w =>
+    `<span class="tag-chip ${selectedWearables.has(w) ? 'on' : ''}" onclick="toggleWearable('${w}')">${w}</span>`
+  ).join('');
+}
+
+function toggleWearable(w) {
+  if (selectedWearables.has(w)) selectedWearables.delete(w);
+  else selectedWearables.add(w);
+  renderWearablesBar();
+  runSim(true);
+}
+
+function updateNudgeLabel() {
+  document.getElementById('valNudgeX').textContent = `${document.getElementById('nudgeDx').value} mm`;
+  document.getElementById('valNudgeY').textContent = `${document.getElementById('nudgeDy').value} mm`;
+  document.getElementById('valNudgeZ').textContent = `${document.getElementById('nudgeDz').value} mm`;
+  document.getElementById('valNudgeYaw').textContent = `${document.getElementById('nudgeYaw').value}°`;
+}
+
+function updateContextLabels() {
+  const sa = +document.getElementById('stamA').value;
+  const sb = +document.getElementById('stamB').value;
+  document.getElementById('valStamA').textContent = `${sa}%`;
+  document.getElementById('valStamB').textContent = `${sb}%`;
+}
+
 function readSliderParams() {
   const heightA = +document.getElementById('heightA').value;
   const heightB = +document.getElementById('heightB').value;
+  const buildA = document.getElementById('buildA').value;
+  const buildB = document.getElementById('buildB').value;
   const sep = +document.getElementById('sep').value;
   const maxKnee = +document.getElementById('maxKnee').value;
   const pelvisComp = document.getElementById('pelvisComp').checked;
@@ -290,190 +782,196 @@ function readSliderParams() {
   return {
     actor_a_cm: heightA,
     actor_b_cm: heightB,
+    actor_a_build: buildA,
+    actor_b_build: buildB,
     separation_m: sep,
     max_knee_flex_deg: maxKnee,
     allow_pelvis_compensation: pelvisComp
   };
 }
 
-function applyPreset(a, b, s) {
+function buildSimRequest(sceneId) {
+  const params = readSliderParams();
+  const parseTags = (id) => document.getElementById(id).value.split(',').map(s => s.trim()).filter(Boolean);
+  const anchorVal = document.getElementById('anchorSelect').value;
+  const weatherVal = document.getElementById('worldWeather').value;
+  const wantedVal = document.getElementById('wantedLevel').value;
+  return {
+    ...params,
+    scene_id: sceneId,
+    intensity: (+document.getElementById('optIntensity').value) / 100.0,
+    nudge_dx_mm: +document.getElementById('nudgeDx').value,
+    nudge_dy_mm: +document.getElementById('nudgeDy').value,
+    nudge_dz_mm: +document.getElementById('nudgeDz').value,
+    nudge_yaw_deg: +document.getElementById('nudgeYaw').value,
+    hot_reload: document.getElementById('optHotReload').checked,
+    witness_alert: document.getElementById('optWitness').checked,
+    combat_interrupt: document.getElementById('optCombat').checked,
+    start_node: startNode,
+    trigger_action: triggerAction,
+    actor_a_stamina: (+document.getElementById('stamA').value) / 100.0,
+    actor_b_stamina: (+document.getElementById('stamB').value) / 100.0,
+    actor_a_tags: parseTags('tagsA'),
+    actor_b_tags: parseTags('tagsB'),
+    actor_a_wearables: Array.from(selectedWearables),
+    weather: weatherVal || null,
+    wanted_level: wantedVal === '' ? null : +wantedVal,
+    anchor_kind: anchorVal || null
+  };
+}
+
+function applyPreset(a, b, s, buildA = 'average', buildB = 'average') {
   document.getElementById('heightA').value = a;
   document.getElementById('heightB').value = b;
+  document.getElementById('buildA').value = buildA;
+  document.getElementById('buildB').value = buildB;
   document.getElementById('sep').value = s;
-  runSim(true);
+  onBodyChanged();
 }
 
 function onSliderChange() {
   runSim(true);
 }
 
+async function onBodyChanged() {
+  await loadSavedNudge(false);
+  await runSim(true);
+}
+
+async function onSceneSelected() {
+  startNode = null;
+  triggerAction = null;
+  populateAnchorDropdown();
+  renderSceneGraphSvg(null);
+  await loadSavedNudge(false);
+  await runSim(false);
+}
+
+function selectedSceneMeta() {
+  if (!packData || !packData.scenes) return null;
+  const val = document.getElementById('sceneSelect').value;
+  return packData.scenes.find(s => s.full_id === val || s.id === val) || null;
+}
+
+function populateAnchorDropdown() {
+  const sel = document.getElementById('anchorSelect');
+  const meta = selectedSceneMeta();
+  const prev = sel.value;
+  const anchors = meta ? (meta.allowed_anchors || []) : [];
+  sel.innerHTML = `<option value="">Auto Anchor</option>` +
+    anchors.map(a => `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join('');
+  if (anchors.includes(prev)) sel.value = prev;
+}
+
 async function updateIkPreview() {
   const params = readSliderParams();
-  const res = await fetch('/api/ik', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params)
-  });
-  const data = await res.json();
-  drawRigScene(data.report, { node: 'live slider preview', ikWeight: 1.0, gen: 1, witness: false, aborted: false, hitFlash: false, outfitSwapped: false });
-  renderIkMetrics(data.report, data.hash_a, data.hash_b);
-}
-
-function drawRigScene(report, overlay) {
-  const c = document.getElementById('ikCanvas');
-  const ctx = c.getContext('2d');
-  ctx.clearRect(0, 0, c.width, c.height);
-
-  const scale = 135;
-  const ox = 180;
-  const oy = 355;
-  const toPx = ([y, z]) => [ox + y * scale, oy - z * scale];
-
-  // Grid & ground line
-  ctx.strokeStyle = '#182032';
-  ctx.lineWidth = 1;
-  for (let m = 0; m <= 2.2; m += 0.5) {
-    const [, py] = toPx([0, m]);
-    ctx.beginPath(); ctx.moveTo(20, py); ctx.lineTo(c.width - 20, py); ctx.stroke();
-    ctx.fillStyle = '#53627c'; ctx.font = '11px monospace';
-    ctx.fillText(`${m.toFixed(1)}m`, 24, py - 4);
-  }
-  ctx.strokeStyle = '#334155';
-  ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(20, oy); ctx.lineTo(c.width - 20, oy); ctx.stroke();
-
-  // HUD overlay badges on canvas
-  ctx.fillStyle = '#22d3ee';
-  ctx.font = 'bold 12px monospace';
-  const capText = overlay.captureRadius ? `  |  CAP: ${overlay.captureRadius.toFixed(2)}m (${overlay.captureAuto ? 'auto' : 'pack'})` : '';
-  const posText = overlay.posture ? `  |  ${overlay.posture.toUpperCase()}` : '';
-  ctx.fillText(`NODE: ${overlay.node.toUpperCase()}  |  IK: ${(overlay.ikWeight * 100).toFixed(0)}%${capText}${posText}`, 24, 22);
-
-  let badgeY = 40;
-  if (overlay.hitFlash) {
-    ctx.fillStyle = '#fb923c';
-    ctx.fillText('⚡ HIT WINDOW IMPACT', 24, badgeY);
-    badgeY += 18;
-  }
-  if (overlay.outfitSwapped) {
-    ctx.fillStyle = '#c084fc';
-    ctx.fillText('👕 VARIATION SWAPPED (PRE-SCENE OUTFIT SNAPSHOTTED)', 24, badgeY);
-    badgeY += 18;
-  }
-  if (overlay.witness) {
-    ctx.fillStyle = '#fbbf24';
-    ctx.fillText('⚠ WITNESS ALERT ACTIVE (NATIVE DISPATCH)', 24, badgeY);
-    badgeY += 18;
-  }
-  if (overlay.aborted) {
-    ctx.fillStyle = '#f87171';
-    ctx.fillText('✖ EMERGENCY COMBAT ABORT — OUTFITS & COLLISIONS RESTORED', 24, badgeY);
-  }
-
-  const drawRig = (joints, color, labelRight) => {
-    const byName = Object.fromEntries(joints);
-    const drawSeg = (a, b) => {
-      if (!byName[a] || !byName[b]) return;
-      const [x1, y1] = toPx(byName[a]);
-      const [x2, y2] = toPx(byName[b]);
-      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-    };
-
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 4;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    // Draw anatomical branches so head connects to shoulder (never to hand).
-    if (byName.knee) {
-      drawSeg('foot', 'knee');
-      drawSeg('knee', 'pelvis');
-    } else {
-      drawSeg('foot', 'pelvis');
-    }
-    drawSeg('pelvis', 'shoulder');
-    if (byName.head) drawSeg('shoulder', 'head');
-    if (byName.elbow) {
-      drawSeg('shoulder', 'elbow');
-      drawSeg('elbow', 'hand');
-    } else if (byName.hand) {
-      drawSeg('shoulder', 'hand');
-    }
-
-    ctx.textAlign = labelRight ? 'left' : 'right';
-    const labelDx = labelRight ? 8 : -8;
-    joints.forEach(([name, p]) => {
-      const [x, y] = toPx(p);
-      ctx.fillStyle = '#0b0e14';
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2.5;
-      ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '11px monospace';
-      ctx.fillText(name, x + labelDx, y + 3);
+  try {
+    const data = await fetchJson('/api/ik', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
     });
-    ctx.textAlign = 'left';
-  };
-
-  drawRig(report.actor_a_joints_2d, '#22d3ee', false);
-  drawRig(report.actor_b_joints_2d, '#ff4d94', true);
-
-  // Highlight active Two-Bone IK contact pin lock or hit impact burst
-  if (overlay.ikWeight > 0.5) {
-    const hand = report.actor_a_joints_2d.find(([n]) => n === 'hand');
-    if (hand) {
-      const [hx, hy] = toPx(hand[1]);
-      ctx.strokeStyle = overlay.hitFlash ? '#fb923c' : '#34d399';
-      ctx.lineWidth = overlay.hitFlash ? 3 : 2;
-      ctx.beginPath(); ctx.arc(hx, hy, overlay.hitFlash ? 16 : 11, 0, Math.PI * 2); ctx.stroke();
-    }
+    showError(null);
+    ikPreviewData = data;
+    draw3DViewport({
+      poses: data.poses || [],
+      volumes: data.volumes || [],
+      penetrations: data.penetrations || [],
+      anchor: null,
+      node: 'live slider preview',
+      posture: 'standing',
+      ikWeight: 1.0,
+      effectiveSep: data.report.effective_separation_m,
+      captureRadius: null,
+      captureAuto: true,
+      activeWindows: [],
+      activeKeyframes: []
+    });
+    renderIkMetrics(data.report, data.hash_a, data.hash_b, data.penetrations || [], data.poses || []);
+  } catch (err) {
+    showError(err.message);
   }
-}
-
-function renderIkMetrics(r, hashA, hashB) {
-  const errClass = r.hand_error_mm < 5 ? 'ok' : (r.hand_error_mm < 40 ? 'warn' : 'err');
-  const penClass = r.foot_penetration_mm < 1 ? 'ok' : 'err';
-  document.getElementById('ikMetrics').innerHTML = `
-    <div class="metric"><div class="k">Pelvis Drop</div><div class="v">${r.pelvis_drop_mm.toFixed(1)} mm</div></div>
-    <div class="metric"><div class="k">Knee Flex</div><div class="v">${r.knee_flex_deg.toFixed(1)}&deg;</div></div>
-    <div class="metric"><div class="k">Hand Pin Error</div><div class="v ${errClass}">${r.hand_error_mm.toFixed(2)} mm</div></div>
-    <div class="metric"><div class="k">Foot Penetration</div><div class="v ${penClass}">${r.foot_penetration_mm.toFixed(2)} mm</div></div>
-    <div class="metric"><div class="k">Soft-Stretch Clamp</div><div class="v ${r.hyperextension_clamped ? 'warn' : 'ok'}">${r.hyperextension_clamped}</div></div>
-    <div class="metric"><div class="k">Skeleton Hashes</div><div class="v" style="font-size:11px;">A:${hashA}<br/>B:${hashB}</div></div>
-  `;
-}
-
-function updateNudgeLabel() {
-  const dy = +document.getElementById('nudgeDy').value;
-  const dz = +document.getElementById('nudgeDz').value;
-  document.getElementById('valNudge').textContent = `${dy} mm / ${dz} mm`;
 }
 
 async function runSim(keepTick) {
+  const sceneId = document.getElementById('sceneSelect').value;
+  if (!sceneId || !packData || !packData.scenes || !packData.scenes.length) {
+    simData = null;
+    document.getElementById('tickSlider').max = 0;
+    document.getElementById('tickSlider').value = 0;
+    document.getElementById('tickLabel').textContent = 'Tick 0 / 0';
+    document.getElementById('simMetrics').innerHTML = '';
+    document.getElementById('cmdLog').innerHTML = '<div style="color:var(--muted);">No standalone scenes in pack (override/layer-only preview active).</div>';
+    await updateIkPreview();
+    return;
+  }
   const prevIdx = +document.getElementById('tickSlider').value;
   if (!keepTick) stopPlay();
-  const params = readSliderParams();
-  const sceneId = document.getElementById('sceneSelect').value;
-  const res = await fetch('/api/sim', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      ...params,
-      scene_id: sceneId,
-      intensity: (+document.getElementById('optIntensity').value) / 100.0,
-      nudge_dy_mm: +document.getElementById('nudgeDy').value,
-      nudge_dz_mm: +document.getElementById('nudgeDz').value,
-      hot_reload: document.getElementById('optHotReload').checked,
-      witness_alert: document.getElementById('optWitness').checked,
-      combat_interrupt: document.getElementById('optCombat').checked
-    })
-  });
-  simData = await res.json();
-  const slider = document.getElementById('tickSlider');
-  slider.max = Math.max(0, simData.frames.length - 1);
-  const idx = keepTick ? Math.min(prevIdx, simData.frames.length - 1) : 0;
-  slider.value = idx;
-  renderTick(idx);
+  try {
+    const data = await fetchJson('/api/sim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildSimRequest(sceneId))
+    });
+    showError(null);
+    simData = data;
+    const slider = document.getElementById('tickSlider');
+    slider.max = Math.max(0, simData.frames.length - 1);
+    const idx = keepTick ? Math.min(prevIdx, simData.frames.length - 1) : 0;
+    slider.value = idx;
+    renderTick(idx);
+    renderOverridesAndLayerTraces();
+    drawTimelineBar(idx);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function redrawCurrentCanvas() {
+  if (simData && simData.frames.length) {
+    const idx = +document.getElementById('tickSlider').value;
+    const f = simData.frames[Math.min(idx, simData.frames.length - 1)];
+    draw3DViewport(frameToViewportState(f, simData));
+    drawTimelineBar(idx);
+  } else if (ikPreviewData) {
+    draw3DViewport({
+      poses: ikPreviewData.poses || [],
+      volumes: ikPreviewData.volumes || [],
+      penetrations: ikPreviewData.penetrations || [],
+      anchor: null,
+      node: 'live slider preview',
+      posture: 'standing',
+      ikWeight: 1.0,
+      effectiveSep: ikPreviewData.report.effective_separation_m,
+      captureRadius: null,
+      captureAuto: true,
+      activeWindows: [],
+      activeKeyframes: []
+    });
+  }
+}
+
+function frameToViewportState(f, sim) {
+  return {
+    poses: f.poses || [],
+    volumes: f.volumes || [],
+    penetrations: f.penetrations || [],
+    anchor: sim.anchor || null,
+    anchorKind: f.anchor_kind,
+    node: f.active_node,
+    posture: f.posture,
+    ikWeight: f.ik_weight,
+    effectiveSep: f.effective_separation_m || f.ik_report.effective_separation_m,
+    captureRadius: sim.capture_radius_m,
+    captureAuto: sim.capture_radius_auto,
+    witness: f.witness_active,
+    aborted: f.combat_aborted,
+    hitFlash: f.hit_flash,
+    outfitSwapped: f.outfit_swapped,
+    activeWindows: f.active_windows || [],
+    activeKeyframes: f.active_keyframes || [],
+    activeOverride: f.active_override || null
+  };
 }
 
 function renderTick(idx) {
@@ -481,43 +979,1015 @@ function renderTick(idx) {
   const f = simData.frames[idx];
   document.getElementById('tickLabel').textContent = `Tick ${f.tick} / ${simData.frames.length}`;
 
-  drawRigScene(f.ik_report, {
-    node: f.active_node,
-    posture: f.posture,
-    ikWeight: f.ik_weight,
-    gen: f.generation,
-    witness: f.witness_active,
-    aborted: f.combat_aborted,
-    hitFlash: f.hit_flash,
-    outfitSwapped: f.outfit_swapped,
-    captureRadius: simData.capture_radius_m,
-    captureAuto: simData.capture_radius_auto
-  });
-  renderIkMetrics(f.ik_report, simData.hash_a, simData.hash_b);
-
-  const leakClass = (simData.final_leaked_dicts === 0 && simData.final_unclosed_outfits === 0 && simData.final_leaked_props === 0) ? 'ok' : 'err';
-  document.getElementById('simMetrics').innerHTML = `
-    <div class="metric"><div class="k">Sim Time</div><div class="v">${f.sim_time_sec.toFixed(2)} s</div></div>
-    <div class="metric"><div class="k">Active Node</div><div class="v" style="color:var(--cyan);">${f.active_node}</div></div>
-    <div class="metric"><div class="k">Loaded Dicts</div><div class="v">${f.loaded_dicts}</div></div>
-    <div class="metric"><div class="k">Cmds This Tick</div><div class="v">${f.commands.length}</div></div>
-    <div class="metric"><div class="k">Final Dict Leaks</div><div class="v ${leakClass}">${simData.final_leaked_dicts}</div></div>
-    <div class="metric"><div class="k">Final Unclosed Outfits</div><div class="v ${leakClass}">${simData.final_unclosed_outfits}</div></div>
-    <div class="metric"><div class="k">Final Prop Leaks</div><div class="v ${leakClass}">${simData.final_leaked_props}</div></div>
-  `;
-
-  const lines = [];
-  for (let i = idx; i >= 0 && lines.length < 50; i--) {
-    const fr = simData.frames[i];
-    for (const c of fr.commands) {
-      lines.push(`<div class="cmd-line"><span class="tick-badge">T${fr.tick}</span>${escapeHtml(c)}</div>`);
-    }
-  }
-  document.getElementById('cmdLog').innerHTML = lines.length
-    ? lines.join('')
-    : '<div style="color:var(--muted);">No commands emitted yet. Press Play or scrub forward.</div>';
+  draw3DViewport(frameToViewportState(f, simData));
+  renderIkMetrics(f.ik_report, simData.hash_a, simData.hash_b, f.penetrations || [], f.poses || []);
+  renderSimMetrics(f, simData);
+  renderSceneGraphSvg(f.active_node);
+  drawTimelineBar(idx);
+  renderCommandLog(idx);
 }
 
+// ---------- 3D Math & Multi-View Canvas Renderer ----------
+function vecSub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function vecAdd(a, b) { return [a[0]+b[0], a[1]+b[1], a[2]+b[2]]; }
+function vecDot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function vecCross(a, b) {
+  return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+}
+function vecNorm(v) {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0]/l, v[1]/l, v[2]/l];
+}
+function quatRotate(q, v) {
+  const [qx, qy, qz, qw] = q;
+  const [vx, vy, vz] = v;
+  const tx = 2 * (qy * vz - qz * vy);
+  const ty = 2 * (qz * vx - qx * vz);
+  const tz = 2 * (qx * vy - qy * vx);
+  return [
+    vx + qw * tx + (qy * tz - qz * ty),
+    vy + qw * ty + (qz * tx - qx * tz),
+    vz + qw * tz + (qx * ty - qy * tx)
+  ];
+}
+
+function makeProjection(kind, rect, sepCenterY) {
+  const w = rect.w, h = rect.h;
+  const cx = rect.x + w * 0.5;
+  const cy = rect.y + h * 0.54;
+  const target = [cam.panX, sepCenterY + cam.panY, 0.90 + cam.panZ];
+
+  let eye, right, up, fwd, ortho = false, pxPerM = 160;
+  if (kind === 'side') {
+    ortho = true;
+    pxPerM = h / (cam.dist * 0.72);
+    right = [0, 1, 0];
+    up = [0, 0, 1];
+    fwd = [-1, 0, 0];
+    eye = [target[0] + 6, target[1], target[2]];
+  } else if (kind === 'front') {
+    ortho = true;
+    pxPerM = h / (cam.dist * 0.72);
+    right = [1, 0, 0];
+    up = [0, 0, 1];
+    fwd = [0, 1, 0];
+    eye = [target[0], target[1] - 6, target[2]];
+  } else if (kind === 'top') {
+    ortho = true;
+    pxPerM = h / (cam.dist * 0.75);
+    right = [0, 1, 0];
+    up = [1, 0, 0];
+    fwd = [0, 0, -1];
+    eye = [target[0], target[1], target[2] + 6];
+  } else {
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const cyaw = Math.cos(cam.yaw), syaw = Math.sin(cam.yaw);
+    eye = [
+      target[0] + cam.dist * cp * cyaw,
+      target[1] + cam.dist * cp * syaw,
+      target[2] + cam.dist * sp
+    ];
+    fwd = vecNorm(vecSub(target, eye));
+    right = vecNorm(vecCross(fwd, [0, 0, 1]));
+    up = vecNorm(vecCross(right, fwd));
+  }
+  const f = (h * 0.5) / Math.tan((40 * Math.PI / 180) * 0.5);
+
+  return function project(pt) {
+    const rel = vecSub(pt, eye);
+    const rx = vecDot(rel, right);
+    const ry = vecDot(rel, up);
+    const rz = vecDot(rel, fwd);
+    if (ortho) {
+      return { x: cx + rx * pxPerM, y: cy - ry * pxPerM, z: rz, scale: pxPerM, visible: true };
+    }
+    if (rz < 0.12) {
+      return { x: cx + rx * f / 0.12, y: cy - ry * f / 0.12, z: rz, scale: f / 0.12, visible: false };
+    }
+    const s = f / rz;
+    return { x: cx + rx * s, y: cy - ry * s, z: rz, scale: s, visible: true };
+  };
+}
+
+// Precomputed 26 unit sphere directions for exact oriented ellipsoid hull projection
+const UNIT_SPHERE_PTS = (() => {
+  const pts = [];
+  const rings = [-0.85, -0.45, 0, 0.45, 0.85];
+  for (const z of rings) {
+    const r = Math.sqrt(Math.max(0, 1 - z * z));
+    const n = z === 0 ? 12 : 8;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      pts.push([r * Math.cos(a), r * Math.sin(a), z]);
+    }
+  }
+  pts.push([0, 0, 1], [0, 0, -1]);
+  return pts;
+})();
+
+function convexHull2D(points) {
+  if (points.length <= 3) return points;
+  const pts = points.slice().sort((a, b) => a[0] === b[0] ? a[1] - b[1] : a[0] - b[0]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  upper.pop(); lower.pop();
+  return lower.concat(upper);
+}
+
+function drawViewportPane(ctx, rect, projKind, state) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.w, rect.h);
+  ctx.clip();
+
+  const sepGuess = state.effectiveSep || (+document.getElementById('sep').value || 0.55);
+  const proj = makeProjection(projKind, rect, sepGuess * 0.5);
+
+  // 1. Ground grid (Z = 0)
+  ctx.lineWidth = 1;
+  for (let g = -2.0; g <= 2.5; g += 0.5) {
+    const major = Math.abs(g % 1.0) < 0.01;
+    ctx.strokeStyle = major ? '#1a2438' : '#101726';
+    const a = proj([g, -1.5, 0]), b = proj([g, 2.5, 0]);
+    if (a.visible || b.visible) {
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+  }
+  for (let g = -1.5; g <= 2.5; g += 0.5) {
+    const major = Math.abs(g % 1.0) < 0.01;
+    ctx.strokeStyle = major ? '#1a2438' : '#101726';
+    const a = proj([-2.0, g, 0]), b = proj([2.5, g, 0]);
+    if (a.visible || b.visible) {
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+  }
+
+  // Origin axis triad
+  const o0 = proj([0, 0, 0.003]);
+  const ox = proj([0.3, 0, 0.003]);
+  const oy = proj([0, 0.3, 0.003]);
+  const oz = proj([0, 0, 0.3]);
+  if (o0.visible) {
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#ef4444'; ctx.beginPath(); ctx.moveTo(o0.x, o0.y); ctx.lineTo(ox.x, ox.y); ctx.stroke();
+    ctx.strokeStyle = '#22c55e'; ctx.beginPath(); ctx.moveTo(o0.x, o0.y); ctx.lineTo(oy.x, oy.y); ctx.stroke();
+    ctx.strokeStyle = '#3b82f6'; ctx.beginPath(); ctx.moveTo(o0.x, o0.y); ctx.lineTo(oz.x, oz.y); ctx.stroke();
+  }
+
+  // 2. Capture radius ring around Target root
+  if (state.captureRadius) {
+    const targPose = state.poses && state.poses[1];
+    const tPos = targPose ? targPose.root.position : [0, sepGuess, 0];
+    ctx.strokeStyle = 'rgba(251,191,36,0.32)';
+    ctx.lineWidth = 1.3;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    for (let i = 0; i <= 36; i++) {
+      const a = (i / 36) * Math.PI * 2;
+      const p = proj([tPos[0] + Math.cos(a) * state.captureRadius, tPos[1] + Math.sin(a) * state.captureRadius, 0.005]);
+      if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 3. Anchor proxy box
+  if (state.anchor) {
+    const { center, half_extents, kind } = state.anchor;
+    const [cx, cy, cz] = center;
+    const [hx, hy, hz] = half_extents;
+    const corners = [
+      [cx-hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy+hy, cz-hz], [cx-hx, cy+hy, cz-hz],
+      [cx-hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz+hz]
+    ].map(proj);
+    const faces = [[0,1,2,3],[4,5,6,7],[0,1,5,4],[2,3,7,6],[0,3,7,4],[1,2,6,5]];
+    ctx.fillStyle = 'rgba(148,163,184,0.08)';
+    ctx.strokeStyle = 'rgba(148,163,184,0.40)';
+    ctx.lineWidth = 1;
+    for (const f of faces) {
+      if (f.some(idx => !corners[idx].visible)) continue;
+      ctx.beginPath();
+      ctx.moveTo(corners[f[0]].x, corners[f[0]].y);
+      for (let k = 1; k < 4; k++) ctx.lineTo(corners[f[k]].x, corners[f[k]].y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    const lblP = proj([cx, cy, cz + hz + 0.06]);
+    if (lblP.visible) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '10px monospace';
+      ctx.fillText(`ANCHOR: ${kind.toUpperCase()}`, lblP.x - 30, lblP.y);
+    }
+  }
+
+  // 4. Depth-sorted drawables: 14 body volumes + 22-bone skeleton segments
+  const drawables = [];
+  const actorColors = [
+    { fill: 'rgba(34,211,238,0.18)', stroke: 'rgba(34,211,238,0.52)', bone: '#22d3ee', joint: '#a5f3fc' },
+    { fill: 'rgba(255,77,148,0.18)', stroke: 'rgba(255,77,148,0.52)', bone: '#ff4d94', joint: '#fbcfe8' },
+    { fill: 'rgba(251,191,36,0.18)', stroke: 'rgba(251,191,36,0.52)', bone: '#fbbf24', joint: '#fef08a' }
+  ];
+
+  (state.volumes || []).forEach((vol, aIdx) => {
+    const pal = actorColors[aIdx % actorColors.length];
+    const ellipsoids = [vol.pelvis, vol.belly, vol.chest];
+    for (const ell of ellipsoids) {
+      if (!ell) continue;
+      const cProj = proj(ell.center);
+      if (!cProj.visible) continue;
+      const screenPts = [];
+      for (const u of UNIT_SPHERE_PTS) {
+        const local = [u[0] * ell.radii[0], u[1] * ell.radii[1], u[2] * ell.radii[2]];
+        const wp = vecAdd(ell.center, quatRotate(ell.rotation, local));
+        const sp = proj(wp);
+        if (sp.visible) screenPts.push([sp.x, sp.y]);
+      }
+      const hull = convexHull2D(screenPts);
+      if (hull.length >= 3) {
+        drawables.push({
+          depth: cProj.z,
+          draw: () => {
+            ctx.fillStyle = pal.fill;
+            ctx.strokeStyle = pal.stroke;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(hull[0][0], hull[0][1]);
+            for (let i = 1; i < hull.length; i++) ctx.lineTo(hull[i][0], hull[i][1]);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          }
+        });
+      }
+    }
+
+    const capKeys = [
+      'head','l_upper_arm','l_forearm','l_hand','r_upper_arm','r_forearm','r_hand',
+      'l_thigh','l_calf','l_foot','r_thigh','r_calf','r_foot'
+    ];
+    for (const key of capKeys) {
+      const cap = vol[key];
+      if (!cap) continue;
+      const p0 = proj(cap.start);
+      const p1 = proj(cap.end);
+      if (!p0.visible && !p1.visible) continue;
+      const midZ = (p0.z + p1.z) * 0.5;
+      const rPx = Math.max(2, cap.radius * ((p0.scale + p1.scale) * 0.5));
+      drawables.push({
+        depth: midZ,
+        draw: () => {
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = pal.stroke;
+          ctx.lineWidth = rPx * 2 + 1.5;
+          ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+          ctx.strokeStyle = pal.fill;
+          ctx.lineWidth = Math.max(1, rPx * 2 - 1.5);
+          ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+        }
+      });
+    }
+  });
+
+  // 22-bone skeleton hierarchy inside volumes
+  const boneMaps = [];
+  (state.poses || []).forEach((pose, aIdx) => {
+    const pal = actorColors[aIdx % actorColors.length];
+    const bmap = new Map();
+    for (const [bid, tf] of (pose.bones || [])) {
+      bmap.set(bid, tf.position);
+    }
+    boneMaps.push(bmap);
+    for (const [childId, parentId] of BIPED_EDGES) {
+      const pc = bmap.get(childId), pp = bmap.get(parentId);
+      if (!pc || !pp) continue;
+      const a = proj(pp), b = proj(pc);
+      if (!a.visible && !b.visible) continue;
+      drawables.push({
+        depth: (a.z + b.z) * 0.5 - 0.02,
+        draw: () => {
+          ctx.strokeStyle = pal.bone;
+          ctx.lineWidth = 2.4;
+          ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+          ctx.fillStyle = pal.joint;
+          ctx.beginPath(); ctx.arc(b.x, b.y, 2.3, 0, Math.PI * 2); ctx.fill();
+        }
+      });
+    }
+  });
+
+  drawables.sort((a, b) => b.depth - a.depth);
+  for (const d of drawables) d.draw();
+
+  // 5. IK Pin Target Crosshairs + Error Vectors
+  (state.poses || []).forEach((pose, aIdx) => {
+    const bmap = boneMaps[aIdx];
+    for (const pin of (pose.ik_pins_applied || [])) {
+      const tP = proj(pin.target_world);
+      const endId = LIMB_END_BONE[pin.limb];
+      const endWorld = bmap && endId !== undefined ? bmap.get(endId) : null;
+      const eP = endWorld ? proj(endWorld) : null;
+      if (tP.visible) {
+        ctx.strokeStyle = pin.pole_flip_detected ? '#f87171' : (pin.error_mm > 25 ? '#fbbf24' : '#34d399');
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(tP.x - 7, tP.y); ctx.lineTo(tP.x + 7, tP.y);
+        ctx.moveTo(tP.x, tP.y - 7); ctx.lineTo(tP.x, tP.y + 7);
+        ctx.stroke();
+        ctx.beginPath(); ctx.arc(tP.x, tP.y, 5, 0, Math.PI * 2); ctx.stroke();
+        if (eP && eP.visible) {
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.moveTo(eP.x, eP.y); ctx.lineTo(tP.x, tP.y); ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.fillStyle = '#a7f3d0';
+        ctx.font = '10px monospace';
+        ctx.fillText(`IK ${pin.limb} ${pin.error_mm.toFixed(1)}mm`, tP.x + 8, tP.y - 4);
+      }
+    }
+  });
+
+  // 6. Penetration Witness Markers (Red for unexpected, Green for expected pinned contact)
+  let badBadgeCount = 0;
+  for (const pen of (state.penetrations || [])) {
+    const mp = proj(pen.midpoint);
+    const wa = proj(pen.witness_a);
+    const wb = proj(pen.witness_b);
+    if (!mp.visible) continue;
+    if (!pen.expected) {
+      ctx.strokeStyle = '#ef4444';
+      ctx.fillStyle = 'rgba(239,68,68,0.28)';
+      ctx.lineWidth = 2.2;
+      if (wa.visible && wb.visible) {
+        ctx.beginPath(); ctx.moveTo(wa.x, wa.y); ctx.lineTo(wb.x, wb.y); ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(mp.x, mp.y, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (badBadgeCount < 4) {
+        const label = `${pen.depth_mm.toFixed(1)}mm (${pen.part_a}\u2194${pen.part_b})`;
+        ctx.font = 'bold 10px monospace';
+        const bw = ctx.measureText(label).width + 8;
+        ctx.fillStyle = 'rgba(127,29,29,0.90)';
+        ctx.fillRect(mp.x + 10, mp.y - 10, bw, 15);
+        ctx.fillStyle = '#fecaca';
+        ctx.fillText(label, mp.x + 14, mp.y + 1);
+        badBadgeCount++;
+      }
+    } else {
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(mp.x, mp.y, 7, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+
+  // Pane label
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = 'bold 10px monospace';
+  const paneTitle = projKind === 'orbit' ? '3D ORBIT' : projKind.toUpperCase();
+  ctx.fillText(paneTitle, rect.x + 8, rect.y + rect.h - 8);
+  ctx.restore();
+}
+
+function draw3DViewport(state) {
+  const c = document.getElementById('ikCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = c.clientWidth || 640;
+  const cssH = c.clientHeight || 430;
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (c.width !== targetW || c.height !== targetH) {
+    c.width = targetW;
+    c.height = targetH;
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  if (viewMode === 'split') {
+    const splitX = Math.floor(cssW * 0.62);
+    drawViewportPane(ctx, { x: 0, y: 0, w: splitX, h: cssH }, 'orbit', state);
+    ctx.strokeStyle = '#222c42';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(splitX, 0); ctx.lineTo(splitX, cssH); ctx.stroke();
+    drawViewportPane(ctx, { x: splitX, y: 0, w: cssW - splitX, h: cssH }, 'top', state);
+  } else {
+    drawViewportPane(ctx, { x: 0, y: 0, w: cssW, h: cssH }, viewMode, state);
+  }
+
+  // Top HUD Overlay
+  ctx.fillStyle = '#22d3ee';
+  ctx.font = 'bold 11px monospace';
+  const capText = state.captureRadius ? ` | CAP:${state.captureRadius.toFixed(2)}m(${state.captureAuto ? 'auto' : 'pack'})` : '';
+  const sepText = state.effectiveSep ? ` | SEP:${state.effectiveSep.toFixed(2)}m` : '';
+  const ancText = state.anchorKind ? ` | ANC:${state.anchorKind}` : '';
+  ctx.fillText(`NODE:${(state.node || 'idle').toUpperCase()} | ${(state.posture || '').toUpperCase()} | IK:${((state.ikWeight || 0) * 100).toFixed(0)}%${capText}${sepText}${ancText}`, 12, 19);
+
+  let badgeY = 36;
+  if (state.activeWindows && state.activeWindows.length) {
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(`WINDOW: ${state.activeWindows.join(' · ')}`, 12, badgeY);
+    badgeY += 15;
+  }
+  if (state.activeKeyframes && state.activeKeyframes.length) {
+    ctx.fillStyle = '#a78bfa';
+    ctx.fillText(`KEYFRAME: ${state.activeKeyframes.join(' · ')}`, 12, badgeY);
+    badgeY += 15;
+  }
+  if (state.activeOverride) {
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillText(`OVERRIDE ACTIVE: ${state.activeOverride}`, 12, badgeY);
+    badgeY += 15;
+  }
+  if (state.hitFlash) {
+    ctx.fillStyle = '#fb923c';
+    ctx.fillText('HIT WINDOW IMPACT', 12, badgeY);
+    badgeY += 15;
+  }
+  if (state.outfitSwapped) {
+    ctx.fillStyle = '#c084fc';
+    ctx.fillText('VARIATION SWAPPED', 12, badgeY);
+    badgeY += 15;
+  }
+  if (state.witness) {
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText('WITNESS ALERT ACTIVE', 12, badgeY);
+    badgeY += 15;
+  }
+  if (state.aborted) {
+    ctx.fillStyle = '#f87171';
+    ctx.fillText('EMERGENCY COMBAT ABORT', 12, badgeY);
+  }
+}
+
+// Mouse / Wheel Orbit Controls
+(() => {
+  const c = document.getElementById('ikCanvas');
+  let drag = null;
+  c.addEventListener('mousedown', (e) => {
+    drag = { x: e.clientX, y: e.clientY, shift: e.shiftKey || e.button === 2 };
+  });
+  window.addEventListener('mouseup', () => { drag = null; });
+  window.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    if (drag.shift) {
+      cam.panY -= dx * 0.004 * cam.dist * 0.4;
+      cam.panZ += dy * 0.004 * cam.dist * 0.4;
+    } else if (viewMode === 'orbit' || viewMode === 'split') {
+      cam.yaw -= dx * 0.01;
+      cam.pitch = Math.max(-1.2, Math.min(1.4, cam.pitch + dy * 0.01));
+    }
+    redrawCurrentCanvas();
+  });
+  c.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    cam.dist = Math.max(1.1, Math.min(8.5, cam.dist * (1 + e.deltaY * 0.001)));
+    redrawCurrentCanvas();
+  }, { passive: false });
+  c.addEventListener('dblclick', resetCamera);
+  c.addEventListener('contextmenu', (e) => e.preventDefault());
+})();
+
+window.addEventListener('resize', () => {
+  redrawCurrentCanvas();
+  if (simData) drawTimelineBar(+document.getElementById('tickSlider').value);
+});
+
+// ---------- Metrics & Log Rendering ----------
+function renderIkMetrics(r, hashA, hashB, penetrations, poses) {
+  const errClass = r.hand_error_mm < 5 ? 'ok' : (r.hand_error_mm < 40 ? 'warn' : 'err');
+  const penClass = r.foot_penetration_mm < 1 ? 'ok' : 'err';
+  const clearance = (r.torso_clearance_mm || 0);
+  const clearanceStr = `${clearance >= 0 ? '+' : ''}${clearance.toFixed(1)} mm`;
+  const maxUnexpPen = (penetrations || []).filter(p => !p.expected).reduce((m, p) => Math.max(m, p.depth_mm), 0);
+  const volPenClass = maxUnexpPen < 1 ? 'ok' : (maxUnexpPen <= 15 ? 'warn' : 'err');
+  const anyClamped = r.hyperextension_clamped || (poses || []).some(p => (p.ik_pins_applied || []).some(k => k.hyperextension_clamped));
+  const anyFlip = r.pole_flip_detected || (poses || []).some(p => (p.ik_pins_applied || []).some(k => k.pole_flip_detected));
+
+  document.getElementById('ikMetrics').innerHTML = `
+    <div class="metric"><div class="k">Pelvis Drop</div><div class="v">${r.pelvis_drop_mm.toFixed(1)} mm</div></div>
+    <div class="metric"><div class="k">Knee Flex</div><div class="v">${r.knee_flex_deg.toFixed(1)}&deg;</div></div>
+    <div class="metric"><div class="k">Hand Pin Error</div><div class="v ${errClass}">${r.hand_error_mm.toFixed(2)} mm</div></div>
+    <div class="metric"><div class="k">Foot Ground Pen</div><div class="v ${penClass}">${r.foot_penetration_mm.toFixed(2)} mm</div></div>
+    <div class="metric"><div class="k">3D Vol Unexp Pen</div><div class="v ${volPenClass}">${maxUnexpPen.toFixed(1)} mm</div></div>
+    <div class="metric"><div class="k">Torso Clearance</div><div class="v">${clearanceStr}</div></div>
+    <div class="metric"><div class="k">Clamp / Pole Flip</div><div class="v ${anyClamped || anyFlip ? 'warn' : 'ok'}">${anyClamped ? 'CLAMP' : 'OK'} / ${anyFlip ? 'FLIP' : 'OK'}</div></div>
+    <div class="metric"><div class="k">Rig Hashes</div><div class="v" style="font-size:10px;">A:${hashA}<br/>B:${hashB}</div></div>
+  `;
+}
+
+function renderSimMetrics(f, sim) {
+  const leakClass = (sim.final_leaked_dicts === 0 && sim.final_unclosed_outfits === 0 && sim.final_active_cameras === 0 && sim.final_leaked_props === 0) ? 'ok' : 'err';
+  document.getElementById('simMetrics').innerHTML = `
+    <div class="metric"><div class="k">Sim Time</div><div class="v">${f.sim_time_sec.toFixed(2)} s</div></div>
+    <div class="metric"><div class="k">Active Node</div><div class="v" style="color:var(--cyan);">${escapeHtml(f.active_node)}</div></div>
+    <div class="metric"><div class="k">Loaded Dicts</div><div class="v">${f.loaded_dicts}</div></div>
+    <div class="metric"><div class="k">Dict / Outfit Leaks</div><div class="v ${leakClass}">${sim.final_leaked_dicts} / ${sim.final_unclosed_outfits}</div></div>
+    <div class="metric"><div class="k">Cam / Prop Leaks</div><div class="v ${leakClass}">${sim.final_active_cameras} / ${sim.final_leaked_props}</div></div>
+    <div class="metric"><div class="k">Gen</div><div class="v">v${f.generation}</div></div>
+    <div class="metric"><div class="k">Eff Sep</div><div class="v">${(f.effective_separation_m || 0).toFixed(2)} m</div></div>
+    <div class="metric"><div class="k">Active Anchor</div><div class="v">${escapeHtml(f.anchor_kind || 'none')}</div></div>
+  `;
+}
+
+function categorizeCmd(cmd) {
+  if (cmd.startsWith('SetTwoBoneIkPin') || cmd.startsWith('SetPelvisOffset') || cmd.startsWith('ApplyBonePoseOverrides') || cmd.startsWith('SetEuphoriaStiffness')) return 'ik';
+  if (cmd.startsWith('PlayLayeredClip') || cmd.startsWith('StopLayeredClip') || cmd.startsWith('SetPlaybackRate') || cmd.startsWith('TriggerAudioCue') || cmd.startsWith('SetFacialExpression')) return 'clips';
+  return 'lifecycle';
+}
+
+function renderCommandLog(idx) {
+  if (!simData || !simData.frames.length) return;
+  const rows = [];
+  let prevKey = '';
+  let repeatCount = 0;
+  for (let i = idx; i >= 0 && rows.length < 60; i--) {
+    const fr = simData.frames[i];
+    for (const c of fr.commands) {
+      const cat = categorizeCmd(c);
+      if (cmdFilter !== 'all' && cat !== cmdFilter) continue;
+      const shortC = c.length > 140 ? c.slice(0, 140) + '…' : c;
+      if (shortC === prevKey && rows.length > 0) {
+        repeatCount++;
+        rows[rows.length - 1].count = repeatCount + 1;
+      } else {
+        prevKey = shortC;
+        repeatCount = 0;
+        rows.push({ tick: fr.tick, cat, text: shortC, count: 1 });
+      }
+    }
+  }
+  document.getElementById('cmdLog').innerHTML = rows.length
+    ? rows.map(r => `<div class="cmd-line"><span class="tick-badge">T${r.tick}</span><span class="cat-badge">${r.cat}</span>${escapeHtml(r.text)}${r.count > 1 ? ` <span style="color:var(--warn);">(&times;${r.count})</span>` : ''}</div>`).join('')
+    : '<div style="color:var(--muted);">No matching commands emitted up to this tick.</div>';
+}
+
+// ---------- Visual Scene State Graph (SVG) & Action Window Triggers ----------
+function renderSceneGraphSvg(activeNodeId) {
+  const meta = selectedSceneMeta();
+  const box = document.getElementById('sceneGraphSvg');
+  const actionBar = document.getElementById('directorActionBar');
+  if (!meta || !meta.nodes || !meta.nodes.length) {
+    box.innerHTML = '<div style="color:var(--muted); padding:8px;">No nodes in pack.</div>';
+    actionBar.innerHTML = '';
+    return;
+  }
+
+  // Build action trigger buttons from windows & on_input edges
+  const actions = new Map();
+  for (const n of meta.nodes) {
+    for (const w of (n.windows || [])) {
+      if ((w.kind === 'parry' || w.kind === 'branch_input') && w.input_action) {
+        actions.set(w.input_action, `${w.kind}: ${w.input_action}`);
+      }
+    }
+  }
+  for (const e of (meta.edges || [])) {
+    if ((e.trigger === 'on_input' || e.trigger === 'on_window') && e.input_action) {
+      actions.set(e.input_action, `input: ${e.input_action}`);
+    }
+  }
+  let actionHtml = '';
+  if (startNode) {
+    actionHtml += `<button class="warn-btn" onclick="jumpToSceneNode(null)">Clear Jump (${escapeHtml(startNode)})</button>`;
+  }
+  for (const [act, label] of actions.entries()) {
+    const on = triggerAction === act;
+    actionHtml += `<button class="${on ? 'active' : ''}" onclick="toggleTriggerAction('${escapeHtml(act)}')">${on ? '✓ ' : '⚡ '}Trigger ${escapeHtml(label)}</button>`;
+  }
+  actionBar.innerHTML = actionHtml;
+
+  // BFS topological depth layout
+  const nodeById = new Map(meta.nodes.map(n => [n.id, n]));
+  const depth = new Map();
+  const queue = [meta.entry_node];
+  depth.set(meta.entry_node, 0);
+  while (queue.length) {
+    const cur = queue.shift();
+    const d = depth.get(cur) || 0;
+    for (const e of (meta.edges || [])) {
+      if (e.from === cur && !depth.has(e.to)) {
+        depth.set(e.to, d + 1);
+        queue.push(e.to);
+      }
+    }
+  }
+  for (const n of meta.nodes) {
+    if (!depth.has(n.id)) depth.set(n.id, 0);
+  }
+  const cols = new Map();
+  for (const n of meta.nodes) {
+    const c = depth.get(n.id) || 0;
+    if (!cols.has(c)) cols.set(c, []);
+    cols.get(c).push(n);
+  }
+
+  const colCount = Math.max(...Array.from(cols.keys())) + 1;
+  const maxRows = Math.max(...Array.from(cols.values()).map(arr => arr.length));
+  const nodeW = 148, nodeH = 44, colGap = 46, rowGap = 20;
+  const svgW = Math.max(360, colCount * (nodeW + colGap) + 20);
+  const svgH = Math.max(76, maxRows * (nodeH + rowGap) + 18);
+
+  const pos = new Map();
+  for (const [c, arr] of cols.entries()) {
+    arr.forEach((n, r) => {
+      pos.set(n.id, { x: 14 + c * (nodeW + colGap), y: 12 + r * (nodeH + rowGap) });
+    });
+  }
+
+  let edgesSvg = '';
+  for (const e of (meta.edges || [])) {
+    const p1 = pos.get(e.from), p2 = pos.get(e.to);
+    if (!p1 || !p2) continue;
+    const x1 = p1.x + nodeW, y1 = p1.y + nodeH * 0.5;
+    const x2 = p2.x, y2 = p2.y + nodeH * 0.5;
+    const mx = (x1 + x2) * 0.5;
+    const color = e.trigger === 'on_window' ? '#fbbf24' : (e.trigger === 'on_input' ? '#a855f7' : (e.trigger === 'on_meter' ? '#38bdf8' : '#475569'));
+    const dash = e.trigger === 'on_complete' ? '' : 'stroke-dasharray="4,3"';
+    edgesSvg += `<path d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}" fill="none" stroke="${color}" stroke-width="1.8" ${dash} marker-end="url(#arrow)" />`;
+    edgesSvg += `<text x="${mx}" y="${(y1+y2)*0.5 - 4}" text-anchor="middle" font-size="9" fill="${color}">${escapeHtml(e.trigger)}</text>`;
+  }
+
+  let nodesSvg = '';
+  for (const n of meta.nodes) {
+    const p = pos.get(n.id);
+    const isAct = activeNodeId === n.id;
+    const isJump = startNode === n.id;
+    const stroke = isAct ? '#22d3ee' : (isJump ? '#fbbf24' : '#334155');
+    const fill = isAct ? '#112a3a' : (isJump ? '#2b2112' : '#111827');
+    const flags = [n.looping ? 'loop' : `${n.duration_sec.toFixed(1)}s`, n.posture_out || n.posture_in || 'stand'].join(' · ');
+    nodesSvg += `<g style="cursor:pointer;" onclick="jumpToSceneNode('${escapeHtml(n.id)}')">
+      <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="7" fill="${fill}" stroke="${stroke}" stroke-width="${isAct ? 2.2 : 1.4}" />
+      <text x="${p.x + 8}" y="${p.y + 17}" font-size="11" font-weight="bold" fill="${isAct ? '#67e8f9' : '#e2e8f0'}">${escapeHtml(n.id)}</text>
+      <text x="${p.x + 8}" y="${p.y + 33}" font-size="9.5" fill="#94a3b8">${escapeHtml(flags)}</text>
+    </g>`;
+  }
+
+  box.innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" style="font-family:monospace; display:block;">
+    <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/></marker></defs>
+    ${edgesSvg}${nodesSvg}
+  </svg>`;
+}
+
+function jumpToSceneNode(nodeId) {
+  startNode = (startNode === nodeId) ? null : nodeId;
+  runSim(false);
+}
+
+function toggleTriggerAction(act) {
+  triggerAction = (triggerAction === act) ? null : act;
+  runSim(false);
+}
+
+// ---------- Multi-Track Timeline Bar ----------
+function drawTimelineBar(curIdx) {
+  const c = document.getElementById('timelineCanvas');
+  if (!simData || !simData.frames.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 500;
+  const h = c.clientHeight || 60;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const frames = simData.frames;
+  const n = frames.length;
+  const stepW = w / n;
+  const nodeColors = ['#1e3a8a','#0f766e','#6d28d9','#be185d','#b45309','#0369a1'];
+  const nodeColorMap = new Map();
+  let nextCol = 0;
+
+  // Track 1: Node Spans (y=2..20)
+  for (let i = 0; i < n; i++) {
+    const node = frames[i].active_node;
+    let col = '#1e293b';
+    if (node.startsWith('aborted')) col = '#7f1d1d';
+    else if (node === 'idle / restored') col = '#111827';
+    else if (node.startsWith('stage1')) col = '#334155';
+    else {
+      if (!nodeColorMap.has(node)) {
+        nodeColorMap.set(node, nodeColors[nextCol % nodeColors.length]);
+        nextCol++;
+      }
+      col = nodeColorMap.get(node);
+    }
+    ctx.fillStyle = col;
+    ctx.fillRect(i * stepW, 2, Math.ceil(stepW), 16);
+  }
+
+  // Track 2: Windows (Hit/Parry/BranchInput) (y=22..36)
+  for (let i = 0; i < n; i++) {
+    const wins = frames[i].active_windows || [];
+    if (wins.includes('Hit')) {
+      ctx.fillStyle = '#fb923c';
+      ctx.fillRect(i * stepW, 22, Math.ceil(stepW), 13);
+    } else if (wins.includes('Parry')) {
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(i * stepW, 22, Math.ceil(stepW), 13);
+    } else if (wins.includes('BranchInput')) {
+      ctx.fillStyle = '#a855f7';
+      ctx.fillRect(i * stepW, 22, Math.ceil(stepW), 13);
+    }
+  }
+
+  // Track 3: Unexpected Penetration Flags (y=39..54)
+  for (let i = 0; i < n; i++) {
+    const hasBadPen = (frames[i].penetrations || []).some(p => !p.expected);
+    ctx.fillStyle = hasBadPen ? '#ef4444' : '#0f172a';
+    ctx.fillRect(i * stepW, 39, Math.ceil(stepW), 13);
+  }
+
+  // Labels
+  ctx.fillStyle = 'rgba(226,232,240,0.75)';
+  ctx.font = '9px monospace';
+  ctx.fillText('NODES', 4, 13);
+  ctx.fillText('WINDOWS', 4, 32);
+  ctx.fillText('PEN FLAGS', 4, 49);
+
+  // Playhead
+  const px = (curIdx + 0.5) * stepW;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+}
+
+(() => {
+  const tc = document.getElementById('timelineCanvas');
+  const scrub = (e) => {
+    if (!simData || !simData.frames.length) return;
+    const rect = tc.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const idx = Math.min(simData.frames.length - 1, Math.floor(frac * simData.frames.length));
+    document.getElementById('tickSlider').value = idx;
+    renderTick(idx);
+  };
+  let down = false;
+  tc.addEventListener('mousedown', (e) => { down = true; scrub(e); });
+  window.addEventListener('mouseup', () => { down = false; });
+  window.addEventListener('mousemove', (e) => { if (down) scrub(e); });
+})();
+
+function stepTick(delta) {
+  if (!simData || !simData.frames.length) return;
+  const slider = document.getElementById('tickSlider');
+  const next = Math.max(0, Math.min(simData.frames.length - 1, +slider.value + delta));
+  slider.value = next;
+  renderTick(next);
+}
+
+// ---------- Playback ----------
+function togglePlay() {
+  if (playing) { stopPlay(); return; }
+  if (!simData || !simData.frames.length) return;
+  const slider = document.getElementById('tickSlider');
+  if (+slider.value >= simData.frames.length - 1) {
+    slider.value = 0;
+    renderTick(0);
+  }
+  playing = true;
+  document.getElementById('playBtn').textContent = 'Pause';
+  playTimer = setInterval(() => {
+    const loop = document.getElementById('optLoop').checked;
+    let next = +slider.value + 1;
+    if (next >= simData.frames.length) {
+      if (loop) next = 0;
+      else { stopPlay(); return; }
+    }
+    slider.value = next;
+    renderTick(next);
+  }, 33);
+}
+
+function stopPlay() {
+  playing = false;
+  document.getElementById('playBtn').textContent = 'Play';
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+}
+
+// ---------- Body Matrix Audit Tab ----------
+async function runMatrixAudit(mode) {
+  const fastBtn = document.getElementById('auditFastBtn');
+  const fullBtn = document.getElementById('auditFullBtn');
+  fastBtn.disabled = true;
+  fullBtn.disabled = true;
+  document.getElementById('auditSummaryBar').textContent = `Running ${mode.toUpperCase()} matrix audit…`;
+  try {
+    const allScenes = document.getElementById('auditAllScenes').checked;
+    const sceneId = allScenes ? null : (document.getElementById('sceneSelect').value || null);
+    const report = await fetchJson('/api/audit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, scene_id: sceneId })
+    });
+    showError(null);
+    auditData = report;
+    renderAuditTable(report);
+  } catch (err) {
+    showError(err.message);
+    document.getElementById('auditSummaryBar').textContent = `Audit failed: ${err.message}`;
+  } finally {
+    fastBtn.disabled = false;
+    fullBtn.disabled = false;
+  }
+}
+
+function renderAuditTable(report) {
+  const summary = document.getElementById('auditSummaryBar');
+  const statusBadge = report.passed
+    ? `<span class="ok">PASSED (${report.passed_pairs}/${report.total_pairs} pairs)</span>`
+    : `<span class="err">FAILED (${report.failed_pairs}/${report.total_pairs} failed)</span>`;
+  summary.innerHTML = `${statusBadge} · ${report.total_scenes} scene(s) · Mode: ${escapeHtml(report.mode)}`;
+
+  let rows = '';
+  report.scenes.forEach((sc, sIdx) => {
+    sc.pairs.forEach((p, pIdx) => {
+      const penCls = p.max_unexpected_penetration_mm <= report.budgets.max_unexpected_penetration_mm ? 'ok' : 'err';
+      const ikCls = p.max_ik_error_mm <= report.budgets.max_ik_error_mm ? 'ok' : 'err';
+      const gpCls = p.max_foot_ground_penetration_mm <= report.budgets.max_foot_ground_penetration_mm ? 'ok' : 'err';
+      rows += `<tr>
+        <td>${escapeHtml(sc.scene_id)}</td>
+        <td>${escapeHtml(p.initiator_build)} &rarr; ${escapeHtml(p.target_build)}</td>
+        <td class="${p.passed ? 'ok' : 'err'}">${p.passed ? 'PASS' : 'FAIL'}</td>
+        <td class="${penCls}">${p.max_unexpected_penetration_mm.toFixed(1)}</td>
+        <td class="${ikCls}">${p.max_ik_error_mm.toFixed(1)}</td>
+        <td class="${gpCls}">${p.max_foot_ground_penetration_mm.toFixed(1)}</td>
+        <td>${p.rom_violation_count} / ${p.pole_flips}</td>
+        <td><button onclick="inspectAuditPair(${sIdx}, ${pIdx})">Inspect Pair</button></td>
+      </tr>`;
+    });
+  });
+
+  document.getElementById('auditResultsWrap').innerHTML = `<table>
+    <thead><tr>
+      <th>Scene</th><th>Body Pair</th><th>Status</th><th>Peak Pen (mm)</th><th>Max IK Err (mm)</th><th>Foot Pen (mm)</th><th>ROM / Flips</th><th>Action</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
+function parseBuildLabel(label) {
+  if (BUILD_PRESET_MAP[label]) return BUILD_PRESET_MAP[label];
+  const m = label.match(/(\d+)'(\d+)"/);
+  const cm = m ? Math.round((+m[1] * 12 + +m[2]) * 2.54) : 178;
+  const lower = label.toLowerCase();
+  const build = ['skinny','muscular','heavy','average'].find(b => lower.includes(b)) || 'average';
+  return { cm, build };
+}
+
+async function inspectAuditPair(sIdx, pIdx) {
+  if (!auditData) return;
+  const sc = auditData.scenes[sIdx];
+  const pair = sc.pairs[pIdx];
+  const a = parseBuildLabel(pair.initiator_build);
+  const b = parseBuildLabel(pair.target_build);
+
+  const sel = document.getElementById('sceneSelect');
+  const fullId = `${sc.pack_id}:${sc.scene_id}`;
+  if (Array.from(sel.options).some(o => o.value === fullId)) sel.value = fullId;
+  else if (Array.from(sel.options).some(o => o.value === sc.scene_id)) sel.value = sc.scene_id;
+  populateAnchorDropdown();
+
+  document.getElementById('heightA').value = a.cm;
+  document.getElementById('buildA').value = a.build;
+  document.getElementById('heightB').value = b.cm;
+  document.getElementById('buildB').value = b.build;
+  document.getElementById('sep').value = '1.15';
+  startNode = null;
+  triggerAction = null;
+
+  switchTab('director');
+  await loadSavedNudge(false);
+  await runSim(false);
+
+  if (simData && simData.frames.length) {
+    const worstFlag = (pair.flagged_ticks || []).find(f => f.kind === 'worst_penetration') || (pair.flagged_ticks || [])[0];
+    let bestIdx = 0;
+    let bestScore = -1;
+    simData.frames.forEach((fr, i) => {
+      const pen = (fr.penetrations || []).filter(p => !p.expected).reduce((m, p) => Math.max(m, p.depth_mm), 0);
+      const nodeBonus = (worstFlag && fr.active_node === worstFlag.node_id) ? 1000 : 0;
+      const score = nodeBonus + pen;
+      if (score > bestScore) { bestScore = score; bestIdx = i; }
+    });
+    document.getElementById('tickSlider').value = bestIdx;
+    renderTick(bestIdx);
+  }
+}
+
+// ---------- Persistent Nudges & Layer Traces ----------
+async function loadSavedNudge(applyAndResim) {
+  const sceneId = document.getElementById('sceneSelect').value;
+  if (!sceneId) return;
+  const p = readSliderParams();
+  try {
+    const q = new URLSearchParams({
+      scene_id: sceneId,
+      actor_a_cm: p.actor_a_cm,
+      actor_b_cm: p.actor_b_cm,
+      actor_a_build: p.actor_a_build,
+      actor_b_build: p.actor_b_build
+    });
+    const d = await fetchJson(`/api/nudge?${q.toString()}`);
+    if (d.found || applyAndResim) {
+      document.getElementById('nudgeDx').value = d.nudge.dx_mm;
+      document.getElementById('nudgeDy').value = d.nudge.dy_mm;
+      document.getElementById('nudgeDz').value = d.nudge.dz_mm;
+      document.getElementById('nudgeYaw').value = d.nudge.yaw_deg;
+      updateNudgeLabel();
+    }
+    document.getElementById('nudgeStatusText').textContent = d.found
+      ? `Loaded saved nudge (${d.count} pair(s) stored)`
+      : `No saved nudge for this pair (${d.count} stored)`;
+    if (applyAndResim) await runSim(true);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+async function saveNudges(pushIpc) {
+  const sceneId = document.getElementById('sceneSelect').value;
+  if (!sceneId) return;
+  const p = readSliderParams();
+  try {
+    const resp = await fetchJson('/api/nudge/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scene_id: sceneId,
+        actor_a_cm: p.actor_a_cm,
+        actor_b_cm: p.actor_b_cm,
+        actor_a_build: p.actor_a_build,
+        actor_b_build: p.actor_b_build,
+        dx_mm: +document.getElementById('nudgeDx').value,
+        dy_mm: +document.getElementById('nudgeDy').value,
+        dz_mm: +document.getElementById('nudgeDz').value,
+        yaw_deg: +document.getElementById('nudgeYaw').value,
+        push_ipc: pushIpc
+      })
+    });
+    showError(null);
+    let msg = `Saved atomically (${resp.count} pair(s))`;
+    if (pushIpc) {
+      msg += resp.ipc_forwarded ? ' · Pushed to Live Game!' : ` · IPC offline (${resp.ipc_error || 'not connected'})`;
+    }
+    document.getElementById('nudgeStatusText').textContent = msg;
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function resetNudges() {
+  document.getElementById('nudgeDx').value = 0;
+  document.getElementById('nudgeDy').value = 0;
+  document.getElementById('nudgeDz').value = 0;
+  document.getElementById('nudgeYaw').value = 0;
+  updateNudgeLabel();
+  runSim(true);
+}
+
+function renderOverridesAndLayerTraces() {
+  const box = document.getElementById('overridesTraceBox');
+  if (!simData) return;
+  let html = '';
+  const ovs = simData.active_overrides || [];
+  if (ovs.length) {
+    html += `<div><strong class="ok">Fired Partial Overrides (${ovs.length}):</strong> ` +
+      ovs.map(o => `<span class="tag-chip on">${escapeHtml(o.override_id)} @ ${escapeHtml(o.node_id)} (T${o.tick}, prio ${o.priority})</span>`).join(' ') +
+      `</div>`;
+  } else {
+    html += `<div>No partial <code>[[overrides]]</code> triggered in this run.</div>`;
+  }
+
+  for (const lt of (simData.layer_traces || [])) {
+    html += `<div style="margin-top:6px; border-top:1px solid #1b2436; padding-top:5px;">
+      <strong>Role ${escapeHtml(lt.role)}</strong> ${lt.yielded_to_scene ? '(yielded to scene)' : '(pre-entry active)'}<br/>
+      Tags: ${lt.effective_tags.length ? lt.effective_tags.map(escapeHtml).join(', ') : 'none'}<br/>
+      Candidates: ${lt.candidates.length ? lt.candidates.map(c =>
+        `<span style="color:${c.selected ? 'var(--ok)' : (c.matched ? 'var(--warn)' : 'var(--muted)')};">[${escapeHtml(c.layer_id)}: ${c.matched ? 'MATCH' : 'skip'} (${escapeHtml(c.detail)})]</span>`
+      ).join(' ') : 'none'}
+    </div>`;
+  }
+  box.innerHTML = html;
+}
+
+// ---------- AI Log Export ----------
 async function writeClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -534,56 +2004,86 @@ async function writeClipboard(text) {
 function summarizeSceneRun(data, upToIdx) {
   const limit = upToIdx ?? (data.frames.length - 1);
   const events = [];
-  let maxPelvis = 0, maxKnee = 0, maxHandErr = 0, maxFootPen = 0;
+  let maxPelvis = 0, maxKnee = 0, maxHandErr = 0, maxFootPen = 0, maxUnexpPen = 0;
+  let worstPen = null;
   let anyClamped = false, anyPoleFlip = false;
+  const lastPerFrameCmd = new Map();
+  let suppressedSteadyTicks = 0;
+  let prevNode = null;
   for (let i = 0; i <= limit; i++) {
     const fr = data.frames[i];
     const r = fr.ik_report;
     maxPelvis = Math.max(maxPelvis, r.pelvis_drop_mm);
     maxKnee = Math.max(maxKnee, r.knee_flex_deg);
     maxFootPen = Math.max(maxFootPen, r.foot_penetration_mm);
+    for (const p of (fr.penetrations || [])) {
+      if (!p.expected && p.depth_mm > maxUnexpPen) {
+        maxUnexpPen = p.depth_mm;
+        worstPen = {
+          tick: fr.tick,
+          node: fr.active_node,
+          part_a: `${p.role_a}.${p.part_a}`,
+          part_b: `${p.role_b}.${p.part_b}`,
+          depth_mm: +p.depth_mm.toFixed(2)
+        };
+      }
+    }
     if (fr.ik_weight >= 0.5) {
       maxHandErr = Math.max(maxHandErr, r.hand_error_mm);
       anyClamped ||= r.hyperextension_clamped;
     }
     anyPoleFlip ||= r.pole_flip_detected;
+    const nodeChanged = fr.active_node !== prevNode;
+    prevNode = fr.active_node;
     if (fr.commands.length) {
-      events.push({ scene_id: data.scene_id, tick: fr.tick, node: fr.active_node, commands: fr.commands });
+      const kept = [];
+      for (const cmd of fr.commands) {
+        const isPerFrame = cmd.startsWith('SetCinematicCamera')
+          || cmd.startsWith('SetTwoBoneIkPin')
+          || cmd.startsWith('SetPelvisOffset');
+        if (!isPerFrame) {
+          kept.push(cmd);
+        } else {
+          const key = cmd.slice(0, cmd.indexOf(' '));
+          const prev = lastPerFrameCmd.get(key);
+          if (nodeChanged || prev !== cmd) {
+            lastPerFrameCmd.set(key, cmd);
+            kept.push(cmd);
+          }
+        }
+      }
+      if (kept.length) {
+        events.push({ scene_id: data.full_scene_id || data.scene_id, tick: fr.tick, node: fr.active_node, commands: kept });
+      } else {
+        suppressedSteadyTicks += 1;
+      }
     }
   }
   const cur = data.frames[limit];
-  const sampleIndices = [...new Set([0, Math.floor(limit * 0.25), Math.floor(limit * 0.5), Math.floor(limit * 0.75), limit])];
-  const roundJoints = (js) => Object.fromEntries(js.map(([k, [y, z]]) => [k, [+y.toFixed(3), +z.toFixed(3)]]));
-  const sampled_poses = sampleIndices.map(idx => {
-    const fr = data.frames[idx];
-    return {
-      tick: fr.tick,
-      node: fr.active_node,
-      actor_a: roundJoints(fr.ik_report.actor_a_joints_2d),
-      actor_b: roundJoints(fr.ik_report.actor_b_joints_2d)
-    };
-  });
   return {
-    scene_id: data.scene_id,
+    scene_id: data.full_scene_id || data.scene_id,
     capture_radius_m: +data.capture_radius_m.toFixed(3),
-    capture_radius_auto: data.capture_radius_auto,
     tick_count: limit + 1,
+    suppressed_steady_ticks: suppressedSteadyTicks,
     final_node: cur.active_node,
     final_generation: cur.generation,
-    peak_ik_invariants: {
+    active_overrides: data.active_overrides || [],
+    peak_invariants: {
       max_pelvis_drop_mm: +maxPelvis.toFixed(2),
       max_knee_flex_deg: +maxKnee.toFixed(2),
       max_hand_error_mm: +maxHandErr.toFixed(2),
       max_foot_penetration_mm: +maxFootPen.toFixed(2),
+      max_unexpected_volume_pen_mm: +maxUnexpPen.toFixed(2),
+      worst_unexpected_penetration: worstPen,
       any_hyperextension_clamped: anyClamped,
       any_pole_flip: anyPoleFlip
     },
     resource_leaks: {
       final_leaked_dicts: data.final_leaked_dicts,
       final_unclosed_outfits: data.final_unclosed_outfits,
+      final_active_cameras: data.final_active_cameras,
       final_leaked_props: data.final_leaked_props
     },
-    sampled_poses,
     emitted_events: events
   };
 }
@@ -592,115 +2092,70 @@ async function copyLogsForAi() {
   if (!simData) return;
   const idx = +document.getElementById('tickSlider').value;
   const bundle = {
-    tool: "backlot-live-studio",
-    mode: "single_scene",
-    params: readSliderParams(),
-    toggles: {
-      hot_reload: document.getElementById('optHotReload').checked,
-      witness_alert: document.getElementById('optWitness').checked,
-      combat_interrupt: document.getElementById('optCombat').checked
-    },
+    tool: 'backlot-live-studio',
+    mode: 'single_scene',
+    params: buildSimRequest(simData.full_scene_id || simData.scene_id),
     result: summarizeSceneRun(simData, idx)
   };
   await writeClipboard(JSON.stringify(bundle, null, 2));
   const btn = document.getElementById('copyAiBtn');
   btn.textContent = 'Copied JSON!';
-  setTimeout(() => { btn.textContent = 'Copy Logs for AI'; }, 1500);
+  setTimeout(() => { btn.textContent = 'Copy JSON'; }, 1500);
 }
 
 async function runAllAndCopyForAi() {
   const btn = document.getElementById('runAllCopyBtn');
+  btn.disabled = true;
   btn.textContent = 'Running all...';
-  const params = readSliderParams();
-  const toggles = {
-    hot_reload: document.getElementById('optHotReload').checked,
-    witness_alert: document.getElementById('optWitness').checked,
-    combat_interrupt: document.getElementById('optCombat').checked
-  };
-  const options = Array.from(document.getElementById('sceneSelect').options).map(o => o.value);
-  const results = [];
-  for (const sceneId of options) {
-    const res = await fetch('/api/sim', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...params, ...toggles, scene_id: sceneId })
-    });
-    const data = await res.json();
-    results.push(summarizeSceneRun(data));
-  }
-  const bundle = {
-    tool: "backlot-live-studio",
-    mode: "all_scenes",
-    params,
-    toggles,
-    scenes_run: results.length,
-    results
-  };
-  await writeClipboard(JSON.stringify(bundle, null, 2));
-  btn.textContent = `Copied ${results.length} Scenes!`;
-  setTimeout(() => { btn.textContent = 'Run All & Copy All'; }, 1800);
-}
-
-function togglePlay() {
-  if (playing) { stopPlay(); return; }
-  if (!simData) return;
-  const slider = document.getElementById('tickSlider');
-  if (+slider.value >= simData.frames.length - 1) {
-    slider.value = 0;
-    renderTick(0);
-  }
-  playing = true;
-  document.getElementById('playBtn').textContent = 'Pause';
-  playTimer = setInterval(() => {
-    const loop = document.getElementById('optLoop').checked;
-    let next = +slider.value + 1;
-    if (next >= simData.frames.length) {
-      if (loop) {
-        next = 0;
-      } else {
-        stopPlay();
-        return;
-      }
+  try {
+    const options = Array.from(document.getElementById('sceneSelect').options).map(o => o.value).filter(Boolean);
+    const results = [];
+    for (const sceneId of options) {
+      const data = await fetchJson('/api/sim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildSimRequest(sceneId))
+      });
+      results.push(summarizeSceneRun(data));
     }
-    slider.value = next;
-    renderTick(next);
-  }, 33);
+    const bundle = {
+      tool: 'backlot-live-studio',
+      mode: 'all_scenes',
+      scenes_run: results.length,
+      results
+    };
+    await writeClipboard(JSON.stringify(bundle, null, 2));
+    showError(null);
+    btn.textContent = `Copied ${results.length} Scenes!`;
+    setTimeout(() => { btn.textContent = 'Run All & Copy All'; }, 1800);
+  } catch (err) {
+    showError(err.message);
+    btn.textContent = 'Run All & Copy All';
+  } finally {
+    btn.disabled = false;
+  }
 }
 
-function stopPlay() {
-  playing = false;
-  document.getElementById('playBtn').textContent = 'Play';
-  if (playTimer) { clearInterval(playTimer); playTimer = null; }
-}
-
-let lastPackMtime = null;
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, ch => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  }[ch]));
-}
-
+// ---------- Pack Polling ----------
 async function pollPackStatus(initial) {
   try {
-    const res = await fetch('/api/pack');
-    if (!res.ok) return;
-    const pack = await res.json();
+    const pack = await fetchJson('/api/pack');
+    packData = pack;
+    if (pack.ipc_port) liveIpcPort = pack.ipc_port;
+
     const pill = document.getElementById('packStatusPill');
+    const countsPill = document.getElementById('packCountsPill');
     const banner = document.getElementById('lintBanner');
 
+    countsPill.textContent = `${pack.scenes.length} scenes · ${pack.overrides_count} ov · ${pack.distributions_count} dist · ${pack.anim_layers_count} layers`;
+
     if (pack.parse_error) {
-      pill.textContent = 'Pack: PARSE ERROR (keeping last valid gen)';
+      pill.textContent = 'Pack: PARSE ERROR';
       pill.style.color = 'var(--err)';
       pill.style.borderColor = 'rgba(248,113,113,0.5)';
+      banner.className = 'banner err';
       banner.style.display = 'block';
-      banner.style.background = '';
-      banner.style.color = '';
-      banner.innerHTML = `<strong>manifest.toml parse error:</strong> ${escapeHtml(pack.parse_error)}`;
+      banner.innerHTML = `<strong>manifest.toml error:</strong> ${escapeHtml(pack.parse_error)}`;
       lastPackMtime = pack.mtime_ms;
       return;
     }
@@ -708,106 +2163,201 @@ async function pollPackStatus(initial) {
     const errors = (pack.issues || []).filter(i => i.severity === 'error');
     const warns = (pack.issues || []).filter(i => i.severity === 'warning');
     if (errors.length) {
-      pill.textContent = `${pack.pack_id} v${pack.pack_version} · ${errors.length} lint error(s)`;
+      pill.textContent = `${pack.pack_id} · ${errors.length} error(s)`;
       pill.style.color = 'var(--err)';
       pill.style.borderColor = 'rgba(248,113,113,0.5)';
+      banner.className = 'banner err';
       banner.style.display = 'block';
-      banner.style.background = '';
-      banner.style.color = '';
-      banner.innerHTML = `<strong>Lint Errors (live gen preserved):</strong> ` + errors.map(e => `[${escapeHtml(e.code)}] ${escapeHtml(e.message)}`).join(' · ');
+      banner.innerHTML = `<strong>Lint / Quarantine Errors:</strong> ` + errors.map(e => `[${escapeHtml(e.code)}] ${escapeHtml(e.message)}`).join(' · ');
     } else if (warns.length) {
       pill.textContent = `${pack.pack_id} v${pack.pack_version} · ${pack.scenes.length} scenes (${warns.length} warn)`;
       pill.style.color = 'var(--warn)';
       pill.style.borderColor = 'rgba(251,191,36,0.4)';
+      banner.className = 'banner warn';
       banner.style.display = 'block';
-      banner.style.background = 'rgba(251,191,36,0.10)';
-      banner.style.color = '#fde68a';
       banner.innerHTML = `<strong>Lint Warnings:</strong> ` + warns.map(w => `[${escapeHtml(w.code)}] ${escapeHtml(w.message)}`).join(' · ');
     } else {
-      pill.textContent = `Live: ${pack.pack_id} v${pack.pack_version} · ${pack.scenes.length} scenes`;
+      pill.textContent = `Live: ${pack.pack_id} v${pack.pack_version}`;
       pill.style.color = 'var(--ok)';
       pill.style.borderColor = 'rgba(52,211,153,0.4)';
       banner.style.display = 'none';
-      banner.style.background = '';
-      banner.style.color = '';
     }
 
+    const sel = document.getElementById('sceneSelect');
+    const ovNotice = document.getElementById('overrideOnlyNotice');
     if (pack.scenes && pack.scenes.length) {
-      const sel = document.getElementById('sceneSelect');
+      ovNotice.style.display = 'none';
       const cur = sel.value;
       const existing = Array.from(sel.options).map(o => `${o.value}|${o.textContent}`).join(';');
-      const next = pack.scenes.map(s => `${s.id}|${s.display_name}`).join(';');
+      const next = pack.scenes.map(s => `${s.full_id}|${s.display_name} (${s.pack_id})`).join(';');
       if (existing !== next) {
-        sel.innerHTML = pack.scenes.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.display_name)}</option>`).join('');
-        if (pack.scenes.some(s => s.id === cur)) sel.value = cur;
+        sel.innerHTML = pack.scenes.map(s =>
+          `<option value="${escapeHtml(s.full_id)}">${escapeHtml(s.display_name)} (${escapeHtml(s.pack_id)})</option>`
+        ).join('');
+        if (pack.scenes.some(s => s.full_id === cur)) sel.value = cur;
+        populateAnchorDropdown();
       }
+    } else {
+      sel.innerHTML = '<option value="">(No standalone scenes in pack)</option>';
+      ovNotice.style.display = 'flex';
+      const targets = (pack.override_targets || []).map(t => `<div>• ${escapeHtml(t)}</div>`).join('');
+      document.getElementById('overrideTargetsList').innerHTML =
+        `${pack.overrides_count} override(s), ${pack.distributions_count} distribution(s), ${pack.anim_layers_count} anim_layer(s). Launch with <code>--packs-dir</code> alongside the base pack to simulate.<br/>${targets}`;
     }
 
     const changed = lastPackMtime !== null && pack.mtime_ms !== lastPackMtime;
     lastPackMtime = pack.mtime_ms;
     if (initial) {
-      runSim(false);
-    } else if (changed && pack.ok) {
-      runSim(true);
+      await loadSavedNudge(false);
+      await runSim(false);
+    } else if (changed && (pack.ok || pack.scenes.length)) {
+      await refreshClipList();
+      await runSim(true);
     }
   } catch (_) {
-    // Studio server offline or restarting; keep polling.
+    // Studio server offline or restarting
   }
 }
 
+// ---------- .bclip Frame-by-Frame Inspector ----------
 async function refreshClipList() {
   try {
-    const res = await fetch('/api/clips');
-    if (!res.ok) return;
-    const data = await res.json();
+    const data = await fetchJson('/api/clips');
     const sel = document.getElementById('clipSelect');
+    currentClipMeta.clear();
     if (!data.clips || !data.clips.length) {
       sel.innerHTML = '';
       document.getElementById('clipSummary').textContent = 'No .bclip files discovered in pack directory.';
+      document.getElementById('clipMarkersBar').innerHTML = '';
+      document.getElementById('clipBonesTable').innerHTML = '';
       return;
     }
     const prev = sel.value;
-    sel.innerHTML = data.clips.map(c => `<option value="${escapeHtml(c.rel_path)}">${escapeHtml(c.rel_path)} (${c.frame_count}f @ ${c.fps}fps)</option>`).join('');
+    data.clips.forEach(c => currentClipMeta.set(c.rel_path, c));
+    sel.innerHTML = data.clips.map(c =>
+      `<option value="${escapeHtml(c.rel_path)}">${escapeHtml(c.rel_path)} (${c.frame_count}f @ ${c.fps}fps)</option>`
+    ).join('');
     if (data.clips.some(c => c.rel_path === prev)) sel.value = prev;
-    await sampleSelectedClip();
+    onSelectClip();
   } catch (_) {}
+}
+
+function onSelectClip() {
+  const sel = document.getElementById('clipSelect');
+  const meta = currentClipMeta.get(sel.value);
+  const slider = document.getElementById('clipFrameSlider');
+  slider.value = 0;
+  slider.max = meta ? Math.max(0, meta.frame_count - 1) : 0;
+  sampleSelectedClip();
+}
+
+function stepClipFrame(delta) {
+  const slider = document.getElementById('clipFrameSlider');
+  const next = Math.max(0, Math.min(+slider.max, +slider.value + delta));
+  slider.value = next;
+  sampleSelectedClip();
+}
+
+function jumpClipToMs(ms, fps) {
+  const slider = document.getElementById('clipFrameSlider');
+  const f = Math.min(+slider.max, Math.max(0, Math.round((ms / 1000.0) * fps)));
+  slider.value = f;
+  sampleSelectedClip();
 }
 
 async function sampleSelectedClip() {
-  const sel = document.getElementById('clipSelect');
-  const rel = sel.value;
-  const slider = document.getElementById('clipTimeSlider');
-  const t = +slider.value;
-  document.getElementById('clipTimeLabel').textContent = `${t.toFixed(2)} s`;
+  const rel = document.getElementById('clipSelect').value;
+  const slider = document.getElementById('clipFrameSlider');
+  const frame = +slider.value;
   if (!rel) return;
   try {
-    const res = await fetch(`/api/clip-sample?path=${encodeURIComponent(rel)}&time=${encodeURIComponent(t)}`);
-    if (!res.ok) return;
-    const d = await res.json();
-    slider.max = Math.max(0.1, d.duration_ms / 1000.0).toFixed(2);
-    document.getElementById('clipSummary').textContent =
-      `tracks: ${d.track_names.join(', ')} · phase=${d.pose.normalized_phase.toFixed(3)} · overrides=${d.pose.bone_poses.length}`;
-  } catch (_) {}
+    const d = await fetchJson(`/api/clip-sample?path=${encodeURIComponent(rel)}&frame=${frame}`);
+    slider.max = Math.max(0, d.frame_count - 1);
+    document.getElementById('clipFrameLabel').textContent = `Frame ${d.sampled_frame} / ${d.frame_count - 1}`;
+
+    const activeFlags = [];
+    if (d.flags.looping) activeFlags.push('LOOPING');
+    if (d.flags.has_root_motion) activeFlags.push('ROOT_MOTION');
+    if (d.flags.additive) activeFlags.push('ADDITIVE');
+    const rmStr = d.root_motion_delta
+      ? `RM: [${d.root_motion_delta.delta_m.map(v => v.toFixed(3)).join(',')}]m, yaw=${d.root_motion_delta.delta_yaw_deg.toFixed(1)}°`
+      : 'RM: none';
+
+    document.getElementById('clipSummary').innerHTML =
+      `<strong>${d.fps} fps</strong> · ${d.duration_ms} ms · phase=${d.pose.normalized_phase.toFixed(3)} · flags=[${activeFlags.join(', ') || 'none'}] · ${rmStr}`;
+
+    document.getElementById('clipMarkersBar').innerHTML = (d.markers || []).map(m =>
+      `<button onclick="jumpClipToMs(${m.time_ms}, ${d.fps})">${escapeHtml(m.kind)}: ${escapeHtml(m.name)} @ ${m.time_ms}ms</button>`
+    ).join('');
+
+    const rows = (d.bone_samples || []).map(b => `<tr>
+      <td>${escapeHtml(b.bone_name)} (${b.bone_id})</td>
+      <td>${b.translation ? b.translation.map(v => v.toFixed(3)).join(', ') : '-'}</td>
+      <td>${b.rotation ? b.rotation.map(v => v.toFixed(3)).join(', ') : '-'}</td>
+    </tr>`).join('');
+    document.getElementById('clipBonesTable').innerHTML = `<table>
+      <thead><tr><th>Bone</th><th>Local Translation (m)</th><th>Local Rotation (xyzw)</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+  } catch (err) {
+    showError(err.message);
+  }
 }
 
+// ---------- Live Game IPC Polling & Diagnostics ----------
 async function pollLiveIpc() {
   try {
-    const res = await fetch('/api/live-status');
-    if (!res.ok) return;
-    const d = await res.json();
+    const d = await fetchJson(`/api/live-status?port=${liveIpcPort}`);
     const pill = document.getElementById('liveIpcPill');
     if (d.connected && d.status) {
-      pill.textContent = `IPC Live (tick ${d.status.tick}, scenes=${d.status.active_scenes})`;
+      pill.textContent = `IPC Live (T${d.status.tick}, scenes=${d.status.active_scenes})`;
       pill.style.color = 'var(--ok)';
       pill.style.borderColor = 'rgba(52,211,153,0.4)';
     } else {
-      pill.textContent = 'IPC: Offline Mock Mode';
+      pill.textContent = `IPC:${d.port} Offline Mock`;
       pill.style.color = '';
       pill.style.borderColor = '';
     }
   } catch (_) {}
 }
 
+async function fetchLiveSnapshot() {
+  const box = document.getElementById('liveSnapshotBox');
+  try {
+    const d = await fetchJson(`/api/live-snapshot?port=${liveIpcPort}`);
+    if (!d.connected || !d.snapshot) {
+      box.textContent = `IPC port ${d.port} offline: ${d.error || 'no snapshot'}`;
+      return;
+    }
+    const s = d.snapshot;
+    box.innerHTML = `<div><strong class="ok">Live World Tick ${s.tick}</strong> · time=${s.sim_time_sec.toFixed(2)}s · dicts=${s.loaded_dict_count} · actors=${s.actors.length}</div>` +
+      s.actors.slice(0, 10).map(a =>
+        `<div style="margin-top:3px;">Handle(${a.handle_raw},${a.handle_gen}) pos=[${a.pos.map(v => v.toFixed(2)).join(', ')}] bones=${a.bone_count} ${a.in_combat ? '<span class="err">COMBAT</span>' : ''}</div>`
+      ).join('');
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+async function triggerLiveDump(kind) {
+  try {
+    const d = await fetchJson('/api/live-dump', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, port: liveIpcPort })
+    });
+    showError(null);
+    document.getElementById('liveSnapshotBox').innerHTML =
+      `<span class="ok">Dump queued (${escapeHtml(d.dump)}):</span> <code>${escapeHtml(d.output_path)}</code>`;
+  } catch (err) {
+    showError(`Live Dump (${kind}): ${err.message}`);
+  }
+}
+
+// ---------- Boot ----------
+renderWearablesBar();
+updateNudgeLabel();
+updateContextLabels();
 pollPackStatus(true);
 refreshClipList();
 pollLiveIpc();

@@ -1,3 +1,4 @@
+mod audit_cli;
 mod conformance;
 mod diagnostics;
 mod studio;
@@ -247,6 +248,12 @@ fn cmd_ik_probe(args: &[String], format: OutputFormat) -> ExitCode {
         "6ft5-to-5ft0" => (SkeletonMetrics::preset_6ft5(), SkeletonMetrics::preset_5ft0()),
         "5ft0-to-6ft5" => (SkeletonMetrics::preset_5ft0(), SkeletonMetrics::preset_6ft5()),
         "avg-to-avg" => (SkeletonMetrics::preset_average(), SkeletonMetrics::preset_average()),
+        "skinny-to-heavy" => (SkeletonMetrics::preset_skinny(), SkeletonMetrics::preset_heavy()),
+        "heavy-to-skinny" => (SkeletonMetrics::preset_heavy(), SkeletonMetrics::preset_skinny()),
+        "muscular-to-skinny" => (
+            SkeletonMetrics::preset_muscular(),
+            SkeletonMetrics::preset_skinny(),
+        ),
         other => {
             report.push(Diagnostic {
                 code: "E0301".into(),
@@ -254,7 +261,10 @@ fn cmd_ik_probe(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: Some("--preset".into()),
                 message: format!("unknown preset `{other}`"),
-                hint: Some("Use `6ft5-to-5ft0`, `5ft0-to-6ft5`, or `avg-to-avg`.".into()),
+                hint: Some(
+                    "Use `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`, `skinny-to-heavy`, `heavy-to-skinny`, or `muscular-to-skinny`."
+                        .into(),
+                ),
             });
             println!("{}", report.render(format));
             return ExitCode::FAILURE;
@@ -315,11 +325,13 @@ fn cmd_ik_probe(args: &[String], format: OutputFormat) -> ExitCode {
         path: None,
         field: Some(preset.into()),
         message: format!(
-            "pelvis_drop={:.1}mm knee_flex={:.1}deg foot_pen={:.2}mm hand_err={:.2}mm clamped={} pole_flip={}",
+            "pelvis_drop={:.1}mm knee_flex={:.1}deg foot_pen={:.2}mm hand_err={:.2}mm torso_clearance={:+.1}mm eff_sep={:.3}m clamped={} pole_flip={}",
             probe.pelvis_drop_mm,
             probe.knee_flex_deg,
             probe.foot_penetration_mm,
             probe.hand_error_mm,
+            probe.torso_clearance_mm,
+            probe.effective_separation_m,
             probe.hyperextension_clamped,
             probe.pole_flip_detected
         ),
@@ -1370,6 +1382,7 @@ fn main() -> ExitCode {
 
     match args.first().map(String::as_str) {
         Some("lint") => cmd_lint(&args[1..], format),
+        Some("audit") => audit_cli::cmd_audit(&args[1..], format),
         Some("ik-probe") => cmd_ik_probe(&args[1..], format),
         Some("sim") => cmd_sim(&args[1..], format),
         Some("inspect-save") => cmd_inspect_save(&args[1..], format),
@@ -1391,7 +1404,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, profile".into(),
+                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, profile".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));

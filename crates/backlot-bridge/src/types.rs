@@ -114,7 +114,32 @@ impl TransformPod {
     }
 }
 
+/// High-level body build preset used to scale regional body volumes for retargeting & Studio preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyBuild {
+    Skinny,
+    #[default]
+    Average,
+    Muscular,
+    Heavy,
+}
+
+impl BodyBuild {
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "skinny" | "slim" => Some(Self::Skinny),
+            "average" | "avg" | "normal" => Some(Self::Average),
+            "muscular" | "athletic" | "buff" => Some(Self::Muscular),
+            "heavy" | "large" | "bulky" | "plus" => Some(Self::Heavy),
+            _ => None,
+        }
+    }
+}
+
 /// Live skeleton measurements quantized to 5 mm buckets for stable proportion-pair caching.
+/// Includes regional body-volume dimensions (chest, belly, pelvis, limbs) so multi-actor
+/// scenes adapt automatically to skinny, muscular, and heavy meshes without manual per-body clips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SkeletonMetrics {
     pub pelvis_height_mm: u16,
@@ -126,6 +151,33 @@ pub struct SkeletonMetrics {
     /// Front-to-back torso/jacket clearance depth (5 mm quantized) for clip-free contact.
     #[serde(default)]
     pub torso_depth_mm: u16,
+    /// Front-to-back upper-chest depth at `SKEL_Spine2`/`SKEL_Spine3` (5 mm quantized).
+    #[serde(default)]
+    pub chest_depth_mm: u16,
+    /// Side-to-side chest/torso breadth (5 mm quantized).
+    #[serde(default)]
+    pub chest_width_mm: u16,
+    /// Front-to-back abdomen depth at `SKEL_Spine0`/`SKEL_Spine1` (5 mm quantized).
+    #[serde(default)]
+    pub belly_depth_mm: u16,
+    /// Side-to-side waist breadth (5 mm quantized).
+    #[serde(default)]
+    pub waist_width_mm: u16,
+    /// Front-to-back pelvis/glute depth at `SKEL_Pelvis` (5 mm quantized).
+    #[serde(default)]
+    pub pelvis_depth_mm: u16,
+    /// Side-to-side hip breadth (5 mm quantized).
+    #[serde(default)]
+    pub hip_width_mm: u16,
+    /// Average arm/thigh cross-sectional radius (5 mm quantized).
+    #[serde(default)]
+    pub limb_radius_mm: u16,
+    /// Upper-arm/forearm cross-sectional radius (5 mm quantized).
+    #[serde(default)]
+    pub arm_radius_mm: u16,
+    /// Thigh cross-sectional radius (5 mm quantized).
+    #[serde(default)]
+    pub thigh_radius_mm: u16,
     pub hash: SkeletonHash,
 }
 
@@ -144,19 +196,20 @@ impl SkeletonMetrics {
         let q_upper_leg = quantize_mm_5(upper_leg_mm);
         let q_lower_leg = quantize_mm_5(lower_leg_mm);
         let q_heel = quantize_mm_5(heel_offset_mm);
-        let q_torso = quantize_mm_5(((q_shoulder as f32) * 0.145) as u16);
 
-        let hash = Self::compute_hash(
-            q_pelvis,
-            q_shoulder,
-            q_arm,
-            q_upper_leg,
-            q_lower_leg,
-            q_heel,
-            q_torso,
-        );
+        let sh = q_shoulder as f32;
+        let q_chest_depth = quantize_mm_5((sh * 0.145) as u16);
+        let q_chest_width = quantize_mm_5((sh * 0.245) as u16);
+        let q_belly_depth = quantize_mm_5((sh * 0.140) as u16);
+        let q_waist_width = quantize_mm_5((sh * 0.215) as u16);
+        let q_pelvis_depth = quantize_mm_5((sh * 0.145) as u16);
+        let q_hip_width = quantize_mm_5((sh * 0.235) as u16);
+        let q_arm_radius = quantize_mm_5((sh * 0.030) as u16);
+        let q_thigh_radius = quantize_mm_5((sh * 0.054) as u16);
+        let q_limb_radius = quantize_mm_5(((q_arm_radius as u32 + q_thigh_radius as u32) / 2) as u16);
+        let q_torso = q_chest_depth.max(q_belly_depth);
 
-        Self {
+        let mut metrics = Self {
             pelvis_height_mm: q_pelvis,
             shoulder_height_mm: q_shoulder,
             arm_span_mm: q_arm,
@@ -164,14 +217,257 @@ impl SkeletonMetrics {
             lower_leg_mm: q_lower_leg,
             heel_offset_mm: q_heel,
             torso_depth_mm: q_torso,
-            hash,
+            chest_depth_mm: q_chest_depth,
+            chest_width_mm: q_chest_width,
+            belly_depth_mm: q_belly_depth,
+            waist_width_mm: q_waist_width,
+            pelvis_depth_mm: q_pelvis_depth,
+            hip_width_mm: q_hip_width,
+            limb_radius_mm: q_limb_radius,
+            arm_radius_mm: q_arm_radius,
+            thigh_radius_mm: q_thigh_radius,
+            hash: 0,
+        };
+        metrics.recompute_hash();
+        metrics
+    }
+
+    /// Override torso/clothing depth (5 mm quantized), scaling `chest_depth_mm` and
+    /// `belly_depth_mm` proportionally instead of clobbering their relative ratio,
+    /// and recompute the cache hash.
+    pub fn with_torso_depth_mm(mut self, torso_depth_mm: u16) -> Self {
+        let q = quantize_mm_5(torso_depth_mm);
+        let prev_max = self
+            .torso_depth_mm
+            .max(self.chest_depth_mm)
+            .max(self.belly_depth_mm);
+        if q == 0 {
+            self.chest_depth_mm = 0;
+            self.belly_depth_mm = 0;
+        } else if prev_max > 0 {
+            let scale = q as f32 / prev_max as f32;
+            self.chest_depth_mm = if self.chest_depth_mm > 0 {
+                quantize_mm_5(((self.chest_depth_mm as f32) * scale).round().clamp(0.0, u16::MAX as f32) as u16)
+            } else {
+                q
+            };
+            self.belly_depth_mm = if self.belly_depth_mm > 0 {
+                quantize_mm_5(((self.belly_depth_mm as f32) * scale).round().clamp(0.0, u16::MAX as f32) as u16)
+            } else {
+                q
+            };
+        } else {
+            self.chest_depth_mm = q;
+            self.belly_depth_mm = q;
+        }
+        self.torso_depth_mm = q;
+        self.recompute_hash();
+        self
+    }
+
+    /// Set exact measured regional body volumes (e.g. from RAGE 9 ped bounds / mesh scan).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_regional_volumes_mm(
+        mut self,
+        chest_depth_mm: u16,
+        chest_width_mm: u16,
+        belly_depth_mm: u16,
+        waist_width_mm: u16,
+        pelvis_depth_mm: u16,
+        hip_width_mm: u16,
+        limb_radius_mm: u16,
+    ) -> Self {
+        self.chest_depth_mm = quantize_mm_5(chest_depth_mm);
+        self.chest_width_mm = quantize_mm_5(chest_width_mm);
+        self.belly_depth_mm = quantize_mm_5(belly_depth_mm);
+        self.waist_width_mm = quantize_mm_5(waist_width_mm);
+        self.pelvis_depth_mm = quantize_mm_5(pelvis_depth_mm);
+        self.hip_width_mm = quantize_mm_5(hip_width_mm);
+        self.limb_radius_mm = quantize_mm_5(limb_radius_mm);
+        self.arm_radius_mm = quantize_mm_5(((limb_radius_mm as f32) * 0.72) as u16);
+        self.thigh_radius_mm = quantize_mm_5(((limb_radius_mm as f32) * 1.28) as u16);
+        self.torso_depth_mm = self.chest_depth_mm.max(self.belly_depth_mm);
+        self.recompute_hash();
+        self
+    }
+
+    /// Set distinct arm and thigh cross-sectional radii (5 mm quantized), keeping `limb_radius_mm`
+    /// synchronized as their average for backward compatibility.
+    pub fn with_limb_radii_mm(mut self, arm_radius_mm: u16, thigh_radius_mm: u16) -> Self {
+        self.arm_radius_mm = quantize_mm_5(arm_radius_mm);
+        self.thigh_radius_mm = quantize_mm_5(thigh_radius_mm);
+        self.limb_radius_mm =
+            quantize_mm_5(((self.arm_radius_mm as u32 + self.thigh_radius_mm as u32) / 2) as u16);
+        self.recompute_hash();
+        self
+    }
+
+    /// Scale regional body volumes from the rig's height using a canonical `BodyBuild` profile.
+    pub fn with_body_build(self, build: BodyBuild) -> Self {
+        let sh = self.shoulder_height_mm as f32;
+        let (cd, cw, bd, ww, pd, hw, ar, tr) = match build {
+            BodyBuild::Skinny => (0.115, 0.210, 0.105, 0.180, 0.115, 0.200, 0.023, 0.041),
+            BodyBuild::Average => (0.145, 0.245, 0.140, 0.215, 0.145, 0.235, 0.030, 0.054),
+            BodyBuild::Muscular => (0.180, 0.295, 0.135, 0.230, 0.155, 0.250, 0.042, 0.068),
+            BodyBuild::Heavy => (0.205, 0.310, 0.245, 0.315, 0.215, 0.315, 0.044, 0.076),
+        };
+        let lr = (ar + tr) * 0.5;
+        self.with_regional_volumes_mm(
+            (sh * cd) as u16,
+            (sh * cw) as u16,
+            (sh * bd) as u16,
+            (sh * ww) as u16,
+            (sh * pd) as u16,
+            (sh * hw) as u16,
+            (sh * lr) as u16,
+        )
+        .with_limb_radii_mm((sh * ar) as u16, (sh * tr) as u16)
+    }
+
+    /// Effective arm cross-sectional radius (mm), falling back cleanly when `arm_radius_mm` is 0.
+    pub fn effective_arm_radius_mm(&self) -> u16 {
+        if self.arm_radius_mm > 0 {
+            self.arm_radius_mm
+        } else if self.limb_radius_mm > 0 {
+            quantize_mm_5((self.limb_radius_mm as f32 * 0.72) as u16).max(20)
+        } else {
+            45
         }
     }
 
-    /// Override torso/clothing depth (5 mm quantized) and recompute the cache hash.
-    pub fn with_torso_depth_mm(mut self, torso_depth_mm: u16) -> Self {
-        self.torso_depth_mm = quantize_mm_5(torso_depth_mm);
-        self.hash = Self::compute_hash(
+    /// Effective thigh cross-sectional radius (mm), falling back cleanly when `thigh_radius_mm` is 0.
+    pub fn effective_thigh_radius_mm(&self) -> u16 {
+        if self.thigh_radius_mm > 0 {
+            self.thigh_radius_mm
+        } else if self.limb_radius_mm > 0 {
+            quantize_mm_5((self.limb_radius_mm as f32 * 1.28) as u16).max(35)
+        } else {
+            80
+        }
+    }
+
+    /// Effective front-to-back body depth (mm) for a given canonical bone name,
+    /// falling back gracefully to `torso_depth_mm` when regional fields are unpopulated.
+    pub fn region_depth_mm(&self, bone_name: Option<&str>) -> u16 {
+        let fallback = if self.torso_depth_mm > 0 {
+            self.torso_depth_mm
+        } else {
+            210
+        };
+        let nonzero = |v: u16| if v > 0 { v } else { fallback };
+        match bone_name {
+            Some("SKEL_Spine2" | "SKEL_Spine3" | "SKEL_L_Clavicle" | "SKEL_R_Clavicle") => {
+                nonzero(self.chest_depth_mm)
+            }
+            Some("SKEL_Spine0" | "SKEL_Spine1") => nonzero(self.belly_depth_mm),
+            Some("SKEL_Pelvis") => nonzero(self.pelvis_depth_mm),
+            Some("SKEL_Head" | "SKEL_Neck_1") => 185,
+            Some(
+                "SKEL_L_UpperArm"
+                | "SKEL_L_Forearm"
+                | "SKEL_L_Hand"
+                | "SKEL_R_UpperArm"
+                | "SKEL_R_Forearm"
+                | "SKEL_R_Hand",
+            ) => self.effective_arm_radius_mm().saturating_mul(2),
+            Some(
+                "SKEL_L_Thigh"
+                | "SKEL_L_Calf"
+                | "SKEL_L_Foot"
+                | "SKEL_R_Thigh"
+                | "SKEL_R_Calf"
+                | "SKEL_R_Foot",
+            ) => self.effective_thigh_radius_mm().saturating_mul(2),
+            _ => fallback,
+        }
+    }
+
+    /// Distance (mm) from the bone centerline to the front (`-Y`) skin surface for `bone_name`,
+    /// reflecting anatomical spine placement (~30% from back, ~70% from front at baseline,
+    /// with ~80% anterior / ~20% posterior belly growth on `Heavy` builds).
+    pub fn region_anterior_mm(&self, bone_name: Option<&str>) -> u16 {
+        let total = self.region_depth_mm(bone_name) as f32;
+        let sh = if self.shoulder_height_mm > 0 {
+            self.shoulder_height_mm as f32
+        } else {
+            1460.0
+        };
+        let ant = match bone_name {
+            Some("SKEL_Spine0" | "SKEL_Spine1") => {
+                let base = (sh * 0.140).min(total);
+                let excess = (total - base).max(0.0);
+                (0.70 * base + 0.80 * excess).round()
+            }
+            Some("SKEL_Spine2" | "SKEL_Spine3" | "SKEL_L_Clavicle" | "SKEL_R_Clavicle") => {
+                let base = (sh * 0.145).min(total);
+                let excess = (total - base).max(0.0);
+                (0.70 * base + 0.75 * excess).round()
+            }
+            Some("SKEL_Pelvis") => (total * 0.55).round(),
+            Some("SKEL_Head" | "SKEL_Neck_1") => (total * 0.60).round(),
+            Some(
+                "SKEL_L_UpperArm"
+                | "SKEL_L_Forearm"
+                | "SKEL_L_Hand"
+                | "SKEL_R_UpperArm"
+                | "SKEL_R_Forearm"
+                | "SKEL_R_Hand"
+                | "SKEL_L_Thigh"
+                | "SKEL_L_Calf"
+                | "SKEL_L_Foot"
+                | "SKEL_R_Thigh"
+                | "SKEL_R_Calf"
+                | "SKEL_R_Foot",
+            ) => (total * 0.50).round(),
+            _ => (total * 0.70).round(),
+        };
+        ant.clamp(0.0, total) as u16
+    }
+
+    /// Distance (mm) from the bone centerline to the rear (`+Y`) skin surface for `bone_name`.
+    /// Always satisfies `region_anterior_mm(b) + region_posterior_mm(b) == region_depth_mm(b)`.
+    pub fn region_posterior_mm(&self, bone_name: Option<&str>) -> u16 {
+        let total = self.region_depth_mm(bone_name);
+        total.saturating_sub(self.region_anterior_mm(bone_name))
+    }
+
+    /// Effective side-to-side body width (mm) for a given canonical bone name.
+    pub fn region_width_mm(&self, bone_name: Option<&str>) -> u16 {
+        let fallback = if self.chest_width_mm > 0 {
+            self.chest_width_mm
+        } else {
+            360
+        };
+        let nonzero = |v: u16| if v > 0 { v } else { fallback };
+        match bone_name {
+            Some("SKEL_Spine2" | "SKEL_Spine3" | "SKEL_L_Clavicle" | "SKEL_R_Clavicle") => {
+                nonzero(self.chest_width_mm)
+            }
+            Some("SKEL_Spine0" | "SKEL_Spine1") => nonzero(self.waist_width_mm),
+            Some("SKEL_Pelvis") => nonzero(self.hip_width_mm),
+            Some("SKEL_Head" | "SKEL_Neck_1") => 160,
+            Some(
+                "SKEL_L_UpperArm"
+                | "SKEL_L_Forearm"
+                | "SKEL_L_Hand"
+                | "SKEL_R_UpperArm"
+                | "SKEL_R_Forearm"
+                | "SKEL_R_Hand",
+            ) => self.effective_arm_radius_mm().saturating_mul(2),
+            Some(
+                "SKEL_L_Thigh"
+                | "SKEL_L_Calf"
+                | "SKEL_L_Foot"
+                | "SKEL_R_Thigh"
+                | "SKEL_R_Calf"
+                | "SKEL_R_Foot",
+            ) => self.effective_thigh_radius_mm().saturating_mul(2),
+            _ => fallback,
+        }
+    }
+
+    fn recompute_hash(&mut self) {
+        self.hash = Self::compute_hash([
             self.pelvis_height_mm,
             self.shoulder_height_mm,
             self.arm_span_mm,
@@ -179,20 +475,19 @@ impl SkeletonMetrics {
             self.lower_leg_mm,
             self.heel_offset_mm,
             self.torso_depth_mm,
-        );
-        self
+            self.chest_depth_mm,
+            self.chest_width_mm,
+            self.belly_depth_mm,
+            self.waist_width_mm,
+            self.pelvis_depth_mm,
+            self.hip_width_mm,
+            self.limb_radius_mm,
+            self.arm_radius_mm,
+            self.thigh_radius_mm,
+        ]);
     }
 
-    const fn compute_hash(
-        pelvis: u16,
-        shoulder: u16,
-        arm: u16,
-        upper_leg: u16,
-        lower_leg: u16,
-        heel: u16,
-        torso_depth: u16,
-    ) -> SkeletonHash {
-        let values = [pelvis, shoulder, arm, upper_leg, lower_leg, heel, torso_depth];
+    const fn compute_hash(values: [u16; 16]) -> SkeletonHash {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut i = 0;
         while i < values.len() {
@@ -219,6 +514,22 @@ impl SkeletonMetrics {
     /// Debug preset approximating a 6'5" (196 cm) tall humanoid rig.
     pub fn preset_6ft5() -> Self {
         Self::from_measurements_mm(1060, 1620, 1980, 505, 495, 30)
+    }
+
+    /// Debug preset approximating a 5'8" (173 cm) skinny humanoid rig.
+    pub fn preset_skinny() -> Self {
+        Self::from_measurements_mm(920, 1420, 1730, 440, 430, 20).with_body_build(BodyBuild::Skinny)
+    }
+
+    /// Debug preset approximating a 6'2" (188 cm) muscular humanoid rig.
+    pub fn preset_muscular() -> Self {
+        Self::from_measurements_mm(1005, 1550, 1910, 480, 470, 25)
+            .with_body_build(BodyBuild::Muscular)
+    }
+
+    /// Debug preset approximating a 5'11" (180 cm) heavy humanoid rig.
+    pub fn preset_heavy() -> Self {
+        Self::from_measurements_mm(955, 1480, 1800, 455, 445, 25).with_body_build(BodyBuild::Heavy)
     }
 }
 

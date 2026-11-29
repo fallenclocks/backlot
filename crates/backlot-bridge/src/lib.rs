@@ -14,8 +14,10 @@ pub mod trace;
 pub mod types;
 
 pub use bones::{
-    bone_id_to_name, bone_name_to_id, default_biped_bones, limb_chain_bone_ids,
-    RAGE9_BIPED_V1_BONES,
+    bone_id_to_name, bone_name_to_id, bone_parent_id, canonical_bone_children,
+    default_biped_bones, default_biped_local_bones, is_canonical_biped_bone,
+    limb_chain_bone_ids, solve_fk_world_bones, solve_fk_world_bones_layered,
+    solve_fk_world_bones_with_mode, BIPED_V1_PARENTS, RAGE9_BIPED_V1_BONES,
 };
 pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
 pub use command_queue::{
@@ -35,7 +37,7 @@ pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWrit
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
     hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnchorSnapshot,
-    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
+    AnimClipHash, AnimDictHash, BodyBuild, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
     PoliceBoloSnapshot, RegionId, SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance,
     SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldSnapshot,
 };
@@ -457,6 +459,90 @@ mod tests {
         let expected_pos = root_pos + yaw_90 * r_hand_local.position_vec3();
         assert!((r_hand_world.position_vec3() - expected_pos).length() < 1e-5);
         assert!(r_hand_world.rotation_quat().dot(yaw_90).abs() > 0.9999);
+
+        // Canonical z_up_rh (-Y forward, +X left, -X right) assertions on identity pose.
+        let find_pos = |name: &str| -> glam::Vec3 {
+            let id = bone_name_to_id(name).unwrap();
+            identity_bones
+                .iter()
+                .find(|(bid, _)| *bid == id)
+                .unwrap()
+                .1
+                .position_vec3()
+        };
+        assert!(find_pos("SKEL_L_Clavicle").x > 0.0);
+        assert!(find_pos("SKEL_R_Clavicle").x < 0.0);
+        assert!(find_pos("SKEL_L_UpperArm").x > 0.0);
+        assert!(find_pos("SKEL_R_UpperArm").x < 0.0);
+        assert!(find_pos("SKEL_L_Hand").x > 0.0 && find_pos("SKEL_L_Hand").y < 0.0);
+        assert!(find_pos("SKEL_R_Hand").x < 0.0 && find_pos("SKEL_R_Hand").y < 0.0);
+        assert!(find_pos("SKEL_L_Forearm").y > 0.0 && find_pos("SKEL_R_Forearm").y > 0.0);
+        assert!(find_pos("SKEL_L_Thigh").x > 0.0);
+        assert!(find_pos("SKEL_R_Thigh").x < 0.0);
+        assert!(find_pos("SKEL_L_Calf").x > 0.0 && find_pos("SKEL_L_Calf").y < 0.0);
+        assert!(find_pos("SKEL_R_Calf").x < 0.0 && find_pos("SKEL_R_Calf").y < 0.0);
+        assert!(find_pos("SKEL_L_Foot").x > 0.0 && find_pos("SKEL_R_Foot").x < 0.0);
+    }
+
+    #[test]
+    fn skeleton_metrics_limb_radii_proportional_torso_and_asymmetric_anterior_posterior() {
+        let avg = SkeletonMetrics::preset_average();
+        let heavy = SkeletonMetrics::preset_heavy();
+        let muscular = SkeletonMetrics::preset_muscular();
+
+        assert!(avg.arm_radius_mm > 0 && avg.thigh_radius_mm > avg.arm_radius_mm);
+        assert_eq!(
+            avg.limb_radius_mm,
+            quantize_mm_5(((avg.arm_radius_mm as u32 + avg.thigh_radius_mm as u32) / 2) as u16)
+        );
+        assert_ne!(
+            avg.hash,
+            avg.with_limb_radii_mm(avg.arm_radius_mm + 15, avg.thigh_radius_mm).hash
+        );
+
+        // with_torso_depth_mm scales chest and belly proportionally rather than clobbering.
+        let scaled_musc = muscular.with_torso_depth_mm(320);
+        assert_eq!(scaled_musc.torso_depth_mm, 320);
+        assert!(
+            scaled_musc.chest_depth_mm > scaled_musc.belly_depth_mm,
+            "muscular chest ({}) must remain deeper than belly ({}) after scaling",
+            scaled_musc.chest_depth_mm,
+            scaled_musc.belly_depth_mm
+        );
+        let scaled_heavy = heavy.with_torso_depth_mm(300);
+        assert_eq!(scaled_heavy.torso_depth_mm, 300);
+        assert!(
+            scaled_heavy.belly_depth_mm > scaled_heavy.chest_depth_mm,
+            "heavy belly ({}) must remain deeper than chest ({}) after scaling",
+            scaled_heavy.belly_depth_mm,
+            scaled_heavy.chest_depth_mm
+        );
+
+        // Asymmetric anterior/posterior placement & sum invariant.
+        for (name, _) in RAGE9_BIPED_V1_BONES {
+            for skel in [avg, heavy, muscular, SkeletonMetrics::preset_skinny()] {
+                assert_eq!(
+                    skel.region_anterior_mm(Some(name)) + skel.region_posterior_mm(Some(name)),
+                    skel.region_depth_mm(Some(name)),
+                    "anterior + posterior must equal total depth for {name}"
+                );
+            }
+        }
+        let avg_ant = avg.region_anterior_mm(Some("SKEL_Spine1"));
+        let avg_post = avg.region_posterior_mm(Some("SKEL_Spine1"));
+        assert!(avg_ant > avg_post * 2, "baseline spine ~70% anterior / ~30% posterior");
+
+        let heavy_ant_delta = heavy.region_anterior_mm(Some("SKEL_Spine1")) - avg_ant;
+        let heavy_post_delta = heavy.region_posterior_mm(Some("SKEL_Spine1")) - avg_post;
+        assert!(
+            heavy_ant_delta > heavy_post_delta * 3,
+            "heavy belly growth must be ~80% anterior ({heavy_ant_delta}mm) vs ~20% posterior ({heavy_post_delta}mm)"
+        );
+
+        // Hierarchy checks.
+        assert!(is_canonical_biped_bone(bones::SKEL_R_HAND));
+        assert!(!is_canonical_biped_bone(9999));
+        assert!(canonical_bone_children(bones::SKEL_SPINE3).contains(&bones::SKEL_L_CLAVICLE));
     }
 
     #[test]
@@ -692,5 +778,157 @@ mod tests {
         assert!(p_snap.flags.contains(ActorStateFlags::LETHAL_PENDING));
         assert!(!p_snap.flags.contains(ActorStateFlags::DEAD));
         assert!(!g_snap.flags.contains(ActorStateFlags::IN_COMBAT));
+    }
+
+    #[test]
+    fn fk_preserves_rest_limb_lengths_across_5ft0_and_6ft5_and_updates_mock_bridge() {
+        use glam::Quat;
+
+        assert_eq!(BIPED_V1_PARENTS.len(), 22);
+        assert_eq!(bone_parent_id(bones::SKEL_ROOT), None);
+        assert_eq!(bone_parent_id(bones::SKEL_PELVIS), Some(bones::SKEL_ROOT));
+        assert_eq!(bone_parent_id(bones::SKEL_R_HAND), Some(bones::SKEL_R_FOREARM));
+        assert_eq!(bone_parent_id(65535), None);
+
+        // Verify topological parent-before-child ordering and inverse match with canonical_bone_children.
+        for (idx, &(id, parent)) in BIPED_V1_PARENTS.iter().enumerate() {
+            assert_eq!(bone_parent_id(id), parent);
+            if let Some(pid) = parent {
+                let p_idx = BIPED_V1_PARENTS.iter().position(|&(bid, _)| bid == pid).unwrap();
+                assert!(p_idx < idx, "parent {pid} must precede child {id}");
+                assert!(canonical_bone_children(pid).contains(&id));
+            }
+        }
+
+        // Empty FK matches default_biped_bones identically across rotated root.
+        let root = TransformPod::from_glam(
+            glam::Vec3::new(1.5, -2.0, 0.5),
+            Quat::from_rotation_z(0.85),
+        );
+        for skel in [SkeletonMetrics::preset_5ft0(), SkeletonMetrics::preset_6ft5()] {
+            let local = default_biped_local_bones(skel);
+            assert_eq!(local.len(), 22);
+            let direct = default_biped_bones(root, skel);
+            let fk_rest = solve_fk_world_bones(root, skel, &[]);
+            assert_eq!(fk_rest.len(), 22);
+            for i in 0..22 {
+                assert_eq!(direct[i].0, fk_rest[i].0);
+                let diff = (direct[i].1.position_vec3() - fk_rest[i].1.position_vec3()).length();
+                assert!(diff < 1e-5, "FK rest mismatch at bone {}: {diff}", direct[i].0);
+            }
+
+            // Rotation-only overrides preserve exact segment lengths on both 5'0" and 6'5".
+            let rot_overrides = vec![
+                BonePoseOverride {
+                    bone_id: bones::SKEL_SPINE2,
+                    local_translation: None,
+                    local_rotation: Some(Quat::from_rotation_x(0.35).to_array()),
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: bones::SKEL_R_UPPER_ARM,
+                    local_translation: None,
+                    local_rotation: Some(Quat::from_rotation_x(-0.85).to_array()),
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: bones::SKEL_R_FOREARM,
+                    local_translation: None,
+                    local_rotation: Some(Quat::from_rotation_x(-0.65).to_array()),
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: bones::SKEL_L_THIGH,
+                    local_translation: None,
+                    local_rotation: Some(Quat::from_rotation_x(-0.70).to_array()),
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: bones::SKEL_L_CALF,
+                    local_translation: None,
+                    local_rotation: Some(Quat::from_rotation_x(0.90).to_array()),
+                    weight: 1.0,
+                },
+            ];
+            let posed = solve_fk_world_bones(root, skel, &rot_overrides);
+            let pos = |bones: &[(u16, TransformPod)], id: u16| {
+                bones.iter().find(|(bid, _)| *bid == id).unwrap().1.position_vec3()
+            };
+            let pairs = [
+                (bones::SKEL_R_UPPER_ARM, bones::SKEL_R_FOREARM),
+                (bones::SKEL_R_FOREARM, bones::SKEL_R_HAND),
+                (bones::SKEL_L_THIGH, bones::SKEL_L_CALF),
+                (bones::SKEL_L_CALF, bones::SKEL_L_FOOT),
+            ];
+            for (p_id, c_id) in pairs {
+                let rest_len = (pos(&fk_rest, c_id) - pos(&fk_rest, p_id)).length();
+                let posed_len = (pos(&posed, c_id) - pos(&posed, p_id)).length();
+                assert!(
+                    (rest_len - posed_len).abs() < 1e-4,
+                    "bone segment {p_id}->{c_id} length changed: rest={rest_len} posed={posed_len}"
+                );
+            }
+
+            // Additive mode composes rotations smoothly without squashing lengths.
+            let additive = solve_fk_world_bones_with_mode(root, skel, &rot_overrides, true, 0.5);
+            let add_arm_len =
+                (pos(&additive, bones::SKEL_R_HAND) - pos(&additive, bones::SKEL_R_FOREARM)).length();
+            let rest_arm_len =
+                (pos(&fk_rest, bones::SKEL_R_HAND) - pos(&fk_rest, bones::SKEL_R_FOREARM)).length();
+            assert!((add_arm_len - rest_arm_len).abs() < 1e-4);
+        }
+
+        #[cfg(feature = "mock")]
+        {
+            let mut bridge = MockBridge::default();
+            let actor = bridge.spawn_actor(
+                9,
+                TransformPod::IDENTITY,
+                SkeletonMetrics::preset_average(),
+                false,
+            );
+            let mut snap = WorldSnapshot::with_capacity(2, 32, 0, 0);
+            bridge.capture_snapshot(1, &mut snap);
+            let rest_hand = snap
+                .bones_for(&snap.actors[0])
+                .iter()
+                .find(|(id, _)| *id == bones::SKEL_R_HAND)
+                .unwrap()
+                .1
+                .position_vec3();
+
+            let ov = vec![BonePoseOverride {
+                bone_id: bones::SKEL_R_UPPER_ARM,
+                local_translation: None,
+                local_rotation: Some(Quat::from_rotation_x(-1.2).to_array()),
+                weight: 1.0,
+            }];
+            bridge.execute_commands(
+                1,
+                &[StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::ApplyBonePoseOverrides {
+                        actor,
+                        clip_hash: 7,
+                        bone_mask: 8,
+                        additive: false,
+                        weight: 1.0,
+                        overrides: ov,
+                    },
+                }],
+            );
+            bridge.capture_snapshot(2, &mut snap);
+            let posed_hand = snap
+                .bones_for(&snap.actors[0])
+                .iter()
+                .find(|(id, _)| *id == bones::SKEL_R_HAND)
+                .unwrap()
+                .1
+                .position_vec3();
+            assert!(
+                (posed_hand - rest_hand).length() > 0.20,
+                "MockBridge ApplyBonePoseOverrides must update actor.bones via FK"
+            );
+        }
     }
 }

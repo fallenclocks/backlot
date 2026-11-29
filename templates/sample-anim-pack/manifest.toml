@@ -91,7 +91,7 @@ euphoria_stiffness = { initiator = 0.85, target = 0.40 }
   target_kind = "role_bone"
   target_role = "target"
   target_bone = "SKEL_Spine3"
-  offset_local = [0.02, 0.12, 0.05]
+  offset_local = [0.02, -0.17, 0.02]
   pole_hint_bone = "SKEL_R_Forearm"
   weight_curve = [[0.0, 0.0], [0.25, 1.0], [1.2, 1.0], [1.4, 0.0]]
 
@@ -184,7 +184,7 @@ euphoria_stiffness = { initiator = 0.92, target = 0.55 }
   target_kind = "role_bone"
   target_role = "target"
   target_bone = "SKEL_Head"
-  offset_local = [0.0, -0.05, 0.0]
+  offset_local = [0.0, -0.13, 0.0]
   pole_hint_bone = "SKEL_L_Forearm"
   weight_curve = [[0.0, 0.0], [0.35, 1.0], [0.55, 1.0], [0.8, 0.0]]
 

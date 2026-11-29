@@ -126,6 +126,15 @@ pub fn dispatch_ipc_line(line: &str, state: &Arc<Mutex<LiveIpcState>>) -> String
     out
 }
 
+/// Canonical dump filename inside the session `logs/` directory for each [`DumpKind`].
+pub fn dump_filename(kind: DumpKind) -> &'static str {
+    match kind {
+        DumpKind::Natives => "natives_dump.json",
+        DumpKind::Skeleton => "skeleton_dump.json",
+        DumpKind::AnimDicts => "anim_dicts_dump.json",
+    }
+}
+
 fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> StudioIpcResponse {
     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
     match req {
@@ -149,14 +158,10 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
         }
         StudioIpcRequest::TriggerDump { kind } => {
             guard.dump_requests.push(kind);
-            let output_path = match kind {
-                DumpKind::Natives => "logs/natives_dump.json",
-                DumpKind::Skeleton => "logs/skeleton_dump.json",
-                DumpKind::AnimDicts => "logs/anim_dicts_dump.json",
-            };
+            let output_path = format!("logs/{}", dump_filename(kind));
             StudioIpcResponse::DumpQueued {
                 dump: kind,
-                output_path: output_path.into(),
+                output_path,
             }
         }
     }

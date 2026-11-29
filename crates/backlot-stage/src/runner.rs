@@ -4,17 +4,31 @@ use std::{
 };
 
 use backlot_bridge::{
-    bone_name_to_id, bones::SKEL_R_HAND, hash_canonical_str, joaat, ActorStateFlags, EntityHandle,
-    InternedId, LimbSlot, SceneCommand, SceneInstanceId, SkeletonMetrics, WorldSnapshot,
+    bone_name_to_id, bones::SKEL_R_HAND, hash_canonical_str, joaat, limb_chain_bone_ids,
+    ActorSnapshot, ActorStateFlags, EntityHandle, InternedId, LimbSlot, SceneCommand,
+    SceneInstanceId, SkeletonMetrics, WorldSnapshot,
 };
-use glam::{Quat, Vec3};
+use glam::Vec3;
 
 use crate::{
-    bclip::{BclipFlags, BclipLibrary},
+    bclip::{
+        compute_clip_blend_weight, filter_pose_overrides_by_mask, resolve_bone_mask, BclipFlags,
+        BclipLibrary,
+    },
+    body_proxy::{
+        build_actor_torso_ellipsoids, effective_contact_rule_for_pair, limb_part_names,
+        push_limb_pole_out_of_torso, resolve_node_contact_rules, target_bone_to_proxy_parts,
+        OrientedEllipsoid,
+    },
+    ik::{
+        compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
+        compute_region_surface_clearance_with_context_m,
+    },
     manifest::{
-        ActionWindowKind, BoneMaskMode, ClipSpec, ConditionKind, ConditionSpec, EdgeTrigger,
-        IkLimb, IkPinSpec, IkTargetKind, KeyframeKind, KeyframeSpec, NodeSpec, PartialOverrideSpec,
-        PostureState, SceneSpec, WantedEscalation,
+        ActionWindowKind, BoneMaskMode, ClipSpec, ConditionKind, ConditionSpec, ContactAnchorKind,
+        ContactRuleMode, ContactRuleSpec, EdgeTrigger, IkLimb, IkPinSpec, IkTargetKind,
+        KeyframeKind, KeyframeSpec, NodeSpec, PartialOverrideSpec, PostureState, SceneSpec,
+        WantedEscalation,
     },
     nudge::{AlignmentNudgeStore, NudgeKey},
     snapshot::{ManifestManager, ManifestSnapshot},
@@ -84,6 +98,21 @@ pub fn compute_capture_radius_m(spec: &SceneSpec, initiator_skel: SkeletonMetric
         .is_some_and(|n| n.windows.iter().any(|w| w.kind == ActionWindowKind::Hit));
     let factor = if is_strike_entry { 0.95 } else { 0.78 };
     (arm_reach_m * factor).clamp(0.35, 1.10)
+}
+
+/// Pair-aware Stage 1 -> Stage 2 capture radius that pads auto-derived radii with
+/// [`compute_pair_torso_separation_delta_m`] so heavy/bulky actors do not clip on approach.
+pub fn compute_pair_capture_radius_m(
+    spec: &SceneSpec,
+    initiator_skel: SkeletonMetrics,
+    target_skel: SkeletonMetrics,
+) -> f32 {
+    if let Some(explicit) = spec.approach.capture_radius_m {
+        return explicit.clamp(0.25, 3.0);
+    }
+    let base = compute_capture_radius_m(spec, initiator_skel);
+    let torso_pad = compute_pair_torso_separation_delta_m(initiator_skel, target_skel);
+    (base + torso_pad).clamp(0.35, 1.35)
 }
 
 /// Find the shortest node sequence bridging `from` posture to `to` posture using `posture_in`/`posture_out`.
@@ -226,6 +255,8 @@ pub struct ActiveScene {
     pub phase: ScenePhase,
     pub current_node_id: String,
     pub node_elapsed_sec: f32,
+    /// Unwrapped total time spent inside `current_node_id` (so looping nodes do not re-trigger `blend_in`).
+    pub node_total_elapsed_sec: f32,
     /// Continuous normalized intensity (0.0..=1.0) scaling playback rate (0.7x..=1.5x) & facial expression.
     pub intensity: f32,
     pub role_bindings: BTreeMap<String, EntityHandle>,
@@ -242,6 +273,8 @@ pub struct ActiveScene {
     pub euphoria_actors: BTreeSet<EntityHandle>,
     /// Currently non-zero Two-Bone IK pins keyed by `(actor, limb as u32)` so they can be zeroed cleanly.
     pub active_ik_pins: BTreeMap<(EntityHandle, u32), LimbSlot>,
+    /// Actors with non-zero runtime `SetPelvisOffset` active so they are zeroed on node transitions / teardown.
+    pub active_pelvis_offsets: BTreeSet<EntityHandle>,
     /// Attached props `(actor, prop_model_hash)` tracked for guaranteed teardown.
     pub attached_props: Vec<(EntityHandle, InternedId)>,
     /// Active `.bclip` pose override streams `(actor, clip_hash)` tracked for teardown zeroing.
@@ -430,7 +463,7 @@ impl SceneRunner {
             return false;
         };
 
-        // Zero any active IK pins and `.bclip` streams from the previous node.
+        // Zero any active IK pins, pelvis offsets, and `.bclip` streams from the previous node.
         for (&(actor, _), &limb) in &scene.active_ik_pins {
             out_cmds.push(SceneCommand::SetTwoBoneIkPin {
                 actor,
@@ -441,6 +474,8 @@ impl SceneRunner {
             });
         }
         scene.active_ik_pins.clear();
+
+        Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
 
         for (actor, clip_hash) in scene.active_bclips.drain(..) {
             out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
@@ -455,6 +490,7 @@ impl SceneRunner {
 
         scene.current_node_id = target_node_id.to_string();
         scene.node_elapsed_sec = 0.0;
+        scene.node_total_elapsed_sec = 0.0;
         scene.fired_keyframes.clear();
         scene.fired_override_keyframes.clear();
         scene.active_windows.clear();
@@ -491,14 +527,29 @@ impl SceneRunner {
                 &scene.snapshot,
                 pack_id,
                 0.0,
+                0.0,
                 &scene.role_bindings,
                 clip_lib,
                 &mut scene.active_bclips,
                 out_cmds,
             );
         }
+        let contact_rules =
+            resolve_node_contact_rules(next_node, &scene.snapshot.contact_profiles, pack_id);
+        Self::emit_node_pelvis_offsets(
+            spec,
+            next_node,
+            &contact_rules,
+            0.0,
+            0.0,
+            &scene.role_bindings,
+            world,
+            &mut scene.active_pelvis_offsets,
+            out_cmds,
+        );
         Self::emit_node_ik_pins(
             next_node,
+            &contact_rules,
             scene.scene_hash,
             scene.anchor_id,
             0.0,
@@ -664,6 +715,7 @@ impl SceneRunner {
                 phase: ScenePhase::PendingEntry,
                 current_node_id: entry_node_id,
                 node_elapsed_sec: 0.0,
+                node_total_elapsed_sec: 0.0,
                 intensity: 0.5,
                 role_bindings,
                 pinned_dicts,
@@ -675,6 +727,7 @@ impl SceneRunner {
                 active_override_id: None,
                 euphoria_actors: BTreeSet::new(),
                 active_ik_pins: BTreeMap::new(),
+                active_pelvis_offsets: BTreeSet::new(),
                 attached_props: Vec::new(),
                 active_bclips: Vec::new(),
                 camera_active: false,
@@ -690,7 +743,13 @@ impl SceneRunner {
         spec: &SceneSpec,
         roles: &BTreeMap<String, EntityHandle>,
         world: &WorldSnapshot,
-    ) -> Option<(EntityHandle, [f32; 3], SkeletonMetrics, [f32; 3])> {
+    ) -> Option<(
+        EntityHandle,
+        [f32; 3],
+        SkeletonMetrics,
+        [f32; 3],
+        SkeletonMetrics,
+    )> {
         let initiator_slot = spec.roles.first().map(|r| r.slot.as_str())?;
         let target_slot = spec.roles.get(1).map(|r| r.slot.as_str())?;
         let &init_h = roles.get(initiator_slot)?;
@@ -702,6 +761,7 @@ impl SceneRunner {
             init_a.root.position,
             init_a.skeleton,
             targ_a.root.position,
+            targ_a.skeleton,
         ))
     }
 
@@ -810,26 +870,40 @@ impl SceneRunner {
                         finished.push(id);
                         continue;
                     }
-                    if let Some((mover, init_pos, init_skel, targ_pos)) =
+                    if let Some((mover, init_pos, init_skel, targ_pos, targ_skel)) =
                         Self::resolve_approach_pair(spec, &scene.role_bindings, world)
                     {
-                        let capture_radius_m = compute_capture_radius_m(spec, init_skel);
+                        let capture_radius_m =
+                            compute_pair_capture_radius_m(spec, init_skel, targ_skel);
                         let dx = targ_pos[0] - init_pos[0];
                         let dy = targ_pos[1] - init_pos[1];
+                        let dz = targ_pos[2] - init_pos[2];
                         let dist = dx.hypot(dy);
-                        if dist > capture_radius_m + 0.02 || !dicts_ready {
-                            if dist > capture_radius_m + 0.02 {
-                                let ux = dx / dist;
-                                let uy = dy / dist;
+                        let within_capture = dist <= capture_radius_m + 0.02 && dz.abs() <= 1.5;
+                        if !within_capture || !dicts_ready {
+                            if !within_capture {
+                                let (ux, uy) = if dist > 1e-4 {
+                                    (dx / dist, dy / dist)
+                                } else {
+                                    (0.0, 1.0)
+                                };
                                 let stop_radius_m = 0.05f32;
-                                let desired_sep = (capture_radius_m - stop_radius_m - 0.02)
-                                    .clamp(0.15, capture_radius_m * 0.90);
+                                let desired_sep = if spec.approach.capture_radius_m.is_some() {
+                                    let torso_pad =
+                                        compute_pair_torso_separation_delta_m(init_skel, targ_skel);
+                                    (capture_radius_m - stop_radius_m - 0.02 + torso_pad)
+                                        .clamp(0.15, (capture_radius_m - stop_radius_m).max(0.15))
+                                } else {
+                                    (capture_radius_m - stop_radius_m - 0.02)
+                                        .clamp(0.15, capture_radius_m * 0.90)
+                                };
                                 let dest = [
                                     targ_pos[0] - ux * desired_sep,
                                     targ_pos[1] - uy * desired_sep,
                                     targ_pos[2],
                                 ];
-                                let heading_rad = dy.atan2(dx);
+                                // Canonical `-Y` forward heading: `Quat::from_rotation_z(theta) * (0, -1, 0) = (sin(theta), -cos(theta), 0)`.
+                                let heading_rad = if dist > 1e-4 { dx.atan2(-dy) } else { 0.0 };
                                 out_cmds.push(SceneCommand::NavigateToAnchor {
                                     actor: mover,
                                     target_world: dest,
@@ -898,10 +972,11 @@ impl SceneRunner {
                         true
                     } else {
                         Self::resolve_approach_pair(spec, &scene.role_bindings, world)
-                            .is_some_and(|(_, init_pos, _, targ_pos)| {
+                            .is_some_and(|(_, init_pos, _, targ_pos, _)| {
                                 let dist =
                                     (targ_pos[0] - init_pos[0]).hypot(targ_pos[1] - init_pos[1]);
-                                dist <= cap_r + 0.02
+                                let dz = (targ_pos[2] - init_pos[2]).abs();
+                                dist <= cap_r + 0.02 && dz <= 1.5
                             })
                     };
 
@@ -930,6 +1005,7 @@ impl SceneRunner {
                         );
                         scene.phase = ScenePhase::Playing;
                         scene.node_elapsed_sec = 0.0;
+                        scene.node_total_elapsed_sec = 0.0;
                         scene.fired_keyframes.clear();
                         scene.fired_override_keyframes.clear();
                         scene.active_windows.clear();
@@ -943,7 +1019,9 @@ impl SceneRunner {
             }
 
             let rate_scale = 0.70 + 0.80 * scene.intensity.clamp(0.0, 1.0);
-            scene.node_elapsed_sec += world.delta_sec * rate_scale;
+            let dt_scaled = world.delta_sec * rate_scale;
+            scene.node_elapsed_sec += dt_scaled;
+            scene.node_total_elapsed_sec += dt_scaled;
             let Some(node) = spec.nodes.iter().find(|n| n.id == scene.current_node_id) else {
                 scene.pending_inputs.clear();
                 finished.push(id);
@@ -983,14 +1061,29 @@ impl SceneRunner {
                     &scene.snapshot,
                     pack_id,
                     scene.node_elapsed_sec,
+                    scene.node_total_elapsed_sec,
                     &scene.role_bindings,
                     clip_lib,
                     &mut scene.active_bclips,
                     out_cmds,
                 );
             }
+            let contact_rules =
+                resolve_node_contact_rules(node, &scene.snapshot.contact_profiles, pack_id);
+            Self::emit_node_pelvis_offsets(
+                spec,
+                node,
+                &contact_rules,
+                scene.node_elapsed_sec,
+                scene.node_total_elapsed_sec,
+                &scene.role_bindings,
+                world,
+                &mut scene.active_pelvis_offsets,
+                out_cmds,
+            );
             Self::emit_node_ik_pins(
                 node,
+                &contact_rules,
                 scene.scene_hash,
                 scene.anchor_id,
                 scene.node_elapsed_sec,
@@ -1045,8 +1138,10 @@ impl SceneRunner {
                 &scene.pending_inputs,
             ) {
                 if let Some(next_node) = spec.nodes.iter().find(|n| n.id == next_id) {
+                    Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
                     scene.current_node_id = next_id;
                     scene.node_elapsed_sec = 0.0;
+                    scene.node_total_elapsed_sec = 0.0;
                     scene.fired_keyframes.clear();
                     scene.fired_override_keyframes.clear();
                     scene.active_windows.clear();
@@ -1077,8 +1172,10 @@ impl SceneRunner {
                     Self::find_next_node(spec, &scene.current_node_id, &scene.role_bindings, ctx)
                 {
                     if let Some(next_node) = spec.nodes.iter().find(|n| n.id == next_id) {
+                        Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
                         scene.current_node_id = next_id;
                         scene.node_elapsed_sec = 0.0;
+                        scene.node_total_elapsed_sec = 0.0;
                         scene.fired_keyframes.clear();
                         scene.fired_override_keyframes.clear();
                         scene.active_windows.clear();
@@ -1139,7 +1236,7 @@ impl SceneRunner {
         instance_id: SceneInstanceId,
         out_cmds: &mut Vec<SceneCommand>,
     ) -> bool {
-        let Some(scene) = self.active.remove(&instance_id) else {
+        let Some(mut scene) = self.active.remove(&instance_id) else {
             return false;
         };
 
@@ -1173,6 +1270,8 @@ impl SceneRunner {
                 });
             }
         }
+
+        Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
 
         for (actor, prop_model_hash) in scene.attached_props {
             out_cmds.push(SceneCommand::DetachProp {
@@ -1613,6 +1712,7 @@ impl SceneRunner {
         snapshot: &ManifestSnapshot,
         pack_id: Option<&str>,
         elapsed_sec: f32,
+        total_elapsed_sec: f32,
         roles: &BTreeMap<String, EntityHandle>,
         clips: &BclipLibrary,
         active_bclips: &mut Vec<(EntityHandle, InternedId)>,
@@ -1628,7 +1728,17 @@ impl SceneRunner {
             let Some(&actor) = roles.get(&clip.role) else {
                 return;
             };
-            let sampled = bclip.sample(elapsed_sec);
+            let sampled = bclip.sample(elapsed_sec * clip.rate);
+            let mask_spec = resolve_bone_mask(snapshot, pack_id, &clip.bone_mask);
+            let filtered_overrides = filter_pose_overrides_by_mask(sampled.bone_poses, mask_spec);
+            let weight = compute_clip_blend_weight(
+                total_elapsed_sec,
+                elapsed_sec,
+                Some(node.duration_sec),
+                clip.blend_in_sec,
+                clip.blend_out_sec,
+                node.looping,
+            );
             let clip_hash = if clip.anim_clip.is_empty() {
                 hash_canonical_str(bclip_path)
             } else {
@@ -1636,10 +1746,7 @@ impl SceneRunner {
             };
             let bone_mask = hash_canonical_str(&clip.bone_mask);
             let additive = bclip.header.flags.contains(BclipFlags::ADDITIVE)
-                || snapshot
-                    .bone_masks
-                    .get(&clip.bone_mask)
-                    .is_some_and(|m| m.mode == BoneMaskMode::Additive);
+                || mask_spec.is_some_and(|m| m.mode == BoneMaskMode::Additive);
             if !active_bclips.contains(&(actor, clip_hash)) {
                 active_bclips.push((actor, clip_hash));
             }
@@ -1648,8 +1755,8 @@ impl SceneRunner {
                 clip_hash,
                 bone_mask,
                 additive,
-                weight: 1.0,
-                overrides: sampled.bone_poses,
+                weight,
+                overrides: filtered_overrides,
             });
         };
 
@@ -1669,20 +1776,343 @@ impl SceneRunner {
     }
 
     fn bone_height_m(skel: SkeletonMetrics, bone: Option<&str>) -> f32 {
+        let pelvis = (skel.pelvis_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0;
+        let shoulder =
+            (skel.shoulder_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0;
+        let span = (shoulder - pelvis).max(0.15);
         match bone {
-            Some("SKEL_Head") => {
-                (skel.shoulder_height_mm as u32 + skel.heel_offset_mm as u32 + 240) as f32 / 1000.0
-            }
-            Some("SKEL_Pelvis") => {
-                (skel.pelvis_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0
-            }
-            _ => (skel.shoulder_height_mm as u32 + skel.heel_offset_mm as u32) as f32 / 1000.0,
+            Some("SKEL_Head") => shoulder + 0.24,
+            Some("SKEL_Neck_1") => shoulder + 0.08,
+            Some("SKEL_Pelvis") => pelvis,
+            Some("SKEL_Spine0") => pelvis + span * 0.20,
+            Some("SKEL_Spine1") => pelvis + span * 0.45,
+            Some("SKEL_Spine2") => pelvis + span * 0.70,
+            _ => shoulder,
         }
+    }
+
+    fn zero_pelvis_offsets(
+        active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        for actor in active_pelvis_offsets.iter().copied() {
+            out_cmds.push(SceneCommand::SetPelvisOffset {
+                actor,
+                delta_world: [0.0; 3],
+                weight: 0.0,
+            });
+        }
+        active_pelvis_offsets.clear();
+    }
+
+    fn actor_bone_world_pos(
+        world: &WorldSnapshot,
+        actor: &ActorSnapshot,
+        bone_name: &str,
+    ) -> Vec3 {
+        if let Some(bid) = bone_name_to_id(bone_name) {
+            if let Some(tf) = world
+                .bones_for(actor)
+                .iter()
+                .find_map(|&(id, tf)| (id == bid).then_some(tf))
+            {
+                return tf.position_vec3();
+            }
+        }
+        actor.root.position_vec3()
+            + Vec3::new(0.0, 0.0, Self::bone_height_m(actor.skeleton, Some(bone_name)))
+    }
+
+    fn max_pelvis_drop_from_knee_m(skel: SkeletonMetrics, max_knee_flex_deg: f32) -> f32 {
+        let upper_leg = (skel.upper_leg_mm as f32 / 1000.0).max(0.05);
+        let lower_leg = (skel.lower_leg_mm as f32 / 1000.0).max(0.05);
+        let max_rad = max_knee_flex_deg.clamp(0.0, 85.0).to_radians();
+        let min_hip_to_foot = (upper_leg * upper_leg + lower_leg * lower_leg
+            - 2.0 * upper_leg * lower_leg * (std::f32::consts::PI - max_rad).cos())
+        .max(0.01)
+        .sqrt();
+        let standing_hip_to_foot =
+            (skel.pelvis_height_mm as f32 / 1000.0).min((upper_leg + lower_leg) * 0.99);
+        (standing_hip_to_foot - min_hip_to_foot).max(0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_node_pelvis_offsets(
+        spec: &SceneSpec,
+        node: &NodeSpec,
+        contact_rules: &[ContactRuleSpec],
+        elapsed_sec: f32,
+        total_elapsed_sec: f32,
+        roles: &BTreeMap<String, EntityHandle>,
+        world: &WorldSnapshot,
+        active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        let mut desired: BTreeMap<EntityHandle, ([f32; 3], f32)> = BTreeMap::new();
+
+        if !world.actors.is_empty() {
+            if let Some(anchor) = &node.contact_anchor {
+                if let (Some(&src_h), Some(&dst_h)) = (
+                    roles.get(&anchor.source_role),
+                    roles.get(&anchor.target_role),
+                ) {
+                    if let (Some(src_actor), Some(dst_actor)) = (
+                        world.actors.iter().find(|a| a.handle == src_h),
+                        world.actors.iter().find(|a| a.handle == dst_h),
+                    ) {
+                        let allow_anchor_overlap = match anchor.kind {
+                            ContactAnchorKind::ChestToChest => {
+                                effective_contact_rule_for_pair(contact_rules, "chest", "chest")
+                                    .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                            }
+                            ContactAnchorKind::PelvisToPelvis => {
+                                effective_contact_rule_for_pair(contact_rules, "pelvis", "pelvis")
+                                    .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                            }
+                            ContactAnchorKind::PelvisToThigh => {
+                                effective_contact_rule_for_pair(contact_rules, "pelvis", "l_thigh")
+                                    .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                                    || effective_contact_rule_for_pair(
+                                        contact_rules,
+                                        "pelvis",
+                                        "r_thigh",
+                                    )
+                                    .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                            }
+                        };
+                        let src_role_spec = spec.roles.iter().find(|r| r.slot == anchor.source_role);
+                        let allow_comp =
+                            src_role_spec.is_none_or(|r| r.allow_pelvis_compensation);
+                        let max_drop = Self::max_pelvis_drop_from_knee_m(
+                            src_actor.skeleton,
+                            src_role_spec.map_or(45.0, |r| r.max_knee_flex_deg),
+                        );
+                        let dst_rot = dst_actor.root.rotation_quat();
+                        let src_pos = src_actor.root.position_vec3();
+                        let dst_pos = dst_actor.root.position_vec3();
+                        let off_local = Vec3::from_array(anchor.offset_local);
+                        let rotated_off = dst_rot * off_local;
+
+                        let delta_v = match anchor.kind {
+                            ContactAnchorKind::ChestToChest | ContactAnchorKind::PelvisToPelvis => {
+                                let bone_name = match anchor.kind {
+                                    ContactAnchorKind::ChestToChest => "SKEL_Spine3",
+                                    _ => "SKEL_Pelvis",
+                                };
+                                let src_bone_z =
+                                    Self::actor_bone_world_pos(world, src_actor, bone_name).z;
+                                let dst_bone_z =
+                                    Self::actor_bone_world_pos(world, dst_actor, bone_name).z;
+                                let raw_dz = dst_bone_z - src_bone_z + rotated_off.z;
+                                let max_up = if anchor.kind == ContactAnchorKind::PelvisToPelvis {
+                                    0.15
+                                } else {
+                                    0.08
+                                };
+                                let dz = if allow_comp {
+                                    raw_dz.clamp(-max_drop, max_up)
+                                } else {
+                                    rotated_off.z
+                                };
+
+                                let xy_delta = if allow_anchor_overlap {
+                                    if off_local.x.abs() > 1e-4 || off_local.y.abs() > 1e-4 {
+                                        let target_world = dst_pos
+                                            + dst_rot * Vec3::new(off_local.x, off_local.y, 0.0);
+                                        Vec3::new(
+                                            target_world.x - src_pos.x,
+                                            target_world.y - src_pos.y,
+                                            0.0,
+                                        )
+                                    } else {
+                                        Vec3::ZERO
+                                    }
+                                } else {
+                                    let src_ant =
+                                        src_actor.skeleton.region_anterior_mm(Some(bone_name))
+                                            as f32
+                                            / 1000.0;
+                                    let dst_ant =
+                                        dst_actor.skeleton.region_anterior_mm(Some(bone_name))
+                                            as f32
+                                            / 1000.0;
+                                    let min_sep = src_ant + dst_ant;
+                                    if off_local.x.abs() > 1e-4 || off_local.y.abs() > 1e-4 {
+                                        let baseline = SkeletonMetrics::preset_average();
+                                        let base_ant =
+                                            baseline.region_anterior_mm(Some(bone_name)) as f32
+                                                / 1000.0;
+                                        let src_ant_delta = (src_ant - base_ant).clamp(-0.08, 0.20);
+                                        let cleared_dst =
+                                            compute_region_surface_clearance_with_context_m(
+                                                dst_actor.skeleton,
+                                                Some(bone_name),
+                                                off_local,
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                        let off_xy = Vec3::new(cleared_dst.x, cleared_dst.y, 0.0);
+                                        let adj_xy = if off_xy.length_squared() > 1e-6 {
+                                            let dir = off_xy.normalize();
+                                            let new_mag = (off_xy.length() + src_ant_delta)
+                                                .max(0.005_f32.min(off_xy.length()));
+                                            dir * new_mag
+                                        } else {
+                                            off_xy
+                                        };
+                                        let target_world = dst_pos
+                                            + dst_rot * Vec3::new(adj_xy.x, adj_xy.y, 0.0);
+                                        Vec3::new(
+                                            target_world.x - src_pos.x,
+                                            target_world.y - src_pos.y,
+                                            0.0,
+                                        )
+                                    } else {
+                                        let sep_xy = Vec3::new(
+                                            src_pos.x - dst_pos.x,
+                                            src_pos.y - dst_pos.y,
+                                            0.0,
+                                        );
+                                        let dist_xy = sep_xy.length();
+                                        if dist_xy < min_sep {
+                                            let push_dir = if dist_xy > 1e-4 {
+                                                sep_xy / dist_xy
+                                            } else {
+                                                let fwd = dst_rot * Vec3::new(0.0, -1.0, 0.0);
+                                                Vec3::new(fwd.x, fwd.y, 0.0)
+                                                    .normalize_or(Vec3::NEG_Y)
+                                            };
+                                            push_dir * (min_sep - dist_xy)
+                                        } else {
+                                            Vec3::ZERO
+                                        }
+                                    }
+                                };
+                                Vec3::new(xy_delta.x, xy_delta.y, dz)
+                            }
+                            ContactAnchorKind::PelvisToThigh => {
+                                let l_thigh =
+                                    Self::actor_bone_world_pos(world, dst_actor, "SKEL_L_Thigh");
+                                let r_thigh =
+                                    Self::actor_bone_world_pos(world, dst_actor, "SKEL_R_Thigh");
+                                let dst_thigh_pos = (l_thigh + r_thigh) * 0.5;
+                                let dst_thigh_r = if allow_anchor_overlap {
+                                    0.0
+                                } else {
+                                    dst_actor.skeleton.effective_thigh_radius_mm() as f32 / 1000.0
+                                };
+                                let src_pel_pos =
+                                    Self::actor_bone_world_pos(world, src_actor, "SKEL_Pelvis");
+                                let target_pel = dst_thigh_pos
+                                    + Vec3::new(0.0, 0.0, dst_thigh_r)
+                                    + rotated_off;
+                                let d = target_pel - src_pel_pos;
+                                Vec3::new(
+                                    d.x.clamp(-0.60, 0.60),
+                                    d.y.clamp(-0.60, 0.60),
+                                    d.z.clamp(-0.60, 0.60),
+                                )
+                            }
+                        };
+
+                        if delta_v.length_squared() > 1e-8 {
+                            let (blend_in, blend_out) = node
+                                .clips
+                                .iter()
+                                .find(|c| c.role == anchor.source_role)
+                                .map_or((0.0, 0.0), |c| (c.blend_in_sec, c.blend_out_sec));
+                            let w = compute_clip_blend_weight(
+                                total_elapsed_sec,
+                                elapsed_sec,
+                                Some(node.duration_sec),
+                                blend_in,
+                                blend_out,
+                                node.looping,
+                            );
+                            if w > 1e-4 {
+                                desired.insert(src_h, (delta_v.to_array(), w));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Height-delta pelvis compensation for roles with active RoleBone IK pins.
+            for role in &spec.roles {
+                if !role.allow_pelvis_compensation {
+                    continue;
+                }
+                let Some(&src_h) = roles.get(&role.slot) else {
+                    continue;
+                };
+                if desired.contains_key(&src_h) {
+                    continue;
+                }
+                let Some(src_actor) = world.actors.iter().find(|a| a.handle == src_h) else {
+                    continue;
+                };
+                let max_drop =
+                    Self::max_pelvis_drop_from_knee_m(src_actor.skeleton, role.max_knee_flex_deg);
+                if max_drop <= 1e-4 {
+                    continue;
+                }
+                let mut best_drop = 0.0f32;
+                let mut best_w = 0.0f32;
+                for pin in &node.ik_pins {
+                    if pin.source_role != role.slot || !matches!(pin.target_kind, IkTargetKind::RoleBone) {
+                        continue;
+                    }
+                    let w = sample_weight_curve(&pin.weight_curve, elapsed_sec);
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    let Some(dst_actor) = pin
+                        .target_role
+                        .as_deref()
+                        .and_then(|r| roles.get(r))
+                        .and_then(|&h| world.actors.iter().find(|a| a.handle == h))
+                    else {
+                        continue;
+                    };
+                    let src_z = Self::bone_height_m(src_actor.skeleton, pin.target_bone.as_deref());
+                    let dst_z = Self::bone_height_m(dst_actor.skeleton, pin.target_bone.as_deref());
+                    let height_delta = (src_z - dst_z).max(0.0);
+                    let drop = (height_delta * 0.55).min(max_drop).max(0.0);
+                    if drop > best_drop || (drop > 1e-4 && w > best_w) {
+                        best_drop = best_drop.max(drop);
+                        best_w = best_w.max(w);
+                    }
+                }
+                if best_drop > 1e-4 && best_w > 1e-4 {
+                    desired.insert(src_h, ([0.0, 0.0, -best_drop], best_w));
+                }
+            }
+        }
+
+        for (&actor, &(delta_world, weight)) in &desired {
+            out_cmds.push(SceneCommand::SetPelvisOffset {
+                actor,
+                delta_world,
+                weight,
+            });
+        }
+        for &prev_actor in active_pelvis_offsets.iter() {
+            if !desired.contains_key(&prev_actor) {
+                out_cmds.push(SceneCommand::SetPelvisOffset {
+                    actor: prev_actor,
+                    delta_world: [0.0; 3],
+                    weight: 0.0,
+                });
+            }
+        }
+        *active_pelvis_offsets = desired.keys().copied().collect();
     }
 
     #[allow(clippy::too_many_arguments)]
     fn emit_node_ik_pins(
         node: &NodeSpec,
+        contact_rules: &[ContactRuleSpec],
         scene_hash: InternedId,
         anchor_id: Option<u64>,
         elapsed_sec: f32,
@@ -1716,42 +2146,170 @@ impl SceneRunner {
                 let src_rot = src_actor.root.rotation_quat();
                 let target_world = Self::resolve_pin_target(
                     pin,
+                    limb,
+                    contact_rules,
                     scene_hash,
                     anchor_id,
-                    src_pos,
-                    src_rot,
-                    src_actor.skeleton.hash,
+                    src_actor,
                     roles,
                     world,
                     nudges,
                 );
                 let src_bones = world.bones_for(src_actor);
                 let pole_bone_id = pin.pole_hint_bone.as_deref().and_then(bone_name_to_id);
-                let pole_world = pole_bone_id
+                let dst_actor = if matches!(pin.target_kind, IkTargetKind::RoleBone) {
+                    pin.target_role
+                        .as_deref()
+                        .and_then(|r| roles.get(r))
+                        .and_then(|&h| world.actors.iter().find(|a| a.handle == h))
+                } else {
+                    None
+                };
+                let pole_push_world = dst_actor.map_or(Vec3::ZERO, |dst| {
+                    src_rot
+                        * compute_pole_pushout_offset_for_pair_m(
+                            limb,
+                            src_actor.skeleton,
+                            dst.skeleton,
+                            pin.target_bone.as_deref(),
+                        )
+                });
+                let pole_world_base = pole_bone_id
                     .and_then(|bid| {
                         src_bones
                             .iter()
-                            .find_map(|&(id, tf)| (id == bid).then_some(tf.position_vec3().to_array()))
+                            .find_map(|&(id, tf)| (id == bid).then_some(tf.position_vec3()))
                     })
                     .unwrap_or_else(|| {
+                        // Canonical z_up_rh (-Y forward): elbows bend behind (+Y), knees bend forward (-Y).
                         let pole_local = match limb {
                             LimbSlot::LeftHand | LimbSlot::RightHand => {
                                 let sh_z = (src_actor.skeleton.shoulder_height_mm as u32
                                     + src_actor.skeleton.heel_offset_mm as u32)
                                     as f32
                                     / 1000.0;
-                                Vec3::new(0.0, -0.15, sh_z - 0.35)
+                                Vec3::new(0.0, 0.15, sh_z - 0.35)
                             }
                             LimbSlot::LeftFoot | LimbSlot::RightFoot => {
                                 let pel_z = (src_actor.skeleton.pelvis_height_mm as u32
                                     + src_actor.skeleton.heel_offset_mm as u32)
                                     as f32
                                     / 1000.0;
-                                Vec3::new(0.0, 0.40, pel_z * 0.5)
+                                Vec3::new(0.0, -0.40, pel_z * 0.5)
                             }
                         };
-                        (src_pos + src_rot * pole_local).to_array()
+                        src_pos + src_rot * pole_local
                     });
+                let initial_pole = pole_world_base + pole_push_world;
+                let pole_world = if let Some(dst) = dst_actor {
+                    let (_, lower_limb_part) = limb_part_names(limb);
+                    let target_part = target_bone_to_proxy_parts(pin.target_bone.as_deref())[0];
+                    let allow_limb_overlap = if matches!(target_part, "pelvis" | "belly" | "chest") {
+                        effective_contact_rule_for_pair(contact_rules, lower_limb_part, target_part)
+                            .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                    } else {
+                        ["pelvis", "belly", "chest"].iter().all(|tp| {
+                            effective_contact_rule_for_pair(contact_rules, lower_limb_part, tp)
+                                .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                        })
+                    };
+                    if allow_limb_overlap {
+                        initial_pole.to_array()
+                    } else {
+                        let mut partner_ellipsoids = build_actor_torso_ellipsoids(
+                            dst.root,
+                            dst.skeleton,
+                            world.bones_for(dst),
+                        );
+                        let dummy_ell = OrientedEllipsoid {
+                            center: [1e6, 1e6, 1e6],
+                            rotation: [0.0, 0.0, 0.0, 1.0],
+                            radii: [0.001, 0.001, 0.001],
+                        };
+                        for (idx, torso_name) in ["pelvis", "belly", "chest"].iter().enumerate() {
+                            if effective_contact_rule_for_pair(
+                                contact_rules,
+                                lower_limb_part,
+                                torso_name,
+                            )
+                            .is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap)
+                            {
+                                partner_ellipsoids[idx] = dummy_ell;
+                            }
+                        }
+
+                        let (upper_id, mid_id, end_id) = limb_chain_bone_ids(limb);
+                        let find_src_pos = |bid: u16| -> Option<Vec3> {
+                            src_bones
+                                .iter()
+                                .find_map(|&(id, tf)| (id == bid).then_some(tf.position_vec3()))
+                        };
+                        let (upper_world, upper_len, lower_len) =
+                            if let (Some(u), Some(m), Some(e)) = (
+                                find_src_pos(upper_id),
+                                find_src_pos(mid_id),
+                                find_src_pos(end_id),
+                            ) {
+                                (u, (m - u).length().max(0.05), (e - m).length().max(0.05))
+                            } else {
+                                match limb {
+                                    LimbSlot::LeftHand | LimbSlot::RightHand => {
+                                        let sh_z = (src_actor.skeleton.shoulder_height_mm as u32
+                                            + src_actor.skeleton.heel_offset_mm as u32)
+                                            as f32
+                                            / 1000.0;
+                                        let arm_len =
+                                            (src_actor.skeleton.arm_span_mm as f32 / 1000.0) * 0.42;
+                                        (
+                                            src_pos + src_rot * Vec3::new(0.0, 0.0, sh_z),
+                                            (arm_len * 0.52).max(0.10),
+                                            (arm_len * 0.48).max(0.10),
+                                        )
+                                    }
+                                    LimbSlot::LeftFoot | LimbSlot::RightFoot => {
+                                        let pel_z = (src_actor.skeleton.pelvis_height_mm as u32
+                                            + src_actor.skeleton.heel_offset_mm as u32)
+                                            as f32
+                                            / 1000.0;
+                                        (
+                                            src_pos + src_rot * Vec3::new(0.0, 0.0, pel_z),
+                                            (src_actor.skeleton.upper_leg_mm as f32 / 1000.0)
+                                                .max(0.10),
+                                            (src_actor.skeleton.lower_leg_mm as f32 / 1000.0)
+                                                .max(0.10),
+                                        )
+                                    }
+                                }
+                            };
+                        let limb_radius_m = match limb {
+                            LimbSlot::LeftHand | LimbSlot::RightHand => {
+                                let arm_r = (src_actor.skeleton.effective_arm_radius_mm() as f32
+                                    / 1000.0)
+                                    .max(0.020);
+                                (arm_r * 0.84).max(0.018)
+                            }
+                            LimbSlot::LeftFoot | LimbSlot::RightFoot => {
+                                let thigh_r = (src_actor.skeleton.effective_thigh_radius_mm()
+                                    as f32
+                                    / 1000.0)
+                                    .max(0.030);
+                                (thigh_r * 0.78).max(0.024)
+                            }
+                        };
+                        push_limb_pole_out_of_torso(
+                            upper_world,
+                            Vec3::from_array(target_world),
+                            initial_pole,
+                            upper_len,
+                            lower_len,
+                            limb_radius_m,
+                            &partner_ellipsoids,
+                        )
+                        .to_array()
+                    }
+                } else {
+                    initial_pole.to_array()
+                };
 
                 current_pins.insert((src_h, limb as u32), limb);
                 out_cmds.push(SceneCommand::SetTwoBoneIkPin {
@@ -1781,15 +2339,17 @@ impl SceneRunner {
     #[allow(clippy::too_many_arguments)]
     fn resolve_pin_target(
         pin: &IkPinSpec,
+        limb: LimbSlot,
+        contact_rules: &[ContactRuleSpec],
         scene_hash: InternedId,
         anchor_id: Option<u64>,
-        src_pos: Vec3,
-        src_rot: Quat,
-        src_skel_hash: u64,
+        src_actor: &ActorSnapshot,
         roles: &BTreeMap<String, EntityHandle>,
         world: &WorldSnapshot,
         nudges: Option<&AlignmentNudgeStore>,
     ) -> [f32; 3] {
+        let src_pos = src_actor.root.position_vec3();
+        let src_rot = src_actor.root.rotation_quat();
         let offset_local = Vec3::from_array(pin.offset_local);
         match pin.target_kind {
             IkTargetKind::RoleBone => {
@@ -1802,11 +2362,12 @@ impl SceneRunner {
                     let nudge = nudges.map_or_else(Default::default, |store| {
                         store.get(NudgeKey {
                             scene_hash,
-                            skel_a: src_skel_hash,
+                            skel_a: src_actor.skeleton.hash,
                             skel_b: dst_actor.skeleton.hash,
                         })
                     });
-                    if let Some(bone_tf) = pin
+                    let dst_rot = dst_actor.root.rotation_quat();
+                    let anchor_world = pin
                         .target_bone
                         .as_deref()
                         .and_then(bone_name_to_id)
@@ -1814,23 +2375,70 @@ impl SceneRunner {
                             world
                                 .bones_for(dst_actor)
                                 .iter()
-                                .find_map(|&(id, tf)| (id == bone_id).then_some(tf))
+                                .find_map(|&(id, tf)| (id == bone_id).then_some(tf.position_vec3()))
                         })
-                    {
-                        let target = bone_tf.position_vec3()
-                            + bone_tf.rotation_quat() * offset_local
-                            + Vec3::new(nudge.dx_m, nudge.dy_m, nudge.dz_m);
-                        target.to_array()
-                    } else {
-                        let z_off =
-                            Self::bone_height_m(dst_actor.skeleton, pin.target_bone.as_deref());
-                        let rotated_offset = dst_actor.root.rotation_quat() * offset_local;
-                        [
-                            dst_actor.root.position[0] + rotated_offset.x + nudge.dx_m,
-                            dst_actor.root.position[1] + rotated_offset.y + nudge.dy_m,
-                            dst_actor.root.position[2] + z_off + rotated_offset.z + nudge.dz_m,
-                        ]
-                    }
+                        .unwrap_or_else(|| {
+                            let z_off =
+                                Self::bone_height_m(dst_actor.skeleton, pin.target_bone.as_deref());
+                            dst_actor.root.position_vec3() + Vec3::new(0.0, 0.0, z_off)
+                        });
+
+                    let (upper_id, _, _) = limb_chain_bone_ids(limb);
+                    let src_origin = world
+                        .bones_for(src_actor)
+                        .iter()
+                        .find_map(|&(id, tf)| (id == upper_id).then_some(tf.position_vec3()))
+                        .unwrap_or(src_pos);
+                    let approach_world = Vec3::new(
+                        src_origin.x - anchor_world.x,
+                        src_origin.y - anchor_world.y,
+                        0.0,
+                    );
+                    let approach_dir_local = (approach_world.length_squared() > 1e-6)
+                        .then(|| dst_rot.inverse() * approach_world);
+
+                    let (end_part, _) = limb_part_names(limb);
+                    let target_part = target_bone_to_proxy_parts(pin.target_bone.as_deref())[0];
+                    let rule =
+                        effective_contact_rule_for_pair(contact_rules, end_part, target_part);
+                    let cleared_offset =
+                        if rule.is_some_and(|r| r.mode == ContactRuleMode::AllowOverlap) {
+                            offset_local
+                        } else {
+                            let mut c = compute_region_surface_clearance_with_context_m(
+                                dst_actor.skeleton,
+                                pin.target_bone.as_deref(),
+                                offset_local,
+                                Some(src_actor.skeleton),
+                                Some(limb),
+                                approach_dir_local,
+                            );
+                            if let Some(r) = rule {
+                                if r.mode == ContactRuleMode::SurfaceContact {
+                                    if let Some(d) =
+                                        r.max_depth_mm.filter(|d| d.is_finite() && *d > 0.0)
+                                    {
+                                        let press_m = (d * 0.25).min(10.0) / 1000.0;
+                                        let xy = Vec3::new(c.x, c.y, 0.0);
+                                        let xy_len = xy.length();
+                                        if xy_len > 1e-5 {
+                                            let step = press_m.min(xy_len);
+                                            let dir = xy / xy_len;
+                                            c.x -= dir.x * step;
+                                            c.y -= dir.y * step;
+                                        }
+                                    }
+                                }
+                            }
+                            c
+                        };
+
+                    // Apply both `cleared_offset` and `AlignmentNudge` in `dst_actor`'s canonical
+                    // root-oriented frame (`dst_rot`), never multiplying by raw `bone_tf.rotation_quat()`
+                    // which carries arbitrary Blender/RAGE bone roll.
+                    let rotated_offset = dst_rot * cleared_offset;
+                    let rotated_nudge = dst_rot * Vec3::new(nudge.dx_m, nudge.dy_m, nudge.dz_m);
+                    (anchor_world + rotated_offset + rotated_nudge).to_array()
                 } else {
                     let rotated_offset = src_rot * offset_local;
                     (src_pos + rotated_offset).to_array()

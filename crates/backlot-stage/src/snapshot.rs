@@ -7,7 +7,8 @@ use backlot_bridge::{hash_canonical_str, joaat, AnimDictHash, InternedId, SceneC
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{
-    AnimLayerSpec, BoneMaskSpec, DistributionRuleSpec, PackManifest, PartialOverrideSpec, SceneSpec,
+    AnimLayerSpec, BoneMaskSpec, ContactProfileSpec, DistributionRuleSpec, PackManifest,
+    PartialOverrideSpec, SceneSpec,
 };
 
 /// Filter criteria for enumerating loaded scenes by tags, role count, and anchor type.
@@ -46,6 +47,8 @@ pub struct ManifestSnapshot {
     pub overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>>,
     /// Reusable bone masks aggregated from active packs.
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
+    /// Reusable declarative contact profiles aggregated from active packs.
+    pub contact_profiles: BTreeMap<String, ContactProfileSpec>,
     /// All unique animation dictionaries referenced by this generation.
     pub required_dicts: BTreeSet<AnimDictHash>,
     /// Declarative entity tagging rules (`(pack_id, rule)`).
@@ -61,6 +64,7 @@ impl ManifestSnapshot {
         let mut scene_full_ids = BTreeMap::new();
         let mut overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>> = BTreeMap::new();
         let mut bone_masks = BTreeMap::new();
+        let mut contact_profiles = BTreeMap::new();
         let mut required_dicts = BTreeSet::new();
         let mut distributions = Vec::new();
         let mut anim_layers = Vec::new();
@@ -69,6 +73,13 @@ impl ManifestSnapshot {
             for (mask_name, mask_spec) in &pack.bone_masks {
                 bone_masks.insert(format!("{}:{mask_name}", pack.pack.id), mask_spec.clone());
                 bone_masks.insert(mask_name.clone(), mask_spec.clone());
+            }
+            for (profile_name, profile_spec) in &pack.contact_profiles {
+                contact_profiles.insert(
+                    format!("{}:{profile_name}", pack.pack.id),
+                    profile_spec.clone(),
+                );
+                contact_profiles.insert(profile_name.clone(), profile_spec.clone());
             }
             for scene in &pack.scenes {
                 let full_id = format!("{}:{}", pack.pack.id, scene.id);
@@ -126,6 +137,7 @@ impl ManifestSnapshot {
             scene_full_ids,
             overrides,
             bone_masks,
+            contact_profiles,
             required_dicts,
             distributions,
             anim_layers,
@@ -187,6 +199,17 @@ impl ManifestSnapshot {
         }
         results.sort_by(|a, b| a.full_id.cmp(&b.full_id));
         results
+    }
+
+    /// Resolve a `ContactProfileSpec` by bare name (preferring `<pack_id>:<name>`) or explicit `<pack_id>:<name>`.
+    pub fn resolve_contact_profile(&self, pack_id: &str, name: &str) -> Option<&ContactProfileSpec> {
+        if !name.contains(':') && !pack_id.is_empty() {
+            let scoped = format!("{pack_id}:{name}");
+            if let Some(spec) = self.contact_profiles.get(&scoped) {
+                return Some(spec);
+            }
+        }
+        self.contact_profiles.get(name)
     }
 }
 
@@ -406,5 +429,80 @@ duration_sec = 0.5
         assert_eq!(snap.bone_masks["acme.first:upper"].bones, vec!["SKEL_Spine1"]);
         assert_eq!(snap.bone_masks["acme.second:upper"].bones, vec!["SKEL_Spine3"]);
         assert_eq!(snap.bone_masks["upper"].bones, vec!["SKEL_Spine3"]);
+    }
+
+    #[test]
+    fn snapshot_indexes_and_resolves_namespaced_and_bare_contact_profiles() {
+        let p1 = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.first"
+name = "First"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[contact_profiles.close]
+rules = [{ part_a = "pelvis", part_b = "pelvis", mode = "allow_overlap" }]
+[[scenes]]
+id = "s1"
+display_name = "S1"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c1"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let p2 = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.second"
+name = "Second"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[contact_profiles.close]
+rules = [{ part_a = "chest", part_b = "chest", mode = "surface_contact", max_depth_mm = 15.0 }]
+[[scenes]]
+id = "s2"
+display_name = "S2"
+entry_node = "n1"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 0.5
+contact_profile = "acme.first:close"
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c2"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let snap = ManifestSnapshot::compile(1, &[p1, p2]);
+        let r_first = snap.resolve_contact_profile("acme.first", "close").unwrap();
+        assert_eq!(r_first.rules[0].part_a, "pelvis");
+        let r_second = snap.resolve_contact_profile("acme.second", "close").unwrap();
+        assert_eq!(r_second.rules[0].part_a, "chest");
+        let r_cross = snap
+            .resolve_contact_profile("acme.second", "acme.first:close")
+            .unwrap();
+        assert_eq!(r_cross.rules[0].part_a, "pelvis");
+        assert!(snap.resolve_contact_profile("acme.first", "missing").is_none());
     }
 }
