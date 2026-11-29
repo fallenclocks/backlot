@@ -3231,7 +3231,11 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     pub logger: Option<StructuredFileLogger>,
     pub ipc: Option<StudioIpcServer>,
     pub overlay: Option<overlay::OverlayHost>,
+    pub script_fiber: Option<backlot_native::LiveScriptFiberHost>,
     pub host: RuntimeHost<B>,
+    script_fiber_enabled: bool,
+    script_fiber_attempted: bool,
+    last_synced_prompt_sig: u64,
     selftest_passed: bool,
     selftest_checks: usize,
     requested_ipc_port: u16,
@@ -3426,7 +3430,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             logger,
             ipc,
             overlay: None,
+            script_fiber: None,
             host,
+            script_fiber_enabled: false,
+            script_fiber_attempted: false,
+            last_synced_prompt_sig: 0,
             selftest_passed,
             selftest_checks,
             requested_ipc_port: ipc_port,
@@ -3436,6 +3444,159 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             applied_nudges_count: 0,
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
+        }
+    }
+
+    /// Arm deferred Tier 0B live script-fiber attachment (runs after engine boot settles at tick 40).
+    pub fn enable_script_fiber(&mut self) {
+        self.script_fiber_enabled = true;
+    }
+
+    fn try_attach_script_fiber(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if self.host.live_image_base == 0 || self.profile.game_id != "rdr2_testbed" {
+                return;
+            }
+            let reader = backlot_scan::memory::win32::Win32ProcessMemoryReader;
+            let image = match backlot_scan::dump_pe_module(&reader, self.host.live_image_base) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "WARN",
+                            "fiber",
+                            &format!("failed to read live PE image for Tier 0B native extraction: {e}"),
+                        );
+                    }
+                    return;
+                }
+            };
+            let pe = match backlot_scan::PeImageView::parse(&image, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log("WARN", "fiber", &format!("PE parse failed: {e}"));
+                    }
+                    return;
+                }
+            };
+            let entries = backlot_native::extract_canonical_native_handlers_from_pe(&pe);
+            if entries.len() < 100 {
+                if let Some(log) = &self.logger {
+                    let _ = log.log(
+                        "WARN",
+                        "fiber",
+                        &format!(
+                            "Tier 0B skipped: only {} canonical native registration(s) extracted",
+                            entries.len()
+                        ),
+                    );
+                }
+                return;
+            }
+            let mut invoker = backlot_native::LiveNativeInvoker::new();
+            let loaded = invoker.load_from_dump_entries(self.host.live_image_base, &entries);
+            if let Some(cm) = self.host.target_profile.crossmap.clone() {
+                invoker.set_crossmap(cm);
+            }
+            let shared = Arc::new(Mutex::new(backlot_native::NativePromptBridgeState::default()));
+            match backlot_native::LiveScriptFiberHost::install(
+                invoker,
+                backlot_native::rdr2_hashes::PLAYER_PED_ID,
+                &self.profile.game_id,
+                Arc::clone(&shared),
+            ) {
+                Ok(host) => {
+                    self.script_fiber = Some(host);
+                    self.last_synced_prompt_sig = 0;
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "INFO",
+                            "fiber",
+                            &format!(
+                                "Tier 0B script-fiber hook installed (canonical_natives={loaded}, target=PLAYER_PED_ID)"
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "WARN",
+                            "fiber",
+                            &format!("Tier 0B script-fiber hook failed closed: {err}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_script_fiber(&mut self) {
+        let Some(shared) = self.script_fiber.as_ref().map(|sf| Arc::clone(sf.shared())) else {
+            return;
+        };
+
+        // Compute cheap signature of UiRegistry prompts so idle ticks allocate nothing.
+        let prompts_raw = self.host.ui_registry.prompts();
+        let mut sig = prompts_raw.len() as u64;
+        for p in &prompts_raw {
+            sig = sig.wrapping_mul(1_099_511_628_211) ^ p.id_hash ^ (p.label.len() as u64);
+        }
+
+        let (triggered, first_active_probe) = {
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            if sig != self.last_synced_prompt_sig {
+                let specs: Vec<backlot_native::NativePromptSpec> = prompts_raw
+                    .iter()
+                    .map(|p| backlot_native::NativePromptSpec {
+                        id_hash: p.id_hash,
+                        label: p.label.clone(),
+                        input_hint: p.input_hint.clone(),
+                        priority: p.priority,
+                    })
+                    .collect();
+                guard.sync_prompts(specs);
+                self.last_synced_prompt_sig = sig;
+            }
+            let trig = std::mem::take(&mut guard.pending_triggered);
+            let first = if !guard.fiber_active_logged && guard.probe.invoked_ticks > 0 {
+                guard.fiber_active_logged = true;
+                Some(guard.probe.clone())
+            } else {
+                None
+            };
+            (trig, first)
+        };
+
+        if let Some(probe) = first_active_probe {
+            if let Some(log) = &self.logger {
+                let _ = log.log(
+                    "INFO",
+                    "fiber",
+                    &format!(
+                        "live RAGE script fiber active (player_ped={}, focused_entity={})",
+                        probe.player_ped_handle, probe.focused_entity_handle
+                    ),
+                );
+            }
+        }
+
+        for (prompt_id_hash, target_ent) in triggered {
+            let actor_handle = pack_opaque_handle(target_ent, 0);
+            let handled = self
+                .host
+                .dispatch_prompt_selected(prompt_id_hash, actor_handle, self.tick);
+            if let Some(log) = &self.logger {
+                let _ = log.log(
+                    "INFO",
+                    "fiber",
+                    &format!(
+                        "native NPC prompt completed (prompt_id=0x{prompt_id_hash:016x}, target_entity={target_ent}, handled={handled})"
+                    ),
+                );
+            }
         }
     }
 
@@ -4081,12 +4242,20 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         }
 
+        if self.script_fiber_enabled && !self.script_fiber_attempted && self.tick >= 40 {
+            self.script_fiber_attempted = true;
+            self.try_attach_script_fiber();
+        }
+        self.sync_script_fiber();
         self.sync_overlay();
     }
 
     pub fn shutdown(&mut self) {
         if let Some(log) = &self.logger {
             let _ = log.log("INFO", "bootstrap", "shutting down Backlot runtime");
+        }
+        if let Some(mut sf) = self.script_fiber.take() {
+            sf.uninstall();
         }
         if let Some(mut overlay) = self.overlay.take() {
             overlay.stop();

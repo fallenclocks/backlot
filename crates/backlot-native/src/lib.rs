@@ -5,6 +5,7 @@ pub mod cr_skeleton;
 pub mod detour;
 pub mod dumpers;
 pub mod native_invoker;
+pub mod script_fiber;
 
 pub use cr_skeleton::{
     derive_skeleton_metrics_from_cr_skeleton, is_post_facial_or_helper_bone,
@@ -22,11 +23,15 @@ pub use dumpers::{
     NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
 };
 pub use native_invoker::{
-    probe_native_registration_table_candidates, walk_rage_native_registration_table,
-    walk_rage_native_registration_table_auto, LiveNativeInvoker, LiveWorldProbeSnapshot,
-    NativeHandlerTable, NativeNodeEncoding, NativeTableCandidate, SafeNativeHandler,
-    ScrNativeCallContext, MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT,
-    RAGE_NATIVE_NODE_CAPACITY,
+    extract_canonical_native_handlers_from_pe, probe_native_registration_table_candidates,
+    walk_rage_native_registration_table, walk_rage_native_registration_table_auto,
+    LiveNativeInvoker, LiveWorldProbeSnapshot, NativeHandlerTable, NativeNodeEncoding,
+    NativeTableCandidate, SafeNativeHandler, ScrNativeCallContext, MAX_NATIVE_ARGS,
+    MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT, RAGE_NATIVE_NODE_CAPACITY,
+};
+pub use script_fiber::{
+    rdr2_hashes, LiveScriptFiberHost, NativePromptBridgeState, NativePromptSpec,
+    Rdr2NativePromptAdapter,
 };
 
 /// Canonical game-agnostic `AddressLib` symbol names shared across RAGE 8 (`rdr2_testbed`)

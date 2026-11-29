@@ -1,0 +1,788 @@
+//! Tier 0B live script-fiber hook & native interaction-prompt bridge.
+//!
+//! Architecture:
+//! - Strictly game-agnostic core (`NativePromptBridgeState`, `NativePromptSpec`, `LiveScriptFiberHost`)
+//!   that hooks a frequently invoked script-fiber native (e.g. `PLAYER_PED_ID`) via a ±1.5 GiB
+//!   relocated x64 trampoline, guarantees original call execution first, prevents re-entrancy via
+//!   an atomic guard, deduplicates to once-per-game-frame, and never blocks the game thread.
+//! - Game-specific native prompt forwarding for the RDR2 (`rdr2_testbed`) validation profile is
+//!   strictly isolated in [`Rdr2NativePromptAdapter`] so `backlot-stage`, `backlot-cast`,
+//!   `backlot-sdk`, and `backlot-bridge` remain 100% GTA VI (`rage9`) portable.
+
+use std::sync::{Arc, Mutex};
+
+use crate::{LiveNativeInvoker, LiveWorldProbeSnapshot, ScrNativeCallContext};
+
+/// Declarative prompt pushed from `UiRegistry` into the live script-fiber native prompt bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePromptSpec {
+    pub id_hash: u64,
+    pub label: String,
+    pub input_hint: String,
+    pub priority: i32,
+}
+
+/// Shared lock-light state between `LiveBootstrapSession` (20 Hz background thread) and the
+/// hooked host RAGE script fiber (once per game frame, non-blocking `try_lock`).
+#[derive(Debug, Default)]
+pub struct NativePromptBridgeState {
+    pub desired_prompts: Vec<NativePromptSpec>,
+    pub prompts_revision: u64,
+    pub pending_triggered: Vec<(u64, u32)>,
+    pub probe: LiveWorldProbeSnapshot,
+    pub fiber_active_logged: bool,
+}
+
+impl NativePromptBridgeState {
+    /// Replace `desired_prompts` only when the list actually changed (zero churn while idle).
+    pub fn sync_prompts(&mut self, next: Vec<NativePromptSpec>) -> bool {
+        if self.desired_prompts == next {
+            return false;
+        }
+        self.desired_prompts = next;
+        self.prompts_revision = self.prompts_revision.saturating_add(1);
+        true
+    }
+}
+
+/// Canonical RDR2 (RAGE 8 `rdr2_testbed`) native hashes verified against retail `RDR2.exe`.
+/// Strictly isolated to the `rdr2_testbed` profile adapter.
+pub mod rdr2_hashes {
+    pub const PLAYER_ID: u64 = 0x217E_9DC4_8139_933D;
+    pub const PLAYER_PED_ID: u64 = 0x0962_7588_9B8E_0EE0;
+    pub const GET_PLAYER_INTERACTION_TARGET_ENTITY: u64 = 0x3EE1_F7A8_C32F_24E1;
+    pub const GET_PLAYER_TARGET_ENTITY: u64 = 0xA681_7C11_0B83_0EAD;
+    pub const GET_FRAME_COUNT: u64 = 0x77DF_A958_FCF1_00C1;
+    pub const IS_ENTITY_A_PED: u64 = 0xCF81_7691_2DDA_4EA5;
+    pub const VAR_STRING: u64 = 0xFA92_5AC0_0EB8_30B9;
+
+    pub const UI_PROMPT_REGISTER_BEGIN: u64 = 0x04F9_7DE4_5A51_9419;
+    pub const UI_PROMPT_REGISTER_END: u64 = 0xF7AA_2696_A22A_D8B9;
+    pub const UI_PROMPT_SET_CONTROL_ACTION: u64 = 0xB535_2B74_94A0_8258;
+    pub const UI_PROMPT_SET_TEXT: u64 = 0x5DD0_2A83_1842_0DD7;
+    pub const UI_PROMPT_SET_GROUP: u64 = 0x2F11_D3A2_5416_9EA4;
+    pub const UI_PROMPT_GET_GROUP_ID_FOR_TARGET_ENTITY: u64 = 0xB796_970B_D125_FCE8;
+    pub const UI_PROMPT_SET_ENABLED: u64 = 0x8A0F_B4D0_3A63_0D21;
+    pub const UI_PROMPT_SET_VISIBLE: u64 = 0x7121_5ACC_FDE0_75EE;
+    pub const UI_PROMPT_SET_STANDARD_MODE: u64 = 0xCC66_5679_9977_741B;
+    pub const UI_PROMPT_HAS_STANDARD_MODE_COMPLETED: u64 = 0xC92A_C953_F0A9_82AE;
+    pub const UI_PROMPT_DELETE: u64 = 0x00ED_E88D_4D13_CF59;
+
+    /// Non-clashing RDR2 focus-NPC control hashes (keeps native Greet/Antagonize intact).
+    pub const CONTROL_SLOTS: [u32; 4] = [
+        0x760A_9C6F, // INPUT_INTERACT_OPTION1 (G)
+        0x8454_3902, // INPUT_INTERACT_OPTION2 (H)
+        0xD51B_784F, // INPUT_CONTEXT_Y (E)
+        0xE3BF_959B, // INPUT_CONTEXT_X (R)
+    ];
+
+    pub const REQUIRED_NATIVES: &[u64] = &[
+        PLAYER_ID,
+        PLAYER_PED_ID,
+        GET_PLAYER_INTERACTION_TARGET_ENTITY,
+        GET_FRAME_COUNT,
+        IS_ENTITY_A_PED,
+        VAR_STRING,
+        UI_PROMPT_REGISTER_BEGIN,
+        UI_PROMPT_REGISTER_END,
+        UI_PROMPT_SET_CONTROL_ACTION,
+        UI_PROMPT_SET_TEXT,
+        UI_PROMPT_SET_GROUP,
+        UI_PROMPT_GET_GROUP_ID_FOR_TARGET_ENTITY,
+        UI_PROMPT_SET_ENABLED,
+        UI_PROMPT_SET_VISIBLE,
+        UI_PROMPT_SET_STANDARD_MODE,
+        UI_PROMPT_HAS_STANDARD_MODE_COMPLETED,
+        UI_PROMPT_DELETE,
+    ];
+}
+
+#[derive(Debug)]
+struct ActiveNativePrompt {
+    prompt_id_hash: u64,
+    native_handle: i32,
+    /// Null-terminated label kept alive for the lifetime of the native prompt.
+    _label_cstr: Vec<u8>,
+}
+
+/// Isolated `rdr2_testbed` native bottom-right NPC focus-prompt adapter running strictly on the
+/// RDR2 script fiber.
+#[derive(Debug, Default)]
+pub struct Rdr2NativePromptAdapter {
+    last_frame: i32,
+    active_target_entity: i32,
+    active_group_id: i32,
+    applied_revision: u64,
+    trigger_cooldown_frames: u32,
+    active_prompts: Vec<ActiveNativePrompt>,
+}
+
+const LITERAL_STRING_CSTR: &[u8] = b"LITERAL_STRING\0";
+
+impl Rdr2NativePromptAdapter {
+    pub fn new() -> Self {
+        Self {
+            last_frame: -1,
+            ..Self::default()
+        }
+    }
+
+    pub fn active_prompt_count(&self) -> usize {
+        self.active_prompts.len()
+    }
+
+    /// Delete every active native RDR2 prompt handle cleanly.
+    pub fn clear_all_prompts(&mut self, invoker: &mut LiveNativeInvoker) {
+        for p in self.active_prompts.drain(..) {
+            if p.native_handle != 0 {
+                let mut ctx = ScrNativeCallContext::new();
+                ctx.push_i32(p.native_handle);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_DELETE, &mut ctx);
+            }
+        }
+        self.active_target_entity = 0;
+        self.active_group_id = 0;
+    }
+
+    /// Execute one deduplicated per-frame tick strictly on the active RDR2 script fiber.
+    pub fn tick_on_fiber(
+        &mut self,
+        invoker: &mut LiveNativeInvoker,
+        shared: &Arc<Mutex<NativePromptBridgeState>>,
+        player_ped_handle: u32,
+    ) {
+        // Deduplicate to strictly once per game frame.
+        let mut frame_ctx = ScrNativeCallContext::new();
+        if invoker.invoke_on_fiber(rdr2_hashes::GET_FRAME_COUNT, &mut frame_ctx) {
+            let frame = frame_ctx.result_i32();
+            if frame == self.last_frame {
+                return;
+            }
+            self.last_frame = frame;
+        }
+
+        if self.trigger_cooldown_frames > 0 {
+            self.trigger_cooldown_frames -= 1;
+        }
+
+        // Query PLAYER_ID() -> currently focused interaction/target NPC entity.
+        let mut pid_ctx = ScrNativeCallContext::new();
+        if !invoker.invoke_on_fiber(rdr2_hashes::PLAYER_ID, &mut pid_ctx) {
+            return;
+        }
+        let player_id = pid_ctx.result_i32();
+
+        let target_entity = self.query_focused_ped(invoker, player_id, player_ped_handle as i32);
+
+        // Non-blocking try_lock: never stall RDR2's script fiber.
+        let Ok(mut state) = shared.try_lock() else {
+            return;
+        };
+
+        state.probe.player_ped_handle = player_ped_handle;
+        state.probe.focused_entity_handle = target_entity.max(0) as u32;
+        state.probe.invoked_ticks = state.probe.invoked_ticks.saturating_add(1);
+
+        if target_entity <= 0 {
+            if !self.active_prompts.is_empty() {
+                self.clear_all_prompts(invoker);
+            }
+            state.probe.active_native_prompts = 0;
+            return;
+        }
+
+        // Retrieve the target NPC's native interaction lock-on prompt group.
+        let mut grp_ctx = ScrNativeCallContext::new();
+        grp_ctx.push_i32(target_entity);
+        let group_id = if invoker.invoke_on_fiber(
+            rdr2_hashes::UI_PROMPT_GET_GROUP_ID_FOR_TARGET_ENTITY,
+            &mut grp_ctx,
+        ) {
+            grp_ctx.result_i32()
+        } else {
+            0
+        };
+
+        if group_id == 0 {
+            if !self.active_prompts.is_empty() {
+                self.clear_all_prompts(invoker);
+            }
+            state.probe.active_native_prompts = 0;
+            return;
+        }
+
+        // Rebuild native prompts when focused NPC, group, or Backlot prompt registry changed.
+        if target_entity != self.active_target_entity
+            || group_id != self.active_group_id
+            || state.prompts_revision != self.applied_revision
+        {
+            self.clear_all_prompts(invoker);
+            self.active_target_entity = target_entity;
+            self.active_group_id = group_id;
+            self.applied_revision = state.prompts_revision;
+
+            for (slot_idx, spec) in state
+                .desired_prompts
+                .iter()
+                .take(rdr2_hashes::CONTROL_SLOTS.len())
+                .enumerate()
+            {
+                if let Some(created) =
+                    self.register_single_prompt(invoker, spec, group_id, slot_idx)
+                {
+                    self.active_prompts.push(created);
+                }
+            }
+        }
+
+        // Poll each active native prompt for completion (player pressed the bottom-right key).
+        if self.trigger_cooldown_frames == 0 {
+            for p in &self.active_prompts {
+                let mut chk_ctx = ScrNativeCallContext::new();
+                chk_ctx.push_i32(p.native_handle);
+                chk_ctx.push_i32(0);
+                if invoker.invoke_on_fiber(
+                    rdr2_hashes::UI_PROMPT_HAS_STANDARD_MODE_COMPLETED,
+                    &mut chk_ctx,
+                ) && chk_ctx.result_bool()
+                {
+                    state
+                        .pending_triggered
+                        .push((p.prompt_id_hash, target_entity as u32));
+                    self.trigger_cooldown_frames = 15;
+                    break;
+                }
+            }
+        }
+
+        state.probe.active_native_prompts = self.active_prompts.len();
+    }
+
+    fn query_focused_ped(
+        &self,
+        invoker: &mut LiveNativeInvoker,
+        player_id: i32,
+        player_ped: i32,
+    ) -> i32 {
+        let mut ent: i32 = 0;
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(player_id);
+        ctx.push_u64((&mut ent as *mut i32) as usize as u64);
+        ctx.push_bool(true);
+        ctx.push_bool(true);
+        let mut found = invoker.invoke_on_fiber(
+            rdr2_hashes::GET_PLAYER_INTERACTION_TARGET_ENTITY,
+            &mut ctx,
+        ) && ctx.result_bool()
+            && ent > 0;
+
+        if !found {
+            ent = 0;
+            let mut ctx2 = ScrNativeCallContext::new();
+            ctx2.push_i32(player_id);
+            ctx2.push_u64((&mut ent as *mut i32) as usize as u64);
+            found = invoker.invoke_on_fiber(rdr2_hashes::GET_PLAYER_TARGET_ENTITY, &mut ctx2)
+                && ctx2.result_bool()
+                && ent > 0;
+        }
+
+        if !found || ent == player_ped {
+            return 0;
+        }
+
+        let mut ped_ctx = ScrNativeCallContext::new();
+        ped_ctx.push_i32(ent);
+        if invoker.invoke_on_fiber(rdr2_hashes::IS_ENTITY_A_PED, &mut ped_ctx)
+            && ped_ctx.result_bool()
+        {
+            ent
+        } else {
+            0
+        }
+    }
+
+    fn register_single_prompt(
+        &self,
+        invoker: &mut LiveNativeInvoker,
+        spec: &NativePromptSpec,
+        group_id: i32,
+        slot_idx: usize,
+    ) -> Option<ActiveNativePrompt> {
+        let mut begin_ctx = ScrNativeCallContext::new();
+        if !invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_REGISTER_BEGIN, &mut begin_ctx) {
+            return None;
+        }
+        let handle = begin_ctx.result_i32();
+        if handle == 0 {
+            return None;
+        }
+
+        let control_hash = rdr2_hashes::CONTROL_SLOTS[slot_idx % rdr2_hashes::CONTROL_SLOTS.len()];
+        let mut ctrl_ctx = ScrNativeCallContext::new();
+        ctrl_ctx.push_i32(handle);
+        ctrl_ctx.push_u64(u64::from(control_hash));
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_SET_CONTROL_ACTION, &mut ctrl_ctx);
+
+        let mut label_cstr = spec.label.as_bytes().to_vec();
+        label_cstr.retain(|&b| b != 0);
+        if label_cstr.is_empty() {
+            label_cstr.extend_from_slice(b"Interact");
+        }
+        label_cstr.push(0);
+
+        let mut var_ctx = ScrNativeCallContext::new();
+        var_ctx.push_i32(10);
+        var_ctx.push_u64(LITERAL_STRING_CSTR.as_ptr() as usize as u64);
+        var_ctx.push_u64(label_cstr.as_ptr() as usize as u64);
+        if invoker.invoke_on_fiber(rdr2_hashes::VAR_STRING, &mut var_ctx) {
+            let var_str_ptr = var_ctx.result_u64();
+            if var_str_ptr != 0 {
+                let mut txt_ctx = ScrNativeCallContext::new();
+                txt_ctx.push_i32(handle);
+                txt_ctx.push_u64(var_str_ptr);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_SET_TEXT, &mut txt_ctx);
+            }
+        }
+
+        let mut mode_ctx = ScrNativeCallContext::new();
+        mode_ctx.push_i32(handle);
+        mode_ctx.push_bool(true);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_SET_STANDARD_MODE, &mut mode_ctx);
+
+        let mut grp_ctx = ScrNativeCallContext::new();
+        grp_ctx.push_i32(handle);
+        grp_ctx.push_i32(group_id);
+        grp_ctx.push_i32(0);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_SET_GROUP, &mut grp_ctx);
+
+        let mut end_ctx = ScrNativeCallContext::new();
+        end_ctx.push_i32(handle);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_REGISTER_END, &mut end_ctx);
+
+        let mut en_ctx = ScrNativeCallContext::new();
+        en_ctx.push_i32(handle);
+        en_ctx.push_bool(true);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_SET_ENABLED, &mut en_ctx);
+
+        let mut vis_ctx = ScrNativeCallContext::new();
+        vis_ctx.push_i32(handle);
+        vis_ctx.push_bool(true);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_SET_VISIBLE, &mut vis_ctx);
+
+        Some(ActiveNativePrompt {
+            prompt_id_hash: spec.id_hash,
+            native_handle: handle,
+            _label_cstr: label_cstr,
+        })
+    }
+}
+
+/// Active live script-fiber hook handle (installs on Windows, no-op on non-Windows dev hosts).
+#[derive(Debug)]
+pub struct LiveScriptFiberHost {
+    shared: Arc<Mutex<NativePromptBridgeState>>,
+    #[cfg(target_os = "windows")]
+    installed: Option<win32::InstalledFiberDetour>,
+}
+
+impl LiveScriptFiberHost {
+    /// Install a live script-fiber detour on `hook_native_hash` (e.g., `PLAYER_PED_ID`) using
+    /// handler VAs resolved in `invoker`. Fails closed if the target native or required natives
+    /// are unavailable or if the prologue cannot be relocated cleanly.
+    pub fn install(
+        invoker: LiveNativeInvoker,
+        hook_native_hash: u64,
+        game_id: &str,
+        shared: Arc<Mutex<NativePromptBridgeState>>,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let installed =
+                win32::InstalledFiberDetour::install(invoker, hook_native_hash, game_id, Arc::clone(&shared))?;
+            Ok(Self {
+                shared,
+                installed: Some(installed),
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (invoker, hook_native_hash, game_id);
+            Ok(Self { shared })
+        }
+    }
+
+    pub fn shared(&self) -> &Arc<Mutex<NativePromptBridgeState>> {
+        &self.shared
+    }
+
+    pub fn uninstall(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(mut det) = self.installed.take() {
+            det.uninstall();
+        }
+    }
+}
+
+impl Drop for LiveScriptFiberHost {
+    fn drop(&mut self) {
+        self.uninstall();
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    #![allow(unsafe_code)]
+
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    };
+
+    use super::{rdr2_hashes, NativePromptBridgeState, Rdr2NativePromptAdapter};
+    use crate::{build_abs_jmp_detour, detour, LiveNativeInvoker, ScrNativeCallContext};
+
+    struct FiberRuntime {
+        invoker: LiveNativeInvoker,
+        shared: Arc<Mutex<NativePromptBridgeState>>,
+        rdr2_prompts: Option<Rdr2NativePromptAdapter>,
+        fiber_bound: bool,
+    }
+
+    static ORIG_TRAMPOLINE_VA: AtomicU64 = AtomicU64::new(0);
+    static IN_FIBER_HOOK: AtomicBool = AtomicBool::new(false);
+    static FIBER_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static FIBER_RUNTIME: OnceLock<Mutex<Option<FiberRuntime>>> = OnceLock::new();
+
+    unsafe extern "C" fn script_fiber_detour_entry(ctx: *mut ScrNativeCallContext) {
+        let orig_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
+        if orig_va != 0 {
+            let orig: extern "C" fn(*mut ScrNativeCallContext) =
+                core::mem::transmute::<usize, extern "C" fn(*mut ScrNativeCallContext)>(
+                    orig_va as usize,
+                );
+            orig(ctx);
+        }
+
+        if !FIBER_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        if IN_FIBER_HOOK
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let player_ped = if !ctx.is_null() && !(*ctx).return_value.is_null() {
+                (*(*ctx).return_value) as u32
+            } else {
+                0
+            };
+            if player_ped == 0 {
+                return;
+            }
+            if let Some(cell) = FIBER_RUNTIME.get() {
+                if let Ok(mut guard) = cell.try_lock() {
+                    if let Some(rt) = guard.as_mut() {
+                        if !rt.fiber_bound {
+                            rt.invoker.bind_current_thread_as_fiber();
+                            rt.fiber_bound = true;
+                        }
+                        if let Some(adapter) = rt.rdr2_prompts.as_mut() {
+                            adapter.tick_on_fiber(&mut rt.invoker, &rt.shared, player_ped);
+                        }
+                    }
+                }
+            }
+        }));
+
+        IN_FIBER_HOOK.store(false, Ordering::Release);
+    }
+
+    #[derive(Debug)]
+    pub struct InstalledFiberDetour {
+        target_va: u64,
+        original_bytes: Vec<u8>,
+        trampoline_ptr: *mut u8,
+    }
+
+    // SAFETY: `trampoline_ptr` is owned exclusively by `InstalledFiberDetour` and freed only after
+    // `target_va` is restored and `FIBER_ACTIVE` is cleared.
+    unsafe impl Send for InstalledFiberDetour {}
+    unsafe impl Sync for InstalledFiberDetour {}
+
+    impl InstalledFiberDetour {
+        pub fn install(
+            invoker: LiveNativeInvoker,
+            hook_native_hash: u64,
+            game_id: &str,
+            shared: Arc<Mutex<NativePromptBridgeState>>,
+        ) -> Result<Self, String> {
+            let target_va = invoker
+                .resolve_handler_va(hook_native_hash)
+                .ok_or_else(|| format!("target hook native 0x{hook_native_hash:016x} not found"))?;
+
+            if game_id == "rdr2_testbed" {
+                for &req in rdr2_hashes::REQUIRED_NATIVES {
+                    if invoker.resolve_handler_va(req).is_none() {
+                        return Err(format!(
+                            "missing required rdr2_testbed native 0x{req:016x}; failing closed"
+                        ));
+                    }
+                }
+            }
+
+            let mut prologue = [0u8; 32];
+            unsafe {
+                core::ptr::copy_nonoverlapping(target_va as *const u8, prologue.as_mut_ptr(), 32);
+            }
+
+            let trampoline_ptr = unsafe { detour::win32::alloc_trampoline_near(target_va, 64) };
+            if trampoline_ptr.is_null() {
+                return Err("VirtualAlloc failed for script-fiber trampoline".into());
+            }
+            let trampoline_va = trampoline_ptr as usize as u64;
+
+            let patch = match build_abs_jmp_detour(
+                target_va,
+                script_fiber_detour_entry as *const () as usize as u64,
+                &prologue,
+                trampoline_va,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    unsafe { detour::win32::free_trampoline_page(trampoline_ptr) };
+                    return Err(format!("detour prologue relocation failed: {err}"));
+                }
+            };
+
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    patch.trampoline_bytes.as_ptr(),
+                    trampoline_ptr,
+                    patch.trampoline_bytes.len(),
+                );
+            }
+            ORIG_TRAMPOLINE_VA.store(trampoline_va, Ordering::Release);
+
+            let cell = FIBER_RUNTIME.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = cell.lock() {
+                *guard = Some(FiberRuntime {
+                    invoker,
+                    shared,
+                    rdr2_prompts: (game_id == "rdr2_testbed")
+                        .then(Rdr2NativePromptAdapter::new),
+                    fiber_bound: false,
+                });
+            }
+            FIBER_ACTIVE.store(true, Ordering::Release);
+
+            let patched = unsafe { detour::win32::write_code_patch(target_va, &patch.patch_bytes) };
+            if !patched {
+                FIBER_ACTIVE.store(false, Ordering::Release);
+                ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
+                if let Ok(mut guard) = cell.lock() {
+                    *guard = None;
+                }
+                unsafe { detour::win32::free_trampoline_page(trampoline_ptr) };
+                return Err(format!(
+                    "VirtualProtect/write_code_patch failed at 0x{target_va:x}"
+                ));
+            }
+
+            Ok(Self {
+                target_va,
+                original_bytes: patch.original_bytes,
+                trampoline_ptr,
+            })
+        }
+
+        pub fn uninstall(&mut self) {
+            FIBER_ACTIVE.store(false, Ordering::Release);
+            if self.target_va != 0 && !self.original_bytes.is_empty() {
+                let _ = unsafe { detour::win32::write_code_patch(self.target_va, &self.original_bytes) };
+                self.target_va = 0;
+            }
+            if let Some(cell) = FIBER_RUNTIME.get() {
+                if let Ok(mut guard) = cell.lock() {
+                    *guard = None;
+                }
+            }
+            ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
+            if !self.trampoline_ptr.is_null() {
+                // Intentionally keep the 64-byte trampoline page mapped during process exit to
+                // avoid racing any thread mid-return from the original prologue.
+                self.trampoline_ptr = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+
+    use super::*;
+
+    static MOCK_FRAME: AtomicI32 = AtomicI32::new(1);
+    static MOCK_TARGET_ENT: AtomicI32 = AtomicI32::new(777);
+    static MOCK_NEXT_PROMPT: AtomicI32 = AtomicI32::new(100);
+    static MOCK_COMPLETE_PROMPT: AtomicBool = AtomicBool::new(false);
+    static MOCK_DELETED_COUNT: AtomicU32 = AtomicU32::new(0);
+    static MOCK_GROUP_ATTACHED: AtomicI32 = AtomicI32::new(0);
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_frame_count(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = MOCK_FRAME.load(Ordering::SeqCst) as i64 as u64 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_player_id(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = 0 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_interact_target(ctx: *mut ScrNativeCallContext) {
+        let tgt = MOCK_TARGET_ENT.load(Ordering::SeqCst);
+        unsafe {
+            let out_ptr = (*(*ctx).args.add(1)) as usize as *mut i32;
+            if !out_ptr.is_null() {
+                *out_ptr = tgt;
+            }
+            *(*ctx).return_value = u64::from(tgt > 0);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_is_ped(ctx: *mut ScrNativeCallContext) {
+        let ent = unsafe { *(*ctx).args } as i32;
+        unsafe { *(*ctx).return_value = u64::from(ent > 0) };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_var_string(ctx: *mut ScrNativeCallContext) {
+        let txt_ptr = unsafe { *(*ctx).args.add(2) };
+        unsafe { *(*ctx).return_value = txt_ptr };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_prompt_begin(ctx: *mut ScrNativeCallContext) {
+        let id = MOCK_NEXT_PROMPT.fetch_add(1, Ordering::SeqCst);
+        unsafe { *(*ctx).return_value = id as i64 as u64 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_prompt_get_group(ctx: *mut ScrNativeCallContext) {
+        let ent = unsafe { *(*ctx).args } as i32;
+        unsafe { *(*ctx).return_value = (ent * 10) as i64 as u64 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_prompt_set_group(ctx: *mut ScrNativeCallContext) {
+        let grp = unsafe { *(*ctx).args.add(1) } as i32;
+        MOCK_GROUP_ATTACHED.store(grp, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_prompt_has_completed(ctx: *mut ScrNativeCallContext) {
+        let done = MOCK_COMPLETE_PROMPT.swap(false, Ordering::SeqCst);
+        unsafe { *(*ctx).return_value = u64::from(done) };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_prompt_delete(_ctx: *mut ScrNativeCallContext) {
+        MOCK_DELETED_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_noop(_ctx: *mut ScrNativeCallContext) {}
+
+    #[test]
+    fn rdr2_prompt_adapter_registers_triggers_and_cleans_up_on_focus_change() {
+        MOCK_FRAME.store(1, Ordering::SeqCst);
+        MOCK_TARGET_ENT.store(777, Ordering::SeqCst);
+        MOCK_NEXT_PROMPT.store(100, Ordering::SeqCst);
+        MOCK_COMPLETE_PROMPT.store(false, Ordering::SeqCst);
+        MOCK_DELETED_COUNT.store(0, Ordering::SeqCst);
+        MOCK_GROUP_ATTACHED.store(0, Ordering::SeqCst);
+
+        let mut inv = LiveNativeInvoker::new();
+        inv.register_handler_va(rdr2_hashes::GET_FRAME_COUNT, mock_frame_count as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::PLAYER_ID, mock_player_id as *const () as usize as u64);
+        inv.register_handler_va(
+            rdr2_hashes::GET_PLAYER_INTERACTION_TARGET_ENTITY,
+            mock_interact_target as *const () as usize as u64,
+        );
+        inv.register_handler_va(rdr2_hashes::IS_ENTITY_A_PED, mock_is_ped as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::VAR_STRING, mock_var_string as *const () as usize as u64);
+        inv.register_handler_va(
+            rdr2_hashes::UI_PROMPT_REGISTER_BEGIN,
+            mock_prompt_begin as *const () as usize as u64,
+        );
+        inv.register_handler_va(
+            rdr2_hashes::UI_PROMPT_GET_GROUP_ID_FOR_TARGET_ENTITY,
+            mock_prompt_get_group as *const () as usize as u64,
+        );
+        inv.register_handler_va(
+            rdr2_hashes::UI_PROMPT_SET_GROUP,
+            mock_prompt_set_group as *const () as usize as u64,
+        );
+        inv.register_handler_va(
+            rdr2_hashes::UI_PROMPT_HAS_STANDARD_MODE_COMPLETED,
+            mock_prompt_has_completed as *const () as usize as u64,
+        );
+        inv.register_handler_va(
+            rdr2_hashes::UI_PROMPT_DELETE,
+            mock_prompt_delete as *const () as usize as u64,
+        );
+        for h in [
+            rdr2_hashes::UI_PROMPT_REGISTER_END,
+            rdr2_hashes::UI_PROMPT_SET_CONTROL_ACTION,
+            rdr2_hashes::UI_PROMPT_SET_TEXT,
+            rdr2_hashes::UI_PROMPT_SET_ENABLED,
+            rdr2_hashes::UI_PROMPT_SET_VISIBLE,
+            rdr2_hashes::UI_PROMPT_SET_STANDARD_MODE,
+        ] {
+            inv.register_handler_va(h, mock_noop as *const () as usize as u64);
+        }
+        inv.bind_current_thread_as_fiber();
+
+        let shared = Arc::new(Mutex::new(NativePromptBridgeState::default()));
+        shared.lock().unwrap().sync_prompts(vec![
+            NativePromptSpec {
+                id_hash: 11,
+                label: "Offer Aid".into(),
+                input_hint: "E".into(),
+                priority: 50,
+            },
+            NativePromptSpec {
+                id_hash: 22,
+                label: "Intimidate".into(),
+                input_hint: "R".into(),
+                priority: 45,
+            },
+        ]);
+
+        let mut adapter = Rdr2NativePromptAdapter::new();
+
+        // Frame 1: focusing NPC 777 attaches both native prompts to group 7770.
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+        assert_eq!(adapter.active_prompt_count(), 2);
+        assert_eq!(MOCK_GROUP_ATTACHED.load(Ordering::SeqCst), 7770);
+        assert_eq!(shared.lock().unwrap().probe.focused_entity_handle, 777);
+
+        // Frame 2: player completes the first prompt -> enqueues (11, 777).
+        MOCK_FRAME.store(2, Ordering::SeqCst);
+        MOCK_COMPLETE_PROMPT.store(true, Ordering::SeqCst);
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+        assert_eq!(shared.lock().unwrap().pending_triggered, vec![(11, 777)]);
+
+        // Frame 3: player looks away -> both native prompts are deleted cleanly.
+        MOCK_FRAME.store(3, Ordering::SeqCst);
+        MOCK_TARGET_ENT.store(0, Ordering::SeqCst);
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+        assert_eq!(adapter.active_prompt_count(), 0);
+        assert_eq!(MOCK_DELETED_COUNT.load(Ordering::SeqCst), 2);
+    }
+}

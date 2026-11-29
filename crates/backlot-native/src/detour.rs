@@ -259,15 +259,35 @@ pub mod win32 {
 
     use core::ffi::c_void;
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        type_: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
+        fn VirtualQuery(
+            lp_address: *const c_void,
+            lp_buffer: *mut MemoryBasicInformation,
+            dw_length: usize,
+        ) -> usize;
         fn VirtualAlloc(
             lp_address: *mut c_void,
             dw_size: usize,
             fl_allocation_type: u32,
             fl_protect: u32,
         ) -> *mut c_void;
+        fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
         fn VirtualProtect(
             lp_address: *mut c_void,
             dw_size: usize,
@@ -283,6 +303,8 @@ pub mod win32 {
 
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const MEM_FREE: u32 = 0x10000;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
     /// Allocate executable memory for a detour trampoline.
@@ -296,6 +318,60 @@ pub mod win32 {
             MEM_COMMIT | MEM_RESERVE,
             PAGE_EXECUTE_READWRITE,
         ) as *mut u8
+    }
+
+    /// Allocate an executable trampoline page within ±1.5 GiB of `target_addr` so relocated
+    /// RIP-relative instructions (`CALL rel32`, `LEA`, `MOV`) stay in signed 32-bit range.
+    ///
+    /// # Safety
+    /// Caller owns the returned executable page for the lifetime of the hook.
+    pub unsafe fn alloc_trampoline_near(target_addr: u64, size: usize) -> *mut u8 {
+        let alloc_size = size.max(64);
+        let step: u64 = 0x1_0000; // 64 KiB Windows allocation granularity
+        let max_dist: u64 = 0x6000_0000; // 1.5 GiB (safely inside ±2 GiB rel32 range)
+        let aligned_base = target_addr & !(step - 1);
+
+        for offset in (step..max_dist).step_by(step as usize) {
+            for candidate in [
+                aligned_base.wrapping_add(offset),
+                aligned_base.saturating_sub(offset),
+            ] {
+                if candidate < 0x1000_0000 {
+                    continue;
+                }
+                let mut mbi = MemoryBasicInformation::default();
+                if VirtualQuery(
+                    candidate as *const c_void,
+                    &mut mbi,
+                    core::mem::size_of::<MemoryBasicInformation>(),
+                ) == 0
+                {
+                    continue;
+                }
+                if mbi.state == MEM_FREE && mbi.region_size >= alloc_size {
+                    let p = VirtualAlloc(
+                        candidate as *mut c_void,
+                        alloc_size,
+                        MEM_COMMIT | MEM_RESERVE,
+                        PAGE_EXECUTE_READWRITE,
+                    );
+                    if !p.is_null() {
+                        return p as *mut u8;
+                    }
+                }
+            }
+        }
+        alloc_trampoline_page(alloc_size)
+    }
+
+    /// Release a trampoline page allocated via [`alloc_trampoline_page`] or [`alloc_trampoline_near`].
+    ///
+    /// # Safety
+    /// `ptr` must have been allocated by `VirtualAlloc` and must no longer be executing.
+    pub unsafe fn free_trampoline_page(ptr: *mut u8) {
+        if !ptr.is_null() {
+            let _ = VirtualFree(ptr as *mut c_void, 0, MEM_RELEASE);
+        }
     }
 
     /// Write `bytes` to `addr` with `PAGE_EXECUTE_READWRITE` and flush the instruction cache.
