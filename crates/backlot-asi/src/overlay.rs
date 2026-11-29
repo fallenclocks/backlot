@@ -100,6 +100,11 @@ pub struct OverlaySharedState {
     pub pending_commands: Vec<OverlayCommand>,
     pub toast_message: Option<String>,
     pub toast_expires_tick: u64,
+    /// True while either the `F9` Mod Manager or `F10` gameplay HUD is visible.
+    /// Allows `LiveBootstrapSession::sync_overlay` to skip snapshot allocations completely while idle.
+    pub overlay_visible: bool,
+    /// Set by the overlay thread on open/toggle so the next tick immediately publishes a fresh snapshot.
+    pub force_snapshot_refresh: bool,
 }
 
 impl OverlaySharedState {
@@ -1182,6 +1187,20 @@ mod win32 {
             }
             out
         }
+
+        /// Lightweight idle poll: only checks `F9`, `F10`, and `F5` when the Mod Manager is closed.
+        fn poll_idle_hotkeys(&mut self) -> Vec<OverlayInput> {
+            let mut out = Vec::new();
+            for &i in &[0usize, 1, 9] {
+                let (vk, inp) = Self::KEYS[i];
+                let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+                if down && !self.prev[i] {
+                    out.push(inp);
+                }
+                self.prev[i] = down;
+            }
+            out
+        }
     }
 
     unsafe fn create_font(height: i32, weight: i32) -> Hfont {
@@ -1319,6 +1338,10 @@ mod win32 {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         is_shown = false;
                     }
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.overlay_visible = false;
+                    }
                     prev_lbtn = false;
                     dirty = true;
                     thread::sleep(Duration::from_millis(80));
@@ -1329,6 +1352,50 @@ mod win32 {
                 // close the drawer gracefully and return to click-through mode.
                 if interactive_mode && fg != hwnd {
                     ctrl.drawer_open = false;
+                }
+
+                // Fast zero-allocation idle path when both Mod Manager and gameplay HUD are hidden.
+                if !ctrl.drawer_open && !ctrl.hud_visible && !interactive_mode {
+                    let idle_events = keys.poll_idle_hotkeys();
+                    let mut triggered_cmd = None;
+                    for ev in idle_events {
+                        match ev {
+                            OverlayInput::ToggleDrawer => {
+                                ctrl.drawer_open = true;
+                                dirty = true;
+                            }
+                            OverlayInput::ToggleHud => {
+                                ctrl.hud_visible = true;
+                                dirty = true;
+                            }
+                            OverlayInput::HotReload => {
+                                triggered_cmd = Some(super::OverlayCommand::HotReloadPacks);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let has_toast = {
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(cmd) = triggered_cmd {
+                            guard.push_command_coalesced(cmd);
+                        }
+                        if ctrl.drawer_open || ctrl.hud_visible {
+                            guard.overlay_visible = true;
+                            guard.force_snapshot_refresh = true;
+                            true
+                        } else {
+                            guard.overlay_visible = false;
+                            guard.active_toast().is_some()
+                        }
+                    };
+                    if !ctrl.drawer_open && !ctrl.hud_visible && !has_toast {
+                        if is_shown {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            is_shown = false;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                 }
 
                 let target_win = if !last_game_hwnd.is_null() {
@@ -1345,7 +1412,8 @@ mod win32 {
                 let gh = (game_rect.bottom - game_rect.top).max(300);
 
                 let (snap, toast) = {
-                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.overlay_visible = ctrl.drawer_open || ctrl.hud_visible;
                     (
                         guard.snapshot.clone(),
                         guard.active_toast().map(str::to_string),
@@ -1372,7 +1440,12 @@ mod win32 {
                 }
 
                 let mut cmds = Vec::new();
-                for ev in keys.poll() {
+                let key_events = if ctrl.drawer_open {
+                    keys.poll()
+                } else {
+                    keys.poll_idle_hotkeys()
+                };
+                for ev in key_events {
                     dirty = true;
                     if let Some(cmd) = ctrl.handle_input(ev, &snap) {
                         cmds.push(cmd);
@@ -1493,15 +1566,27 @@ mod win32 {
                     continue;
                 }
 
-                // Mark dirty at ~2 Hz for live tick/profiler readouts, or whenever toast/mod items change.
-                let tick_bucket = snap.tick / 10;
+                // Only refresh on a 2 Hz timer while the Backlot Runtime diagnostics pane is open.
+                // When showing the gameplay F10 HUD, redraw strictly on actual HUD meter/prompt/toast changes
+                // so Windows DWM / Vulkan DirectFlip is never poked unnecessarily.
+                let tick_bucket = if ctrl.drawer_open && ctrl.is_runtime_selected(&snap) {
+                    snap.tick / 10
+                } else {
+                    last_render_tick_bucket
+                };
+                let meters_sig = snap
+                    .hud_meters
+                    .iter()
+                    .map(|m| (m.value_norm.clamp(0.0, 1.0) * 100.0).round() as usize)
+                    .fold(snap.hud_meters.len(), |acc, v| acc.wrapping_mul(131).wrapping_add(v));
                 let mods_sig = snap
                     .mods
                     .iter()
                     .map(|m| m.items.len() + m.prompts.len() * 7)
                     .sum::<usize>()
                     .wrapping_mul(31)
-                    .wrapping_add(snap.hud_meters.len());
+                    .wrapping_add(meters_sig)
+                    .wrapping_add(snap.prompts.len().wrapping_mul(17));
                 if tick_bucket != last_render_tick_bucket
                     || toast != last_rendered_toast
                     || mods_sig != last_rendered_mods_sig
@@ -1563,17 +1648,17 @@ mod win32 {
 
                         if !is_shown {
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                            );
                             is_shown = true;
                         }
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                        );
                         let _ = UpdateLayeredWindow(
                             hwnd,
                             core::ptr::null_mut(),
@@ -1589,13 +1674,13 @@ mod win32 {
                     dirty = false;
                 }
 
-                // 120 Hz while dragging a slider, 60 Hz while drawer is open, 40 Hz idle.
+                // 120 Hz while dragging a slider, 60 Hz while drawer is open, 20 Hz when HUD-only.
                 let sleep_ms = if ctrl.dragging_slider_item.is_some() {
                     8
                 } else if ctrl.drawer_open {
                     16
                 } else {
-                    25
+                    50
                 };
                 thread::sleep(Duration::from_millis(sleep_ms));
             }

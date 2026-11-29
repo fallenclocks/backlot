@@ -3765,10 +3765,21 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         let Some(shared) = self.overlay.as_ref().map(|o| Arc::clone(o.shared())) else {
             return;
         };
-        let cmds: Vec<overlay::OverlayCommand> = {
+        let (cmds, should_publish) = {
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut guard.pending_commands)
+            guard.snapshot.tick = self.tick;
+            let cmds = std::mem::take(&mut guard.pending_commands);
+            let active_toast = guard.active_toast().is_some();
+            let should = !cmds.is_empty()
+                || guard.overlay_visible
+                || guard.force_snapshot_refresh
+                || active_toast;
+            guard.force_snapshot_refresh = false;
+            (cmds, should)
         };
+        if !should_publish {
+            return;
+        }
 
         let mut toast: Option<String> = None;
         for cmd in cmds {
@@ -4011,16 +4022,22 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 guard.status.loaded_packs = self.host.loaded_pack_count();
                 guard.status.loaded_plugins = self.host.loaded_plugin_count();
             }
-            self.host.sync_ipc_snapshot(server.state());
-            self.host.sync_ipc_profiler(server.state());
-            self.host.sync_ipc_telemetry(server.state());
-            let _ = self
+            let applied_devtools = self
                 .host
                 .process_ipc_devtools_actions(server.state(), &self.paths);
 
             let completed_dumps = self
                 .host
                 .process_ipc_dumps(server.state(), &self.paths.logs_dir);
+            let had_ipc_activity =
+                applied > 0 || applied_devtools > 0 || !completed_dumps.is_empty();
+            // Refresh heavy IPC snapshot/profiler/telemetry tables at 2 Hz (every 10 ticks)
+            // or immediately after startup / IPC activity to keep gameplay heap overhead near zero.
+            if self.tick <= 2 || self.tick.is_multiple_of(10) || had_ipc_activity {
+                self.host.sync_ipc_snapshot(server.state());
+                self.host.sync_ipc_profiler(server.state());
+                self.host.sync_ipc_telemetry(server.state());
+            }
             for (kind, res) in completed_dumps {
                 match res {
                     Ok(path) => {
