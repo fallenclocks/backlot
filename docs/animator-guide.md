@@ -185,6 +185,23 @@ Backlot automatically retargets scenes authored once on the canonical `rage9_bip
   * **Modes:** `"forbid"` (default), `"surface_contact"` (optional `max_depth_mm`, default `25.0`), `"allow_overlap"`.
   * **Valid Body-Proxy Parts (16 + wildcard):** `pelvis`, `belly`, `chest`, `head`, `l_upper_arm`, `l_forearm`, `l_hand`, `r_upper_arm`, `r_forearm`, `r_hand`, `l_thigh`, `l_calf`, `l_foot`, `r_thigh`, `r_calf`, `r_foot`, or `"*"`.
 
+  See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md) for a complete zero-code body & wardrobe override pack template.
+
+* **Smooth Transitions & Phase Matching (`entry_match`, `inertialize_half_life_sec`, `warp_duration_sec`):**
+  Every `[[scenes.nodes]]` and `[[scenes.edges]]` supports `entry_match = "none" | "best_pose" | "match_phase"` (30 Hz `.bclip` pose-feature matching) and `inertialize_half_life_sec` (default `0.15` s critically damped spring decay, eliminating mid-clip transition pops and tracking bone velocities for Euphoria handoff). `[scenes.approach]` also accepts `warp_duration_sec` (default `0.25` s) to spread Stage 2 capture-zone root-motion deltas smoothly while Foot IK grounds feet.
+
+* **Multi-Chain Full-Body IK (`[[scenes.nodes.effectors]]` & `yield_weight`):**
+  In addition to Two-Bone Limb `ik_pins`, nodes can declare 6-DoF `[[scenes.nodes.effectors]]` targeting any bone or socket (`align_mode = "position_only" | "align_normal" | "full6_do_f"`, `position_weight_curve`, `orientation_weight_curve`). Backlot distributes reach across `SKEL_Spine0..3`, clavicles, `SKEL_Neck_1`, and `SKEL_Head` with anatomical swing-twist joint limits, splitting corrections across paired roles by `RoleSpec.yield_weight` (`0.0..=1.0`, default `0.5`).
+
+* **Typed Sockets (`kind`) & Sliding-Axis Corridors (`corridor_align`):**
+  `[sockets.<name>]` supports `kind = "point"` (default), `"corridor"` (`entry_radius_m`, `min_depth_m`, `max_depth_m`, `curve_bend_deg`), `"chain"` (`chain_bones`, `segment_radii_m`, `max_bend_per_joint_deg`), and `"surface_patch"` (`patch_radii_m`, `compliance`, `max_squish_mm`), plus optional `sdf_path = "sdfs/<proxy>.bsdf"`. Pair any probe/point socket with a corridor socket via `[scenes.nodes.contact_anchor] kind = "corridor_align"` for bounded axial sliding, radial centering, angular cone clamping, and live `CorridorContactTelemetry`.
+
+* **Reactive Drivers (`[[contact_drivers]]`), Spring Bones (`[[spring_bones]]`) & Semantic Garments (`[garment_states.*]`):**
+  - `[[contact_drivers]]` maps live corridor/volume telemetry (`depth_m`, `radial_strain`, `radial_offset_x/z`, `penetration_mm`, `impact_velocity_mps`) through piecewise-linear curves onto facial/body bones (`FACIAL_jaw`, `FACIAL_L_Cheek`, etc.).
+  - `[[spring_bones]]` runs framerate-independent second-order dynamics on secondary bones; `garment:*` sockets (`garment:collar`, `garment:zipper`, `garment:waistband_front`, `garment:waistband_back`, `garment:hem`) resolve automatically from `SkeletonMetrics`.
+  - `[garment_states.<id>]` maps `slot` + `worn_drawable_id` to `open` / `displaced` / `removed` variants with `thickness_mm` (automatically padded into `ActorBodyVolume` and triggered via `kf:garment_state:<role>:<slot>:<state>` markers).
+  - Optional `content_rating = "sfw" | "mature"` and `categories = [...]` on `[pack]` / `[[scenes]]` let players filter packs cleanly.
+
 See `templates/sample-anim-pack/manifest.toml` for a complete 2-scene reference (`cqc_wall_pin` and `cqc_punch_combo`).
 
 ---
@@ -207,6 +224,15 @@ Instead of hand-writing `[[scenes.nodes]]`, `ik_pins`, and `windows` by hand, au
    - **Preview in Backlot Studio:** Launches `backlot-cli studio` (`http://127.0.0.1:7878`) or re-exports in place for instant hot-reload if Studio is already running (opens Studio even when lint warnings/errors exist so you can inspect visually).
    - **Import Studio Nudges:** Reads `.backlot_studio_nudges.json` saved from Live Studio back onto your Blender `IKPIN_*` empties.
 4. **Scene Summary:** Displays live counts of detected roles, node markers, and IK pins directly in the sidebar.
+
+### Golden Starter Rig & Animation Migration (Mixamo / BVH / FBX)
+
+- **Generate the Golden Starter Rig:** Run `blender --background --python tools/blender/create_starter_rig.py -- --out starter_rig.blend` (or run inside Blender's Text Editor) to create a ready-to-animate `rage9_biped_v1` armature (`-Y` forward, `+Z` up, `1.0` m scale, `30` fps) with pre-wired `SOCKET_chest_center` (`point`), `SOCKET_oral_cavity` (`corridor`), and `SOCKET_pelvic_probe` (`chain`) empties.
+- **Import / Convert Existing Libraries:** Inside Blender's Backlot N-Panel, click **Import Anim (FBX/BVH)** (`BACKLOT_OT_import_animation`) to auto-remap Mixamo/BVH bone names to `rage9_biped_v1`, or convert standard `.bvh` clips headlessly from the CLI:
+
+```bash
+python3 tools/blender/backlot_export.py --convert-bvh path/to/anim.bvh --out /tmp/bvh-pack
+```
 
 ### Headless Demo Export (No Blender Required)
 
