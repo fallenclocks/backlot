@@ -25,7 +25,9 @@
 ---@alias WearableName '"hat"' | '"glasses"' | '"mask"' | '"jacket"' | '"gloves"' | '"bag"' | '"exposed_torso"' | '"exposed_lower"' | '"uniform"'
 
 --- Entity lease scope accepted by `host.acquire_lease` (canonical name or numeric discriminant `0..=4`).
----@alias LeaseScope '"observe_only"' | '"observe"' | '"gaze_and_speech"' | '"gaze"' | '"speech"' | '"upper_body_gesture"' | '"upper_body"' | '"full_body_scene"' | '"full_body"' | '"vehicle_seat"' | '"vehicle"' | 0 | 1 | 2 | 3 | 4
+---@alias LeaseScope '"observe_only"' | '"observe"' | '"gaze_and_speech"' | '"gaze"' | '"speech"' | '"upper_body_gesture"' | '"upper_body"' | '"full_body_scene"' | '"full_body"' | '"vehicle_seat"' | '"vehicle"' | '"appearance"' | 0 | 1 | 2 | 3 | 4 | 5
+---@alias GarmentSlot '"hat"' | '"eyewear"' | '"mask"' | '"outerwear"' | '"top"' | '"under_top"' | '"bottom"' | '"under_bottom"' | '"footwear"' | '"gloves"' | '"accessory"' | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10
+---@alias GarmentState '"worn"' | '"open"' | '"displaced"' | '"removed"' | 0 | 1 | 2 | 3
 
 --- Hotkey modifier name accepted by `host.register_hotkey`.
 ---@alias KeyModifier '"shift"' | '"ctrl"' | '"alt"'
@@ -287,8 +289,40 @@ function host.submit_scene_input(scene_handle, role, action) end
 --- Transitions an active scene directly to `node_id` (using the scene's configured crossfade).
 ---@param scene_handle SceneHandle
 ---@param node_id string Target node ID defined in the scene's `[[scenes.nodes]]`.
+---@param opts? { match_mode?: "none" | "best_pose" | "match_phase" } Optional entry pose/phase matching mode.
 ---@return boolean
-function host.jump_to_node(scene_handle, node_id) end
+function host.jump_to_node(scene_handle, node_id, opts) end
+
+--- Sets the phase-warp cadence profile for an active scene.
+---@param scene_handle SceneHandle
+---@param profile "linear" | "snap_apex" | "heavy_impact" | "beat_synced" | integer Profile name or integer `0..=3`.
+---@return boolean
+function host.set_scene_phase_warp(scene_handle, profile) end
+
+--- Returns frame-level corridor contact telemetry for `(scene_handle, socket_id)`, or `nil` if unavailable.
+---@param scene_handle SceneHandle
+---@param socket_id string Corridor socket identifier.
+---@return { depth_m: number, normalized_depth: number, radial_offset_x: number, radial_offset_z: number, radial_strain: number, axial_velocity_mps: number, entry_contact: boolean } | nil
+function host.get_contact_telemetry(scene_handle, socket_id) end
+
+--- Scales spring-bone secondary motion amplitude for an active scene (`>= 0.0`).
+---@param scene_handle SceneHandle
+---@param scale number Non-negative finite scale factor (`1.0` = default).
+---@return boolean
+function host.set_spring_bone_scale(scene_handle, scale) end
+
+--- Stages a deferred garment slot state transition for `actor_handle`.
+---@param actor_handle EntityHandle
+---@param slot GarmentSlot Garment slot name or numeric ID (`0..=10`).
+---@param state GarmentState Target garment state (`"worn"`, `"open"`, `"displaced"`, `"removed"`, or `0..=3`).
+---@return boolean
+function host.set_garment_state(actor_handle, slot, state) end
+
+--- Returns the last tracked garment state string (`"worn"`, `"open"`, `"displaced"`, `"removed"`) for `actor_handle` and `slot`, or `nil`.
+---@param actor_handle EntityHandle
+---@param slot GarmentSlot Garment slot name or numeric ID (`0..=10`).
+---@return '"worn"' | '"open"' | '"displaced"' | '"removed"' | nil
+function host.get_garment_state(actor_handle, slot) end
 
 -- ============================================================================
 -- World, Actors, Vehicles & Meters
@@ -404,7 +438,7 @@ function host.trace_anim_layers(actor_handle) end
 
 --- Stages acquiring a scoped entity lease in `EntityLeaseRegistry` to prevent mod-vs-mod AI/animation fighting.
 ---@param actor_handle EntityHandle
----@param scope_val LeaseScope Lease scope (`"observe_only"`, `"gaze_and_speech"`, `"upper_body_gesture"`, `"full_body_scene"`, `"vehicle_seat"`, or `0..=4`).
+---@param scope_val LeaseScope Lease scope (`"observe_only"`, `"gaze_and_speech"`, `"upper_body_gesture"`, `"full_body_scene"`, `"vehicle_seat"`, `"appearance"`, or `0..=5`).
 ---@param priority_opt? integer Preemption priority (default `0`).
 ---@param ttl_opt? number Optional lease TTL in seconds (auto-expires if not renewed).
 ---@param mask_opt? integer `EmergencyReleaseMask` bitmask (default `0b111` = release on combat, ragdoll, or death/downed).
@@ -527,3 +561,11 @@ on_tick_sim = nil
 --- Requires explicit opt-in via `capabilities = ["on_frame"]` in `plugin.toml`.
 ---@type fun(ev: HookEventView): HookResult?
 on_frame = nil
+
+--- Called when an actor's garment slot transitions state (`ev.actor_handle` = actor, `ev.param_hash` encodes `(slot << 8) | state`).
+---@type fun(ev: HookEventView): HookResult?
+on_garment_state_changed = nil
+
+--- Called when a far-actor approach/rendezvous fails or times out (`ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` = reason hash).
+---@type fun(ev: HookEventView): HookResult?
+on_approach_failed = nil

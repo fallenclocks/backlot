@@ -1,7 +1,12 @@
 //! Bounded, deterministic mod menu host and pluggable frontend abstraction for Backlot.
 
+pub mod creator_overlay;
 pub mod hotkeys;
 
+pub use creator_overlay::{
+    CreatorOverlayAction, CreatorOverlayState, OverlayTimelineState, OverlayTuningSliders,
+    OverlayWireframeFlags,
+};
 pub use hotkeys::{
     HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MAX_HOTKEYS,
 };

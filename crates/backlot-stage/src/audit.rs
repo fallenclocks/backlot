@@ -23,11 +23,12 @@ use crate::{
         resolve_node_contact_rules, target_bone_or_socket_to_proxy_parts, ActorBodyVolume,
         ExpectedContact, PenetrationSample,
     },
+    ik::{EffectorAlignMode, EffectorTarget},
     manifest::{
         ActionWindowKind, ContactAnchorKind, IkLimb, IkTargetKind, NodeSpec, PackManifest,
         PostureState, SceneSpec,
     },
-    pose_eval::{evaluate_actor_rig_pose_with_layers, ActorRigPose, PoseOverrideLayer},
+    pose_eval::{evaluate_actor_rig_pose_with_effectors, ActorRigPose, PoseOverrideLayer},
     runner::{ActiveWindow, ScenePhase, SceneRunner},
     snapshot::{ManifestManager, ManifestSnapshot},
     ActorContextView, CoreMeter, RelMetric, WillingnessResult,
@@ -556,7 +557,7 @@ fn build_expected_contacts(
                         "contact_anchor_pelvis_thigh",
                     );
                 }
-                ContactAnchorKind::BoneToBone => {
+                ContactAnchorKind::BoneToBone | ContactAnchorKind::CorridorAlign => {
                     let src_parts = target_bone_or_socket_to_proxy_parts(
                         anchor.source_bone.as_deref(),
                         pack_id,
@@ -956,6 +957,8 @@ fn audit_single_pair(
 
     let mut active_pelvis: BTreeMap<EntityHandle, [f32; 3]> = BTreeMap::new();
     let mut active_ik: ActiveActorIkMap = BTreeMap::new();
+    let mut active_effectors: BTreeMap<EntityHandle, BTreeMap<u16, EffectorTarget>> =
+        BTreeMap::new();
     let mut active_layers: BTreeMap<EntityHandle, BTreeMap<u64, PoseOverrideLayer>> = BTreeMap::new();
 
     let (mut max_loop_seam_deg, mut max_loop_seam_mm) =
@@ -1027,6 +1030,41 @@ fn audit_single_pair(
                         entry.remove(&(*limb as u32));
                     }
                 }
+                SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    source_offset_local,
+                    source_rot_local,
+                    target_world,
+                    target_rot,
+                    position_weight,
+                    orientation_weight,
+                    align_mode,
+                } => {
+                    let entry = active_effectors.entry(*actor).or_default();
+                    let active = (position_weight.is_finite() && *position_weight > 1e-4)
+                        || (orientation_weight.is_finite() && *orientation_weight > 1e-4);
+                    if active {
+                        entry.insert(
+                            *source_bone_id,
+                            EffectorTarget {
+                                source_bone_id: *source_bone_id,
+                                source_offset_local: Vec3::from_array(*source_offset_local),
+                                source_rot_local: glam::Quat::from_array(*source_rot_local)
+                                    .normalize(),
+                                target_world: Vec3::from_array(*target_world),
+                                target_rot: target_rot
+                                    .map(|r| glam::Quat::from_array(r).normalize()),
+                                position_weight: *position_weight,
+                                orientation_weight: *orientation_weight,
+                                align_mode: EffectorAlignMode::from_u8(*align_mode)
+                                    .unwrap_or(EffectorAlignMode::PositionOnly),
+                            },
+                        );
+                    } else {
+                        entry.remove(source_bone_id);
+                    }
+                }
                 SceneCommand::ApplyBonePoseOverrides {
                     actor,
                     clip_hash,
@@ -1052,6 +1090,7 @@ fn audit_single_pair(
                 SceneCommand::RestoreActorAppearance { actor, .. } => {
                     active_pelvis.remove(actor);
                     active_ik.remove(actor);
+                    active_effectors.remove(actor);
                     active_layers.remove(actor);
                 }
                 _ => {}
@@ -1127,8 +1166,12 @@ fn audit_single_pair(
                 .get(&actor_h)
                 .map(|m| m.values().copied().collect())
                 .unwrap_or_default();
+            let effectors: Vec<EffectorTarget> = active_effectors
+                .get(&actor_h)
+                .map(|m| m.values().copied().collect())
+                .unwrap_or_default();
 
-            let pose = evaluate_actor_rig_pose_with_layers(
+            let pose = evaluate_actor_rig_pose_with_effectors(
                 role_name,
                 actor_h,
                 actor_snap.root,
@@ -1137,6 +1180,7 @@ fn audit_single_pair(
                 &layers,
                 pelvis_off,
                 &pins,
+                &effectors,
             );
             let vol = ActorBodyVolume::from_rig_pose(&pose, skel);
 
@@ -2124,5 +2168,463 @@ contact_rules = [
         assert_eq!(res.passed_pairs, res.total_pairs);
         assert!(res.worst_unexpected_penetration_mm <= 15.0);
         assert!(res.worst_hovering_pin_gap_mm <= 65.0);
+    }
+
+    #[test]
+    fn five_build_6dof_effector_stress_matrix_under_5mm_with_zero_violations() {
+        use crate::ik::{
+            clamp_local_rotation_swing_twist, default_joint_limit_for_bone, solve_multi_chain_ik,
+            MultiChainIkConfig,
+        };
+        use crate::linter::lint_manifest;
+        use backlot_bridge::bones::{BIPED_V1_PARENTS, SKEL_HEAD, SKEL_PELVIS, SKEL_SPINE3};
+
+        let assert_zero_joint_limit_violations =
+            |label: &str, root: TransformPod, bones: &[(u16, TransformPod)]| {
+                for (i, &(bone_id, parent_id)) in BIPED_V1_PARENTS.iter().enumerate() {
+                    let Some(limit) = default_joint_limit_for_bone(bone_id) else {
+                        continue;
+                    };
+                    let p_rot = parent_id
+                        .and_then(|pid| BIPED_V1_PARENTS.iter().position(|&(b, _)| b == pid))
+                        .map_or(root.rotation_quat(), |pi| bones[pi].1.rotation_quat());
+                    let local_q = (p_rot.conjugate() * bones[i].1.rotation_quat()).normalize();
+                    let clamped = clamp_local_rotation_swing_twist(local_q, &limit);
+                    let dot = local_q.dot(clamped).abs().min(1.0);
+                    let angle_deg = (2.0 * dot.acos()).to_degrees();
+                    assert!(
+                        angle_deg < 0.1,
+                        "{label}: joint {bone_id} violated swing-twist limit by {angle_deg:.3} deg"
+                    );
+                }
+            };
+
+        let builds = canonical_audit_builds();
+        let pairs = build_matrix_pairs(AuditMatrixMode::Full);
+        assert_eq!(pairs.len(), 25);
+
+        for &(ia, ib) in &pairs {
+            let skel_a = builds[ia].skeleton;
+            let skel_b = builds[ib].skeleton;
+            let root_a = TransformPod::from_glam(Vec3::new(0.0, 0.30, 0.0), glam::Quat::IDENTITY);
+            let root_b = TransformPod::from_glam(
+                Vec3::new(0.0, 0.0, 0.0),
+                glam::Quat::from_rotation_z(std::f32::consts::PI),
+            );
+
+            // 1. Head-to-pelvis (kneeling initiator head -> target pelvis).
+            let pose_a_kneel = evaluate_actor_rig_pose_with_effectors(
+                "initiator",
+                EntityHandle::new(1, 1),
+                root_a,
+                skel_a,
+                PostureState::Kneeling,
+                &[],
+                [0.0; 3],
+                &[],
+                &[],
+            );
+            let pose_b_stand = evaluate_actor_rig_pose_with_effectors(
+                "target",
+                EntityHandle::new(2, 1),
+                root_b,
+                skel_b,
+                PostureState::Standing,
+                &[],
+                [0.0; 3],
+                &[],
+                &[],
+            );
+            let b_pelvis = pose_b_stand
+                .bones
+                .iter()
+                .find(|&&(id, _)| id == SKEL_PELVIS)
+                .unwrap()
+                .1;
+            let head_eff = EffectorTarget {
+                source_bone_id: SKEL_HEAD,
+                source_offset_local: Vec3::new(0.0, -0.08, 0.0),
+                source_rot_local: glam::Quat::IDENTITY,
+                target_world: b_pelvis.position_vec3() + Vec3::new(0.0, 0.12, 0.0),
+                target_rot: Some(glam::Quat::from_rotation_z(std::f32::consts::PI)),
+                position_weight: 1.0,
+                orientation_weight: 1.0,
+                align_mode: EffectorAlignMode::AlignNormal,
+            };
+            let res_head = solve_multi_chain_ik(
+                root_a,
+                skel_a,
+                &pose_a_kneel.bones,
+                &[head_eff],
+                &MultiChainIkConfig::default(),
+            );
+            assert!(
+                res_head.max_effector_error_mm < 5.0,
+                "head-to-pelvis ({} -> {}) error {} mm >= 5 mm",
+                builds[ia].label,
+                builds[ib].label,
+                res_head.max_effector_error_mm
+            );
+            assert_zero_joint_limit_violations(
+                &format!("head-to-pelvis ({} -> {})", builds[ia].label, builds[ib].label),
+                root_a,
+                &res_head.bones,
+            );
+
+            // 2. Chest-to-chest (standing initiator Spine3 -> target Spine3, Full6DoF).
+            let pose_a_stand = evaluate_actor_rig_pose_with_effectors(
+                "initiator",
+                EntityHandle::new(1, 1),
+                root_a,
+                skel_a,
+                PostureState::Standing,
+                &[],
+                [0.0; 3],
+                &[],
+                &[],
+            );
+            let a_chest = pose_a_stand
+                .bones
+                .iter()
+                .find(|&&(id, _)| id == SKEL_SPINE3)
+                .unwrap()
+                .1;
+            let b_chest = pose_b_stand
+                .bones
+                .iter()
+                .find(|&&(id, _)| id == SKEL_SPINE3)
+                .unwrap()
+                .1;
+            let chest_eff = EffectorTarget {
+                source_bone_id: SKEL_SPINE3,
+                source_offset_local: Vec3::ZERO,
+                source_rot_local: glam::Quat::IDENTITY,
+                target_world: Vec3::new(
+                    b_chest.position[0],
+                    b_chest.position[1] + 0.26,
+                    a_chest.position[2],
+                ),
+                target_rot: Some(glam::Quat::IDENTITY),
+                position_weight: 1.0,
+                orientation_weight: 1.0,
+                align_mode: EffectorAlignMode::Full6DoF,
+            };
+            let res_chest = solve_multi_chain_ik(
+                root_a,
+                skel_a,
+                &pose_a_stand.bones,
+                &[chest_eff],
+                &MultiChainIkConfig {
+                    iterations: 8,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                res_chest.max_effector_error_mm < 5.0,
+                "chest-to-chest ({} -> {}) error {} mm >= 5 mm",
+                builds[ia].label,
+                builds[ib].label,
+                res_chest.max_effector_error_mm
+            );
+            assert_zero_joint_limit_violations(
+                &format!("chest-to-chest ({} -> {})", builds[ia].label, builds[ib].label),
+                root_a,
+                &res_chest.bones,
+            );
+
+            // 3. Grapple (6-DoF torso effector + both hands via evaluate_actor_rig_pose_with_effectors).
+            let root_a_grapple =
+                TransformPod::from_glam(Vec3::new(0.0, 0.35, 0.0), glam::Quat::IDENTITY);
+            let grapple_chest_eff = EffectorTarget {
+                source_bone_id: SKEL_SPINE3,
+                source_offset_local: Vec3::ZERO,
+                source_rot_local: glam::Quat::IDENTITY,
+                target_world: b_chest.position_vec3() + Vec3::new(0.0, 0.30, 0.0),
+                target_rot: Some(glam::Quat::IDENTITY),
+                position_weight: 1.0,
+                orientation_weight: 1.0,
+                align_mode: EffectorAlignMode::Full6DoF,
+            };
+            let grapple_l_target = (b_chest.position_vec3() + Vec3::new(0.18, 0.05, 0.0)).to_array();
+            let grapple_r_target = (b_chest.position_vec3() + Vec3::new(-0.18, 0.05, 0.0)).to_array();
+            let grapple_pins = [
+                (LimbSlot::LeftHand, grapple_l_target, [0.0; 3], 1.0),
+                (LimbSlot::RightHand, grapple_r_target, [0.0; 3], 1.0),
+            ];
+            let pose_grapple = evaluate_actor_rig_pose_with_effectors(
+                "initiator",
+                EntityHandle::new(1, 1),
+                root_a_grapple,
+                skel_a,
+                PostureState::Standing,
+                &[],
+                [0.0; 3],
+                &grapple_pins,
+                &[grapple_chest_eff],
+            );
+            for pin in &pose_grapple.ik_pins_applied {
+                assert!(
+                    pin.error_mm < 5.0,
+                    "grapple ({} -> {}) limb {:?} error {} mm >= 5 mm",
+                    builds[ia].label,
+                    builds[ib].label,
+                    pin.limb,
+                    pin.error_mm
+                );
+                assert!(
+                    !pin.pole_flip_detected,
+                    "grapple ({} -> {}) limb {:?} had pole flip",
+                    builds[ia].label,
+                    builds[ib].label,
+                    pin.limb
+                );
+            }
+        }
+
+        // End-to-end manifest + linter + SceneRunner + audit_scene with 6-DoF effectors.
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.effector-stress"
+name = "Effector Stress"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.mouth_socket]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.07, -0.03]
+
+[[scenes]]
+id = "effector_grapple"
+display_name = "Effector Grapple"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.35
+
+[[scenes.roles]]
+slot = "initiator"
+yield_weight = 0.8
+max_knee_flex_deg = 85.0
+[[scenes.roles]]
+slot = "target"
+yield_weight = 0.2
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.6
+contact_rules = [
+  { part_a = "*", part_b = "*", mode = "allow_overlap" },
+]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@eff"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+  blend_in_sec = 0.25
+  blend_out_sec = 0.0
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "t@eff"
+  anim_clip = "hold_b"
+  bone_mask = "full"
+  blend_in_sec = 0.25
+  blend_out_sec = 0.0
+  [[scenes.nodes.effectors]]
+  source_role = "initiator"
+  source_bone = "SKEL_R_Hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_L_UpperArm"
+  align_mode = "align_normal"
+  position_weight_curve = [[0.0, 0.0], [0.25, 0.0], [0.5, 1.0], [0.6, 1.0]]
+  orientation_weight_curve = [[0.0, 0.0], [0.25, 0.0], [0.5, 1.0], [0.6, 1.0]]
+  [[scenes.nodes.effectors]]
+  source_role = "initiator"
+  source_bone = "mouth_socket"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Head"
+  offset_local = [0.0, -0.15, 0.0]
+  align_mode = "full6_do_f"
+  position_weight_curve = [[0.0, 0.0], [0.25, 0.0], [0.5, 1.0], [0.6, 1.0]]
+  orientation_weight_curve = [[0.0, 0.0], [0.25, 0.0], [0.5, 1.0], [0.6, 1.0]]
+"#,
+        )
+        .unwrap();
+        let lint = lint_manifest(&pack);
+        assert!(
+            !lint.iter().any(|i| i.severity == crate::linter::LintSeverity::Error),
+            "effector stress manifest must lint cleanly: {lint:?}"
+        );
+        let cfg = AuditConfig {
+            mode: AuditMatrixMode::Full,
+            initial_separation_m: 0.35,
+            ..Default::default()
+        };
+        let audit = audit_scene(
+            std::slice::from_ref(&pack),
+            "test.effector-stress",
+            &pack.scenes[0],
+            None,
+            &cfg,
+        );
+        assert_eq!(audit.total_pairs, 25);
+        assert_eq!(audit.total_pole_flips, 0);
+        assert_eq!(audit.total_rom_violations, 0);
+        assert!(
+            audit.worst_hovering_pin_gap_mm < 5.0,
+            "expected < 5mm hovering pin gap, got {}",
+            audit.worst_hovering_pin_gap_mm
+        );
+    }
+
+    #[test]
+    fn extreme_scale_multi_posture_and_garment_thickness_padding_stress() {
+        use crate::body_proxy::{ground_penetration_mm, ActorBodyVolume};
+        use crate::garment::{standard_garment_socket, GarmentRegistry, GarmentSlot, GarmentState};
+        use crate::manifest::PostureState;
+        use crate::pose_eval::{evaluate_actor_rig_pose, evaluate_pose_layer_stack_into, FacialArbitrationState, PoseEvalScratch, PoseLayerStackInput, PoseOverrideLayer};
+        use backlot_bridge::bones::{solve_fk_world_bones_layered, SKEL_PELVIS};
+        use backlot_bridge::BonePoseOverride;
+
+        let avg = SkeletonMetrics::preset_average();
+        let avg_bones = solve_fk_world_bones_layered(TransformPod::IDENTITY, avg, &[]);
+
+        let derive_scaled_skel = |scale: f32| -> SkeletonMetrics {
+            let scaled_bones: Vec<(u16, TransformPod)> = avg_bones
+                .iter()
+                .map(|&(id, tf)| {
+                    let p = tf.position_vec3() * scale;
+                    (id, TransformPod::from_glam(p, tf.rotation_quat()))
+                })
+                .collect();
+            SkeletonMetrics::from_live_world_bones(TransformPod::IDENTITY, &scaled_bones)
+        };
+
+        let skel_085 = derive_scaled_skel(0.85);
+        let skel_115 = derive_scaled_skel(1.15);
+        assert!(skel_085.pelvis_height_mm < avg.pelvis_height_mm);
+        assert!(skel_115.pelvis_height_mm > avg.pelvis_height_mm);
+
+        let postures = [
+            PostureState::Standing,
+            PostureState::Kneeling,
+            PostureState::Seated,
+            PostureState::Prone,
+            PostureState::Wall,
+            PostureState::Elevated,
+        ];
+
+        // 1. Multi-posture ground clearance & proportional pelvis motion across 0.85x and 1.15x rigs.
+        let mut scratch = PoseEvalScratch::default();
+        let crouch_delta = PoseOverrideLayer {
+            additive: false,
+            weight: 1.0,
+            overrides: vec![BonePoseOverride {
+                bone_id: SKEL_PELVIS,
+                local_translation: Some([0.0, 0.0, -0.15]),
+                local_rotation: None,
+                weight: 1.0,
+            }],
+        };
+
+        for (label, skel) in [("0.85x", skel_085), ("1.15x", skel_115)] {
+            for posture in postures {
+                let pose = evaluate_actor_rig_pose(
+                    "initiator",
+                    EntityHandle::new(1, 1),
+                    TransformPod::IDENTITY,
+                    skel,
+                    posture,
+                    &[],
+                    [0.0; 3],
+                    &[],
+                );
+                let vol = ActorBodyVolume::from_rig_pose(&pose, skel);
+                let gp = ground_penetration_mm(&vol, 0.0);
+                assert!(
+                    gp <= 1.0,
+                    "{label} {posture:?} penetrated ground by {gp:.2}mm"
+                );
+            }
+
+            let base_standing = evaluate_pose_layer_stack_into(
+                &mut scratch,
+                &PoseLayerStackInput {
+                    role: "initiator",
+                    actor: EntityHandle::new(1, 1),
+                    root: TransformPod::IDENTITY,
+                    skel,
+                    posture: PostureState::Standing,
+                    base_layers: &[],
+                    additive_layers: &[],
+                    pelvis_offset_m: [0.0; 3],
+                    ik_pins: &[],
+                    effectors: &[],
+                    reactive_layers: &[],
+                    facial_state: FacialArbitrationState::default(),
+                    facial_layers: &[],
+                },
+            );
+            let crouched = evaluate_pose_layer_stack_into(
+                &mut scratch,
+                &PoseLayerStackInput {
+                    role: "initiator",
+                    actor: EntityHandle::new(1, 1),
+                    root: TransformPod::IDENTITY,
+                    skel,
+                    posture: PostureState::Standing,
+                    base_layers: std::slice::from_ref(&crouch_delta),
+                    additive_layers: &[],
+                    pelvis_offset_m: [0.0; 3],
+                    ik_pins: &[],
+                    effectors: &[],
+                    reactive_layers: &[],
+                    facial_state: FacialArbitrationState::default(),
+                    facial_layers: &[],
+                },
+            );
+            let base_pz = bone_pos(&base_standing.bones, SKEL_PELVIS).unwrap().z;
+            let crouch_pz = bone_pos(&crouched.bones, SKEL_PELVIS).unwrap().z;
+            let expected_scale = (skel.pelvis_height_mm as f32 / avg.pelvis_height_mm as f32).clamp(0.5, 1.8);
+            let actual_drop = base_pz - crouch_pz;
+            assert!(
+                (actual_drop - 0.15 * expected_scale).abs() < 0.02,
+                "{label} crouch drop {actual_drop:.4}m did not scale by {expected_scale:.3}"
+            );
+        }
+
+        // 2. GarmentState + garment_thickness_mm padding stress across slots and states.
+        let mut garment_states = BTreeMap::new();
+        for (slot, state, thickness_mm) in [
+            (GarmentSlot::Outerwear, GarmentState::Worn, 24.0_f32),
+            (GarmentSlot::Top, GarmentState::Open, 12.0_f32),
+            (GarmentSlot::Bottom, GarmentState::Displaced, 18.0_f32),
+            (GarmentSlot::UnderBottom, GarmentState::Removed, 8.0_f32),
+        ] {
+            garment_states.insert(slot, (state, thickness_mm));
+            let sock_085 = standard_garment_socket("garment:collar", skel_085, thickness_mm)
+                .expect("standard_garment_socket 0.85x");
+            let sock_115 = standard_garment_socket("garment:collar", skel_115, thickness_mm)
+                .expect("standard_garment_socket 1.15x");
+            assert!(sock_085.offset_local.iter().all(|v| v.is_finite()));
+            assert!(sock_115.offset_local.iter().all(|v| v.is_finite()));
+        }
+
+        let pad_chest = GarmentRegistry::active_thickness_mm_for_part(&garment_states, "chest");
+        let pad_pelvis = GarmentRegistry::active_thickness_mm_for_part(&garment_states, "pelvis");
+        assert!(
+            (pad_chest - 36.0).abs() < 1e-3,
+            "expected chest garment padding 36mm, got {pad_chest}"
+        );
+        assert!(
+            (pad_pelvis - 18.0).abs() < 1e-3,
+            "removed UnderBottom should not add padding; expected 18mm, got {pad_pelvis}"
+        );
     }
 }

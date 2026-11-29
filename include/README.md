@@ -1,10 +1,10 @@
-# Backlot C / C++ / C# SDK Headers (`C-ABI v0.7`)
+# Backlot C / C++ / C# SDK Headers (`C-ABI v0.8`)
 
 | File | Language | Target |
 | :--- | :--- | :--- |
-| `plugin_sdk.h` | C / C++ | Canonical C-ABI `v0.7` (`GtaPluginInfo`, `GtaHostApiVTable`, 17 `GtaHookKind`s including `OnTickSim` & `OnFrame`, `GtaHotkeyDesc`). |
+| `plugin_sdk.h` | C / C++ | Canonical C-ABI `v0.8` (`GtaPluginInfo`, `GtaHostApiVTable`, 19 `GtaHookKind`s including `OnTickSim`, `OnFrame`, `OnGarmentStateChanged` & `OnApproachFailed`, `GtaHotkeyDesc`). |
 | `backlot_sdk.hpp` | C++17 | Header-only ergonomic wrapper (`backlot::HostApi`, `backlot::fnv1a_64`, `backlot::event_delta_sec`) over `plugin_sdk.h`. |
-| `BacklotSdk.cs` | C# (.NET 8 NativeAOT) | Unmanaged `GtaHostApiVTable` v0.7 bindings, `HookOn*` constants & `BacklotAbi.Fnv1a64`. |
+| `BacklotSdk.cs` | C# (.NET 8 NativeAOT) | Unmanaged `GtaHostApiVTable` v0.8 bindings, `HookOn*` constants & `BacklotAbi.Fnv1a64`. |
 | `backlot_menu.h` | C / C++ | Standalone `BacklotMenu.asi` C-ABI `v0.1` (`backlot_menu_register_*`). |
 
 ## ABI & Safety Rules

@@ -94,6 +94,17 @@ pub enum SceneCommand {
         pole_world: [f32; 3],
         weight: f32,
     },
+    SetSixDofEffector {
+        actor: EntityHandle,
+        source_bone_id: u16,
+        source_offset_local: [f32; 3],
+        source_rot_local: [f32; 4],
+        target_world: [f32; 3],
+        target_rot: Option<[f32; 4]>,
+        position_weight: f32,
+        orientation_weight: f32,
+        align_mode: u8,
+    },
     SetPelvisOffset {
         actor: EntityHandle,
         delta_world: [f32; 3],
@@ -162,6 +173,27 @@ pub enum SceneCommand {
         drawable: i32,
         texture: i32,
     },
+    /// Lifecycle garment state & drawable/texture/thickness override for a ped clothing slot.
+    SetGarmentState {
+        actor: EntityHandle,
+        slot: u8,
+        state: u8,
+        drawable: i32,
+        texture: i32,
+        thickness_mm: f32,
+    },
+    /// Per-frame capsule colliders injected from `source_actor` into `target_actor`'s cloth solver.
+    InjectClothColliders {
+        target_actor: EntityHandle,
+        source_actor: EntityHandle,
+        capsules: Vec<([f32; 3], [f32; 3], f32)>,
+    },
+    /// Per-frame Euphoria / NaturalMotion velocity handoff for bone-level ragdoll blending.
+    SetEuphoriaVelocityHandoff {
+        actor: EntityHandle,
+        stiffness: f32,
+        bone_velocities: Vec<(u16, [f32; 3], [f32; 3])>,
+    },
     /// Equip or remove a tracked RAGE 9 wearable/prop (hat, glasses, mask, jacket, etc.).
     SetWearableProp {
         actor: EntityHandle,
@@ -197,19 +229,29 @@ pub enum SceneCommand {
         scene: SceneInstanceId,
         blend_out_sec: f32,
     },
+    /// Per-frame first-person head bone visibility and camera near-clip plane override.
+    SetFirstPersonHeadVisibility {
+        actor: EntityHandle,
+        visible: bool,
+        near_clip_m: f32,
+    },
 }
 
 impl SceneCommand {
     pub const fn channel(&self) -> CommandChannel {
         match self {
             Self::SetTwoBoneIkPin { .. }
+            | Self::SetSixDofEffector { .. }
             | Self::SetPelvisOffset { .. }
             | Self::SetEuphoriaStiffness { .. }
             | Self::SetGazeTarget { .. }
             | Self::SetFacialExpression { .. }
             | Self::SetPlaybackRate { .. }
             | Self::ApplyBonePoseOverrides { .. }
-            | Self::SetCinematicCamera { .. } => CommandChannel::PerFrame,
+            | Self::InjectClothColliders { .. }
+            | Self::SetEuphoriaVelocityHandoff { .. }
+            | Self::SetCinematicCamera { .. }
+            | Self::SetFirstPersonHeadVisibility { .. } => CommandChannel::PerFrame,
             _ => CommandChannel::Lifecycle,
         }
     }

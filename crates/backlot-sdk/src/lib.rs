@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v07_accepts_v01_through_v07_and_rejects_v08() {
+    fn abi_v08_accepts_v01_through_v08_and_rejects_v09() {
         let name = b"compat_plugin";
         let base = PluginInfo {
             abi_major: ABI_MAJOR,
@@ -251,14 +251,14 @@ mod tests {
             name_utf8: name.as_ptr(),
             name_len: name.len(),
         };
-        for minor in 1..=7 {
+        for minor in 1..=8 {
             assert_eq!(
                 validate_plugin_abi(&PluginInfo { abi_minor: minor, ..base }),
                 Ok(())
             );
         }
         assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 8, ..base }),
+            validate_plugin_abi(&PluginInfo { abi_minor: 9, ..base }),
             Err(SdkStatus::AbiMismatch)
         );
     }

@@ -11,7 +11,10 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ik::{solve_bone_space_ik_with_pole, BoneSpaceIkInput},
+    ik::{
+        solve_bone_space_ik_with_pole, solve_multi_chain_ik, BoneSpaceIkInput, EffectorTarget,
+        MultiChainIkConfig,
+    },
     manifest::PostureState,
 };
 
@@ -46,6 +49,82 @@ pub struct PoseOverrideLayer {
     pub additive: bool,
     pub weight: f32,
     pub overrides: Vec<BonePoseOverride>,
+}
+
+/// Sub-scopes for Stage 5 facial bone arbitration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FacialSubScope {
+    EyesGaze,
+    MouthAudio,
+    MouthContact,
+}
+
+/// Arbitration state for Stage 5 facial bone composition.
+#[derive(Debug, Clone, Default)]
+pub struct FacialArbitrationState {
+    pub mouth_contact_active: bool,
+}
+
+impl FacialArbitrationState {
+    /// Composite facial sub-scope layers, suppressing `MouthAudio` when `mouth_contact_active` is `true`.
+    pub fn arbitrate_facial_overrides(
+        &self,
+        layers: &[(FacialSubScope, Vec<BonePoseOverride>)],
+    ) -> Vec<BonePoseOverride> {
+        let mut out = Vec::new();
+        self.arbitrate_facial_overrides_into(layers, &mut out);
+        out
+    }
+
+    /// Zero-alloc variant writing arbitrated facial overrides into `out`.
+    pub fn arbitrate_facial_overrides_into(
+        &self,
+        layers: &[(FacialSubScope, Vec<BonePoseOverride>)],
+        out: &mut Vec<BonePoseOverride>,
+    ) {
+        out.clear();
+        for (scope, overrides) in layers {
+            if self.mouth_contact_active && *scope == FacialSubScope::MouthAudio {
+                continue;
+            }
+            out.extend_from_slice(overrides);
+        }
+    }
+}
+
+/// Pre-allocated scratch buffers for zero-reallocation 5-stage pose evaluation.
+#[derive(Debug, Default)]
+pub struct PoseEvalScratch {
+    pub layers: Vec<PoseOverrideLayer>,
+    pub bones: Vec<(u16, TransformPod)>,
+    pub effectors: Vec<EffectorTarget>,
+    pub final_overrides: Vec<BonePoseOverride>,
+}
+
+/// Input bundle for deterministic 5-stage pose layer stack evaluation.
+#[derive(Debug)]
+pub struct PoseLayerStackInput<'a> {
+    pub role: &'a str,
+    pub actor: EntityHandle,
+    pub root: TransformPod,
+    pub skel: SkeletonMetrics,
+    pub posture: PostureState,
+    /// Stage 1: base `.bclip` + inertializer layers.
+    pub base_layers: &'a [PoseOverrideLayer],
+    /// Stage 2: additive clip/corridor layers.
+    pub additive_layers: &'a [PoseOverrideLayer],
+    /// Stage 3: pelvis compensation offset in meters.
+    pub pelvis_offset_m: [f32; 3],
+    /// Stage 3: Two-Bone IK pins `(limb, target_world, pole_world, weight)`.
+    pub ik_pins: &'a [(LimbSlot, [f32; 3], [f32; 3], f32)],
+    /// Stage 3: Multi-Chain 6-DoF effectors.
+    pub effectors: &'a [EffectorTarget],
+    /// Stage 4: contact drivers + spring bone reactive layers.
+    pub reactive_layers: &'a [PoseOverrideLayer],
+    /// Stage 5: facial arbitration state.
+    pub facial_state: FacialArbitrationState,
+    /// Stage 5: facial sub-scope override layers.
+    pub facial_layers: &'a [(FacialSubScope, Vec<BonePoseOverride>)],
 }
 
 fn rot_x(rad: f32) -> [f32; 4] {
@@ -359,52 +438,172 @@ pub fn evaluate_actor_rig_pose_with_layers(
     pelvis_offset_m: [f32; 3],
     ik_pins: &[(LimbSlot, [f32; 3], [f32; 3], f32)],
 ) -> ActorRigPose {
-    // 1. Compute FK world bones from posture + pose overrides in local hierarchy space.
-    // Interpret non-additive `.bclip` `SKEL_Pelvis` translations with `|z| < 0.45` as rest-relative
-    // deltas (so 5'0"/6'5" rigs preserve their own standing pelvis height instead of baking 5'10").
-    let rest_pelvis_z = skel.pelvis_height_mm as f32 / 1000.0;
-    let base_overrides = posture_base_pose_overrides(skel, posture);
-    let normalized_layers: Vec<PoseOverrideLayer> = pose_layers
-        .iter()
-        .map(|layer| {
-            if layer.additive {
-                return layer.clone();
-            }
-            let overrides = layer
-                .overrides
-                .iter()
-                .map(|ov| {
-                    if ov.bone_id == SKEL_PELVIS {
-                        if let Some(t) = ov.local_translation {
-                            if t[2].is_finite() && t[2].abs() < 0.45 {
-                                let mut adj = *ov;
-                                adj.local_translation = Some([t[0], t[1], rest_pelvis_z + t[2]]);
-                                return adj;
-                            }
+    evaluate_actor_rig_pose_with_effectors(
+        role,
+        actor,
+        root,
+        skel,
+        posture,
+        pose_layers,
+        pelvis_offset_m,
+        ik_pins,
+        &[],
+    )
+}
+
+fn normalize_layers_into(
+    out_layers: &mut Vec<PoseOverrideLayer>,
+    sources: &[&[PoseOverrideLayer]],
+    rest_pelvis_z: f32,
+    pelvis_scale: f32,
+) {
+    let total: usize = sources.iter().map(|s| s.len()).sum();
+    if out_layers.len() < total {
+        out_layers.resize_with(total, || PoseOverrideLayer {
+            additive: false,
+            weight: 0.0,
+            overrides: Vec::new(),
+        });
+    } else {
+        out_layers.truncate(total);
+    }
+    let mut dst_idx = 0usize;
+    for src_slice in sources {
+        for layer in *src_slice {
+            let dst = &mut out_layers[dst_idx];
+            dst.additive = layer.additive;
+            dst.weight = layer.weight;
+            dst.overrides.clear();
+            for ov in &layer.overrides {
+                if !layer.additive && ov.bone_id == SKEL_PELVIS {
+                    if let Some(t) = ov.local_translation {
+                        if t[2].is_finite() && t[2].abs() < 0.45 {
+                            let mut adj = *ov;
+                            adj.local_translation = Some([
+                                t[0] * pelvis_scale,
+                                t[1] * pelvis_scale,
+                                rest_pelvis_z + t[2] * pelvis_scale,
+                            ]);
+                            dst.overrides.push(adj);
+                            continue;
                         }
                     }
-                    *ov
-                })
-                .collect();
-            PoseOverrideLayer {
-                additive: layer.additive,
-                weight: layer.weight,
-                overrides,
+                }
+                dst.overrides.push(*ov);
             }
-        })
-        .collect();
+            dst_idx += 1;
+        }
+    }
+}
+
+fn apply_single_layer_in_place(
+    bones: &mut [(u16, TransformPod)],
+    additive: bool,
+    weight: f32,
+    overrides: &[BonePoseOverride],
+) {
+    let global_w = if weight.is_finite() {
+        weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if global_w <= 0.0 || overrides.is_empty() {
+        return;
+    }
+    for ov in overrides {
+        let Some(idx) = find_bone_idx(bones, ov.bone_id) else {
+            continue;
+        };
+        let w = if ov.weight.is_finite() {
+            (ov.weight * global_w).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 0.0 {
+            continue;
+        }
+        let cur_pos = bones[idx].1.position_vec3();
+        let cur_rot = bones[idx].1.rotation_quat();
+        let mut next_pos = cur_pos;
+        let mut next_rot = cur_rot;
+
+        if let Some(t) = ov.local_translation {
+            let tv = Vec3::from_array(t);
+            if tv.is_finite() {
+                let world_delta = cur_rot * (tv * w);
+                if additive {
+                    next_pos += world_delta;
+                } else {
+                    next_pos = cur_pos.lerp(cur_pos + cur_rot * tv, w);
+                }
+            }
+        }
+        if let Some(q) = ov.local_rotation {
+            let qv = Quat::from_xyzw(q[0], q[1], q[2], q[3]);
+            if qv.is_finite() && qv.length_squared() > 1e-8 {
+                let mut qn = qv.normalize();
+                if additive {
+                    if qn.w < 0.0 {
+                        qn = -qn;
+                    }
+                    let delta_q = Quat::IDENTITY.slerp(qn, w).normalize();
+                    next_rot = (cur_rot * delta_q).normalize();
+                } else {
+                    if cur_rot.dot(qn) < 0.0 {
+                        qn = -qn;
+                    }
+                    next_rot = cur_rot.slerp(qn, w).normalize();
+                }
+            }
+        }
+
+        if next_pos.is_finite() && next_rot.is_finite() {
+            bones[idx].1 = TransformPod::from_glam(next_pos, next_rot);
+        }
+    }
+}
+
+/// Execute the deterministic 5-stage pose layer stack into pre-allocated [`PoseEvalScratch`] buffers:
+/// 1. Base `.bclip` + inertializer layers
+/// 2. Additive clip/corridor layers
+/// 3. Pelvis compensation, stance grounding, Multi-Chain 6-DoF IK, and Two-Bone IK pins
+/// 4. Contact drivers + spring bone reactive layers
+/// 5. Facial arbitration (`EyesGaze`, `MouthAudio`, `MouthContact`)
+pub fn evaluate_pose_layer_stack_into(
+    scratch: &mut PoseEvalScratch,
+    input: &PoseLayerStackInput<'_>,
+) -> ActorRigPose {
+    let skel = input.skel;
+    let root = input.root;
+    let posture = input.posture;
+
+    // Stages 1 & 2: normalize rest-relative SKEL_Pelvis deltas scaled proportionally to leg length.
+    let rest_pelvis_z = skel.pelvis_height_mm as f32 / 1000.0;
+    let avg_pelvis_z =
+        (SkeletonMetrics::preset_average().pelvis_height_mm as f32 / 1000.0).max(0.001);
+    let pelvis_scale = (rest_pelvis_z / avg_pelvis_z).clamp(0.5, 1.8);
+    let base_overrides = posture_base_pose_overrides(skel, posture);
+    normalize_layers_into(
+        &mut scratch.layers,
+        &[input.base_layers, input.additive_layers],
+        rest_pelvis_z,
+        pelvis_scale,
+    );
+
     let mut fk_layers: Vec<(&[BonePoseOverride], bool, f32)> =
-        Vec::with_capacity(1 + normalized_layers.len());
+        Vec::with_capacity(1 + scratch.layers.len());
     if !base_overrides.is_empty() {
         fk_layers.push((&base_overrides, false, 1.0));
     }
-    for layer in &normalized_layers {
+    for layer in &scratch.layers {
         fk_layers.push((&layer.overrides, layer.additive, layer.weight));
     }
-    let mut bones = solve_fk_world_bones_layered(root, skel, &fk_layers);
+    let solved_fk = solve_fk_world_bones_layered(root, skel, &fk_layers);
+    scratch.bones.clear();
+    scratch.bones.extend_from_slice(&solved_fk);
 
-    // 2. Apply pelvis_offset_m and ground stance feet via lower-body Two-Bone IK when standing/wall.
-    let raw_delta = Vec3::from_array(pelvis_offset_m);
+    // Stage 3: Pelvis offset, stance foot grounding, Multi-Chain IK, and Two-Bone IK pins.
+    let raw_delta = Vec3::from_array(input.pelvis_offset_m);
     let delta = if raw_delta.is_finite() {
         raw_delta
     } else {
@@ -415,12 +614,13 @@ pub fn evaluate_actor_rig_pose_with_layers(
     let heel_m = (skel.heel_offset_mm as f32 / 1000.0).clamp(0.015, 0.045);
     let min_foot_z = root_pos.z + heel_m;
 
-    let planted_l_before = find_bone_idx(&bones, SKEL_L_FOOT).map(|i| bones[i].1.position_vec3());
-    let planted_r_before = find_bone_idx(&bones, SKEL_R_FOOT).map(|i| bones[i].1.position_vec3());
+    let planted_l_before =
+        find_bone_idx(&scratch.bones, SKEL_L_FOOT).map(|i| scratch.bones[i].1.position_vec3());
+    let planted_r_before =
+        find_bone_idx(&scratch.bones, SKEL_R_FOOT).map(|i| scratch.bones[i].1.position_vec3());
 
     if delta.length_squared() > 1e-10 {
-        // Shift pelvis and all its children coherently first so leg segment lengths stay exact.
-        for (id, tf) in &mut bones {
+        for (id, tf) in &mut scratch.bones {
             if *id != SKEL_ROOT {
                 let p = tf.position_vec3() + delta;
                 *tf = TransformPod::from_glam(p, tf.rotation_quat());
@@ -429,18 +629,22 @@ pub fn evaluate_actor_rig_pose_with_layers(
     }
 
     if matches!(posture, PostureState::Standing | PostureState::Wall) {
-        let cur_l = find_bone_idx(&bones, SKEL_L_FOOT).map(|i| bones[i].1.position_vec3());
-        let cur_r = find_bone_idx(&bones, SKEL_R_FOOT).map(|i| bones[i].1.position_vec3());
+        let cur_l =
+            find_bone_idx(&scratch.bones, SKEL_L_FOOT).map(|i| scratch.bones[i].1.position_vec3());
+        let cur_r =
+            find_bone_idx(&scratch.bones, SKEL_R_FOOT).map(|i| scratch.bones[i].1.position_vec3());
         let needs_l_ground = delta.length_squared() > 1e-10
             || cur_l.is_some_and(|p| p.z < min_foot_z - 0.001);
         let needs_r_ground = delta.length_squared() > 1e-10
             || cur_r.is_some_and(|p| p.z < min_foot_z - 0.001);
 
         if needs_l_ground || needs_r_ground {
-            let has_l_foot_pin = ik_pins
+            let has_l_foot_pin = input
+                .ik_pins
                 .iter()
                 .any(|&(limb, _, _, w)| limb == LimbSlot::LeftFoot && w > 1e-4);
-            let has_r_foot_pin = ik_pins
+            let has_r_foot_pin = input
+                .ik_pins
                 .iter()
                 .any(|&(limb, _, _, w)| limb == LimbSlot::RightFoot && w > 1e-4);
 
@@ -458,7 +662,7 @@ pub fn evaluate_actor_rig_pose_with_layers(
                     foot_target.z = foot_target.z.max(min_foot_z);
                     let pole = root_pos + root_rot * Vec3::new(hip_x, -0.45, pel_z * 0.5);
                     apply_two_bone_ik_to_bones(
-                        &mut bones,
+                        &mut scratch.bones,
                         root,
                         skel,
                         LimbSlot::LeftFoot,
@@ -478,7 +682,7 @@ pub fn evaluate_actor_rig_pose_with_layers(
                     foot_target.z = foot_target.z.max(min_foot_z);
                     let pole = root_pos + root_rot * Vec3::new(-hip_x, -0.45, pel_z * 0.5);
                     apply_two_bone_ik_to_bones(
-                        &mut bones,
+                        &mut scratch.bones,
                         root,
                         skel,
                         LimbSlot::RightFoot,
@@ -492,17 +696,31 @@ pub fn evaluate_actor_rig_pose_with_layers(
         }
     }
 
-    // 3. Apply each active SetTwoBoneIkPin (weight > 1e-4) via solve_bone_space_ik.
+    scratch.effectors.clear();
+    scratch.effectors.extend_from_slice(input.effectors);
+    if !scratch.effectors.is_empty() {
+        let ik_res = solve_multi_chain_ik(
+            root,
+            skel,
+            &scratch.bones,
+            &scratch.effectors,
+            &MultiChainIkConfig::default(),
+        );
+        scratch.bones.clear();
+        scratch.bones.extend_from_slice(&ik_res.bones);
+    }
+
     let mut ik_pins_applied = Vec::new();
-    for &(limb, target_arr, pole_arr, weight) in ik_pins {
+    for &(limb, target_arr, pole_arr, weight) in input.ik_pins {
         if !weight.is_finite() || weight <= 1e-4 {
             continue;
         }
         let target_world = Vec3::from_array(target_arr);
         let pole_v = Vec3::from_array(pole_arr);
-        let pole_override = (pole_v.is_finite() && pole_v.length_squared() > 1e-10).then_some(pole_v);
+        let pole_override =
+            (pole_v.is_finite() && pole_v.length_squared() > 1e-10).then_some(pole_v);
         if let Some(diag) = apply_two_bone_ik_to_bones(
-            &mut bones,
+            &mut scratch.bones,
             root,
             skel,
             limb,
@@ -515,15 +733,80 @@ pub fn evaluate_actor_rig_pose_with_layers(
         }
     }
 
+    // Stage 4: Contact drivers + spring bone reactive layers.
+    for layer in input.reactive_layers {
+        apply_single_layer_in_place(
+            &mut scratch.bones,
+            layer.additive,
+            layer.weight,
+            &layer.overrides,
+        );
+    }
+
+    // Stage 5: Facial arbitration.
+    input
+        .facial_state
+        .arbitrate_facial_overrides_into(input.facial_layers, &mut scratch.final_overrides);
+    if !scratch.final_overrides.is_empty() {
+        apply_single_layer_in_place(&mut scratch.bones, false, 1.0, &scratch.final_overrides);
+    }
+
     ActorRigPose {
-        role: role.to_string(),
-        actor,
+        role: input.role.to_string(),
+        actor: input.actor,
         root,
         posture,
-        bones,
+        bones: scratch.bones.clone(),
         ik_pins_applied,
         pelvis_offset_m: delta.to_array(),
     }
+}
+
+/// Evaluate a full 3D actor rig pose with explicit override/additive clip layers and
+/// multi-chain 6-DoF effectors.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_actor_rig_pose_with_effectors(
+    role: &str,
+    actor: EntityHandle,
+    root: TransformPod,
+    skel: SkeletonMetrics,
+    posture: PostureState,
+    pose_layers: &[PoseOverrideLayer],
+    pelvis_offset_m: [f32; 3],
+    ik_pins: &[(LimbSlot, [f32; 3], [f32; 3], f32)],
+    effectors: &[EffectorTarget],
+) -> ActorRigPose {
+    let mut scratch = PoseEvalScratch::default();
+    let input = PoseLayerStackInput {
+        role,
+        actor,
+        root,
+        skel,
+        posture,
+        base_layers: pose_layers,
+        additive_layers: &[],
+        pelvis_offset_m,
+        ik_pins,
+        effectors,
+        reactive_layers: &[],
+        facial_state: FacialArbitrationState::default(),
+        facial_layers: &[],
+    };
+    evaluate_pose_layer_stack_into(&mut scratch, &input)
+}
+
+/// Apply additional reactive/spring-bone/breathing [`PoseOverrideLayer`]s onto an already
+/// evaluated [`ActorRigPose`] without disturbing base IK pins or pelvis offsets.
+pub fn apply_reactive_bone_layers(
+    base_pose: &ActorRigPose,
+    _skel: SkeletonMetrics,
+    extra_layers: &[PoseOverrideLayer],
+) -> ActorRigPose {
+    let mut out = base_pose.clone();
+    for layer in extra_layers {
+        apply_single_layer_in_place(&mut out.bones, layer.additive, layer.weight, &layer.overrides);
+    }
+    out
 }
 
 #[cfg(test)]

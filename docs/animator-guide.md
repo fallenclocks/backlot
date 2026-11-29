@@ -135,7 +135,7 @@ Backlot automatically retargets scenes authored once on the canonical `rage9_bip
 * **Zero-Offset IK Pins & Limb Wrap Push-Out:** Leaving `offset_local = [0, 0, 0]` on a `role_bone` IK pin automatically pushes the hand/foot onto the target bone's front/back/side surface along the approach vector (with wrist-to-knuckle clearance), while a 2-iteration forearm/shin capsule solver bows wrapping limbs (hugs, chokeholds, grapples) cleanly around wider chests and bellies via `pole_world` adjustment.
 * **Runtime Root/Pelvis Adaptation & Heading-Invariant Nudges:** Stage 1 approach pads capture radius and separation by combined torso depth (with a `dz` floor gate); Stage 2 emits `SetPelvisOffset` with clean teardown; saved `AlignmentNudgeStore` tweaks rotate into the target actor's heading automatically.
 * **Named Mesh Sockets (`[sockets.<name>]`):**
-  Framework packs and custom body mods can declare reusable mesh-surface points attached to any bone without hardcoding offsets in every scene. Later-loaded packs (e.g., a custom body-mesh override pack) can override a framework's socket using either its bare name or `<pack_id>:<name>` — **socket-only override packs are valid manifests** (`E0203`).
+  Framework packs and custom body mods can declare reusable mesh-surface points attached to any bone without hardcoding offsets in every scene. Later-loaded packs (e.g., a custom body-mesh override pack) can override a framework's socket using either its bare name or `<pack_id>:<name>` — **socket-only override packs are valid manifests** (`E0203`). For a concise zero-code body/wardrobe + `.bsdf` bake workflow, see [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
 
   ```toml
   # Framework pack (e.g. id = "my.framework")

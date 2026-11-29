@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use backlot_bridge::hash_canonical_str;
+use backlot_bridge::{hash_canonical_str, EntityHandle};
 use backlot_menu::{MenuHost, MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS};
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
@@ -18,7 +18,7 @@ use mlua::{
 use thiserror::Error;
 
 use crate::{
-    abi::{HookEvent, HookKind, HookResult, SdkStatus},
+    abi::{unpack_opaque_handle, HookEvent, HookKind, HookResult, SdkStatus},
     hooks::{DeferredPluginAction, HookDispatchContext, HookQueryState, MAX_TRIGGER_SCENE_ACTORS},
     ui::{
         HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS,
@@ -53,6 +53,67 @@ fn validate_key_len(key: &str, field_name: &str) -> mlua::Result<()> {
         )));
     }
     Ok(())
+}
+
+fn parse_garment_slot(val: &mlua::Value) -> mlua::Result<Option<u8>> {
+    match val {
+        mlua::Value::Integer(n) if (0..=10).contains(n) => Ok(Some(*n as u8)),
+        mlua::Value::Number(f)
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=10.0).contains(f) =>
+        {
+            Ok(Some(*f as u8))
+        }
+        mlua::Value::String(s) => {
+            let name = s.to_str()?;
+            Ok(match name.trim().to_ascii_lowercase().as_str() {
+                "hat" => Some(0),
+                "eyewear" => Some(1),
+                "mask" => Some(2),
+                "outerwear" => Some(3),
+                "top" => Some(4),
+                "under_top" => Some(5),
+                "bottom" => Some(6),
+                "under_bottom" => Some(7),
+                "footwear" => Some(8),
+                "gloves" => Some(9),
+                "accessory" => Some(10),
+                _ => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_garment_state(val: &mlua::Value) -> mlua::Result<Option<u8>> {
+    match val {
+        mlua::Value::Integer(n) if (0..=3).contains(n) => Ok(Some(*n as u8)),
+        mlua::Value::Number(f)
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=3.0).contains(f) =>
+        {
+            Ok(Some(*f as u8))
+        }
+        mlua::Value::String(s) => {
+            let name = s.to_str()?;
+            Ok(match name.trim().to_ascii_lowercase().as_str() {
+                "worn" => Some(0),
+                "open" => Some(1),
+                "displaced" => Some(2),
+                "removed" => Some(3),
+                _ => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+const fn garment_state_name(state: u8) -> Option<&'static str> {
+    match state {
+        0 => Some("worn"),
+        1 => Some("open"),
+        2 => Some("displaced"),
+        3 => Some("removed"),
+        _ => None,
+    }
 }
 
 fn hash_optional_key(s: &str) -> u64 {
@@ -1016,22 +1077,190 @@ impl LuaPluginSandbox {
         let st_jump = Arc::clone(&staged_triggers);
         host.set(
             "jump_to_node",
-            lua.create_function(move |_, (scene_handle, node_id): (i64, String)| {
-                if scene_handle == 0 || node_id.is_empty() {
+            lua.create_function(
+                move |_, (scene_handle, node_id, opts): (i64, String, Option<mlua::Table>)| {
+                    if scene_handle == 0 || node_id.is_empty() {
+                        return Ok(false);
+                    }
+                    validate_key_len(&node_id, "node_id")?;
+                    let match_mode: u8 = if let Some(tbl) = opts {
+                        match tbl.get::<Option<String>>("match_mode")? {
+                            None => 0,
+                            Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                                "none" => 0,
+                                "best_pose" => 1,
+                                "match_phase" => 2,
+                                _ => return Ok(false),
+                            },
+                        }
+                    } else {
+                        0
+                    };
+                    let mut guard = st_jump.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::JumpToSceneNode {
+                        scene_id: scene_handle as u64,
+                        node_id,
+                        match_mode,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_phase_warp = Arc::clone(&staged_triggers);
+        host.set(
+            "set_scene_phase_warp",
+            lua.create_function(
+                move |_, (scene_handle, profile_val): (i64, mlua::Value)| {
+                    if scene_handle == 0 {
+                        return Ok(false);
+                    }
+                    let profile: u8 = match profile_val {
+                        mlua::Value::Integer(n) if (0..=3).contains(&n) => n as u8,
+                        mlua::Value::Number(f) if f.is_finite() && f.fract() == 0.0 && (0.0..=3.0).contains(&f) => {
+                            f as u8
+                        }
+                        mlua::Value::String(s) => {
+                            let name = s.to_str()?;
+                            match name.trim().to_ascii_lowercase().as_str() {
+                                "linear" => 0,
+                                "snap_apex" => 1,
+                                "heavy_impact" => 2,
+                                "beat_synced" => 3,
+                                _ => return Ok(false),
+                            }
+                        }
+                        _ => return Ok(false),
+                    };
+                    let mut guard = st_phase_warp.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::SetScenePhaseWarp {
+                        scene: scene_handle as u64,
+                        profile,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let qs_corridor = Arc::clone(&query_state);
+        host.set(
+            "get_contact_telemetry",
+            lua.create_function(move |lua, (scene_handle, socket_id): (i64, String)| {
+                if scene_handle == 0 || socket_id.is_empty() {
+                    return Ok(mlua::Value::Nil);
+                }
+                let qs = qs_corridor
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let Some(tel) = qs.corridor_telemetry.get(&(scene_handle as u64, socket_id))
+                else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("depth_m", tel.depth_m)?;
+                tbl.set("normalized_depth", tel.normalized_depth)?;
+                tbl.set("radial_offset_x", tel.radial_offset_m[0])?;
+                tbl.set("radial_offset_z", tel.radial_offset_m[1])?;
+                tbl.set("radial_strain", tel.radial_strain)?;
+                tbl.set("axial_velocity_mps", tel.axial_velocity_mps)?;
+                tbl.set("entry_contact", tel.entry_contact)?;
+                Ok(mlua::Value::Table(tbl))
+            })?,
+        )?;
+
+        let st_spring = Arc::clone(&staged_triggers);
+        host.set(
+            "set_spring_bone_scale",
+            lua.create_function(move |_, (scene_handle, scale): (i64, f32)| {
+                if scene_handle == 0 || !scale.is_finite() {
                     return Ok(false);
                 }
-                validate_key_len(&node_id, "node_id")?;
-                let mut guard = st_jump
-                    .lock()
-                    .map_err(|_| mlua::Error::RuntimeError("staged_triggers lock poisoned".into()))?;
+                let clamped = scale.max(0.0);
+                let mut guard = st_spring.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
                 if guard.len() >= MAX_STAGED_ACTIONS {
-                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
                 }
-                guard.push(DeferredPluginAction::JumpToSceneNode {
-                    scene_id: scene_handle as u64,
-                    node_id,
+                guard.push(DeferredPluginAction::SetSpringBoneScale {
+                    scene: scene_handle as u64,
+                    scale: clamped,
                 });
                 Ok(true)
+            })?,
+        )?;
+
+        let st_garment = Arc::clone(&staged_triggers);
+        host.set(
+            "set_garment_state",
+            lua.create_function(
+                move |_, (actor_handle, slot_val, state_val): (i64, mlua::Value, mlua::Value)| {
+                    if actor_handle == 0 {
+                        return Ok(false);
+                    }
+                    let Some(slot) = parse_garment_slot(&slot_val)? else {
+                        return Ok(false);
+                    };
+                    let Some(state) = parse_garment_state(&state_val)? else {
+                        return Ok(false);
+                    };
+                    let (raw, gen) = unpack_opaque_handle(actor_handle as u64);
+                    let mut guard = st_garment.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::SetGarmentState {
+                        actor: EntityHandle::new(raw, gen),
+                        slot,
+                        state,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let qs_garment = Arc::clone(&query_state);
+        host.set(
+            "get_garment_state",
+            lua.create_function(move |lua, (actor_handle, slot_val): (i64, mlua::Value)| {
+                if actor_handle == 0 {
+                    return Ok(mlua::Value::Nil);
+                }
+                let Some(slot) = parse_garment_slot(&slot_val)? else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let (raw, gen) = unpack_opaque_handle(actor_handle as u64);
+                let actor = EntityHandle::new(raw, gen);
+                let qs = qs_garment
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let Some(&st) = qs.garment_states.get(&(actor, slot)) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let Some(name) = garment_state_name(st) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                Ok(mlua::Value::String(lua.create_string(name)?))
             })?,
         )?;
 
@@ -1418,8 +1647,8 @@ impl LuaPluginSandbox {
                         return Ok(false);
                     }
                     let scope: u8 = match scope_val {
-                        mlua::Value::Integer(i) if (0..=4).contains(&i) => i as u8,
-                        mlua::Value::Number(n) if (0.0..=4.0).contains(&n) => n as u8,
+                        mlua::Value::Integer(i) if (0..=5).contains(&i) => i as u8,
+                        mlua::Value::Number(n) if (0.0..=5.0).contains(&n) => n as u8,
                         mlua::Value::String(s) => {
                             let s = s.to_str().map_err(|e| {
                                 mlua::Error::RuntimeError(format!("invalid scope string: {e}"))
@@ -1430,6 +1659,7 @@ impl LuaPluginSandbox {
                                 "upper_body_gesture" | "upper_body" => 2,
                                 "full_body_scene" | "full_body" => 3,
                                 "vehicle_seat" | "vehicle" => 4,
+                                "appearance" => 5,
                                 _ => return Ok(false),
                             }
                         }
@@ -1747,6 +1977,8 @@ impl LuaPluginSandbox {
             HookKind::OnHotkey => "on_hotkey",
             HookKind::OnTickSim => "on_tick_sim",
             HookKind::OnFrame => "on_frame",
+            HookKind::OnGarmentStateChanged => "on_garment_state_changed",
+            HookKind::OnApproachFailed => "on_approach_failed",
         }
     }
 
@@ -2009,5 +2241,185 @@ impl LuaPluginSandbox {
             Ok(val) => Ok(val),
             Err(e) => Err(LuaSandboxError::Lua(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{HookEvent, HookKind};
+    use crate::hooks::CorridorTelemetrySnapshot;
+
+    #[test]
+    fn phase4_wave4c_lua_host_apis_work_and_validate() {
+        let sb = LuaPluginSandbox::new(
+            "wave4c_test",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        )
+        .expect("create sandbox");
+
+        sb.load_script(
+            r#"
+            function on_tick_1hz(ev)
+                local t = host.get_contact_telemetry(42, "mouth")
+                assert(t ~= nil, "expected telemetry")
+                assert(math.abs(t.depth_m - 0.12) < 1e-5)
+                assert(math.abs(t.normalized_depth - 0.6) < 1e-5)
+                assert(math.abs(t.radial_offset_x - 0.01) < 1e-5)
+                assert(math.abs(t.radial_offset_z - (-0.02)) < 1e-5)
+                assert(math.abs(t.radial_strain - 0.25) < 1e-5)
+                assert(math.abs(t.axial_velocity_mps - 0.45) < 1e-5)
+                assert(t.entry_contact == true)
+                assert(host.get_contact_telemetry(42, "missing") == nil)
+
+                assert(host.set_scene_phase_warp(42, "snap_apex") == true)
+                assert(host.set_scene_phase_warp(42, 3) == true)
+                assert(host.set_scene_phase_warp(42, "bogus") == false)
+                assert(host.set_scene_phase_warp(42, 9) == false)
+
+                assert(host.set_spring_bone_scale(42, 0.75) == true)
+                assert(host.set_spring_bone_scale(42, -2.0) == true)
+                assert(host.set_spring_bone_scale(42, 0/0) == false)
+
+                assert(host.jump_to_node(42, "n1") == true)
+                assert(host.jump_to_node(42, "n2", { match_mode = "best_pose" }) == true)
+                assert(host.jump_to_node(42, "n3", { match_mode = "match_phase" }) == true)
+                assert(host.jump_to_node(42, "n4", { match_mode = "none" }) == true)
+                assert(host.jump_to_node(42, "n5", { match_mode = "invalid" }) == false)
+                return "handled"
+            end
+            "#,
+        )
+        .expect("load script");
+
+        let mut query = HookQueryState::default();
+        query.corridor_telemetry.insert(
+            (42, "mouth".to_string()),
+            CorridorTelemetrySnapshot {
+                depth_m: 0.12,
+                normalized_depth: 0.6,
+                radial_offset_m: [0.01, -0.02],
+                radial_strain: 0.25,
+                axial_velocity_mps: 0.45,
+                entry_contact: true,
+            },
+        );
+        let mut ctx = HookDispatchContext::with_query_state(vec![42], query);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 1, 42, 0, 0);
+        sb.invoke_hook(&ev, &mut ctx).expect("invoke hook");
+
+        let actions = ctx.drain_actions();
+        assert_eq!(
+            actions,
+            vec![
+                DeferredPluginAction::SetScenePhaseWarp {
+                    scene: 42,
+                    profile: 1,
+                },
+                DeferredPluginAction::SetScenePhaseWarp {
+                    scene: 42,
+                    profile: 3,
+                },
+                DeferredPluginAction::SetSpringBoneScale {
+                    scene: 42,
+                    scale: 0.75,
+                },
+                DeferredPluginAction::SetSpringBoneScale {
+                    scene: 42,
+                    scale: 0.0,
+                },
+                DeferredPluginAction::JumpToSceneNode {
+                    scene_id: 42,
+                    node_id: "n1".into(),
+                    match_mode: 0,
+                },
+                DeferredPluginAction::JumpToSceneNode {
+                    scene_id: 42,
+                    node_id: "n2".into(),
+                    match_mode: 1,
+                },
+                DeferredPluginAction::JumpToSceneNode {
+                    scene_id: 42,
+                    node_id: "n3".into(),
+                    match_mode: 2,
+                },
+                DeferredPluginAction::JumpToSceneNode {
+                    scene_id: 42,
+                    node_id: "n4".into(),
+                    match_mode: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn phase5_wave5b_garment_and_appearance_lease_lua_apis_work() {
+        let sb = LuaPluginSandbox::new("wave5b.lua", 2 * 1024 * 1024, 50_000).unwrap();
+        let actor_handle = crate::abi::pack_opaque_handle(11, 2);
+        sb.load_script(
+            r#"
+            function on_garment_state_changed(ev)
+                local cur = host.get_garment_state(ev.actor_handle, "outerwear")
+                assert(cur == "open")
+                assert(host.get_garment_state(ev.actor_handle, "footwear") == nil)
+                assert(host.get_garment_state(ev.actor_handle, "bogus") == nil)
+                assert(host.set_garment_state(ev.actor_handle, "outerwear", "removed") == true)
+                assert(host.set_garment_state(ev.actor_handle, 4, 2) == true)
+                assert(host.set_garment_state(ev.actor_handle, "bogus", "worn") == false)
+                assert(host.set_garment_state(ev.actor_handle, "top", "bogus") == false)
+                assert(host.acquire_lease(ev.actor_handle, "appearance", 5, 10.0) == true)
+                assert(host.acquire_lease(ev.actor_handle, 5, 1) == true)
+                return "handled"
+            end
+        "#,
+        )
+        .unwrap();
+
+        let mut qs = HookQueryState::default();
+        qs.garment_states
+            .insert((EntityHandle::new(11, 2), 3), 1); // Outerwear -> Open
+        let mut ctx = HookDispatchContext::with_query_state(vec![], qs);
+        let ev = HookEvent::new(
+            HookKind::OnGarmentStateChanged,
+            10,
+            0,
+            actor_handle,
+            (3u64 << 8) | 1u64,
+        );
+        let res = sb.invoke_hook(&ev, &mut ctx).unwrap();
+        assert_eq!(res, HookResult::Handled);
+        let actions = ctx.drain_actions();
+        assert_eq!(
+            actions,
+            vec![
+                DeferredPluginAction::SetGarmentState {
+                    actor: EntityHandle::new(11, 2),
+                    slot: 3,
+                    state: 3,
+                },
+                DeferredPluginAction::SetGarmentState {
+                    actor: EntityHandle::new(11, 2),
+                    slot: 4,
+                    state: 2,
+                },
+                DeferredPluginAction::AcquireLease {
+                    actor_handle,
+                    owner_hash: sb.plugin_id_hash(),
+                    scope: 5,
+                    priority: 5,
+                    ttl_sec: Some(10.0),
+                    emergency_mask: 0b111,
+                },
+                DeferredPluginAction::AcquireLease {
+                    actor_handle,
+                    owner_hash: sb.plugin_id_hash(),
+                    scope: 5,
+                    priority: 1,
+                    ttl_sec: None,
+                    emergency_mask: 0b111,
+                },
+            ]
+        );
     }
 }

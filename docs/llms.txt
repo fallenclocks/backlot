@@ -1,7 +1,7 @@
 # Backlot — AI Agent & Developer Index (`llms.txt`)
 
 > Open-source (`MIT OR Apache-2.0`), single-player living-world behavioral & animation framework for Grand Theft Auto VI (RAGE 9, Windows `x86_64`).
-> **Current Status:** `0.1.0-preview` · **C-ABI:** `v0.7` (`ABI_MAJOR=0`, `ABI_MINOR=7`, backward-compatible with `v0.1`–`v0.6`) · **Manifest Schema:** `v1`
+> **Current Status:** `0.1.0-preview` · **C-ABI:** `v0.8` (`ABI_MAJOR=0`, `ABI_MINOR=8`, backward-compatible with `v0.1`–`v0.7`) · **Manifest Schema:** `v1`
 
 ---
 
@@ -11,10 +11,11 @@
   - `docs/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
   - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
   - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
-  - `docs/plugin-sdk-guide.md` — C-ABI `v0.7`, 17 `HookKind`s (tiered `OnTick1Hz` / `OnTickSim` / `OnFrame`), 46 Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust / C# wrappers.
-  - `docs/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and 6 copy-pasteable genre recipes.
+  - `docs/plugin-sdk-guide.md` — C-ABI `v0.8`, 19 `HookKind`s (tiered `OnTick1Hz` / `OnTickSim` / `OnFrame`, `OnGarmentStateChanged`, `OnApproachFailed`), 50 Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust / C# wrappers.
+  - `docs/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and 10 copy-pasteable genre recipes.
+  - `docs/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs and `.bsdf` local SDF bake workflow.
   - `docs/sdk-primitives-roadmap.md` — Stage 10C SDK primitives, RAGE 9 Native Partner architecture, auto-boot self-test, and dual Human/AI docs strategy.
-  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all 46 Lua APIs, 17 hooks, and C-ABI `v0.7`.
+  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all 50 Lua APIs, 19 hooks, and C-ABI `v0.8`.
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
   - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
   - `docs/ROADMAP.md` — Stage tracker (Stages 1–10B-2B complete; Stage 11 awaiting GTA VI PC release).
@@ -55,9 +56,9 @@
 
 ---
 
-## 3. HookKind Callbacks (C-ABI v0.7 / Lua 5.4)
+## 3. HookKind Callbacks (C-ABI v0.8 / Lua 5.4)
 
-`0` `OnSceneStart` (`on_scene_start`), `1` `OnSceneEnd` (`on_scene_end`), `2` `OnInputOverride` (`on_input_override`), `3` `OnTick1Hz` (`on_tick_1hz`, 1 Hz / 50k Lua instr), `4` `OnL2Prompt` (`on_l2_prompt`), `5` `OnPromptSelected` (`on_prompt_selected`), `6` `OnRadialSelected` (`on_radial_selected`), `7` `OnMenuAction` (`on_menu_action`), `8` `OnCustomEvent` (`on_custom_event`), `9` `OnWitnessAlert` (`on_witness_alert`), `10` `OnPreDeath` (`on_pre_death`), `11` `OnConsequenceResolve` (`on_consequence_resolve`), `12` `OnHandoff` (`on_handoff`), `13` `OnGameTimer` (`on_game_timer`), `14` `OnHotkey` (`on_hotkey`), `15` `OnTickSim` (`on_tick_sim`, 20 Hz fixed-step / 10k Lua instr), `16` `OnFrame` (`on_frame`, 60+ Hz / 3k Lua instr, opt-in `capabilities = ["on_frame"]` for Lua; native always allowed).
+`0` `OnSceneStart` (`on_scene_start`), `1` `OnSceneEnd` (`on_scene_end`), `2` `OnInputOverride` (`on_input_override`), `3` `OnTick1Hz` (`on_tick_1hz`, 1 Hz / 50k Lua instr), `4` `OnL2Prompt` (`on_l2_prompt`), `5` `OnPromptSelected` (`on_prompt_selected`), `6` `OnRadialSelected` (`on_radial_selected`), `7` `OnMenuAction` (`on_menu_action`), `8` `OnCustomEvent` (`on_custom_event`), `9` `OnWitnessAlert` (`on_witness_alert`), `10` `OnPreDeath` (`on_pre_death`), `11` `OnConsequenceResolve` (`on_consequence_resolve`), `12` `OnHandoff` (`on_handoff`), `13` `OnGameTimer` (`on_game_timer`), `14` `OnHotkey` (`on_hotkey`), `15` `OnTickSim` (`on_tick_sim`, 20 Hz fixed-step / 10k Lua instr), `16` `OnFrame` (`on_frame`, 60+ Hz / 3k Lua instr, opt-in `capabilities = ["on_frame"]` for Lua; native always allowed), `17` `OnGarmentStateChanged` (`on_garment_state_changed`), `18` `OnApproachFailed` (`on_approach_failed`).
 
 `HookEventView` fields in Lua: `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Return `"handled"` to stop propagation or `"pass_through"` (default) to continue.
 

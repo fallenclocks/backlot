@@ -13,10 +13,12 @@ use std::{
 
 use backlot_bridge::{
     bone_id_to_name, decode_ipc_line, default_biped_local_bones, encode_ipc_line,
-    hash_canonical_str, ActorStateFlags, AnchorSnapshot, BodyBuild, BonePoseOverride, DumpKind,
-    EntityHandle, GameBridge, LimbSlot, LiveSessionStatus, LiveWorldSummary, MockBridge,
-    SceneCommand, SkeletonMetrics, StampedCommand, StudioIpcRequest, StudioIpcResponse,
-    TransformPod, WearableFlags, WitnessEvent, WorldSnapshot, DEFAULT_STUDIO_IPC_PORT,
+    hash_canonical_str,
+    ipc::{LiveBootSelfTestSummary, LiveTelemetryPayload},
+    ActorStateFlags, AnchorSnapshot, BodyBuild, BonePoseOverride, DumpKind, EntityHandle,
+    GameBridge, LimbSlot, LiveSessionStatus, LiveWorldSummary, MockBridge, SceneCommand,
+    SkeletonMetrics, StampedCommand, StudioIpcRequest, StudioIpcResponse, TransformPod,
+    WearableFlags, WitnessEvent, WorldSnapshot, DEFAULT_STUDIO_IPC_PORT,
 };
 use backlot_cast::{ActorSim, CustomMeterState, SimProposal};
 use backlot_stage::{
@@ -34,9 +36,9 @@ use backlot_stage::{
     solve_pair_alignment_probe, ActorBodyVolume, ActorRigPose, AlignmentNudge, AlignmentNudgeStore,
     AlignmentProbeReport, AuditBudgets, AuditConfig, AuditMatrixMode, AuditReport,
     AuditSceneProfile, Bclip, BclipFlags, BclipLibrary, BclipMarker, ConditionalLayerRunner,
-    ExpectedContact, LintIssue, LintSeverity, ManifestManager, ManifestSnapshot, NudgeKey,
-    PenetrationSample, PoseOverrideLayer, QuarantinedPack, RootMotionSample, SampledClipPose,
-    ScenePhase, SceneRunner,
+    CorridorContactTelemetry, ExpectedContact, LintIssue, LintSeverity, ManifestManager,
+    ManifestSnapshot, NudgeKey, PenetrationSample, PhaseWarpProfile, PoseOverrideLayer,
+    QuarantinedPack, RootMotionSample, SampledClipPose, ScenePhase, SceneRunner,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +100,10 @@ pub struct SimRequest {
     pub weather: Option<String>,
     pub wanted_level: Option<u8>,
     pub anchor_kind: Option<String>,
+    #[serde(default)]
+    pub phase_warp: Option<String>,
+    #[serde(default)]
+    pub spring_bone_scale: Option<f32>,
 }
 
 impl Default for SimRequest {
@@ -131,6 +137,8 @@ impl Default for SimRequest {
             weather: None,
             wanted_level: None,
             anchor_kind: None,
+            phase_warp: None,
+            spring_bone_scale: None,
         }
     }
 }
@@ -224,6 +232,8 @@ pub struct SimFrameView {
     pub active_override: Option<String>,
     pub anchor_kind: Option<String>,
     pub effective_separation_m: f32,
+    #[serde(default)]
+    pub corridor_telemetry: BTreeMap<String, CorridorContactTelemetry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -435,6 +445,54 @@ pub struct LiveDumpResponse {
     pub port: u16,
     pub dump: DumpKind,
     pub output_path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveTelemetryApiResponse {
+    pub connected: bool,
+    pub port: u16,
+    pub telemetry: Option<LiveTelemetryPayload>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveSelfTestApiResponse {
+    pub connected: bool,
+    pub port: u16,
+    pub selftest: Option<LiveBootSelfTestSummary>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LiveJumpRequest {
+    pub scene_id: u64,
+    pub node_id: String,
+    #[serde(default)]
+    pub match_mode: u8,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LiveReloadRequest {
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LiveGarmentRequest {
+    pub actor_raw: u64,
+    pub slot: u8,
+    pub state: u8,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveActionResponse {
+    pub ok: bool,
+    pub port: u16,
+    pub message: String,
 }
 
 #[derive(Debug)]
@@ -1471,7 +1529,7 @@ fn build_studio_expected_contacts(
                         "contact_anchor_pelvis_thigh",
                     );
                 }
-                ContactAnchorKind::BoneToBone => {
+                ContactAnchorKind::BoneToBone | ContactAnchorKind::CorridorAlign => {
                     let src_parts = target_bone_or_socket_to_proxy_parts(
                         anchor.source_bone.as_deref(),
                         pack_id,
@@ -1975,6 +2033,16 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                 anchor_id,
                 &mut tick_cmds,
             );
+            if let Some(sid) = active_scene_id {
+                if let Some(name) = req.phase_warp.as_deref().filter(|s| !s.is_empty()) {
+                    let profile = PhaseWarpProfile::from_name(name)
+                        .ok_or_else(|| format!("unknown phase_warp profile '{name}'"))?;
+                    runner.set_scene_phase_warp(sid, profile)?;
+                }
+                if let Some(scale) = req.spring_bone_scale {
+                    runner.set_spring_bone_scale(sid, scale)?;
+                }
+            }
         }
 
         if req.hot_reload && tick == 45 {
@@ -2658,6 +2726,10 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
             })
             .collect();
 
+        let corridor_telemetry: BTreeMap<String, CorridorContactTelemetry> = active_scene_id
+            .map(|sid| runner.all_corridor_telemetry(sid).into_iter().collect())
+            .unwrap_or_default();
+
         frames.push(SimFrameView {
             tick,
             sim_time_sec: snap.sim_time_sec,
@@ -2681,6 +2753,7 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
             active_override,
             anchor_kind: resolved_anchor_kind.clone(),
             effective_separation_m,
+            corridor_telemetry,
         });
     }
 
@@ -3103,6 +3176,129 @@ pub fn handle_live_dump_api(
     }
 }
 
+pub fn handle_live_telemetry_api(port: u16) -> LiveTelemetryApiResponse {
+    match send_studio_ipc(port, &StudioIpcRequest::GetLiveTelemetry) {
+        Ok(StudioIpcResponse::LiveTelemetry(telemetry)) => LiveTelemetryApiResponse {
+            connected: true,
+            port,
+            telemetry: Some(telemetry),
+            error: None,
+        },
+        Ok(StudioIpcResponse::Error { message }) => LiveTelemetryApiResponse {
+            connected: true,
+            port,
+            telemetry: None,
+            error: Some(message),
+        },
+        Ok(other) => LiveTelemetryApiResponse {
+            connected: true,
+            port,
+            telemetry: None,
+            error: Some(format!("unexpected IPC response: {other:?}")),
+        },
+        Err(e) => LiveTelemetryApiResponse {
+            connected: false,
+            port,
+            telemetry: None,
+            error: Some(e),
+        },
+    }
+}
+
+pub fn handle_live_selftest_api(port: u16) -> LiveSelfTestApiResponse {
+    match send_studio_ipc(port, &StudioIpcRequest::GetBootSelfTest) {
+        Ok(StudioIpcResponse::BootSelfTest(selftest)) => LiveSelfTestApiResponse {
+            connected: true,
+            port,
+            selftest: Some(selftest),
+            error: None,
+        },
+        Ok(StudioIpcResponse::Error { message }) => LiveSelfTestApiResponse {
+            connected: true,
+            port,
+            selftest: None,
+            error: Some(message),
+        },
+        Ok(other) => LiveSelfTestApiResponse {
+            connected: true,
+            port,
+            selftest: None,
+            error: Some(format!("unexpected IPC response: {other:?}")),
+        },
+        Err(e) => LiveSelfTestApiResponse {
+            connected: false,
+            port,
+            selftest: None,
+            error: Some(e),
+        },
+    }
+}
+
+pub fn handle_live_jump_api(
+    default_ipc_port: u16,
+    req: LiveJumpRequest,
+) -> Result<LiveActionResponse, String> {
+    let port = req.port.unwrap_or(default_ipc_port);
+    match send_studio_ipc(
+        port,
+        &StudioIpcRequest::JumpToNode {
+            scene_id: req.scene_id,
+            node_id: req.node_id,
+            match_mode: req.match_mode,
+        },
+    ) {
+        Ok(StudioIpcResponse::ActionAck { ok, message }) => Ok(LiveActionResponse {
+            ok,
+            port,
+            message,
+        }),
+        Ok(StudioIpcResponse::Error { message }) => Err(message),
+        Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn handle_live_reload_api(
+    default_ipc_port: u16,
+    req: LiveReloadRequest,
+) -> Result<LiveActionResponse, String> {
+    let port = req.port.unwrap_or(default_ipc_port);
+    match send_studio_ipc(port, &StudioIpcRequest::HotReloadPacks) {
+        Ok(StudioIpcResponse::ActionAck { ok, message }) => Ok(LiveActionResponse {
+            ok,
+            port,
+            message,
+        }),
+        Ok(StudioIpcResponse::Error { message }) => Err(message),
+        Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn handle_live_garment_api(
+    default_ipc_port: u16,
+    req: LiveGarmentRequest,
+) -> Result<LiveActionResponse, String> {
+    let port = req.port.unwrap_or(default_ipc_port);
+    match send_studio_ipc(
+        port,
+        &StudioIpcRequest::SetGarmentState {
+            actor_raw: req.actor_raw,
+            slot: req.slot,
+            state: req.state,
+        },
+    ) {
+        Ok(StudioIpcResponse::ActionAck { ok, message }) => Ok(LiveActionResponse {
+            ok,
+            port,
+            message,
+        }),
+        Ok(StudioIpcResponse::Error { message }) => Err(message),
+        Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
+        Err(e) => Err(e),
+    }
+}
+
 fn parse_query_param(raw_target: &str, key: &str) -> Option<String> {
     let query = raw_target.split_once('?')?.1;
     for pair in query.split('&') {
@@ -3218,6 +3414,46 @@ fn dispatch_http_request(
         }
         ("POST", "/api/live-dump") => match serde_json::from_slice::<LiveDumpRequest>(body) {
             Ok(req) => match handle_live_dump_api(default_ipc_port, req) {
+                Ok(resp) => json_ok_tuple(&resp),
+                Err(err) => json_err_tuple("502 Bad Gateway", err),
+            },
+            Err(e) => json_err_tuple("400 Bad Request", e.to_string()),
+        },
+        ("GET", "/api/live-telemetry") => {
+            let port = parse_query_param(raw_target, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_ipc_port);
+            json_ok_tuple(&handle_live_telemetry_api(port))
+        }
+        ("GET", "/api/live-selftest") => {
+            let port = parse_query_param(raw_target, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_ipc_port);
+            json_ok_tuple(&handle_live_selftest_api(port))
+        }
+        ("POST", "/api/live-jump") => match serde_json::from_slice::<LiveJumpRequest>(body) {
+            Ok(req) => match handle_live_jump_api(default_ipc_port, req) {
+                Ok(resp) => json_ok_tuple(&resp),
+                Err(err) => json_err_tuple("502 Bad Gateway", err),
+            },
+            Err(e) => json_err_tuple("400 Bad Request", e.to_string()),
+        },
+        ("POST", "/api/live-reload") => {
+            let req = if body.iter().all(u8::is_ascii_whitespace) {
+                LiveReloadRequest::default()
+            } else {
+                match serde_json::from_slice::<LiveReloadRequest>(body) {
+                    Ok(r) => r,
+                    Err(e) => return json_err_tuple("400 Bad Request", e.to_string()),
+                }
+            };
+            match handle_live_reload_api(default_ipc_port, req) {
+                Ok(resp) => json_ok_tuple(&resp),
+                Err(err) => json_err_tuple("502 Bad Gateway", err),
+            }
+        }
+        ("POST", "/api/live-garment") => match serde_json::from_slice::<LiveGarmentRequest>(body) {
+            Ok(req) => match handle_live_garment_api(default_ipc_port, req) {
                 Ok(resp) => json_ok_tuple(&resp),
                 Err(err) => json_err_tuple("502 Bad Gateway", err),
             },
@@ -4171,6 +4407,10 @@ mod tests {
             "/api/live-status",
             "/api/live-snapshot",
             "/api/live-dump",
+            "/api/live-telemetry",
+            "/api/live-jump",
+            "/api/live-reload",
+            "/api/live-selftest",
         ] {
             assert!(STUDIO_HTML.contains(route), "studio_ui.html missing route {route}");
         }
@@ -4629,5 +4869,231 @@ contact_rules = [
             }),
             "BoneToBone + AllowOverlap must produce allow_overlap ExpectedContact(head <-> pelvis): {expected:?}"
         );
+    }
+
+    #[test]
+    fn post_api_sim_accepts_phase_warp_and_spring_bone_scale() {
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_studio_phase_warp_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("manifest.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+schema_version = 1
+[pack]
+id = "test.studio-phase-warp"
+name = "Studio Phase Warp"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "warp_scene"
+display_name = "Warp Scene"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@s"
+  anim_clip = "c"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let (status, content_type, body) = dispatch_http_request(
+            "POST",
+            "/api/sim",
+            br#"{"scene_id":"warp_scene","phase_warp":"snap_apex","spring_bone_scale":1.25}"#,
+            &manifest_path,
+            DEFAULT_STUDIO_IPC_PORT,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(content_type, "application/json");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed["frames"].as_array().is_some_and(|f| !f.is_empty()));
+        assert!(parsed["frames"][0]["corridor_telemetry"].is_object());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_devtools_ipc_proxy_routes_roundtrip() {
+        use backlot_bridge::ipc::{
+            LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry,
+        };
+
+        let pack = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../templates/sample-anim-pack/manifest.toml");
+
+        // Verify offline / invalid-request behavior of all 4 routes (works even in restricted sandboxes).
+        let (st_bad_jump, _, _) =
+            dispatch_http_request("POST", "/api/live-jump", b"{bad", &pack, 1);
+        assert_eq!(st_bad_jump, "400 Bad Request");
+        let (st_bad_reload, _, _) =
+            dispatch_http_request("POST", "/api/live-reload", b"{bad", &pack, 1);
+        assert_eq!(st_bad_reload, "400 Bad Request");
+
+        let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("unexpected bind error: {e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        // Probe whether loopback connect is permitted in the current sandbox before spawning server.
+        match TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_millis(100),
+        ) {
+            Ok(probe) => {
+                drop(probe);
+                let (s, _) = listener.accept().unwrap();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("unexpected probe connect error: {e}"),
+        }
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: StudioIpcRequest = decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::GetLiveTelemetry => {
+                        StudioIpcResponse::LiveTelemetry(LiveTelemetryPayload {
+                            tick: 77,
+                            sim_time_sec: 1.25,
+                            corridors: vec![LiveCorridorTelemetryEntry {
+                                scene_id: 42,
+                                corridor_id: "mouth".into(),
+                                depth_m: 0.12,
+                                normalized_depth: 0.6,
+                                radial_offset_m: [0.0, 0.01],
+                                radial_strain: 0.2,
+                                axial_velocity_mps: 0.3,
+                                entry_contact: true,
+                            }],
+                            leases: vec![LiveLeaseEntry {
+                                scene_id: 42,
+                                actor_raw: 11,
+                                actor_gen: 2,
+                                role: "initiator".into(),
+                                lease_state: "active".into(),
+                                current_node: "hold".into(),
+                            }],
+                            layer_traces: vec![LiveLayerTraceEntry {
+                                actor_raw: 11,
+                                actor_gen: 2,
+                                pack_id: "demo.pack".into(),
+                                layer_id: "layer_a".into(),
+                                slot: "top".into(),
+                                priority: 5,
+                                matched: true,
+                                selected: true,
+                                reason: "matched".into(),
+                            }],
+                        })
+                    }
+                    StudioIpcRequest::GetBootSelfTest => {
+                        StudioIpcResponse::BootSelfTest(LiveBootSelfTestSummary {
+                            passed: true,
+                            total_checks: 3,
+                            failed_checks: 0,
+                            details: vec!["corridor:ok".into()],
+                        })
+                    }
+                    StudioIpcRequest::JumpToNode {
+                        scene_id,
+                        node_id,
+                        match_mode,
+                    } => StudioIpcResponse::ActionAck {
+                        ok: true,
+                        message: format!("jumped {scene_id} -> {node_id} (mode={match_mode})"),
+                    },
+                    StudioIpcRequest::HotReloadPacks => StudioIpcResponse::ActionAck {
+                        ok: true,
+                        message: "reloaded 1 pack".into(),
+                    },
+                    StudioIpcRequest::SetGarmentState {
+                        actor_raw,
+                        slot,
+                        state,
+                    } => StudioIpcResponse::ActionAck {
+                        ok: true,
+                        message: format!("garment {actor_raw}:{slot}->{state}"),
+                    },
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected: {other:?}"),
+                    },
+                };
+                let bytes = encode_ipc_line(&resp).unwrap();
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+
+        let (st_tel, _, body_tel) =
+            dispatch_http_request("GET", "/api/live-telemetry", b"", &pack, port);
+        assert_eq!(st_tel, "200 OK");
+        let tel_json: serde_json::Value = serde_json::from_slice(&body_tel).unwrap();
+        assert_eq!(tel_json["connected"], true);
+        assert_eq!(tel_json["telemetry"]["tick"], 77);
+        assert_eq!(tel_json["telemetry"]["corridors"][0]["corridor_id"], "mouth");
+        assert_eq!(tel_json["telemetry"]["leases"][0]["lease_state"], "active");
+        assert_eq!(tel_json["telemetry"]["layer_traces"][0]["layer_id"], "layer_a");
+
+        let (st_self, _, body_self) =
+            dispatch_http_request("GET", "/api/live-selftest", b"", &pack, port);
+        assert_eq!(st_self, "200 OK");
+        let self_json: serde_json::Value = serde_json::from_slice(&body_self).unwrap();
+        assert_eq!(self_json["connected"], true);
+        assert_eq!(self_json["selftest"]["passed"], true);
+        assert_eq!(self_json["selftest"]["total_checks"], 3);
+
+        let (st_jump, _, body_jump) = dispatch_http_request(
+            "POST",
+            "/api/live-jump",
+            br#"{"scene_id":42,"node_id":"climax","match_mode":1}"#,
+            &pack,
+            port,
+        );
+        assert_eq!(st_jump, "200 OK");
+        let jump_json: serde_json::Value = serde_json::from_slice(&body_jump).unwrap();
+        assert_eq!(jump_json["ok"], true);
+        assert!(jump_json["message"].as_str().unwrap().contains("climax"));
+
+        let (st_rel, _, body_rel) =
+            dispatch_http_request("POST", "/api/live-reload", b"", &pack, port);
+        assert_eq!(st_rel, "200 OK");
+        let rel_json: serde_json::Value = serde_json::from_slice(&body_rel).unwrap();
+        assert_eq!(rel_json["ok"], true);
+        assert!(rel_json["message"].as_str().unwrap().contains("reloaded"));
+
+        let (st_garm, _, body_garm) = dispatch_http_request(
+            "POST",
+            "/api/live-garment",
+            br#"{"actor_raw":11,"slot":3,"state":1}"#,
+            &pack,
+            port,
+        );
+        assert_eq!(st_garm, "200 OK");
+        let garm_json: serde_json::Value = serde_json::from_slice(&body_garm).unwrap();
+        assert_eq!(garm_json["ok"], true);
+        assert!(garm_json["message"].as_str().unwrap().contains("11:3->1"));
+
+        handle.join().unwrap();
     }
 }

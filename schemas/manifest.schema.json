@@ -11,7 +11,10 @@
     { "required": ["overrides"] },
     { "required": ["distributions"] },
     { "required": ["anim_layers"] },
-    { "required": ["sockets"] }
+    { "required": ["sockets"] },
+    { "required": ["contact_drivers"] },
+    { "required": ["spring_bones"] },
+    { "required": ["garment_states"] }
   ],
   "properties": {
     "schema_version": {
@@ -51,6 +54,17 @@
         "tags": {
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9_:-]+$" },
+          "uniqueItems": true,
+          "default": []
+        },
+        "content_rating": {
+          "type": "string",
+          "enum": ["sfw", "mature"],
+          "default": "sfw"
+        },
+        "categories": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true,
           "default": []
         }
@@ -188,9 +202,33 @@
       "type": "array",
       "items": { "$ref": "#/$defs/AnimLayerSpec" },
       "default": []
+    },
+    "contact_drivers": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ContactDriverSpec" },
+      "default": []
+    },
+    "spring_bones": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/SpringBoneSpec" },
+      "default": []
+    },
+    "garment_states": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/GarmentRuleSpec" },
+      "default": {}
     }
   },
   "$defs": {
+    "Vec2": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
     "Vec3": {
       "type": "array",
       "prefixItems": [
@@ -224,6 +262,12 @@
           "minimum": 0.0,
           "maximum": 90.0,
           "default": 45.0
+        },
+        "yield_weight": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.5
         }
       }
     },
@@ -275,6 +319,55 @@
         }
       }
     },
+    "EffectorAlignMode": {
+      "type": "string",
+      "enum": ["position_only", "align_normal", "full6_do_f"],
+      "default": "position_only"
+    },
+    "EffectorSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_role", "source_bone", "target_kind"],
+      "properties": {
+        "source_role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "source_bone": { "type": "string", "minLength": 1 },
+        "target_kind": {
+          "type": "string",
+          "enum": ["role_bone", "anchor_surface", "world_ground"]
+        },
+        "target_role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "target_bone": { "type": "string", "minLength": 1 },
+        "offset_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
+        "rotation_deg": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
+        "align_mode": { "$ref": "#/$defs/EffectorAlignMode" },
+        "position_weight_curve": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "number", "minimum": 0.0 },
+              { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "orientation_weight_curve": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "number", "minimum": 0.0 },
+              { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
     "ActionWindowSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -295,15 +388,22 @@
         "time_sec": { "type": "number", "minimum": 0.0 },
         "kind": {
           "type": "string",
-          "enum": ["audio_cue", "prop_attach", "variation_swap", "euphoria_pulse"]
+          "enum": ["audio_cue", "prop_attach", "variation_swap", "euphoria_pulse", "garment_state"]
         },
         "role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
-        "params": { "type": "object", "default": {} }
+        "params": { "type": "object", "default": {} },
+        "garment_slot": { "$ref": "#/$defs/GarmentSlot" },
+        "garment_state": { "$ref": "#/$defs/GarmentState" }
       }
     },
     "PostureState": {
       "type": "string",
       "enum": ["standing", "kneeling", "seated", "prone", "wall", "elevated"]
+    },
+    "EntryMatchMode": {
+      "type": "string",
+      "enum": ["none", "best_pose", "match_phase"],
+      "default": "none"
     },
     "SocketProxyPart": {
       "type": "string",
@@ -326,6 +426,11 @@
         "r_foot"
       ]
     },
+    "SocketKind": {
+      "type": "string",
+      "enum": ["point", "corridor", "chain", "surface_patch"],
+      "default": "point"
+    },
     "SocketSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -334,12 +439,32 @@
         "parent_bone": { "type": "string", "minLength": 1 },
         "offset_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
         "rotation_deg": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
-        "proxy_part": { "$ref": "#/$defs/SocketProxyPart" }
+        "proxy_part": { "$ref": "#/$defs/SocketProxyPart" },
+        "kind": { "$ref": "#/$defs/SocketKind", "default": "point" },
+        "entry_radius_m": { "type": "number", "exclusiveMinimum": 0 },
+        "min_depth_m": { "type": "number" },
+        "max_depth_m": { "type": "number" },
+        "curve_bend_deg": { "$ref": "#/$defs/Vec2" },
+        "chain_bones": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "segment_radii_m": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0 },
+          "default": []
+        },
+        "max_bend_per_joint_deg": { "type": "number", "minimum": 0, "maximum": 90 },
+        "patch_radii_m": { "$ref": "#/$defs/Vec3" },
+        "compliance": { "type": "number", "minimum": 0, "maximum": 1 },
+        "max_squish_mm": { "type": "number", "minimum": 0 },
+        "sdf_path": { "type": "string", "minLength": 1 }
       }
     },
     "ContactAnchorKind": {
       "type": "string",
-      "enum": ["chest_to_chest", "pelvis_to_pelvis", "pelvis_to_thigh", "bone_to_bone"]
+      "enum": ["chest_to_chest", "pelvis_to_pelvis", "pelvis_to_thigh", "bone_to_bone", "corridor_align"]
     },
     "ContactAnchorSpec": {
       "type": "object",
@@ -351,7 +476,10 @@
         "kind": { "$ref": "#/$defs/ContactAnchorKind" },
         "source_bone": { "type": "string", "minLength": 1 },
         "target_bone": { "type": "string", "minLength": 1 },
-        "offset_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] }
+        "offset_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
+        "max_cone_deg": { "type": "number", "minimum": 0, "maximum": 180 },
+        "min_depth_m": { "type": "number" },
+        "max_depth_m": { "type": "number" }
       }
     },
     "ContactProxyPart": {
@@ -439,6 +567,11 @@
           "items": { "$ref": "#/$defs/IkPinSpec" },
           "default": []
         },
+        "effectors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/EffectorSpec" },
+          "default": []
+        },
         "windows": {
           "type": "array",
           "items": { "$ref": "#/$defs/ActionWindowSpec" },
@@ -448,6 +581,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/KeyframeSpec" },
           "default": []
+        },
+        "entry_match": { "$ref": "#/$defs/EntryMatchMode" },
+        "inertialize_half_life_sec": {
+          "type": "number",
+          "minimum": 0.0
         }
       }
     },
@@ -484,6 +622,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/ConditionSpec" },
           "default": []
+        },
+        "entry_match": { "$ref": "#/$defs/EntryMatchMode" },
+        "inertialize_half_life_sec": {
+          "type": "number",
+          "minimum": 0.0
         }
       }
     },
@@ -528,9 +671,31 @@
           "uniqueItems": true,
           "default": []
         },
+        "content_rating": {
+          "type": "string",
+          "enum": ["sfw", "mature"],
+          "default": "sfw"
+        },
+        "categories": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "default": []
+        },
         "visibility_tags": {
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9_:-]+$" },
+          "uniqueItems": true,
+          "default": []
+        },
+        "content_rating": {
+          "type": "string",
+          "enum": ["sfw", "mature"],
+          "default": "sfw"
+        },
+        "categories": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true,
           "default": []
         },
@@ -579,6 +744,12 @@
               "minimum": 0.25,
               "maximum": 3.0,
               "default": 0.65
+            },
+            "warp_duration_sec": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "default": 0.35
             }
           }
         },
@@ -744,6 +915,135 @@
         "blend_out_sec": { "type": "number", "minimum": 0.0, "default": 0.25 },
         "rate": { "type": "number", "exclusiveMinimum": 0.0, "default": 1.0 },
         "condition": { "$ref": "#/$defs/LayerConditionNode" }
+      }
+    },
+    "ContactDriverChannel": {
+      "type": "string",
+      "enum": [
+        "rot_x_deg",
+        "rot_y_deg",
+        "rot_z_deg",
+        "pos_x_mm",
+        "pos_y_mm",
+        "pos_z_mm",
+        "expression_weight"
+      ]
+    },
+    "ContactDriverTargetSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bone", "channel"],
+      "properties": {
+        "bone": { "type": "string", "minLength": 1 },
+        "channel": { "$ref": "#/$defs/ContactDriverChannel" },
+        "source": { "type": "string", "minLength": 1 },
+        "curve": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Vec2" },
+          "default": []
+        },
+        "scale_by": { "type": "string", "minLength": 1 },
+        "gain": { "type": "number", "default": 1.0 },
+        "clamp": { "$ref": "#/$defs/Vec2" },
+        "spring_freq_hz": { "type": "number", "exclusiveMinimum": 0.0 },
+        "damping": { "type": "number", "minimum": 0.0 }
+      }
+    },
+    "ContactDriverSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "targets"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "source_socket": { "type": "string", "minLength": 1 },
+        "source_part": { "type": "string", "minLength": 1 },
+        "inputs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ContactDriverTargetSpec" }
+        }
+      }
+    },
+    "SpringBoneSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "bone"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "bone": { "type": "string", "minLength": 1 },
+        "freq_hz": { "type": "number", "exclusiveMinimum": 0.0, "default": 4.0 },
+        "damping": { "type": "number", "exclusiveMinimum": 0.0, "default": 0.55 },
+        "response": { "type": "number", "default": 0.0 },
+        "max_offset_mm": { "type": "number", "minimum": 0.0, "default": 25.0 },
+        "max_rot_deg": { "type": "number", "minimum": 0.0, "default": 18.0 },
+        "gravity_bias": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] }
+      }
+    },
+    "GarmentSlot": {
+      "type": "string",
+      "enum": [
+        "hat",
+        "eyewear",
+        "mask",
+        "outerwear",
+        "top",
+        "under_top",
+        "bottom",
+        "under_bottom",
+        "footwear",
+        "gloves",
+        "accessory"
+      ]
+    },
+    "GarmentState": {
+      "type": "string",
+      "enum": ["worn", "open", "displaced", "removed"]
+    },
+    "GarmentVariantSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["drawable_id"],
+      "properties": {
+        "drawable_id": { "type": "integer" },
+        "texture_id": { "type": "integer", "default": 0 },
+        "thickness_mm": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "exposes_flags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "hat",
+              "glasses",
+              "mask",
+              "jacket",
+              "gloves",
+              "bag",
+              "exposed_torso",
+              "exposed_lower",
+              "uniform"
+            ]
+          },
+          "default": []
+        }
+      }
+    },
+    "GarmentRuleSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slot", "worn_drawable_id"],
+      "properties": {
+        "model_hash": { "type": "integer", "minimum": 0 },
+        "slot": { "$ref": "#/$defs/GarmentSlot" },
+        "worn_drawable_id": { "type": "integer" },
+        "worn_thickness_mm": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "open": { "$ref": "#/$defs/GarmentVariantSpec" },
+        "displaced": { "$ref": "#/$defs/GarmentVariantSpec" },
+        "removed": { "$ref": "#/$defs/GarmentVariantSpec" }
       }
     }
   }

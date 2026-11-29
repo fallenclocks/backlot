@@ -46,9 +46,30 @@ bl_info = {
 VALID_POSTURES = {"standing", "kneeling", "seated", "prone", "wall", "elevated"}
 VALID_LIMBS = {"left_hand", "right_hand", "left_foot", "right_foot"}
 VALID_WINDOWS = {"hit", "parry", "branch_input"}
-VALID_KEYFRAMES = {"audio_cue", "prop_attach", "variation_swap", "euphoria_pulse"}
+VALID_KEYFRAMES = {"audio_cue", "prop_attach", "variation_swap", "euphoria_pulse", "garment_state"}
+VALID_GARMENT_SLOTS = {
+    "hat",
+    "eyewear",
+    "mask",
+    "outerwear",
+    "top",
+    "under_top",
+    "bottom",
+    "under_bottom",
+    "footwear",
+    "gloves",
+    "accessory",
+}
+VALID_GARMENT_STATES = {"worn", "open", "displaced", "removed"}
 VALID_MOVE_SPEEDS = {"walk", "jog", "sprint"}
-VALID_CONTACT_ANCHORS = {"chest_to_chest", "pelvis_to_pelvis", "pelvis_to_thigh", "bone_to_bone"}
+VALID_CONTACT_ANCHORS = {
+    "chest_to_chest",
+    "pelvis_to_pelvis",
+    "pelvis_to_thigh",
+    "bone_to_bone",
+    "corridor_align",
+}
+VALID_SOCKET_KINDS = {"point", "corridor", "chain", "surface_patch"}
 VALID_PROXY_PARTS = {
     "pelvis",
     "belly",
@@ -122,6 +143,150 @@ RAGE9_BIPED_V1_BONE_IDS: Dict[str, int] = {
     "SKEL_R_Calf": 36864,
     "SKEL_R_Foot": 52301,
 }
+
+MIXAMO_TO_RAGE9_BONE_MAP: Dict[str, str] = {
+    "mixamorig:Root": "SKEL_ROOT",
+    "mixamorig:Hips": "SKEL_Pelvis",
+    "mixamorig:Spine": "SKEL_Spine0",
+    "mixamorig:Spine1": "SKEL_Spine1",
+    "mixamorig:Spine2": "SKEL_Spine2",
+    "mixamorig:Spine3": "SKEL_Spine3",
+    "mixamorig:Neck": "SKEL_Neck_1",
+    "mixamorig:Head": "SKEL_Head",
+    "mixamorig:LeftShoulder": "SKEL_L_Clavicle",
+    "mixamorig:LeftArm": "SKEL_L_UpperArm",
+    "mixamorig:LeftForeArm": "SKEL_L_Forearm",
+    "mixamorig:LeftHand": "SKEL_L_Hand",
+    "mixamorig:RightShoulder": "SKEL_R_Clavicle",
+    "mixamorig:RightArm": "SKEL_R_UpperArm",
+    "mixamorig:RightForeArm": "SKEL_R_Forearm",
+    "mixamorig:RightHand": "SKEL_R_Hand",
+    "mixamorig:LeftUpLeg": "SKEL_L_Thigh",
+    "mixamorig:LeftLeg": "SKEL_L_Calf",
+    "mixamorig:LeftFoot": "SKEL_L_Foot",
+    "mixamorig:RightUpLeg": "SKEL_R_Thigh",
+    "mixamorig:RightLeg": "SKEL_R_Calf",
+    "mixamorig:RightFoot": "SKEL_R_Foot",
+}
+
+BVH_STANDARD_TO_RAGE9_BONE_MAP: Dict[str, str] = {
+    "Root": "SKEL_ROOT",
+    "root": "SKEL_ROOT",
+    "Reference": "SKEL_ROOT",
+    "Hips": "SKEL_Pelvis",
+    "hips": "SKEL_Pelvis",
+    "Pelvis": "SKEL_Pelvis",
+    "pelvis": "SKEL_Pelvis",
+    "Spine": "SKEL_Spine0",
+    "spine": "SKEL_Spine0",
+    "LowerBack": "SKEL_Spine0",
+    "Waist": "SKEL_Spine0",
+    "Spine1": "SKEL_Spine1",
+    "spine1": "SKEL_Spine1",
+    "Spine_01": "SKEL_Spine1",
+    "Spine2": "SKEL_Spine2",
+    "spine2": "SKEL_Spine2",
+    "Chest": "SKEL_Spine2",
+    "chest": "SKEL_Spine2",
+    "Spine3": "SKEL_Spine3",
+    "spine3": "SKEL_Spine3",
+    "UpperChest": "SKEL_Spine3",
+    "upper_chest": "SKEL_Spine3",
+    "Neck": "SKEL_Neck_1",
+    "neck": "SKEL_Neck_1",
+    "Neck1": "SKEL_Neck_1",
+    "Head": "SKEL_Head",
+    "head": "SKEL_Head",
+    "LeftShoulder": "SKEL_L_Clavicle",
+    "LeftCollar": "SKEL_L_Clavicle",
+    "L_Clavicle": "SKEL_L_Clavicle",
+    "clavicle_l": "SKEL_L_Clavicle",
+    "shoulder.L": "SKEL_L_Clavicle",
+    "LeftArm": "SKEL_L_UpperArm",
+    "LeftUpperArm": "SKEL_L_UpperArm",
+    "L_UpperArm": "SKEL_L_UpperArm",
+    "upperarm_l": "SKEL_L_UpperArm",
+    "upper_arm.L": "SKEL_L_UpperArm",
+    "LeftForeArm": "SKEL_L_Forearm",
+    "LeftLowerArm": "SKEL_L_Forearm",
+    "L_Forearm": "SKEL_L_Forearm",
+    "lowerarm_l": "SKEL_L_Forearm",
+    "forearm.L": "SKEL_L_Forearm",
+    "LeftHand": "SKEL_L_Hand",
+    "L_Hand": "SKEL_L_Hand",
+    "hand_l": "SKEL_L_Hand",
+    "hand.L": "SKEL_L_Hand",
+    "RightShoulder": "SKEL_R_Clavicle",
+    "RightCollar": "SKEL_R_Clavicle",
+    "R_Clavicle": "SKEL_R_Clavicle",
+    "clavicle_r": "SKEL_R_Clavicle",
+    "shoulder.R": "SKEL_R_Clavicle",
+    "RightArm": "SKEL_R_UpperArm",
+    "RightUpperArm": "SKEL_R_UpperArm",
+    "R_UpperArm": "SKEL_R_UpperArm",
+    "upperarm_r": "SKEL_R_UpperArm",
+    "upper_arm.R": "SKEL_R_UpperArm",
+    "RightForeArm": "SKEL_R_Forearm",
+    "RightLowerArm": "SKEL_R_Forearm",
+    "R_Forearm": "SKEL_R_Forearm",
+    "lowerarm_r": "SKEL_R_Forearm",
+    "forearm.R": "SKEL_R_Forearm",
+    "RightHand": "SKEL_R_Hand",
+    "R_Hand": "SKEL_R_Hand",
+    "hand_r": "SKEL_R_Hand",
+    "hand.R": "SKEL_R_Hand",
+    "LeftUpLeg": "SKEL_L_Thigh",
+    "LeftThigh": "SKEL_L_Thigh",
+    "L_Thigh": "SKEL_L_Thigh",
+    "thigh_l": "SKEL_L_Thigh",
+    "thigh.L": "SKEL_L_Thigh",
+    "LeftLeg": "SKEL_L_Calf",
+    "LeftShin": "SKEL_L_Calf",
+    "LeftLowerLeg": "SKEL_L_Calf",
+    "L_Calf": "SKEL_L_Calf",
+    "calf_l": "SKEL_L_Calf",
+    "shin.L": "SKEL_L_Calf",
+    "LeftFoot": "SKEL_L_Foot",
+    "L_Foot": "SKEL_L_Foot",
+    "foot_l": "SKEL_L_Foot",
+    "foot.L": "SKEL_L_Foot",
+    "RightUpLeg": "SKEL_R_Thigh",
+    "RightThigh": "SKEL_R_Thigh",
+    "R_Thigh": "SKEL_R_Thigh",
+    "thigh_r": "SKEL_R_Thigh",
+    "thigh.R": "SKEL_R_Thigh",
+    "RightLeg": "SKEL_R_Calf",
+    "RightShin": "SKEL_R_Calf",
+    "RightLowerLeg": "SKEL_R_Calf",
+    "R_Calf": "SKEL_R_Calf",
+    "calf_r": "SKEL_R_Calf",
+    "shin.R": "SKEL_R_Calf",
+    "RightFoot": "SKEL_R_Foot",
+    "R_Foot": "SKEL_R_Foot",
+    "foot_r": "SKEL_R_Foot",
+    "foot.R": "SKEL_R_Foot",
+}
+
+
+def _remap_bone_name(raw_name: str) -> str:
+    """Map Mixamo, standard BVH, or prefixed bone names to canonical `rage9_biped_v1` names."""
+    if raw_name in RAGE9_BIPED_V1_BONE_IDS:
+        return raw_name
+    if raw_name in MIXAMO_TO_RAGE9_BONE_MAP:
+        return MIXAMO_TO_RAGE9_BONE_MAP[raw_name]
+    if raw_name in BVH_STANDARD_TO_RAGE9_BONE_MAP:
+        return BVH_STANDARD_TO_RAGE9_BONE_MAP[raw_name]
+
+    # Strip common namespace prefixes like `mixamorig1:`, `mixamorig_`, `Armature|`
+    stripped = re.sub(r"^(?:mixamorig\d*[:_]|Armature\|)", "", raw_name)
+    if stripped in RAGE9_BIPED_V1_BONE_IDS:
+        return stripped
+    mixamo_key = f"mixamorig:{stripped}"
+    if mixamo_key in MIXAMO_TO_RAGE9_BONE_MAP:
+        return MIXAMO_TO_RAGE9_BONE_MAP[mixamo_key]
+    if stripped in BVH_STANDARD_TO_RAGE9_BONE_MAP:
+        return BVH_STANDARD_TO_RAGE9_BONE_MAP[stripped]
+    return raw_name
 
 MAX_BCLIP_BONES = 256
 TRANSLATION_ENABLED_BONES = frozenset({"SKEL_ROOT", "SKEL_Pelvis"})
@@ -200,6 +365,8 @@ class KeyframeData:
     kind: str
     role: str
     params: Dict[str, Any] = field(default_factory=dict)
+    garment_slot: Optional[str] = None
+    garment_state: Optional[str] = None
 
 
 @dataclass
@@ -219,6 +386,18 @@ class SocketData:
     offset_local: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     rotation_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     proxy_part: Optional[str] = None
+    kind: str = "point"
+    entry_radius_m: Optional[float] = None
+    min_depth_m: Optional[float] = None
+    max_depth_m: Optional[float] = None
+    curve_bend_deg: Optional[float] = None
+    chain_bones: Optional[List[str]] = None
+    segment_radii_m: Optional[List[float]] = None
+    max_bend_per_joint_deg: Optional[float] = None
+    patch_radii_m: Optional[Tuple[float, float]] = None
+    compliance: Optional[float] = None
+    max_squish_mm: Optional[float] = None
+    sdf_path: Optional[str] = None
 
 
 @dataclass
@@ -539,6 +718,370 @@ def verify_bclip_bytes(raw: bytes) -> Dict[str, Any]:
     }
 
 
+def _quat_mul(
+    a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]
+) -> Tuple[float, float, float, float]:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _axis_angle_quat(axis: str, deg: float) -> Tuple[float, float, float, float]:
+    half = math.radians(deg) * 0.5
+    s = math.sin(half)
+    c = math.cos(half)
+    if axis == "X":
+        return (s, 0.0, 0.0, c)
+    if axis == "Y":
+        return (0.0, s, 0.0, c)
+    return (0.0, 0.0, s, c)
+
+
+def _bvh_channels_to_transform(
+    channels: List[str], values: List[float]
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]:
+    """Extract (tx, ty, tz) and composed intrinsic Euler quaternion (qx, qy, qz, qw)."""
+    tx = ty = tz = 0.0
+    quat = (0.0, 0.0, 0.0, 1.0)
+    for ch, val in zip(channels, values):
+        if ch == "Xposition":
+            tx = val
+        elif ch == "Yposition":
+            ty = val
+        elif ch == "Zposition":
+            tz = val
+        elif ch == "Xrotation":
+            quat = _quat_mul(quat, _axis_angle_quat("X", val))
+        elif ch == "Yrotation":
+            quat = _quat_mul(quat, _axis_angle_quat("Y", val))
+        elif ch == "Zrotation":
+            quat = _quat_mul(quat, _axis_angle_quat("Z", val))
+    norm = math.sqrt(sum(c * c for c in quat))
+    if norm > 1e-8:
+        quat = (quat[0] / norm, quat[1] / norm, quat[2] / norm, quat[3] / norm)
+    else:
+        quat = (0.0, 0.0, 0.0, 1.0)
+    return (tx, ty, tz), quat
+
+
+def _parse_bvh(bvh_text: str) -> Tuple[List[Tuple[str, List[str]]], float, List[List[float]]]:
+    """Parse BVH HIERARCHY and MOTION sections into (joints, frame_time, frames)."""
+    lines = [ln.strip() for ln in bvh_text.splitlines() if ln.strip()]
+    if not lines or lines[0] != "HIERARCHY":
+        raise ValueError("Invalid BVH: missing HIERARCHY header")
+
+    joints: List[Tuple[str, List[str]]] = []
+    joint_stack: List[Optional[str]] = []
+    current_joint: Optional[str] = None
+    motion_idx: Optional[int] = None
+
+    for idx, line in enumerate(lines):
+        if line == "MOTION":
+            motion_idx = idx
+            break
+        tokens = line.split()
+        kw = tokens[0]
+        if kw in ("ROOT", "JOINT") and len(tokens) >= 2:
+            current_joint = " ".join(tokens[1:])
+        elif kw == "End" and len(tokens) >= 2 and tokens[1] == "Site":
+            current_joint = None
+        elif kw == "{":
+            joint_stack.append(current_joint)
+        elif kw == "}":
+            if joint_stack:
+                joint_stack.pop()
+            current_joint = joint_stack[-1] if joint_stack else None
+        elif kw == "CHANNELS" and len(tokens) >= 3:
+            count = int(tokens[1])
+            ch_names = tokens[2 : 2 + count]
+            if len(ch_names) != count:
+                raise ValueError(f"BVH CHANNELS count mismatch on line: {line}")
+            if current_joint is not None:
+                joints.append((current_joint, ch_names))
+
+    if motion_idx is None:
+        raise ValueError("Invalid BVH: missing MOTION section")
+
+    expected_channels = sum(len(chs) for _, chs in joints)
+    if expected_channels == 0:
+        raise ValueError("Invalid BVH: no animated channels found in HIERARCHY")
+
+    declared_frames: Optional[int] = None
+    frame_time: float = 1.0 / 30.0
+    frames: List[List[float]] = []
+
+    for line in lines[motion_idx + 1 :]:
+        if line.startswith("Frames:"):
+            declared_frames = int(line.split(":", 1)[1].strip())
+        elif line.startswith("Frame Time:"):
+            frame_time = float(line.split(":", 1)[1].strip())
+        else:
+            vals = [float(x) for x in line.split()]
+            if len(vals) < expected_channels:
+                raise ValueError(
+                    f"BVH frame has {len(vals)} values, expected {expected_channels}"
+                )
+            frames.append(vals[:expected_channels])
+
+    if declared_frames is not None and len(frames) > declared_frames:
+        frames = frames[:declared_frames]
+    if not frames:
+        raise ValueError("Invalid BVH: MOTION section contains 0 frames")
+
+    return joints, frame_time, frames
+
+
+def _bvh_to_bclip_data(bvh_text: str, clip_id: str) -> BclipData:
+    """Convert BVH text into a `BclipData` structure mapped to `rage9_biped_v1`."""
+    joints, frame_time, frames = _parse_bvh(bvh_text)
+    fps = max(1, min(240, int(round(1.0 / frame_time)))) if frame_time > 1e-6 else 30
+    frame_count = len(frames)
+    duration_ms = max(1, int(round(frame_count * (1.0 / fps) * 1000.0)))
+
+    used_ids: Set[int] = set()
+    tracks: List[BclipBoneTrack] = []
+    channel_offset = 0
+
+    for raw_name, ch_names in joints:
+        ch_count = len(ch_names)
+        mapped_name = _remap_bone_name(raw_name)
+        if _is_secondary_physics_bone(mapped_name):
+            channel_offset += ch_count
+            continue
+
+        canonical_id = RAGE9_BIPED_V1_BONE_IDS.get(mapped_name)
+        if canonical_id is not None and canonical_id in used_ids:
+            channel_offset += ch_count
+            continue
+        if len(tracks) >= MAX_BCLIP_BONES:
+            break
+        bone_id = resolve_bclip_bone_id(mapped_name, used_ids)
+
+        emit_translation = mapped_name in TRANSLATION_ENABLED_BONES and any(
+            c in ch_names for c in ("Xposition", "Yposition", "Zposition")
+        )
+        translations: Optional[List[Tuple[float, float, float]]] = [] if emit_translation else None
+        rotations: List[Tuple[float, float, float, float]] = []
+
+        for frame_vals in frames:
+            slice_vals = frame_vals[channel_offset : channel_offset + ch_count]
+            pos, quat = _bvh_channels_to_transform(ch_names, slice_vals)
+            if translations is not None:
+                translations.append(pos)
+            rotations.append(quat)
+
+        tracks.append(
+            BclipBoneTrack(
+                bone_id=bone_id,
+                translations=translations,
+                rotations=rotations,
+            )
+        )
+        channel_offset += ch_count
+
+    return BclipData(
+        clip_name=clip_id,
+        fps=fps,
+        frame_count=frame_count,
+        duration_ms=duration_ms,
+        tracks=tracks,
+    )
+
+
+def convert_bvh_to_bclip(bvh_text: str, clip_id: str) -> bytes:
+    """Parse a BVH clip and serialize it into verified `.bclip` v1 binary bytes."""
+    clip = _bvh_to_bclip_data(bvh_text, clip_id)
+    return serialize_bclip(clip)
+
+
+def convert_bvh_file_to_pack(
+    bvh_path: Path, out_dir: Path, clip_id: Optional[str] = None
+) -> Tuple[Path, Path, Dict[str, Any]]:
+    """Convert a `.bvh` file into a verified `.bclip` v1 and starter `manifest.toml` pack."""
+    bvh_text = bvh_path.read_text(encoding="utf-8")
+    resolved_id = clip_id or re.sub(r"[^a-zA-Z0-9_]+", "_", bvh_path.stem).strip("_") or "bvh_clip"
+    clip = _bvh_to_bclip_data(bvh_text, resolved_id)
+    raw_bytes = serialize_bclip(clip)
+    info = verify_bclip_bytes(raw_bytes)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bclip_rel = f"clips/{resolved_id}_initiator.bclip"
+    bclip_path = out_dir / bclip_rel
+    bclip_path.parent.mkdir(parents=True, exist_ok=True)
+    bclip_path.write_bytes(raw_bytes)
+
+    duration_sec = max(1e-3, clip.duration_ms / 1000.0)
+    scene_data = SceneExportData(
+        pack_id=f"bvh_{resolved_id}".lower(),
+        pack_name=f"BVH Import ({resolved_id})",
+        pack_version="0.1.0",
+        scene_id=f"bvh_{resolved_id}".lower(),
+        display_name=f"BVH Import: {resolved_id}",
+        fps=clip.fps,
+        unit_scale=1.0,
+        roles=[
+            RoleData(
+                slot="initiator",
+                anim_dict=f"backlot@bvh@{resolved_id}",
+                bones=list(RAGE9_BIPED_V1_BONE_IDS.keys()),
+                bclip_path=bclip_rel,
+            )
+        ],
+        nodes=[
+            NodeData(
+                id=resolved_id,
+                start_frame=1,
+                end_frame=clip.frame_count,
+                duration_sec=duration_sec,
+                bclips={"initiator": clip},
+            )
+        ],
+    )
+    manifest_path, _report_path = write_export_bundle(scene_data, out_dir)
+    return bclip_path, manifest_path, info
+
+
+_BSDF_MAGIC = b"BSDF"
+_BSDF_VERSION = 1
+_BSDF_HEADER_STRUCT = struct.Struct("<4sHHBBBBHHf3f")
+_BSDF_TRAILER_STRUCT = struct.Struct("<Q")
+
+
+def serialize_bsdf(
+    dims: Tuple[int, int, int],
+    voxel_size_mm: float,
+    origin_local: Tuple[float, float, float],
+    parent_bone_id: int,
+    voxels_i8: Iterable[int],
+) -> bytes:
+    """Serialize a local signed-distance field into `.bsdf` v1 binary format."""
+    if len(dims) != 3:
+        raise ValueError(f"BSDF dims must have 3 elements, got {len(dims)}")
+    dim_x, dim_y, dim_z = (int(d) for d in dims)
+    if not (1 <= dim_x <= 255 and 1 <= dim_y <= 255 and 1 <= dim_z <= 255):
+        raise ValueError(f"BSDF dims must be in [1, 255], got {(dim_x, dim_y, dim_z)}")
+    v_mm = float(voxel_size_mm)
+    if not math.isfinite(v_mm) or v_mm <= 0.0:
+        raise ValueError(f"BSDF voxel_size_mm must be finite and > 0, got {voxel_size_mm}")
+    if len(origin_local) != 3 or not all(math.isfinite(float(v)) for v in origin_local):
+        raise ValueError(f"BSDF origin_local must have 3 finite floats, got {origin_local}")
+    ox, oy, oz = (float(v) for v in origin_local)
+    bone_id = int(parent_bone_id)
+    if not (0 <= bone_id <= 0xFFFF):
+        raise ValueError(f"BSDF parent_bone_id must fit in u16, got {parent_bone_id}")
+
+    clamped = [max(-127, min(127, int(v))) for v in voxels_i8]
+    expected_count = dim_x * dim_y * dim_z
+    if len(clamped) != expected_count:
+        raise ValueError(f"BSDF voxel count mismatch: expected {expected_count}, got {len(clamped)}")
+
+    header = _BSDF_HEADER_STRUCT.pack(
+        _BSDF_MAGIC,
+        _BSDF_VERSION,
+        0,
+        dim_x,
+        dim_y,
+        dim_z,
+        0,
+        bone_id,
+        0,
+        v_mm,
+        ox,
+        oy,
+        oz,
+    )
+    payload = struct.pack(f"<{expected_count}b", *clamped)
+    body = header + payload
+    checksum = _fnv1a_64(body)
+    return body + _BSDF_TRAILER_STRUCT.pack(checksum)
+
+
+def verify_bsdf_bytes(data: bytes) -> Dict[str, Any]:
+    """Verify magic, version, byte length, and FNV-1a-64 trailer of a `.bsdf` v1 buffer."""
+    min_len = _BSDF_HEADER_STRUCT.size + _BSDF_TRAILER_STRUCT.size
+    if len(data) < min_len:
+        raise ValueError(f"bsdf buffer too short: {len(data)} < {min_len}")
+
+    (
+        magic,
+        version,
+        flags,
+        dim_x,
+        dim_y,
+        dim_z,
+        reserved_dim,
+        parent_bone_id,
+        reserved_u16,
+        voxel_size_mm,
+        ox,
+        oy,
+        oz,
+    ) = _BSDF_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != _BSDF_MAGIC:
+        raise ValueError(f"Invalid bsdf magic: {magic!r}")
+    if version != _BSDF_VERSION:
+        raise ValueError(f"Unsupported bsdf version: {version}")
+    if dim_x < 1 or dim_y < 1 or dim_z < 1:
+        raise ValueError(f"Invalid bsdf dims: {(dim_x, dim_y, dim_z)}")
+
+    voxel_count = dim_x * dim_y * dim_z
+    expected_len = _BSDF_HEADER_STRUCT.size + voxel_count + _BSDF_TRAILER_STRUCT.size
+    if len(data) != expected_len:
+        raise ValueError(f"bsdf byte length mismatch: expected {expected_len}, got {len(data)}")
+
+    payload_end = len(data) - _BSDF_TRAILER_STRUCT.size
+    (stored_checksum,) = _BSDF_TRAILER_STRUCT.unpack_from(data, payload_end)
+    computed_checksum = _fnv1a_64(data[:payload_end])
+    if stored_checksum != computed_checksum:
+        raise ValueError(
+            f"bsdf FNV-1a-64 checksum mismatch: stored={stored_checksum:#018x}, computed={computed_checksum:#018x}"
+        )
+
+    return {
+        "magic": "BSDF",
+        "version": version,
+        "flags": flags,
+        "reserved_dim": reserved_dim,
+        "reserved_u16": reserved_u16,
+        "dims": (dim_x, dim_y, dim_z),
+        "parent_bone_id": parent_bone_id,
+        "voxel_size_mm": voxel_size_mm,
+        "origin_local": (ox, oy, oz),
+        "voxel_count": voxel_count,
+        "byte_size": len(data),
+        "checksum_fnv1a64": stored_checksum,
+    }
+
+
+def bake_sdf_from_sampler(
+    dims: Tuple[int, int, int],
+    voxel_size_mm: float,
+    origin_local: Tuple[float, float, float],
+    parent_bone_id: int,
+    sampler_fn: Any,
+) -> bytes:
+    """Sample `sampler_fn((x, y, z))` in meters at X-fastest voxel centers and serialize `.bsdf` v1."""
+    dim_x, dim_y, dim_z = (int(d) for d in dims)
+    voxel_size_m = float(voxel_size_mm) * 0.001
+    ox, oy, oz = (float(origin_local[0]), float(origin_local[1]), float(origin_local[2]))
+    voxels_i8: List[int] = []
+    for z in range(dim_z):
+        pz = oz + (z + 0.5) * voxel_size_m
+        for y in range(dim_y):
+            py = oy + (y + 0.5) * voxel_size_m
+            for x in range(dim_x):
+                px = ox + (x + 0.5) * voxel_size_m
+                dist_m = float(sampler_fn((px, py, pz)))
+                quant_mm = max(-127, min(127, int(round(dist_m * 1000.0))))
+                voxels_i8.append(quant_mm)
+    return serialize_bsdf((dim_x, dim_y, dim_z), voxel_size_mm, (ox, oy, oz), parent_bone_id, voxels_i8)
+
+
 def _parse_kv_params(raw: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for pair in raw.split(","):
@@ -608,14 +1151,68 @@ def build_window_marker_names(kind: str, role: str, input_action: str = "") -> T
     return start_name, end_name
 
 
-def build_keyframe_marker_name(kind: str, role: str, params_csv: str) -> str:
-    """Build a canonical Backlot event keyframe marker name (`kf:<kind>:<role>:<k=v,...>`)."""
+def build_keyframe_marker_name(
+    kind: str,
+    role: str,
+    params_csv: str = "",
+    garment_slot: Optional[str] = None,
+    garment_state: Optional[str] = None,
+) -> str:
+    """Build a canonical Backlot event keyframe marker name (`kf:<kind>:<role>:<...>`)."""
     clean_kind = str(kind).strip().lower()
     if clean_kind not in VALID_KEYFRAMES:
         raise ValueError(f"Invalid keyframe kind '{kind}'; expected one of {sorted(VALID_KEYFRAMES)}")
     clean_role = _sanitize_role_slot(role)
+    if clean_kind == "garment_state":
+        clean_slot = str(garment_slot or "").strip().lower()
+        clean_state = str(garment_state or "").strip().lower()
+        if clean_slot not in VALID_GARMENT_SLOTS:
+            raise ValueError(
+                f"Invalid garment_slot '{garment_slot}'; expected one of {sorted(VALID_GARMENT_SLOTS)}"
+            )
+        if clean_state not in VALID_GARMENT_STATES:
+            raise ValueError(
+                f"Invalid garment_state '{garment_state}'; expected one of {sorted(VALID_GARMENT_STATES)}"
+            )
+        return f"kf:garment_state:{clean_role}:{clean_slot}:{clean_state}"
     clean_params = str(params_csv).strip()
     return f"kf:{clean_kind}:{clean_role}:{clean_params}"
+
+
+def parse_keyframe_marker(raw: str, time_sec: float = 0.0) -> Optional[KeyframeData]:
+    """Parse `kf:<kind>:<role>:<k=v,...>` or `kf:garment_state:<role>:<slot>:<state>`."""
+    text = str(raw).strip()
+    if not text.startswith("kf:"):
+        return None
+    parts = text.split(":", 3)
+    if len(parts) != 4:
+        return None
+    _, kind_raw, role_raw, tail = parts
+    kind = kind_raw.strip().lower()
+    role = role_raw.strip()
+    if kind not in VALID_KEYFRAMES or not role:
+        return None
+    if kind == "garment_state":
+        tail_parts = tail.split(":")
+        if len(tail_parts) != 2:
+            return None
+        slot = tail_parts[0].strip().lower()
+        state = tail_parts[1].strip().lower()
+        if slot not in VALID_GARMENT_SLOTS or state not in VALID_GARMENT_STATES:
+            return None
+        return KeyframeData(
+            time_sec=time_sec,
+            kind=kind,
+            role=role,
+            garment_slot=slot,
+            garment_state=state,
+        )
+    return KeyframeData(
+        time_sec=time_sec,
+        kind=kind,
+        role=role,
+        params=_parse_kv_params(tail),
+    )
 
 
 def build_ik_pin_name(source_role: str, limb: str, target_role: str, target_bone: str) -> str:
@@ -705,9 +1302,9 @@ def build_contact_anchor_marker_name(
         )
     src = _sanitize_role_slot(source_role)
     dst = _sanitize_role_slot(target_role)
-    if clean_kind == "bone_to_bone":
+    if clean_kind in ("bone_to_bone", "corridor_align"):
         if source_bone is None or target_bone is None:
-            raise ValueError("bone_to_bone contact anchor requires both source_bone and target_bone")
+            raise ValueError(f"{clean_kind} contact anchor requires both source_bone and target_bone")
         clean_src_bone = _validate_anchor_bone_or_socket(source_bone, "source_bone")
         clean_dst_bone = _validate_anchor_bone_or_socket(target_bone, "target_bone")
         base = f"anchor:{clean_kind}:{src}:{clean_src_bone}->{dst}:{clean_dst_bone}"
@@ -738,7 +1335,7 @@ def parse_contact_anchor_marker(raw: str, default_source_role: Optional[str] = N
     if kind not in VALID_CONTACT_ANCHORS:
         return None
 
-    if kind == "bone_to_bone":
+    if kind in ("bone_to_bone", "corridor_align"):
         if "->" not in rest:
             return None
         lhs, rhs = rest.split("->", 1)
@@ -1067,6 +1664,44 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
             errors.append(
                 f"Socket '{sock.name}' has invalid proxy_part '{sock.proxy_part}'; expected one of {sorted(VALID_PROXY_PARTS)}"
             )
+        if sock.kind not in VALID_SOCKET_KINDS:
+            errors.append(
+                f"Socket '{sock.name}' has invalid kind '{sock.kind}'; expected one of {sorted(VALID_SOCKET_KINDS)}"
+            )
+        for fname in (
+            "entry_radius_m",
+            "min_depth_m",
+            "max_depth_m",
+            "curve_bend_deg",
+            "max_bend_per_joint_deg",
+            "compliance",
+            "max_squish_mm",
+        ):
+            fval = getattr(sock, fname)
+            if fval is not None and not math.isfinite(float(fval)):
+                errors.append(f"Socket '{sock.name}' {fname} must be a finite float")
+        if sock.entry_radius_m is not None and float(sock.entry_radius_m) <= 0.0:
+            errors.append(f"Socket '{sock.name}' entry_radius_m must be > 0")
+        if (
+            sock.min_depth_m is not None
+            and sock.max_depth_m is not None
+            and float(sock.min_depth_m) > float(sock.max_depth_m)
+        ):
+            errors.append(f"Socket '{sock.name}' min_depth_m cannot exceed max_depth_m")
+        if sock.chain_bones is not None:
+            for b in sock.chain_bones:
+                if not b or any(ch.isspace() for ch in b):
+                    errors.append(f"Socket '{sock.name}' chain_bones contains invalid bone '{b}'")
+        if sock.segment_radii_m is not None:
+            if not all(math.isfinite(float(v)) and float(v) > 0.0 for v in sock.segment_radii_m):
+                errors.append(f"Socket '{sock.name}' segment_radii_m values must be finite floats > 0")
+        if sock.patch_radii_m is not None:
+            if len(sock.patch_radii_m) != 2 or not all(
+                math.isfinite(float(v)) and float(v) > 0.0 for v in sock.patch_radii_m
+            ):
+                errors.append(f"Socket '{sock.name}' patch_radii_m must contain 2 finite floats > 0")
+        if sock.sdf_path is not None and not str(sock.sdf_path).strip():
+            errors.append(f"Socket '{sock.name}' sdf_path cannot be empty")
 
     for node in data.nodes:
         if node.duration_sec <= 0.0:
@@ -1089,10 +1724,10 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
                 errors.append(
                     f"Node '{node.id}' contact_anchor references unknown target_role '{ca.target_role}'"
                 )
-            if ca.kind == "bone_to_bone":
+            if ca.kind in ("bone_to_bone", "corridor_align"):
                 if not ca.source_bone or not ca.target_bone:
                     errors.append(
-                        f"Node '{node.id}' bone_to_bone contact_anchor requires source_bone and target_bone"
+                        f"Node '{node.id}' {ca.kind} contact_anchor requires source_bone and target_bone"
                     )
                 else:
                     for lbl, bval in (("source_bone", ca.source_bone), ("target_bone", ca.target_bone)):
@@ -1122,6 +1757,26 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
                     )
                     break
                 prev_t = t
+        for kf in node.keyframes:
+            if kf.kind not in VALID_KEYFRAMES:
+                errors.append(f"Node '{node.id}' has invalid keyframe kind '{kf.kind}'")
+            if kf.role not in role_slots:
+                errors.append(f"Node '{node.id}' keyframe references unknown role '{kf.role}'")
+            if kf.time_sec < -1e-5 or kf.time_sec > node.duration_sec + 1e-4:
+                errors.append(
+                    f"Node '{node.id}' keyframe time_sec {kf.time_sec:.3f} invalid for duration {node.duration_sec:.3f}"
+                )
+            if kf.kind == "garment_state":
+                if kf.garment_slot not in VALID_GARMENT_SLOTS:
+                    errors.append(
+                        f"Node '{node.id}' garment_state keyframe has invalid garment_slot '{kf.garment_slot}'; "
+                        f"expected one of {sorted(VALID_GARMENT_SLOTS)}"
+                    )
+                if kf.garment_state not in VALID_GARMENT_STATES:
+                    errors.append(
+                        f"Node '{node.id}' garment_state keyframe has invalid garment_state '{kf.garment_state}'; "
+                        f"expected one of {sorted(VALID_GARMENT_STATES)}"
+                    )
     return errors
 
 
@@ -1174,6 +1829,32 @@ def render_manifest_toml(data: SceneExportData) -> str:
             lines.append(f"rotation_deg = [{rot}]")
         if sock.proxy_part:
             lines.append(f"proxy_part = {_toml_str(sock.proxy_part)}")
+        if sock.kind != "point":
+            lines.append(f"kind = {_toml_str(sock.kind)}")
+        if sock.entry_radius_m is not None:
+            lines.append(f"entry_radius_m = {float(sock.entry_radius_m):.4f}")
+        if sock.min_depth_m is not None:
+            lines.append(f"min_depth_m = {float(sock.min_depth_m):.4f}")
+        if sock.max_depth_m is not None:
+            lines.append(f"max_depth_m = {float(sock.max_depth_m):.4f}")
+        if sock.curve_bend_deg is not None:
+            lines.append(f"curve_bend_deg = {float(sock.curve_bend_deg):.2f}")
+        if sock.chain_bones is not None:
+            lines.append(f"chain_bones = {_toml_val(list(sock.chain_bones))}")
+        if sock.segment_radii_m is not None:
+            radii_str = ", ".join(f"{float(v):.4f}" for v in sock.segment_radii_m)
+            lines.append(f"segment_radii_m = [{radii_str}]")
+        if sock.max_bend_per_joint_deg is not None:
+            lines.append(f"max_bend_per_joint_deg = {float(sock.max_bend_per_joint_deg):.2f}")
+        if sock.patch_radii_m is not None:
+            pr_str = ", ".join(f"{float(v):.4f}" for v in sock.patch_radii_m)
+            lines.append(f"patch_radii_m = [{pr_str}]")
+        if sock.compliance is not None:
+            lines.append(f"compliance = {float(sock.compliance):.4f}")
+        if sock.max_squish_mm is not None:
+            lines.append(f"max_squish_mm = {float(sock.max_squish_mm):.2f}")
+        if sock.sdf_path:
+            lines.append(f"sdf_path = {_toml_str(sock.sdf_path)}")
         lines.append("")
 
     lines.extend([
@@ -1278,15 +1959,24 @@ def render_manifest_toml(data: SceneExportData) -> str:
                 lines.append(f"  input_action = {_toml_str(win.input_action)}")
             lines.append("")
         for kf in node.keyframes:
-            param_str = ", ".join(f"{k} = {_toml_val(v)}" for k, v in kf.params.items())
             lines.extend([
                 "  [[scenes.nodes.keyframes]]",
                 f"  time_sec = {kf.time_sec:.3f}",
                 f"  kind = {_toml_str(kf.kind)}",
                 f"  role = {_toml_str(kf.role)}",
-                f"  params = {{ {param_str} }}",
-                "",
             ])
+            if kf.kind == "garment_state":
+                if kf.garment_slot:
+                    lines.append(f"  garment_slot = {_toml_str(kf.garment_slot)}")
+                if kf.garment_state:
+                    lines.append(f"  garment_state = {_toml_str(kf.garment_state)}")
+                if kf.params:
+                    param_str = ", ".join(f"{k} = {_toml_val(v)}" for k, v in kf.params.items())
+                    lines.append(f"  params = {{ {param_str} }}")
+            else:
+                param_str = ", ".join(f"{k} = {_toml_val(v)}" for k, v in kf.params.items())
+                lines.append(f"  params = {{ {param_str} }}")
+            lines.append("")
 
     # Auto-connect sequential nodes with `on_complete` transitions.
     for i in range(len(data.nodes) - 1):
@@ -2261,22 +2951,18 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
     # Parse `win:<hit|parry|branch_input>:<role>:<start|end>[:input_action]` markers.
     _extract_windows_from_markers(markers, nodes, fps)
 
-    # Parse `kf:<kind>:<role>:<k=v,...>` markers into matching nodes.
+    # Parse `kf:<kind>:<role>:<k=v,...>` and `kf:garment_state:<role>:<slot>:<state>` markers into matching nodes.
     for m in markers:
         if m.name.startswith("kf:"):
-            parts = m.name.split(":", 3)
-            if len(parts) == 4 and parts[1] in VALID_KEYFRAMES:
-                for node in nodes:
-                    if node.start_frame <= m.frame <= node.end_frame:
-                        node.keyframes.append(
-                            KeyframeData(
-                                time_sec=(m.frame - node.start_frame) / float(fps),
-                                kind=parts[1],
-                                role=parts[2],
-                                params=_parse_kv_params(parts[3]),
-                            )
-                        )
-                        break
+            for node in nodes:
+                if node.start_frame <= m.frame <= node.end_frame:
+                    parsed_kf = parse_keyframe_marker(
+                        m.name,
+                        time_sec=(m.frame - node.start_frame) / float(fps),
+                    )
+                    if parsed_kf is not None:
+                        node.keyframes.append(parsed_kf)
+                    break
 
     # Parse `anchor:<kind>:...` markers (presets and `bone_to_bone`) into matching nodes.
     for m in markers:
@@ -2362,6 +3048,52 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
         raw_proxy = str(obj.get("backlot_proxy_part", "")).strip().lower()
         proxy_part = raw_proxy if (raw_proxy and raw_proxy != "auto" and raw_proxy in VALID_PROXY_PARTS) else None
 
+        raw_kind = str(obj.get("backlot_socket_kind", "point")).strip().lower() or "point"
+        sock_kind = raw_kind if raw_kind in VALID_SOCKET_KINDS else "point"
+
+        def _sock_prop(prop_name: str) -> Any:
+            val = obj.get(prop_name, None)
+            if val is None:
+                val = obj.get(f"backlot_{prop_name}", None)
+            return val
+
+        def _opt_float(prop_name: str) -> Optional[float]:
+            val = _sock_prop(prop_name)
+            if val is None or val == "":
+                return None
+            return float(val)
+
+        def _opt_str_list(prop_name: str) -> Optional[List[str]]:
+            val = _sock_prop(prop_name)
+            if val is None:
+                return None
+            if isinstance(val, str):
+                items = [s.strip() for s in val.split(",") if s.strip()]
+                return items or None
+            try:
+                items = [str(s).strip() for s in val if str(s).strip()]
+                return items or None
+            except TypeError:
+                return None
+
+        def _opt_float_list(prop_name: str) -> Optional[List[float]]:
+            val = _sock_prop(prop_name)
+            if val is None:
+                return None
+            if isinstance(val, str):
+                items = [float(s.strip()) for s in val.split(",") if s.strip()]
+                return items or None
+            try:
+                items = [float(v) for v in val]
+                return items or None
+            except TypeError:
+                return None
+
+        raw_patch = _opt_float_list("patch_radii_m")
+        patch_radii = (raw_patch[0], raw_patch[1]) if (raw_patch is not None and len(raw_patch) >= 2) else None
+        raw_sdf = _sock_prop("sdf_path")
+        sdf_path = str(raw_sdf).strip() if raw_sdf is not None and str(raw_sdf).strip() else None
+
         sockets.append(
             SocketData(
                 name=sock_name,
@@ -2369,6 +3101,18 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 offset_local=off_local,
                 rotation_deg=rot_deg,
                 proxy_part=proxy_part,
+                kind=sock_kind,
+                entry_radius_m=_opt_float("entry_radius_m"),
+                min_depth_m=_opt_float("min_depth_m"),
+                max_depth_m=_opt_float("max_depth_m"),
+                curve_bend_deg=_opt_float("curve_bend_deg"),
+                chain_bones=_opt_str_list("chain_bones"),
+                segment_radii_m=_opt_float_list("segment_radii_m"),
+                max_bend_per_joint_deg=_opt_float("max_bend_per_joint_deg"),
+                patch_radii_m=patch_radii,
+                compliance=_opt_float("compliance"),
+                max_squish_mm=_opt_float("max_squish_mm"),
+                sdf_path=sdf_path,
             )
         )
         seen_sockets.add(sock_name)
@@ -2489,6 +3233,28 @@ if HAS_BPY:
         ("variation_swap", "Variation Swap", "Swap actor clothing / component variation"),
         ("prop_attach", "Prop Attach", "Attach or detach prop on a role"),
         ("euphoria_pulse", "Euphoria Pulse", "Trigger NM/Euphoria physics impulse"),
+        ("garment_state", "Garment State", "Set actor garment slot state (worn, open, displaced, removed)"),
+    )
+
+    _GARMENT_SLOT_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("hat", "Hat", "Headwear / hat garment slot"),
+        ("eyewear", "Eyewear", "Glasses / goggles eyewear slot"),
+        ("mask", "Mask", "Face mask / balaclava slot"),
+        ("outerwear", "Outerwear", "Jacket / coat outerwear slot"),
+        ("top", "Top", "Shirt / primary top slot"),
+        ("under_top", "Under Top", "Undershirt / bra under-top slot"),
+        ("bottom", "Bottom", "Pants / skirt bottom slot"),
+        ("under_bottom", "Under Bottom", "Underwear under-bottom slot"),
+        ("footwear", "Footwear", "Shoes / boots footwear slot"),
+        ("gloves", "Gloves", "Gloves / handwear slot"),
+        ("accessory", "Accessory", "Belt / watch / bag accessory slot"),
+    )
+
+    _GARMENT_STATE_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("worn", "Worn", "Garment is worn normally"),
+        ("open", "Open", "Garment is unbuttoned / unzipped / open"),
+        ("displaced", "Displaced", "Garment is pulled aside / displaced"),
+        ("removed", "Removed", "Garment is removed"),
     )
 
     _BONE_MASK_ITEMS: Tuple[Tuple[str, str, str], ...] = (
@@ -2523,9 +3289,17 @@ if HAS_BPY:
 
     _CONTACT_ANCHOR_ITEMS: Tuple[Tuple[str, str, str], ...] = (
         ("bone_to_bone", "Bone / Socket to Bone / Socket", "Generic alignment between any two bones or named sockets"),
+        ("corridor_align", "Corridor Align", "Align a source bone or socket into a target corridor socket"),
         ("chest_to_chest", "Chest to Chest", "Align source chest to target chest"),
         ("pelvis_to_pelvis", "Pelvis to Pelvis", "Align source pelvis to target pelvis"),
         ("pelvis_to_thigh", "Pelvis to Thigh", "Align source pelvis to target thigh"),
+    )
+
+    _SOCKET_KIND_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+        ("point", "Point", "Standard point socket (default)"),
+        ("corridor", "Corridor", "Tubular corridor socket with entry radius, depth range, and curve bend"),
+        ("chain", "Chain", "Multi-bone chain socket with segment radii and joint bend limit"),
+        ("surface_patch", "Surface Patch", "Deformable surface patch socket with radii, compliance, and squish"),
     )
 
     def _collect_scene_roles(scene: Any) -> List[str]:
@@ -2959,13 +3733,45 @@ if HAS_BPY:
             description="Comma-separated key=value event parameters",
             default="cue=impact_heavy,volume=0.9",
         )
+        garment_slot: bpy.props.EnumProperty(  # type: ignore
+            name="Garment Slot",
+            description="Target garment slot for garment_state keyframes",
+            items=_GARMENT_SLOT_ITEMS,
+            default="outerwear",
+        )
+        garment_state: bpy.props.EnumProperty(  # type: ignore
+            name="Garment State",
+            description="Target garment state for garment_state keyframes",
+            items=_GARMENT_STATE_ITEMS,
+            default="open",
+        )
+
+        def draw(self, _context: Any) -> None:
+            layout = self.layout
+            layout.prop(self, "kind")
+            layout.prop(self, "role")
+            if self.kind == "garment_state":
+                box = layout.box()
+                box.label(text="Garment State Parameters")
+                box.prop(self, "garment_slot")
+                box.prop(self, "garment_state")
+            else:
+                layout.prop(self, "params")
 
         def invoke(self, context: Any, _event: Any) -> set:
             return context.window_manager.invoke_props_dialog(self)
 
         def execute(self, context: Any) -> set:
             try:
-                marker_name = build_keyframe_marker_name(self.kind, self.role, self.params)
+                if self.kind == "garment_state":
+                    marker_name = build_keyframe_marker_name(
+                        self.kind,
+                        self.role,
+                        garment_slot=self.garment_slot,
+                        garment_state=self.garment_state,
+                    )
+                else:
+                    marker_name = build_keyframe_marker_name(self.kind, self.role, self.params)
             except ValueError as exc:
                 self.report({"ERROR"}, str(exc))
                 return {"CANCELLED"}
@@ -3009,6 +3815,121 @@ if HAS_BPY:
             items=_PROXY_PART_ITEMS,
             default="auto",
         )
+        kind: bpy.props.EnumProperty(  # type: ignore
+            name="Socket Kind",
+            description="Typed socket geometry (point, corridor, chain, or surface_patch)",
+            items=_SOCKET_KIND_ITEMS,
+            default="point",
+        )
+        entry_radius_m: bpy.props.FloatProperty(  # type: ignore
+            name="Entry Radius (m)",
+            description="Corridor entry radius in meters",
+            default=0.025,
+            min=0.001,
+            max=1.0,
+            precision=4,
+        )
+        min_depth_m: bpy.props.FloatProperty(  # type: ignore
+            name="Min Depth (m)",
+            description="Corridor minimum insertion depth in meters",
+            default=0.02,
+            min=0.0,
+            max=2.0,
+            precision=4,
+        )
+        max_depth_m: bpy.props.FloatProperty(  # type: ignore
+            name="Max Depth (m)",
+            description="Corridor maximum insertion depth in meters",
+            default=0.15,
+            min=0.0,
+            max=2.0,
+            precision=4,
+        )
+        curve_bend_deg: bpy.props.FloatProperty(  # type: ignore
+            name="Curve Bend (deg)",
+            description="Corridor centerline bend angle in degrees",
+            default=15.0,
+            min=-90.0,
+            max=90.0,
+            precision=2,
+        )
+        chain_bones: bpy.props.StringProperty(  # type: ignore
+            name="Chain Bones",
+            description="Comma-separated bone names forming the chain (e.g. SKEL_Spine1, SKEL_Spine2)",
+            default="",
+        )
+        segment_radii_m: bpy.props.StringProperty(  # type: ignore
+            name="Segment Radii (m)",
+            description="Comma-separated capsule radii per chain segment in meters",
+            default="0.025",
+        )
+        max_bend_per_joint_deg: bpy.props.FloatProperty(  # type: ignore
+            name="Max Bend / Joint (deg)",
+            description="Maximum bend angle per chain joint in degrees",
+            default=25.0,
+            min=0.0,
+            max=120.0,
+            precision=2,
+        )
+        patch_radii_m: bpy.props.FloatVectorProperty(  # type: ignore
+            name="Patch Radii (m)",
+            description="Surface patch (u, v) half-extents in meters",
+            size=2,
+            default=(0.06, 0.05),
+            min=0.001,
+            max=1.0,
+            precision=4,
+        )
+        compliance: bpy.props.FloatProperty(  # type: ignore
+            name="Compliance",
+            description="Surface patch compliance factor [0..1]",
+            default=0.35,
+            min=0.0,
+            max=1.0,
+            precision=3,
+        )
+        max_squish_mm: bpy.props.FloatProperty(  # type: ignore
+            name="Max Squish (mm)",
+            description="Maximum surface patch compression in millimeters",
+            default=12.0,
+            min=0.0,
+            max=200.0,
+            precision=2,
+        )
+        sdf_path: bpy.props.StringProperty(  # type: ignore
+            name="SDF Path",
+            description="Optional relative path to baked .bsdf file (e.g. sdfs/mouth_center.bsdf)",
+            default="",
+        )
+
+        def draw(self, _context: Any) -> None:
+            layout = self.layout
+            layout.prop(self, "socket_name")
+            layout.prop(self, "kind")
+            layout.prop(self, "target_role")
+            layout.prop(self, "parent_bone")
+            layout.prop(self, "offset_y")
+            layout.prop(self, "proxy_part")
+            if self.kind == "corridor":
+                box = layout.box()
+                box.label(text="Corridor Parameters")
+                box.prop(self, "entry_radius_m")
+                box.prop(self, "min_depth_m")
+                box.prop(self, "max_depth_m")
+                box.prop(self, "curve_bend_deg")
+            elif self.kind == "chain":
+                box = layout.box()
+                box.label(text="Chain Parameters")
+                box.prop(self, "chain_bones")
+                box.prop(self, "segment_radii_m")
+                box.prop(self, "max_bend_per_joint_deg")
+            elif self.kind == "surface_patch":
+                box = layout.box()
+                box.label(text="Surface Patch Parameters")
+                box.prop(self, "patch_radii_m")
+                box.prop(self, "compliance")
+                box.prop(self, "max_squish_mm")
+            layout.prop(self, "sdf_path")
 
         def invoke(self, context: Any, _event: Any) -> set:
             roles = _collect_scene_roles(context.scene)
@@ -3089,6 +4010,53 @@ if HAS_BPY:
             elif "backlot_proxy_part" in sock_obj:
                 del sock_obj["backlot_proxy_part"]
 
+            if self.kind != "point":
+                sock_obj["backlot_socket_kind"] = self.kind
+            elif "backlot_socket_kind" in sock_obj:
+                del sock_obj["backlot_socket_kind"]
+
+            for stale_key in (
+                "entry_radius_m",
+                "min_depth_m",
+                "max_depth_m",
+                "curve_bend_deg",
+                "chain_bones",
+                "segment_radii_m",
+                "max_bend_per_joint_deg",
+                "patch_radii_m",
+                "compliance",
+                "max_squish_mm",
+            ):
+                if stale_key in sock_obj:
+                    del sock_obj[stale_key]
+
+            if self.kind == "corridor":
+                sock_obj["entry_radius_m"] = float(self.entry_radius_m)
+                sock_obj["min_depth_m"] = float(self.min_depth_m)
+                sock_obj["max_depth_m"] = float(self.max_depth_m)
+                sock_obj["curve_bend_deg"] = float(self.curve_bend_deg)
+            elif self.kind == "chain":
+                if self.chain_bones.strip():
+                    sock_obj["chain_bones"] = [b.strip() for b in self.chain_bones.split(",") if b.strip()]
+                if self.segment_radii_m.strip():
+                    try:
+                        sock_obj["segment_radii_m"] = [
+                            float(r.strip()) for r in self.segment_radii_m.split(",") if r.strip()
+                        ]
+                    except ValueError:
+                        self.report({"ERROR"}, "segment_radii_m must be comma-separated floats")
+                        return {"CANCELLED"}
+                sock_obj["max_bend_per_joint_deg"] = float(self.max_bend_per_joint_deg)
+            elif self.kind == "surface_patch":
+                sock_obj["patch_radii_m"] = [float(self.patch_radii_m[0]), float(self.patch_radii_m[1])]
+                sock_obj["compliance"] = float(self.compliance)
+                sock_obj["max_squish_mm"] = float(self.max_squish_mm)
+
+            if self.sdf_path.strip():
+                sock_obj["sdf_path"] = self.sdf_path.strip()
+            elif "sdf_path" in sock_obj:
+                del sock_obj["sdf_path"]
+
             try:
                 for obj in context.selected_objects:
                     obj.select_set(False)
@@ -3138,10 +4106,10 @@ if HAS_BPY:
             layout = self.layout
             layout.prop(self, "kind")
             layout.prop(self, "source_role")
-            if self.kind == "bone_to_bone":
+            if self.kind in ("bone_to_bone", "corridor_align"):
                 layout.prop(self, "source_bone")
             layout.prop(self, "target_role")
-            if self.kind == "bone_to_bone":
+            if self.kind in ("bone_to_bone", "corridor_align"):
                 layout.prop(self, "target_bone")
 
         def invoke(self, context: Any, _event: Any) -> set:
@@ -3160,8 +4128,8 @@ if HAS_BPY:
                     self.kind,
                     self.source_role,
                     self.target_role,
-                    source_bone=self.source_bone if self.kind == "bone_to_bone" else None,
-                    target_bone=self.target_bone if self.kind == "bone_to_bone" else None,
+                    source_bone=self.source_bone if self.kind in ("bone_to_bone", "corridor_align") else None,
+                    target_bone=self.target_bone if self.kind in ("bone_to_bone", "corridor_align") else None,
                 )
             except ValueError as exc:
                 self.report({"ERROR"}, str(exc))
@@ -3169,6 +4137,154 @@ if HAS_BPY:
             frame = int(context.scene.frame_current)
             context.scene.timeline_markers.new(marker_name, frame=frame)
             self.report({"INFO"}, f"Added contact anchor marker '{marker_name}' at frame {frame}")
+            return {"FINISHED"}
+
+    class BACKLOT_OT_bake_local_sdf(bpy.types.Operator):
+        bl_idname = "backlot.bake_local_sdf"
+        bl_label = "Bake Local SDF"
+        bl_description = "Bake a 16x16x16 local .bsdf v1 signed-distance field around the active SOCKET_* Empty and set sdf_path"
+        bl_options = {"REGISTER", "UNDO"}
+
+        grid_dim: bpy.props.IntProperty(  # type: ignore
+            name="Grid Dimension",
+            description="Cubic voxel grid resolution (default 16 -> 16x16x16)",
+            default=16,
+            min=4,
+            max=64,
+        )
+        voxel_size_mm: bpy.props.FloatProperty(  # type: ignore
+            name="Voxel Size (mm)",
+            description="Voxel spacing in millimeters",
+            default=12.0,
+            min=1.0,
+            max=100.0,
+            precision=2,
+        )
+        target_mesh: bpy.props.StringProperty(  # type: ignore
+            name="Target Mesh",
+            description="Optional mesh object name to sample (auto-detects parent armature's mesh when blank)",
+            default="",
+        )
+
+        @staticmethod
+        def _find_active_socket(context: Any) -> Optional[Any]:
+            active = getattr(context, "active_object", None)
+            if active is not None and getattr(active, "type", None) == "EMPTY":
+                if parse_socket_empty_name(active.name) is not None:
+                    return active
+            for obj in getattr(context, "selected_objects", []):
+                if getattr(obj, "type", None) == "EMPTY" and parse_socket_empty_name(obj.name) is not None:
+                    return obj
+            return None
+
+        @staticmethod
+        def _find_target_mesh(context: Any, sock_obj: Any, mesh_name: str) -> Optional[Any]:
+            scene = context.scene
+            if mesh_name.strip():
+                cand = scene.objects.get(mesh_name.strip())
+                if cand is not None and getattr(cand, "type", None) == "MESH":
+                    return cand
+                return None
+            parent_arm = getattr(sock_obj, "parent", None)
+            if parent_arm is not None:
+                for obj in scene.objects:
+                    if getattr(obj, "type", None) == "MESH" and getattr(obj, "parent", None) == parent_arm:
+                        return obj
+            for obj in getattr(context, "selected_objects", []):
+                if getattr(obj, "type", None) == "MESH":
+                    return obj
+            for obj in scene.objects:
+                if getattr(obj, "type", None) == "MESH":
+                    return obj
+            return None
+
+        @staticmethod
+        def _parity_is_inside(bvh: Any, pt: Any) -> bool:
+            # Majority vote across 3 cardinal ray directions for robust watertight parity sign check.
+            inside_votes = 0
+            for dvec in (Vector((1.0, 0.0, 0.0)), Vector((0.0, 1.0, 0.0)), Vector((0.0, 0.0, 1.0))):
+                hits = 0
+                origin = pt.copy()
+                for _ in range(64):
+                    loc, _norm, _idx, _dist = bvh.ray_cast(origin, dvec)
+                    if loc is None:
+                        break
+                    hits += 1
+                    origin = loc + dvec * 1e-4
+                if hits % 2 == 1:
+                    inside_votes += 1
+            return inside_votes >= 2
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            return context.window_manager.invoke_props_dialog(self)
+
+        def execute(self, context: Any) -> set:
+            from mathutils.bvhtree import BVHTree  # type: ignore
+
+            sock_obj = self._find_active_socket(context)
+            if sock_obj is None:
+                self.report({"ERROR"}, "Select or activate a SOCKET_* Empty first")
+                return {"CANCELLED"}
+
+            sock_name = parse_socket_empty_name(sock_obj.name)
+            if sock_name is None:
+                self.report({"ERROR"}, f"Invalid socket name '{sock_obj.name}'")
+                return {"CANCELLED"}
+
+            mesh_obj = self._find_target_mesh(context, sock_obj, self.target_mesh)
+            if mesh_obj is None:
+                self.report({"ERROR"}, "No target MESH object found to bake SDF from")
+                return {"CANCELLED"}
+
+            depsgraph = context.evaluated_depsgraph_get()
+            depsgraph.update()
+            bvh = BVHTree.FromObject(mesh_obj, depsgraph)
+
+            sock_world = sock_obj.matrix_world.copy()
+            mesh_inv = mesh_obj.matrix_world.inverted()
+
+            dim = int(self.grid_dim)
+            voxel_mm = float(self.voxel_size_mm)
+            half_extent_m = 0.5 * dim * (voxel_mm * 0.001)
+            origin_local = (-half_extent_m, -half_extent_m, -half_extent_m)
+
+            parent_bone = str(sock_obj.get("backlot_parent_bone", "") or getattr(sock_obj, "parent_bone", "")).strip()
+            if parent_bone in REQUIRED_BIPED_BONES:
+                parent_bone_id = REQUIRED_BIPED_BONES.index(parent_bone)
+            elif parent_bone:
+                parent_bone_id = _fnv1a_64(parent_bone.encode("utf-8")) & 0xFFFF
+            else:
+                parent_bone_id = 0
+
+            def _sample_local(local_pt: Tuple[float, float, float]) -> float:
+                world_pt = sock_world @ Vector(local_pt)
+                mesh_pt = mesh_inv @ world_pt
+                loc, _norm, _idx, dist = bvh.find_nearest(mesh_pt)
+                if loc is None:
+                    return 1.0
+                d = float(dist)
+                return -d if self._parity_is_inside(bvh, mesh_pt) else d
+
+            bsdf_bytes = bake_sdf_from_sampler(
+                (dim, dim, dim),
+                voxel_mm,
+                origin_local,
+                parent_bone_id,
+                _sample_local,
+            )
+            info = verify_bsdf_bytes(bsdf_bytes)
+
+            export_dir = _resolve_export_dir(context)
+            rel_path = f"sdfs/{sock_name}.bsdf"
+            out_path = export_dir / rel_path
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(bsdf_bytes)
+
+            sock_obj["sdf_path"] = rel_path
+            self.report(
+                {"INFO"},
+                f"Baked {out_path} ({info['byte_size']} bytes, {dim}x{dim}x{dim}) and set sdf_path='{rel_path}'",
+            )
             return {"FINISHED"}
 
     class BACKLOT_OT_import_studio_nudges(bpy.types.Operator):
@@ -3426,6 +4542,84 @@ if HAS_BPY:
             self.report({"INFO"}, "Stopped Backlot Studio server" if stopped else "Backlot Studio was not running")
             return {"FINISHED"}
 
+    class BACKLOT_OT_import_animation(bpy.types.Operator):
+        bl_idname = "backlot.import_animation"
+        bl_label = "Import Anim (FBX/BVH)"
+        bl_description = "Import FBX or BVH animation and auto-remap Mixamo/BVH bones to rage9_biped_v1"
+        bl_options = {"REGISTER", "UNDO"}
+
+        filepath: bpy.props.StringProperty(  # type: ignore
+            name="Animation File",
+            description="Path to an FBX or BVH animation file",
+            subtype="FILE_PATH",
+        )
+        filter_glob: bpy.props.StringProperty(  # type: ignore
+            default="*.fbx;*.bvh",
+            options={"HIDDEN"},
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            context.window_manager.fileselect_add(self)
+            return {"RUNNING_MODAL"}
+
+        def execute(self, context: Any) -> set:
+            path = Path(self.filepath)
+            ext = path.suffix.lower()
+            if ext not in (".fbx", ".bvh"):
+                self.report({"ERROR"}, f"Unsupported animation format '{ext}'. Expected .fbx or .bvh")
+                return {"CANCELLED"}
+
+            target_arm = context.active_object if (
+                context.active_object is not None and context.active_object.type == "ARMATURE"
+            ) else None
+            if target_arm is None:
+                for obj in context.scene.objects:
+                    if obj.type == "ARMATURE" and obj.get("backlot_role"):
+                        target_arm = obj
+                        break
+
+            before_objs = set(bpy.data.objects)
+            if ext == ".bvh":
+                bpy.ops.import_anim.bvh(filepath=str(path))
+            else:
+                bpy.ops.import_scene.fbx(filepath=str(path))
+
+            new_armatures = [
+                obj for obj in bpy.data.objects
+                if obj not in before_objs and obj.type == "ARMATURE"
+            ]
+            if not new_armatures:
+                self.report({"WARNING"}, f"Imported {path.name}, but no armature was created")
+                return {"FINISHED"}
+
+            imported_arm = new_armatures[0]
+            remapped_count = 0
+            existing_names = {b.name for b in imported_arm.data.bones}
+            for bone in list(imported_arm.data.bones):
+                mapped = _remap_bone_name(bone.name)
+                if mapped != bone.name and mapped not in existing_names:
+                    existing_names.discard(bone.name)
+                    bone.name = mapped
+                    existing_names.add(mapped)
+                    remapped_count += 1
+
+            action = imported_arm.animation_data.action if imported_arm.animation_data else None
+            if target_arm is not None and target_arm is not imported_arm and action is not None:
+                if target_arm.animation_data is None:
+                    target_arm.animation_data_create()
+                target_arm.animation_data.action = action
+                bpy.data.objects.remove(imported_arm, do_unlink=True)
+                self.report(
+                    {"INFO"},
+                    f"Imported '{action.name}' onto '{target_arm.name}' ({remapped_count} bones remapped to rage9_biped_v1)",
+                )
+            else:
+                self.report(
+                    {"INFO"},
+                    f"Imported '{imported_arm.name}' ({remapped_count} bones remapped to rage9_biped_v1)",
+                )
+            return {"FINISHED"}
+
     class VIEW3D_PT_backlot_export(bpy.types.Panel):
         bl_label = "Backlot Scene Pack"
         bl_idname = "VIEW3D_PT_backlot_export"
@@ -3442,8 +4636,10 @@ if HAS_BPY:
             author_box.label(text="1. Authoring Tools (1-Click)", icon="TOOL_SETTINGS")
             author_col = author_box.column(align=True)
             author_col.operator("backlot.setup_role", text="Setup Actor Role", icon="ARMATURE_DATA")
+            author_col.operator("backlot.import_animation", text="Import Anim (FBX/BVH)", icon="IMPORT")
             author_col.operator("backlot.add_contact_pin", text="Add Contact Pin", icon="EMPTY_AXIS")
             author_col.operator("backlot.add_socket", text="Add Mesh Socket", icon="EMPTY_ARROWS")
+            author_col.operator("backlot.bake_local_sdf", text="Bake Local SDF", icon="MOD_SOLIDIFY")
             author_col.operator("backlot.set_contact_anchor", text="Set Contact Anchor", icon="LINKED")
             author_col.operator("backlot.mark_node", text="Mark Node", icon="MARKER_HLT")
             author_col.operator("backlot.add_window", text="Add Action Window", icon="TIME")
@@ -3499,8 +4695,10 @@ if HAS_BPY:
     classes = (
         BacklotAddonPreferences,
         BACKLOT_OT_setup_role,
+        BACKLOT_OT_import_animation,
         BACKLOT_OT_add_contact_pin,
         BACKLOT_OT_add_socket,
+        BACKLOT_OT_bake_local_sdf,
         BACKLOT_OT_set_contact_anchor,
         BACKLOT_OT_mark_node,
         BACKLOT_OT_add_window,
@@ -3536,17 +4734,63 @@ if HAS_BPY:
             del bpy.types.Scene.backlot_export_dir
 
 
+def _build_demo_bsdf_bytes() -> bytes:
+    """Build and verify a deterministic 16x16x16 sphere `.bsdf` v1 buffer (4,136 bytes)."""
+    return bake_sdf_from_sampler(
+        dims=(16, 16, 16),
+        voxel_size_mm=10.0,
+        origin_local=(-0.08, -0.08, -0.08),
+        parent_bone_id=0,
+        sampler_fn=lambda p: math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) - 0.05,
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Backlot Blender-to-manifest.toml exporter")
     parser.add_argument("--demo-export", type=Path, help="Write a validated demo pack to OUT_DIR")
+    parser.add_argument("--convert-bvh", type=Path, help="Convert a BVH file into a verified .bclip + starter manifest.toml")
+    parser.add_argument("--out", type=Path, default=None, help="Output directory for --convert-bvh")
+    parser.add_argument("--test-bsdf", action="store_true", help="Run standalone .bsdf v1 serialization & verification checks")
     parser.add_argument("--lint", action="store_true", help="Run backlot-cli lint automatically after export")
     parser.add_argument("--lint-bin", type=str, default=None, help="Optional path to backlot-cli binary")
     args = parser.parse_args(argv)
 
+    if args.convert_bvh:
+        out_dir = args.out if args.out is not None else args.convert_bvh.parent / f"{args.convert_bvh.stem}_pack"
+        bclip_path, manifest_path, info = convert_bvh_file_to_pack(args.convert_bvh, out_dir)
+        print(
+            f"[backlot-export] converted {args.convert_bvh} -> {bclip_path} "
+            f"({info['bone_count']} bones, {info['frame_count']} frames @ {info['fps']} fps, "
+            f"checksum={info['checksum_fnv1a64']:#018x})"
+        )
+        print(f"[backlot-export] wrote {manifest_path}")
+        if args.lint or args.lint_bin:
+            ok, output = run_backlot_lint(manifest_path, args.lint_bin)
+            print(output)
+            return 0 if ok else 1
+        return 0
+
+    if args.test_bsdf:
+        bsdf_bytes = _build_demo_bsdf_bytes()
+        info = verify_bsdf_bytes(bsdf_bytes)
+        assert info["byte_size"] == 4136, f"Expected 4136 bytes, got {info['byte_size']}"
+        print(
+            f"[backlot-export] bsdf self-test OK: {info['dims']} -> {info['byte_size']} bytes, "
+            f"checksum={info['checksum_fnv1a64']:#018x}"
+        )
+        if not args.demo_export:
+            return 0
+
     if args.demo_export:
         manifest_path, report_path = write_export_bundle(build_demo_scene(), args.demo_export)
+        bsdf_path = args.demo_export / "sdfs" / "demo_sphere.bsdf"
+        bsdf_path.parent.mkdir(parents=True, exist_ok=True)
+        bsdf_bytes = _build_demo_bsdf_bytes()
+        bsdf_info = verify_bsdf_bytes(bsdf_bytes)
+        bsdf_path.write_bytes(bsdf_bytes)
         print(f"[backlot-export] wrote {manifest_path}")
         print(f"[backlot-export] wrote {report_path}")
+        print(f"[backlot-export] wrote {bsdf_path} ({bsdf_info['byte_size']} bytes, verified)")
         if args.lint or args.lint_bin:
             ok, output = run_backlot_lint(manifest_path, args.lint_bin)
             print(output)

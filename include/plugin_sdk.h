@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 7
+#define GTA_SCENE_ABI_MINOR 8
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -54,7 +54,10 @@ enum {
     GTA_HOOK_ON_HOTKEY = 14,
     /* v0.7 tiered periodic hooks (param_hash carries quantized elapsed microseconds) */
     GTA_HOOK_ON_TICK_SIM = 15,
-    GTA_HOOK_ON_FRAME = 16
+    GTA_HOOK_ON_FRAME = 16,
+    /* v0.8 garment state transition & approach failure hooks */
+    GTA_HOOK_ON_GARMENT_STATE_CHANGED = 17,
+    GTA_HOOK_ON_APPROACH_FAILED = 18
 };
 
 typedef struct GtaPluginInfo {
@@ -213,6 +216,16 @@ typedef struct GtaHostApiVTable {
     uint32_t (*resolve_address_id)(void* ctx, uint64_t address_id, uint64_t* out_va);
     uint32_t (*resolve_native_hash)(void* ctx, uint64_t canonical_hash, uint64_t* out_current_hash);
     uint32_t (*register_hotkey)(void* ctx, const GtaHotkeyDesc* desc);
+    /* v0.8 additions */
+    int32_t (*set_scene_phase_warp)(void* ctx, uint64_t scene_handle, uint8_t profile);
+    int32_t (*set_spring_bone_scale)(void* ctx, uint64_t scene_handle, float scale);
+    int32_t (*set_garment_state)(void* ctx, uint64_t actor_handle, uint8_t slot, uint8_t state);
+    int32_t (*get_contact_telemetry)(
+        void* ctx,
+        uint64_t scene_handle,
+        uint64_t corridor_hash,
+        float* out_6_floats
+    );
 } GtaHostApiVTable;
 
 /* Required plugin exports */

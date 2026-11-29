@@ -6,16 +6,25 @@ pub mod audit;
 pub mod bclip;
 pub mod body_proxy;
 pub mod consequence;
+pub mod contact_driver;
+pub mod corridor;
 pub mod distribution;
+pub mod first_person;
+pub mod garment;
 pub mod ik;
+pub mod inertialize;
 pub mod lease;
 pub mod linter;
+pub mod local_sdf;
 pub mod manifest;
 pub mod nudge;
 pub mod pack_loader;
 pub mod pose_eval;
+pub mod pose_match;
+pub mod rig_profile;
 pub mod runner;
 pub mod snapshot;
+pub mod spring_bones;
 pub mod user_overrides;
 
 use backlot_bridge::{EntityHandle, InternedId, TickId};
@@ -37,34 +46,59 @@ pub use bclip::{
 };
 pub use body_proxy::{
     apply_contact_rules_to_expected, build_actor_torso_ellipsoids, capsule_vs_capsule,
-    capsule_vs_ellipsoid, check_actor_pair_penetrations, ellipsoid_vs_ellipsoid,
-    ground_penetration_mm, push_limb_pole_out_of_torso, resolve_node_contact_rules,
+    capsule_vs_ellipsoid, check_actor_pair_penetrations, compute_bidirectional_yield_pushout,
+    ellipsoid_vs_ellipsoid, ground_penetration_mm, push_limb_pole_out_of_torso,
+    refine_contact_with_local_sdf, resolve_node_contact_rules,
     target_bone_or_socket_to_proxy_parts, ActorBodyVolume, ExpectedContact, OrientedCapsule,
     OrientedEllipsoid, PenetrationSample, VolumePairContact,
 };
 pub use consequence::{
     ConsequenceProposal, ConsequenceRegistry, ResolvedConsequence, MAX_PENDING_CONSEQUENCES,
 };
+pub use contact_driver::{
+    eval_driver_curve, warp_phase, ContactDriverChannel, ContactDriverRuntime, ContactDriverSpec,
+    ContactDriverTargetSpec, PhaseWarpProfile,
+};
+pub use corridor::{
+    solve_corridor_contact, ChainProbeGeometry, CorridorContactTelemetry, CorridorGeometry,
+    CorridorSolveInput, CorridorSolveOutput,
+};
 pub use distribution::{
     evaluate_actor_distributions, parse_actor_flag, EffectiveEntityTags, EntityTagProvenance,
 };
+pub use first_person::{
+    FirstPersonCameraOutput, FirstPersonStabilizer, FirstPersonStabilizerConfig,
+};
+pub use garment::{
+    standard_garment_socket, GarmentRegistry, GarmentRuleSpec, GarmentSlot, GarmentState,
+    GarmentVariantSpec,
+};
 pub use lease::{EmergencyReleaseMask, EntityLease, EntityLeaseRegistry, LeaseScope};
 pub use ik::{
-    compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
-    compute_pole_pushout_offset_m, compute_region_surface_clearance_m,
-    compute_region_surface_clearance_with_context_m, solve_bone_space_ik,
-    solve_bone_space_ik_with_pole, solve_pair_alignment_probe, solve_two_bone_ik,
-    AlignmentProbeReport, BoneSpaceIkInput, BoneSpaceIkSolution, TwoBoneIkResult,
+    clamp_local_rotation_swing_twist, compute_pair_torso_separation_delta_m,
+    compute_pole_pushout_offset_for_pair_m, compute_pole_pushout_offset_m,
+    compute_region_surface_clearance_m, compute_region_surface_clearance_with_context_m,
+    decompose_swing_twist, default_joint_limit_for_bone, solve_bone_space_ik,
+    solve_bone_space_ik_with_pole, solve_multi_chain_ik, solve_pair_alignment_probe,
+    solve_two_bone_ik, split_delta_by_yield, AlignmentProbeReport, BoneSpaceIkInput,
+    BoneSpaceIkSolution, EffectorAlignMode, EffectorTarget, JointSwingTwistLimit,
+    MultiChainIkConfig, MultiChainIkResult, TwoBoneIkResult,
+};
+pub use inertialize::{
+    damper_exact, damper_exact_vec3, ActorInertializer, InertializeBoneState, InertializeConfig,
 };
 pub use linter::{
     lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
 };
+pub use local_sdf::{
+    LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary, LocalSdfSample,
+};
 pub use manifest::{
     parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
     ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec, ContactRuleMode, ContactRuleSpec,
-    DistributionRuleSpec, DistributionTargetKind, LayerConditionNode, ManifestParseError,
-    PackAssetsSpec, PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec, SocketSpec,
-    TriggerMode,
+    ContentRating, DistributionRuleSpec, DistributionTargetKind, EffectorSpec, LayerConditionNode,
+    ManifestParseError, PackAssetsSpec, PackManifest, PartialOverrideSpec, PostureState,
+    SceneTriggerSpec, SocketKind, SocketSpec, TriggerMode,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{
@@ -73,9 +107,15 @@ pub use pack_loader::{
     MAX_MANIFEST_BYTES,
 };
 pub use pose_eval::{
-    evaluate_actor_rig_pose, evaluate_actor_rig_pose_with_layers, posture_base_pose_overrides,
-    ActorRigPose, EvaluatedIkPin, PoseOverrideLayer,
+    apply_reactive_bone_layers, evaluate_actor_rig_pose, evaluate_actor_rig_pose_with_effectors,
+    evaluate_actor_rig_pose_with_layers, evaluate_pose_layer_stack_into,
+    posture_base_pose_overrides, ActorRigPose, EvaluatedIkPin, FacialArbitrationState,
+    FacialSubScope, PoseEvalScratch, PoseLayerStackInput, PoseOverrideLayer,
 };
+pub use pose_match::{
+    BclipPoseFeatures, EntryMatchMode, PoseFeature, PoseFeatureCache, PoseMatchWeights,
+};
+pub use rig_profile::{solve_fk_with_profile, RigProfile};
 pub use runner::{
     compute_capture_radius_m, compute_pair_capture_radius_m, eval_conditions,
     find_posture_transition_path, resolve_active_override, resolve_actor_bone_or_socket,
@@ -85,6 +125,9 @@ pub use runner::{
 pub use snapshot::{
     AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, SceneCatalogEntry,
     SceneCatalogQuery, MAX_RETIRED_GENERATIONS,
+};
+pub use spring_bones::{
+    compute_procedural_breathing, ActorSpringBoneRuntime, SpringBoneChannelState, SpringBoneSpec,
 };
 pub use user_overrides::{
     apply_user_overrides, load_user_overrides, save_user_overrides_atomic, UserOverrides,
@@ -2627,6 +2670,7 @@ input_action = "choose_b"
             min_roles: Some(1),
             max_roles: Some(2),
             anchor_type: Some("wall".into()),
+            ..Default::default()
         });
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].full_id, "mod.defeat-pack:surrender_grapple");
@@ -4284,5 +4328,1865 @@ contact_rules = [
             Some(mask),
         );
         assert_eq!(filtered.len(), 1);
+    }
+
+    #[test]
+    fn zero_pop_mid_clip_node_switch_continuity() {
+        use std::sync::Arc;
+        use backlot_bridge::{MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "test.inertialize"
+name = "Inertialize Test"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "switch_test"
+display_name = "Switch Test"
+entry_node = "node_a"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "node_a"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+  bclip_path = "clips/a.bclip"
+
+[[scenes.nodes]]
+id = "node_b"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_b"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+  bclip_path = "clips/b.bclip"
+
+[[scenes.edges]]
+from = "node_a"
+to = "node_b"
+trigger = "on_input"
+input_action = "switch"
+inertialize_half_life_sec = 0.15
+"#;
+        let pack = parse_manifest_toml(toml).unwrap();
+        assert!(lint_manifest(&pack).is_empty());
+
+        let clip_a = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 2000,
+                clip_id_hash: bclip::fnv1a_64(b"clip_a"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 57005,
+                translations: Some(vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+                rotations: Some(vec![Quat::IDENTITY.to_array(), Quat::IDENTITY.to_array()]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        let target_rot = Quat::from_rotation_z(1.2);
+        let clip_b = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 2000,
+                clip_id_hash: bclip::fnv1a_64(b"clip_b"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 57005,
+                translations: Some(vec![[0.6, 0.0, 0.0], [0.6, 0.0, 0.0]]),
+                rotations: Some(vec![target_rot.to_array(), target_rot.to_array()]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert("clips/a.bclip", Arc::new(clip_a));
+        clip_lib.insert("clips/b.bclip", Arc::new(clip_b));
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), actor);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.inertialize:switch_test"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut tick_id = 1u64;
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        for _ in 0..5 {
+            bridge.capture_snapshot(tick_id, &mut snap);
+            snap.delta_sec = 1.0 / 60.0;
+            runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
+            let st: Vec<_> = cmds
+                .drain(..)
+                .map(|command| StampedCommand { issued_tick: tick_id, command })
+                .collect();
+            bridge.execute_commands(tick_id, &st);
+            tick_id += 1;
+        }
+        assert_eq!(runner.active_scene_info(sid).unwrap().current_node_id, "node_a");
+
+        // Trigger switch on input -> transitions to node_b at the end of this tick.
+        assert!(runner.submit_input(sid, "initiator", "switch"));
+        bridge.capture_snapshot(tick_id, &mut snap);
+        snap.delta_sec = 1.0 / 60.0;
+        runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
+        let st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand { issued_tick: tick_id, command })
+            .collect();
+        bridge.execute_commands(tick_id, &st);
+        tick_id += 1;
+        assert_eq!(runner.active_scene_info(sid).unwrap().current_node_id, "node_b");
+
+        // First tick in node_b: inertialized output must stay close to node_a (0.0), not pop to 0.6.
+        bridge.capture_snapshot(tick_id, &mut snap);
+        snap.delta_sec = 1.0 / 60.0;
+        runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
+        let first_b_ov = cmds
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides { overrides, .. } => Some(overrides),
+                _ => None,
+            })
+            .expect("expected ApplyBonePoseOverrides on first tick of node_b");
+        let first_x = first_b_ov[0].local_translation.unwrap()[0];
+        assert!(
+            first_x < 0.15,
+            "inertialized transition should stay continuous near 0.0, got {first_x}"
+        );
+        assert!(
+            !runner.actor_tracked_velocities(sid, actor).is_empty(),
+            "actor_tracked_velocities should report tracked bones"
+        );
+        let st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand { issued_tick: tick_id, command })
+            .collect();
+        bridge.execute_commands(tick_id, &st);
+        tick_id += 1;
+
+        // After ~1.0s (60 ticks, > 6 half-lives), output should converge smoothly to 0.6.
+        for _ in 0..60 {
+            bridge.capture_snapshot(tick_id, &mut snap);
+            snap.delta_sec = 1.0 / 60.0;
+            runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
+            if let Some(ov) = cmds.iter().rev().find_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides {
+                    additive: false,
+                    overrides,
+                    ..
+                } => Some(overrides.clone()),
+                _ => None,
+            }) {
+                let x = ov[0].local_translation.unwrap()[0];
+                if x > 0.59 {
+                    return;
+                }
+            }
+            let st: Vec<_> = cmds
+                .drain(..)
+                .map(|command| StampedCommand { issued_tick: tick_id, command })
+                .collect();
+            bridge.execute_commands(tick_id, &st);
+            tick_id += 1;
+        }
+        panic!("inertialized pose did not converge to target 0.6 within 60 ticks");
+    }
+
+    #[test]
+    fn best_pose_transition_matching_selects_non_zero_timestamp() {
+        use std::sync::Arc;
+        use backlot_bridge::{resolve_bone_id, MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "test.pose-match"
+name = "Pose Match Test"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "match_scene"
+display_name = "Match Scene"
+entry_node = "node_a"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "node_a"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+  bclip_path = "clips/a.bclip"
+
+[[scenes.nodes]]
+id = "node_b"
+duration_sec = 2.0
+entry_match = "best_pose"
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_b"
+  bone_mask = "full"
+  bclip_path = "clips/b.bclip"
+
+[[scenes.edges]]
+from = "node_a"
+to = "node_b"
+trigger = "on_complete"
+"#;
+        let pack = parse_manifest_toml(toml).unwrap();
+        assert!(lint_manifest(&pack).is_empty());
+
+        let raised_rot = Quat::from_rotation_x(1.2);
+        let r_upperarm = resolve_bone_id("SKEL_R_UpperArm");
+        let clip_a = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 2000,
+                clip_id_hash: bclip::fnv1a_64(b"pm_clip_a"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: r_upperarm,
+                translations: None,
+                rotations: Some(vec![raised_rot.to_array(), raised_rot.to_array()]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        // clip_b: frame 0..15 neutral, frame 20..40 raised_rot, frame 41..60 neutral.
+        let mut rots_b = Vec::with_capacity(61);
+        for i in 0..=60 {
+            let t = if (20..=40).contains(&i) { 1.0 } else { 0.0 };
+            rots_b.push(Quat::IDENTITY.slerp(raised_rot, t).to_array());
+        }
+        let clip_b = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 61,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 2000,
+                clip_id_hash: bclip::fnv1a_64(b"pm_clip_b"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: r_upperarm,
+                translations: None,
+                rotations: Some(rots_b),
+            }],
+            root_motion: None,
+            markers: vec![],
+        };
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert("clips/a.bclip", Arc::new(clip_a));
+        clip_lib.insert("clips/b.bclip", Arc::new(clip_b));
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), actor);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.pose-match:match_scene"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+        let init_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand { issued_tick: 0, command })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        // Tick in node_a for 60 ticks (~1.0s) so entry inertialization settles to the raised arm pose.
+        let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        for tick_id in 1..=60u64 {
+            bridge.capture_snapshot(tick_id, &mut snap);
+            snap.delta_sec = 1.0 / 60.0;
+            runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
+            let st: Vec<_> = cmds
+                .drain(..)
+                .map(|command| StampedCommand { issued_tick: tick_id, command })
+                .collect();
+            bridge.execute_commands(tick_id, &st);
+        }
+
+        runner
+            .jump_to_node_with_match(sid, "node_b", EntryMatchMode::BestPose, Some(&clip_lib), &snap)
+            .unwrap();
+
+        let mut snap2 = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        bridge.capture_snapshot(61, &mut snap2);
+        snap2.delta_sec = 1.0 / 60.0;
+        runner.tick_with_clips(&snap2, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
+        let ov = cmds
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides { overrides, .. } => Some(overrides),
+                _ => None,
+            })
+            .expect("expected ApplyBonePoseOverrides after jump_to_node_with_match");
+        let q = Quat::from_array(ov[0].local_rotation.unwrap());
+        let angle_to_raised = q.angle_between(raised_rot);
+        assert!(
+            angle_to_raised < 0.25,
+            "best_pose should jump into the raised-arm region (~0.67s..1.33s), angle diff={angle_to_raised}"
+        );
+    }
+
+    #[test]
+    fn deterministic_replay_across_identical_seeds() {
+        use std::sync::Arc;
+        use backlot_bridge::{resolve_bone_id, MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "test.determinism"
+name = "Determinism Test"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "det_scene"
+display_name = "Det Scene"
+entry_node = "node_a"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "node_a"
+duration_sec = 0.2
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+  bclip_path = "clips/a.bclip"
+
+[[scenes.nodes]]
+id = "node_b"
+duration_sec = 0.5
+entry_match = "best_pose"
+inertialize_half_life_sec = 0.12
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_b"
+  bone_mask = "full"
+  bclip_path = "clips/b.bclip"
+
+[[scenes.edges]]
+from = "node_a"
+to = "node_b"
+trigger = "on_complete"
+entry_match = "best_pose"
+inertialize_half_life_sec = 0.12
+"#;
+        let pack = parse_manifest_toml(toml).unwrap();
+        let r_hand = resolve_bone_id("SKEL_R_Hand");
+        let clip_a = Arc::new(Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 200,
+                clip_id_hash: bclip::fnv1a_64(b"det_a"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: r_hand,
+                translations: Some(vec![[0.0, 0.0, 0.0], [0.1, 0.2, 0.0]]),
+                rotations: Some(vec![Quat::IDENTITY.to_array(), Quat::from_rotation_z(0.5).to_array()]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        });
+        let clip_b = Arc::new(Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 500,
+                clip_id_hash: bclip::fnv1a_64(b"det_b"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: r_hand,
+                translations: Some(vec![[0.2, 0.1, 0.0], [0.1, 0.2, 0.0]]),
+                rotations: Some(vec![Quat::from_rotation_z(0.1).to_array(), Quat::from_rotation_z(0.5).to_array()]),
+            }],
+            root_motion: None,
+            markers: vec![],
+        });
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert("clips/a.bclip", clip_a);
+        clip_lib.insert("clips/b.bclip", clip_b);
+
+        let run_once = || -> Vec<Vec<SceneCommand>> {
+            let mut bridge = MockBridge::new(1.0 / 60.0);
+            let actor = bridge.spawn_actor(
+                42,
+                TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+                SkeletonMetrics::preset_average(),
+                false,
+            );
+            let mut cmds = Vec::new();
+            let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut cmds);
+            let mut runner = SceneRunner::default();
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), actor);
+            runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("test.determinism:det_scene"),
+                    roles,
+                    None,
+                    &mut cmds,
+                )
+                .unwrap();
+            let init_st: Vec<_> = cmds
+                .iter()
+                .cloned()
+                .map(|command| StampedCommand { issued_tick: 0, command })
+                .collect();
+            bridge.execute_commands(0, &init_st);
+            let mut trace = vec![cmds];
+            let mut snap = WorldSnapshot::with_capacity(2, 32, 1, 1);
+            for tick_id in 1..=30u64 {
+                let mut tick_cmds = Vec::new();
+                bridge.capture_snapshot(tick_id, &mut snap);
+                snap.delta_sec = 1.0 / 60.0;
+                runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut tick_cmds);
+                let st: Vec<_> = tick_cmds
+                    .iter()
+                    .cloned()
+                    .map(|command| StampedCommand { issued_tick: tick_id, command })
+                    .collect();
+                bridge.execute_commands(tick_id, &st);
+                trace.push(tick_cmds);
+            }
+            trace
+        };
+
+        let trace_1 = run_once();
+        let trace_2 = run_once();
+        assert_eq!(trace_1, trace_2, "identical seeds must produce bit-identical command traces");
+    }
+
+    #[test]
+    fn corridor_align_headless_insertion_clamps_depth_centers_radially_and_updates_telemetry() {
+        use backlot_bridge::{MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let manifest_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.corridor-test"
+name = "Acme Corridor"
+version = "1.0.0"
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.probe_chain]
+parent_bone = "SKEL_Pelvis"
+kind = "chain"
+offset_local = [0.0, 0.0, 0.0]
+chain_bones = ["SKEL_Spine0", "SKEL_Spine1", "SKEL_Spine2"]
+segment_radii_m = [0.02, 0.018, 0.015]
+max_bend_per_joint_deg = 20.0
+compliance = 0.8
+
+[sockets.target_corridor]
+parent_bone = "SKEL_Pelvis"
+kind = "corridor"
+offset_local = [0.0, 0.0, 0.0]
+entry_radius_m = 0.04
+min_depth_m = 0.02
+max_depth_m = 0.14
+curve_bend_deg = [18.0, 0.0]
+compliance = 0.2
+
+[[scenes]]
+id = "corridor_scene"
+display_name = "Corridor Scene"
+entry_node = "insert"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "insert"
+duration_sec = 1.0
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "probe_chain"
+  target_bone = "target_corridor"
+  max_cone_deg = 25.0
+  min_depth_m = 0.02
+  max_depth_m = 0.14
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@corridor@v1"
+  anim_clip = "probe_a"
+  bone_mask = "full_body"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "acme@corridor@v1"
+  anim_clip = "corridor_b"
+  bone_mask = "full_body"
+"#;
+
+        let manifest = parse_manifest_toml(manifest_toml).expect("manifest should parse");
+        let issues = lint_manifest(&manifest);
+        assert!(
+            !issues.iter().any(|i| i.severity == LintSeverity::Error),
+            "expected no lint errors, got: {issues:?}"
+        );
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        // Place probe at off-center (x=0.05) and too deep (y=0.25 > max_depth 0.14), target at origin.
+        let h1 = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::new(0.05, 0.25, 0.0), Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let h2 = bridge.spawn_actor(
+            2,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(std::slice::from_ref(&manifest), &mut init_cmds);
+
+        let mut runner = SceneRunner::default();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), h1);
+        roles.insert("target".to_string(), h2);
+
+        let scene_id = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.corridor-test:corridor_scene"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("scene should start");
+        let stamped: Vec<_> = init_cmds
+            .iter()
+            .cloned()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &stamped);
+
+        let mut world = WorldSnapshot::with_capacity(2, 32, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+
+        let mut tick_cmds = Vec::new();
+        runner.tick(&mut manager, &world, &DummyCtx, &mut tick_cmds);
+
+        let telem = runner
+            .corridor_telemetry(scene_id, "target_corridor")
+            .expect("live corridor telemetry must be populated");
+        assert!(telem.entry_contact, "probe at y=0.25 must report entry_contact");
+        assert!((telem.depth_m - 0.25).abs() < 1e-4);
+        assert!(
+            (telem.normalized_depth - 1.0).abs() < 1e-4,
+            "clamped depth at >= max_depth must normalize to 1.0, got {}",
+            telem.normalized_depth
+        );
+        assert!(
+            (telem.radial_offset_m[0] - 0.05).abs() < 1e-4,
+            "expected radial offset x=0.05, got {:?}",
+            telem.radial_offset_m
+        );
+        assert!(
+            runner.all_corridor_telemetry(scene_id).len() == 1,
+            "expected 1 corridor telemetry entry"
+        );
+
+        let has_pelvis_corr = tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetPelvisOffset { actor, delta_world, .. }
+                if *actor == h1 && delta_world[0] < -0.01 && delta_world[1] < -0.05
+        ));
+        assert!(
+            has_pelvis_corr,
+            "expected SetPelvisOffset centering x and clamping depth y on initiator: {tick_cmds:?}"
+        );
+
+        let has_effector = tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetSixDofEffector { actor, .. } if *actor == h1
+        ));
+        assert!(has_effector, "expected SetSixDofEffector for probe: {tick_cmds:?}");
+
+        let has_chain_overrides = tick_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::ApplyBonePoseOverrides { actor, overrides, .. }
+                if *actor == h1 && overrides.len() == 3
+        ));
+        assert!(
+            has_chain_overrides,
+            "expected ApplyBonePoseOverrides with 3 chain bones: {tick_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn local_sdf_refinement_and_bidirectional_yield_pushout_verify_bsdf_roundtrip() {
+        use std::path::Path;
+        use backlot_bridge::TransformPod;
+        use glam::{Quat, Vec3};
+
+        // Cross-language check if /tmp/backlot_demo_p3/sdfs/demo_sphere.bsdf exists,
+        // otherwise bake a deterministic sphere SDF grid in-memory and roundtrip via bytes.
+        let demo_path = Path::new("/tmp/backlot_demo_p3/sdfs/demo_sphere.bsdf");
+        let grid = if demo_path.exists() {
+            LocalSdfGrid::load_from_file(demo_path).expect("demo_sphere.bsdf should decode")
+        } else {
+            let baked = LocalSdfGrid::bake_from_fn(
+                [16, 16, 16],
+                10.0,
+                [-0.075, -0.075, -0.075],
+                0,
+                |p| p.length() - 0.04,
+            )
+            .expect("bake sphere SDF");
+            let bytes = baked.to_bytes();
+            LocalSdfGrid::from_bytes(&bytes).expect("roundtrip .bsdf bytes")
+        };
+
+        let bone_world = TransformPod::from_glam(Vec3::new(1.0, 2.0, 0.5), Quat::IDENTITY);
+        // Query 10mm inside the +X surface of the 40mm-radius sphere (at +30mm X).
+        let query_world = Vec3::new(1.03, 2.0, 0.5);
+        let refined = refine_contact_with_local_sdf(None, &grid, bone_world, query_world)
+            .expect("query inside SDF must produce refined contact");
+
+        assert!(
+            refined.signed_distance_m < 0.0 && refined.penetration_mm > 5.0,
+            "expected negative SDF distance and >5mm penetration, got {refined:?}"
+        );
+        assert!(
+            refined.normal[0] > 0.8,
+            "expected outward +X normal, got {:?}",
+            refined.normal
+        );
+
+        // Bidirectional yield push-out: penetration exceeds max_squish_mm = 4.0
+        let (push_a, push_b) =
+            compute_bidirectional_yield_pushout(&refined, 0.75, 0.25, 4.0);
+        assert!(push_a.length() > 0.0 && push_b.length() > 0.0);
+        let ratio = push_a.length() / push_b.length();
+        assert!(
+            (ratio - 3.0).abs() < 1e-3,
+            "expected 3:1 push-out ratio for compliance 0.75 vs 0.25, got {ratio}"
+        );
+        assert!(
+            push_a.dot(push_b) < 0.0,
+            "push-out vectors must oppose each other"
+        );
+
+        // When penetration <= max_squish_mm, push-out is zero.
+        let (zero_a, zero_b) =
+            compute_bidirectional_yield_pushout(&refined, 0.5, 0.5, refined.penetration_mm + 1.0);
+        assert_eq!(zero_a, Vec3::ZERO);
+        assert_eq!(zero_b, Vec3::ZERO);
+    }
+
+    #[test]
+    fn phase4_reactive_drivers_spring_bones_phase_warp_and_scale() {
+        use backlot_bridge::{MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml_src = r#"
+schema_version = 1
+
+[pack]
+id = "acme.phase4-test"
+name = "Phase 4 Test"
+version = "1.0.0"
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.mouth]
+parent_bone = "SKEL_Head"
+kind = "corridor"
+
+[[contact_drivers]]
+id = "jaw_open"
+source_socket = "mouth"
+inputs = ["normalized_depth"]
+  [[contact_drivers.targets]]
+  bone = "FACIAL_jaw"
+  channel = "rot_x_deg"
+  curve = [[0.0, 5.0], [1.0, 30.0]]
+
+[[spring_bones]]
+id = "chest_jiggle"
+bone = "SKEL_Spine2"
+freq_hz = 4.0
+damping = 0.5
+max_offset_mm = 20.0
+max_rot_deg = 12.0
+gravity_bias = [0.0, 0.0, -9.81]
+
+[[scenes]]
+id = "reactive_scene"
+display_name = "Reactive Scene"
+entry_node = "idle"
+  [[scenes.roles]]
+  slot = "initiator"
+  [[scenes.nodes]]
+  id = "idle"
+  duration_sec = 1.0
+  looping = true
+    [[scenes.nodes.clips]]
+    role = "initiator"
+    anim_dict = "acme@test"
+    anim_clip = "idle_a"
+    bone_mask = "full_body"
+"#;
+
+        let manifest = parse_manifest_toml(toml_src).expect("parse phase4 manifest");
+        let issues = lint_manifest(&manifest);
+        assert!(
+            issues.iter().all(|i| i.severity != LintSeverity::Error),
+            "unexpected lint errors: {issues:?}"
+        );
+
+        // Standalone contact_drivers-only pack passes E0203.
+        let drivers_only = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.drivers-only"
+name = "Drivers Only"
+version = "1.0.0"
+[sockets.mouth]
+parent_bone = "SKEL_Head"
+[[contact_drivers]]
+id = "jaw_open"
+source_socket = "mouth"
+  [[contact_drivers.targets]]
+  bone = "FACIAL_jaw"
+  channel = "rot_x_deg"
+  curve = [[0.0, 0.0], [1.0, 20.0]]
+"#,
+        )
+        .unwrap();
+        assert!(!lint_manifest(&drivers_only).iter().any(|i| i.code == "E0203"));
+
+        // Invalid source_socket -> E0229, invalid spring freq_hz -> E0209.
+        let bad_manifest = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.bad-phase4"
+name = "Bad Phase 4"
+version = "1.0.0"
+[[contact_drivers]]
+id = "d1"
+source_socket = "missing_socket"
+  [[contact_drivers.targets]]
+  bone = "FACIAL_jaw"
+  channel = "rot_x_deg"
+[[spring_bones]]
+id = "s1"
+bone = "SKEL_Spine2"
+freq_hz = 0.0
+"#,
+        )
+        .unwrap();
+        let bad_issues = lint_manifest(&bad_manifest);
+        assert!(bad_issues.iter().any(|i| i.code == "E0229"));
+        assert!(bad_issues.iter().any(|i| i.code == "E0209"));
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        let scene_hash = hash_canonical_str("acme.phase4-test:reactive_scene");
+        let sid = runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut init_cmds)
+            .expect("start scene");
+
+        runner
+            .set_scene_phase_warp(sid, PhaseWarpProfile::SnapApex)
+            .expect("set phase warp");
+        runner
+            .set_spring_bone_scale(sid, 0.75)
+            .expect("set spring bone scale");
+        assert!(runner.set_spring_bone_scale(sid, -1.0).is_err());
+        assert!(runner.set_spring_bone_scale(sid, f32::NAN).is_err());
+
+        let init_st: Vec<_> = init_cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut world = WorldSnapshot::default();
+        bridge.capture_snapshot(1, &mut world);
+
+        let mut cmds = Vec::new();
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        cmds.clear();
+        bridge.capture_snapshot(2, &mut world);
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+
+        let driver_hash = hash_canonical_str("__backlot_reactive_drivers");
+        let spring_hash = hash_canonical_str("__backlot_spring_bones");
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::ApplyBonePoseOverrides { actor: a, bone_mask, additive: true, overrides, .. }
+                if *a == actor && *bone_mask == driver_hash && !overrides.is_empty()
+            )),
+            "expected reactive driver ApplyBonePoseOverrides: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::ApplyBonePoseOverrides { actor: a, bone_mask, additive: true, overrides, .. }
+                if *a == actor && *bone_mask == spring_hash && !overrides.is_empty()
+            )),
+            "expected spring bone ApplyBonePoseOverrides: {cmds:?}"
+        );
+
+        // Verify apply_reactive_bone_layers works cleanly on ActorRigPose.
+        let base_pose = evaluate_actor_rig_pose(
+            "initiator",
+            actor,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            PostureState::Standing,
+            &[],
+            [0.0; 3],
+            &[],
+        );
+        let breathing = compute_procedural_breathing(0.5, 0.8, 0.4, 0.9);
+        let layered = apply_reactive_bone_layers(
+            &base_pose,
+            SkeletonMetrics::preset_average(),
+            &[PoseOverrideLayer {
+                additive: true,
+                weight: 1.0,
+                overrides: breathing,
+            }],
+        );
+        assert_eq!(layered.bones.len(), base_pose.bones.len());
+    }
+
+    #[test]
+    fn phase5_garment_state_keyframe_emits_garment_and_wearable_cmds_and_resolves_garment_sockets() {
+        use backlot_bridge::{MockBridge, StampedCommand, TransformPod, WearableFlags};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.phase5-garment"
+name = "Phase 5 Garment Test"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[garment_states.jacket]
+slot = "outerwear"
+worn_drawable_id = 0
+worn_thickness_mm = 12.0
+  [garment_states.jacket.open]
+  drawable_id = 5
+  texture_id = 2
+  thickness_mm = 8.0
+  exposes_flags = ["exposed_torso"]
+
+[[scenes]]
+id = "garment_scene"
+display_name = "Garment Scene"
+entry_node = "open_jacket"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "open_jacket"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.0
+  role = "initiator"
+  kind = "garment_state"
+  garment_slot = "outerwear"
+  garment_state = "open"
+"#;
+
+        let manifest = parse_manifest_toml(toml).expect("valid phase5 garment manifest");
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        let scene_hash = hash_canonical_str("acme.phase5-garment:garment_scene");
+        runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut init_cmds)
+            .expect("start scene");
+
+        let init_st: Vec<_> = init_cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut world = WorldSnapshot::default();
+        let mut cmds = Vec::new();
+        for tick in 1..=3 {
+            bridge.capture_snapshot(tick, &mut world);
+            runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        }
+
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetGarmentState {
+                    actor: a,
+                    slot,
+                    state,
+                    drawable: 5,
+                    texture: 2,
+                    thickness_mm,
+                } if *a == actor
+                    && *slot == GarmentSlot::Outerwear.as_u8()
+                    && *state == GarmentState::Open.as_u8()
+                    && (*thickness_mm - 8.0).abs() < 1e-4
+            )),
+            "expected SetGarmentState for outerwear -> open: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetWearableProp {
+                    actor: a,
+                    wearable,
+                    equipped: true,
+                    ..
+                } if *a == actor && *wearable == WearableFlags::EXPOSED_TORSO
+            )),
+            "expected SetWearableProp EXPOSED_TORSO = true: {cmds:?}"
+        );
+
+        let snap_ref = manager.current();
+        let actor_snap = world.actors.iter().find(|a| a.handle == actor).unwrap();
+        let (pos, bone, proxy) = resolve_actor_bone_or_socket(
+            actor_snap,
+            "garment:zipper",
+            "acme.phase5-garment",
+            &snap_ref,
+            &world,
+        );
+        assert!(pos.is_finite());
+        assert_eq!(bone, Some("SKEL_Spine2"));
+        assert_eq!(proxy, Some("chest"));
+    }
+
+    #[test]
+    fn phase5_mock_bridge_appearance_snapshot_and_restore_on_abort() {
+        use backlot_bridge::{MockBridge, StampedCommand, TransformPod, WearableFlags};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.phase5-restore"
+name = "Phase 5 Restore Test"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[garment_states.jacket]
+slot = "outerwear"
+worn_drawable_id = 0
+worn_thickness_mm = 10.0
+  [garment_states.jacket.removed]
+  drawable_id = 15
+  texture_id = 0
+  thickness_mm = 0.0
+
+[[scenes]]
+id = "strip_scene"
+display_name = "Strip Scene"
+entry_node = "strip"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "strip"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.0
+  role = "initiator"
+  kind = "garment_state"
+  garment_slot = "outerwear"
+  garment_state = "removed"
+"#;
+
+        let manifest = parse_manifest_toml(toml).expect("valid manifest");
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        // Equip JACKET before starting the scene.
+        bridge.execute_commands(
+            0,
+            &[StampedCommand {
+                issued_tick: 0,
+                command: SceneCommand::SetWearableProp {
+                    actor,
+                    wearable: WearableFlags::JACKET,
+                    equipped: true,
+                    prop_hash: 0,
+                },
+            }],
+        );
+        let mut pre_world = WorldSnapshot::default();
+        bridge.capture_snapshot(0, &mut pre_world);
+        assert!(pre_world.actors[0].wearables.contains(WearableFlags::JACKET));
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        let scene_hash = hash_canonical_str("acme.phase5-restore:strip_scene");
+        let sid = runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut init_cmds)
+            .expect("start scene");
+
+        let init_st: Vec<_> = init_cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 1,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(1, &init_st);
+
+        let mut world = WorldSnapshot::default();
+        let mut cmds = Vec::new();
+        for tick in 2..=4 {
+            bridge.capture_snapshot(tick, &mut world);
+            runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        }
+
+        let tick_st: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 3,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(3, &tick_st);
+
+        let mut mid_world = WorldSnapshot::default();
+        bridge.capture_snapshot(4, &mut mid_world);
+        assert!(
+            !mid_world.actors[0].wearables.contains(WearableFlags::JACKET),
+            "JACKET should be removed during scene"
+        );
+
+        let mut abort_cmds = Vec::new();
+        assert!(runner.abort_scene(&mut manager, sid, &mut abort_cmds));
+        let abort_st: Vec<_> = abort_cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 5,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(5, &abort_st);
+
+        let mut post_world = WorldSnapshot::default();
+        bridge.capture_snapshot(6, &mut post_world);
+        assert!(
+            post_world.actors[0].wearables.contains(WearableFlags::JACKET),
+            "MockBridge must restore JACKET wearable on scene abort"
+        );
+    }
+
+    #[test]
+    fn phase5_two_actor_scene_emits_inject_cloth_colliders() {
+        use backlot_bridge::{MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.phase5-cloth"
+name = "Phase 5 Cloth Test"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "two_actor"
+display_name = "Two Actor"
+entry_node = "idle"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "idle"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "dict_b"
+  anim_clip = "clip_b"
+  bone_mask = "full"
+"#;
+
+        let manifest = parse_manifest_toml(toml).expect("valid manifest");
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let init_h = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::new(0.0, -0.6, 0.0), Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let targ_h = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.0), Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), init_h);
+        roles.insert("target".to_string(), targ_h);
+        let scene_hash = hash_canonical_str("acme.phase5-cloth:two_actor");
+        runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut init_cmds)
+            .expect("start scene");
+
+        let init_st: Vec<_> = init_cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut world = WorldSnapshot::default();
+        let mut cmds = Vec::new();
+        for tick in 1..=3 {
+            bridge.capture_snapshot(tick, &mut world);
+            runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        }
+
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::InjectClothColliders {
+                    target_actor,
+                    source_actor,
+                    capsules,
+                } if *target_actor == targ_h && *source_actor == init_h && capsules.len() == 6
+            )),
+            "expected InjectClothColliders from initiator to target: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::InjectClothColliders {
+                    target_actor,
+                    source_actor,
+                    capsules,
+                } if *target_actor == init_h && *source_actor == targ_h && capsules.len() == 6
+            )),
+            "expected InjectClothColliders from target to initiator: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn phase5_emergency_abort_emits_euphoria_velocity_handoff() {
+        use backlot_bridge::{ActorStateFlags, MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.phase5-abort"
+name = "Phase 5 Abort Test"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "abort_scene"
+display_name = "Abort Scene"
+entry_node = "idle"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "idle"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+"#;
+
+        let manifest = parse_manifest_toml(toml).expect("valid manifest");
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        let scene_hash = hash_canonical_str("acme.phase5-abort:abort_scene");
+        runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut init_cmds)
+            .expect("start scene");
+
+        let init_st: Vec<_> = init_cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut world = WorldSnapshot::default();
+        let mut cmds = Vec::new();
+        for tick in 1..=3 {
+            bridge.capture_snapshot(tick, &mut world);
+            runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        }
+
+        // Simulate emergency combat flag on the actor.
+        cmds.clear();
+        world.actors[0].flags.insert(ActorStateFlags::IN_COMBAT);
+        runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetEuphoriaVelocityHandoff {
+                    actor: a,
+                    stiffness,
+                    ..
+                } if *a == actor && (*stiffness - 0.35).abs() < 1e-6
+            )),
+            "expected SetEuphoriaVelocityHandoff on emergency combat abort: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn multi_mod_5_stage_pose_layer_stack_and_scratch_capacity_invariance() {
+        use backlot_bridge::bones::{SKEL_HEAD, SKEL_L_HAND, SKEL_SPINE2, SKEL_SPINE3};
+        use backlot_bridge::{BonePoseOverride, TransformPod};
+        use glam::{Quat, Vec3};
+
+        const SKEL_EYE_L: u16 = 25260;
+        const SKEL_JAW: u16 = 20623;
+
+        let skel = SkeletonMetrics::preset_average();
+        let actor = EntityHandle::new(11, 1);
+
+        // Stage 1: Base Scene layer.
+        let base_layers = [PoseOverrideLayer {
+            additive: false,
+            weight: 1.0,
+            overrides: vec![BonePoseOverride {
+                bone_id: SKEL_SPINE2,
+                local_translation: None,
+                local_rotation: Some(Quat::from_rotation_x(0.08).to_array()),
+                weight: 1.0,
+            }],
+        }];
+
+        // Stage 2: Additive Layer + Corridor output (simulated spine/hand additive delta).
+        let corridor_out = solve_corridor_contact(&CorridorSolveInput {
+            corridor_world: TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.9), Quat::IDENTITY),
+            corridor: CorridorGeometry {
+                entry_radius_m: 0.14,
+                min_depth_m: 0.0,
+                max_depth_m: 0.4,
+                curve_bend_deg: [0.0, 0.0],
+                max_cone_deg: 35.0,
+            },
+            probe_base_world: TransformPod::from_glam(Vec3::new(0.0, -0.25, 0.9), Quat::IDENTITY),
+            probe_tip_world: Vec3::new(0.0, 0.05, 0.9),
+            probe_radius_m: 0.04,
+            chain: None,
+            prev_depth_m: Some(0.0),
+            dt: 1.0 / 60.0,
+            probe_yield: 0.5,
+            corridor_yield: 0.5,
+        });
+        assert!(corridor_out.telemetry.depth_m.is_finite());
+
+        let additive_layers = [PoseOverrideLayer {
+            additive: true,
+            weight: 1.0,
+            overrides: vec![BonePoseOverride {
+                bone_id: SKEL_SPINE3,
+                local_translation: None,
+                local_rotation: Some(Quat::from_rotation_z(0.05).to_array()),
+                weight: 1.0,
+            }],
+        }];
+
+        // Stage 3: Multi-Chain 6-DoF effector.
+        let effectors = [EffectorTarget {
+            source_bone_id: SKEL_L_HAND,
+            source_offset_local: Vec3::ZERO,
+            source_rot_local: Quat::IDENTITY,
+            target_world: Vec3::new(0.25, -0.35, 1.15),
+            target_rot: None,
+            position_weight: 0.85,
+            orientation_weight: 0.0,
+            align_mode: EffectorAlignMode::PositionOnly,
+        }];
+
+        // Stage 4: Contact Driver + Spring Bone reactive layer.
+        let driver_val = eval_driver_curve(&[[0.0, 0.0], [1.0, 0.04]], 0.5);
+        let mut spring_rt = ActorSpringBoneRuntime::new();
+        let spring_overrides = spring_rt.step(
+            &[SpringBoneSpec {
+                id: "head_bob".into(),
+                bone: "SKEL_Head".into(),
+                freq_hz: 4.0,
+                damping: 0.7,
+                response: 1.0,
+                max_offset_mm: 40.0,
+                max_rot_deg: 8.0,
+                gravity_bias: [0.0; 3],
+            }],
+            &[(SKEL_HEAD, TransformPod::IDENTITY)],
+            &[(SKEL_HEAD, Vec3::new(0.0, 0.0, driver_val))],
+            1.0 / 60.0,
+        );
+        let reactive_layers = [PoseOverrideLayer {
+            additive: true,
+            weight: 1.0,
+            overrides: spring_overrides,
+        }];
+
+        // Stage 5: Facial arbitration (EyesGaze + MouthContact overriding MouthAudio).
+        let eye_rot = Quat::from_rotation_z(0.12).to_array();
+        let mouth_audio_rot = Quat::from_rotation_x(0.45).to_array();
+        let mouth_contact_rot = Quat::from_rotation_x(-0.18).to_array();
+        let facial_layers = [
+            (
+                FacialSubScope::EyesGaze,
+                vec![BonePoseOverride {
+                    bone_id: SKEL_EYE_L,
+                    local_translation: None,
+                    local_rotation: Some(eye_rot),
+                    weight: 1.0,
+                }],
+            ),
+            (
+                FacialSubScope::MouthAudio,
+                vec![BonePoseOverride {
+                    bone_id: SKEL_JAW,
+                    local_translation: None,
+                    local_rotation: Some(mouth_audio_rot),
+                    weight: 1.0,
+                }],
+            ),
+            (
+                FacialSubScope::MouthContact,
+                vec![BonePoseOverride {
+                    bone_id: SKEL_JAW,
+                    local_translation: None,
+                    local_rotation: Some(mouth_contact_rot),
+                    weight: 1.0,
+                }],
+            ),
+        ];
+
+        let facial_state = FacialArbitrationState {
+            mouth_contact_active: true,
+        };
+        let arbitrated = facial_state.arbitrate_facial_overrides(&facial_layers);
+        assert_eq!(arbitrated.len(), 2, "MouthAudio must be suppressed");
+        assert_eq!(arbitrated[0].bone_id, SKEL_EYE_L);
+        assert_eq!(arbitrated[1].bone_id, SKEL_JAW);
+        assert_eq!(arbitrated[1].local_rotation, Some(mouth_contact_rot));
+
+        let input = PoseLayerStackInput {
+            role: "initiator",
+            actor,
+            root: TransformPod::IDENTITY,
+            skel,
+            posture: PostureState::Standing,
+            base_layers: &base_layers,
+            additive_layers: &additive_layers,
+            pelvis_offset_m: [0.0; 3],
+            ik_pins: &[],
+            effectors: &effectors,
+            reactive_layers: &reactive_layers,
+            facial_state,
+            facial_layers: &facial_layers,
+        };
+
+        let mut scratch = PoseEvalScratch::default();
+        // Call 1: warm-up scratch capacities.
+        let pose1 = evaluate_pose_layer_stack_into(&mut scratch, &input);
+        let cap_layers = scratch.layers.capacity();
+        let cap_bones = scratch.bones.capacity();
+        let cap_effectors = scratch.effectors.capacity();
+        let cap_final = scratch.final_overrides.capacity();
+
+        // Calls 2 & 3: capacities must remain strictly invariant (zero reallocations).
+        let pose2 = evaluate_pose_layer_stack_into(&mut scratch, &input);
+        let pose3 = evaluate_pose_layer_stack_into(&mut scratch, &input);
+
+        assert_eq!(scratch.layers.capacity(), cap_layers);
+        assert_eq!(scratch.bones.capacity(), cap_bones);
+        assert_eq!(scratch.effectors.capacity(), cap_effectors);
+        assert_eq!(scratch.final_overrides.capacity(), cap_final);
+        assert_eq!(pose1.bones, pose2.bones);
+        assert_eq!(pose2.bones, pose3.bones);
+    }
+
+    #[test]
+    fn legacy_bclip_v1_and_minimal_manifest_deserialization_regression() {
+        // 1. Legacy minimal manifest.toml without Pass 6 taxonomy fields.
+        let legacy_toml = r#"
+schema_version = 1
+
+[pack]
+id = "legacy.minimal"
+name = "Legacy Minimal"
+version = "1.0.0"
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "idle_stand"
+display_name = "Idle Stand"
+entry_node = "loop_node"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "loop_node"
+duration_sec = 2.0
+looping = true
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "amb@world_human_stand@male@idle_a"
+anim_clip = "idle_a"
+bone_mask = "full_body"
+"#;
+        let parsed = parse_manifest_toml(legacy_toml).expect("legacy manifest must parse");
+        assert_eq!(parsed.pack.content_rating, ContentRating::Sfw);
+        assert!(parsed.pack.categories.is_empty());
+        assert_eq!(parsed.scenes[0].content_rating, ContentRating::Sfw);
+        assert!(parsed.scenes[0].categories.is_empty());
+
+        // 2. Legacy .bclip v1 binary round-trip.
+        let clip = Bclip {
+            header: BclipHeader {
+                version: 1,
+                flags: BclipFlags::LOOPING,
+                fps: 30,
+                bone_count: 1,
+                frame_count: 2,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 33,
+                clip_id_hash: 1,
+            },
+            tracks: vec![BclipTrack {
+                bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                translations: Some(vec![[0.0, 0.0, 0.95], [0.0, 0.0, 0.96]]),
+                rotations: Some(vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+            }],
+            root_motion: None,
+            markers: Vec::new(),
+        };
+        let bytes = clip.to_bytes();
+        let decoded = Bclip::from_bytes(&bytes).expect("legacy bclip v1 must decode");
+        assert_eq!(decoded.header.version, 1);
+        assert_eq!(decoded.tracks.len(), 1);
+        assert_eq!(decoded.tracks[0].bone_id, backlot_bridge::bones::SKEL_PELVIS);
+    }
+
+    #[test]
+    fn golden_deterministic_trace_lifecycle_byte_identical() {
+        use backlot_bridge::{ActorStateFlags, MockBridge, StampedCommand, TransformPod};
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.golden-trace"
+name = "Golden Trace"
+version = "1.0.0"
+content_rating = "sfw"
+categories = ["social", "duo"]
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "golden_duo"
+display_name = "Golden Duo"
+entry_node = "entry"
+content_rating = "sfw"
+categories = ["social"]
+
+[scenes.approach]
+capture_radius_m = 0.95
+move_speed = "walk"
+timeout_sec = 4.0
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "entry"
+duration_sec = 0.5
+looping = false
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "dict_a"
+anim_clip = "clip_entry"
+bone_mask = "full_body"
+
+[[scenes.nodes.clips]]
+role = "target"
+anim_dict = "dict_a"
+anim_clip = "clip_entry_t"
+bone_mask = "full_body"
+
+[[scenes.nodes.keyframes]]
+time_sec = 0.1
+kind = "garment_state"
+role = "initiator"
+garment_slot = "outerwear"
+garment_state = "open"
+
+[[scenes.nodes]]
+id = "phase_two"
+duration_sec = 1.0
+looping = true
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "dict_a"
+anim_clip = "clip_phase_two"
+bone_mask = "full_body"
+
+[[scenes.nodes.clips]]
+role = "target"
+anim_dict = "dict_a"
+anim_clip = "clip_phase_two_t"
+bone_mask = "full_body"
+
+[[scenes.edges]]
+from = "entry"
+to = "phase_two"
+trigger = "on_complete"
+"#;
+        let pack = parse_manifest_toml(toml).expect("golden manifest");
+        let run_once = || -> Vec<u8> {
+            let mut bridge = MockBridge::default();
+            let a1 = bridge.spawn_actor(
+                1,
+                TransformPod::from_glam(Vec3::new(0.0, -1.5, 0.0), Quat::IDENTITY),
+                SkeletonMetrics::preset_average(),
+                false,
+            );
+            let a2 = bridge.spawn_actor(
+                2,
+                TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.0), Quat::IDENTITY),
+                SkeletonMetrics::preset_average(),
+                true,
+            );
+
+            let mut trace: Vec<SceneCommand> = Vec::new();
+            let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut trace);
+            let mut runner = SceneRunner::new(4);
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), a1);
+            roles.insert("target".into(), a2);
+            let scene_hash = hash_canonical_str("acme.golden-trace:golden_duo");
+            let id = runner
+                .start_scene(&mut manager, scene_hash, roles, None, &mut trace)
+                .expect("start_scene");
+            let init_stamped: Vec<_> = trace
+                .iter()
+                .cloned()
+                .map(|command| StampedCommand {
+                    issued_tick: 0,
+                    command,
+                })
+                .collect();
+            bridge.execute_commands(0, &init_stamped);
+
+            let mut world = WorldSnapshot {
+                delta_sec: 0.05,
+                ..Default::default()
+            };
+
+            // 1. Approach ticks, then move initiator within capture radius.
+            for tick in 1..=20 {
+                bridge.capture_snapshot(tick, &mut world);
+                if tick >= 4 {
+                    world.actors[0].root =
+                        TransformPod::from_glam(Vec3::new(0.0, -0.5, 0.0), Quat::IDENTITY);
+                }
+                world.delta_sec = 0.05;
+                let before = trace.len();
+                runner.tick(&mut manager, &world, &DummyCtx, &mut trace);
+                let stamped: Vec<_> = trace[before..]
+                    .iter()
+                    .cloned()
+                    .map(|command| StampedCommand {
+                        issued_tick: tick,
+                        command,
+                    })
+                    .collect();
+                bridge.execute_commands(tick, &stamped);
+            }
+
+            // Should have switched to phase_two by now and emitted SetGarmentState.
+            assert_eq!(runner.current_node_id(id), Some("phase_two"));
+            assert!(trace.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetGarmentState {
+                    actor,
+                    state: 1,
+                    ..
+                } if *actor == a1
+            )));
+
+            // 2. Emergency combat abort -> exact appearance restoration.
+            world.actors[0].flags.insert(ActorStateFlags::IN_COMBAT);
+            runner.tick(&mut manager, &world, &DummyCtx, &mut trace);
+            assert!(trace.iter().any(|c| matches!(
+                c,
+                SceneCommand::RestoreActorAppearance { actor, .. } if *actor == a1
+            )));
+
+            serde_json::to_vec(&trace).expect("serialize golden trace")
+        };
+
+        let bytes_run1 = run_once();
+        let bytes_run2 = run_once();
+        assert_eq!(
+            bytes_run1, bytes_run2,
+            "SceneCommand trace must be byte-identical across 2 independent runs"
+        );
     }
 }

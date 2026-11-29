@@ -48,10 +48,12 @@ jobs:
           Compress-Archive -Path dist/modular/Backlot-Core/* -DestinationPath dist/Backlot-Core.zip -Force
           Compress-Archive -Path dist/modular/BacklotMenu-Standalone/* -DestinationPath dist/BacklotMenu-Standalone.zip -Force
           Compress-Archive -Path dist/modular/Backlot-LivingWorld-Showcase/* -DestinationPath dist/Backlot-LivingWorld-Showcase.zip -Force
-          Compress-Archive -Path tools/blender/backlot_export.py,docs/BLENDER_RIG_SPEC.md -DestinationPath dist/backlot-blender-addon.zip -Force
+          Compress-Archive -Path tools/blender/backlot_export.py,tools/blender/create_starter_rig.py,docs/BLENDER_RIG_SPEC.md -DestinationPath dist/backlot-blender-addon.zip -Force
           New-Item -ItemType Directory -Force -Path dist/sdk_stage | Out-Null
-          Copy-Item -Recurse include,templates,schemas dist/sdk_stage/
-          Copy-Item docs/llms.txt dist/sdk_stage/
+          Copy-Item -Recurse include,templates,schemas,types dist/sdk_stage/
+          Copy-Item docs/llms.txt,docs/llms-full.txt,docs/body-wardrobe-override-guide.md dist/sdk_stage/
+          New-Item -ItemType Directory -Force -Path dist/sdk_stage/.agents | Out-Null
+          Copy-Item -Recurse .agents/skills dist/sdk_stage/.agents/
           Compress-Archive -Path dist/sdk_stage/* -DestinationPath dist/Backlot-Creator-SDK.zip -Force
           Get-ChildItem dist/*.zip | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()

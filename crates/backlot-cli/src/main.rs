@@ -1565,6 +1565,9 @@ struct DoctorSnapshot {
     runtime_log_tail: Option<Vec<String>>,
     latest_crash_path: Option<String>,
     latest_crash_excerpt: Option<String>,
+    boot_selftest_path: Option<String>,
+    boot_selftest: Option<backlot_bridge::ipc::LiveBootSelfTestSummary>,
+    boot_selftest_error: Option<String>,
 }
 
 fn collect_doctor_snapshot(
@@ -1661,6 +1664,21 @@ fn collect_doctor_snapshot(
         })
     });
 
+    let selftest_file = paths.logs_dir.join("boot_selftest.json");
+    let mut boot_selftest_path = None;
+    let mut boot_selftest = None;
+    let mut boot_selftest_error = None;
+    if selftest_file.is_file() {
+        boot_selftest_path = Some(selftest_file.display().to_string());
+        match fs::read_to_string(&selftest_file) {
+            Ok(raw) => match serde_json::from_str::<backlot_bridge::ipc::LiveBootSelfTestSummary>(&raw) {
+                Ok(summary) => boot_selftest = Some(summary),
+                Err(e) => boot_selftest_error = Some(e.to_string()),
+            },
+            Err(e) => boot_selftest_error = Some(e.to_string()),
+        }
+    }
+
     DoctorSnapshot {
         game_root: paths.game_root.display().to_string(),
         data_root: paths.data_root.display().to_string(),
@@ -1672,6 +1690,9 @@ fn collect_doctor_snapshot(
         runtime_log_tail,
         latest_crash_path,
         latest_crash_excerpt,
+        boot_selftest_path,
+        boot_selftest,
+        boot_selftest_error,
     }
 }
 
@@ -1754,6 +1775,41 @@ fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
             hint: Some("Share this crash report along with loader_log and runtime_log.".into()),
         });
     }
+    if let Some(st) = &snap.boot_selftest {
+        let details = if st.details.is_empty() {
+            String::new()
+        } else {
+            format!(" details=[{}]", st.details.join("; "))
+        };
+        report.push(Diagnostic {
+            code: if st.passed { "I0955" } else { "W0955" }.into(),
+            severity: if st.passed {
+                Severity::Info
+            } else {
+                Severity::Warning
+            },
+            path: snap.boot_selftest_path.clone(),
+            field: Some("boot_selftest".into()),
+            message: format!(
+                "passed={} total_checks={} failed_checks={}{}",
+                st.passed, st.total_checks, st.failed_checks, details
+            ),
+            hint: if !st.passed {
+                Some("Inspect failed boot self-test checks in logs/boot_selftest.json.".into())
+            } else {
+                None
+            },
+        });
+    } else if let Some(err) = &snap.boot_selftest_error {
+        report.push(Diagnostic {
+            code: "W0955".into(),
+            severity: Severity::Warning,
+            path: snap.boot_selftest_path.clone(),
+            field: Some("boot_selftest".into()),
+            message: format!("failed to parse boot_selftest.json: {err}"),
+            hint: Some("Check that logs/boot_selftest.json is valid UTF-8 JSON.".into()),
+        });
+    }
 
     println!("{}", report.render(format));
     ExitCode::SUCCESS
@@ -1776,6 +1832,11 @@ mod doctor_tests {
         fs::write(game.join("BacklotLoader.log"), "[1] [INFO] loaded Backlot.asi\n").unwrap();
         fs::write(data.join("logs/backlot.log"), "{\"msg\":\"ok\"}\n").unwrap();
         fs::write(data.join("logs/crash_123.json"), "{\"exception_code\":0}").unwrap();
+        fs::write(
+            data.join("logs/boot_selftest.json"),
+            r#"{"passed":true,"total_checks":4,"failed_checks":0,"details":["corridor:ok"]}"#,
+        )
+        .unwrap();
 
         let snap = collect_doctor_snapshot(&game, Some(data.clone()), 10);
         assert!(snap.present_files.iter().any(|f| f == "Backlot/Backlot.asi"));
@@ -1790,6 +1851,15 @@ mod doctor_tests {
             .as_deref()
             .unwrap()
             .ends_with("crash_123.json"));
+        let st = snap.boot_selftest.as_ref().expect("boot_selftest summary");
+        assert!(st.passed);
+        assert_eq!(st.total_checks, 4);
+        assert_eq!(st.failed_checks, 0);
+        assert!(snap
+            .boot_selftest_path
+            .as_deref()
+            .unwrap()
+            .ends_with("boot_selftest.json"));
 
         let _ = fs::remove_dir_all(&dir);
     }

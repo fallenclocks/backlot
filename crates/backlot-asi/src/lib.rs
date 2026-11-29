@@ -21,19 +21,23 @@ mod win32_entry;
 
 pub use diagnostics::{
     attribute_crash_blame, build_crash_report, build_crash_report_with_frames, now_unix_ms,
-    record_veh_breadcrumb, snapshot_veh_breadcrumbs, try_read_bytes, try_read_pod,
-    write_crash_report_atomic, CrashReport, StructuredFileLogger, DEFAULT_MAX_LOG_BYTES,
+    record_veh_breadcrumb, run_boot_selftest, snapshot_veh_breadcrumbs, try_read_bytes,
+    try_read_pod, write_boot_selftest_atomic, write_crash_report_atomic, BootSelfTestCheck,
+    BootSelfTestReport, CrashReport, StructuredFileLogger, DEFAULT_MAX_LOG_BYTES,
 };
 pub use ipc_server::{
     dispatch_ipc_line, dump_filename, send_ipc_request, LiveIpcState, StudioIpcServer,
 };
 
 use backlot_bridge::{
-    bone_id_to_name, canonical_bone_children, command_queue_pair, hash_canonical_str, joaat,
-    triple_buffered_snapshot, ActorStateFlags, BacklotPaths, CommandConsumer, CommandProducer,
-    DumpKind, EntityHandle, GameBridge, InternedId, LiveActorSummary, LivePluginProfileEntry,
-    LiveWorldSummary, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
-    StampedCommand, TickId, WearableFlags, WorldSnapshot, RAGE9_BIPED_V1_BONES,
+    bone_id_to_name, canonical_bone_children, command_queue_pair, hash_canonical_str,
+    ipc::{
+        LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry, LiveTelemetryPayload,
+    },
+    joaat, triple_buffered_snapshot, ActorStateFlags, BacklotPaths, CommandConsumer,
+    CommandProducer, DumpKind, EntityHandle, GameBridge, InternedId, LiveActorSummary,
+    LivePluginProfileEntry, LiveWorldSummary, SceneCommand, SceneInstanceId, SnapshotReader,
+    SnapshotWriter, StampedCommand, TickId, WearableFlags, WorldSnapshot, RAGE9_BIPED_V1_BONES,
 };
 use backlot_cast::{
     load_sidecar_with_backup, save_sidecar_atomic_with_plugin_data, ActorSignature, ActorSim,
@@ -47,10 +51,10 @@ use backlot_native::{
 #[cfg(feature = "menu")]
 use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
 use backlot_sdk::{
-    pack_delta_us, pack_opaque_handle, unpack_opaque_handle, ActorQuerySnapshot,
-    ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry,
-    HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState, HookResult,
-    HotkeyRegistration, HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers,
+    hooks::CorridorTelemetrySnapshot, pack_delta_us, pack_opaque_handle, unpack_opaque_handle,
+    ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction,
+    EntityTagEntry, HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState,
+    HookResult, HotkeyRegistration, HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers,
     LayerTraceSummary, LoadedPluginSet, PoliceBoloQuery, RadialMenuEntry, SceneCatalogItem,
     SdkStatus, UiRegistry, VehicleQuerySnapshot,
 };
@@ -58,8 +62,8 @@ use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
     load_user_overrides, AlignmentNudgeStore, BclipLibrary, ConditionalLayerRunner,
     ConsequenceProposal, ConsequenceRegistry, EmergencyReleaseMask, EntityLeaseRegistry,
-    LeaseScope, ManifestManager, NudgeKey, PackManifest, QuarantinedPack, SceneRunner, TriggerMode,
-    UserOverrides,
+    EntryMatchMode, LeaseScope, ManifestManager, NudgeKey, PackManifest, PhaseWarpProfile,
+    QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
 };
 use serde::Serialize;
 use tracing::warn;
@@ -637,6 +641,7 @@ pub struct RuntimeHost<B: GameBridge> {
     sim_tick_hz: f32,
     sim_tick_accum_sec: f64,
     cached_hook_query_state: Arc<HookQueryState>,
+    garment_states: BTreeMap<(EntityHandle, u8), u8>,
     hook_query_initialized: bool,
     hook_query_cold_dirty: bool,
     hot_actor_handles_scratch: Vec<u64>,
@@ -728,6 +733,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             sim_tick_hz: DEFAULT_SIM_TICK_HZ,
             sim_tick_accum_sec: 0.0,
             cached_hook_query_state: Arc::new(HookQueryState::default()),
+            garment_states: BTreeMap::new(),
             hook_query_initialized: false,
             hook_query_cold_dirty: true,
             hot_actor_handles_scratch: Vec::with_capacity(64),
@@ -982,6 +988,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         for (kind, suffix) in [
             (HookKind::OnTickSim, "on_tick_sim"),
             (HookKind::OnFrame, "on_frame"),
+            (HookKind::OnGarmentStateChanged, "on_garment_state_changed"),
+            (HookKind::OnApproachFailed, "on_approach_failed"),
         ] {
             for h in self.hooks.hook_profiler_snapshot_for_kind(kind) {
                 entries.push(LivePluginProfileEntry {
@@ -1164,6 +1172,145 @@ impl<B: GameBridge> RuntimeHost<B> {
         if let Ok(mut guard) = ipc_state.lock() {
             guard.snapshot = summary;
         }
+    }
+
+    /// Publish live corridor, lease, and conditional-layer telemetry into `LiveIpcState.telemetry`.
+    pub fn sync_ipc_telemetry(&mut self, ipc_state: &Mutex<LiveIpcState>) {
+        self.runner
+            .active_scene_ids(&mut self.active_scene_ids_scratch);
+        let mut corridors = Vec::new();
+        for &sid in &self.active_scene_ids_scratch {
+            for (corridor_id, tel) in self.runner.all_corridor_telemetry(sid) {
+                corridors.push(LiveCorridorTelemetryEntry {
+                    scene_id: sid,
+                    corridor_id,
+                    depth_m: tel.depth_m,
+                    normalized_depth: tel.normalized_depth,
+                    radial_offset_m: tel.radial_offset_m,
+                    radial_strain: tel.radial_strain,
+                    axial_velocity_mps: tel.axial_velocity_mps,
+                    entry_contact: tel.entry_contact,
+                });
+            }
+        }
+
+        let mut leases = Vec::new();
+        let mut layer_traces = Vec::new();
+        for actor in &self.main_snapshot.actors {
+            for lease in self.leases.leases_for(actor.handle) {
+                leases.push(LiveLeaseEntry {
+                    scene_id: lease.owner_id,
+                    actor_raw: actor.handle.raw,
+                    actor_gen: actor.handle.gen,
+                    role: format!("{:?}", lease.scope),
+                    lease_state: "Active".into(),
+                    current_node: String::new(),
+                });
+            }
+            if let Some(tr) = self.layer_runner.trace_for_actor(actor.handle) {
+                for c in &tr.candidates {
+                    layer_traces.push(LiveLayerTraceEntry {
+                        actor_raw: actor.handle.raw,
+                        actor_gen: actor.handle.gen,
+                        pack_id: c.pack_id.clone(),
+                        layer_id: c.layer_id.clone(),
+                        slot: format!("{:?}", c.slot),
+                        priority: c.priority,
+                        matched: c.matched,
+                        selected: c.selected,
+                        reason: c.condition_trace.detail.clone(),
+                    });
+                }
+            }
+        }
+
+        let payload = LiveTelemetryPayload {
+            tick: self.main_snapshot.tick,
+            sim_time_sec: self.main_snapshot.sim_time_sec,
+            corridors,
+            leases,
+            layer_traces,
+        };
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.telemetry = payload;
+        }
+    }
+
+    /// Drain pending DevTools IPC actions (`JumpToNode`, `HotReloadPacks`, `SetGarmentState`).
+    pub fn process_ipc_devtools_actions(
+        &mut self,
+        ipc_state: &Mutex<LiveIpcState>,
+        paths: &BacklotPaths,
+    ) -> usize {
+        let (jumps, hot_reload, garments) = match ipc_state.lock() {
+            Ok(mut guard) => (
+                std::mem::take(&mut guard.pending_jumps),
+                std::mem::take(&mut guard.pending_hot_reload),
+                std::mem::take(&mut guard.pending_garments),
+            ),
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                (
+                    std::mem::take(&mut guard.pending_jumps),
+                    std::mem::take(&mut guard.pending_hot_reload),
+                    std::mem::take(&mut guard.pending_garments),
+                )
+            }
+        };
+
+        let mut applied = 0usize;
+        if hot_reload && self.load_from_paths(paths, self.last_tick).is_ok() {
+            applied += 1;
+        }
+        for (scene_id, node_id, match_mode) in jumps {
+            if match_mode != 0 {
+                let mode = EntryMatchMode::from_u8(match_mode).unwrap_or_default();
+                let _ = self.runner.jump_to_node_with_match(
+                    scene_id,
+                    &node_id,
+                    mode,
+                    Some(&self.bclip_library),
+                    &self.main_snapshot,
+                );
+            } else {
+                let _ = self.runner.jump_to_node(
+                    scene_id,
+                    &node_id,
+                    &self.main_snapshot,
+                    self.cached_cast_view.as_ref(),
+                    Some(&self.nudges),
+                    Some(&self.bclip_library),
+                    &mut self.pending_init_cmds,
+                );
+            }
+            applied += 1;
+        }
+        for (actor_raw, slot, state) in garments {
+            let actor = self
+                .main_snapshot
+                .actors
+                .iter()
+                .find(|a| {
+                    u64::from(a.handle.raw) == actor_raw
+                        || pack_opaque_handle(a.handle.raw, a.handle.gen) == actor_raw
+                })
+                .map(|a| a.handle)
+                .unwrap_or(EntityHandle {
+                    raw: actor_raw as u32,
+                    gen: 0,
+                });
+            self.garment_states.insert((actor, slot), state);
+            self.pending_init_cmds.push(SceneCommand::SetGarmentState {
+                actor,
+                slot,
+                state,
+                drawable: -1,
+                texture: -1,
+                thickness_mm: 0.0,
+            });
+            applied += 1;
+        }
+        applied
     }
 
     /// Drain pending Studio `TriggerDump` requests from `LiveIpcState.dump_requests` and write
@@ -1646,6 +1793,30 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.dispatch_hook_into(event, false)
     }
 
+    fn refresh_corridor_telemetry(
+        runner: &SceneRunner,
+        scene_ids: &mut Vec<SceneInstanceId>,
+        out: &mut BTreeMap<(SceneInstanceId, String), CorridorTelemetrySnapshot>,
+    ) {
+        out.clear();
+        runner.active_scene_ids(scene_ids);
+        for &sid in scene_ids.iter() {
+            for (socket_id, tel) in runner.all_corridor_telemetry(sid) {
+                out.insert(
+                    (sid, socket_id),
+                    CorridorTelemetrySnapshot {
+                        depth_m: tel.depth_m,
+                        normalized_depth: tel.normalized_depth,
+                        radial_offset_m: tel.radial_offset_m,
+                        radial_strain: tel.radial_strain,
+                        axial_velocity_mps: tel.axial_velocity_mps,
+                        entry_contact: tel.entry_contact,
+                    },
+                );
+            }
+        }
+    }
+
     fn refresh_full_hook_query_state(&mut self, tick: TickId, delta_sec: f32) {
         self.hook_query_full_rebuilds = self.hook_query_full_rebuilds.saturating_add(1);
         let snap = self.manifests.current();
@@ -1708,6 +1879,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         qs.layer_traces.clear();
         qs.core_meters.clear();
         qs.custom_meters.clear();
+        Self::refresh_corridor_telemetry(
+            &self.runner,
+            &mut self.active_scene_ids_scratch,
+            &mut qs.corridor_telemetry,
+        );
+        qs.garment_states.clone_from(&self.garment_states);
 
         for actor in &self.main_snapshot.actors {
             let opaque = pack_opaque_handle(actor.handle.raw, actor.handle.gen);
@@ -1837,6 +2014,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             let live = &self.hot_actor_handles_scratch;
             qs.actors.retain(|handle, _| live.contains(handle));
         }
+        Self::refresh_corridor_telemetry(
+            &self.runner,
+            &mut self.active_scene_ids_scratch,
+            &mut qs.corridor_telemetry,
+        );
+        qs.garment_states.clone_from(&self.garment_states);
     }
 
     fn dispatch_hook_into(
@@ -2056,21 +2239,68 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } => {
                     let _ = self.runner.submit_input(scene_id, role, action);
                 }
-                DeferredPluginAction::JumpToSceneNode { scene_id, node_id } => {
+                DeferredPluginAction::JumpToSceneNode {
+                    scene_id,
+                    node_id,
+                    match_mode,
+                } => {
+                    if match_mode != 0 {
+                        let mode = EntryMatchMode::from_u8(match_mode).unwrap_or_default();
+                        let _ = self.runner.jump_to_node_with_match(
+                            scene_id,
+                            &node_id,
+                            mode,
+                            Some(&self.bclip_library),
+                            &self.main_snapshot,
+                        );
+                    } else {
+                        let out_cmds = if in_tick {
+                            &mut self.cmd_scratch
+                        } else {
+                            &mut self.pending_init_cmds
+                        };
+                        let _ = self.runner.jump_to_node(
+                            scene_id,
+                            &node_id,
+                            &self.main_snapshot,
+                            self.cached_cast_view.as_ref(),
+                            Some(&self.nudges),
+                            Some(&self.bclip_library),
+                            out_cmds,
+                        );
+                    }
+                }
+                DeferredPluginAction::SetScenePhaseWarp { scene, profile } => {
+                    let warp = PhaseWarpProfile::from_u8(profile).unwrap_or_default();
+                    let _ = self.runner.set_scene_phase_warp(scene, warp);
+                }
+                DeferredPluginAction::SetSpringBoneScale { scene, scale } => {
+                    let _ = self.runner.set_spring_bone_scale(scene, scale);
+                }
+                DeferredPluginAction::SetGarmentState { actor, slot, state } => {
+                    self.garment_states.insert((actor, slot), state);
                     let out_cmds = if in_tick {
                         &mut self.cmd_scratch
                     } else {
                         &mut self.pending_init_cmds
                     };
-                    let _ = self.runner.jump_to_node(
-                        scene_id,
-                        &node_id,
-                        &self.main_snapshot,
-                        self.cached_cast_view.as_ref(),
-                        Some(&self.nudges),
-                        Some(&self.bclip_library),
-                        out_cmds,
-                    );
+                    out_cmds.push(SceneCommand::SetGarmentState {
+                        actor,
+                        slot,
+                        state,
+                        drawable: -1,
+                        texture: -1,
+                        thickness_mm: 0.0,
+                    });
+                    if depth < 4 {
+                        custom_events.push(HookEvent::new(
+                            HookKind::OnGarmentStateChanged,
+                            tick,
+                            0,
+                            pack_opaque_handle(actor.raw, actor.gen),
+                            ((slot as u64) << 8) | (state as u64),
+                        ));
+                    }
                 }
                 DeferredPluginAction::SetCustomMeter {
                     actor_handle,
@@ -2628,6 +2858,21 @@ impl<B: GameBridge> RuntimeHost<B> {
                 Some(&self.bclip_library),
                 &mut self.cmd_scratch,
             );
+            let approach_failures = self.runner.drain_approach_failures();
+            if !approach_failures.is_empty()
+                && self.hooks.has_active_listeners(HookKind::OnApproachFailed)
+            {
+                for (sid, actor, reason_hash) in approach_failures {
+                    let ev = HookEvent::new(
+                        HookKind::OnApproachFailed,
+                        tick,
+                        sid,
+                        pack_opaque_handle(actor.raw, actor.gen),
+                        reason_hash,
+                    );
+                    let _ = self.dispatch_hook_into_hot(&ev, true, 0.0);
+                }
+            }
             {
                 let cur_snap = self.manifests.current();
                 self.layer_runner.tick(
@@ -2667,6 +2912,15 @@ impl<B: GameBridge> RuntimeHost<B> {
                 });
             }
             for command in self.cmd_scratch.drain(..) {
+                if let SceneCommand::SetGarmentState {
+                    actor,
+                    slot,
+                    state,
+                    ..
+                } = &command
+                {
+                    self.garment_states.insert((*actor, *slot), *state);
+                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
@@ -2845,6 +3099,23 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         }
 
+        let boot_report = run_boot_selftest();
+        let boot_selftest_path = paths.logs_dir.join("boot_selftest.json");
+        let _ = write_boot_selftest_atomic(&boot_selftest_path, &boot_report);
+        if let Some(log) = &logger {
+            let level = if boot_report.passed { "INFO" } else { "WARN" };
+            let _ = log.log(
+                level,
+                "selftest",
+                &format!(
+                    "boot selftest passed={} checks={} elapsed_us={}",
+                    boot_report.passed,
+                    boot_report.checks.len(),
+                    boot_report.total_elapsed_us
+                ),
+            );
+        }
+
         let ipc = match StudioIpcServer::bind(ipc_port) {
             Ok(server) => {
                 if let Ok(mut guard) = server.state().lock() {
@@ -2857,9 +3128,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         loaded_packs: host.loaded_pack_count(),
                         loaded_plugins: host.loaded_plugin_count(),
                     };
+                    guard.boot_selftest = boot_report.to_ipc_summary();
                 }
                 host.sync_ipc_snapshot(server.state());
                 host.sync_ipc_profiler(server.state());
+                host.sync_ipc_telemetry(server.state());
                 if let Some(log) = &logger {
                     let _ = log.log(
                         "INFO",
@@ -2957,6 +3230,10 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
             self.host.sync_ipc_snapshot(server.state());
             self.host.sync_ipc_profiler(server.state());
+            self.host.sync_ipc_telemetry(server.state());
+            let _ = self
+                .host
+                .process_ipc_devtools_actions(server.state(), &self.paths);
 
             let completed_dumps = self
                 .host

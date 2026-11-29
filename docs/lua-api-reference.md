@@ -1,9 +1,9 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.7` (46 `host.*` APIs · 17 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.8` (50 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
-> Looking for C-ABI v0.7 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
-> Looking for planned Stage 10C primitives (damage/impulse/VFX, speech/AI-NPC bridge, auto-boot self-test)? See [`sdk-primitives-roadmap.md`](sdk-primitives-roadmap.md).
+> Looking for C-ABI v0.8 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
+> Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
 
 ---
 
@@ -64,7 +64,12 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.queue_abort_scene(scene_handle)` | `scene_handle: integer` | `boolean` | Cleanly aborts an active scene, restoring outfits, collisions, AI locks, and cameras. |
 | `host.set_scene_intensity(scene_handle, intensity)` | `scene_handle: integer`, `intensity: number` | `boolean` | Smoothly scales active scene intensity (drives additive facial expressions and pacing curves). |
 | `host.submit_scene_input(scene_handle, role, action)` | `scene_handle: integer`, `role: string`, `action: string` | `boolean` | Submits a branch/window action (e.g., `"melee_counter"`, `"escalate"`, `"break_free"`) matching an active scene edge or `branch_input` window. |
-| `host.jump_to_node(scene_handle, node_id)` | `scene_handle: integer`, `node_id: string` | `boolean` | Transitions an active scene directly to a specific node ID with crossfade blending. |
+| `host.jump_to_node(scene_handle, node_id, opts?)` | `scene_handle: integer`, `node_id: string`, `opts?: { match_mode?: "none" \| "best_pose" \| "match_phase" }` | `boolean` | Transitions an active scene directly to a specific node ID with crossfade blending and optional entry pose/phase matching. |
+| `host.set_scene_phase_warp(scene_handle, profile)` | `scene_handle: integer`, `profile: "linear" \| "snap_apex" \| "heavy_impact" \| "beat_synced" \| 0..3` | `boolean` | Sets the phase-warp cadence profile for an active scene. |
+| `host.get_contact_telemetry(scene_handle, socket_id)` | `scene_handle: integer`, `socket_id: string` | `{ depth_m, normalized_depth, radial_offset_x, radial_offset_z, radial_strain, axial_velocity_mps, entry_contact } \| nil` | Returns frame-level corridor contact telemetry for a scene socket, or `nil` if unavailable. |
+| `host.set_spring_bone_scale(scene_handle, scale)` | `scene_handle: integer`, `scale: number` (`>= 0.0`) | `boolean` | Scales spring-bone secondary motion amplitude for an active scene. |
+| `host.set_garment_state(actor, slot, state)` | `actor: integer`, `slot: string \| 0..10`, `state: string \| 0..3` | `boolean` | Stages a deferred garment slot state transition (`"worn"`, `"open"`, `"displaced"`, `"removed"`) and triggers `on_garment_state_changed`. |
+| `host.get_garment_state(actor, slot)` | `actor: integer`, `slot: string \| 0..10` | `string \| nil` | Returns the last tracked garment state string (`"worn"`, `"open"`, `"displaced"`, `"removed"`) or `nil`. |
 
 ---
 
@@ -104,7 +109,7 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 | Function | Parameters | Returns | Used For & Notes |
 | :--- | :--- | :--- | :--- |
-| `host.acquire_lease(actor, scope, priority?, ttl_sec?, emergency_mask?)` | `actor: integer`, `scope: string \| 0..4`, `priority?: integer`, `ttl_sec?: number`, `emergency_mask?: integer` | `boolean` | Claims exclusive control of a channel in `EntityLeaseRegistry` (`"observe_only"`, `"gaze_and_speech"`, `"upper_body_gesture"`, `"full_body_scene"`, `"vehicle_seat"`). Default `emergency_mask = 0b111` auto-releases on combat/ragdoll/death. |
+| `host.acquire_lease(actor, scope, priority?, ttl_sec?, emergency_mask?)` | `actor: integer`, `scope: string \| 0..5`, `priority?: integer`, `ttl_sec?: number`, `emergency_mask?: integer` | `boolean` | Claims exclusive control of a channel in `EntityLeaseRegistry` (`"observe_only"`, `"gaze_and_speech"`, `"upper_body_gesture"`, `"full_body_scene"`, `"vehicle_seat"`, `"appearance"`). Default `emergency_mask = 0b111` auto-releases on combat/ragdoll/death. |
 | `host.release_leases()` | *(none)* | `boolean` | Releases all active leases owned by this plugin. |
 | `host.propose_consequence(target, category, consequence, priority, weight, handoff_scene?)` | `target: integer`, `category, consequence: string`, `priority: integer`, `weight: number`, `handoff_scene?: string` | `boolean` | Submits a candidate outcome to `ConsequenceRegistry` (e.g., inside `on_pre_death`). Highest priority tier wins, then weighted random selection picks the winner and dispatches `on_consequence_resolve` / `on_handoff`. |
 | `host.set_lethal_interception(actor, enabled, floor_norm?)` | `actor: integer`, `enabled: boolean`, `floor_norm?: number` | `boolean` | Arms pre-death defeat interception (`floor_norm` defaults to `0.05`). When `actor` reaches the floor, `on_pre_death(ev)` fires instead of instant death. |
@@ -301,6 +306,134 @@ function on_tick_sim(ev)
     smoothed_intensity = math.min(1.0, smoothed_intensity + dt * 0.15)
     host.set_scene_intensity(active_scene, smoothed_intensity)
     return "pass_through"
+end
+```
+
+### Recipe 7: Dynamic Melee / Grappling (Corridor + Inertializer + Euphoria Handoff)
+*Use `host.get_contact_telemetry` to drive melee clinch pressure, `host.set_spring_bone_scale` for impact recoil, and `host.propose_consequence` when a grapple breaks into a Euphoria/ragdoll handoff.*
+
+```lua
+local clinch_scene = 0
+
+function on_scene_start(ev)
+    clinch_scene = ev.scene_handle
+    host.set_spring_bone_scale(clinch_scene, 1.25)
+    return "pass_through"
+end
+
+function on_tick_sim(ev)
+    if clinch_scene == 0 then return "pass_through" end
+    local tel = host.get_contact_telemetry(clinch_scene, "grapple_chest")
+    if tel and tel.radial_strain > 0.75 then
+        host.submit_scene_input(clinch_scene, "defender", "break_free")
+    end
+    return "pass_through"
+end
+
+function on_consequence_resolve(ev)
+    if ev.actor_handle ~= 0 then
+        host.propose_consequence(ev.actor_handle, "melee", "euphoria_shove", 20, 1.0, nil)
+    end
+    return "pass_through"
+end
+
+function on_scene_end(ev)
+    if ev.scene_handle == clinch_scene then clinch_scene = 0 end
+    return "pass_through"
+end
+```
+
+### Recipe 8: Close-Contact / Adult Interaction (Corridor + Phase Warp + Garment State + Snapshot/Restore)
+*Combine `host.set_scene_phase_warp`, `host.get_contact_telemetry`, `host.jump_to_node` (`match_mode = "match_phase"`), and `host.set_garment_state` with clean garment restore on `on_scene_end`.*
+
+```lua
+local contact_scene = 0
+local saved_top_state = "worn"
+
+function on_scene_start(ev)
+    contact_scene = ev.scene_handle
+    local player = host.get_player()
+    if player then
+        saved_top_state = host.get_garment_state(player, "top") or "worn"
+        host.set_save_data("prev_top_state", saved_top_state)
+        host.set_garment_state(player, "top", "open")
+    end
+    host.set_scene_phase_warp(contact_scene, "snap_apex")
+    return "pass_through"
+end
+
+function on_tick_sim(ev)
+    if contact_scene == 0 then return "pass_through" end
+    local tel = host.get_contact_telemetry(contact_scene, "main")
+    if tel and tel.entry_contact and tel.normalized_depth > 0.85 then
+        host.jump_to_node(contact_scene, "climax_loop", { match_mode = "match_phase" })
+    end
+    return "pass_through"
+end
+
+function on_garment_state_changed(ev)
+    if ev.actor_handle ~= 0 then
+        host.emit_event("wardrobe_updated", ev.actor_handle, ev.param_hash)
+    end
+    return "pass_through"
+end
+
+function on_scene_end(ev)
+    if ev.scene_handle == contact_scene then
+        local player = host.get_player()
+        if player then
+            local restore = host.get_save_data("prev_top_state") or saved_top_state
+            host.set_garment_state(player, "top", restore)
+        end
+        contact_scene = 0
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 9: Body / Wardrobe Override Pack Integration
+*Inspect live `[[anim_layers]]` traces (`host.trace_anim_layers`), wearables (`host.get_wearables`), and garment states (`host.get_garment_state`) alongside zero-code override packs (see [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md)).*
+
+```lua
+function on_tick_1hz(ev)
+    local player = host.get_player()
+    if not player then return "pass_through" end
+
+    local traces = host.trace_anim_layers(player)
+    local wear = host.get_wearables(player)
+    if wear and wear.bolo_match > 0.8 then
+        host.set_garment_state(player, "outerwear", "removed")
+    end
+    if #traces > 0 and traces[1].selected then
+        host.set_save_data("active_body_layer", traces[1].layer_id)
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 10: Far-Actor Rendezvous + Approach Fallback (`on_approach_failed`)
+*Handle `on_approach_failed(ev)` when a far-actor Stage 1 approach times out or is blocked by geometry, emitting a clean fallback event and aborting the stalled scene.*
+
+```lua
+local RENDEZVOUS_PROMPT = host.intern("my_mod:rendezvous")
+
+function on_prompt_selected(ev)
+    if ev.param_hash ~= RENDEZVOUS_PROMPT then return "pass_through" end
+    local player = host.get_player()
+    local target = host.get_lock_on_target()
+    if player and target then
+        host.queue_trigger_scene("acme.social:greet", { player, target }, "open_ground")
+        return "handled"
+    end
+    return "pass_through"
+end
+
+function on_approach_failed(ev)
+    if ev.scene_handle ~= 0 then
+        host.emit_event("approach_fallback", ev.actor_handle, ev.param_hash)
+        host.queue_abort_scene(ev.scene_handle)
+    end
+    return "handled"
 end
 ```
 

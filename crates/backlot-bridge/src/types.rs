@@ -549,6 +549,145 @@ impl SkeletonMetrics {
     pub fn preset_heavy() -> Self {
         Self::from_measurements_mm(955, 1480, 1800, 455, 445, 25).with_body_build(BodyBuild::Heavy)
     }
+
+    /// Dynamically derive `SkeletonMetrics` (heights, limb lengths, heel offset, and scaled
+    /// regional depths/widths) from live world-space `crSkeleton` bone transforms.
+    ///
+    /// Missing or non-finite bones fall back cleanly to `SkeletonMetrics::preset_average()`.
+    /// All outputs are quantized to `5 mm` buckets with a refreshed `hash`, without mutating
+    /// any uniform mesh scale.
+    pub fn from_live_world_bones(root: TransformPod, bones: &[(u16, TransformPod)]) -> Self {
+        let avg = Self::preset_average();
+        if bones.is_empty() {
+            return avg;
+        }
+
+        let rp = root.position_vec3();
+        let root_pos = if rp.is_finite() { rp } else { Vec3::ZERO };
+        let inv_root_rot = root.rotation_quat().inverse();
+
+        let local_pos = |bone_id: u16| -> Option<Vec3> {
+            bones.iter().find_map(|&(id, tf)| {
+                if id == bone_id {
+                    let p = tf.position_vec3();
+                    p.is_finite().then(|| inv_root_rot * (p - root_pos))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let to_mm = |meters: f32| -> u16 {
+            (meters * 1000.0).round().clamp(0.0, u16::MAX as f32) as u16
+        };
+
+        let pelvis_height_mm = local_pos(crate::bones::SKEL_PELVIS)
+            .map(|p| to_mm(p.z.max(0.0)))
+            .filter(|&v| v > 0)
+            .unwrap_or(avg.pelvis_height_mm);
+
+        let shoulder_z_samples: Vec<f32> = [
+            crate::bones::SKEL_SPINE3,
+            crate::bones::SKEL_L_UPPER_ARM,
+            crate::bones::SKEL_R_UPPER_ARM,
+        ]
+        .into_iter()
+        .filter_map(|id| local_pos(id).map(|p| p.z))
+        .collect();
+        let shoulder_height_mm = if !shoulder_z_samples.is_empty() {
+            let mean_z =
+                shoulder_z_samples.iter().sum::<f32>() / shoulder_z_samples.len() as f32;
+            let mm = to_mm(mean_z.max(0.0));
+            if mm > 0 {
+                mm
+            } else {
+                avg.shoulder_height_mm
+            }
+        } else {
+            avg.shoulder_height_mm
+        };
+
+        let l_ua = local_pos(crate::bones::SKEL_L_UPPER_ARM);
+        let l_fa = local_pos(crate::bones::SKEL_L_FOREARM);
+        let l_hand = local_pos(crate::bones::SKEL_L_HAND);
+        let r_ua = local_pos(crate::bones::SKEL_R_UPPER_ARM);
+        let r_fa = local_pos(crate::bones::SKEL_R_FOREARM);
+        let r_hand = local_pos(crate::bones::SKEL_R_HAND);
+
+        let left_arm_len = match (l_ua, l_fa, l_hand) {
+            (Some(ua), Some(fa), Some(h)) => Some(ua.distance(fa) + fa.distance(h)),
+            _ => None,
+        };
+        let right_arm_len = match (r_ua, r_fa, r_hand) {
+            (Some(ua), Some(fa), Some(h)) => Some(ua.distance(fa) + fa.distance(h)),
+            _ => None,
+        };
+        let shoulder_width = match (l_ua, r_ua) {
+            (Some(l), Some(r)) => Some(l.distance(r)),
+            _ => None,
+        };
+        let arm_span_mm = match (shoulder_width, left_arm_len, right_arm_len) {
+            (Some(sw), Some(la), Some(ra)) => to_mm((sw + la + ra) / 0.95).max(1),
+            (Some(sw), Some(arm), None) | (Some(sw), None, Some(arm)) => {
+                to_mm((sw + 2.0 * arm) / 0.95).max(1)
+            }
+            _ => avg.arm_span_mm,
+        };
+
+        let l_thigh = local_pos(crate::bones::SKEL_L_THIGH);
+        let l_calf = local_pos(crate::bones::SKEL_L_CALF);
+        let l_foot = local_pos(crate::bones::SKEL_L_FOOT);
+        let r_thigh = local_pos(crate::bones::SKEL_R_THIGH);
+        let r_calf = local_pos(crate::bones::SKEL_R_CALF);
+        let r_foot = local_pos(crate::bones::SKEL_R_FOOT);
+
+        let upper_leg_samples: Vec<f32> = [
+            l_thigh.zip(l_calf).map(|(t, c)| t.distance(c)),
+            r_thigh.zip(r_calf).map(|(t, c)| t.distance(c)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let upper_leg_mm = if !upper_leg_samples.is_empty() {
+            let mm = to_mm(upper_leg_samples.iter().sum::<f32>() / upper_leg_samples.len() as f32);
+            if mm > 0 { mm } else { avg.upper_leg_mm }
+        } else {
+            avg.upper_leg_mm
+        };
+
+        let lower_leg_samples: Vec<f32> = [
+            l_calf.zip(l_foot).map(|(c, f)| c.distance(f)),
+            r_calf.zip(r_foot).map(|(c, f)| c.distance(f)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let lower_leg_mm = if !lower_leg_samples.is_empty() {
+            let mm = to_mm(lower_leg_samples.iter().sum::<f32>() / lower_leg_samples.len() as f32);
+            if mm > 0 { mm } else { avg.lower_leg_mm }
+        } else {
+            avg.lower_leg_mm
+        };
+
+        let heel_samples: Vec<f32> = [l_foot.map(|f| f.z), r_foot.map(|f| f.z)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let heel_offset_mm = if !heel_samples.is_empty() {
+            to_mm((heel_samples.iter().sum::<f32>() / heel_samples.len() as f32).max(0.0))
+        } else {
+            avg.heel_offset_mm
+        };
+
+        Self::from_measurements_mm(
+            pelvis_height_mm,
+            shoulder_height_mm,
+            arm_span_mm,
+            upper_leg_mm,
+            lower_leg_mm,
+            heel_offset_mm,
+        )
+    }
 }
 
 bitflags! {
@@ -833,5 +972,89 @@ impl WorldSnapshot {
             h = h.wrapping_mul(0x00000100000001b3);
         }
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bones::default_biped_bones;
+
+    fn scale_bones_around_root(
+        root: TransformPod,
+        bones: &[(u16, TransformPod)],
+        scale: f32,
+    ) -> Vec<(u16, TransformPod)> {
+        let root_pos = root.position_vec3();
+        bones
+            .iter()
+            .map(|&(id, tf)| {
+                let scaled_pos = root_pos + (tf.position_vec3() - root_pos) * scale;
+                (id, TransformPod::from_glam(scaled_pos, tf.rotation_quat()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn from_live_world_bones_derives_085_and_115_scaled_metrics_with_distinct_hashes() {
+        let root = TransformPod::from_glam(
+            Vec3::new(12.5, -4.0, 1.25),
+            Quat::from_rotation_z(0.85),
+        );
+        let avg = SkeletonMetrics::preset_average();
+        let avg_bones = default_biped_bones(root, avg);
+
+        let derived_avg = SkeletonMetrics::from_live_world_bones(root, &avg_bones);
+        let bones_085 = scale_bones_around_root(root, &avg_bones, 0.85);
+        let bones_115 = scale_bones_around_root(root, &avg_bones, 1.15);
+
+        let derived_085 = SkeletonMetrics::from_live_world_bones(root, &bones_085);
+        let derived_115 = SkeletonMetrics::from_live_world_bones(root, &bones_115);
+
+        assert_eq!(derived_085.pelvis_height_mm % 5, 0);
+        assert_eq!(derived_085.shoulder_height_mm % 5, 0);
+        assert_eq!(derived_085.arm_span_mm % 5, 0);
+        assert_eq!(derived_085.upper_leg_mm % 5, 0);
+        assert_eq!(derived_085.lower_leg_mm % 5, 0);
+        assert_eq!(derived_085.heel_offset_mm % 5, 0);
+
+        assert_eq!(
+            derived_085.pelvis_height_mm,
+            quantize_mm_5((950.0_f32 * 0.85).round() as u16)
+        );
+        assert_eq!(
+            derived_085.shoulder_height_mm,
+            quantize_mm_5((1460.0_f32 * 0.85).round() as u16)
+        );
+        assert_eq!(
+            derived_115.pelvis_height_mm,
+            quantize_mm_5((950.0_f32 * 1.15).round() as u16)
+        );
+        assert_eq!(
+            derived_115.shoulder_height_mm,
+            quantize_mm_5((1460.0_f32 * 1.15).round() as u16)
+        );
+
+        assert!(derived_085.arm_span_mm < derived_avg.arm_span_mm);
+        assert!(derived_avg.arm_span_mm < derived_115.arm_span_mm);
+        assert!(derived_085.upper_leg_mm < derived_avg.upper_leg_mm);
+        assert!(derived_avg.upper_leg_mm < derived_115.upper_leg_mm);
+        assert!(derived_085.lower_leg_mm < derived_avg.lower_leg_mm);
+        assert!(derived_avg.lower_leg_mm < derived_115.lower_leg_mm);
+        assert!(derived_085.chest_depth_mm < derived_avg.chest_depth_mm);
+        assert!(derived_avg.chest_depth_mm < derived_115.chest_depth_mm);
+        assert!(derived_085.chest_width_mm < derived_avg.chest_width_mm);
+        assert!(derived_avg.chest_width_mm < derived_115.chest_width_mm);
+
+        assert_ne!(derived_085.hash, derived_avg.hash);
+        assert_ne!(derived_avg.hash, derived_115.hash);
+        assert_ne!(derived_085.hash, derived_115.hash);
+    }
+
+    #[test]
+    fn from_live_world_bones_falls_back_cleanly_for_missing_bones() {
+        let avg = SkeletonMetrics::preset_average();
+        let empty = SkeletonMetrics::from_live_world_bones(TransformPod::IDENTITY, &[]);
+        assert_eq!(empty, avg);
     }
 }

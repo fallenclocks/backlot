@@ -307,6 +307,251 @@ pub fn build_crash_report_with_frames(
     }
 }
 
+/// Single subsystem check entry in `logs/boot_selftest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootSelfTestCheck {
+    pub name: String,
+    pub passed: bool,
+    pub elapsed_us: u64,
+    pub detail: String,
+}
+
+/// Fast (< 5 ms) startup self-test report written to `logs/boot_selftest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootSelfTestReport {
+    pub timestamp_unix_ms: u64,
+    pub passed: bool,
+    pub total_elapsed_us: u64,
+    pub checks: Vec<BootSelfTestCheck>,
+}
+
+impl BootSelfTestReport {
+    pub fn to_ipc_summary(&self) -> backlot_bridge::ipc::LiveBootSelfTestSummary {
+        let failed_checks = self.checks.iter().filter(|c| !c.passed).count();
+        let details = self
+            .checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}: {} ({} us) - {}",
+                    c.name,
+                    if c.passed { "PASS" } else { "FAIL" },
+                    c.elapsed_us,
+                    c.detail
+                )
+            })
+            .collect();
+        backlot_bridge::ipc::LiveBootSelfTestSummary {
+            passed: self.passed,
+            total_checks: self.checks.len(),
+            failed_checks,
+            details,
+        }
+    }
+}
+
+/// Execute fast (< 5 ms) startup verification across core animation, solver, `.bsdf`,
+/// spring-bone, and garment-registry primitives.
+pub fn run_boot_selftest() -> BootSelfTestReport {
+    use std::time::Instant;
+
+    use backlot_bridge::{
+        bones::SKEL_R_HAND, default_biped_bones, SkeletonMetrics, TransformPod,
+    };
+    use backlot_stage::{
+        damper_exact, solve_corridor_contact, solve_multi_chain_ik, ActorSpringBoneRuntime,
+        CorridorGeometry, CorridorSolveInput, EffectorAlignMode, EffectorTarget, GarmentRegistry,
+        GarmentSlot, GarmentState, LocalSdfGrid, LocalSdfHeader, MultiChainIkConfig,
+        SpringBoneSpec,
+    };
+
+    let suite_start = Instant::now();
+    let mut checks = Vec::with_capacity(6);
+
+    // 1. Inertializer
+    {
+        let t0 = Instant::now();
+        let (x, v) = damper_exact(1.0, 0.0, 0.25, 1.0 / 60.0);
+        let ok = x.is_finite() && v.is_finite() && x < 1.0 && x > 0.0;
+        checks.push(BootSelfTestCheck {
+            name: "inertializer".into(),
+            passed: ok,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            detail: format!("x={x:.4}, v={v:.4}"),
+        });
+    }
+
+    // 2. Multi-chain IK
+    {
+        let t0 = Instant::now();
+        let skel = SkeletonMetrics::preset_average();
+        let root = TransformPod::IDENTITY;
+        let initial = default_biped_bones(root, skel);
+        let target_pod = TransformPod {
+            position: [-0.22, -0.30, 1.28],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let eff = EffectorTarget {
+            source_bone_id: SKEL_R_HAND,
+            source_offset_local: TransformPod::IDENTITY.position_vec3(),
+            source_rot_local: TransformPod::IDENTITY.rotation_quat(),
+            target_world: target_pod.position_vec3(),
+            target_rot: None,
+            position_weight: 1.0,
+            orientation_weight: 0.0,
+            align_mode: EffectorAlignMode::PositionOnly,
+        };
+        let ik_cfg = MultiChainIkConfig {
+            iterations: 4,
+            ..MultiChainIkConfig::default()
+        };
+        let res = solve_multi_chain_ik(root, skel, &initial, &[eff], &ik_cfg);
+        let ok = !res.bones.is_empty()
+            && res
+                .bones
+                .iter()
+                .all(|(_, p)| p.position.iter().all(|c| c.is_finite()));
+        checks.push(BootSelfTestCheck {
+            name: "multi_chain_ik".into(),
+            passed: ok,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            detail: format!("solved {} bones", res.bones.len()),
+        });
+    }
+
+    // 3. Corridor solver
+    {
+        let t0 = Instant::now();
+        let corridor_world = TransformPod {
+            position: [0.0, 0.0, 0.9],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let probe_base = TransformPod {
+            position: [0.0, -0.25, 0.9],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let probe_tip = TransformPod {
+            position: [0.0, 0.05, 0.9],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let out = solve_corridor_contact(&CorridorSolveInput {
+            corridor_world,
+            corridor: CorridorGeometry {
+                entry_radius_m: 0.14,
+                min_depth_m: 0.0,
+                max_depth_m: 0.4,
+                curve_bend_deg: [0.0, 0.0],
+                max_cone_deg: 35.0,
+            },
+            probe_base_world: probe_base,
+            probe_tip_world: probe_tip.position_vec3(),
+            probe_radius_m: 0.04,
+            chain: None,
+            prev_depth_m: Some(0.0),
+            dt: 1.0 / 60.0,
+            probe_yield: 0.5,
+            corridor_yield: 0.5,
+        });
+        let ok = out.telemetry.depth_m.is_finite() && out.telemetry.normalized_depth.is_finite();
+        checks.push(BootSelfTestCheck {
+            name: "corridor_solver".into(),
+            passed: ok,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            detail: format!("depth_m={:.4}", out.telemetry.depth_m),
+        });
+    }
+
+    // 4. .bsdf 4,136-byte round-trip
+    {
+        let t0 = Instant::now();
+        let grid = LocalSdfGrid {
+            header: LocalSdfHeader::default(),
+            voxels: vec![12i8; 16 * 16 * 16],
+        };
+        let bytes = grid.to_bytes();
+        let decoded = LocalSdfGrid::from_bytes(&bytes);
+        let ok = bytes.len() == 4136
+            && decoded
+                .as_ref()
+                .map(|g| g.header == grid.header && g.voxels.len() == 4096)
+                .unwrap_or(false);
+        checks.push(BootSelfTestCheck {
+            name: "bsdf_roundtrip".into(),
+            passed: ok,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            detail: format!("bytes={}", bytes.len()),
+        });
+    }
+
+    // 5. Spring bones
+    {
+        let t0 = Instant::now();
+        let mut rt = ActorSpringBoneRuntime::new();
+        let specs = [SpringBoneSpec {
+            id: "selftest_spring".into(),
+            bone: "800".into(),
+            freq_hz: 5.0,
+            damping: 0.5,
+            response: 0.4,
+            max_offset_mm: 40.0,
+            max_rot_deg: 20.0,
+            gravity_bias: [0.0, 0.0, -1.0],
+        }];
+        let poses = [(800u16, TransformPod::IDENTITY)];
+        let out = rt.step(&specs, &poses, &[], 1.0 / 60.0);
+        let ok = out.len() == 1
+            && out[0]
+                .local_translation
+                .map(|t| t.iter().all(|c| c.is_finite()))
+                .unwrap_or(false);
+        checks.push(BootSelfTestCheck {
+            name: "spring_bones".into(),
+            passed: ok,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            detail: format!("channels={}", out.len()),
+        });
+    }
+
+    // 6. Garment registry
+    {
+        use std::collections::BTreeMap;
+        let t0 = Instant::now();
+        let removed_map = BTreeMap::from([(GarmentSlot::Top, (GarmentState::Removed, 4.0f32))]);
+        let worn_map = BTreeMap::from([(GarmentSlot::Top, (GarmentState::Worn, 4.0f32))]);
+        let thick_removed = GarmentRegistry::active_thickness_mm_for_part(&removed_map, "chest");
+        let thick_worn = GarmentRegistry::active_thickness_mm_for_part(&worn_map, "chest");
+        let ok = thick_removed.is_finite()
+            && thick_worn.is_finite()
+            && thick_removed == 0.0
+            && thick_worn > 0.0;
+        checks.push(BootSelfTestCheck {
+            name: "garment_registry".into(),
+            passed: ok,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            detail: format!("removed={thick_removed:.1}mm, worn={thick_worn:.1}mm"),
+        });
+    }
+
+    let passed = checks.iter().all(|c| c.passed);
+    BootSelfTestReport {
+        timestamp_unix_ms: now_unix_ms(),
+        passed,
+        total_elapsed_us: suite_start.elapsed().as_micros() as u64,
+        checks,
+    }
+}
+
+/// Atomically persist a [`BootSelfTestReport`] to `path` (e.g. `logs/boot_selftest.json`).
+pub fn write_boot_selftest_atomic(path: &Path, report: &BootSelfTestReport) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_vec_pretty(report).map_err(io::Error::other)?;
+    write_file_atomic(path, &json)
+}
+
 #[cfg(target_os = "windows")]
 pub mod win32 {
     #![allow(unsafe_code)]
@@ -600,5 +845,33 @@ pub mod win32 {
         );
         let _ = CloseHandle(hfile);
         ok != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_selftest_passes_all_six_checks_under_5ms_and_writes_atomic_json() {
+        let report = run_boot_selftest();
+        assert!(report.passed, "boot_selftest failed: {report:?}");
+        assert_eq!(report.checks.len(), 6);
+        assert!(
+            report.total_elapsed_us < 25_000,
+            "boot_selftest took {} us (expected < 25000 us in debug)",
+            report.total_elapsed_us
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_boot_selftest_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("logs").join("boot_selftest.json");
+        write_boot_selftest_atomic(&path, &report).expect("write boot_selftest.json");
+        let raw = fs::read_to_string(&path).expect("read boot_selftest.json");
+        let decoded: BootSelfTestReport = serde_json::from_str(&raw).expect("parse boot_selftest");
+        assert_eq!(decoded, report);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

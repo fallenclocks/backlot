@@ -3,6 +3,14 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::{
+    contact_driver::ContactDriverSpec,
+    garment::{GarmentRuleSpec, GarmentSlot, GarmentState},
+    ik::EffectorAlignMode,
+    pose_match::EntryMatchMode,
+    spring_bones::SpringBoneSpec,
+};
+
 #[derive(Debug, Error)]
 pub enum ManifestParseError {
     #[error("failed to parse manifest.toml: {0}")]
@@ -48,6 +56,21 @@ pub struct PackManifest {
     pub distributions: Vec<DistributionRuleSpec>,
     #[serde(default)]
     pub anim_layers: Vec<AnimLayerSpec>,
+    #[serde(default)]
+    pub contact_drivers: Vec<ContactDriverSpec>,
+    #[serde(default)]
+    pub spring_bones: Vec<SpringBoneSpec>,
+    #[serde(default)]
+    pub garment_states: BTreeMap<String, GarmentRuleSpec>,
+}
+
+/// Content rating taxonomy for pack/scene catalog filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentRating {
+    #[default]
+    Sfw,
+    Mature,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,6 +85,10 @@ pub struct PackMeta {
     pub min_framework_version: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub content_rating: ContentRating,
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +147,9 @@ fn default_priority() -> u8 {
 }
 fn default_max_knee_flex_deg() -> f32 {
     45.0
+}
+fn default_role_yield() -> f32 {
+    0.5
 }
 fn default_blend_sec() -> f32 {
     0.2
@@ -220,6 +250,8 @@ pub struct ApproachSpec {
     pub max_slope_deg: f32,
     #[serde(default = "default_clearance_radius_m")]
     pub clearance_radius_m: f32,
+    #[serde(default)]
+    pub warp_duration_sec: Option<f32>,
 }
 
 impl Default for ApproachSpec {
@@ -230,6 +262,7 @@ impl Default for ApproachSpec {
             timeout_sec: default_approach_timeout_sec(),
             max_slope_deg: default_max_slope_deg(),
             clearance_radius_m: default_clearance_radius_m(),
+            warp_duration_sec: None,
         }
     }
 }
@@ -305,6 +338,10 @@ pub struct SceneSpec {
     #[serde(default)]
     pub visibility_tags: Vec<String>,
     #[serde(default)]
+    pub content_rating: ContentRating,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
     pub allow_combat_or_downed: bool,
     #[serde(default)]
     pub wanted_escalation: WantedEscalation,
@@ -336,6 +373,8 @@ pub struct RoleSpec {
     pub allow_pelvis_compensation: bool,
     #[serde(default = "default_max_knee_flex_deg")]
     pub max_knee_flex_deg: f32,
+    #[serde(default = "default_role_yield")]
+    pub yield_weight: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -365,6 +404,17 @@ pub struct ContactProfileSpec {
     pub rules: Vec<ContactRuleSpec>,
 }
 
+/// Geometric kind of a named socket declared in `[sockets.<name>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocketKind {
+    #[default]
+    Point,
+    Corridor,
+    Chain,
+    SurfacePatch,
+}
+
 /// Named mesh/bone socket declared in `[sockets.<name>]` for anatomical or prop contact targeting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -376,6 +426,30 @@ pub struct SocketSpec {
     pub rotation_deg: [f32; 3],
     #[serde(default)]
     pub proxy_part: Option<String>,
+    #[serde(default)]
+    pub kind: SocketKind,
+    #[serde(default)]
+    pub entry_radius_m: Option<f32>,
+    #[serde(default)]
+    pub min_depth_m: Option<f32>,
+    #[serde(default)]
+    pub max_depth_m: Option<f32>,
+    #[serde(default)]
+    pub curve_bend_deg: Option<[f32; 2]>,
+    #[serde(default)]
+    pub chain_bones: Vec<String>,
+    #[serde(default)]
+    pub segment_radii_m: Vec<f32>,
+    #[serde(default)]
+    pub max_bend_per_joint_deg: Option<f32>,
+    #[serde(default)]
+    pub patch_radii_m: Option<[f32; 3]>,
+    #[serde(default)]
+    pub compliance: Option<f32>,
+    #[serde(default)]
+    pub max_squish_mm: Option<f32>,
+    #[serde(default)]
+    pub sdf_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +459,7 @@ pub enum ContactAnchorKind {
     PelvisToPelvis,
     PelvisToThigh,
     BoneToBone,
+    CorridorAlign,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -399,6 +474,12 @@ pub struct ContactAnchorSpec {
     pub target_bone: Option<String>,
     #[serde(default)]
     pub offset_local: [f32; 3],
+    #[serde(default)]
+    pub max_cone_deg: Option<f32>,
+    #[serde(default)]
+    pub min_depth_m: Option<f32>,
+    #[serde(default)]
+    pub max_depth_m: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -424,9 +505,15 @@ pub struct NodeSpec {
     #[serde(default)]
     pub ik_pins: Vec<IkPinSpec>,
     #[serde(default)]
+    pub effectors: Vec<EffectorSpec>,
+    #[serde(default)]
     pub windows: Vec<ActionWindowSpec>,
     #[serde(default)]
     pub keyframes: Vec<KeyframeSpec>,
+    #[serde(default)]
+    pub entry_match: EntryMatchMode,
+    #[serde(default)]
+    pub inertialize_half_life_sec: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -483,6 +570,29 @@ pub struct IkPinSpec {
     pub weight_curve: Vec<[f32; 2]>,
 }
 
+/// 6-DoF bone or socket effector specification for multi-chain full-body IK.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectorSpec {
+    pub source_role: String,
+    pub source_bone: String,
+    pub target_kind: IkTargetKind,
+    #[serde(default)]
+    pub target_role: Option<String>,
+    #[serde(default)]
+    pub target_bone: Option<String>,
+    #[serde(default)]
+    pub offset_local: [f32; 3],
+    #[serde(default)]
+    pub rotation_deg: [f32; 3],
+    #[serde(default)]
+    pub align_mode: EffectorAlignMode,
+    #[serde(default)]
+    pub position_weight_curve: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub orientation_weight_curve: Vec<[f32; 2]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionWindowKind {
@@ -509,6 +619,7 @@ pub enum KeyframeKind {
     PropAttach,
     VariationSwap,
     EuphoriaPulse,
+    GarmentState,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -519,6 +630,10 @@ pub struct KeyframeSpec {
     pub role: String,
     #[serde(default)]
     pub params: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    pub garment_slot: Option<GarmentSlot>,
+    #[serde(default)]
+    pub garment_state: Option<GarmentState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,6 +683,10 @@ pub struct EdgeSpec {
     pub crossfade_sec: f32,
     #[serde(default)]
     pub conditions: Vec<ConditionSpec>,
+    #[serde(default)]
+    pub entry_match: EntryMatchMode,
+    #[serde(default)]
+    pub inertialize_half_life_sec: Option<f32>,
 }
 
 /// Conditional partial override targeting a specific `<pack.id>:<scene_id>` node.

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ik::solve_two_bone_ik,
+    local_sdf::LocalSdfGrid,
     manifest::{ContactProfileSpec, ContactRuleMode, ContactRuleSpec, NodeSpec},
     pose_eval::ActorRigPose,
     snapshot::ManifestSnapshot,
@@ -388,33 +389,75 @@ impl ActorBodyVolume {
     /// incorporating asymmetric anterior/posterior spine placement (`region_anterior_mm` vs
     /// `region_posterior_mm`) so heavy bellies and muscular chests project accurately forward.
     pub fn from_rig_pose(pose: &ActorRigPose, skel: SkeletonMetrics) -> Self {
-        let fb = pose.root;
-        let (p_neck, _) = bone_pos_rot(&pose.bones, SKEL_NECK_1, fb);
-        let (p_head, r_head) = bone_pos_rot(&pose.bones, SKEL_HEAD, fb);
+        Self::from_rig_pose_with_garment_thickness(pose, skel, 0.0, 0.0, 0.0)
+    }
 
-        let (p_l_uarm, _) = bone_pos_rot(&pose.bones, SKEL_L_UPPER_ARM, fb);
-        let (p_l_farm, _) = bone_pos_rot(&pose.bones, SKEL_L_FOREARM, fb);
-        let (p_l_hand, r_l_hand) = bone_pos_rot(&pose.bones, SKEL_L_HAND, fb);
+    /// Build watertight body proxy volumes from an evaluated [`ActorRigPose`] and [`SkeletonMetrics`],
+    /// inflated by active garment thickness (in millimeters) on the torso, lower body, and upper limbs.
+    pub fn from_rig_pose_with_garment_thickness(
+        rig: &ActorRigPose,
+        skel: SkeletonMetrics,
+        torso_thickness_mm: f32,
+        lower_thickness_mm: f32,
+        limb_thickness_mm: f32,
+    ) -> Self {
+        let torso_pad_m = if torso_thickness_mm.is_finite() {
+            torso_thickness_mm.max(0.0) / 1000.0
+        } else {
+            0.0
+        };
+        let lower_pad_m = if lower_thickness_mm.is_finite() {
+            lower_thickness_mm.max(0.0) / 1000.0
+        } else {
+            0.0
+        };
+        let limb_pad_m = if limb_thickness_mm.is_finite() {
+            limb_thickness_mm.max(0.0) / 1000.0
+        } else {
+            0.0
+        };
 
-        let (p_r_uarm, _) = bone_pos_rot(&pose.bones, SKEL_R_UPPER_ARM, fb);
-        let (p_r_farm, _) = bone_pos_rot(&pose.bones, SKEL_R_FOREARM, fb);
-        let (p_r_hand, r_r_hand) = bone_pos_rot(&pose.bones, SKEL_R_HAND, fb);
+        let fb = rig.root;
+        let (p_neck, _) = bone_pos_rot(&rig.bones, SKEL_NECK_1, fb);
+        let (p_head, r_head) = bone_pos_rot(&rig.bones, SKEL_HEAD, fb);
 
-        let (p_l_thigh, _) = bone_pos_rot(&pose.bones, SKEL_L_THIGH, fb);
-        let (p_l_calf, _) = bone_pos_rot(&pose.bones, SKEL_L_CALF, fb);
-        let (p_l_foot, r_l_foot) = bone_pos_rot(&pose.bones, SKEL_L_FOOT, fb);
+        let (p_l_uarm, _) = bone_pos_rot(&rig.bones, SKEL_L_UPPER_ARM, fb);
+        let (p_l_farm, _) = bone_pos_rot(&rig.bones, SKEL_L_FOREARM, fb);
+        let (p_l_hand, r_l_hand) = bone_pos_rot(&rig.bones, SKEL_L_HAND, fb);
 
-        let (p_r_thigh, _) = bone_pos_rot(&pose.bones, SKEL_R_THIGH, fb);
-        let (p_r_calf, _) = bone_pos_rot(&pose.bones, SKEL_R_CALF, fb);
-        let (p_r_foot, r_r_foot) = bone_pos_rot(&pose.bones, SKEL_R_FOOT, fb);
+        let (p_r_uarm, _) = bone_pos_rot(&rig.bones, SKEL_R_UPPER_ARM, fb);
+        let (p_r_farm, _) = bone_pos_rot(&rig.bones, SKEL_R_FOREARM, fb);
+        let (p_r_hand, r_r_hand) = bone_pos_rot(&rig.bones, SKEL_R_HAND, fb);
 
-        let [pelvis, belly, chest] = build_actor_torso_ellipsoids(pose.root, skel, &pose.bones);
+        let (p_l_thigh, _) = bone_pos_rot(&rig.bones, SKEL_L_THIGH, fb);
+        let (p_l_calf, _) = bone_pos_rot(&rig.bones, SKEL_L_CALF, fb);
+        let (p_l_foot, r_l_foot) = bone_pos_rot(&rig.bones, SKEL_L_FOOT, fb);
 
-        // Limb radii derived from SkeletonMetrics.
-        let arm_r = (skel.effective_arm_radius_mm() as f32 / 1000.0).max(0.020);
+        let (p_r_thigh, _) = bone_pos_rot(&rig.bones, SKEL_R_THIGH, fb);
+        let (p_r_calf, _) = bone_pos_rot(&rig.bones, SKEL_R_CALF, fb);
+        let (p_r_foot, r_r_foot) = bone_pos_rot(&rig.bones, SKEL_R_FOOT, fb);
+
+        let [mut pelvis, mut belly, mut chest] =
+            build_actor_torso_ellipsoids(rig.root, skel, &rig.bones);
+        if lower_pad_m > 0.0 {
+            pelvis.radii[0] += lower_pad_m;
+            pelvis.radii[1] += lower_pad_m;
+            pelvis.radii[2] += lower_pad_m;
+        }
+        if torso_pad_m > 0.0 {
+            belly.radii[0] += torso_pad_m;
+            belly.radii[1] += torso_pad_m;
+            belly.radii[2] += torso_pad_m;
+            chest.radii[0] += torso_pad_m;
+            chest.radii[1] += torso_pad_m;
+            chest.radii[2] += torso_pad_m;
+        }
+
+        // Limb radii derived from SkeletonMetrics + active garment padding.
+        let arm_r = (skel.effective_arm_radius_mm() as f32 / 1000.0).max(0.020) + limb_pad_m;
         let forearm_r = (arm_r * 0.84).max(0.018);
-        let hand_r = (arm_r * 0.72).max(0.016);
-        let thigh_r = (skel.effective_thigh_radius_mm() as f32 / 1000.0).max(0.030);
+        let hand_r = ((skel.effective_arm_radius_mm() as f32 / 1000.0).max(0.020) * 0.72).max(0.016);
+        let thigh_r = (skel.effective_thigh_radius_mm() as f32 / 1000.0).max(0.030) + lower_pad_m;
         let calf_r = (thigh_r * 0.78).max(0.024);
         let heel_m = (skel.heel_offset_mm as f32 / 1000.0).clamp(0.015, 0.045);
         let foot_r = heel_m;
@@ -462,8 +505,8 @@ impl ActorBodyVolume {
         };
 
         Self {
-            role: pose.role.clone(),
-            actor: pose.actor,
+            role: rig.role.clone(),
+            actor: rig.actor,
             pelvis,
             belly,
             chest,
@@ -1136,6 +1179,90 @@ fn capsule_min_z(c: &OrientedCapsule) -> f32 {
     p0.z.min(p1.z) - r
 }
 
+/// Refine a broadphase contact using a high-resolution parent-bone [`LocalSdfGrid`].
+///
+/// Evaluates `sdf_grid.sample_world(bone_world, query_world)` and returns a refined
+/// [`VolumePairContact`] when `signed_distance_m <= 0.05`. Falls back to `broadphase_contact`
+/// if `query_world` is outside the local SDF grid bounds.
+pub fn refine_contact_with_local_sdf(
+    broadphase_contact: Option<&VolumePairContact>,
+    sdf_grid: &LocalSdfGrid,
+    bone_world: TransformPod,
+    query_world: Vec3,
+) -> Option<VolumePairContact> {
+    if !query_world.is_finite() {
+        return broadphase_contact.copied();
+    }
+    let Some((signed_distance_m, normal_world)) = sdf_grid.sample_world(bone_world, query_world)
+    else {
+        return broadphase_contact.copied();
+    };
+    if !signed_distance_m.is_finite() || signed_distance_m > 0.05 {
+        return None;
+    }
+    let normal = normal_world.try_normalize().unwrap_or(Vec3::Z);
+    let penetration_mm = (-signed_distance_m * 1000.0).max(0.0);
+    let witness_a = query_world.to_array();
+    let witness_b = (query_world - normal * signed_distance_m).to_array();
+    Some(VolumePairContact {
+        signed_distance_m,
+        penetration_mm,
+        witness_a,
+        witness_b,
+        normal: normal.to_array(),
+    })
+}
+
+/// Split excess penetration push-out across actors A and B proportional to their `compliance`.
+///
+/// Returns `(push_a_world, push_b_world)` in meters. When `contact.penetration_mm <= max_squish_mm`,
+/// returns `(Vec3::ZERO, Vec3::ZERO)`. Negative or non-finite compliances are clamped to `0.0`;
+/// if both are `0.0`, the push-out is split 50/50.
+pub fn compute_bidirectional_yield_pushout(
+    contact: &VolumePairContact,
+    compliance_a: f32,
+    compliance_b: f32,
+    max_squish_mm: f32,
+) -> (Vec3, Vec3) {
+    let max_squish = if max_squish_mm.is_finite() {
+        max_squish_mm.max(0.0)
+    } else {
+        0.0
+    };
+    let pen = if contact.penetration_mm.is_finite() {
+        contact.penetration_mm
+    } else {
+        0.0
+    };
+    let excess_mm = (pen - max_squish).max(0.0);
+    if excess_mm <= 0.0 {
+        return (Vec3::ZERO, Vec3::ZERO);
+    }
+    let excess_m = excess_mm * 0.001;
+    let normal = Vec3::from_array(contact.normal)
+        .try_normalize()
+        .unwrap_or(Vec3::Z);
+
+    let ca = if compliance_a.is_finite() {
+        compliance_a.max(0.0)
+    } else {
+        0.0
+    };
+    let cb = if compliance_b.is_finite() {
+        compliance_b.max(0.0)
+    } else {
+        0.0
+    };
+    let sum = ca + cb;
+    let (wa, wb) = if !sum.is_finite() || sum <= 1e-8 {
+        (0.5, 0.5)
+    } else {
+        (ca / sum, cb / sum)
+    };
+
+    (normal * (excess_m * wa), -normal * (excess_m * wb))
+}
+
 /// Measure maximum penetration (mm) of any foot or body volume below `ground_z` (`>= 0.0`).
 pub fn ground_penetration_mm(vol: &ActorBodyVolume, ground_z: f32) -> f32 {
     let gz = if ground_z.is_finite() { ground_z } else { 0.0 };
@@ -1801,8 +1928,11 @@ mod tests {
             ],
             clips: vec![],
             ik_pins: vec![],
+            effectors: vec![],
             windows: vec![],
             keyframes: vec![],
+            entry_match: crate::pose_match::EntryMatchMode::None,
+            inertialize_half_life_sec: None,
         };
 
         let rules = resolve_node_contact_rules(&node, &profiles, Some("test"));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "plugin_sdk.h"
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -185,6 +186,41 @@ public:
         if (status != GTA_SDK_OK) return std::nullopt;
         buf.resize(written);
         return buf;
+    }
+
+    // v0.8 additions
+    int32_t set_scene_phase_warp(uint64_t scene_handle, uint8_t profile) const noexcept {
+        if (!vt_ || vt_->abi_minor < 8 || !vt_->set_scene_phase_warp) {
+            return static_cast<int32_t>(GTA_SDK_ABI_MISMATCH);
+        }
+        return vt_->set_scene_phase_warp(vt_->host_ctx, scene_handle, profile);
+    }
+
+    int32_t set_spring_bone_scale(uint64_t scene_handle, float scale) const noexcept {
+        if (!vt_ || vt_->abi_minor < 8 || !vt_->set_spring_bone_scale) {
+            return static_cast<int32_t>(GTA_SDK_ABI_MISMATCH);
+        }
+        return vt_->set_spring_bone_scale(vt_->host_ctx, scene_handle, scale);
+    }
+
+    int32_t set_garment_state(uint64_t actor_handle, uint8_t slot, uint8_t state) const noexcept {
+        if (!vt_ || vt_->abi_minor < 8 || !vt_->set_garment_state) {
+            return static_cast<int32_t>(GTA_SDK_ABI_MISMATCH);
+        }
+        return vt_->set_garment_state(vt_->host_ctx, actor_handle, slot, state);
+    }
+
+    std::optional<std::array<float, 6>> get_contact_telemetry(
+        uint64_t scene_handle,
+        uint64_t corridor_hash
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 8 || !vt_->get_contact_telemetry) return std::nullopt;
+        std::array<float, 6> out{};
+        if (vt_->get_contact_telemetry(vt_->host_ctx, scene_handle, corridor_hash, out.data()) ==
+            static_cast<int32_t>(GTA_SDK_OK)) {
+            return out;
+        }
+        return std::nullopt;
     }
 
 private:

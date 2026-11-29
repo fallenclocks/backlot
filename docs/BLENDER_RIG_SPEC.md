@@ -187,3 +187,10 @@ clips_dir = "clips"
   anim_clip = "pin_enter_initiator"
   bclip_path = "clips/pin_enter_initiator.bclip"
 ```
+
+### Binary `.bsdf` Local SDF Format (v1, `4,136` Bytes)
+
+Custom body-mesh and prop-collision proxies bake signed distances in parent-bone local space to `sdfs/<proxy>.bsdf`:
+- **Header (`32` bytes):** magic `"BSDF"`, `version = 1`, `flags`, `dims = [16, 16, 16]`, `parent_bone_id`, `voxel_size_mm`, `origin_local: [f32; 3]`.
+- **Payload (`4,096` bytes):** `16 × 16 × 16` quantized `i8` signed-distance voxels.
+- **Trailer (`8` bytes):** FNV-1a-64 checksum over all preceding bytes (`0..4128`). See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).

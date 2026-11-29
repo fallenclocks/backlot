@@ -1,10 +1,17 @@
 //! Isolated RAGE 8/9 FFI backend (strictly bound to the host RAGE script fiber).
 //! All Windows-specific hooking lives behind `#[cfg(target_os = "windows")]`.
 
+pub mod cr_skeleton;
 pub mod detour;
 pub mod dumpers;
 pub mod native_invoker;
 
+pub use cr_skeleton::{
+    derive_skeleton_metrics_from_cr_skeleton, is_post_facial_or_helper_bone,
+    rebuild_object_matrices, reconcile_root_motion_with_entity_matrix,
+    should_preserve_physics_bone, ClothColliderCapsule, CrBoneMatrix3x4, CrSkeletonHookContract,
+    CrSkeletonPassOrder, CrSkeletonPoseView, CrSkeletonWriteBatch, EuphoriaHandoffPayload,
+};
 pub use detour::{
     analyze_x64_prologue, build_abs_jmp_detour, encode_abs_jmp, DecodedInsn, DetourError,
     DetourPatch, X64_ABS_JMP_LEN,
@@ -105,6 +112,27 @@ pub const RAGE9_SIGNATURE_CHAINS: &[SignatureChain] = &[
     },
 ];
 
+/// Placeholder AoB signature table for the optional RDR2 (RAGE 8) testbed profile.
+/// Every offset must pass `SignatureChain::resolve` (unique match) before any hook activates.
+pub const RDR2_TESTBED_SIGNATURE_CHAINS: &[SignatureChain] = &[
+    SignatureChain {
+        symbol: "rdr2_cr_skeleton_update",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_nm_euphoria_blend",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_char_cloth_colliders",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_ped_appearance_mgr",
+        patterns: &[],
+    },
+];
+
 /// Returns true only when compiled for Windows targets where RAGE hooking is supported.
 pub const fn is_rage_target_supported() -> bool {
     cfg!(target_os = "windows")
@@ -149,6 +177,20 @@ pub struct CinematicCameraParams {
     pub fov_deg: f32,
     pub blend_sec: f32,
     pub spring_arm_collision: bool,
+}
+
+/// Parameters for `Rage9NativeOps::set_six_dof_effector`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SixDofEffectorParams {
+    pub actor: EntityHandle,
+    pub source_bone_id: u16,
+    pub source_offset_local: [f32; 3],
+    pub source_rot_local: [f32; 4],
+    pub target_world: [f32; 3],
+    pub target_rot: Option<[f32; 4]>,
+    pub position_weight: f32,
+    pub orientation_weight: f32,
+    pub align_mode: u8,
 }
 
 /// Abstraction over RAGE 9 script-fiber native calls.
@@ -200,6 +242,7 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         pole_world: [f32; 3],
         weight: f32,
     );
+    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams);
     fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32);
     fn set_euphoria_stiffness(
         &mut self,
@@ -249,6 +292,27 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     );
     fn trigger_audio_cue(&mut self, actor: EntityHandle, cue: InternedId, volume: f32);
     fn swap_variation(&mut self, actor: EntityHandle, slot: u16, drawable: i32, texture: i32);
+    fn set_garment_state(
+        &mut self,
+        actor: EntityHandle,
+        slot: u8,
+        state: u8,
+        drawable: i32,
+        texture: i32,
+        thickness_mm: f32,
+    );
+    fn inject_cloth_colliders(
+        &mut self,
+        target_actor: EntityHandle,
+        source_actor: EntityHandle,
+        capsules: &[ClothColliderCapsule],
+    );
+    fn set_euphoria_velocity_handoff(
+        &mut self,
+        actor: EntityHandle,
+        stiffness: f32,
+        bone_velocities: &[(u16, [f32; 3], [f32; 3])],
+    );
     fn set_wearable_prop(
         &mut self,
         actor: EntityHandle,
@@ -272,6 +336,12 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
 
     fn set_cinematic_camera(&mut self, params: CinematicCameraParams);
     fn clear_cinematic_camera(&mut self, scene: SceneInstanceId, blend_out_sec: f32);
+    fn set_first_person_head_visibility(
+        &mut self,
+        actor: EntityHandle,
+        visible: bool,
+        near_clip_m: f32,
+    );
 
     fn raycast_surface(
         &self,
@@ -328,6 +398,7 @@ pub enum RecordedNativeCall {
         pole_world: [f32; 3],
         weight: f32,
     },
+    SetSixDofEffector(SixDofEffectorParams),
     SetPelvisOffset {
         actor: EntityHandle,
         delta_world: [f32; 3],
@@ -391,6 +462,24 @@ pub enum RecordedNativeCall {
         drawable: i32,
         texture: i32,
     },
+    SetGarmentState {
+        actor: EntityHandle,
+        slot: u8,
+        state: u8,
+        drawable: i32,
+        texture: i32,
+        thickness_mm: f32,
+    },
+    InjectClothColliders {
+        target_actor: EntityHandle,
+        source_actor: EntityHandle,
+        capsules: Vec<ClothColliderCapsule>,
+    },
+    SetEuphoriaVelocityHandoff {
+        actor: EntityHandle,
+        stiffness: f32,
+        bone_velocities: Vec<(u16, [f32; 3], [f32; 3])>,
+    },
     SetWearableProp {
         actor: EntityHandle,
         wearable: WearableFlags,
@@ -412,6 +501,11 @@ pub enum RecordedNativeCall {
     ClearCinematicCamera {
         scene: SceneInstanceId,
         blend_out_sec: f32,
+    },
+    SetFirstPersonHeadVisibility {
+        actor: EntityHandle,
+        visible: bool,
+        near_clip_m: f32,
     },
 }
 
@@ -802,6 +896,11 @@ impl Rage9NativeOps for StubNativeOps {
             });
     }
 
+    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetSixDofEffector(params));
+    }
+
     fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) {
         self.recorded_calls
             .push(RecordedNativeCall::SetPelvisOffset {
@@ -939,6 +1038,54 @@ impl Rage9NativeOps for StubNativeOps {
             });
     }
 
+    fn set_garment_state(
+        &mut self,
+        actor: EntityHandle,
+        slot: u8,
+        state: u8,
+        drawable: i32,
+        texture: i32,
+        thickness_mm: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetGarmentState {
+                actor,
+                slot,
+                state,
+                drawable,
+                texture,
+                thickness_mm,
+            });
+    }
+
+    fn inject_cloth_colliders(
+        &mut self,
+        target_actor: EntityHandle,
+        source_actor: EntityHandle,
+        capsules: &[ClothColliderCapsule],
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::InjectClothColliders {
+                target_actor,
+                source_actor,
+                capsules: capsules.to_vec(),
+            });
+    }
+
+    fn set_euphoria_velocity_handoff(
+        &mut self,
+        actor: EntityHandle,
+        stiffness: f32,
+        bone_velocities: &[(u16, [f32; 3], [f32; 3])],
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetEuphoriaVelocityHandoff {
+                actor,
+                stiffness,
+                bone_velocities: bone_velocities.to_vec(),
+            });
+    }
+
     fn set_wearable_prop(
         &mut self,
         actor: EntityHandle,
@@ -997,6 +1144,20 @@ impl Rage9NativeOps for StubNativeOps {
             .push(RecordedNativeCall::ClearCinematicCamera {
                 scene,
                 blend_out_sec,
+            });
+    }
+
+    fn set_first_person_head_visibility(
+        &mut self,
+        actor: EntityHandle,
+        visible: bool,
+        near_clip_m: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetFirstPersonHeadVisibility {
+                actor,
+                visible,
+                near_clip_m,
             });
     }
 
@@ -1136,6 +1297,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
             .set_two_bone_ik_pin(actor, limb, target_world, pole_world, weight);
     }
 
+    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) {
+        self.inner.set_six_dof_effector(params);
+    }
+
     fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) {
         self.inner.set_pelvis_offset(actor, delta_world, weight);
     }
@@ -1233,6 +1398,39 @@ impl Rage9NativeOps for Win32Rage9Ops {
         self.inner.swap_variation(actor, slot, drawable, texture);
     }
 
+    fn set_garment_state(
+        &mut self,
+        actor: EntityHandle,
+        slot: u8,
+        state: u8,
+        drawable: i32,
+        texture: i32,
+        thickness_mm: f32,
+    ) {
+        self.inner
+            .set_garment_state(actor, slot, state, drawable, texture, thickness_mm);
+    }
+
+    fn inject_cloth_colliders(
+        &mut self,
+        target_actor: EntityHandle,
+        source_actor: EntityHandle,
+        capsules: &[ClothColliderCapsule],
+    ) {
+        self.inner
+            .inject_cloth_colliders(target_actor, source_actor, capsules);
+    }
+
+    fn set_euphoria_velocity_handoff(
+        &mut self,
+        actor: EntityHandle,
+        stiffness: f32,
+        bone_velocities: &[(u16, [f32; 3], [f32; 3])],
+    ) {
+        self.inner
+            .set_euphoria_velocity_handoff(actor, stiffness, bone_velocities);
+    }
+
     fn set_wearable_prop(
         &mut self,
         actor: EntityHandle,
@@ -1271,6 +1469,16 @@ impl Rage9NativeOps for Win32Rage9Ops {
 
     fn clear_cinematic_camera(&mut self, scene: SceneInstanceId, blend_out_sec: f32) {
         self.inner.clear_cinematic_camera(scene, blend_out_sec);
+    }
+
+    fn set_first_person_head_visibility(
+        &mut self,
+        actor: EntityHandle,
+        visible: bool,
+        near_clip_m: f32,
+    ) {
+        self.inner
+            .set_first_person_head_visibility(actor, visible, near_clip_m);
     }
 
     fn raycast_surface(
@@ -1639,6 +1847,33 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     self.ops
                         .set_two_bone_ik_pin(*actor, *limb, *target_world, *pole_world, *weight);
                 }
+                SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    source_offset_local,
+                    source_rot_local,
+                    target_world,
+                    target_rot,
+                    position_weight,
+                    orientation_weight,
+                    align_mode,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.set_six_dof_effector(SixDofEffectorParams {
+                        actor: *actor,
+                        source_bone_id: *source_bone_id,
+                        source_offset_local: *source_offset_local,
+                        source_rot_local: *source_rot_local,
+                        target_world: *target_world,
+                        target_rot: *target_rot,
+                        position_weight: *position_weight,
+                        orientation_weight: *orientation_weight,
+                        align_mode: *align_mode,
+                    });
+                }
                 SceneCommand::SetPelvisOffset {
                     actor,
                     delta_world,
@@ -1781,6 +2016,60 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     self.ops
                         .swap_variation(*actor, *slot, *drawable, *texture);
                 }
+                SceneCommand::SetGarmentState {
+                    actor,
+                    slot,
+                    state,
+                    drawable,
+                    texture,
+                    thickness_mm,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.set_garment_state(
+                        *actor,
+                        *slot,
+                        *state,
+                        *drawable,
+                        *texture,
+                        *thickness_mm,
+                    );
+                }
+                SceneCommand::InjectClothColliders {
+                    target_actor,
+                    source_actor,
+                    capsules,
+                } => {
+                    if !self.is_valid_entity(*target_actor) || !self.is_valid_entity(*source_actor)
+                    {
+                        dropped += 1;
+                        continue;
+                    }
+                    let converted: Vec<ClothColliderCapsule> = capsules
+                        .iter()
+                        .map(|&(start_world, end_world, radius_m)| ClothColliderCapsule {
+                            start_world,
+                            end_world,
+                            radius_m,
+                        })
+                        .collect();
+                    self.ops
+                        .inject_cloth_colliders(*target_actor, *source_actor, &converted);
+                }
+                SceneCommand::SetEuphoriaVelocityHandoff {
+                    actor,
+                    stiffness,
+                    bone_velocities,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_euphoria_velocity_handoff(*actor, *stiffness, bone_velocities);
+                }
                 SceneCommand::SetWearableProp {
                     actor,
                     wearable,
@@ -1857,6 +2146,18 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                         .and_modify(|prev| *prev = (*prev).max(stamped.issued_tick))
                         .or_insert(stamped.issued_tick);
                     self.ops.clear_cinematic_camera(*scene, *blend_out_sec);
+                }
+                SceneCommand::SetFirstPersonHeadVisibility {
+                    actor,
+                    visible,
+                    near_clip_m,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_first_person_head_visibility(*actor, *visible, *near_clip_m);
                 }
             }
         }
@@ -2040,6 +2341,17 @@ mod tests {
                 target_world: [0.2, 0.4, 1.1],
                 pole_world: [0.3, 0.1, 1.0],
                 weight: 0.9,
+            }),
+            stamp(SceneCommand::SetSixDofEffector {
+                actor: a,
+                source_bone_id: 57005,
+                source_offset_local: [0.0, 0.0, 0.0],
+                source_rot_local: [0.0, 0.0, 0.0, 1.0],
+                target_world: [0.2, 0.4, 1.1],
+                target_rot: Some([0.0, 0.0, 0.0, 1.0]),
+                position_weight: 0.9,
+                orientation_weight: 0.8,
+                align_mode: 1,
             }),
             stamp(SceneCommand::SetPelvisOffset {
                 actor: a,
@@ -2641,5 +2953,297 @@ mod tests {
         assert!(table.invoke_canonical(&cm, 0x1111_2222_3333_4444, &mut ctx));
         assert_eq!(ctx.result_u64(), 50);
         assert!(!table.invoke_canonical(&cm, 0xDEAD, &mut ctx));
+    }
+
+    #[test]
+    fn cr_skeleton_local_to_object_propagation_and_pod_roundtrip() {
+        // Root at (1, 0, 0) rotated +90 deg around Z; child local at (1, 0, 0) -> world (1, 1, 0)
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let root_pod = TransformPod {
+            position: [1.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, s, s],
+        };
+        let child_pod = TransformPod {
+            position: [1.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let grandchild_pod = TransformPod {
+            position: [0.0, 2.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        let locals = vec![
+            CrBoneMatrix3x4::from_transform_pod(root_pod),
+            CrBoneMatrix3x4::from_transform_pod(child_pod),
+            CrBoneMatrix3x4::from_transform_pod(grandchild_pod),
+        ];
+        let parents = [-1, 0, 1];
+        let object = rebuild_object_matrices(&parents, &locals);
+        assert_eq!(object.len(), 3);
+
+        let root_out = object[0].to_transform_pod();
+        assert!((root_out.position[0] - 1.0).abs() < 1e-5);
+        assert!(root_out.position[1].abs() < 1e-5);
+        assert!((root_out.rotation[2] - s).abs() < 1e-5);
+        assert!((root_out.rotation[3] - s).abs() < 1e-5);
+
+        let child_out = object[1].to_transform_pod();
+        assert!((child_out.position[0] - 1.0).abs() < 1e-5);
+        assert!((child_out.position[1] - 1.0).abs() < 1e-5);
+
+        // Grandchild local +2Y rotated +90 deg around Z becomes -2X -> (1 - 2, 1, 0) = (-1, 1, 0)
+        let grandchild_out = object[2].to_transform_pod();
+        assert!((grandchild_out.position[0] - (-1.0)).abs() < 1e-5);
+        assert!((grandchild_out.position[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cr_skeleton_preserves_unmasked_physics_and_cloth_bones() {
+        let driven = [9001u16];
+        assert!(should_preserve_physics_bone("PH_L_Hand", &driven, 100));
+        assert!(should_preserve_physics_bone("MH_Skirt_01", &driven, 101));
+        assert!(should_preserve_physics_bone("CLOTH_Coat_L", &driven, 102));
+        assert!(should_preserve_physics_bone("HAIR_Tail_01", &driven, 103));
+        // Explicitly driven physics bone is NOT preserved
+        assert!(!should_preserve_physics_bone("PH_R_Hand", &driven, 9001));
+        // Standard skeletal bone is NOT preserved
+        assert!(!should_preserve_physics_bone("SKEL_Spine3", &driven, 24818));
+    }
+
+    #[test]
+    fn native_bridge_forwards_garment_cloth_colliders_and_euphoria_handoff() {
+        let mut ops = StubNativeOps::default();
+        let target = ops.spawn_actor(
+            10,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let source = ops.spawn_actor(
+            11,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let stale = EntityHandle::new(99, 1);
+
+        let mut bridge = Rage9Bridge::new(ops);
+        bridge.capture_snapshot(0, &mut WorldSnapshot::default());
+        let capsules = vec![([0.0, 0.0, 1.0], [0.0, 0.2, 1.5], 0.14)];
+        let bone_vels = vec![(24818u16, [1.2, 0.0, -0.3], [0.0, 0.5, 0.0])];
+
+        let cmds = [
+            stamp(SceneCommand::SetGarmentState {
+                actor: target,
+                slot: 2,
+                state: 1,
+                drawable: 44,
+                texture: 3,
+                thickness_mm: 1.8,
+            }),
+            stamp(SceneCommand::InjectClothColliders {
+                target_actor: target,
+                source_actor: source,
+                capsules: capsules.clone(),
+            }),
+            stamp(SceneCommand::InjectClothColliders {
+                target_actor: target,
+                source_actor: stale,
+                capsules,
+            }),
+            stamp(SceneCommand::SetEuphoriaVelocityHandoff {
+                actor: target,
+                stiffness: 0.85,
+                bone_velocities: bone_vels.clone(),
+            }),
+        ];
+
+        let dropped = bridge.execute_commands(1, &cmds);
+        assert_eq!(dropped, 1);
+
+        let calls = bridge.ops().recorded_calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[0],
+            RecordedNativeCall::SetGarmentState {
+                actor: target,
+                slot: 2,
+                state: 1,
+                drawable: 44,
+                texture: 3,
+                thickness_mm: 1.8,
+            }
+        );
+        assert_eq!(
+            calls[1],
+            RecordedNativeCall::InjectClothColliders {
+                target_actor: target,
+                source_actor: source,
+                capsules: vec![ClothColliderCapsule {
+                    start_world: [0.0, 0.0, 1.0],
+                    end_world: [0.0, 0.2, 1.5],
+                    radius_m: 0.14,
+                }],
+            }
+        );
+        assert_eq!(
+            calls[2],
+            RecordedNativeCall::SetEuphoriaVelocityHandoff {
+                actor: target,
+                stiffness: 0.85,
+                bone_velocities: bone_vels,
+            }
+        );
+
+        assert_eq!(RDR2_TESTBED_SIGNATURE_CHAINS.len(), 4);
+    }
+
+    #[test]
+    fn cr_skeleton_write_batch_splits_body_from_facial_and_helper_passes() {
+        let mut batch = CrSkeletonWriteBatch::new();
+        assert!(batch.is_empty());
+
+        let m_body = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+            position: [0.0, 0.0, 0.95],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        });
+        let m_facial = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+            position: [0.0, -0.05, 0.02],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        });
+        let m_mh = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+            position: [0.02, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        });
+
+        batch.push(11816, Some("SKEL_Pelvis"), m_body);
+        batch.push(50001, Some("FACIAL_jaw"), m_facial);
+        batch.push(50002, Some("MH_L_Elbow"), m_mh);
+        batch.push(24818, None, m_body);
+
+        assert!(!batch.is_empty());
+        assert_eq!(
+            batch.writes_for_pass(CrSkeletonPassOrder::PostAnimPreSkinning),
+            &[(11816, m_body), (24818, m_body)]
+        );
+        assert_eq!(
+            batch.writes_for_pass(CrSkeletonPassOrder::PostFacialAndHelper),
+            &[(50001, m_facial), (50002, m_mh)]
+        );
+    }
+
+    #[test]
+    fn derive_skeleton_metrics_from_cr_skeleton_handles_085_and_115_scales() {
+        let root = TransformPod {
+            position: [5.0, -3.0, 1.0],
+            rotation: [0.0, 0.0, 0.3826834, 0.9238795], // 45 deg yaw
+        };
+        let avg = SkeletonMetrics::preset_average();
+        let rest_local = default_biped_bones(TransformPod::IDENTITY, avg);
+
+        let build_view = |scale: f32| -> CrSkeletonPoseView {
+            let mut bone_ids = Vec::with_capacity(rest_local.len());
+            let mut object_matrices = Vec::with_capacity(rest_local.len());
+            for &(id, tf) in &rest_local {
+                bone_ids.push(id);
+                let scaled = TransformPod {
+                    position: [
+                        tf.position[0] * scale,
+                        tf.position[1] * scale,
+                        tf.position[2] * scale,
+                    ],
+                    rotation: tf.rotation,
+                };
+                object_matrices.push(CrBoneMatrix3x4::from_transform_pod(scaled));
+            }
+            CrSkeletonPoseView {
+                bone_count: bone_ids.len(),
+                parent_indices: vec![-1; bone_ids.len()],
+                local_matrices: Vec::new(),
+                object_matrices,
+                bone_ids,
+            }
+        };
+
+        let m_085 = derive_skeleton_metrics_from_cr_skeleton(&build_view(0.85), root);
+        let m_100 = derive_skeleton_metrics_from_cr_skeleton(&build_view(1.00), root);
+        let m_115 = derive_skeleton_metrics_from_cr_skeleton(&build_view(1.15), root);
+
+        assert!(m_085.pelvis_height_mm < m_100.pelvis_height_mm);
+        assert!(m_100.pelvis_height_mm < m_115.pelvis_height_mm);
+        assert!(m_085.shoulder_height_mm < m_100.shoulder_height_mm);
+        assert!(m_100.shoulder_height_mm < m_115.shoulder_height_mm);
+        assert_ne!(m_085.hash, m_100.hash);
+        assert_ne!(m_100.hash, m_115.hash);
+    }
+
+    #[test]
+    fn reconcile_root_motion_clamps_capsule_offset_and_conserves_world_position() {
+        let entity = TransformPod {
+            position: [10.0, 20.0, 1.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        // Within capsule offset limit: entity unchanged, delta preserved.
+        let (e1, r1) = reconcile_root_motion_with_entity_matrix(entity, [0.05, 0.05, 0.0], 0.20);
+        assert_eq!(e1.position, entity.position);
+        assert_eq!(r1, [0.05, 0.05, 0.0]);
+
+        // Exceeding capsule offset limit: excess transferred to entity_world, residual <= max.
+        let delta = [0.60, 0.0, 0.80]; // len = 1.0 m
+        let max_off = 0.25;
+        let (e2, r2) = reconcile_root_motion_with_entity_matrix(entity, delta, max_off);
+        let r2_len = (r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]).sqrt();
+        assert!((r2_len - max_off).abs() < 1e-5);
+        for i in 0..3 {
+            assert!(((e2.position[i] + r2[i]) - (entity.position[i] + delta[i])).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn set_first_person_head_visibility_dispatches_through_rage9_bridge() {
+        let mut ops = StubNativeOps::default();
+        let actor = ops.spawn_actor(
+            77,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut bridge = Rage9Bridge::new(ops);
+        bridge.bind_current_thread_as_script_fiber();
+        bridge.capture_snapshot(0, &mut WorldSnapshot::default());
+        let stale = EntityHandle::new(999, 1);
+
+        let dropped = bridge.execute_commands(
+            1,
+            &[
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SetFirstPersonHeadVisibility {
+                        actor,
+                        visible: false,
+                        near_clip_m: 0.025,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SetFirstPersonHeadVisibility {
+                        actor: stale,
+                        visible: true,
+                        near_clip_m: 0.05,
+                    },
+                },
+            ],
+        );
+
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            bridge.ops().recorded_calls(),
+            &[RecordedNativeCall::SetFirstPersonHeadVisibility {
+                actor,
+                visible: false,
+                near_clip_m: 0.025,
+            }]
+        );
     }
 }

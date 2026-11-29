@@ -1,11 +1,12 @@
 use std::{fs, path::Path, process::ExitCode};
 
-use backlot_bridge::hash_canonical_str;
+use backlot_bridge::{hash_canonical_str, EntityHandle};
 use backlot_sdk::{
-    load_and_verify_native_plugin, pack_delta_us, pack_opaque_handle, validate_plugin_abi,
-    HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookResult, LuaPluginSandbox,
-    PluginInfo, SdkStatus, ABI_MAJOR, ABI_MINOR, CAPABILITY_ON_FRAME,
-    DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    hooks::CorridorTelemetrySnapshot, load_and_verify_native_plugin, pack_delta_us,
+    pack_opaque_handle, validate_plugin_abi, DeferredPluginAction, HookDispatchContext,
+    HookDispatcher, HookEvent, HookKind, HookQueryState, HookResult, LuaPluginSandbox, PluginInfo,
+    SdkStatus, ABI_MAJOR, ABI_MINOR, CAPABILITY_ON_FRAME, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
+    DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
     DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET,
 };
 
@@ -346,6 +347,147 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             path: None,
             field: Some("tiered_ticks".into()),
             message: "FAIL: tiered tick budget or circuit-breaker conformance check failed".into(),
+            hint: None,
+        });
+    }
+
+    // 3c. Phase 4-5 Lua host.* APIs & transactional rollback on instruction-budget trip
+    let phase45_ok = (|| -> bool {
+        let Ok(mut sb) = LuaPluginSandbox::new(
+            "phase45_conformance",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        ) else {
+            return false;
+        };
+        sb.set_allow_on_frame(true);
+        if sb
+            .load_script(
+                r#"
+                function on_tick_1hz(ev)
+                    local t = host.get_contact_telemetry(42, "mouth")
+                    if t == nil then return "pass_through" end
+                    if math.abs(t.depth_m - 0.12) > 1e-5 then return "pass_through" end
+                    if math.abs(t.normalized_depth - 0.6) > 1e-5 then return "pass_through" end
+                    if not t.entry_contact then return "pass_through" end
+
+                    if not host.set_scene_phase_warp(42, "snap_apex") then return "pass_through" end
+                    if host.set_scene_phase_warp(42, "invalid_warp") then return "pass_through" end
+
+                    if not host.set_spring_bone_scale(42, 0.75) then return "pass_through" end
+                    if host.set_spring_bone_scale(42, 0/0) then return "pass_through" end
+
+                    if not host.jump_to_node(42, "n_best", { match_mode = "best_pose" }) then return "pass_through" end
+                    if host.jump_to_node(42, "n_bad", { match_mode = "invalid_mode" }) then return "pass_through" end
+
+                    if host.get_garment_state(ev.actor_handle, "outerwear") ~= "open" then return "pass_through" end
+                    if not host.set_garment_state(ev.actor_handle, "outerwear", "removed") then return "pass_through" end
+                    if not host.acquire_lease(ev.actor_handle, "appearance", 5, 10.0) then return "pass_through" end
+
+                    return "handled"
+                end
+
+                function on_frame(ev)
+                    -- Stage mutations before exceeding the 3k OnFrame instruction budget;
+                    -- host must roll back all staged actions on BudgetExceeded.
+                    host.set_scene_phase_warp(42, "snap_apex")
+                    host.set_spring_bone_scale(42, 0.5)
+                    host.jump_to_node(42, "n_rollback", { match_mode = "best_pose" })
+                    host.set_garment_state(ev.actor_handle, "outerwear", "removed")
+                    host.acquire_lease(ev.actor_handle, "appearance", 5, 10.0)
+                    local acc = 0
+                    for i = 1, 5000 do acc = acc + i end
+                    return "handled"
+                end
+                "#,
+            )
+            .is_err()
+        {
+            return false;
+        }
+
+        let actor_handle = pack_opaque_handle(11, 2);
+        let mut qs = HookQueryState::default();
+        qs.corridor_telemetry.insert(
+            (42, "mouth".to_string()),
+            CorridorTelemetrySnapshot {
+                depth_m: 0.12,
+                normalized_depth: 0.6,
+                radial_offset_m: [0.01, -0.02],
+                radial_strain: 0.25,
+                axial_velocity_mps: 0.45,
+                entry_contact: true,
+            },
+        );
+        qs.garment_states.insert((EntityHandle::new(11, 2), 3), 1);
+
+        let mut ctx = HookDispatchContext::with_query_state(vec![42], qs.clone());
+        let ev_ok = HookEvent::new(HookKind::OnTick1Hz, 1, 42, actor_handle, 0);
+        if sb.invoke_hook(&ev_ok, &mut ctx) != Ok(HookResult::Handled) {
+            return false;
+        }
+        let actions = ctx.drain_actions();
+        let expected = vec![
+            DeferredPluginAction::SetScenePhaseWarp {
+                scene: 42,
+                profile: 1,
+            },
+            DeferredPluginAction::SetSpringBoneScale {
+                scene: 42,
+                scale: 0.75,
+            },
+            DeferredPluginAction::JumpToSceneNode {
+                scene_id: 42,
+                node_id: "n_best".into(),
+                match_mode: 1,
+            },
+            DeferredPluginAction::SetGarmentState {
+                actor: EntityHandle::new(11, 2),
+                slot: 3,
+                state: 3,
+            },
+            DeferredPluginAction::AcquireLease {
+                actor_handle,
+                owner_hash: sb.plugin_id_hash(),
+                scope: 5,
+                priority: 5,
+                ttl_sec: Some(10.0),
+                emergency_mask: 0b111,
+            },
+        ];
+        if actions != expected {
+            return false;
+        }
+
+        let mut rb_ctx = HookDispatchContext::with_query_state(vec![42], qs);
+        let ev_trip = HookEvent::new(
+            HookKind::OnFrame,
+            2,
+            42,
+            actor_handle,
+            pack_delta_us(1.0 / 60.0),
+        );
+        if sb.invoke_hook(&ev_trip, &mut rb_ctx) != Err(SdkStatus::BudgetExceeded) {
+            return false;
+        }
+        rb_ctx.drain_actions().is_empty()
+    })();
+    if phase45_ok {
+        report.push(Diagnostic {
+            code: "I0616".into(),
+            severity: Severity::Info,
+            path: None,
+            field: Some("phase4_5_lua_api_and_rollback".into()),
+            message: "PASS: Phase 4-5 Lua host.* APIs and transactional rollback on instruction-budget trip verified".into(),
+            hint: None,
+        });
+    } else {
+        report.push(Diagnostic {
+            code: "E0616".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some("phase4_5_lua_api_and_rollback".into()),
+            message: "FAIL: Phase 4-5 Lua host.* APIs or transactional rollback check failed".into(),
             hint: None,
         });
     }

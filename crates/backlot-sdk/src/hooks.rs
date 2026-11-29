@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use backlot_bridge::SceneInstanceId;
+use backlot_bridge::{EntityHandle, SceneInstanceId};
 
 use crate::abi::{ActorQuerySnapshot, HookEvent, HookKind, HookResult, SdkStatus};
 
@@ -39,6 +39,20 @@ pub enum DeferredPluginAction {
     JumpToSceneNode {
         scene_id: SceneInstanceId,
         node_id: String,
+        match_mode: u8,
+    },
+    SetScenePhaseWarp {
+        scene: SceneInstanceId,
+        profile: u8,
+    },
+    SetSpringBoneScale {
+        scene: SceneInstanceId,
+        scale: f32,
+    },
+    SetGarmentState {
+        actor: EntityHandle,
+        slot: u8,
+        state: u8,
     },
     SetCustomMeter {
         actor_handle: u64,
@@ -273,6 +287,17 @@ pub struct VehicleQuerySnapshot {
     pub locked: bool,
 }
 
+/// Frame-level corridor contact telemetry exposed to plugins via `HookQueryState`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorridorTelemetrySnapshot {
+    pub depth_m: f32,
+    pub normalized_depth: f32,
+    pub radial_offset_m: [f32; 2],
+    pub radial_strain: f32,
+    pub axial_velocity_mps: f32,
+    pub entry_contact: bool,
+}
+
 /// Read-only world, actor, vehicle, custom-meter, scene catalog, wearables, tags, and config snapshot exposed to hooks during dispatch.
 #[derive(Debug, Clone, Default)]
 pub struct HookQueryState {
@@ -291,6 +316,8 @@ pub struct HookQueryState {
     pub core_meters: BTreeMap<u64, [f32; 3]>,
     pub custom_meters: BTreeMap<(u64, u64), f32>,
     pub scenes: Vec<SceneCatalogItem>,
+    pub corridor_telemetry: BTreeMap<(SceneInstanceId, String), CorridorTelemetrySnapshot>,
+    pub garment_states: BTreeMap<(EntityHandle, u8), u8>,
     pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
     pub config: BTreeMap<String, String>,
 }
@@ -404,8 +431,27 @@ impl HookDispatchContext {
                     return SdkStatus::InvalidHandle;
                 }
             }
-            DeferredPluginAction::JumpToSceneNode { scene_id, node_id } => {
-                if !self.valid_scenes.contains(scene_id) || node_id.is_empty() {
+            DeferredPluginAction::JumpToSceneNode {
+                scene_id,
+                node_id,
+                match_mode,
+            } => {
+                if !self.valid_scenes.contains(scene_id) || node_id.is_empty() || *match_mode > 2 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetScenePhaseWarp { scene, profile } => {
+                if !self.valid_scenes.contains(scene) || *profile > 3 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetSpringBoneScale { scene, scale } => {
+                if !self.valid_scenes.contains(scene) || !scale.is_finite() || *scale < 0.0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetGarmentState { actor, slot, state } => {
+                if !actor.is_valid() || *slot > 10 || *state > 3 {
                     return SdkStatus::InvalidHandle;
                 }
             }

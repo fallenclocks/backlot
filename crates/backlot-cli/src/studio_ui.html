@@ -449,6 +449,22 @@
           <span id="valInt" style="font-size:11px; font-weight:600;">50%</span>
         </div>
       </div>
+      <div class="row" style="justify-content:space-between; gap:10px; margin-top:4px;">
+        <div class="row" style="gap:6px;">
+          <span style="font-size:11px; color:var(--muted);">Phase Warp:</span>
+          <select id="optPhaseWarp" onchange="runSim(true)" style="font-size:11px;">
+            <option value="linear">linear</option>
+            <option value="snap_apex">snap_apex</option>
+            <option value="heavy_impact">heavy_impact</option>
+            <option value="beat_synced">beat_synced</option>
+          </select>
+        </div>
+        <div class="row" style="gap:6px;">
+          <span style="font-size:11px; color:var(--muted);">Spring Bone Scale:</span>
+          <input type="range" id="optSpringScale" min="0" max="2" step="0.05" value="1" style="width:90px;" oninput="document.getElementById('valSpringScale').textContent=(+this.value).toFixed(2)" onchange="runSim(true)" />
+          <span id="valSpringScale" style="font-size:11px; font-weight:600;">1.00</span>
+        </div>
+      </div>
 
       <!-- Multi-track Timeline Bar + Playback -->
       <div class="timeline-box">
@@ -464,6 +480,7 @@
       </div>
 
       <div class="metrics" id="simMetrics"></div>
+      <div class="sub-box" id="corridorTelemetryBox" style="display:none; font-size:11px;"></div>
 
       <!-- Command Stream with Filters -->
       <div>
@@ -618,6 +635,34 @@
         </div>
         <div id="liveSnapshotBox" style="font-size:11px; color:var(--muted);">
           Live IPC offline (or click "Refresh Live Snapshot" when game is attached).
+        </div>
+      </div>
+
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:12px; color:var(--cyan);">Remote DevTools</strong>
+          <div class="row">
+            <button onclick="fetchLiveTelemetry()">Refresh Telemetry</button>
+            <button onclick="fetchLiveSelfTest()">Boot Self-Test</button>
+            <button onclick="triggerLiveReload()" style="border-color:rgba(52,211,153,0.45); color:var(--ok);">Hot-Reload Packs</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:6px; font-size:11px;">
+          <label>Scene ID <input id="liveJumpSceneId" type="number" value="1" style="width:68px;" /></label>
+          <label>Node ID <input id="liveJumpNodeId" type="text" placeholder="node_id" style="width:120px;" /></label>
+          <label>Match
+            <select id="liveJumpMatchMode">
+              <option value="0">none</option>
+              <option value="1" selected>best_pose</option>
+              <option value="2">match_phase</option>
+            </select>
+          </label>
+          <button onclick="triggerLiveJump()">Jump Node</button>
+        </div>
+        <div id="liveDevtoolsActionStatus" style="font-size:11px; color:var(--muted); margin-top:4px;"></div>
+        <div id="liveSelfTestBox" style="font-size:11px; color:var(--muted); margin-top:4px;">Boot self-test not queried yet.</div>
+        <div id="liveTelemetryBox" style="font-size:11px; color:var(--muted); margin-top:6px;">
+          Live telemetry offline (click "Refresh Telemetry" when game is attached).
         </div>
       </div>
     </div>
@@ -816,7 +861,9 @@ function buildSimRequest(sceneId) {
     actor_a_wearables: Array.from(selectedWearables),
     weather: weatherVal || null,
     wanted_level: wantedVal === '' ? null : +wantedVal,
-    anchor_kind: anchorVal || null
+    anchor_kind: anchorVal || null,
+    phase_warp: document.getElementById('optPhaseWarp').value || 'linear',
+    spring_bone_scale: +document.getElementById('optSpringScale').value
   };
 }
 
@@ -901,6 +948,8 @@ async function runSim(keepTick) {
     document.getElementById('tickSlider').value = 0;
     document.getElementById('tickLabel').textContent = 'Tick 0 / 0';
     document.getElementById('simMetrics').innerHTML = '';
+    const ctBox = document.getElementById('corridorTelemetryBox');
+    if (ctBox) { ctBox.style.display = 'none'; ctBox.innerHTML = ''; }
     document.getElementById('cmdLog').innerHTML = '<div style="color:var(--muted);">No standalone scenes in pack (override/layer-only preview active).</div>';
     await updateIkPreview();
     return;
@@ -1501,6 +1550,25 @@ function renderSimMetrics(f, sim) {
     <div class="metric"><div class="k">Eff Sep</div><div class="v">${(f.effective_separation_m || 0).toFixed(2)} m</div></div>
     <div class="metric"><div class="k">Active Anchor</div><div class="v">${escapeHtml(f.anchor_kind || 'none')}</div></div>
   `;
+  const ctBox = document.getElementById('corridorTelemetryBox');
+  if (ctBox) {
+    const entries = Object.entries(f.corridor_telemetry || {});
+    if (entries.length === 0) {
+      ctBox.style.display = 'none';
+      ctBox.innerHTML = '';
+    } else {
+      ctBox.style.display = 'block';
+      ctBox.innerHTML = `<strong style="color:var(--cyan);">Corridor Telemetry</strong>` + entries.map(([sock, t]) => `
+        <div class="row" style="justify-content:space-between; margin-top:4px; gap:8px;">
+          <span><code>${escapeHtml(sock)}</code></span>
+          <span>depth: <strong>${((t.depth_m || 0) * 1000).toFixed(1)} mm</strong> (${((t.normalized_depth || 0) * 100).toFixed(0)}%)</span>
+          <span>strain: <strong>${(t.radial_strain || 0).toFixed(3)}</strong></span>
+          <span>vel: <strong>${(t.axial_velocity_mps || 0).toFixed(2)} m/s</strong></span>
+          <span>entry: <strong style="color:${t.entry_contact ? 'var(--green)' : 'var(--muted)'};">${t.entry_contact ? 'YES' : 'NO'}</strong></span>
+        </div>
+      `).join('');
+    }
+  }
 }
 
 function categorizeCmd(cmd) {
@@ -2351,6 +2419,98 @@ async function triggerLiveDump(kind) {
       `<span class="ok">Dump queued (${escapeHtml(d.dump)}):</span> <code>${escapeHtml(d.output_path)}</code>`;
   } catch (err) {
     showError(`Live Dump (${kind}): ${err.message}`);
+  }
+}
+
+async function fetchLiveTelemetry() {
+  const box = document.getElementById('liveTelemetryBox');
+  try {
+    const d = await fetchJson(`/api/live-telemetry?port=${liveIpcPort}`);
+    if (!d.connected || !d.telemetry) {
+      box.textContent = `IPC port ${d.port} offline: ${d.error || 'no telemetry'}`;
+      return;
+    }
+    const t = d.telemetry;
+    const corridorsHtml = t.corridors.length
+      ? t.corridors.slice(0, 8).map(c =>
+          `<div>Corridor <code>${escapeHtml(c.corridor_id)}</code> (scene=${c.scene_id}): depth=${c.depth_m.toFixed(3)}m norm=${c.normalized_depth.toFixed(2)} strain=${c.radial_strain.toFixed(3)} vel=${c.axial_velocity_mps.toFixed(2)}m/s ${c.entry_contact ? '<span class="ok">ENTRY</span>' : ''}</div>`
+        ).join('')
+      : '<div style="color:var(--muted);">No active corridor contacts.</div>';
+    const leasesHtml = t.leases.length
+      ? t.leases.slice(0, 8).map(l =>
+          `<div>Lease scene=${l.scene_id} actor=(${l.actor_raw},${l.actor_gen}) role=<code>${escapeHtml(l.role)}</code> state=<code>${escapeHtml(l.lease_state)}</code> node=<code>${escapeHtml(l.current_node)}</code></div>`
+        ).join('')
+      : '<div style="color:var(--muted);">No active leases.</div>';
+    const tracesHtml = t.layer_traces.length
+      ? t.layer_traces.slice(0, 10).map(tr =>
+          `<div>Layer <code>${escapeHtml(tr.pack_id)}:${escapeHtml(tr.layer_id)}</code> actor=(${tr.actor_raw},${tr.actor_gen}) slot=${escapeHtml(tr.slot)} prio=${tr.priority} matched=${tr.matched} selected=${tr.selected} (${escapeHtml(tr.reason)})</div>`
+        ).join('')
+      : '<div style="color:var(--muted);">No layer eval traces.</div>';
+    box.innerHTML =
+      `<div><strong class="ok">Telemetry Tick ${t.tick}</strong> · time=${t.sim_time_sec.toFixed(2)}s · corridors=${t.corridors.length} · leases=${t.leases.length} · traces=${t.layer_traces.length}</div>` +
+      `<div style="margin-top:4px;"><strong>CorridorContactTelemetry</strong>${corridorsHtml}</div>` +
+      `<div style="margin-top:4px;"><strong>Active Leases</strong>${leasesHtml}</div>` +
+      `<div style="margin-top:4px;"><strong>Layer Eval Traces</strong>${tracesHtml}</div>`;
+  } catch (err) {
+    showError(`Live Telemetry: ${err.message}`);
+  }
+}
+
+async function fetchLiveSelfTest() {
+  const box = document.getElementById('liveSelfTestBox');
+  try {
+    const d = await fetchJson(`/api/live-selftest?port=${liveIpcPort}`);
+    if (!d.connected || !d.selftest) {
+      box.textContent = `Boot self-test offline (${d.error || 'not connected'})`;
+      return;
+    }
+    const s = d.selftest;
+    const badge = s.passed ? '<span class="ok">PASS</span>' : '<span class="err">FAIL</span>';
+    const details = (s.details || []).map(item => `<code>${escapeHtml(item)}</code>`).join(' · ');
+    box.innerHTML = `Boot Self-Test: ${badge} (${s.total_checks - s.failed_checks}/${s.total_checks} passed)${details ? ' · ' + details : ''}`;
+  } catch (err) {
+    showError(`Boot Self-Test: ${err.message}`);
+  }
+}
+
+async function triggerLiveReload() {
+  const statusEl = document.getElementById('liveDevtoolsActionStatus');
+  try {
+    const d = await fetchJson('/api/live-reload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ port: liveIpcPort })
+    });
+    showError(null);
+    statusEl.innerHTML = d.ok
+      ? `<span class="ok">Hot-Reload:</span> ${escapeHtml(d.message)}`
+      : `<span class="err">Hot-Reload failed:</span> ${escapeHtml(d.message)}`;
+  } catch (err) {
+    showError(`Hot-Reload: ${err.message}`);
+  }
+}
+
+async function triggerLiveJump() {
+  const statusEl = document.getElementById('liveDevtoolsActionStatus');
+  const sceneId = Number(document.getElementById('liveJumpSceneId').value || 0);
+  const nodeId = (document.getElementById('liveJumpNodeId').value || '').trim();
+  const matchMode = Number(document.getElementById('liveJumpMatchMode').value || 0);
+  if (!nodeId) {
+    showError('Jump Node requires a non-empty Node ID.');
+    return;
+  }
+  try {
+    const d = await fetchJson('/api/live-jump', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scene_id: sceneId, node_id: nodeId, match_mode: matchMode, port: liveIpcPort })
+    });
+    showError(null);
+    statusEl.innerHTML = d.ok
+      ? `<span class="ok">Jump:</span> ${escapeHtml(d.message)}`
+      : `<span class="err">Jump failed:</span> ${escapeHtml(d.message)}`;
+  } catch (err) {
+    showError(`Live Jump: ${err.message}`);
   }
 }
 

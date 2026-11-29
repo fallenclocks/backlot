@@ -6,7 +6,7 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 ## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
 
-The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.7** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 7`; `ABI_MAJOR = 0`, `ABI_MINOR = 7`), maintaining full backward compatibility with compiled `v0.1`–`v0.6` native plugins.
+The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.8** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 8`; `ABI_MAJOR = 0`, `ABI_MINOR = 8`), maintaining full backward compatibility with compiled `v0.1`–`v0.7` native plugins.
 
 Ergonomic language wrappers are provided out of the box:
 - **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
@@ -86,7 +86,7 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 ## 2. Priority Hook Chains, Tiered Tick Rates, Panic Isolation & Deferred Actions
 
-`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across **17 hook kinds** (`GtaHookKind` / `HookKind`, `0..=16`) and collects both per-plugin aggregate latency (`PluginProfileStats`) and per-hook-tier latency (`HookProfileStats`, surfaced in `backlot-cli profile` as `<plugin>::on_tick_sim` and `<plugin>::on_frame`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
+`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across **19 hook kinds** (`GtaHookKind` / `HookKind`, `0..=18`) and collects both per-plugin aggregate latency (`PluginProfileStats`) and per-hook-tier latency (`HookProfileStats`, surfaced in `backlot-cli profile` as `<plugin>::on_tick_sim` and `<plugin>::on_frame`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
 
 | Enum Value | C Constant | Rust Variant | Lua Callback |
 | :--- | :--- | :--- | :--- |
@@ -107,6 +107,8 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 | `14` | `GTA_HOOK_ON_HOTKEY` | `HookKind::OnHotkey` | `on_hotkey(ev)` |
 | `15` | `GTA_HOOK_ON_TICK_SIM` | `HookKind::OnTickSim` | `on_tick_sim(ev)` *(20 Hz fixed-step, `10,000` Lua instr cap)* |
 | `16` | `GTA_HOOK_ON_FRAME` | `HookKind::OnFrame` | `on_frame(ev)` *(opt-in via `capabilities = ["on_frame"]`, `3,000` Lua instr cap; native always allowed)* |
+| `17` | `GTA_HOOK_ON_GARMENT_STATE_CHANGED` | `HookKind::OnGarmentStateChanged` | `on_garment_state_changed(ev)` |
+| `18` | `GTA_HOOK_ON_APPROACH_FAILED` | `HookKind::OnApproachFailed` | `on_approach_failed(ev)` |
 
 ### 3-Tier Periodic Tick Model & Performance Guardrails
 

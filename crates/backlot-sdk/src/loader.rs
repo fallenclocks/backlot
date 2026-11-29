@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use backlot_bridge::hash_canonical_str;
+use backlot_bridge::{hash_canonical_str, EntityHandle};
 use backlot_menu::{
     HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuError, MenuHost, MenuItem,
     MenuTab, MenuValue,
@@ -22,9 +22,10 @@ use thiserror::Error;
 
 use crate::{
     abi::{
-        validate_plugin_abi, ActorQuerySnapshot, HostApiVTable, HookEvent, HookKind, HookResult,
-        HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc,
-        RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR,
+        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, HostApiVTable, HookEvent,
+        HookKind, HookResult, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn,
+        PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR,
+        ABI_MINOR,
     },
     hooks::{
         AddressLookupTable, DeferredPluginAction, HookDispatcher, HookQueryState,
@@ -575,6 +576,105 @@ unsafe extern "C" fn host_register_hotkey(ctx: *mut c_void, desc: *const HotkeyD
     })
 }
 
+extern "C" fn host_set_scene_phase_warp(
+    ctx: *mut c_void,
+    scene_handle: u64,
+    profile: u8,
+) -> i32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as i32, |state| {
+        if scene_handle == 0 || profile > 3 {
+            return SdkStatus::InvalidHandle as i32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as i32;
+        };
+        deferred.push(DeferredPluginAction::SetScenePhaseWarp {
+            scene: scene_handle,
+            profile,
+        });
+        SdkStatus::Ok as i32
+    })
+}
+
+extern "C" fn host_set_spring_bone_scale(
+    ctx: *mut c_void,
+    scene_handle: u64,
+    scale: f32,
+) -> i32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as i32, |state| {
+        if scene_handle == 0 || !scale.is_finite() {
+            return SdkStatus::InvalidHandle as i32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as i32;
+        };
+        deferred.push(DeferredPluginAction::SetSpringBoneScale {
+            scene: scene_handle,
+            scale: scale.max(0.0),
+        });
+        SdkStatus::Ok as i32
+    })
+}
+
+extern "C" fn host_set_garment_state(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    slot: u8,
+    garment_state: u8,
+) -> i32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as i32, |state| {
+        if actor_handle == 0 || slot > 10 || garment_state > 3 {
+            return SdkStatus::InvalidHandle as i32;
+        }
+        let (raw, gen) = unpack_opaque_handle(actor_handle);
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as i32;
+        };
+        deferred.push(DeferredPluginAction::SetGarmentState {
+            actor: EntityHandle::new(raw, gen),
+            slot,
+            state: garment_state,
+        });
+        SdkStatus::Ok as i32
+    })
+}
+
+extern "C" fn host_get_contact_telemetry(
+    ctx: *mut c_void,
+    scene_handle: u64,
+    corridor_hash: u64,
+    out_buf: *mut f32,
+) -> i32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as i32, |state| {
+        if scene_handle == 0 || corridor_hash == 0 || out_buf.is_null() {
+            return SdkStatus::InvalidHandle as i32;
+        }
+        let Ok(qs) = state.query_state.lock() else {
+            return SdkStatus::InternalError as i32;
+        };
+        let Some((_, tel)) = qs
+            .corridor_telemetry
+            .iter()
+            .find(|((s, name), _)| *s == scene_handle && hash_canonical_str(name) == corridor_hash)
+        else {
+            return SdkStatus::NotFound as i32;
+        };
+        let vals = [
+            tel.depth_m,
+            tel.normalized_depth,
+            tel.radial_offset_m[0],
+            tel.radial_offset_m[1],
+            tel.radial_strain,
+            tel.axial_velocity_mps,
+        ];
+        for (idx, val) in vals.into_iter().enumerate() {
+            // SAFETY: caller provides a writable buffer of at least 6 floats (checked non-null above).
+            unsafe { out_buf.add(idx).write_unaligned(val) };
+        }
+        SdkStatus::Ok as i32
+    })
+}
+
 /// Ensures `Library` unloads BEFORE the host `vtable` and raw `state` it may reference.
 /// Storing `state` as a raw pointer created via `Box::into_raw` avoids Stacked Borrows /
 /// `noalias` invalidation when `HostApiVTable::host_ctx` aliases the same allocation.
@@ -769,6 +869,10 @@ pub fn load_native_plugin_full(
         resolve_address_id: host_resolve_address_id,
         resolve_native_hash: host_resolve_native_hash,
         register_hotkey: host_register_hotkey,
+        set_scene_phase_warp: Some(host_set_scene_phase_warp),
+        set_spring_bone_scale: Some(host_set_spring_bone_scale),
+        set_garment_state: Some(host_set_garment_state),
+        get_contact_telemetry: Some(host_get_contact_telemetry),
     });
 
     let guard = LoadedLibGuard {
@@ -1138,5 +1242,84 @@ mod tests {
         // Once alive is cleared, trampolines fail closed.
         alive.store(false, Ordering::Release);
         assert_eq!(unsafe { host_get_world_tick(ctx) }, 0);
+    }
+
+    #[test]
+    fn v08_trampolines_stage_actions_and_read_contact_telemetry() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut qs = HookQueryState::default();
+        qs.corridor_telemetry.insert(
+            (77, "mouth".to_string()),
+            crate::hooks::CorridorTelemetrySnapshot {
+                depth_m: 0.12,
+                normalized_depth: 0.6,
+                radial_offset_m: [0.01, -0.02],
+                radial_strain: 0.15,
+                axial_velocity_mps: 0.45,
+                entry_contact: true,
+            },
+        );
+        let state = Box::new(HostTrampolineState {
+            intern_calls: AtomicU64::new(0),
+            abort_calls: AtomicU64::new(0),
+            plugin_id_hash: AtomicU64::new(0x5678),
+            alive: Arc::clone(&alive),
+            ui: Mutex::new(UiRegistry::default()),
+            menu: Mutex::new(MenuHost::new()),
+            hooks: Mutex::new(Vec::new()),
+            empty_query_state: Arc::new(HookQueryState::default()),
+            query_state: Mutex::new(Arc::new(qs)),
+            deferred_actions: Mutex::new(Vec::new()),
+            address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
+            hotkeys: Mutex::new(HotkeyRegistry::new()),
+            config: BTreeMap::new(),
+        });
+        let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
+        let actor = crate::abi::pack_opaque_handle(9, 3);
+
+        assert_eq!(host_set_scene_phase_warp(ctx, 77, 2), SdkStatus::Ok as i32);
+        assert_eq!(host_set_scene_phase_warp(ctx, 77, 9), SdkStatus::InvalidHandle as i32);
+        assert_eq!(host_set_spring_bone_scale(ctx, 77, 1.5), SdkStatus::Ok as i32);
+        assert_eq!(host_set_spring_bone_scale(ctx, 77, f32::NAN), SdkStatus::InvalidHandle as i32);
+        assert_eq!(host_set_garment_state(ctx, actor, 3, 2), SdkStatus::Ok as i32);
+        assert_eq!(host_set_garment_state(ctx, actor, 99, 2), SdkStatus::InvalidHandle as i32);
+
+        let mut tel = [0.0f32; 6];
+        let mouth_hash = hash_canonical_str("mouth");
+        assert_eq!(
+            host_get_contact_telemetry(ctx, 77, mouth_hash, tel.as_mut_ptr()),
+            SdkStatus::Ok as i32
+        );
+        assert!((tel[0] - 0.12).abs() < 1e-6);
+        assert!((tel[1] - 0.6).abs() < 1e-6);
+        assert!((tel[2] - 0.01).abs() < 1e-6);
+        assert!((tel[3] - (-0.02)).abs() < 1e-6);
+        assert!((tel[4] - 0.15).abs() < 1e-6);
+        assert!((tel[5] - 0.45).abs() < 1e-6);
+
+        assert_eq!(
+            host_get_contact_telemetry(ctx, 77, hash_canonical_str("missing"), tel.as_mut_ptr()),
+            SdkStatus::NotFound as i32
+        );
+
+        let deferred = state.deferred_actions.lock().unwrap().clone();
+        assert_eq!(
+            deferred,
+            vec![
+                DeferredPluginAction::SetScenePhaseWarp {
+                    scene: 77,
+                    profile: 2,
+                },
+                DeferredPluginAction::SetSpringBoneScale {
+                    scene: 77,
+                    scale: 1.5,
+                },
+                DeferredPluginAction::SetGarmentState {
+                    actor: EntityHandle::new(9, 3),
+                    slot: 3,
+                    state: 2,
+                },
+            ]
+        );
     }
 }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     body_proxy::{is_valid_contact_part, CANONICAL_BODY_PROXY_PARTS},
-    manifest::{ContactAnchorKind, ContactRuleSpec, IkTargetKind, PackManifest},
+    manifest::{ContactAnchorKind, ContactRuleSpec, IkTargetKind, PackManifest, SocketKind},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,18 +191,33 @@ pub fn lint_manifest_with_externals(
         });
     }
 
+    for (c_idx, cat) in manifest.pack.categories.iter().enumerate() {
+        if cat.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "W0203",
+                severity: LintSeverity::Warning,
+                field: format!("pack.categories[{c_idx}]"),
+                message: "pack category entry must not be empty or whitespace-only".into(),
+                hint: Some("Use non-empty neutral category strings.".into()),
+            });
+        }
+    }
+
     if manifest.scenes.is_empty()
         && manifest.overrides.is_empty()
         && manifest.distributions.is_empty()
         && manifest.anim_layers.is_empty()
         && manifest.sockets.is_empty()
+        && manifest.contact_drivers.is_empty()
+        && manifest.spring_bones.is_empty()
+        && manifest.garment_states.is_empty()
     {
         issues.push(LintIssue {
             code: "E0203",
             severity: LintSeverity::Error,
             field: "scenes".into(),
-            message: "pack must define at least one scene, override, distribution, anim_layer, or socket".into(),
-            hint: Some("Add at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, or `[sockets.<name>]` entry.".into()),
+            message: "pack must define at least one scene, override, distribution, anim_layer, socket, contact_driver, spring_bone, or garment_state".into(),
+            hint: Some("Add at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `[sockets.<name>]`, `[[contact_drivers]]`, `[[spring_bones]]`, or `[garment_states.<name>]` entry.".into()),
         });
     }
 
@@ -281,6 +296,173 @@ pub fn lint_manifest_with_externals(
                 });
             }
         }
+        if let Some(entry_r) = socket.entry_radius_m {
+            if !entry_r.is_finite() || entry_r <= 0.0 {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.entry_radius_m"),
+                    message: format!(
+                        "socket `{socket_name}` entry_radius_m must be finite and > 0"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        if let Some(min_d) = socket.min_depth_m {
+            if !min_d.is_finite() {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.min_depth_m"),
+                    message: format!("socket `{socket_name}` min_depth_m must be finite"),
+                    hint: None,
+                });
+            }
+        }
+        if let Some(max_d) = socket.max_depth_m {
+            if !max_d.is_finite() {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.max_depth_m"),
+                    message: format!("socket `{socket_name}` max_depth_m must be finite"),
+                    hint: None,
+                });
+            } else if let Some(min_d) = socket.min_depth_m {
+                if min_d.is_finite() && max_d < min_d {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("sockets.{socket_name}.max_depth_m"),
+                        message: format!(
+                            "socket `{socket_name}` max_depth_m ({max_d}) must be >= min_depth_m ({min_d})"
+                        ),
+                        hint: None,
+                    });
+                }
+            }
+        }
+        if let Some(bend) = socket.curve_bend_deg {
+            if !bend.iter().all(|v| v.is_finite()) {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.curve_bend_deg"),
+                    message: format!(
+                        "socket `{socket_name}` curve_bend_deg must contain only finite values"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        if let Some(radii) = socket.patch_radii_m {
+            if !radii.iter().all(|v| v.is_finite() && *v > 0.0) {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.patch_radii_m"),
+                    message: format!(
+                        "socket `{socket_name}` patch_radii_m must contain only finite values > 0"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        if let Some(comp) = socket.compliance {
+            if !comp.is_finite() || !(0.0..=1.0).contains(&comp) {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.compliance"),
+                    message: format!(
+                        "socket `{socket_name}` compliance must be finite and within 0.0..=1.0"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        if let Some(squish) = socket.max_squish_mm {
+            if !squish.is_finite() || squish < 0.0 {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.max_squish_mm"),
+                    message: format!(
+                        "socket `{socket_name}` max_squish_mm must be finite and >= 0.0"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        if let Some(max_bend) = socket.max_bend_per_joint_deg {
+            if !max_bend.is_finite() || !(0.0..=90.0).contains(&max_bend) {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.max_bend_per_joint_deg"),
+                    message: format!(
+                        "socket `{socket_name}` max_bend_per_joint_deg must be finite and within 0.0..=90.0"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        if socket.kind == SocketKind::Chain && socket.chain_bones.is_empty() {
+            issues.push(LintIssue {
+                code: "E0229",
+                severity: LintSeverity::Error,
+                field: format!("sockets.{socket_name}.chain_bones"),
+                message: format!(
+                    "socket `{socket_name}` with kind=`chain` requires non-empty `chain_bones`"
+                ),
+                hint: Some("List ordered bone names from base to tip in `chain_bones`.".into()),
+            });
+        }
+        for (b_idx, bone) in socket.chain_bones.iter().enumerate() {
+            if bone.trim().is_empty() {
+                issues.push(LintIssue {
+                    code: "E0229",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.chain_bones[{b_idx}]"),
+                    message: format!(
+                        "socket `{socket_name}` chain_bones[{b_idx}] must not be empty"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        for (r_idx, &radius) in socket.segment_radii_m.iter().enumerate() {
+            if !radius.is_finite() || radius <= 0.0 {
+                issues.push(LintIssue {
+                    code: "E0229",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.segment_radii_m[{r_idx}]"),
+                    message: format!(
+                        "socket `{socket_name}` segment_radii_m[{r_idx}] must be finite and > 0"
+                    ),
+                    hint: None,
+                });
+            }
+        }
+        if let Some(sdf_path) = &socket.sdf_path {
+            if sdf_path.trim().is_empty()
+                || sdf_path.contains("..")
+                || sdf_path.starts_with('/')
+                || sdf_path.starts_with('\\')
+                || !sdf_path.ends_with(".bsdf")
+            {
+                issues.push(LintIssue {
+                    code: "E0219",
+                    severity: LintSeverity::Error,
+                    field: format!("sockets.{socket_name}.sdf_path"),
+                    message: format!(
+                        "invalid sdf_path `{sdf_path}`: must be a relative `.bsdf` path without `..`"
+                    ),
+                    hint: Some("Use a pack-relative path such as `sdfs/torso_patch.bsdf`.".into()),
+                });
+            }
+        }
     }
 
     for (profile_name, profile) in &manifest.contact_profiles {
@@ -303,6 +485,18 @@ pub fn lint_manifest_with_externals(
                 message: format!("duplicate scene id `{}`", scene.id),
                 hint: Some("Scene IDs must be unique within a pack.".into()),
             });
+        }
+
+        for (c_idx, cat) in scene.categories.iter().enumerate() {
+            if cat.trim().is_empty() {
+                issues.push(LintIssue {
+                    code: "W0203",
+                    severity: LintSeverity::Warning,
+                    field: format!("scenes[{s_idx}].categories[{c_idx}]"),
+                    message: "scene category entry must not be empty or whitespace-only".into(),
+                    hint: Some("Use non-empty neutral category strings.".into()),
+                });
+            }
         }
 
         if !scene.approach.timeout_sec.is_finite() || scene.approach.timeout_sec <= 0.0 {
@@ -356,6 +550,17 @@ pub fn lint_manifest_with_externals(
                 hint: None,
             });
         }
+        if let Some(warp_dur) = scene.approach.warp_duration_sec {
+            if !warp_dur.is_finite() || !(0.0..=1.0).contains(&warp_dur) {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("scenes[{s_idx}].approach.warp_duration_sec"),
+                    message: format!("approach.warp_duration_sec {warp_dur} out of [0.0, 1.0]"),
+                    hint: None,
+                });
+            }
+        }
 
         let mut roles = BTreeSet::new();
         for (r_idx, role) in scene.roles.iter().enumerate() {
@@ -376,6 +581,15 @@ pub fn lint_manifest_with_externals(
                     severity: LintSeverity::Error,
                     field: format!("scenes[{s_idx}].roles[{r_idx}].max_knee_flex_deg"),
                     message: format!("max_knee_flex_deg {} out of [0, 90]", role.max_knee_flex_deg),
+                    hint: None,
+                });
+            }
+            if !role.yield_weight.is_finite() || !(0.0..=1.0).contains(&role.yield_weight) {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("scenes[{s_idx}].roles[{r_idx}].yield_weight"),
+                    message: format!("yield_weight {} out of [0, 1]", role.yield_weight),
                     hint: None,
                 });
             }
@@ -401,6 +615,21 @@ pub fn lint_manifest_with_externals(
                     message: "node duration_sec must be > 0".into(),
                     hint: None,
                 });
+            }
+            if let Some(hl) = node.inertialize_half_life_sec {
+                if !hl.is_finite() || hl < 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "scenes[{s_idx}].nodes[{n_idx}].inertialize_half_life_sec"
+                        ),
+                        message: format!(
+                            "node inertialize_half_life_sec {hl} must be finite and >= 0"
+                        ),
+                        hint: None,
+                    });
+                }
             }
 
             for (e_role, &stiffness) in &node.euphoria_stiffness {
@@ -578,7 +807,14 @@ pub fn lint_manifest_with_externals(
                         hint: None,
                     });
                 }
-                if ca.kind == ContactAnchorKind::BoneToBone {
+                if matches!(
+                    ca.kind,
+                    ContactAnchorKind::BoneToBone | ContactAnchorKind::CorridorAlign
+                ) {
+                    let kind_label = match ca.kind {
+                        ContactAnchorKind::CorridorAlign => "corridor_align",
+                        _ => "bone_to_bone",
+                    };
                     let src_bone = ca.source_bone.as_deref().unwrap_or("").trim();
                     if src_bone.is_empty() {
                         issues.push(LintIssue {
@@ -587,7 +823,9 @@ pub fn lint_manifest_with_externals(
                             field: format!(
                                 "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.source_bone"
                             ),
-                            message: "contact_anchor with kind=`bone_to_bone` requires non-empty `source_bone`".into(),
+                            message: format!(
+                                "contact_anchor with kind=`{kind_label}` requires non-empty `source_bone`"
+                            ),
                             hint: Some("Specify a bone name (e.g. `SKEL_Head`, `FACIAL_jaw`) or declared `[sockets.<name>]`.".into()),
                         });
                     } else {
@@ -607,7 +845,9 @@ pub fn lint_manifest_with_externals(
                             field: format!(
                                 "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.target_bone"
                             ),
-                            message: "contact_anchor with kind=`bone_to_bone` requires non-empty `target_bone`".into(),
+                            message: format!(
+                                "contact_anchor with kind=`{kind_label}` requires non-empty `target_bone`"
+                            ),
                             hint: Some("Specify a bone name (e.g. `SKEL_Pelvis`, `SKEL_L_Finger11`) or declared `[sockets.<name>]`.".into()),
                         });
                     } else {
@@ -618,6 +858,59 @@ pub fn lint_manifest_with_externals(
                             &format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor.target_bone"),
                             &mut issues,
                         );
+                    }
+                }
+                if let Some(max_cone) = ca.max_cone_deg {
+                    if !max_cone.is_finite() || !(0.0..=180.0).contains(&max_cone) {
+                        issues.push(LintIssue {
+                            code: "E0209",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.max_cone_deg"
+                            ),
+                            message: "contact_anchor max_cone_deg must be finite and within 0.0..=180.0".into(),
+                            hint: None,
+                        });
+                    }
+                }
+                if let Some(min_d) = ca.min_depth_m {
+                    if !min_d.is_finite() {
+                        issues.push(LintIssue {
+                            code: "E0209",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.min_depth_m"
+                            ),
+                            message: "contact_anchor min_depth_m must be finite".into(),
+                            hint: None,
+                        });
+                    }
+                }
+                if let Some(max_d) = ca.max_depth_m {
+                    if !max_d.is_finite() {
+                        issues.push(LintIssue {
+                            code: "E0209",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.max_depth_m"
+                            ),
+                            message: "contact_anchor max_depth_m must be finite".into(),
+                            hint: None,
+                        });
+                    } else if let Some(min_d) = ca.min_depth_m {
+                        if min_d.is_finite() && max_d < min_d {
+                            issues.push(LintIssue {
+                                code: "E0209",
+                                severity: LintSeverity::Error,
+                                field: format!(
+                                    "scenes[{s_idx}].nodes[{n_idx}].contact_anchor.max_depth_m"
+                                ),
+                                message: format!(
+                                    "contact_anchor max_depth_m ({max_d}) must be >= min_depth_m ({min_d})"
+                                ),
+                                hint: None,
+                            });
+                        }
                     }
                 }
             }
@@ -703,6 +996,128 @@ pub fn lint_manifest_with_externals(
                 }
             }
 
+            for (e_idx, eff) in node.effectors.iter().enumerate() {
+                if !roles.contains(eff.source_role.as_str()) {
+                    issues.push(LintIssue {
+                        code: "E0205",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].source_role"),
+                        message: format!(
+                            "effector references unknown source_role `{}`",
+                            eff.source_role
+                        ),
+                        hint: None,
+                    });
+                }
+                let source_bone = eff.source_bone.trim();
+                if source_bone.is_empty() {
+                    issues.push(LintIssue {
+                        code: "E0229",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].source_bone"),
+                        message: "effector `source_bone` must not be empty".into(),
+                        hint: None,
+                    });
+                } else {
+                    lint_bone_or_socket_ref(
+                        source_bone,
+                        manifest,
+                        external_sockets,
+                        &format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].source_bone"),
+                        &mut issues,
+                    );
+                }
+                if !eff.offset_local.iter().all(|v| v.is_finite()) {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].offset_local"),
+                        message: "effector offset_local must contain only finite values".into(),
+                        hint: None,
+                    });
+                }
+                if !eff.rotation_deg.iter().all(|v| v.is_finite()) {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].rotation_deg"),
+                        message: "effector rotation_deg must contain only finite values".into(),
+                        hint: None,
+                    });
+                }
+                if eff.target_kind == IkTargetKind::RoleBone {
+                    match &eff.target_role {
+                        Some(tr) if roles.contains(tr.as_str()) => {}
+                        Some(tr) => issues.push(LintIssue {
+                            code: "E0205",
+                            severity: LintSeverity::Error,
+                            field: format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].target_role"),
+                            message: format!("effector references unknown target_role `{tr}`"),
+                            hint: None,
+                        }),
+                        None => issues.push(LintIssue {
+                            code: "E0207",
+                            severity: LintSeverity::Error,
+                            field: format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].target_role"),
+                            message: "effector with target_kind=`role_bone` requires `target_role`".into(),
+                            hint: None,
+                        }),
+                    }
+                    let target_bone = eff.target_bone.as_deref().unwrap_or("").trim();
+                    if target_bone.is_empty() {
+                        issues.push(LintIssue {
+                            code: "E0207",
+                            severity: LintSeverity::Error,
+                            field: format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].target_bone"),
+                            message: "effector with target_kind=`role_bone` requires `target_bone`".into(),
+                            hint: None,
+                        });
+                    } else {
+                        lint_bone_or_socket_ref(
+                            target_bone,
+                            manifest,
+                            external_sockets,
+                            &format!("scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].target_bone"),
+                            &mut issues,
+                        );
+                    }
+                }
+                for (curve_name, curve) in [
+                    ("position_weight_curve", &eff.position_weight_curve),
+                    ("orientation_weight_curve", &eff.orientation_weight_curve),
+                ] {
+                    let mut prev_t = -1.0f32;
+                    for (k_idx, &[t, w]) in curve.iter().enumerate() {
+                        if !t.is_finite()
+                            || !w.is_finite()
+                            || t < prev_t
+                            || t < 0.0
+                            || t > node.duration_sec
+                            || !(0.0..=1.0).contains(&w)
+                        {
+                            issues.push(LintIssue {
+                                code: "E0208",
+                                severity: LintSeverity::Error,
+                                field: format!(
+                                    "scenes[{s_idx}].nodes[{n_idx}].effectors[{e_idx}].{curve_name}[{k_idx}]"
+                                ),
+                                message: format!(
+                                    "invalid effector {curve_name} point [{t}, {w}] for duration {}",
+                                    node.duration_sec
+                                ),
+                                hint: Some(
+                                    "Timestamps must be finite and monotonic within [0, duration_sec] and weights within [0, 1]."
+                                        .into(),
+                                ),
+                            });
+                        }
+                        if t.is_finite() {
+                            prev_t = t;
+                        }
+                    }
+                }
+            }
+
             for (w_idx, win) in node.windows.iter().enumerate() {
                 if !roles.contains(win.role.as_str()) {
                     issues.push(LintIssue {
@@ -779,6 +1194,17 @@ pub fn lint_manifest_with_externals(
                         });
                     }
                 }
+                if kf.kind == crate::manifest::KeyframeKind::GarmentState
+                    && (kf.garment_slot.is_none() || kf.garment_state.is_none())
+                {
+                    issues.push(LintIssue {
+                        code: "E0219",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].keyframes[{k_idx}]"),
+                        message: "garment_state keyframe requires both `garment_slot` and `garment_state`".into(),
+                        hint: Some("Set `garment_slot = \"outerwear\"` and `garment_state = \"open\"`.".into()),
+                    });
+                }
             }
         }
 
@@ -822,6 +1248,21 @@ pub fn lint_manifest_with_externals(
                     ),
                     hint: None,
                 });
+            }
+            if let Some(hl) = edge.inertialize_half_life_sec {
+                if !hl.is_finite() || hl < 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "scenes[{s_idx}].edges[{e_idx}].inertialize_half_life_sec"
+                        ),
+                        message: format!(
+                            "edge inertialize_half_life_sec {hl} must be finite and >= 0"
+                        ),
+                        hint: None,
+                    });
+                }
             }
             for (c_idx, cond) in edge.conditions.iter().enumerate() {
                 if !roles.contains(cond.role.as_str()) {
@@ -1141,7 +1582,247 @@ pub fn lint_manifest_with_externals(
         lint_layer_condition(&layer.condition, l_idx, 0, &mut issues);
     }
 
+    lint_contact_drivers_and_spring_bones(manifest, external_sockets, &mut issues);
+
     issues
+}
+
+fn lint_contact_drivers_and_spring_bones(
+    manifest: &PackManifest,
+    external_sockets: &BTreeSet<String>,
+    issues: &mut Vec<LintIssue>,
+) {
+    for (d_idx, driver) in manifest.contact_drivers.iter().enumerate() {
+        if driver.id.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("contact_drivers[{d_idx}].id"),
+                message: "contact_driver id must not be empty".into(),
+                hint: None,
+            });
+        }
+        if let Some(sock) = &driver.source_socket {
+            let trimmed = sock.trim();
+            let local_bare = trimmed
+                .strip_prefix(&format!("{}:", manifest.pack.id))
+                .unwrap_or(trimmed);
+            let valid = !trimmed.is_empty()
+                && (manifest.sockets.contains_key(trimmed)
+                    || manifest.sockets.contains_key(local_bare)
+                    || external_sockets.contains(trimmed));
+            if !valid {
+                issues.push(LintIssue {
+                    code: "E0229",
+                    severity: LintSeverity::Error,
+                    field: format!("contact_drivers[{d_idx}].source_socket"),
+                    message: format!("unknown source_socket reference `{sock}`"),
+                    hint: Some(
+                        "Declare `[sockets.<name>]` in this pack or a dependency pack.".into(),
+                    ),
+                });
+            }
+        }
+        if driver.targets.is_empty() {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("contact_drivers[{d_idx}].targets"),
+                message: format!("contact_driver `{}` must define at least one target", driver.id),
+                hint: None,
+            });
+        }
+        for (t_idx, target) in driver.targets.iter().enumerate() {
+            if target.bone.trim().is_empty() {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("contact_drivers[{d_idx}].targets[{t_idx}].bone"),
+                    message: "contact_driver target bone must not be empty".into(),
+                    hint: None,
+                });
+            }
+            for (p_idx, &[x, y]) in target.curve.iter().enumerate() {
+                if !x.is_finite() || !y.is_finite() {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("contact_drivers[{d_idx}].targets[{t_idx}].curve[{p_idx}]"),
+                        message: "contact_driver curve points must be finite".into(),
+                        hint: None,
+                    });
+                }
+            }
+            if !target.gain.is_finite() {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("contact_drivers[{d_idx}].targets[{t_idx}].gain"),
+                    message: "contact_driver gain must be finite".into(),
+                    hint: None,
+                });
+            }
+            if let Some([c0, c1]) = target.clamp {
+                if !c0.is_finite() || !c1.is_finite() {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("contact_drivers[{d_idx}].targets[{t_idx}].clamp"),
+                        message: "contact_driver clamp bounds must be finite".into(),
+                        hint: None,
+                    });
+                }
+            }
+            if let Some(freq) = target.spring_freq_hz {
+                if !freq.is_finite() || freq <= 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("contact_drivers[{d_idx}].targets[{t_idx}].spring_freq_hz"),
+                        message: "contact_driver spring_freq_hz must be finite and > 0".into(),
+                        hint: None,
+                    });
+                }
+            }
+            if let Some(damping) = target.damping {
+                if !damping.is_finite() || damping < 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("contact_drivers[{d_idx}].targets[{t_idx}].damping"),
+                        message: "contact_driver damping must be finite and >= 0".into(),
+                        hint: None,
+                    });
+                }
+            }
+        }
+    }
+
+    for (s_idx, spring) in manifest.spring_bones.iter().enumerate() {
+        if spring.id.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].id"),
+                message: "spring_bone id must not be empty".into(),
+                hint: None,
+            });
+        }
+        if spring.bone.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].bone"),
+                message: "spring_bone bone must not be empty".into(),
+                hint: None,
+            });
+        }
+        if !spring.freq_hz.is_finite() || spring.freq_hz <= 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].freq_hz"),
+                message: "spring_bone freq_hz must be finite and > 0".into(),
+                hint: None,
+            });
+        }
+        if !spring.damping.is_finite() || spring.damping <= 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].damping"),
+                message: "spring_bone damping must be finite and > 0".into(),
+                hint: None,
+            });
+        }
+        if !spring.response.is_finite() {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].response"),
+                message: "spring_bone response must be finite".into(),
+                hint: None,
+            });
+        }
+        if !spring.max_offset_mm.is_finite() || spring.max_offset_mm < 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].max_offset_mm"),
+                message: "spring_bone max_offset_mm must be finite and >= 0".into(),
+                hint: None,
+            });
+        }
+        if !spring.max_rot_deg.is_finite() || spring.max_rot_deg < 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].max_rot_deg"),
+                message: "spring_bone max_rot_deg must be finite and >= 0".into(),
+                hint: None,
+            });
+        }
+        if spring.gravity_bias.iter().any(|v| !v.is_finite()) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("spring_bones[{s_idx}].gravity_bias"),
+                message: "spring_bone gravity_bias components must be finite".into(),
+                hint: None,
+            });
+        }
+    }
+
+    for (rule_name, rule) in &manifest.garment_states {
+        if !rule.worn_thickness_mm.is_finite() || rule.worn_thickness_mm < 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("garment_states.{rule_name}.worn_thickness_mm"),
+                message: format!(
+                    "garment_states.{rule_name}.worn_thickness_mm must be finite and >= 0 (got {})",
+                    rule.worn_thickness_mm
+                ),
+                hint: None,
+            });
+        }
+        for (variant_name, variant_opt) in [
+            ("open", &rule.open),
+            ("displaced", &rule.displaced),
+            ("removed", &rule.removed),
+        ] {
+            if let Some(variant) = variant_opt {
+                if !variant.thickness_mm.is_finite() || variant.thickness_mm < 0.0 {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!("garment_states.{rule_name}.{variant_name}.thickness_mm"),
+                        message: format!(
+                            "garment_states.{rule_name}.{variant_name}.thickness_mm must be finite and >= 0 (got {})",
+                            variant.thickness_mm
+                        ),
+                        hint: None,
+                    });
+                }
+                for (f_idx, flag) in variant.exposes_flags.iter().enumerate() {
+                    if backlot_bridge::WearableFlags::from_canonical_name(flag).is_none() {
+                        issues.push(LintIssue {
+                            code: "E0226",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "garment_states.{rule_name}.{variant_name}.exposes_flags[{f_idx}]"
+                            ),
+                            message: format!("unknown wearable flag `{flag}`"),
+                            hint: Some(
+                                "Valid wearable flags: hat, glasses, mask, jacket, gloves, bag, exposed_torso, exposed_lower, uniform."
+                                    .into(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn lint_layer_condition(
@@ -1301,6 +1982,7 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
             }
         }
     }
+
     issues
 }
 

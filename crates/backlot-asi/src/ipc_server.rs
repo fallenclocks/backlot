@@ -11,8 +11,10 @@ use std::{
 };
 
 use backlot_bridge::{
-    decode_ipc_line, encode_ipc_line, DumpKind, LivePluginProfileEntry, LiveSessionStatus,
-    LiveWorldSummary, StudioIpcRequest, StudioIpcResponse, MAX_IPC_LINE_BYTES,
+    decode_ipc_line, encode_ipc_line,
+    ipc::{LiveBootSelfTestSummary, LiveTelemetryPayload},
+    DumpKind, LivePluginProfileEntry, LiveSessionStatus, LiveWorldSummary, StudioIpcRequest,
+    StudioIpcResponse, MAX_IPC_LINE_BYTES,
 };
 
 #[derive(Debug, Default)]
@@ -22,6 +24,11 @@ pub struct LiveIpcState {
     pub nudges: BTreeMap<String, (f32, f32)>,
     pub dump_requests: Vec<DumpKind>,
     pub profiler: Vec<LivePluginProfileEntry>,
+    pub telemetry: LiveTelemetryPayload,
+    pub boot_selftest: LiveBootSelfTestSummary,
+    pub pending_jumps: Vec<(u64, String, u8)>,
+    pub pending_hot_reload: bool,
+    pub pending_garments: Vec<(u64, u8, u8)>,
 }
 
 /// Localhost-only NDJSON IPC server attaching **Backlot Live Studio** to a live session.
@@ -164,6 +171,41 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 output_path,
             }
         }
+        StudioIpcRequest::GetLiveTelemetry => StudioIpcResponse::LiveTelemetry(guard.telemetry.clone()),
+        StudioIpcRequest::JumpToNode {
+            scene_id,
+            node_id,
+            match_mode,
+        } => {
+            guard.pending_jumps.push((scene_id, node_id.clone(), match_mode));
+            StudioIpcResponse::ActionAck {
+                ok: true,
+                message: format!("queued jump to node '{node_id}' on scene {scene_id}"),
+            }
+        }
+        StudioIpcRequest::HotReloadPacks => {
+            guard.pending_hot_reload = true;
+            StudioIpcResponse::ActionAck {
+                ok: true,
+                message: "queued pack hot-reload".into(),
+            }
+        }
+        StudioIpcRequest::SetGarmentState {
+            actor_raw,
+            slot,
+            state: garment_state,
+        } => {
+            guard.pending_garments.push((actor_raw, slot, garment_state));
+            StudioIpcResponse::ActionAck {
+                ok: true,
+                message: format!(
+                    "queued garment slot={slot} state={garment_state} for actor {actor_raw}"
+                ),
+            }
+        }
+        StudioIpcRequest::GetBootSelfTest => {
+            StudioIpcResponse::BootSelfTest(guard.boot_selftest.clone())
+        }
     }
 }
 
@@ -184,4 +226,124 @@ pub fn send_ipc_request(
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| e.to_string())?;
     decode_ipc_line::<StudioIpcResponse>(&line).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use backlot_bridge::ipc::{LiveCorridorTelemetryEntry, LiveLeaseEntry};
+
+    #[test]
+    fn ipc_devtools_requests_update_state_and_return_typed_responses() {
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        {
+            let mut g = state.lock().unwrap();
+            g.telemetry = LiveTelemetryPayload {
+                tick: 42,
+                sim_time_sec: 0.7,
+                corridors: vec![LiveCorridorTelemetryEntry {
+                    scene_id: 7,
+                    corridor_id: "main".into(),
+                    depth_m: 0.12,
+                    normalized_depth: 0.4,
+                    radial_offset_m: [0.0, 0.0],
+                    radial_strain: 0.05,
+                    axial_velocity_mps: 0.2,
+                    entry_contact: true,
+                }],
+                leases: vec![LiveLeaseEntry {
+                    scene_id: 7,
+                    actor_raw: 1,
+                    actor_gen: 1,
+                    role: "lead".into(),
+                    lease_state: "Active".into(),
+                    current_node: "loop_a".into(),
+                }],
+                layer_traces: Vec::new(),
+            };
+            g.boot_selftest = LiveBootSelfTestSummary {
+                passed: true,
+                total_checks: 6,
+                failed_checks: 0,
+                details: vec!["inertializer: PASS".into()],
+            };
+        }
+
+        let telem_line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::GetLiveTelemetry).unwrap(),
+        )
+        .unwrap();
+        let telem_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&telem_line, &state)).unwrap();
+        match telem_resp {
+            StudioIpcResponse::LiveTelemetry(payload) => {
+                assert_eq!(payload.tick, 42);
+                assert_eq!(payload.corridors.len(), 1);
+                assert_eq!(payload.leases.len(), 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let jump_line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::JumpToNode {
+                scene_id: 7,
+                node_id: "peak_a".into(),
+                match_mode: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let jump_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&jump_line, &state)).unwrap();
+        assert!(matches!(
+            jump_resp,
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        let reload_line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::HotReloadPacks).unwrap(),
+        )
+        .unwrap();
+        let reload_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&reload_line, &state)).unwrap();
+        assert!(matches!(
+            reload_resp,
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        let garment_line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::SetGarmentState {
+                actor_raw: 99,
+                slot: 2,
+                state: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let garment_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&garment_line, &state)).unwrap();
+        assert!(matches!(
+            garment_resp,
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        let boot_line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::GetBootSelfTest).unwrap(),
+        )
+        .unwrap();
+        let boot_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&boot_line, &state)).unwrap();
+        match boot_resp {
+            StudioIpcResponse::BootSelfTest(summary) => {
+                assert!(summary.passed);
+                assert_eq!(summary.total_checks, 6);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let g = state.lock().unwrap();
+        assert_eq!(g.pending_jumps, vec![(7, "peak_a".to_string(), 1)]);
+        assert!(g.pending_hot_reload);
+        assert_eq!(g.pending_garments, vec![(99, 2, 1)]);
+    }
 }

@@ -9,6 +9,7 @@ pub enum LeaseScope {
     UpperBodyGesture,
     FullBodyScene,
     VehicleSeat,
+    Appearance,
 }
 
 impl LeaseScope {
@@ -25,8 +26,13 @@ impl LeaseScope {
             | (_, Self::VehicleSeat) => true,
             (Self::GazeAndSpeech, Self::GazeAndSpeech) => true,
             (Self::UpperBodyGesture, Self::UpperBodyGesture) => true,
+            (Self::Appearance, Self::Appearance) => true,
             (Self::GazeAndSpeech, Self::UpperBodyGesture)
-            | (Self::UpperBodyGesture, Self::GazeAndSpeech) => false,
+            | (Self::UpperBodyGesture, Self::GazeAndSpeech)
+            | (Self::Appearance, Self::GazeAndSpeech)
+            | (Self::GazeAndSpeech, Self::Appearance)
+            | (Self::Appearance, Self::UpperBodyGesture)
+            | (Self::UpperBodyGesture, Self::Appearance) => false,
         }
     }
 
@@ -37,6 +43,7 @@ impl LeaseScope {
             "upper_body_gesture" | "upper_body" => Some(Self::UpperBodyGesture),
             "full_body_scene" | "full_body" => Some(Self::FullBodyScene),
             "vehicle_seat" | "vehicle" => Some(Self::VehicleSeat),
+            "appearance" => Some(Self::Appearance),
             _ => None,
         }
     }
@@ -48,6 +55,7 @@ impl LeaseScope {
             2 => Some(Self::UpperBodyGesture),
             3 => Some(Self::FullBodyScene),
             4 => Some(Self::VehicleSeat),
+            5 => Some(Self::Appearance),
             _ => None,
         }
     }
@@ -322,5 +330,77 @@ impl EntityLeaseRegistry {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_scope_coexistence_and_conflicts() {
+        assert_eq!(LeaseScope::from_name("appearance"), Some(LeaseScope::Appearance));
+        assert_eq!(LeaseScope::from_u8(5), Some(LeaseScope::Appearance));
+        assert!(!LeaseScope::Appearance.requires_ambient_ai_lock());
+
+        assert!(LeaseScope::Appearance.conflicts_with(LeaseScope::Appearance));
+        assert!(LeaseScope::Appearance.conflicts_with(LeaseScope::FullBodyScene));
+        assert!(LeaseScope::FullBodyScene.conflicts_with(LeaseScope::Appearance));
+        assert!(LeaseScope::Appearance.conflicts_with(LeaseScope::VehicleSeat));
+        assert!(LeaseScope::VehicleSeat.conflicts_with(LeaseScope::Appearance));
+
+        assert!(!LeaseScope::Appearance.conflicts_with(LeaseScope::ObserveOnly));
+        assert!(!LeaseScope::ObserveOnly.conflicts_with(LeaseScope::Appearance));
+        assert!(!LeaseScope::Appearance.conflicts_with(LeaseScope::GazeAndSpeech));
+        assert!(!LeaseScope::GazeAndSpeech.conflicts_with(LeaseScope::Appearance));
+        assert!(!LeaseScope::Appearance.conflicts_with(LeaseScope::UpperBodyGesture));
+        assert!(!LeaseScope::UpperBodyGesture.conflicts_with(LeaseScope::Appearance));
+
+        let mut reg = EntityLeaseRegistry::new();
+        let mut cmds = Vec::new();
+        let actor = EntityHandle::new(42, 1);
+        let l1 = reg.acquire(
+            actor,
+            1,
+            LeaseScope::Appearance,
+            10,
+            Some(5.0),
+            EmergencyReleaseMask::default(),
+            &mut cmds,
+        );
+        let l2 = reg.acquire(
+            actor,
+            2,
+            LeaseScope::GazeAndSpeech,
+            10,
+            Some(5.0),
+            EmergencyReleaseMask::default(),
+            &mut cmds,
+        );
+        let l3 = reg.acquire(
+            actor,
+            3,
+            LeaseScope::UpperBodyGesture,
+            10,
+            Some(5.0),
+            EmergencyReleaseMask::default(),
+            &mut cmds,
+        );
+        assert!(l1.is_some());
+        assert!(l2.is_some());
+        assert!(l3.is_some());
+        assert!(cmds.is_empty(), "none of these scopes lock ambient AI");
+
+        // Same-priority Appearance from another owner is rejected.
+        let l4 = reg.acquire(
+            actor,
+            4,
+            LeaseScope::Appearance,
+            10,
+            Some(5.0),
+            EmergencyReleaseMask::default(),
+            &mut cmds,
+        );
+        assert!(l4.is_none());
     }
 }

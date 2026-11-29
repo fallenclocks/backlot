@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    bones::{default_biped_bones, solve_fk_world_bones_with_mode},
+    bones::{default_biped_bones, solve_fk_world_bones_layered},
     bridge::{AnimDictStatus, BridgeCapabilities, GameBridge},
     command_queue::{SceneCommand, StampedCommand},
     trace::{TraceFrame, TraceRecorder},
@@ -13,10 +13,39 @@ use crate::{
     },
 };
 
+/// Active 6-DoF effector state recorded on a `MockActor` for test inspection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MockSixDofEffector {
+    pub source_offset_local: [f32; 3],
+    pub source_rot_local: [f32; 4],
+    pub target_world: [f32; 3],
+    pub target_rot: Option<[f32; 4]>,
+    pub position_weight: f32,
+    pub orientation_weight: f32,
+    pub align_mode: u8,
+}
+
+#[derive(Debug, Clone)]
+struct MockAppearanceSnapshot {
+    wearables: WearableFlags,
+    outfit_hash: u64,
+    garment_states: BTreeMap<u8, (u8, i32, i32, f32)>,
+}
+
+pub type ClothCapsuleTuple = ([f32; 3], [f32; 3], f32);
+pub type EuphoriaBoneVelocityTuple = (u16, [f32; 3], [f32; 3]);
+pub type EuphoriaHandoffTuple = (f32, Vec<EuphoriaBoneVelocityTuple>);
+
 #[derive(Debug, Clone)]
 struct MockActor {
     snapshot: ActorSnapshot,
     bones: Vec<(u16, TransformPod)>,
+    six_dof_effectors: BTreeMap<u16, MockSixDofEffector>,
+    garment_states: BTreeMap<u8, (u8, i32, i32, f32)>,
+    cloth_colliders: Option<Vec<ClothCapsuleTuple>>,
+    euphoria_handoff: Option<EuphoriaHandoffTuple>,
+    pose_override_layers: BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>,
+    head_visibility: Option<(bool, f32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,8 +71,8 @@ pub struct MockBridge {
     /// Streaming dict ledger: dict -> (refcount, ticks_until_loaded)
     dict_streaming: BTreeMap<AnimDictHash, (u32, u8)>,
     streaming_delay_ticks: u8,
-    /// Active appearance snapshots: (actor_handle, scene_id)
-    active_appearance_snapshots: BTreeSet<(EntityHandle, SceneInstanceId)>,
+    /// Active appearance snapshots: (actor_handle, scene_id) -> captured state
+    active_appearance_snapshots: BTreeMap<(EntityHandle, SceneInstanceId), MockAppearanceSnapshot>,
     /// Suppressed pairwise collisions (canonical sorted pair)
     suppressed_collisions: BTreeSet<(EntityHandle, EntityHandle)>,
     /// Actors with ambient AI locked
@@ -90,7 +119,7 @@ impl MockBridge {
             pacified_pairs: BTreeSet::new(),
             dict_streaming: BTreeMap::new(),
             streaming_delay_ticks: 1,
-            active_appearance_snapshots: BTreeSet::new(),
+            active_appearance_snapshots: BTreeMap::new(),
             suppressed_collisions: BTreeSet::new(),
             ai_locked_actors: BTreeSet::new(),
             active_nav: BTreeMap::new(),
@@ -176,6 +205,12 @@ impl MockBridge {
             MockActor {
                 snapshot,
                 bones: default_biped_bones(root, skeleton),
+                six_dof_effectors: BTreeMap::new(),
+                garment_states: BTreeMap::new(),
+                cloth_colliders: None,
+                euphoria_handoff: None,
+                pose_override_layers: BTreeMap::new(),
+                head_visibility: None,
             },
         );
         handle
@@ -484,6 +519,64 @@ impl MockBridge {
         self.last_pose_overrides.get(&handle).map(Vec::as_slice)
     }
 
+    pub fn actor_six_dof_effectors(
+        &self,
+        handle: EntityHandle,
+    ) -> Option<&BTreeMap<u16, MockSixDofEffector>> {
+        self.actors
+            .get(&handle.raw)
+            .filter(|a| a.snapshot.handle.gen == handle.gen)
+            .map(|a| &a.six_dof_effectors)
+    }
+
+    pub fn actor_garment_state(
+        &self,
+        actor: EntityHandle,
+        slot: u8,
+    ) -> Option<(u8, i32, i32, f32)> {
+        self.actors
+            .get(&actor.raw)
+            .filter(|a| a.snapshot.handle.gen == actor.gen)
+            .and_then(|a| a.garment_states.get(&slot).copied())
+    }
+
+    pub fn injected_cloth_colliders(
+        &self,
+        target_actor: EntityHandle,
+    ) -> Option<&Vec<ClothCapsuleTuple>> {
+        self.actors
+            .get(&target_actor.raw)
+            .filter(|a| a.snapshot.handle.gen == target_actor.gen)
+            .and_then(|a| a.cloth_colliders.as_ref())
+    }
+
+    pub fn last_euphoria_handoff(&self, actor: EntityHandle) -> Option<&EuphoriaHandoffTuple> {
+        self.actors
+            .get(&actor.raw)
+            .filter(|a| a.snapshot.handle.gen == actor.gen)
+            .and_then(|a| a.euphoria_handoff.as_ref())
+    }
+
+    pub fn actor_head_visibility(&self, actor: EntityHandle) -> Option<(bool, f32)> {
+        self.actors
+            .get(&actor.raw)
+            .filter(|a| a.snapshot.handle.gen == actor.gen)
+            .and_then(|a| a.head_visibility)
+    }
+
+    fn recompute_player_bolo_confidence(
+        &mut self,
+        actor: EntityHandle,
+        wearables: WearableFlags,
+        outfit_hash: u64,
+    ) {
+        if actor == self.player_handle && self.police_bolo.active {
+            self.police_bolo.recognition_confidence = self
+                .police_bolo
+                .compute_recognition_match(wearables, outfit_hash);
+        }
+    }
+
     fn is_valid_actor(&self, handle: EntityHandle) -> bool {
         self.actors
             .get(&handle.raw)
@@ -498,6 +591,23 @@ impl MockBridge {
             (b, a)
         }
     }
+}
+
+fn collect_fk_layers(
+    map: &BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>,
+) -> Vec<(&[BonePoseOverride], bool, f32)> {
+    let mut layers = Vec::with_capacity(map.len());
+    for (additive, weight, overrides) in map.values() {
+        if !*additive {
+            layers.push((overrides.as_slice(), false, *weight));
+        }
+    }
+    for (additive, weight, overrides) in map.values() {
+        if *additive {
+            layers.push((overrides.as_slice(), true, *weight));
+        }
+    }
+    layers
 }
 
 impl GameBridge for MockBridge {
@@ -616,12 +726,38 @@ impl GameBridge for MockBridge {
                         dropped_stale += 1;
                         continue;
                     }
-                    self.active_appearance_snapshots.insert((*actor, *scene));
+                    if let Some(a) = self.actors.get(&actor.raw) {
+                        self.active_appearance_snapshots.insert(
+                            (*actor, *scene),
+                            MockAppearanceSnapshot {
+                                wearables: a.snapshot.wearables,
+                                outfit_hash: a.snapshot.outfit_hash,
+                                garment_states: a.garment_states.clone(),
+                            },
+                        );
+                    }
                 }
                 SceneCommand::RestoreActorAppearance { actor, scene } => {
-                    self.active_appearance_snapshots.remove(&(*actor, *scene));
+                    let snap = self.active_appearance_snapshots.remove(&(*actor, *scene));
                     if !self.is_valid_actor(*actor) {
                         dropped_stale += 1;
+                        continue;
+                    }
+                    if let Some(snap) = snap {
+                        let mut cur_wearables = WearableFlags::empty();
+                        let mut cur_outfit = 0u64;
+                        if let Some(a) = self.actors.get_mut(&actor.raw) {
+                            a.snapshot.wearables = snap.wearables;
+                            a.snapshot.outfit_hash = snap.outfit_hash;
+                            a.snapshot.flags.set(
+                                ActorStateFlags::MASKED,
+                                snap.wearables.contains(WearableFlags::MASK),
+                            );
+                            a.garment_states = snap.garment_states;
+                            cur_wearables = a.snapshot.wearables;
+                            cur_outfit = a.snapshot.outfit_hash;
+                        }
+                        self.recompute_player_bolo_confidence(*actor, cur_wearables, cur_outfit);
                     }
                 }
                 SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
@@ -684,6 +820,40 @@ impl GameBridge for MockBridge {
                         a.snapshot.velocity = [0.0, 0.0, 0.0];
                     }
                 }
+                SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    source_offset_local,
+                    source_rot_local,
+                    target_world,
+                    target_rot,
+                    position_weight,
+                    orientation_weight,
+                    align_mode,
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        if *position_weight <= 1e-4 && *orientation_weight <= 1e-4 {
+                            a.six_dof_effectors.remove(source_bone_id);
+                        } else {
+                            a.six_dof_effectors.insert(
+                                *source_bone_id,
+                                MockSixDofEffector {
+                                    source_offset_local: *source_offset_local,
+                                    source_rot_local: *source_rot_local,
+                                    target_world: *target_world,
+                                    target_rot: *target_rot,
+                                    position_weight: *position_weight,
+                                    orientation_weight: *orientation_weight,
+                                    align_mode: *align_mode,
+                                },
+                            );
+                        }
+                    }
+                }
                 SceneCommand::PlayLayeredClip { actor, .. }
                 | SceneCommand::StopLayeredClip { actor, .. }
                 | SceneCommand::SetTwoBoneIkPin { actor, .. }
@@ -692,10 +862,74 @@ impl GameBridge for MockBridge {
                 | SceneCommand::SetGazeTarget { actor, .. }
                 | SceneCommand::SetFacialExpression { actor, .. }
                 | SceneCommand::SetPlaybackRate { actor, .. }
-                | SceneCommand::TriggerAudioCue { actor, .. }
-                | SceneCommand::SwapVariation { actor, .. } => {
+                | SceneCommand::TriggerAudioCue { actor, .. } => {
                     if !self.is_valid_actor(*actor) {
                         dropped_stale += 1;
+                    }
+                }
+                SceneCommand::SwapVariation {
+                    actor,
+                    slot,
+                    drawable,
+                    texture,
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    let mut cur_wearables = WearableFlags::empty();
+                    let mut cur_outfit = 0u64;
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        let mix = ((*slot as u64) << 48)
+                            ^ (((*drawable as u32) as u64) << 16)
+                            ^ (*texture as u32) as u64;
+                        a.snapshot.outfit_hash = a.snapshot.outfit_hash.rotate_left(7) ^ mix;
+                        cur_wearables = a.snapshot.wearables;
+                        cur_outfit = a.snapshot.outfit_hash;
+                    }
+                    self.recompute_player_bolo_confidence(*actor, cur_wearables, cur_outfit);
+                }
+                SceneCommand::SetGarmentState {
+                    actor,
+                    slot,
+                    state,
+                    drawable,
+                    texture,
+                    thickness_mm,
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.garment_states
+                            .insert(*slot, (*state, *drawable, *texture, *thickness_mm));
+                    }
+                }
+                SceneCommand::InjectClothColliders {
+                    target_actor,
+                    source_actor,
+                    capsules,
+                } => {
+                    if !self.is_valid_actor(*target_actor) || !self.is_valid_actor(*source_actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    if let Some(a) = self.actors.get_mut(&target_actor.raw) {
+                        a.cloth_colliders = Some(capsules.clone());
+                    }
+                }
+                SceneCommand::SetEuphoriaVelocityHandoff {
+                    actor,
+                    stiffness,
+                    bone_velocities,
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.euphoria_handoff = Some((*stiffness, bone_velocities.clone()));
                     }
                 }
                 SceneCommand::SetWearableProp {
@@ -799,8 +1033,22 @@ impl GameBridge for MockBridge {
                         .and_modify(|prev| *prev = (*prev).max(stamped.issued_tick))
                         .or_insert(stamped.issued_tick);
                 }
+                SceneCommand::SetFirstPersonHeadVisibility {
+                    actor,
+                    visible,
+                    near_clip_m,
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.head_visibility = Some((*visible, *near_clip_m));
+                    }
+                }
                 SceneCommand::ApplyBonePoseOverrides {
                     actor,
+                    bone_mask,
                     additive,
                     weight,
                     overrides,
@@ -811,20 +1059,31 @@ impl GameBridge for MockBridge {
                         continue;
                     }
                     if *weight <= 0.0 || !weight.is_finite() || overrides.is_empty() {
-                        self.last_pose_overrides.remove(actor);
                         if let Some(a) = self.actors.get_mut(&actor.raw) {
-                            a.bones = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
+                            a.pose_override_layers.remove(bone_mask);
+                            if a.pose_override_layers.is_empty() {
+                                self.last_pose_overrides.remove(actor);
+                                a.bones = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
+                            } else {
+                                let layers = collect_fk_layers(&a.pose_override_layers);
+                                a.bones = solve_fk_world_bones_layered(
+                                    a.snapshot.root,
+                                    a.snapshot.skeleton,
+                                    &layers,
+                                );
+                            }
                         }
                     } else {
                         self.pose_override_apply_count += 1;
                         self.last_pose_overrides.insert(*actor, overrides.clone());
                         if let Some(a) = self.actors.get_mut(&actor.raw) {
-                            a.bones = solve_fk_world_bones_with_mode(
+                            a.pose_override_layers
+                                .insert(*bone_mask, (*additive, *weight, overrides.clone()));
+                            let layers = collect_fk_layers(&a.pose_override_layers);
+                            a.bones = solve_fk_world_bones_layered(
                                 a.snapshot.root,
                                 a.snapshot.skeleton,
-                                overrides,
-                                *additive,
-                                *weight,
+                                &layers,
                             );
                         }
                     }
@@ -901,5 +1160,299 @@ impl GameBridge for MockBridge {
             distance: t,
             hit_entity: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_queue::CommandChannel;
+    use crate::types::SkeletonMetrics;
+
+    #[test]
+    fn six_dof_effector_tracks_and_clears_on_zero_weights() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(glam::Vec3::ZERO, glam::Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let cmd = SceneCommand::SetSixDofEffector {
+            actor,
+            source_bone_id: 31086,
+            source_offset_local: [0.0, 0.1, 0.0],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: [1.0, 2.0, 3.0],
+            target_rot: Some([0.0, 0.0, 0.707, 0.707]),
+            position_weight: 0.8,
+            orientation_weight: 0.6,
+            align_mode: 2,
+        };
+        assert_eq!(cmd.channel(), CommandChannel::PerFrame);
+
+        let dropped = bridge.execute_commands(1, &[StampedCommand { issued_tick: 1, command: cmd }]);
+        assert_eq!(dropped, 0);
+
+        let effs = bridge.actor_six_dof_effectors(actor).unwrap();
+        assert_eq!(effs.len(), 1);
+        let eff = effs.get(&31086).unwrap();
+        assert_eq!(eff.target_world, [1.0, 2.0, 3.0]);
+        assert_eq!(eff.align_mode, 2);
+
+        // Zero weights remove the effector
+        let clear_cmd = SceneCommand::SetSixDofEffector {
+            actor,
+            source_bone_id: 31086,
+            source_offset_local: [0.0, 0.0, 0.0],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: [0.0, 0.0, 0.0],
+            target_rot: None,
+            position_weight: 1e-5,
+            orientation_weight: 0.0,
+            align_mode: 0,
+        };
+        bridge.execute_commands(2, &[StampedCommand { issued_tick: 2, command: clear_cmd }]);
+        assert!(bridge.actor_six_dof_effectors(actor).unwrap().is_empty());
+    }
+
+    #[test]
+    fn appearance_snapshot_restores_wearables_outfit_garments_and_bolo() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let player = bridge.spawn_actor(
+            77,
+            TransformPod::from_glam(glam::Vec3::ZERO, glam::Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        bridge.set_actor_wearables(player, WearableFlags::HAT);
+        bridge.record_police_sighting(player);
+
+        let mut initial_snap = WorldSnapshot::default();
+        bridge.capture_snapshot(1, &mut initial_snap);
+        let initial_outfit = initial_snap.actors[0].outfit_hash;
+        assert!((initial_snap.police_bolo.recognition_confidence - 1.0).abs() < 1e-6);
+
+        let setup = [
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetGarmentState {
+                    actor: player,
+                    slot: 3,
+                    state: 1,
+                    drawable: 10,
+                    texture: 2,
+                    thickness_mm: 2.5,
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SnapshotActorAppearance {
+                    actor: player,
+                    scene: 9,
+                },
+            },
+            StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::SetWearableProp {
+                    actor: player,
+                    wearable: WearableFlags::MASK,
+                    equipped: true,
+                    prop_hash: 0xDEAD_BEEF,
+                },
+            },
+            StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::SwapVariation {
+                    actor: player,
+                    slot: 4,
+                    drawable: 22,
+                    texture: 5,
+                },
+            },
+            StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::SetGarmentState {
+                    actor: player,
+                    slot: 3,
+                    state: 2,
+                    drawable: 99,
+                    texture: 7,
+                    thickness_mm: 0.0,
+                },
+            },
+        ];
+        assert_eq!(bridge.execute_commands(2, &setup), 0);
+        assert_eq!(bridge.unclosed_appearance_snapshots(), 1);
+        assert_eq!(bridge.actor_garment_state(player, 3), Some((2, 99, 7, 0.0)));
+
+        let mut mutated_snap = WorldSnapshot::default();
+        bridge.capture_snapshot(2, &mut mutated_snap);
+        assert_ne!(mutated_snap.actors[0].outfit_hash, initial_outfit);
+        assert!(mutated_snap.actors[0].wearables.contains(WearableFlags::MASK));
+        assert!(mutated_snap.police_bolo.recognition_confidence < 1.0);
+
+        let restore = [StampedCommand {
+            issued_tick: 3,
+            command: SceneCommand::RestoreActorAppearance {
+                actor: player,
+                scene: 9,
+            },
+        }];
+        assert_eq!(bridge.execute_commands(3, &restore), 0);
+        assert_eq!(bridge.unclosed_appearance_snapshots(), 0);
+        assert_eq!(bridge.actor_garment_state(player, 3), Some((1, 10, 2, 2.5)));
+
+        let mut restored_snap = WorldSnapshot::default();
+        bridge.capture_snapshot(3, &mut restored_snap);
+        assert_eq!(restored_snap.actors[0].outfit_hash, initial_outfit);
+        assert_eq!(restored_snap.actors[0].wearables, WearableFlags::HAT);
+        assert!(!restored_snap.actors[0].flags.contains(ActorStateFlags::MASKED));
+        assert!((restored_snap.police_bolo.recognition_confidence - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cloth_colliders_euphoria_handoff_and_layered_pose_overrides() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let target = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(glam::Vec3::ZERO, glam::Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let source = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(glam::Vec3::X, glam::Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let capsules = vec![([0.0, 0.0, 1.0], [0.0, 0.0, 1.5], 0.12)];
+        let bone_vels = vec![(24818, [0.5, 0.0, 0.0], [0.0, 0.2, 0.0])];
+        let ov_a = vec![BonePoseOverride {
+            bone_id: 24818,
+            local_translation: Some([0.0, 0.0, 0.1]),
+            local_rotation: None,
+            weight: 1.0,
+        }];
+        let ov_b = vec![BonePoseOverride {
+            bone_id: 31086,
+            local_translation: Some([0.0, 0.2, 0.0]),
+            local_rotation: None,
+            weight: 1.0,
+        }];
+
+        let cmds = [
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::InjectClothColliders {
+                    target_actor: target,
+                    source_actor: source,
+                    capsules: capsules.clone(),
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetEuphoriaVelocityHandoff {
+                    actor: target,
+                    stiffness: 0.75,
+                    bone_velocities: bone_vels.clone(),
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: target,
+                    clip_hash: 100,
+                    bone_mask: 1,
+                    additive: true,
+                    weight: 1.0,
+                    overrides: ov_a,
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: target,
+                    clip_hash: 101,
+                    bone_mask: 2,
+                    additive: true,
+                    weight: 1.0,
+                    overrides: ov_b.clone(),
+                },
+            },
+        ];
+
+        assert_eq!(bridge.execute_commands(1, &cmds), 0);
+        assert_eq!(bridge.injected_cloth_colliders(target), Some(&capsules));
+        assert_eq!(
+            bridge.last_euphoria_handoff(target),
+            Some(&(0.75, bone_vels))
+        );
+        assert_eq!(bridge.last_pose_overrides(target), Some(ov_b.as_slice()));
+
+        let mut snap = WorldSnapshot::default();
+        bridge.capture_snapshot(1, &mut snap);
+        let spine_pos = snap
+            .bones
+            .iter()
+            .find(|(id, _)| *id == 24818)
+            .map(|(_, tf)| tf.position)
+            .unwrap();
+        let head_pos = snap
+            .bones
+            .iter()
+            .find(|(id, _)| *id == 31086)
+            .map(|(_, tf)| tf.position)
+            .unwrap();
+        let rest = default_biped_bones(
+            TransformPod::from_glam(glam::Vec3::ZERO, glam::Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+        );
+        let rest_spine = rest.iter().find(|(id, _)| *id == 24818).unwrap().1.position;
+        let rest_head = rest.iter().find(|(id, _)| *id == 31086).unwrap().1.position;
+        // Both bone_mask=1 (spine) and bone_mask=2 (head) remain active simultaneously
+        assert!((spine_pos[2] - (rest_spine[2] + 0.1)).abs() < 1e-4);
+        assert!((head_pos[1] - (rest_head[1] + 0.2)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn first_person_head_visibility_routes_per_frame_and_tracks_on_mock_bridge() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        assert_eq!(bridge.actor_head_visibility(actor), None);
+
+        let cmd = SceneCommand::SetFirstPersonHeadVisibility {
+            actor,
+            visible: false,
+            near_clip_m: 0.03,
+        };
+        assert_eq!(cmd.channel(), crate::command_queue::CommandChannel::PerFrame);
+
+        let dropped = bridge.execute_commands(
+            1,
+            &[StampedCommand {
+                issued_tick: 1,
+                command: cmd,
+            }],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(bridge.actor_head_visibility(actor), Some((false, 0.03)));
+
+        let stale = EntityHandle::new(9999, 1);
+        let dropped_stale = bridge.execute_commands(
+            2,
+            &[StampedCommand {
+                issued_tick: 2,
+                command: SceneCommand::SetFirstPersonHeadVisibility {
+                    actor: stale,
+                    visible: true,
+                    near_clip_m: 0.05,
+                },
+            }],
+        );
+        assert_eq!(dropped_stale, 1);
+        assert_eq!(bridge.actor_head_visibility(stale), None);
     }
 }

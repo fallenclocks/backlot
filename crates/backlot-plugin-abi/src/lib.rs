@@ -1,4 +1,4 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.7).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.8).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 7;
+pub const ABI_MINOR: u16 = 8;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -75,7 +75,7 @@ impl HookResult {
     }
 }
 
-/// Hook event kind discriminants across C-ABI v0.1–v0.7.
+/// Hook event kind discriminants across C-ABI v0.1–v0.8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum HookKind {
@@ -100,6 +100,10 @@ pub enum HookKind {
     /// Per-frame main-thread tick (60+ Hz; always available to native plugins, capability-gated for Lua).
     /// `HookEvent::param_hash` carries quantized frame delta microseconds (`pack_delta_us`).
     OnFrame = 16,
+    /// Fired when an actor's garment slot transitions state (v0.8+).
+    OnGarmentStateChanged = 17,
+    /// Fired when a far-actor approach/rendezvous fails or times out (v0.8+).
+    OnApproachFailed = 18,
 }
 
 impl HookKind {
@@ -122,6 +126,8 @@ impl HookKind {
             14 => Some(Self::OnHotkey),
             15 => Some(Self::OnTickSim),
             16 => Some(Self::OnFrame),
+            17 => Some(Self::OnGarmentStateChanged),
+            18 => Some(Self::OnApproachFailed),
             _ => None,
         }
     }
@@ -371,6 +377,11 @@ pub struct HostApiVTable {
     ) -> u32,
     pub register_hotkey:
         unsafe extern "C" fn(ctx: *mut c_void, desc: *const HotkeyDesc) -> u32,
+    // v0.8 additions
+    pub set_scene_phase_warp: Option<extern "C" fn(*mut c_void, u64, u8) -> i32>,
+    pub set_spring_bone_scale: Option<extern "C" fn(*mut c_void, u64, f32) -> i32>,
+    pub set_garment_state: Option<extern "C" fn(*mut c_void, u64, u8, u8) -> i32>,
+    pub get_contact_telemetry: Option<extern "C" fn(*mut c_void, u64, u64, *mut f32) -> i32>,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
@@ -442,11 +453,11 @@ mod tests {
         assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
         assert_eq!(HookResult::from_u32(2), None);
 
-        for raw in 0..=16 {
+        for raw in 0..=18 {
             let kind = HookKind::from_u32(raw).expect("valid HookKind");
             assert_eq!(kind as u32, raw);
         }
-        assert_eq!(HookKind::from_u32(17), None);
+        assert_eq!(HookKind::from_u32(19), None);
 
         let dt_us = pack_delta_us(0.05);
         assert_eq!(dt_us, 50_000);

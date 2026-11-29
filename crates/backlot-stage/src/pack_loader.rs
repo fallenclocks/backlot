@@ -839,16 +839,18 @@ fn collect_fingerprints(dir: &Path) -> BTreeMap<PathBuf, (u128, u64)> {
     for path in paths {
         record_file_fingerprint(&path, &mut map);
         if let Some(pack_dir) = path.parent() {
-            let clips_dir = pack_dir.join("clips");
-            if fs::symlink_metadata(&clips_dir).is_ok_and(|m| m.is_dir()) {
-                collect_bclip_fingerprints(&clips_dir, &mut map);
+            for (subdir, ext) in [("clips", "bclip"), ("sdfs", "bsdf")] {
+                let asset_dir = pack_dir.join(subdir);
+                if fs::symlink_metadata(&asset_dir).is_ok_and(|m| m.is_dir()) {
+                    collect_ext_fingerprints(&asset_dir, ext, &mut map);
+                }
             }
         }
     }
     map
 }
 
-fn collect_bclip_fingerprints(dir: &Path, map: &mut BTreeMap<PathBuf, (u128, u64)>) {
+fn collect_ext_fingerprints(dir: &Path, ext: &str, map: &mut BTreeMap<PathBuf, (u128, u64)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -858,8 +860,8 @@ fn collect_bclip_fingerprints(dir: &Path, map: &mut BTreeMap<PathBuf, (u128, u64
         };
         let path = entry.path();
         if ft.is_dir() {
-            collect_bclip_fingerprints(&path, map);
-        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("bclip") {
+            collect_ext_fingerprints(&path, ext, map);
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
             record_file_fingerprint(&path, map);
         }
     }

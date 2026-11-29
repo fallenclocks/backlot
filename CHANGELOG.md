@@ -3,6 +3,19 @@
 All notable changes to Backlot are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.0-preview.5] - 2026-11-29
+
+### Added
+- **Animation Architecture (Phases 1–5):**
+  - **Smooth Transitions (`inertialize.rs`, `pose_match.rs`):** Critically damped spring inertialization (`0.15 s` default half-life) with tracked linear/angular velocities for Euphoria handoff, compute-on-load 30 Hz `.bclip` pose-feature matching (`best_pose` / `match_phase`), and Stage 2 capture-zone root-motion warping.
+  - **Multi-Chain Full-Body IK (`ik.rs`, `pose_eval.rs`):** 6-DoF socket/bone effectors (`PositionOnly`, `AlignNormal`, `Full6DoF`), iterative Spine/Clavicle/Neck/Head CCD + Two-Bone refinement, anatomical swing-twist joint limits, and role `yield_weight` distribution.
+  - **Typed Sockets, Corridors & Local SDFs (`corridor.rs`, `local_sdf.rs`, `body_proxy.rs`, `backlot_export.py`):** `SocketKind` (`point`, `corridor`, `chain`, `surface_patch`), `ContactAnchorKind::CorridorAlign` sliding-axis rail solver + `CorridorContactTelemetry`, `.bsdf` v1 quantized 3D signed-distance grids + 1-click Blender `Bake Local SDF`, and bidirectional soft-tissue yielding.
+  - **Reactive Drivers, Spring Bones & Phase Warping (`contact_driver.rs`, `spring_bones.rs`):** Declarative `[[contact_drivers]]`, framerate-independent second-order `[[spring_bones]]`, procedural breathing, and monotonic `PhaseWarpProfile` (`linear`, `snap_apex`, `heavy_impact`, `beat_synced`).
+  - **Semantic Garment System & RAGE Contracts (`garment.rs`, `lease.rs`, `cr_skeleton.rs`):** `GarmentSlot` / `GarmentState` registry, `garment:*` sockets, `garment_thickness_mm` volume padding, `LeaseScope::Appearance`, `InjectClothColliders`, `SetEuphoriaVelocityHandoff`, `MockBridge` appearance snapshot/restore, `CrSkeletonPoseView`, and `RDR2_TESTBED_SIGNATURE_CHAINS`.
+- **Guardrails Hardening & Ecosystem Tooling:**
+  - Generic `RigProfile` non-biped FK/inertialization/pose matching, `SkeletonMetrics::from_live_world_bones`, scale-proportional pelvis motion, `FirstPersonStabilizer` (`±15° @ 4 Hz` attenuation + clamped free-look), deterministic 5-stage `evaluate_pose_layer_stack_into`, and `ContentRating` (`sfw` / `mature`) + `categories`.
+  - **C-ABI v0.8 & Lua 5.4 (`51` `host.*` APIs, `19` hooks):** Added `OnGarmentStateChanged` (17), `OnApproachFailed` (18), `set_scene_phase_warp`, `get_contact_telemetry`, `set_spring_bone_scale`, `set_garment_state`, `get_garment_state`, `jump_to_node` match options, `I0616` conformance check, `< 5 ms` `logs/boot_selftest.json`, Remote DevTools IPC + `/api/live-*` Studio proxy routes, `CreatorOverlayState` (`backlot-menu`), `create_starter_rig.py`, Mixamo/BVH-to-`.bclip` converter, `docs/body-wardrobe-override-guide.md`, and 4 new executable Lua cookbook recipes (Recipes 7–10).
+
 ## [Unreleased] / `0.1.0-preview`
 
 ### Added

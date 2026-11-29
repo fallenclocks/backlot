@@ -1,4 +1,4 @@
-// Ergonomic C# (.NET 8 NativeAOT) wrapper matching Backlot C-ABI v0.7 (`plugin_sdk.h`).
+// Ergonomic C# (.NET 8 NativeAOT) wrapper matching Backlot C-ABI v0.8 (`plugin_sdk.h`).
 
 using System;
 using System.Runtime.InteropServices;
@@ -9,7 +9,7 @@ namespace Backlot.Sdk
     public static class BacklotAbi
     {
         public const ushort AbiMajor = 0;
-        public const ushort AbiMinor = 7;
+        public const ushort AbiMinor = 8;
         public const uint SdkOk = 0;
         public const uint HookPassThrough = 0;
         public const uint HookHandled = 1;
@@ -31,6 +31,8 @@ namespace Backlot.Sdk
         public const uint HookOnHotkey = 14;
         public const uint HookOnTickSim = 15;
         public const uint HookOnFrame = 16;
+        public const uint HookOnGarmentStateChanged = 17;
+        public const uint HookOnApproachFailed = 18;
 
         public static ulong Fnv1a64(string text)
         {
@@ -106,5 +108,9 @@ namespace Backlot.Sdk
         public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong*, uint> ResolveAddressId;
         public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong*, uint> ResolveNativeHash;
         public delegate* unmanaged[Cdecl]<IntPtr, GtaHotkeyDesc*, uint> RegisterHotkey;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte, int> SetScenePhaseWarp;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, float, int> SetSpringBoneScale;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte, byte, int> SetGarmentState;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong, float*, int> GetContactTelemetry;
     }
 }

@@ -46,7 +46,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - **Transactional staging:** Mutating/UI calls roll back if a hook errors or exceeds its instruction/memory budget.
 - **HookEventView (`ev`):** `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Never store `ev` across ticks. Return `"handled"` to stop propagation or `"pass_through"` (or `nil`) to continue.
 
-### All 17 Hook Callbacks (`HookKind` `0..=16`)
+### All 19 Hook Callbacks (`HookKind` `0..=18`)
 
 | ID | C Constant | Lua Global Function | Typical `ev.param_hash` |
 | :--- | :--- | :--- | :--- |
@@ -67,10 +67,12 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 | `14` | `GTA_HOOK_ON_HOTKEY` | `on_hotkey(ev)` | `host.intern(action_id)` |
 | `15` | `GTA_HOOK_ON_TICK_SIM` | `on_tick_sim(ev)` | Microsecond delta (20 Hz fixed-step, 10k Lua budget) |
 | `16` | `GTA_HOOK_ON_FRAME` | `on_frame(ev)` | Microsecond delta (60+ Hz, 3k Lua budget; requires `capabilities = ["on_frame"]`) |
+| `17` | `GTA_HOOK_ON_GARMENT_STATE_CHANGED` | `on_garment_state_changed(ev)` | `actor_handle` = ped, `param_hash = (slot << 8) \| state` |
+| `18` | `GTA_HOOK_ON_APPROACH_FAILED` | `on_approach_failed(ev)` | `scene_handle`, `actor_handle`, `param_hash` = reason hash |
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (46 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (50 Functions)
 
 ### Core, Config, Imports, Events & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -97,7 +99,12 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - `host.queue_abort_scene(scene_handle) -> boolean`
 - `host.set_scene_intensity(scene_handle, intensity) -> boolean`
 - `host.submit_scene_input(scene_handle, role, action) -> boolean`
-- `host.jump_to_node(scene_handle, node_id) -> boolean`
+- `host.jump_to_node(scene_handle, node_id, opts?) -> boolean` *(optional `opts = { match_mode = "none" | "best_pose" | "match_phase" }`)*
+- `host.set_scene_phase_warp(scene_handle, profile) -> boolean` *(`profile`: `"linear" | "snap_apex" | "heavy_impact" | "beat_synced"` or `0..3`)*
+- `host.get_contact_telemetry(scene_handle, socket_id) -> { depth_m, normalized_depth, radial_offset_x, radial_offset_z, radial_strain, axial_velocity_mps, entry_contact } | nil`
+- `host.set_spring_bone_scale(scene_handle, scale) -> boolean` *(clamped `>= 0.0`)*
+- `host.set_garment_state(actor, slot, state) -> boolean` *(slot: `"hat"`..`"accessory"` or `0..10`; state: `"worn" \| "open" \| "displaced" \| "removed"` or `0..3`)*
+- `host.get_garment_state(actor, slot) -> string | nil`
 
 ### World, Actors, Vehicles & Meters
 - `host.get_player() -> integer | nil`
@@ -124,7 +131,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 
 ### Living-World Guardrails
 - `host.acquire_lease(actor, scope, priority?, ttl_sec?, emergency_mask?) -> boolean`
-  - `scope`: `"observe_only"` (`0`), `"gaze_and_speech"` (`1`), `"upper_body_gesture"` (`2`), `"full_body_scene"` (`3`), `"vehicle_seat"` (`4`); `emergency_mask` default `0b111`.
+  - `scope`: `"observe_only"` (`0`), `"gaze_and_speech"` (`1`), `"upper_body_gesture"` (`2`), `"full_body_scene"` (`3`), `"vehicle_seat"` (`4`), `"appearance"` (`5`); `emergency_mask` default `0b111`.
 - `host.release_leases() -> boolean`
 - `host.propose_consequence(target_actor, category, consequence, priority, weight, handoff_scene?) -> boolean`
 - `host.set_lethal_interception(actor, enabled, floor_norm?) -> boolean` *(default `floor_norm=0.05`)*

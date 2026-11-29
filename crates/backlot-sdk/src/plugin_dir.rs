@@ -273,6 +273,8 @@ fn load_lua_plugin(
         HookKind::OnHotkey,
         HookKind::OnTickSim,
         HookKind::OnFrame,
+        HookKind::OnGarmentStateChanged,
+        HookKind::OnApproachFailed,
     ]
     .into_iter()
     .filter(|&kind| sandbox.has_hook_callback(kind))

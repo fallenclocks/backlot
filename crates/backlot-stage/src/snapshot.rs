@@ -6,9 +6,14 @@ use std::{
 use backlot_bridge::{hash_canonical_str, joaat, AnimDictHash, InternedId, SceneCommand};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{
-    AnimLayerSpec, BoneMaskSpec, ContactProfileSpec, DistributionRuleSpec, PackManifest,
-    PartialOverrideSpec, SceneSpec, SocketSpec,
+use crate::{
+    contact_driver::ContactDriverSpec,
+    garment::GarmentRegistry,
+    manifest::{
+        AnimLayerSpec, BoneMaskSpec, ContactProfileSpec, ContentRating, DistributionRuleSpec,
+        PackManifest, PartialOverrideSpec, SceneSpec, SocketSpec,
+    },
+    spring_bones::SpringBoneSpec,
 };
 
 /// Filter criteria for enumerating loaded scenes by tags, role count, and anchor type.
@@ -19,6 +24,10 @@ pub struct SceneCatalogQuery {
     pub min_roles: Option<usize>,
     pub max_roles: Option<usize>,
     pub anchor_type: Option<String>,
+    #[serde(default)]
+    pub content_rating: Option<ContentRating>,
+    #[serde(default)]
+    pub required_category: Option<String>,
 }
 
 /// Summary metadata for a loaded scene returned by [`ManifestSnapshot::query_scenes`].
@@ -31,6 +40,10 @@ pub struct SceneCatalogEntry {
     pub tags: Vec<String>,
     pub role_count: usize,
     pub allowed_anchors: Vec<String>,
+    #[serde(default)]
+    pub content_rating: ContentRating,
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 /// Immutable, `Arc`-shared generation of compiled scene definitions.
@@ -57,6 +70,12 @@ pub struct ManifestSnapshot {
     pub distributions: Vec<(String, DistributionRuleSpec)>,
     /// Priority-sorted conditional animation layers (`(pack_id, layer)`).
     pub anim_layers: Vec<(String, AnimLayerSpec)>,
+    /// Declarative contact drivers aggregated in topological pack order (later packs override matching `id`).
+    pub contact_drivers: Vec<ContactDriverSpec>,
+    /// Secondary-motion spring bone channels aggregated in topological pack order (later packs override matching `id`).
+    pub spring_bones: Vec<SpringBoneSpec>,
+    /// Compiled semantic garment state transition registry aggregated in topological pack order.
+    pub garments: GarmentRegistry,
 }
 
 impl ManifestSnapshot {
@@ -71,6 +90,9 @@ impl ManifestSnapshot {
         let mut required_dicts = BTreeSet::new();
         let mut distributions = Vec::new();
         let mut anim_layers = Vec::new();
+        let mut contact_drivers: Vec<ContactDriverSpec> = Vec::new();
+        let mut spring_bones: Vec<SpringBoneSpec> = Vec::new();
+        let mut garments = GarmentRegistry::new();
 
         for pack in packs {
             for (mask_name, mask_spec) in &pack.bone_masks {
@@ -130,6 +152,23 @@ impl ManifestSnapshot {
                 }
                 anim_layers.push((pack.pack.id.clone(), layer.clone()));
             }
+            for driver in &pack.contact_drivers {
+                if let Some(pos) = contact_drivers.iter().position(|d| d.id == driver.id) {
+                    contact_drivers[pos] = driver.clone();
+                } else {
+                    contact_drivers.push(driver.clone());
+                }
+            }
+            for spring in &pack.spring_bones {
+                if let Some(pos) = spring_bones.iter().position(|s| s.id == spring.id) {
+                    spring_bones[pos] = spring.clone();
+                } else {
+                    spring_bones.push(spring.clone());
+                }
+            }
+            for rule in pack.garment_states.values() {
+                garments.insert(rule.clone());
+            }
         }
 
         for list in overrides.values_mut() {
@@ -154,6 +193,9 @@ impl ManifestSnapshot {
             required_dicts,
             distributions,
             anim_layers,
+            contact_drivers,
+            spring_bones,
+            garments,
         })
     }
 
@@ -187,6 +229,16 @@ impl ManifestSnapshot {
             if query.excluded_tags.iter().any(|t| has_tag(t)) {
                 continue;
             }
+            if let Some(rating) = query.content_rating {
+                if spec.content_rating != rating {
+                    continue;
+                }
+            }
+            if let Some(cat) = &query.required_category {
+                if !spec.categories.iter().any(|c| c == cat) {
+                    continue;
+                }
+            }
 
             let mut combined_tags = spec.tags.clone();
             for vt in &spec.visibility_tags {
@@ -208,6 +260,8 @@ impl ManifestSnapshot {
                 tags: combined_tags,
                 role_count,
                 allowed_anchors: spec.allowed_anchors.clone(),
+                content_rating: spec.content_rating,
+                categories: spec.categories.clone(),
             });
         }
         results.sort_by(|a, b| a.full_id.cmp(&b.full_id));
