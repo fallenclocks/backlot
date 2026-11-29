@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub type TickId = u64;
 pub type InternedId = u64;
+pub type RegionId = InternedId;
 pub type AnimDictHash = u64;
 pub type AnimClipHash = u64;
 pub type SceneInstanceId = u64;
@@ -230,6 +231,7 @@ bitflags! {
         const IN_VEHICLE = 1 << 3;
         const DEAD       = 1 << 4;
         const DOWNED     = 1 << 5;
+        const MASKED     = 1 << 6;
     }
 }
 

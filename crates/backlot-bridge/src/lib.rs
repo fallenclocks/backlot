@@ -35,7 +35,7 @@ pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWrit
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
     hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnchorSnapshot,
-    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
+    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot, RegionId,
     SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance, SurfaceHit, TickId,
     TransformPod, WitnessEvent, WorldSnapshot,
 };

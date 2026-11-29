@@ -2371,4 +2371,78 @@ bclip_path = "clips/n1_initiator.bclip"
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn flagship_living_world_showcase_loads_runs_and_cleans_up_via_public_sdk() {
+        let showcase_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/living-world");
+        let packs_dir = showcase_root.join("packs");
+        let plugins_dir = showcase_root.join("plugins");
+
+        let mut bridge = MockBridge::default();
+        bridge.set_streaming_delay_ticks(0);
+        let player = bridge.spawn_actor(
+            101,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let npc = bridge.spawn_actor(
+            202,
+            TransformPod {
+                position: [0.0, 0.8, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_5ft0(),
+            false,
+        );
+
+        let quarantined = load_packs_quarantined(&packs_dir).unwrap();
+        assert!(
+            quarantined.quarantined.is_empty(),
+            "showcase packs should have 0 quarantined packs: {:?}",
+            quarantined.quarantined
+        );
+        assert_eq!(quarantined.loaded.packs.len(), 1);
+
+        let mut host = RuntimeHost::new(bridge, &quarantined.loaded.packs);
+        let plugin_set = host.load_plugins_from_dir(&plugins_dir).unwrap();
+        assert!(
+            plugin_set.failures.is_empty(),
+            "showcase plugins should have 0 failures: {:?}",
+            plugin_set.failures
+        );
+        assert_eq!(plugin_set.loaded.len(), 1);
+        assert!(!host.ui_registry.prompts().is_empty());
+        assert_eq!(host.ui_registry.radial_entries().len(), 2);
+        assert!(!host.ui_registry.hud_meters().is_empty());
+
+        #[cfg(feature = "menu")]
+        {
+            assert!(!host.menu_host.tabs().is_empty());
+            assert!(host.menu_host.items_for_tab(hash_canonical_str("lw.tab")).len() >= 3);
+        }
+
+        // Start a showcase scene and run to completion, verifying zero leaks.
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), player);
+        roles.insert("target".to_string(), npc);
+        let sid = host
+            .start_scene(
+                hash_canonical_str("backlot.living-world:street_greeting_favor"),
+                roles,
+                None,
+            )
+            .unwrap();
+        for t in 1..=140 {
+            assert!(host.guarded_tick(t));
+        }
+        assert!(host.runner.scene_phase(sid).is_none());
+        host.swap_packs(&[], 140);
+        assert!(host.guarded_tick(141));
+        assert_eq!(host.bridge.loaded_dict_count(), 0);
+        assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
+        assert_eq!(host.bridge.active_prop_count(), 0);
+        assert_eq!(host.bridge.active_camera_count(), 0);
+    }
 }

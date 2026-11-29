@@ -1080,6 +1080,237 @@ fn cmd_inject(args: &[String], format: OutputFormat) -> ExitCode {
     }
 }
 
+fn copy_if_exists(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    if !src.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dst)?;
+    Ok(true)
+}
+
+fn copy_release_artifact_variants(release_dir: &Path, stem: &str, dest_dir: &Path) -> usize {
+    let mut copied = 0usize;
+    for ext in ["dll", "asi", "dylib", "so"] {
+        for prefix in ["", "lib"] {
+            let name = format!("{prefix}{stem}.{ext}");
+            if copy_if_exists(&release_dir.join(&name), &dest_dir.join(&name)).unwrap_or(false) {
+                copied += 1;
+            }
+        }
+    }
+    copied
+}
+
+fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("package");
+    let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("dist/backlot-release"));
+    let version = flag_value(args, "--version").unwrap_or("0.1.0");
+    let repo_root = Path::new(".");
+    let release_dir = repo_root.join("target/release");
+
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        report.push(Diagnostic {
+            code: "E0900".into(),
+            severity: Severity::Error,
+            path: Some(out_dir.display().to_string()),
+            field: None,
+            message: format!("failed to create output directory: {e}"),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+
+    let core_dir = out_dir.join("Backlot-Core");
+    let menu_dir = out_dir.join("BacklotMenu-Standalone");
+    let showcase_dir = out_dir.join("Backlot-LivingWorld-Showcase");
+    let sdk_dir = out_dir.join("Backlot-Creator-SDK");
+    let fomod_dir = out_dir.join("Backlot-AllInOne-FOMOD");
+
+    let ops = (|| -> std::io::Result<()> {
+        // 1. Backlot-Core
+        fs::create_dir_all(core_dir.join("Backlot/packs"))?;
+        fs::create_dir_all(core_dir.join("Backlot/plugins"))?;
+        fs::write(core_dir.join("Backlot/packs/.gitkeep"), b"")?;
+        fs::write(core_dir.join("Backlot/plugins/.gitkeep"), b"")?;
+        fs::write(
+            core_dir.join("README.txt"),
+            format!("Backlot Core Runtime v{version}\nExtract into <GTA6_ROOT>/.\n"),
+        )?;
+        let _ = copy_release_artifact_variants(&release_dir, "backlot_asi", &core_dir.join("Backlot"));
+        let _ = copy_release_artifact_variants(&release_dir, "backlot_loader", &core_dir);
+
+        // 2. BacklotMenu-Standalone
+        fs::create_dir_all(menu_dir.join("include"))?;
+        let _ = copy_if_exists(
+            &repo_root.join("include/backlot_menu.h"),
+            &menu_dir.join("include/backlot_menu.h"),
+        )?;
+        let _ = copy_release_artifact_variants(
+            &release_dir,
+            "backlot_menu_asi",
+            &menu_dir.join("Backlot"),
+        );
+        fs::write(
+            menu_dir.join("README.txt"),
+            format!("BacklotMenu Standalone v{version}\nDrop BacklotMenu.asi into <GTA6_ROOT>/Backlot/.\n"),
+        )?;
+
+        // 3. Backlot-LivingWorld-Showcase
+        fs::create_dir_all(showcase_dir.join("Backlot/packs/backlot.living-world"))?;
+        fs::create_dir_all(showcase_dir.join("Backlot/plugins/living-world"))?;
+        let _ = copy_if_exists(
+            &repo_root.join("showcase/living-world/packs/backlot.living-world/manifest.toml"),
+            &showcase_dir.join("Backlot/packs/backlot.living-world/manifest.toml"),
+        )?;
+        let _ = copy_if_exists(
+            &repo_root.join("showcase/living-world/plugins/living-world/plugin.toml"),
+            &showcase_dir.join("Backlot/plugins/living-world/plugin.toml"),
+        )?;
+        let _ = copy_if_exists(
+            &repo_root.join("showcase/living-world/plugins/living-world/plugin.lua"),
+            &showcase_dir.join("Backlot/plugins/living-world/plugin.lua"),
+        )?;
+        fs::write(
+            showcase_dir.join("README.txt"),
+            format!("Backlot Living World Showcase v{version}\nRequires Backlot Core.\n"),
+        )?;
+
+        // 4. Backlot-Creator-SDK
+        fs::create_dir_all(sdk_dir.join("include"))?;
+        fs::create_dir_all(sdk_dir.join("schemas"))?;
+        fs::create_dir_all(sdk_dir.join("tools/blender"))?;
+        let _ = copy_if_exists(
+            &repo_root.join("include/plugin_sdk.h"),
+            &sdk_dir.join("include/plugin_sdk.h"),
+        )?;
+        let _ = copy_if_exists(
+            &repo_root.join("include/backlot_menu.h"),
+            &sdk_dir.join("include/backlot_menu.h"),
+        )?;
+        let _ = copy_if_exists(
+            &repo_root.join("schemas/manifest.schema.json"),
+            &sdk_dir.join("schemas/manifest.schema.json"),
+        )?;
+        let _ = copy_if_exists(
+            &repo_root.join("tools/blender/backlot_export.py"),
+            &sdk_dir.join("tools/blender/backlot_export.py"),
+        )?;
+        fs::write(
+            sdk_dir.join("README.txt"),
+            format!("Backlot Creator SDK v{version}\nIncludes C-ABI headers, schema, and Blender exporter.\n"),
+        )?;
+
+        // 5. Backlot-AllInOne-FOMOD
+        fs::create_dir_all(fomod_dir.join("fomod"))?;
+        fs::write(
+            fomod_dir.join("fomod/info.xml"),
+            format!(
+                "<fomod>\n  <Name>Backlot Modding Platform</Name>\n  <Author>Backlot Framework</Author>\n  <Version>{version}</Version>\n  <Description>Modular single-player modding platform for GTA VI (Core, Standalone Menu, Proxy Loader, and Living World Showcase).</Description>\n</fomod>\n"
+            ),
+        )?;
+        fs::write(
+            fomod_dir.join("fomod/ModuleConfig.xml"),
+            r#"<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://qconsulting.ca/fo3/ModConfig5.0.xsd">
+  <moduleName>Backlot Modding Platform</moduleName>
+  <installSteps order="Explicit">
+    <installStep name="Components">
+      <optionalFileGroups order="Explicit">
+        <group name="Runtime Selection" type="SelectAtLeastOne">
+          <plugins order="Explicit">
+            <plugin name="Backlot Core Platform (Recommended)">
+              <description>Full Backlot runtime (scenes, IK, NPC memory, plugins, and menu).</description>
+              <files><folder source="00-Core" destination="" priority="0"/></files>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="BacklotMenu Standalone Only">
+              <description>Lightweight Pause Menu / settings drawer library without the full Backlot runtime.</description>
+              <files><folder source="01-MenuStandalone" destination="" priority="1"/></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="Optional Modules" type="SelectAny">
+          <plugins order="Explicit">
+            <plugin name="Flagship Living World Showcase">
+              <description>Region rumors, WorldChronicle, L2/radial encounters, and Pause Menu chronicle tab.</description>
+              <files><folder source="02-LivingWorld" destination="" priority="2"/></files>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+  </installSteps>
+</config>
+"#,
+        )?;
+        fs::create_dir_all(fomod_dir.join("00-Core/Backlot/packs"))?;
+        fs::create_dir_all(fomod_dir.join("01-MenuStandalone/Backlot"))?;
+        fs::create_dir_all(fomod_dir.join("02-LivingWorld/Backlot/packs/backlot.living-world"))?;
+        fs::create_dir_all(fomod_dir.join("02-LivingWorld/Backlot/plugins/living-world"))?;
+        let _ = copy_if_exists(
+            &showcase_dir.join("Backlot/packs/backlot.living-world/manifest.toml"),
+            &fomod_dir.join("02-LivingWorld/Backlot/packs/backlot.living-world/manifest.toml"),
+        )?;
+        let _ = copy_if_exists(
+            &showcase_dir.join("Backlot/plugins/living-world/plugin.toml"),
+            &fomod_dir.join("02-LivingWorld/Backlot/plugins/living-world/plugin.toml"),
+        )?;
+        let _ = copy_if_exists(
+            &showcase_dir.join("Backlot/plugins/living-world/plugin.lua"),
+            &fomod_dir.join("02-LivingWorld/Backlot/plugins/living-world/plugin.lua"),
+        )?;
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "version": version,
+            "bundles": [
+                "Backlot-Core",
+                "BacklotMenu-Standalone",
+                "Backlot-LivingWorld-Showcase",
+                "Backlot-Creator-SDK",
+                "Backlot-AllInOne-FOMOD"
+            ]
+        });
+        fs::write(
+            out_dir.join("RELEASE_MANIFEST.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+        )?;
+        Ok(())
+    })();
+
+    match ops {
+        Ok(()) => report.push(Diagnostic {
+            code: "I0900".into(),
+            severity: Severity::Info,
+            path: Some(out_dir.display().to_string()),
+            field: None,
+            message: format!(
+                "staged 5 modular release packages (v{version}) at {}",
+                out_dir.display()
+            ),
+            hint: Some(
+                "Zip each subfolder for Nexus Mods / GitHub Releases (Main: Backlot-AllInOne-FOMOD; Optional: BacklotMenu-Standalone, Backlot-LivingWorld-Showcase, Backlot-Creator-SDK).".into(),
+            ),
+        }),
+        Err(e) => report.push(Diagnostic {
+            code: "E0901".into(),
+            severity: Severity::Error,
+            path: Some(out_dir.display().to_string()),
+            field: None,
+            message: format!("failed to stage release packages: {e}"),
+            hint: None,
+        }),
+    }
+
+    println!("{}", report.render(format));
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let format = parse_format(&args);
@@ -1091,6 +1322,7 @@ fn main() -> ExitCode {
         Some("inspect-save") => cmd_inspect_save(&args[1..], format),
         Some("inspect-clip") => cmd_inspect_clip(&args[1..], format),
         Some("inject") => cmd_inject(&args[1..], format),
+        Some("package") => cmd_package(&args[1..], format),
         Some("diff") => cmd_diff(&args[1..], format),
         Some("smoke-mock") => cmd_smoke_mock(&args[1..], format),
         Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
@@ -1103,7 +1335,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, inject, smoke-mock, diff, abi-check, conformance".into(),
+                message: "subcommands: studio, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));

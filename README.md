@@ -136,7 +136,8 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 | `crates/backlot-native` | RAGE 9 bridge (`Rage9Bridge`) with script-fiber guard, x64 detours, `ScrNativeCallContext`, Day-1 runtime dumpers, and signature table |
 | `crates/backlot-scan` | PE32+ section/RTTI/vtable/xref analyzer, live memory dumper, and update-resilient AoB scanner |
 | `crates/backlot-asi` | Production `.asi` runtime host: hot-reload, save/load recovery, crash ring, VEH diagnostics, localhost Studio IPC, Windows `DllMain` |
-| `crates/backlot-cli` | `lint`, `sim`, `ik-probe`, `diff`, `inspect-save`, `inspect-clip`, `inject`, `abi-check`, `conformance`, `smoke-mock`, `studio` |
+| `crates/backlot-cli` | `lint`, `sim`, `ik-probe`, `diff`, `inspect-save`, `inspect-clip`, `inject`, `package`, `abi-check`, `conformance`, `smoke-mock`, `studio` |
+| `showcase/living-world/` | Flagship Living-World demo pack & Lua plugin built purely on Backlot's public SDK v0.3 |
 | `tools/blender/backlot_export.py` | Blender 4.x / 5.x add-on and standalone exporter |
 | `include/plugin_sdk.h` | Official C/C++ plugin header |
 | `schemas/manifest.schema.json` | JSON Schema for `manifest.toml` |

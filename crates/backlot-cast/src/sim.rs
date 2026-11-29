@@ -8,7 +8,10 @@ use glam::Vec3;
 use backlot_stage::{ActorContextView, CoreMeter, RelMetric, WillingnessResult};
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{CustomMeterState, ProfileRegistry};
+use crate::{
+    chronicle::WorldChronicle,
+    profile::{CustomMeterState, ProfileRegistry},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LodRing {
@@ -59,6 +62,7 @@ fn sanitize_meter_state(mut state: CustomMeterState) -> CustomMeterState {
 #[derive(Debug)]
 pub struct ActorSim {
     pub registry: ProfileRegistry,
+    pub chronicle: WorldChronicle,
     last_tick: TickId,
     last_sim_time_sec: Option<f64>,
     handle_to_seed: BTreeMap<EntityHandle, u64>,
@@ -75,6 +79,7 @@ impl ActorSim {
     pub fn new(max_profiles: usize) -> Self {
         Self {
             registry: ProfileRegistry::new(max_profiles),
+            chronicle: WorldChronicle::default(),
             last_tick: 0,
             last_sim_time_sec: None,
             handle_to_seed: BTreeMap::new(),
@@ -320,8 +325,22 @@ impl ActorSim {
                 subject: w.subject,
                 tag,
             });
+
+            if let Some(subj) = world.actors.iter().find(|a| a.handle == w.subject) {
+                let is_masked = subj.flags.contains(ActorStateFlags::MASKED);
+                self.chronicle.record_witnessed_event(
+                    "active_district",
+                    subj.actor_seed,
+                    is_masked,
+                    "witness_alert",
+                    0.65,
+                    now_sec,
+                    300.0,
+                );
+            }
         }
 
+        self.chronicle.propagate_and_decay(now_sec, dt_sec);
         proposals
     }
 }

@@ -103,8 +103,12 @@ jobs:
           cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml
           cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/sample_plugin_rust.dll --format json
 
-      - name: Verify Lua 5.4 plugin conformance
-        run: cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
+      - name: Verify Lua 5.4 plugin & Living-World showcase conformance
+        run: |
+          cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
+          cargo run -p backlot-cli -- lint showcase/living-world/packs --format json
+          cargo run -p backlot-cli -- conformance showcase/living-world/plugins/living-world/plugin.lua --format json
+          cargo run -p backlot-cli -- package --out "${{ runner.temp }}/backlot-release" --format json
 
       - name: Verify Blender exporter CLI -> backlot-cli lint & inspect-clip (macOS)
         if: runner.os == 'macOS'

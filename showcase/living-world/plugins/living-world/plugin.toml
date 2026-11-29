@@ -1,0 +1,11 @@
+id = "backlot.living-world-plugin"
+name = "Backlot Living World Showcase"
+version = "0.1.0"
+entry = "plugin.lua"
+kind = "lua"
+enabled = true
+
+[default_config]
+rumors_enabled = "true"
+welcome_guide = "true"
+heat_decay_rate = "0.02"

@@ -65,9 +65,17 @@
 
 ---
 
-## Stage 9: Flagship Living-World Showcase & Release Packaging
+## Stage 9A: Headless Living-World Core, Flagship Showcase & Modular Release Packaging
 
-- [ ] World-wide `RegionId` / district rumor propagation and persistent `WorldChronicle` (observing and layering atop RAGE 9 native daily NPC schedules without hijacking them).
-- [ ] Flagship Living-World pack + plugin built strictly on Backlot's own public SDK & `manifest.toml` format: persistent NPC tempers, grudges, favors, witness anonymity (masks/disguises), and reactive encounters.
-- [ ] Built-in L2 / radial scene trigger wheel and Pause Menu settings / chronicle / pack-manager drawer powered by `backlot-menu`.
-- [ ] First-boot in-game welcome guide, 1-click mod archive packaging workflow, and full end-to-end release checklist.
+- [x] World-wide `RegionId` / district rumor propagation, `ActorStateFlags::MASKED` anonymity, and checksummed `WorldChronicle` persistence in `backlot-cast`.
+- [x] Flagship Living-World pack + plugin (`showcase/living-world/`) built strictly on Backlot's public SDK v0.3 & `manifest.toml` format, verified end-to-end via `RuntimeHost`.
+- [x] `backlot-cli package` staging modular release bundles (`Backlot-Core`, `BacklotMenu-Standalone`, `Backlot-LivingWorld-Showcase`, `Backlot-Creator-SDK`, and `Backlot-AllInOne-FOMOD`).
+
+---
+
+## Stage 9B: GTA VI PC Launch — Live Leonida Wiring & In-Game Polish (Blocked on Game Release)
+
+- [ ] Populate `RAGE9_SIGNATURE_CHAINS` in `backlot-native`, wire `Win32Rage9Ops` script-fiber natives, and verify live `crSkeletonData` against `rage9_biped_v1` using Stage 8 dumpers.
+- [ ] Map official Leonida district hashes, audio cues, prop hashes, and tune rumor propagation / schedule coexistence against Rockstar's ambient NPC routines.
+- [ ] Wire `NativePauseMenuStubBackend` once GTA VI's native frontend/Scaleform pause tab is reverse-engineered (`DrawerMenuBackend` covers Day 1).
+- [ ] Cut final signed Windows release archives (`Backlot-AllInOne-FOMOD` + standalone optional files) and publish.

@@ -1,9 +1,16 @@
 //! Off-thread 1Hz ambient NPC simulation, bounded LRU `ActorProfile` registry,
 //! extensible `CustomMeter`/`StatusTag` channels, and atomic versioned JSON sidecar persistence.
 
+pub mod chronicle;
 pub mod persistence;
 pub mod profile;
 pub mod sim;
+
+pub use chronicle::{
+    compute_chronicle_checksum, load_chronicle, save_chronicle_atomic, ChronicleEnvelope,
+    ChronicleError, RegionReputation, RumorEvent, WorldChronicle, CHRONICLE_MAGIC,
+    CHRONICLE_SCHEMA_VERSION, MAX_CHRONICLE_BYTES, MAX_CHRONICLE_ENTRIES,
+};
 
 pub use persistence::{
     compute_envelope_checksum, compute_payload_checksum, load_sidecar, load_sidecar_with_backup,
@@ -524,5 +531,75 @@ mod tests {
         assert!(reg.interned_key_count() < 100);
         reg.prune_unused_keys();
         assert!(reg.interned_key_count() <= 2);
+    }
+
+    #[test]
+    fn world_chronicle_tracks_masked_anonymity_propagation_and_checksummed_persistence() {
+        let mut sim = ActorSim::new(16);
+        let r_downtown = sim.chronicle.register_region("downtown", &["harbor"]);
+        let r_harbor = sim.chronicle.register_region("harbor", &["downtown"]);
+
+        // Masked subject raises regional heat anonymously without storing subject_seed.
+        let masked_subj = EntityHandle::new(10, 1);
+        let witness = EntityHandle::new(11, 1);
+        let mut world = WorldSnapshot {
+            tick: 60,
+            sim_time_sec: 10.0,
+            ..Default::default()
+        };
+        world.actors.push(make_actor(
+            10,
+            7777,
+            ActorStateFlags::IS_PLAYER | ActorStateFlags::MASKED,
+        ));
+        world.actors.push(make_actor(11, 8888, ActorStateFlags::empty()));
+        world.witnesses.push(WitnessEvent {
+            witness,
+            subject: masked_subj,
+            distance_m: 6.0,
+            line_of_sight: true,
+        });
+        let mut cmds = Vec::new();
+        let tag = hash_canonical_str("disturbance");
+        sim.tick_1hz(&world, &[masked_subj], Some(tag), &mut cmds);
+        assert_eq!(sim.chronicle.rumors().len(), 1);
+        assert!(sim.chronicle.rumors()[0].anonymous_masked);
+        assert_eq!(sim.chronicle.rumors()[0].subject_seed, None);
+
+        // High-severity downtown rumor propagates to harbor neighbor.
+        sim.chronicle
+            .record_witnessed_event("downtown", 9999, false, "brawl", 0.80, 12.0, 60.0);
+        sim.chronicle.propagate_and_decay(13.0, 1.0);
+        assert!(sim.chronicle.region_reputation(r_downtown).unwrap().heat > 0.0);
+        assert!(sim
+            .chronicle
+            .rumors()
+            .iter()
+            .any(|r| r.region_id == r_harbor && r.tag == "brawl" && r.spread_hops == 1));
+
+        // Expired rumors prune cleanly.
+        sim.chronicle.propagate_and_decay(500.0, 1.0);
+        assert!(sim.chronicle.rumors().is_empty());
+
+        // Atomic JSON save/load & tamper check.
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_chronicle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("world_chronicle.json");
+        save_chronicle_atomic(&path, &sim.chronicle).unwrap();
+        let loaded = load_chronicle(&path).unwrap();
+        assert_eq!(loaded.chronicle, sim.chronicle);
+
+        let mut tampered = std::fs::read_to_string(&path).unwrap();
+        tampered = tampered.replace(&loaded.checksum.to_string(), "123");
+        std::fs::write(&path, tampered).unwrap();
+        assert!(matches!(
+            load_chronicle(&path),
+            Err(ChronicleError::ChecksumMismatch { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

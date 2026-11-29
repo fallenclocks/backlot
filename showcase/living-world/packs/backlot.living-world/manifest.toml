@@ -1,0 +1,171 @@
+schema_version = 1
+
+[pack]
+id = "backlot.living-world"
+name = "Backlot Living World Showcase"
+version = "0.1.0"
+authors = ["Backlot Framework"]
+min_framework_version = "0.1.0"
+tags = ["living-world", "showcase", "social"]
+
+[assets]
+anim_dicts = ["backlot@living_world@social"]
+
+[bone_masks.upper_body_social]
+mode = "override"
+bones = ["SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_Head", "SKEL_L_UpperArm", "SKEL_L_Forearm", "SKEL_L_Hand", "SKEL_R_UpperArm", "SKEL_R_Forearm", "SKEL_R_Hand"]
+include_children = true
+preserve_cloth_hair = true
+
+[bone_masks.full_body_social]
+mode = "override"
+bones = ["SKEL_ROOT", "SKEL_Pelvis", "SKEL_Spine0", "SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_Head"]
+include_children = true
+preserve_cloth_hair = true
+
+[[scenes]]
+id = "street_greeting_favor"
+display_name = "Street Greeting & Check-In"
+entry_node = "greet_nod"
+priority = 60
+visibility_tags = ["public_social"]
+wanted_escalation = "none"
+allowed_anchors = ["open_ground"]
+camera_hint = "close_orbit_soft"
+
+  [scenes.trigger]
+  mode = "l2_prompt"
+  prompt_label = "Greet & Check In"
+  input_hint = "E"
+  max_distance_m = 3.0
+  require_idle = true
+  cooldown_sec = 2.0
+
+  [[scenes.roles]]
+  slot = "initiator"
+  required = true
+  allow_pelvis_compensation = true
+  max_knee_flex_deg = 45.0
+
+  [[scenes.roles]]
+  slot = "target"
+  required = true
+  allow_pelvis_compensation = true
+  max_knee_flex_deg = 45.0
+
+  [[scenes.nodes]]
+  id = "greet_nod"
+  duration_sec = 1.6
+  looping = false
+  posture_in = "standing"
+  posture_out = "standing"
+
+    [[scenes.nodes.clips]]
+    role = "initiator"
+    anim_dict = "backlot@living_world@social"
+    anim_clip = "greet_wave_a"
+    bone_mask = "upper_body_social"
+    blend_in_sec = 0.2
+    blend_out_sec = 0.2
+    rate = 1.0
+
+    [[scenes.nodes.clips]]
+    role = "target"
+    anim_dict = "backlot@living_world@social"
+    anim_clip = "greet_nod_b"
+    bone_mask = "upper_body_social"
+    blend_in_sec = 0.2
+    blend_out_sec = 0.2
+    rate = 1.0
+
+    [[scenes.nodes.keyframes]]
+    time_sec = 0.25
+    kind = "audio_cue"
+    role = "initiator"
+    params = { cue = "friendly_greeting", volume = 0.8 }
+
+    [[scenes.nodes.keyframes]]
+    time_sec = 0.35
+    kind = "prop_attach"
+    role = "initiator"
+    params = { prop = "prop_notepad_01", bone = "SKEL_R_Hand" }
+
+[[scenes]]
+id = "tense_confrontation"
+display_name = "Tense Street Confrontation"
+entry_node = "standoff"
+priority = 70
+visibility_tags = ["public_disturbance"]
+wanted_escalation = "native_witness"
+allowed_anchors = ["open_ground"]
+camera_hint = "tight_shoulder_orbit"
+
+  [scenes.trigger]
+  mode = "radial"
+  radial_category = "living_world"
+  max_distance_m = 3.5
+  require_idle = true
+  cooldown_sec = 3.0
+
+  [[scenes.roles]]
+  slot = "initiator"
+  required = true
+  allow_pelvis_compensation = true
+  max_knee_flex_deg = 48.0
+
+  [[scenes.roles]]
+  slot = "target"
+  required = true
+  allow_pelvis_compensation = true
+  max_knee_flex_deg = 48.0
+
+  [[scenes.nodes]]
+  id = "standoff"
+  duration_sec = 2.0
+  looping = false
+  posture_in = "standing"
+  posture_out = "standing"
+
+    [[scenes.nodes.clips]]
+    role = "initiator"
+    anim_dict = "backlot@living_world@social"
+    anim_clip = "confront_stance_a"
+    bone_mask = "full_body_social"
+
+    [[scenes.nodes.clips]]
+    role = "target"
+    anim_dict = "backlot@living_world@social"
+    anim_clip = "confront_stance_b"
+    bone_mask = "full_body_social"
+
+    [[scenes.nodes.windows]]
+    kind = "branch_input"
+    role = "initiator"
+    start_sec = 0.4
+    end_sec = 1.6
+    input_action = "deescalate"
+
+  [[scenes.nodes]]
+  id = "deescalate_exit"
+  duration_sec = 1.2
+  looping = false
+  posture_in = "standing"
+  posture_out = "standing"
+
+    [[scenes.nodes.clips]]
+    role = "initiator"
+    anim_dict = "backlot@living_world@social"
+    anim_clip = "hands_up_calm_a"
+    bone_mask = "upper_body_social"
+
+    [[scenes.nodes.clips]]
+    role = "target"
+    anim_dict = "backlot@living_world@social"
+    anim_clip = "step_back_b"
+    bone_mask = "full_body_social"
+
+  [[scenes.edges]]
+  from = "standoff"
+  to = "deescalate_exit"
+  trigger = "on_window"
+  crossfade_sec = 0.2
