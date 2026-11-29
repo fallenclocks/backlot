@@ -36,38 +36,80 @@ pub struct LiveIpcState {
 pub struct StudioIpcServer {
     port: u16,
     shutdown: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
     state: Arc<Mutex<LiveIpcState>>,
     thread: Option<JoinHandle<()>>,
 }
 
+pub(crate) fn is_transient_accept_error(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
 impl StudioIpcServer {
     pub fn bind(port: u16) -> std::io::Result<Self> {
+        Self::bind_with_state(port, Arc::new(Mutex::new(LiveIpcState::default())))
+    }
+
+    pub fn bind_with_state(port: u16, state: Arc<Mutex<LiveIpcState>>) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         let actual_port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let last_error = Arc::new(Mutex::new(None));
         let sh = Arc::clone(&shutdown);
+        let al = Arc::clone(&alive);
+        let le = Arc::clone(&last_error);
         let st = Arc::clone(&state);
 
         let handle = thread::spawn(move || {
-            while !sh.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = handle_client(stream, &st);
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while !sh.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = handle_client(stream, &st);
+                            }));
+                        }
+                        Err(ref e) if is_transient_accept_error(e.kind()) => {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(e) => {
+                            if let Ok(mut guard) = le.lock() {
+                                *guard = Some(format!("{e} (os_error={:?})", e.raw_os_error()));
+                            }
+                            break;
+                        }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => break,
+                }
+            }));
+            if let Err(payload) = run {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                if let Ok(mut guard) = le.lock() {
+                    *guard = Some(format!("accept loop panic: {msg}"));
                 }
             }
+            al.store(false, Ordering::Release);
         });
 
         Ok(Self {
             port: actual_port,
             shutdown,
+            alive,
+            last_error,
             state,
             thread: Some(handle),
         })
@@ -75,6 +117,17 @@ impl StudioIpcServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn take_last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
     }
 
     pub fn state(&self) -> &Arc<Mutex<LiveIpcState>> {
@@ -86,6 +139,7 @@ impl StudioIpcServer {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        self.alive.store(false, Ordering::Release);
     }
 }
 
@@ -96,6 +150,9 @@ impl Drop for StudioIpcServer {
 }
 
 fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<LiveIpcState>>) -> std::io::Result<()> {
+    // On Windows, sockets accepted from a non-blocking TcpListener inherit non-blocking mode.
+    // Switch the client stream back to blocking mode so read/write timeouts take effect cleanly.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -345,5 +402,42 @@ mod tests {
         assert_eq!(g.pending_jumps, vec![(7, "peak_a".to_string(), 1)]);
         assert!(g.pending_hot_reload);
         assert_eq!(g.pending_garments, vec![(99, 2, 1)]);
+    }
+
+    #[test]
+    fn ipc_server_classifies_transient_errors_and_preserves_state_on_rebind() {
+        use std::io::ErrorKind;
+        assert!(is_transient_accept_error(ErrorKind::WouldBlock));
+        assert!(is_transient_accept_error(ErrorKind::Interrupted));
+        assert!(is_transient_accept_error(ErrorKind::ConnectionReset));
+        assert!(is_transient_accept_error(ErrorKind::ConnectionAborted));
+        assert!(is_transient_accept_error(ErrorKind::TimedOut));
+        assert!(!is_transient_accept_error(ErrorKind::BrokenPipe));
+
+        let shared = Arc::new(Mutex::new(LiveIpcState::default()));
+        shared.lock().unwrap().status.game_build = "rdr2_testbed:rage8".into();
+        shared.lock().unwrap().status.tick = 77;
+
+        let mut server = StudioIpcServer::bind_with_state(0, Arc::clone(&shared)).unwrap();
+        assert!(server.is_alive());
+        let port = server.port();
+        server.stop();
+        assert!(!server.is_alive());
+
+        let mut rebound = StudioIpcServer::bind_with_state(port, Arc::clone(&shared)).unwrap();
+        assert!(rebound.is_alive());
+        let req_line =
+            String::from_utf8(encode_ipc_line(&StudioIpcRequest::GetStatus).unwrap()).unwrap();
+        let resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&req_line, rebound.state())).unwrap();
+        match resp {
+            StudioIpcResponse::Status(st) => {
+                assert_eq!(st.game_build, "rdr2_testbed:rage8");
+                assert_eq!(st.tick, 77);
+            }
+            other => panic!("unexpected response after rebind: {other:?}"),
+        }
+        rebound.stop();
+        assert!(!rebound.is_alive());
     }
 }

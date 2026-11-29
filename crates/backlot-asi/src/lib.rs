@@ -2971,6 +2971,32 @@ pub fn detect_target_profile(exe_name: &str) -> GameTargetProfile {
     }
 }
 
+/// Returns `true` for known Rockstar/Steam launcher wrappers or crash-handler helper
+/// executables that should never bootstrap the Backlot runtime or bind Studio IPC.
+pub fn is_excluded_launcher_process(exe_name: &str) -> bool {
+    let lower = std::path::Path::new(exe_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe_name)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "playrdr2.exe"
+            | "playgtav.exe"
+            | "playgta6.exe"
+            | "gtavlauncher.exe"
+            | "gta6launcher.exe"
+            | "launcher.exe"
+            | "launcherpatcher.exe"
+            | "socialclubhelper.exe"
+            | "rockstarservice.exe"
+            | "rockstarerrorhandler.exe"
+            | "crashhandler.exe"
+            | "crashhandler64.exe"
+    )
+}
+
 fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
     let blal = backlot_root.join("addresslib.blal");
     if blal.is_file() {
@@ -3021,6 +3047,9 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     pub logger: Option<StructuredFileLogger>,
     pub ipc: Option<StudioIpcServer>,
     pub host: RuntimeHost<B>,
+    requested_ipc_port: u16,
+    ipc_state: Arc<Mutex<LiveIpcState>>,
+    last_ipc_rebind_tick: TickId,
     tick: TickId,
     applied_nudges_count: u64,
     processed_dump_count: u64,
@@ -3045,7 +3074,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 "INFO",
                 "bootstrap",
                 &format!(
-                    "starting Backlot (target={}, engine={}, game_root={}, data_root={})",
+                    "starting Backlot (exe={}, pid={}, target={}, engine={}, game_root={}, data_root={})",
+                    exe_name,
+                    std::process::id(),
                     profile.game_id,
                     profile.engine_gen,
                     paths.game_root.display(),
@@ -3116,23 +3147,25 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             );
         }
 
-        let ipc = match StudioIpcServer::bind(ipc_port) {
+        let ipc_state = Arc::new(Mutex::new(LiveIpcState::default()));
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.status = backlot_bridge::LiveSessionStatus {
+                attached: true,
+                single_player_safe: true,
+                game_build: format!("{}:{}", profile.game_id, profile.engine_gen),
+                tick: 0,
+                active_scenes: host.runner.active_count(),
+                loaded_packs: host.loaded_pack_count(),
+                loaded_plugins: host.loaded_plugin_count(),
+            };
+            guard.boot_selftest = boot_report.to_ipc_summary();
+        }
+        host.sync_ipc_snapshot(&ipc_state);
+        host.sync_ipc_profiler(&ipc_state);
+        host.sync_ipc_telemetry(&ipc_state);
+
+        let ipc = match StudioIpcServer::bind_with_state(ipc_port, Arc::clone(&ipc_state)) {
             Ok(server) => {
-                if let Ok(mut guard) = server.state().lock() {
-                    guard.status = backlot_bridge::LiveSessionStatus {
-                        attached: true,
-                        single_player_safe: true,
-                        game_build: format!("{}:{}", profile.game_id, profile.engine_gen),
-                        tick: 0,
-                        active_scenes: host.runner.active_count(),
-                        loaded_packs: host.loaded_pack_count(),
-                        loaded_plugins: host.loaded_plugin_count(),
-                    };
-                    guard.boot_selftest = boot_report.to_ipc_summary();
-                }
-                host.sync_ipc_snapshot(server.state());
-                host.sync_ipc_profiler(server.state());
-                host.sync_ipc_telemetry(server.state());
                 if let Some(log) = &logger {
                     let _ = log.log(
                         "INFO",
@@ -3156,6 +3189,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             logger,
             ipc,
             host,
+            requested_ipc_port: ipc_port,
+            ipc_state,
+            last_ipc_rebind_tick: 0,
             tick: 0,
             applied_nudges_count: 0,
             processed_dump_count: 0,
@@ -3184,6 +3220,73 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
     pub fn step_once(&mut self) {
         self.tick = self.tick.saturating_add(1);
+        if self.tick == 1 {
+            if let Some(log) = &self.logger {
+                let _ = log.log(
+                    "INFO",
+                    "bootstrap",
+                    "runtime tick loop active (tick=1)",
+                );
+            }
+        }
+
+        // Detect if the IPC accept loop exited unexpectedly (e.g. Winsock reset during game init)
+        // and attempt to rebind while preserving live IPC state.
+        let ipc_dropped = self.ipc.as_ref().is_some_and(|s| !s.is_alive());
+        if ipc_dropped {
+            let reason = self
+                .ipc
+                .as_ref()
+                .and_then(StudioIpcServer::take_last_error)
+                .unwrap_or_else(|| "accept thread exited".to_string());
+            if let Some(log) = &self.logger {
+                let _ = log.log(
+                    "WARN",
+                    "ipc",
+                    &format!("Studio IPC listener stopped at tick={} ({reason}); scheduling rebind", self.tick),
+                );
+            }
+            self.ipc = None;
+            self.last_ipc_rebind_tick = 0;
+        }
+        if self.ipc.is_none()
+            && self.requested_ipc_port != 0
+            && (self.last_ipc_rebind_tick == 0
+                || self.tick.saturating_sub(self.last_ipc_rebind_tick) >= 100)
+        {
+            self.last_ipc_rebind_tick = self.tick;
+            match StudioIpcServer::bind_with_state(
+                self.requested_ipc_port,
+                Arc::clone(&self.ipc_state),
+            ) {
+                Ok(server) => {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "INFO",
+                            "ipc",
+                            &format!(
+                                "Studio IPC rebound on 127.0.0.1:{} at tick={}",
+                                server.port(),
+                                self.tick
+                            ),
+                        );
+                    }
+                    self.ipc = Some(server);
+                }
+                Err(err) => {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "WARN",
+                            "ipc",
+                            &format!(
+                                "Studio IPC rebind failed on port {} at tick={}: {err}",
+                                self.requested_ipc_port, self.tick
+                            ),
+                        );
+                    }
+                }
+            }
+        }
 
         // When a world snapshot is already available (tick 2+), apply pending Studio nudges
         // before ticking so IK retargeting reflects them on this tick immediately.
@@ -5325,6 +5428,10 @@ end
         assert_eq!(detect_target_profile("RDR2.exe").engine_gen, "rage8");
         assert_eq!(detect_target_profile("GTA6.exe").game_id, "gta6");
         assert_eq!(detect_target_profile("GTA6.exe").engine_gen, "rage9");
+        assert!(is_excluded_launcher_process("PlayRDR2.exe"));
+        assert!(is_excluded_launcher_process("C:\\Games\\RDR2\\PlayRDR2.exe"));
+        assert!(!is_excluded_launcher_process("RDR2.exe"));
+        assert!(!is_excluded_launcher_process("GTA6.exe"));
 
         let tmp = std::env::temp_dir().join(format!(
             "backlot_live_bootstrap_test_{}",

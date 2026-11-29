@@ -1570,6 +1570,49 @@ struct DoctorSnapshot {
     boot_selftest_error: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct DiskBootSelfTestCheck {
+    name: String,
+    passed: bool,
+    elapsed_us: u64,
+    detail: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DiskBootSelfTestReport {
+    passed: bool,
+    checks: Vec<DiskBootSelfTestCheck>,
+}
+
+fn parse_boot_selftest_summary(
+    raw: &str,
+) -> Result<backlot_bridge::ipc::LiveBootSelfTestSummary, serde_json::Error> {
+    if let Ok(summary) = serde_json::from_str::<backlot_bridge::ipc::LiveBootSelfTestSummary>(raw) {
+        return Ok(summary);
+    }
+    let report: DiskBootSelfTestReport = serde_json::from_str(raw)?;
+    let failed_checks = report.checks.iter().filter(|c| !c.passed).count();
+    let details = report
+        .checks
+        .iter()
+        .map(|c| {
+            format!(
+                "{}: {} ({} us) - {}",
+                c.name,
+                if c.passed { "PASS" } else { "FAIL" },
+                c.elapsed_us,
+                c.detail
+            )
+        })
+        .collect();
+    Ok(backlot_bridge::ipc::LiveBootSelfTestSummary {
+        passed: report.passed,
+        total_checks: report.checks.len(),
+        failed_checks,
+        details,
+    })
+}
+
 fn collect_doctor_snapshot(
     game_root: &Path,
     data_root_override: Option<PathBuf>,
@@ -1671,7 +1714,7 @@ fn collect_doctor_snapshot(
     if selftest_file.is_file() {
         boot_selftest_path = Some(selftest_file.display().to_string());
         match fs::read_to_string(&selftest_file) {
-            Ok(raw) => match serde_json::from_str::<backlot_bridge::ipc::LiveBootSelfTestSummary>(&raw) {
+            Ok(raw) => match parse_boot_selftest_summary(&raw) {
                 Ok(summary) => boot_selftest = Some(summary),
                 Err(e) => boot_selftest_error = Some(e.to_string()),
             },
@@ -1862,5 +1905,25 @@ mod doctor_tests {
             .ends_with("boot_selftest.json"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_parses_runtime_boot_selftest_report_format() {
+        let raw = r#"{
+          "timestamp_unix_ms": 1795981176976,
+          "passed": true,
+          "total_elapsed_us": 86,
+          "checks": [
+            { "name": "inertializer", "passed": true, "elapsed_us": 1, "detail": "ok" },
+            { "name": "corridor_solver", "passed": false, "elapsed_us": 2, "detail": "bad" }
+          ]
+        }"#;
+        let summary = parse_boot_selftest_summary(raw).expect("parse runtime report");
+        assert!(summary.passed);
+        assert_eq!(summary.total_checks, 2);
+        assert_eq!(summary.failed_checks, 1);
+        assert_eq!(summary.details.len(), 2);
+        assert!(summary.details[0].contains("inertializer: PASS"));
+        assert!(summary.details[1].contains("corridor_solver: FAIL"));
     }
 }

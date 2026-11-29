@@ -12,8 +12,8 @@ use std::{
 };
 
 use crate::{
-    append_loader_log, discover_asi_modules, evaluate_single_player_gate, load_loader_config,
-    resolve_log_path, LoaderConfig,
+    append_loader_log, discover_asi_modules, evaluate_host_process, evaluate_single_player_gate,
+    load_loader_config, resolve_log_path, LoaderConfig,
 };
 
 #[link(name = "kernel32")]
@@ -149,13 +149,19 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
                 format!("failed to parse BacklotLoader.toml ({err}); using defaults"),
             ),
         };
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "unknown.exe".to_string());
+        let pid = std::process::id();
+
         let log_path = resolve_log_path(root_dir, &cfg);
         let log_ref = log_path.as_deref();
         append_loader_log(
             log_ref,
             "INFO",
             &format!(
-                "BacklotLoader starting (dll={}, root={}, {})",
+                "BacklotLoader starting (exe={exe_name}, pid={pid}, dll={}, root={}, {})",
                 dll_path.display(),
                 root_dir.display(),
                 cfg_note
@@ -164,6 +170,22 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
 
         if !cfg.enabled {
             append_loader_log(log_ref, "INFO", "loader disabled in BacklotLoader.toml; exiting");
+            return;
+        }
+
+        let proc_verdict = evaluate_host_process(&exe_name, &cfg);
+        if !proc_verdict.allowed {
+            append_loader_log(
+                log_ref,
+                "INFO",
+                &format!(
+                    "skipping .asi loading for this process ({})",
+                    proc_verdict
+                        .reason
+                        .as_deref()
+                        .unwrap_or("excluded host process")
+                ),
+            );
             return;
         }
 

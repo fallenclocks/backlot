@@ -39,6 +39,13 @@ pub struct LoaderConfig {
     pub allow_list: Vec<String>,
     #[serde(default)]
     pub deny_list: Vec<String>,
+    /// Optional case-insensitive executable allow-list (e.g. `["RDR2.exe", "GTA6.exe"]`).
+    /// When non-empty, `.asi` modules only load in matching host executables.
+    #[serde(default)]
+    pub process_allow_list: Vec<String>,
+    /// Optional additional executable deny-list merged with built-in launcher/helper exclusions.
+    #[serde(default)]
+    pub process_deny_list: Vec<String>,
     #[serde(default = "default_true")]
     pub require_single_player_gate: bool,
     #[serde(default)]
@@ -60,6 +67,8 @@ impl Default for LoaderConfig {
             asi_dirs: default_asi_dirs(),
             allow_list: Vec::new(),
             deny_list: Vec::new(),
+            process_allow_list: Vec::new(),
+            process_deny_list: Vec::new(),
             require_single_player_gate: true,
             log_file: Some("BacklotLoader.log".into()),
         }
@@ -96,6 +105,92 @@ const FORBIDDEN_ANTICHEAT_MODULES: &[&str] = &[
 ];
 
 const FORBIDDEN_ONLINE_FLAGS: &[&str] = &["-online", "--online", "-multiplayer", "--multiplayer"];
+
+/// Built-in launcher, bootstrapper, and crash-handler executables that sit alongside game
+/// binaries and may load `version.dll` / `dinput8.dll` via Windows DLL search order, but must
+/// never load `.asi` mods or claim Studio IPC ports.
+pub const DEFAULT_EXCLUDED_PROCESSES: &[&str] = &[
+    "playrdr2.exe",
+    "playgtav.exe",
+    "playgta6.exe",
+    "gtavlauncher.exe",
+    "gta6launcher.exe",
+    "launcher.exe",
+    "launcherpatcher.exe",
+    "socialclubhelper.exe",
+    "rockstarservice.exe",
+    "rockstarerrorhandler.exe",
+    "crashhandler.exe",
+    "crashhandler64.exe",
+];
+
+fn normalize_exe_name(exe_name: &str) -> String {
+    Path::new(exe_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe_name)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Decide whether the current host executable should load `.asi` modules.
+///
+/// Proxy DLL exports (`version.dll` / `dinput8.dll`) continue forwarding normally even when
+/// this returns `allowed: false`.
+pub fn evaluate_host_process(exe_name: &str, config: &LoaderConfig) -> SinglePlayerGateVerdict {
+    let lower = normalize_exe_name(exe_name);
+    if lower.is_empty() {
+        return SinglePlayerGateVerdict {
+            allowed: true,
+            reason: None,
+        };
+    }
+
+    if config
+        .process_deny_list
+        .iter()
+        .any(|d| normalize_exe_name(d) == lower)
+    {
+        return SinglePlayerGateVerdict {
+            allowed: false,
+            reason: Some(format!("host executable `{lower}` is in process_deny_list")),
+        };
+    }
+
+    if !config.process_allow_list.is_empty() {
+        let matched = config
+            .process_allow_list
+            .iter()
+            .any(|a| normalize_exe_name(a) == lower);
+        return if matched {
+            SinglePlayerGateVerdict {
+                allowed: true,
+                reason: None,
+            }
+        } else {
+            SinglePlayerGateVerdict {
+                allowed: false,
+                reason: Some(format!(
+                    "host executable `{lower}` is not in process_allow_list"
+                )),
+            }
+        };
+    }
+
+    if DEFAULT_EXCLUDED_PROCESSES.iter().any(|&p| p == lower) {
+        return SinglePlayerGateVerdict {
+            allowed: false,
+            reason: Some(format!(
+                "host executable `{lower}` is a launcher/helper wrapper"
+            )),
+        };
+    }
+
+    SinglePlayerGateVerdict {
+        allowed: true,
+        reason: None,
+    }
+}
 
 /// Evaluate whether the current process is safe for single-player `.asi` loading.
 pub fn evaluate_single_player_gate(
@@ -351,5 +446,33 @@ require_single_player_gate = true
         assert!(resolve_log_path(&dir, &bad_cfg).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_process_filter_skips_launcher_wrappers_and_honors_lists() {
+        let cfg = LoaderConfig::default();
+        assert!(evaluate_host_process("RDR2.exe", &cfg).allowed);
+        assert!(evaluate_host_process("C:\\Games\\GTA6\\GTA6.exe", &cfg).allowed);
+
+        let play_rdr2 = evaluate_host_process("PlayRDR2.exe", &cfg);
+        assert!(!play_rdr2.allowed);
+        assert!(play_rdr2.reason.unwrap().contains("playrdr2.exe"));
+
+        let social_club = evaluate_host_process("C:\\Rockstar\\SocialClubHelper.exe", &cfg);
+        assert!(!social_club.allowed);
+
+        let allow_cfg = LoaderConfig {
+            process_allow_list: vec!["RDR2.exe".into()],
+            ..LoaderConfig::default()
+        };
+        assert!(evaluate_host_process("rdr2.exe", &allow_cfg).allowed);
+        assert!(!evaluate_host_process("GTA6.exe", &allow_cfg).allowed);
+
+        let deny_cfg = LoaderConfig {
+            process_deny_list: vec!["CustomHelper.exe".into()],
+            ..LoaderConfig::default()
+        };
+        assert!(!evaluate_host_process("customhelper.exe", &deny_cfg).allowed);
+        assert!(evaluate_host_process("RDR2.exe", &deny_cfg).allowed);
     }
 }

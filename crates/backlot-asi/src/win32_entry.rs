@@ -88,23 +88,42 @@ pub unsafe extern "system" fn DllMain(
 }
 
 unsafe extern "system" fn backlot_bootstrap_thread(_param: *mut c_void) -> u32 {
-    let _ = std::panic::catch_unwind(|| {
-        let controller = &crate::LIFECYCLE;
-        let exe_path = std::env::current_exe().ok();
-        let game_root = exe_path
-            .as_deref()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let exe_name = exe_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("GTA6.exe")
-            .to_string();
+    let exe_path = std::env::current_exe().ok();
+    let game_root = exe_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let exe_name = exe_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("GTA6.exe")
+        .to_string();
 
-        let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
-        let _ = paths.ensure_dirs();
+    let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
+    let _ = paths.ensure_dirs();
+    let logs_dir = paths.logs_dir.clone();
+
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let controller = &crate::LIFECYCLE;
+
+        if crate::is_excluded_launcher_process(&exe_name) {
+            if let Ok(log) = crate::StructuredFileLogger::new(
+                &paths.logs_dir,
+                crate::DEFAULT_MAX_LOG_BYTES,
+            ) {
+                let _ = log.log(
+                    "INFO",
+                    "bootstrap",
+                    &format!(
+                        "skipping Backlot.asi bootstrap for launcher/helper process (exe={exe_name}, pid={})",
+                        std::process::id()
+                    ),
+                );
+            }
+            return;
+        }
 
         if !crate::is_single_player_safe_to_hook() {
             if let Ok(log) = crate::StructuredFileLogger::new(
@@ -140,8 +159,34 @@ unsafe extern "system" fn backlot_bootstrap_thread(_param: *mut c_void) -> u32 {
             session.step_once();
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        if let Some(log) = &session.logger {
+            let _ = log.log(
+                "INFO",
+                "bootstrap",
+                &format!(
+                    "bootstrap loop exited cleanly (shutdown_requested={})",
+                    controller.is_shutdown_requested()
+                ),
+            );
+        }
         session.shutdown();
         controller.mark_stopped();
-    });
+    }));
+
+    if let Err(payload) = run {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        if let Ok(log) = crate::StructuredFileLogger::new(&logs_dir, crate::DEFAULT_MAX_LOG_BYTES) {
+            let _ = log.log(
+                "ERROR",
+                "bootstrap",
+                &format!("panic caught in backlot_bootstrap_thread: {msg}"),
+            );
+        }
+        crate::LIFECYCLE.mark_stopped();
+    }
     0
 }
