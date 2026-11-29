@@ -123,6 +123,8 @@ pub struct OverlayController {
     pub drawer_open: bool,
     pub selected_tab: usize,
     pub selected_item: usize,
+    pub hovered_item: Option<usize>,
+    pub dragging_slider_item: Option<usize>,
 }
 
 impl Default for OverlayController {
@@ -132,11 +134,214 @@ impl Default for OverlayController {
             drawer_open: false,
             selected_tab: 0,
             selected_item: 0,
+            hovered_item: None,
+            dragging_slider_item: None,
         }
     }
 }
 
+/// Shared layout geometry constants so hit-testing and rendering stay 100% in sync.
+pub const DRAWER_X: usize = 24;
+pub const DRAWER_Y: usize = 24;
+pub const DRAWER_MAX_W: usize = 430;
+pub const DRAWER_MAX_H: usize = 450;
+pub const DRAWER_TAB_Y_REL: usize = 40;
+pub const DRAWER_TAB_H: usize = 28;
+pub const DRAWER_LIST_Y_REL: usize = 78;
+pub const DRAWER_PLUGIN_ROW_H: usize = 38;
+pub const DRAWER_RUNTIME_ROW_H: usize = 34;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerHit {
+    Outside,
+    CloseButton,
+    Tab(usize),
+    Item(usize),
+    SliderTrack { idx: usize, norm_pct_x100: u32 },
+    Inside,
+}
+
 impl OverlayController {
+    /// Deterministic hit-test of client coordinates `(mx, my)` against the open drawer layout.
+    pub fn hit_test_drawer(
+        &self,
+        snap: &OverlaySnapshot,
+        canvas_w: usize,
+        canvas_h: usize,
+        mx: i32,
+        my: i32,
+    ) -> DrawerHit {
+        if !self.drawer_open || mx < 0 || my < 0 {
+            return DrawerHit::Outside;
+        }
+        let mx = mx as usize;
+        let my = my as usize;
+        let w = DRAWER_MAX_W.min(canvas_w.saturating_sub(40));
+        let h = DRAWER_MAX_H.min(canvas_h.saturating_sub(40));
+        let x = DRAWER_X;
+        let y = DRAWER_Y;
+        if mx < x || mx >= x + w || my < y || my >= y + h {
+            return DrawerHit::Outside;
+        }
+
+        // Top-right [X] close button in header
+        let close_x = x + w.saturating_sub(34);
+        if mx >= close_x && mx < x + w.saturating_sub(6) && my >= y + 6 && my < y + 34 {
+            return DrawerHit::CloseButton;
+        }
+
+        // Tab strip
+        let tab_y = y + DRAWER_TAB_Y_REL;
+        if my >= tab_y && my < tab_y + DRAWER_TAB_H {
+            let total_tabs = Self::total_tabs(snap).max(1);
+            let tab_w = (w.saturating_sub(16)) / total_tabs;
+            if mx >= x + 8 && tab_w > 0 {
+                let idx = (mx - (x + 8)) / tab_w;
+                if idx < total_tabs {
+                    return DrawerHit::Tab(idx);
+                }
+            }
+            return DrawerHit::Inside;
+        }
+
+        // Item list rows
+        let list_y = y + DRAWER_LIST_Y_REL;
+        if my >= list_y && my < y + h.saturating_sub(32) && mx >= x + 10 && mx < x + w - 10 {
+            let row_h = if self.is_runtime_tab(snap) {
+                DRAWER_RUNTIME_ROW_H
+            } else {
+                DRAWER_PLUGIN_ROW_H
+            };
+            let idx = (my - list_y) / row_h;
+            let count = self.current_item_count(snap);
+            if idx < count {
+                if !self.is_runtime_tab(snap) {
+                    if let Some(item) = snap
+                        .tabs
+                        .get(self.selected_tab)
+                        .and_then(|t| t.items.get(idx))
+                    {
+                        if matches!(item.kind, OverlayItemKind::Slider { .. }) {
+                            let bar_x = x + w.saturating_sub(176);
+                            let bar_w = 108usize;
+                            if mx >= bar_x && mx <= bar_x + bar_w {
+                                let rel = mx.saturating_sub(bar_x).min(bar_w);
+                                let norm = ((rel as f32 / bar_w as f32) * 10_000.0).round() as u32;
+                                return DrawerHit::SliderTrack {
+                                    idx,
+                                    norm_pct_x100: norm.min(10_000),
+                                };
+                            }
+                        }
+                    }
+                }
+                return DrawerHit::Item(idx);
+            }
+        }
+
+        DrawerHit::Inside
+    }
+
+    /// Handle a mouse click at `(mx, my)` on the overlay window.
+    pub fn handle_mouse_down(
+        &mut self,
+        snap: &OverlaySnapshot,
+        canvas_w: usize,
+        canvas_h: usize,
+        mx: i32,
+        my: i32,
+    ) -> Option<OverlayCommand> {
+        self.clamp_selection(snap);
+        match self.hit_test_drawer(snap, canvas_w, canvas_h, mx, my) {
+            DrawerHit::Outside | DrawerHit::CloseButton => {
+                self.drawer_open = false;
+                self.dragging_slider_item = None;
+                None
+            }
+            DrawerHit::Tab(idx) => {
+                self.selected_tab = idx;
+                self.selected_item = 0;
+                self.dragging_slider_item = None;
+                None
+            }
+            DrawerHit::SliderTrack { idx, norm_pct_x100 } => {
+                self.selected_item = idx;
+                self.dragging_slider_item = Some(idx);
+                self.slider_command_from_norm(snap, idx, norm_pct_x100 as f32 / 10_000.0)
+            }
+            DrawerHit::Item(idx) => {
+                self.selected_item = idx;
+                self.dragging_slider_item = None;
+                self.handle_input(OverlayInput::Activate, snap)
+            }
+            DrawerHit::Inside => {
+                self.dragging_slider_item = None;
+                None
+            }
+        }
+    }
+
+    /// Handle mouse hover / active slider dragging at `(mx, my)`.
+    pub fn handle_mouse_move(
+        &mut self,
+        snap: &OverlaySnapshot,
+        canvas_w: usize,
+        canvas_h: usize,
+        mx: i32,
+        my: i32,
+        left_down: bool,
+    ) -> Option<OverlayCommand> {
+        if !self.drawer_open {
+            self.hovered_item = None;
+            self.dragging_slider_item = None;
+            return None;
+        }
+        if left_down {
+            if let Some(idx) = self.dragging_slider_item {
+                let w = DRAWER_MAX_W.min(canvas_w.saturating_sub(40));
+                let bar_x = (DRAWER_X + w.saturating_sub(176)) as i32;
+                let bar_w = 108i32;
+                let norm = ((mx - bar_x) as f32 / bar_w as f32).clamp(0.0, 1.0);
+                return self.slider_command_from_norm(snap, idx, norm);
+            }
+        } else {
+            self.dragging_slider_item = None;
+        }
+        self.hovered_item = match self.hit_test_drawer(snap, canvas_w, canvas_h, mx, my) {
+            DrawerHit::Item(idx) | DrawerHit::SliderTrack { idx, .. } => Some(idx),
+            _ => None,
+        };
+        None
+    }
+
+    fn slider_command_from_norm(
+        &self,
+        snap: &OverlaySnapshot,
+        idx: usize,
+        norm: f32,
+    ) -> Option<OverlayCommand> {
+        let item = snap
+            .tabs
+            .get(self.selected_tab)
+            .and_then(|t| t.items.get(idx))?;
+        match &item.kind {
+            OverlayItemKind::Slider { min, max, step, .. } => {
+                let raw = min + norm.clamp(0.0, 1.0) * (max - min);
+                let snapped = if *step > 0.0 {
+                    (((raw - min) / step).round() * step + min).clamp(*min, *max)
+                } else {
+                    raw.clamp(*min, *max)
+                };
+                Some(OverlayCommand::AdjustSlider {
+                    item_id_hash: item.id_hash,
+                    label: item.label.clone(),
+                    new_value: snapped,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Total tabs including the built-in trailing `Runtime` diagnostics tab.
     pub fn total_tabs(snap: &OverlaySnapshot) -> usize {
         snap.tabs.len() + 1
@@ -496,6 +701,13 @@ mod win32 {
             cy: i32,
             u_flags: u32,
         ) -> i32;
+        fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn ClipCursor(lp_rect: *const Rect) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn ScreenToClient(hwnd: Hwnd, lp_point: *mut Point) -> i32;
+        fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> *mut c_void;
+        fn SetCursor(h_cursor: *mut c_void) -> *mut c_void;
         fn UpdateLayeredWindow(
             hwnd: Hwnd,
             hdc_dst: Hdc,
@@ -560,6 +772,11 @@ mod win32 {
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const GWL_EXSTYLE: i32 = -20;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const IDC_ARROW: *const u16 = 32512usize as *const u16;
+    const VK_LBUTTON: i32 = 0x01;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
     const PM_REMOVE: u32 = 0x0001;
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
@@ -603,6 +820,13 @@ mod win32 {
         w_param: usize,
         l_param: isize,
     ) -> isize {
+        if msg == WM_SETCURSOR {
+            let arrow = LoadCursorW(core::ptr::null_mut(), IDC_ARROW);
+            if !arrow.is_null() {
+                let _ = SetCursor(arrow);
+                return 1;
+            }
+        }
         DefWindowProcW(hwnd, msg, w_param, l_param)
     }
 
@@ -948,7 +1172,17 @@ mod win32 {
             let mut ctrl = OverlayController::default();
             let mut keys = KeyEdgeState::new();
             let mut is_shown = false;
+            let mut interactive_mode = false;
+            let mut prev_lbtn = false;
+            let mut last_game_hwnd: Hwnd = core::ptr::null_mut();
             let self_pid = GetCurrentProcessId();
+
+            let ex_passthrough = (WS_EX_TOPMOST
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE) as isize;
+            let ex_interactive = (WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW) as isize;
 
             while !shutdown.load(Ordering::Acquire) {
                 let mut msg = Msg::default();
@@ -959,29 +1193,53 @@ mod win32 {
 
                 let fg = GetForegroundWindow();
                 let mut fg_pid = 0u32;
-                if !fg.is_null() && fg != hwnd {
+                if !fg.is_null() {
                     let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+                }
+                if fg_pid == self_pid && fg != hwnd {
+                    last_game_hwnd = fg;
                 }
                 let game_active = fg_pid == self_pid;
 
                 if !game_active {
+                    if interactive_mode {
+                        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_passthrough);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                        );
+                        interactive_mode = false;
+                        ctrl.drawer_open = false;
+                        ctrl.dragging_slider_item = None;
+                    }
                     if is_shown {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         is_shown = false;
                     }
+                    prev_lbtn = false;
                     thread::sleep(Duration::from_millis(80));
                     continue;
                 }
 
+                let target_win = if !last_game_hwnd.is_null() {
+                    last_game_hwnd
+                } else {
+                    fg
+                };
                 let mut game_rect = Rect::default();
-                if GetWindowRect(fg, &mut game_rect) == 0 {
+                if GetWindowRect(target_win, &mut game_rect) == 0 {
                     thread::sleep(Duration::from_millis(80));
                     continue;
                 }
                 let w = (game_rect.right - game_rect.left).clamp(320, 3840) as usize;
                 let h = (game_rect.bottom - game_rect.top).clamp(240, 2160) as usize;
 
-                // Snapshot runtime state and process edge-triggered hotkeys.
+                // Snapshot runtime state and process edge-triggered hotkeys + mouse events.
                 let (snap, toast) = {
                     let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                     (
@@ -989,18 +1247,89 @@ mod win32 {
                         guard.active_toast().map(str::to_string),
                     )
                 };
-                let events = keys.poll();
-                if !events.is_empty() {
-                    let mut cmds = Vec::new();
-                    for ev in events {
-                        if let Some(cmd) = ctrl.handle_input(ev, &snap) {
+                let mut cmds = Vec::new();
+                for ev in keys.poll() {
+                    if let Some(cmd) = ctrl.handle_input(ev, &snap) {
+                        cmds.push(cmd);
+                    }
+                }
+
+                // Switch overlay between click-through HUD and mouse-interactive F9 drawer mode.
+                if ctrl.drawer_open && !interactive_mode {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_interactive);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        game_rect.left,
+                        game_rect.top,
+                        w as i32,
+                        h as i32,
+                        SWP_FRAMECHANGED,
+                    );
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = ClipCursor(core::ptr::null());
+                    let _ = SetForegroundWindow(hwnd);
+                    is_shown = true;
+                    interactive_mode = true;
+                    prev_lbtn = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
+                } else if !ctrl.drawer_open && interactive_mode {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_passthrough);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                    );
+                    interactive_mode = false;
+                    ctrl.hovered_item = None;
+                    ctrl.dragging_slider_item = None;
+                    if !last_game_hwnd.is_null() {
+                        let _ = SetForegroundWindow(last_game_hwnd);
+                    }
+                }
+
+                if interactive_mode {
+                    let _ = ClipCursor(core::ptr::null());
+                    let mut pt = Point::default();
+                    if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                        let lbtn = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
+                        if lbtn && !prev_lbtn {
+                            if let Some(cmd) = ctrl.handle_mouse_down(&snap, w, h, pt.x, pt.y) {
+                                cmds.push(cmd);
+                            }
+                        } else if let Some(cmd) =
+                            ctrl.handle_mouse_move(&snap, w, h, pt.x, pt.y, lbtn)
+                        {
                             cmds.push(cmd);
                         }
+                        prev_lbtn = lbtn;
+
+                        // If clicking [X] or outside closed the drawer, return focus immediately.
+                        if !ctrl.drawer_open {
+                            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_passthrough);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                            );
+                            interactive_mode = false;
+                            if !last_game_hwnd.is_null() {
+                                let _ = SetForegroundWindow(last_game_hwnd);
+                            }
+                        }
                     }
-                    if !cmds.is_empty() {
-                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.pending_commands.extend(cmds);
-                    }
+                }
+
+                if !cmds.is_empty() {
+                    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.pending_commands.extend(cmds);
                 }
 
                 if !ctrl.hud_visible && !ctrl.drawer_open {
@@ -1024,6 +1353,11 @@ mod win32 {
                 };
 
                 surf.clear();
+                if ctrl.drawer_open {
+                    // Subtle dark scrim (alpha=24) so the whole window receives mouse cursor/clicks
+                    // and visually separates the interactive F9 drawer from the game scene.
+                    surf.fill_rect(0, 0, w, h, 8, 10, 15, 28);
+                }
                 if ctrl.hud_visible {
                     render_hud_pill(
                         surf,
@@ -1241,23 +1575,23 @@ mod win32 {
         snap: &OverlaySnapshot,
         ctrl: &OverlayController,
     ) {
-        let w = 430usize.min(surf.width.saturating_sub(40));
-        let h = 440usize.min(surf.height.saturating_sub(40));
-        let x = 24usize;
-        let y = 24usize;
+        let w = super::DRAWER_MAX_W.min(surf.width.saturating_sub(40));
+        let h = super::DRAWER_MAX_H.min(surf.height.saturating_sub(40));
+        let x = super::DRAWER_X;
+        let y = super::DRAWER_Y;
 
         surf.fill_rect(x, y, w, h, 11, 15, 22, 236);
         surf.stroke_rect(x, y, w, h, 75, 85, 99, 240);
         surf.fill_rect(x, y, w, 3, 229, 169, 60, 255);
 
-        // Header
+        // Header + clickable [X] close button
         surf.draw_text(
             scratch,
             font_title,
-            "BACKLOT MODDING PLATFORM",
+            "BACKLOT",
             x + 14,
             y + 10,
-            250,
+            120,
             24,
             249,
             250,
@@ -1268,19 +1602,34 @@ mod win32 {
             scratch,
             font_small,
             &snap.game_build,
-            x + 250,
+            x + 130,
             y + 12,
-            w.saturating_sub(264),
+            w.saturating_sub(176),
             20,
             229,
             169,
             60,
             true,
         );
+        let close_x = x + w.saturating_sub(34);
+        surf.fill_rect(close_x, y + 8, 24, 22, 45, 55, 72, 230);
+        surf.draw_text(
+            scratch,
+            font_body,
+            "X",
+            close_x + 7,
+            y + 9,
+            16,
+            20,
+            243,
+            244,
+            246,
+            false,
+        );
 
         // Tab bar
-        let tab_y = y + 40;
-        surf.fill_rect(x + 1, tab_y, w - 2, 28, 19, 25, 36, 240);
+        let tab_y = y + super::DRAWER_TAB_Y_REL;
+        surf.fill_rect(x + 1, tab_y, w - 2, super::DRAWER_TAB_H, 19, 25, 36, 240);
         let total_tabs = OverlayController::total_tabs(snap);
         let tab_w = (w - 16) / total_tabs.max(1);
         for idx in 0..total_tabs {
@@ -1311,17 +1660,20 @@ mod win32 {
             );
         }
 
-        let mut cy = tab_y + 38;
+        let mut cy = y + super::DRAWER_LIST_Y_REL;
         if ctrl.is_runtime_tab(snap) {
             let actions = [
-                ("Hot-Reload Packs & Plugins", "[F5 / Enter]"),
-                ("Dump Live Native Table (RAGE)", "[Enter]"),
+                ("Hot-Reload Packs & Plugins", "[Click / F5]"),
+                ("Dump Live Native Table (RAGE)", "[Click]"),
             ];
             for (i, (label, hint)) in actions.iter().enumerate() {
                 let selected = i == ctrl.selected_item;
+                let hovered = ctrl.hovered_item == Some(i);
                 if selected {
                     surf.fill_rect(x + 10, cy, w - 20, 30, 38, 52, 74, 245);
                     surf.fill_rect(x + 10, cy, 3, 30, 229, 169, 60, 255);
+                } else if hovered {
+                    surf.fill_rect(x + 10, cy, w - 20, 30, 28, 38, 54, 220);
                 }
                 surf.draw_text(
                     scratch,
@@ -1478,9 +1830,12 @@ mod win32 {
                     break;
                 }
                 let selected = idx == ctrl.selected_item;
+                let hovered = ctrl.hovered_item == Some(idx);
                 if selected {
                     surf.fill_rect(x + 10, cy, w - 20, 34, 38, 52, 74, 245);
                     surf.fill_rect(x + 10, cy, 3, 34, 229, 169, 60, 255);
+                } else if hovered {
+                    surf.fill_rect(x + 10, cy, w - 20, 34, 28, 38, 54, 220);
                 }
                 surf.draw_text(
                     scratch,
@@ -1488,7 +1843,7 @@ mod win32 {
                     &item.label,
                     x + 20,
                     cy + 6,
-                    w - 150,
+                    w.saturating_sub(200),
                     22,
                     243,
                     244,
@@ -1507,19 +1862,15 @@ mod win32 {
                         } else {
                             0.0
                         };
-                        let bar_x = x + w - 122;
-                        let bar_w = 56usize;
-                        surf.fill_rect(bar_x, cy + 15, bar_w, 5, 31, 41, 55, 240);
-                        surf.fill_rect(
-                            bar_x,
-                            cy + 15,
-                            ((bar_w as f32) * norm) as usize,
-                            5,
-                            229,
-                            169,
-                            60,
-                            255,
-                        );
+                        let bar_x = x + w.saturating_sub(176);
+                        let bar_w = 108usize;
+                        let fill_w = ((bar_w as f32) * norm) as usize;
+                        surf.fill_rect(bar_x, cy + 14, bar_w, 6, 31, 41, 55, 245);
+                        if fill_w > 0 {
+                            surf.fill_rect(bar_x, cy + 14, fill_w, 6, 229, 169, 60, 255);
+                        }
+                        let thumb_x = bar_x + fill_w.min(bar_w.saturating_sub(4));
+                        surf.fill_rect(thumb_x, cy + 11, 4, 12, 249, 250, 251, 255);
                         (format!("{value:.2}"), 229, 169, 60)
                     }
                     OverlayItemKind::Choice { selected, options } => {
@@ -1536,16 +1887,16 @@ mod win32 {
                     scratch,
                     font_body,
                     &val_str,
-                    x + w - 120,
+                    x + w.saturating_sub(68),
                     cy + 6,
-                    104,
+                    54,
                     22,
                     vr,
                     vg,
                     vb,
                     true,
                 );
-                cy += 38;
+                cy += super::DRAWER_PLUGIN_ROW_H;
             }
         }
 
@@ -1555,7 +1906,7 @@ mod win32 {
         surf.draw_text(
             scratch,
             font_small,
-            "Up/Down Select  •  Left/Right Adjust  •  Enter Run  •  Tab Switch  •  F9 Close",
+            "Mouse Click / Drag  •  Arrows + Enter  •  F5 Reload  •  F9 / Esc Close",
             x + 12,
             foot_y + 4,
             w - 24,
@@ -1657,5 +2008,64 @@ mod tests {
             ctrl.handle_input(OverlayInput::Activate, &snap),
             Some(OverlayCommand::TriggerNativeDump)
         );
+    }
+
+    #[test]
+    fn overlay_mouse_clicks_tabs_toggles_drags_sliders_and_closes() {
+        let snap = sample_snapshot();
+        let mut ctrl = OverlayController {
+            drawer_open: true,
+            ..OverlayController::default()
+        };
+        let (cw, ch) = (1920, 1080);
+
+        // Click row 0 (District Rumors toggle)
+        let row0_y = (DRAWER_Y + DRAWER_LIST_Y_REL + 10) as i32;
+        let cmd = ctrl.handle_mouse_down(&snap, cw, ch, (DRAWER_X + 40) as i32, row0_y);
+        assert!(matches!(
+            cmd,
+            Some(OverlayCommand::ActivateMenuItem { item_id_hash: 1, .. })
+        ));
+
+        // Click midpoint of slider track on row 1 (Heat Decay, 0.0..0.25 step 0.01)
+        let row1_y = (DRAWER_Y + DRAWER_LIST_Y_REL + DRAWER_PLUGIN_ROW_H + 16) as i32;
+        let slider_mid_x = (DRAWER_X + DRAWER_MAX_W - 176 + 54) as i32;
+        let cmd = ctrl.handle_mouse_down(&snap, cw, ch, slider_mid_x, row1_y);
+        match cmd {
+            Some(OverlayCommand::AdjustSlider {
+                item_id_hash: 2,
+                new_value,
+                ..
+            }) => assert!((new_value - 0.13).abs() <= 0.015, "got {new_value}"),
+            other => panic!("expected AdjustSlider from click, got {other:?}"),
+        }
+
+        // Drag slider to right edge -> max (0.25)
+        let drag_cmd = ctrl.handle_mouse_move(
+            &snap,
+            cw,
+            ch,
+            (DRAWER_X + DRAWER_MAX_W - 176 + 108) as i32,
+            row1_y,
+            true,
+        );
+        match drag_cmd {
+            Some(OverlayCommand::AdjustSlider { new_value, .. }) => {
+                assert!((new_value - 0.25).abs() < 1e-4);
+            }
+            other => panic!("expected AdjustSlider from drag, got {other:?}"),
+        }
+
+        // Click tab 1 ("Runtime")
+        let tab_y = (DRAWER_Y + DRAWER_TAB_Y_REL + 12) as i32;
+        let tab1_x = (DRAWER_X + 8 + (DRAWER_MAX_W - 16) / 2 + 20) as i32;
+        assert!(ctrl.handle_mouse_down(&snap, cw, ch, tab1_x, tab_y).is_none());
+        assert!(ctrl.is_runtime_tab(&snap));
+
+        // Click [X] close button
+        let close_x = (DRAWER_X + DRAWER_MAX_W - 20) as i32;
+        let close_y = (DRAWER_Y + 16) as i32;
+        assert!(ctrl.handle_mouse_down(&snap, cw, ch, close_x, close_y).is_none());
+        assert!(!ctrl.drawer_open);
     }
 }
