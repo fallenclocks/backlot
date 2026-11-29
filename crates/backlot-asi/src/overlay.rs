@@ -83,6 +83,7 @@ pub struct OverlaySnapshot {
     pub loaded_packs: usize,
     pub loaded_plugins: usize,
     pub quarantined_packs: usize,
+    pub failed_plugins: usize,
     pub selftest_passed: bool,
     pub selftest_checks: usize,
     pub ipc_port: Option<u16>,
@@ -2293,12 +2294,21 @@ mod win32 {
             160,
             false,
         );
+        let issues_suffix = if snap.failed_plugins > 0 {
+            format!(", {} load error(s)", snap.failed_plugins)
+        } else {
+            String::new()
+        };
         surf.draw_text(
             scratch,
             font_small,
             &format!(
-                "Loaded: {} pack(s), {} plugin(s), {} quarantined  •  Target: {}",
-                snap.loaded_packs, snap.loaded_plugins, snap.quarantined_packs, snap.game_build
+                "Loaded: {} pack(s), {} plugin(s), {} quarantined{}  •  {}",
+                snap.loaded_packs,
+                snap.loaded_plugins,
+                snap.quarantined_packs,
+                issues_suffix,
+                snap.game_build
             ),
             rx + 14,
             top + 56,
@@ -2442,6 +2452,7 @@ mod tests {
             loaded_packs: 1,
             loaded_plugins: 1,
             quarantined_packs: 0,
+            failed_plugins: 0,
             selftest_passed: true,
             selftest_checks: 6,
             ipc_port: Some(7879),

@@ -42,6 +42,12 @@ pub struct PluginManifest {
     pub name: String,
     #[serde(default = "default_version")]
     pub version: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
     pub entry: String,
     #[serde(default)]
     pub kind: Option<String>,
@@ -248,4 +254,46 @@ pub fn sort_manifested_plugins<T>(
         }
     }
     (ordered, rejected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_manifest_parses_optional_author_description_and_homepage() {
+        let with_meta = parse_plugin_manifest_toml(
+            r#"
+id = "community.test"
+name = "Community Test"
+version = "2.1.0"
+author = "Alex"
+description = "Adds test interactions."
+homepage = "https://www.nexusmods.com/example"
+entry = "main.lua"
+"#,
+        )
+        .unwrap();
+        assert_eq!(with_meta.author.as_deref(), Some("Alex"));
+        assert_eq!(
+            with_meta.description.as_deref(),
+            Some("Adds test interactions.")
+        );
+        assert_eq!(
+            with_meta.homepage.as_deref(),
+            Some("https://www.nexusmods.com/example")
+        );
+
+        let minimal = parse_plugin_manifest_toml(
+            r#"
+id = "community.min"
+name = "Minimal"
+entry = "main.lua"
+"#,
+        )
+        .unwrap();
+        assert_eq!(minimal.author, None);
+        assert_eq!(minimal.description, None);
+        assert_eq!(minimal.homepage, None);
+    }
 }

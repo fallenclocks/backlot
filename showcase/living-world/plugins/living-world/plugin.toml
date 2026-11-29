@@ -1,6 +1,8 @@
 id = "backlot.living-world-plugin"
 name = "Backlot Living World Showcase"
 version = "0.1.0"
+author = "Backlot Team"
+description = "Flagship living-world showcase with district rumors, standing meter, and L2 greeting prompt."
 entry = "plugin.lua"
 kind = "lua"
 enabled = true

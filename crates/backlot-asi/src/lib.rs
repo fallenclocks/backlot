@@ -3458,10 +3458,18 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
         let mut mods: Vec<overlay::OverlayModEntry> = Vec::new();
         let mut represented_owners = std::collections::BTreeSet::new();
+        let mut plugin_meta_by_hash: BTreeMap<u64, &backlot_sdk::LoadedPluginRecord> =
+            BTreeMap::new();
+        for set in &self.host.loaded_plugins {
+            for rec in &set.loaded {
+                plugin_meta_by_hash.insert(rec.plugin_id_hash, rec);
+            }
+        }
 
         #[cfg(feature = "menu")]
         for t in self.host.menu_host.tabs() {
             represented_owners.insert(t.owner_id);
+            let meta = plugin_meta_by_hash.get(&t.owner_id).copied();
             let items: Vec<overlay::OverlayItemView> = self
                 .host
                 .menu_host
@@ -3520,13 +3528,39 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 .collect();
 
             let mut detail_lines = Vec::new();
+            if let Some(desc) = meta.and_then(|r| r.description.as_deref()) {
+                if !desc.trim().is_empty() {
+                    detail_lines.push(desc.trim().to_string());
+                }
+            }
+            let ver_author: Vec<String> = [
+                meta.and_then(|r| r.version.as_deref())
+                    .map(|v| format!("v{v}")),
+                meta.and_then(|r| r.author.as_deref())
+                    .filter(|a| !a.trim().is_empty())
+                    .map(|a| format!("by {}", a.trim())),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             if let Some(prof) = profiler_raw.iter().find(|p| p.plugin_id_hash == t.owner_id) {
+                let prefix = if ver_author.is_empty() {
+                    prof.plugin_id.clone()
+                } else {
+                    format!("{}  •  {}", ver_author.join(" "), prof.plugin_id)
+                };
                 detail_lines.push(format!(
-                    "Plugin: {}  •  {} calls ({:.0} us avg, {} errs)",
-                    prof.plugin_id,
+                    "{}  •  {} calls ({:.0} us avg, {} errs)",
+                    prefix,
                     prof.call_count,
                     prof.avg_us(),
                     prof.error_count
+                ));
+            } else if !ver_author.is_empty() {
+                detail_lines.push(format!(
+                    "{}  •  {} setting(s)",
+                    ver_author.join("  •  "),
+                    items.len()
                 ));
             } else {
                 detail_lines.push(format!("Plugin settings tab ({} item(s))", items.len()));
@@ -3548,7 +3582,15 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 ));
             }
 
-            let subtitle = format!("Plugin  •  {} setting(s)", items.len());
+            let subtitle = match (
+                meta.and_then(|r| r.version.as_deref()),
+                meta.and_then(|r| r.author.as_deref()).filter(|a| !a.trim().is_empty()),
+            ) {
+                (Some(v), Some(a)) => format!("v{v}  •  {a}"),
+                (Some(v), None) => format!("v{v}  •  {} setting(s)", items.len()),
+                (None, Some(a)) => format!("by {a}  •  {} setting(s)", items.len()),
+                (None, None) => format!("Plugin  •  {} setting(s)", items.len()),
+            };
             mods.push(overlay::OverlayModEntry {
                 id_hash: t.id_hash,
                 title: t.title.clone(),
@@ -3586,23 +3628,67 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         label: p.label.clone(),
                     })
                     .collect();
+                let mut detail_lines = Vec::new();
+                if let Some(desc) = rec.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                    detail_lines.push(desc.trim().to_string());
+                }
+                detail_lines.push(format!("Path: {}", rec.path.display()));
+                detail_lines.push(if owner_prompts.is_empty() {
+                    "No configurable settings registered.".into()
+                } else {
+                    format!("{} registered prompt(s)", owner_prompts.len())
+                });
+                let subtitle = match (
+                    rec.version.as_deref(),
+                    rec.author.as_deref().filter(|a| !a.trim().is_empty()),
+                ) {
+                    (Some(v), Some(a)) => format!("v{v}  •  {a}"),
+                    (Some(v), None) => format!("v{v}  •  {:?} plugin", rec.kind),
+                    (None, Some(a)) => format!("by {a}  •  {:?} plugin", rec.kind),
+                    (None, None) => format!("{:?} plugin", rec.kind),
+                };
                 mods.push(overlay::OverlayModEntry {
                     id_hash: rec.plugin_id_hash,
-                    title: rec.name.clone(),
-                    subtitle: format!("{:?} plugin", rec.kind),
+                    title: rec.display_name.clone().unwrap_or_else(|| rec.name.clone()),
+                    subtitle,
                     kind_badge: "ACTIVE".into(),
                     healthy: true,
-                    detail_lines: vec![
-                        format!("Path: {}", rec.path.display()),
-                        if owner_prompts.is_empty() {
-                            "No configurable settings registered.".into()
-                        } else {
-                            format!("{} registered prompt(s)", owner_prompts.len())
-                        },
-                    ],
+                    detail_lines,
                     items: Vec::new(),
                     meters: owner_meters,
                     prompts: owner_prompts,
+                });
+            }
+        }
+
+        // Surface failed third-party plugins so players immediately see why a mod didn't load.
+        let mut failed_plugins = 0usize;
+        for set in &self.host.loaded_plugins {
+            for fail in &set.failures {
+                failed_plugins += 1;
+                let title = fail
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.eq_ignore_ascii_case("plugins"))
+                    .or_else(|| fail.path.file_stem().and_then(|n| n.to_str()))
+                    .unwrap_or("plugin")
+                    .to_string();
+                mods.push(overlay::OverlayModEntry {
+                    id_hash: hash_canonical_str(&fail.path.display().to_string()),
+                    title,
+                    subtitle: format!("{:?} failed to load", fail.kind),
+                    kind_badge: "LOAD ERROR".into(),
+                    healthy: false,
+                    detail_lines: vec![
+                        format!("Path: {}", fail.path.display()),
+                        format!("Error: {}", fail.error),
+                        "Fix or remove this mod and press F5 to reload.".into(),
+                    ],
+                    items: Vec::new(),
+                    meters: Vec::new(),
+                    prompts: Vec::new(),
                 });
             }
         }
@@ -3664,6 +3750,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             loaded_packs: self.host.loaded_pack_count(),
             loaded_plugins: self.host.loaded_plugin_count(),
             quarantined_packs: self.host.quarantined_packs.len(),
+            failed_plugins,
             selftest_passed: self.selftest_passed,
             selftest_checks: self.selftest_checks,
             ipc_port: self.ipc_port(),
@@ -6569,6 +6656,107 @@ end
         let updated = session.host.nudges.get(expected_key);
         assert!((updated.dy_m + 0.040).abs() < 1e-5);
         assert!((updated.dz_m - 0.010).abs() < 1e-5);
+
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn overlay_snapshot_surfaces_third_party_plugin_metadata_and_load_errors() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_third_party_meta_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let good_dir = game_root.join("Backlot/plugins/nexus_camp");
+        let bad_dir = game_root.join("Backlot/plugins/broken_mod");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+
+        std::fs::write(
+            good_dir.join("plugin.toml"),
+            r#"
+id = "community.nexus-camp"
+name = "Campfire Companion"
+version = "1.4.2"
+author = "FrontierModder"
+description = "Adds interactive campfire warmth and supply prompts."
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            good_dir.join("main.lua"),
+            r#"
+host.register_menu_tab("camp_tab", "Campfire Companion", 10)
+host.register_menu_toggle("camp_tab", "camp_warmth", "Warmth Enabled", true, 1)
+host.register_prompt("camp_stoke", "camp:stoke", "Stoke Fire", "E", 10)
+function on_prompt_selected(ev)
+    return "handled"
+end
+"#,
+        )
+        .unwrap();
+
+        // Broken third-party plugin with syntax error -> must appear as LOAD ERROR in F9 Mod Manager
+        std::fs::write(
+            bad_dir.join("plugin.toml"),
+            r#"
+id = "community.broken-mod"
+name = "Broken Mod"
+version = "0.2.0"
+author = "Oops"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(bad_dir.join("main.lua"), "function broken( !!! syntax error").unwrap();
+
+        let mut session = LiveBootstrapSession::start(
+            MockBridge::default(),
+            &game_root,
+            "RDR2.exe",
+            0,
+            Some(data_root),
+        );
+        let snap = session.build_overlay_snapshot();
+        assert_eq!(snap.loaded_plugins, 1);
+        assert_eq!(snap.failed_plugins, 1);
+
+        let good = snap
+            .mods
+            .iter()
+            .find(|m| m.title == "Campfire Companion")
+            .expect("healthy third-party mod must appear in Mod Manager");
+        assert!(good.healthy);
+        assert_eq!(good.kind_badge, "ACTIVE");
+        assert!(good.subtitle.contains("v1.4.2"));
+        assert!(good.subtitle.contains("FrontierModder"));
+        assert!(good
+            .detail_lines
+            .iter()
+            .any(|l| l.contains("campfire warmth")));
+        assert_eq!(good.prompts.len(), 1);
+
+        let bad = snap
+            .mods
+            .iter()
+            .find(|m| m.kind_badge == "LOAD ERROR")
+            .expect("broken third-party mod must surface as LOAD ERROR");
+        assert!(!bad.healthy);
+        assert_eq!(bad.title, "broken_mod");
+        assert!(bad.detail_lines.iter().any(|l| l.starts_with("Error:")));
+
+        // Verify clicking its prompt dispatches live into Lua OnPromptSelected
+        assert!(session
+            .host
+            .dispatch_prompt_selected(good.prompts[0].id_hash, 0, 1));
 
         session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

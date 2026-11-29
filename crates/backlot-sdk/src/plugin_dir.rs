@@ -37,6 +37,10 @@ pub struct LoadedPluginRecord {
     pub path: PathBuf,
     pub kind: PluginKind,
     pub plugin_id_hash: u64,
+    pub display_name: Option<String>,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +305,10 @@ fn load_lua_plugin(
             path: path.to_path_buf(),
             kind: PluginKind::Lua54,
             plugin_id_hash,
+            display_name: None,
+            version: None,
+            author: None,
+            description: None,
         },
         shared,
     ))
@@ -413,7 +421,11 @@ pub fn load_plugins_from_dir_with_config(
                     &mut set.ui,
                     menu,
                 ) {
-                    Ok((record, sandbox)) => {
+                    Ok((mut record, sandbox)) => {
+                        record.display_name = Some(manifest.name.clone());
+                        record.version = Some(manifest.version.clone());
+                        record.author = manifest.author.clone();
+                        record.description = manifest.description.clone();
                         let plugin_hash = record.plugin_id_hash;
                         if let Some(plugin_folder) = entry_path.parent() {
                             let menu_toml = plugin_folder.join("menu.toml");
@@ -487,6 +499,10 @@ pub fn load_plugins_from_dir_with_config(
                             path: entry_path,
                             kind,
                             plugin_id_hash: plugin_hash,
+                            display_name: Some(manifest.name.clone()),
+                            version: Some(manifest.version.clone()),
+                            author: manifest.author.clone(),
+                            description: manifest.description.clone(),
                         });
                         set.native_plugins.push(plugin);
                     }
@@ -528,6 +544,10 @@ pub fn load_plugins_from_dir_with_config(
                             path,
                             kind,
                             plugin_id_hash: summary.plugin_id_hash,
+                            display_name: None,
+                            version: None,
+                            author: None,
+                            description: None,
                         });
                         set.native_plugins.push(plugin);
                     }

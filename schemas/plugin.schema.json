@@ -21,6 +21,18 @@
       "minLength": 1,
       "default": "0.1.0"
     },
+    "author": {
+      "type": "string",
+      "description": "Optional mod author or team name shown in the in-game Mod Manager."
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional short summary displayed in the in-game Mod Manager detail card."
+    },
+    "homepage": {
+      "type": "string",
+      "description": "Optional mod page URL (e.g., Nexus Mods or GitHub repository)."
+    },
     "entry": {
       "type": "string",
       "minLength": 1,
