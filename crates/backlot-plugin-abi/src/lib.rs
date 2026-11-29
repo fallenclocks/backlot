@@ -1,4 +1,4 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.3).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.6).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
@@ -75,7 +75,7 @@ impl HookResult {
     }
 }
 
-/// Hook event kind discriminants across C-ABI v0.1–v0.5.
+/// Hook event kind discriminants across C-ABI v0.1–v0.6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum HookKind {

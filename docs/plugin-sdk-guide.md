@@ -6,9 +6,13 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 ## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
 
-The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.3** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 3`; `ABI_MAJOR = 0`, `ABI_MINOR = 3`).
+The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.6** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 6`; `ABI_MAJOR = 0`, `ABI_MINOR = 6`).
 
-Rust native plugins (`templates/sample-plugin-rust`) depend **only** on the zero-dependency `backlot-plugin-abi` crate, avoiding `mlua` or `libloading` in plugin builds.
+Ergonomic language wrappers are provided out of the box:
+- **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
+- **Rust (`cdylib`):** `templates/sample-plugin-rust/src/backlot_wrapper.rs` (depends only on zero-dep `backlot-plugin-abi`)
+- **C# (.NET 8 NativeAOT):** `include/BacklotSdk.cs` (`Backlot.Sdk`)
+- **Standalone Menu C-ABI (`BacklotMenu.asi`):** `include/backlot_menu.h` (`v0.1`)
 
 ### Required & Optional Plugin Exports
 
@@ -35,7 +39,7 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
-### Host API Functions (`GtaHostApiVTable` v0.3)
+### Host API Functions (`GtaHostApiVTable` v0.6)
 
 | Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
@@ -55,6 +59,9 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `register_menu_tab` | `uint32_t (*)(void* ctx, const GtaMenuTabDesc* desc)` | Registers a `MenuHost` tab owned by the plugin (v0.3+). |
 | `register_menu_item` | `uint32_t (*)(void* ctx, const GtaMenuItemDesc* desc)` | Registers a `MenuHost` Action (`0`), Toggle (`1`), or Slider (`2`) item (v0.3+). |
 | `get_config_str` | `uint32_t (*)(void* ctx, const uint8_t* key_utf8, size_t key_len, uint8_t* out_buf, size_t out_cap, size_t* out_written)` | Reads a merged plugin configuration string (`plugin.toml` + `user/overrides.toml`) (v0.3+). |
+| `resolve_address_id` | `uint32_t (*)(void* ctx, uint64_t address_id, uint64_t* out_va)` | Resolves a patch-resilient `AddressLib` ID to a live virtual address (v0.6+). |
+| `resolve_native_hash` | `uint32_t (*)(void* ctx, uint64_t canonical_hash, uint64_t* out_current_hash)` | Translates a canonical native hash via `NativeCrossmap` to the active game build hash (v0.6+). |
+| `register_hotkey` | `uint32_t (*)(void* ctx, const GtaHotkeyDesc* desc)` | Registers a conflict-aware `HotkeyRegistry` binding (`GtaHotkeyDesc`) (v0.6+). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -73,13 +80,13 @@ All FFI calls return `uint32_t` (`#[repr(u32)]`) rather than bare C enums:
 
 ### Opaque Generational Handles
 
-Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_opaque_handle(raw, gen)` and decoded via `unpack_opaque_handle(handle)` in `crates/backlot-sdk/src/abi.rs`. Never dereference handles as raw pointers.
+Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_opaque_handle(raw, gen)` and decoded via `unpack_opaque_handle(handle)` in `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk`). Never dereference handles as raw pointers.
 
 ---
 
 ## 2. Priority Hook Chains, Panic Isolation & Deferred Actions
 
-`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across five hook kinds (`GtaHookKind` / `HookKind`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
+`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across **15 hook kinds** (`GtaHookKind` / `HookKind`, `0..=14`) and collects per-plugin execution latency (`PluginProfileStats` exposed via `profiler_snapshot()`, Studio IPC `GetProfilerStats`, and `backlot-cli profile`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
 
 | Enum Value | C Constant | Rust Variant | Lua Callback |
 | :--- | :--- | :--- | :--- |
@@ -91,6 +98,13 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 | `5` | `GTA_HOOK_ON_PROMPT_SELECTED` | `HookKind::OnPromptSelected` | `on_prompt_selected(ev)` |
 | `6` | `GTA_HOOK_ON_RADIAL_SELECTED` | `HookKind::OnRadialSelected` | `on_radial_selected(ev)` |
 | `7` | `GTA_HOOK_ON_MENU_ACTION` | `HookKind::OnMenuAction` | `on_menu_action(ev)` |
+| `8` | `GTA_HOOK_ON_CUSTOM_EVENT` | `HookKind::OnCustomEvent` | `on_custom_event(ev)` |
+| `9` | `GTA_HOOK_ON_WITNESS_ALERT` | `HookKind::OnWitnessAlert` | `on_witness_alert(ev)` |
+| `10` | `GTA_HOOK_ON_PRE_DEATH` | `HookKind::OnPreDeath` | `on_pre_death(ev)` |
+| `11` | `GTA_HOOK_ON_CONSEQUENCE_RESOLVE` | `HookKind::OnConsequenceResolve` | `on_consequence_resolve(ev)` |
+| `12` | `GTA_HOOK_ON_HANDOFF` | `HookKind::OnHandoff` | `on_handoff(ev)` |
+| `13` | `GTA_HOOK_ON_GAME_TIMER` | `HookKind::OnGameTimer` | `on_game_timer(ev)` |
+| `14` | `GTA_HOOK_ON_HOTKEY` | `HookKind::OnHotkey` | `on_hotkey(ev)` |
 
 ### `PassThrough` vs. `Handled`
 
@@ -119,7 +133,7 @@ To keep third-party plugins decoupled from DirectX / ImGui / Scaleform rendering
 
 ### C / C++ / Rust / C# Native Descriptors (`include/plugin_sdk.h`)
 
-In `HostApiVTable` v0.2, native plugins invoke these functions during `plugin_init` (runtime native hook callbacks and live meter/abort host bindings are planned for the next ABI revision):
+Native plugins invoke these functions during `plugin_init` or inside hook callbacks (see `include/backlot_sdk.hpp` for C++17, `templates/sample-plugin-rust/src/backlot_wrapper.rs` for Rust, and `include/BacklotSdk.cs` for C# NativeAOT):
 
 - **`register_prompt(host_ctx, &GtaPromptDesc)`** (`PromptDesc` in Rust):
   - Fields: `id_hash`, `scene_hash`, `label_utf8` / `label_len`, `input_hint_utf8` / `input_hint_len`, `priority`, `_pad`.
@@ -127,21 +141,45 @@ In `HostApiVTable` v0.2, native plugins invoke these functions during `plugin_in
   - Fields: `id_hash`, `category_hash`, `action_hash`, `label_utf8` / `label_len`, `priority`, `_pad`.
 - **`set_hud_meter(host_ctx, &GtaHudMeterDesc)`** (`HudMeterDesc` in Rust):
   - Fields: `id_hash`, `meter_key_hash`, `label_utf8` / `label_len`, `value_norm` (finite values clamped to `0.0..=1.0`, non-finite coerced to `0.0`), `visible` (`0` or non-zero).
+- **`register_hotkey(host_ctx, &GtaHotkeyDesc)`** (`HotkeyDesc` in Rust, v0.6+):
+  - Fields: `action_id_hash`, `default_vk`, `modifiers` (`1=Shift, 2=Ctrl, 4=Alt`), `label_utf8` / `label_len`, `allow_conflict`, `_pad`.
 
-### Lua 5.4 Declarative UI, Menu & Query API (`host.*`)
+### Declarative `menu.toml` & Settings Persistence (`schemas/menu.schema.json`)
 
-- `host.register_prompt(id_str, scene_id_str, label, input_hint, priority)` *(where `input_hint` is optional/`nil`)*
-- `host.register_radial(id_str, category_str, action_str, label, priority)`
-- `host.set_hud_meter(id_str, meter_key_str, label, value_norm, visible)`
-- `host.register_menu_tab(tab_id_str, title, priority)`
-- `host.register_menu_toggle(tab_id_str, item_id_str, label, default_bool, priority)`
-- `host.register_menu_slider(tab_id_str, item_id_str, label, default_val, min_val, max_val, step_val, priority)`
-- `host.register_menu_action(tab_id_str, item_id_str, label, priority)`
-- `host.queue_trigger_scene(scene_id_str, actor_handles_tbl, anchor_str)`
-- `host.get_config(key)`
-- `host.query_actor(actor_handle)`
-- `host.get_custom_meter(actor_handle, key_str)`
-- `host.import(rel_path)` *(sandboxed strictly to the plugin's own directory; rejects `..`, absolute paths, symlink escapes, cycles, and files > 2 MiB)*
+Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a Pause Menu tab, items (`toggle`, `slider`, `choice`, `action`, `read_only`), and `[[hotkeys]]` with zero code. `HotkeyRegistry` arbitrates collisions deterministically, and user changes persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
+
+### Lua 5.4 Host API Reference (45 `host.*` Functions)
+
+- **Core / Config / Events / Cosave:**
+  - `host.intern(s)`, `host.get_config(key)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB)*
+  - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*
+  - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus)*
+- **UI, Menu & Hotkeys:**
+  - `host.register_prompt(id_str, scene_id_str, label, input_hint?, priority)`
+  - `host.register_radial(id_str, category_str, action_str, label, priority)`
+  - `host.set_hud_meter(id_str, meter_key_str, label, value_norm, visible)`
+  - `host.register_menu_tab(tab_id_str, title, priority)`
+  - `host.register_menu_toggle(tab_id_str, item_id_str, label, default_bool, priority)`
+  - `host.register_menu_slider(tab_id_str, item_id_str, label, default_val, min_val, max_val, step_val, priority)`
+  - `host.register_menu_action(tab_id_str, item_id_str, label, priority)`
+  - `host.register_hotkey(action_id, label, vk_code, modifiers_opt?, allow_conflict_opt?)`
+- **Scene Control & Queries:**
+  - `host.queue_abort_scene(scene_handle)`
+  - `host.queue_trigger_scene(scene_id_str, actor_handle_or_tbl, anchor_str_opt?)`
+  - `host.query_scenes(filter?)`, `host.set_scene_intensity(scene_handle, intensity)`, `host.submit_scene_input(scene_handle, role, action)`, `host.jump_to_node(scene_handle, node_id)`
+- **World / Actors / Vehicles / Meters:**
+  - `host.query_actor(actor_handle)`, `host.get_custom_meter(actor_handle, key_str)`, `host.set_custom_meter(actor_handle, key, value, decay_opt?, min_opt?, max_opt?)`
+  - `host.get_player()`, `host.get_lock_on_target()`, `host.get_wanted_level()`, `host.find_nearby_actors(x, y, z, radius_m)`
+  - `host.get_vehicles()`, `host.get_game_clock()`
+- **Tags, Wearables, Police BOLO & Layer Traces:**
+  - `host.add_status_tag(actor_handle, tag, duration_opt?)`, `host.remove_status_tag(actor_handle, tag)`
+  - `host.get_entity_tags(actor_handle)`, `host.has_entity_tag(actor_handle, tag_str)`
+  - `host.get_wearables(actor_handle)`, `host.set_wearable(actor_handle, wearable_name, equipped, prop_hash_opt?)`, `host.get_police_bolo(actor_opt?)`, `host.trace_anim_layers(actor_handle)`
+- **Living-World Guardrails (Leases, Consequences, Pacify, VIP, Timers):**
+  - `host.acquire_lease(actor_handle, scope_val, priority_opt?, ttl_opt?, mask_opt?)`, `host.release_leases()`
+  - `host.propose_consequence(target_actor, category, consequence, priority, weight, handoff_scene_opt?)`
+  - `host.set_lethal_interception(actor_handle, enabled, floor_opt?)`, `host.set_pacified(actor_a, actor_b, pacified, clear_combat_opt?)`
+  - `host.promote_actor_vip(actor_handle, alias_opt?)`, `host.set_game_timer(actor_handle, key, delay_game_sec, repeat_opt?)`
 
 Lua UI and menu calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`, `staged_menu_tabs`, `staged_menu_items`) and committed only when the chunk or hook finishes cleanly without error or budget exhaustion. Hosts drain dynamic updates via `LoadedPluginSet::drain_lua_ui_into` and `LoadedPluginSet::drain_lua_menu_into`.
 
@@ -159,7 +197,7 @@ Lua UI and menu calls are staged per script load or callback (`staged_prompts`, 
 - **Instruction & Memory Budgets:**
   - `set_memory_limit` caps heap allocation using the unified `4 MiB` default (`DEFAULT_LUA_MEMORY_BYTES`) across `load_plugins_from_dir`, `backlot-cli abi-check`, and `backlot-cli conformance`.
   - A persistent `LUA_MASKCOUNT` hook stays installed for the entire lifetime of the VM (including `Drop` / `lua_close`, with a `1,000`-instruction drop guard), checking execution every `1,000` instructions against `instruction_budget` (`DEFAULT_LUA_INSTRUCTION_BUDGET` = `50,000`; minimum floor `1,000`) and returning `SdkStatus::BudgetExceeded` (`5`) on runaway loops.
-- **Staged Rollback on Failure:** If a Lua callback errors or exceeds its instruction/memory budget, `active_tick` resets to `u64::MAX` and all staged aborts (`MAX_STAGED_ABORTS = 64`) and staged UI registrations from that invocation are cleared rather than committed.
+- **Staged Rollback on Failure:** If a Lua callback errors or exceeds its instruction/memory budget, `active_tick` resets to `u64::MAX` and all staged actions (`MAX_STAGED_ACTIONS = 64`) and staged UI registrations from that invocation are cleared rather than committed.
 
 ### Starter Lua 5.4 Example (`templates/sample-plugin-lua/plugin.lua`)
 

@@ -22,13 +22,13 @@ Backlot's Two-Bone IK solver, pelvis compensation, and bone masks reference thes
 * **Root & Spine:** `SKEL_ROOT` → `SKEL_Pelvis` → `SKEL_Spine0` → `SKEL_Spine1` → `SKEL_Spine2` → `SKEL_Spine3` → `SKEL_Neck_1` → `SKEL_Head`
 * **Left Arm:** `SKEL_L_Clavicle` → `SKEL_L_UpperArm` → `SKEL_L_Forearm` → `SKEL_L_Hand`
 * **Right Arm:** `SKEL_R_Clavicle` → `SKEL_R_UpperArm` → `SKEL_R_Forearm` → `SKEL_R_Hand`
-* **Left Leg:** `SKEL_L_Thigh` → `SKEL_L_Calf` → `SKEL_L_Foot` → `SKEL_L_Toe0`
-* **Right Leg:** `SKEL_R_Thigh` → `SKEL_R_Calf` → `SKEL_R_Foot` → `SKEL_R_Toe0`
+* **Left Leg:** `SKEL_L_Thigh` → `SKEL_L_Calf` → `SKEL_L_Foot` *(optional child: `SKEL_L_Toe0`)*
+* **Right Leg:** `SKEL_R_Thigh` → `SKEL_R_Calf` → `SKEL_R_Foot` *(optional child: `SKEL_R_Toe0`)*
 * **Cloth & Hair Preservation:** Secondary physics bones (`PH_*`, `MH_*`, cloth/hair chains) should remain unkeyed on standard animation layers; Backlot sets `preserve_cloth_hair = true` by default on bone masks so RAGE 9's live cloth/hair simulation stays active.
 
 ### Canonical `rage9_biped_v1` Bone IDs (`u16`)
 
-Binary `.bclip` tracks identify each bone by its canonical `u16` ID:
+Binary `.bclip` tracks identify each of the **22 canonical** `rage9_biped_v1` bones by its `u16` ID (`SKEL_L_Toe0`/`SKEL_R_Toe0` are optional Blender child bones not exported as `.bclip` tracks):
 
 | Bone Name | `u16` ID | Bone Name | `u16` ID |
 | :--- | :--- | :--- | :--- |

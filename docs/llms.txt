@@ -1,0 +1,83 @@
+# Backlot — AI Agent & Developer Index (`llms.txt`)
+
+> Open-source (`MIT OR Apache-2.0`), single-player living-world behavioral & animation framework for Grand Theft Auto VI (RAGE 9, Windows `x86_64`).
+> **Current Status:** `0.1.0-preview` · **C-ABI:** `v0.6` (`ABI_MAJOR=0`, `ABI_MINOR=6`) · **Manifest Schema:** `v1`
+
+---
+
+## 1. Canonical File Map
+
+- **Guides (Humans & Agents):**
+  - `docs/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
+  - `docs/animator-guide.md` — `manifest.toml` v1, scenes, IK pins, `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `EntityLeaseRegistry`, `ConsequenceRegistry`, lint codes `E0200`–`E0227`.
+  - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
+  - `docs/plugin-sdk-guide.md` — C-ABI `v0.6`, 15 `HookKind`s, 45 Lua `host.*` APIs, `plugin.toml`, `menu.toml`, `HotkeyRegistry`, C++17 / Rust / C# wrappers.
+  - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
+  - `docs/ROADMAP.md` — Stage tracker (Stages 1–10B-2B complete; Stage 11 awaiting GTA VI PC release).
+- **Machine-Readable Schemas:**
+  - `schemas/manifest.schema.json` (`manifest.toml`)
+  - `schemas/plugin.schema.json` (`plugin.toml`)
+  - `schemas/menu.schema.json` (`menu.toml`)
+- **Headers & Language Wrappers:**
+  - `include/plugin_sdk.h` (C-ABI `v0.6`)
+  - `include/backlot_sdk.hpp` (C++17 wrapper)
+  - `include/BacklotSdk.cs` (.NET 8 NativeAOT wrapper)
+  - `include/backlot_menu.h` (Standalone `BacklotMenu.asi` C-ABI `v0.1`)
+  - `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Safe Rust wrapper over `backlot-plugin-abi` `v0.6`)
+- **Starter Templates & Showcase:**
+  - `templates/sample-anim-pack/`, `templates/sample-override-pack/`, `templates/sample-plugin-lua/`, `templates/sample-plugin-cpp/`, `templates/sample-plugin-rust/`, `templates/sample-plugin-csharp/`, `templates/sample-menu-mod/`
+  - `showcase/living-world/` (Flagship Living-World pack + Lua plugin using public SDK only)
+
+---
+
+## 2. `backlot-cli` Subcommands (Always pass `--format json` for structured output)
+
+1. `lint <manifest.toml | pack_dir> [--format json]`
+2. `ik-probe --preset <6ft5-to-5ft0|5ft0-to-6ft5|avg-to-avg> [--svg <out.svg>] [--format json]`
+3. `sim [--pack <manifest.toml> | --packs-dir <dir>] [--ticks N] [--seed N] [--out-trace <file>] [--out-save <file>] [--format json]`
+4. `diff <trace_a.jsonl> <trace_b.jsonl> [--format json]`
+5. `inspect-save <slot.simstate> [--format json]`
+6. `inspect-clip <clip.bclip> [--time <sec>] [--format json]`
+7. `inject [--dry-run] <pid> <dll_path> [--format json]`
+8. `package [--out <dir>] [--format json]`
+9. `smoke-mock [--format json]`
+10. `abi-check <plugin_path> [--format json]`
+11. `conformance <plugin_path> [--format json]`
+12. `addresslib <file.bin|file.json> [--format json]`
+13. `profile [--port 7879] [--format json]`
+14. `studio [--port 7878]`
+
+---
+
+## 3. HookKind Callbacks (C-ABI v0.6 / Lua 5.4)
+
+`0` `OnSceneStart` (`on_scene_start`), `1` `OnSceneEnd` (`on_scene_end`), `2` `OnInputOverride` (`on_input_override`), `3` `OnTick1Hz` (`on_tick_1hz`), `4` `OnL2Prompt` (`on_l2_prompt`), `5` `OnPromptSelected` (`on_prompt_selected`), `6` `OnRadialSelected` (`on_radial_selected`), `7` `OnMenuAction` (`on_menu_action`), `8` `OnCustomEvent` (`on_custom_event`), `9` `OnWitnessAlert` (`on_witness_alert`), `10` `OnPreDeath` (`on_pre_death`), `11` `OnConsequenceResolve` (`on_consequence_resolve`), `12` `OnHandoff` (`on_handoff`), `13` `OnGameTimer` (`on_game_timer`), `14` `OnHotkey` (`on_hotkey`).
+
+`HookEventView` fields in Lua: `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` (`i64`). Return `"handled"` to stop propagation or `"pass_through"` (default) to continue.
+
+---
+
+## 4. Lua 5.4 `host.*` API Summary (45 Functions)
+
+- **Core / Config / Events / Cosave:** `intern`, `get_config`, `verify_view_epoch`, `import`, `get_save_data`, `set_save_data`, `emit_event`
+- **UI / Menu / Hotkeys:** `register_prompt`, `register_radial`, `set_hud_meter`, `register_menu_tab`, `register_menu_toggle`, `register_menu_slider`, `register_menu_action`, `register_hotkey`
+- **Scenes:** `queue_abort_scene`, `queue_trigger_scene`, `query_scenes`, `set_scene_intensity`, `submit_scene_input`, `jump_to_node`
+- **World / Actors / Vehicles / Meters:** `query_actor`, `get_custom_meter`, `set_custom_meter`, `get_player`, `get_lock_on_target`, `get_wanted_level`, `find_nearby_actors`, `get_vehicles`, `get_game_clock`
+- **Tags / Wearables / BOLO / Layer Trace:** `add_status_tag`, `remove_status_tag`, `get_entity_tags`, `has_entity_tag`, `get_wearables`, `set_wearable`, `get_police_bolo`, `trace_anim_layers`
+- **Living-World Guardrails:** `acquire_lease`, `release_leases`, `propose_consequence`, `set_lethal_interception`, `set_pacified`, `promote_actor_vip`, `set_game_timer`
+
+---
+
+## 5. C-ABI `v0.6` VTable (`HostApiVTable` / `GtaHostApiVTable`)
+
+- **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t)` and `plugin_init(const GtaHostApiVTable*)`; optional `plugin_shutdown(void)`. Never panic/unwind across `extern "C"`.
+- **vtable functions (18):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`.
+
+---
+
+## 6. Authoring Verification Checklist
+
+1. Validate `manifest.toml` with `cargo run -p backlot-cli -- lint <pack> --format json`.
+2. Simulate multi-pack behavior with `cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json`.
+3. Validate Lua/native plugins with `cargo run -p backlot-cli -- conformance <plugin> --format json`.
+4. Never use `io`, `os`, `package`, `debug`, `require`, `dofile`, `loadfile`, `pcall`, `__gc`, or `__close` in Lua plugins.

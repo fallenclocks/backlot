@@ -1,0 +1,14 @@
+# Backlot C / C++ / C# SDK Headers (`C-ABI v0.6`)
+
+| File | Language | Target |
+| :--- | :--- | :--- |
+| `plugin_sdk.h` | C / C++ | Canonical C-ABI `v0.6` (`GtaPluginInfo`, `GtaHostApiVTable`, 15 `GtaHookKind`s, `GtaHotkeyDesc`). |
+| `backlot_sdk.hpp` | C++17 | Header-only ergonomic wrapper (`backlot::HostApi`, `backlot::fnv1a_64`) over `plugin_sdk.h`. |
+| `BacklotSdk.cs` | C# (.NET 8 NativeAOT) | Unmanaged `GtaHostApiVTable` v0.6 bindings & `BacklotAbi.Fnv1a64`. |
+| `backlot_menu.h` | C / C++ | Standalone `BacklotMenu.asi` C-ABI `v0.1` (`backlot_menu_register_*`). |
+
+## ABI & Safety Rules
+
+- Always check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` in `plugin_init`.
+- Never unwind C++ exceptions or Rust panics across `extern "C"` boundaries.
+- Never dereference opaque `uint64_t` actor or scene handles as pointers.

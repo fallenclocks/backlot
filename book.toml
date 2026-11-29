@@ -1,0 +1,20 @@
+[book]
+title = "Backlot Documentation"
+authors = ["Backlot Contributors"]
+description = "Open-source living-world behavioral & animation framework for Grand Theft Auto VI (RAGE 9)."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+
+[output.html]
+default-theme = "coal"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/fallenclocks/backlot"
+edit-url-template = "https://github.com/fallenclocks/backlot/edit/main/{path}"
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30

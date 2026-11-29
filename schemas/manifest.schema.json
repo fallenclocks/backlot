@@ -8,7 +8,9 @@
   "required": ["schema_version", "pack"],
   "anyOf": [
     { "required": ["scenes"] },
-    { "required": ["overrides"] }
+    { "required": ["overrides"] },
+    { "required": ["distributions"] },
+    { "required": ["anim_layers"] }
   ],
   "properties": {
     "schema_version": {
@@ -164,12 +166,12 @@
     },
     "distributions": {
       "type": "array",
-      "items": { "type": "object" },
+      "items": { "$ref": "#/$defs/DistributionRuleSpec" },
       "default": []
     },
     "anim_layers": {
       "type": "array",
-      "items": { "type": "object" },
+      "items": { "$ref": "#/$defs/AnimLayerSpec" },
       "default": []
     }
   },
@@ -503,6 +505,122 @@
         },
         "facial_expression": { "type": "string", "minLength": 1 },
         "camera_hint": { "type": "string", "minLength": 1 }
+      }
+    },
+    "DistributionRuleSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "target_kind": {
+          "type": "string",
+          "enum": ["actor", "anchor", "region"],
+          "default": "actor"
+        },
+        "match_archetypes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "match_flags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "match_wearables": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "match_regions": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "chance": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 1.0
+        },
+        "add_tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        }
+      }
+    },
+    "LayerConditionNode": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "and",
+            "or",
+            "not",
+            "has_tag",
+            "wearable_present",
+            "flag_set",
+            "flag_clear",
+            "meter_gte",
+            "meter_lte",
+            "weather_in",
+            "wanted_gte",
+            "wanted_lte",
+            "bolo_match_gte",
+            "bolo_match_lte",
+            "time_range"
+          ]
+        },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/LayerConditionNode" }
+        },
+        "child": { "$ref": "#/$defs/LayerConditionNode" },
+        "tag": { "type": "string", "minLength": 1 },
+        "wearable": { "type": "string", "minLength": 1 },
+        "flag": { "type": "string", "minLength": 1 },
+        "meter": { "type": "string", "minLength": 1 },
+        "value": { "type": "number" },
+        "values": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "level": { "type": "integer", "minimum": 0 },
+        "start_sec": { "type": "number", "minimum": 0.0 },
+        "end_sec": { "type": "number", "minimum": 0.0 }
+      }
+    },
+    "AnimLayerSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "condition"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "slot": {
+          "type": "string",
+          "enum": [
+            "idle_full",
+            "idle_upper",
+            "locomotion",
+            "seated",
+            "vehicle_passenger",
+            "custom"
+          ],
+          "default": "idle_upper"
+        },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 255, "default": 50 },
+        "bone_mask": { "type": "string", "minLength": 1, "default": "upper" },
+        "bclip_path": { "type": "string", "minLength": 1 },
+        "anim_dict": { "type": "string", "minLength": 1 },
+        "anim_clip": { "type": "string", "minLength": 1 },
+        "blend_in_sec": { "type": "number", "minimum": 0.0, "default": 0.25 },
+        "blend_out_sec": { "type": "number", "minimum": 0.0, "default": 0.25 },
+        "rate": { "type": "number", "exclusiveMinimum": 0.0, "default": 1.0 },
+        "condition": { "$ref": "#/$defs/LayerConditionNode" }
       }
     }
   }

@@ -14,9 +14,10 @@ Backlot ships in two modular `.asi` configurations so you only install what you 
 | **`BacklotMenu.asi`** *(Standalone Menu)* | Lightweight Pause Menu / settings drawer, radial wheel, and interaction prompt host (`backlot-menu` only — zero simulation or Lua dependencies). | Players and modders who **only** want the Pause Menu / settings UI for menu-driven mods. |
 
 ### Installation Steps
-1. Place `Backlot.asi` (or `BacklotMenu.asi`) in your `<GTA6_ROOT>/` folder alongside a compatible ASI loader (or Backlot's proxy DLL loader).
+1. Place `Backlot.asi` (or `BacklotMenu.asi`) in your `<GTA6_ROOT>/` folder alongside a compatible ASI loader or Backlot's proxy loader (`backlot_loader.dll` renamed to `version.dll` or `dinput8.dll`, configured via optional `BacklotLoader.toml` with `enabled`, `asi_dirs` defaulting to `[".", "Backlot", "scripts"]`, `allow_list`, `deny_list`, `require_single_player_gate`, and `log_file`).
 2. Create (or extract mod archives into) `<GTA6_ROOT>/Backlot/packs/` and `<GTA6_ROOT>/Backlot/plugins/`.
-3. Launch **Single-Player Story Mode**.
+3. Or use `backlot-cli package` to generate turnkey modular bundles (`Backlot-AllInOne-FOMOD`, `Backlot-Core`, `BacklotMenu-Standalone`, `Backlot-LivingWorld-Showcase`, `Backlot-Creator-SDK`) for MO2/Vortex.
+4. Launch **Single-Player Story Mode**.
 
 > [!NOTE]
 > **Using Both Together:** If you already have `BacklotMenu.asi` installed and later add `Backlot.asi`, `Backlot.asi` automatically detects the already-loaded `BacklotMenu.asi` at runtime and attaches to it rather than spawning a duplicate menu host.
@@ -36,16 +37,23 @@ Backlot separates **portable mod files** (installed in your game directory) from
     │   │   └── manifest.toml
     │   └── acme.combat-overrides/
     │       └── manifest.toml
-    └── plugins/                       # Drop-in C-ABI (.dll) or Lua (.lua) plugins
-        └── acme.my-plugin/
-            └── plugin.lua
+    ├── plugins/                       # Drop-in C-ABI (.dll) or Lua (.lua) plugins
+    │   └── acme.my-plugin/
+    │       ├── plugin.toml
+    │       ├── menu.toml              # Optional declarative menu & hotkeys
+    │       └── plugin.lua
+    └── assets/                        # Optional shared pack assets
 
-%LOCALAPPDATA%\Backlot\
-├── user\                              # User overrides & IK alignment nudges
-│   └── overrides.toml
+%LOCALAPPDATA%\Backlot\                # (Linux/macOS fallback: $HOME/.local/share/Backlot)
+├── user\                              # User overrides, menu settings & IK alignment nudges
+│   ├── overrides.toml
+│   └── menu_settings.json
 ├── saves\                             # Checksummed GTASIM1 JSON sidecars (*.simstate)
-└── logs\                              # Crash ring buffer (crash-context.json) & runtime logs
+├── cache\                             # Cached PE offset tables & AddressLib data
+└── logs\                              # Rotating backlot.log, crash_<ts>.json & crash_<ts>.dmp
 ```
+
+> **Diagnostics & Profiling:** Fatal crashes produce `crash_<timestamp_unix_ms>.json` (with lock-free VEH breadcrumbs, stack frames, and `blamed_source`) plus `.dmp` minidumps. You can inspect live per-plugin hook latency anytime via `backlot-cli profile`.
 
 ### Why Split Storage?
 - **1-Click Mod Archive Drop-In:** Well-packaged mod `.zip` archives mirror `Backlot/packs/<pack-name>/` and `Backlot/plugins/<plugin-name>/`, so extracting directly into `<GTA6_ROOT>/` works out of the box with manual installs and mod managers.

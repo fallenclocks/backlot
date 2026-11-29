@@ -121,3 +121,20 @@ jobs:
         run: |
           python tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
           cargo run -p backlot-cli -- inspect-clip "${{ runner.temp }}/blender-demo-out/clips/pin_enter_initiator.bclip" --time 0.5 --format json
+
+      - name: Verify rustdoc, JSON schemas, and ABI version consistency (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+          python3 -c '
+          import json, glob, re
+          for p in sorted(glob.glob("schemas/*.schema.json")):
+              json.load(open(p, encoding="utf-8"))
+          hdr = open("include/plugin_sdk.h", encoding="utf-8").read()
+          minor = re.search(r"#define GTA_SCENE_ABI_MINOR (\d+)", hdr).group(1)
+          expected = f"v0.{minor}"
+          for doc in ["README.md", "docs/plugin-sdk-guide.md", "docs/llms.txt"]:
+              txt = open(doc, encoding="utf-8").read()
+              assert expected in txt, f"{doc} missing {expected}"
+          print(f"Docs & schemas verified at ABI {expected}")
+          '

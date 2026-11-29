@@ -1,0 +1,62 @@
+name: Deploy Docs (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "book.toml"
+      - "README.md"
+      - "docs/**"
+      - "schemas/**"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install mdBook
+        uses: peaceiris/actions-mdbook@v2
+        with:
+          mdbook-version: "0.4.44"
+
+      - name: Stage root README for mdBook summary
+        run: cp README.md docs/README.md
+
+      - name: Build mdBook site
+        run: mdbook build
+
+      - name: Copy AI index & JSON schemas into published book
+        run: |
+          cp docs/llms.txt target/book/llms.txt
+          mkdir -p target/book/schemas
+          cp schemas/*.schema.json target/book/schemas/
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/book
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

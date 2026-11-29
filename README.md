@@ -3,6 +3,8 @@
 [![CI](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml/badge.svg)](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 ![Target](https://img.shields.io/badge/target-GTA%20VI%20PC%20(RAGE%209)-orange)
+![ABI](https://img.shields.io/badge/C--ABI-v0.6-informational)
+![Stage](https://img.shields.io/badge/status-0.1.0--preview-yellow)
 ![Mode](https://img.shields.io/badge/mode-single--player%20only-green)
 
 **Backlot is a modding platform for Grand Theft Auto VI (single-player).** Build multi-character scenes in Blender, give NPCs memory and moods that persist across saves, and extend the game with plugins in C++, Rust, C#, or Lua. Drop packs and plugins into folders and they just work, without overwriting game files.
@@ -23,10 +25,11 @@
 
 | I am a... | Start here | You get |
 | :--- | :--- | :--- |
-| **Animator / pack maker** | [Animator & Pack Creator Guide](docs/animator-guide.md) | Blender exporter, `manifest.toml` scenes, conditional `[[overrides]]`, live preview in **Backlot Live Studio** |
-| **Plugin developer** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) | C-ABI SDK for C++17, Rust, and C# plus sandboxed Lua 5.4, priority hooks, declarative UI/HUD |
-| **Player / modpack curator** | [Player & Modpack Guide](docs/player-guide.md) | Drop-in `Backlot/packs` and `Backlot/plugins` folders, persistent `%LOCALAPPDATA%\Backlot` data, `user/overrides.toml`, quarantine |
-| **Contributor** | [Under the Hood](#under-the-hood) | Crate map, architecture spec, CI |
+| **Animator / pack maker** | [Animator & Pack Creator Guide](docs/animator-guide.md) | Blender exporter, `manifest.toml` scenes, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, live preview in **Backlot Live Studio** |
+| **Lua / framework modder** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) | Sandboxed Lua 5.4 (`45` `host.*` APIs, `15` hooks), `plugin.toml`, declarative `menu.toml`, scoped leases & consequences, `conformance` |
+| **Native C++ / Rust / C# dev** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Headers](include/README.md) | C-ABI `v0.6` (`plugin_sdk.h`, `backlot_sdk.hpp`, `BacklotSdk.cs`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
+| **Player / modpack curator** | [Player & Modpack Guide](docs/player-guide.md) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
+| **Core contributor / AI agent** | [Crate Map](crates/README.md) · [AI Index (`llms.txt`)](docs/llms.txt) | 12-crate acyclic DAG, `schemas/*.schema.json`, `ROADMAP.md`, `PUBLISHING.md`, CI |
 
 ---
 
@@ -111,13 +114,13 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 
 ## Documentation
 
-- [Roadmap & Stage Tracker](docs/ROADMAP.md): completed foundations, locked architectural decisions, and live checklists for Stages 6–9
-- [Player & Modpack Guide](docs/player-guide.md): split portable/persistent storage layout, `user/overrides.toml`, and pack quarantine
-- [Animator & Pack Creator Guide](docs/animator-guide.md): pack layout, dependencies and conflicts, Blender pipeline, conditional overrides, lint error reference
-- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.3, hooks, declarative UI/HUD & `backlot-menu`, Lua sandbox, `/plugins` auto-loading
-- [Blender Rig & Export Spec](docs/BLENDER_RIG_SPEC.md): `rage9_biped_v1` bones, coordinate contract, timeline markers, IK pin conventions
-- [Architecture Blueprint](docs/internal/ARCHITECTURE_HANDOFF.md): crate DAG, engine bridge, hot-reload, invariants
-- [Session Handoff Notes](docs/internal/ANTIGRAVITY_HANDOFF.md): current implementation state and launch-day targets
+- [Publishing & Release Plan](docs/PUBLISHING.md): Pre-Launch Creator Preview (`0.1.0-preview`) & GTA VI PC (`1.0.0`) rollout
+- [Roadmap & Stage Tracker](docs/ROADMAP.md): completed foundations (Stages 1–10B-2B) and Stage 11 launch targets
+- [Player & Modpack Guide](docs/player-guide.md): `backlot-loader`, split storage layout, `overrides.toml`, `menu_settings.json`, logs & crash reports
+- [Animator & Pack Creator Guide](docs/animator-guide.md): `manifest.toml`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, Blender pipeline, lint error reference
+- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.6, 15 hooks, 45 Lua `host.*` APIs, `menu.toml`, hotkeys, C++17/Rust/C# wrappers
+- [Blender Rig & Export Spec](docs/BLENDER_RIG_SPEC.md): `rage9_biped_v1` 22 canonical bones, coordinate contract, timeline markers, IK pin conventions
+- [AI Agent Index (`llms.txt`)](docs/llms.txt): compact machine-readable reference for coding agents (`schemas/*.schema.json`)
 
 ---
 
@@ -125,23 +128,23 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 
 | Crate / Path | Role |
 | :--- | :--- |
-| `crates/backlot-plugin-abi` | Zero-dependency pure `#[repr(C)]` C-ABI v0.3 contract for native Rust plugins |
-| `crates/backlot-menu` | Standalone `MenuHost` + `MenuFrontendBackend` (depends only on `serde`) |
+| `crates/backlot-plugin-abi` | Zero-dependency pure `#[repr(C)]` C-ABI v0.6 contract for native Rust plugins |
+| `crates/backlot-menu` | Standalone `MenuHost`, `HotkeyRegistry` & `MenuFrontendBackend` (depends only on `serde`) |
 | `crates/backlot-menu-asi` | Optional standalone `BacklotMenu.asi` exporting `include/backlot_menu.h` |
 | `crates/backlot-loader` | Standalone proxy DLL loader (`version.dll` / `dinput8.dll`) with fail-closed single-player gate |
-| `crates/backlot-stage` | Scene engine: `manifest.toml` parser and linter, `.bclip` keyframe evaluator, N-actor `SceneRunner`, Two-Bone IK (3D bone-space + sagittal fallback), conditional overrides, multi-pack loader and hot-reload watcher |
-| `crates/backlot-cast` | Off-thread 1Hz NPC simulation: personality, custom meters, status tags, relationship memory, checksummed save sidecars |
-| `crates/backlot-sdk` | Plugin platform: versioned C-ABI, hardened Lua 5.4 sandbox, priority hook chains, `/plugins` loader, declarative UI registry |
-| `crates/backlot-bridge` | Engine-agnostic contracts: handles, world snapshots, command queue, `GameBridge`, headless `MockBridge` |
-| `crates/backlot-native` | RAGE 9 bridge (`Rage9Bridge`) with script-fiber guard, x64 detours, `ScrNativeCallContext`, Day-1 runtime dumpers, and signature table |
-| `crates/backlot-scan` | PE32+ section/RTTI/vtable/xref analyzer, live memory dumper, and update-resilient AoB scanner |
-| `crates/backlot-asi` | Production `.asi` runtime host: hot-reload, save/load recovery, crash ring, VEH diagnostics, localhost Studio IPC, Windows `DllMain` |
-| `crates/backlot-cli` | `lint`, `sim`, `ik-probe`, `diff`, `inspect-save`, `inspect-clip`, `inject`, `package`, `abi-check`, `conformance`, `smoke-mock`, `studio` |
-| `showcase/living-world/` | Flagship Living-World demo pack & Lua plugin built purely on Backlot's public SDK v0.3 |
-| `tools/blender/backlot_export.py` | Blender 4.x / 5.x add-on and standalone exporter |
-| `include/plugin_sdk.h` | Official C/C++ plugin header |
-| `schemas/manifest.schema.json` | JSON Schema for `manifest.toml` |
-| `templates/` | Sample scene pack, sample override pack, and C++ / Rust / C# / Lua plugin starters |
+| `crates/backlot-stage` | Scene engine: `manifest.toml` parser/linter, `.bclip`, `SceneRunner`, Two-Bone IK, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `EntityLeaseRegistry`, `ConsequenceRegistry` |
+| `crates/backlot-cast` | Off-thread 1Hz NPC simulation: 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, custom meters, status tags, checksummed save sidecars |
+| `crates/backlot-sdk` | Plugin platform: C-ABI v0.6 loader, hardened Lua 5.4 sandbox, latency profiler, `menu.toml` loader, `/plugins` loader, `UiRegistry` |
+| `crates/backlot-bridge` | Engine-agnostic contracts: handles, `WorldSnapshot`, `VehicleSnapshot`, `WearableFlags`, `PoliceBoloSnapshot`, `GameBridge`, `MockBridge` |
+| `crates/backlot-native` | RAGE bridge (`Rage9Bridge`), `GameTargetProfile` (`gta6_default` + dev `rdr2_testbed`), x64 detours, `ScrNativeCallContext`, Day-1 dumpers |
+| `crates/backlot-scan` | PE32+ section/RTTI/vtable/xref analyzer, `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), and update-resilient AoB scanner |
+| `crates/backlot-asi` | Production `.asi` runtime host: hot-reload, save/load recovery, lock-free VEH diagnostics, localhost Studio IPC, Windows `DllMain` |
+| `crates/backlot-cli` | `lint`, `sim`, `ik-probe`, `diff`, `inspect-save`, `inspect-clip`, `inject`, `package`, `abi-check`, `conformance`, `smoke-mock`, `addresslib`, `profile`, `studio` |
+| `showcase/living-world/` | Flagship Living-World demo pack & Lua plugin ([README](showcase/living-world/README.md)) |
+| `tools/blender/` | Blender 4.x / 5.x `.bclip` & `manifest.toml` exporter ([README](tools/blender/README.md)) |
+| `include/` | `plugin_sdk.h` (C-ABI v0.6), `backlot_sdk.hpp` (C++17), `BacklotSdk.cs` (C#), `backlot_menu.h` ([README](include/README.md)) |
+| `schemas/` | JSON Schemas for `manifest.toml`, `plugin.toml`, and `menu.toml` |
+| `templates/` | 7 starter packs & plugins for animators, Lua, C++, Rust, C#, and menu mods ([README](templates/README.md)) |
 
 ---
 

@@ -1,0 +1,37 @@
+# Backlot Workspace Crates (Acyclic DAG)
+
+Backlot is organized as a 12-crate acyclic Rust workspace with `unsafe_code = "deny"` at the workspace root (`unsafe` is isolated strictly to FFI/Win32 boundaries) and `panic = "unwind"` for FFI panic containment.
+
+```mermaid
+flowchart TD
+    ABI[backlot-plugin-abi] --> SDK[backlot-sdk]
+    MENU[backlot-menu] --> SDK
+    MENU --> MENUASI[backlot-menu-asi]
+    MENU --> ASI[backlot-asi]
+    BRIDGE[backlot-bridge] --> STAGE[backlot-stage]
+    BRIDGE --> CAST[backlot-cast]
+    BRIDGE --> NATIVE[backlot-native]
+    BRIDGE --> SDK
+    SCAN[backlot-scan] --> NATIVE
+    STAGE --> CAST
+    STAGE --> ASI
+    CAST --> ASI
+    NATIVE --> ASI
+    SDK --> ASI
+    ASI --> CLI[backlot-cli]
+```
+
+| Crate | Role | Key Features / Notes |
+| :--- | :--- | :--- |
+| `backlot-plugin-abi` | Pure `#[repr(C)]` C-ABI `v0.6` contract | Zero external dependencies |
+| `backlot-menu` | `MenuHost`, `HotkeyRegistry`, `MenuFrontendBackend` | `serde`-only |
+| `backlot-menu-asi` | Standalone `BacklotMenu.asi` (`cdylib`) | Exports `include/backlot_menu.h` |
+| `backlot-loader` | Proxy DLL loader (`version.dll` / `dinput8.dll`) | Fail-closed single-player gate |
+| `backlot-bridge` | `WorldSnapshot`, `VehicleSnapshot`, `GameBridge`, IPC | `mock` feature for headless testing |
+| `backlot-scan` | PE32+/RTTI/AoB scanner, `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`) | Offline & live memory safe readers |
+| `backlot-native` | `Rage9Bridge`, `GameTargetProfile`, x64 detours, `ScrNativeCallContext`, dumpers | GTA VI (`rage9`) + dev `rdr2_testbed` |
+| `backlot-stage` | `manifest.toml`, `.bclip`, `SceneRunner`, Two-Bone IK, `[[distributions]]`, `[[anim_layers]]`, leases & consequences | Deterministic, zero-unsafe |
+| `backlot-cast` | 1Hz `ActorSim`, 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, `GTASIM1` sidecars | Off-thread simulation |
+| `backlot-sdk` | C-ABI `v0.6` loader, Lua 5.4 sandbox, latency profiler, `menu.toml`, `UiRegistry` | Circuit breaker & epoch guard |
+| `backlot-asi` | Production `.asi` `RuntimeHost`, lock-free VEH ring, Studio IPC (`:7879`), `DllMain` | `default = ["menu"]` |
+| `backlot-cli` | Developer & creator CLI (`14` subcommands + Live Studio `:7878`) | `--format json` on all commands |

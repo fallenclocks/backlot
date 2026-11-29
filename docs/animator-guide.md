@@ -96,7 +96,7 @@ preserve_cloth_hair = true
 
 ### `[[scenes]]`, `[scenes.approach]`, Roles, Nodes & Edges
 
-* **`[[scenes]]`**: Defines `id`, `display_name`, `entry_node`, `priority` (`0..=100`, default `50`), `visibility_tags`, `wanted_escalation` (`"none"` | `"native_witness"` | `"silent"`), `allowed_anchors` (default `["open_ground"]`), and optional `camera_hint`.
+* **`[[scenes]]`**: Defines `id`, `display_name`, `entry_node`, `priority` (`0..=100`, default `50`), `tags` (searchable via `ManifestSnapshot::query_scenes` / `host.query_scenes`), `visibility_tags`, `allow_combat_or_downed` (`false` by default; when `true`, only `DEAD` aborts the scene), `wanted_escalation` (`"none"` | `"native_witness"` | `"silent"`), `allowed_anchors` (default `["open_ground"]`), and optional `camera_hint`.
   * Built-in spring-arm camera presets (`resolve_camera_preset` in `crates/backlot-stage/src/runner.rs`): `"tight_shoulder_orbit"`, `"dynamic_combat_orbit"`, `"close_orbit_soft"`, and `"low_ground_orbit"` (any other string uses the default framing offset `[0.80, -2.00, 0.40]`, FOV `48.0°`, blend `0.35s`).
 * **`[scenes.trigger]`**: Optional declarative trigger metadata so scenes can be surfaced by Backlot's L2 focus prompt, radial wheel, or proximity detector without writing a custom plugin:
   * `mode`: `"manual"` | `"l2_prompt"` | `"radial"` | `"proximity"` (default `"manual"`).
@@ -262,7 +262,15 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 ### Per-Pack Quarantine vs. Strict `backlot-cli lint`
 
 * **In-Game Per-Pack Quarantine (`pack_loader`):** At runtime, Backlot isolates broken, malformed, or conflicting packs (and their dependents) instead of crashing healthy packs, logging diagnostics to `%LOCALAPPDATA%\Backlot\logs\`.
-* **Creator Gate (`backlot-cli lint`):** Before releasing a pack, always run `backlot-cli lint <pack-dir> --format json` (and `backlot-cli lint <packs-dir>`) to catch all `E0200`–`E0225` errors and resolve `W0201`–`W0206` warnings.
+* **Creator Gate (`backlot-cli lint`):** Before releasing a pack, always run `backlot-cli lint <pack-dir> --format json` (and `backlot-cli lint <packs-dir>`) to catch all `E0200`–`E0227` errors and resolve `W0201`–`W0206` warnings.
+
+---
+
+## 5B. Declarative Entity Tagging (`[[distributions]]`), Conditional Layers (`[[anim_layers]]`) & Living-World Coexistence
+
+* **`[[distributions]]` (SPID-Style Entity Tagging):** Assign runtime tags (`add_tags`) with provenance (`pack_id`, `rule_id`) to actors matching `match_archetypes`, `match_flags` (supports `!` negation), `match_wearables`, and `match_regions` with deterministic `chance` (`0.0..=1.0`). Backlot also emits built-in `rage9.native` tags for `wearable:*`, `bolo:recognized`, and `bolo:disguise_reduced`.
+* **`[[anim_layers]]` (OAR-Style Always-On Conditional Layers):** Layer `.bclip` or native clips onto slots (`idle_full`, `idle_upper`, `locomotion`, `seated`, `vehicle_passenger`, `custom`) using nested `and` / `or` / `not` boolean condition trees (`has_tag`, `wearable_present`, `flag_set`, `flag_clear`, `meter_gte`, `meter_lte`, `weather_in`, `wanted_gte`, `wanted_lte`, `bolo_match_gte`, `bolo_match_lte`, `time_range`). Conditional layers automatically yield when an actor enters an active `SceneRunner` scene, and `host.trace_anim_layers` exposes structured per-layer pass/fail traces.
+* **Coexistence (`EntityLeaseRegistry` & `ConsequenceRegistry`):** Plugins coordinate control over NPCs via scoped TTL leases (`observe_only`, `gaze_and_speech`, `upper_body_gesture`, `full_body_scene`, `vehicle_seat`) with `EmergencyReleaseMask` auto-release, and resolve defeat/outcome handoffs cleanly via prioritized/weighted `ConsequenceRegistry` bids.
 
 ### Packaging a Clean `.zip` for Distribution
 
@@ -281,7 +289,7 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 
 ---
 
-## 6. Lint & Pack-Loader Diagnostic Reference (`E0200`–`E0225`)
+## 6. Lint & Pack-Loader Diagnostic Reference (`E0200`–`E0227`)
 
 | Code | Severity | Meaning & Fix |
 | :--- | :--- | :--- |
@@ -300,14 +308,16 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 | `E0215` | Error | Duplicate `overrides[i].id` within the same pack. |
 | `E0216` | Error | Invalid `overrides[i].target_scene`; must use `<pack.id>:<scene_id>` format (e.g., `acme.grappling-core:cqc_wall_pin`). |
 | `E0217` | Error | Empty `overrides[i].target_node`. |
-| `E0218` | Error | Empty `anim_dict`, `anim_clip`, or `bone_mask` inside `overrides[i].clip_replacements`. |
-| `E0219` | Error | Invalid `bclip_path` (must be relative, non-empty, `.bclip` extension, no `..`) or `prop_attach` keyframe missing `prop` parameter. |
+| `E0218` | Error | Empty `bone_mask` inside `overrides[i].clip_replacements`. |
+| `E0219` | Error | Invalid `bclip_path` (must be relative, non-empty, `.bclip` extension, no `..`), missing clip source (`bclip_path` or `anim_dict`+`anim_clip`), or `prop_attach` keyframe missing `prop` parameter. |
 | `E0220` | Error | Multi-pack loader (`load_packs_from_dir`): a pack's `[dependencies]` entry is missing from the packs directory. |
 | `E0221` | Error | Multi-pack loader: invalid SemVer version/requirement or installed dependency version does not satisfy the SemVer range. |
 | `E0222` | Error | Multi-pack loader: two installed packs match a `[conflicts]` SemVer range. |
 | `E0223` | Error | Multi-pack loader: duplicate `pack.id` across multiple pack subdirectories. |
 | `E0224` | Error | Multi-pack loader: circular `[dependencies]` cycle among packs. |
 | `E0225` | Error | Multi-pack loader: no `manifest.toml` files found in directory, unreadable file, TOML parse error, or inner manifest lint error. |
+| `E0226` | Error | Invalid `[[distributions]]` rule (empty `id`, `chance` outside `[0.0, 1.0]`, invalid flag/wearable/archetype token, or empty `add_tags`). |
+| `E0227` | Error | Invalid `[[anim_layers]]` spec (empty `id`/clip/mask, non-positive `rate`, invalid condition operator/range, or nesting depth > 16). |
 | `W0201` | Warning | Orphaned graph node unreachable from `entry_node` via `[[scenes.edges]]`. |
 | `W0202` | Warning | Non-standard `[blender]` convention (recommended: `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`). |
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |

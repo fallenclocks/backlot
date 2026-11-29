@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gta-modding.local/schemas/plugin.schema.json",
+  "title": "Backlot Plugin Manifest",
+  "description": "Schema for Backlot plugin.toml manifests (Lua 5.4 and native C-ABI v0.6 plugins).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "entry"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Dot-namespaced plugin identifier (e.g., community.my-mod)."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "default": "0.1.0"
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative entrypoint path (.lua, .dll, .dylib, or .so) without parent traversal."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["lua", "lua54", "native", "cabi"]
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "dependencies": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "default": []
+    },
+    "default_config": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "default": {}
+    }
+  }
+}

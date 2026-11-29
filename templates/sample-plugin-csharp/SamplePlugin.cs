@@ -116,6 +116,18 @@ namespace Acme.SamplePlugin
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct GtaHotkeyDesc
+    {
+        public ulong ActionIdHash;
+        public uint DefaultVk;
+        public uint Modifiers;
+        public IntPtr LabelUtf8;
+        public nuint LabelLen;
+        public uint AllowConflict;
+        public uint Pad;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public unsafe struct GtaHostApiVTable
     {
         public ushort AbiMajor;
@@ -137,12 +149,15 @@ namespace Acme.SamplePlugin
         public delegate* unmanaged[Cdecl]<IntPtr, GtaMenuTabDesc*, uint> RegisterMenuTab;
         public delegate* unmanaged[Cdecl]<IntPtr, GtaMenuItemDesc*, uint> RegisterMenuItem;
         public delegate* unmanaged[Cdecl]<IntPtr, byte*, nuint, byte*, nuint, nuint*, uint> GetConfigStr;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong*, uint> ResolveAddressId;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong*, uint> ResolveNativeHash;
+        public delegate* unmanaged[Cdecl]<IntPtr, GtaHotkeyDesc*, uint> RegisterHotkey;
     }
 
     public static class EntryPoints
     {
         private const ushort AbiMajor = 0;
-        private const ushort AbiMinor = 3;
+        private const ushort AbiMinor = 6;
         private const uint HookOnPromptSelected = 5;
         private static readonly byte[] NameBytes = Encoding.UTF8.GetBytes("acme.sample-csharp-plugin");
         private static readonly GCHandle NamePin = GCHandle.Alloc(NameBytes, GCHandleType.Pinned);
