@@ -37,13 +37,15 @@ use backlot_cast::{
     ActorTier, CastReadView, CustomMeterState, PersistenceError, SidecarEnvelope, SimProposal,
 };
 use backlot_native::{AddressLib, GameTargetProfile, NativeCrossmap};
+#[cfg(feature = "menu")]
+use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
 use backlot_sdk::{
-    load_menu_settings, pack_opaque_handle, save_menu_settings_atomic, unpack_opaque_handle,
-    ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction,
-    EntityTagEntry, HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState,
-    HookResult, HotkeyRegistration, HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers,
-    LayerTraceSummary, LoadedPluginSet, PoliceBoloQuery, RadialMenuEntry, SceneCatalogItem,
-    SdkStatus, UiRegistry, VehicleQuerySnapshot,
+    pack_opaque_handle, unpack_opaque_handle, ActorQuerySnapshot, ActorWearableSnapshot,
+    AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookDispatchContext, HookDispatcher,
+    HookEvent, HookKind, HookQueryState, HookResult, HotkeyRegistration, HotkeyRegistry,
+    InteractionPrompt, KeyChord, KeyModifiers, LayerTraceSummary, LoadedPluginSet,
+    PoliceBoloQuery, RadialMenuEntry, SceneCatalogItem, SdkStatus, UiRegistry,
+    VehicleQuerySnapshot,
 };
 use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
@@ -4038,16 +4040,20 @@ end
         assert_eq!(host.address_table.resolve_native(0xAAAA_BBBB), Some(0xCCCC_DDDD));
 
         host.load_from_paths(&paths, 0).unwrap();
-        assert_eq!(host.menu_host.tab_count(), 1);
-        assert_eq!(host.menu_host.item_count(), 1);
 
-        // Save & reload menu settings roundtrip.
-        let toggle_id = hash_canonical_str("mod_a.enabled");
-        host.menu_host.set_toggle(toggle_id, false).unwrap();
-        let settings_path = paths.user_dir.join("menu_settings.json");
-        host.save_menu_settings(&settings_path).unwrap();
-        host.menu_host.set_toggle(toggle_id, true).unwrap();
-        assert_eq!(host.load_menu_settings(&settings_path).unwrap(), 1);
+        #[cfg(feature = "menu")]
+        {
+            assert_eq!(host.menu_host.tab_count(), 1);
+            assert_eq!(host.menu_host.item_count(), 1);
+
+            // Save & reload menu settings roundtrip.
+            let toggle_id = hash_canonical_str("mod_a.enabled");
+            host.menu_host.set_toggle(toggle_id, false).unwrap();
+            let settings_path = paths.user_dir.join("menu_settings.json");
+            host.save_menu_settings(&settings_path).unwrap();
+            host.menu_host.set_toggle(toggle_id, true).unwrap();
+            assert_eq!(host.load_menu_settings(&settings_path).unwrap(), 1);
+        }
 
         // Tick 1 runs on_tick_1hz -> mod_b attempts to register conflicting 0x74 hotkey.
         assert!(host.guarded_tick(1));
