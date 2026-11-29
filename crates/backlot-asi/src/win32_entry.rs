@@ -155,6 +155,7 @@ unsafe extern "system" fn backlot_bootstrap_thread(_param: *mut c_void) -> u32 {
             backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
             None,
         );
+        session.enable_overlay();
         while !controller.is_shutdown_requested() {
             session.step_once();
             std::thread::sleep(std::time::Duration::from_millis(50));

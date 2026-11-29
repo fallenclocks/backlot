@@ -16,6 +16,7 @@ use std::{
 
 pub mod diagnostics;
 pub mod ipc_server;
+pub mod overlay;
 #[cfg(target_os = "windows")]
 mod win32_entry;
 
@@ -3178,7 +3179,10 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     pub profile: GameTargetProfile,
     pub logger: Option<StructuredFileLogger>,
     pub ipc: Option<StudioIpcServer>,
+    pub overlay: Option<overlay::OverlayHost>,
     pub host: RuntimeHost<B>,
+    selftest_passed: bool,
+    selftest_checks: usize,
     requested_ipc_port: u16,
     ipc_state: Arc<Mutex<LiveIpcState>>,
     last_ipc_rebind_tick: TickId,
@@ -3355,12 +3359,18 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         };
 
+        let selftest_passed = boot_report.passed;
+        let selftest_checks = boot_report.checks.len();
+
         Self {
             paths,
             profile,
             logger,
             ipc,
+            overlay: None,
             host,
+            selftest_passed,
+            selftest_checks,
             requested_ipc_port: ipc_port,
             ipc_state,
             last_ipc_rebind_tick: 0,
@@ -3368,6 +3378,215 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             applied_nudges_count: 0,
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
+        }
+    }
+
+    /// Start the interactive in-game overlay host (universal Vulkan/DX12 layered window on Windows).
+    pub fn enable_overlay(&mut self) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let shared = Arc::new(Mutex::new(overlay::OverlaySharedState::default()));
+        {
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            guard.snapshot = self.build_overlay_snapshot();
+            guard.set_toast("Backlot ready — press F9 for Menu", self.tick);
+        }
+        self.overlay = Some(overlay::OverlayHost::start(shared));
+        if let Some(log) = &self.logger {
+            let _ = log.log(
+                "INFO",
+                "overlay",
+                "started Backlot in-game overlay (F9 menu, F10 HUD)",
+            );
+        }
+    }
+
+    fn build_overlay_snapshot(&self) -> overlay::OverlaySnapshot {
+        #[cfg(feature = "menu")]
+        let tabs: Vec<overlay::OverlayTabView> = self
+            .host
+            .menu_host
+            .tabs()
+            .iter()
+            .map(|t| {
+                let items = self
+                    .host
+                    .menu_host
+                    .items_for_tab(t.id_hash)
+                    .into_iter()
+                    .map(|item| {
+                        let kind = match &item.value {
+                            backlot_menu::MenuValue::Toggle(v) => overlay::OverlayItemKind::Toggle(*v),
+                            backlot_menu::MenuValue::Slider {
+                                value,
+                                min,
+                                max,
+                                step,
+                            } => overlay::OverlayItemKind::Slider {
+                                value: *value,
+                                min: *min,
+                                max: *max,
+                                step: *step,
+                            },
+                            backlot_menu::MenuValue::Choice { selected, options } => {
+                                overlay::OverlayItemKind::Choice {
+                                    selected: *selected,
+                                    options: options.clone(),
+                                }
+                            }
+                            backlot_menu::MenuValue::Action => overlay::OverlayItemKind::Action,
+                            backlot_menu::MenuValue::ReadOnly(s) => {
+                                overlay::OverlayItemKind::ReadOnly(s.clone())
+                            }
+                        };
+                        overlay::OverlayItemView {
+                            id_hash: item.id_hash,
+                            label: item.label.clone(),
+                            kind,
+                        }
+                    })
+                    .collect();
+                overlay::OverlayTabView {
+                    id_hash: t.id_hash,
+                    title: t.title.clone(),
+                    items,
+                }
+            })
+            .collect();
+        #[cfg(not(feature = "menu"))]
+        let tabs = Vec::new();
+
+        let hud_meters = self
+            .host
+            .ui_registry
+            .hud_meters()
+            .into_iter()
+            .filter(|m| m.visible)
+            .map(|m| overlay::OverlayHudMeterView {
+                label: m.label.clone(),
+                value_norm: m.value_norm,
+            })
+            .collect();
+
+        let prompts = self
+            .host
+            .ui_registry
+            .prompts()
+            .into_iter()
+            .map(|p| (p.input_hint.clone(), p.label.clone()))
+            .collect();
+
+        let profiler = self
+            .host
+            .hooks
+            .profiler_snapshot()
+            .into_iter()
+            .map(|p| overlay::OverlayProfilerView {
+                plugin_id: p.plugin_id.clone(),
+                call_count: p.call_count,
+                avg_us: p.avg_us(),
+                error_count: p.error_count,
+            })
+            .collect();
+
+        overlay::OverlaySnapshot {
+            game_build: format!("{}:{}", self.profile.game_id, self.profile.engine_gen),
+            tick: self.tick,
+            loaded_packs: self.host.loaded_pack_count(),
+            loaded_plugins: self.host.loaded_plugin_count(),
+            quarantined_packs: self.host.quarantined_packs.len(),
+            selftest_passed: self.selftest_passed,
+            selftest_checks: self.selftest_checks,
+            ipc_port: self.ipc_port(),
+            tabs,
+            hud_meters,
+            prompts,
+            profiler,
+        }
+    }
+
+    fn sync_overlay(&mut self) {
+        let Some(shared) = self.overlay.as_ref().map(|o| Arc::clone(o.shared())) else {
+            return;
+        };
+        let cmds: Vec<overlay::OverlayCommand> = {
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut guard.pending_commands)
+        };
+
+        let mut toast: Option<String> = None;
+        for cmd in cmds {
+            match cmd {
+                overlay::OverlayCommand::ActivateMenuItem {
+                    item_id_hash,
+                    label,
+                } => {
+                    #[cfg(feature = "menu")]
+                    if self.host.menu_host.activate_item(item_id_hash).is_ok() {
+                        toast = Some(format!("Updated: {label}"));
+                    }
+                    #[cfg(not(feature = "menu"))]
+                    {
+                        let _ = (item_id_hash, label);
+                    }
+                }
+                overlay::OverlayCommand::AdjustSlider {
+                    item_id_hash,
+                    label,
+                    new_value,
+                } => {
+                    #[cfg(feature = "menu")]
+                    if self.host.menu_host.set_slider(item_id_hash, new_value).is_ok() {
+                        toast = Some(format!("{label}: {new_value:.2}"));
+                    }
+                    #[cfg(not(feature = "menu"))]
+                    {
+                        let _ = (item_id_hash, label, new_value);
+                    }
+                }
+                overlay::OverlayCommand::SelectChoice {
+                    item_id_hash,
+                    label,
+                    selected,
+                } => {
+                    #[cfg(feature = "menu")]
+                    if self.host.menu_host.set_choice(item_id_hash, selected).is_ok() {
+                        toast = Some(format!("Updated: {label}"));
+                    }
+                    #[cfg(not(feature = "menu"))]
+                    {
+                        let _ = (item_id_hash, label, selected);
+                    }
+                }
+                overlay::OverlayCommand::HotReloadPacks => {
+                    match self.host.load_from_paths(&self.paths, self.tick) {
+                        Ok(()) => {
+                            toast = Some(format!(
+                                "Reloaded {} pack(s), {} plugin(s)",
+                                self.host.loaded_pack_count(),
+                                self.host.loaded_plugin_count()
+                            ));
+                        }
+                        Err(e) => {
+                            toast = Some(format!("Reload error: {e}"));
+                        }
+                    }
+                }
+                overlay::OverlayCommand::TriggerNativeDump => {
+                    if let Ok(mut g) = self.ipc_state.lock() {
+                        g.dump_requests.push(DumpKind::Natives);
+                    }
+                    toast = Some("Queued live native dump...".into());
+                }
+            }
+        }
+
+        let snap = self.build_overlay_snapshot();
+        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+        guard.snapshot = snap;
+        if let Some(msg) = toast {
+            guard.set_toast(msg, self.tick);
         }
     }
 
@@ -3541,11 +3760,16 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 }
             }
         }
+
+        self.sync_overlay();
     }
 
     pub fn shutdown(&mut self) {
         if let Some(log) = &self.logger {
             let _ = log.log("INFO", "bootstrap", "shutting down Backlot runtime");
+        }
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.stop();
         }
         self.host.flush_cast_worker();
         if let Some(mut server) = self.ipc.take() {
