@@ -166,6 +166,8 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
 
 // --- Lazy-forwarded System32\version.dll exports ---
 
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoSizeA` pointer and buffer contract.
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn GetFileVersionInfoSizeA(
@@ -180,6 +182,8 @@ pub unsafe extern "system" fn GetFileVersionInfoSizeA(
     f(lptstr_filename, lpdw_handle)
 }
 
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoSizeW` pointer and buffer contract.
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn GetFileVersionInfoSizeW(
@@ -194,6 +198,8 @@ pub unsafe extern "system" fn GetFileVersionInfoSizeW(
     f(lptstr_filename, lpdw_handle)
 }
 
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoA` pointer and buffer contract.
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn GetFileVersionInfoA(
@@ -211,6 +217,8 @@ pub unsafe extern "system" fn GetFileVersionInfoA(
     f(lptstr_filename, dw_handle, dw_len, lp_data)
 }
 
+/// # Safety
+/// Caller must uphold the Win32 `GetFileVersionInfoW` pointer and buffer contract.
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn GetFileVersionInfoW(
@@ -228,6 +236,8 @@ pub unsafe extern "system" fn GetFileVersionInfoW(
     f(lptstr_filename, dw_handle, dw_len, lp_data)
 }
 
+/// # Safety
+/// Caller must uphold the Win32 `VerQueryValueA` pointer and buffer contract.
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn VerQueryValueA(
@@ -245,6 +255,8 @@ pub unsafe extern "system" fn VerQueryValueA(
     f(p_block, lp_sub_block, lplp_buffer, pu_len)
 }
 
+/// # Safety
+/// Caller must uphold the Win32 `VerQueryValueW` pointer and buffer contract.
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn VerQueryValueW(
@@ -264,6 +276,8 @@ pub unsafe extern "system" fn VerQueryValueW(
 
 // --- Lazy-forwarded System32\dinput8.dll export ---
 
+/// # Safety
+/// Caller must uphold the Win32 `DirectInput8Create` COM pointer contract.
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn DirectInput8Create(
