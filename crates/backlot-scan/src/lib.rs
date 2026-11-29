@@ -21,7 +21,8 @@ pub use pe::{
     IMAGE_SCN_MEM_WRITE,
 };
 pub use probe::{
-    build_module_probe_report, probe_pe_header_only, ModuleProbeHeader, ModuleProbeReport,
+    build_anchor_dump, build_module_probe_report, probe_pe_header_only, synthesize_unique_aob,
+    AnchorDumpReport, AnchorQueryExport, AnchorXrefDetail, ModuleProbeHeader, ModuleProbeReport,
     ModuleSectionSummary, RttiProbeEntry, SignatureProbeEntry, StringAnchorEntry,
     DEFAULT_RAGE_RTTI_QUERIES, DEFAULT_RAGE_STRING_ANCHORS,
 };

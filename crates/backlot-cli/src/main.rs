@@ -1394,6 +1394,8 @@ fn main() -> ExitCode {
         Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
         Some("conformance") => conformance::cmd_conformance(&args[1..], format),
         Some("addresslib") => cmd_addresslib(&args[1..], format),
+        Some("auto-sig") => cmd_auto_sig(&args[1..], format),
+        Some("dump-anchors") => cmd_dump_anchors(&args[1..], format),
         Some("profile") => cmd_profile(&args[1..], format),
         Some("doctor") => cmd_doctor(&args[1..], format),
         Some("studio") => studio::cmd_studio(&args[1..]),
@@ -1404,13 +1406,349 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, profile".into(),
+                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, dump-anchors, profile".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::SUCCESS
         }
     }
+}
+
+fn parse_hex_or_dec_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+fn cmd_auto_sig(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("auto-sig");
+    let positional: Vec<&str> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| {
+            if a.starts_with("--") || a == "json" || a == "human" {
+                return None;
+            }
+            if idx > 0
+                && matches!(
+                    args[idx - 1].as_str(),
+                    "--symbol" | "--min-len" | "--max-len" | "--out-blal" | "--format"
+                )
+            {
+                return None;
+            }
+            Some(a.as_str())
+        })
+        .collect();
+
+    if positional.len() < 2 {
+        report.push(Diagnostic {
+            code: "E0960".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli auto-sig <pe_dump.bin> <rva_hex> [--symbol <name>] [--min-len 12] [--max-len 48] [--out-blal <path>] [--format human|json]".into(),
+            hint: Some("Dump a mapped PE via TriggerDump::PeImage (logs/pe_image.bin), then pass an RVA such as 0xe717f8.".into()),
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
+
+    let pe_path = PathBuf::from(positional[0]);
+    let Some(rva) = parse_hex_or_dec_u32(positional[1]) else {
+        report.push(Diagnostic {
+            code: "E0961".into(),
+            severity: Severity::Error,
+            path: Some(pe_path.display().to_string()),
+            field: Some("rva".into()),
+            message: format!("invalid RVA `{}` (expected hex like 0xe717f8 or decimal)", positional[1]),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+
+    let symbol = flag_value(args, "--symbol")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("sym_0x{rva:x}"));
+    let min_len: usize = flag_value(args, "--min-len")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12);
+    let max_len: usize = flag_value(args, "--max-len")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(48);
+    let out_blal = flag_value(args, "--out-blal").map(PathBuf::from);
+    let is_mapped = !args.iter().any(|a| a == "--disk");
+
+    let bytes = match fs::read(&pe_path) {
+        Ok(b) => b,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0962".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("failed to read PE image: {e}"),
+                hint: None,
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let pe = match backlot_scan::PeImageView::parse(&bytes, is_mapped) {
+        Ok(v) => v,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0963".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("failed to parse PE32+ image: {e}"),
+                hint: None,
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match backlot_scan::synthesize_unique_aob(&pe, rva, min_len, max_len) {
+        Ok(pattern) => {
+            let sym_id = backlot_bridge::joaat(&symbol) as u64;
+            report.push(Diagnostic {
+                code: "I0960".into(),
+                severity: Severity::Info,
+                path: Some(pe_path.display().to_string()),
+                field: Some(symbol.clone()),
+                message: format!(
+                    "symbol={symbol} id=0x{sym_id:x} rva=0x{rva:x} timestamp=0x{:x} pattern=\"{pattern}\"",
+                    pe.time_date_stamp
+                ),
+                hint: None,
+            });
+            if let Some(blal_path) = out_blal {
+                let default_header = || backlot_scan::AddressLibHeader {
+                    game_id: flag_value(args, "--game-id")
+                        .unwrap_or("rdr2_testbed")
+                        .to_string(),
+                    build_version: format!("0x{:x}", pe.time_date_stamp),
+                    pe_timestamp: pe.time_date_stamp,
+                    module_name: pe_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("RDR2.exe")
+                        .to_string(),
+                };
+                let mut lib = if blal_path.is_file() {
+                    fs::read(&blal_path)
+                        .ok()
+                        .and_then(|b| backlot_scan::AddressLib::from_bytes(&b).ok())
+                        .unwrap_or_else(|| backlot_scan::AddressLib::new(default_header()))
+                } else {
+                    backlot_scan::AddressLib::new(default_header())
+                };
+                lib.insert(sym_id, rva as u64, Some(symbol.clone()));
+                match backlot_bridge::write_file_atomic(&blal_path, &lib.to_bytes()) {
+                    Ok(()) => report.push(Diagnostic {
+                        code: "I0961".into(),
+                        severity: Severity::Info,
+                        path: Some(blal_path.display().to_string()),
+                        field: Some("addresslib".into()),
+                        message: format!(
+                            "wrote BLAL with {} entry(s) (timestamp=0x{:x})",
+                            lib.entries.len(),
+                            lib.header.pe_timestamp
+                        ),
+                        hint: None,
+                    }),
+                    Err(e) => {
+                        report.push(Diagnostic {
+                            code: "E0964".into(),
+                            severity: Severity::Error,
+                            path: Some(blal_path.display().to_string()),
+                            field: Some("addresslib".into()),
+                            message: format!("failed to write BLAL: {e}"),
+                            hint: None,
+                        });
+                        println!("{}", report.render(format));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            println!("{}", report.render(format));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0965".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: Some(symbol),
+                message: format!("failed to synthesize unique AoB at 0x{rva:x}: {e}"),
+                hint: Some("Try increasing --max-len (up to 96) or choosing a nearby instruction RVA.".into()),
+            });
+            println!("{}", report.render(format));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_dump_anchors(args: &[String], format: OutputFormat) -> ExitCode {
+    let mut report = DiagnosticReport::new("dump-anchors");
+    let target = args.iter().enumerate().find_map(|(idx, a)| {
+        if a.starts_with("--") || a == "json" || a == "human" {
+            return None;
+        }
+        if idx > 0
+            && matches!(
+                args[idx - 1].as_str(),
+                "--query" | "--out" | "--max-hits" | "--max-xrefs" | "--format"
+            )
+        {
+            return None;
+        }
+        Some(a.as_str())
+    });
+
+    let Some(target) = target else {
+        report.push(Diagnostic {
+            code: "E0970".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli dump-anchors <pe_dump.bin> [--query s1,s2,...] [--out anchors.json] [--format human|json]".into(),
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    };
+
+    let pe_path = PathBuf::from(target);
+    let is_mapped = !args.iter().any(|a| a == "--disk");
+    let max_hits: usize = flag_value(args, "--max-hits")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let max_xrefs: usize = flag_value(args, "--max-xrefs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let out_path = flag_value(args, "--out").map(PathBuf::from);
+    let custom_queries: Vec<String> = flag_value(args, "--query")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let bytes = match fs::read(&pe_path) {
+        Ok(b) => b,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0971".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("failed to read PE image: {e}"),
+                hint: None,
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+    let pe = match backlot_scan::PeImageView::parse(&bytes, is_mapped) {
+        Ok(v) => v,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0972".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("failed to parse PE32+ image: {e}"),
+                hint: None,
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let query_refs: Vec<&str> = if custom_queries.is_empty() {
+        backlot_scan::DEFAULT_RAGE_STRING_ANCHORS.to_vec()
+    } else {
+        custom_queries.iter().map(String::as_str).collect()
+    };
+    let mod_name = pe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pe_image.bin");
+    let anchor_dump =
+        backlot_scan::build_anchor_dump(&pe, mod_name, &query_refs, max_hits, max_xrefs);
+
+    if let Some(out) = &out_path {
+        let json = match serde_json::to_vec_pretty(&anchor_dump) {
+            Ok(j) => j,
+            Err(e) => {
+                report.push(Diagnostic {
+                    code: "E0973".into(),
+                    severity: Severity::Error,
+                    path: Some(out.display().to_string()),
+                    field: None,
+                    message: format!("failed to serialize anchor report: {e}"),
+                    hint: None,
+                });
+                println!("{}", report.render(format));
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = backlot_bridge::write_file_atomic(out, &json) {
+            report.push(Diagnostic {
+                code: "E0974".into(),
+                severity: Severity::Error,
+                path: Some(out.display().to_string()),
+                field: None,
+                message: format!("failed to write anchor report: {e}"),
+                hint: None,
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    }
+
+    for entry in &anchor_dump.anchors {
+        let xrefs_summary: Vec<String> = entry
+            .xrefs
+            .iter()
+            .map(|x| match x.prologue_hint_rva {
+                Some(p) => format!("0x{:x}(fn~0x{:x},calls={})", x.instr_rva, p, x.nearby_call_targets.len()),
+                None => format!("0x{:x}(calls={})", x.instr_rva, x.nearby_call_targets.len()),
+            })
+            .collect();
+        report.push(Diagnostic {
+            code: "I0970".into(),
+            severity: Severity::Info,
+            path: out_path.as_ref().map(|p| p.display().to_string()),
+            field: Some(entry.needle.clone()),
+            message: format!(
+                "hits={} string_rvas=[{}] xrefs=[{}]",
+                entry.hit_count,
+                entry
+                    .string_rvas
+                    .iter()
+                    .map(|r| format!("0x{r:x}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                xrefs_summary.join(", ")
+            ),
+            hint: None,
+        });
+    }
+
+    println!("{}", report.render(format));
+    ExitCode::SUCCESS
 }
 
 fn cmd_addresslib(args: &[String], format: OutputFormat) -> ExitCode {

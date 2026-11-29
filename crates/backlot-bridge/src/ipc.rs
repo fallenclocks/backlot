@@ -12,6 +12,7 @@ pub enum DumpKind {
     Skeleton,
     AnimDicts,
     ModuleProbe,
+    PeImage,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -500,6 +500,278 @@ fn scan_signatures_exec(
     out
 }
 
+/// Anchor entry exported by `backlot-cli dump-anchors` for offline RE / AI decompilation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorXrefDetail {
+    pub instr_rva: u32,
+    pub target_rva: u32,
+    pub nearby_call_targets: Vec<u32>,
+    pub prologue_hint_rva: Option<u32>,
+}
+
+/// Complete anchor-and-xref export for a single query string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorQueryExport {
+    pub needle: String,
+    pub hit_count: usize,
+    pub string_rvas: Vec<u32>,
+    pub xrefs: Vec<AnchorXrefDetail>,
+}
+
+/// Offline RE anchor report produced by `backlot-cli dump-anchors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorDumpReport {
+    pub module_name: String,
+    pub time_date_stamp: u32,
+    pub size_of_image: u32,
+    pub sections: Vec<ModuleSectionSummary>,
+    pub anchors: Vec<AnchorQueryExport>,
+}
+
+/// Synthesize a unique, update-resilient IDA-style AoB pattern starting at `target_rva`
+/// inside an executable section, wildcarding x86-64 `CALL`/`JMP` `rel32` and RIP-relative
+/// `disp32` operands while guaranteeing exact uniqueness across all executable sections.
+pub fn synthesize_unique_aob(
+    pe: &PeImageView<'_>,
+    target_rva: u32,
+    min_len: usize,
+    max_len: usize,
+) -> Result<String, ScanError> {
+    let min_len = min_len.max(6);
+    let max_len = max_len.max(min_len).min(96);
+
+    let exec_slices: Vec<(u32, &[u8])> = pe
+        .sections
+        .iter()
+        .filter(|s| s.is_executable())
+        .filter_map(|s| pe.section_slice(s))
+        .collect();
+
+    let (sec_base, sec_bytes) = exec_slices
+        .iter()
+        .copied()
+        .find(|&(base, slice)| {
+            target_rva >= base && ((target_rva - base) as usize) < slice.len()
+        })
+        .ok_or_else(|| ScanError::NotFound {
+            symbol: format!("rva_0x{target_rva:x}"),
+        })?;
+
+    let start = (target_rva - sec_base) as usize;
+    let avail = sec_bytes.len().saturating_sub(start);
+    if avail < min_len {
+        return Err(ScanError::Rel32OutOfBounds(start));
+    }
+    let cap = avail.min(max_len);
+    let window = &sec_bytes[start..start + cap];
+    let masked = mask_x64_rel32_operands(window);
+
+    let mut cur_len = min_len;
+    loop {
+        let len = cur_len.min(cap);
+        let pattern_str = format_masked_pattern(&masked[..len]);
+        if let Ok(pat) = AobPattern::parse(&pattern_str) {
+            let mut total_hits = 0usize;
+            for &(_, slice) in &exec_slices {
+                match scan_unique_fast(&pat, "auto_sig", slice) {
+                    Ok(_) => total_hits += 1,
+                    Err(ScanError::NotFound { .. }) => {}
+                    Err(ScanError::AmbiguousMatch { count, .. }) => {
+                        total_hits += count.max(2);
+                        break;
+                    }
+                    Err(_) => {
+                        total_hits = 2;
+                        break;
+                    }
+                }
+                if total_hits > 1 {
+                    break;
+                }
+            }
+            if total_hits == 1 {
+                return Ok(pattern_str);
+            }
+        }
+        if len >= cap {
+            return Err(ScanError::AmbiguousMatch {
+                symbol: format!("rva_0x{target_rva:x}"),
+                count: 2,
+            });
+        }
+        cur_len = (cur_len + 4).min(cap);
+    }
+}
+
+fn mask_x64_rel32_operands(bytes: &[u8]) -> Vec<Option<u8>> {
+    let mut out: Vec<Option<u8>> = bytes.iter().copied().map(Some).collect();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // E8 rel32 (CALL) / E9 rel32 (JMP)
+        if (bytes[i] == 0xE8 || bytes[i] == 0xE9) && i + 5 <= bytes.len() {
+            for slot in &mut out[i + 1..i + 5] {
+                *slot = None;
+            }
+            i += 5;
+            continue;
+        }
+        // 0F 80..8F rel32 (Jcc near)
+        if bytes[i] == 0x0F
+            && i + 6 <= bytes.len()
+            && (0x80..=0x8F).contains(&bytes[i + 1])
+        {
+            for slot in &mut out[i + 2..i + 6] {
+                *slot = None;
+            }
+            i += 6;
+            continue;
+        }
+        // REX (0x40..0x4F) + common RIP-relative opcodes (8D LEA, 8B/89 MOV, 3B/39 CMP, 85 TEST, FF CALL/JMP)
+        // with ModRM mod=00 rm=101 ((modrm & 0xC7) == 0x05) followed by disp32.
+        if (0x40..=0x4F).contains(&bytes[i])
+            && i + 7 <= bytes.len()
+            && matches!(bytes[i + 1], 0x8D | 0x8B | 0x89 | 0x3B | 0x39 | 0x85 | 0xFF)
+            && (bytes[i + 2] & 0xC7) == 0x05
+        {
+            for slot in &mut out[i + 3..i + 7] {
+                *slot = None;
+            }
+            i += 7;
+            continue;
+        }
+        // Non-REX RIP-relative (FF 15/25 call/jmp [rip+disp32], 8B/89/8D [rip+disp32])
+        if matches!(bytes[i], 0xFF | 0x8B | 0x89 | 0x8D)
+            && i + 6 <= bytes.len()
+            && (bytes[i + 1] & 0xC7) == 0x05
+        {
+            for slot in &mut out[i + 2..i + 6] {
+                *slot = None;
+            }
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn format_masked_pattern(masked: &[Option<u8>]) -> String {
+    masked
+        .iter()
+        .map(|b| match b {
+            Some(v) => format!("{v:02X}"),
+            None => "??".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Build an offline [`AnchorDumpReport`] locating matching strings, RIP-relative `.text` LEA
+/// xrefs, enclosing function prologue hints, and 1-hop `CALL` targets around each xref.
+pub fn build_anchor_dump(
+    pe: &PeImageView<'_>,
+    module_name: impl Into<String>,
+    queries: &[&str],
+    max_hits_per_query: usize,
+    max_xrefs_per_query: usize,
+) -> AnchorDumpReport {
+    let basic = scan_string_anchors_batch(pe, queries, max_hits_per_query, max_xrefs_per_query);
+    let mut anchors = Vec::with_capacity(basic.len());
+    for entry in basic {
+        let mut xrefs = Vec::with_capacity(entry.lea_xref_rvas.len());
+        for instr_rva in entry.lea_xref_rvas {
+            let target_rva = pe
+                .rva_to_offset(instr_rva)
+                .filter(|&off| off + 7 <= pe.bytes.len())
+                .map(|off| {
+                    let disp = i32::from_le_bytes([
+                        pe.bytes[off + 3],
+                        pe.bytes[off + 4],
+                        pe.bytes[off + 5],
+                        pe.bytes[off + 6],
+                    ]);
+                    instr_rva.wrapping_add(7).wrapping_add_signed(disp)
+                })
+                .unwrap_or(0);
+            let prologue_hint_rva = find_nearby_prologue_rva(pe, instr_rva, 0x200);
+            let nearby_call_targets = find_nearby_call_targets(pe, instr_rva, 0x80, 8);
+            xrefs.push(AnchorXrefDetail {
+                instr_rva,
+                target_rva,
+                nearby_call_targets,
+                prologue_hint_rva,
+            });
+        }
+        anchors.push(AnchorQueryExport {
+            needle: entry.needle,
+            hit_count: entry.hit_count,
+            string_rvas: entry.sample_rvas,
+            xrefs,
+        });
+    }
+
+    AnchorDumpReport {
+        module_name: module_name.into(),
+        time_date_stamp: pe.time_date_stamp,
+        size_of_image: pe.size_of_image,
+        sections: summarize_sections(pe),
+        anchors,
+    }
+}
+
+fn find_nearby_prologue_rva(pe: &PeImageView<'_>, rva: u32, max_back: u32) -> Option<u32> {
+    let min_rva = rva.saturating_sub(max_back);
+    let mut cur = rva;
+    while cur > min_rva {
+        cur -= 1;
+        let off = pe.rva_to_offset(cur)?;
+        if off >= 2 && pe.bytes[off - 1] == 0xCC && pe.bytes[off - 2] == 0xCC && pe.bytes[off] != 0xCC
+        {
+            return Some(cur);
+        }
+        if off + 4 <= pe.bytes.len()
+            && (pe.bytes[off..off + 4] == [0x48, 0x89, 0x5C, 0x24]
+                || pe.bytes[off..off + 4] == [0x40, 0x53, 0x48, 0x83]
+                || pe.bytes[off..off + 4] == [0x48, 0x83, 0xEC, 0x28])
+        {
+            return Some(cur);
+        }
+    }
+    None
+}
+
+fn find_nearby_call_targets(
+    pe: &PeImageView<'_>,
+    center_rva: u32,
+    radius: u32,
+    max_targets: usize,
+) -> Vec<u32> {
+    let start_rva = center_rva.saturating_sub(radius / 2);
+    let end_rva = center_rva.saturating_add(radius);
+    let mut targets = Vec::new();
+    let mut rva = start_rva;
+    while rva + 5 <= end_rva && targets.len() < max_targets {
+        if let Some(off) = pe.rva_to_offset(rva) {
+            if off + 5 <= pe.bytes.len() && pe.bytes[off] == 0xE8 {
+                let disp = i32::from_le_bytes([
+                    pe.bytes[off + 1],
+                    pe.bytes[off + 2],
+                    pe.bytes[off + 3],
+                    pe.bytes[off + 4],
+                ]);
+                let target = rva.wrapping_add(5).wrapping_add_signed(disp);
+                if is_rva_executable(pe, target) && !targets.contains(&target) {
+                    targets.push(target);
+                }
+                rva += 5;
+                continue;
+            }
+        }
+        rva += 1;
+    }
+    targets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +895,23 @@ mod tests {
         assert_eq!(report.signatures[0].status, "resolved");
         assert_eq!(report.signatures[0].rva, Some(0x1020));
         assert_eq!(report.signatures[1].status, "empty");
+
+        // Verify auto-sig masks the RIP-relative LEA displacement at 0x1040 and resolves uniquely.
+        let auto_sig = synthesize_unique_aob(&pe, 0x1040, 8, 16).unwrap();
+        assert!(
+            auto_sig.starts_with("48 8D 05 ?? ?? ?? ??"),
+            "expected masked LEA disp32, got `{auto_sig}`"
+        );
+        let pat = AobPattern::parse(&auto_sig).unwrap();
+        let (_, text) = pe.section_slice(&pe.sections[0]).unwrap();
+        assert_eq!(scan_unique_fast(&pat, "auto_sig", text).unwrap(), 0x40);
+
+        // Verify anchor dump captures xref and nearby prologue hint.
+        let anchor_dump = build_anchor_dump(&pe, "RDR2.exe", &["crSkeletonData"], 4, 4);
+        assert_eq!(anchor_dump.anchors.len(), 1);
+        assert_eq!(anchor_dump.anchors[0].xrefs.len(), 1);
+        assert_eq!(anchor_dump.anchors[0].xrefs[0].instr_rva, 0x1040);
+        assert_eq!(anchor_dump.anchors[0].xrefs[0].target_rva, 0x2200);
+        assert_eq!(anchor_dump.anchors[0].xrefs[0].prologue_hint_rva, Some(0x1020));
     }
 }

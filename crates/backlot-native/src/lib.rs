@@ -22,8 +22,9 @@ pub use dumpers::{
     NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
 };
 pub use native_invoker::{
-    NativeHandlerTable, SafeNativeHandler, ScrNativeCallContext, MAX_NATIVE_ARGS,
-    MAX_NATIVE_RESULTS,
+    walk_rage_native_registration_table, NativeHandlerTable, NativeNodeEncoding, SafeNativeHandler,
+    ScrNativeCallContext, MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT,
+    RAGE_NATIVE_NODE_CAPACITY,
 };
 
 use std::{

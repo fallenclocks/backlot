@@ -1361,6 +1361,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         Err(e) => Err(std::io::Error::other(e)),
                     }
                 }
+                DumpKind::PeImage => self.write_live_pe_image_dump(&out_path),
             };
             if res.is_ok() {
                 self.crash_ring
@@ -1369,6 +1370,22 @@ impl<B: GameBridge> RuntimeHost<B> {
             results.push((kind, res.map(|()| out_path)));
         }
         results
+    }
+
+    fn write_live_pe_image_dump(&self, out_path: &Path) -> std::io::Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(base) = backlot_scan::memory::win32::current_exe_image_base() {
+                let reader = backlot_scan::memory::win32::Win32ProcessMemoryReader;
+                let bytes = backlot_scan::dump_pe_module(&reader, base)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                return std::fs::write(out_path, &bytes);
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "live PE image dump is only supported on Windows",
+        ))
     }
 
     fn build_module_probe_report(&self) -> backlot_scan::ModuleProbeReport {
