@@ -54,6 +54,7 @@
 ---@field in_scene boolean `true` if participating in an active Backlot scene.
 ---@field flags integer Bitmask of `ActorStateFlags` (`1=IS_PLAYER, 2=IN_COMBAT, 4=RAGDOLL, 8=IN_VEHICLE, 16=DEAD, 32=DOWNED, 64=MASKED, 128=LETHAL_PENDING`).
 ---@field region_hash InternedHash Canonical district/venue hash.
+---@field model_hash integer Engine archetype / ped model hash (e.g. RAGE JOAAT hash, `0` if unavailable).
 ---@field pos Vec3Table World position in meters (`z_up_rh`).
 
 ---@class NearbyActorResult
@@ -63,6 +64,7 @@
 ---@field stamina_norm number Normalized stamina in `0.0..=1.0`.
 ---@field in_scene boolean
 ---@field flags integer Bitmask of `ActorStateFlags`.
+---@field model_hash integer Engine archetype / ped model hash (`0` if unavailable).
 ---@field pos Vec3Table
 
 ---@class SceneQueryFilter
@@ -380,6 +382,65 @@ function host.get_game_clock() end
 --- Returns the current tick's elapsed simulation delta in seconds (framerate-independent timing helper).
 ---@return number
 function host.get_delta_sec() end
+
+--- Returns the current in-game time of day (`0..=86399` seconds plus `hour`, `minute`, `second`).
+---@return { time_of_day_sec: integer, hour: integer, minute: integer, second: integer }
+function host.get_time_of_day() end
+
+--- Returns the player's current cash balance in minor currency units (cents).
+---@return integer
+function host.get_player_cash() end
+
+--- Stages adjusting the player's cash balance by `delta_cents` (positive adds, negative subtracts).
+---@param delta_cents integer
+---@return boolean
+function host.adjust_player_cash(delta_cents) end
+
+--- Returns the player's current game-native world reputation / honor stat value.
+---@return integer
+function host.get_world_reputation() end
+
+--- Stages adjusting the player's game-native world reputation / honor stat by `delta`.
+---@param delta integer
+---@return boolean
+function host.adjust_world_reputation(delta) end
+
+--- Displays a native in-game subtitle / objective toast for `duration_ms` milliseconds (default `4000`).
+---@param text string
+---@param duration_ms? integer
+---@return boolean
+function host.show_subtitle(text, duration_ms) end
+
+--- Tasks `actor_handle` to follow `target_handle` at `speed` (default `1.0`) stopping within `stop_dist_m` meters (default `2.0`).
+---@param actor_handle EntityHandle
+---@param target_handle EntityHandle
+---@param speed? number
+---@param stop_dist_m? number
+---@return boolean
+function host.set_actor_follow(actor_handle, target_handle, speed, stop_dist_m) end
+
+--- Tasks `actor_handle` to walk/navigate to world coordinates `(x, y, z)` at `speed` (default `1.0`).
+---@param actor_handle EntityHandle
+---@param x number
+---@param y number
+---@param z number
+---@param speed? number
+---@return boolean
+function host.task_go_to_coord(actor_handle, x, y, z, speed) end
+
+--- Clears active movement/animation tasks on `actor_handle`.
+---@param actor_handle EntityHandle
+---@return boolean
+function host.clear_actor_tasks(actor_handle) end
+
+--- Requests `anim_dict` and plays `anim_clip` on `actor_handle` (`duration_ms = -1` for clip length, `flags = 1` default).
+---@param actor_handle EntityHandle
+---@param anim_dict string
+---@param anim_clip string
+---@param duration_ms? integer
+---@param flags? integer
+---@return boolean
+function host.play_anim(actor_handle, anim_dict, anim_clip, duration_ms, flags) end
 
 -- ============================================================================
 -- Status Tags, Entity Distributions, Wearables, Police BOLO & Layer Traces

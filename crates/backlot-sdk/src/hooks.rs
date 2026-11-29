@@ -138,6 +138,39 @@ pub enum DeferredPluginAction {
         modifiers: u32,
         allow_conflict: bool,
     },
+    ShowSubtitle {
+        text: String,
+        duration_ms: u32,
+    },
+    AdjustPlayerCash {
+        delta_cents: i32,
+    },
+    AdjustWorldReputation {
+        delta: i32,
+    },
+    SetActorFollow {
+        actor_handle: u64,
+        target_handle: u64,
+        speed: f32,
+        stop_dist_m: f32,
+    },
+    TaskGoToCoord {
+        actor_handle: u64,
+        x: f32,
+        y: f32,
+        z: f32,
+        speed: f32,
+    },
+    ClearActorTasks {
+        actor_handle: u64,
+    },
+    PlayNamedAnim {
+        actor_handle: u64,
+        anim_dict: String,
+        anim_clip: String,
+        duration_ms: i32,
+        flags: i32,
+    },
 }
 
 /// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
@@ -303,12 +336,16 @@ pub struct CorridorTelemetrySnapshot {
 pub struct HookQueryState {
     pub world_tick: u64,
     pub game_clock_sec: f64,
+    pub time_of_day_sec: u32,
+    pub player_cash_cents: i64,
+    pub world_reputation: i32,
     pub delta_sec: f32,
     pub player_handle: u64,
     pub lock_on_target: u64,
     pub wanted_level: u8,
     pub police_bolo: PoliceBoloQuery,
     pub actors: BTreeMap<u64, ActorQuerySnapshot>,
+    pub actor_models: BTreeMap<u64, u64>,
     pub vehicles: Vec<VehicleQuerySnapshot>,
     pub actor_wearables: BTreeMap<u64, ActorWearableSnapshot>,
     pub entity_tags: BTreeMap<u64, Vec<EntityTagEntry>>,
@@ -583,6 +620,69 @@ impl HookDispatchContext {
                 ..
             } => {
                 if *action_id_hash == 0 || label.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ShowSubtitle { text, .. } => {
+                if text.is_empty() || text.len() > 512 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AdjustPlayerCash { delta_cents } => {
+                if *delta_cents == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AdjustWorldReputation { delta } => {
+                if *delta == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetActorFollow {
+                actor_handle,
+                target_handle,
+                speed,
+                stop_dist_m,
+            } => {
+                if *actor_handle == 0
+                    || *target_handle == 0
+                    || !speed.is_finite()
+                    || *speed <= 0.0
+                    || !stop_dist_m.is_finite()
+                    || *stop_dist_m < 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::TaskGoToCoord {
+                actor_handle,
+                x,
+                y,
+                z,
+                speed,
+            } => {
+                if *actor_handle == 0
+                    || !x.is_finite()
+                    || !y.is_finite()
+                    || !z.is_finite()
+                    || !speed.is_finite()
+                    || *speed <= 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ClearActorTasks { actor_handle } => {
+                if *actor_handle == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::PlayNamedAnim {
+                actor_handle,
+                anim_dict,
+                anim_clip,
+                ..
+            } => {
+                if *actor_handle == 0 || anim_dict.is_empty() || anim_clip.is_empty() {
                     return SdkStatus::InvalidHandle;
                 }
             }

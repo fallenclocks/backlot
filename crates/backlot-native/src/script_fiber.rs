@@ -22,12 +22,51 @@ pub struct NativePromptSpec {
     pub priority: i32,
 }
 
+/// Game-agnostic command executed strictly on the host RAGE script fiber.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NativeFiberCommand {
+    ShowSubtitle {
+        text: String,
+        duration_ms: u32,
+    },
+    AdjustPlayerCash {
+        delta_cents: i32,
+    },
+    AdjustWorldReputation {
+        delta: i32,
+    },
+    SetActorFollow {
+        actor: u32,
+        target: u32,
+        speed: f32,
+        stop_dist_m: f32,
+    },
+    TaskGoToCoord {
+        actor: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+        speed: f32,
+    },
+    ClearActorTasks {
+        actor: u32,
+    },
+    PlayNamedAnim {
+        actor: u32,
+        anim_dict: String,
+        anim_clip: String,
+        duration_ms: i32,
+        flags: i32,
+    },
+}
+
 /// Shared lock-light state between `LiveBootstrapSession` (20 Hz background thread) and the
 /// hooked host RAGE script fiber (once per game frame, non-blocking `try_lock`).
 #[derive(Debug, Default)]
 pub struct NativePromptBridgeState {
     pub desired_prompts: Vec<NativePromptSpec>,
     pub prompts_revision: u64,
+    pub pending_commands: Vec<NativeFiberCommand>,
     pub pending_triggered: Vec<(u64, u32)>,
     pub probe: LiveWorldProbeSnapshot,
     pub fiber_active_logged: bool,
@@ -54,7 +93,30 @@ pub mod rdr2_hashes {
     pub const GET_PLAYER_TARGET_ENTITY: u64 = 0xA681_7C11_0B83_0EAD;
     pub const GET_FRAME_COUNT: u64 = 0x77DF_A958_FCF1_00C1;
     pub const IS_ENTITY_A_PED: u64 = 0xCF81_7691_2DDA_4EA5;
+    pub const GET_ENTITY_COORDS: u64 = 0xA86D_5F06_9399_F44D;
+    pub const GET_ENTITY_MODEL: u64 = 0xDA76_A9F3_9210_D365;
+    pub const GET_ENTITY_HEALTH: u64 = 0x8236_8787_EA73_C0F7;
+    pub const GET_CLOCK_HOURS: u64 = 0xC82C_F208_C2B1_9199;
+    pub const GET_CLOCK_MINUTES: u64 = 0x4E16_2231_B823_DBBF;
+    pub const GET_CLOCK_SECONDS: u64 = 0xB610_1ABE_62B5_F080;
+    pub const MONEY_GET_CASH_BALANCE: u64 = 0x0C02_DABF_A3B9_8176;
+    pub const MONEY_INCREMENT_CASH_BALANCE: u64 = 0xBC34_22DC_9166_7621;
+    pub const MONEY_DECREMENT_CASH_BALANCE: u64 = 0x466B_C876_9CF2_6A7A;
+    pub const STAT_ID_GET_INT: u64 = 0x767F_BC2A_C802_EF3E;
+    pub const STAT_ID_SET_INT: u64 = 0xA4DD_F5DF_95E6_5EEE;
+    pub const UI_FEED_POST_OBJECTIVE: u64 = 0xCEDB_F17E_FCC0_E4A4;
+    pub const TASK_FOLLOW_TO_OFFSET_OF_ENTITY: u64 = 0x304A_E42E_357B_8C7E;
+    pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x5BC4_48CB_78FA_3E88;
+    pub const CLEAR_PED_TASKS: u64 = 0xE1EF_3C12_16AF_F2CD;
+    pub const REQUEST_ANIM_DICT: u64 = 0xA862_A2AD_321F_94B4;
+    pub const HAS_ANIM_DICT_LOADED: u64 = 0x27FF_6FE8_009B_40CA;
+    pub const TASK_PLAY_ANIM: u64 = 0xEA47_FE37_1916_5B94;
     pub const VAR_STRING: u64 = 0xFA92_5AC0_0EB8_30B9;
+
+    /// JOAAT("ADD_REASON_DEFAULT") used by `_MONEY_INCREMENT_CASH_BALANCE`.
+    pub const ADD_REASON_DEFAULT: u32 = backlot_bridge::joaat("ADD_REASON_DEFAULT");
+    /// JOAAT("honor_current") Story Mode Honor stat base hash.
+    pub const STAT_HONOR_CURRENT: u32 = backlot_bridge::joaat("honor_current");
 
     pub const UI_PROMPT_REGISTER_BEGIN: u64 = 0x04F9_7DE4_5A51_9419;
     pub const UI_PROMPT_REGISTER_END: u64 = 0xF7AA_2696_A22A_D8B9;
@@ -105,8 +167,18 @@ struct ActiveNativePrompt {
     _label_cstr: Vec<u8>,
 }
 
-/// Isolated `rdr2_testbed` native bottom-right NPC focus-prompt adapter running strictly on the
-/// RDR2 script fiber.
+#[derive(Debug)]
+struct PendingAnimRequest {
+    actor: u32,
+    dict_cstr: Vec<u8>,
+    clip_cstr: Vec<u8>,
+    duration_ms: i32,
+    flags: i32,
+    frames_remaining: u32,
+}
+
+/// Isolated `rdr2_testbed` native bottom-right NPC focus-prompt & world-bridge adapter running
+/// strictly on the RDR2 script fiber.
 #[derive(Debug, Default)]
 pub struct Rdr2NativePromptAdapter {
     last_frame: i32,
@@ -114,7 +186,14 @@ pub struct Rdr2NativePromptAdapter {
     active_group_id: i32,
     applied_revision: u64,
     trigger_cooldown_frames: u32,
+    slow_poll_counter: u32,
+    cached_time_of_day_sec: u32,
+    cached_cash_cents: i64,
+    cached_reputation: i32,
     active_prompts: Vec<ActiveNativePrompt>,
+    pending_anims: Vec<PendingAnimRequest>,
+    /// Keep the most recent subtitle C-string alive until replaced.
+    last_subtitle_cstr: Vec<u8>,
 }
 
 const LITERAL_STRING_CSTR: &[u8] = b"LITERAL_STRING\0";
@@ -174,13 +253,54 @@ impl Rdr2NativePromptAdapter {
 
         let target_entity = self.query_focused_ped(invoker, player_id, player_ped_handle as i32);
 
+        // Query live player & focused-NPC coords, model hash, and health.
+        let (player_coords, player_model, player_health) =
+            self.query_entity_basics(invoker, player_ped_handle as i32);
+        let (focused_coords, focused_model, focused_health) = if target_entity > 0 {
+            self.query_entity_basics(invoker, target_entity)
+        } else {
+            ([0.0; 3], 0, 1.0)
+        };
+
+        // Advance any queued anim-dict streaming requests waiting for HAS_ANIM_DICT_LOADED.
+        self.step_pending_anims(invoker);
+
         // Non-blocking try_lock: never stall RDR2's script fiber.
         let Ok(mut state) = shared.try_lock() else {
             return;
         };
 
+        // Drain & execute queued native commands (subtitles, cash, Honor, follow, anims).
+        let pending_cmds = std::mem::take(&mut state.pending_commands);
+        let mut refresh_stats_now = self.slow_poll_counter == 0;
+        for cmd in pending_cmds {
+            if matches!(
+                cmd,
+                NativeFiberCommand::AdjustPlayerCash { .. }
+                    | NativeFiberCommand::AdjustWorldReputation { .. }
+            ) {
+                refresh_stats_now = true;
+            }
+            self.execute_command_on_fiber(invoker, cmd);
+        }
+
+        // Poll time-of-day, cash balance, and Story Honor at ~4 Hz (or immediately after mutations).
+        if refresh_stats_now {
+            self.refresh_slow_world_stats(invoker);
+        }
+        self.slow_poll_counter = (self.slow_poll_counter + 1) % 15;
+
         state.probe.player_ped_handle = player_ped_handle;
+        state.probe.player_model_hash = player_model;
+        state.probe.player_health_norm = player_health;
+        state.probe.player_coords = player_coords;
         state.probe.focused_entity_handle = target_entity.max(0) as u32;
+        state.probe.focused_model_hash = focused_model;
+        state.probe.focused_health_norm = focused_health;
+        state.probe.focused_coords = focused_coords;
+        state.probe.time_of_day_sec = self.cached_time_of_day_sec;
+        state.probe.player_cash_cents = self.cached_cash_cents;
+        state.probe.world_reputation = self.cached_reputation;
         state.probe.invoked_ticks = state.probe.invoked_ticks.saturating_add(1);
 
         if target_entity <= 0 {
@@ -374,6 +494,257 @@ impl Rdr2NativePromptAdapter {
             native_handle: handle,
             _label_cstr: label_cstr,
         })
+    }
+
+    fn query_entity_basics(&self, invoker: &mut LiveNativeInvoker, ent: i32) -> ([f32; 3], u32, f32) {
+        if ent <= 0 {
+            return ([0.0; 3], 0, 1.0);
+        }
+        let mut coords_ctx = ScrNativeCallContext::new();
+        coords_ctx.push_i32(ent);
+        coords_ctx.push_bool(true);
+        coords_ctx.push_bool(false);
+        let coords = if invoker.invoke_on_fiber(rdr2_hashes::GET_ENTITY_COORDS, &mut coords_ctx) {
+            coords_ctx.result_vec3()
+        } else {
+            [0.0; 3]
+        };
+
+        let mut model_ctx = ScrNativeCallContext::new();
+        model_ctx.push_i32(ent);
+        let model = if invoker.invoke_on_fiber(rdr2_hashes::GET_ENTITY_MODEL, &mut model_ctx) {
+            model_ctx.result_u64() as u32
+        } else {
+            0
+        };
+
+        let mut hp_ctx = ScrNativeCallContext::new();
+        hp_ctx.push_i32(ent);
+        let hp_norm = if invoker.invoke_on_fiber(rdr2_hashes::GET_ENTITY_HEALTH, &mut hp_ctx) {
+            let hp = hp_ctx.result_i32().max(0) as f32;
+            (hp / 200.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        (coords, model, hp_norm)
+    }
+
+    fn refresh_slow_world_stats(&mut self, invoker: &mut LiveNativeInvoker) {
+        let mut h_ctx = ScrNativeCallContext::new();
+        let mut m_ctx = ScrNativeCallContext::new();
+        let mut s_ctx = ScrNativeCallContext::new();
+        if invoker.invoke_on_fiber(rdr2_hashes::GET_CLOCK_HOURS, &mut h_ctx)
+            && invoker.invoke_on_fiber(rdr2_hashes::GET_CLOCK_MINUTES, &mut m_ctx)
+            && invoker.invoke_on_fiber(rdr2_hashes::GET_CLOCK_SECONDS, &mut s_ctx)
+        {
+            let h = h_ctx.result_i32().clamp(0, 23) as u32;
+            let m = m_ctx.result_i32().clamp(0, 59) as u32;
+            let s = s_ctx.result_i32().clamp(0, 59) as u32;
+            self.cached_time_of_day_sec = h * 3600 + m * 60 + s;
+        }
+
+        let mut cash_ctx = ScrNativeCallContext::new();
+        if invoker.invoke_on_fiber(rdr2_hashes::MONEY_GET_CASH_BALANCE, &mut cash_ctx) {
+            self.cached_cash_cents = i64::from(cash_ctx.result_i32());
+        }
+
+        let mut stat_id: [u64; 2] = [u64::from(rdr2_hashes::STAT_HONOR_CURRENT), 0];
+        let mut cur_honor: i32 = 0;
+        let mut rep_ctx = ScrNativeCallContext::new();
+        rep_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
+        rep_ctx.push_u64((&mut cur_honor as *mut i32) as usize as u64);
+        if invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_GET_INT, &mut rep_ctx)
+            && rep_ctx.result_bool()
+        {
+            self.cached_reputation = cur_honor;
+        }
+    }
+
+    fn execute_command_on_fiber(&mut self, invoker: &mut LiveNativeInvoker, cmd: NativeFiberCommand) {
+        match cmd {
+            NativeFiberCommand::ShowSubtitle { text, duration_ms } => {
+                let mut cstr = text.into_bytes();
+                cstr.retain(|&b| b != 0);
+                if cstr.is_empty() {
+                    return;
+                }
+                cstr.push(0);
+                self.last_subtitle_cstr = cstr;
+
+                let mut var_ctx = ScrNativeCallContext::new();
+                var_ctx.push_i32(10);
+                var_ctx.push_u64(LITERAL_STRING_CSTR.as_ptr() as usize as u64);
+                var_ctx.push_u64(self.last_subtitle_cstr.as_ptr() as usize as u64);
+                if invoker.invoke_on_fiber(rdr2_hashes::VAR_STRING, &mut var_ctx) {
+                    let var_str_ptr = var_ctx.result_u64();
+                    if var_str_ptr != 0 {
+                        let mut s1: [u64; 4] = [u64::from(duration_ms), 0, 0, 0];
+                        let mut s2: [u64; 4] = [0, var_str_ptr, 0, 0];
+                        let mut feed_ctx = ScrNativeCallContext::new();
+                        feed_ctx.push_u64(s1.as_mut_ptr() as usize as u64);
+                        feed_ctx.push_u64(s2.as_mut_ptr() as usize as u64);
+                        feed_ctx.push_bool(true);
+                        let _ = invoker
+                            .invoke_on_fiber(rdr2_hashes::UI_FEED_POST_OBJECTIVE, &mut feed_ctx);
+                    }
+                }
+            }
+            NativeFiberCommand::AdjustPlayerCash { delta_cents } => {
+                if delta_cents > 0 {
+                    let mut ctx = ScrNativeCallContext::new();
+                    ctx.push_i32(delta_cents);
+                    ctx.push_u64(u64::from(rdr2_hashes::ADD_REASON_DEFAULT));
+                    let _ = invoker
+                        .invoke_on_fiber(rdr2_hashes::MONEY_INCREMENT_CASH_BALANCE, &mut ctx);
+                } else if delta_cents < 0 {
+                    let mut ctx = ScrNativeCallContext::new();
+                    ctx.push_i32(delta_cents.saturating_neg());
+                    let _ = invoker
+                        .invoke_on_fiber(rdr2_hashes::MONEY_DECREMENT_CASH_BALANCE, &mut ctx);
+                }
+            }
+            NativeFiberCommand::AdjustWorldReputation { delta } => {
+                let mut stat_id: [u64; 2] = [u64::from(rdr2_hashes::STAT_HONOR_CURRENT), 0];
+                let mut cur_honor: i32 = self.cached_reputation;
+                let mut get_ctx = ScrNativeCallContext::new();
+                get_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
+                get_ctx.push_u64((&mut cur_honor as *mut i32) as usize as u64);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_GET_INT, &mut get_ctx);
+
+                let next_honor = cur_honor.saturating_add(delta).clamp(-320, 320);
+                let mut set_ctx = ScrNativeCallContext::new();
+                set_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
+                set_ctx.push_i32(next_honor);
+                set_ctx.push_bool(true);
+                if invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_SET_INT, &mut set_ctx) {
+                    self.cached_reputation = next_honor;
+                }
+            }
+            NativeFiberCommand::SetActorFollow {
+                actor,
+                target,
+                speed,
+                stop_dist_m,
+            } => {
+                let mut ctx = ScrNativeCallContext::new();
+                ctx.push_i32(actor as i32);
+                ctx.push_i32(target as i32);
+                ctx.push_f32(0.0);
+                ctx.push_f32(-stop_dist_m);
+                ctx.push_f32(0.0);
+                ctx.push_f32(speed);
+                ctx.push_i32(-1);
+                ctx.push_f32(stop_dist_m);
+                ctx.push_bool(true);
+                ctx.push_bool(false);
+                ctx.push_bool(false);
+                ctx.push_bool(false);
+                ctx.push_bool(false);
+                ctx.push_bool(false);
+                let _ = invoker
+                    .invoke_on_fiber(rdr2_hashes::TASK_FOLLOW_TO_OFFSET_OF_ENTITY, &mut ctx);
+            }
+            NativeFiberCommand::TaskGoToCoord {
+                actor,
+                x,
+                y,
+                z,
+                speed,
+            } => {
+                let mut ctx = ScrNativeCallContext::new();
+                ctx.push_i32(actor as i32);
+                ctx.push_f32(x);
+                ctx.push_f32(y);
+                ctx.push_f32(z);
+                ctx.push_f32(speed);
+                ctx.push_i32(0);
+                ctx.push_bool(false);
+                ctx.push_i32(786_603);
+                ctx.push_f32(0.0);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::TASK_GO_TO_COORD_ANY_MEANS, &mut ctx);
+            }
+            NativeFiberCommand::ClearActorTasks { actor } => {
+                let mut ctx = ScrNativeCallContext::new();
+                ctx.push_i32(actor as i32);
+                ctx.push_bool(true);
+                ctx.push_bool(true);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::CLEAR_PED_TASKS, &mut ctx);
+            }
+            NativeFiberCommand::PlayNamedAnim {
+                actor,
+                anim_dict,
+                anim_clip,
+                duration_ms,
+                flags,
+            } => {
+                let mut dict_cstr = anim_dict.into_bytes();
+                dict_cstr.retain(|&b| b != 0);
+                let mut clip_cstr = anim_clip.into_bytes();
+                clip_cstr.retain(|&b| b != 0);
+                if dict_cstr.is_empty() || clip_cstr.is_empty() {
+                    return;
+                }
+                dict_cstr.push(0);
+                clip_cstr.push(0);
+
+                let mut req_ctx = ScrNativeCallContext::new();
+                req_ctx.push_u64(dict_cstr.as_ptr() as usize as u64);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::REQUEST_ANIM_DICT, &mut req_ctx);
+
+                if self.pending_anims.len() >= 16 {
+                    self.pending_anims.remove(0);
+                }
+                self.pending_anims.push(PendingAnimRequest {
+                    actor,
+                    dict_cstr,
+                    clip_cstr,
+                    duration_ms,
+                    flags,
+                    frames_remaining: 120,
+                });
+            }
+        }
+    }
+
+    fn step_pending_anims(&mut self, invoker: &mut LiveNativeInvoker) {
+        if self.pending_anims.is_empty() {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.pending_anims.len() {
+            let mut loaded_ctx = ScrNativeCallContext::new();
+            loaded_ctx.push_u64(self.pending_anims[i].dict_cstr.as_ptr() as usize as u64);
+            let is_loaded = invoker
+                .invoke_on_fiber(rdr2_hashes::HAS_ANIM_DICT_LOADED, &mut loaded_ctx)
+                && loaded_ctx.result_bool();
+            if is_loaded {
+                let req = self.pending_anims.remove(i);
+                let mut play_ctx = ScrNativeCallContext::new();
+                play_ctx.push_i32(req.actor as i32);
+                play_ctx.push_u64(req.dict_cstr.as_ptr() as usize as u64);
+                play_ctx.push_u64(req.clip_cstr.as_ptr() as usize as u64);
+                play_ctx.push_f32(4.0);
+                play_ctx.push_f32(-4.0);
+                play_ctx.push_i32(req.duration_ms);
+                play_ctx.push_i32(req.flags);
+                play_ctx.push_f32(0.0);
+                play_ctx.push_bool(false);
+                play_ctx.push_bool(false);
+                play_ctx.push_bool(false);
+                play_ctx.push_u64(c"".as_ptr() as usize as u64);
+                play_ctx.push_bool(false);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::TASK_PLAY_ANIM, &mut play_ctx);
+            } else {
+                self.pending_anims[i].frames_remaining =
+                    self.pending_anims[i].frames_remaining.saturating_sub(1);
+                if self.pending_anims[i].frames_remaining == 0 {
+                    self.pending_anims.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
     }
 }
 
@@ -784,5 +1155,221 @@ mod tests {
         adapter.tick_on_fiber(&mut inv, &shared, 42);
         assert_eq!(adapter.active_prompt_count(), 0);
         assert_eq!(MOCK_DELETED_COUNT.load(Ordering::SeqCst), 2);
+    }
+
+    static CMD_FRAME: AtomicI32 = AtomicI32::new(10);
+    static CMD_CASH_CENTS: AtomicI32 = AtomicI32::new(5000);
+    static CMD_HONOR: AtomicI32 = AtomicI32::new(20);
+    static CMD_SUBTITLE_CALLS: AtomicU32 = AtomicU32::new(0);
+    static CMD_FOLLOW_CALLS: AtomicU32 = AtomicU32::new(0);
+    static CMD_GOTO_CALLS: AtomicU32 = AtomicU32::new(0);
+    static CMD_CLEAR_CALLS: AtomicU32 = AtomicU32::new(0);
+    static CMD_ANIM_PLAY_CALLS: AtomicU32 = AtomicU32::new(0);
+    static CMD_ANIM_DICT_READY: AtomicBool = AtomicBool::new(false);
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_frame_count(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = CMD_FRAME.load(Ordering::SeqCst) as i64 as u64 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_entity_coords(ctx: *mut ScrNativeCallContext) {
+        let ent = unsafe { *(*ctx).args } as i32;
+        let (x, y, z): (f32, f32, f32) = if ent == 42 {
+            (10.0, 20.0, 30.0)
+        } else {
+            (12.5, 21.0, 30.0)
+        };
+        unsafe {
+            *(*ctx).return_value = u64::from(x.to_bits());
+            *(*ctx).return_value.add(1) = u64::from(y.to_bits());
+            *(*ctx).return_value.add(2) = u64::from(z.to_bits());
+        }
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_entity_model(ctx: *mut ScrNativeCallContext) {
+        let ent = unsafe { *(*ctx).args } as i32;
+        let model = if ent == 42 { 0x1111_2222u32 } else { 0xCAFE_BABEu32 };
+        unsafe { *(*ctx).return_value = u64::from(model) };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_entity_health(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = 150u64 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_clock_hour(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = 23 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_clock_min(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = 30 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_clock_sec(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = 15 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_money_get(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = CMD_CASH_CENTS.load(Ordering::SeqCst) as i64 as u64 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_money_inc(ctx: *mut ScrNativeCallContext) {
+        let amt = unsafe { *(*ctx).args } as i32;
+        CMD_CASH_CENTS.fetch_add(amt, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_money_dec(ctx: *mut ScrNativeCallContext) {
+        let amt = unsafe { *(*ctx).args } as i32;
+        CMD_CASH_CENTS.fetch_sub(amt, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_stat_get(ctx: *mut ScrNativeCallContext) {
+        unsafe {
+            let out_ptr = (*(*ctx).args.add(1)) as usize as *mut i32;
+            if !out_ptr.is_null() {
+                *out_ptr = CMD_HONOR.load(Ordering::SeqCst);
+            }
+            *(*ctx).return_value = 1;
+        }
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_stat_set(ctx: *mut ScrNativeCallContext) {
+        let val = unsafe { *(*ctx).args.add(1) } as i32;
+        CMD_HONOR.store(val, Ordering::SeqCst);
+        unsafe { *(*ctx).return_value = 1 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_subtitle(ctx: *mut ScrNativeCallContext) {
+        CMD_SUBTITLE_CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe { *(*ctx).return_value = 1 };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_follow(_ctx: *mut ScrNativeCallContext) {
+        CMD_FOLLOW_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_goto(_ctx: *mut ScrNativeCallContext) {
+        CMD_GOTO_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_clear(_ctx: *mut ScrNativeCallContext) {
+        CMD_CLEAR_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_has_anim_dict(ctx: *mut ScrNativeCallContext) {
+        unsafe { *(*ctx).return_value = u64::from(CMD_ANIM_DICT_READY.load(Ordering::SeqCst)) };
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn cmd_play_anim(_ctx: *mut ScrNativeCallContext) {
+        CMD_ANIM_PLAY_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn rdr2_adapter_executes_world_stats_and_fiber_commands() {
+        CMD_FRAME.store(10, Ordering::SeqCst);
+        CMD_CASH_CENTS.store(5000, Ordering::SeqCst);
+        CMD_HONOR.store(20, Ordering::SeqCst);
+        CMD_SUBTITLE_CALLS.store(0, Ordering::SeqCst);
+        CMD_FOLLOW_CALLS.store(0, Ordering::SeqCst);
+        CMD_GOTO_CALLS.store(0, Ordering::SeqCst);
+        CMD_CLEAR_CALLS.store(0, Ordering::SeqCst);
+        CMD_ANIM_PLAY_CALLS.store(0, Ordering::SeqCst);
+        CMD_ANIM_DICT_READY.store(false, Ordering::SeqCst);
+
+        let mut inv = LiveNativeInvoker::new();
+        inv.register_handler_va(rdr2_hashes::GET_FRAME_COUNT, cmd_frame_count as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::PLAYER_ID, mock_player_id as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_ENTITY_COORDS, cmd_entity_coords as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_ENTITY_MODEL, cmd_entity_model as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_ENTITY_HEALTH, cmd_entity_health as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_CLOCK_HOURS, cmd_clock_hour as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_CLOCK_MINUTES, cmd_clock_min as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_CLOCK_SECONDS, cmd_clock_sec as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::MONEY_GET_CASH_BALANCE, cmd_money_get as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::MONEY_INCREMENT_CASH_BALANCE, cmd_money_inc as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::MONEY_DECREMENT_CASH_BALANCE, cmd_money_dec as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::STAT_ID_GET_INT, cmd_stat_get as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::STAT_ID_SET_INT, cmd_stat_set as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::VAR_STRING, mock_var_string as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::UI_FEED_POST_OBJECTIVE, cmd_subtitle as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::TASK_FOLLOW_TO_OFFSET_OF_ENTITY, cmd_follow as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::TASK_GO_TO_COORD_ANY_MEANS, cmd_goto as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::CLEAR_PED_TASKS, cmd_clear as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::REQUEST_ANIM_DICT, mock_noop as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::HAS_ANIM_DICT_LOADED, cmd_has_anim_dict as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::TASK_PLAY_ANIM, cmd_play_anim as *const () as usize as u64);
+        inv.bind_current_thread_as_fiber();
+
+        let shared = Arc::new(Mutex::new(NativePromptBridgeState::default()));
+        {
+            let mut st = shared.lock().unwrap();
+            st.pending_commands.push(NativeFiberCommand::AdjustPlayerCash { delta_cents: -2600 });
+            st.pending_commands.push(NativeFiberCommand::AdjustPlayerCash { delta_cents: 500 });
+            st.pending_commands.push(NativeFiberCommand::AdjustWorldReputation { delta: -15 });
+            st.pending_commands.push(NativeFiberCommand::ShowSubtitle {
+                text: "You offered aid.".into(),
+                duration_ms: 4000,
+            });
+            st.pending_commands.push(NativeFiberCommand::SetActorFollow {
+                actor: 99,
+                target: 42,
+                speed: 1.5,
+                stop_dist_m: 1.8,
+            });
+            st.pending_commands.push(NativeFiberCommand::TaskGoToCoord {
+                actor: 99,
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+                speed: 1.2,
+            });
+            st.pending_commands.push(NativeFiberCommand::ClearActorTasks { actor: 99 });
+            st.pending_commands.push(NativeFiberCommand::PlayNamedAnim {
+                actor: 99,
+                anim_dict: "amb_misc@world_human_wave@male_a@idle_a".into(),
+                anim_clip: "idle_a".into(),
+                duration_ms: 2500,
+                flags: 1,
+            });
+        }
+
+        let mut adapter = Rdr2NativePromptAdapter::new();
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+
+        {
+            let st = shared.lock().unwrap();
+            assert_eq!(st.probe.player_coords, [10.0, 20.0, 30.0]);
+            assert_eq!(st.probe.player_model_hash, 0x1111_2222);
+            assert_eq!(st.probe.time_of_day_sec, 23 * 3600 + 30 * 60 + 15);
+            assert_eq!(st.probe.player_cash_cents, 2900);
+            assert_eq!(st.probe.world_reputation, 5);
+        }
+        assert_eq!(CMD_SUBTITLE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CMD_FOLLOW_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CMD_GOTO_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CMD_CLEAR_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CMD_ANIM_PLAY_CALLS.load(Ordering::SeqCst), 0, "anim dict not loaded yet");
+
+        // Next frame: dict finishes loading -> TASK_PLAY_ANIM fires.
+        CMD_ANIM_DICT_READY.store(true, Ordering::SeqCst);
+        CMD_FRAME.store(11, Ordering::SeqCst);
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+        assert_eq!(CMD_ANIM_PLAY_CALLS.load(Ordering::SeqCst), 1);
     }
 }

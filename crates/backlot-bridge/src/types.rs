@@ -901,6 +901,10 @@ pub struct WorldSnapshot {
     #[serde(default)]
     pub police_bolo: PoliceBoloSnapshot,
     pub time_of_day_sec: u32,
+    #[serde(default)]
+    pub player_cash_cents: i64,
+    #[serde(default)]
+    pub world_reputation: i32,
     pub weather_hash: InternedId,
     pub venue_tag: InternedId,
     pub beat_bpm: f32,
@@ -940,6 +944,8 @@ impl WorldSnapshot {
         self.wanted_level = 0;
         self.police_bolo = PoliceBoloSnapshot::default();
         self.time_of_day_sec = 0;
+        self.player_cash_cents = 0;
+        self.world_reputation = 0;
         self.weather_hash = 0;
         self.venue_tag = 0;
         self.beat_bpm = 0.0;

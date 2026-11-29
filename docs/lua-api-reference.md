@@ -1,6 +1,6 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.8` (50 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.8` (60 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
 > Looking for C-ABI v0.8 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
@@ -80,13 +80,23 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.get_player()` | *(none)* | `integer \| nil` | Returns the player's opaque 64-bit `EntityHandle`. |
 | `host.get_lock_on_target()` | *(none)* | `integer \| nil` | Returns the NPC the player is currently focusing/targeting (L2 lock-on). |
 | `host.get_wanted_level()` | *(none)* | `integer` (`0..=5`) | Returns the player's current police wanted level. |
-| `host.query_actor(actor_handle)` | `actor_handle: integer` | `ActorQueryResult \| nil` | Returns `{ actor_handle, health_norm, stamina_norm, in_scene, flags, region_hash, pos = { x, y, z } }`. `flags` bitmask: `1=IS_PLAYER`, `2=IN_COMBAT`, `4=RAGDOLL`, `8=IN_VEHICLE`, `16=DEAD`, `32=DOWNED`, `64=MASKED`, `128=LETHAL_PENDING`. |
-| `host.find_nearby_actors(x, y, z, radius_m)` | `x, y, z, radius_m: number` | `NearbyActorResult[]` | Returns up to **64** actors within `radius_m`, sorted closest-first. Each row has `{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, pos }`. |
+| `host.query_actor(actor_handle)` | `actor_handle: integer` | `ActorQueryResult \| nil` | Returns `{ actor_handle, health_norm, stamina_norm, in_scene, flags, region_hash, model_hash, pos = { x, y, z } }`. `flags` bitmask: `1=IS_PLAYER`, `2=IN_COMBAT`, `4=RAGDOLL`, `8=IN_VEHICLE`, `16=DEAD`, `32=DOWNED`, `64=MASKED`, `128=LETHAL_PENDING`. |
+| `host.find_nearby_actors(x, y, z, radius_m)` | `x, y, z, radius_m: number` | `NearbyActorResult[]` | Returns up to **64** actors within `radius_m`, sorted closest-first. Each row has `{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, model_hash, pos }`. |
 | `host.get_custom_meter(actor_handle, key)` | `actor_handle: integer`, `key: string` | `number \| nil` | Reads any `backlot-cast` custom meter (persisted across saves for Promoted/VIP actors). |
 | `host.set_custom_meter(actor_handle, key, value, decay?, min?, max?)` | `actor_handle: integer`, `key: string`, `value: number`, `decay?: number`, `min?: number`, `max?: number` | `boolean` | Creates or updates a custom meter (`decay` defaults to `0.0`, `min = 0.0`, `max = 1.0`). Great for composure, stamina, warmth, intoxication, mana, or trust gauges. |
 | `host.get_vehicles()` | *(none)* | `VehicleQueryResult[]` | Lists vehicles in the current snapshot: `{ handle, model_hash, class_hash, seat_count, occupant_count, x, y, z, engine_running, locked }`. |
 | `host.get_game_clock()` | *(none)* | `number` | Continuous in-game clock in seconds (survives save/load and advances across sleep/time-skips). |
 | `host.get_delta_sec()` | *(none)* | `number` | Returns the current tick's elapsed simulation delta in seconds (framerate-independent timing helper; also available as `ev.delta_sec` / `ev.delta_ms`). |
+| `host.get_time_of_day()` | *(none)* | `{ time_of_day_sec, hour, minute, second }` | Returns the live in-game wall-clock time of day (`0..=86399` sec). |
+| `host.get_player_cash()` | *(none)* | `integer` | Returns the player's live cash balance in cents (e.g., `2600` = `\$26.00`). |
+| `host.adjust_player_cash(delta_cents)` | `delta_cents: integer` | `boolean` | Adds (`> 0`) or subtracts (`< 0`) player cash in cents via the active game's native economy bridge. |
+| `host.get_world_reputation()` | *(none)* | `integer` | Reads the player's game-native world reputation / honor stat value. |
+| `host.adjust_world_reputation(delta)` | `delta: integer` | `boolean` | Adjusts the player's game-native world reputation / honor stat by `delta`. |
+| `host.show_subtitle(text, duration_ms?)` | `text: string`, `duration_ms?: integer` | `boolean` | Displays a native in-game bottom-center subtitle / objective toast (`duration_ms` defaults to `4000`). |
+| `host.set_actor_follow(actor, target, speed?, stop_dist_m?)` | `actor, target: integer`, `speed?: number`, `stop_dist_m?: number` | `boolean` | Tasks `actor` to follow `target` on foot (default `speed = 1.0`, `stop_dist_m = 2.0`). |
+| `host.task_go_to_coord(actor, x, y, z, speed?)` | `actor: integer`, `x, y, z: number`, `speed?: number` | `boolean` | Tasks `actor` to walk/navigate to `(x, y, z)` (default `speed = 1.0`). |
+| `host.clear_actor_tasks(actor)` | `actor: integer` | `boolean` | Clears active movement/animation tasks on `actor`. |
+| `host.play_anim(actor, anim_dict, anim_clip, duration_ms?, flags?)` | `actor: integer`, `anim_dict, anim_clip: string`, `duration_ms?: integer`, `flags?: integer` | `boolean` | Streams `anim_dict` and plays `anim_clip` on `actor` via the active game's native task bridge. |
 
 ---
 

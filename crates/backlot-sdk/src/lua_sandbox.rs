@@ -535,6 +535,8 @@ impl LuaPluginSandbox {
                 tbl.set("in_scene", snap.in_scene != 0)?;
                 tbl.set("flags", snap.flags)?;
                 tbl.set("region_hash", snap.region_hash as i64)?;
+                let model_hash = qs.actor_models.get(&handle).copied().unwrap_or(0);
+                tbl.set("model_hash", model_hash as i64)?;
                 let pos = lua.create_table()?;
                 pos.set("x", snap.pos_xyz[0])?;
                 pos.set("y", snap.pos_xyz[1])?;
@@ -938,6 +940,12 @@ impl LuaPluginSandbox {
                     row.set("stamina_norm", snap.stamina_norm)?;
                     row.set("in_scene", snap.in_scene != 0)?;
                     row.set("flags", snap.flags)?;
+                    let model_hash = qs
+                        .actor_models
+                        .get(&snap.actor_handle)
+                        .copied()
+                        .unwrap_or(0);
+                    row.set("model_hash", model_hash as i64)?;
                     let pos = lua.create_table()?;
                     pos.set("x", snap.pos_xyz[0])?;
                     pos.set("y", snap.pos_xyz[1])?;
@@ -1885,6 +1893,227 @@ impl LuaPluginSandbox {
                         vk_code,
                         modifiers: mods.bits(),
                         allow_conflict: allow_conflict_opt.unwrap_or(false),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        // --- Live World Time-of-Day, Economy, Reputation, Subtitles, Follow & Named Anim APIs ---
+        let qs_tod = Arc::clone(&query_state);
+        host.set(
+            "get_time_of_day",
+            lua.create_function(move |lua, ()| {
+                let qs = qs_tod
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let sec = qs.time_of_day_sec % 86_400;
+                let tbl = lua.create_table()?;
+                tbl.set("time_of_day_sec", sec as i64)?;
+                tbl.set("hour", (sec / 3600) as i64)?;
+                tbl.set("minute", ((sec % 3600) / 60) as i64)?;
+                tbl.set("second", (sec % 60) as i64)?;
+                Ok(tbl)
+            })?,
+        )?;
+
+        let qs_cash = Arc::clone(&query_state);
+        host.set(
+            "get_player_cash",
+            lua.create_function(move |_, ()| {
+                let qs = qs_cash
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.player_cash_cents)
+            })?,
+        )?;
+
+        let st_cash = Arc::clone(&staged_triggers);
+        host.set(
+            "adjust_player_cash",
+            lua.create_function(move |_, delta_cents: i32| {
+                if delta_cents == 0 {
+                    return Ok(true);
+                }
+                let mut guard = st_cash.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::AdjustPlayerCash { delta_cents });
+                Ok(true)
+            })?,
+        )?;
+
+        let qs_rep = Arc::clone(&query_state);
+        host.set(
+            "get_world_reputation",
+            lua.create_function(move |_, ()| {
+                let qs = qs_rep
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.world_reputation as i64)
+            })?,
+        )?;
+
+        let st_rep = Arc::clone(&staged_triggers);
+        host.set(
+            "adjust_world_reputation",
+            lua.create_function(move |_, delta: i32| {
+                if delta == 0 {
+                    return Ok(true);
+                }
+                let mut guard = st_rep.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::AdjustWorldReputation { delta });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_sub = Arc::clone(&staged_triggers);
+        host.set(
+            "show_subtitle",
+            lua.create_function(move |_, (text, duration_opt): (String, Option<u32>)| {
+                if text.is_empty() || text.len() > 256 {
+                    return Ok(false);
+                }
+                let mut guard = st_sub.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::ShowSubtitle {
+                    text,
+                    duration_ms: duration_opt.unwrap_or(4000).clamp(500, 30_000),
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_follow = Arc::clone(&staged_triggers);
+        host.set(
+            "set_actor_follow",
+            lua.create_function(
+                move |_,
+                      (actor_handle, target_handle, speed_opt, stop_dist_opt): (
+                    i64,
+                    i64,
+                    Option<f32>,
+                    Option<f32>,
+                )| {
+                    if actor_handle == 0 || target_handle == 0 {
+                        return Ok(false);
+                    }
+                    let speed = speed_opt.unwrap_or(1.0);
+                    let stop_dist_m = stop_dist_opt.unwrap_or(2.0);
+                    if !speed.is_finite() || !stop_dist_m.is_finite() {
+                        return Ok(false);
+                    }
+                    let mut guard = st_follow.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::SetActorFollow {
+                        actor_handle: actor_handle as u64,
+                        target_handle: target_handle as u64,
+                        speed: speed.clamp(0.2, 3.0),
+                        stop_dist_m: stop_dist_m.clamp(0.5, 25.0),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_goto = Arc::clone(&staged_triggers);
+        host.set(
+            "task_go_to_coord",
+            lua.create_function(
+                move |_, (actor_handle, x, y, z, speed_opt): (i64, f32, f32, f32, Option<f32>)| {
+                    if actor_handle == 0 || !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        return Ok(false);
+                    }
+                    let speed = speed_opt.unwrap_or(1.0);
+                    if !speed.is_finite() {
+                        return Ok(false);
+                    }
+                    let mut guard = st_goto.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::TaskGoToCoord {
+                        actor_handle: actor_handle as u64,
+                        x,
+                        y,
+                        z,
+                        speed: speed.clamp(0.2, 3.0),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_clear = Arc::clone(&staged_triggers);
+        host.set(
+            "clear_actor_tasks",
+            lua.create_function(move |_, actor_handle: i64| {
+                if actor_handle == 0 {
+                    return Ok(false);
+                }
+                let mut guard = st_clear.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::ClearActorTasks {
+                    actor_handle: actor_handle as u64,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_anim = Arc::clone(&staged_triggers);
+        host.set(
+            "play_anim",
+            lua.create_function(
+                move |_,
+                      (actor_handle, anim_dict, anim_clip, duration_opt, flags_opt): (
+                    i64,
+                    String,
+                    String,
+                    Option<i32>,
+                    Option<i32>,
+                )| {
+                    if actor_handle == 0
+                        || anim_dict.is_empty()
+                        || anim_clip.is_empty()
+                        || anim_dict.len() > 256
+                        || anim_clip.len() > 256
+                    {
+                        return Ok(false);
+                    }
+                    let mut guard = st_anim.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::PlayNamedAnim {
+                        actor_handle: actor_handle as u64,
+                        anim_dict,
+                        anim_clip,
+                        duration_ms: duration_opt.unwrap_or(-1),
+                        flags: flags_opt.unwrap_or(1),
                     });
                     Ok(true)
                 },

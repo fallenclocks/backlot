@@ -621,6 +621,8 @@ pub struct RuntimeHost<B: GameBridge> {
     pub target_profile: GameTargetProfile,
     pub live_image_base: u64,
     pub live_image_size: u64,
+    live_world_probe: Option<backlot_native::LiveWorldProbeSnapshot>,
+    pending_fiber_commands: Vec<backlot_native::NativeFiberCommand>,
     #[cfg(feature = "menu")]
     pub menu_host: backlot_menu::MenuHost,
     pub quarantined_packs: Vec<QuarantinedPack>,
@@ -715,6 +717,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             target_profile: GameTargetProfile::gta6_default(),
             live_image_base: 0,
             live_image_size: 0,
+            live_world_probe: None,
+            pending_fiber_commands: Vec::new(),
             #[cfg(feature = "menu")]
             menu_host: backlot_menu::MenuHost::new(),
             quarantined_packs: Vec::new(),
@@ -750,6 +754,91 @@ impl<B: GameBridge> RuntimeHost<B> {
             worker_handle: Some(worker_handle),
             loaded_plugins: Vec::new(),
         }
+    }
+
+    /// Update the live Tier 0B world probe from the active RAGE script fiber and mirror it into
+    /// `main_snapshot` when the bridge itself returned an empty stub snapshot.
+    pub fn set_live_world_probe(&mut self, probe: backlot_native::LiveWorldProbeSnapshot) {
+        self.live_world_probe = Some(probe);
+        self.apply_live_world_probe_to_snapshot();
+    }
+
+    /// Drain queued game-agnostic commands waiting to execute on the host RAGE script fiber.
+    pub fn drain_fiber_commands(&mut self) -> Vec<backlot_native::NativeFiberCommand> {
+        std::mem::take(&mut self.pending_fiber_commands)
+    }
+
+    fn apply_live_world_probe_to_snapshot(&mut self) {
+        let Some(probe) = &self.live_world_probe else {
+            return;
+        };
+        if probe.invoked_ticks == 0 || probe.player_ped_handle == 0 {
+            return;
+        }
+        // Only overlay onto `main_snapshot` when the active bridge is a stub (empty actors),
+        // keeping offline MockBridge snapshots untouched.
+        if !self.main_snapshot.actors.is_empty()
+            && self.main_snapshot.player_handle.raw != probe.player_ped_handle
+        {
+            return;
+        }
+        self.main_snapshot.time_of_day_sec = probe.time_of_day_sec;
+        self.main_snapshot.player_cash_cents = probe.player_cash_cents;
+        self.main_snapshot.world_reputation = probe.world_reputation;
+        let player_handle = EntityHandle::new(probe.player_ped_handle, 0);
+        self.main_snapshot.player_handle = player_handle;
+        self.main_snapshot.lock_on_target = (probe.focused_entity_handle != 0)
+            .then(|| EntityHandle::new(probe.focused_entity_handle, 0));
+
+        self.main_snapshot.actors.clear();
+        self.main_snapshot.actors.push(backlot_bridge::ActorSnapshot {
+            handle: player_handle,
+            actor_seed: u64::from(probe.player_ped_handle),
+            archetype_hash: u64::from(probe.player_model_hash),
+            root: backlot_bridge::TransformPod {
+                position: probe.player_coords,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: backlot_bridge::SkeletonMetrics::preset_average(),
+            bone_slice: (0, 0),
+            flags: ActorStateFlags::IS_PLAYER,
+            wearables: backlot_bridge::WearableFlags::empty(),
+            outfit_hash: 0,
+            health_norm: probe.player_health_norm,
+            stamina_norm: 1.0,
+            active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
+        });
+        if probe.focused_entity_handle != 0
+            && probe.focused_entity_handle != probe.player_ped_handle
+        {
+            let tgt_handle = EntityHandle::new(probe.focused_entity_handle, 0);
+            self.main_snapshot.actors.push(backlot_bridge::ActorSnapshot {
+                handle: tgt_handle,
+                actor_seed: u64::from(probe.focused_entity_handle),
+                archetype_hash: u64::from(probe.focused_model_hash),
+                root: backlot_bridge::TransformPod {
+                    position: probe.focused_coords,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                velocity: [0.0; 3],
+                ground_normal: [0.0, 0.0, 1.0],
+                skeleton: backlot_bridge::SkeletonMetrics::preset_average(),
+                bone_slice: (0, 0),
+                flags: ActorStateFlags::empty(),
+                wearables: backlot_bridge::WearableFlags::empty(),
+                outfit_hash: 0,
+                health_norm: probe.focused_health_norm,
+                stamina_norm: 1.0,
+                active_anchor_id: None,
+                vehicle_handle: None,
+                vehicle_seat: None,
+            });
+        }
+        self.hook_query_cold_dirty = true;
     }
 
     /// Configure an optional path where trapped FFI panics automatically flush the crash ring.
@@ -2008,6 +2097,9 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         qs.world_tick = tick;
         qs.game_clock_sec = self.main_snapshot.game_clock_sec;
+        qs.time_of_day_sec = self.main_snapshot.time_of_day_sec;
+        qs.player_cash_cents = self.main_snapshot.player_cash_cents;
+        qs.world_reputation = self.main_snapshot.world_reputation;
         qs.delta_sec = delta_sec;
         qs.player_handle = if self.main_snapshot.player_handle.is_valid() {
             pack_opaque_handle(
@@ -2058,6 +2150,7 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         qs.plugin_data.clone_from(self.cached_cast_view.plugin_data());
         qs.actors.clear();
+        qs.actor_models.clear();
         qs.actor_wearables.clear();
         qs.entity_tags.clear();
         qs.layer_traces.clear();
@@ -2085,6 +2178,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     _pad: 0,
                 },
             );
+            qs.actor_models.insert(opaque, actor.archetype_hash);
             let bolo_match = self
                 .main_snapshot
                 .police_bolo
@@ -2154,6 +2248,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         let qs = Arc::make_mut(&mut self.cached_hook_query_state);
         qs.world_tick = tick;
         qs.game_clock_sec = self.main_snapshot.game_clock_sec;
+        qs.time_of_day_sec = self.main_snapshot.time_of_day_sec;
+        qs.player_cash_cents = self.main_snapshot.player_cash_cents;
+        qs.world_reputation = self.main_snapshot.world_reputation;
         qs.delta_sec = delta_sec;
         qs.player_handle = if self.main_snapshot.player_handle.is_valid() {
             pack_opaque_handle(
@@ -2193,6 +2290,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             } else {
                 qs.actors.insert(opaque, snap);
             }
+            qs.actor_models.insert(opaque, actor.archetype_hash);
         }
         if qs.actors.len() != self.hot_actor_handles_scratch.len() {
             let live = &self.hot_actor_handles_scratch;
@@ -2792,6 +2890,76 @@ impl<B: GameBridge> RuntimeHost<B> {
                         allow_conflict,
                     });
                 }
+                DeferredPluginAction::ShowSubtitle { text, duration_ms } => {
+                    self.pending_fiber_commands
+                        .push(backlot_native::NativeFiberCommand::ShowSubtitle { text, duration_ms });
+                }
+                DeferredPluginAction::AdjustPlayerCash { delta_cents } => {
+                    self.pending_fiber_commands
+                        .push(backlot_native::NativeFiberCommand::AdjustPlayerCash { delta_cents });
+                }
+                DeferredPluginAction::AdjustWorldReputation { delta } => {
+                    self.pending_fiber_commands
+                        .push(backlot_native::NativeFiberCommand::AdjustWorldReputation { delta });
+                }
+                DeferredPluginAction::SetActorFollow {
+                    actor_handle,
+                    target_handle,
+                    speed,
+                    stop_dist_m,
+                } => {
+                    let (actor, _) = unpack_opaque_handle(actor_handle);
+                    let (target, _) = unpack_opaque_handle(target_handle);
+                    self.pending_fiber_commands.push(
+                        backlot_native::NativeFiberCommand::SetActorFollow {
+                            actor,
+                            target,
+                            speed,
+                            stop_dist_m,
+                        },
+                    );
+                }
+                DeferredPluginAction::TaskGoToCoord {
+                    actor_handle,
+                    x,
+                    y,
+                    z,
+                    speed,
+                } => {
+                    let (actor, _) = unpack_opaque_handle(actor_handle);
+                    self.pending_fiber_commands.push(
+                        backlot_native::NativeFiberCommand::TaskGoToCoord {
+                            actor,
+                            x,
+                            y,
+                            z,
+                            speed,
+                        },
+                    );
+                }
+                DeferredPluginAction::ClearActorTasks { actor_handle } => {
+                    let (actor, _) = unpack_opaque_handle(actor_handle);
+                    self.pending_fiber_commands
+                        .push(backlot_native::NativeFiberCommand::ClearActorTasks { actor });
+                }
+                DeferredPluginAction::PlayNamedAnim {
+                    actor_handle,
+                    anim_dict,
+                    anim_clip,
+                    duration_ms,
+                    flags,
+                } => {
+                    let (actor, _) = unpack_opaque_handle(actor_handle);
+                    self.pending_fiber_commands.push(
+                        backlot_native::NativeFiberCommand::PlayNamedAnim {
+                            actor,
+                            anim_dict,
+                            anim_clip,
+                            duration_ms,
+                            flags,
+                        },
+                    );
+                }
             }
         }
         for ev in custom_events {
@@ -2808,6 +2976,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.stamped_scratch.clear();
 
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
+            self.apply_live_world_probe_to_snapshot();
             self.crash_ring.push(tick, "tick_start", "backlot-asi");
             record_veh_breadcrumb(tick, "tick_start", "backlot-asi");
 
@@ -3545,7 +3714,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             sig = sig.wrapping_mul(1_099_511_628_211) ^ p.id_hash ^ (p.label.len() as u64);
         }
 
-        let (triggered, first_active_probe) = {
+        let (triggered, probe_snap, first_active_probe) = {
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             if sig != self.last_synced_prompt_sig {
                 let specs: Vec<backlot_native::NativePromptSpec> = prompts_raw
@@ -3561,14 +3730,19 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 self.last_synced_prompt_sig = sig;
             }
             let trig = std::mem::take(&mut guard.pending_triggered);
+            let probe = (guard.probe.invoked_ticks > 0).then(|| guard.probe.clone());
             let first = if !guard.fiber_active_logged && guard.probe.invoked_ticks > 0 {
                 guard.fiber_active_logged = true;
                 Some(guard.probe.clone())
             } else {
                 None
             };
-            (trig, first)
+            (trig, probe, first)
         };
+
+        if let Some(probe) = probe_snap {
+            self.host.set_live_world_probe(probe);
+        }
 
         if let Some(probe) = first_active_probe {
             if let Some(log) = &self.logger {
@@ -3576,8 +3750,12 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     "INFO",
                     "fiber",
                     &format!(
-                        "live RAGE script fiber active (player_ped={}, focused_entity={})",
-                        probe.player_ped_handle, probe.focused_entity_handle
+                        "live RAGE script fiber active (player_ped={}, focused_entity={}, tod_sec={}, cash_cents={}, rep={})",
+                        probe.player_ped_handle,
+                        probe.focused_entity_handle,
+                        probe.time_of_day_sec,
+                        probe.player_cash_cents,
+                        probe.world_reputation
                     ),
                 );
             }
@@ -3597,6 +3775,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     ),
                 );
             }
+        }
+
+        // Flush any queued native commands (subtitles, cash, Honor, follow, anims) to the fiber.
+        let fiber_cmds = self.host.drain_fiber_commands();
+        if !fiber_cmds.is_empty() {
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pending_commands.extend(fiber_cmds);
         }
     }
 

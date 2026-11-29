@@ -72,7 +72,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (50 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (60 Functions)
 
 ### Core, Config, Imports, Events & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -110,14 +110,24 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - `host.get_player() -> integer | nil`
 - `host.get_lock_on_target() -> integer | nil`
 - `host.get_wanted_level() -> integer`
-- `host.query_actor(actor) -> { actor_handle, health_norm, stamina_norm, in_scene, flags, region_hash, pos = { x, y, z } } | nil`
+- `host.query_actor(actor) -> { actor_handle, health_norm, stamina_norm, in_scene, flags, region_hash, model_hash, pos = { x, y, z } } | nil`
   - `flags` bitmask: `1=IS_PLAYER, 2=IN_COMBAT, 4=RAGDOLL, 8=IN_VEHICLE, 16=DEAD, 32=DOWNED, 64=MASKED, 128=LETHAL_PENDING`
-- `host.find_nearby_actors(x, y, z, radius_m) -> [{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, pos }]` *(max 64, sorted closest-first)*
+- `host.find_nearby_actors(x, y, z, radius_m) -> [{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, model_hash, pos }]` *(max 64, sorted closest-first)*
 - `host.get_custom_meter(actor, key) -> number | nil`
 - `host.set_custom_meter(actor, key, value, decay?, min?, max?) -> boolean` *(defaults: `decay=0, min=0, max=1`)*
 - `host.get_vehicles() -> [{ handle, model_hash, class_hash, seat_count, occupant_count, x, y, z, engine_running, locked }]`
 - `host.get_game_clock() -> number` *(continuous in-game seconds)*
 - `host.get_delta_sec() -> number` *(elapsed delta seconds for current tick)*
+- `host.get_time_of_day() -> { time_of_day_sec, hour, minute, second }` *(in-game wall-clock `0..=86399` sec)*
+- `host.get_player_cash() -> integer` *(player cash balance in minor units / cents)*
+- `host.adjust_player_cash(delta_cents: integer) -> boolean` *(staged positive/negative cash delta)*
+- `host.get_world_reputation() -> integer` *(game-native reputation/honor score)*
+- `host.adjust_world_reputation(delta: integer) -> boolean` *(staged delta on game-native reputation/honor)*
+- `host.show_subtitle(text: string, duration_ms?: integer) -> boolean` *(native bottom-center subtitle/objective toast)*
+- `host.set_actor_follow(actor: integer, target: integer, speed?: number, stop_dist_m?: number) -> boolean` *(task an NPC to follow another actor)*
+- `host.task_go_to_coord(actor: integer, x: number, y: number, z: number, speed?: number) -> boolean` *(task an NPC to walk/run to world coords)*
+- `host.clear_actor_tasks(actor: integer) -> boolean` *(clear active scripted movement/anim tasks)*
+- `host.play_anim(actor: integer, anim_dict: string, anim_clip: string, duration_ms?: integer, flags?: integer) -> boolean` *(stream dict & play native animation clip)*
 
 ### Tags, Wearables, Police BOLO & Layer Traces
 - `host.add_status_tag(actor, tag, duration_sec?) -> boolean` *(`nil` = permanent)*
