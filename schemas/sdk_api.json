@@ -111,6 +111,54 @@
     {
       "id": 22,
       "lua_callback": "on_console_command"
+    },
+    {
+      "id": 23,
+      "lua_callback": "on_scene_preparing"
+    },
+    {
+      "id": 24,
+      "lua_callback": "on_scene_node_entering"
+    },
+    {
+      "id": 25,
+      "lua_callback": "on_outfit_changed"
+    },
+    {
+      "id": 26,
+      "lua_callback": "on_item_equipped"
+    },
+    {
+      "id": 27,
+      "lua_callback": "on_entity_streamed_in"
+    },
+    {
+      "id": 28,
+      "lua_callback": "on_combat_state_changed"
+    },
+    {
+      "id": 29,
+      "lua_callback": "on_actor_weapon_changed"
+    },
+    {
+      "id": 30,
+      "lua_callback": "on_fall_landed"
+    },
+    {
+      "id": 31,
+      "lua_callback": "on_ragdoll_changed"
+    },
+    {
+      "id": 32,
+      "lua_callback": "on_menu_open"
+    },
+    {
+      "id": 33,
+      "lua_callback": "on_choice_resolved"
+    },
+    {
+      "id": 34,
+      "lua_callback": "on_qte_finished"
     }
   ],
   "channels": [
@@ -136,10 +184,17 @@
     "adjust_relationship",
     "adjust_world_reputation",
     "advance_game_clock",
+    "apply_decal",
+    "ask_text",
     "call_export",
+    "cancel_choice_modal",
+    "cancel_qte",
     "clear_actor_tasks",
+    "clear_decals",
+    "clear_facial_layer",
     "clear_stat_modifier",
     "emit_event",
+    "emit_sound_stimulus",
     "export",
     "export_preset",
     "find_nearby_actors",
@@ -147,11 +202,13 @@
     "get_config",
     "get_contact_telemetry",
     "get_custom_meter",
+    "get_decals",
     "get_delta_sec",
     "get_district_rumors",
     "get_effective_stat",
     "get_entity_tags",
     "get_game_clock",
+    "get_garment_info",
     "get_garment_state",
     "get_locale",
     "get_lock_on_target",
@@ -161,6 +218,7 @@
     "get_police_bolo",
     "get_relationship",
     "get_save_data",
+    "get_surface_scalars",
     "get_time_of_day",
     "get_vehicles",
     "get_wanted_level",
@@ -177,12 +235,15 @@
     "jump_to_node",
     "list_tracked_actors",
     "log",
+    "navigate_to_node",
     "on",
     "play_anim",
     "play_paired_anim",
+    "play_sequence",
     "promote_actor_vip",
     "propose_consequence",
     "query_actor",
+    "query_anchor_models",
     "query_channel",
     "query_scenes",
     "queue_abort_scene",
@@ -196,14 +257,19 @@
     "register_menu_toggle",
     "register_prompt",
     "register_radial",
+    "register_zone",
     "release_channel",
     "release_leases",
+    "relocate_scene",
     "remove_status_tag",
     "remove_tag",
+    "replace_scene_actor",
+    "report_crime",
     "resolve_consequences",
     "restore_outfit",
     "set_actor_follow",
     "set_custom_meter",
+    "set_facial_layer",
     "set_game_timer",
     "set_garment_state",
     "set_hud_meter",
@@ -214,14 +280,28 @@
     "set_scene_phase_warp",
     "set_spring_bone_scale",
     "set_stat_modifier",
+    "set_surface_scalars",
     "set_wearable",
+    "show_choice_modal",
     "show_subtitle",
+    "spectator_takeover",
+    "stall_scene_transition",
+    "start_qte",
+    "stash_list",
+    "stash_put",
+    "stash_take",
     "state_get",
     "state_set",
     "submit_scene_input",
     "task_go_to_coord",
     "trace_anim_layers",
+    "transfer_actor_cash",
+    "transfer_actor_weapon",
+    "transition_to_scene",
+    "trigger_arrest",
     "try_call",
+    "unregister_zone",
+    "update_menu_item",
     "verify_view_epoch",
     "write_mod_file"
   ],

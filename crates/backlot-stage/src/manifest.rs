@@ -69,6 +69,14 @@ pub struct PackManifest {
     pub garment_states: BTreeMap<String, GarmentRuleSpec>,
     #[serde(default)]
     pub effects: BTreeMap<String, EffectBundleSpec>,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionSpec>,
+    #[serde(default)]
+    pub sequences: Vec<SequenceSpec>,
+    #[serde(default)]
+    pub patches: Vec<ManifestPatchSpec>,
+    #[serde(default)]
+    pub anchor_models: Vec<AnchorModelSpec>,
 }
 
 /// Declarative stat-modifier entry bundled inside `[effects.<id>]`.
@@ -141,6 +149,14 @@ pub struct ManifestFragment {
     pub garment_states: BTreeMap<String, GarmentRuleSpec>,
     #[serde(default)]
     pub effects: BTreeMap<String, EffectBundleSpec>,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionSpec>,
+    #[serde(default)]
+    pub sequences: Vec<SequenceSpec>,
+    #[serde(default)]
+    pub patches: Vec<ManifestPatchSpec>,
+    #[serde(default)]
+    pub anchor_models: Vec<AnchorModelSpec>,
 }
 
 /// Content rating taxonomy for pack/scene catalog filtering.
@@ -593,6 +609,12 @@ pub struct NodeSpec {
     pub entry_match: EntryMatchMode,
     #[serde(default)]
     pub inertialize_half_life_sec: Option<f32>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionSpec>,
+    #[serde(default)]
+    pub auto_transitions: Vec<AutoTransitionSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -766,6 +788,112 @@ pub struct EdgeSpec {
     pub entry_match: EntryMatchMode,
     #[serde(default)]
     pub inertialize_half_life_sec: Option<f32>,
+    /// Optional reverse-edge injection target (`"<pack_id>:<scene_id>"`), injecting this edge
+    /// into another pack's scene graph without editing that pack.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Soft cross-pack reference: silently skipped if `origin` scene is not installed.
+    #[serde(default)]
+    pub soft: bool,
+}
+
+/// 3-role semantic action annotation (`actor` / `target` / `performer` + extensible `meta`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionSpec {
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub performer: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
+}
+
+/// Timed/weighted automatic node transition (can be stalled via `stall_scene_transition`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoTransitionSpec {
+    pub to_node: String,
+    #[serde(default)]
+    pub after_sec: f32,
+    #[serde(default)]
+    pub condition_tag: Option<String>,
+    #[serde(default = "default_one_f32")]
+    pub weight: f32,
+}
+
+/// Single step inside a multi-node [`SequenceSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceStepSpec {
+    pub node_id: String,
+    #[serde(default)]
+    pub duration_sec: Option<f32>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Reusable choreographed node sequence (`[[sequences]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceSpec {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub target_scene: Option<String>,
+    pub steps: Vec<SequenceStepSpec>,
+}
+
+/// Generic non-destructive cross-pack scene/node patch (`[[patches]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestPatchSpec {
+    pub target_scene: String,
+    #[serde(default)]
+    pub target_node: Option<String>,
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+    #[serde(default)]
+    pub add_edges: Vec<EdgeSpec>,
+    #[serde(default)]
+    pub add_actions: BTreeMap<String, ActionSpec>,
+    #[serde(default = "default_true")]
+    pub soft: bool,
+}
+
+/// Individual seating/alignment slot on a multi-slot furniture model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorSlotSpec {
+    pub slot_id: String,
+    #[serde(default)]
+    pub offset_xyz: [f32; 3],
+    #[serde(default)]
+    pub yaw_deg: f32,
+    #[serde(default)]
+    pub allowed_postures: Vec<PostureState>,
+}
+
+/// Multi-slot dotted-tag furniture / prop anchor definition (`[[anchor_models]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorModelSpec {
+    pub id: String,
+    #[serde(default)]
+    pub model_hashes: Vec<u64>,
+    #[serde(default)]
+    pub model_names: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub slots: Vec<AnchorSlotSpec>,
 }
 
 /// Conditional partial override targeting a specific `<pack.id>:<scene_id>` node.
@@ -931,12 +1059,18 @@ fn merge_fragment_into(manifest: &mut PackManifest, frag: ManifestFragment) {
     for (k, v) in frag.effects {
         manifest.effects.entry(k).or_insert(v);
     }
+    for (k, v) in frag.actions {
+        manifest.actions.entry(k).or_insert(v);
+    }
     manifest.scenes.extend(frag.scenes);
     manifest.overrides.extend(frag.overrides);
     manifest.distributions.extend(frag.distributions);
     manifest.anim_layers.extend(frag.anim_layers);
     manifest.contact_drivers.extend(frag.contact_drivers);
     manifest.spring_bones.extend(frag.spring_bones);
+    manifest.sequences.extend(frag.sequences);
+    manifest.patches.extend(frag.patches);
+    manifest.anchor_models.extend(frag.anchor_models);
 }
 
 fn resolve_includes_rec(

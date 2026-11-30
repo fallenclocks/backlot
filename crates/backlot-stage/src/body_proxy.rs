@@ -1933,6 +1933,9 @@ mod tests {
             keyframes: vec![],
             entry_match: crate::pose_match::EntryMatchMode::None,
             inertialize_half_life_sec: None,
+            tags: vec![],
+            actions: BTreeMap::new(),
+            auto_transitions: vec![],
         };
 
         let rules = resolve_node_contact_rules(&node, &profiles, Some("test"));

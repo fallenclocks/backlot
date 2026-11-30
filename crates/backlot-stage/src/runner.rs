@@ -313,8 +313,90 @@ pub struct ActiveScene {
     pub spring_bone_scale: f32,
     pub actor_garments: ActorGarmentMap,
     pub pose_scratch: PoseEvalScratch,
+    pub pending_node_path: VecDeque<String>,
+    pub transition_stall_remaining_sec: f32,
+    pub relocated_origin: Option<([f32; 3], f32)>,
     driver_runtime: ContactDriverRuntime,
     spring_runtimes: BTreeMap<EntityHandle, ActorSpringBoneRuntime>,
+}
+
+/// BFS shortest-path node route across `spec.edges` (excluding `from_node`, including `to_node`).
+/// Returns `Some(vec![])` if `from_node == to_node`, or `None` if unreachable.
+pub fn find_shortest_node_path(
+    spec: &SceneSpec,
+    from_node: &str,
+    to_node: &str,
+) -> Option<Vec<String>> {
+    if from_node == to_node {
+        return Some(Vec::new());
+    }
+    if !spec.nodes.iter().any(|n| n.id == to_node) {
+        return None;
+    }
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut queue: VecDeque<(&str, Vec<String>)> = VecDeque::new();
+    visited.insert(from_node);
+    queue.push_back((from_node, Vec::new()));
+
+    while let Some((cur, path)) = queue.pop_front() {
+        for edge in &spec.edges {
+            if edge.from != cur {
+                continue;
+            }
+            if !visited.insert(edge.to.as_str()) {
+                continue;
+            }
+            let mut next_path = path.clone();
+            next_path.push(edge.to.clone());
+            if edge.to == to_node {
+                return Some(next_path);
+            }
+            queue.push_back((edge.to.as_str(), next_path));
+        }
+    }
+    None
+}
+
+/// Auto-sort candidate actors `(handle, tags)` into `spec.roles` slots by best tag match,
+/// preserving deterministic fallback order when tags are unconstrained (`"any"`).
+pub fn sort_roles_for_scene(
+    spec: &SceneSpec,
+    candidates: &[(EntityHandle, Vec<String>)],
+) -> BTreeMap<String, EntityHandle> {
+    let mut bindings = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    for role in &spec.roles {
+        let mut best: Option<(usize, i32)> = None;
+        for (idx, (handle, tags)) in candidates.iter().enumerate() {
+            if used.contains(handle) {
+                continue;
+            }
+            let mut score = 0i32;
+            for req in &role.archetype_tags {
+                if req == "any" {
+                    score += 1;
+                } else if tags.iter().any(|t| t.eq_ignore_ascii_case(req)) {
+                    score += 10;
+                }
+            }
+            for req in &role.skeleton_tags {
+                if req == "any" {
+                    score += 1;
+                } else if tags.iter().any(|t| t.eq_ignore_ascii_case(req)) {
+                    score += 5;
+                }
+            }
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((idx, score));
+            }
+        }
+        if let Some((best_idx, _)) = best {
+            let handle = candidates[best_idx].0;
+            used.insert(handle);
+            bindings.insert(role.slot.clone(), handle);
+        }
+    }
+    bindings
 }
 
 /// Lightweight read-only summary of a currently active scene instance.
@@ -1227,12 +1309,198 @@ impl SceneRunner {
                 spring_bone_scale: 1.0,
                 actor_garments: BTreeMap::new(),
                 pose_scratch: PoseEvalScratch::default(),
+                pending_node_path: VecDeque::new(),
+                transition_stall_remaining_sec: 0.0,
+                relocated_origin: None,
                 driver_runtime: ContactDriverRuntime::new(),
                 spring_runtimes: BTreeMap::new(),
             },
         );
 
         Some(instance_id)
+    }
+
+    /// Compute the shortest edge path from the scene's current node to `target_node_id`
+    /// and enqueue the route on the active scene. Returns the planned node path if reachable.
+    pub fn navigate_to_node(
+        &mut self,
+        scene_id: SceneInstanceId,
+        target_node_id: &str,
+    ) -> Option<Vec<String>> {
+        let scene = self.active.get_mut(&scene_id)?;
+        let spec = scene.snapshot.scenes.get(&scene.scene_hash)?;
+        let path = find_shortest_node_path(spec, &scene.current_node_id, target_node_id)?;
+        scene.pending_node_path = path.iter().cloned().collect();
+        Some(path)
+    }
+
+    /// Stall automatic node completion / `auto_transitions` on `scene_id` for `stall_sec` seconds.
+    pub fn stall_scene_transition(&mut self, scene_id: SceneInstanceId, stall_sec: f32) -> bool {
+        if !stall_sec.is_finite() || stall_sec < 0.0 {
+            return false;
+        }
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        scene.transition_stall_remaining_sec = stall_sec;
+        true
+    }
+
+    /// Replace an actor bound to `role_slot` in a live scene, cleanly restoring the outgoing actor
+    /// and locking/snapshotting the incoming actor.
+    pub fn replace_scene_actor(
+        &mut self,
+        scene_id: SceneInstanceId,
+        role_slot: &str,
+        new_actor: EntityHandle,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> bool {
+        if !new_actor.is_valid() {
+            return false;
+        }
+        // Reject if new_actor is already participating in another active scene.
+        if self
+            .active
+            .values()
+            .any(|s| s.role_bindings.values().any(|&h| h == new_actor))
+        {
+            return false;
+        }
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        let Some(old_actor) = scene.role_bindings.get(role_slot).copied() else {
+            return false;
+        };
+        if old_actor == new_actor {
+            return true;
+        }
+        let other_actors: Vec<EntityHandle> = scene
+            .role_bindings
+            .values()
+            .copied()
+            .filter(|&h| h != old_actor)
+            .collect();
+        for &other in &other_actors {
+            out_cmds.push(SceneCommand::SetPairwiseNoCollision {
+                a: old_actor,
+                b: other,
+                suppress: false,
+            });
+            out_cmds.push(SceneCommand::SetPairwiseNoCollision {
+                a: new_actor,
+                b: other,
+                suppress: true,
+            });
+        }
+        out_cmds.push(SceneCommand::SetAmbientAiLock {
+            actor: old_actor,
+            locked: false,
+        });
+        out_cmds.push(SceneCommand::RestoreActorAppearance {
+            actor: old_actor,
+            scene: scene_id,
+        });
+        out_cmds.push(SceneCommand::SnapshotActorAppearance {
+            actor: new_actor,
+            scene: scene_id,
+        });
+        out_cmds.push(SceneCommand::SetAmbientAiLock {
+            actor: new_actor,
+            locked: true,
+        });
+        scene.role_bindings.insert(role_slot.to_string(), new_actor);
+        true
+    }
+
+    /// Spectator takeover: swap `new_actor` (typically the player) into `role_slot` of an active scene.
+    pub fn spectator_takeover(
+        &mut self,
+        scene_id: SceneInstanceId,
+        role_slot: &str,
+        new_actor: EntityHandle,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> bool {
+        self.replace_scene_actor(scene_id, role_slot, new_actor, out_cmds)
+    }
+
+    /// Relocate an active scene to a new anchor ID and/or world origin `(xyz, yaw_rad)`.
+    pub fn relocate_scene(
+        &mut self,
+        scene_id: SceneInstanceId,
+        new_anchor_id: Option<u64>,
+        new_origin_xyz: Option<[f32; 3]>,
+        new_yaw_rad: f32,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> bool {
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        if let Some(old_aid) = scene.anchor_id {
+            out_cmds.push(SceneCommand::ReserveAnchor {
+                anchor_id: old_aid,
+                scene: None,
+            });
+        }
+        scene.anchor_id = new_anchor_id;
+        if let Some(aid) = new_anchor_id {
+            out_cmds.push(SceneCommand::ReserveAnchor {
+                anchor_id: aid,
+                scene: Some(scene_id),
+            });
+        }
+        if let Some(pos) = new_origin_xyz {
+            if pos.iter().all(|v| v.is_finite()) && new_yaw_rad.is_finite() {
+                scene.relocated_origin = Some((pos, new_yaw_rad));
+            }
+        }
+        true
+    }
+
+    /// Smoothly transition an active scene's cast and anchor into `next_scene_hash`.
+    pub fn transition_to_scene(
+        &mut self,
+        manager: &mut ManifestManager,
+        scene_id: SceneInstanceId,
+        next_scene_hash: InternedId,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> Option<SceneInstanceId> {
+        let (roles, anchor_id) = {
+            let scene = self.active.get(&scene_id)?;
+            (scene.role_bindings.clone(), scene.anchor_id)
+        };
+        if !manager.current().scenes.contains_key(&next_scene_hash) {
+            return None;
+        }
+        let _ = self.end_scene_internal(manager, scene_id, false, None, out_cmds);
+        let next_spec = manager.current().scenes.get(&next_scene_hash)?.clone();
+        let mut next_bindings = BTreeMap::new();
+        let ordered_actors: Vec<EntityHandle> = roles.values().copied().collect();
+        for (idx, role) in next_spec.roles.iter().enumerate() {
+            if let Some(&h) = roles.get(&role.slot).or_else(|| ordered_actors.get(idx)) {
+                next_bindings.insert(role.slot.clone(), h);
+            }
+        }
+        self.start_scene(manager, next_scene_hash, next_bindings, anchor_id, out_cmds)
+    }
+
+    /// Enqueue a declarative `[[sequences]]` node list onto an active scene.
+    pub fn play_sequence(
+        &mut self,
+        scene_id: SceneInstanceId,
+        sequence_hash: InternedId,
+    ) -> bool {
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        let Some(seq) = scene.snapshot.sequences.get(&sequence_hash).cloned() else {
+            return false;
+        };
+        if seq.steps.is_empty() {
+            return false;
+        }
+        scene.pending_node_path = seq.steps.into_iter().map(|s| s.node_id).collect();
+        true
     }
 
     fn resolve_approach_pair(
@@ -1666,6 +1934,20 @@ impl SceneRunner {
                 }
             }
 
+            if scene.transition_stall_remaining_sec > 0.0 {
+                scene.transition_stall_remaining_sec =
+                    (scene.transition_stall_remaining_sec - world.delta_sec.max(0.0)).max(0.0);
+            }
+
+            let auto_target = if scene.transition_stall_remaining_sec <= 0.0 {
+                node.auto_transitions
+                    .iter()
+                    .find(|at| scene.node_total_elapsed_sec >= at.after_sec)
+                    .map(|at| at.to_node.clone())
+            } else {
+                None
+            };
+
             if let Some(edge) = Self::find_mid_node_transition(
                 spec,
                 &scene.current_node_id,
@@ -1677,8 +1959,58 @@ impl SceneRunner {
                 if !Self::transition_to_edge(scene, spec, edge, world, ctx, clips, out_cmds) {
                     finished.push((id, true));
                 }
+            } else if scene.transition_stall_remaining_sec <= 0.0
+                && !scene.pending_node_path.is_empty()
+                && (scene.node_elapsed_sec >= node.duration_sec || node.looping)
+            {
+                if let Some(next_node_id) = scene.pending_node_path.pop_front() {
+                    let synth_edge = EdgeSpec {
+                        from: scene.current_node_id.clone(),
+                        to: next_node_id,
+                        trigger: EdgeTrigger::OnComplete,
+                        input_action: None,
+                        crossfade_sec: 0.2,
+                        conditions: Vec::new(),
+                        entry_match: EntryMatchMode::None,
+                        inertialize_half_life_sec: None,
+                        origin: None,
+                        soft: false,
+                    };
+                    if !Self::transition_to_edge(
+                        scene,
+                        spec,
+                        &synth_edge,
+                        world,
+                        ctx,
+                        clips,
+                        out_cmds,
+                    ) {
+                        finished.push((id, true));
+                    }
+                }
+            } else if let Some(target_node) = auto_target {
+                let synth_edge = EdgeSpec {
+                    from: scene.current_node_id.clone(),
+                    to: target_node,
+                    trigger: EdgeTrigger::OnComplete,
+                    input_action: None,
+                    crossfade_sec: 0.2,
+                    conditions: Vec::new(),
+                    entry_match: EntryMatchMode::None,
+                    inertialize_half_life_sec: None,
+                    origin: None,
+                    soft: false,
+                };
+                if !Self::transition_to_edge(scene, spec, &synth_edge, world, ctx, clips, out_cmds)
+                {
+                    finished.push((id, true));
+                }
             } else if scene.node_elapsed_sec >= node.duration_sec {
-                if let Some(edge) =
+                if scene.transition_stall_remaining_sec > 0.0 {
+                    if node.duration_sec > 0.0 {
+                        scene.node_elapsed_sec %= node.duration_sec;
+                    }
+                } else if let Some(edge) =
                     Self::find_next_node(spec, &scene.current_node_id, &scene.role_bindings, ctx)
                 {
                     if !Self::transition_to_edge(scene, spec, edge, world, ctx, clips, out_cmds) {

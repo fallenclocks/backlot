@@ -99,7 +99,7 @@ struct LuaPluginSlot {
     sandbox: Arc<Mutex<LuaPluginSandbox>>,
 }
 
-const ALL_LUA_HOOK_KINDS: [HookKind; 23] = [
+const ALL_LUA_HOOK_KINDS: [HookKind; 35] = [
     HookKind::OnSceneStart,
     HookKind::OnSceneEnd,
     HookKind::OnInputOverride,
@@ -123,6 +123,18 @@ const ALL_LUA_HOOK_KINDS: [HookKind; 23] = [
     HookKind::OnRegionChanged,
     HookKind::OnTimeSkip,
     HookKind::OnConsoleCommand,
+    HookKind::OnScenePreparing,
+    HookKind::OnSceneNodeEntering,
+    HookKind::OnOutfitChanged,
+    HookKind::OnItemEquipped,
+    HookKind::OnEntityStreamedIn,
+    HookKind::OnCombatStateChanged,
+    HookKind::OnActorWeaponChanged,
+    HookKind::OnFallLanded,
+    HookKind::OnRagdollChanged,
+    HookKind::OnMenuOpen,
+    HookKind::OnChoiceResolved,
+    HookKind::OnQteFinished,
 ];
 
 fn register_lua_sandbox_hooks(

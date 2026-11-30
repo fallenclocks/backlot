@@ -113,6 +113,30 @@ pub enum HookKind {
     OnTimeSkip = 21,
     /// Fired when a registered developer console command is invoked (v0.9+).
     OnConsoleCommand = 22,
+    /// Bounded interception before a scene starts; returning `Handled` vetoes start (v0.9+).
+    OnScenePreparing = 23,
+    /// Bounded interception before transitioning into a scene node; returning `Handled` vetoes transition (v0.9+).
+    OnSceneNodeEntering = 24,
+    /// Fired when an actor's outfit hash changes (v0.9+).
+    OnOutfitChanged = 25,
+    /// Fired when an actor equips or unequips a tracked item/wearable (v0.9+).
+    OnItemEquipped = 26,
+    /// Safe first-tick observer fired when a new entity enters the active snapshot (v0.9+).
+    OnEntityStreamedIn = 27,
+    /// Fired when an actor enters or exits combat (`IN_COMBAT` edge) (v0.9+).
+    OnCombatStateChanged = 28,
+    /// Fired when an actor draws or holsters a weapon (`WEAPON_DRAWN` edge) (v0.9+).
+    OnActorWeaponChanged = 29,
+    /// Fired when an actor transitions from falling to grounded (`FALLING` falling edge) (v0.9+).
+    OnFallLanded = 30,
+    /// Fired when an actor enters or exits ragdoll (`RAGDOLL` edge) (v0.9+).
+    OnRagdollChanged = 31,
+    /// Fired immediately before the mod menu opens so plugins can refresh dynamic items (v0.9+).
+    OnMenuOpen = 32,
+    /// Fired when a cancellable `show_choice_modal` resolves or cancels (v0.9+).
+    OnChoiceResolved = 33,
+    /// Fired when a non-blocking `start_qte` succeeds, fails, or cancels (v0.9+).
+    OnQteFinished = 34,
 }
 
 impl HookKind {
@@ -141,6 +165,18 @@ impl HookKind {
             20 => Some(Self::OnRegionChanged),
             21 => Some(Self::OnTimeSkip),
             22 => Some(Self::OnConsoleCommand),
+            23 => Some(Self::OnScenePreparing),
+            24 => Some(Self::OnSceneNodeEntering),
+            25 => Some(Self::OnOutfitChanged),
+            26 => Some(Self::OnItemEquipped),
+            27 => Some(Self::OnEntityStreamedIn),
+            28 => Some(Self::OnCombatStateChanged),
+            29 => Some(Self::OnActorWeaponChanged),
+            30 => Some(Self::OnFallLanded),
+            31 => Some(Self::OnRagdollChanged),
+            32 => Some(Self::OnMenuOpen),
+            33 => Some(Self::OnChoiceResolved),
+            34 => Some(Self::OnQteFinished),
             _ => None,
         }
     }
@@ -593,11 +629,11 @@ mod tests {
         assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
         assert_eq!(HookResult::from_u32(2), None);
 
-        for raw in 0..=22 {
+        for raw in 0..=34 {
             let kind = HookKind::from_u32(raw).expect("valid HookKind");
             assert_eq!(kind as u32, raw);
         }
-        assert_eq!(HookKind::from_u32(23), None);
+        assert_eq!(HookKind::from_u32(35), None);
 
         let dt_us = pack_delta_us(0.05);
         assert_eq!(dt_us, 50_000);

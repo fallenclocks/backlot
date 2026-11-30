@@ -55,7 +55,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - **Transactional staging:** Mutating/UI calls roll back if a hook errors or exceeds its instruction/memory budget.
 - **HookEventView (`ev`):** `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Never store `ev` across ticks. Return `"handled"` to stop propagation or `"pass_through"` (or `nil`) to continue.
 
-### All 23 Hook Callbacks (`HookKind` `0..=22`)
+### All 35 Hook Callbacks (`HookKind` `0..=34`)
 
 | ID | C Constant | Lua Global Function | Typical `ev.param_hash` |
 | :--- | :--- | :--- | :--- |
@@ -82,10 +82,22 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 | `20` | `GTA_HOOK_ON_REGION_CHANGED` | `on_region_changed(ev)` | New region hash (`ev.scene_handle` = previous region hash) |
 | `21` | `GTA_HOOK_ON_TIME_SKIP` | `on_time_skip(ev)` | Delta game seconds (`ev.extra_f32` = exact float seconds) |
 | `22` | `GTA_HOOK_ON_CONSOLE_COMMAND` | `on_console_command(ev)` | `host.intern(command)` (`ev.payload` = arg string) |
+| `23` | `GTA_HOOK_ON_SCENE_PREPARING` | `on_scene_preparing(ev)` | Scene hash (return `"handled"` to veto scene start) |
+| `24` | `GTA_HOOK_ON_SCENE_NODE_ENTERING` | `on_scene_node_entering(ev)` | Target node hash (return `"handled"` to veto jump/navigate) |
+| `25` | `GTA_HOOK_ON_OUTFIT_CHANGED` | `on_outfit_changed(ev)` | New `outfit_hash` (`ev.scene_handle` = previous hash) |
+| `26` | `GTA_HOOK_ON_ITEM_EQUIPPED` | `on_item_equipped(ev)` | Wearable bits (`ev.payload` = `{ wearable_bits, equipped, prop_hash }`) |
+| `27` | `GTA_HOOK_ON_ENTITY_STREAMED_IN` | `on_entity_streamed_in(ev)` | Actor `model_hash` (first tick observed) |
+| `28` | `GTA_HOOK_ON_COMBAT_STATE_CHANGED` | `on_combat_state_changed(ev)` | `1` entering combat / `0` leaving |
+| `29` | `GTA_HOOK_ON_ACTOR_WEAPON_CHANGED` | `on_actor_weapon_changed(ev)` | `1` weapon drawn / `0` holstered |
+| `30` | `GTA_HOOK_ON_FALL_LANDED` | `on_fall_landed(ev)` | `0` (`FALLING` falling edge) |
+| `31` | `GTA_HOOK_ON_RAGDOLL_CHANGED` | `on_ragdoll_changed(ev)` | `1` ragdolled / `0` recovered |
+| `32` | `GTA_HOOK_ON_MENU_OPEN` | `on_menu_open(ev)` | `0` (refresh dynamic menu items via `host.update_menu_item`) |
+| `33` | `GTA_HOOK_ON_CHOICE_RESOLVED` | `on_choice_resolved(ev)` | Selected option hash (`ev.payload` = `{ request_id, cancelled, index?, option_id? }`) |
+| `34` | `GTA_HOOK_ON_QTE_FINISHED` | `on_qte_finished(ev)` | `1` succeeded / `2` cancelled / `0` failed (`ev.payload` = `{ qte_id, succeeded, cancelled, progress }`) |
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (96 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (128 Functions)
 
 ### Core, Config, Imports, Events & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -199,6 +211,40 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - `host.get_locale() -> string`
 - `host.log(level, message) -> boolean`
 - Plus O(N) non-ReDoS `string.split`, `string.trim`, `string.replace`, `string.starts_with`, `string.ends_with`, and budget-enforced cooperative tasks `backlot.spawn(function(ctx) ctx:wait_sec(1.0) end)`.
+
+### Sprint B: Scene Director, Multi-Slot Furniture, Decals/Facial, Economy/Law & Controller UI
+- `host.navigate_to_node(scene_handle, target_node_id) -> boolean` *(shortest BFS path across scene edges including cross-pack reverse edges)*
+- `host.stall_scene_transition(scene_handle, stall_sec) -> boolean`
+- `host.replace_scene_actor(scene_handle, role_slot, new_actor) -> boolean`
+- `host.transition_to_scene(scene_handle, next_scene_id) -> boolean`
+- `host.relocate_scene(scene_handle, anchor_opt?, x?, y?, z?, yaw?) -> boolean`
+- `host.spectator_takeover(scene_handle, role_slot, actor_handle) -> boolean`
+- `host.play_sequence(scene_handle, seq_id) -> boolean` *(enqueues declarative `[[sequences]]`)*
+- `host.query_anchor_models(tag_prefix?) -> [{ id, tags, model_hashes, slots }]`
+- `host.get_garment_info(actor, slot) -> { slot, state, drawable_id, thickness_mm, always_remove, never_remove, strip_layer, has_open_variant, has_displaced_variant, has_removed_variant } | nil`
+- `host.apply_decal(actor, decal_id, zone_tag, opacity?, ttl_sec?, wash_in_water?) -> boolean`
+- `host.clear_decals(actor, zone_opt?) -> boolean`
+- `host.get_decals(actor) -> [{ decal_id, zone_tag, opacity, stacks, wash_in_water }]`
+- `host.set_surface_scalars(actor, { wetness?, sweat?, dirt? }) -> boolean`
+- `host.get_surface_scalars(actor) -> { wetness, sweat, dirt }`
+- `host.set_facial_layer(actor, layer, expression, mask?, weight?, ttl_sec?) -> boolean` *(4-layer channel-masked mixer with mouth arbitration)*
+- `host.clear_facial_layer(actor, layer) -> boolean`
+- `host.transfer_actor_cash(from_actor, to_actor, amount_cents) -> boolean`
+- `host.transfer_actor_weapon(from_actor, to_actor, weapon) -> boolean`
+- `host.stash_put(container_id, item_id, category, qty?, metadata?) -> boolean`
+- `host.stash_take(container_id, item_id, qty?) -> boolean`
+- `host.stash_list(container_id) -> [{ item_id, category, quantity, metadata }]`
+- `host.emit_sound_stimulus(x, y, z, radius_m, tag, source_opt?) -> boolean`
+- `host.report_crime(suspect, crime_tag, severity?, witness_opt?) -> boolean`
+- `host.trigger_arrest(suspect, officer_opt?, reason_opt?) -> boolean`
+- `host.register_zone(zone_id, x, y, z, radius_m, tag_opt?) -> boolean` *(emits `"zone.enter"` / `"zone.exit"` custom events)*
+- `host.unregister_zone(zone_id) -> boolean`
+- `host.show_choice_modal(req_id, title, prompt, options, opts?: { cancellable?, timeout_sec? }) -> boolean`
+- `host.cancel_choice_modal() -> boolean`
+- `host.start_qte(qte_id, label, duration_sec, spec: { kind?, key?, presses?, sweet_min?, sweet_max?, cursor_speed? }) -> boolean`
+- `host.cancel_qte() -> boolean`
+- `host.update_menu_item(item_id, { label?, toggle?, slider?, text?, selected? }) -> boolean`
+- `host.ask_text(req_id, title, default_opt?) -> boolean`
 
 ---
 

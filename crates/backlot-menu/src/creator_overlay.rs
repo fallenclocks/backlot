@@ -38,8 +38,10 @@ impl Default for OverlayTimelineState {
 /// Live tuning sliders for spatial nudges, spring physics, and contact drivers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayTuningSliders {
+    pub nudge_dx_mm: f32,
     pub nudge_dy_mm: f32,
     pub nudge_dz_mm: f32,
+    pub nudge_dyaw_deg: f32,
     pub spring_freq_scale: f32,
     pub spring_damping_scale: f32,
     pub contact_driver_weight: f32,
@@ -49,8 +51,10 @@ pub struct OverlayTuningSliders {
 impl Default for OverlayTuningSliders {
     fn default() -> Self {
         Self {
+            nudge_dx_mm: 0.0,
             nudge_dy_mm: 0.0,
             nudge_dz_mm: 0.0,
+            nudge_dyaw_deg: 0.0,
             spring_freq_scale: 1.0,
             spring_damping_scale: 1.0,
             contact_driver_weight: 1.0,
@@ -69,6 +73,12 @@ pub enum CreatorOverlayAction {
     JumpToNode { scene_id: u64, node_id: String },
     CycleGarmentState { slot: u8, state: u8 },
     ToggleFirstPersonStabilizer(bool),
+    SetNudge {
+        dx_mm: f32,
+        dy_mm: f32,
+        dz_mm: f32,
+        dyaw_deg: f32,
+    },
     HotReloadPacks,
     SaveNudges,
 }

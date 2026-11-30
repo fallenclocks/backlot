@@ -37,6 +37,18 @@ namespace Backlot.Sdk
         public const uint HookOnRegionChanged = 20;
         public const uint HookOnTimeSkip = 21;
         public const uint HookOnConsoleCommand = 22;
+        public const uint HookOnScenePreparing = 23;
+        public const uint HookOnSceneNodeEntering = 24;
+        public const uint HookOnOutfitChanged = 25;
+        public const uint HookOnItemEquipped = 26;
+        public const uint HookOnEntityStreamedIn = 27;
+        public const uint HookOnCombatStateChanged = 28;
+        public const uint HookOnActorWeaponChanged = 29;
+        public const uint HookOnFallLanded = 30;
+        public const uint HookOnRagdollChanged = 31;
+        public const uint HookOnMenuOpen = 32;
+        public const uint HookOnChoiceResolved = 33;
+        public const uint HookOnQteFinished = 34;
 
         public static ulong Fnv1a64(string text)
         {

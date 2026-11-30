@@ -780,6 +780,230 @@ function host.get_locale() end
 ---@return boolean
 function host.log(level, message) end
 
+-- ============================================================================
+-- Sprint B: Modern Scene Director, Multi-Slot Furniture, Wardrobe/Decals/Facial, Economy/Law & Controller UI
+-- ============================================================================
+
+--- Computes the shortest BFS path across scene edges (including cross-pack reverse edges) to `target_node_id` and enqueues the route.
+---@param scene_handle SceneHandle
+---@param target_node_id string
+---@return boolean
+function host.navigate_to_node(scene_handle, target_node_id) end
+
+--- Stalls automatic node completion / `auto_transitions` on `scene_handle` for `stall_sec` seconds.
+---@param scene_handle SceneHandle
+---@param stall_sec number
+---@return boolean
+function host.stall_scene_transition(scene_handle, stall_sec) end
+
+--- Swaps `new_actor` into `role_slot` of an active scene, cleanly restoring the outgoing actor.
+---@param scene_handle SceneHandle
+---@param role_slot string
+---@param new_actor EntityHandle
+---@return boolean
+function host.replace_scene_actor(scene_handle, role_slot, new_actor) end
+
+--- Smoothly transitions an active scene's cast and anchor into `next_scene_id`.
+---@param scene_handle SceneHandle
+---@param next_scene_id string
+---@return boolean
+function host.transition_to_scene(scene_handle, next_scene_id) end
+
+--- Relocates an active scene to a new anchor ID and/or world position `(x, y, z, yaw_rad)`.
+---@param scene_handle SceneHandle
+---@param anchor_opt? string
+---@param x_opt? number
+---@param y_opt? number
+---@param z_opt? number
+---@param yaw_opt? number
+---@return boolean
+function host.relocate_scene(scene_handle, anchor_opt, x_opt, y_opt, z_opt, yaw_opt) end
+
+--- Swaps a spectator actor (typically the player) into `role_slot` of a live scene.
+---@param scene_handle SceneHandle
+---@param role_slot string
+---@param actor_handle EntityHandle
+---@return boolean
+function host.spectator_takeover(scene_handle, role_slot, actor_handle) end
+
+--- Enqueues a declarative `[[sequences]]` node list onto an active scene.
+---@param scene_handle SceneHandle
+---@param seq_id string
+---@return boolean
+function host.play_sequence(scene_handle, seq_id) end
+
+--- Queries multi-slot `[[anchor_models]]` definitions optionally filtered by dotted tag prefix (e.g. `"Furniture.Bench"`).
+---@param tag_prefix? string
+---@return { id: string, tags: string[], model_hashes: integer[], slots: { slot_id: string, x: number, y: number, z: number, yaw_deg: number }[] }[]
+function host.query_anchor_models(tag_prefix) end
+
+--- Returns rich garment metadata and strip policy (`always_remove`, `never_remove`, `strip_layer`, available variants) for `slot`.
+---@param actor_handle EntityHandle
+---@param slot GarmentSlot | integer
+---@return { slot: integer, state: string, drawable_id: integer, thickness_mm: number, always_remove: boolean, never_remove: boolean, strip_layer: integer, has_open_variant: boolean, has_displaced_variant: boolean, has_removed_variant: boolean } | nil
+function host.get_garment_info(actor_handle, slot) end
+
+--- Applies or stacks a body-zone decal on `actor_handle` with optional TTL and water-wash behavior.
+---@param actor_handle EntityHandle
+---@param decal_id string
+---@param zone_tag string
+---@param opacity_opt? number
+---@param ttl_opt? number
+---@param wash_opt? boolean
+---@return boolean
+function host.apply_decal(actor_handle, decal_id, zone_tag, opacity_opt, ttl_opt, wash_opt) end
+
+--- Clears decals on `actor_handle`, optionally restricted to a specific `zone_tag`.
+---@param actor_handle EntityHandle
+---@param zone_opt? string
+---@return boolean
+function host.clear_decals(actor_handle, zone_opt) end
+
+--- Returns active stacked decals on `actor_handle`.
+---@param actor_handle EntityHandle
+---@return { decal_id: string, zone_tag: string, opacity: number, stacks: integer, wash_in_water: boolean }[]
+function host.get_decals(actor_handle) end
+
+--- Sets native RAGE-aligned surface scalars (`wetness`, `sweat`, `dirt` in `0..1`) on `actor_handle`.
+---@param actor_handle EntityHandle
+---@param opts { wetness?: number, sweat?: number, dirt?: number }
+---@return boolean
+function host.set_surface_scalars(actor_handle, opts) end
+
+--- Returns current surface scalars (`{ wetness, sweat, dirt }`) for `actor_handle`.
+---@param actor_handle EntityHandle
+---@return { wetness: number, sweat: number, dirt: number }
+function host.get_surface_scalars(actor_handle) end
+
+--- Sets a priority-layered, channel-masked facial blend (`layer`: `"base"|"dialogue"|"scene"|"reactive"` or `0..3`) with mouth arbitration.
+---@param actor_handle EntityHandle
+---@param layer "base" | "dialogue" | "scene" | "reactive" | integer
+---@param expression string
+---@param mask_opt? integer
+---@param weight_opt? number
+---@param ttl_opt? number
+---@return boolean
+function host.set_facial_layer(actor_handle, layer, expression, mask_opt, weight_opt, ttl_opt) end
+
+--- Clears a facial mixer layer on `actor_handle`.
+---@param actor_handle EntityHandle
+---@param layer "base" | "dialogue" | "scene" | "reactive" | integer
+---@return boolean
+function host.clear_facial_layer(actor_handle, layer) end
+
+--- Transfers `amount_cents` cash between two actors.
+---@param from_actor EntityHandle
+---@param to_actor EntityHandle
+---@param amount_cents integer
+---@return boolean
+function host.transfer_actor_cash(from_actor, to_actor, amount_cents) end
+
+--- Transfers a weapon (hash or name) from `from_actor` to `to_actor`.
+---@param from_actor EntityHandle
+---@param to_actor EntityHandle
+---@param weapon string | integer
+---@return boolean
+function host.transfer_actor_weapon(from_actor, to_actor, weapon) end
+
+--- Stores items into a named `StashRegistry` container (for confiscations, lockers, and handoffs).
+---@param container_id string
+---@param item_id string
+---@param category string
+---@param qty_opt? integer
+---@param meta_opt? string
+---@return boolean
+function host.stash_put(container_id, item_id, category, qty_opt, meta_opt) end
+
+--- Removes up to `qty_opt` (default `1`) of `item_id` from a named stash container.
+---@param container_id string
+---@param item_id string
+---@param qty_opt? integer
+---@return boolean
+function host.stash_take(container_id, item_id, qty_opt) end
+
+--- Lists all items currently stored inside `container_id`.
+---@param container_id string
+---@return { item_id: string, category: string, quantity: integer, metadata: string }[]
+function host.stash_list(container_id) end
+
+--- Emits a world sound stimulus at `(x, y, z)` with `radius_m` to alert nearby AI/witnesses.
+---@param x number
+---@param y number
+---@param z number
+---@param radius_m number
+---@param tag string
+---@param source_opt? EntityHandle
+---@return boolean
+function host.emit_sound_stimulus(x, y, z, radius_m, tag, source_opt) end
+
+--- Reports a crime against `suspect` with severity (`0..1`) and optional `witness`.
+---@param suspect EntityHandle
+---@param crime_tag string
+---@param sev_opt? number
+---@param witness_opt? EntityHandle
+---@return boolean
+function host.report_crime(suspect, crime_tag, sev_opt, witness_opt) end
+
+--- Triggers an arrest handoff on `suspect` by optional `officer` with `reason_opt`.
+---@param suspect EntityHandle
+---@param officer_opt? EntityHandle
+---@param reason_opt? string
+---@return boolean
+function host.trigger_arrest(suspect, officer_opt, reason_opt) end
+
+--- Registers a spherical spatial trigger zone emitting `"zone.enter"` / `"zone.exit"` custom events.
+---@param zone_id string
+---@param x number
+---@param y number
+---@param z number
+---@param radius_m number
+---@param tag_opt? string
+---@return boolean
+function host.register_zone(zone_id, x, y, z, radius_m, tag_opt) end
+
+--- Unregisters a previously registered spatial trigger zone.
+---@param zone_id string
+---@return boolean
+function host.unregister_zone(zone_id) end
+
+--- Opens a cancellable controller-first choice modal (result delivered via `on_choice_resolved`).
+---@param req_id integer | string
+---@param title string
+---@param prompt string
+---@param options (string | { id: string, label?: string, hint?: string })[]
+---@param opts_opt? { cancellable?: boolean, timeout_sec?: number }
+---@return boolean
+function host.show_choice_modal(req_id, title, prompt, options, opts_opt) end
+
+--- Cancels the currently active choice modal.
+---@return boolean
+function host.cancel_choice_modal() end
+
+--- Starts a non-blocking Quick-Time Event (`kind`: `"press"|"mash"|"timing_bar"`; result via `on_qte_finished`).
+---@param qte_id integer | string
+---@param label string
+---@param duration_sec number
+---@param spec { kind?: "press" | "mash" | "timing_bar", key?: string | integer, presses?: integer, sweet_min?: number, sweet_max?: number, cursor_speed?: number }
+---@return boolean
+function host.start_qte(qte_id, label, duration_sec, spec) end
+
+--- Cancels the currently active non-blocking QTE.
+---@return boolean
+function host.cancel_qte() end
+
+--- Dynamically updates an existing menu item's label or value (e.g., inside `on_menu_open`).
+---@param item_id string
+---@param opts { label?: string, toggle?: boolean, slider?: number, text?: string, selected?: integer }
+---@return boolean
+function host.update_menu_item(item_id, opts) end
+
+--- Queues an interactive text-entry prompt request (`req_id`, `title`, optional `default_text`).
+---@param req_id integer | string
+---@param title string
+---@param default_opt? string
+---@return boolean
+function host.ask_text(req_id, title, default_opt) end
+
 ---@class BacklotTaskCtx
 local BacklotTaskCtx = {}
 ---@param sec number
@@ -892,6 +1116,54 @@ on_time_skip = nil
 --- Called when an unrecognized command is entered in the in-game developer console (`ev.param_hash` = command hash, `ev.payload` = argument string).
 ---@type fun(ev: HookEventView): HookResult?
 on_console_command = nil
+
+--- Bounded pre-flight interception fired before a triggered scene starts; return `"handled"` to veto (`ev.actor_handle` = lead actor, `ev.param_hash` = scene hash).
+---@type fun(ev: HookEventView): HookResult?
+on_scene_preparing = nil
+
+--- Bounded interception fired before a scene jumps/navigates into a node; return `"handled"` to veto (`ev.scene_handle`, `ev.param_hash` = node hash).
+---@type fun(ev: HookEventView): HookResult?
+on_scene_node_entering = nil
+
+--- Called when an actor's `outfit_hash` changes (`ev.scene_handle` = prev hash, `ev.actor_handle`, `ev.param_hash` = new hash).
+---@type fun(ev: HookEventView): HookResult?
+on_outfit_changed = nil
+
+--- Called when a wearable/prop item is equipped or removed (`ev.actor_handle`, `ev.param_hash` = wearable bits, `ev.payload` = `{ wearable_bits, equipped, prop_hash }`).
+---@type fun(ev: HookEventView): HookResult?
+on_item_equipped = nil
+
+--- Safe first-tick hook fired once when a tracked actor first streams into `WorldSnapshot` (`ev.actor_handle`, `ev.param_hash` = model hash).
+---@type fun(ev: HookEventView): HookResult?
+on_entity_streamed_in = nil
+
+--- Called when an actor enters or exits combat (`ev.actor_handle`, `ev.param_hash` = `1` entering / `0` leaving).
+---@type fun(ev: HookEventView): HookResult?
+on_combat_state_changed = nil
+
+--- Called when an actor draws or holsters a weapon (`ev.actor_handle`, `ev.param_hash` = `1` drawn / `0` holstered).
+---@type fun(ev: HookEventView): HookResult?
+on_actor_weapon_changed = nil
+
+--- Called on the falling edge when a falling actor lands (`ev.actor_handle`).
+---@type fun(ev: HookEventView): HookResult?
+on_fall_landed = nil
+
+--- Called when an actor enters or exits ragdoll state (`ev.actor_handle`, `ev.param_hash` = `1` ragdolled / `0` recovered).
+---@type fun(ev: HookEventView): HookResult?
+on_ragdoll_changed = nil
+
+--- Called immediately before the unified mod menu drawer opens so plugins can refresh dynamic items via `host.update_menu_item`.
+---@type fun(ev: HookEventView): HookResult?
+on_menu_open = nil
+
+--- Called when a `host.show_choice_modal` selection is confirmed, cancelled, or timed out (`ev.payload` = `{ request_id, cancelled, index?, option_id? }`).
+---@type fun(ev: HookEventView): HookResult?
+on_choice_resolved = nil
+
+--- Called when a non-blocking `host.start_qte` succeeds, fails, or is cancelled (`ev.payload` = `{ qte_id, succeeded, cancelled, progress }`).
+---@type fun(ev: HookEventView): HookResult?
+on_qte_finished = nil
 
 --- Optional live hot-reload hook: return a JSON-serializable table to preserve across reload.
 ---@type fun(): table?

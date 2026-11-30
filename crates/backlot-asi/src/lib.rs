@@ -54,21 +54,24 @@ use backlot_native::{
 use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
 use backlot_sdk::{
     hooks::CorridorTelemetrySnapshot, pack_delta_us, pack_opaque_handle, unpack_opaque_handle,
-    ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, ChannelQuerySnapshot,
-    ColdQueryProvider, DeferredPluginAction, EntityTagEntry, HookDispatchContext, HookDispatcher,
-    HookEvent, HookKind, HookPayloadData, HookQueryState, HookResult, HotkeyRegistration,
-    HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers, LayerTraceSummary, LoadedPluginSet,
-    PluginExportRouter, PluginReloadOutcome, PoliceBoloQuery, RadialMenuEntry,
-    RelationshipSnapshot, RumorSnapshot, SceneCatalogItem, SdkStatus, UiRegistry,
-    VehicleQuerySnapshot,
+    ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, AnchorModelSnapshot,
+    AnchorSlotSnapshot, ChannelQuerySnapshot, ChoiceModalOutcome, ChoiceModalRequest,
+    ChoiceModalState, ChoiceOption, ColdQueryProvider, DecalSnapshot, DeferredPluginAction,
+    EntityTagEntry, GarmentInfoSnapshot, HookDispatchContext, HookDispatcher, HookEvent, HookKind,
+    HookPayloadData, HookQueryState, HookResult, HotkeyRegistration, HotkeyRegistry,
+    InteractionPrompt, KeyChord, KeyModifiers, LayerTraceSummary, LoadedPluginSet,
+    PluginExportRouter, PluginReloadOutcome, PoliceBoloQuery, QteKind, QteOutcome, QteRequest,
+    QteState, RadialMenuEntry, RelationshipSnapshot, RumorSnapshot, SceneCatalogItem, SdkStatus,
+    StashItemSnapshot, SurfaceScalarsSnapshot, UiRegistry, VehicleQuerySnapshot,
 };
 use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
-    load_user_overrides, AlignmentNudgeStore, BclipLibrary, ChannelArbiter, ChannelKind,
-    ChannelTarget, ChannelValue, ConditionalLayerRunner, ConsequenceProposal, ConsequenceRegistry,
-    EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode, GarmentRegistry, GarmentSlot,
-    GarmentState, LeaseScope, ManifestManager, NudgeKey, PackManifest, PhaseWarpProfile,
-    QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
+    load_user_overrides, sort_roles_for_scene, AlignmentNudgeStore, BclipLibrary, ChannelArbiter,
+    ChannelKind, ChannelTarget, ChannelValue, ConditionalLayerRunner, ConsequenceProposal,
+    ConsequenceRegistry, DecalRegistry, EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode,
+    FacialLayer, FacialMixer, GarmentRegistry, GarmentSlot, GarmentState, LeaseScope,
+    ManifestManager, ManifestSnapshot, NudgeKey, PackManifest, PhaseWarpProfile, QuarantinedPack,
+    SceneRunner, StashRegistry, TriggerMode, TriggerZone, UserOverrides, ZoneRegistry,
 };
 use serde::Serialize;
 use tracing::warn;
@@ -764,7 +767,10 @@ pub struct PluginLogEntry {
 #[derive(Debug)]
 struct RuntimeColdQueryProvider {
     cast_view: Arc<CastReadView>,
+    manifest_snapshot: Arc<ManifestSnapshot>,
     channels: ChannelArbiter,
+    decals: DecalRegistry,
+    stashes: StashRegistry,
     garment_states: BTreeMap<(EntityHandle, u8), u8>,
     actor_identities: BTreeMap<u64, ActorIdentitySnapshot>,
     companions: Vec<u64>,
@@ -905,6 +911,99 @@ impl ColdQueryProvider for RuntimeColdQueryProvider {
         self.export_router
             .call_export(plugin_id, export_name, args_json)
     }
+
+    fn query_anchor_models(&self, tag_prefix: Option<&str>) -> Vec<AnchorModelSnapshot> {
+        self.manifest_snapshot
+            .query_anchor_models(tag_prefix)
+            .into_iter()
+            .map(|m| AnchorModelSnapshot {
+                id: m.id.clone(),
+                tags: m.tags.clone(),
+                model_hashes: m.model_hashes.clone(),
+                slots: m
+                    .slots
+                    .iter()
+                    .map(|sl| AnchorSlotSnapshot {
+                        slot_id: sl.slot_id.clone(),
+                        offset_xyz: sl.offset_xyz,
+                        yaw_deg: sl.yaw_deg,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn get_garment_info(&self, actor_handle: u64, slot: u8) -> Option<GarmentInfoSnapshot> {
+        let slot_enum = GarmentSlot::from_u8(slot)?;
+        let (raw, gen) = unpack_opaque_handle(actor_handle);
+        let handle = EntityHandle::new(raw, gen);
+        let model_hash = self
+            .actor_identities
+            .get(&actor_handle)
+            .map(|id| id.model_hash)
+            .filter(|&h| h != 0);
+        let cur_state = self
+            .garment_states
+            .get(&(handle, slot))
+            .and_then(|&s| GarmentState::from_u8(s))
+            .unwrap_or(GarmentState::Worn);
+        let info = self
+            .manifest_snapshot
+            .garments
+            .get_garment_info(model_hash, slot_enum, 0, cur_state);
+        Some(GarmentInfoSnapshot {
+            slot,
+            state: info.state as u8,
+            drawable_id: info.drawable_id,
+            thickness_mm: info.thickness_mm,
+            always_remove: info.always_remove,
+            never_remove: info.never_remove,
+            strip_layer: info.strip_layer,
+            has_open_variant: info.has_open_variant,
+            has_displaced_variant: info.has_displaced_variant,
+            has_removed_variant: info.has_removed_variant,
+        })
+    }
+
+    fn get_decals(&self, actor_handle: u64) -> Vec<DecalSnapshot> {
+        let (raw, gen) = unpack_opaque_handle(actor_handle);
+        let handle = EntityHandle::new(raw, gen);
+        self.decals
+            .get_decals(handle)
+            .iter()
+            .map(|d| DecalSnapshot {
+                decal_id: d.decal_id.clone(),
+                zone_tag: d.zone_tag.clone(),
+                opacity: d.opacity,
+                stacks: d.stacks,
+                wash_in_water: d.wash_in_water,
+            })
+            .collect()
+    }
+
+    fn get_surface_scalars(&self, actor_handle: u64) -> SurfaceScalarsSnapshot {
+        let (raw, gen) = unpack_opaque_handle(actor_handle);
+        let handle = EntityHandle::new(raw, gen);
+        let sc = self.decals.get_surface_scalars(handle);
+        SurfaceScalarsSnapshot {
+            wetness: sc.wetness,
+            sweat: sc.sweat,
+            dirt: sc.dirt,
+        }
+    }
+
+    fn stash_list(&self, container_id: &str) -> Vec<StashItemSnapshot> {
+        self.stashes
+            .list(container_id)
+            .iter()
+            .map(|i| StashItemSnapshot {
+                item_id: i.item_id.clone(),
+                category: i.category.clone(),
+                quantity: i.quantity,
+                metadata: i.metadata.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
@@ -919,12 +1018,20 @@ pub struct RuntimeHost<B: GameBridge> {
     pub leases: EntityLeaseRegistry,
     pub channels: ChannelArbiter,
     pub consequences: ConsequenceRegistry,
+    pub facial_mixer: FacialMixer,
+    pub decals: DecalRegistry,
+    pub stashes: StashRegistry,
+    pub zones: ZoneRegistry,
+    pub choice_modal: ChoiceModalState,
+    pub qte: QteState,
+    pub pending_text_prompts: VecDeque<(u64, u64, String, String)>,
     pub hooks: HookDispatcher,
     pub ui_registry: UiRegistry,
     pub hotkeys: HotkeyRegistry,
     pub plugin_logs: VecDeque<PluginLogEntry>,
     pub circuit_breaker_toasts: VecDeque<String>,
     last_player_region_hash: Option<u64>,
+    prev_actor_states: BTreeMap<EntityHandle, (ActorStateFlags, u64)>,
     pub address_table: Arc<AddressLookupTable>,
     pub target_profile: GameTargetProfile,
     pub live_image_base: u64,
@@ -1020,12 +1127,20 @@ impl<B: GameBridge> RuntimeHost<B> {
             leases: EntityLeaseRegistry::new(),
             channels: ChannelArbiter::new(),
             consequences: ConsequenceRegistry::new(),
+            facial_mixer: FacialMixer::new(),
+            decals: DecalRegistry::new(),
+            stashes: StashRegistry::new(),
+            zones: ZoneRegistry::new(),
+            choice_modal: ChoiceModalState::new(),
+            qte: QteState::new(),
+            pending_text_prompts: VecDeque::with_capacity(32),
             hooks: HookDispatcher::default(),
             ui_registry: UiRegistry::default(),
             hotkeys: HotkeyRegistry::new(),
             plugin_logs: VecDeque::with_capacity(256),
             circuit_breaker_toasts: VecDeque::with_capacity(32),
             last_player_region_hash: None,
+            prev_actor_states: BTreeMap::new(),
             address_table: Arc::new(AddressLookupTable::default()),
             target_profile: GameTargetProfile::gta6_default(),
             live_image_base: 0,
@@ -1338,11 +1453,118 @@ impl<B: GameBridge> RuntimeHost<B> {
             for rec in &set.loaded {
                 self.ui_registry.clear_owner(rec.plugin_id_hash);
                 self.channels.release_owner(rec.plugin_id_hash);
+                self.zones.clear_owner(rec.plugin_id_hash);
                 #[cfg(feature = "menu")]
                 self.menu_host.clear_owner(rec.plugin_id_hash);
                 self.hotkeys.clear_owner(rec.plugin_id_hash);
             }
             set.unload(&mut self.hooks);
+        }
+    }
+
+    /// Open the unified mod menu drawer, firing `HookKind::OnMenuOpen` so plugins can
+    /// dynamically refresh item labels/values via `host.update_menu_item(...)` first.
+    #[cfg(feature = "menu")]
+    pub fn open_menu_with_hook(&mut self) {
+        let ev = HookEvent::new(HookKind::OnMenuOpen, self.last_tick, 0, 0, 0);
+        let _ = self.dispatch_hook_into(&ev, false);
+        self.menu_host.set_open(true);
+    }
+
+    /// Confirm the active controller-first choice modal and emit `HookKind::OnChoiceResolved`.
+    pub fn confirm_choice_modal(&mut self) -> Option<ChoiceModalOutcome> {
+        let out = self.choice_modal.confirm();
+        self.drain_choice_modal_outcomes(self.last_tick, false);
+        out
+    }
+
+    /// Cancel the active choice modal and emit `HookKind::OnChoiceResolved`.
+    pub fn cancel_choice_modal(&mut self, force: bool) -> Option<ChoiceModalOutcome> {
+        let out = self.choice_modal.cancel(force);
+        self.drain_choice_modal_outcomes(self.last_tick, false);
+        out
+    }
+
+    /// Submit a key/gamepad press to the active non-blocking QTE and emit `HookKind::OnQteFinished` if resolved.
+    pub fn submit_qte_input(&mut self, vk_code: u32) -> Option<QteOutcome> {
+        let out = self.qte.submit_input(vk_code);
+        self.drain_qte_outcomes(self.last_tick, false);
+        out
+    }
+
+    fn drain_choice_modal_outcomes(&mut self, tick: TickId, in_tick: bool) {
+        let outcomes = self.choice_modal.drain_outcomes();
+        for out in outcomes {
+            let (request_id, option_hash, payload_json) = match out {
+                ChoiceModalOutcome::Selected {
+                    request_id,
+                    index,
+                    option_id,
+                    ..
+                } => {
+                    let opt_hash = hash_canonical_str(&option_id);
+                    let json = serde_json::json!({
+                        "request_id": request_id,
+                        "cancelled": false,
+                        "index": index,
+                        "option_id": option_id,
+                    })
+                    .to_string();
+                    (request_id, opt_hash, json)
+                }
+                ChoiceModalOutcome::Cancelled { request_id, .. } => {
+                    let json = serde_json::json!({
+                        "request_id": request_id,
+                        "cancelled": true,
+                    })
+                    .to_string();
+                    (request_id, 0u64, json)
+                }
+            };
+            let ev = HookEvent::new(
+                HookKind::OnChoiceResolved,
+                tick,
+                request_id,
+                0,
+                option_hash,
+            );
+            let payload = Some(HookPayloadData {
+                kind: HookKind::OnChoiceResolved as u32,
+                topic_hash: request_id,
+                payload_utf8: payload_json,
+                extra_u64: option_hash,
+                extra_f32: 0.0,
+            });
+            let _ = self.dispatch_hook_into_depth_with_payload(&ev, in_tick, 0, false, 0.0, payload);
+        }
+    }
+
+    fn drain_qte_outcomes(&mut self, tick: TickId, in_tick: bool) {
+        let outcomes = self.qte.drain_outcomes();
+        for out in outcomes {
+            let result_code: u64 = if out.succeeded {
+                1
+            } else if out.cancelled {
+                2
+            } else {
+                0
+            };
+            let json = serde_json::json!({
+                "qte_id": out.qte_id,
+                "succeeded": out.succeeded,
+                "cancelled": out.cancelled,
+                "progress": out.progress,
+            })
+            .to_string();
+            let ev = HookEvent::new(HookKind::OnQteFinished, tick, out.qte_id, 0, result_code);
+            let payload = Some(HookPayloadData {
+                kind: HookKind::OnQteFinished as u32,
+                topic_hash: out.qte_id,
+                payload_utf8: json,
+                extra_u64: result_code,
+                extra_f32: out.progress,
+            });
+            let _ = self.dispatch_hook_into_depth_with_payload(&ev, in_tick, 0, false, 0.0, payload);
         }
     }
 
@@ -2725,7 +2947,10 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         Arc::new(RuntimeColdQueryProvider {
             cast_view: Arc::clone(&self.cached_cast_view),
+            manifest_snapshot: self.manifests.current(),
             channels: self.channels.clone(),
+            decals: self.decals.clone(),
+            stashes: self.stashes.clone(),
             garment_states: self.garment_states.clone(),
             actor_identities,
             companions,
@@ -3217,6 +3442,20 @@ impl<B: GameBridge> RuntimeHost<B> {
                     node_id,
                     match_mode,
                 } => {
+                    let node_hash = hash_canonical_str(&node_id);
+                    let enter_ev = HookEvent::new(
+                        HookKind::OnSceneNodeEntering,
+                        tick,
+                        scene_id,
+                        0,
+                        node_hash,
+                    );
+                    if depth < 4
+                        && self.dispatch_hook_into_depth(&enter_ev, in_tick, depth + 1, false, 0.0)
+                            == Ok(HookResult::Handled)
+                    {
+                        continue;
+                    }
                     if match_mode != 0 {
                         let mode = EntryMatchMode::from_u8(match_mode).unwrap_or_default();
                         let _ = self.runner.jump_to_node_with_match(
@@ -3414,6 +3653,30 @@ impl<B: GameBridge> RuntimeHost<B> {
                         equipped,
                         prop_hash,
                     });
+                    if depth < 4 {
+                        let payload_json = serde_json::json!({
+                            "wearable_bits": wearable_bits,
+                            "equipped": equipped,
+                            "prop_hash": prop_hash,
+                        })
+                        .to_string();
+                        custom_events.push((
+                            HookEvent::new(
+                                HookKind::OnItemEquipped,
+                                tick,
+                                prop_hash,
+                                actor_handle,
+                                u64::from(wearable_bits),
+                            ),
+                            Some(HookPayloadData {
+                                kind: HookKind::OnItemEquipped as u32,
+                                topic_hash: u64::from(wearable_bits),
+                                payload_utf8: payload_json,
+                                extra_u64: prop_hash,
+                                extra_f32: if equipped { 1.0 } else { 0.0 },
+                            }),
+                        ));
+                    }
                 }
                 DeferredPluginAction::AcquireLease {
                     actor_handle,
@@ -4021,6 +4284,574 @@ impl<B: GameBridge> RuntimeHost<B> {
                         message,
                     });
                 }
+                // --- Stage 10C Sprint B: Modern Scene Director, Multi-Slot Furniture, Decals/Facial, Economy/Law & Controller UI ---
+                DeferredPluginAction::TriggerSceneWithOptions {
+                    scene_hash,
+                    actor_handles,
+                    anchor_hash,
+                    auto_sort_roles,
+                    start_node,
+                } => {
+                    let lead_actor = actor_handles.first().copied().unwrap_or(0);
+                    let prep_ev = HookEvent::new(
+                        HookKind::OnScenePreparing,
+                        tick,
+                        anchor_hash,
+                        lead_actor,
+                        scene_hash,
+                    );
+                    if depth < 4
+                        && self.dispatch_hook_into_depth(&prep_ev, in_tick, depth + 1, false, 0.0)
+                            == Ok(HookResult::Handled)
+                    {
+                        continue;
+                    }
+                    let snap = self.manifests.current();
+                    let bindings = if let Some(scene) = snap.scenes.get(&scene_hash) {
+                        if auto_sort_roles {
+                            let candidates: Vec<(EntityHandle, Vec<String>)> = actor_handles
+                                .iter()
+                                .map(|&opaque| {
+                                    let (raw, gen) = unpack_opaque_handle(opaque);
+                                    let h = EntityHandle::new(raw, gen);
+                                    let mut tags = self.cached_cast_view.status_tags_for_handle(h);
+                                    if let Some(a) =
+                                        self.main_snapshot.actors.iter().find(|a| a.handle == h)
+                                    {
+                                        for entry in evaluate_actor_distributions(
+                                            &snap,
+                                            &self.main_snapshot,
+                                            a,
+                                        )
+                                        .tags
+                                        {
+                                            tags.push(entry.tag);
+                                        }
+                                    }
+                                    (h, tags)
+                                })
+                                .collect();
+                            sort_roles_for_scene(scene, &candidates)
+                        } else {
+                            let mut map = BTreeMap::new();
+                            for (idx, handle) in actor_handles.iter().enumerate() {
+                                let (raw, gen) = unpack_opaque_handle(*handle);
+                                let slot = scene
+                                    .roles
+                                    .get(idx)
+                                    .map(|r| r.slot.clone())
+                                    .unwrap_or_else(|| format!("actor_{idx}"));
+                                map.insert(slot, EntityHandle::new(raw, gen));
+                            }
+                            map
+                        }
+                    } else {
+                        let mut map = BTreeMap::new();
+                        for (idx, handle) in actor_handles.iter().enumerate() {
+                            let (raw, gen) = unpack_opaque_handle(*handle);
+                            let slot = if idx == 0 {
+                                "initiator".to_string()
+                            } else if idx == 1 {
+                                "target".to_string()
+                            } else {
+                                format!("actor_{idx}")
+                            };
+                            map.insert(slot, EntityHandle::new(raw, gen));
+                        }
+                        map
+                    };
+                    let anchor_id = (anchor_hash != 0).then_some(anchor_hash);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    if let Some(sid) = self.runner.start_scene(
+                        &mut self.manifests,
+                        scene_hash,
+                        bindings,
+                        anchor_id,
+                        out_cmds,
+                    ) {
+                        if let Some(ref node_id) = start_node {
+                            let out_cmds = if in_tick {
+                                &mut self.cmd_scratch
+                            } else {
+                                &mut self.pending_init_cmds
+                            };
+                            let _ = self.runner.jump_to_node(
+                                sid,
+                                node_id,
+                                &self.main_snapshot,
+                                self.cached_cast_view.as_ref(),
+                                Some(&self.nudges),
+                                Some(&self.bclip_library),
+                                out_cmds,
+                            );
+                        }
+                        let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, 0, scene_hash);
+                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
+                    }
+                }
+                DeferredPluginAction::NavigateToNode {
+                    scene_id,
+                    target_node_id,
+                } => {
+                    let node_hash = hash_canonical_str(&target_node_id);
+                    let enter_ev = HookEvent::new(
+                        HookKind::OnSceneNodeEntering,
+                        tick,
+                        scene_id,
+                        0,
+                        node_hash,
+                    );
+                    if depth < 4
+                        && self.dispatch_hook_into_depth(&enter_ev, in_tick, depth + 1, false, 0.0)
+                            == Ok(HookResult::Handled)
+                    {
+                        continue;
+                    }
+                    let _ = self.runner.navigate_to_node(scene_id, &target_node_id);
+                }
+                DeferredPluginAction::StallSceneTransition {
+                    scene_id,
+                    stall_sec,
+                } => {
+                    let _ = self.runner.stall_scene_transition(scene_id, stall_sec);
+                }
+                DeferredPluginAction::ReplaceSceneActor {
+                    scene_id,
+                    role_slot,
+                    new_actor,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(new_actor);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    let _ = self.runner.replace_scene_actor(
+                        scene_id,
+                        &role_slot,
+                        EntityHandle::new(raw, gen),
+                        out_cmds,
+                    );
+                }
+                DeferredPluginAction::TransitionToScene {
+                    scene_id,
+                    next_scene_hash,
+                } => {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    if let Some(new_sid) = self.runner.transition_to_scene(
+                        &mut self.manifests,
+                        scene_id,
+                        next_scene_hash,
+                        out_cmds,
+                    ) {
+                        self.dispatch_scene_end_into(scene_id, tick, in_tick);
+                        let ev =
+                            HookEvent::new(HookKind::OnSceneStart, tick, new_sid, 0, next_scene_hash);
+                        let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
+                    }
+                }
+                DeferredPluginAction::RelocateScene {
+                    scene_id,
+                    anchor_hash,
+                    pos_xyz,
+                    yaw_rad,
+                } => {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    let _ = self.runner.relocate_scene(
+                        scene_id,
+                        anchor_hash,
+                        pos_xyz,
+                        yaw_rad,
+                        out_cmds,
+                    );
+                }
+                DeferredPluginAction::SpectatorTakeover {
+                    scene_id,
+                    role_slot,
+                    actor_handle,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    let _ = self.runner.spectator_takeover(
+                        scene_id,
+                        &role_slot,
+                        EntityHandle::new(raw, gen),
+                        out_cmds,
+                    );
+                }
+                DeferredPluginAction::PlaySequence {
+                    scene_id,
+                    sequence_hash,
+                } => {
+                    let _ = self.runner.play_sequence(scene_id, sequence_hash);
+                }
+                DeferredPluginAction::ApplyDecal {
+                    actor_handle,
+                    decal_id,
+                    zone_tag,
+                    opacity,
+                    ttl_sec,
+                    wash_in_water,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor = EntityHandle::new(raw, gen);
+                    if self.decals.apply_decal(
+                        actor,
+                        decal_id.clone(),
+                        zone_tag.clone(),
+                        opacity,
+                        ttl_sec,
+                        wash_in_water,
+                    ) {
+                        let out_cmds = if in_tick {
+                            &mut self.cmd_scratch
+                        } else {
+                            &mut self.pending_init_cmds
+                        };
+                        out_cmds.push(SceneCommand::ApplyDecal {
+                            actor,
+                            decal_hash: hash_canonical_str(&decal_id),
+                            zone_hash: hash_canonical_str(&zone_tag),
+                            opacity,
+                            ttl_sec: ttl_sec.unwrap_or(0.0),
+                        });
+                    }
+                }
+                DeferredPluginAction::ClearDecals {
+                    actor_handle,
+                    zone_tag,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor = EntityHandle::new(raw, gen);
+                    let _ = self.decals.clear_decals(actor, zone_tag.as_deref());
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::ClearDecals {
+                        actor,
+                        zone_hash: zone_tag.as_deref().map(hash_canonical_str),
+                    });
+                }
+                DeferredPluginAction::SetSurfaceScalars {
+                    actor_handle,
+                    wetness,
+                    sweat,
+                    dirt,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor = EntityHandle::new(raw, gen);
+                    if self
+                        .decals
+                        .set_surface_scalars(actor, wetness, sweat, dirt)
+                    {
+                        let sc = self.decals.get_surface_scalars(actor);
+                        let out_cmds = if in_tick {
+                            &mut self.cmd_scratch
+                        } else {
+                            &mut self.pending_init_cmds
+                        };
+                        out_cmds.push(SceneCommand::SetSurfaceScalars {
+                            actor,
+                            wetness: Some(sc.wetness),
+                            sweat: Some(sc.sweat),
+                            dirt: Some(sc.dirt),
+                        });
+                    }
+                }
+                DeferredPluginAction::SetFacialLayer {
+                    actor_handle,
+                    layer,
+                    expression,
+                    channel_mask,
+                    weight,
+                    ttl_sec,
+                } => {
+                    if let Some(layer_enum) = FacialLayer::from_u8(layer) {
+                        let (raw, gen) = unpack_opaque_handle(actor_handle);
+                        let _ = self.facial_mixer.set_layer(
+                            EntityHandle::new(raw, gen),
+                            layer_enum,
+                            expression,
+                            channel_mask,
+                            weight,
+                            ttl_sec,
+                        );
+                    }
+                }
+                DeferredPluginAction::ClearFacialLayer {
+                    actor_handle,
+                    layer,
+                } => {
+                    if let Some(layer_enum) = FacialLayer::from_u8(layer) {
+                        let (raw, gen) = unpack_opaque_handle(actor_handle);
+                        let _ = self
+                            .facial_mixer
+                            .clear_layer(EntityHandle::new(raw, gen), layer_enum);
+                    }
+                }
+                DeferredPluginAction::TransferActorCash {
+                    from_actor,
+                    to_actor,
+                    amount_cents,
+                } => {
+                    let (fr, fg) = unpack_opaque_handle(from_actor);
+                    let (tr, tg) = unpack_opaque_handle(to_actor);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::TransferActorCash {
+                        from_actor: EntityHandle::new(fr, fg),
+                        to_actor: EntityHandle::new(tr, tg),
+                        amount_cents,
+                    });
+                }
+                DeferredPluginAction::TransferActorWeapon {
+                    from_actor,
+                    to_actor,
+                    weapon_hash,
+                } => {
+                    let (fr, fg) = unpack_opaque_handle(from_actor);
+                    let (tr, tg) = unpack_opaque_handle(to_actor);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::TransferActorWeapon {
+                        from_actor: EntityHandle::new(fr, fg),
+                        to_actor: EntityHandle::new(tr, tg),
+                        weapon_hash,
+                    });
+                }
+                DeferredPluginAction::StashPut {
+                    container_id,
+                    item_id,
+                    category,
+                    quantity,
+                    metadata,
+                } => {
+                    let _ = self
+                        .stashes
+                        .put(container_id, item_id, category, quantity, metadata);
+                }
+                DeferredPluginAction::StashTake {
+                    container_id,
+                    item_id,
+                    quantity,
+                } => {
+                    let _ = self.stashes.take(&container_id, &item_id, quantity);
+                }
+                DeferredPluginAction::EmitSoundStimulus {
+                    origin_xyz,
+                    radius_m,
+                    tag,
+                    source_actor,
+                } => {
+                    let source = source_actor.map(|h| {
+                        let (r, g) = unpack_opaque_handle(h);
+                        EntityHandle::new(r, g)
+                    });
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::EmitSoundStimulus {
+                        origin_world: origin_xyz,
+                        radius_m,
+                        tag_hash: hash_canonical_str(&tag),
+                        source_actor: source,
+                    });
+                }
+                DeferredPluginAction::ReportCrime {
+                    suspect,
+                    crime_tag,
+                    severity,
+                    witness,
+                } => {
+                    let (sr, sg) = unpack_opaque_handle(suspect);
+                    let witness_h = witness.map(|h| {
+                        let (r, g) = unpack_opaque_handle(h);
+                        EntityHandle::new(r, g)
+                    });
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::ReportCrime {
+                        suspect: EntityHandle::new(sr, sg),
+                        crime_hash: hash_canonical_str(&crime_tag),
+                        severity,
+                        witness: witness_h,
+                    });
+                }
+                DeferredPluginAction::TriggerArrest {
+                    suspect,
+                    officer,
+                    reason_tag,
+                } => {
+                    let (sr, sg) = unpack_opaque_handle(suspect);
+                    let officer_h = officer.map(|h| {
+                        let (r, g) = unpack_opaque_handle(h);
+                        EntityHandle::new(r, g)
+                    });
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::TriggerArrest {
+                        suspect: EntityHandle::new(sr, sg),
+                        officer: officer_h,
+                        reason_hash: hash_canonical_str(&reason_tag),
+                    });
+                }
+                DeferredPluginAction::RegisterZone {
+                    zone_id,
+                    owner_id,
+                    center_xyz,
+                    radius_m,
+                    tag,
+                } => {
+                    let _ = self.zones.register(TriggerZone {
+                        id: zone_id,
+                        owner_id,
+                        center_xyz,
+                        radius_m,
+                        tag,
+                    });
+                }
+                DeferredPluginAction::UnregisterZone { zone_id } => {
+                    let _ = self.zones.unregister(&zone_id);
+                }
+                DeferredPluginAction::ShowChoiceModal {
+                    request_id,
+                    owner_id,
+                    title,
+                    prompt,
+                    options,
+                    cancellable,
+                    timeout_sec,
+                } => {
+                    let _ = self.choice_modal.show(ChoiceModalRequest {
+                        request_id,
+                        owner_id,
+                        title,
+                        prompt,
+                        options: options
+                            .into_iter()
+                            .map(|(id, label, hint)| ChoiceOption { id, label, hint })
+                            .collect(),
+                        cancellable,
+                        timeout_sec,
+                    });
+                }
+                DeferredPluginAction::CancelChoiceModal => {
+                    let _ = self.choice_modal.cancel(true);
+                }
+                DeferredPluginAction::StartQte {
+                    qte_id,
+                    owner_id,
+                    label,
+                    duration_sec,
+                    kind,
+                    target_vk,
+                    required_presses,
+                    sweet_min,
+                    sweet_max,
+                    cursor_speed,
+                } => {
+                    let qte_kind = match kind {
+                        1 => QteKind::Mash {
+                            target_vk,
+                            required_presses,
+                        },
+                        2 => QteKind::TimingBar {
+                            sweet_spot_min: sweet_min,
+                            sweet_spot_max: sweet_max,
+                            cursor_speed,
+                        },
+                        _ => QteKind::Press { target_vk },
+                    };
+                    let _ = self.qte.start(QteRequest {
+                        qte_id,
+                        owner_id,
+                        label,
+                        duration_sec,
+                        kind: qte_kind,
+                    });
+                }
+                DeferredPluginAction::CancelQte => {
+                    let _ = self.qte.cancel();
+                }
+                DeferredPluginAction::UpdateMenuItem {
+                    item_id_hash,
+                    label,
+                    toggle,
+                    slider,
+                    text,
+                    choice_selected,
+                } => {
+                    #[cfg(feature = "menu")]
+                    {
+                        if let Some(val) = toggle {
+                            let _ = self.menu_host.set_toggle(item_id_hash, val);
+                        }
+                        if let Some(val) = slider {
+                            let _ = self.menu_host.set_slider(item_id_hash, val);
+                        }
+                        if let Some(val) = text {
+                            let _ = self.menu_host.update_item(
+                                item_id_hash,
+                                None,
+                                Some(backlot_menu::MenuValue::ReadOnly(val)),
+                            );
+                        }
+                        if let Some(idx) = choice_selected {
+                            let _ = self.menu_host.set_choice(item_id_hash, idx);
+                        }
+                        if label.is_some() {
+                            let _ = self.menu_host.update_item(item_id_hash, label, None);
+                        }
+                    }
+                    #[cfg(not(feature = "menu"))]
+                    {
+                        let _ = (item_id_hash, label, toggle, slider, text, choice_selected);
+                    }
+                }
+                DeferredPluginAction::AskText {
+                    request_id,
+                    owner_id,
+                    title,
+                    default_text,
+                } => {
+                    if self.pending_text_prompts.len() >= 32 {
+                        self.pending_text_prompts.pop_front();
+                    }
+                    self.pending_text_prompts
+                        .push_back((request_id, owner_id, title, default_text));
+                }
             }
         }
         for (ev, payload) in custom_events {
@@ -4188,6 +5019,124 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             self.last_player_region_hash = Some(cur_region);
 
+            // Detect actor streaming, outfit, combat, weapon, fall-landed, and ragdoll edges.
+            let mut streamed_in_events: Vec<(u64, u64)> = Vec::new();
+            let mut outfit_events: Vec<(u64, u64, u64)> = Vec::new();
+            let mut combat_events: Vec<(u64, bool)> = Vec::new();
+            let mut weapon_events: Vec<(u64, bool)> = Vec::new();
+            let mut fall_events: Vec<u64> = Vec::new();
+            let mut ragdoll_events: Vec<(u64, bool)> = Vec::new();
+            let mut current_handles: Vec<EntityHandle> =
+                Vec::with_capacity(self.main_snapshot.actors.len());
+            for a in &self.main_snapshot.actors {
+                current_handles.push(a.handle);
+                let opaque = pack_opaque_handle(a.handle.raw, a.handle.gen);
+                if let Some(&(prev_flags, prev_outfit)) = self.prev_actor_states.get(&a.handle) {
+                    if prev_outfit != a.outfit_hash {
+                        outfit_events.push((opaque, prev_outfit, a.outfit_hash));
+                    }
+                    let was_combat = prev_flags.contains(ActorStateFlags::IN_COMBAT);
+                    let now_combat = a.flags.contains(ActorStateFlags::IN_COMBAT);
+                    if was_combat != now_combat {
+                        combat_events.push((opaque, now_combat));
+                    }
+                    let was_weapon = prev_flags.contains(ActorStateFlags::WEAPON_DRAWN);
+                    let now_weapon = a.flags.contains(ActorStateFlags::WEAPON_DRAWN);
+                    if was_weapon != now_weapon {
+                        weapon_events.push((opaque, now_weapon));
+                    }
+                    let was_falling = prev_flags.contains(ActorStateFlags::FALLING);
+                    let now_falling = a.flags.contains(ActorStateFlags::FALLING);
+                    if was_falling && !now_falling {
+                        fall_events.push(opaque);
+                    }
+                    let was_ragdoll = prev_flags.contains(ActorStateFlags::RAGDOLL);
+                    let now_ragdoll = a.flags.contains(ActorStateFlags::RAGDOLL);
+                    if was_ragdoll != now_ragdoll {
+                        ragdoll_events.push((opaque, now_ragdoll));
+                    }
+                } else {
+                    streamed_in_events.push((opaque, a.archetype_hash));
+                }
+                self.prev_actor_states
+                    .insert(a.handle, (a.flags, a.outfit_hash));
+            }
+            self.prev_actor_states
+                .retain(|h, _| current_handles.contains(h));
+
+            if self.hooks.has_active_listeners(HookKind::OnEntityStreamedIn) {
+                for (opaque, model_hash) in streamed_in_events {
+                    let ev = HookEvent::new(
+                        HookKind::OnEntityStreamedIn,
+                        tick,
+                        0,
+                        opaque,
+                        model_hash,
+                    );
+                    let _ = self.dispatch_hook_into(&ev, true);
+                }
+            }
+            if self.hooks.has_active_listeners(HookKind::OnOutfitChanged) {
+                for (opaque, prev_outfit, next_outfit) in outfit_events {
+                    let ev = HookEvent::new(
+                        HookKind::OnOutfitChanged,
+                        tick,
+                        prev_outfit,
+                        opaque,
+                        next_outfit,
+                    );
+                    let _ = self.dispatch_hook_into(&ev, true);
+                }
+            }
+            if self
+                .hooks
+                .has_active_listeners(HookKind::OnCombatStateChanged)
+            {
+                for (opaque, in_combat) in combat_events {
+                    let ev = HookEvent::new(
+                        HookKind::OnCombatStateChanged,
+                        tick,
+                        0,
+                        opaque,
+                        u64::from(in_combat),
+                    );
+                    let _ = self.dispatch_hook_into(&ev, true);
+                }
+            }
+            if self
+                .hooks
+                .has_active_listeners(HookKind::OnActorWeaponChanged)
+            {
+                for (opaque, drawn) in weapon_events {
+                    let ev = HookEvent::new(
+                        HookKind::OnActorWeaponChanged,
+                        tick,
+                        0,
+                        opaque,
+                        u64::from(drawn),
+                    );
+                    let _ = self.dispatch_hook_into(&ev, true);
+                }
+            }
+            if self.hooks.has_active_listeners(HookKind::OnFallLanded) {
+                for opaque in fall_events {
+                    let ev = HookEvent::new(HookKind::OnFallLanded, tick, 0, opaque, 0);
+                    let _ = self.dispatch_hook_into(&ev, true);
+                }
+            }
+            if self.hooks.has_active_listeners(HookKind::OnRagdollChanged) {
+                for (opaque, ragdoll) in ragdoll_events {
+                    let ev = HookEvent::new(
+                        HookKind::OnRagdollChanged,
+                        tick,
+                        0,
+                        opaque,
+                        u64::from(ragdoll),
+                    );
+                    let _ = self.dispatch_hook_into(&ev, true);
+                }
+            }
+
             #[cfg(feature = "menu")]
             {
                 let menu_actions = self.menu_host.drain_actions();
@@ -4346,6 +5295,50 @@ impl<B: GameBridge> RuntimeHost<B> {
                 &mut self.cmd_scratch,
             );
             let _ = self.channels.tick(frame_dt_sec as f32, &self.main_snapshot);
+            self.decals.tick(frame_dt_sec as f32, &self.main_snapshot);
+            self.facial_mixer.tick(frame_dt_sec as f32);
+            self.facial_mixer.emit_commands(&mut self.cmd_scratch);
+            let zone_transitions = self.zones.tick(&self.main_snapshot);
+            if !zone_transitions.is_empty()
+                && self.hooks.has_active_listeners(HookKind::OnCustomEvent)
+            {
+                for tr in zone_transitions {
+                    let topic = if tr.entered {
+                        "zone.enter"
+                    } else {
+                        "zone.exit"
+                    };
+                    let topic_hash = hash_canonical_str(topic);
+                    let actor_opaque = pack_opaque_handle(tr.actor.raw, tr.actor.gen);
+                    let payload_json = serde_json::json!({
+                        "zone_id": tr.zone_id,
+                        "tag": tr.tag,
+                        "entered": tr.entered,
+                    })
+                    .to_string();
+                    let ev = HookEvent::new(
+                        HookKind::OnCustomEvent,
+                        tick,
+                        hash_canonical_str(&tr.zone_id),
+                        actor_opaque,
+                        topic_hash,
+                    );
+                    let payload = Some(HookPayloadData {
+                        kind: HookKind::OnCustomEvent as u32,
+                        topic_hash,
+                        payload_utf8: payload_json,
+                        extra_u64: hash_canonical_str(&tr.tag),
+                        extra_f32: if tr.entered { 1.0 } else { 0.0 },
+                    });
+                    let _ = self.dispatch_hook_into_depth_with_payload(
+                        &ev, true, 0, false, 0.0, payload,
+                    );
+                }
+            }
+            self.choice_modal.tick(frame_dt_sec as f32);
+            self.drain_choice_modal_outcomes(tick, true);
+            self.qte.tick(frame_dt_sec as f32);
+            self.drain_qte_outcomes(tick, true);
             self.runner
                 .active_scene_ids(&mut self.post_tick_scene_ids_scratch);
             for i in 0..self.active_scene_ids_scratch.len() {
@@ -8603,6 +9596,166 @@ kind = "lua"
             .circuit_breaker_toasts
             .iter()
             .any(|t| t.contains("flaky_mod")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sprint_b_runtime_scene_director_world_systems_hooks_and_controller_ui() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_sprint_b_runtime_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let plugins_dir = tmp.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        std::fs::write(
+            plugins_dir.join("sprint_b_mod.lua"),
+            r#"
+            host.register_menu_tab("sb_tab", "Sprint B", 10)
+            host.register_menu_action("sb_tab", "sb_status", "Initial", 1)
+
+            streamed_count = 0
+            outfit_changed = 0
+            combat_toggled = 0
+            weapon_toggled = 0
+            fall_landed = 0
+            ragdoll_toggled = 0
+            zone_entered = false
+            choice_picked = ""
+            qte_passed = false
+
+            function on_entity_streamed_in(ev)
+                streamed_count = streamed_count + 1
+                host.apply_decal(ev.actor_handle, "mud", "BodyZone.Torso", 0.6, 30.0, true)
+                host.set_surface_scalars(ev.actor_handle, { wetness = 0.25, sweat = 0.5, dirt = 0.75 })
+                host.set_facial_layer(ev.actor_handle, "scene_override", "grin", 0x1F, 0.8, 10.0)
+                host.stash_put("camp_chest", "lantern", "gear", 2, "brass")
+                host.register_zone("camp_fire", 0.0, 0.0, 0.0, 5.0, "Zone.Camp")
+            end
+
+            function on_outfit_changed(ev) outfit_changed = outfit_changed + 1 end
+            function on_combat_state_changed(ev) combat_toggled = combat_toggled + 1 end
+            function on_actor_weapon_changed(ev) weapon_toggled = weapon_toggled + 1 end
+            function on_fall_landed(ev) fall_landed = fall_landed + 1 end
+            function on_ragdoll_changed(ev) ragdoll_toggled = ragdoll_toggled + 1 end
+
+            function on_custom_event(ev)
+                if ev.param_hash == host.intern("zone.enter") then
+                    zone_entered = true
+                elseif ev.param_hash == host.intern("sb.open_ui") then
+                    host.show_choice_modal(501, "Action", "Pick one", {
+                        { id = "accept", label = "Accept" },
+                        { id = "decline", label = "Decline" },
+                    }, { cancellable = true })
+                    host.start_qte(601, "Break Free", 5.0, { kind = "press", key = "GamepadA" })
+                    return "handled"
+                end
+            end
+
+            function on_choice_resolved(ev)
+                if ev.payload and ev.payload.option_id then
+                    choice_picked = ev.payload.option_id
+                end
+            end
+
+            function on_qte_finished(ev)
+                if ev.payload and ev.payload.succeeded then
+                    qte_passed = true
+                end
+            end
+
+            function on_menu_open(ev)
+                host.update_menu_item("sb_status", { label = "Refreshed!" })
+            end
+
+            host.export("stats", function()
+                return {
+                    streamed = streamed_count,
+                    outfit = outfit_changed,
+                    combat = combat_toggled,
+                    weapon = weapon_toggled,
+                    fall = fall_landed,
+                    ragdoll = ragdoll_toggled,
+                    zone = zone_entered,
+                    choice = choice_picked,
+                    qte = qte_passed,
+                }
+            end)
+            "#,
+        )
+        .unwrap();
+
+        let mut bridge = backlot_bridge::MockBridge::new(1.0 / 60.0);
+        let player = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            backlot_bridge::SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_plugins_from_dir(&plugins_dir).unwrap();
+
+        // Tick 1: actor streams in -> decals, surface scalars, facial layer, stash, zone registered
+        assert!(host.guarded_tick(1));
+        assert_eq!(host.decals.get_decals(player).len(), 1);
+        assert!((host.decals.get_surface_scalars(player).dirt - 0.75).abs() < 1e-4);
+        assert_eq!(host.stashes.list("camp_chest").len(), 1);
+
+        // Tick 2: actor enters camp_fire zone + flip flags (outfit, combat, weapon, falling, ragdoll)
+        host.bridge.set_actor_outfit_hash(player, 0xABCD);
+        host.bridge.set_actor_flags(
+            player,
+            ActorStateFlags::IS_PLAYER
+                | ActorStateFlags::IN_COMBAT
+                | ActorStateFlags::WEAPON_DRAWN
+                | ActorStateFlags::FALLING
+                | ActorStateFlags::RAGDOLL,
+        );
+        assert!(host.guarded_tick(2));
+        // Tick 3: clear FALLING to trigger OnFallLanded edge!
+        host.bridge.set_actor_flags(
+            player,
+            ActorStateFlags::IS_PLAYER | ActorStateFlags::IN_COMBAT | ActorStateFlags::WEAPON_DRAWN,
+        );
+        assert!(host.guarded_tick(3));
+
+        // Facial mixer evaluates active scene_override blend and emits ApplyFacialBlend
+        assert_eq!(host.facial_mixer.evaluate_actor(player).len(), 1);
+
+        // Controller-first choice modal & QTE
+        let _ = host.execute_console_command("emit sb.open_ui");
+        assert!(host.choice_modal.active().is_some());
+        assert!(host.confirm_choice_modal().is_some());
+        assert!(host.qte.active().is_some());
+        assert!(host.submit_qte_input(backlot_sdk::gamepad_vk::A).is_some());
+
+        // Dynamic menu refresh via OnMenuOpen
+        #[cfg(feature = "menu")]
+        {
+            host.open_menu_with_hook();
+            let item = host
+                .menu_host
+                .items()
+                .iter()
+                .find(|i| i.id_hash == hash_canonical_str("sb_status"))
+                .expect("menu item exists");
+            assert_eq!(item.label, "Refreshed!");
+        }
+
+        // Verify all Lua hook counters & outcomes via RPC export
+        let stats_json = host.execute_console_command("call sprint_b_mod stats []");
+        let stats: serde_json::Value = serde_json::from_str(&stats_json).unwrap();
+        assert_eq!(stats["streamed"], 1);
+        assert_eq!(stats["outfit"], 1);
+        assert_eq!(stats["combat"], 1);
+        assert_eq!(stats["weapon"], 1);
+        assert_eq!(stats["fall"], 1);
+        assert_eq!(stats["ragdoll"], 2);
+        assert_eq!(stats["zone"], true);
+        assert_eq!(stats["choice"], "accept");
+        assert_eq!(stats["qte"], true);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

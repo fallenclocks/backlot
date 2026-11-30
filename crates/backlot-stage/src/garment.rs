@@ -153,7 +153,8 @@ pub struct GarmentVariantSpec {
     pub exposes_flags: Vec<String>,
 }
 
-/// Declarative rule mapping a worn garment drawable to its `open`, `displaced`, and `removed` variants.
+/// Declarative rule mapping a worn garment drawable to its `open`, `displaced`, and `removed` variants,
+/// plus optional strip policies (`always_remove`, `never_remove`, `strip_layer`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GarmentRuleSpec {
@@ -169,6 +170,27 @@ pub struct GarmentRuleSpec {
     pub displaced: Option<GarmentVariantSpec>,
     #[serde(default)]
     pub removed: Option<GarmentVariantSpec>,
+    #[serde(default)]
+    pub always_remove: bool,
+    #[serde(default)]
+    pub never_remove: bool,
+    #[serde(default)]
+    pub strip_layer: u8,
+}
+
+/// Summary metadata returned by [`GarmentRegistry::get_garment_info`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GarmentInfo {
+    pub slot: GarmentSlot,
+    pub state: GarmentState,
+    pub drawable_id: i32,
+    pub thickness_mm: f32,
+    pub always_remove: bool,
+    pub never_remove: bool,
+    pub strip_layer: u8,
+    pub has_open_variant: bool,
+    pub has_displaced_variant: bool,
+    pub has_removed_variant: bool,
 }
 
 /// Compiled deterministic registry of garment state transition rules.
@@ -226,6 +248,50 @@ impl GarmentRegistry {
             GarmentState::Open => rule.open.as_ref(),
             GarmentState::Displaced => rule.displaced.as_ref(),
             GarmentState::Removed => rule.removed.as_ref(),
+        }
+    }
+
+    /// Return rich garment metadata & strip policy (`always_remove` / `never_remove` / `strip_layer`)
+    /// for a given slot and current state.
+    pub fn get_garment_info(
+        &self,
+        model_hash: Option<u64>,
+        slot: GarmentSlot,
+        worn_drawable_id: i32,
+        current_state: GarmentState,
+    ) -> GarmentInfo {
+        if let Some(rule) = self.get_rule(model_hash, slot, worn_drawable_id) {
+            let active_var = match current_state {
+                GarmentState::Worn => None,
+                GarmentState::Open => rule.open.as_ref(),
+                GarmentState::Displaced => rule.displaced.as_ref(),
+                GarmentState::Removed => rule.removed.as_ref(),
+            };
+            GarmentInfo {
+                slot,
+                state: current_state,
+                drawable_id: active_var.map_or(rule.worn_drawable_id, |v| v.drawable_id),
+                thickness_mm: active_var.map_or(rule.worn_thickness_mm, |v| v.thickness_mm),
+                always_remove: rule.always_remove,
+                never_remove: rule.never_remove,
+                strip_layer: rule.strip_layer,
+                has_open_variant: rule.open.is_some(),
+                has_displaced_variant: rule.displaced.is_some(),
+                has_removed_variant: rule.removed.is_some(),
+            }
+        } else {
+            GarmentInfo {
+                slot,
+                state: current_state,
+                drawable_id: worn_drawable_id,
+                thickness_mm: 0.0,
+                always_remove: false,
+                never_remove: false,
+                strip_layer: 0,
+                has_open_variant: false,
+                has_displaced_variant: false,
+                has_removed_variant: false,
+            }
         }
     }
 
@@ -525,6 +591,9 @@ mod tests {
             }),
             displaced: None,
             removed: None,
+            always_remove: false,
+            never_remove: false,
+            strip_layer: 0,
         });
         reg.insert(GarmentRuleSpec {
             model_hash: Some(0xDEAD_BEEF),
@@ -539,6 +608,9 @@ mod tests {
             }),
             displaced: None,
             removed: None,
+            always_remove: false,
+            never_remove: false,
+            strip_layer: 0,
         });
 
         let exact = reg

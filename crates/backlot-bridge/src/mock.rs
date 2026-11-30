@@ -1110,6 +1110,41 @@ impl GameBridge for MockBridge {
                         dropped_stale += 1;
                     }
                 }
+                SceneCommand::ApplyDecal { actor, .. }
+                | SceneCommand::ClearDecals { actor, .. }
+                | SceneCommand::SetSurfaceScalars { actor, .. }
+                | SceneCommand::ApplyFacialBlend { actor, .. } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                    }
+                }
+                SceneCommand::EmitSoundStimulus { source_actor, .. } => {
+                    if let Some(a) = source_actor {
+                        if !self.is_valid_actor(*a) {
+                            dropped_stale += 1;
+                        }
+                    }
+                }
+                SceneCommand::ReportCrime { suspect, .. }
+                | SceneCommand::TriggerArrest { suspect, .. } => {
+                    if !self.is_valid_actor(*suspect) {
+                        dropped_stale += 1;
+                    }
+                }
+                SceneCommand::TransferActorCash {
+                    from_actor,
+                    to_actor,
+                    ..
+                }
+                | SceneCommand::TransferActorWeapon {
+                    from_actor,
+                    to_actor,
+                    ..
+                } => {
+                    if !self.is_valid_actor(*from_actor) || !self.is_valid_actor(*to_actor) {
+                        dropped_stale += 1;
+                    }
+                }
             }
         }
 

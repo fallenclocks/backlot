@@ -12,7 +12,7 @@ use backlot_sdk::{
     DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
 };
 
-const ALL_HOOK_KINDS: [HookKind; 23] = [
+const ALL_HOOK_KINDS: [HookKind; 35] = [
     HookKind::OnSceneStart,
     HookKind::OnSceneEnd,
     HookKind::OnInputOverride,
@@ -36,6 +36,18 @@ const ALL_HOOK_KINDS: [HookKind; 23] = [
     HookKind::OnRegionChanged,
     HookKind::OnTimeSkip,
     HookKind::OnConsoleCommand,
+    HookKind::OnScenePreparing,
+    HookKind::OnSceneNodeEntering,
+    HookKind::OnOutfitChanged,
+    HookKind::OnItemEquipped,
+    HookKind::OnEntityStreamedIn,
+    HookKind::OnCombatStateChanged,
+    HookKind::OnActorWeaponChanged,
+    HookKind::OnFallLanded,
+    HookKind::OnRagdollChanged,
+    HookKind::OnMenuOpen,
+    HookKind::OnChoiceResolved,
+    HookKind::OnQteFinished,
 ];
 
 fn workspace_root() -> PathBuf {

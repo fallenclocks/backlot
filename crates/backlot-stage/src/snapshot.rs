@@ -3,15 +3,18 @@ use std::{
     sync::Arc,
 };
 
-use backlot_bridge::{hash_canonical_str, joaat, AnimDictHash, InternedId, SceneCommand};
+use backlot_bridge::{
+    hash_canonical_str, joaat, AnimDictHash, GameplayTag, InternedId, SceneCommand,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     contact_driver::ContactDriverSpec,
     garment::GarmentRegistry,
     manifest::{
-        AnimLayerSpec, BoneMaskSpec, ContactProfileSpec, ContentRating, DistributionRuleSpec,
-        PackManifest, PartialOverrideSpec, SceneSpec, SocketSpec,
+        AnchorModelSpec, AnimLayerSpec, BoneMaskSpec, ContactProfileSpec, ContentRating,
+        DistributionRuleSpec, PackManifest, PartialOverrideSpec, SceneSpec, SequenceSpec,
+        SocketSpec,
     },
     spring_bones::SpringBoneSpec,
 };
@@ -76,6 +79,10 @@ pub struct ManifestSnapshot {
     pub spring_bones: Vec<SpringBoneSpec>,
     /// Compiled semantic garment state transition registry aggregated in topological pack order.
     pub garments: GarmentRegistry,
+    /// Compiled multi-step scene sequences (`<pack_id>:<seq_id>` and bare `<seq_id>` hashes).
+    pub sequences: BTreeMap<InternedId, SequenceSpec>,
+    /// Multi-slot furniture / prop anchor model definitions aggregated across packs.
+    pub anchor_models: Vec<AnchorModelSpec>,
 }
 
 impl ManifestSnapshot {
@@ -93,6 +100,10 @@ impl ManifestSnapshot {
         let mut contact_drivers: Vec<ContactDriverSpec> = Vec::new();
         let mut spring_bones: Vec<SpringBoneSpec> = Vec::new();
         let mut garments = GarmentRegistry::new();
+        let mut sequences: BTreeMap<InternedId, SequenceSpec> = BTreeMap::new();
+        let mut anchor_models: Vec<AnchorModelSpec> = Vec::new();
+        let mut pending_reverse_edges = Vec::new();
+        let mut pending_patches = Vec::new();
 
         for pack in packs {
             for (mask_name, mask_spec) in &pack.bone_masks {
@@ -169,6 +180,68 @@ impl ManifestSnapshot {
             for rule in pack.garment_states.values() {
                 garments.insert(rule.clone());
             }
+            for seq in &pack.sequences {
+                let full_key = format!("{}:{}", pack.pack.id, seq.id);
+                sequences.insert(hash_canonical_str(&full_key), seq.clone());
+                sequences.insert(hash_canonical_str(&seq.id), seq.clone());
+            }
+            for model in &pack.anchor_models {
+                if let Some(pos) = anchor_models.iter().position(|m| m.id == model.id) {
+                    anchor_models[pos] = model.clone();
+                } else {
+                    anchor_models.push(model.clone());
+                }
+            }
+            for scene in &pack.scenes {
+                for edge in &scene.edges {
+                    if let Some(ref origin) = edge.origin {
+                        pending_reverse_edges.push((origin.clone(), edge.clone()));
+                    }
+                }
+            }
+            for patch in &pack.patches {
+                pending_patches.push(patch.clone());
+            }
+        }
+
+        // Apply cross-pack reverse-edge injections (`edge.origin = Some("<pack>:<scene>")`).
+        for (origin, mut edge) in pending_reverse_edges {
+            let target_hash = hash_canonical_str(&origin);
+            if let Some(target_scene) = scenes.get_mut(&target_hash) {
+                edge.origin = None;
+                target_scene.edges.push(edge);
+            }
+        }
+
+        // Apply generic non-destructive `[[patches]]` in topological pack order.
+        for patch in pending_patches {
+            let target_hash = hash_canonical_str(&patch.target_scene);
+            let Some(scene) = scenes.get_mut(&target_hash) else {
+                continue;
+            };
+            if let Some(ref node_id) = patch.target_node {
+                if let Some(node) = scene.nodes.iter_mut().find(|n| n.id == *node_id) {
+                    for t in &patch.add_tags {
+                        if !node.tags.contains(t) {
+                            node.tags.push(t.clone());
+                        }
+                    }
+                    node.tags.retain(|t| !patch.remove_tags.contains(t));
+                    for (k, v) in patch.add_actions {
+                        node.actions.insert(k, v);
+                    }
+                }
+            } else {
+                for t in &patch.add_tags {
+                    if !scene.tags.contains(t) {
+                        scene.tags.push(t.clone());
+                    }
+                }
+                scene.tags.retain(|t| !patch.remove_tags.contains(t));
+            }
+            for edge in patch.add_edges {
+                scene.edges.push(edge);
+            }
         }
 
         for list in overrides.values_mut() {
@@ -196,7 +269,23 @@ impl ManifestSnapshot {
             contact_drivers,
             spring_bones,
             garments,
+            sequences,
+            anchor_models,
         })
+    }
+
+    /// Query multi-slot furniture / prop anchor models matching an optional dotted `GameplayTag` prefix.
+    pub fn query_anchor_models(&self, tag_prefix: Option<&str>) -> Vec<&AnchorModelSpec> {
+        let parsed_prefix = tag_prefix.and_then(GameplayTag::parse);
+        self.anchor_models
+            .iter()
+            .filter(|m| match &parsed_prefix {
+                None => true,
+                Some(needle) => m.tags.iter().any(|t| {
+                    GameplayTag::parse(t).is_some_and(|parsed| parsed.matches_prefix(needle))
+                }),
+            })
+            .collect()
     }
 
     /// Enumerate loaded scenes matching `query` filters in deterministic `full_id` order.

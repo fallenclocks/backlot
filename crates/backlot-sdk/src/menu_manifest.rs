@@ -58,6 +58,10 @@ pub struct MenuItemManifest {
     pub text: String,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub repeat: Option<String>,
+    #[serde(default)]
+    pub repeat_labels: Vec<String>,
 }
 
 fn default_one() -> f32 {
@@ -73,7 +77,10 @@ fn default_step() -> f32 {
 pub struct HotkeyManifest {
     pub id: String,
     pub label: String,
+    #[serde(default)]
     pub vk: u32,
+    #[serde(default)]
+    pub chord: Option<String>,
     #[serde(default)]
     pub modifiers: Vec<String>,
     #[serde(default)]
@@ -158,20 +165,43 @@ pub fn apply_menu_manifest(
             "read_only" | "readonly" => MenuValue::ReadOnly(item.text.clone()),
             _ => MenuValue::Action,
         };
-        let _ = menu.register_item(MenuItem {
-            id_hash: hash_canonical_str(&item.id),
-            tab_id_hash,
-            owner_id: plugin_id_hash,
-            label: item.label.clone(),
-            value: val,
-            priority: item.priority,
-        });
+        if item.repeat.as_deref() == Some("role") {
+            let labels: Vec<String> = if item.repeat_labels.is_empty() {
+                vec!["Role 1".to_string(), "Role 2".to_string()]
+            } else {
+                item.repeat_labels.clone()
+            };
+            for (idx, role_label) in labels.iter().enumerate() {
+                let rep_id = format!("{}:{}", item.id, idx);
+                let _ = menu.register_item(MenuItem {
+                    id_hash: hash_canonical_str(&rep_id),
+                    tab_id_hash,
+                    owner_id: plugin_id_hash,
+                    label: format!("{} ({})", item.label, role_label),
+                    value: val.clone(),
+                    priority: item.priority,
+                });
+            }
+        } else {
+            let _ = menu.register_item(MenuItem {
+                id_hash: hash_canonical_str(&item.id),
+                tab_id_hash,
+                owner_id: plugin_id_hash,
+                label: item.label.clone(),
+                value: val,
+                priority: item.priority,
+            });
+        }
     }
 
     let mut conflicts = Vec::new();
     for hk in &manifest.hotkeys {
-        let mods = KeyModifiers::from_names(&hk.modifiers);
-        let chord = KeyChord::new(hk.vk, mods.bits());
+        let chord = if let Some(ref chord_str) = hk.chord {
+            KeyChord::parse(chord_str)
+                .unwrap_or_else(|| KeyChord::new(hk.vk, KeyModifiers::from_names(&hk.modifiers).bits()))
+        } else {
+            KeyChord::new(hk.vk, KeyModifiers::from_names(&hk.modifiers).bits())
+        };
         if let Ok(Some(c)) = hotkeys.register(HotkeyRegistration {
             action_id_hash: hash_canonical_str(&hk.id),
             owner_id: plugin_id_hash,

@@ -1,6 +1,6 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.8` (62 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.9` (128 `host.*` APIs · 35 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
 > Looking for C-ABI v0.8 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
@@ -170,6 +170,45 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.log(level, message)` | `level: "debug"\|"info"\|"warn"\|"error"`, `message: string` | `boolean` | Writes a structured message to the Backlot plugin log buffer. |
 
 *Also available in Sprint A:* O(N) non-ReDoS `string.split`, `string.trim`, `string.replace`, `string.starts_with`, `string.ends_with`, and budget-enforced cooperative tasks via `backlot.spawn(function(ctx) ctx:wait_sec(1.0); ctx:wait_event("topic") end)`.
+
+---
+
+## 6c. Sprint B Primitives: Scene Director, Multi-Slot Furniture, Decals/Facial, Economy/Law & Controller UI
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.navigate_to_node(scene_handle, target_node_id)` | `scene_handle: integer`, `target_node_id: string` | `boolean` | Computes the shortest BFS path across scene edges (including cross-pack reverse edges) and enqueues transitions to `target_node_id`. |
+| `host.stall_scene_transition(scene_handle, stall_sec)` | `scene_handle: integer`, `stall_sec: number` | `boolean` | Holds automatic node completion / `auto_transitions` for `stall_sec` seconds. |
+| `host.replace_scene_actor(scene_handle, role_slot, new_actor)` | `scene_handle: integer`, `role_slot: string`, `new_actor: integer` | `boolean` | Swaps `new_actor` into a live scene slot, cleanly restoring the outgoing actor's AI and appearance. |
+| `host.transition_to_scene(scene_handle, next_scene_id)` | `scene_handle: integer`, `next_scene_id: string` | `boolean` | Smoothly transitions an active scene's cast and anchor into `next_scene_id`. |
+| `host.relocate_scene(scene_handle, anchor_opt?, x?, y?, z?, yaw?)` | `scene_handle: integer`, optional anchor/origin | `boolean` | Moves an active scene to a new anchor and/or world position + yaw. |
+| `host.spectator_takeover(scene_handle, role_slot, actor_handle)` | `scene_handle: integer`, `role_slot: string`, `actor_handle: integer` | `boolean` | Lets a spectator (typically the player) take over a role slot in an active scene. |
+| `host.play_sequence(scene_handle, seq_id)` | `scene_handle: integer`, `seq_id: string` | `boolean` | Enqueues a declarative `[[sequences]]` node list onto an active scene. |
+| `host.query_anchor_models(tag_prefix?)` | `tag_prefix?: string` | `table[]` | Queries multi-slot `[[anchor_models]]` definitions optionally filtered by dotted tag prefix (e.g. `"Furniture.Bench"`). |
+| `host.get_garment_info(actor_handle, slot)` | `actor_handle: integer`, `slot: string\|integer` | `table\|nil` | Returns rich garment metadata and strip policy (`always_remove`, `never_remove`, `strip_layer`, available variants). |
+| `host.apply_decal(actor_handle, decal_id, zone_tag, opacity?, ttl_sec?, wash_in_water?)` | `actor_handle: integer`, `decal_id, zone_tag: string`, optional floats/bool | `boolean` | Applies or stacks a body-zone decal with TTL decay and optional automatic swim-cleaning. |
+| `host.clear_decals(actor_handle, zone_opt?)` | `actor_handle: integer`, `zone_opt?: string` | `boolean` | Clears decals on an actor (all zones or a specific `zone_tag`). |
+| `host.get_decals(actor_handle)` | `actor_handle: integer` | `table[]` | Lists active stacked decals `{ decal_id, zone_tag, opacity, stacks, wash_in_water }`. |
+| `host.set_surface_scalars(actor_handle, opts)` | `actor_handle: integer`, `{ wetness?, sweat?, dirt? }` | `boolean` | Sets RAGE-aligned wetness, sweat, and dirt scalars (`0.0..=1.0`). |
+| `host.get_surface_scalars(actor_handle)` | `actor_handle: integer` | `{ wetness, sweat, dirt }` | Reads current surface scalars for an actor. |
+| `host.set_facial_layer(actor_handle, layer, expression, mask?, weight?, ttl_sec?)` | `actor_handle: integer`, `layer: "base"\|"dialogue"\|"scene"\|"reactive"\|0..3`, `expression: string` | `boolean` | Drives the 4-layer channel-masked `FacialMixer` with automatic mouth arbitration. |
+| `host.clear_facial_layer(actor_handle, layer)` | `actor_handle: integer`, `layer` | `boolean` | Clears a facial mixer layer on an actor. |
+| `host.transfer_actor_cash(from_actor, to_actor, amount_cents)` | `from_actor, to_actor: integer`, `amount_cents: integer` | `boolean` | Transfers minor currency units between two actors. |
+| `host.transfer_actor_weapon(from_actor, to_actor, weapon)` | `from_actor, to_actor: integer`, `weapon: string\|integer` | `boolean` | Transfers a weapon between two actors. |
+| `host.stash_put(container_id, item_id, category, qty?, metadata?)` | `container_id, item_id, category: string`, `qty?: integer`, `metadata?: string` | `boolean` | Stores items in a named `StashRegistry` container. |
+| `host.stash_take(container_id, item_id, qty?)` | `container_id, item_id: string`, `qty?: integer` | `boolean` | Removes items from a named `StashRegistry` container. |
+| `host.stash_list(container_id)` | `container_id: string` | `table[]` | Lists all stored `{ item_id, category, quantity, metadata }` entries in a stash. |
+| `host.emit_sound_stimulus(x, y, z, radius_m, tag, source_opt?)` | coords, `radius_m: number`, `tag: string`, `source_opt?: integer` | `boolean` | Broadcasts a world sound stimulus to nearby AI/witnesses. |
+| `host.report_crime(suspect, crime_tag, severity?, witness_opt?)` | `suspect: integer`, `crime_tag: string`, `severity?: number`, `witness_opt?: integer` | `boolean` | Reports a crime against `suspect` into the native law/witness pipeline. |
+| `host.trigger_arrest(suspect, officer_opt?, reason_opt?)` | `suspect: integer`, `officer_opt?: integer`, `reason_opt?: string` | `boolean` | Triggers an arrest handoff on `suspect`. |
+| `host.register_zone(zone_id, x, y, z, radius_m, tag_opt?)` | `zone_id: string`, coords, `radius_m: number`, `tag_opt?: string` | `boolean` | Registers a spherical trigger zone that emits `"zone.enter"` / `"zone.exit"` custom events. |
+| `host.unregister_zone(zone_id)` | `zone_id: string` | `boolean` | Unregisters a spatial trigger zone. |
+| `host.show_choice_modal(req_id, title, prompt, options, opts?)` | `req_id`, `title, prompt: string`, `options: table`, `opts?: { cancellable?, timeout_sec? }` | `boolean` | Displays a cancellable controller-first choice modal (resolved via `on_choice_resolved`). |
+| `host.cancel_choice_modal()` | *(none)* | `boolean` | Cancels the active choice modal. |
+| `host.start_qte(qte_id, label, duration_sec, spec)` | `qte_id`, `label: string`, `duration_sec: number`, `spec: table` | `boolean` | Starts a non-blocking QTE (`kind`: `"press"`, `"mash"`, or `"timing_bar"`, resolved via `on_qte_finished`). |
+| `host.cancel_qte()` | *(none)* | `boolean` | Cancels the active QTE. |
+| `host.update_menu_item(item_id, opts)` | `item_id: string`, `{ label?, toggle?, slider?, text?, selected? }` | `boolean` | Dynamically updates a registered menu item (e.g., from `on_menu_open`). |
+| `host.ask_text(req_id, title, default_opt?)` | `req_id`, `title: string`, `default_opt?: string` | `boolean` | Queues an interactive text-entry prompt request. |
 
 ---
 

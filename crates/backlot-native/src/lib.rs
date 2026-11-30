@@ -2175,6 +2175,41 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     self.ops
                         .set_first_person_head_visibility(*actor, *visible, *near_clip_m);
                 }
+                SceneCommand::ApplyDecal { actor, .. }
+                | SceneCommand::ClearDecals { actor, .. }
+                | SceneCommand::SetSurfaceScalars { actor, .. }
+                | SceneCommand::ApplyFacialBlend { actor, .. } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                    }
+                }
+                SceneCommand::EmitSoundStimulus { source_actor, .. } => {
+                    if let Some(a) = source_actor {
+                        if !self.is_valid_entity(*a) {
+                            dropped += 1;
+                        }
+                    }
+                }
+                SceneCommand::ReportCrime { suspect, .. }
+                | SceneCommand::TriggerArrest { suspect, .. } => {
+                    if !self.is_valid_entity(*suspect) {
+                        dropped += 1;
+                    }
+                }
+                SceneCommand::TransferActorCash {
+                    from_actor,
+                    to_actor,
+                    ..
+                }
+                | SceneCommand::TransferActorWeapon {
+                    from_actor,
+                    to_actor,
+                    ..
+                } => {
+                    if !self.is_valid_entity(*from_actor) || !self.is_valid_entity(*to_actor) {
+                        dropped += 1;
+                    }
+                }
             }
         }
 

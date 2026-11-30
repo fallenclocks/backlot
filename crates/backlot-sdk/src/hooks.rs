@@ -256,6 +256,221 @@ pub enum DeferredPluginAction {
         level: u8,
         message: String,
     },
+    // Sprint B: Modern Scene Director, Furniture, Wardrobe/Decals/Facial, Economy/Law & Controller UI
+    NavigateToNode {
+        scene_id: SceneInstanceId,
+        target_node_id: String,
+    },
+    StallSceneTransition {
+        scene_id: SceneInstanceId,
+        stall_sec: f32,
+    },
+    ReplaceSceneActor {
+        scene_id: SceneInstanceId,
+        role_slot: String,
+        new_actor: u64,
+    },
+    TransitionToScene {
+        scene_id: SceneInstanceId,
+        next_scene_hash: u64,
+    },
+    RelocateScene {
+        scene_id: SceneInstanceId,
+        anchor_hash: Option<u64>,
+        pos_xyz: Option<[f32; 3]>,
+        yaw_rad: f32,
+    },
+    SpectatorTakeover {
+        scene_id: SceneInstanceId,
+        role_slot: String,
+        actor_handle: u64,
+    },
+    PlaySequence {
+        scene_id: SceneInstanceId,
+        sequence_hash: u64,
+    },
+    TriggerSceneWithOptions {
+        scene_hash: u64,
+        actor_handles: Vec<u64>,
+        anchor_hash: u64,
+        auto_sort_roles: bool,
+        start_node: Option<String>,
+    },
+    ApplyDecal {
+        actor_handle: u64,
+        decal_id: String,
+        zone_tag: String,
+        opacity: f32,
+        ttl_sec: Option<f32>,
+        wash_in_water: bool,
+    },
+    ClearDecals {
+        actor_handle: u64,
+        zone_tag: Option<String>,
+    },
+    SetSurfaceScalars {
+        actor_handle: u64,
+        wetness: Option<f32>,
+        sweat: Option<f32>,
+        dirt: Option<f32>,
+    },
+    SetFacialLayer {
+        actor_handle: u64,
+        layer: u8,
+        expression: String,
+        channel_mask: u32,
+        weight: f32,
+        ttl_sec: Option<f32>,
+    },
+    ClearFacialLayer {
+        actor_handle: u64,
+        layer: u8,
+    },
+    TransferActorCash {
+        from_actor: u64,
+        to_actor: u64,
+        amount_cents: i64,
+    },
+    TransferActorWeapon {
+        from_actor: u64,
+        to_actor: u64,
+        weapon_hash: u64,
+    },
+    StashPut {
+        container_id: String,
+        item_id: String,
+        category: String,
+        quantity: u32,
+        metadata: String,
+    },
+    StashTake {
+        container_id: String,
+        item_id: String,
+        quantity: u32,
+    },
+    EmitSoundStimulus {
+        origin_xyz: [f32; 3],
+        radius_m: f32,
+        tag: String,
+        source_actor: Option<u64>,
+    },
+    ReportCrime {
+        suspect: u64,
+        crime_tag: String,
+        severity: f32,
+        witness: Option<u64>,
+    },
+    TriggerArrest {
+        suspect: u64,
+        officer: Option<u64>,
+        reason_tag: String,
+    },
+    RegisterZone {
+        zone_id: String,
+        owner_id: u64,
+        center_xyz: [f32; 3],
+        radius_m: f32,
+        tag: String,
+    },
+    UnregisterZone {
+        zone_id: String,
+    },
+    ShowChoiceModal {
+        request_id: u64,
+        owner_id: u64,
+        title: String,
+        prompt: String,
+        options: Vec<(String, String, Option<String>)>,
+        cancellable: bool,
+        timeout_sec: Option<f32>,
+    },
+    CancelChoiceModal,
+    StartQte {
+        qte_id: u64,
+        owner_id: u64,
+        label: String,
+        duration_sec: f32,
+        kind: u8,
+        target_vk: u32,
+        required_presses: u32,
+        sweet_min: f32,
+        sweet_max: f32,
+        cursor_speed: f32,
+    },
+    CancelQte,
+    UpdateMenuItem {
+        item_id_hash: u64,
+        label: Option<String>,
+        toggle: Option<bool>,
+        slider: Option<f32>,
+        text: Option<String>,
+        choice_selected: Option<usize>,
+    },
+    AskText {
+        request_id: u64,
+        owner_id: u64,
+        title: String,
+        default_text: String,
+    },
+}
+
+/// Multi-slot anchor furniture slot summary returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnchorSlotSnapshot {
+    pub slot_id: String,
+    pub offset_xyz: [f32; 3],
+    pub yaw_deg: f32,
+}
+
+/// Multi-slot furniture / prop anchor model summary returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnchorModelSnapshot {
+    pub id: String,
+    pub tags: Vec<String>,
+    pub model_hashes: Vec<u64>,
+    pub slots: Vec<AnchorSlotSnapshot>,
+}
+
+/// Detailed garment slot & strip policy info returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GarmentInfoSnapshot {
+    pub slot: u8,
+    pub state: u8,
+    pub drawable_id: i32,
+    pub thickness_mm: f32,
+    pub always_remove: bool,
+    pub never_remove: bool,
+    pub strip_layer: u8,
+    pub has_open_variant: bool,
+    pub has_displaced_variant: bool,
+    pub has_removed_variant: bool,
+}
+
+/// Active stacked decal entry returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecalSnapshot {
+    pub decal_id: String,
+    pub zone_tag: String,
+    pub opacity: f32,
+    pub stacks: u32,
+    pub wash_in_water: bool,
+}
+
+/// Native surface wetness/sweat/dirt scalars returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SurfaceScalarsSnapshot {
+    pub wetness: f32,
+    pub sweat: f32,
+    pub dirt: f32,
+}
+
+/// Stored stash item summary returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashItemSnapshot {
+    pub item_id: String,
+    pub category: String,
+    pub quantity: u32,
+    pub metadata: String,
 }
 
 /// Pairwise relationship summary returned by [`ColdQueryProvider`].
@@ -358,6 +573,26 @@ pub trait ColdQueryProvider: Send + Sync + std::fmt::Debug {
         _args_json: &str,
     ) -> Result<String, SdkStatus> {
         Err(SdkStatus::NotFound)
+    }
+
+    fn query_anchor_models(&self, _tag_prefix: Option<&str>) -> Vec<AnchorModelSnapshot> {
+        Vec::new()
+    }
+
+    fn get_garment_info(&self, _actor_handle: u64, _slot: u8) -> Option<GarmentInfoSnapshot> {
+        None
+    }
+
+    fn get_decals(&self, _actor_handle: u64) -> Vec<DecalSnapshot> {
+        Vec::new()
+    }
+
+    fn get_surface_scalars(&self, _actor_handle: u64) -> SurfaceScalarsSnapshot {
+        SurfaceScalarsSnapshot::default()
+    }
+
+    fn stash_list(&self, _container_id: &str) -> Vec<StashItemSnapshot> {
+        Vec::new()
     }
 }
 
@@ -1069,6 +1304,283 @@ impl HookDispatchContext {
                 message,
             } => {
                 if plugin_id.is_empty() || *level > 3 || message.len() > 2048 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::NavigateToNode {
+                scene_id,
+                target_node_id,
+            } => {
+                if !self.valid_scenes.contains(scene_id) || target_node_id.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::StallSceneTransition {
+                scene_id,
+                stall_sec,
+            } => {
+                if !self.valid_scenes.contains(scene_id)
+                    || !stall_sec.is_finite()
+                    || *stall_sec < 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ReplaceSceneActor {
+                scene_id,
+                role_slot,
+                new_actor,
+            }
+            | DeferredPluginAction::SpectatorTakeover {
+                scene_id,
+                role_slot,
+                actor_handle: new_actor,
+            } => {
+                if !self.valid_scenes.contains(scene_id)
+                    || role_slot.is_empty()
+                    || *new_actor == 0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::TransitionToScene {
+                scene_id,
+                next_scene_hash,
+            } => {
+                if !self.valid_scenes.contains(scene_id) || *next_scene_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RelocateScene {
+                scene_id,
+                pos_xyz,
+                yaw_rad,
+                ..
+            } => {
+                if !self.valid_scenes.contains(scene_id)
+                    || !yaw_rad.is_finite()
+                    || pos_xyz.is_some_and(|p| !p.iter().all(|v| v.is_finite()))
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::PlaySequence {
+                scene_id,
+                sequence_hash,
+            } => {
+                if !self.valid_scenes.contains(scene_id) || *sequence_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::TriggerSceneWithOptions {
+                scene_hash,
+                actor_handles,
+                ..
+            } => {
+                if *scene_hash == 0 || actor_handles.is_empty() || actor_handles.contains(&0) {
+                    return SdkStatus::InvalidHandle;
+                }
+                if actor_handles.len() > MAX_TRIGGER_SCENE_ACTORS {
+                    return SdkStatus::BudgetExceeded;
+                }
+            }
+            DeferredPluginAction::ApplyDecal {
+                actor_handle,
+                decal_id,
+                zone_tag,
+                opacity,
+                ttl_sec,
+                ..
+            } => {
+                if *actor_handle == 0
+                    || decal_id.is_empty()
+                    || zone_tag.is_empty()
+                    || !opacity.is_finite()
+                    || ttl_sec.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ClearDecals { actor_handle, .. } => {
+                if *actor_handle == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetSurfaceScalars {
+                actor_handle,
+                wetness,
+                sweat,
+                dirt,
+            } => {
+                if *actor_handle == 0
+                    || wetness.is_some_and(|v| !v.is_finite())
+                    || sweat.is_some_and(|v| !v.is_finite())
+                    || dirt.is_some_and(|v| !v.is_finite())
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetFacialLayer {
+                actor_handle,
+                layer,
+                expression,
+                channel_mask,
+                weight,
+                ttl_sec,
+            } => {
+                if *actor_handle == 0
+                    || *layer > 3
+                    || expression.is_empty()
+                    || *channel_mask == 0
+                    || !weight.is_finite()
+                    || ttl_sec.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ClearFacialLayer {
+                actor_handle,
+                layer,
+            } => {
+                if *actor_handle == 0 || *layer > 3 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::TransferActorCash {
+                from_actor,
+                to_actor,
+                amount_cents,
+            } => {
+                if *from_actor == 0 || *to_actor == 0 || *amount_cents <= 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::TransferActorWeapon {
+                from_actor,
+                to_actor,
+                weapon_hash,
+            } => {
+                if *from_actor == 0 || *to_actor == 0 || *weapon_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::StashPut {
+                container_id,
+                item_id,
+                category,
+                quantity,
+                ..
+            } => {
+                if container_id.is_empty()
+                    || item_id.is_empty()
+                    || category.is_empty()
+                    || *quantity == 0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::StashTake {
+                container_id,
+                item_id,
+                quantity,
+            } => {
+                if container_id.is_empty() || item_id.is_empty() || *quantity == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::EmitSoundStimulus {
+                origin_xyz,
+                radius_m,
+                tag,
+                ..
+            } => {
+                if !origin_xyz.iter().all(|v| v.is_finite())
+                    || !radius_m.is_finite()
+                    || *radius_m <= 0.0
+                    || tag.is_empty()
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ReportCrime {
+                suspect,
+                crime_tag,
+                severity,
+                ..
+            } => {
+                if *suspect == 0 || crime_tag.is_empty() || !severity.is_finite() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::TriggerArrest {
+                suspect,
+                reason_tag,
+                ..
+            } => {
+                if *suspect == 0 || reason_tag.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RegisterZone {
+                zone_id,
+                center_xyz,
+                radius_m,
+                ..
+            } => {
+                if zone_id.is_empty()
+                    || !center_xyz.iter().all(|v| v.is_finite())
+                    || !radius_m.is_finite()
+                    || *radius_m <= 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::UnregisterZone { zone_id } => {
+                if zone_id.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ShowChoiceModal {
+                request_id,
+                title,
+                options,
+                timeout_sec,
+                ..
+            } => {
+                if *request_id == 0
+                    || title.is_empty()
+                    || options.is_empty()
+                    || timeout_sec.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::CancelChoiceModal | DeferredPluginAction::CancelQte => {}
+            DeferredPluginAction::StartQte {
+                qte_id,
+                label,
+                duration_sec,
+                kind,
+                ..
+            } => {
+                if *qte_id == 0
+                    || label.is_empty()
+                    || !duration_sec.is_finite()
+                    || *duration_sec <= 0.0
+                    || *kind > 2
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::UpdateMenuItem { item_id_hash, .. } => {
+                if *item_id_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AskText {
+                request_id, title, ..
+            } => {
+                if *request_id == 0 || title.is_empty() {
                     return SdkStatus::InvalidHandle;
                 }
             }

@@ -19,15 +19,19 @@ pub use abi::{
     IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1, MIN_PLUGIN_INFO_SIZE_V0_1,
 };
 pub use backlot_menu::{
-    HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuHost,
-    MenuSettingsSnapshot, PersistedMenuValue,
+    gamepad_vk, ChoiceModalOutcome, ChoiceModalRequest, ChoiceModalState, ChoiceOption,
+    ControllerNavAction, HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord,
+    KeyModifiers, MenuHost, MenuSettingsSnapshot, PersistedMenuValue, QteKind, QteOutcome,
+    QteRequest, QteState,
 };
 pub use hooks::{
-    ActorWearableSnapshot, AddressLookupTable, ChannelQuerySnapshot, CircuitBreakerTrip,
-    ColdQueryProvider, DeferredPluginAction, EmptyColdQueryProvider, EntityTagEntry, HookCallback,
-    HookDispatchContext, HookDispatcher, HookPayloadData, HookProfileStats, HookQueryState,
-    LayerTraceSummary, PluginProfileStats, PoliceBoloQuery, RelationshipSnapshot, RumorSnapshot,
-    SceneCatalogItem, VehicleQuerySnapshot,
+    ActorWearableSnapshot, AddressLookupTable, AnchorModelSnapshot, AnchorSlotSnapshot,
+    ChannelQuerySnapshot, CircuitBreakerTrip, ColdQueryProvider, DecalSnapshot,
+    DeferredPluginAction, EmptyColdQueryProvider, EntityTagEntry, GarmentInfoSnapshot,
+    HookCallback, HookDispatchContext, HookDispatcher, HookPayloadData, HookProfileStats,
+    HookQueryState, LayerTraceSummary, PluginProfileStats, PoliceBoloQuery, RelationshipSnapshot,
+    RumorSnapshot, SceneCatalogItem, StashItemSnapshot, SurfaceScalarsSnapshot,
+    VehicleQuerySnapshot,
 };
 pub use menu_manifest::{
     apply_menu_manifest, load_menu_manifest_bounded, load_menu_settings, save_menu_settings_atomic,

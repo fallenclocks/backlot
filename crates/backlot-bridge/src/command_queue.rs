@@ -235,6 +235,58 @@ pub enum SceneCommand {
         visible: bool,
         near_clip_m: f32,
     },
+
+    // --- Sprint B: Decals, Surface Scalars, Facial Mixer, Stimuli, Law & Economy ---
+    ApplyDecal {
+        actor: EntityHandle,
+        decal_hash: InternedId,
+        zone_hash: InternedId,
+        opacity: f32,
+        ttl_sec: f32,
+    },
+    ClearDecals {
+        actor: EntityHandle,
+        zone_hash: Option<InternedId>,
+    },
+    SetSurfaceScalars {
+        actor: EntityHandle,
+        wetness: Option<f32>,
+        sweat: Option<f32>,
+        dirt: Option<f32>,
+    },
+    ApplyFacialBlend {
+        actor: EntityHandle,
+        expression_hash: InternedId,
+        channel_mask: u32,
+        weight: f32,
+    },
+    EmitSoundStimulus {
+        origin_world: [f32; 3],
+        radius_m: f32,
+        tag_hash: InternedId,
+        source_actor: Option<EntityHandle>,
+    },
+    ReportCrime {
+        suspect: EntityHandle,
+        crime_hash: InternedId,
+        severity: f32,
+        witness: Option<EntityHandle>,
+    },
+    TriggerArrest {
+        suspect: EntityHandle,
+        officer: Option<EntityHandle>,
+        reason_hash: InternedId,
+    },
+    TransferActorCash {
+        from_actor: EntityHandle,
+        to_actor: EntityHandle,
+        amount_cents: i64,
+    },
+    TransferActorWeapon {
+        from_actor: EntityHandle,
+        to_actor: EntityHandle,
+        weapon_hash: InternedId,
+    },
 }
 
 impl SceneCommand {
@@ -246,6 +298,7 @@ impl SceneCommand {
             | Self::SetEuphoriaStiffness { .. }
             | Self::SetGazeTarget { .. }
             | Self::SetFacialExpression { .. }
+            | Self::ApplyFacialBlend { .. }
             | Self::SetPlaybackRate { .. }
             | Self::ApplyBonePoseOverrides { .. }
             | Self::InjectClothColliders { .. }

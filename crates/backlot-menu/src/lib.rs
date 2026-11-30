@@ -2,13 +2,19 @@
 
 pub mod creator_overlay;
 pub mod hotkeys;
+pub mod interactive;
 
 pub use creator_overlay::{
     CreatorOverlayAction, CreatorOverlayState, OverlayTimelineState, OverlayTuningSliders,
     OverlayWireframeFlags,
 };
 pub use hotkeys::{
-    HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MAX_HOTKEYS,
+    gamepad_vk, HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers,
+    MAX_HOTKEYS,
+};
+pub use interactive::{
+    ChoiceModalOutcome, ChoiceModalRequest, ChoiceModalState, ChoiceOption, ControllerNavAction,
+    QteKind, QteOutcome, QteRequest, QteState,
 };
 
 use std::collections::BTreeMap;
@@ -18,7 +24,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MENU_TABS: usize = 32;
 
 /// Maximum number of menu items registered simultaneously across all tabs.
-pub const MAX_MENU_ITEMS: usize = 256;
+pub const MAX_MENU_ITEMS: usize = 4096;
 
 /// Maximum number of pending action events buffered before draining.
 pub const MAX_ACTION_QUEUE: usize = 256;
@@ -439,6 +445,27 @@ impl MenuHost {
         Ok(())
     }
 
+    /// Dynamically update an existing item's label and/or value (e.g., from `on_menu_open`).
+    pub fn update_item(
+        &mut self,
+        item_id_hash: u64,
+        label: Option<String>,
+        value: Option<MenuValue>,
+    ) -> Result<(), MenuError> {
+        let Some(item) = self.items.iter_mut().find(|i| i.id_hash == item_id_hash) else {
+            return Err(MenuError::NotFound);
+        };
+        if let Some(new_label) = label {
+            if !new_label.is_empty() {
+                item.label = new_label;
+            }
+        }
+        if let Some(new_val) = value {
+            item.value = new_val.sanitized();
+        }
+        Ok(())
+    }
+
     /// Drain all queued menu action events in FIFO order.
     pub fn drain_actions(&mut self) -> Vec<MenuActionEvent> {
         std::mem::take(&mut self.action_queue)
@@ -555,16 +582,110 @@ pub trait MenuFrontendBackend: std::fmt::Debug {
     fn render(&mut self, snapshot: &MenuRenderSnapshot) -> Result<(), String>;
 }
 
-/// Day-1 pause drawer frontend backend (always available).
+/// Day-1 pause drawer frontend backend (always available) with controller D-pad / face-button navigation.
 #[derive(Debug, Default)]
 pub struct DrawerMenuBackend {
     pub render_count: u64,
     pub last_snapshot: Option<MenuRenderSnapshot>,
+    pub selected_tab: usize,
+    pub selected_item: usize,
 }
 
 impl DrawerMenuBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// RAGE-style controller navigation legend rendered at the bottom of the drawer.
+    pub const fn controller_glyph_legend() -> &'static str {
+        "[LB]/[RB] Tab   [D-Pad] Navigate   [A] Select   [B] Back"
+    }
+
+    /// Handle a controller navigation action directly against `host`.
+    pub fn handle_nav(&mut self, host: &mut MenuHost, action: ControllerNavAction) {
+        let tab_count = host.tab_count();
+        if tab_count == 0 {
+            return;
+        }
+        self.selected_tab = self.selected_tab.min(tab_count - 1);
+        match action {
+            ControllerNavAction::PrevTab => {
+                self.selected_tab = (self.selected_tab + tab_count - 1) % tab_count;
+                self.selected_item = 0;
+            }
+            ControllerNavAction::NextTab => {
+                self.selected_tab = (self.selected_tab + 1) % tab_count;
+                self.selected_item = 0;
+            }
+            ControllerNavAction::Cancel => {
+                host.set_open(false);
+            }
+            other => {
+                let tab_hash = host.tabs()[self.selected_tab].id_hash;
+                let items: Vec<(u64, MenuValue)> = host
+                    .items_for_tab(tab_hash)
+                    .into_iter()
+                    .map(|i| (i.id_hash, i.value.clone()))
+                    .collect();
+                if items.is_empty() {
+                    return;
+                }
+                self.selected_item = self.selected_item.min(items.len() - 1);
+                match other {
+                    ControllerNavAction::Up => {
+                        self.selected_item = (self.selected_item + items.len() - 1) % items.len();
+                    }
+                    ControllerNavAction::Down => {
+                        self.selected_item = (self.selected_item + 1) % items.len();
+                    }
+                    ControllerNavAction::Left | ControllerNavAction::Right => {
+                        let dir = if other == ControllerNavAction::Right {
+                            1.0f32
+                        } else {
+                            -1.0f32
+                        };
+                        let (id, val) = &items[self.selected_item];
+                        match val {
+                            MenuValue::Slider {
+                                value,
+                                min,
+                                max,
+                                step,
+                            } => {
+                                let delta = if *step > 0.0 {
+                                    *step
+                                } else {
+                                    (*max - *min) * 0.05
+                                };
+                                let _ = host.set_slider(*id, value + dir * delta);
+                            }
+                            MenuValue::Choice { selected, options } if !options.is_empty() => {
+                                let next = if dir > 0.0 {
+                                    (*selected + 1) % options.len()
+                                } else {
+                                    (*selected + options.len() - 1) % options.len()
+                                };
+                                let _ = host.set_choice(*id, next);
+                            }
+                            MenuValue::Toggle(_) => {
+                                let _ = host.activate_item(*id);
+                            }
+                            _ => {}
+                        }
+                    }
+                    ControllerNavAction::Confirm => {
+                        let (id, val) = &items[self.selected_item];
+                        match val {
+                            MenuValue::Toggle(_) | MenuValue::Action => {
+                                let _ = host.activate_item(*id);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 

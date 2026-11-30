@@ -10,6 +10,7 @@ pub mod consequence;
 pub mod contact_driver;
 pub mod corridor;
 pub mod distribution;
+pub mod facial_mixer;
 pub mod first_person;
 pub mod garment;
 pub mod ik;
@@ -27,6 +28,7 @@ pub mod runner;
 pub mod snapshot;
 pub mod spring_bones;
 pub mod user_overrides;
+pub mod world_systems;
 
 use backlot_bridge::{EntityHandle, InternedId, TickId};
 use serde::{Deserialize, Serialize};
@@ -71,12 +73,15 @@ pub use corridor::{
 pub use distribution::{
     evaluate_actor_distributions, parse_actor_flag, EffectiveEntityTags, EntityTagProvenance,
 };
+pub use facial_mixer::{
+    facial_channel, FacialLayer, FacialLayerEntry, FacialMixer, ResolvedFacialBlend,
+};
 pub use first_person::{
     FirstPersonCameraOutput, FirstPersonStabilizer, FirstPersonStabilizerConfig,
 };
 pub use garment::{
-    standard_garment_socket, GarmentRegistry, GarmentRuleSpec, GarmentSlot, GarmentState,
-    GarmentVariantSpec,
+    standard_garment_socket, GarmentInfo, GarmentRegistry, GarmentRuleSpec, GarmentSlot,
+    GarmentState, GarmentVariantSpec,
 };
 pub use lease::{EmergencyReleaseMask, EntityLease, EntityLeaseRegistry, LeaseScope};
 pub use ik::{
@@ -99,12 +104,19 @@ pub use local_sdf::{
     LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary, LocalSdfSample,
 };
 pub use manifest::{
-    parse_manifest_toml, parse_manifest_toml_with_base_dir, AnimLayerSlot, AnimLayerSpec,
-    ApproachSpec, ApproachSpeed, ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec,
-    ContactRuleMode, ContactRuleSpec, ContentRating, DistributionRuleSpec, DistributionTargetKind,
-    EffectBundleSpec, EffectMeterDeltaSpec, EffectStatModSpec, EffectorSpec, LayerConditionNode,
-    ManifestFragment, ManifestParseError, PackAssetsSpec, PackManifest, PartialOverrideSpec,
-    PostureState, SceneTriggerSpec, SocketKind, SocketSpec, TriggerMode,
+    parse_manifest_toml, parse_manifest_toml_with_base_dir, ActionSpec, AnchorModelSpec,
+    AnchorSlotSpec, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed, AutoTransitionSpec,
+    ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec, ContactRuleMode, ContactRuleSpec,
+    ContentRating, DistributionRuleSpec, DistributionTargetKind, EffectBundleSpec,
+    EffectMeterDeltaSpec, EffectStatModSpec, EffectorSpec, LayerConditionNode, ManifestFragment,
+    ManifestParseError, ManifestPatchSpec, PackAssetsSpec, PackManifest, PartialOverrideSpec,
+    PostureState, SceneTriggerSpec, SequenceSpec, SequenceStepSpec, SocketKind, SocketSpec,
+    TriggerMode,
+};
+pub use runner::{find_shortest_node_path, sort_roles_for_scene};
+pub use world_systems::{
+    DecalEntry, DecalRegistry, StashItem, StashRegistry, SurfaceScalars, TriggerZone, ZoneRegistry,
+    ZoneTransition, MAX_DECALS_PER_ACTOR, MAX_ITEMS_PER_STASH, MAX_STASH_CONTAINERS, MAX_ZONES,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{
