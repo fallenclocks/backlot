@@ -4,12 +4,22 @@ use crate::{
     bones::{default_biped_bones, solve_fk_world_bones_layered},
     bridge::{AnimDictStatus, BridgeCapabilities, GameBridge},
     command_queue::{SceneCommand, StampedCommand},
+    commands::{
+        AnimCommand, CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand,
+        EventsCommand, MenuUiCommand, NativeCommand, PedCommand, VehicleCommand, WorldFxCommand,
+    },
+    intercept::{
+        EventInterceptionDecision, EventInterceptionPipeline, EventSource, InterceptedGameEvent,
+    },
+    streaming::{
+        ResourceStreamLedger, StreamResourceKey, StreamResourceKind, StreamResourceStatus,
+    },
     trace::{TraceFrame, TraceRecorder},
     types::{
-        ActorSnapshot, ActorStateFlags, AnchorSnapshot, AnimDictHash, BonePoseOverride,
-        EntityHandle, InternedId, PoliceBoloSnapshot, SceneInstanceId, SkeletonMetrics,
-        SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent,
-        WorldSnapshot,
+        ActorSnapshot, ActorStateFlags, AnchorSnapshot, AnimClipHash, AnimDictHash,
+        BonePoseOverride, EntityHandle, InternedId, PoliceBoloSnapshot, SceneInstanceId,
+        SkeletonMetrics, SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags,
+        WitnessEvent, WorldSnapshot,
     },
 };
 
@@ -95,6 +105,7 @@ pub struct MockBridge {
     ground_normal: [f32; 3],
     wanted_level: u8,
     weather_hash: InternedId,
+    time_of_day_sec: u32,
     police_bolo: PoliceBoloSnapshot,
     pending_witnesses: Vec<WitnessEvent>,
     injected_events: Vec<MockInjectedEventTuple>,
@@ -103,6 +114,25 @@ pub struct MockBridge {
     recorder: Option<TraceRecorder>,
     last_snapshot_hash: u64,
     pub online_session_active: bool,
+    stream_ledger: ResourceStreamLedger,
+    stream_countdowns: BTreeMap<StreamResourceKey, u8>,
+    interception_pipeline: EventInterceptionPipeline,
+    inbound_events: Vec<InterceptedGameEvent>,
+    completed_prompts: Vec<u64>,
+    player_cash_cents: i32,
+    ped_weapons: BTreeMap<EntityHandle, Vec<(u32, i32)>>,
+    invincible_entities: BTreeSet<EntityHandle>,
+    frozen_entities: BTreeSet<EntityHandle>,
+    invisible_entities: BTreeSet<EntityHandle>,
+    core_meters: BTreeMap<(EntityHandle, u8), f32>,
+    freecam_state: Option<(bool, [f32; 3], [f32; 3], f32)>,
+    time_scale: f32,
+    active_screen_effects: BTreeMap<String, (i32, bool)>,
+    anim_dict_names: BTreeMap<AnimDictHash, String>,
+    anim_clip_names: BTreeMap<AnimClipHash, String>,
+    raw_native_calls: Vec<(u64, Vec<u64>)>,
+    databinding_log: Vec<(String, String, String, bool, i32)>,
+    direct_clips: BTreeMap<EntityHandle, (AnimDictHash, AnimClipHash, f32, bool)>,
 }
 
 impl Default for MockBridge {
@@ -138,6 +168,7 @@ impl MockBridge {
             ground_normal: [0.0, 0.0, 1.0],
             wanted_level: 0,
             weather_hash: 0,
+            time_of_day_sec: 43_200,
             police_bolo: PoliceBoloSnapshot::default(),
             pending_witnesses: Vec::new(),
             injected_events: Vec::new(),
@@ -146,6 +177,25 @@ impl MockBridge {
             recorder: None,
             last_snapshot_hash: 0,
             online_session_active: false,
+            stream_ledger: ResourceStreamLedger::new(),
+            stream_countdowns: BTreeMap::new(),
+            interception_pipeline: EventInterceptionPipeline::default(),
+            inbound_events: Vec::new(),
+            completed_prompts: Vec::new(),
+            player_cash_cents: 0,
+            ped_weapons: BTreeMap::new(),
+            invincible_entities: BTreeSet::new(),
+            frozen_entities: BTreeSet::new(),
+            invisible_entities: BTreeSet::new(),
+            core_meters: BTreeMap::new(),
+            freecam_state: None,
+            time_scale: 1.0,
+            active_screen_effects: BTreeMap::new(),
+            anim_dict_names: BTreeMap::new(),
+            anim_clip_names: BTreeMap::new(),
+            raw_native_calls: Vec::new(),
+            databinding_log: Vec::new(),
+            direct_clips: BTreeMap::new(),
         }
     }
 
@@ -610,11 +660,976 @@ impl MockBridge {
             .unwrap_or(false)
     }
 
+    fn is_valid_vehicle(&self, handle: EntityHandle) -> bool {
+        self.vehicles
+            .get(&handle.raw)
+            .map(|v| v.handle.gen == handle.gen)
+            .unwrap_or(false)
+    }
+
+    fn is_valid_entity(&self, handle: EntityHandle) -> bool {
+        self.is_valid_actor(handle) || self.is_valid_vehicle(handle)
+    }
+
+    pub fn push_inbound_event(&mut self, ev: InterceptedGameEvent) {
+        self.inbound_events.push(ev);
+    }
+
+    pub fn trigger_prompt_completed(&mut self, prompt_id: u64) {
+        self.completed_prompts.push(prompt_id);
+    }
+
+    pub fn stream_ledger(&self) -> &ResourceStreamLedger {
+        &self.stream_ledger
+    }
+
+    pub fn interception_pipeline(&self) -> &EventInterceptionPipeline {
+        &self.interception_pipeline
+    }
+
+    pub fn player_cash_cents(&self) -> i32 {
+        self.player_cash_cents
+    }
+
+    pub fn ped_weapons(&self, ped: EntityHandle) -> &[(u32, i32)] {
+        self.ped_weapons
+            .get(&ped)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn freecam_state(&self) -> Option<(bool, [f32; 3], [f32; 3], f32)> {
+        self.freecam_state
+    }
+
+    pub fn time_scale(&self) -> f32 {
+        self.time_scale
+    }
+
+    pub fn databinding_log(&self) -> &[(String, String, String, bool, i32)] {
+        &self.databinding_log
+    }
+
+    pub fn vehicle_count(&self) -> usize {
+        self.vehicles.len()
+    }
+
+    pub fn direct_clip_state(
+        &self,
+        actor: EntityHandle,
+    ) -> Option<(AnimDictHash, AnimClipHash, f32, bool)> {
+        self.direct_clips.get(&actor).copied()
+    }
+
     fn canonical_pair(a: EntityHandle, b: EntityHandle) -> (EntityHandle, EntityHandle) {
         if (a.raw, a.gen) <= (b.raw, b.gen) {
             (a, b)
         } else {
             (b, a)
+        }
+    }
+
+    fn exec_anim_domain(&mut self, tick: TickId, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::RequestAnimDict { dict } => {
+                let entry = self
+                    .dict_streaming
+                    .entry(*dict)
+                    .or_insert((0, self.streaming_delay_ticks));
+                entry.0 += 1;
+                let _ = self
+                    .stream_ledger
+                    .request(StreamResourceKind::AnimDict, *dict, None, tick);
+            }
+            SceneCommand::ReleaseAnimDict { dict } => {
+                if let Some((refs, _)) = self.dict_streaming.get_mut(dict) {
+                    *refs = refs.saturating_sub(1);
+                    if *refs == 0 {
+                        self.dict_streaming.remove(dict);
+                    }
+                }
+                let _ = self.stream_ledger.release(StreamResourceKind::AnimDict, *dict);
+            }
+            SceneCommand::SetSixDofEffector {
+                actor,
+                source_bone_id,
+                source_offset_local,
+                source_rot_local,
+                target_world,
+                target_rot,
+                position_weight,
+                orientation_weight,
+                align_mode,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    if *position_weight <= 1e-4 && *orientation_weight <= 1e-4 {
+                        a.six_dof_effectors.remove(source_bone_id);
+                    } else {
+                        a.six_dof_effectors.insert(
+                            *source_bone_id,
+                            MockSixDofEffector {
+                                source_offset_local: *source_offset_local,
+                                source_rot_local: *source_rot_local,
+                                target_world: *target_world,
+                                target_rot: *target_rot,
+                                position_weight: *position_weight,
+                                orientation_weight: *orientation_weight,
+                                align_mode: *align_mode,
+                            },
+                        );
+                    }
+                }
+            }
+            SceneCommand::PlayLayeredClip { actor, .. }
+            | SceneCommand::StopLayeredClip { actor, .. }
+            | SceneCommand::SetTwoBoneIkPin { actor, .. }
+            | SceneCommand::SetPelvisOffset { actor, .. }
+            | SceneCommand::SetEuphoriaStiffness { actor, .. }
+            | SceneCommand::SetGazeTarget { actor, .. }
+            | SceneCommand::SetFacialExpression { actor, .. }
+            | SceneCommand::SetPlaybackRate { actor, .. } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                }
+            }
+            SceneCommand::SetEuphoriaVelocityHandoff {
+                actor,
+                stiffness,
+                bone_velocities,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.euphoria_handoff = Some((*stiffness, bone_velocities.clone()));
+                }
+            }
+            SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                bone_mask,
+                additive,
+                weight,
+                overrides,
+                ..
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if *weight <= 0.0 || !weight.is_finite() || overrides.is_empty() {
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.pose_override_layers.remove(bone_mask);
+                        if a.pose_override_layers.is_empty() {
+                            self.last_pose_overrides.remove(actor);
+                            a.bones = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
+                        } else {
+                            let layers = collect_fk_layers(&a.pose_override_layers);
+                            a.bones = solve_fk_world_bones_layered(
+                                a.snapshot.root,
+                                a.snapshot.skeleton,
+                                &layers,
+                            );
+                        }
+                    }
+                } else {
+                    self.pose_override_apply_count += 1;
+                    self.last_pose_overrides.insert(*actor, overrides.clone());
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.pose_override_layers
+                            .insert(*bone_mask, (*additive, *weight, overrides.clone()));
+                        let layers = collect_fk_layers(&a.pose_override_layers);
+                        a.bones = solve_fk_world_bones_layered(
+                            a.snapshot.root,
+                            a.snapshot.skeleton,
+                            &layers,
+                        );
+                    }
+                }
+            }
+            SceneCommand::Anim(anim) => match anim {
+                AnimCommand::PlayDirectClip {
+                    actor,
+                    dict,
+                    clip,
+                    rate,
+                    looping,
+                    ..
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.direct_clips
+                        .insert(*actor, (*dict, *clip, *rate, *looping));
+                }
+                AnimCommand::StopDirectClip { actor, .. } => {
+                    if !self.is_valid_actor(*actor) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.direct_clips.remove(actor);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_ped_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::SnapshotActorAppearance { actor, scene } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get(&actor.raw) {
+                    self.active_appearance_snapshots.insert(
+                        (*actor, *scene),
+                        MockAppearanceSnapshot {
+                            wearables: a.snapshot.wearables,
+                            outfit_hash: a.snapshot.outfit_hash,
+                            garment_states: a.garment_states.clone(),
+                        },
+                    );
+                }
+            }
+            SceneCommand::RestoreActorAppearance { actor, scene } => {
+                let snap = self.active_appearance_snapshots.remove(&(*actor, *scene));
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(snap) = snap {
+                    let mut cur_wearables = WearableFlags::empty();
+                    let mut cur_outfit = 0u64;
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.snapshot.wearables = snap.wearables;
+                        a.snapshot.outfit_hash = snap.outfit_hash;
+                        a.snapshot.flags.set(
+                            ActorStateFlags::MASKED,
+                            snap.wearables.contains(WearableFlags::MASK),
+                        );
+                        a.garment_states = snap.garment_states;
+                        cur_wearables = a.snapshot.wearables;
+                        cur_outfit = a.snapshot.outfit_hash;
+                    }
+                    self.recompute_player_bolo_confidence(*actor, cur_wearables, cur_outfit);
+                }
+            }
+            SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
+                if !self.is_valid_actor(*a) || !self.is_valid_actor(*b) {
+                    *dropped += 1;
+                    return;
+                }
+                let pair = Self::canonical_pair(*a, *b);
+                if *suppress {
+                    self.suppressed_collisions.insert(pair);
+                } else {
+                    self.suppressed_collisions.remove(&pair);
+                }
+            }
+            SceneCommand::SetAmbientAiLock { actor, locked } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if *locked {
+                    self.ai_locked_actors.insert(*actor);
+                } else {
+                    self.ai_locked_actors.remove(actor);
+                }
+            }
+            SceneCommand::ReserveAnchor { anchor_id, scene } => {
+                if let Some(anchor) = self.anchors.get_mut(anchor_id) {
+                    anchor.reserved_by = *scene;
+                } else {
+                    *dropped += 1;
+                }
+            }
+            SceneCommand::NavigateToAnchor {
+                actor,
+                target_world,
+                stop_radius_m,
+                speed_mps,
+                ..
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.active_nav.insert(
+                    *actor,
+                    NavGoal {
+                        target_world: *target_world,
+                        stop_radius_m: *stop_radius_m,
+                        speed_mps: *speed_mps,
+                    },
+                );
+            }
+            SceneCommand::CancelNavigation { actor } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.active_nav.remove(actor);
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.snapshot.velocity = [0.0, 0.0, 0.0];
+                }
+            }
+            SceneCommand::SwapVariation {
+                actor,
+                slot,
+                drawable,
+                texture,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                let mut cur_wearables = WearableFlags::empty();
+                let mut cur_outfit = 0u64;
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    let mix = ((*slot as u64) << 48)
+                        ^ (((*drawable as u32) as u64) << 16)
+                        ^ (*texture as u32) as u64;
+                    a.snapshot.outfit_hash = a.snapshot.outfit_hash.rotate_left(7) ^ mix;
+                    cur_wearables = a.snapshot.wearables;
+                    cur_outfit = a.snapshot.outfit_hash;
+                }
+                self.recompute_player_bolo_confidence(*actor, cur_wearables, cur_outfit);
+            }
+            SceneCommand::SetGarmentState {
+                actor,
+                slot,
+                state,
+                drawable,
+                texture,
+                thickness_mm,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.garment_states
+                        .insert(*slot, (*state, *drawable, *texture, *thickness_mm));
+                }
+            }
+            SceneCommand::InjectClothColliders {
+                target_actor,
+                source_actor,
+                capsules,
+            } => {
+                if !self.is_valid_actor(*target_actor) || !self.is_valid_actor(*source_actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&target_actor.raw) {
+                    a.cloth_colliders = Some(capsules.clone());
+                }
+            }
+            SceneCommand::SetWearableProp {
+                actor,
+                wearable,
+                equipped,
+                prop_hash,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                let mut cur_wearables = WearableFlags::empty();
+                let mut cur_outfit = 0u64;
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    if *equipped {
+                        a.snapshot.wearables.insert(*wearable);
+                    } else {
+                        a.snapshot.wearables.remove(*wearable);
+                    }
+                    if wearable.contains(WearableFlags::MASK) {
+                        a.snapshot.flags.set(
+                            ActorStateFlags::MASKED,
+                            a.snapshot.wearables.contains(WearableFlags::MASK),
+                        );
+                    }
+                    if *prop_hash != 0 {
+                        a.snapshot.outfit_hash ^= *prop_hash;
+                    }
+                    cur_wearables = a.snapshot.wearables;
+                    cur_outfit = a.snapshot.outfit_hash;
+                }
+                self.recompute_player_bolo_confidence(*actor, cur_wearables, cur_outfit);
+            }
+            SceneCommand::SetLethalInterception {
+                actor,
+                enabled,
+                floor_health_norm,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if *enabled {
+                    self.lethal_intercept_actors
+                        .insert(*actor, floor_health_norm.clamp(0.01, 1.0));
+                } else {
+                    self.lethal_intercept_actors.remove(actor);
+                }
+            }
+            SceneCommand::SetBidirectionalPacify {
+                a,
+                b,
+                pacified,
+                clear_combat,
+            } => {
+                if !self.is_valid_actor(*a) || !self.is_valid_actor(*b) {
+                    *dropped += 1;
+                    return;
+                }
+                let pair = Self::canonical_pair(*a, *b);
+                if *pacified {
+                    self.pacified_pairs.insert(pair);
+                    if *clear_combat {
+                        if let Some(act_a) = self.actors.get_mut(&a.raw) {
+                            act_a.snapshot.flags.remove(ActorStateFlags::IN_COMBAT);
+                        }
+                        if let Some(act_b) = self.actors.get_mut(&b.raw) {
+                            act_b.snapshot.flags.remove(ActorStateFlags::IN_COMBAT);
+                        }
+                    }
+                } else {
+                    self.pacified_pairs.remove(&pair);
+                }
+            }
+            SceneCommand::Ped(ped_cmd) => match ped_cmd {
+                PedCommand::GiveWeapon {
+                    ped,
+                    weapon_hash,
+                    ammo,
+                    ..
+                } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ped_weapons
+                        .entry(*ped)
+                        .or_default()
+                        .push((*weapon_hash, (*ammo).max(0)));
+                }
+                PedCommand::RemoveAllWeapons { ped } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ped_weapons.remove(ped);
+                }
+                PedCommand::SetWantedLevel { level } => {
+                    self.wanted_level = *level;
+                }
+                PedCommand::ClearPedTasks { ped, .. } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.active_nav.remove(ped);
+                    self.direct_clips.remove(ped);
+                }
+                PedCommand::SetRagdoll { ped, duration_ms, .. } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    if let Some(a) = self.actors.get_mut(&ped.raw) {
+                        a.snapshot
+                            .flags
+                            .set(ActorStateFlags::RAGDOLL, *duration_ms != 0);
+                    }
+                }
+                PedCommand::SetCoreMeter {
+                    ped,
+                    core_index,
+                    value,
+                } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    let clamped = value.clamp(0.0, 1.0);
+                    self.core_meters.insert((*ped, *core_index), clamped);
+                    if let Some(a) = self.actors.get_mut(&ped.raw) {
+                        if *core_index == 0 {
+                            a.snapshot.health_norm = clamped;
+                        } else if *core_index == 1 {
+                            a.snapshot.stamina_norm = clamped;
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_entity_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::AttachProp {
+                actor,
+                scene,
+                prop_model_hash,
+                ..
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.active_props.insert((*actor, *scene, *prop_model_hash));
+            }
+            SceneCommand::DetachProp {
+                actor,
+                scene,
+                prop_model_hash,
+            } => {
+                self.active_props.remove(&(*actor, *scene, *prop_model_hash));
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                }
+            }
+            SceneCommand::SetActorRootTransform {
+                actor,
+                position,
+                rotation,
+                ..
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.snapshot.root = TransformPod {
+                        position: *position,
+                        rotation: *rotation,
+                    };
+                }
+            }
+            SceneCommand::Entity(ent_cmd) => match ent_cmd {
+                EntityCommand::SetHealth { entity, health } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    let norm = (*health / 100.0).clamp(0.0, 1.0);
+                    if let Some(a) = self.actors.get_mut(&entity.raw) {
+                        a.snapshot.health_norm = norm;
+                        a.snapshot.flags.set(ActorStateFlags::DEAD, norm <= 0.0);
+                    } else if let Some(v) = self.vehicles.get_mut(&entity.raw) {
+                        v.health_norm = norm;
+                    }
+                }
+                EntityCommand::SetInvincible { entity, invincible } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    if *invincible {
+                        self.invincible_entities.insert(*entity);
+                    } else {
+                        self.invincible_entities.remove(entity);
+                    }
+                }
+                EntityCommand::SetFrozen { entity, frozen } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    if *frozen {
+                        self.frozen_entities.insert(*entity);
+                    } else {
+                        self.frozen_entities.remove(entity);
+                    }
+                }
+                EntityCommand::SetVisible {
+                    entity, visible, ..
+                } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    if *visible {
+                        self.invisible_entities.remove(entity);
+                    } else {
+                        self.invisible_entities.insert(*entity);
+                    }
+                }
+                EntityCommand::DeleteEntity { entity } => {
+                    if self.despawn_actor(*entity) {
+                        self.ped_weapons.remove(entity);
+                        self.direct_clips.remove(entity);
+                        self.invincible_entities.remove(entity);
+                        self.frozen_entities.remove(entity);
+                        self.invisible_entities.remove(entity);
+                    } else if self.is_valid_vehicle(*entity) {
+                        self.vehicles.remove(&entity.raw);
+                        self.invincible_entities.remove(entity);
+                        self.frozen_entities.remove(entity);
+                        self.invisible_entities.remove(entity);
+                    } else {
+                        *dropped += 1;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_vehicle_domain(&mut self, tick: TickId, cmd: &SceneCommand, dropped: &mut u32) {
+        if let SceneCommand::Vehicle(veh_cmd) = cmd {
+            match veh_cmd {
+                VehicleCommand::SpawnVehicle {
+                    model_hash,
+                    model_name,
+                    position,
+                    heading_deg,
+                } => {
+                    let _ = self.stream_ledger.request(
+                        StreamResourceKind::Model,
+                        u64::from(*model_hash),
+                        model_name.as_deref(),
+                        tick,
+                    );
+                    self.stream_ledger.set_status(
+                        StreamResourceKind::Model,
+                        u64::from(*model_hash),
+                        StreamResourceStatus::Loaded,
+                    );
+                    let half_yaw = heading_deg.to_radians() * 0.5;
+                    let handle = self.spawn_vehicle(
+                        u64::from(*model_hash),
+                        0,
+                        TransformPod {
+                            position: *position,
+                            rotation: [0.0, 0.0, half_yaw.sin(), half_yaw.cos()],
+                        },
+                        4,
+                    );
+                    let _ = self
+                        .stream_ledger
+                        .release(StreamResourceKind::Model, u64::from(*model_hash));
+                    let _ = handle;
+                }
+                VehicleCommand::RepairVehicle { vehicle } => {
+                    if !self.is_valid_vehicle(*vehicle) {
+                        *dropped += 1;
+                        return;
+                    }
+                    if let Some(v) = self.vehicles.get_mut(&vehicle.raw) {
+                        v.health_norm = 1.0;
+                    }
+                }
+                VehicleCommand::SetVehicleEngineOn { vehicle, on, .. } => {
+                    if !self.is_valid_vehicle(*vehicle) {
+                        *dropped += 1;
+                        return;
+                    }
+                    if let Some(v) = self.vehicles.get_mut(&vehicle.raw) {
+                        v.engine_running = *on;
+                    }
+                }
+                VehicleCommand::WarpPedIntoVehicle {
+                    ped,
+                    vehicle,
+                    seat_index,
+                } => {
+                    if !self.is_valid_actor(*ped) || !self.is_valid_vehicle(*vehicle) {
+                        *dropped += 1;
+                        return;
+                    }
+                    let seat = (*seat_index).clamp(i8::MIN as i32, i8::MAX as i32) as i8;
+                    if let Some(a) = self.actors.get_mut(&ped.raw) {
+                        a.snapshot.vehicle_handle = Some(*vehicle);
+                        a.snapshot.vehicle_seat = Some(seat);
+                    }
+                    if let Some(v) = self.vehicles.get_mut(&vehicle.raw) {
+                        v.occupants.retain(|(_, h)| *h != *ped);
+                        v.occupants.push((seat, *ped));
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_economy_domain(&mut self, cmd: &SceneCommand) {
+        if let SceneCommand::Economy(EconomyCommand::AdjustCashCents { delta_cents }) = cmd {
+            self.player_cash_cents = self.player_cash_cents.saturating_add(*delta_cents);
+        }
+    }
+
+    fn exec_camera_input_domain(
+        &mut self,
+        issued_tick: TickId,
+        cmd: &SceneCommand,
+        dropped: &mut u32,
+    ) {
+        match cmd {
+            SceneCommand::SetCinematicCamera { scene, .. } => {
+                if self
+                    .cleared_camera_ticks
+                    .get(scene)
+                    .is_some_and(|&cleared_tick| issued_tick <= cleared_tick)
+                {
+                    *dropped += 1;
+                    return;
+                }
+                self.active_cameras.insert(*scene);
+            }
+            SceneCommand::ClearCinematicCamera { scene, .. } => {
+                self.active_cameras.remove(scene);
+                self.cleared_camera_ticks
+                    .entry(*scene)
+                    .and_modify(|prev| *prev = (*prev).max(issued_tick))
+                    .or_insert(issued_tick);
+            }
+            SceneCommand::SetFirstPersonHeadVisibility {
+                actor,
+                visible,
+                near_clip_m,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.head_visibility = Some((*visible, *near_clip_m));
+                }
+            }
+            SceneCommand::SuppressGameControls { all, action_hashes } => {
+                self.last_control_suppression = Some((*all, action_hashes.clone()));
+            }
+            SceneCommand::CameraInput(cam_cmd) => match cam_cmd {
+                CameraInputCommand::EnableFreeCam {
+                    enabled,
+                    position,
+                    rotation_deg,
+                    fov_deg,
+                } => {
+                    if *enabled {
+                        self.freecam_state = Some((true, *position, *rotation_deg, *fov_deg));
+                    } else {
+                        self.freecam_state = None;
+                    }
+                }
+                CameraInputCommand::UpdateFreeCamPose {
+                    position,
+                    rotation_deg,
+                    fov_deg,
+                } => {
+                    self.freecam_state = Some((true, *position, *rotation_deg, *fov_deg));
+                }
+                CameraInputCommand::SetTimeScale { scale } => {
+                    self.time_scale = scale.clamp(0.0, 4.0);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_world_fx_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::TriggerAudioCue { actor, .. } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                }
+            }
+            SceneCommand::WorldFx(fx_cmd) => match fx_cmd {
+                WorldFxCommand::SetWeather { weather_hash } => {
+                    self.weather_hash = u64::from(*weather_hash);
+                }
+                WorldFxCommand::SetClockTime {
+                    hour,
+                    minute,
+                    second,
+                } => {
+                    let h = (*hour % 24) as u32;
+                    let m = (*minute % 60) as u32;
+                    let s = (*second % 60) as u32;
+                    self.time_of_day_sec = h * 3600 + m * 60 + s;
+                }
+                WorldFxCommand::TriggerScreenEffect {
+                    name,
+                    duration_ms,
+                    looped,
+                } => {
+                    self.active_screen_effects
+                        .insert(name.clone(), (*duration_ms, *looped));
+                }
+                WorldFxCommand::StopScreenEffect { name } => {
+                    self.active_screen_effects.remove(name);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_events_domain(&mut self, tick: TickId, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::TriggerNativeWitnessAlert {
+                witness, subject, ..
+            } => {
+                if !self.is_valid_actor(*witness) || !self.is_valid_actor(*subject) {
+                    *dropped += 1;
+                }
+            }
+            SceneCommand::InjectGameEvent {
+                event_hash,
+                source_actor,
+                target_actor,
+                world_pos,
+                radius_m,
+            } => {
+                if source_actor.is_some_and(|a| !self.is_valid_actor(a))
+                    || target_actor.is_some_and(|a| !self.is_valid_actor(a))
+                {
+                    *dropped += 1;
+                    return;
+                }
+                self.injected_events.push((
+                    *event_hash,
+                    *source_actor,
+                    *target_actor,
+                    *world_pos,
+                    *radius_m,
+                ));
+                let ev = InterceptedGameEvent {
+                    tick,
+                    source: EventSource::CustomInjected,
+                    event_type_hash: *event_hash,
+                    source_actor: *source_actor,
+                    target_actor: *target_actor,
+                    world_pos: *world_pos,
+                    radius_m: *radius_m,
+                    payload_u64: 0,
+                };
+                self.interception_pipeline.record_injected();
+                match self.interception_pipeline.evaluate(&ev) {
+                    EventInterceptionDecision::Allow => self.inbound_events.push(ev),
+                    EventInterceptionDecision::Rewrite(rw) => self.inbound_events.push(rw),
+                    EventInterceptionDecision::Drop => {}
+                }
+            }
+            SceneCommand::Events(ev_cmd) => match ev_cmd {
+                EventsCommand::AddInterceptionRule { rule } => {
+                    self.interception_pipeline.add_rule(rule.clone());
+                }
+                EventsCommand::RemoveInterceptionRule { rule_id } => {
+                    self.interception_pipeline.remove_rule(rule_id);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_native_domain(&mut self, tick: TickId, cmd: &SceneCommand) {
+        if let SceneCommand::Native(nat_cmd) = cmd {
+            match nat_cmd {
+                NativeCommand::InvokeRaw { hash, args } => {
+                    self.raw_native_calls.push((*hash, args.clone()));
+                }
+                NativeCommand::RegisterAnimNames {
+                    dict_names,
+                    clip_names,
+                } => {
+                    for (hash, name) in dict_names {
+                        self.anim_dict_names.insert(*hash, name.clone());
+                        self.stream_ledger.register_name(
+                            StreamResourceKind::AnimDict,
+                            *hash,
+                            name.clone(),
+                        );
+                    }
+                    for (hash, name) in clip_names {
+                        self.anim_clip_names.insert(*hash, name.clone());
+                    }
+                }
+                NativeCommand::RequestStreamAsset { kind, hash, name } => {
+                    let newly = self.stream_ledger.request(*kind, *hash, name.as_deref(), tick);
+                    if newly {
+                        self.stream_countdowns.insert(
+                            StreamResourceKey {
+                                kind: *kind,
+                                hash: *hash,
+                            },
+                            self.streaming_delay_ticks,
+                        );
+                        if *kind == StreamResourceKind::AnimDict {
+                            let entry = self
+                                .dict_streaming
+                                .entry(*hash)
+                                .or_insert((0, self.streaming_delay_ticks));
+                            entry.0 += 1;
+                        }
+                    }
+                }
+                NativeCommand::ReleaseStreamAsset { kind, hash } => {
+                    if *kind == StreamResourceKind::AnimDict {
+                        if let Some((refs, _)) = self.dict_streaming.get_mut(hash) {
+                            *refs = refs.saturating_sub(1);
+                            if *refs == 0 {
+                                self.dict_streaming.remove(hash);
+                            }
+                        }
+                    }
+                    if self.stream_ledger.release(*kind, *hash) {
+                        self.stream_countdowns.remove(&StreamResourceKey {
+                            kind: *kind,
+                            hash: *hash,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_menu_ui_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::SyncNativePrompt {
+                prompt_id,
+                label,
+                target_entity,
+                visible,
+                enabled,
+                ..
+            } => {
+                if target_entity.is_some_and(|e| !self.is_valid_actor(e)) {
+                    *dropped += 1;
+                    return;
+                }
+                self.active_native_prompts.insert(
+                    *prompt_id,
+                    (label.clone(), *visible, *enabled, *target_entity),
+                );
+            }
+            SceneCommand::RemoveNativePrompt { prompt_id } => {
+                self.active_native_prompts.remove(prompt_id);
+            }
+            SceneCommand::MenuUi(MenuUiCommand::ApplyDatabindingOp {
+                op,
+                path,
+                value_str,
+                value_bool,
+                value_i32,
+            }) => {
+                self.databinding_log.push((
+                    op.clone(),
+                    path.clone(),
+                    value_str.clone(),
+                    *value_bool,
+                    *value_i32,
+                ));
+            }
+            _ => {}
         }
     }
 }
@@ -648,9 +1663,27 @@ impl GameBridge for MockBridge {
 
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
         // Advance simulated streaming countdowns deterministically each tick.
-        for (_refs, remaining) in self.dict_streaming.values_mut() {
+        for (&dict, (_refs, remaining)) in &mut self.dict_streaming {
             if *remaining > 0 {
                 *remaining -= 1;
+            }
+            self.stream_ledger.set_status(
+                StreamResourceKind::AnimDict,
+                dict,
+                if *remaining == 0 {
+                    StreamResourceStatus::Loaded
+                } else {
+                    StreamResourceStatus::Loading
+                },
+            );
+        }
+        for (&key, remaining) in &mut self.stream_countdowns {
+            if *remaining > 0 {
+                *remaining -= 1;
+            }
+            if *remaining == 0 {
+                self.stream_ledger
+                    .set_status(key.kind, key.hash, StreamResourceStatus::Loaded);
             }
         }
 
@@ -701,6 +1734,7 @@ impl GameBridge for MockBridge {
         out.player_handle = self.player_handle;
         out.wanted_level = self.wanted_level;
         out.weather_hash = self.weather_hash;
+        out.time_of_day_sec = self.time_of_day_sec;
         out.police_bolo = self.police_bolo;
 
         for actor in self.actors.values() {
@@ -731,472 +1765,21 @@ impl GameBridge for MockBridge {
         let mut dropped_stale = 0u32;
 
         for stamped in cmds {
-            match &stamped.command {
-                SceneCommand::RequestAnimDict { dict } => {
-                    let entry = self
-                        .dict_streaming
-                        .entry(*dict)
-                        .or_insert((0, self.streaming_delay_ticks));
-                    entry.0 += 1;
-                }
-                SceneCommand::ReleaseAnimDict { dict } => {
-                    if let Some((refs, _)) = self.dict_streaming.get_mut(dict) {
-                        *refs = refs.saturating_sub(1);
-                        if *refs == 0 {
-                            self.dict_streaming.remove(dict);
-                        }
-                    }
-                }
-                SceneCommand::SnapshotActorAppearance { actor, scene } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(a) = self.actors.get(&actor.raw) {
-                        self.active_appearance_snapshots.insert(
-                            (*actor, *scene),
-                            MockAppearanceSnapshot {
-                                wearables: a.snapshot.wearables,
-                                outfit_hash: a.snapshot.outfit_hash,
-                                garment_states: a.garment_states.clone(),
-                            },
-                        );
-                    }
-                }
-                SceneCommand::RestoreActorAppearance { actor, scene } => {
-                    let snap = self.active_appearance_snapshots.remove(&(*actor, *scene));
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(snap) = snap {
-                        let mut cur_wearables = WearableFlags::empty();
-                        let mut cur_outfit = 0u64;
-                        if let Some(a) = self.actors.get_mut(&actor.raw) {
-                            a.snapshot.wearables = snap.wearables;
-                            a.snapshot.outfit_hash = snap.outfit_hash;
-                            a.snapshot.flags.set(
-                                ActorStateFlags::MASKED,
-                                snap.wearables.contains(WearableFlags::MASK),
-                            );
-                            a.garment_states = snap.garment_states;
-                            cur_wearables = a.snapshot.wearables;
-                            cur_outfit = a.snapshot.outfit_hash;
-                        }
-                        self.recompute_player_bolo_confidence(*actor, cur_wearables, cur_outfit);
-                    }
-                }
-                SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
-                    if !self.is_valid_actor(*a) || !self.is_valid_actor(*b) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    let pair = Self::canonical_pair(*a, *b);
-                    if *suppress {
-                        self.suppressed_collisions.insert(pair);
-                    } else {
-                        self.suppressed_collisions.remove(&pair);
-                    }
-                }
-                SceneCommand::SetAmbientAiLock { actor, locked } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if *locked {
-                        self.ai_locked_actors.insert(*actor);
-                    } else {
-                        self.ai_locked_actors.remove(actor);
-                    }
-                }
-                SceneCommand::ReserveAnchor { anchor_id, scene } => {
-                    if let Some(anchor) = self.anchors.get_mut(anchor_id) {
-                        anchor.reserved_by = *scene;
-                    } else {
-                        dropped_stale += 1;
-                    }
-                }
-                SceneCommand::NavigateToAnchor {
-                    actor,
-                    target_world,
-                    stop_radius_m,
-                    speed_mps,
-                    ..
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    self.active_nav.insert(
-                        *actor,
-                        NavGoal {
-                            target_world: *target_world,
-                            stop_radius_m: *stop_radius_m,
-                            speed_mps: *speed_mps,
-                        },
-                    );
-                }
-                SceneCommand::CancelNavigation { actor } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    self.active_nav.remove(actor);
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        a.snapshot.velocity = [0.0, 0.0, 0.0];
-                    }
-                }
-                SceneCommand::SetSixDofEffector {
-                    actor,
-                    source_bone_id,
-                    source_offset_local,
-                    source_rot_local,
-                    target_world,
-                    target_rot,
-                    position_weight,
-                    orientation_weight,
-                    align_mode,
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        if *position_weight <= 1e-4 && *orientation_weight <= 1e-4 {
-                            a.six_dof_effectors.remove(source_bone_id);
-                        } else {
-                            a.six_dof_effectors.insert(
-                                *source_bone_id,
-                                MockSixDofEffector {
-                                    source_offset_local: *source_offset_local,
-                                    source_rot_local: *source_rot_local,
-                                    target_world: *target_world,
-                                    target_rot: *target_rot,
-                                    position_weight: *position_weight,
-                                    orientation_weight: *orientation_weight,
-                                    align_mode: *align_mode,
-                                },
-                            );
-                        }
-                    }
-                }
-                SceneCommand::PlayLayeredClip { actor, .. }
-                | SceneCommand::StopLayeredClip { actor, .. }
-                | SceneCommand::SetTwoBoneIkPin { actor, .. }
-                | SceneCommand::SetPelvisOffset { actor, .. }
-                | SceneCommand::SetEuphoriaStiffness { actor, .. }
-                | SceneCommand::SetGazeTarget { actor, .. }
-                | SceneCommand::SetFacialExpression { actor, .. }
-                | SceneCommand::SetPlaybackRate { actor, .. }
-                | SceneCommand::TriggerAudioCue { actor, .. } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                    }
-                }
-                SceneCommand::SwapVariation {
-                    actor,
-                    slot,
-                    drawable,
-                    texture,
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    let mut cur_wearables = WearableFlags::empty();
-                    let mut cur_outfit = 0u64;
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        let mix = ((*slot as u64) << 48)
-                            ^ (((*drawable as u32) as u64) << 16)
-                            ^ (*texture as u32) as u64;
-                        a.snapshot.outfit_hash = a.snapshot.outfit_hash.rotate_left(7) ^ mix;
-                        cur_wearables = a.snapshot.wearables;
-                        cur_outfit = a.snapshot.outfit_hash;
-                    }
-                    self.recompute_player_bolo_confidence(*actor, cur_wearables, cur_outfit);
-                }
-                SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    drawable,
-                    texture,
-                    thickness_mm,
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        a.garment_states
-                            .insert(*slot, (*state, *drawable, *texture, *thickness_mm));
-                    }
-                }
-                SceneCommand::InjectClothColliders {
-                    target_actor,
-                    source_actor,
-                    capsules,
-                } => {
-                    if !self.is_valid_actor(*target_actor) || !self.is_valid_actor(*source_actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(a) = self.actors.get_mut(&target_actor.raw) {
-                        a.cloth_colliders = Some(capsules.clone());
-                    }
-                }
-                SceneCommand::SetEuphoriaVelocityHandoff {
-                    actor,
-                    stiffness,
-                    bone_velocities,
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        a.euphoria_handoff = Some((*stiffness, bone_velocities.clone()));
-                    }
-                }
-                SceneCommand::SetWearableProp {
-                    actor,
-                    wearable,
-                    equipped,
-                    prop_hash,
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    let mut cur_wearables = WearableFlags::empty();
-                    let mut cur_outfit = 0u64;
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        if *equipped {
-                            a.snapshot.wearables.insert(*wearable);
-                        } else {
-                            a.snapshot.wearables.remove(*wearable);
-                        }
-                        if wearable.contains(WearableFlags::MASK) {
-                            a.snapshot
-                                .flags
-                                .set(ActorStateFlags::MASKED, a.snapshot.wearables.contains(WearableFlags::MASK));
-                        }
-                        if *prop_hash != 0 {
-                            a.snapshot.outfit_hash ^= *prop_hash;
-                        }
-                        cur_wearables = a.snapshot.wearables;
-                        cur_outfit = a.snapshot.outfit_hash;
-                    }
-                    if *actor == self.player_handle && self.police_bolo.active {
-                        self.police_bolo.recognition_confidence = self
-                            .police_bolo
-                            .compute_recognition_match(cur_wearables, cur_outfit);
-                    }
-                }
-                SceneCommand::SetLethalInterception {
-                    actor,
-                    enabled,
-                    floor_health_norm,
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if *enabled {
-                        self.lethal_intercept_actors
-                            .insert(*actor, floor_health_norm.clamp(0.01, 1.0));
-                    } else {
-                        self.lethal_intercept_actors.remove(actor);
-                    }
-                }
-                SceneCommand::SetBidirectionalPacify {
-                    a,
-                    b,
-                    pacified,
-                    clear_combat,
-                } => {
-                    if !self.is_valid_actor(*a) || !self.is_valid_actor(*b) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    let pair = Self::canonical_pair(*a, *b);
-                    if *pacified {
-                        self.pacified_pairs.insert(pair);
-                        if *clear_combat {
-                            if let Some(act_a) = self.actors.get_mut(&a.raw) {
-                                act_a.snapshot.flags.remove(ActorStateFlags::IN_COMBAT);
-                            }
-                            if let Some(act_b) = self.actors.get_mut(&b.raw) {
-                                act_b.snapshot.flags.remove(ActorStateFlags::IN_COMBAT);
-                            }
-                        }
-                    } else {
-                        self.pacified_pairs.remove(&pair);
-                    }
-                }
-                SceneCommand::TriggerNativeWitnessAlert {
-                    witness, subject, ..
-                } => {
-                    if !self.is_valid_actor(*witness) || !self.is_valid_actor(*subject) {
-                        dropped_stale += 1;
-                    }
-                }
-                SceneCommand::SetCinematicCamera { scene, .. } => {
-                    if self
-                        .cleared_camera_ticks
-                        .get(scene)
-                        .is_some_and(|&cleared_tick| stamped.issued_tick <= cleared_tick)
-                    {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    self.active_cameras.insert(*scene);
-                }
-                SceneCommand::ClearCinematicCamera { scene, .. } => {
-                    self.active_cameras.remove(scene);
-                    self.cleared_camera_ticks
-                        .entry(*scene)
-                        .and_modify(|prev| *prev = (*prev).max(stamped.issued_tick))
-                        .or_insert(stamped.issued_tick);
-                }
-                SceneCommand::SetFirstPersonHeadVisibility {
-                    actor,
-                    visible,
-                    near_clip_m,
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        a.head_visibility = Some((*visible, *near_clip_m));
-                    }
-                }
-                SceneCommand::ApplyBonePoseOverrides {
-                    actor,
-                    bone_mask,
-                    additive,
-                    weight,
-                    overrides,
-                    ..
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if *weight <= 0.0 || !weight.is_finite() || overrides.is_empty() {
-                        if let Some(a) = self.actors.get_mut(&actor.raw) {
-                            a.pose_override_layers.remove(bone_mask);
-                            if a.pose_override_layers.is_empty() {
-                                self.last_pose_overrides.remove(actor);
-                                a.bones = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
-                            } else {
-                                let layers = collect_fk_layers(&a.pose_override_layers);
-                                a.bones = solve_fk_world_bones_layered(
-                                    a.snapshot.root,
-                                    a.snapshot.skeleton,
-                                    &layers,
-                                );
-                            }
-                        }
-                    } else {
-                        self.pose_override_apply_count += 1;
-                        self.last_pose_overrides.insert(*actor, overrides.clone());
-                        if let Some(a) = self.actors.get_mut(&actor.raw) {
-                            a.pose_override_layers
-                                .insert(*bone_mask, (*additive, *weight, overrides.clone()));
-                            let layers = collect_fk_layers(&a.pose_override_layers);
-                            a.bones = solve_fk_world_bones_layered(
-                                a.snapshot.root,
-                                a.snapshot.skeleton,
-                                &layers,
-                            );
-                        }
-                    }
-                }
-                SceneCommand::AttachProp {
-                    actor,
-                    scene,
-                    prop_model_hash,
-                    ..
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    self.active_props.insert((*actor, *scene, *prop_model_hash));
-                }
-                SceneCommand::DetachProp {
-                    actor,
-                    scene,
-                    prop_model_hash,
-                } => {
-                    self.active_props.remove(&(*actor, *scene, *prop_model_hash));
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                    }
-                }
-                SceneCommand::InjectGameEvent {
-                    event_hash,
-                    source_actor,
-                    target_actor,
-                    world_pos,
-                    radius_m,
-                } => {
-                    if source_actor.is_some_and(|a| !self.is_valid_actor(a))
-                        || target_actor.is_some_and(|a| !self.is_valid_actor(a))
-                    {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    self.injected_events.push((
-                        *event_hash,
-                        *source_actor,
-                        *target_actor,
-                        *world_pos,
-                        *radius_m,
-                    ));
-                }
-                SceneCommand::SetActorRootTransform {
-                    actor,
-                    position,
-                    rotation,
-                    ..
-                } => {
-                    if !self.is_valid_actor(*actor) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    if let Some(a) = self.actors.get_mut(&actor.raw) {
-                        a.snapshot.root = TransformPod {
-                            position: *position,
-                            rotation: *rotation,
-                        };
-                    }
-                }
-                SceneCommand::SuppressGameControls { all, action_hashes } => {
-                    self.last_control_suppression = Some((*all, action_hashes.clone()));
-                }
-                SceneCommand::SyncNativePrompt {
-                    prompt_id,
-                    label,
-                    target_entity,
-                    visible,
-                    enabled,
-                    ..
-                } => {
-                    if target_entity.is_some_and(|e| !self.is_valid_actor(e)) {
-                        dropped_stale += 1;
-                        continue;
-                    }
-                    self.active_native_prompts.insert(
-                        *prompt_id,
-                        (label.clone(), *visible, *enabled, *target_entity),
-                    );
-                }
-                SceneCommand::RemoveNativePrompt { prompt_id } => {
-                    self.active_native_prompts.remove(prompt_id);
-                }
+            match stamped.command.domain() {
+                CommandDomain::Anim => self.exec_anim_domain(tick, &stamped.command, &mut dropped_stale),
+                CommandDomain::Ped => self.exec_ped_domain(&stamped.command, &mut dropped_stale),
+                CommandDomain::Entity => self.exec_entity_domain(&stamped.command, &mut dropped_stale),
+                CommandDomain::Vehicle => self.exec_vehicle_domain(tick, &stamped.command, &mut dropped_stale),
+                CommandDomain::Economy => self.exec_economy_domain(&stamped.command),
+                CommandDomain::CameraInput => self.exec_camera_input_domain(
+                    stamped.issued_tick,
+                    &stamped.command,
+                    &mut dropped_stale,
+                ),
+                CommandDomain::WorldFx => self.exec_world_fx_domain(&stamped.command, &mut dropped_stale),
+                CommandDomain::Events => self.exec_events_domain(tick, &stamped.command, &mut dropped_stale),
+                CommandDomain::Native => self.exec_native_domain(tick, &stamped.command),
+                CommandDomain::MenuUi => self.exec_menu_ui_domain(&stamped.command, &mut dropped_stale),
             }
         }
 
@@ -1221,10 +1804,27 @@ impl GameBridge for MockBridge {
 
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
         match self.dict_streaming.get(&dict) {
-            None => AnimDictStatus::Unloaded,
+            None => self.stream_ledger.status(StreamResourceKind::AnimDict, dict),
             Some((_, 0)) => AnimDictStatus::Loaded,
             Some((_, _)) => AnimDictStatus::Loading,
         }
+    }
+
+    fn stream_resource_status(&self, kind: StreamResourceKind, hash: u64) -> StreamResourceStatus {
+        match kind {
+            StreamResourceKind::AnimDict => self.anim_dict_status(hash),
+            StreamResourceKind::Model | StreamResourceKind::PtfxAsset => {
+                self.stream_ledger.status(kind, hash)
+            }
+        }
+    }
+
+    fn drain_inbound_events(&mut self) -> Vec<InterceptedGameEvent> {
+        core::mem::take(&mut self.inbound_events)
+    }
+
+    fn drain_completed_prompts(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.completed_prompts)
     }
 
     fn raycast_surface(
@@ -1545,5 +2145,71 @@ mod tests {
         );
         assert_eq!(dropped_stale, 1);
         assert_eq!(bridge.actor_head_visibility(stale), None);
+    }
+
+    #[test]
+    fn domain_commands_stream_ledger_and_prompt_polling_work_on_mock_bridge() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+
+        let cmds = vec![
+            StampedCommand {
+                issued_tick: 1,
+                command: EconomyCommand::AdjustCashCents { delta_cents: 1250 }.into(),
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: PedCommand::GiveWeapon {
+                    ped: player,
+                    weapon_hash: 0x169F_59F7,
+                    ammo: 36,
+                    equip_now: true,
+                }
+                .into(),
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: VehicleCommand::SpawnVehicle {
+                    model_hash: 0xDEAD_BEEF,
+                    model_name: Some("stagecoach01x".into()),
+                    position: [5.0, 5.0, 0.0],
+                    heading_deg: 90.0,
+                }
+                .into(),
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: CameraInputCommand::SetTimeScale { scale: 0.5 }.into(),
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: NativeCommand::RequestStreamAsset {
+                    kind: StreamResourceKind::Model,
+                    hash: 0x7777,
+                    name: Some("prop_lantern".into()),
+                }
+                .into(),
+            },
+        ];
+        assert_eq!(bridge.execute_commands(1, &cmds), 0);
+        assert_eq!(bridge.player_cash_cents(), 1250);
+        assert_eq!(bridge.ped_weapons(player), &[(0x169F_59F7, 36)]);
+        assert_eq!(bridge.vehicle_count(), 1);
+        assert!((bridge.time_scale() - 0.5).abs() < 1e-6);
+        assert_eq!(
+            bridge.stream_resource_status(StreamResourceKind::Model, 0x7777),
+            StreamResourceStatus::Loading
+        );
+
+        let mut snap = WorldSnapshot::default();
+        bridge.capture_snapshot(2, &mut snap);
+        assert_eq!(
+            bridge.stream_resource_status(StreamResourceKind::Model, 0x7777),
+            StreamResourceStatus::Loaded
+        );
+
+        bridge.trigger_prompt_completed(42);
+        assert_eq!(bridge.drain_completed_prompts(), vec![42]);
+        assert!(bridge.drain_completed_prompts().is_empty());
     }
 }

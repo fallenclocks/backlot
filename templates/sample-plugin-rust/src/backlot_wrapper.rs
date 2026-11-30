@@ -2,10 +2,12 @@ use std::ffi::c_void;
 
 use backlot_plugin_abi::{
     hash_canonical_str, HostApiVTable, HookEvent, HookKind, HotkeyDesc, MenuItemDesc, MenuTabDesc,
-    NativeHookFn, SdkStatus,
+    NativeHookFn, NativeMutableHookFn, NativeRpcFn, PlayClipDesc, SdkStatus,
+    PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET,
+    PLAY_CLIP_FLAG_LOOP_VAL,
 };
 
-/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.8 for native `.dll` plugins.
+/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.9 for native `.dll` plugins.
 pub struct HostApi<'a> {
     vt: &'a HostApiVTable,
 }
@@ -114,5 +116,165 @@ impl<'a> HostApi<'a> {
         };
         let raw = unsafe { (self.vt.register_menu_item)(self.vt.host_ctx, &desc) };
         SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn register_mutable_hook(
+        &self,
+        kind: HookKind,
+        priority: i32,
+        cb: NativeMutableHookFn,
+        user_ctx: *mut c_void,
+    ) -> SdkStatus {
+        let Some(f) = self.vt.register_mutable_hook else {
+            return SdkStatus::AbiMismatch;
+        };
+        let raw = unsafe { f(self.vt.host_ctx, kind as u32, priority, cb, user_ctx) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn export_rpc(&self, fn_name: &str, cb: NativeRpcFn, user_ctx: *mut c_void) -> SdkStatus {
+        let Some(f) = self.vt.export_rpc else {
+            return SdkStatus::AbiMismatch;
+        };
+        let raw = unsafe { f(self.vt.host_ctx, hash_canonical_str(fn_name), cb, user_ctx) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn call_export(
+        &self,
+        plugin_id: &str,
+        fn_name: &str,
+        payload: &str,
+    ) -> Result<String, SdkStatus> {
+        let Some(f) = self.vt.call_export else {
+            return Err(SdkStatus::AbiMismatch);
+        };
+        let p_hash = hash_canonical_str(plugin_id);
+        let f_hash = hash_canonical_str(fn_name);
+        let mut buf = vec![0u8; 256];
+        let mut written = 0usize;
+        let mut raw = unsafe {
+            f(
+                self.vt.host_ctx,
+                p_hash,
+                f_hash,
+                payload.as_ptr(),
+                payload.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            )
+        };
+        if raw == SdkStatus::BufferTooSmall as u32 && written > buf.len() {
+            buf.resize(written, 0);
+            raw = unsafe {
+                f(
+                    self.vt.host_ctx,
+                    p_hash,
+                    f_hash,
+                    payload.as_ptr(),
+                    payload.len(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut written,
+                )
+            };
+        }
+        let status = SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError);
+        if status != SdkStatus::Ok {
+            return Err(status);
+        }
+        buf.truncate(written);
+        String::from_utf8(buf).map_err(|_| SdkStatus::InternalError)
+    }
+
+    pub fn has_export(&self, plugin_id: &str, fn_name: &str) -> bool {
+        let Some(f) = self.vt.has_export else {
+            return false;
+        };
+        let raw = unsafe {
+            f(
+                self.vt.host_ctx,
+                hash_canonical_str(plugin_id),
+                hash_canonical_str(fn_name),
+            )
+        };
+        raw == SdkStatus::Ok as u32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_clip(
+        &self,
+        actor_handle: u64,
+        clip_ref: &str,
+        looping: Option<bool>,
+        rate: f32,
+        blend_in_sec: f32,
+        blend_out_sec: f32,
+        bone_mask_hash: u64,
+        additive: Option<bool>,
+        duration_sec: Option<f32>,
+    ) -> SdkStatus {
+        let Some(f) = self.vt.play_clip else {
+            return SdkStatus::AbiMismatch;
+        };
+        let mut flags = 0u32;
+        if let Some(l) = looping {
+            flags |= PLAY_CLIP_FLAG_LOOP_SET;
+            if l {
+                flags |= PLAY_CLIP_FLAG_LOOP_VAL;
+            }
+        }
+        if let Some(a) = additive {
+            flags |= PLAY_CLIP_FLAG_ADDITIVE_SET;
+            if a {
+                flags |= PLAY_CLIP_FLAG_ADDITIVE_VAL;
+            }
+        }
+        let desc = PlayClipDesc {
+            struct_size: std::mem::size_of::<PlayClipDesc>() as u32,
+            flags,
+            actor_handle,
+            clip_ref_utf8: clip_ref.as_ptr(),
+            clip_ref_len: clip_ref.len(),
+            bone_mask_hash,
+            rate,
+            blend_in_sec,
+            blend_out_sec,
+            duration_sec: duration_sec.unwrap_or(0.0),
+        };
+        let raw = unsafe { f(self.vt.host_ctx, &desc) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn stop_clip(&self, actor_handle: u64, blend_out_sec: Option<f32>) -> SdkStatus {
+        let Some(f) = self.vt.stop_clip else {
+            return SdkStatus::AbiMismatch;
+        };
+        let raw = unsafe { f(self.vt.host_ctx, actor_handle, blend_out_sec.unwrap_or(-1.0)) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn is_playing_clip(&self, actor_handle: u64, clip_filter: Option<&str>) -> bool {
+        let Some(f) = self.vt.is_playing_clip else {
+            return false;
+        };
+        let filter = clip_filter.unwrap_or("");
+        let raw = unsafe {
+            f(
+                self.vt.host_ctx,
+                actor_handle,
+                filter.as_ptr(),
+                filter.len(),
+            )
+        };
+        raw == SdkStatus::Ok as u32
+    }
+
+    pub fn event_payload_hash(&self) -> u64 {
+        let Some(f) = self.vt.get_event_payload_hash else {
+            return 0;
+        };
+        unsafe { f(self.vt.host_ctx) }
     }
 }

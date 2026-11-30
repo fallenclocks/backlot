@@ -13,15 +13,8 @@ name = "backlot-asi"
 version = "0.1.0"
 dependencies = [
  "backlot-bridge",
- "backlot-cast",
- "backlot-menu",
  "backlot-native",
- "backlot-scan",
- "backlot-sdk",
- "backlot-stage",
- "serde",
- "serde_json",
- "tracing",
+ "backlot-runtime",
 ]
 
 [[package]]
@@ -54,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "backlot-bridge",
  "backlot-cast",
+ "backlot-runtime",
  "backlot-scan",
  "backlot-sdk",
  "backlot-stage",
@@ -101,6 +95,22 @@ dependencies = [
 [[package]]
 name = "backlot-plugin-abi"
 version = "0.1.0"
+
+[[package]]
+name = "backlot-runtime"
+version = "0.1.0"
+dependencies = [
+ "backlot-bridge",
+ "backlot-cast",
+ "backlot-menu",
+ "backlot-native",
+ "backlot-scan",
+ "backlot-sdk",
+ "backlot-stage",
+ "serde",
+ "serde_json",
+ "tracing",
+]
 
 [[package]]
 name = "backlot-scan"

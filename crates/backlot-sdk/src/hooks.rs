@@ -6,7 +6,9 @@ use std::{
 
 use backlot_bridge::{EntityHandle, SceneInstanceId};
 
-use crate::abi::{ActorQuerySnapshot, HookEvent, HookKind, HookResult, SdkStatus};
+use crate::abi::{
+    ActorQuerySnapshot, HookEvent, HookKind, HookResult, HookVerdict, MutableHookEvent, SdkStatus,
+};
 
 /// Maximum number of actor handles permitted in a single `TriggerSceneMulti` request.
 pub const MAX_TRIGGER_SCENE_ACTORS: usize = 32;
@@ -152,6 +154,22 @@ pub enum DeferredPluginAction {
         target_actor: u64,
         pos_xyz: [f32; 3],
         radius_m: f32,
+    },
+    PlayClip {
+        owner_id: u64,
+        actor_handle: u64,
+        clip_ref: String,
+        looping: Option<bool>,
+        rate: f32,
+        blend_in_sec: f32,
+        blend_out_sec: f32,
+        bone_mask: u64,
+        additive: Option<bool>,
+        duration_sec: Option<f32>,
+    },
+    StopClip {
+        actor_handle: u64,
+        blend_out_sec: Option<f32>,
     },
 }
 
@@ -333,6 +351,8 @@ pub struct HookQueryState {
     pub scenes: Vec<SceneCatalogItem>,
     pub corridor_telemetry: BTreeMap<(SceneInstanceId, String), CorridorTelemetrySnapshot>,
     pub garment_states: BTreeMap<(EntityHandle, u8), u8>,
+    pub active_direct_clips: BTreeMap<u64, String>,
+    pub event_payload_hash: u64,
     pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
     pub config: BTreeMap<String, String>,
     pub menu_values: BTreeMap<u64, backlot_menu::MenuConfigValue>,
@@ -622,6 +642,38 @@ impl HookDispatchContext {
                     return SdkStatus::InvalidHandle;
                 }
             }
+            DeferredPluginAction::PlayClip {
+                actor_handle,
+                clip_ref,
+                rate,
+                blend_in_sec,
+                blend_out_sec,
+                duration_sec,
+                ..
+            } => {
+                if *actor_handle == 0
+                    || clip_ref.trim().is_empty()
+                    || !rate.is_finite()
+                    || *rate <= 0.0
+                    || !blend_in_sec.is_finite()
+                    || *blend_in_sec < 0.0
+                    || !blend_out_sec.is_finite()
+                    || *blend_out_sec < 0.0
+                    || duration_sec.is_some_and(|d| !d.is_finite() || d <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::StopClip {
+                actor_handle,
+                blend_out_sec,
+            } => {
+                if *actor_handle == 0
+                    || blend_out_sec.is_some_and(|b| !b.is_finite() || b < 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
         }
         self.deferred.push(action);
         SdkStatus::Ok
@@ -650,6 +702,11 @@ impl HookDispatchContext {
 pub type HookCallback =
     Box<dyn FnMut(&HookEvent, &mut HookDispatchContext) -> Result<HookResult, SdkStatus> + Send>;
 
+pub type MutableHookCallback = Box<
+    dyn FnMut(&mut MutableHookEvent, &mut HookDispatchContext) -> Result<HookVerdict, SdkStatus>
+        + Send,
+>;
+
 struct RegisteredHook {
     plugin_id: String,
     plugin_id_hash: u64,
@@ -670,11 +727,32 @@ impl std::fmt::Debug for RegisteredHook {
     }
 }
 
+struct RegisteredMutableHook {
+    plugin_id: String,
+    plugin_id_hash: u64,
+    priority: i32,
+    consecutive_errors: u32,
+    disabled: bool,
+    callback: MutableHookCallback,
+}
+
+impl std::fmt::Debug for RegisteredMutableHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredMutableHook")
+            .field("plugin_id", &self.plugin_id)
+            .field("priority", &self.priority)
+            .field("consecutive_errors", &self.consecutive_errors)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
+}
+
 /// Priority-ordered hook dispatcher with deterministic tie-breaking, panic isolation,
 /// re-entrancy protection, and automatic per-plugin circuit breaking.
 #[derive(Debug)]
 pub struct HookDispatcher {
     chains: BTreeMap<HookKind, Vec<RegisteredHook>>,
+    mutable_chains: BTreeMap<HookKind, Vec<RegisteredMutableHook>>,
     profiler: BTreeMap<u64, PluginProfileStats>,
     hook_profiler: BTreeMap<(u64, HookKind), HookProfileStats>,
     max_consecutive_errors: u32,
@@ -691,6 +769,7 @@ impl HookDispatcher {
     pub fn new(max_consecutive_errors: u32) -> Self {
         Self {
             chains: BTreeMap::new(),
+            mutable_chains: BTreeMap::new(),
             profiler: BTreeMap::new(),
             hook_profiler: BTreeMap::new(),
             max_consecutive_errors: max_consecutive_errors.max(1),
@@ -702,6 +781,13 @@ impl HookDispatcher {
     /// Used by `RuntimeHost` for zero-cost idle skipping on high-frequency ticks (`OnTickSim`, `OnFrame`).
     pub fn has_active_listeners(&self, kind: HookKind) -> bool {
         self.chains
+            .get(&kind)
+            .is_some_and(|chain| chain.iter().any(|h| !h.disabled))
+    }
+
+    /// Returns `true` if at least one non-disabled mutable hook listener is registered for `kind`.
+    pub fn has_active_mutable_listeners(&self, kind: HookKind) -> bool {
+        self.mutable_chains
             .get(&kind)
             .is_some_and(|chain| chain.iter().any(|h| !h.disabled))
     }
@@ -731,9 +817,37 @@ impl HookDispatcher {
         });
     }
 
+    /// Register a priority-ordered pre-resolution mutable hook callback (ABI v0.9+).
+    pub fn register_mutable(
+        &mut self,
+        kind: HookKind,
+        plugin_id: impl Into<String>,
+        plugin_id_hash: u64,
+        priority: i32,
+        callback: MutableHookCallback,
+    ) {
+        let chain = self.mutable_chains.entry(kind).or_default();
+        chain.push(RegisteredMutableHook {
+            plugin_id: plugin_id.into(),
+            plugin_id_hash,
+            priority,
+            consecutive_errors: 0,
+            disabled: false,
+            callback,
+        });
+        chain.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.plugin_id_hash.cmp(&b.plugin_id_hash))
+        });
+    }
+
     /// Remove all hooks registered by `plugin_id_hash` across every hook chain.
     pub fn unregister_plugin(&mut self, plugin_id_hash: u64) {
         for chain in self.chains.values_mut() {
+            chain.retain(|h| h.plugin_id_hash != plugin_id_hash);
+        }
+        for chain in self.mutable_chains.values_mut() {
             chain.retain(|h| h.plugin_id_hash != plugin_id_hash);
         }
         self.profiler.remove(&plugin_id_hash);
@@ -787,6 +901,77 @@ impl HookDispatcher {
             .get(&kind)
             .and_then(|c| c.iter().find(|h| h.plugin_id == plugin_id))
             .is_some_and(|h| h.disabled)
+            || self
+                .mutable_chains
+                .get(&kind)
+                .and_then(|c| c.iter().find(|h| h.plugin_id == plugin_id))
+                .is_some_and(|h| h.disabled)
+    }
+
+    fn record_profile_timing(
+        profiler: &mut BTreeMap<u64, PluginProfileStats>,
+        hook_profiler: &mut BTreeMap<(u64, HookKind), HookProfileStats>,
+        plugin_id: &str,
+        plugin_id_hash: u64,
+        kind: HookKind,
+        elapsed_ns: u64,
+        error_tripped: Option<bool>,
+    ) {
+        let entry = profiler
+            .entry(plugin_id_hash)
+            .or_insert_with(|| PluginProfileStats {
+                plugin_id: plugin_id.to_string(),
+                plugin_id_hash,
+                call_count: 0,
+                total_ns: 0,
+                max_ns: 0,
+                last_ns: 0,
+                ema_ns: elapsed_ns as f64,
+                error_count: 0,
+                disabled_hooks: 0,
+            });
+        entry.call_count += 1;
+        entry.total_ns = entry.total_ns.saturating_add(elapsed_ns);
+        entry.max_ns = entry.max_ns.max(elapsed_ns);
+        entry.last_ns = elapsed_ns;
+        entry.ema_ns = if entry.call_count == 1 {
+            elapsed_ns as f64
+        } else {
+            0.8 * entry.ema_ns + 0.2 * (elapsed_ns as f64)
+        };
+
+        let hook_entry = hook_profiler
+            .entry((plugin_id_hash, kind))
+            .or_insert_with(|| HookProfileStats {
+                plugin_id: plugin_id.to_string(),
+                plugin_id_hash,
+                kind,
+                call_count: 0,
+                total_ns: 0,
+                max_ns: 0,
+                last_ns: 0,
+                ema_ns: elapsed_ns as f64,
+                error_count: 0,
+                disabled: false,
+            });
+        hook_entry.call_count += 1;
+        hook_entry.total_ns = hook_entry.total_ns.saturating_add(elapsed_ns);
+        hook_entry.max_ns = hook_entry.max_ns.max(elapsed_ns);
+        hook_entry.last_ns = elapsed_ns;
+        hook_entry.ema_ns = if hook_entry.call_count == 1 {
+            elapsed_ns as f64
+        } else {
+            0.8 * hook_entry.ema_ns + 0.2 * (elapsed_ns as f64)
+        };
+
+        if let Some(tripped) = error_tripped {
+            entry.error_count += 1;
+            hook_entry.error_count += 1;
+            if tripped {
+                entry.disabled_hooks += 1;
+                hook_entry.disabled = true;
+            }
+        }
     }
 
     /// Dispatch `event` through the priority chain, stopping immediately on `HookResult::Handled`.
@@ -813,79 +998,117 @@ impl HookDispatcher {
                 let start = std::time::Instant::now();
                 let call_res = catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)));
                 let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                let entry = self
-                    .profiler
-                    .entry(hook.plugin_id_hash)
-                    .or_insert_with(|| PluginProfileStats {
-                        plugin_id: hook.plugin_id.clone(),
-                        plugin_id_hash: hook.plugin_id_hash,
-                        call_count: 0,
-                        total_ns: 0,
-                        max_ns: 0,
-                        last_ns: 0,
-                        ema_ns: elapsed_ns as f64,
-                        error_count: 0,
-                        disabled_hooks: 0,
-                    });
-                entry.call_count += 1;
-                entry.total_ns = entry.total_ns.saturating_add(elapsed_ns);
-                entry.max_ns = entry.max_ns.max(elapsed_ns);
-                entry.last_ns = elapsed_ns;
-                entry.ema_ns = if entry.call_count == 1 {
-                    elapsed_ns as f64
-                } else {
-                    0.8 * entry.ema_ns + 0.2 * (elapsed_ns as f64)
-                };
 
-                let hook_entry = self
-                    .hook_profiler
-                    .entry((hook.plugin_id_hash, kind))
-                    .or_insert_with(|| HookProfileStats {
-                        plugin_id: hook.plugin_id.clone(),
-                        plugin_id_hash: hook.plugin_id_hash,
-                        kind,
-                        call_count: 0,
-                        total_ns: 0,
-                        max_ns: 0,
-                        last_ns: 0,
-                        ema_ns: elapsed_ns as f64,
-                        error_count: 0,
-                        disabled: false,
-                    });
-                hook_entry.call_count += 1;
-                hook_entry.total_ns = hook_entry.total_ns.saturating_add(elapsed_ns);
-                hook_entry.max_ns = hook_entry.max_ns.max(elapsed_ns);
-                hook_entry.last_ns = elapsed_ns;
-                hook_entry.ema_ns = if hook_entry.call_count == 1 {
-                    elapsed_ns as f64
-                } else {
-                    0.8 * hook_entry.ema_ns + 0.2 * (elapsed_ns as f64)
-                };
-
-                match call_res {
+                let (error_tripped, handled) = match call_res {
                     Ok(Ok(HookResult::Handled)) => {
                         hook.consecutive_errors = 0;
-                        final_result = HookResult::Handled;
-                        break;
+                        (None, true)
                     }
                     Ok(Ok(HookResult::PassThrough)) => {
                         hook.consecutive_errors = 0;
+                        (None, false)
                     }
                     Ok(Err(_)) | Err(_) => {
-                        entry.error_count += 1;
-                        hook_entry.error_count += 1;
                         hook.consecutive_errors += 1;
-                        if hook.consecutive_errors >= self.max_consecutive_errors {
+                        let tri = hook.consecutive_errors >= self.max_consecutive_errors;
+                        if tri {
                             hook.disabled = true;
-                            entry.disabled_hooks += 1;
-                            hook_entry.disabled = true;
                         }
+                        (Some(tri), false)
                     }
+                };
+                Self::record_profile_timing(
+                    &mut self.profiler,
+                    &mut self.hook_profiler,
+                    &hook.plugin_id,
+                    hook.plugin_id_hash,
+                    kind,
+                    elapsed_ns,
+                    error_tripped,
+                );
+                if handled {
+                    final_result = HookResult::Handled;
+                    break;
                 }
             }
         }
 
         self.in_dispatch = false;
         Ok(final_result)
+    }
+
+    /// Dispatch a mutable pre-resolution event across the priority chain.
+    ///
+    /// Plugins may modify fields and return `Modify`, stop propagation with `Cancel`,
+    /// or `Allow`. Errors or panics roll `event` back to its pre-callback state and trip
+    /// the per-plugin circuit breaker after `max_consecutive_errors`.
+    pub fn dispatch_mutable(
+        &mut self,
+        event: &mut MutableHookEvent,
+        ctx: &mut HookDispatchContext,
+    ) -> Result<HookVerdict, SdkStatus> {
+        if self.in_dispatch {
+            return Err(SdkStatus::ReentrancyDenied);
+        }
+        let Some(kind) = event.hook_kind() else {
+            return Err(SdkStatus::InvalidHandle);
+        };
+        self.in_dispatch = true;
+
+        let mut final_verdict = HookVerdict::Allow;
+        if let Some(chain) = self.mutable_chains.get_mut(&kind) {
+            for hook in chain.iter_mut() {
+                if hook.disabled {
+                    continue;
+                }
+                let prev_event = *event;
+                let start = std::time::Instant::now();
+                let call_res = catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)));
+                let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+                let (error_tripped, cancel) = match call_res {
+                    Ok(Ok(HookVerdict::Cancel)) => {
+                        hook.consecutive_errors = 0;
+                        final_verdict = HookVerdict::Cancel;
+                        (None, true)
+                    }
+                    Ok(Ok(HookVerdict::Modify)) => {
+                        hook.consecutive_errors = 0;
+                        if final_verdict == HookVerdict::Allow {
+                            final_verdict = HookVerdict::Modify;
+                        }
+                        (None, false)
+                    }
+                    Ok(Ok(HookVerdict::Allow)) => {
+                        hook.consecutive_errors = 0;
+                        (None, false)
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        *event = prev_event;
+                        hook.consecutive_errors += 1;
+                        let tri = hook.consecutive_errors >= self.max_consecutive_errors;
+                        if tri {
+                            hook.disabled = true;
+                        }
+                        (Some(tri), false)
+                    }
+                };
+                Self::record_profile_timing(
+                    &mut self.profiler,
+                    &mut self.hook_profiler,
+                    &hook.plugin_id,
+                    hook.plugin_id_hash,
+                    kind,
+                    elapsed_ns,
+                    error_tripped,
+                );
+                if cancel {
+                    break;
+                }
+            }
+        }
+
+        self.in_dispatch = false;
+        Ok(final_verdict)
     }
 }

@@ -3,7 +3,7 @@
 [![CI](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml/badge.svg)](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 ![Target](https://img.shields.io/badge/target-GTA%20VI%20PC%20(RAGE%209)-orange)
-![ABI](https://img.shields.io/badge/C--ABI-v0.8-informational)
+![ABI](https://img.shields.io/badge/C--ABI-v0.9-informational)
 ![Stage](https://img.shields.io/badge/status-0.1.0--preview-yellow)
 ![Mode](https://img.shields.io/badge/mode-single--player%20only-green)
 
@@ -26,8 +26,8 @@
 | I am a... | Start here | You get |
 | :--- | :--- | :--- |
 | **Animator / pack maker** | [Animator & Pack Creator Guide](docs/animator-guide.md) | 1-click Blender exporter (`create_starter_rig.py`, BVH/Mixamo import), `manifest.toml` scenes, typed `[sockets]`, `[contact_profiles]`, `[[contact_drivers]]`, `[[spring_bones]]`, `[garment_states]`, `.bsdf` SDFs, `backlot-cli audit`, **Backlot Live Studio** |
-| **Lua / framework modder** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Lua Reference](docs/lua-api-reference.md) | Sandboxed Lua 5.4 (`58` `host.*` APIs, `19` tiered hooks, `types/backlot.lua`), native prompts (`register_native_prompt`), live MCM menu getters (`get_menu_*`), `plugin.toml`, declarative `menu.toml`, scoped leases (`appearance`) & consequences, `conformance` |
-| **Native C++ / Rust dev** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Headers](include/README.md) | C-ABI `v0.8` (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
+| **Lua / framework modder** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Lua Reference](docs/lua-api-reference.md) | Sandboxed Lua 5.4 (`66` `host.*` APIs, `25` tiered/mutable hooks, `types/backlot.lua`), sync RPC (`export`/`call_export`), 1-line `play_clip`, native prompts (`register_native_prompt`), live MCM menu getters (`get_menu_*`), `plugin.toml`, declarative `menu.toml`, scoped leases (`appearance`) & consequences, `conformance` |
+| **Native C++ / Rust dev** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Headers](include/README.md) | C-ABI `v0.9` (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
 | **Player / modpack curator** | [Player & Modpack Guide](docs/player-guide.md) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
 | **Core contributor / AI agent** | [Universal Architecture](docs/ARCHITECTURE.md) · [Crate Map](crates/README.md) · [Discovery Playbook](docs/DISCOVERY_PLAYBOOK.md) · [AI Index (`llms.txt`)](docs/llms.txt) | 4-layer platform roadmap, 12-crate acyclic DAG, RAGE 8/9 discovery & interception playbook, `schemas/*.schema.json`, `ROADMAP.md`, `PUBLISHING.md`, CI |
 
@@ -120,7 +120,7 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 - [Player & Modpack Guide](docs/player-guide.md): `backlot-loader`, split storage layout, `overrides.toml`, `menu_settings.json`, logs & crash reports
 - [Animator & Pack Creator Guide](docs/animator-guide.md): `manifest.toml`, regional body-volume retargeting, `[sockets]`, `[contact_profiles]`, `bone_to_bone` anchors, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender pipeline, `backlot-cli audit`, 3D Live Studio, lint/audit codes (`E0200`–`E0229`, `E1001`–`E1007`)
 - [Body & Wardrobe Override Pack Guide](docs/body-wardrobe-override-guide.md): zero-code typed sockets, `.bsdf` local SDF baking, `[[contact_drivers]]`, `[[spring_bones]]`, and semantic `[garment_states]`
-- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.8 (`22` vtable functions, `19` hooks: `OnTick1Hz` / `OnTickSim` / `OnFrame` / `OnGarmentStateChanged` / `OnApproachFailed`), `58` Lua `host.*` APIs, `menu.toml`, hotkeys, C++17 & Rust wrappers
+- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.9 (`30` vtable functions, `25` hooks including `OnActorDamaged` / `OnMeleeImpact` / `OnWeaponFired` / `OnEntityCreated` / `OnEntityRemoved` / `OnShockingEvent`), `66` Lua `host.*` APIs, sync RPC, `play_clip`, `menu.toml`, hotkeys, C++17 & Rust wrappers
 - [Lua 5.4 API Reference & Cookbook](docs/lua-api-reference.md) · [LuaLS Types (`types/backlot.lua`)](types/backlot.lua): per-function parameter/return-table reference, `11` genre recipes, and IDE autocomplete
 - [SDK Primitives Expansion Plan](docs/sdk-primitives-roadmap.md): Stage 10C primitives, RAGE 9 Native Partner architecture, and dual Human/AI docs strategy
 - [RAGE 8 / RAGE 9 Discovery & Interception Playbook](docs/DISCOVERY_PLAYBOOK.md): `dump-anchors`, `auto-sig`, 10-domain hook map, live Studio IPC struct-diff probe, and RAGE 8 → RAGE 9 invariants
@@ -133,22 +133,23 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 
 | Crate / Path | Role |
 | :--- | :--- |
-| `crates/backlot-plugin-abi` | Zero-dependency pure `#[repr(C)]` C-ABI `v0.8` contract for native Rust plugins |
+| `crates/backlot-plugin-abi` | Zero-dependency pure `#[repr(C)]` C-ABI `v0.9` contract for native Rust plugins |
 | `crates/backlot-menu` | Standalone `MenuHost`, `HotkeyRegistry`, `InputArbiter`, `NativeDatabindingMenuBackend` (MCM) & `CreatorOverlayState` (depends only on `serde`) |
-| `crates/backlot-menu-asi` | Optional standalone `BacklotMenu.asi` exporting `include/backlot_menu.h` (tabs, widgets, live getters/setters & action draining) |
+| `crates/backlot-menu-asi` | Optional standalone `BacklotMenu.asi` exporting `include/backlot_menu.h` (`v0.2`: tabs, widgets, choices, read-only rows, live getters/setters & action draining) |
 | `crates/backlot-loader` | Standalone proxy DLL loader (`version.dll` / `dinput8.dll`) with fail-closed single-player gate |
-| `crates/backlot-stage` | Scene engine: `manifest.toml` parser/linter, 256-track `.bclip`, `.bsdf`, inertialization, Multi-Chain 6-DoF IK & body proxies, `[contact_profiles]`, `[garment_states]`, `audit`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `EntityLeaseRegistry`, `ConsequenceRegistry` |
-| `crates/backlot-cast` | Off-thread 1Hz NPC simulation: 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, custom meters, status tags, checksummed save sidecars |
-| `crates/backlot-sdk` | Plugin platform: C-ABI `v0.8` loader (`22` vtable functions, `19` hooks), hardened Lua 5.4 sandbox (`58` `host.*` APIs), latency profiler, `menu.toml` loader, `/plugins` loader, `UiRegistry` |
-| `crates/backlot-bridge` | Engine-agnostic contracts: handles, `WorldSnapshot`, `VehicleSnapshot`, `SkeletonMetrics` regional volumes, `WearableFlags`, `PoliceBoloSnapshot`, `GameBridge`, `MockBridge` |
+| `crates/backlot-stage` | Scene engine: `manifest.toml` parser/linter, `DirectClipPlayer` (`play_clip`), 256-track `.bclip`, `.bsdf`, inertialization, Multi-Chain 6-DoF IK & body proxies, `[contact_profiles]`, `[garment_states]`, `audit`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `EntityLeaseRegistry`, `ConsequenceRegistry` |
+| `crates/backlot-cast` | Off-thread 1Hz NPC simulation with async CoW batching: 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, custom meters, status tags, checksummed save sidecars |
+| `crates/backlot-sdk` | Plugin platform: C-ABI `v0.9` loader (`30` vtable functions, `25` hooks), host-mediated `RpcRegistry`, hardened Lua 5.4 sandbox (`66` `host.*` APIs), latency profiler, `menu.toml` loader, `/plugins` loader, `UiRegistry` |
+| `crates/backlot-bridge` | Engine-agnostic contracts: typed domain command streams, `ResourceStreamLedger`, lifted `EventInterceptionPipeline`, handles, `WorldSnapshot`, `VehicleSnapshot`, `SkeletonMetrics`, `WearableFlags`, `PoliceBoloSnapshot`, `GameBridge`, `MockBridge` |
 | `crates/backlot-native` | RAGE bridge (`Rage9Bridge`, dual-mode `Win32Rage9Ops` + `ScriptHookRdr2Exports`), MSVC `__try`/`__except` SEH C-shim, dynamic DX12/DXGI `Present`/`WndProc` detours & `OverlayFrameQueue`, wait-free `CrSkeletonWriteQueue`, `rdr2_natives` + `joaat`, `iced-x86` detours, `ScrNativeCallContext`, `BoneIdMap`, RAGE↔Backlot `basis` |
 | `crates/backlot-scan` | PE32+ section/RTTI/vtable/xref analyzer, `iced-x86` `auto-sig`, 10-domain `dump-anchors`, `diff_struct_snapshots`, `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), AoB scanner |
-| `crates/backlot-asi` | Production `.asi` runtime host: cooperative RAGE script fiber bootstrap, tiered tick dispatch, hot-reload, save/load recovery, SEH-cooperating VEH diagnostics, continuous Online/AC safety gate, `[F4]` DX12 overlay feed, localhost Studio IPC, auto-saved `menu_settings.json` |
+| `crates/backlot-runtime` | Shared runtime composition root: `RuntimeHost` frame/sim loop, domain command batching, `EventInterceptionPipeline` + mutable hook dispatch, CoW cast worker, `LiveBootstrapSession`, IPC server, diagnostics |
+| `crates/backlot-asi` | Thin Windows `.asi` DLL shell wrapping `backlot-runtime`: cooperative RAGE script fiber bootstrap, MSVC VEH handler & crash attribution, continuous Online/AC safety gate |
 | `crates/backlot-cli` | `18` subcommands: `lint`, `audit`, `ik-probe`, `sim`, `inspect-save`, `inspect-clip`, `inject`, `package`, `diff`, `smoke-mock`, `abi-check`, `conformance`, `addresslib`, `auto-sig`, `dump-anchors`, `profile`, `doctor`, `studio` |
 | `showcase/living-world/` | Flagship Living-World demo pack & Lua plugin ([README](showcase/living-world/README.md)) |
 | `showcase/phase1-pocs/` | Phase 1 RDR2 PoCs: Freecam, BVH-converted `.bclip` Floss Emote & Gameplay Sandbox ([README](showcase/phase1-pocs/README.md)) |
 | `tools/blender/` | Blender 4.x / 5.x 1-click `.bclip` & `manifest.toml` exporter ([README](tools/blender/README.md)) |
-| `include/` | `plugin_sdk.h` (`C-ABI v0.8`), `backlot_sdk.hpp` (C++17), `backlot_menu.h` ([README](include/README.md)) |
+| `include/` | `plugin_sdk.h` (`C-ABI v0.9`), `backlot_sdk.hpp` (C++17), `backlot_menu.h` ([README](include/README.md)) |
 | `types/` | `backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI accuracy |
 | `schemas/` | JSON Schemas for `manifest.toml`, `plugin.toml`, and `menu.toml` |
 | `templates/` | 6 starter packs & plugins for animators, Lua, C++, Rust, and menu mods ([README](templates/README.md)) |

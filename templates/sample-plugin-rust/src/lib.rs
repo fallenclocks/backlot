@@ -1,4 +1,4 @@
-//! Starter Rust `cdylib` plugin targeting the zero-dependency `backlot-plugin-abi` C-ABI v0.8.
+//! Starter Rust `cdylib` plugin targeting the zero-dependency `backlot-plugin-abi` C-ABI v0.9.
 //! Export `plugin_query_info`, `plugin_init`, and optional `plugin_shutdown` with `extern "C"`.
 
 pub mod backlot_wrapper;

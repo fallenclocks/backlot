@@ -366,19 +366,53 @@ pub fn push_world_axes_3d(
     drawn
 }
 
-/// Virtual-key transition captured by `WndProc` on the swap-chain thread.
+/// Virtual-key transition or focus-loss signal captured by `WndProc` on the swap-chain thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlayKeyEvent {
     pub vk: u32,
     pub is_down: bool,
     pub was_down: bool,
+    pub modifiers: u8,
+    pub focus_lost: bool,
 }
 
 impl OverlayKeyEvent {
+    pub const fn key(vk: u32, is_down: bool, was_down: bool) -> Self {
+        Self {
+            vk,
+            is_down,
+            was_down,
+            modifiers: 0,
+            focus_lost: false,
+        }
+    }
+
+    pub const fn with_modifiers(vk: u32, is_down: bool, was_down: bool, modifiers: u8) -> Self {
+        Self {
+            vk,
+            is_down,
+            was_down,
+            modifiers: modifiers & 0x07,
+            focus_lost: false,
+        }
+    }
+
+    pub const fn focus_lost() -> Self {
+        Self {
+            vk: 0,
+            is_down: false,
+            was_down: false,
+            modifiers: 0,
+            focus_lost: true,
+        }
+    }
+
     const fn pack(self) -> u64 {
         ((self.vk as u64) & 0xFFFF_FFFF)
             | ((self.is_down as u64) << 32)
             | ((self.was_down as u64) << 33)
+            | (((self.modifiers as u64) & 0x07) << 34)
+            | ((self.focus_lost as u64) << 37)
             | (1u64 << 63)
     }
 
@@ -390,6 +424,8 @@ impl OverlayKeyEvent {
             vk: (raw & 0xFFFF_FFFF) as u32,
             is_down: ((raw >> 32) & 1) != 0,
             was_down: ((raw >> 33) & 1) != 0,
+            modifiers: ((raw >> 34) & 0x07) as u8,
+            focus_lost: ((raw >> 37) & 1) != 0,
         })
     }
 }
@@ -456,6 +492,7 @@ pub struct OverlayFrameQueue {
     last_consumed_tick: AtomicU64,
     last_command_count: AtomicU64,
     hook_installed: AtomicBool,
+    modal_input_swallow: AtomicBool,
 }
 
 impl Default for OverlayFrameQueue {
@@ -474,6 +511,7 @@ impl OverlayFrameQueue {
             last_consumed_tick: AtomicU64::new(0),
             last_command_count: AtomicU64::new(0),
             hook_installed: AtomicBool::new(false),
+            modal_input_swallow: AtomicBool::new(false),
         }
     }
 
@@ -536,6 +574,14 @@ impl OverlayFrameQueue {
 
     pub fn set_hook_installed(&self, installed: bool) {
         self.hook_installed.store(installed, Ordering::Release);
+    }
+
+    pub fn is_modal_input_swallow(&self) -> bool {
+        self.modal_input_swallow.load(Ordering::Acquire)
+    }
+
+    pub fn set_modal_input_swallow(&self, swallow: bool) {
+        self.modal_input_swallow.store(swallow, Ordering::Release);
     }
 }
 
@@ -742,13 +788,30 @@ pub mod win32_dx12 {
             w_param: usize,
             l_param: isize,
         ) -> isize;
+        fn GetKeyState(n_virt_key: i32) -> i16;
     }
 
     const GWLP_WNDPROC: i32 = -4;
+    const WM_KILLFOCUS: u32 = 0x0008;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
     const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_SYSKEYUP: u32 = 0x0105;
+
+    unsafe fn current_modifier_bits() -> u8 {
+        let mut bits = 0u8;
+        if (unsafe { GetKeyState(0x10) } as u16 & 0x8000) != 0 {
+            bits |= 1 << 0;
+        }
+        if (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0 {
+            bits |= 1 << 1;
+        }
+        if (unsafe { GetKeyState(0x12) } as u16 & 0x8000) != 0 {
+            bits |= 1 << 2;
+        }
+        bits
+    }
 
     const D3D_FEATURE_LEVEL_11_0: u32 = 0xB000;
     const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
@@ -951,21 +1014,40 @@ pub mod win32_dx12 {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        let q = global_overlay_queue();
         match msg {
+            WM_KILLFOCUS => {
+                q.push_key(OverlayKeyEvent::focus_lost());
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let was_down = ((lparam >> 30) & 1) != 0;
-                global_overlay_queue().push_key(OverlayKeyEvent {
-                    vk: wparam as u32,
-                    is_down: true,
+                let modifiers = unsafe { current_modifier_bits() };
+                q.push_key(OverlayKeyEvent::with_modifiers(
+                    wparam as u32,
+                    true,
                     was_down,
-                });
+                    modifiers,
+                ));
+                if q.is_modal_input_swallow() {
+                    return 0;
+                }
             }
             WM_KEYUP | WM_SYSKEYUP => {
-                global_overlay_queue().push_key(OverlayKeyEvent {
-                    vk: wparam as u32,
-                    is_down: false,
-                    was_down: true,
-                });
+                let modifiers = unsafe { current_modifier_bits() };
+                q.push_key(OverlayKeyEvent::with_modifiers(
+                    wparam as u32,
+                    false,
+                    true,
+                    modifiers,
+                ));
+                if q.is_modal_input_swallow() {
+                    return 0;
+                }
+            }
+            WM_CHAR => {
+                if q.is_modal_input_swallow() {
+                    return 0;
+                }
             }
             _ => {}
         }
@@ -1332,20 +1414,16 @@ mod tests {
     #[test]
     fn key_ring_roundtrips_transitions_wait_free() {
         let queue = OverlayFrameQueue::new();
-        assert!(queue.push_key(OverlayKeyEvent {
-            vk: 0x73, // VK_F4
-            is_down: true,
-            was_down: false,
-        }));
+        assert!(queue.push_key(OverlayKeyEvent::with_modifiers(0x73, true, false, 0x03)));
+        assert!(queue.push_key(OverlayKeyEvent::focus_lost()));
         let mut out = Vec::new();
         queue.drain_keys(16, &mut out);
         assert_eq!(
             out,
-            vec![OverlayKeyEvent {
-                vk: 0x73,
-                is_down: true,
-                was_down: false,
-            }]
+            vec![
+                OverlayKeyEvent::with_modifiers(0x73, true, false, 0x03),
+                OverlayKeyEvent::focus_lost(),
+            ]
         );
         queue.drain_keys(16, &mut out);
         assert!(out.is_empty());

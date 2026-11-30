@@ -1,8 +1,8 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.8` (58 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.9` (66 `host.*` APIs · 25 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
-> Looking for C-ABI v0.8 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
+> Looking for C-ABI v0.9 / C++17 / Rust bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
 
 ---
@@ -19,8 +19,8 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 * **Disabled globals:** `io`, `os`, `package`, `debug`, `coroutine`, `require`, `dofile`, `loadfile`, `load`, `collectgarbage`, `pcall`, `xpcall`, `warn`, plus `__gc` / `__close` metamethods. Use `host.import("rel/file.lua")` for multi-file plugins.
 * **Budgets & Caps:** `4 MiB` Lua heap limit · per-tier instruction budgets (**`50,000`** for `on_tick_1hz` & event hooks, **`10,000`** for 20 Hz `on_tick_sim`, **`3,000`** for opt-in `on_frame` requiring `capabilities = ["on_frame"]` in `plugin.toml`) · `64` staged actions per callback (`MAX_STAGED_ACTIONS`) · `1,024` bytes max key length (`MAX_INTERN_KEY_LEN`) · `4,096` bytes max cosave value.
 * **Transactional Rollback:** All mutating/UI calls (`queue_trigger_scene`, `set_custom_meter`, `register_*`, `acquire_lease`, etc.) are **staged** and only committed if the chunk or hook returns cleanly without error or budget exhaustion.
-* **Hook Return Values:** Return `"handled"` to stop lower-priority plugins from receiving the event, or `"pass_through"` (or `nil`) to continue propagation.
-* **Tick Epoch Guard:** Every hook receives `ev` (`ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.delta_sec`, `ev.delta_ms`). Never cache `ev` across ticks—reading a stale `ev` raises an error.
+* **Hook Return Values:** Return `"handled"` to stop lower-priority plugins from receiving the event, or `"pass_through"` (or `nil`) to continue propagation. Pre-resolution mutable event hooks (`on_actor_damaged`, `on_melee_impact`, `on_weapon_fired`, `on_shocking_event`) also accept `"allow"`, `"modify"`, or `"cancel"` (or a field-override table).
+* **Tick Epoch Guard:** Every hook receives `ev` (`ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.payload_hash`, `ev.delta_sec`, `ev.delta_ms`). Never cache `ev` across ticks—reading a stale `ev` raises an error.
 
 ---
 
@@ -34,7 +34,10 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.import(rel_path)` | `rel_path: string` | `any` | Loads and evaluates a sibling Lua file inside your plugin directory (`<= 2 MiB`, text-only, path-traversal blocked, circular imports rejected). |
 | `host.get_save_data(key)` | `key: string` | `string \| nil` | Reads a string from this plugin's isolated namespace in the current save slot's `GTASIM1` sidecar file. |
 | `host.set_save_data(key, value)` | `key: string`, `value: string` (`<= 4096 B`) | `boolean` | Persists a string in this plugin's `GTASIM1` cosave namespace (up to 256 keys per plugin). Returns `false` on empty key or oversized value. |
-| `host.emit_event(topic, actor?, payload?)` | `topic: string`, `actor?: integer`, `payload?: string \| integer` | `boolean` | Publishes an async inter-plugin event dispatched to all plugins defining `on_custom_event(ev)`. String payloads are interned into a 64-bit hash. |
+| `host.emit_event(topic, actor?, payload?)` | `topic: string`, `actor?: integer`, `payload?: string \| integer` | `boolean` | Publishes an async inter-plugin event dispatched to all plugins defining `on_custom_event(ev)` (`ev.param_hash` = topic hash, `ev.payload_hash` = payload hash). |
+| `host.export(fn_name, callback)` | `fn_name: string`, `callback: function` | `boolean` | Registers a synchronous host-mediated RPC export callable by other plugins via `host.call_export`. |
+| `host.call_export(plugin_id, fn_name, payload?)` | `plugin_id, fn_name: string \| integer`, `payload?: string` | `boolean, string \| nil, string` | Calls another plugin's exported RPC synchronously (`ok, result_or_nil, status_str`). Re-entrant cycles return `"busy"`. |
+| `host.has_export(plugin_id, fn_name)` | `plugin_id, fn_name: string \| integer` | `boolean` | Returns `true` if `plugin_id` has an active RPC export `fn_name`. |
 | `host.inject_game_event(event_hash, opts?)` | `event_hash: integer \| string`, `opts?: { source_actor?, target_actor?, pos?, radius_m? }` | `boolean` | Stages injecting a native or custom RAGE game/shocking event into `Rage9Bridge` (`string` is lowercase JOAAT-hashed; `radius_m` defaults to `15.0`). |
 
 ---
@@ -77,6 +80,9 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.set_spring_bone_scale(scene_handle, scale)` | `scene_handle: integer`, `scale: number` (`>= 0.0`) | `boolean` | Scales spring-bone secondary motion amplitude for an active scene. |
 | `host.set_garment_state(actor, slot, state)` | `actor: integer`, `slot: string \| 0..10`, `state: string \| 0..3` | `boolean` | Stages a deferred garment slot state transition (`"worn"`, `"open"`, `"displaced"`, `"removed"`) and triggers `on_garment_state_changed`. |
 | `host.get_garment_state(actor, slot)` | `actor: integer`, `slot: string \| 0..10` | `string \| nil` | Returns the last tracked garment state string (`"worn"`, `"open"`, `"displaced"`, `"removed"`) or `nil`. |
+| `host.play_clip(actor_handle, clip_ref, opts?)` | `actor_handle: integer`, `clip_ref: string`, `opts?: { looping?, rate?, blend_in_sec?, blend_out_sec?, bone_mask?, additive?, duration_sec? }` | `boolean` | Plays a standalone `.bclip` or native `dict:clip` directly on `actor_handle` with zero `manifest.toml` boilerplate. |
+| `host.stop_clip(actor_handle, blend_out_sec?)` | `actor_handle: integer`, `blend_out_sec?: number` | `boolean` | Stops the active direct clip playing on `actor_handle` (`0` = immediate). |
+| `host.is_playing_clip(actor_handle, clip_filter?)` | `actor_handle: integer`, `clip_filter?: string` | `boolean` | Returns `true` if a direct clip (matching `clip_filter` if given) is currently playing on `actor_handle`. |
 
 ---
 
@@ -91,9 +97,11 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.find_nearby_actors(x, y, z, radius_m)` | `x, y, z, radius_m: number` | `NearbyActorResult[]` | Returns up to **64** actors within `radius_m`, sorted closest-first. Each row has `{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, pos }`. |
 | `host.get_custom_meter(actor_handle, key)` | `actor_handle: integer`, `key: string` | `number \| nil` | Reads any `backlot-cast` custom meter (persisted across saves for Promoted/VIP actors). |
 | `host.set_custom_meter(actor_handle, key, value, decay?, min?, max?)` | `actor_handle: integer`, `key: string`, `value: number`, `decay?: number`, `min?: number`, `max?: number` | `boolean` | Creates or updates a custom meter (`decay` defaults to `0.0`, `min = 0.0`, `max = 1.0`). Great for composure, stamina, warmth, intoxication, mana, or trust gauges. |
+| `host.get_core_meter(actor_handle, meter)` | `actor_handle: integer`, `meter: "health" \| "stamina" \| "comfort" \| "stress" \| "engagement" \| 0..4` | `number \| nil` | Reads a normalized core meter (`0.0..=1.0`) for `actor_handle`, or `nil` if absent. |
 | `host.get_vehicles()` | *(none)* | `VehicleQueryResult[]` | Lists vehicles in the current snapshot: `{ handle, model_hash, class_hash, seat_count, occupant_count, x, y, z, engine_running, locked }`. |
 | `host.get_game_clock()` | *(none)* | `number` | Continuous in-game clock in seconds (survives save/load and advances across sleep/time-skips). |
 | `host.get_delta_sec()` | *(none)* | `number` | Returns the current tick's elapsed simulation delta in seconds (framerate-independent timing helper; also available as `ev.delta_sec` / `ev.delta_ms`). |
+| `host.get_world_tick()` | *(none)* | `integer` | Returns the current simulation world tick (`u64` bitcast to `i64`). |
 
 ---
 
@@ -128,7 +136,7 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 ## 7. Genre Cookbook: "Which Primitive Should I Use?"
 
-Every recipe below uses **only APIs shipped in SDK v0.8 today** and passes `backlot-cli conformance`.
+Every recipe below uses **only APIs shipped in SDK v0.9 today** and passes `backlot-cli conformance`.
 
 ### Recipe 1: Dynamic Pack-Agnostic Scene Trigger (Social, Choreographed, or Combat)
 *Never hardcode another author's pack ID—query installed packs by tags and anchor so any compatible pack works automatically.*

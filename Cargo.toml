@@ -11,6 +11,7 @@ members = [
     "crates/backlot-stage",
     "crates/backlot-cast",
     "crates/backlot-sdk",
+    "crates/backlot-runtime",
     "crates/backlot-asi",
     "crates/backlot-cli",
 ]
@@ -31,6 +32,7 @@ backlot-native = { path = "crates/backlot-native" }
 backlot-stage = { path = "crates/backlot-stage" }
 backlot-cast = { path = "crates/backlot-cast" }
 backlot-sdk = { path = "crates/backlot-sdk" }
+backlot-runtime = { path = "crates/backlot-runtime", default-features = false }
 
 # Core external dependencies
 serde = { version = "1.0", features = ["derive"] }

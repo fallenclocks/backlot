@@ -163,7 +163,8 @@ pub fn attribute_crash_blame(
         }
     }
     for bc in breadcrumbs.iter().rev() {
-        if bc.source != "backlot-asi" && bc.source != "unknown" {
+        if bc.source != "backlot-asi" && bc.source != "backlot-runtime" && bc.source != "unknown"
+        {
             return Some(bc.source.to_string());
         }
     }

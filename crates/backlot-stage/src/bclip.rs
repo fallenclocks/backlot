@@ -525,12 +525,34 @@ impl Bclip {
         buf
     }
 
-    /// Sample the clip at `time_sec`, interpolating translations linearly and rotations via
-    /// shortest-path slerp, wrapping around duration when `BclipFlags::LOOPING` is set.
-    pub fn sample(&self, time_sec: f32) -> SampledClipPose {
+    /// Total playback duration in seconds inferred from header metadata or frame count.
+    pub fn duration_sec(&self) -> f32 {
         let frames = self.header.frame_count as usize;
         let fps = self.header.fps.max(1) as f32;
         let looping = self.header.flags.contains(BclipFlags::LOOPING);
+        if self.header.duration_ms > 0 {
+            self.header.duration_ms as f32 / 1000.0
+        } else if frames > 1 {
+            if looping {
+                frames as f32 / fps
+            } else {
+                (frames - 1) as f32 / fps
+            }
+        } else {
+            0.0
+        }
+    }
+
+    /// Sample the clip at `time_sec`, interpolating translations linearly and rotations via
+    /// shortest-path slerp, wrapping around duration when `BclipFlags::LOOPING` is set.
+    pub fn sample(&self, time_sec: f32) -> SampledClipPose {
+        self.sample_with_looping(time_sec, self.header.flags.contains(BclipFlags::LOOPING))
+    }
+
+    /// Sample the clip at `time_sec` with an explicit `looping` override.
+    pub fn sample_with_looping(&self, time_sec: f32, looping: bool) -> SampledClipPose {
+        let frames = self.header.frame_count as usize;
+        let fps = self.header.fps.max(1) as f32;
         let dur_sec = if self.header.duration_ms > 0 {
             self.header.duration_ms as f32 / 1000.0
         } else if frames > 1 {
@@ -744,6 +766,65 @@ impl BclipLibrary {
             }
         }
         Ok(loaded)
+    }
+
+    /// Scan a flat or nested loose `clips/` folder (e.g. `Backlot/clips/` or `<plugin_dir>/clips/`)
+    /// inserting clips under `clips/<rel_path>` without overwriting pack-scoped keys.
+    pub fn load_loose_clips_dir(&mut self, clips_dir: &Path) -> Result<usize, BclipError> {
+        if !clips_dir.exists() || !clips_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut loaded = 0usize;
+        let mut stack = vec![clips_dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let mut entries: Vec<_> = std::fs::read_dir(&cur)?.filter_map(Result::ok).collect();
+            entries.sort_by_key(|e| e.path());
+            for entry in entries {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("bclip") {
+                    let clip = Bclip::load_from_file(&path)?;
+                    let rel = path
+                        .strip_prefix(clips_dir)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    self.insert(format!("clips/{rel}"), Arc::new(clip));
+                    loaded += 1;
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Resolve a clip by exact key, `"clips/<key>"`, `"<key>.bclip"`, `"clips/<key>.bclip"`,
+    /// or filename stem match (case-sensitive deterministic first sorted hit).
+    pub fn resolve(&self, key_or_stem: &str) -> Option<(String, &Arc<Bclip>)> {
+        let norm = normalize_clip_key(key_or_stem);
+        if norm.is_empty() {
+            return None;
+        }
+        let candidates = [
+            norm.clone(),
+            format!("clips/{norm}"),
+            format!("{norm}.bclip"),
+            format!("clips/{norm}.bclip"),
+        ];
+        for c in &candidates {
+            if let Some(clip) = self.clips.get(c) {
+                return Some((c.clone(), clip));
+            }
+        }
+        for (k, clip) in &self.clips {
+            let unprefixed = k.split_once(':').map(|(_, rest)| rest).unwrap_or(k.as_str());
+            let file_name = unprefixed.rsplit('/').next().unwrap_or(unprefixed);
+            let stem = file_name.strip_suffix(".bclip").unwrap_or(file_name);
+            if file_name == norm || stem == norm {
+                return Some((k.clone(), clip));
+            }
+        }
+        None
     }
 }
 

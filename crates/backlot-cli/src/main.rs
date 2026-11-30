@@ -1497,36 +1497,15 @@ fn cmd_addresslib(args: &[String], format: OutputFormat) -> ExitCode {
 }
 
 fn cmd_profile(args: &[String], format: OutputFormat) -> ExitCode {
-    use std::io::{BufRead, BufReader, Write};
     let mut report = DiagnosticReport::new("profile");
     let port: u16 = flag_value(args, "--port")
         .and_then(|s| s.parse().ok())
         .unwrap_or(backlot_bridge::DEFAULT_STUDIO_IPC_PORT);
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)) else {
-        report.push(Diagnostic {
-            code: "E0801".into(),
-            severity: Severity::Error,
-            path: None,
-            field: None,
-            message: format!("failed to connect to Studio IPC on 127.0.0.1:{port}"),
-            hint: Some("Start a live Backlot session before querying profiler stats.".into()),
-        });
-        println!("{}", report.render(format));
-        return ExitCode::FAILURE;
-    };
-    let Ok(bytes) = backlot_bridge::encode_ipc_line(&backlot_bridge::StudioIpcRequest::GetProfilerStats) else {
-        return ExitCode::FAILURE;
-    };
-    if stream.write_all(&bytes).is_err() {
-        return ExitCode::FAILURE;
-    }
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    if reader.read_line(&mut line).is_err() {
-        return ExitCode::FAILURE;
-    }
-    match backlot_bridge::decode_ipc_line::<backlot_bridge::StudioIpcResponse>(&line) {
+    match backlot_runtime::send_ipc_request(
+        port,
+        &backlot_bridge::StudioIpcRequest::GetProfilerStats,
+        std::time::Duration::from_secs(1),
+    ) {
         Ok(backlot_bridge::StudioIpcResponse::ProfilerStats { entries }) => {
             for e in entries {
                 report.push(Diagnostic {
@@ -1544,7 +1523,19 @@ fn cmd_profile(args: &[String], format: OutputFormat) -> ExitCode {
             println!("{}", report.render(format));
             ExitCode::SUCCESS
         }
-        _ => ExitCode::FAILURE,
+        Ok(_) => ExitCode::FAILURE,
+        Err(err) => {
+            report.push(Diagnostic {
+                code: "E0801".into(),
+                severity: Severity::Error,
+                path: None,
+                field: None,
+                message: format!("failed to query Studio IPC on 127.0.0.1:{port}: {err}"),
+                hint: Some("Start a live Backlot session before querying profiler stats.".into()),
+            });
+            println!("{}", report.render(format));
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1673,10 +1664,17 @@ fn collect_doctor_snapshot(
     if selftest_file.is_file() {
         boot_selftest_path = Some(selftest_file.display().to_string());
         match fs::read_to_string(&selftest_file) {
-            Ok(raw) => match serde_json::from_str::<backlot_bridge::ipc::LiveBootSelfTestSummary>(&raw) {
-                Ok(summary) => boot_selftest = Some(summary),
-                Err(e) => boot_selftest_error = Some(e.to_string()),
-            },
+            Ok(raw) => {
+                if let Ok(rep) = serde_json::from_str::<backlot_runtime::BootSelfTestReport>(&raw) {
+                    boot_selftest = Some(rep.to_ipc_summary());
+                } else {
+                    match serde_json::from_str::<backlot_bridge::ipc::LiveBootSelfTestSummary>(&raw)
+                    {
+                        Ok(summary) => boot_selftest = Some(summary),
+                        Err(e) => boot_selftest_error = Some(e.to_string()),
+                    }
+                }
+            }
             Err(e) => boot_selftest_error = Some(e.to_string()),
         }
     }

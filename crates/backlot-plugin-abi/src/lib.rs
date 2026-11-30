@@ -1,4 +1,4 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.8).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.9).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 8;
+pub const ABI_MINOR: u16 = 9;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -37,6 +37,7 @@ pub enum SdkStatus {
     BudgetExceeded = 5,
     InternalError = 6,
     NotFound = 7,
+    Busy = 8,
 }
 
 impl SdkStatus {
@@ -50,6 +51,7 @@ impl SdkStatus {
             5 => Some(Self::BudgetExceeded),
             6 => Some(Self::InternalError),
             7 => Some(Self::NotFound),
+            8 => Some(Self::Busy),
             _ => None,
         }
     }
@@ -75,7 +77,27 @@ impl HookResult {
     }
 }
 
-/// Hook event kind discriminants across C-ABI v0.1–v0.8.
+/// Mutable hook verdict returned by pre-resolution event interception hooks (ABI v0.9+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HookVerdict {
+    Allow = 0,
+    Modify = 1,
+    Cancel = 2,
+}
+
+impl HookVerdict {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Allow),
+            1 => Some(Self::Modify),
+            2 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// Hook event kind discriminants across C-ABI v0.1–v0.9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum HookKind {
@@ -104,6 +126,18 @@ pub enum HookKind {
     OnGarmentStateChanged = 17,
     /// Fired when a far-actor approach/rendezvous fails or times out (v0.8+).
     OnApproachFailed = 18,
+    /// Fired when an actor enters the damage pipeline (mutable verdict, v0.9+).
+    OnActorDamaged = 19,
+    /// Fired on melee contact impact (mutable verdict, v0.9+).
+    OnMeleeImpact = 20,
+    /// Fired when an actor fires a weapon (mutable verdict, v0.9+).
+    OnWeaponFired = 21,
+    /// Fired when a tracked entity/actor enters the world snapshot (v0.9+).
+    OnEntityCreated = 22,
+    /// Fired when a tracked entity/actor leaves the world snapshot (v0.9+).
+    OnEntityRemoved = 23,
+    /// Fired when an ambient/shocking/AI event enters the interception pipeline (mutable verdict, v0.9+).
+    OnShockingEvent = 24,
 }
 
 impl HookKind {
@@ -128,6 +162,12 @@ impl HookKind {
             16 => Some(Self::OnFrame),
             17 => Some(Self::OnGarmentStateChanged),
             18 => Some(Self::OnApproachFailed),
+            19 => Some(Self::OnActorDamaged),
+            20 => Some(Self::OnMeleeImpact),
+            21 => Some(Self::OnWeaponFired),
+            22 => Some(Self::OnEntityCreated),
+            23 => Some(Self::OnEntityRemoved),
+            24 => Some(Self::OnShockingEvent),
             _ => None,
         }
     }
@@ -201,6 +241,94 @@ impl HookEvent {
 
 /// Native plugin hook callback signature (ABI v0.3+).
 pub type NativeHookFn = unsafe extern "C" fn(user_ctx: *mut c_void, event: *const HookEvent) -> u32;
+
+/// Mutable event payload passed to pre-resolution event interception hooks (ABI v0.9+).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct MutableHookEvent {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub tick: u64,
+    pub event_type_hash: u32,
+    pub flags: u32,
+    pub source_actor: u64,
+    pub target_actor: u64,
+    pub world_pos: [f32; 3],
+    pub radius_m: f32,
+    pub payload_u64: u64,
+    pub amount: f32,
+    pub _pad: u32,
+}
+
+impl MutableHookEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        kind: HookKind,
+        tick: u64,
+        event_type_hash: u32,
+        flags: u32,
+        source_actor: u64,
+        target_actor: u64,
+        world_pos: [f32; 3],
+        radius_m: f32,
+        payload_u64: u64,
+        amount: f32,
+    ) -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            kind: kind as u32,
+            tick,
+            event_type_hash,
+            flags,
+            source_actor,
+            target_actor,
+            world_pos,
+            radius_m,
+            payload_u64,
+            amount,
+            _pad: 0,
+        }
+    }
+
+    pub const fn hook_kind(&self) -> Option<HookKind> {
+        HookKind::from_u32(self.kind)
+    }
+}
+
+/// Native plugin mutable hook callback signature (ABI v0.9+).
+pub type NativeMutableHookFn =
+    unsafe extern "C" fn(user_ctx: *mut c_void, event: *mut MutableHookEvent) -> u32;
+
+/// Native plugin synchronous RPC export callback signature (ABI v0.9+).
+pub type NativeRpcFn = unsafe extern "C" fn(
+    user_ctx: *mut c_void,
+    req_utf8: *const u8,
+    req_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> u32;
+
+pub const PLAY_CLIP_FLAG_LOOP_SET: u32 = 1 << 0;
+pub const PLAY_CLIP_FLAG_LOOP_VAL: u32 = 1 << 1;
+pub const PLAY_CLIP_FLAG_ADDITIVE_SET: u32 = 1 << 2;
+pub const PLAY_CLIP_FLAG_ADDITIVE_VAL: u32 = 1 << 3;
+
+/// Direct clip playback request descriptor passed across C-ABI v0.9+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct PlayClipDesc {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub actor_handle: u64,
+    pub clip_ref_utf8: *const u8,
+    pub clip_ref_len: usize,
+    pub bone_mask_hash: u64,
+    pub rate: f32,
+    pub blend_in_sec: f32,
+    pub blend_out_sec: f32,
+    pub duration_sec: f32,
+}
 
 /// Declarative interaction prompt descriptor passed across C-ABI v0.2+.
 #[derive(Debug, Clone, Copy)]
@@ -382,6 +510,50 @@ pub struct HostApiVTable {
     pub set_spring_bone_scale: Option<extern "C" fn(*mut c_void, u64, f32) -> i32>,
     pub set_garment_state: Option<extern "C" fn(*mut c_void, u64, u8, u8) -> i32>,
     pub get_contact_telemetry: Option<extern "C" fn(*mut c_void, u64, u64, *mut f32) -> i32>,
+    // v0.9 additions
+    pub register_mutable_hook: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            kind: u32,
+            priority: i32,
+            callback: NativeMutableHookFn,
+            user_ctx: *mut c_void,
+        ) -> u32,
+    >,
+    pub export_rpc: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            fn_hash: u64,
+            callback: NativeRpcFn,
+            user_ctx: *mut c_void,
+        ) -> u32,
+    >,
+    pub call_export: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            plugin_hash: u64,
+            fn_hash: u64,
+            req_utf8: *const u8,
+            req_len: usize,
+            out_buf: *mut u8,
+            out_cap: usize,
+            out_written: *mut usize,
+        ) -> u32,
+    >,
+    pub has_export:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, plugin_hash: u64, fn_hash: u64) -> u32>,
+    pub play_clip: Option<unsafe extern "C" fn(ctx: *mut c_void, desc: *const PlayClipDesc) -> u32>,
+    pub stop_clip:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, actor_handle: u64, blend_out_sec: f32) -> u32>,
+    pub is_playing_clip: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            actor_handle: u64,
+            clip_filter_utf8: *const u8,
+            clip_filter_len: usize,
+        ) -> u32,
+    >,
+    pub get_event_payload_hash: Option<unsafe extern "C" fn(ctx: *mut c_void) -> u64>,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
@@ -443,21 +615,43 @@ mod tests {
 
     #[test]
     fn status_and_hook_round_trips() {
-        for raw in 0..=7 {
+        for raw in 0..=8 {
             let status = SdkStatus::from_u32(raw).expect("valid SdkStatus");
             assert_eq!(status as u32, raw);
         }
-        assert_eq!(SdkStatus::from_u32(8), None);
+        assert_eq!(SdkStatus::from_u32(9), None);
 
         assert_eq!(HookResult::from_u32(0), Some(HookResult::PassThrough));
         assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
         assert_eq!(HookResult::from_u32(2), None);
 
-        for raw in 0..=18 {
+        assert_eq!(HookVerdict::from_u32(0), Some(HookVerdict::Allow));
+        assert_eq!(HookVerdict::from_u32(1), Some(HookVerdict::Modify));
+        assert_eq!(HookVerdict::from_u32(2), Some(HookVerdict::Cancel));
+        assert_eq!(HookVerdict::from_u32(3), None);
+
+        for raw in 0..=24 {
             let kind = HookKind::from_u32(raw).expect("valid HookKind");
             assert_eq!(kind as u32, raw);
         }
-        assert_eq!(HookKind::from_u32(19), None);
+        assert_eq!(HookKind::from_u32(25), None);
+
+        let mev = MutableHookEvent::new(
+            HookKind::OnActorDamaged,
+            77,
+            0xABCD,
+            1,
+            10,
+            20,
+            [1.0, 2.0, 3.0],
+            0.5,
+            99,
+            12.5,
+        );
+        assert_eq!(mev.struct_size as usize, std::mem::size_of::<MutableHookEvent>());
+        assert_eq!(mev.hook_kind(), Some(HookKind::OnActorDamaged));
+        assert_eq!(std::mem::size_of::<MutableHookEvent>(), 72);
+        assert_eq!(std::mem::size_of::<PlayClipDesc>(), 56);
 
         let dt_us = pack_delta_us(0.05);
         assert_eq!(dt_us, 50_000);

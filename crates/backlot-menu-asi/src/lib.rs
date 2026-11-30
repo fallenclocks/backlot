@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use backlot_menu::{MenuError, MenuHost, MenuItem, MenuTab, MenuValue};
 
 pub const BACKLOT_MENU_ABI_MAJOR: u32 = 0;
-pub const BACKLOT_MENU_ABI_MINOR: u32 = 1;
+pub const BACKLOT_MENU_ABI_MINOR: u32 = 2;
 
 pub const BACKLOT_MENU_OK: u32 = 0;
 pub const BACKLOT_MENU_ERR_INVALID_ARG: u32 = 1;
@@ -384,6 +384,170 @@ pub unsafe extern "C" fn backlot_menu_drain_action(
     .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
 }
 
+/// Register or update a multi-choice menu item (`options_joined_utf8` split by `separator`).
+///
+/// # Safety
+/// `label_utf8` and `options_joined_utf8` must be valid for their declared byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_register_choice(
+    owner_id: u64,
+    tab_id_hash: u64,
+    item_id_hash: u64,
+    label_utf8: *const u8,
+    label_len: usize,
+    default_index: u32,
+    options_joined_utf8: *const u8,
+    options_joined_len: usize,
+    separator: u8,
+    priority: i32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if owner_id == 0 || tab_id_hash == 0 || item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Forwarded from caller contract; `read_utf8_bounded` checks null/bounds/UTF-8.
+        let label = match unsafe { read_utf8_bounded(label_utf8, label_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if options_joined_utf8.is_null() || options_joined_len == 0 || options_joined_len > 2048 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Validated non-null and bounded above.
+        let raw_opts = unsafe { std::slice::from_raw_parts(options_joined_utf8, options_joined_len) };
+        let Ok(joined) = std::str::from_utf8(raw_opts) else {
+            return BACKLOT_MENU_ERR_INVALID_UTF8;
+        };
+        let sep_ch = if separator == 0 { '|' } else { separator as char };
+        let options: Vec<String> = joined
+            .split(sep_ch)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if options.is_empty() {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| {
+            match host.register_item(MenuItem {
+                id_hash: item_id_hash,
+                tab_id_hash,
+                owner_id,
+                label,
+                value: MenuValue::Choice {
+                    selected: (default_index as usize).min(options.len() - 1),
+                    options,
+                },
+                priority,
+            }) {
+                Ok(()) => BACKLOT_MENU_OK,
+                Err(e) => map_menu_err(e),
+            }
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Register or update a read-only info row (`value_utf8` may be up to `MAX_MENU_TEXT_BYTES` bytes).
+///
+/// # Safety
+/// `label_utf8` and `value_utf8` must be valid for their declared byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_register_readonly(
+    owner_id: u64,
+    tab_id_hash: u64,
+    item_id_hash: u64,
+    label_utf8: *const u8,
+    label_len: usize,
+    value_utf8: *const u8,
+    value_len: usize,
+    priority: i32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if owner_id == 0 || tab_id_hash == 0 || item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Validated inside `read_utf8_bounded`.
+        let label = match unsafe { read_utf8_bounded(label_utf8, label_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        // SAFETY: Validated inside `read_utf8_bounded`.
+        let text = match unsafe { read_utf8_bounded(value_utf8, value_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        with_host(|host| {
+            match host.register_item(MenuItem {
+                id_hash: item_id_hash,
+                tab_id_hash,
+                owner_id,
+                label,
+                value: MenuValue::ReadOnly(text),
+                priority,
+            }) {
+                Ok(()) => BACKLOT_MENU_OK,
+                Err(e) => map_menu_err(e),
+            }
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_set_choice(item_id_hash: u64, index: u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.set_choice(item_id_hash, index as usize) {
+            Ok(()) => BACKLOT_MENU_OK,
+            Err(e) => map_menu_err(e),
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Update an existing read-only row's display value.
+///
+/// # Safety
+/// `value_utf8` must be valid for `value_len` bytes when non-empty.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_set_readonly(
+    item_id_hash: u64,
+    value_utf8: *const u8,
+    value_len: usize,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        // SAFETY: Validated inside `read_utf8_bounded`.
+        let text = match unsafe { read_utf8_bounded(value_utf8, value_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        with_host(|host| match host.set_readonly(item_id_hash, text) {
+            Ok(()) => BACKLOT_MENU_OK,
+            Err(e) => map_menu_err(e),
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_activate_item(item_id_hash: u64) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.activate_item(item_id_hash) {
+            Ok(()) => BACKLOT_MENU_OK,
+            Err(e) => map_menu_err(e),
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
 #[cfg(target_os = "windows")]
 mod win32_entry {
     use core::ffi::c_void;
@@ -421,7 +585,7 @@ mod tests {
 
     #[test]
     fn api_version_matches_header_constants() {
-        assert_eq!(backlot_menu_api_version(), 1);
+        assert_eq!(backlot_menu_api_version(), 2);
     }
 
     #[test]
@@ -559,5 +723,62 @@ mod tests {
             );
         }
         assert_eq!(backlot_menu_clear_owner(0), BACKLOT_MENU_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn v02_choice_readonly_and_activate_work() {
+        let owner = 0xC003_u64;
+        backlot_menu_clear_owner(owner);
+        unsafe {
+            assert_eq!(
+                backlot_menu_register_tab(owner, 3001, b"V02 Tab".as_ptr(), 7, 10),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!(
+                backlot_menu_register_choice(
+                    owner,
+                    3001,
+                    4001,
+                    b"Mode".as_ptr(),
+                    4,
+                    1,
+                    b"Low|Med|High".as_ptr(),
+                    b"Low|Med|High".len(),
+                    b'|',
+                    10
+                ),
+                BACKLOT_MENU_OK
+            );
+            let mut idx = 0u32;
+            assert_eq!(backlot_menu_get_choice(4001, &mut idx), BACKLOT_MENU_OK);
+            assert_eq!(idx, 1);
+            assert_eq!(backlot_menu_set_choice(4001, 2), BACKLOT_MENU_OK);
+            assert_eq!(backlot_menu_get_choice(4001, &mut idx), BACKLOT_MENU_OK);
+            assert_eq!(idx, 2);
+
+            assert_eq!(
+                backlot_menu_register_readonly(
+                    owner,
+                    3001,
+                    4002,
+                    b"Status".as_ptr(),
+                    6,
+                    b"Ready".as_ptr(),
+                    5,
+                    5
+                ),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!(
+                backlot_menu_set_readonly(4002, b"Active".as_ptr(), 6),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!(
+                backlot_menu_register_action(owner, 3001, 4003, b"Trigger".as_ptr(), 7, 1),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!(backlot_menu_activate_item(4003), BACKLOT_MENU_OK);
+        }
+        backlot_menu_clear_owner(owner);
     }
 }

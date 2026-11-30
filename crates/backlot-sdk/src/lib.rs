@@ -8,13 +8,16 @@ pub mod lua_sandbox;
 pub mod menu_manifest;
 pub mod plugin_dir;
 pub mod plugin_manifest;
+pub mod rpc;
 pub mod ui;
 
 pub use abi::{
     pack_delta_us, pack_opaque_handle, unpack_delta_sec, unpack_opaque_handle, validate_plugin_abi,
-    ActorQuerySnapshot, HookEvent, HookKind, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc,
-    MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
-    TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1,
+    ActorQuerySnapshot, HookEvent, HookKind, HookResult, HookVerdict, HostApiVTable, HotkeyDesc,
+    HudMeterDesc, MenuItemDesc, MenuTabDesc, MutableHookEvent, NativeHookFn, NativeMutableHookFn,
+    NativeRpcFn, PlayClipDesc, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
+    TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1, PLAY_CLIP_FLAG_ADDITIVE_SET,
+    PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET, PLAY_CLIP_FLAG_LOOP_VAL,
 };
 pub use backlot_menu::{
     HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuHost,
@@ -23,7 +26,11 @@ pub use backlot_menu::{
 pub use hooks::{
     ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookCallback,
     HookDispatchContext, HookDispatcher, HookProfileStats, HookQueryState, LayerTraceSummary,
-    PluginProfileStats, PoliceBoloQuery, SceneCatalogItem, VehicleQuerySnapshot,
+    MutableHookCallback, PluginProfileStats, PoliceBoloQuery, SceneCatalogItem,
+    VehicleQuerySnapshot,
+};
+pub use rpc::{
+    RpcCallGuard, RpcHandler, RpcRegistry, MAX_RPC_DEPTH, MAX_RPC_PAYLOAD_BYTES,
 };
 pub use menu_manifest::{
     apply_menu_manifest, load_menu_manifest_bounded, load_menu_settings, save_menu_settings_atomic,
@@ -32,8 +39,8 @@ pub use menu_manifest::{
 };
 pub use loader::{
     load_and_verify_native_plugin, load_native_plugin_full, load_native_plugin_retained,
-    load_native_plugin_with_env, load_native_plugin_with_ui, LoadedNativePlugin,
-    LoadedNativePluginSummary, NativeLoadError,
+    load_native_plugin_with_env, load_native_plugin_with_env_and_rpc, load_native_plugin_with_ui,
+    LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
 };
 pub use lua_sandbox::{
     LuaPluginSandbox, LuaSandboxError, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
@@ -42,8 +49,8 @@ pub use lua_sandbox::{
 };
 pub use plugin_dir::{
     discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
-    load_plugins_from_dir_with_env, LoadedPluginRecord, LoadedPluginSet, PluginKind,
-    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+    load_plugins_from_dir_with_env, load_plugins_from_dir_with_env_and_rpc, LoadedPluginRecord,
+    LoadedPluginSet, PluginKind, PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
 };
 pub use plugin_manifest::{
     load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,
@@ -243,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v08_accepts_v01_through_v08_and_rejects_v09() {
+    fn abi_v09_accepts_v01_through_v09_and_rejects_v010() {
         let name = b"compat_plugin";
         let base = PluginInfo {
             abi_major: ABI_MAJOR,
@@ -253,14 +260,14 @@ mod tests {
             name_utf8: name.as_ptr(),
             name_len: name.len(),
         };
-        for minor in 1..=8 {
+        for minor in 1..=9 {
             assert_eq!(
                 validate_plugin_abi(&PluginInfo { abi_minor: minor, ..base }),
                 Ok(())
             );
         }
         assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 9, ..base }),
+            validate_plugin_abi(&PluginInfo { abi_minor: 10, ..base }),
             Err(SdkStatus::AbiMismatch)
         );
     }
@@ -272,11 +279,11 @@ mod tests {
         // Reject invalid id_hash / empty label / oversized label.
         assert_eq!(
             reg.register_prompt(InteractionPrompt::simple(0, 1, 10, "Wave", "E", 1)),
-            SdkStatus::InvalidHandle
+            crate::ui::UiSurfaceStatus::InvalidHandle
         );
         assert_eq!(
             reg.register_prompt(InteractionPrompt::simple(1, 1, 10, String::new(), "E", 1)),
-            SdkStatus::InvalidHandle
+            crate::ui::UiSurfaceStatus::InvalidHandle
         );
         assert_eq!(
             reg.register_prompt(InteractionPrompt::simple(
@@ -287,26 +294,26 @@ mod tests {
                 "E",
                 1
             )),
-            SdkStatus::BufferTooSmall
+            crate::ui::UiSurfaceStatus::BufferTooSmall
         );
 
         // Priority descending + ascending id_hash tie-breaker, plus dedup by id_hash.
         assert_eq!(
             reg.register_prompt(InteractionPrompt::simple(20, 100, 1, "Low", "E", 5)),
-            SdkStatus::Ok
+            crate::ui::UiSurfaceStatus::Ok
         );
         assert_eq!(
             reg.register_prompt(InteractionPrompt::simple(10, 100, 1, "HighA", "F", 50)),
-            SdkStatus::Ok
+            crate::ui::UiSurfaceStatus::Ok
         );
         assert_eq!(
             reg.register_prompt(InteractionPrompt::simple(15, 200, 1, "HighB", "G", 50)),
-            SdkStatus::Ok
+            crate::ui::UiSurfaceStatus::Ok
         );
         // Update id_hash=20 in place.
         assert_eq!(
             reg.register_prompt(InteractionPrompt::simple(20, 100, 1, "Updated", "R", 5)),
-            SdkStatus::Ok
+            crate::ui::UiSurfaceStatus::Ok
         );
         let prompts = reg.prompts();
         assert_eq!(prompts.len(), 3);
@@ -333,7 +340,7 @@ mod tests {
                 label: "RadialA".into(),
                 priority: 10,
             }),
-            SdkStatus::Ok
+            crate::ui::UiSurfaceStatus::Ok
         );
         assert!(reg.remove_radial_entry(50));
         assert!(!reg.remove_radial_entry(50));
@@ -348,7 +355,7 @@ mod tests {
                 value_norm: f32::NAN,
                 visible: true,
             }),
-            SdkStatus::Ok
+            crate::ui::UiSurfaceStatus::Ok
         );
         assert_eq!(
             reg.set_hud_meter(HudMeterEntry {
@@ -359,7 +366,7 @@ mod tests {
                 value_norm: 1.75,
                 visible: true,
             }),
-            SdkStatus::Ok
+            crate::ui::UiSurfaceStatus::Ok
         );
         let meters = reg.hud_meters();
         assert_eq!(meters.len(), 2);
@@ -377,7 +384,7 @@ mod tests {
                     value_norm: 0.5,
                     visible: true,
                 }),
-                SdkStatus::Ok
+                crate::ui::UiSurfaceStatus::Ok
             );
         }
         assert_eq!(
@@ -389,7 +396,7 @@ mod tests {
                 value_norm: 0.5,
                 visible: true,
             }),
-            SdkStatus::BudgetExceeded
+            crate::ui::UiSurfaceStatus::BudgetExceeded
         );
 
         // clear_plugin removes only matching plugin's entries.

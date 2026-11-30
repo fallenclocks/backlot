@@ -62,10 +62,13 @@ use std::{
 };
 
 use backlot_bridge::{
-    default_biped_bones, ActorSnapshot, ActorStateFlags, AnimClipHash, AnimDictHash,
-    AnimDictStatus, BonePoseOverride, BridgeCapabilities, EntityHandle, GameBridge, InternedId,
-    LimbSlot, SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand,
-    SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags, WorldSnapshot,
+    bones::bone_id_to_name, default_biped_bones, ActorSnapshot, ActorStateFlags, AnimClipHash,
+    AnimCommand, AnimDictHash, AnimDictStatus, BonePoseOverride, BridgeCapabilities,
+    CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand, EntityHandle,
+    EventsCommand, GameBridge, InternedId, LimbSlot, MenuUiCommand, NativeCommand, PedCommand,
+    ResourceStreamLedger, SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance,
+    StampedCommand, StreamResourceKind, StreamResourceStatus, SurfaceHit, TickId, TransformPod,
+    VehicleCommand, VehicleSnapshot, WearableFlags, WorldFxCommand, WorldSnapshot,
 };
 pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
 
@@ -478,6 +481,126 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         _module_base: u64,
     ) {
     }
+
+    fn stream_resource_status(
+        &self,
+        kind: StreamResourceKind,
+        hash: u64,
+    ) -> StreamResourceStatus {
+        match kind {
+            StreamResourceKind::AnimDict => self.anim_dict_status(hash),
+            StreamResourceKind::Model | StreamResourceKind::PtfxAsset => AnimDictStatus::Unloaded,
+        }
+    }
+
+    fn register_anim_names(
+        &mut self,
+        _dict_names: &[(AnimDictHash, String)],
+        _clip_names: &[(AnimClipHash, String)],
+    ) {
+    }
+
+    fn request_stream_asset(&mut self, kind: StreamResourceKind, hash: u64, _name: Option<&str>) {
+        if kind == StreamResourceKind::AnimDict {
+            self.request_anim_dict(hash);
+        }
+    }
+
+    fn release_stream_asset(&mut self, kind: StreamResourceKind, hash: u64) {
+        if kind == StreamResourceKind::AnimDict {
+            self.release_anim_dict(hash);
+        }
+    }
+
+    fn drain_completed_prompts(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn invoke_raw_native(&mut self, _hash: u64, _args: &[u64]) {}
+
+    fn set_entity_health(&mut self, _entity: EntityHandle, _health: f32) {}
+    fn set_entity_invincible(&mut self, _entity: EntityHandle, _invincible: bool) {}
+    fn set_entity_frozen(&mut self, _entity: EntityHandle, _frozen: bool) {}
+    fn set_entity_visible(&mut self, _entity: EntityHandle, _visible: bool, _network_flag: bool) {}
+    fn delete_entity(&mut self, _entity: EntityHandle) {}
+
+    fn give_weapon(
+        &mut self,
+        _ped: EntityHandle,
+        _weapon_hash: u32,
+        _ammo: i32,
+        _equip_now: bool,
+    ) -> bool {
+        false
+    }
+    fn remove_all_weapons(&mut self, _ped: EntityHandle) {}
+    fn set_wanted_level(&mut self, _level: u8) {}
+    fn clear_ped_tasks_ex(&mut self, _ped: EntityHandle, _immediately: bool) {}
+    fn set_ped_ragdoll(&mut self, _ped: EntityHandle, _duration_ms: i32, _ragdoll_type: i32) {}
+    fn set_core_meter(&mut self, _ped: EntityHandle, _core_index: u8, _value: f32) {}
+
+    fn spawn_vehicle_at(
+        &mut self,
+        _model_hash: u32,
+        _model_name: Option<&str>,
+        _pos: [f32; 3],
+        _heading_deg: f32,
+    ) -> Option<EntityHandle> {
+        None
+    }
+    fn repair_vehicle(&mut self, _vehicle: EntityHandle) {}
+    fn set_vehicle_engine_on(&mut self, _vehicle: EntityHandle, _on: bool, _instant: bool) {}
+    fn warp_ped_into_vehicle(
+        &mut self,
+        _ped: EntityHandle,
+        _vehicle: EntityHandle,
+        _seat_index: i32,
+    ) {
+    }
+
+    fn adjust_cash_cents(&mut self, _delta_cents: i32) -> i32 {
+        0
+    }
+
+    fn set_freecam(
+        &mut self,
+        _enabled: bool,
+        _position: [f32; 3],
+        _rotation_deg: [f32; 3],
+        _fov_deg: f32,
+    ) {
+    }
+    fn set_time_scale(&mut self, _scale: f32) {}
+
+    fn set_weather(&mut self, _weather_hash: u32) {}
+    fn set_clock_time(&mut self, _hour: u8, _minute: u8, _second: u8) {}
+    fn trigger_screen_effect(&mut self, _name: &str, _duration_ms: i32, _looped: bool) {}
+    fn stop_screen_effect(&mut self, _name: &str) {}
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_direct_clip(
+        &mut self,
+        _actor: EntityHandle,
+        _dict: AnimDictHash,
+        _clip: AnimClipHash,
+        _blend_in_sec: f32,
+        _blend_out_sec: f32,
+        _rate: f32,
+        _bone_mask: InternedId,
+        _looping: bool,
+    ) {
+    }
+    fn stop_direct_clip(&mut self, _actor: EntityHandle, _blend_out_sec: f32) {}
+
+    fn apply_databinding_op(
+        &mut self,
+        _op: &str,
+        _path: &str,
+        _value_str: &str,
+        _value_bool: bool,
+        _value_i32: i32,
+    ) {
+    }
 }
 
 /// Recorded native invocation captured by `StubNativeOps` for deterministic assertions.
@@ -667,6 +790,116 @@ pub enum RecordedNativeCall {
     RemoveNativePrompt {
         prompt_id: u64,
     },
+    RequestStreamAsset {
+        kind: StreamResourceKind,
+        hash: u64,
+        name: Option<String>,
+    },
+    ReleaseStreamAsset {
+        kind: StreamResourceKind,
+        hash: u64,
+    },
+    InvokeRawNative {
+        hash: u64,
+        args: Vec<u64>,
+    },
+    SetEntityHealth {
+        entity: EntityHandle,
+        health: f32,
+    },
+    SetEntityInvincible {
+        entity: EntityHandle,
+        invincible: bool,
+    },
+    SetEntityFrozen {
+        entity: EntityHandle,
+        frozen: bool,
+    },
+    SetEntityVisible {
+        entity: EntityHandle,
+        visible: bool,
+        network_flag: bool,
+    },
+    DeleteEntity {
+        entity: EntityHandle,
+    },
+    GiveWeapon {
+        ped: EntityHandle,
+        weapon_hash: u32,
+        ammo: i32,
+        equip_now: bool,
+    },
+    RemoveAllWeapons {
+        ped: EntityHandle,
+    },
+    SetWantedLevel {
+        level: u8,
+    },
+    ClearPedTasksEx {
+        ped: EntityHandle,
+        immediately: bool,
+    },
+    SetPedRagdoll {
+        ped: EntityHandle,
+        duration_ms: i32,
+        ragdoll_type: i32,
+    },
+    SetCoreMeter {
+        ped: EntityHandle,
+        core_index: u8,
+        value: f32,
+    },
+    SpawnVehicle {
+        model_hash: u32,
+        position: [f32; 3],
+        heading_deg: f32,
+    },
+    RepairVehicle {
+        vehicle: EntityHandle,
+    },
+    SetVehicleEngineOn {
+        vehicle: EntityHandle,
+        on: bool,
+        instant: bool,
+    },
+    WarpPedIntoVehicle {
+        ped: EntityHandle,
+        vehicle: EntityHandle,
+        seat_index: i32,
+    },
+    AdjustCashCents(i32),
+    SetFreeCam {
+        enabled: bool,
+        position: [f32; 3],
+        rotation_deg: [f32; 3],
+        fov_deg: f32,
+    },
+    SetTimeScale(f32),
+    SetWeather(u32),
+    SetClockTime(u8, u8, u8),
+    TriggerScreenEffect {
+        name: String,
+        duration_ms: i32,
+        looped: bool,
+    },
+    StopScreenEffect {
+        name: String,
+    },
+    PlayDirectClip {
+        actor: EntityHandle,
+        dict: AnimDictHash,
+        clip: AnimClipHash,
+    },
+    StopDirectClip {
+        actor: EntityHandle,
+    },
+    ApplyDatabindingOp {
+        op: String,
+        path: String,
+        value_str: String,
+        value_bool: bool,
+        value_i32: i32,
+    },
 }
 
 /// Deterministic AABB obstruction volume used by `StubNativeOps` for raycast clearance tests.
@@ -695,11 +928,23 @@ pub struct StubNativeOps {
     ground_missing: bool,
     obstructions: Vec<StubObstructionBox>,
     online_session_active: bool,
+    stream_ledger: ResourceStreamLedger,
+    completed_prompts: Vec<u64>,
+    player_cash_cents: i32,
+    vehicles: BTreeMap<u32, VehicleSnapshot>,
 }
 
 impl StubNativeOps {
     pub fn set_online_session_active(&mut self, active: bool) {
         self.online_session_active = active;
+    }
+
+    pub fn trigger_prompt_completed(&mut self, prompt_id: u64) {
+        self.completed_prompts.push(prompt_id);
+    }
+
+    pub fn player_cash_cents(&self) -> i32 {
+        self.player_cash_cents
     }
     pub fn spawn_actor(
         &mut self,
@@ -894,10 +1139,14 @@ impl StubNativeOps {
 impl Rage9NativeOps for StubNativeOps {
     fn is_entity_valid(&self, handle: EntityHandle) -> bool {
         handle.is_valid()
-            && self
+            && (self
                 .actors
                 .get(&handle.raw)
                 .is_some_and(|a| a.handle.gen == handle.gen)
+                || self
+                    .vehicles
+                    .get(&handle.raw)
+                    .is_some_and(|v| v.handle.gen == handle.gen))
     }
 
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
@@ -913,6 +1162,9 @@ impl Rage9NativeOps for StubNativeOps {
             out.bones.extend(bones);
             actor.bone_slice = (start, len);
             out.actors.push(actor.clone());
+        }
+        for v in self.vehicles.values() {
+            out.vehicles.push(v.clone());
         }
         for (&dict, &(_refs, status)) in &self.dicts {
             if status == AnimDictStatus::Loaded {
@@ -1440,6 +1692,310 @@ impl Rage9NativeOps for StubNativeOps {
     fn is_online_session_active(&mut self) -> bool {
         self.online_session_active
     }
+
+    fn stream_resource_status(
+        &self,
+        kind: StreamResourceKind,
+        hash: u64,
+    ) -> StreamResourceStatus {
+        match kind {
+            StreamResourceKind::AnimDict => self.anim_dict_status(hash),
+            StreamResourceKind::Model | StreamResourceKind::PtfxAsset => {
+                self.stream_ledger.status(kind, hash)
+            }
+        }
+    }
+
+    fn register_anim_names(
+        &mut self,
+        dict_names: &[(AnimDictHash, String)],
+        _clip_names: &[(AnimClipHash, String)],
+    ) {
+        for (h, name) in dict_names {
+            self.stream_ledger
+                .register_name(StreamResourceKind::AnimDict, *h, name.clone());
+        }
+    }
+
+    fn request_stream_asset(&mut self, kind: StreamResourceKind, hash: u64, name: Option<&str>) {
+        if kind == StreamResourceKind::AnimDict {
+            self.request_anim_dict(hash);
+        }
+        let _ = self.stream_ledger.request(kind, hash, name, 0);
+        self.stream_ledger
+            .set_status(kind, hash, StreamResourceStatus::Loaded);
+        self.recorded_calls.push(RecordedNativeCall::RequestStreamAsset {
+            kind,
+            hash,
+            name: name.map(str::to_string),
+        });
+    }
+
+    fn release_stream_asset(&mut self, kind: StreamResourceKind, hash: u64) {
+        if kind == StreamResourceKind::AnimDict {
+            self.release_anim_dict(hash);
+        }
+        let _ = self.stream_ledger.release(kind, hash);
+        self.recorded_calls
+            .push(RecordedNativeCall::ReleaseStreamAsset { kind, hash });
+    }
+
+    fn drain_completed_prompts(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.completed_prompts)
+    }
+
+    fn invoke_raw_native(&mut self, hash: u64, args: &[u64]) {
+        self.recorded_calls.push(RecordedNativeCall::InvokeRawNative {
+            hash,
+            args: args.to_vec(),
+        });
+    }
+
+    fn set_entity_health(&mut self, entity: EntityHandle, health: f32) {
+        if let Some(a) = self.actors.get_mut(&entity.raw) {
+            a.health_norm = (health / 100.0).clamp(0.0, 1.0);
+        } else if let Some(v) = self.vehicles.get_mut(&entity.raw) {
+            v.health_norm = (health / 100.0).clamp(0.0, 1.0);
+        }
+        self.recorded_calls
+            .push(RecordedNativeCall::SetEntityHealth { entity, health });
+    }
+
+    fn set_entity_invincible(&mut self, entity: EntityHandle, invincible: bool) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetEntityInvincible { entity, invincible });
+    }
+
+    fn set_entity_frozen(&mut self, entity: EntityHandle, frozen: bool) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetEntityFrozen { entity, frozen });
+    }
+
+    fn set_entity_visible(&mut self, entity: EntityHandle, visible: bool, network_flag: bool) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetEntityVisible {
+                entity,
+                visible,
+                network_flag,
+            });
+    }
+
+    fn delete_entity(&mut self, entity: EntityHandle) {
+        self.despawn_actor(entity);
+        self.vehicles.remove(&entity.raw);
+        self.recorded_calls
+            .push(RecordedNativeCall::DeleteEntity { entity });
+    }
+
+    fn give_weapon(
+        &mut self,
+        ped: EntityHandle,
+        weapon_hash: u32,
+        ammo: i32,
+        equip_now: bool,
+    ) -> bool {
+        self.recorded_calls.push(RecordedNativeCall::GiveWeapon {
+            ped,
+            weapon_hash,
+            ammo,
+            equip_now,
+        });
+        true
+    }
+
+    fn remove_all_weapons(&mut self, ped: EntityHandle) {
+        self.recorded_calls
+            .push(RecordedNativeCall::RemoveAllWeapons { ped });
+    }
+
+    fn set_wanted_level(&mut self, level: u8) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetWantedLevel { level });
+    }
+
+    fn clear_ped_tasks_ex(&mut self, ped: EntityHandle, immediately: bool) {
+        self.recorded_calls
+            .push(RecordedNativeCall::ClearPedTasksEx { ped, immediately });
+    }
+
+    fn set_ped_ragdoll(&mut self, ped: EntityHandle, duration_ms: i32, ragdoll_type: i32) {
+        self.recorded_calls.push(RecordedNativeCall::SetPedRagdoll {
+            ped,
+            duration_ms,
+            ragdoll_type,
+        });
+    }
+
+    fn set_core_meter(&mut self, ped: EntityHandle, core_index: u8, value: f32) {
+        self.recorded_calls.push(RecordedNativeCall::SetCoreMeter {
+            ped,
+            core_index,
+            value,
+        });
+    }
+
+    fn spawn_vehicle_at(
+        &mut self,
+        model_hash: u32,
+        _model_name: Option<&str>,
+        pos: [f32; 3],
+        heading_deg: f32,
+    ) -> Option<EntityHandle> {
+        self.next_raw_id = self.next_raw_id.saturating_add(1);
+        let handle = EntityHandle::new(self.next_raw_id, 1);
+        let half_yaw = heading_deg.to_radians() * 0.5;
+        self.vehicles.insert(
+            handle.raw,
+            VehicleSnapshot {
+                handle,
+                model_hash: u64::from(model_hash),
+                class_hash: 0,
+                root: TransformPod {
+                    position: pos,
+                    rotation: [0.0, 0.0, half_yaw.sin(), half_yaw.cos()],
+                },
+                velocity: [0.0, 0.0, 0.0],
+                bounds_half_extents: [1.0, 2.2, 0.9],
+                seat_count: 4,
+                occupants: Vec::new(),
+                engine_running: true,
+                locked: false,
+                health_norm: 1.0,
+                plate_hash: 0,
+            },
+        );
+        self.recorded_calls.push(RecordedNativeCall::SpawnVehicle {
+            model_hash,
+            position: pos,
+            heading_deg,
+        });
+        Some(handle)
+    }
+
+    fn repair_vehicle(&mut self, vehicle: EntityHandle) {
+        if let Some(v) = self.vehicles.get_mut(&vehicle.raw) {
+            v.health_norm = 1.0;
+        }
+        self.recorded_calls
+            .push(RecordedNativeCall::RepairVehicle { vehicle });
+    }
+
+    fn set_vehicle_engine_on(&mut self, vehicle: EntityHandle, on: bool, instant: bool) {
+        if let Some(v) = self.vehicles.get_mut(&vehicle.raw) {
+            v.engine_running = on;
+        }
+        self.recorded_calls
+            .push(RecordedNativeCall::SetVehicleEngineOn {
+                vehicle,
+                on,
+                instant,
+            });
+    }
+
+    fn warp_ped_into_vehicle(
+        &mut self,
+        ped: EntityHandle,
+        vehicle: EntityHandle,
+        seat_index: i32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::WarpPedIntoVehicle {
+                ped,
+                vehicle,
+                seat_index,
+            });
+    }
+
+    fn adjust_cash_cents(&mut self, delta_cents: i32) -> i32 {
+        self.player_cash_cents = self.player_cash_cents.saturating_add(delta_cents);
+        self.recorded_calls
+            .push(RecordedNativeCall::AdjustCashCents(delta_cents));
+        self.player_cash_cents
+    }
+
+    fn set_freecam(
+        &mut self,
+        enabled: bool,
+        position: [f32; 3],
+        rotation_deg: [f32; 3],
+        fov_deg: f32,
+    ) {
+        self.recorded_calls.push(RecordedNativeCall::SetFreeCam {
+            enabled,
+            position,
+            rotation_deg,
+            fov_deg,
+        });
+    }
+
+    fn set_time_scale(&mut self, scale: f32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetTimeScale(scale));
+    }
+
+    fn set_weather(&mut self, weather_hash: u32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetWeather(weather_hash));
+    }
+
+    fn set_clock_time(&mut self, hour: u8, minute: u8, second: u8) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetClockTime(hour, minute, second));
+    }
+
+    fn trigger_screen_effect(&mut self, name: &str, duration_ms: i32, looped: bool) {
+        self.recorded_calls
+            .push(RecordedNativeCall::TriggerScreenEffect {
+                name: name.to_string(),
+                duration_ms,
+                looped,
+            });
+    }
+
+    fn stop_screen_effect(&mut self, name: &str) {
+        self.recorded_calls
+            .push(RecordedNativeCall::StopScreenEffect {
+                name: name.to_string(),
+            });
+    }
+
+    fn play_direct_clip(
+        &mut self,
+        actor: EntityHandle,
+        dict: AnimDictHash,
+        clip: AnimClipHash,
+        _blend_in_sec: f32,
+        _blend_out_sec: f32,
+        _rate: f32,
+        _bone_mask: InternedId,
+        _looping: bool,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::PlayDirectClip { actor, dict, clip });
+    }
+
+    fn stop_direct_clip(&mut self, actor: EntityHandle, _blend_out_sec: f32) {
+        self.recorded_calls
+            .push(RecordedNativeCall::StopDirectClip { actor });
+    }
+
+    fn apply_databinding_op(
+        &mut self,
+        op: &str,
+        path: &str,
+        value_str: &str,
+        value_bool: bool,
+        value_i32: i32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::ApplyDatabindingOp {
+                op: op.to_string(),
+                path: path.to_string(),
+                value_str: value_str.to_string(),
+                value_bool,
+                value_i32,
+            });
+    }
 }
 
 /// Execution backend selected for [`Win32Rage9Ops`].
@@ -1468,8 +2024,15 @@ pub struct Win32Rage9Ops {
     sim_time_accum_sec: f64,
     anim_dicts_by_hash: BTreeMap<AnimDictHash, String>,
     clip_names_by_hash: BTreeMap<AnimClipHash, String>,
+    anim_dict_refcounts: BTreeMap<AnimDictHash, u32>,
+    active_ped_clips: BTreeMap<(EntityHandle, InternedId), (AnimDictHash, AnimClipHash)>,
+    stream_ledger: ResourceStreamLedger,
     active_cam_handles: BTreeMap<SceneInstanceId, i32>,
+    freecam_handle: i32,
     registered_prompts: BTreeMap<u64, i32>,
+    prompt_modes: BTreeMap<u64, u8>,
+    databinding_containers: BTreeMap<String, u64>,
+    known_bone_names: BTreeMap<u16, String>,
     skeleton_queue: CrSkeletonWriteQueue,
     skeleton_tick: u64,
     pending_skeleton_actors: Vec<CrActorSkeletonOverride>,
@@ -1483,6 +2046,29 @@ impl Default for Win32Rage9Ops {
 
 impl Win32Rage9Ops {
     pub fn new_stub_fallback() -> Self {
+        let mut known_bone_names = BTreeMap::new();
+        for name in [
+            "FACIAL_facialRoot",
+            "FACIAL_jaw",
+            "FACIAL_lipLower",
+            "FACIAL_lipUpper",
+            "FACIAL_tongueA",
+            "FB_Jaw",
+            "FB_L_Lid_Upper",
+            "FB_R_Lid_Upper",
+            "FB_L_Brow_Out",
+            "FB_R_Brow_Out",
+            "MH_L_Elbow",
+            "MH_R_Elbow",
+            "MH_L_Knee",
+            "MH_R_Knee",
+            "RB_L_ForearmRoll",
+            "RB_R_ForearmRoll",
+            "RB_L_ThighRoll",
+            "RB_R_ThighRoll",
+        ] {
+            known_bone_names.insert(backlot_bridge::resolve_bone_id(name), name.to_string());
+        }
         Self {
             mode: LiveBackendMode::StubFallback,
             inner: StubNativeOps::default(),
@@ -1495,8 +2081,15 @@ impl Win32Rage9Ops {
             sim_time_accum_sec: 0.0,
             anim_dicts_by_hash: BTreeMap::new(),
             clip_names_by_hash: BTreeMap::new(),
+            anim_dict_refcounts: BTreeMap::new(),
+            active_ped_clips: BTreeMap::new(),
+            stream_ledger: ResourceStreamLedger::new(),
             active_cam_handles: BTreeMap::new(),
+            freecam_handle: 0,
             registered_prompts: BTreeMap::new(),
+            prompt_modes: BTreeMap::new(),
+            databinding_containers: BTreeMap::new(),
+            known_bone_names,
             skeleton_queue: CrSkeletonWriteQueue::new(),
             skeleton_tick: 0,
             pending_skeleton_actors: Vec::new(),
@@ -1571,6 +2164,10 @@ impl Win32Rage9Ops {
 
     pub fn register_clip_name(&mut self, clip: AnimClipHash, name: impl Into<String>) {
         self.clip_names_by_hash.insert(clip, name.into());
+    }
+
+    pub fn register_bone_name(&mut self, bone_id: u16, name: impl Into<String>) {
+        self.known_bone_names.insert(bone_id, name.into());
     }
 
     #[inline]
@@ -1734,6 +2331,12 @@ impl Win32Rage9Ops {
                 arg_bool(true),
             ],
         )?;
+        if self.stream_ledger.refs(StreamResourceKind::Model, u64::from(model_hash)) == 0 {
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_MODEL_AS_NO_LONGER_NEEDED,
+                &[u64::from(model_hash)],
+            );
+        }
         let handle_raw = res[0] as i32;
         (handle_raw != 0).then(|| EntityHandle::new(handle_raw as u32, 1))
     }
@@ -2003,15 +2606,26 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn request_anim_dict(&mut self, dict: AnimDictHash) {
+        let prev = self.anim_dict_refcounts.get(&dict).copied().unwrap_or(0);
+        self.anim_dict_refcounts.insert(dict, prev.saturating_add(1));
+        let known_name = self.anim_dicts_by_hash.get(&dict).cloned();
+        let _ = self.stream_ledger.request(
+            StreamResourceKind::AnimDict,
+            dict,
+            known_name.as_deref(),
+            0,
+        );
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.request_anim_dict(dict);
             return;
         }
-        if let Some(name) = self.anim_dicts_by_hash.get(&dict).cloned() {
-            let ptr = self.push_cstr_ptr(&name);
-            let _ = self.call_native_readonly(crate::rdr2_natives::REQUEST_ANIM_DICT, &[ptr]);
-        } else {
-            self.inner.request_anim_dict(dict);
+        if prev == 0 {
+            if let Some(name) = known_name {
+                let ptr = self.push_cstr_ptr(&name);
+                let _ = self.call_native_readonly(crate::rdr2_natives::REQUEST_ANIM_DICT, &[ptr]);
+            } else {
+                self.inner.request_anim_dict(dict);
+            }
         }
     }
 
@@ -2040,15 +2654,30 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn release_anim_dict(&mut self, dict: AnimDictHash) {
+        let should_unload = match self.anim_dict_refcounts.get_mut(&dict) {
+            Some(refs) => {
+                *refs = refs.saturating_sub(1);
+                if *refs == 0 {
+                    self.anim_dict_refcounts.remove(&dict);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        let _ = self.stream_ledger.release(StreamResourceKind::AnimDict, dict);
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.release_anim_dict(dict);
             return;
         }
-        if let Some(name) = self.anim_dicts_by_hash.get(&dict).cloned() {
-            let ptr = self.push_cstr_ptr(&name);
-            let _ = self.call_native_readonly(crate::rdr2_natives::REMOVE_ANIM_DICT, &[ptr]);
-        } else {
-            self.inner.release_anim_dict(dict);
+        if should_unload {
+            if let Some(name) = self.anim_dicts_by_hash.get(&dict).cloned() {
+                let ptr = self.push_cstr_ptr(&name);
+                let _ = self.call_native_readonly(crate::rdr2_natives::REMOVE_ANIM_DICT, &[ptr]);
+            } else {
+                self.inner.release_anim_dict(dict);
+            }
         }
     }
 
@@ -2159,6 +2788,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn play_layered_clip(&mut self, params: LayeredClipParams) {
+        self.active_ped_clips
+            .insert((params.actor, params.bone_mask), (params.dict, params.clip));
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.play_layered_clip(params);
             return;
@@ -2194,20 +2825,58 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn stop_layered_clip(&mut self, actor: EntityHandle, bone_mask: InternedId, blend_out_sec: f32) {
+        let mut to_stop = Vec::new();
+        if bone_mask == 0 {
+            let keys: Vec<(EntityHandle, InternedId)> = self
+                .active_ped_clips
+                .keys()
+                .filter(|(a, _)| *a == actor)
+                .copied()
+                .collect();
+            for key in keys {
+                if let Some(pair) = self.active_ped_clips.remove(&key) {
+                    to_stop.push(pair);
+                }
+            }
+        } else if let Some(pair) = self.active_ped_clips.remove(&(actor, bone_mask)) {
+            to_stop.push(pair);
+        }
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.stop_layered_clip(actor, bone_mask, blend_out_sec);
             return;
         }
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
-            let _ = self.call_native_readonly(
-                crate::rdr2_natives::CLEAR_PED_TASKS,
-                &[
-                    crate::scripthook_rdr2::arg_i32(ped),
-                    crate::scripthook_rdr2::arg_bool(false),
-                    crate::scripthook_rdr2::arg_bool(false),
-                ],
-            );
+            let mut stopped_any_task = false;
+            for (dict_h, clip_h) in to_stop {
+                if let (Some(dict_s), Some(clip_s)) = (
+                    self.anim_dicts_by_hash.get(&dict_h).cloned(),
+                    self.clip_names_by_hash.get(&clip_h).cloned(),
+                ) {
+                    let d_ptr = self.push_cstr_ptr(&dict_s);
+                    let c_ptr = self.push_cstr_ptr(&clip_s);
+                    let _ = self.call_native_readonly(
+                        crate::rdr2_natives::STOP_ANIM_TASK,
+                        &[
+                            crate::scripthook_rdr2::arg_i32(ped),
+                            d_ptr,
+                            c_ptr,
+                            crate::scripthook_rdr2::arg_f32(-blend_out_sec.max(0.05).recip().min(8.0)),
+                        ],
+                    );
+                    stopped_any_task = true;
+                }
+            }
+            if !stopped_any_task && bone_mask == 0 {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::CLEAR_PED_TASKS,
+                    &[
+                        crate::scripthook_rdr2::arg_i32(ped),
+                        crate::scripthook_rdr2::arg_bool(false),
+                        crate::scripthook_rdr2::arg_bool(false),
+                    ],
+                );
+            }
         }
     }
 
@@ -2299,18 +2968,43 @@ impl Rage9NativeOps for Win32Rage9Ops {
             );
         }
         if overrides.is_empty() || weight <= 0.0 {
+            self.pending_skeleton_actors.retain(|e| e.actor != actor);
             return;
         }
-        let mut batch = CrSkeletonWriteBatch::new();
-        for ov in overrides {
-            let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
-                position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
-                rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-            });
-            batch.push(ov.bone_id, None, mat);
+        if let Some(existing) = self
+            .pending_skeleton_actors
+            .iter_mut()
+            .find(|e| e.actor == actor)
+        {
+            for ov in overrides {
+                let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                    position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
+                    rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                });
+                let bone_name = self
+                    .known_bone_names
+                    .get(&ov.bone_id)
+                    .map(String::as_str)
+                    .or_else(|| bone_id_to_name(ov.bone_id));
+                existing.batch.push(ov.bone_id, bone_name, mat);
+            }
+        } else {
+            let mut batch = CrSkeletonWriteBatch::new();
+            for ov in overrides {
+                let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                    position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
+                    rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                });
+                let bone_name = self
+                    .known_bone_names
+                    .get(&ov.bone_id)
+                    .map(String::as_str)
+                    .or_else(|| bone_id_to_name(ov.bone_id));
+                batch.push(ov.bone_id, bone_name, mat);
+            }
+            self.pending_skeleton_actors
+                .push(CrActorSkeletonOverride { actor, batch });
         }
-        self.pending_skeleton_actors
-            .push(CrActorSkeletonOverride { actor, batch });
         self.skeleton_tick = self.skeleton_tick.saturating_add(1);
         let tick = self.skeleton_tick;
         let _ = self.skeleton_queue.publish_tick(tick, |dst| {
@@ -2694,6 +3388,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 self.registered_prompts.insert(prompt_id, handle);
             }
         }
+        self.prompt_modes.insert(prompt_id, mode);
         if handle != 0 {
             let h = arg_i32(handle);
             let _ = self.call_native_readonly(
@@ -2708,6 +3403,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn remove_native_prompt(&mut self, prompt_id: u64) {
+        self.prompt_modes.remove(&prompt_id);
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.remove_native_prompt(prompt_id);
             return;
@@ -2800,6 +3496,745 @@ impl Rage9NativeOps for Win32Rage9Ops {
             hit_entity: (entity_hit != 0).then(|| EntityHandle::new(entity_hit as u32, 1)),
         })
     }
+
+    fn stream_resource_status(
+        &self,
+        kind: StreamResourceKind,
+        hash: u64,
+    ) -> StreamResourceStatus {
+        match kind {
+            StreamResourceKind::AnimDict => self.anim_dict_status(hash),
+            StreamResourceKind::Model => {
+                if self.mode == LiveBackendMode::StubFallback {
+                    return self.inner.stream_resource_status(kind, hash);
+                }
+                if self
+                    .call_native_readonly(crate::rdr2_natives::HAS_MODEL_LOADED, &[hash])
+                    .is_some_and(|r| (r[0] & 1) != 0)
+                {
+                    StreamResourceStatus::Loaded
+                } else {
+                    self.stream_ledger.status(kind, hash)
+                }
+            }
+            StreamResourceKind::PtfxAsset => {
+                if self.mode == LiveBackendMode::StubFallback {
+                    return self.inner.stream_resource_status(kind, hash);
+                }
+                if let Some(name) = self.stream_ledger.name(kind, hash) {
+                    if name.len() < 255 {
+                        let mut buf = [0u8; 256];
+                        buf[..name.len()].copy_from_slice(name.as_bytes());
+                        buf[name.len()] = 0;
+                        if self
+                            .call_native_readonly(
+                                crate::rdr2_natives::HAS_NAMED_PTFX_ASSET_LOADED,
+                                &[buf.as_ptr() as usize as u64],
+                            )
+                            .is_some_and(|r| (r[0] & 1) != 0)
+                        {
+                            return StreamResourceStatus::Loaded;
+                        }
+                    }
+                }
+                self.stream_ledger.status(kind, hash)
+            }
+        }
+    }
+
+    fn register_anim_names(
+        &mut self,
+        dict_names: &[(AnimDictHash, String)],
+        clip_names: &[(AnimClipHash, String)],
+    ) {
+        for (h, name) in dict_names {
+            self.anim_dicts_by_hash.insert(*h, name.clone());
+            self.stream_ledger
+                .register_name(StreamResourceKind::AnimDict, *h, name.clone());
+        }
+        for (h, name) in clip_names {
+            self.clip_names_by_hash.insert(*h, name.clone());
+        }
+        self.inner.register_anim_names(dict_names, clip_names);
+    }
+
+    fn request_stream_asset(&mut self, kind: StreamResourceKind, hash: u64, name: Option<&str>) {
+        if kind == StreamResourceKind::AnimDict {
+            if let Some(n) = name {
+                self.anim_dicts_by_hash.insert(hash, n.to_string());
+            }
+            self.request_anim_dict(hash);
+            return;
+        }
+        let newly = self.stream_ledger.request(kind, hash, name, 0);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.request_stream_asset(kind, hash, name);
+            return;
+        }
+        if newly {
+            match kind {
+                StreamResourceKind::Model => {
+                    let _ = self.call_native_readonly(
+                        crate::rdr2_natives::REQUEST_MODEL,
+                        &[hash, crate::scripthook_rdr2::arg_bool(false)],
+                    );
+                }
+                StreamResourceKind::PtfxAsset => {
+                    if let Some(n) = name.map(str::to_string).or_else(|| {
+                        self.stream_ledger
+                            .name(StreamResourceKind::PtfxAsset, hash)
+                            .map(str::to_string)
+                    }) {
+                        let ptr = self.push_cstr_ptr(&n);
+                        let _ = self.call_native_readonly(
+                            crate::rdr2_natives::REQUEST_NAMED_PTFX_ASSET,
+                            &[ptr],
+                        );
+                    }
+                }
+                StreamResourceKind::AnimDict => {}
+            }
+        }
+    }
+
+    fn release_stream_asset(&mut self, kind: StreamResourceKind, hash: u64) {
+        if kind == StreamResourceKind::AnimDict {
+            self.release_anim_dict(hash);
+            return;
+        }
+        let unloaded = self.stream_ledger.release_taking_name(kind, hash);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.release_stream_asset(kind, hash);
+            return;
+        }
+        if let Some(name_opt) = unloaded {
+            match kind {
+                StreamResourceKind::Model => {
+                    let _ = self.call_native_readonly(
+                        crate::rdr2_natives::SET_MODEL_AS_NO_LONGER_NEEDED,
+                        &[hash],
+                    );
+                }
+                StreamResourceKind::PtfxAsset => {
+                    if let Some(n) = name_opt {
+                        let ptr = self.push_cstr_ptr(&n);
+                        let _ = self.call_native_readonly(
+                            crate::rdr2_natives::REMOVE_NAMED_PTFX_ASSET,
+                            &[ptr],
+                        );
+                    }
+                }
+                StreamResourceKind::AnimDict => {}
+            }
+        }
+    }
+
+    fn drain_completed_prompts(&mut self) -> Vec<u64> {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.drain_completed_prompts();
+        }
+        let mut completed = Vec::new();
+        for (&prompt_id, &handle) in &self.registered_prompts {
+            if handle == 0 {
+                continue;
+            }
+            let mode = self.prompt_modes.get(&prompt_id).copied().unwrap_or(0);
+            let native = if mode == 0 {
+                crate::rdr2_natives::UI_PROMPT_HAS_STANDARD_MODE_COMPLETED
+            } else {
+                crate::rdr2_natives::UI_PROMPT_HAS_HOLD_MODE_COMPLETED
+            };
+            if self
+                .call_native_readonly(native, &[crate::scripthook_rdr2::arg_i32(handle)])
+                .is_some_and(|r| (r[0] & 1) != 0)
+            {
+                completed.push(prompt_id);
+            }
+        }
+        completed
+    }
+
+    fn invoke_raw_native(&mut self, hash: u64, args: &[u64]) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.invoke_raw_native(hash, args);
+            return;
+        }
+        let _ = self.call_native_readonly(hash, args);
+    }
+
+    fn set_entity_health(&mut self, entity: EntityHandle, health: f32) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_entity_health(entity, health);
+            return;
+        }
+        let ent = Self::resolve_entity_id(entity);
+        if ent != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_ENTITY_HEALTH,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ent),
+                    crate::scripthook_rdr2::arg_i32(health.round() as i32),
+                    0,
+                ],
+            );
+        }
+    }
+
+    fn set_entity_invincible(&mut self, entity: EntityHandle, invincible: bool) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_entity_invincible(entity, invincible);
+            return;
+        }
+        let ent = Self::resolve_entity_id(entity);
+        if ent != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_ENTITY_INVINCIBLE,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ent),
+                    crate::scripthook_rdr2::arg_bool(invincible),
+                ],
+            );
+        }
+    }
+
+    fn set_entity_frozen(&mut self, entity: EntityHandle, frozen: bool) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_entity_frozen(entity, frozen);
+            return;
+        }
+        let ent = Self::resolve_entity_id(entity);
+        if ent != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::FREEZE_ENTITY_POSITION,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ent),
+                    crate::scripthook_rdr2::arg_bool(frozen),
+                ],
+            );
+        }
+    }
+
+    fn set_entity_visible(&mut self, entity: EntityHandle, visible: bool, _network_flag: bool) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner
+                .set_entity_visible(entity, visible, _network_flag);
+            return;
+        }
+        let ent = Self::resolve_entity_id(entity);
+        if ent != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_ENTITY_VISIBLE,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ent),
+                    crate::scripthook_rdr2::arg_bool(visible),
+                ],
+            );
+        }
+    }
+
+    fn delete_entity(&mut self, entity: EntityHandle) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.delete_entity(entity);
+            return;
+        }
+        let mut ent = Self::resolve_entity_id(entity);
+        if ent != 0 {
+            let ptr = (&raw mut ent) as usize as u64;
+            let _ = self.call_native_readonly(crate::rdr2_natives::DELETE_ENTITY, &[ptr]);
+        }
+    }
+
+    fn give_weapon(
+        &mut self,
+        ped: EntityHandle,
+        weapon_hash: u32,
+        ammo: i32,
+        equip_now: bool,
+    ) -> bool {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.give_weapon(ped, weapon_hash, ammo, equip_now);
+        }
+        Self::give_weapon(self, ped, weapon_hash, ammo, equip_now)
+    }
+
+    fn remove_all_weapons(&mut self, ped: EntityHandle) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.remove_all_weapons(ped);
+            return;
+        }
+        let ent = Self::resolve_entity_id(ped);
+        if ent != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::REMOVE_ALL_PED_WEAPONS,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ent),
+                    crate::scripthook_rdr2::arg_bool(true),
+                    crate::scripthook_rdr2::arg_bool(true),
+                ],
+            );
+        }
+    }
+
+    fn set_wanted_level(&mut self, level: u8) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_wanted_level(level);
+            return;
+        }
+        if let Some(player_id) = self
+            .call_native_readonly(crate::rdr2_natives::PLAYER_ID, &[])
+            .map(|r| r[0] as i32)
+        {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_PLAYER_WANTED_LEVEL,
+                &[
+                    crate::scripthook_rdr2::arg_i32(player_id),
+                    crate::scripthook_rdr2::arg_i32(i32::from(level)),
+                    crate::scripthook_rdr2::arg_bool(false),
+                ],
+            );
+        }
+    }
+
+    fn clear_ped_tasks_ex(&mut self, ped: EntityHandle, immediately: bool) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.clear_ped_tasks_ex(ped, immediately);
+            return;
+        }
+        let ent = Self::resolve_entity_id(ped);
+        if ent != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::CLEAR_PED_TASKS,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ent),
+                    crate::scripthook_rdr2::arg_bool(immediately),
+                    crate::scripthook_rdr2::arg_bool(false),
+                ],
+            );
+        }
+    }
+
+    fn set_ped_ragdoll(&mut self, ped: EntityHandle, duration_ms: i32, ragdoll_type: i32) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_ped_ragdoll(ped, duration_ms, ragdoll_type);
+            return;
+        }
+        let ent = Self::resolve_entity_id(ped);
+        if ent != 0 {
+            use crate::scripthook_rdr2::{arg_bool, arg_i32};
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_PED_TO_RAGDOLL,
+                &[
+                    arg_i32(ent),
+                    arg_i32(duration_ms),
+                    arg_i32(duration_ms),
+                    arg_i32(ragdoll_type),
+                    arg_bool(false),
+                    arg_bool(false),
+                    arg_bool(false),
+                ],
+            );
+        }
+    }
+
+    fn set_core_meter(&mut self, ped: EntityHandle, core_index: u8, value: f32) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_core_meter(ped, core_index, value);
+            return;
+        }
+        let ent = Self::resolve_entity_id(ped);
+        if ent != 0 {
+            let val_pct = (value.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_ATTRIBUTE_CORE_VALUE,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ent),
+                    crate::scripthook_rdr2::arg_i32(i32::from(core_index)),
+                    crate::scripthook_rdr2::arg_i32(val_pct),
+                ],
+            );
+        }
+    }
+
+    fn spawn_vehicle_at(
+        &mut self,
+        model_hash: u32,
+        _model_name: Option<&str>,
+        pos: [f32; 3],
+        heading_deg: f32,
+    ) -> Option<EntityHandle> {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self
+                .inner
+                .spawn_vehicle_at(model_hash, _model_name, pos, heading_deg);
+        }
+        Self::spawn_vehicle_at(self, model_hash, pos, heading_deg)
+    }
+
+    fn repair_vehicle(&mut self, vehicle: EntityHandle) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.repair_vehicle(vehicle);
+            return;
+        }
+        let veh = Self::resolve_entity_id(vehicle);
+        if veh != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_VEHICLE_FIXED,
+                &[crate::scripthook_rdr2::arg_i32(veh)],
+            );
+        }
+    }
+
+    fn set_vehicle_engine_on(&mut self, vehicle: EntityHandle, on: bool, instant: bool) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_vehicle_engine_on(vehicle, on, instant);
+            return;
+        }
+        let veh = Self::resolve_entity_id(vehicle);
+        if veh != 0 {
+            use crate::scripthook_rdr2::{arg_bool, arg_i32};
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_VEHICLE_ENGINE_ON,
+                &[arg_i32(veh), arg_bool(on), arg_bool(instant), arg_bool(true)],
+            );
+        }
+    }
+
+    fn warp_ped_into_vehicle(
+        &mut self,
+        ped: EntityHandle,
+        vehicle: EntityHandle,
+        seat_index: i32,
+    ) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.warp_ped_into_vehicle(ped, vehicle, seat_index);
+            return;
+        }
+        let ped_id = Self::resolve_entity_id(ped);
+        let veh_id = Self::resolve_entity_id(vehicle);
+        if ped_id != 0 && veh_id != 0 {
+            use crate::scripthook_rdr2::arg_i32;
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_PED_INTO_VEHICLE,
+                &[arg_i32(ped_id), arg_i32(veh_id), arg_i32(seat_index)],
+            );
+        }
+    }
+
+    fn adjust_cash_cents(&mut self, delta_cents: i32) -> i32 {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.adjust_cash_cents(delta_cents);
+        }
+        Self::adjust_cash_cents(self, delta_cents)
+    }
+
+    fn set_freecam(
+        &mut self,
+        enabled: bool,
+        position: [f32; 3],
+        rotation_deg: [f32; 3],
+        fov_deg: f32,
+    ) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner
+                .set_freecam(enabled, position, rotation_deg, fov_deg);
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+
+        if !enabled {
+            let cam = self.freecam_handle;
+            self.freecam_handle = 0;
+            let _ = self.call_native_readonly(
+                rdr2_natives::RENDER_SCRIPT_CAMS,
+                &[
+                    arg_bool(false),
+                    arg_bool(false),
+                    arg_i32(0),
+                    arg_bool(true),
+                    arg_bool(false),
+                    0,
+                ],
+            );
+            if cam != 0 {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_CAM_ACTIVE,
+                    &[arg_i32(cam), arg_bool(false)],
+                );
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DESTROY_CAM,
+                    &[arg_i32(cam), arg_bool(false)],
+                );
+            }
+            return;
+        }
+
+        if self.freecam_handle == 0 {
+            let name_ptr = self.push_cstr_ptr("DEFAULT_SCRIPTED_CAMERA");
+            if let Some(res) = self.call_native_readonly(
+                rdr2_natives::CREATE_CAM_WITH_PARAMS,
+                &[
+                    name_ptr,
+                    arg_f32(position[0]),
+                    arg_f32(position[1]),
+                    arg_f32(position[2]),
+                    arg_f32(rotation_deg[0]),
+                    arg_f32(rotation_deg[1]),
+                    arg_f32(rotation_deg[2]),
+                    arg_f32(fov_deg.clamp(10.0, 140.0)),
+                    arg_bool(true),
+                    arg_i32(2),
+                ],
+            ) {
+                self.freecam_handle = res[0] as i32;
+            }
+        }
+        if self.freecam_handle != 0 {
+            let c = arg_i32(self.freecam_handle);
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_CAM_COORD,
+                &[
+                    c,
+                    arg_f32(position[0]),
+                    arg_f32(position[1]),
+                    arg_f32(position[2]),
+                ],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_CAM_ROT,
+                &[
+                    c,
+                    arg_f32(rotation_deg[0]),
+                    arg_f32(rotation_deg[1]),
+                    arg_f32(rotation_deg[2]),
+                    arg_i32(2),
+                ],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_CAM_FOV,
+                &[c, arg_f32(fov_deg.clamp(10.0, 140.0))],
+            );
+            let _ = self.call_native_readonly(rdr2_natives::SET_CAM_ACTIVE, &[c, arg_bool(true)]);
+            let _ = self.call_native_readonly(
+                rdr2_natives::RENDER_SCRIPT_CAMS,
+                &[
+                    arg_bool(true),
+                    arg_bool(false),
+                    arg_i32(0),
+                    arg_bool(true),
+                    arg_bool(false),
+                    0,
+                ],
+            );
+        }
+    }
+
+    fn set_time_scale(&mut self, scale: f32) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_time_scale(scale);
+            return;
+        }
+        let _ = self.call_native_readonly(
+            crate::rdr2_natives::SET_TIME_SCALE,
+            &[crate::scripthook_rdr2::arg_f32(scale.clamp(0.0, 4.0))],
+        );
+    }
+
+    fn set_weather(&mut self, weather_hash: u32) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_weather(weather_hash);
+            return;
+        }
+        use crate::scripthook_rdr2::{arg_bool, arg_f32};
+        let _ = self.call_native_readonly(
+            crate::rdr2_natives::SET_WEATHER_TYPE,
+            &[
+                u64::from(weather_hash),
+                arg_bool(true),
+                arg_bool(true),
+                arg_bool(true),
+                arg_f32(2.0),
+                arg_bool(false),
+            ],
+        );
+    }
+
+    fn set_clock_time(&mut self, hour: u8, minute: u8, second: u8) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_clock_time(hour, minute, second);
+            return;
+        }
+        use crate::scripthook_rdr2::arg_i32;
+        let _ = self.call_native_readonly(
+            crate::rdr2_natives::SET_CLOCK_TIME,
+            &[
+                arg_i32(i32::from(hour % 24)),
+                arg_i32(i32::from(minute % 60)),
+                arg_i32(i32::from(second % 60)),
+            ],
+        );
+    }
+
+    fn trigger_screen_effect(&mut self, name: &str, duration_ms: i32, looped: bool) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.trigger_screen_effect(name, duration_ms, looped);
+            return;
+        }
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+        let ptr = self.push_cstr_ptr(name);
+        let _ = self.call_native_readonly(
+            crate::rdr2_natives::ANIMPOSTFX_PLAY,
+            &[ptr, arg_i32(duration_ms), arg_bool(looped)],
+        );
+    }
+
+    fn stop_screen_effect(&mut self, name: &str) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.stop_screen_effect(name);
+            return;
+        }
+        let ptr = self.push_cstr_ptr(name);
+        let _ = self.call_native_readonly(crate::rdr2_natives::ANIMPOSTFX_STOP, &[ptr]);
+    }
+
+    fn play_direct_clip(
+        &mut self,
+        actor: EntityHandle,
+        dict: AnimDictHash,
+        clip: AnimClipHash,
+        blend_in_sec: f32,
+        blend_out_sec: f32,
+        rate: f32,
+        bone_mask: InternedId,
+        _looping: bool,
+    ) {
+        self.play_layered_clip(LayeredClipParams {
+            actor,
+            dict,
+            clip,
+            bone_mask,
+            blend_in_sec,
+            blend_out_sec,
+            rate,
+            phase: 0.0,
+            additive: false,
+            locomotion_exit_hint: [0.0, 0.0, 0.0],
+        });
+    }
+
+    fn stop_direct_clip(&mut self, actor: EntityHandle, blend_out_sec: f32) {
+        self.stop_layered_clip(actor, 0, blend_out_sec);
+    }
+
+    fn apply_databinding_op(
+        &mut self,
+        op: &str,
+        path: &str,
+        value_str: &str,
+        value_bool: bool,
+        value_i32: i32,
+    ) {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner
+                .apply_databinding_op(op, path, value_str, value_bool, value_i32);
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        let (container_key, field_key) = path
+            .rsplit_once('.')
+            .unwrap_or(("backlot_mcm", path));
+        let container_handle = if let Some(&h) = self.databinding_containers.get(container_key) {
+            h
+        } else {
+            let c_ptr = self.push_cstr_ptr(container_key);
+            let h = self
+                .call_native_readonly(rdr2_natives::DATABINDING_ADD_DATA_CONTAINER, &[0, c_ptr])
+                .map(|r| r[0])
+                .unwrap_or(0);
+            if h != 0 {
+                self.databinding_containers
+                    .insert(container_key.to_string(), h);
+            }
+            h
+        };
+        let key_ptr = self.push_cstr_ptr(field_key);
+        let full_ptr = self.push_cstr_ptr(path);
+        match op {
+            "add_container" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_ADD_DATA_CONTAINER,
+                    &[container_handle, key_ptr],
+                );
+            }
+            "add_string" => {
+                let v_ptr = self.push_cstr_ptr(value_str);
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_ADD_DATA_STRING,
+                    &[container_handle, key_ptr, v_ptr],
+                );
+            }
+            "write_string" => {
+                let v_ptr = self.push_cstr_ptr(value_str);
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_WRITE_DATA_STRING,
+                    &[full_ptr, v_ptr],
+                );
+            }
+            "add_bool" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_ADD_DATA_BOOL,
+                    &[container_handle, key_ptr, arg_bool(value_bool)],
+                );
+            }
+            "write_bool" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_WRITE_DATA_BOOL,
+                    &[full_ptr, arg_bool(value_bool)],
+                );
+            }
+            "add_int" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_ADD_DATA_INT,
+                    &[container_handle, key_ptr, arg_i32(value_i32)],
+                );
+            }
+            "write_int" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_WRITE_DATA_INT,
+                    &[full_ptr, arg_i32(value_i32)],
+                );
+            }
+            "add_hash" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_ADD_DATA_HASH,
+                    &[container_handle, key_ptr, arg_i32(value_i32)],
+                );
+            }
+            "add_ui_item_list" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_ADD_UI_ITEM_LIST,
+                    &[container_handle, key_ptr],
+                );
+            }
+            "insert_ui_item" => {
+                let alias_ptr = self.push_cstr_ptr(value_str);
+                let item_h = self.databinding_containers.get(field_key).copied().unwrap_or(0);
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_INSERT_UI_ITEM_TO_LIST_FROM_CONTEXT_STRING_ALIAS,
+                    &[container_handle, arg_i32(value_i32), alias_ptr, item_h],
+                );
+            }
+            "remove_entry" => {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DATABINDING_REMOVE_DATA_ENTRY,
+                    &[container_handle],
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2877,6 +4312,8 @@ pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     active_cameras: BTreeSet<SceneInstanceId>,
     cleared_camera_ticks: BTreeMap<SceneInstanceId, TickId>,
     pairwise_no_collision: BTreeSet<(EntityHandle, EntityHandle)>,
+    interception_pipeline: EventInterceptionPipeline,
+    inbound_events: Vec<InterceptedGameEvent>,
 }
 
 impl Default for Rage9Bridge<StubNativeOps> {
@@ -2900,7 +4337,17 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             active_cameras: BTreeSet::new(),
             cleared_camera_ticks: BTreeMap::new(),
             pairwise_no_collision: BTreeSet::new(),
+            interception_pipeline: EventInterceptionPipeline::default(),
+            inbound_events: Vec::new(),
         }
+    }
+
+    pub fn interception_pipeline(&self) -> &EventInterceptionPipeline {
+        &self.interception_pipeline
+    }
+
+    pub fn push_inbound_event(&mut self, ev: InterceptedGameEvent) {
+        self.inbound_events.push(ev);
     }
 
     /// Construct a fail-closed `Rage9Bridge` that rejects all native bridge calls until
@@ -3037,6 +4484,886 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
         }
         (normal[2] / len).clamp(-1.0, 1.0).acos().to_degrees()
     }
+
+    fn exec_anim_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::RequestAnimDict { dict } => {
+                self.ops.request_anim_dict(*dict);
+                let status = self.ops.anim_dict_status(*dict);
+                self.dict_states.insert(*dict, status);
+            }
+            SceneCommand::ReleaseAnimDict { dict } => {
+                self.ops.release_anim_dict(*dict);
+                let status = self.ops.anim_dict_status(*dict);
+                if status == AnimDictStatus::Unloaded {
+                    self.dict_states.remove(dict);
+                } else {
+                    self.dict_states.insert(*dict, status);
+                }
+            }
+            SceneCommand::PlayLayeredClip {
+                actor,
+                dict,
+                clip,
+                bone_mask,
+                blend_in_sec,
+                blend_out_sec,
+                rate,
+                phase,
+                additive,
+                locomotion_exit_hint,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.play_layered_clip(LayeredClipParams {
+                    actor: *actor,
+                    dict: *dict,
+                    clip: *clip,
+                    bone_mask: *bone_mask,
+                    blend_in_sec: *blend_in_sec,
+                    blend_out_sec: *blend_out_sec,
+                    rate: *rate,
+                    phase: *phase,
+                    additive: *additive,
+                    locomotion_exit_hint: *locomotion_exit_hint,
+                });
+            }
+            SceneCommand::StopLayeredClip {
+                actor,
+                bone_mask,
+                blend_out_sec,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.stop_layered_clip(*actor, *bone_mask, *blend_out_sec);
+            }
+            SceneCommand::SetTwoBoneIkPin {
+                actor,
+                limb,
+                target_world,
+                pole_world,
+                weight,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_two_bone_ik_pin(*actor, *limb, *target_world, *pole_world, *weight);
+            }
+            SceneCommand::SetSixDofEffector {
+                actor,
+                source_bone_id,
+                source_offset_local,
+                source_rot_local,
+                target_world,
+                target_rot,
+                position_weight,
+                orientation_weight,
+                align_mode,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.set_six_dof_effector(SixDofEffectorParams {
+                    actor: *actor,
+                    source_bone_id: *source_bone_id,
+                    source_offset_local: *source_offset_local,
+                    source_rot_local: *source_rot_local,
+                    target_world: *target_world,
+                    target_rot: *target_rot,
+                    position_weight: *position_weight,
+                    orientation_weight: *orientation_weight,
+                    align_mode: *align_mode,
+                });
+            }
+            SceneCommand::SetPelvisOffset {
+                actor,
+                delta_world,
+                weight,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.set_pelvis_offset(*actor, *delta_world, *weight);
+            }
+            SceneCommand::SetEuphoriaStiffness {
+                actor,
+                body_part_mask,
+                stiffness,
+                damping,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_euphoria_stiffness(*actor, *body_part_mask, *stiffness, *damping);
+            }
+            SceneCommand::SetGazeTarget {
+                actor,
+                target_world,
+                weight,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.set_gaze_target(*actor, *target_world, *weight);
+            }
+            SceneCommand::SetFacialExpression {
+                actor,
+                expression,
+                weight,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_facial_expression(*actor, *expression, *weight);
+            }
+            SceneCommand::SetPlaybackRate {
+                actor,
+                bone_mask,
+                rate,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.set_playback_rate(*actor, *bone_mask, *rate);
+            }
+            SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight,
+                overrides,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.apply_bone_pose_overrides(
+                    *actor,
+                    *clip_hash,
+                    *bone_mask,
+                    *additive,
+                    *weight,
+                    overrides,
+                );
+            }
+            SceneCommand::SetEuphoriaVelocityHandoff {
+                actor,
+                stiffness,
+                bone_velocities,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_euphoria_velocity_handoff(*actor, *stiffness, bone_velocities);
+            }
+            SceneCommand::Anim(anim_cmd) => match anim_cmd {
+                AnimCommand::PlayDirectClip {
+                    actor,
+                    dict,
+                    clip,
+                    blend_in_sec,
+                    blend_out_sec,
+                    rate,
+                    bone_mask,
+                    looping,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.play_direct_clip(
+                        *actor,
+                        *dict,
+                        *clip,
+                        *blend_in_sec,
+                        *blend_out_sec,
+                        *rate,
+                        *bone_mask,
+                        *looping,
+                    );
+                }
+                AnimCommand::StopDirectClip {
+                    actor,
+                    blend_out_sec,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.stop_direct_clip(*actor, *blend_out_sec);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_ped_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::SnapshotActorAppearance { actor, scene } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                let key = (*actor, *scene);
+                if !self.outfit_pool.contains_key(&key) {
+                    if let Some(pool_handle) = self.ops.alloc_outfit_snapshot(*actor, *scene) {
+                        self.outfit_pool.insert(key, pool_handle);
+                    }
+                }
+            }
+            SceneCommand::RestoreActorAppearance { actor, scene } => {
+                let pool_handle = self.outfit_pool.remove(&(*actor, *scene));
+                if self.is_valid_entity(*actor) {
+                    if let Some(pool_handle) = pool_handle {
+                        let _ = self.ops.restore_outfit_snapshot(pool_handle);
+                    }
+                } else {
+                    if let Some(pool_handle) = pool_handle {
+                        let _ = self.ops.free_outfit_snapshot(pool_handle);
+                    }
+                    *dropped += 1;
+                }
+            }
+            SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
+                let pair = Self::canonical_pair(*a, *b);
+                if !*suppress {
+                    self.pairwise_no_collision.remove(&pair);
+                }
+                if !self.is_valid_entity(*a) || !self.is_valid_entity(*b) {
+                    *dropped += 1;
+                    return;
+                }
+                if *suppress {
+                    self.pairwise_no_collision.insert(pair);
+                }
+                self.ops.set_pairwise_no_collision(*a, *b, *suppress);
+            }
+            SceneCommand::SetAmbientAiLock { actor, locked } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.set_ambient_ai_lock(*actor, *locked);
+            }
+            SceneCommand::ReserveAnchor { anchor_id, scene } => {
+                if !self.ops.reserve_anchor(*anchor_id, *scene) {
+                    *dropped += 1;
+                }
+            }
+            SceneCommand::NavigateToAnchor {
+                actor,
+                target_world,
+                heading_rad,
+                stop_radius_m,
+                speed_mps,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.navigate_to_anchor(
+                    *actor,
+                    *target_world,
+                    *heading_rad,
+                    *stop_radius_m,
+                    *speed_mps,
+                );
+            }
+            SceneCommand::CancelNavigation { actor } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.cancel_navigation(*actor);
+            }
+            SceneCommand::SwapVariation {
+                actor,
+                slot,
+                drawable,
+                texture,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.swap_variation(*actor, *slot, *drawable, *texture);
+            }
+            SceneCommand::SetGarmentState {
+                actor,
+                slot,
+                state,
+                drawable,
+                texture,
+                thickness_mm,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.set_garment_state(
+                    *actor,
+                    *slot,
+                    *state,
+                    *drawable,
+                    *texture,
+                    *thickness_mm,
+                );
+            }
+            SceneCommand::InjectClothColliders {
+                target_actor,
+                source_actor,
+                capsules,
+            } => {
+                if !self.is_valid_entity(*target_actor) || !self.is_valid_entity(*source_actor) {
+                    *dropped += 1;
+                    return;
+                }
+                let converted: Vec<ClothColliderCapsule> = capsules
+                    .iter()
+                    .map(|&(start_world, end_world, radius_m)| ClothColliderCapsule {
+                        start_world,
+                        end_world,
+                        radius_m,
+                    })
+                    .collect();
+                self.ops
+                    .inject_cloth_colliders(*target_actor, *source_actor, &converted);
+            }
+            SceneCommand::SetWearableProp {
+                actor,
+                wearable,
+                equipped,
+                prop_hash,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_wearable_prop(*actor, *wearable, *equipped, *prop_hash);
+            }
+            SceneCommand::SetLethalInterception {
+                actor,
+                enabled,
+                floor_health_norm,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_lethal_interception(*actor, *enabled, *floor_health_norm);
+            }
+            SceneCommand::SetBidirectionalPacify {
+                a,
+                b,
+                pacified,
+                clear_combat,
+            } => {
+                if !self.is_valid_entity(*a) || !self.is_valid_entity(*b) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_bidirectional_pacify(*a, *b, *pacified, *clear_combat);
+            }
+            SceneCommand::Ped(ped_cmd) => match ped_cmd {
+                PedCommand::GiveWeapon {
+                    ped,
+                    weapon_hash,
+                    ammo,
+                    equip_now,
+                } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    let _ = self.ops.give_weapon(*ped, *weapon_hash, *ammo, *equip_now);
+                }
+                PedCommand::RemoveAllWeapons { ped } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.remove_all_weapons(*ped);
+                }
+                PedCommand::SetWantedLevel { level } => {
+                    self.ops.set_wanted_level(*level);
+                }
+                PedCommand::ClearPedTasks { ped, immediately } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.clear_ped_tasks_ex(*ped, *immediately);
+                }
+                PedCommand::SetRagdoll {
+                    ped,
+                    duration_ms,
+                    ragdoll_type,
+                } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.set_ped_ragdoll(*ped, *duration_ms, *ragdoll_type);
+                }
+                PedCommand::SetCoreMeter {
+                    ped,
+                    core_index,
+                    value,
+                } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.set_core_meter(*ped, *core_index, *value);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_entity_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::AttachProp {
+                actor,
+                scene,
+                prop_model_hash,
+                bone_id,
+                offset_local,
+                rotation_local_euler_deg,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.attach_prop(
+                    *actor,
+                    *scene,
+                    *prop_model_hash,
+                    *bone_id,
+                    *offset_local,
+                    *rotation_local_euler_deg,
+                );
+            }
+            SceneCommand::DetachProp {
+                actor,
+                scene,
+                prop_model_hash,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.detach_prop(*actor, *scene, *prop_model_hash);
+            }
+            SceneCommand::SetActorRootTransform {
+                actor,
+                position,
+                rotation,
+                no_offset,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_actor_root_transform(*actor, *position, *rotation, *no_offset);
+            }
+            SceneCommand::Entity(ent_cmd) => match ent_cmd {
+                EntityCommand::SetHealth { entity, health } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.set_entity_health(*entity, *health);
+                }
+                EntityCommand::SetInvincible { entity, invincible } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.set_entity_invincible(*entity, *invincible);
+                }
+                EntityCommand::SetFrozen { entity, frozen } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.set_entity_frozen(*entity, *frozen);
+                }
+                EntityCommand::SetVisible {
+                    entity,
+                    visible,
+                    network_flag,
+                } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.set_entity_visible(*entity, *visible, *network_flag);
+                }
+                EntityCommand::DeleteEntity { entity } => {
+                    if !self.is_valid_entity(*entity) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.delete_entity(*entity);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_vehicle_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        if let SceneCommand::Vehicle(veh_cmd) = cmd {
+            match veh_cmd {
+                VehicleCommand::SpawnVehicle {
+                    model_hash,
+                    model_name,
+                    position,
+                    heading_deg,
+                } => {
+                    let _ = self.ops.spawn_vehicle_at(
+                        *model_hash,
+                        model_name.as_deref(),
+                        *position,
+                        *heading_deg,
+                    );
+                }
+                VehicleCommand::RepairVehicle { vehicle } => {
+                    if !self.is_valid_entity(*vehicle) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.repair_vehicle(*vehicle);
+                }
+                VehicleCommand::SetVehicleEngineOn {
+                    vehicle,
+                    on,
+                    instant,
+                } => {
+                    if !self.is_valid_entity(*vehicle) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.set_vehicle_engine_on(*vehicle, *on, *instant);
+                }
+                VehicleCommand::WarpPedIntoVehicle {
+                    ped,
+                    vehicle,
+                    seat_index,
+                } => {
+                    if !self.is_valid_entity(*ped) || !self.is_valid_entity(*vehicle) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.warp_ped_into_vehicle(*ped, *vehicle, *seat_index);
+                }
+            }
+        }
+    }
+
+    fn exec_economy_domain(&mut self, cmd: &SceneCommand) {
+        if let SceneCommand::Economy(EconomyCommand::AdjustCashCents { delta_cents }) = cmd {
+            let _ = self.ops.adjust_cash_cents(*delta_cents);
+        }
+    }
+
+    fn exec_camera_input_domain(
+        &mut self,
+        issued_tick: TickId,
+        cmd: &SceneCommand,
+        dropped: &mut u32,
+    ) {
+        match cmd {
+            SceneCommand::SetCinematicCamera {
+                scene,
+                preset,
+                focus_world,
+                desired_offset,
+                fov_deg,
+                blend_sec,
+                spring_arm_collision,
+            } => {
+                if self
+                    .cleared_camera_ticks
+                    .get(scene)
+                    .is_some_and(|&cleared_tick| issued_tick <= cleared_tick)
+                {
+                    *dropped += 1;
+                    return;
+                }
+                self.active_cameras.insert(*scene);
+                self.ops.set_cinematic_camera(CinematicCameraParams {
+                    scene: *scene,
+                    preset: *preset,
+                    focus_world: *focus_world,
+                    desired_offset: *desired_offset,
+                    fov_deg: *fov_deg,
+                    blend_sec: *blend_sec,
+                    spring_arm_collision: *spring_arm_collision,
+                });
+            }
+            SceneCommand::ClearCinematicCamera {
+                scene,
+                blend_out_sec,
+            } => {
+                self.active_cameras.remove(scene);
+                self.cleared_camera_ticks
+                    .entry(*scene)
+                    .and_modify(|prev| *prev = (*prev).max(issued_tick))
+                    .or_insert(issued_tick);
+                self.ops.clear_cinematic_camera(*scene, *blend_out_sec);
+            }
+            SceneCommand::SetFirstPersonHeadVisibility {
+                actor,
+                visible,
+                near_clip_m,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_first_person_head_visibility(*actor, *visible, *near_clip_m);
+            }
+            SceneCommand::SuppressGameControls { all, action_hashes } => {
+                self.ops.suppress_game_controls(*all, action_hashes);
+            }
+            SceneCommand::CameraInput(cam_cmd) => match cam_cmd {
+                CameraInputCommand::EnableFreeCam {
+                    enabled,
+                    position,
+                    rotation_deg,
+                    fov_deg,
+                } => {
+                    self.ops
+                        .set_freecam(*enabled, *position, *rotation_deg, *fov_deg);
+                }
+                CameraInputCommand::UpdateFreeCamPose {
+                    position,
+                    rotation_deg,
+                    fov_deg,
+                } => {
+                    self.ops
+                        .set_freecam(true, *position, *rotation_deg, *fov_deg);
+                }
+                CameraInputCommand::SetTimeScale { scale } => {
+                    self.ops.set_time_scale(*scale);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_world_fx_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::TriggerAudioCue { actor, cue, volume } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.trigger_audio_cue(*actor, *cue, *volume);
+            }
+            SceneCommand::WorldFx(fx_cmd) => match fx_cmd {
+                WorldFxCommand::SetWeather { weather_hash } => {
+                    self.ops.set_weather(*weather_hash);
+                }
+                WorldFxCommand::SetClockTime {
+                    hour,
+                    minute,
+                    second,
+                } => {
+                    self.ops.set_clock_time(*hour, *minute, *second);
+                }
+                WorldFxCommand::TriggerScreenEffect {
+                    name,
+                    duration_ms,
+                    looped,
+                } => {
+                    self.ops.trigger_screen_effect(name, *duration_ms, *looped);
+                }
+                WorldFxCommand::StopScreenEffect { name } => {
+                    self.ops.stop_screen_effect(name);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_events_domain(&mut self, tick: TickId, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::TriggerNativeWitnessAlert {
+                witness,
+                subject,
+                tag,
+            } => {
+                if !self.is_valid_entity(*witness) || !self.is_valid_entity(*subject) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.trigger_witness_alert(*witness, *subject, *tag);
+            }
+            SceneCommand::InjectGameEvent {
+                event_hash,
+                source_actor,
+                target_actor,
+                world_pos,
+                radius_m,
+            } => {
+                if source_actor.is_some_and(|a| !self.is_valid_entity(a))
+                    || target_actor.is_some_and(|a| !self.is_valid_entity(a))
+                {
+                    *dropped += 1;
+                    return;
+                }
+                let ev = InterceptedGameEvent {
+                    tick,
+                    source: EventSource::CustomInjected,
+                    event_type_hash: *event_hash,
+                    source_actor: *source_actor,
+                    target_actor: *target_actor,
+                    world_pos: *world_pos,
+                    radius_m: *radius_m,
+                    payload_u64: 0,
+                };
+                self.interception_pipeline.record_injected();
+                match self.interception_pipeline.evaluate(&ev) {
+                    EventInterceptionDecision::Allow => {
+                        self.ops.inject_game_event(
+                            ev.event_type_hash,
+                            ev.source_actor,
+                            ev.target_actor,
+                            ev.world_pos,
+                            ev.radius_m,
+                        );
+                        self.inbound_events.push(ev);
+                    }
+                    EventInterceptionDecision::Rewrite(rw) => {
+                        self.ops.inject_game_event(
+                            rw.event_type_hash,
+                            rw.source_actor,
+                            rw.target_actor,
+                            rw.world_pos,
+                            rw.radius_m,
+                        );
+                        self.inbound_events.push(rw);
+                    }
+                    EventInterceptionDecision::Drop => {}
+                }
+            }
+            SceneCommand::Events(ev_cmd) => match ev_cmd {
+                EventsCommand::AddInterceptionRule { rule } => {
+                    self.interception_pipeline.add_rule(rule.clone());
+                }
+                EventsCommand::RemoveInterceptionRule { rule_id } => {
+                    self.interception_pipeline.remove_rule(rule_id);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn exec_native_domain(&mut self, cmd: &SceneCommand) {
+        if let SceneCommand::Native(nat_cmd) = cmd {
+            match nat_cmd {
+                NativeCommand::InvokeRaw { hash, args } => {
+                    self.ops.invoke_raw_native(*hash, args);
+                }
+                NativeCommand::RegisterAnimNames {
+                    dict_names,
+                    clip_names,
+                } => {
+                    self.ops.register_anim_names(dict_names, clip_names);
+                }
+                NativeCommand::RequestStreamAsset { kind, hash, name } => {
+                    self.ops.request_stream_asset(*kind, *hash, name.as_deref());
+                    if *kind == StreamResourceKind::AnimDict {
+                        let status = self.ops.anim_dict_status(*hash);
+                        self.dict_states.insert(*hash, status);
+                    }
+                }
+                NativeCommand::ReleaseStreamAsset { kind, hash } => {
+                    self.ops.release_stream_asset(*kind, *hash);
+                    if *kind == StreamResourceKind::AnimDict {
+                        let status = self.ops.anim_dict_status(*hash);
+                        if status == AnimDictStatus::Unloaded {
+                            self.dict_states.remove(hash);
+                        } else {
+                            self.dict_states.insert(*hash, status);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_menu_ui_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        match cmd {
+            SceneCommand::SyncNativePrompt {
+                prompt_id,
+                control_action_hash,
+                label,
+                mode,
+                hold_ms,
+                target_entity,
+                group_id,
+                tab_index,
+                visible,
+                enabled,
+            } => {
+                if target_entity.is_some_and(|e| !self.is_valid_entity(e)) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.sync_native_prompt(
+                    *prompt_id,
+                    *control_action_hash,
+                    label,
+                    *mode,
+                    *hold_ms,
+                    *target_entity,
+                    *group_id,
+                    *tab_index,
+                    *visible,
+                    *enabled,
+                );
+            }
+            SceneCommand::RemoveNativePrompt { prompt_id } => {
+                self.ops.remove_native_prompt(*prompt_id);
+            }
+            SceneCommand::MenuUi(MenuUiCommand::ApplyDatabindingOp {
+                op,
+                path,
+                value_str,
+                value_bool,
+                value_i32,
+            }) => {
+                self.ops
+                    .apply_databinding_op(op, path, value_str, *value_bool, *value_i32);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
@@ -3064,7 +5391,7 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         }
     }
 
-    fn execute_commands(&mut self, _tick: TickId, cmds: &[StampedCommand]) -> u32 {
+    fn execute_commands(&mut self, tick: TickId, cmds: &[StampedCommand]) -> u32 {
         if !self.enforce_fiber_affinity() {
             return u32::try_from(cmds.len()).unwrap_or(u32::MAX);
         }
@@ -3072,534 +5399,23 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         let mut dropped = 0u32;
 
         for stamped in cmds {
-            match &stamped.command {
-                SceneCommand::RequestAnimDict { dict } => {
-                    self.ops.request_anim_dict(*dict);
-                    let status = self.ops.anim_dict_status(*dict);
-                    self.dict_states.insert(*dict, status);
+            match stamped.command.domain() {
+                CommandDomain::Anim => self.exec_anim_domain(&stamped.command, &mut dropped),
+                CommandDomain::Ped => self.exec_ped_domain(&stamped.command, &mut dropped),
+                CommandDomain::Entity => self.exec_entity_domain(&stamped.command, &mut dropped),
+                CommandDomain::Vehicle => self.exec_vehicle_domain(&stamped.command, &mut dropped),
+                CommandDomain::Economy => self.exec_economy_domain(&stamped.command),
+                CommandDomain::CameraInput => self.exec_camera_input_domain(
+                    stamped.issued_tick,
+                    &stamped.command,
+                    &mut dropped,
+                ),
+                CommandDomain::WorldFx => self.exec_world_fx_domain(&stamped.command, &mut dropped),
+                CommandDomain::Events => {
+                    self.exec_events_domain(tick, &stamped.command, &mut dropped)
                 }
-                SceneCommand::ReleaseAnimDict { dict } => {
-                    self.ops.release_anim_dict(*dict);
-                    let status = self.ops.anim_dict_status(*dict);
-                    if status == AnimDictStatus::Unloaded {
-                        self.dict_states.remove(dict);
-                    } else {
-                        self.dict_states.insert(*dict, status);
-                    }
-                }
-                SceneCommand::SnapshotActorAppearance { actor, scene } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    let key = (*actor, *scene);
-                    if !self.outfit_pool.contains_key(&key) {
-                        if let Some(pool_handle) = self.ops.alloc_outfit_snapshot(*actor, *scene) {
-                            self.outfit_pool.insert(key, pool_handle);
-                        }
-                    }
-                }
-                SceneCommand::RestoreActorAppearance { actor, scene } => {
-                    let pool_handle = self.outfit_pool.remove(&(*actor, *scene));
-                    if self.is_valid_entity(*actor) {
-                        if let Some(pool_handle) = pool_handle {
-                            let _ = self.ops.restore_outfit_snapshot(pool_handle);
-                        }
-                    } else {
-                        if let Some(pool_handle) = pool_handle {
-                            let _ = self.ops.free_outfit_snapshot(pool_handle);
-                        }
-                        dropped += 1;
-                    }
-                }
-                SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
-                    let pair = Self::canonical_pair(*a, *b);
-                    if !*suppress {
-                        self.pairwise_no_collision.remove(&pair);
-                    }
-                    if !self.is_valid_entity(*a) || !self.is_valid_entity(*b) {
-                        dropped += 1;
-                        continue;
-                    }
-                    if *suppress {
-                        self.pairwise_no_collision.insert(pair);
-                    }
-                    self.ops.set_pairwise_no_collision(*a, *b, *suppress);
-                }
-                SceneCommand::SetAmbientAiLock { actor, locked } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.set_ambient_ai_lock(*actor, *locked);
-                }
-                SceneCommand::ReserveAnchor { anchor_id, scene } => {
-                    if !self.ops.reserve_anchor(*anchor_id, *scene) {
-                        dropped += 1;
-                    }
-                }
-                SceneCommand::NavigateToAnchor {
-                    actor,
-                    target_world,
-                    heading_rad,
-                    stop_radius_m,
-                    speed_mps,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.navigate_to_anchor(
-                        *actor,
-                        *target_world,
-                        *heading_rad,
-                        *stop_radius_m,
-                        *speed_mps,
-                    );
-                }
-                SceneCommand::CancelNavigation { actor } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.cancel_navigation(*actor);
-                }
-                SceneCommand::PlayLayeredClip {
-                    actor,
-                    dict,
-                    clip,
-                    bone_mask,
-                    blend_in_sec,
-                    blend_out_sec,
-                    rate,
-                    phase,
-                    additive,
-                    locomotion_exit_hint,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.play_layered_clip(LayeredClipParams {
-                        actor: *actor,
-                        dict: *dict,
-                        clip: *clip,
-                        bone_mask: *bone_mask,
-                        blend_in_sec: *blend_in_sec,
-                        blend_out_sec: *blend_out_sec,
-                        rate: *rate,
-                        phase: *phase,
-                        additive: *additive,
-                        locomotion_exit_hint: *locomotion_exit_hint,
-                    });
-                }
-                SceneCommand::StopLayeredClip {
-                    actor,
-                    bone_mask,
-                    blend_out_sec,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .stop_layered_clip(*actor, *bone_mask, *blend_out_sec);
-                }
-                SceneCommand::SetTwoBoneIkPin {
-                    actor,
-                    limb,
-                    target_world,
-                    pole_world,
-                    weight,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_two_bone_ik_pin(*actor, *limb, *target_world, *pole_world, *weight);
-                }
-                SceneCommand::SetSixDofEffector {
-                    actor,
-                    source_bone_id,
-                    source_offset_local,
-                    source_rot_local,
-                    target_world,
-                    target_rot,
-                    position_weight,
-                    orientation_weight,
-                    align_mode,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.set_six_dof_effector(SixDofEffectorParams {
-                        actor: *actor,
-                        source_bone_id: *source_bone_id,
-                        source_offset_local: *source_offset_local,
-                        source_rot_local: *source_rot_local,
-                        target_world: *target_world,
-                        target_rot: *target_rot,
-                        position_weight: *position_weight,
-                        orientation_weight: *orientation_weight,
-                        align_mode: *align_mode,
-                    });
-                }
-                SceneCommand::SetPelvisOffset {
-                    actor,
-                    delta_world,
-                    weight,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.set_pelvis_offset(*actor, *delta_world, *weight);
-                }
-                SceneCommand::SetEuphoriaStiffness {
-                    actor,
-                    body_part_mask,
-                    stiffness,
-                    damping,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_euphoria_stiffness(*actor, *body_part_mask, *stiffness, *damping);
-                }
-                SceneCommand::SetGazeTarget {
-                    actor,
-                    target_world,
-                    weight,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.set_gaze_target(*actor, *target_world, *weight);
-                }
-                SceneCommand::SetFacialExpression {
-                    actor,
-                    expression,
-                    weight,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_facial_expression(*actor, *expression, *weight);
-                }
-                SceneCommand::SetPlaybackRate {
-                    actor,
-                    bone_mask,
-                    rate,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.set_playback_rate(*actor, *bone_mask, *rate);
-                }
-                SceneCommand::ApplyBonePoseOverrides {
-                    actor,
-                    clip_hash,
-                    bone_mask,
-                    additive,
-                    weight,
-                    overrides,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.apply_bone_pose_overrides(
-                        *actor,
-                        *clip_hash,
-                        *bone_mask,
-                        *additive,
-                        *weight,
-                        overrides,
-                    );
-                }
-                SceneCommand::AttachProp {
-                    actor,
-                    scene,
-                    prop_model_hash,
-                    bone_id,
-                    offset_local,
-                    rotation_local_euler_deg,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.attach_prop(
-                        *actor,
-                        *scene,
-                        *prop_model_hash,
-                        *bone_id,
-                        *offset_local,
-                        *rotation_local_euler_deg,
-                    );
-                }
-                SceneCommand::DetachProp {
-                    actor,
-                    scene,
-                    prop_model_hash,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.detach_prop(*actor, *scene, *prop_model_hash);
-                }
-                SceneCommand::TriggerNativeWitnessAlert {
-                    witness,
-                    subject,
-                    tag,
-                } => {
-                    if !self.is_valid_entity(*witness) || !self.is_valid_entity(*subject) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.trigger_witness_alert(*witness, *subject, *tag);
-                }
-                SceneCommand::TriggerAudioCue { actor, cue, volume } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.trigger_audio_cue(*actor, *cue, *volume);
-                }
-                SceneCommand::SwapVariation {
-                    actor,
-                    slot,
-                    drawable,
-                    texture,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .swap_variation(*actor, *slot, *drawable, *texture);
-                }
-                SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    drawable,
-                    texture,
-                    thickness_mm,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.set_garment_state(
-                        *actor,
-                        *slot,
-                        *state,
-                        *drawable,
-                        *texture,
-                        *thickness_mm,
-                    );
-                }
-                SceneCommand::InjectClothColliders {
-                    target_actor,
-                    source_actor,
-                    capsules,
-                } => {
-                    if !self.is_valid_entity(*target_actor) || !self.is_valid_entity(*source_actor)
-                    {
-                        dropped += 1;
-                        continue;
-                    }
-                    let converted: Vec<ClothColliderCapsule> = capsules
-                        .iter()
-                        .map(|&(start_world, end_world, radius_m)| ClothColliderCapsule {
-                            start_world,
-                            end_world,
-                            radius_m,
-                        })
-                        .collect();
-                    self.ops
-                        .inject_cloth_colliders(*target_actor, *source_actor, &converted);
-                }
-                SceneCommand::SetEuphoriaVelocityHandoff {
-                    actor,
-                    stiffness,
-                    bone_velocities,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_euphoria_velocity_handoff(*actor, *stiffness, bone_velocities);
-                }
-                SceneCommand::SetWearableProp {
-                    actor,
-                    wearable,
-                    equipped,
-                    prop_hash,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_wearable_prop(*actor, *wearable, *equipped, *prop_hash);
-                }
-                SceneCommand::SetLethalInterception {
-                    actor,
-                    enabled,
-                    floor_health_norm,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_lethal_interception(*actor, *enabled, *floor_health_norm);
-                }
-                SceneCommand::SetBidirectionalPacify {
-                    a,
-                    b,
-                    pacified,
-                    clear_combat,
-                } => {
-                    if !self.is_valid_entity(*a) || !self.is_valid_entity(*b) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_bidirectional_pacify(*a, *b, *pacified, *clear_combat);
-                }
-                SceneCommand::SetCinematicCamera {
-                    scene,
-                    preset,
-                    focus_world,
-                    desired_offset,
-                    fov_deg,
-                    blend_sec,
-                    spring_arm_collision,
-                } => {
-                    if self
-                        .cleared_camera_ticks
-                        .get(scene)
-                        .is_some_and(|&cleared_tick| stamped.issued_tick <= cleared_tick)
-                    {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.active_cameras.insert(*scene);
-                    self.ops.set_cinematic_camera(CinematicCameraParams {
-                        scene: *scene,
-                        preset: *preset,
-                        focus_world: *focus_world,
-                        desired_offset: *desired_offset,
-                        fov_deg: *fov_deg,
-                        blend_sec: *blend_sec,
-                        spring_arm_collision: *spring_arm_collision,
-                    });
-                }
-                SceneCommand::ClearCinematicCamera {
-                    scene,
-                    blend_out_sec,
-                } => {
-                    self.active_cameras.remove(scene);
-                    self.cleared_camera_ticks
-                        .entry(*scene)
-                        .and_modify(|prev| *prev = (*prev).max(stamped.issued_tick))
-                        .or_insert(stamped.issued_tick);
-                    self.ops.clear_cinematic_camera(*scene, *blend_out_sec);
-                }
-                SceneCommand::SetFirstPersonHeadVisibility {
-                    actor,
-                    visible,
-                    near_clip_m,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_first_person_head_visibility(*actor, *visible, *near_clip_m);
-                }
-                SceneCommand::InjectGameEvent {
-                    event_hash,
-                    source_actor,
-                    target_actor,
-                    world_pos,
-                    radius_m,
-                } => {
-                    if source_actor.is_some_and(|a| !self.is_valid_entity(a))
-                        || target_actor.is_some_and(|a| !self.is_valid_entity(a))
-                    {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.inject_game_event(
-                        *event_hash,
-                        *source_actor,
-                        *target_actor,
-                        *world_pos,
-                        *radius_m,
-                    );
-                }
-                SceneCommand::SetActorRootTransform {
-                    actor,
-                    position,
-                    rotation,
-                    no_offset,
-                } => {
-                    if !self.is_valid_entity(*actor) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops
-                        .set_actor_root_transform(*actor, *position, *rotation, *no_offset);
-                }
-                SceneCommand::SuppressGameControls { all, action_hashes } => {
-                    self.ops.suppress_game_controls(*all, action_hashes);
-                }
-                SceneCommand::SyncNativePrompt {
-                    prompt_id,
-                    control_action_hash,
-                    label,
-                    mode,
-                    hold_ms,
-                    target_entity,
-                    group_id,
-                    tab_index,
-                    visible,
-                    enabled,
-                } => {
-                    if target_entity.is_some_and(|e| !self.is_valid_entity(e)) {
-                        dropped += 1;
-                        continue;
-                    }
-                    self.ops.sync_native_prompt(
-                        *prompt_id,
-                        *control_action_hash,
-                        label,
-                        *mode,
-                        *hold_ms,
-                        *target_entity,
-                        *group_id,
-                        *tab_index,
-                        *visible,
-                        *enabled,
-                    );
-                }
-                SceneCommand::RemoveNativePrompt { prompt_id } => {
-                    self.ops.remove_native_prompt(*prompt_id);
-                }
+                CommandDomain::Native => self.exec_native_domain(&stamped.command),
+                CommandDomain::MenuUi => self.exec_menu_ui_domain(&stamped.command, &mut dropped),
             }
         }
 
@@ -3614,6 +5430,36 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             .get(&dict)
             .copied()
             .unwrap_or_else(|| self.ops.anim_dict_status(dict))
+    }
+
+    fn stream_resource_status(
+        &self,
+        kind: StreamResourceKind,
+        hash: u64,
+    ) -> StreamResourceStatus {
+        if !self.check_fiber_affinity() {
+            return AnimDictStatus::Unloaded;
+        }
+        match kind {
+            StreamResourceKind::AnimDict => self.anim_dict_status(hash),
+            StreamResourceKind::Model | StreamResourceKind::PtfxAsset => {
+                self.ops.stream_resource_status(kind, hash)
+            }
+        }
+    }
+
+    fn drain_inbound_events(&mut self) -> Vec<InterceptedGameEvent> {
+        if !self.enforce_fiber_affinity() {
+            return Vec::new();
+        }
+        core::mem::take(&mut self.inbound_events)
+    }
+
+    fn drain_completed_prompts(&mut self) -> Vec<u64> {
+        if !self.enforce_fiber_affinity() {
+            return Vec::new();
+        }
+        self.ops.drain_completed_prompts()
     }
 
     fn raycast_surface(
@@ -5095,5 +6941,170 @@ mod tests {
         let mut direct_ops = Win32Rage9Ops::from_direct_natives(table, Some(cm), None, 0);
         assert_eq!(direct_ops.mode(), LiveBackendMode::DirectRage);
         assert!(direct_ops.is_online_session_active());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_ops_hardening_refcounts_stop_anim_task_facial_pass_and_prompt_polling() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static CALL_LOG: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+        static HOLD_DONE: AtomicBool = AtomicBool::new(false);
+        static RET_WORDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        static CUR_HASH: AtomicU64 = AtomicU64::new(0);
+        static CUR_ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn sh_reg(_h: *mut core::ffi::c_void, _f: crate::scripthook_rdr2::ScriptMainFn) {}
+        unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+        unsafe extern "C" fn sh_wait(_ms: u32) {}
+        unsafe extern "C" fn sh_init(hash: u64) {
+            CUR_HASH.store(hash, Ordering::SeqCst);
+            if let Ok(mut g) = CUR_ARGS.lock() {
+                g.clear();
+            }
+        }
+        unsafe extern "C" fn sh_push(arg: u64) {
+            if let Ok(mut g) = CUR_ARGS.lock() {
+                g.push(arg);
+            }
+        }
+        unsafe extern "C" fn sh_call() -> *mut u64 {
+            let h = CUR_HASH.load(Ordering::SeqCst);
+            let args = CUR_ARGS.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(mut log) = CALL_LOG.lock() {
+                log.push((h, args));
+            }
+            let r0 = match h {
+                crate::rdr2_natives::UI_PROMPT_REGISTER_BEGIN => 901,
+                crate::rdr2_natives::UI_PROMPT_HAS_HOLD_MODE_COMPLETED => {
+                    u64::from(HOLD_DONE.load(Ordering::SeqCst))
+                }
+                crate::rdr2_natives::HAS_MODEL_LOADED => 1,
+                crate::rdr2_natives::CREATE_VEHICLE => 333,
+                _ => 0,
+            };
+            RET_WORDS[0].store(r0, Ordering::SeqCst);
+            RET_WORDS[0].as_ptr()
+        }
+
+        CALL_LOG.lock().unwrap().clear();
+        HOLD_DONE.store(false, Ordering::SeqCst);
+
+        let sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+            sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+        );
+        let mut ops = Win32Rage9Ops::from_scripthook(sh);
+        let dict = hash_canonical_str("test_dict");
+        let clip = hash_canonical_str("test_clip");
+        ops.register_anim_names(
+            &[(dict, "amb@test_dict".into())],
+            &[(clip, "idle_a".into())],
+        );
+
+        // 1. AnimDict refcounts: 2 requests -> 1 REQUEST_ANIM_DICT; 1st release -> 0 REMOVE_ANIM_DICT; 2nd release -> REMOVE_ANIM_DICT
+        Rage9NativeOps::request_anim_dict(&mut ops, dict);
+        Rage9NativeOps::request_anim_dict(&mut ops, dict);
+        Rage9NativeOps::release_anim_dict(&mut ops, dict);
+        {
+            let log = CALL_LOG.lock().unwrap();
+            assert_eq!(
+                log.iter()
+                    .filter(|(h, _)| *h == crate::rdr2_natives::REQUEST_ANIM_DICT)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|(h, _)| *h == crate::rdr2_natives::REMOVE_ANIM_DICT)
+                    .count(),
+                0
+            );
+        }
+        Rage9NativeOps::release_anim_dict(&mut ops, dict);
+        assert_eq!(
+            CALL_LOG
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(h, _)| *h == crate::rdr2_natives::REMOVE_ANIM_DICT)
+                .count(),
+            1
+        );
+
+        // 2. Layered clip stop uses STOP_ANIM_TASK instead of CLEAR_PED_TASKS when tracked.
+        let ped = EntityHandle::new(42, 1);
+        Rage9NativeOps::play_layered_clip(
+            &mut ops,
+            LayeredClipParams {
+                actor: ped,
+                dict,
+                clip,
+                bone_mask: 1,
+                blend_in_sec: 0.2,
+                blend_out_sec: 0.2,
+                rate: 1.0,
+                phase: 0.0,
+                additive: false,
+                locomotion_exit_hint: [0.0, 0.0, 0.0],
+            },
+        );
+        Rage9NativeOps::stop_layered_clip(&mut ops, ped, 1, 0.2);
+        {
+            let log = CALL_LOG.lock().unwrap();
+            assert!(log
+                .iter()
+                .any(|(h, _)| *h == crate::rdr2_natives::STOP_ANIM_TASK));
+            assert!(!log
+                .iter()
+                .any(|(h, _)| *h == crate::rdr2_natives::CLEAR_PED_TASKS));
+        }
+
+        // 3. FACIAL_jaw routes into PostFacialAndHelper automatically.
+        let facial_jaw = backlot_bridge::resolve_bone_id("FACIAL_jaw");
+        Rage9NativeOps::apply_bone_pose_overrides(
+            &mut ops,
+            ped,
+            clip,
+            2,
+            true,
+            1.0,
+            &[BonePoseOverride {
+                bone_id: facial_jaw,
+                local_translation: Some([0.0, 0.0, -0.02]),
+                local_rotation: None,
+                weight: 1.0,
+            }],
+        );
+        let facial_count = ops
+            .skeleton_queue()
+            .consume_latest(|frame, _| {
+                assert_eq!(frame.actors.len(), 1);
+                assert_eq!(frame.actors[0].batch.post_facial_and_helper.len(), 1);
+                assert_eq!(
+                    frame.actors[0].batch.post_facial_and_helper[0].0,
+                    facial_jaw
+                );
+                frame.actors[0].batch.post_facial_and_helper.len()
+            })
+            .expect("skeleton override frame must be published");
+        assert_eq!(facial_count, 1);
+
+        // 4. Native prompt polling (hold mode).
+        Rage9NativeOps::sync_native_prompt(
+            &mut ops, 700, 0x1234, "Interact", 1, 500, None, 0, 0, true, true,
+        );
+        assert!(Rage9NativeOps::drain_completed_prompts(&mut ops).is_empty());
+        HOLD_DONE.store(true, Ordering::SeqCst);
+        assert_eq!(Rage9NativeOps::drain_completed_prompts(&mut ops), vec![700]);
+
+        // 5. Vehicle spawn calls SET_MODEL_AS_NO_LONGER_NEEDED when model refcount is 0.
+        let veh = Rage9NativeOps::spawn_vehicle_at(&mut ops, 0xCAFE, None, [1.0, 2.0, 0.0], 45.0);
+        assert_eq!(veh, Some(EntityHandle::new(333, 1)));
+        assert!(CALL_LOG
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(h, _)| *h == crate::rdr2_natives::SET_MODEL_AS_NO_LONGER_NEEDED));
     }
 }

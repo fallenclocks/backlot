@@ -1,5 +1,5 @@
 ---@meta
---- Backlot Lua 5.4 Plugin SDK Type Definitions (C-ABI v0.8 / SDK v0.8)
+--- Backlot Lua 5.4 Plugin SDK Type Definitions (C-ABI v0.9 / SDK v0.9)
 --- Drop this file into your editor workspace (VS Code / Cursor / Neovim with LuaLS)
 --- for full autocomplete, inline hover documentation, and static type checking.
 ---
@@ -21,6 +21,9 @@
 --- `"handled"` stops propagation to lower-priority plugins; `"pass_through"` (or `nil`) continues.
 ---@alias HookResult '"handled"' | '"pass_through"'
 
+--- Return value for mutable pre-resolution event hooks (`on_actor_damaged`, `on_melee_impact`, `on_weapon_fired`, `on_shocking_event`).
+---@alias HookVerdict '"allow"' | '"modify"' | '"cancel"' | '"pass_through"' | '"handled"' | '"rewrite"' | '"drop"'
+
 --- Canonical wearable slot name accepted by `host.set_wearable`.
 ---@alias WearableName '"hat"' | '"glasses"' | '"mask"' | '"jacket"' | '"gloves"' | '"bag"' | '"exposed_torso"' | '"exposed_lower"' | '"uniform"'
 
@@ -39,8 +42,26 @@
 ---@field scene_handle SceneHandle Active scene handle (`0` if not scene-scoped).
 ---@field actor_handle EntityHandle Relevant actor handle (`0` if global/world-scoped).
 ---@field param_hash InternedHash Context-specific 64-bit hash (e.g., input action, prompt/radial/menu/hotkey ID, topic, timer key; microsecond delta for `on_tick_sim`/`on_frame`).
+---@field payload_hash InternedHash Optional 64-bit payload hash (`0` if unset; forwarded on `on_custom_event` and bridge events).
 ---@field delta_sec number Elapsed seconds for this tick (`0.05` nominal on 20 Hz `on_tick_sim`, frame delta on `on_frame`).
 ---@field delta_ms number Elapsed milliseconds for this tick (`delta_sec * 1000.0`).
+
+--- Mutable epoch-enforced event view passed to pre-resolution event interception hooks (`v0.9+`).
+---@class MutableHookEventView
+---@field tick integer Current simulation tick ID (read-only).
+---@field kind integer Raw `HookKind` discriminant (read-only).
+---@field event_type_hash integer Mutable 32-bit native event/damage/weapon hash.
+---@field flags integer Mutable event flags bitmask.
+---@field source_actor EntityHandle Mutable source/instigator actor handle (`0` if none).
+---@field target_actor EntityHandle Mutable target/victim actor handle (`0` if none).
+---@field actor_handle EntityHandle Read-only convenience alias for `target_actor` (or `source_actor`).
+---@field scene_handle SceneHandle Always `0` for non-scene events.
+---@field param_hash InternedHash Read-only alias for `event_type_hash`.
+---@field payload_hash integer Alias for `payload_u64`.
+---@field payload_u64 integer Mutable 64-bit event payload.
+---@field radius_m number Mutable finite non-negative stimulus radius in meters.
+---@field amount number Mutable finite event magnitude (e.g., damage amount).
+---@field pos Vec3Table Mutable world coordinates `{ x, y, z }`.
 
 ---@class Vec3Table
 ---@field x number
@@ -170,11 +191,31 @@ function host.get_save_data(key) end
 function host.set_save_data(key, value) end
 
 --- Publishes an asynchronous inter-plugin event dispatched to all plugins implementing `on_custom_event(ev)`.
----@param topic_str string Non-empty topic name (hashed into `ev.param_hash` or routed by topic).
+---@param topic_str string Non-empty topic name (hashed into `ev.param_hash`).
 ---@param actor_opt? EntityHandle Optional actor handle (`0` if omitted).
----@param payload_opt? string | integer Optional payload string (interned) or 64-bit integer.
+---@param payload_opt? string | integer Optional payload string (interned into `ev.payload_hash`) or 64-bit integer.
 ---@return boolean
 function host.emit_event(topic_str, actor_opt, payload_opt) end
+
+--- Exports a synchronous host-mediated RPC handler callable by other plugins via `host.call_export`.
+---@param fn_name string Canonical function name (`<= 1024` bytes).
+---@param callback fun(payload: string): string | number | boolean | nil
+---@return boolean
+function host.export(fn_name, callback) end
+
+--- Synchronously calls a host-mediated RPC handler exported by another plugin (no raw DLL pointers shared).
+--- Returns `(ok, result_or_nil, status_str)` (`status_str`: `"ok"`, `"busy"`, `"not_found"`, `"invalid_handle"`, `"buffer_too_small"`, `"budget_exceeded"`, `"internal_error"`).
+---@param plugin_id_or_hash string | integer Target plugin ID string or 64-bit `plugin_id_hash`.
+---@param fn_name_or_hash string | integer Exported function name or 64-bit hash.
+---@param payload_opt? string Optional UTF-8 payload (`<= 64 KiB`).
+---@return boolean, string | nil, string
+function host.call_export(plugin_id_or_hash, fn_name_or_hash, payload_opt) end
+
+--- Returns `true` if `plugin_id_or_hash` currently has an active RPC export named `fn_name_or_hash`.
+---@param plugin_id_or_hash string | integer
+---@param fn_name_or_hash string | integer
+---@return boolean
+function host.has_export(plugin_id_or_hash, fn_name_or_hash) end
 
 -- ============================================================================
 -- UI, Pause Menu & Hotkeys (Staged per chunk/hook; rolled back on error)
@@ -364,6 +405,25 @@ function host.set_garment_state(actor_handle, slot, state) end
 ---@return '"worn"' | '"open"' | '"displaced"' | '"removed"' | nil
 function host.get_garment_state(actor_handle, slot) end
 
+--- Plays a standalone `.bclip` or native `dict:clip` directly on `actor_handle` with zero `manifest.toml` scene boilerplate.
+---@param actor_handle EntityHandle
+---@param clip_ref string Clip key/stem (e.g., `"floss"`) or native `"dict:clip"` / `"dict|clip"`.
+---@param opts_opt? { looping?: boolean, rate?: number, blend_in_sec?: number, blend_out_sec?: number, bone_mask?: string | integer, additive?: boolean, duration_sec?: number }
+---@return boolean
+function host.play_clip(actor_handle, clip_ref, opts_opt) end
+
+--- Stops a direct clip currently playing on `actor_handle`.
+---@param actor_handle EntityHandle
+---@param blend_out_sec_opt? number Optional override fade-out duration in seconds (`0` = immediate).
+---@return boolean
+function host.stop_clip(actor_handle, blend_out_sec_opt) end
+
+--- Returns `true` if a direct clip (optionally matching `clip_filter_opt`) is currently playing on `actor_handle`.
+---@param actor_handle EntityHandle
+---@param clip_filter_opt? string Optional clip key/stem/dict:clip filter.
+---@return boolean
+function host.is_playing_clip(actor_handle, clip_filter_opt) end
+
 -- ============================================================================
 -- World, Actors, Vehicles & Meters
 -- ============================================================================
@@ -378,6 +438,16 @@ function host.query_actor(actor_handle) end
 ---@param key_str string Canonical meter key (e.g., `"needs:composure"`).
 ---@return number | nil
 function host.get_custom_meter(actor_handle, key_str) end
+
+--- Reads a normalized core meter (`"health"`, `"stamina"`, `"comfort"`, `"stress"`, `"engagement"`, or `0..=4`) for `actor_handle`, or `nil` if absent.
+---@param actor_handle EntityHandle
+---@param meter_id_or_name '"health"' | '"stamina"' | '"comfort"' | '"stress"' | '"engagement"' | 0 | 1 | 2 | 3 | 4
+---@return number | nil
+function host.get_core_meter(actor_handle, meter_id_or_name) end
+
+--- Returns the current simulation world tick (`u64` bitcast to `i64`).
+---@return integer
+function host.get_world_tick() end
 
 --- Stages creating or updating a custom `backlot-cast` meter on `actor_handle`.
 ---@param actor_handle EntityHandle
@@ -609,3 +679,27 @@ on_garment_state_changed = nil
 --- Called when a far-actor approach/rendezvous fails or times out (`ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` = reason hash).
 ---@type fun(ev: HookEventView): HookResult?
 on_approach_failed = nil
+
+--- Called before an actor damage event is applied (`v0.9+`). Mutate `ev.amount` / fields and return `"allow"`, `"modify"`, or `"cancel"`.
+---@type fun(ev: MutableHookEventView): HookVerdict?
+on_actor_damaged = nil
+
+--- Called when melee impact occurs (`v0.9+`). Return `"allow"`, `"modify"`, or `"cancel"`.
+---@type fun(ev: MutableHookEventView): HookVerdict?
+on_melee_impact = nil
+
+--- Called when a weapon is fired (`v0.9+`). Return `"allow"`, `"modify"`, or `"cancel"`.
+---@type fun(ev: MutableHookEventView): HookVerdict?
+on_weapon_fired = nil
+
+--- Called when a new tracked entity enters `WorldSnapshot` (`ev.actor_handle`, `ev.param_hash` = model archetype hash, `v0.9+`).
+---@type fun(ev: HookEventView): HookResult?
+on_entity_created = nil
+
+--- Called when a tracked entity leaves `WorldSnapshot` (`ev.actor_handle`, `v0.9+`).
+---@type fun(ev: HookEventView): HookResult?
+on_entity_removed = nil
+
+--- Called when an AI/shocking/injected game event enters `EventInterceptionPipeline` (`v0.9+`). Mutate `ev` or return `"allow"`, `"modify"`, or `"cancel"`.
+---@type fun(ev: MutableHookEventView): HookVerdict?
+on_shocking_event = nil

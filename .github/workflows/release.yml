@@ -30,7 +30,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
-        run: cargo build --release -p backlot-cli -p backlot-asi -p backlot-menu-asi -p backlot-loader
+        run: |
+          cargo build --release -p backlot-asi -p backlot-menu-asi -p backlot-loader
+          cargo build --release -p backlot-cli
 
       - name: Package Windows artifacts
         shell: pwsh

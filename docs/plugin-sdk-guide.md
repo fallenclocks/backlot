@@ -6,12 +6,12 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 ## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
 
-The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.8** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 8`; `ABI_MAJOR = 0`, `ABI_MINOR = 8`), maintaining full backward compatibility with compiled `v0.1`–`v0.7` native plugins.
+The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.9** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 9`; `ABI_MAJOR = 0`, `ABI_MINOR = 9`), maintaining full backward compatibility with compiled `v0.1`–`v0.8` native plugins.
 
-Ergonomic language wrappers are provided out of the box (C# / .NET bindings are deferred until the live Windows runtime is verified in Phase 1; see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)):
+Ergonomic language wrappers are provided out of the box (C# / .NET bindings are deferred until post-Phase 2; see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)):
 - **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
 - **Rust (`cdylib`):** `templates/sample-plugin-rust/src/backlot_wrapper.rs` (depends only on zero-dep `backlot-plugin-abi`)
-- **Standalone Menu C-ABI (`BacklotMenu.asi`):** `include/backlot_menu.h` (`v0.1`)
+- **Standalone Menu C-ABI (`BacklotMenu.asi`):** `include/backlot_menu.h` (`v0.2`)
 
 ### Required & Optional Plugin Exports
 
@@ -38,7 +38,7 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
-### Host API Functions (`GtaHostApiVTable` v0.8 — 22 Functions)
+### Host API Functions (`GtaHostApiVTable` v0.9 — 30 Functions)
 
 | Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
@@ -65,6 +65,14 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `set_spring_bone_scale` | `int32_t (*)(void* ctx, uint64_t scene_handle, float scale)` | Scales spring-bone secondary motion amplitude (`>= 0.0`) for an active scene (v0.8+). |
 | `set_garment_state` | `int32_t (*)(void* ctx, uint64_t actor_handle, uint8_t slot, uint8_t state)` | Stages a semantic garment transition (`slot 0..=10`, `state 0..=3`) (v0.8+). |
 | `get_contact_telemetry` | `int32_t (*)(void* ctx, uint64_t scene_handle, uint64_t corridor_hash, float* out_6_floats)` | Writes 6 floats (`depth_m`, `normalized_depth`, `radial_x`, `radial_z`, `radial_strain`, `axial_velocity_mps`) for an active corridor socket (v0.8+). |
+| `register_mutable_hook` | `uint32_t (*)(void* ctx, uint32_t kind, int32_t priority, GtaNativeMutableHookFn callback, void* user_ctx)` | Registers a priority-ordered pre-resolution mutable hook callback receiving `GtaMutableHookEvent*` (v0.9+). |
+| `export_rpc` | `uint32_t (*)(void* ctx, uint64_t fn_hash, GtaNativeRpcFn callback, void* user_ctx)` | Exports a host-mediated synchronous RPC endpoint keyed by `(plugin_id_hash, fn_hash)` (v0.9+). |
+| `call_export` | `uint32_t (*)(void* ctx, uint64_t plugin_hash, uint64_t fn_hash, const uint8_t* req_utf8, size_t req_len, uint8_t* out_buf, size_t out_cap, size_t* out_written)` | Synchronously invokes another plugin's RPC export without passing raw foreign DLL pointers; returns `GTA_SDK_BUSY` on cycles (v0.9+). |
+| `has_export` | `uint32_t (*)(void* ctx, uint64_t plugin_hash, uint64_t fn_hash)` | Returns `GTA_SDK_OK` if the target RPC export is registered, else `GTA_SDK_NOT_FOUND` (v0.9+). |
+| `play_clip` | `uint32_t (*)(void* ctx, const GtaPlayClipDesc* desc)` | Stages a 1-line direct `.bclip` or `dict:clip` playback request with optional mask, rate, looping, and fade settings (v0.9+). |
+| `stop_clip` | `uint32_t (*)(void* ctx, uint64_t actor_handle, float blend_out_sec)` | Stops the active direct clip on `actor_handle` (`< 0.0` uses default fade-out, `0.0` = immediate) (v0.9+). |
+| `is_playing_clip` | `uint32_t (*)(void* ctx, uint64_t actor_handle, const uint8_t* clip_filter_utf8, size_t clip_filter_len)` | Returns `GTA_SDK_OK` if `actor_handle` is playing a direct clip (matching `clip_filter_utf8` if non-empty), else `GTA_SDK_NOT_FOUND` (v0.9+). |
+| `get_event_payload_hash` | `uint64_t (*)(void* ctx)` | Returns the 64-bit `payload_hash` associated with the currently dispatching `OnCustomEvent` or intercepted game event (v0.9+). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -80,6 +88,15 @@ All FFI calls return `uint32_t` (`#[repr(u32)]`) rather than bare C enums:
 | `GTA_SDK_BUDGET_EXCEEDED` | `SdkStatus::BudgetExceeded` | `5` |
 | `GTA_SDK_INTERNAL_ERROR` | `SdkStatus::InternalError` | `6` |
 | `GTA_SDK_NOT_FOUND` | `SdkStatus::NotFound` | `7` |
+| `GTA_SDK_BUSY` | `SdkStatus::Busy` | `8` |
+
+### Mutable Hook Verdicts (`GtaHookVerdict` / `HookVerdict`, v0.9+)
+
+| Constant (C) | Variant (Rust) | Value | Effect |
+| :--- | :--- | :--- | :--- |
+| `GTA_VERDICT_ALLOW` | `HookVerdict::Allow` | `0` | Continue propagation unmodified. |
+| `GTA_VERDICT_MODIFY` | `HookVerdict::Modify` | `1` | Commit mutated fields on `GtaMutableHookEvent` and continue lower-priority hooks. |
+| `GTA_VERDICT_CANCEL` | `HookVerdict::Cancel` | `2` | Abort propagation immediately and drop/veto the underlying event. |
 
 ### Opaque Generational Handles
 
@@ -89,7 +106,7 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 ## 2. Priority Hook Chains, Tiered Tick Rates, Panic Isolation & Deferred Actions
 
-`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` payloads across **19 hook kinds** (`GtaHookKind` / `HookKind`, `0..=18`) and collects both per-plugin aggregate latency (`PluginProfileStats`) and per-hook-tier latency (`HookProfileStats`, surfaced in `backlot-cli profile` as `<plugin>::on_tick_sim` and `<plugin>::on_frame`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
+`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` and `GtaMutableHookEvent` / `MutableHookEvent` payloads across **25 hook kinds** (`GtaHookKind` / `HookKind`, `0..=24`) and collects both per-plugin aggregate latency (`PluginProfileStats`) and per-hook-tier latency (`HookProfileStats`, surfaced in `backlot-cli profile` as `<plugin>::on_tick_sim` and `<plugin>::on_frame`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
 
 | Enum Value | C Constant | Rust Variant | Lua Callback |
 | :--- | :--- | :--- | :--- |
@@ -112,6 +129,12 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 | `16` | `GTA_HOOK_ON_FRAME` | `HookKind::OnFrame` | `on_frame(ev)` *(opt-in via `capabilities = ["on_frame"]`, `3,000` Lua instr cap; native always allowed)* |
 | `17` | `GTA_HOOK_ON_GARMENT_STATE_CHANGED` | `HookKind::OnGarmentStateChanged` | `on_garment_state_changed(ev)` |
 | `18` | `GTA_HOOK_ON_APPROACH_FAILED` | `HookKind::OnApproachFailed` | `on_approach_failed(ev)` |
+| `19` | `GTA_HOOK_ON_ACTOR_DAMAGED` | `HookKind::OnActorDamaged` | `on_actor_damaged(ev)` *(mutable pre-damage interception)* |
+| `20` | `GTA_HOOK_ON_MELEE_IMPACT` | `HookKind::OnMeleeImpact` | `on_melee_impact(ev)` *(mutable melee contact interception)* |
+| `21` | `GTA_HOOK_ON_WEAPON_FIRED` | `HookKind::OnWeaponFired` | `on_weapon_fired(ev)` *(mutable weapon fire interception)* |
+| `22` | `GTA_HOOK_ON_ENTITY_CREATED` | `HookKind::OnEntityCreated` | `on_entity_created(ev)` |
+| `23` | `GTA_HOOK_ON_ENTITY_REMOVED` | `HookKind::OnEntityRemoved` | `on_entity_removed(ev)` |
+| `24` | `GTA_HOOK_ON_SHOCKING_EVENT` | `HookKind::OnShockingEvent` | `on_shocking_event(ev)` *(mutable AI/shocking event interception)* |
 
 ### 3-Tier Periodic Tick Model & Performance Guardrails
 
@@ -163,14 +186,15 @@ Native plugins invoke these functions during `plugin_init` or inside hook callba
 
 Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a Pause Menu tab, items (`toggle`, `slider`, `choice`, `action`, `read_only`), and `[[hotkeys]]` with zero code. `HotkeyRegistry` arbitrates collisions deterministically, and user changes persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
 
-### Lua 5.4 Host API Reference (58 `host.*` Functions)
+### Lua 5.4 Host API Reference (66 `host.*` Functions)
 
 > **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See [`docs/lua-api-reference.md`](lua-api-reference.md) for exact parameter types, return table schemas, and 11 genre recipes, and drop [`types/backlot.lua`](../types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
 
-- **Core / Config / Events / Cosave:**
+- **Core / Config / Events / RPC / Cosave:**
   - `host.intern(s)`, `host.get_config(key)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB)*
   - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*
-  - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus)*
+  - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus forwarding `payload_hash`)*
+  - `host.export(fn_name, callback)`, `host.call_export(plugin_id, fn_name, payload?)`, `host.has_export(plugin_id, fn_name)` *(synchronous host-mediated RPC with `Busy` cycle protection)*
   - `host.inject_game_event(event_hash, opts?)` *(native/custom RAGE shocking or AI event injection via `Rage9Bridge`)*
 - **UI, Menu & Hotkeys:**
   - `host.register_prompt(id_str, scene_id_str, label, input_hint?, priority)`
@@ -189,10 +213,11 @@ Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a P
   - `host.query_scenes(filter?)`, `host.set_scene_intensity(scene_handle, intensity)`, `host.submit_scene_input(scene_handle, role, action)`
   - `host.jump_to_node(scene_handle, node_id, opts?)`, `host.set_scene_phase_warp(scene_handle, profile)`, `host.get_contact_telemetry(scene_handle, socket_id)`, `host.set_spring_bone_scale(scene_handle, scale)`
   - `host.set_garment_state(actor, slot, state)`, `host.get_garment_state(actor, slot)`
+  - `host.play_clip(actor, clip_ref, opts?)`, `host.stop_clip(actor, blend_out_sec?)`, `host.is_playing_clip(actor, clip_filter?)`
 - **World, Actors, Vehicles & Meters:**
-  - `host.query_actor(actor_handle)`, `host.get_custom_meter(actor_handle, key_str)`, `host.set_custom_meter(actor_handle, key, value, decay_opt?, min_opt?, max_opt?)`
+  - `host.query_actor(actor_handle)`, `host.get_core_meter(actor_handle, meter)`, `host.get_custom_meter(actor_handle, key_str)`, `host.set_custom_meter(actor_handle, key, value, decay_opt?, min_opt?, max_opt?)`
   - `host.get_player()`, `host.get_lock_on_target()`, `host.get_wanted_level()`, `host.find_nearby_actors(x, y, z, radius_m)`
-  - `host.get_vehicles()`, `host.get_game_clock()`, `host.get_delta_sec()`
+  - `host.get_vehicles()`, `host.get_game_clock()`, `host.get_delta_sec()`, `host.get_world_tick()`
 - **Tags, Wearables, Police BOLO & Layer Traces:**
   - `host.add_status_tag(actor_handle, tag, duration_opt?)`, `host.remove_status_tag(actor_handle, tag)`
   - `host.get_entity_tags(actor_handle)`, `host.has_entity_tag(actor_handle, tag_str)`
@@ -303,3 +328,4 @@ cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-lua/pl
 - `I0610`–`I0614` / `E0610`–`E0614`: Conformance checks for ABI mismatch rejection (`0610`), priority hook chain + stale handle + circuit breaker (`0611`), Lua sandbox hardening (`coroutine` stripped, `__gc` rejected) + instruction budget trap (`0612`), user Lua callbacks (`0613`), and user native C-ABI handshake/init (`0614`).
 - `I0615` / `E0615`: Tiered periodic ticks (`OnTickSim` 10k Lua instruction cap, `OnFrame` 3k Lua instruction cap), circuit breaker isolation, and zero-cost idle-listener tracking.
 - `I0616` / `E0616`: Phase 4–5 Lua `host.*` APIs (corridor telemetry, phase warp, spring bone scale, garment state, appearance lease) and transactional rollback on instruction-budget exhaustion.
+- `I0617` / `E0617`: SDK v0.9 synchronous inter-mod RPC (`Busy` re-entrancy cycle guard), mutable pre-resolution event hooks, direct `play_clip` APIs, and transactional rollback.

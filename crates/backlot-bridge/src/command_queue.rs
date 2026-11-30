@@ -10,6 +10,10 @@ use ringbuf::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::commands::{
+    AnimCommand, CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand, EventsCommand,
+    MenuUiCommand, NativeCommand, PedCommand, VehicleCommand, WorldFxCommand,
+};
 use crate::types::{
     AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
     SceneInstanceId, TickId, WearableFlags,
@@ -274,11 +278,85 @@ pub enum SceneCommand {
     RemoveNativePrompt {
         prompt_id: u64,
     },
+
+    // --- Typed Domain Streams ---
+    Native(NativeCommand),
+    Entity(EntityCommand),
+    Ped(PedCommand),
+    Vehicle(VehicleCommand),
+    Economy(EconomyCommand),
+    CameraInput(CameraInputCommand),
+    WorldFx(WorldFxCommand),
+    Events(EventsCommand),
+    Anim(AnimCommand),
+    MenuUi(MenuUiCommand),
 }
 
 impl SceneCommand {
+    pub const fn domain(&self) -> CommandDomain {
+        match self {
+            Self::Native(_) => CommandDomain::Native,
+            Self::AttachProp { .. }
+            | Self::DetachProp { .. }
+            | Self::SetActorRootTransform { .. }
+            | Self::Entity(_) => CommandDomain::Entity,
+            Self::SnapshotActorAppearance { .. }
+            | Self::RestoreActorAppearance { .. }
+            | Self::SetPairwiseNoCollision { .. }
+            | Self::SetAmbientAiLock { .. }
+            | Self::ReserveAnchor { .. }
+            | Self::NavigateToAnchor { .. }
+            | Self::CancelNavigation { .. }
+            | Self::SwapVariation { .. }
+            | Self::SetGarmentState { .. }
+            | Self::InjectClothColliders { .. }
+            | Self::SetWearableProp { .. }
+            | Self::SetLethalInterception { .. }
+            | Self::SetBidirectionalPacify { .. }
+            | Self::Ped(_) => CommandDomain::Ped,
+            Self::Vehicle(_) => CommandDomain::Vehicle,
+            Self::Economy(_) => CommandDomain::Economy,
+            Self::SetCinematicCamera { .. }
+            | Self::ClearCinematicCamera { .. }
+            | Self::SetFirstPersonHeadVisibility { .. }
+            | Self::SuppressGameControls { .. }
+            | Self::CameraInput(_) => CommandDomain::CameraInput,
+            Self::TriggerAudioCue { .. } | Self::WorldFx(_) => CommandDomain::WorldFx,
+            Self::TriggerNativeWitnessAlert { .. }
+            | Self::InjectGameEvent { .. }
+            | Self::Events(_) => CommandDomain::Events,
+            Self::RequestAnimDict { .. }
+            | Self::ReleaseAnimDict { .. }
+            | Self::PlayLayeredClip { .. }
+            | Self::StopLayeredClip { .. }
+            | Self::SetTwoBoneIkPin { .. }
+            | Self::SetSixDofEffector { .. }
+            | Self::SetPelvisOffset { .. }
+            | Self::SetEuphoriaStiffness { .. }
+            | Self::SetGazeTarget { .. }
+            | Self::SetFacialExpression { .. }
+            | Self::SetPlaybackRate { .. }
+            | Self::ApplyBonePoseOverrides { .. }
+            | Self::SetEuphoriaVelocityHandoff { .. }
+            | Self::Anim(_) => CommandDomain::Anim,
+            Self::SyncNativePrompt { .. } | Self::RemoveNativePrompt { .. } | Self::MenuUi(_) => {
+                CommandDomain::MenuUi
+            }
+        }
+    }
+
     pub const fn channel(&self) -> CommandChannel {
         match self {
+            Self::Native(cmd) => cmd.channel(),
+            Self::Entity(cmd) => cmd.channel(),
+            Self::Ped(cmd) => cmd.channel(),
+            Self::Vehicle(cmd) => cmd.channel(),
+            Self::Economy(cmd) => cmd.channel(),
+            Self::CameraInput(cmd) => cmd.channel(),
+            Self::WorldFx(cmd) => cmd.channel(),
+            Self::Events(cmd) => cmd.channel(),
+            Self::Anim(cmd) => cmd.channel(),
+            Self::MenuUi(cmd) => cmd.channel(),
             Self::SetTwoBoneIkPin { .. }
             | Self::SetSixDofEffector { .. }
             | Self::SetPelvisOffset { .. }

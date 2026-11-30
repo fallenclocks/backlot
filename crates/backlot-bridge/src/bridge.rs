@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     command_queue::StampedCommand,
+    intercept::InterceptedGameEvent,
+    streaming::{StreamResourceKind, StreamResourceStatus},
     types::{AnimDictHash, EntityHandle, SpatialClearance, SurfaceHit, TickId, WorldSnapshot},
 };
 
@@ -36,6 +38,24 @@ pub trait GameBridge: Send + 'static {
 
     /// Query streaming readiness for a requested animation dictionary.
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
+
+    /// Query streaming readiness for any tracked resource kind (`Model`, `AnimDict`, `PtfxAsset`).
+    fn stream_resource_status(&self, kind: StreamResourceKind, hash: u64) -> StreamResourceStatus {
+        match kind {
+            StreamResourceKind::AnimDict => self.anim_dict_status(hash),
+            StreamResourceKind::Model | StreamResourceKind::PtfxAsset => AnimDictStatus::Unloaded,
+        }
+    }
+
+    /// Drain intercepted inbound game events collected on the previous simulation tick.
+    fn drain_inbound_events(&mut self) -> Vec<InterceptedGameEvent> {
+        Vec::new()
+    }
+
+    /// Drain IDs of registered native RAGE prompts completed by the player on this tick.
+    fn drain_completed_prompts(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
 
     /// Synchronous ground/surface raycast for anchor resolution (main tick only).
     fn raycast_surface(

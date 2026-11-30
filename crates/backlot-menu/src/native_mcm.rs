@@ -14,6 +14,12 @@ pub enum DatabindingOp {
     ClearList {
         list_path: String,
     },
+    InsertTabRow {
+        list_path: String,
+        tab_id_hash: u64,
+        title: String,
+        container_name: String,
+    },
     InsertToggleRow {
         list_path: String,
         item_id_hash: u64,
@@ -154,7 +160,7 @@ impl NativeDatabindingMenuBackend {
         });
         let tabs_list = format!("{}.tabs", self.root_path);
         self.pending_ops.push(DatabindingOp::ClearList {
-            list_path: tabs_list,
+            list_path: tabs_list.clone(),
         });
 
         for tab in &snapshot.tabs {
@@ -162,7 +168,13 @@ impl NativeDatabindingMenuBackend {
             let tab_list = format!("{}.{}.items", self.root_path, tab_name);
             self.pending_ops.push(DatabindingOp::EnsureContainer {
                 parent_path: self.root_path.clone(),
-                name: tab_name,
+                name: tab_name.clone(),
+            });
+            self.pending_ops.push(DatabindingOp::InsertTabRow {
+                list_path: tabs_list.clone(),
+                tab_id_hash: tab.id_hash,
+                title: tab.title.clone(),
+                container_name: tab_name,
             });
             self.pending_ops.push(DatabindingOp::ClearList {
                 list_path: tab_list.clone(),
@@ -244,7 +256,7 @@ impl MenuFrontendBackend for NativeDatabindingMenuBackend {
                     && a.tab_id_hash == b.tab_id_hash
                     && a.label == b.label
                     && a.priority == b.priority
-                    && std::mem::discriminant(&a.value) == std::mem::discriminant(&b.value)
+                    && same_item_structure(&a.value, &b.value)
             });
 
         if !same_structure {
@@ -255,6 +267,7 @@ impl MenuFrontendBackend for NativeDatabindingMenuBackend {
 
         let prev_by_id: BTreeMap<u64, &MenuValue> =
             prev.items.iter().map(|i| (i.id_hash, &i.value)).collect();
+        let mut diff_ops = Vec::new();
         for item in &snapshot.items {
             let Some(old_val) = prev_by_id.get(&item.id_hash) else {
                 continue;
@@ -264,32 +277,25 @@ impl MenuFrontendBackend for NativeDatabindingMenuBackend {
             }
             match (&old_val, &item.value) {
                 (MenuValue::Toggle(_), MenuValue::Toggle(v)) => {
-                    self.pending_ops.push(DatabindingOp::WriteBool {
+                    diff_ops.push(DatabindingOp::WriteBool {
                         item_id_hash: item.id_hash,
                         value: *v,
                     });
                 }
                 (MenuValue::Slider { .. }, MenuValue::Slider { value, .. }) => {
-                    self.pending_ops.push(DatabindingOp::WriteFloat {
+                    diff_ops.push(DatabindingOp::WriteFloat {
                         item_id_hash: item.id_hash,
                         value: *value,
                     });
                 }
-                (MenuValue::Choice { .. }, MenuValue::Choice { selected, options }) => {
-                    if prev.items.iter().any(|p| {
-                        p.id_hash == item.id_hash
-                            && matches!(&p.value, MenuValue::Choice { options: po, .. } if po != options)
-                    }) {
-                        self.emit_full_rebuild(snapshot);
-                        break;
-                    }
-                    self.pending_ops.push(DatabindingOp::WriteInt {
+                (MenuValue::Choice { .. }, MenuValue::Choice { selected, .. }) => {
+                    diff_ops.push(DatabindingOp::WriteInt {
                         item_id_hash: item.id_hash,
                         value: *selected as i32,
                     });
                 }
                 (MenuValue::ReadOnly(_), MenuValue::ReadOnly(text)) => {
-                    self.pending_ops.push(DatabindingOp::WriteString {
+                    diff_ops.push(DatabindingOp::WriteString {
                         item_id_hash: item.id_hash,
                         value: text.clone(),
                     });
@@ -297,8 +303,103 @@ impl MenuFrontendBackend for NativeDatabindingMenuBackend {
                 _ => {}
             }
         }
+        self.pending_ops.extend(diff_ops);
 
         self.last_snapshot = Some(snapshot.clone());
         Ok(())
+    }
+}
+
+fn same_item_structure(a: &MenuValue, b: &MenuValue) -> bool {
+    match (a, b) {
+        (MenuValue::Toggle(_), MenuValue::Toggle(_))
+        | (MenuValue::Action, MenuValue::Action)
+        | (MenuValue::ReadOnly(_), MenuValue::ReadOnly(_)) => true,
+        (
+            MenuValue::Slider {
+                min: a_min,
+                max: a_max,
+                step: a_step,
+                ..
+            },
+            MenuValue::Slider {
+                min: b_min,
+                max: b_max,
+                step: b_step,
+                ..
+            },
+        ) => a_min == b_min && a_max == b_max && a_step == b_step,
+        (MenuValue::Choice { options: a_opts, .. }, MenuValue::Choice { options: b_opts, .. }) => {
+            a_opts == b_opts
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MenuItem, MenuTab};
+
+    #[test]
+    fn rebuild_inserts_tab_rows_and_detects_slider_or_choice_structural_changes() {
+        let mut backend = NativeDatabindingMenuBackend::default();
+        let snap1 = MenuRenderSnapshot {
+            is_open: true,
+            tabs: vec![MenuTab {
+                id_hash: 10,
+                owner_id: 1,
+                title: "Tab One".into(),
+                priority: 1,
+            }],
+            items: vec![
+                MenuItem {
+                    id_hash: 100,
+                    tab_id_hash: 10,
+                    owner_id: 1,
+                    label: "Toggle".into(),
+                    value: MenuValue::Toggle(false),
+                    priority: 1,
+                },
+                MenuItem {
+                    id_hash: 101,
+                    tab_id_hash: 10,
+                    owner_id: 1,
+                    label: "Slider".into(),
+                    value: MenuValue::Slider {
+                        value: 0.5,
+                        min: 0.0,
+                        max: 1.0,
+                        step: 0.1,
+                    },
+                    priority: 2,
+                },
+            ],
+            welcome_guide: Default::default(),
+        };
+        backend.render(&snap1).unwrap();
+        let ops1 = backend.drain_ops();
+        assert!(ops1.iter().any(|op| matches!(
+            op,
+            DatabindingOp::InsertTabRow { list_path, tab_id_hash: 10, .. } if list_path == "backlot_mcm.tabs"
+        )));
+
+        // Change BOTH toggle value AND slider max -> must trigger clean full rebuild with NO leaked WriteBool!
+        let mut snap2 = snap1.clone();
+        snap2.items[0].value = MenuValue::Toggle(true);
+        snap2.items[1].value = MenuValue::Slider {
+            value: 1.5,
+            min: 0.0,
+            max: 2.0,
+            step: 0.1,
+        };
+        backend.render(&snap2).unwrap();
+        let ops2 = backend.drain_ops();
+        assert!(!ops2
+            .iter()
+            .any(|op| matches!(op, DatabindingOp::WriteBool { .. })));
+        assert!(ops2
+            .iter()
+            .any(|op| matches!(op, DatabindingOp::InsertSliderRow { max, .. } if (*max - 2.0).abs() < 1e-6)));
     }
 }

@@ -295,8 +295,8 @@ pub struct ActiveScene {
     pub active_pelvis_offsets: BTreeSet<EntityHandle>,
     /// Attached props `(actor, prop_model_hash)` tracked for guaranteed teardown.
     pub attached_props: Vec<(EntityHandle, InternedId)>,
-    /// Active `.bclip` pose override streams `(actor, clip_hash)` tracked for teardown zeroing.
-    pub active_bclips: Vec<(EntityHandle, InternedId)>,
+    /// Active `.bclip` pose override streams `(actor, clip_hash, bone_mask)` tracked for teardown zeroing.
+    pub active_bclips: Vec<(EntityHandle, InternedId, InternedId)>,
     pub camera_active: bool,
     pub pending_inputs: Vec<(String, String)>,
     pub active_windows: Vec<ActiveWindow>,
@@ -807,11 +807,11 @@ impl SceneRunner {
         Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
         Self::zero_effectors(&mut scene.active_effectors, out_cmds);
 
-        for (actor, clip_hash) in scene.active_bclips.drain(..) {
+        for (actor, clip_hash, bone_mask) in scene.active_bclips.drain(..) {
             out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                 actor,
                 clip_hash,
-                bone_mask: 0,
+                bone_mask,
                 additive: false,
                 weight: 0.0,
                 overrides: Vec::new(),
@@ -1775,11 +1775,11 @@ impl SceneRunner {
                 prop_model_hash,
             });
         }
-        for (actor, clip_hash) in scene.active_bclips {
+        for (actor, clip_hash, bone_mask) in scene.active_bclips {
             out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                 actor,
                 clip_hash,
-                bone_mask: 0,
+                bone_mask,
                 additive: false,
                 weight: 0.0,
                 overrides: Vec::new(),
@@ -2361,7 +2361,7 @@ impl SceneRunner {
         delta_sec: f32,
         roles: &BTreeMap<String, EntityHandle>,
         clips: &BclipLibrary,
-        active_bclips: &mut Vec<(EntityHandle, InternedId)>,
+        active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         inertializers: &mut BTreeMap<EntityHandle, ActorInertializer>,
         prev_bclip_poses: &mut BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
         phase_warp_profile: PhaseWarpProfile,
@@ -2412,8 +2412,8 @@ impl SceneRunner {
             let bone_mask = hash_canonical_str(&clip.bone_mask);
             let additive = bclip.header.flags.contains(BclipFlags::ADDITIVE)
                 || mask_spec.is_some_and(|m| m.mode == BoneMaskMode::Additive);
-            if !active_bclips.contains(&(actor, clip_hash)) {
-                active_bclips.push((actor, clip_hash));
+            if !active_bclips.contains(&(actor, clip_hash, bone_mask)) {
+                active_bclips.push((actor, clip_hash, bone_mask));
             }
             out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                 actor,
@@ -2442,7 +2442,7 @@ impl SceneRunner {
         ctx: &dyn ActorContextView,
         driver_runtime: &mut ContactDriverRuntime,
         spring_runtimes: &mut BTreeMap<EntityHandle, ActorSpringBoneRuntime>,
-        active_bclips: &mut Vec<(EntityHandle, InternedId)>,
+        active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         if !snapshot.contact_drivers.is_empty() {
@@ -2456,8 +2456,8 @@ impl SceneRunner {
             if !driver_overrides.is_empty() {
                 let mask_hash = hash_canonical_str("__backlot_reactive_drivers");
                 for &actor in roles.values() {
-                    if !active_bclips.contains(&(actor, mask_hash)) {
-                        active_bclips.push((actor, mask_hash));
+                    if !active_bclips.contains(&(actor, mask_hash, mask_hash)) {
+                        active_bclips.push((actor, mask_hash, mask_hash));
                     }
                     out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                         actor,
@@ -2492,8 +2492,8 @@ impl SceneRunner {
                 combined_overrides.extend(breathing);
 
                 if !combined_overrides.is_empty() {
-                    if !active_bclips.contains(&(actor, spring_mask_hash)) {
-                        active_bclips.push((actor, spring_mask_hash));
+                    if !active_bclips.contains(&(actor, spring_mask_hash, spring_mask_hash)) {
+                        active_bclips.push((actor, spring_mask_hash, spring_mask_hash));
                     }
                     out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                         actor,

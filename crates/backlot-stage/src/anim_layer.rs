@@ -90,6 +90,21 @@ impl ConditionalLayerRunner {
         clips: Option<&BclipLibrary>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
+        let empty = BTreeSet::new();
+        self.tick_with_exclusions(world, snapshot, ctx, runner, &empty, clips, out_cmds);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_exclusions(
+        &mut self,
+        world: &WorldSnapshot,
+        snapshot: &ManifestSnapshot,
+        ctx: &dyn ActorContextView,
+        runner: &SceneRunner,
+        excluded_actors: &BTreeSet<EntityHandle>,
+        clips: Option<&BclipLibrary>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
         let present_actors: BTreeSet<EntityHandle> =
             world.actors.iter().map(|a| a.handle).collect();
 
@@ -116,7 +131,8 @@ impl ConditionalLayerRunner {
 
         for actor in &world.actors {
             let eff_tags = evaluate_actor_distributions(snapshot, world, actor);
-            let in_scene = runner.is_actor_in_scene(actor.handle);
+            let in_scene =
+                runner.is_actor_in_scene(actor.handle) || excluded_actors.contains(&actor.handle);
             let dead = actor.flags.contains(ActorStateFlags::DEAD);
 
             if in_scene || dead {

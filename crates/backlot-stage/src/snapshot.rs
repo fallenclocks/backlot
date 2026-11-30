@@ -297,11 +297,12 @@ impl ManifestSnapshot {
 pub struct DictRefCount {
     pub manifest_refs: u32,
     pub active_scene_refs: u32,
+    pub direct_clip_refs: u32,
 }
 
 impl DictRefCount {
     pub const fn total(self) -> u32 {
-        self.manifest_refs + self.active_scene_refs
+        self.manifest_refs + self.active_scene_refs + self.direct_clip_refs
     }
 }
 
@@ -344,6 +345,33 @@ impl AnimStreamLedger {
     pub fn release_scene_dict(&mut self, dict: AnimDictHash, out_cmds: &mut Vec<SceneCommand>) {
         if let Some(entry) = self.entries.get_mut(&dict) {
             entry.active_scene_refs = entry.active_scene_refs.saturating_sub(1);
+            if entry.total() == 0 {
+                self.entries.remove(&dict);
+                out_cmds.push(SceneCommand::ReleaseAnimDict { dict });
+            }
+        }
+    }
+
+    pub fn retain_direct_clip_dict(
+        &mut self,
+        dict: AnimDictHash,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        let entry = self.entries.entry(dict).or_default();
+        let was_zero = entry.total() == 0;
+        entry.direct_clip_refs += 1;
+        if was_zero {
+            out_cmds.push(SceneCommand::RequestAnimDict { dict });
+        }
+    }
+
+    pub fn release_direct_clip_dict(
+        &mut self,
+        dict: AnimDictHash,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&dict) {
+            entry.direct_clip_refs = entry.direct_clip_refs.saturating_sub(1);
             if entry.total() == 0 {
                 self.entries.remove(&dict);
                 out_cmds.push(SceneCommand::ReleaseAnimDict { dict });

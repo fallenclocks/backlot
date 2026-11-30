@@ -13,7 +13,7 @@ use crate::{
     persistence::{
         MAX_PLUGIN_COSAVE_KEYS, MAX_PLUGIN_COSAVE_PLUGINS, MAX_PLUGIN_COSAVE_VAL_BYTES,
     },
-    profile::{CustomMeterState, ProfileRegistry},
+    profile::{ActorSignature, ActorTier, CustomMeterState, ProfileRegistry},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +77,31 @@ pub struct ActorSim {
     last_game_clock_sec: Option<f64>,
     handle_to_seed: BTreeMap<EntityHandle, u64>,
     witness_cooldowns: BTreeMap<(EntityHandle, EntityHandle, InternedId), f64>,
+}
+
+fn write_plugin_data_entry(
+    plugin_data: &mut BTreeMap<String, BTreeMap<String, String>>,
+    plugin_id: &str,
+    key: &str,
+    value: String,
+) -> bool {
+    if plugin_id.is_empty()
+        || plugin_id.len() > 128
+        || key.is_empty()
+        || key.len() > 256
+        || value.len() > MAX_PLUGIN_COSAVE_VAL_BYTES
+    {
+        return false;
+    }
+    if !plugin_data.contains_key(plugin_id) && plugin_data.len() >= MAX_PLUGIN_COSAVE_PLUGINS {
+        return false;
+    }
+    let kv = plugin_data.entry(plugin_id.to_string()).or_default();
+    if !kv.contains_key(key) && kv.len() >= MAX_PLUGIN_COSAVE_KEYS {
+        return false;
+    }
+    kv.insert(key.to_string(), value);
+    true
 }
 
 impl Default for ActorSim {
@@ -165,25 +190,7 @@ impl ActorSim {
     }
 
     pub fn set_plugin_data(&mut self, plugin_id: &str, key: &str, value: String) -> bool {
-        if plugin_id.is_empty()
-            || plugin_id.len() > 128
-            || key.is_empty()
-            || key.len() > 256
-            || value.len() > MAX_PLUGIN_COSAVE_VAL_BYTES
-        {
-            return false;
-        }
-        if !self.plugin_data.contains_key(plugin_id)
-            && self.plugin_data.len() >= MAX_PLUGIN_COSAVE_PLUGINS
-        {
-            return false;
-        }
-        let kv = self.plugin_data.entry(plugin_id.to_string()).or_default();
-        if !kv.contains_key(key) && kv.len() >= MAX_PLUGIN_COSAVE_KEYS {
-            return false;
-        }
-        kv.insert(key.to_string(), value);
-        true
+        write_plugin_data_entry(&mut self.plugin_data, plugin_id, key, value)
     }
 
     pub fn get_plugin_data(&self, plugin_id: &str, key: &str) -> Option<&str> {
@@ -513,6 +520,56 @@ impl CastReadView {
 
     pub fn actor_seed_for_handle(&self, actor: EntityHandle) -> Option<u64> {
         self.handle_to_seed.get(&actor).copied()
+    }
+
+    pub fn bind_handle_seed(&mut self, actor: EntityHandle, actor_seed: u64) {
+        if actor.is_valid() {
+            self.handle_to_seed.insert(actor, actor_seed);
+        }
+    }
+
+    pub fn apply_custom_meter(
+        &mut self,
+        actor_seed: u64,
+        canonical_key: &str,
+        state: CustomMeterState,
+    ) -> InternedId {
+        let prof = self.registry.get_or_create_mut(actor_seed, self.last_tick);
+        prof.custom_meters
+            .insert(canonical_key.to_string(), sanitize_meter_state(state));
+        self.registry.register_key(canonical_key)
+    }
+
+    pub fn apply_add_status_tag(
+        &mut self,
+        actor_seed: u64,
+        canonical_tag: &str,
+        expires_at_sim_sec: Option<f64>,
+    ) -> InternedId {
+        let prof = self.registry.get_or_create_mut(actor_seed, self.last_tick);
+        prof.status_tags
+            .insert(canonical_tag.to_string(), expires_at_sim_sec);
+        self.registry.register_key(canonical_tag)
+    }
+
+    pub fn apply_remove_status_tag(&mut self, actor_seed: u64, canonical_tag: &str) -> bool {
+        self.registry
+            .get_mut(actor_seed, self.last_tick)
+            .is_some_and(|prof| prof.status_tags.remove(canonical_tag).is_some())
+    }
+
+    pub fn apply_set_plugin_data(&mut self, plugin_id: &str, key: &str, value: String) -> bool {
+        write_plugin_data_entry(&mut self.plugin_data, plugin_id, key, value)
+    }
+
+    pub fn apply_promote_actor(
+        &mut self,
+        actor_seed: u64,
+        tier: ActorTier,
+        signature: Option<ActorSignature>,
+    ) {
+        self.registry
+            .promote_actor(actor_seed, tier, signature, self.last_tick);
     }
 }
 

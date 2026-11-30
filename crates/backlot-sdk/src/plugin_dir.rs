@@ -11,7 +11,7 @@ use backlot_menu::{HotkeyConflict, HotkeyRegistry, MenuHost};
 use crate::{
     abi::{HookKind, SdkStatus},
     hooks::{AddressLookupTable, HookDispatcher},
-    loader::{load_native_plugin_with_env, LoadedNativePlugin},
+    loader::{load_native_plugin_with_env_and_rpc, LoadedNativePlugin},
     lua_sandbox::{
         LuaPluginSandbox, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
     },
@@ -19,6 +19,7 @@ use crate::{
     plugin_manifest::{
         load_plugin_manifest_bounded, sort_manifested_plugins, PluginManifest, CAPABILITY_ON_FRAME,
     },
+    rpc::RpcRegistry,
     ui::UiRegistry,
 };
 
@@ -112,6 +113,12 @@ impl LoadedPluginSet {
     pub fn drain_native_hotkeys_into(&self, target: &mut HotkeyRegistry) {
         for native in &self.native_plugins {
             native.drain_hotkeys_into(target);
+        }
+    }
+
+    pub fn drain_rpc_exports_into(&self, rpc: &RpcRegistry) {
+        for sandbox in &self.lua_sandboxes {
+            LuaPluginSandbox::bind_rpc_exports(sandbox, rpc);
         }
     }
 
@@ -234,6 +241,7 @@ fn load_lua_plugin(
     name_override: Option<String>,
     config: BTreeMap<String, String>,
     allow_on_frame: bool,
+    rpc: Arc<RpcRegistry>,
     dispatcher: &mut HookDispatcher,
     ui: &mut UiRegistry,
     menu: &mut MenuHost,
@@ -242,12 +250,13 @@ fn load_lua_plugin(
     let name = name_override.unwrap_or_else(|| lua_plugin_name(dir, path));
     let source = read_bounded_lua_script(path)?;
     let plugin_dir = path.parent().map(Path::to_path_buf);
-    let mut sandbox = LuaPluginSandbox::with_plugin_dir_and_config(
+    let mut sandbox = LuaPluginSandbox::with_plugin_dir_config_and_rpc(
         name.clone(),
         DEFAULT_LUA_MEMORY_BYTES,
         DEFAULT_LUA_INSTRUCTION_BUDGET,
         plugin_dir,
         config,
+        Arc::clone(&rpc),
     )
     .map_err(|e| e.to_string())?;
     sandbox.set_allow_on_frame(allow_on_frame);
@@ -277,24 +286,50 @@ fn load_lua_plugin(
         HookKind::OnFrame,
         HookKind::OnGarmentStateChanged,
         HookKind::OnApproachFailed,
+        HookKind::OnActorDamaged,
+        HookKind::OnMeleeImpact,
+        HookKind::OnWeaponFired,
+        HookKind::OnEntityCreated,
+        HookKind::OnEntityRemoved,
+        HookKind::OnShockingEvent,
     ]
     .into_iter()
     .filter(|&kind| sandbox.has_hook_callback(kind))
     .collect();
 
     let shared = Arc::new(Mutex::new(sandbox));
+    LuaPluginSandbox::bind_rpc_exports(&shared, &rpc);
     for kind in defined_hooks {
         let sb = Arc::clone(&shared);
-        dispatcher.register(
+        if matches!(
             kind,
-            name.clone(),
-            plugin_id_hash,
-            0,
-            Box::new(move |ev, ctx| {
-                let guard = sb.lock().map_err(|_| SdkStatus::InternalError)?;
-                guard.invoke_hook(ev, ctx)
-            }),
-        );
+            HookKind::OnActorDamaged
+                | HookKind::OnMeleeImpact
+                | HookKind::OnWeaponFired
+                | HookKind::OnShockingEvent
+        ) {
+            dispatcher.register_mutable(
+                kind,
+                name.clone(),
+                plugin_id_hash,
+                0,
+                Box::new(move |ev, ctx| {
+                    let guard = sb.lock().map_err(|_| SdkStatus::InternalError)?;
+                    guard.invoke_mutable_hook(ev, ctx)
+                }),
+            );
+        } else {
+            dispatcher.register(
+                kind,
+                name.clone(),
+                plugin_id_hash,
+                0,
+                Box::new(move |ev, ctx| {
+                    let guard = sb.lock().map_err(|_| SdkStatus::InternalError)?;
+                    guard.invoke_hook(ev, ctx)
+                }),
+            );
+        }
     }
 
     Ok((
@@ -345,6 +380,25 @@ pub fn load_plugins_from_dir_with_env(
     menu: &mut MenuHost,
     config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
     address_table: Arc<AddressLookupTable>,
+) -> std::io::Result<LoadedPluginSet> {
+    load_plugins_from_dir_with_env_and_rpc(
+        dir,
+        dispatcher,
+        menu,
+        config_overrides,
+        address_table,
+        Arc::new(RpcRegistry::new()),
+    )
+}
+
+/// Fault-isolated automatic loader for `/plugins` directories sharing `address_table` and `rpc`.
+pub fn load_plugins_from_dir_with_env_and_rpc(
+    dir: &Path,
+    dispatcher: &mut HookDispatcher,
+    menu: &mut MenuHost,
+    config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    address_table: Arc<AddressLookupTable>,
+    rpc: Arc<RpcRegistry>,
 ) -> std::io::Result<LoadedPluginSet> {
     let mut set = LoadedPluginSet::default();
     if !dir.exists() {
@@ -431,6 +485,7 @@ pub fn load_plugins_from_dir_with_env(
                     Some(manifest.id.clone()),
                     merged_config,
                     allow_on_frame,
+                    Arc::clone(&rpc),
                     dispatcher,
                     &mut set.ui,
                     menu,
@@ -474,13 +529,14 @@ pub fn load_plugins_from_dir_with_env(
             }
             PluginKind::NativeCAbi => {
                 let prev_conflicts = set.hotkeys.conflicts().len();
-                match load_native_plugin_with_env(
+                match load_native_plugin_with_env_and_rpc(
                     &entry_path,
                     &mut set.ui,
                     menu,
                     dispatcher,
                     merged_config,
                     Arc::clone(&address_table),
+                    Arc::clone(&rpc),
                 ) {
                     Ok(plugin) => {
                         let summary = plugin.summary();
@@ -541,6 +597,7 @@ pub fn load_plugins_from_dir_with_env(
                     None,
                     cfg,
                     false,
+                    Arc::clone(&rpc),
                     dispatcher,
                     &mut set.ui,
                     menu,
@@ -563,13 +620,14 @@ pub fn load_plugins_from_dir_with_env(
                     .cloned()
                     .unwrap_or_default();
                 let prev_conflicts = set.hotkeys.conflicts().len();
-                match load_native_plugin_with_env(
+                match load_native_plugin_with_env_and_rpc(
                     &path,
                     &mut set.ui,
                     menu,
                     dispatcher,
                     cfg,
                     Arc::clone(&address_table),
+                    Arc::clone(&rpc),
                 ) {
                     Ok(plugin) => {
                         let summary = plugin.summary();

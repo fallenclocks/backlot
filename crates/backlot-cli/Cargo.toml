@@ -13,5 +13,6 @@ backlot-stage = { workspace = true, features = ["mock"] }
 backlot-cast.workspace = true
 backlot-sdk.workspace = true
 backlot-scan.workspace = true
+backlot-runtime = { workspace = true, features = ["menu"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -8,11 +8,11 @@ use std::{
 use backlot_bridge::hash_canonical_str;
 use backlot_sdk::{
     ActorQuerySnapshot, ActorWearableSnapshot, DeferredPluginAction, HookDispatchContext,
-    HookEvent, HookKind, HookQueryState, LuaPluginSandbox, PoliceBoloQuery, SceneCatalogItem,
-    DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+    HookEvent, HookKind, HookQueryState, LuaPluginSandbox, MutableHookEvent, PoliceBoloQuery,
+    SceneCatalogItem, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
 };
 
-const ALL_HOOK_KINDS: [HookKind; 19] = [
+const ALL_HOOK_KINDS: [HookKind; 25] = [
     HookKind::OnSceneStart,
     HookKind::OnSceneEnd,
     HookKind::OnInputOverride,
@@ -32,6 +32,12 @@ const ALL_HOOK_KINDS: [HookKind; 19] = [
     HookKind::OnFrame,
     HookKind::OnGarmentStateChanged,
     HookKind::OnApproachFailed,
+    HookKind::OnActorDamaged,
+    HookKind::OnMeleeImpact,
+    HookKind::OnWeaponFired,
+    HookKind::OnEntityCreated,
+    HookKind::OnEntityRemoved,
+    HookKind::OnShockingEvent,
 ];
 
 fn workspace_root() -> PathBuf {
@@ -128,8 +134,8 @@ fn live_lua_host_matches_types_and_docs() {
     let root = workspace_root();
     let live_keys = live_lua_host_keys();
     assert!(
-        live_keys.len() >= 46,
-        "expected at least 46 live host.* APIs, found {}",
+        live_keys.len() >= 66,
+        "expected at least 66 live host.* APIs, found {}",
         live_keys.len()
     );
 
@@ -160,7 +166,7 @@ fn live_lua_host_matches_types_and_docs() {
         "docs/llms-full.txt drifted from live Lua sandbox host table"
     );
 
-    // 4. All 17 HookKind Lua callbacks must appear in types/backlot.lua and docs/llms-full.txt.
+    // 4. All 25 HookKind Lua callbacks must appear in types/backlot.lua and docs/llms-full.txt.
     for kind in ALL_HOOK_KINDS {
         let cb = LuaPluginSandbox::lua_callback_name(kind);
         assert!(
@@ -289,6 +295,36 @@ fn lua_cookbook_recipes_load_and_execute_cleanly() {
                     st
                 )
             });
+            if matches!(
+                kind,
+                HookKind::OnActorDamaged
+                    | HookKind::OnMeleeImpact
+                    | HookKind::OnWeaponFired
+                    | HookKind::OnShockingEvent
+            ) {
+                let mut mev = MutableHookEvent::new(
+                    kind,
+                    10,
+                    param_hash as u32,
+                    0,
+                    player_handle,
+                    npc_handle,
+                    [0.0; 3],
+                    5.0,
+                    param_hash,
+                    1.0,
+                );
+                let mut mctx =
+                    HookDispatchContext::with_shared_query_state(vec![42], Arc::clone(&query));
+                sb.invoke_mutable_hook(&mut mev, &mut mctx).unwrap_or_else(|st| {
+                    panic!(
+                        "cookbook recipe {} failed mutable hook {:?}: {:?}",
+                        idx + 1,
+                        kind,
+                        st
+                    )
+                });
+            }
         }
     }
 }

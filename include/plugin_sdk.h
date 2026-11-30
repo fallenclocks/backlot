@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 8
+#define GTA_SCENE_ABI_MINOR 9
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -26,13 +26,21 @@ enum {
     GTA_SDK_REENTRANCY_DENIED = 4,
     GTA_SDK_BUDGET_EXCEEDED = 5,
     GTA_SDK_INTERNAL_ERROR = 6,
-    GTA_SDK_NOT_FOUND = 7
+    GTA_SDK_NOT_FOUND = 7,
+    GTA_SDK_BUSY = 8
 };
 
 typedef uint32_t GtaHookResult;
 enum {
     GTA_HOOK_PASS_THROUGH = 0,
     GTA_HOOK_HANDLED = 1
+};
+
+typedef uint32_t GtaHookVerdict;
+enum {
+    GTA_VERDICT_ALLOW = 0,
+    GTA_VERDICT_MODIFY = 1,
+    GTA_VERDICT_CANCEL = 2
 };
 
 typedef uint32_t GtaHookKind;
@@ -57,7 +65,14 @@ enum {
     GTA_HOOK_ON_FRAME = 16,
     /* v0.8 garment state transition & approach failure hooks */
     GTA_HOOK_ON_GARMENT_STATE_CHANGED = 17,
-    GTA_HOOK_ON_APPROACH_FAILED = 18
+    GTA_HOOK_ON_APPROACH_FAILED = 18,
+    /* v0.9 combat, weapon, lifecycle & shocking event interception hooks */
+    GTA_HOOK_ON_ACTOR_DAMAGED = 19,
+    GTA_HOOK_ON_MELEE_IMPACT = 20,
+    GTA_HOOK_ON_WEAPON_FIRED = 21,
+    GTA_HOOK_ON_ENTITY_CREATED = 22,
+    GTA_HOOK_ON_ENTITY_REMOVED = 23,
+    GTA_HOOK_ON_SHOCKING_EVENT = 24
 };
 
 typedef struct GtaPluginInfo {
@@ -84,6 +99,52 @@ static inline float gta_hook_event_delta_sec(const GtaHookEvent* ev) {
 }
 
 typedef uint32_t (*GtaNativeHookFn)(void* user_ctx, const GtaHookEvent* event);
+
+typedef struct GtaMutableHookEvent {
+    uint32_t struct_size;
+    uint32_t kind;
+    uint64_t tick;
+    uint32_t event_type_hash;
+    uint32_t flags;
+    uint64_t source_actor;
+    uint64_t target_actor;
+    float world_pos[3];
+    float radius_m;
+    uint64_t payload_u64;
+    float amount;
+    uint32_t _pad;
+} GtaMutableHookEvent;
+
+typedef uint32_t (*GtaNativeMutableHookFn)(void* user_ctx, GtaMutableHookEvent* event);
+
+typedef uint32_t (*GtaNativeRpcFn)(
+    void* user_ctx,
+    const uint8_t* req_utf8,
+    size_t req_len,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written
+);
+
+enum {
+    GTA_PLAY_CLIP_FLAG_LOOP_SET = 1u << 0,
+    GTA_PLAY_CLIP_FLAG_LOOP_VAL = 1u << 1,
+    GTA_PLAY_CLIP_FLAG_ADDITIVE_SET = 1u << 2,
+    GTA_PLAY_CLIP_FLAG_ADDITIVE_VAL = 1u << 3
+};
+
+typedef struct GtaPlayClipDesc {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t actor_handle;
+    const uint8_t* clip_ref_utf8;
+    size_t clip_ref_len;
+    uint64_t bone_mask_hash;
+    float rate;
+    float blend_in_sec;
+    float blend_out_sec;
+    float duration_sec;
+} GtaPlayClipDesc;
 
 typedef struct GtaPromptDesc {
     uint64_t id_hash;
@@ -226,6 +287,40 @@ typedef struct GtaHostApiVTable {
         uint64_t corridor_hash,
         float* out_6_floats
     );
+    /* v0.9 additions */
+    uint32_t (*register_mutable_hook)(
+        void* ctx,
+        uint32_t kind,
+        int32_t priority,
+        GtaNativeMutableHookFn callback,
+        void* user_ctx
+    );
+    uint32_t (*export_rpc)(
+        void* ctx,
+        uint64_t fn_hash,
+        GtaNativeRpcFn callback,
+        void* user_ctx
+    );
+    uint32_t (*call_export)(
+        void* ctx,
+        uint64_t plugin_hash,
+        uint64_t fn_hash,
+        const uint8_t* req_utf8,
+        size_t req_len,
+        uint8_t* out_buf,
+        size_t out_cap,
+        size_t* out_written
+    );
+    uint32_t (*has_export)(void* ctx, uint64_t plugin_hash, uint64_t fn_hash);
+    uint32_t (*play_clip)(void* ctx, const GtaPlayClipDesc* desc);
+    uint32_t (*stop_clip)(void* ctx, uint64_t actor_handle, float blend_out_sec);
+    uint32_t (*is_playing_clip)(
+        void* ctx,
+        uint64_t actor_handle,
+        const uint8_t* clip_filter_utf8,
+        size_t clip_filter_len
+    );
+    uint64_t (*get_event_payload_hash)(void* ctx);
 } GtaHostApiVTable;
 
 /* Required plugin exports */

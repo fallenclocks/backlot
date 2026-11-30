@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define BACKLOT_MENU_ABI_MAJOR 0u
-#define BACKLOT_MENU_ABI_MINOR 1u
+#define BACKLOT_MENU_ABI_MINOR 2u
 
 /* Fixed-width status codes returned by backlot_menu_* exports. */
 #define BACKLOT_MENU_OK               0u
@@ -80,6 +80,39 @@ uint32_t backlot_menu_drain_action(
     uint64_t* out_item_hash,
     uint64_t* out_owner_id
 );
+
+/* --- Additive v0.2 Exports --- */
+uint32_t backlot_menu_register_choice(
+    uint64_t owner_id,
+    uint64_t tab_id_hash,
+    uint64_t item_id_hash,
+    const uint8_t* label_utf8,
+    size_t label_len,
+    uint32_t default_index,
+    const uint8_t* options_joined_utf8,
+    size_t options_joined_len,
+    uint8_t separator,
+    int32_t priority
+);
+
+uint32_t backlot_menu_register_readonly(
+    uint64_t owner_id,
+    uint64_t tab_id_hash,
+    uint64_t item_id_hash,
+    const uint8_t* label_utf8,
+    size_t label_len,
+    const uint8_t* value_utf8,
+    size_t value_len,
+    int32_t priority
+);
+
+uint32_t backlot_menu_set_choice(uint64_t item_id_hash, uint32_t index);
+uint32_t backlot_menu_set_readonly(
+    uint64_t item_id_hash,
+    const uint8_t* value_utf8,
+    size_t value_len
+);
+uint32_t backlot_menu_activate_item(uint64_t item_id_hash);
 
 #ifdef __cplusplus
 }

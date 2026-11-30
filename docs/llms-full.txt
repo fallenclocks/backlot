@@ -1,7 +1,7 @@
 # Backlot — Complete AI Agent Reference Bundle (`llms-full.txt`)
 
-> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI `v0.8` plugins (C++17 / Rust). See `docs/ARCHITECTURE.md` for the 4-layer platform architecture and phase roadmap.
-> **Status:** `0.1.0-preview` · **C-ABI:** `v0.8` (`ABI_MAJOR=0`, `ABI_MINOR=8`, backward-compatible with `v0.1`–`v0.7`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
+> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI `v0.9` plugins (C++17 / Rust). See `docs/ARCHITECTURE.md` for the 4-layer platform architecture and phase roadmap.
+> **Status:** `0.1.0-preview` · **C-ABI:** `v0.9` (`ABI_MAJOR=0`, `ABI_MINOR=9`, backward-compatible with `v0.1`–`v0.8`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
 
 ---
 
@@ -25,7 +25,7 @@ cargo run -p backlot-cli -- audit <pack_or_dir> --matrix fast --profile auto --f
 # Simulate multi-pack runtime deterministically
 cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json
 
-# Verify Lua or native plugin against SDK v0.8 contract & per-tier sandbox budgets
+# Verify Lua or native plugin against SDK v0.9 contract & per-tier sandbox budgets
 cargo run -p backlot-cli -- conformance <plugin.lua | plugin.dll | plugin.dylib> --format json
 
 # Inspect a .bclip animation file at timestamp t
@@ -48,9 +48,9 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - **Imports:** Use `host.import("rel_path.lua")` (relative to plugin dir, `<= 2 MiB`, text-only, cycle-checked).
 - **Budgets & Caps:** `4 MiB` heap · per-tier instruction budgets (**`50,000`** `on_tick_1hz`/event hooks, **`10,000`** 20 Hz `on_tick_sim`, **`3,000`** opt-in `on_frame` requiring `capabilities = ["on_frame"]` in `plugin.toml`) · `64` staged actions/hook · `1,024 B` max key len · `4,096 B` max cosave value · `256` cosave keys/plugin.
 - **Transactional staging:** Mutating/UI calls roll back if a hook errors or exceeds its instruction/memory budget.
-- **HookEventView (`ev`):** `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Never store `ev` across ticks. Return `"handled"` to stop propagation or `"pass_through"` (or `nil`) to continue.
+- **HookEventView (`ev`):** `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.payload_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Never store `ev` across ticks. Return `"handled"` to stop propagation or `"pass_through"` (or `nil`) to continue. Mutable pre-resolution hooks (`on_actor_damaged`, `on_melee_impact`, `on_weapon_fired`, `on_shocking_event`) receive a mutable `MutableHookEventView` and return `"allow"`, `"modify"`, or `"cancel"`.
 
-### All 19 Hook Callbacks (`HookKind` `0..=18`)
+### All 25 Hook Callbacks (`HookKind` `0..=24`)
 
 | ID | C Constant | Lua Global Function | Typical `ev.param_hash` |
 | :--- | :--- | :--- | :--- |
@@ -62,7 +62,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 | `5` | `GTA_HOOK_ON_PROMPT_SELECTED` | `on_prompt_selected(ev)` | `host.intern(prompt_id)` |
 | `6` | `GTA_HOOK_ON_RADIAL_SELECTED` | `on_radial_selected(ev)` | `host.intern(action)` |
 | `7` | `GTA_HOOK_ON_MENU_ACTION` | `on_menu_action(ev)` | `host.intern(item_id)` |
-| `8` | `GTA_HOOK_ON_CUSTOM_EVENT` | `on_custom_event(ev)` | `host.intern(topic)` / payload hash |
+| `8` | `GTA_HOOK_ON_CUSTOM_EVENT` | `on_custom_event(ev)` | `ev.param_hash` = topic hash, `ev.payload_hash` = payload hash |
 | `9` | `GTA_HOOK_ON_WITNESS_ALERT` | `on_witness_alert(ev)` | Witness tag hash |
 | `10` | `GTA_HOOK_ON_PRE_DEATH` | `on_pre_death(ev)` | `0` |
 | `11` | `GTA_HOOK_ON_CONSEQUENCE_RESOLVE` | `on_consequence_resolve(ev)` | `host.intern(consequence)` |
@@ -73,19 +73,28 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 | `16` | `GTA_HOOK_ON_FRAME` | `on_frame(ev)` | Microsecond delta (60+ Hz, 3k Lua budget; requires `capabilities = ["on_frame"]`) |
 | `17` | `GTA_HOOK_ON_GARMENT_STATE_CHANGED` | `on_garment_state_changed(ev)` | `actor_handle` = ped, `param_hash = (slot << 8) \| state` |
 | `18` | `GTA_HOOK_ON_APPROACH_FAILED` | `on_approach_failed(ev)` | `scene_handle`, `actor_handle`, `param_hash` = reason hash |
+| `19` | `GTA_HOOK_ON_ACTOR_DAMAGED` | `on_actor_damaged(ev)` | Mutable damage interception (`ev.amount`, `ev.source_actor`, `ev.target_actor`) |
+| `20` | `GTA_HOOK_ON_MELEE_IMPACT` | `on_melee_impact(ev)` | Mutable melee contact interception |
+| `21` | `GTA_HOOK_ON_WEAPON_FIRED` | `on_weapon_fired(ev)` | Mutable weapon fire interception (`ev.event_type_hash`, `ev.pos`) |
+| `22` | `GTA_HOOK_ON_ENTITY_CREATED` | `on_entity_created(ev)` | `ev.actor_handle` = spawned actor, `ev.param_hash` = archetype hash |
+| `23` | `GTA_HOOK_ON_ENTITY_REMOVED` | `on_entity_removed(ev)` | `ev.actor_handle` = despawned actor |
+| `24` | `GTA_HOOK_ON_SHOCKING_EVENT` | `on_shocking_event(ev)` | Mutable AI/shocking event interception (`ev.event_type_hash`, `ev.radius_m`) |
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (58 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (66 Functions)
 
-### Core, Config, Imports, Events & Cosave
+### Core, Config, Imports, Events, RPC & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
 - `host.get_config(key: string) -> string | nil`
 - `host.verify_view_epoch(view_tick: integer) -> boolean` *(throws if stale)*
 - `host.import(rel_path: string) -> any`
 - `host.get_save_data(key: string) -> string | nil`
 - `host.set_save_data(key: string, value: string) -> boolean` *(value <= 4096 B)*
-- `host.emit_event(topic: string, actor?: integer, payload?: string | integer) -> boolean`
+- `host.emit_event(topic: string, actor?: integer, payload?: string | integer) -> boolean` *(forwards `topic` to `ev.param_hash` and `payload` to `ev.payload_hash`)*
+- `host.export(fn_name: string, callback: function) -> boolean` *(synchronous host-mediated RPC export)*
+- `host.call_export(plugin_id: string | integer, fn_name: string | integer, payload?: string) -> (boolean, string | nil, string)`
+- `host.has_export(plugin_id: string | integer, fn_name: string | integer) -> boolean`
 - `host.inject_game_event(event_hash: integer | string, opts?: { source_actor?, target_actor?, pos?, radius_m? }) -> boolean`
 
 ### UI, Pause Menu & Hotkeys
@@ -116,6 +125,9 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.set_spring_bone_scale(scene_handle, scale) -> boolean` *(clamped `>= 0.0`)*
 - `host.set_garment_state(actor, slot, state) -> boolean` *(slot: `"hat"`..`"accessory"` or `0..10`; state: `"worn" \| "open" \| "displaced" \| "removed"` or `0..3`)*
 - `host.get_garment_state(actor, slot) -> string | nil`
+- `host.play_clip(actor, clip_ref, opts?) -> boolean` *(1-line standalone `.bclip` or `dict:clip`; `opts = { looping?, rate?, blend_in_sec?, blend_out_sec?, bone_mask?, additive?, duration_sec? }`)*
+- `host.stop_clip(actor, blend_out_sec?) -> boolean`
+- `host.is_playing_clip(actor, clip_filter?) -> boolean`
 
 ### World, Actors, Vehicles & Meters
 - `host.get_player() -> integer | nil`
@@ -126,9 +138,11 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.find_nearby_actors(x, y, z, radius_m) -> [{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, pos }]` *(max 64, sorted closest-first)*
 - `host.get_custom_meter(actor, key) -> number | nil`
 - `host.set_custom_meter(actor, key, value, decay?, min?, max?) -> boolean` *(defaults: `decay=0, min=0, max=1`)*
+- `host.get_core_meter(actor, meter) -> number | nil` *(`meter`: `"health"|"stamina"|"comfort"|"stress"|"engagement"` or `0..4`)*
 - `host.get_vehicles() -> [{ handle, model_hash, class_hash, seat_count, occupant_count, x, y, z, engine_running, locked }]`
 - `host.get_game_clock() -> number` *(continuous in-game seconds)*
 - `host.get_delta_sec() -> number` *(elapsed delta seconds for current tick)*
+- `host.get_world_tick() -> integer`
 
 ### Tags, Wearables, Police BOLO & Layer Traces
 - `host.add_status_tag(actor, tag, duration_sec?) -> boolean` *(`nil` = permanent)*
@@ -183,9 +197,10 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 
 ---
 
-## 7. C-ABI `v0.8` Native Plugin Contract
+## 7. C-ABI `v0.9` Native Plugin Contract
 
-- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.8`, backward-compatible with `v0.1`–`v0.7`), `include/backlot_sdk.hpp` (C++17), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
+- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.9`, backward-compatible with `v0.1`–`v0.8`), `include/backlot_sdk.hpp` (C++17), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi` `v0.2`).
 - **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t) -> uint32_t`, `plugin_init(const GtaHostApiVTable*) -> uint32_t`, optional `plugin_shutdown(void)`. Wrap exports in `catch_unwind` / `try-catch` (never unwind across `extern "C"`).
-- **VTable (`22` functions):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`, `set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`.
-- **Status Codes (`GtaSdkStatus`):** `0=Ok`, `1=InvalidHandle`, `2=BufferTooSmall`, `3=AbiMismatch`, `4=ReentrancyDenied`, `5=BudgetExceeded`, `6=InternalError`, `7=NotFound`.
+- **VTable (`30` functions):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`, `set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`, `register_mutable_hook`, `export_rpc`, `call_export`, `has_export`, `play_clip`, `stop_clip`, `is_playing_clip`, `get_event_payload_hash`.
+- **Status Codes (`GtaSdkStatus`):** `0=Ok`, `1=InvalidHandle`, `2=BufferTooSmall`, `3=AbiMismatch`, `4=ReentrancyDenied`, `5=BudgetExceeded`, `6=InternalError`, `7=NotFound`, `8=Busy`.
+- **Mutable Hook Verdicts (`GtaHookVerdict`):** `0=Allow`, `1=Modify`, `2=Cancel`.

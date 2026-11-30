@@ -4,12 +4,15 @@
 pub mod bones;
 pub mod bridge;
 pub mod command_queue;
+pub mod commands;
 pub mod fs_util;
+pub mod intercept;
 pub mod ipc;
 #[cfg(feature = "mock")]
 pub mod mock;
 pub mod paths;
 pub mod snapshot_buffer;
+pub mod streaming;
 pub mod trace;
 pub mod types;
 
@@ -24,7 +27,16 @@ pub use command_queue::{
     command_queue_pair, CommandChannel, CommandConsumer, CommandProducer, CommandQueueError,
     QueueTelemetrySnapshot, SceneCommand, StampedCommand,
 };
+pub use commands::{
+    AnimCommand, CameraInputCommand, CommandDomain, DomainCommandStreams, EconomyCommand,
+    EntityCommand, EventsCommand, MenuUiCommand, NativeCommand, PedCommand, VehicleCommand,
+    WorldFxCommand,
+};
 pub use fs_util::{backup_path_for, write_file_atomic, write_file_atomic_with_backup};
+pub use intercept::{
+    EventInterceptionDecision, EventInterceptionPipeline, EventInterceptionRule,
+    EventInterceptionStats, EventSource, InterceptedGameEvent,
+};
 pub use ipc::{
     decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LivePluginProfileEntry,
     LiveSessionStatus, LiveStructDiffEntry, LiveWorldSummary, StudioIpcRequest, StudioIpcResponse,
@@ -34,6 +46,10 @@ pub use ipc::{
 pub use mock::MockBridge;
 pub use paths::BacklotPaths;
 pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWriter};
+pub use streaming::{
+    ResourceStreamLedger, StreamResourceEntry, StreamResourceKey, StreamResourceKind,
+    StreamResourceStatus,
+};
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
     hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnchorSnapshot,

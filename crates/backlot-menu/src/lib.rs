@@ -4,6 +4,7 @@ pub mod creator_overlay;
 pub mod hotkeys;
 pub mod input_arbiter;
 pub mod native_mcm;
+pub mod ui_surface;
 
 pub use creator_overlay::{
     CreatorOverlayAction, CreatorOverlayState, OverlayTimelineState, OverlayTuningSliders,
@@ -13,11 +14,15 @@ pub use hotkeys::{
     HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MAX_HOTKEYS,
 };
 pub use input_arbiter::{
-    InputArbiter, InputFocusLevel, KeyTransition, DEFAULT_MAX_DOWN_MS,
-    DEFAULT_POST_CLOSE_GRACE_MS,
+    BacklotUiController, DrawerCursorState, InputArbiter, InputFocusLevel, KeyTransition,
+    RadialWheelState, DEFAULT_MAX_DOWN_MS, DEFAULT_POST_CLOSE_GRACE_MS,
 };
 pub use native_mcm::{
     DatabindingOp, NativeDatabindingMenuBackend, NativeUiEvent, NativeUiEventKind,
+};
+pub use ui_surface::{
+    HudMeterEntry, InteractionPrompt, PromptMode, RadialMenuEntry, UiRegistry, UiSurfaceStatus,
+    MAX_HUD_METERS, MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
 };
 
 use std::collections::BTreeMap;
@@ -508,6 +513,20 @@ impl MenuHost {
         };
         self.push_action(ev);
         Ok(())
+    }
+
+    /// Update a read-only display row's text value.
+    pub fn set_readonly(&mut self, item_id_hash: u64, text: impl Into<String>) -> Result<(), MenuError> {
+        let Some(item) = self.items.iter_mut().find(|i| i.id_hash == item_id_hash) else {
+            return Err(MenuError::NotFound);
+        };
+        match &mut item.value {
+            MenuValue::ReadOnly(cur) => {
+                *cur = text.into();
+                Ok(())
+            }
+            _ => Err(MenuError::InvalidKind),
+        }
     }
 
     /// Drain all queued menu action events in FIFO order.

@@ -4,10 +4,10 @@ use backlot_bridge::{hash_canonical_str, EntityHandle};
 use backlot_sdk::{
     hooks::CorridorTelemetrySnapshot, load_and_verify_native_plugin, pack_delta_us,
     pack_opaque_handle, validate_plugin_abi, DeferredPluginAction, HookDispatchContext,
-    HookDispatcher, HookEvent, HookKind, HookQueryState, HookResult, LuaPluginSandbox, PluginInfo,
-    SdkStatus, ABI_MAJOR, ABI_MINOR, CAPABILITY_ON_FRAME, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
-    DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
-    DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET,
+    HookDispatcher, HookEvent, HookKind, HookQueryState, HookResult, HookVerdict,
+    LuaPluginSandbox, MutableHookEvent, PluginInfo, RpcRegistry, SdkStatus, ABI_MAJOR, ABI_MINOR,
+    CAPABILITY_ON_FRAME, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET, DEFAULT_LUA_INSTRUCTION_BUDGET,
+    DEFAULT_LUA_MEMORY_BYTES, DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET,
 };
 
 use crate::diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
@@ -488,6 +488,171 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             path: None,
             field: Some("phase4_5_lua_api_and_rollback".into()),
             message: "FAIL: Phase 4-5 Lua host.* APIs or transactional rollback check failed".into(),
+            hint: None,
+        });
+    }
+
+    // 3d. SDK v0.9 sync RPC re-entrancy guard, mutable event hooks, play_clip & rollback
+    let v09_ok = (|| -> bool {
+        let rpc = std::sync::Arc::new(RpcRegistry::new());
+        let p_a = hash_canonical_str("v09_conf_alpha");
+        let p_b = hash_canonical_str("v09_conf_beta");
+        let f_ping = hash_canonical_str("ping");
+        let f_bounce = hash_canonical_str("bounce");
+        if rpc.export(p_a, f_ping, std::sync::Arc::new(|req| Ok(format!("pong:{req}"))))
+            != SdkStatus::Ok
+        {
+            return false;
+        }
+        let rpc_b = std::sync::Arc::clone(&rpc);
+        if rpc.export(p_b, f_bounce, std::sync::Arc::new(move |req| rpc_b.call_export(p_a, f_ping, req)))
+            != SdkStatus::Ok
+        {
+            return false;
+        }
+        {
+            let _in_a = rpc.enter_plugin(p_a);
+            if rpc.call_export(p_b, f_bounce, "x") != Err(SdkStatus::Busy) {
+                return false;
+            }
+        }
+        if rpc.call_export(p_b, f_bounce, "ok").as_deref() != Ok("pong:ok") {
+            return false;
+        }
+
+        let mut sb = match LuaPluginSandbox::with_plugin_dir_config_and_rpc(
+            "v09_conf_lua",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+            None,
+            std::collections::BTreeMap::new(),
+            std::sync::Arc::clone(&rpc),
+        ) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        sb.set_allow_on_frame(true);
+        if sb
+            .load_script(
+                r#"
+                function on_tick_1hz(ev)
+                    if host.get_world_tick() ~= 77 then return "pass_through" end
+                    local h = host.get_core_meter(ev.actor_handle, "health")
+                    if not h or math.abs(h - 0.8) > 1e-5 then return "pass_through" end
+                    if not host.is_playing_clip(ev.actor_handle, "floss") then return "pass_through" end
+                    if not host.has_export("v09_conf_alpha", "ping") then return "pass_through" end
+                    local ok, res = host.call_export("v09_conf_alpha", "ping", "lua")
+                    if not ok or res ~= "pong:lua" then return "pass_through" end
+                    if not host.play_clip(ev.actor_handle, "floss", { looping = true }) then return "pass_through" end
+                    if not host.stop_clip(ev.actor_handle, 0.25) then return "pass_through" end
+                    return "handled"
+                end
+                function on_actor_damaged(ev)
+                    ev.amount = ev.amount * 0.5
+                    return "modify"
+                end
+                function on_shocking_event(ev)
+                    return "cancel"
+                end
+                function on_frame(ev)
+                    host.play_clip(ev.actor_handle, "floss", { looping = false })
+                    local acc = 0
+                    for i = 1, 5000 do acc = acc + i end
+                    return "handled"
+                end
+                "#,
+            )
+            .is_err()
+        {
+            return false;
+        }
+
+        let actor_handle = pack_opaque_handle(17, 1);
+        let mut qs = HookQueryState {
+            world_tick: 77,
+            ..HookQueryState::default()
+        };
+        qs.actors.insert(
+            actor_handle,
+            backlot_sdk::ActorQuerySnapshot {
+                actor_handle,
+                health_norm: 0.8,
+                stamina_norm: 0.9,
+                in_scene: 0,
+                flags: 0,
+                region_hash: 0,
+                pos_xyz: [0.0; 3],
+                _pad: 0,
+            },
+        );
+        qs.active_direct_clips
+            .insert(actor_handle, "clips/floss.bclip".to_string());
+
+        let mut ctx = HookDispatchContext::with_query_state(vec![], qs.clone());
+        let ev1 = HookEvent::new(HookKind::OnTick1Hz, 77, 0, actor_handle, 0);
+        if sb.invoke_hook(&ev1, &mut ctx) != Ok(HookResult::Handled) {
+            return false;
+        }
+        if ctx.drain_actions().len() != 2 {
+            return false;
+        }
+
+        let mut mev = MutableHookEvent::new(
+            HookKind::OnActorDamaged,
+            78,
+            1,
+            0,
+            actor_handle,
+            actor_handle,
+            [0.0; 3],
+            0.0,
+            0,
+            40.0,
+        );
+        if sb.invoke_mutable_hook(&mut mev, &mut ctx) != Ok(HookVerdict::Modify)
+            || (mev.amount - 20.0).abs() > 1e-5
+        {
+            return false;
+        }
+
+        let mut sev = MutableHookEvent::new(
+            HookKind::OnShockingEvent,
+            79,
+            2,
+            0,
+            actor_handle,
+            0,
+            [0.0; 3],
+            15.0,
+            0,
+            0.0,
+        );
+        if sb.invoke_mutable_hook(&mut sev, &mut ctx) != Ok(HookVerdict::Cancel) {
+            return false;
+        }
+
+        let mut rb_ctx = HookDispatchContext::with_query_state(vec![], qs);
+        let frame_ev = HookEvent::new(HookKind::OnFrame, 80, 0, actor_handle, pack_delta_us(1.0 / 60.0));
+        sb.invoke_hook(&frame_ev, &mut rb_ctx) == Err(SdkStatus::BudgetExceeded)
+            && rb_ctx.drain_actions().is_empty()
+            && rpc.clear_owner(p_a) == 1
+    })();
+    if v09_ok {
+        report.push(Diagnostic {
+            code: "I0617".into(),
+            severity: Severity::Info,
+            path: None,
+            field: Some("sdk_v09_rpc_mutable_and_play_clip".into()),
+            message: "PASS: SDK v0.9 sync RPC Busy guard, mutable event hooks, direct play_clip APIs, and transactional rollback verified".into(),
+            hint: None,
+        });
+    } else {
+        report.push(Diagnostic {
+            code: "E0617".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some("sdk_v09_rpc_mutable_and_play_clip".into()),
+            message: "FAIL: SDK v0.9 sync RPC, mutable hook, or play_clip conformance check failed".into(),
             hint: None,
         });
     }

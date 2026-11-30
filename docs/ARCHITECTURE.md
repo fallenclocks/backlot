@@ -3,7 +3,7 @@
 > **Maintenance Rule (Living Document):** This file is the single architectural source of truth for **Backlot** across **RDR2 (`rdr2_testbed` / RAGE 8)** and **Grand Theft Auto VI (`rage9` / Windows `x86_64`)**. Whenever a phase milestone, crate change, or bug fix lands, check off `[ ]` -> `[x]`, update the **Baseline** below, and prune superseded notes immediately so no dead legacy documentation accumulates.
 
 - **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned
-- **Baseline:** `0.1.0-preview.6` (`246e625`) + Phase 0 Cleanup & Bug Remediation (`C-ABI v0.8`, `58` Lua `host.*` APIs, `19` `HookKind`s)
+- **Baseline:** `0.1.0-preview.6` + Phase 0–2 Complete (`backlot-runtime`, `backlot-bridge` domain streams + `ResourceStreamLedger`, async CoW `backlot-cast`, unified `BacklotMenu`, `DirectClipPlayer` 1-line `play_clip`, **C-ABI `v0.9`**, **`66` Lua `host.*` APIs**, **`25` `HookKind`s**, host-mediated sync RPC)
 - **License & Policy:** Clean-room, open-source (`MIT OR Apache-2.0`), **strictly single-player only** (fail-closed Online & anti-cheat gate; zero Rockstar copyrighted binaries, keys, or assets shipped).
 
 ---
@@ -141,12 +141,12 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
   3. **Gameplay Sandbox** (`gameplay-sandbox` cash / weapon / vehicle / `EVENT_SHOCKING_GUNSHOT_FIRED` + `F8` toggle)
 
 ### Phase 2 — Universal Game Bridge Refactor & SDK Unification
-- [ ] Extract `crates/backlot-runtime` out of `backlot-asi` so `Backlot.asi` is a thin Win32 DLL shell sharing `RuntimeHost`, IPC, and diagnostics cleanly with `backlot-cli`.
-- [ ] Break `SceneCommand` into clean domain command streams (Native/Globals, Entity/Spawn, Ped/Weapon, Vehicle/Handling, Economy/Stats, Camera/Input, World/FX, Events, Anim/Clip, Menu/UI) with refcounted async streaming (`request_model`/`anim_dict`/`ptfx` auto-released on unload).
-- [ ] Unify `BacklotMenu` (`BacklotMenu.asi` <-> `RuntimeHost::menu_host`), remove `UiRegistry` radial/HUD drift, and wire `NativeDatabindingMenuBackend` + `InputArbiter` into `RuntimeHost`.
-- [ ] Wire `EventInterceptionPipeline::evaluate()` directly into `RuntimeHost` & expose typed mutable hook verdicts (`Allow`, `Rewrite`, `Drop`) + `OnActorDamaged`, `OnMeleeImpact`, `OnWeaponFired`, `OnEntityCreated`/`Removed`, `OnShockingEvent`.
-- [ ] Add **1-line `play_clip(actor, clip, opts)`** (masking, blend-in/out, loop, zero scene-manifest boilerplate) alongside `SceneRunner`.
-- [ ] Add **host-mediated sync inter-mod RPC** (`export` / `call_export(plugin_hash, fn_hash, payload)`), unify C-ABI + Lua 5.4 parity across all host/cast/bridge APIs, replace blocking `sync_channel` cast round-trips with CoW async batching, and fix `OnCustomEvent` payload forwarding + `register_hotkey` dispatch.
+- [x] Extract `crates/backlot-runtime` out of `backlot-asi` so `Backlot.asi` is a thin Win32 DLL shell sharing `RuntimeHost`, IPC, and diagnostics cleanly with `backlot-cli`.
+- [x] Break `SceneCommand` into clean domain command streams (Native/Globals, Entity/Spawn, Ped/Weapon, Vehicle/Handling, Economy/Stats, Camera/Input, World/FX, Events, Anim/Clip, Menu/UI) with refcounted async streaming (`request_model`/`anim_dict`/`ptfx` auto-released on unload).
+- [x] Unify `BacklotMenu` (`BacklotMenu.asi` <-> `RuntimeHost::menu_host`), remove `UiRegistry` radial/HUD drift, and wire `NativeDatabindingMenuBackend` + `InputArbiter` into `RuntimeHost`.
+- [x] Wire `EventInterceptionPipeline::evaluate()` directly into `RuntimeHost` & expose typed mutable hook verdicts (`Allow`, `Rewrite`, `Drop`) + `OnActorDamaged`, `OnMeleeImpact`, `OnWeaponFired`, `OnEntityCreated`/`Removed`, `OnShockingEvent`.
+- [x] Add **1-line `play_clip(actor, clip, opts)`** (masking, blend-in/out, loop, zero scene-manifest boilerplate) alongside `SceneRunner`.
+- [x] Add **host-mediated sync inter-mod RPC** (`export` / `call_export(plugin_hash, fn_hash, payload)`), unify C-ABI `v0.9` + Lua 5.4 parity (`66` APIs, `25` hooks), replace blocking `sync_channel` cast round-trips with CoW async batching, and fix `OnCustomEvent` payload forwarding + `register_hotkey` dispatch.
 
 ### Phase 3 — Skyrim-Scale Multipliers (`backlot-vfs`, `Quests`, `backlot-audio`)
 - [ ] Build **`backlot-vfs`**: `fiDevice`/`fiPackfile`/`CStreaming` virtual mounting, load-time TOML/YAML `.meta`/`.ymt` delta patching (`catalog_sp`, `metapeds`, `handling`, `weapons`, `crimevalues`, `physicstasks`, `timecycle`), `.ymap`/`.ytyp`/`.occl` MLO carve-outs + `[[world_swaps]]`, and boot-time `AutoPoolAdjuster` (ending `gameconfig.xml` crashes).

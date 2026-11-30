@@ -12,8 +12,7 @@ use std::{
 };
 
 use backlot_bridge::{
-    bone_id_to_name, decode_ipc_line, default_biped_local_bones, encode_ipc_line,
-    hash_canonical_str,
+    bone_id_to_name, default_biped_local_bones, hash_canonical_str,
     ipc::{LiveBootSelfTestSummary, LiveTelemetryPayload},
     ActorStateFlags, AnchorSnapshot, BodyBuild, BonePoseOverride, DumpKind, EntityHandle,
     GameBridge, LimbSlot, LiveSessionStatus, LiveWorldSummary, MockBridge, SceneCommand,
@@ -3096,22 +3095,7 @@ fn handle_clip_sample_frame_api(
 }
 
 fn send_studio_ipc(port: u16, req: &StudioIpcRequest) -> Result<StudioIpcResponse, String> {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = std::time::Duration::from_millis(250);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("failed to connect to Studio IPC on 127.0.0.1:{port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let bytes = encode_ipc_line(req).map_err(|e| e.to_string())?;
-    stream
-        .write_all(&bytes)
-        .map_err(|e| format!("IPC write failed: {e}"))?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("IPC read failed: {e}"))?;
-    decode_ipc_line::<StudioIpcResponse>(&line).map_err(|e| format!("IPC decode failed: {e}"))
+    backlot_runtime::send_ipc_request(port, req, std::time::Duration::from_millis(250))
 }
 
 pub fn handle_live_status_api(port: u16) -> LiveIpcStatusResponse {
@@ -4934,6 +4918,7 @@ duration_sec = 0.5
         use backlot_bridge::ipc::{
             LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry,
         };
+        use backlot_bridge::{decode_ipc_line, encode_ipc_line};
 
         let pack = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../templates/sample-anim-pack/manifest.toml");

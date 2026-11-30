@@ -23,20 +23,24 @@ use thiserror::Error;
 use crate::{
     abi::{
         unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, HostApiVTable, HookEvent,
-        HookKind, HookResult, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn,
-        PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR,
-        ABI_MINOR,
+        HookKind, HookResult, HookVerdict, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc,
+        MutableHookEvent, NativeHookFn, NativeMutableHookFn, NativeRpcFn, PlayClipDesc, PluginInfo,
+        PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR,
+        PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET,
+        PLAY_CLIP_FLAG_LOOP_VAL,
     },
     hooks::{
-        AddressLookupTable, DeferredPluginAction, HookDispatcher, HookQueryState,
-        MAX_TRIGGER_SCENE_ACTORS,
+        AddressLookupTable, DeferredPluginAction, HookDispatchContext, HookDispatcher,
+        HookQueryState, MAX_TRIGGER_SCENE_ACTORS,
     },
+    rpc::{RpcRegistry, MAX_RPC_PAYLOAD_BYTES},
     ui::{HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_UI_LABEL_LEN},
 };
 
 const MAX_INTERN_STR_LEN: usize = 64 * 1024;
 const MAX_HOOKS_PER_PLUGIN: usize = 64;
 const MAX_CONFIG_KEY_LEN: usize = 1024;
+const DEFAULT_CLIP_MASK_NAME: &str = "__backlot_direct_clip";
 
 #[derive(Debug, Error)]
 pub enum NativeLoadError {
@@ -58,15 +62,25 @@ struct NativeRegisteredHook {
     user_ctx: usize,
 }
 
+#[derive(Debug, Clone)]
+struct NativeRegisteredMutableHook {
+    kind: HookKind,
+    priority: i32,
+    callback: NativeMutableHookFn,
+    user_ctx: usize,
+}
+
 #[derive(Debug)]
 struct HostTrampolineState {
     intern_calls: AtomicU64,
     abort_calls: AtomicU64,
     plugin_id_hash: AtomicU64,
     alive: Arc<AtomicBool>,
+    rpc: Arc<RpcRegistry>,
     ui: Mutex<UiRegistry>,
     menu: Mutex<MenuHost>,
     hooks: Mutex<Vec<NativeRegisteredHook>>,
+    mutable_hooks: Mutex<Vec<NativeRegisteredMutableHook>>,
     empty_query_state: Arc<HookQueryState>,
     query_state: Mutex<Arc<HookQueryState>>,
     deferred_actions: Mutex<Vec<DeferredPluginAction>>,
@@ -230,14 +244,14 @@ unsafe extern "C" fn host_register_prompt(ctx: *mut c_void, desc: *const PromptD
             Ok(s) => s,
             Err(e) => return e,
         };
-        ui.register_prompt(InteractionPrompt::simple(
+        crate::ui::surface_to_sdk_status(ui.register_prompt(InteractionPrompt::simple(
             d.id_hash,
             plugin_id_hash,
             d.scene_hash,
             label,
             input_hint,
             d.priority,
-        ))
+        )))
     })
 }
 
@@ -250,14 +264,14 @@ unsafe extern "C" fn host_register_radial_entry(
             Ok(s) => s,
             Err(e) => return e,
         };
-        ui.register_radial_entry(RadialMenuEntry {
+        crate::ui::surface_to_sdk_status(ui.register_radial_entry(RadialMenuEntry {
             id_hash: d.id_hash,
             plugin_id_hash,
             category_hash: d.category_hash,
             action_hash: d.action_hash,
             label,
             priority: d.priority,
-        })
+        }))
     })
 }
 
@@ -267,14 +281,14 @@ unsafe extern "C" fn host_set_hud_meter(ctx: *mut c_void, desc: *const HudMeterD
             Ok(s) => s,
             Err(e) => return e,
         };
-        ui.set_hud_meter(HudMeterEntry {
+        crate::ui::surface_to_sdk_status(ui.set_hud_meter(HudMeterEntry {
             id_hash: d.id_hash,
             plugin_id_hash,
             meter_key_hash: d.meter_key_hash,
             label,
             value_norm: d.value_norm,
             visible: d.visible != 0,
-        })
+        }))
     })
 }
 
@@ -665,6 +679,311 @@ extern "C" fn host_get_contact_telemetry(
     })
 }
 
+unsafe extern "C" fn host_register_mutable_hook(
+    ctx: *mut c_void,
+    kind: u32,
+    priority: i32,
+    callback: NativeMutableHookFn,
+    user_ctx: *mut c_void,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        let Some(hook_kind) = HookKind::from_u32(kind) else {
+            return SdkStatus::InvalidHandle as u32;
+        };
+        let Ok(mut hooks) = state.mutable_hooks.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        if hooks.len() >= MAX_HOOKS_PER_PLUGIN {
+            return SdkStatus::BudgetExceeded as u32;
+        }
+        hooks.push(NativeRegisteredMutableHook {
+            kind: hook_kind,
+            priority,
+            callback,
+            user_ctx: user_ctx as usize,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_export_rpc(
+    ctx: *mut c_void,
+    fn_hash: u64,
+    callback: NativeRpcFn,
+    user_ctx: *mut c_void,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        let plugin_hash = state.plugin_id_hash.load(Ordering::Acquire);
+        if plugin_hash == 0 || fn_hash == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let alive = Arc::clone(&state.alive);
+        let uctx = user_ctx as usize;
+        state.rpc.export(
+            plugin_hash,
+            fn_hash,
+            Arc::new(move |payload| {
+                if !alive.load(Ordering::Acquire) {
+                    return Err(SdkStatus::NotFound);
+                }
+                let mut buf = vec![0u8; 4096];
+                let mut written = 0usize;
+                let mut raw = unsafe {
+                    callback(
+                        uctx as *mut c_void,
+                        payload.as_ptr(),
+                        payload.len(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut written,
+                    )
+                };
+                if raw == SdkStatus::BufferTooSmall as u32
+                    && written > buf.len()
+                    && written <= MAX_RPC_PAYLOAD_BYTES
+                {
+                    buf.resize(written, 0);
+                    written = 0;
+                    raw = unsafe {
+                        callback(
+                            uctx as *mut c_void,
+                            payload.as_ptr(),
+                            payload.len(),
+                            buf.as_mut_ptr(),
+                            buf.len(),
+                            &mut written,
+                        )
+                    };
+                }
+                let st = SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError);
+                if st != SdkStatus::Ok {
+                    return Err(st);
+                }
+                if written > buf.len() {
+                    return Err(SdkStatus::BufferTooSmall);
+                }
+                buf.truncate(written);
+                String::from_utf8(buf).map_err(|_| SdkStatus::InvalidHandle)
+            }),
+        ) as u32
+    })
+}
+
+unsafe extern "C" fn host_call_export(
+    ctx: *mut c_void,
+    plugin_hash: u64,
+    fn_hash: u64,
+    req_utf8: *const u8,
+    req_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if plugin_hash == 0 || fn_hash == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let req = match unsafe { read_c_utf8_bounded(req_utf8, req_len, MAX_RPC_PAYLOAD_BYTES, true) }
+        {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let res = match state.rpc.call_export(plugin_hash, fn_hash, &req) {
+            Ok(s) => s,
+            Err(st) => return st as u32,
+        };
+        let bytes = res.as_bytes();
+        if !out_written.is_null() {
+            unsafe { out_written.write_unaligned(bytes.len()) };
+        }
+        if out_buf.is_null() || out_cap < bytes.len() {
+            return SdkStatus::BufferTooSmall as u32;
+        }
+        if !bytes.is_empty() {
+            // SAFETY: `out_buf` is non-null and `out_cap >= bytes.len()`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len()) };
+        }
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_has_export(ctx: *mut c_void, plugin_hash: u64, fn_hash: u64) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if plugin_hash == 0 || fn_hash == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        if state.rpc.has_export(plugin_hash, fn_hash) {
+            SdkStatus::Ok as u32
+        } else {
+            SdkStatus::NotFound as u32
+        }
+    })
+}
+
+unsafe extern "C" fn host_play_clip(ctx: *mut c_void, desc: *const PlayClipDesc) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { desc.read_unaligned() };
+        if (d.struct_size as usize) < std::mem::size_of::<PlayClipDesc>() || d.actor_handle == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let clip_ref =
+            match unsafe { read_c_utf8_bounded(d.clip_ref_utf8, d.clip_ref_len, MAX_INTERN_STR_LEN, false) }
+            {
+                Ok(s) => s,
+                Err(e) => return e as u32,
+            };
+        if clip_ref.trim().is_empty()
+            || !d.rate.is_finite()
+            || d.rate <= 0.0
+            || !d.blend_in_sec.is_finite()
+            || d.blend_in_sec < 0.0
+            || !d.blend_out_sec.is_finite()
+            || d.blend_out_sec < 0.0
+            || !d.duration_sec.is_finite()
+            || d.duration_sec < 0.0
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let looping = if (d.flags & PLAY_CLIP_FLAG_LOOP_SET) != 0 {
+            Some((d.flags & PLAY_CLIP_FLAG_LOOP_VAL) != 0)
+        } else {
+            None
+        };
+        let additive = if (d.flags & PLAY_CLIP_FLAG_ADDITIVE_SET) != 0 {
+            Some((d.flags & PLAY_CLIP_FLAG_ADDITIVE_VAL) != 0)
+        } else {
+            None
+        };
+        let bone_mask = if d.bone_mask_hash == 0 {
+            hash_canonical_str(DEFAULT_CLIP_MASK_NAME)
+        } else {
+            d.bone_mask_hash
+        };
+        let duration_sec = (d.duration_sec > 0.0).then_some(d.duration_sec);
+        let owner_id = state.plugin_id_hash.load(Ordering::Acquire);
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::PlayClip {
+            owner_id,
+            actor_handle: d.actor_handle,
+            clip_ref,
+            looping,
+            rate: d.rate,
+            blend_in_sec: d.blend_in_sec,
+            blend_out_sec: d.blend_out_sec,
+            bone_mask,
+            additive,
+            duration_sec,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_stop_clip(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    blend_out_sec: f32,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0 || !blend_out_sec.is_finite() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let blend_opt = (blend_out_sec >= 0.0).then_some(blend_out_sec);
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::StopClip {
+            actor_handle,
+            blend_out_sec: blend_opt,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_is_playing_clip(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    clip_filter_utf8: *const u8,
+    clip_filter_len: usize,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let filter = match unsafe {
+            read_c_utf8_bounded(clip_filter_utf8, clip_filter_len, MAX_INTERN_STR_LEN, true)
+        } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let Ok(qs) = state.query_state.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some(active) = qs.active_direct_clips.get(&actor_handle) else {
+            return SdkStatus::NotFound as u32;
+        };
+        let trimmed = filter.trim();
+        let matched = trimmed.is_empty()
+            || active == trimmed
+            || active.ends_with(&format!("/{trimmed}"))
+            || active.ends_with(&format!("/{trimmed}.bclip"));
+        if matched {
+            SdkStatus::Ok as u32
+        } else {
+            SdkStatus::NotFound as u32
+        }
+    })
+}
+
+unsafe extern "C" fn host_get_event_payload_hash(ctx: *mut c_void) -> u64 {
+    with_trampoline_state(ctx, 0, |state| {
+        state
+            .query_state
+            .lock()
+            .map(|qs| qs.event_payload_hash)
+            .unwrap_or(0)
+    })
+}
+
+/// Executes a native hook closure with scoped `query_state`, `deferred_actions`, and RPC re-entrancy guard.
+fn run_native_trampoline_scope<R>(
+    hook_alive: &AtomicBool,
+    state_addr: usize,
+    ctx: &mut HookDispatchContext,
+    f: impl FnOnce() -> R,
+) -> Result<R, SdkStatus> {
+    if !hook_alive.load(Ordering::Acquire) {
+        return Err(SdkStatus::InvalidHandle);
+    }
+    // SAFETY: `hook_alive` is true, meaning `LoadedLibGuard` has not begun dropping
+    // and `state_addr` still points to the live `HostTrampolineState`.
+    let st = unsafe { &*(state_addr as *const HostTrampolineState) };
+    let pid = st.plugin_id_hash.load(Ordering::Acquire);
+    let _rpc_guard = st.rpc.enter_plugin(pid);
+    if let Ok(mut qs) = st.query_state.lock() {
+        *qs = Arc::clone(&ctx.query);
+    }
+    if let Ok(mut da) = st.deferred_actions.lock() {
+        da.clear();
+    }
+
+    let out = f();
+
+    if let Ok(mut qs) = st.query_state.lock() {
+        *qs = Arc::clone(&st.empty_query_state);
+    }
+    if let Ok(mut da) = st.deferred_actions.lock() {
+        for action in da.drain(..) {
+            let _ = ctx.queue_deferred_action(action);
+        }
+    }
+    Ok(out)
+}
+
 /// Ensures `Library` unloads BEFORE the host `vtable` and raw `state` it may reference.
 /// Storing `state` as a raw pointer created via `Box::into_raw` avoids Stacked Borrows /
 /// `noalias` invalidation when `HostApiVTable::host_ctx` aliases the same allocation.
@@ -673,6 +992,7 @@ struct LoadedLibGuard {
     vtable: Box<HostApiVTable>,
     state: *mut HostTrampolineState,
     alive: Arc<AtomicBool>,
+    rpc: Arc<RpcRegistry>,
 }
 
 impl std::fmt::Debug for LoadedLibGuard {
@@ -693,6 +1013,12 @@ unsafe impl Send for LoadedLibGuard {}
 impl Drop for LoadedLibGuard {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        if !self.state.is_null() {
+            let pid = unsafe { &*self.state }
+                .plugin_id_hash
+                .load(Ordering::Acquire);
+            self.rpc.clear_owner(pid);
+        }
         // Invoke optional `plugin_shutdown()` inside `catch_unwind` BEFORE unloading the library.
         if let Ok(shutdown_fn) =
             unsafe { self.lib.get::<unsafe extern "C" fn()>(b"plugin_shutdown\0") }
@@ -834,6 +1160,27 @@ pub fn load_native_plugin_with_env(
     config: BTreeMap<String, String>,
     address_table: Arc<AddressLookupTable>,
 ) -> Result<LoadedNativePlugin, NativeLoadError> {
+    load_native_plugin_with_env_and_rpc(
+        path,
+        ui,
+        menu,
+        dispatcher,
+        config,
+        address_table,
+        Arc::new(RpcRegistry::new()),
+    )
+}
+
+/// Like [`load_native_plugin_with_env`], sharing `rpc` for cross-plugin RPC registration and invocation.
+pub fn load_native_plugin_with_env_and_rpc(
+    path: &Path,
+    ui: &mut UiRegistry,
+    menu: &mut MenuHost,
+    dispatcher: &mut HookDispatcher,
+    config: BTreeMap<String, String>,
+    address_table: Arc<AddressLookupTable>,
+    rpc: Arc<RpcRegistry>,
+) -> Result<LoadedNativePlugin, NativeLoadError> {
     let lib = unsafe { Library::new(path)? };
     let alive = Arc::new(AtomicBool::new(true));
 
@@ -846,9 +1193,11 @@ pub fn load_native_plugin_with_env(
         abort_calls: AtomicU64::new(0),
         plugin_id_hash: AtomicU64::new(0),
         alive: Arc::clone(&alive),
+        rpc: Arc::clone(&rpc),
         ui: Mutex::new(UiRegistry::default()),
         menu: Mutex::new(MenuHost::new()),
         hooks: Mutex::new(Vec::new()),
+        mutable_hooks: Mutex::new(Vec::new()),
         query_state: Mutex::new(Arc::clone(&empty_query_state)),
         empty_query_state,
         deferred_actions: Mutex::new(Vec::new()),
@@ -884,6 +1233,14 @@ pub fn load_native_plugin_with_env(
         set_spring_bone_scale: Some(host_set_spring_bone_scale),
         set_garment_state: Some(host_set_garment_state),
         get_contact_telemetry: Some(host_get_contact_telemetry),
+        register_mutable_hook: Some(host_register_mutable_hook),
+        export_rpc: Some(host_export_rpc),
+        call_export: Some(host_call_export),
+        has_export: Some(host_has_export),
+        play_clip: Some(host_play_clip),
+        stop_clip: Some(host_stop_clip),
+        is_playing_clip: Some(host_is_playing_clip),
+        get_event_payload_hash: Some(host_get_event_payload_hash),
     });
 
     let guard = LoadedLibGuard {
@@ -891,6 +1248,7 @@ pub fn load_native_plugin_with_env(
         vtable,
         state: state_ptr,
         alive: Arc::clone(&alive),
+        rpc,
     };
 
     type QueryInfoFn = unsafe extern "C" fn(*mut PluginInfo, usize) -> u32;
@@ -972,7 +1330,14 @@ pub fn load_native_plugin_with_env(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *staged_hooks)
         };
-        let hooks_registered = registered_hooks.len();
+        let registered_mutable_hooks: Vec<NativeRegisteredMutableHook> = {
+            let mut staged_hooks = state_ref
+                .mutable_hooks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *staged_hooks)
+        };
+        let hooks_registered = registered_hooks.len() + registered_mutable_hooks.len();
         let state_addr = state_ptr as usize;
 
         for hook in registered_hooks {
@@ -985,31 +1350,29 @@ pub fn load_native_plugin_with_env(
                 info.plugin_id_hash,
                 hook.priority,
                 Box::new(move |ev, ctx| {
-                    if !hook_alive.load(Ordering::Acquire) {
-                        return Err(SdkStatus::InvalidHandle);
-                    }
-                    // SAFETY: `hook_alive` is true, meaning `LoadedLibGuard` has not begun
-                    // dropping and `state_addr` still points to the live `HostTrampolineState`.
-                    let st = unsafe { &*(state_addr as *const HostTrampolineState) };
-                    if let Ok(mut qs) = st.query_state.lock() {
-                        *qs = Arc::clone(&ctx.query);
-                    }
-                    if let Ok(mut da) = st.deferred_actions.lock() {
-                        da.clear();
-                    }
-
-                    let raw_res = unsafe { cb(user_ctx as *mut c_void, ev as *const HookEvent) };
-
-                    if let Ok(mut qs) = st.query_state.lock() {
-                        *qs = Arc::clone(&st.empty_query_state);
-                    }
-                    if let Ok(mut da) = st.deferred_actions.lock() {
-                        for action in da.drain(..) {
-                            let _ = ctx.queue_deferred_action(action);
-                        }
-                    }
-
+                    let raw_res = run_native_trampoline_scope(&hook_alive, state_addr, ctx, || unsafe {
+                        cb(user_ctx as *mut c_void, ev as *const HookEvent)
+                    })?;
                     HookResult::from_u32(raw_res).ok_or(SdkStatus::InvalidHandle)
+                }),
+            );
+        }
+
+        for hook in registered_mutable_hooks {
+            let hook_alive = Arc::clone(&alive);
+            let cb = hook.callback;
+            let user_ctx = hook.user_ctx;
+            dispatcher.register_mutable(
+                hook.kind,
+                name.clone(),
+                info.plugin_id_hash,
+                hook.priority,
+                Box::new(move |ev, ctx| {
+                    let raw_verdict =
+                        run_native_trampoline_scope(&hook_alive, state_addr, ctx, || unsafe {
+                            cb(user_ctx as *mut c_void, ev as *mut MutableHookEvent)
+                        })?;
+                    HookVerdict::from_u32(raw_verdict).ok_or(SdkStatus::InvalidHandle)
                 }),
             );
         }
@@ -1113,9 +1476,11 @@ mod tests {
             abort_calls: AtomicU64::new(0),
             plugin_id_hash: AtomicU64::new(0x1234),
             alive: Arc::clone(&alive),
+            rpc: Arc::new(RpcRegistry::new()),
             ui: Mutex::new(UiRegistry::default()),
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
+            mutable_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -1275,9 +1640,11 @@ mod tests {
             abort_calls: AtomicU64::new(0),
             plugin_id_hash: AtomicU64::new(0x5678),
             alive: Arc::clone(&alive),
+            rpc: Arc::new(RpcRegistry::new()),
             ui: Mutex::new(UiRegistry::default()),
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
+            mutable_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -1361,9 +1728,11 @@ mod tests {
             abort_calls: AtomicU64::new(0),
             plugin_id_hash: AtomicU64::new(0x1010),
             alive,
+            rpc: Arc::new(RpcRegistry::new()),
             ui: Mutex::new(UiRegistry::default()),
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
+            mutable_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -1396,6 +1765,151 @@ mod tests {
                 SdkStatus::NotFound as u32
             );
             assert!((val - 999.0).abs() < 1e-5);
+        }
+    }
+
+    unsafe extern "C" fn sample_mutable_hook(
+        _user_ctx: *mut c_void,
+        event: *mut MutableHookEvent,
+    ) -> u32 {
+        if event.is_null() {
+            return HookVerdict::Allow as u32;
+        }
+        unsafe {
+            (*event).amount = 2.5;
+        }
+        HookVerdict::Modify as u32
+    }
+
+    unsafe extern "C" fn sample_rpc_echo(
+        _user_ctx: *mut c_void,
+        req_utf8: *const u8,
+        req_len: usize,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> u32 {
+        let req = unsafe { std::slice::from_raw_parts(req_utf8, req_len) };
+        let resp = format!("echo:{}", String::from_utf8_lossy(req));
+        let bytes = resp.as_bytes();
+        if !out_written.is_null() {
+            unsafe { out_written.write_unaligned(bytes.len()) };
+        }
+        if out_buf.is_null() || out_cap < bytes.len() {
+            return SdkStatus::BufferTooSmall as u32;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len()) };
+        SdkStatus::Ok as u32
+    }
+
+    #[test]
+    fn v09_trampolines_handle_rpc_mutable_hooks_play_clip_and_payload_hash() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let rpc = Arc::new(RpcRegistry::new());
+        let actor = crate::abi::pack_opaque_handle(15, 2);
+        let mut qs = HookQueryState {
+            event_payload_hash: 0xCAFE_BABE,
+            ..HookQueryState::default()
+        };
+        qs.active_direct_clips
+            .insert(actor, "clips/floss.bclip".to_string());
+
+        let state = Box::new(HostTrampolineState {
+            intern_calls: AtomicU64::new(0),
+            abort_calls: AtomicU64::new(0),
+            plugin_id_hash: AtomicU64::new(0xABCD),
+            alive: Arc::clone(&alive),
+            rpc: Arc::clone(&rpc),
+            ui: Mutex::new(UiRegistry::default()),
+            menu: Mutex::new(MenuHost::new()),
+            hooks: Mutex::new(Vec::new()),
+            mutable_hooks: Mutex::new(Vec::new()),
+            empty_query_state: Arc::new(HookQueryState::default()),
+            query_state: Mutex::new(Arc::new(qs)),
+            deferred_actions: Mutex::new(Vec::new()),
+            address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
+            hotkeys: Mutex::new(HotkeyRegistry::new()),
+            config: BTreeMap::new(),
+        });
+        let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
+
+        unsafe {
+            assert_eq!(host_get_event_payload_hash(ctx), 0xCAFE_BABE);
+            let fn_hash = hash_canonical_str("ping");
+            assert_eq!(
+                host_export_rpc(ctx, fn_hash, sample_rpc_echo, std::ptr::null_mut()),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(host_has_export(ctx, 0xABCD, fn_hash), SdkStatus::Ok as u32);
+            let req = b"native";
+            let mut out = [0u8; 32];
+            let mut written = 0usize;
+            assert_eq!(
+                host_call_export(
+                    ctx,
+                    0xABCD,
+                    fn_hash,
+                    req.as_ptr(),
+                    req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written
+                ),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(&out[..written], b"echo:native");
+
+            // While plugin 0xABCD is active on stack, self-call via host_call_export returns Busy.
+            {
+                let _guard = rpc.enter_plugin(0xABCD);
+                assert_eq!(
+                    host_call_export(
+                        ctx,
+                        0xABCD,
+                        fn_hash,
+                        req.as_ptr(),
+                        req.len(),
+                        out.as_mut_ptr(),
+                        out.len(),
+                        &mut written
+                    ),
+                    SdkStatus::Busy as u32
+                );
+            }
+
+            assert_eq!(
+                host_register_mutable_hook(
+                    ctx,
+                    HookKind::OnActorDamaged as u32,
+                    10,
+                    sample_mutable_hook,
+                    std::ptr::null_mut()
+                ),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(state.mutable_hooks.lock().unwrap().len(), 1);
+
+            let filter = b"floss";
+            assert_eq!(
+                host_is_playing_clip(ctx, actor, filter.as_ptr(), filter.len()),
+                SdkStatus::Ok as u32
+            );
+            let clip_name = b"floss";
+            let desc = PlayClipDesc {
+                struct_size: std::mem::size_of::<PlayClipDesc>() as u32,
+                flags: PLAY_CLIP_FLAG_LOOP_SET | PLAY_CLIP_FLAG_LOOP_VAL,
+                actor_handle: actor,
+                clip_ref_utf8: clip_name.as_ptr(),
+                clip_ref_len: clip_name.len(),
+                bone_mask_hash: 0,
+                rate: 1.0,
+                blend_in_sec: 0.25,
+                blend_out_sec: 0.25,
+                duration_sec: 0.0,
+            };
+            assert_eq!(host_play_clip(ctx, &desc), SdkStatus::Ok as u32);
+            assert_eq!(host_stop_clip(ctx, actor, 0.2), SdkStatus::Ok as u32);
+            assert_eq!(state.deferred_actions.lock().unwrap().len(), 2);
         }
     }
 }

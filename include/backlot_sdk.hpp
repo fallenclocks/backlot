@@ -223,6 +223,136 @@ public:
         return std::nullopt;
     }
 
+    // v0.9 additions
+    GtaSdkStatus register_mutable_hook(
+        GtaHookKind kind,
+        int32_t priority,
+        GtaNativeMutableHookFn cb,
+        void* user_ctx = nullptr
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->register_mutable_hook) return GTA_SDK_ABI_MISMATCH;
+        return vt_->register_mutable_hook(vt_->host_ctx, kind, priority, cb, user_ctx);
+    }
+
+    GtaSdkStatus export_rpc(
+        std::string_view fn_name,
+        GtaNativeRpcFn cb,
+        void* user_ctx = nullptr
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->export_rpc) return GTA_SDK_ABI_MISMATCH;
+        return vt_->export_rpc(vt_->host_ctx, fnv1a_64(fn_name), cb, user_ctx);
+    }
+
+    std::optional<std::string> call_export(
+        std::string_view plugin_id,
+        std::string_view fn_name,
+        std::string_view payload = {},
+        GtaSdkStatus* out_status = nullptr
+    ) const {
+        return call_export_hash(fnv1a_64(plugin_id), fnv1a_64(fn_name), payload, out_status);
+    }
+
+    std::optional<std::string> call_export_hash(
+        uint64_t plugin_hash,
+        uint64_t fn_hash,
+        std::string_view payload = {},
+        GtaSdkStatus* out_status = nullptr
+    ) const {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->call_export) {
+            if (out_status) *out_status = GTA_SDK_ABI_MISMATCH;
+            return std::nullopt;
+        }
+        std::string buf(256, '\0');
+        size_t written = 0;
+        GtaSdkStatus status = vt_->call_export(
+            vt_->host_ctx,
+            plugin_hash,
+            fn_hash,
+            reinterpret_cast<const uint8_t*>(payload.data()),
+            payload.size(),
+            reinterpret_cast<uint8_t*>(buf.data()),
+            buf.size(),
+            &written
+        );
+        if (status == GTA_SDK_BUFFER_TOO_SMALL && written > buf.size()) {
+            buf.resize(written);
+            status = vt_->call_export(
+                vt_->host_ctx,
+                plugin_hash,
+                fn_hash,
+                reinterpret_cast<const uint8_t*>(payload.data()),
+                payload.size(),
+                reinterpret_cast<uint8_t*>(buf.data()),
+                buf.size(),
+                &written
+            );
+        }
+        if (out_status) *out_status = status;
+        if (status != GTA_SDK_OK) return std::nullopt;
+        buf.resize(written);
+        return buf;
+    }
+
+    bool has_export(std::string_view plugin_id, std::string_view fn_name) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->has_export) return false;
+        return vt_->has_export(vt_->host_ctx, fnv1a_64(plugin_id), fnv1a_64(fn_name)) == GTA_SDK_OK;
+    }
+
+    GtaSdkStatus play_clip(
+        uint64_t actor_handle,
+        std::string_view clip_ref,
+        std::optional<bool> looping = std::nullopt,
+        float rate = 1.0f,
+        float blend_in_sec = 0.25f,
+        float blend_out_sec = 0.25f,
+        uint64_t bone_mask_hash = 0,
+        std::optional<bool> additive = std::nullopt,
+        float duration_sec = 0.0f
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->play_clip) return GTA_SDK_ABI_MISMATCH;
+        uint32_t flags = 0;
+        if (looping.has_value()) {
+            flags |= GTA_PLAY_CLIP_FLAG_LOOP_SET;
+            if (*looping) flags |= GTA_PLAY_CLIP_FLAG_LOOP_VAL;
+        }
+        if (additive.has_value()) {
+            flags |= GTA_PLAY_CLIP_FLAG_ADDITIVE_SET;
+            if (*additive) flags |= GTA_PLAY_CLIP_FLAG_ADDITIVE_VAL;
+        }
+        GtaPlayClipDesc desc{};
+        desc.struct_size = static_cast<uint32_t>(sizeof(GtaPlayClipDesc));
+        desc.flags = flags;
+        desc.actor_handle = actor_handle;
+        desc.clip_ref_utf8 = reinterpret_cast<const uint8_t*>(clip_ref.data());
+        desc.clip_ref_len = clip_ref.size();
+        desc.bone_mask_hash = bone_mask_hash;
+        desc.rate = rate;
+        desc.blend_in_sec = blend_in_sec;
+        desc.blend_out_sec = blend_out_sec;
+        desc.duration_sec = duration_sec;
+        return vt_->play_clip(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus stop_clip(uint64_t actor_handle, float blend_out_sec = -1.0f) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->stop_clip) return GTA_SDK_ABI_MISMATCH;
+        return vt_->stop_clip(vt_->host_ctx, actor_handle, blend_out_sec);
+    }
+
+    bool is_playing_clip(uint64_t actor_handle, std::string_view clip_filter = {}) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->is_playing_clip) return false;
+        return vt_->is_playing_clip(
+            vt_->host_ctx,
+            actor_handle,
+            reinterpret_cast<const uint8_t*>(clip_filter.data()),
+            clip_filter.size()
+        ) == GTA_SDK_OK;
+    }
+
+    uint64_t event_payload_hash() const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->get_event_payload_hash) return 0;
+        return vt_->get_event_payload_hash(vt_->host_ctx);
+    }
+
 private:
     const GtaHostApiVTable* vt_;
 };

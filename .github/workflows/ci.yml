@@ -35,8 +35,10 @@ jobs:
       - name: Run backlot-bridge tests with all features
         run: cargo test -p backlot-bridge --all-features
 
-      - name: Run backlot-asi tests without default menu feature
-        run: cargo test -p backlot-asi --no-default-features
+      - name: Run backlot-runtime and backlot-asi tests without default menu feature
+        run: |
+          cargo test -p backlot-runtime --no-default-features
+          cargo test -p backlot-asi --no-default-features
 
       - name: Run strict clippy checks
         run: cargo clippy --workspace --all-targets -- -D warnings

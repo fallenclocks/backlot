@@ -9,6 +9,7 @@ pub mod body_proxy;
 pub mod consequence;
 pub mod contact_driver;
 pub mod corridor;
+pub mod direct_clip;
 pub mod distribution;
 pub mod first_person;
 pub mod garment;
@@ -43,8 +44,8 @@ pub use audit::{
 };
 pub use bclip::{
     Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary, BclipMarker, BclipMarkerKind,
-    BclipTrack, RootMotionSample, SampledClipPose, MAX_BCLIP_BONES, MAX_BCLIP_BYTES,
-    MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
+    BclipTrack, RootMotionSample, SampledClipPose, BCLIP_VERSION, MAX_BCLIP_BONES,
+    MAX_BCLIP_BYTES, MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
 };
 pub use body_proxy::{
     apply_contact_rules_to_expected, build_actor_torso_ellipsoids, capsule_vs_capsule,
@@ -65,6 +66,7 @@ pub use corridor::{
     solve_corridor_contact, ChainProbeGeometry, CorridorContactTelemetry, CorridorGeometry,
     CorridorSolveInput, CorridorSolveOutput,
 };
+pub use direct_clip::{DirectClipOptions, DirectClipPlayer, DIRECT_CLIP_DEFAULT_MASK};
 pub use distribution::{
     evaluate_actor_distributions, parse_actor_flag, EffectiveEntityTags, EntityTagProvenance,
 };

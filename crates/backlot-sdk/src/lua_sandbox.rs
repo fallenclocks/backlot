@@ -21,8 +21,9 @@ use mlua::{
 use thiserror::Error;
 
 use crate::{
-    abi::{unpack_opaque_handle, HookEvent, HookKind, HookResult, SdkStatus},
+    abi::{unpack_opaque_handle, HookEvent, HookKind, HookResult, HookVerdict, MutableHookEvent, SdkStatus},
     hooks::{DeferredPluginAction, HookDispatchContext, HookQueryState, MAX_TRIGGER_SCENE_ACTORS},
+    rpc::{RpcRegistry, MAX_RPC_PAYLOAD_BYTES},
     ui::{
         HudMeterEntry, InteractionPrompt, PromptMode, RadialMenuEntry, UiRegistry,
         MAX_HUD_METERS, MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
@@ -249,6 +250,7 @@ struct HookEventView {
     scene_handle: u64,
     actor_handle: u64,
     param_hash: u64,
+    payload_hash: u64,
     delta_sec: f32,
     delta_ms: f32,
     active_tick: Arc<AtomicU64>,
@@ -284,6 +286,10 @@ impl UserData for HookEventView {
             this.check_epoch()?;
             Ok(this.param_hash as i64)
         });
+        fields.add_field_method_get("payload_hash", |_, this| {
+            this.check_epoch()?;
+            Ok(this.payload_hash as i64)
+        });
         fields.add_field_method_get("delta_sec", |_, this| {
             this.check_epoch()?;
             Ok(this.delta_sec)
@@ -291,6 +297,181 @@ impl UserData for HookEventView {
         fields.add_field_method_get("delta_ms", |_, this| {
             this.check_epoch()?;
             Ok(this.delta_ms)
+        });
+    }
+}
+
+/// Mutable epoch-guarded event view passed to pre-resolution Lua event hooks (`v0.9+`).
+struct MutableHookEventView {
+    event: Arc<Mutex<MutableHookEvent>>,
+    mutated: Arc<AtomicBool>,
+    active_tick: Arc<AtomicU64>,
+    expected_tick: u64,
+}
+
+impl MutableHookEventView {
+    fn check_epoch(&self) -> mlua::Result<()> {
+        let current = self.active_tick.load(Ordering::Acquire);
+        if current == u64::MAX || current != self.expected_tick {
+            return Err(mlua::Error::RuntimeError(
+                "stale mutable event view accessed outside its tick epoch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_ev<T>(&self, f: impl FnOnce(&MutableHookEvent) -> T) -> mlua::Result<T> {
+        self.check_epoch()?;
+        let guard = self
+            .event
+            .lock()
+            .map_err(|_| mlua::Error::RuntimeError("mutable event lock poisoned".into()))?;
+        Ok(f(&guard))
+    }
+
+    fn write_ev(&self, f: impl FnOnce(&mut MutableHookEvent) -> mlua::Result<()>) -> mlua::Result<()> {
+        self.check_epoch()?;
+        let mut guard = self
+            .event
+            .lock()
+            .map_err(|_| mlua::Error::RuntimeError("mutable event lock poisoned".into()))?;
+        f(&mut guard)?;
+        self.mutated.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn parse_lua_pos_tbl(pos_tbl: &Table) -> mlua::Result<[f32; 3]> {
+    let (x, y, z) = if pos_tbl.contains_key("x")?
+        || pos_tbl.contains_key("y")?
+        || pos_tbl.contains_key("z")?
+    {
+        (
+            pos_tbl.get::<Option<f32>>("x")?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>("y")?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>("z")?.unwrap_or(0.0),
+        )
+    } else {
+        (
+            pos_tbl.get::<Option<f32>>(1)?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>(2)?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>(3)?.unwrap_or(0.0),
+        )
+    };
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err(mlua::Error::RuntimeError("pos coordinates must be finite".into()));
+    }
+    Ok([x, y, z])
+}
+
+impl UserData for MutableHookEventView {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("tick", |_, this| this.read_ev(|e| e.tick as i64));
+        fields.add_field_method_get("kind", |_, this| this.read_ev(|e| e.kind as i64));
+        fields.add_field_method_get("event_type_hash", |_, this| {
+            this.read_ev(|e| i64::from(e.event_type_hash))
+        });
+        fields.add_field_method_set("event_type_hash", |_, this, v: i64| {
+            this.write_ev(|e| {
+                e.event_type_hash = v as u32;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("flags", |_, this| this.read_ev(|e| i64::from(e.flags)));
+        fields.add_field_method_set("flags", |_, this, v: i64| {
+            this.write_ev(|e| {
+                e.flags = v as u32;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("source_actor", |_, this| {
+            this.read_ev(|e| e.source_actor as i64)
+        });
+        fields.add_field_method_set("source_actor", |_, this, v: i64| {
+            this.write_ev(|e| {
+                e.source_actor = v as u64;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("target_actor", |_, this| {
+            this.read_ev(|e| e.target_actor as i64)
+        });
+        fields.add_field_method_set("target_actor", |_, this, v: i64| {
+            this.write_ev(|e| {
+                e.target_actor = v as u64;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("actor_handle", |_, this| {
+            this.read_ev(|e| {
+                if e.target_actor != 0 {
+                    e.target_actor as i64
+                } else {
+                    e.source_actor as i64
+                }
+            })
+        });
+        fields.add_field_method_get("scene_handle", |_, this| {
+            this.check_epoch()?;
+            Ok(0i64)
+        });
+        fields.add_field_method_get("param_hash", |_, this| {
+            this.read_ev(|e| i64::from(e.event_type_hash))
+        });
+        fields.add_field_method_get("payload_u64", |_, this| {
+            this.read_ev(|e| e.payload_u64 as i64)
+        });
+        fields.add_field_method_set("payload_u64", |_, this, v: i64| {
+            this.write_ev(|e| {
+                e.payload_u64 = v as u64;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("payload_hash", |_, this| {
+            this.read_ev(|e| e.payload_u64 as i64)
+        });
+        fields.add_field_method_set("payload_hash", |_, this, v: i64| {
+            this.write_ev(|e| {
+                e.payload_u64 = v as u64;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("radius_m", |_, this| this.read_ev(|e| e.radius_m));
+        fields.add_field_method_set("radius_m", |_, this, v: f32| {
+            if !v.is_finite() || v < 0.0 {
+                return Err(mlua::Error::RuntimeError(
+                    "radius_m must be finite and >= 0".into(),
+                ));
+            }
+            this.write_ev(|e| {
+                e.radius_m = v;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("amount", |_, this| this.read_ev(|e| e.amount));
+        fields.add_field_method_set("amount", |_, this, v: f32| {
+            if !v.is_finite() {
+                return Err(mlua::Error::RuntimeError("amount must be finite".into()));
+            }
+            this.write_ev(|e| {
+                e.amount = v;
+                Ok(())
+            })
+        });
+        fields.add_field_method_get("pos", |lua, this| {
+            let p = this.read_ev(|e| e.world_pos)?;
+            let tbl = lua.create_table()?;
+            tbl.set("x", p[0])?;
+            tbl.set("y", p[1])?;
+            tbl.set("z", p[2])?;
+            Ok(tbl)
+        });
+        fields.add_field_method_set("pos", |_, this, tbl: Table| {
+            let parsed = parse_lua_pos_tbl(&tbl)?;
+            this.write_ev(|e| {
+                e.world_pos = parsed;
+                Ok(())
+            })
         });
     }
 }
@@ -313,6 +494,7 @@ pub struct LuaPluginSandbox {
     hook_budget: Arc<AtomicU64>,
     hook_tripped: Arc<AtomicBool>,
     active_tick: Arc<AtomicU64>,
+    rpc: Arc<RpcRegistry>,
     empty_query_state: Arc<HookQueryState>,
     query_state: Arc<Mutex<Arc<HookQueryState>>>,
     staged_aborts: Arc<Mutex<Vec<u64>>>,
@@ -322,9 +504,11 @@ pub struct LuaPluginSandbox {
     staged_meters: Arc<Mutex<Vec<HudMeterEntry>>>,
     staged_menu_tabs: Arc<Mutex<Vec<MenuTab>>>,
     staged_menu_items: Arc<Mutex<Vec<MenuItem>>>,
+    staged_rpc_exports: Arc<Mutex<Vec<u64>>>,
     committed_ui: Mutex<UiRegistry>,
     committed_menu: Mutex<MenuHost>,
     committed_hotkeys: Mutex<HotkeyRegistry>,
+    committed_rpc_exports: Mutex<Vec<u64>>,
 }
 
 impl std::fmt::Debug for LuaPluginSandbox {
@@ -336,6 +520,38 @@ impl std::fmt::Debug for LuaPluginSandbox {
             .finish()
     }
 }
+
+fn rpc_status_str(status: SdkStatus) -> &'static str {
+    match status {
+        SdkStatus::Ok => "ok",
+        SdkStatus::InvalidHandle => "invalid_handle",
+        SdkStatus::BufferTooSmall => "buffer_too_small",
+        SdkStatus::AbiMismatch => "abi_mismatch",
+        SdkStatus::ReentrancyDenied => "reentrancy_denied",
+        SdkStatus::BudgetExceeded => "budget_exceeded",
+        SdkStatus::InternalError => "internal_error",
+        SdkStatus::NotFound => "not_found",
+        SdkStatus::Busy => "busy",
+    }
+}
+
+fn resolve_hash_or_name(val: &mlua::Value) -> mlua::Result<u64> {
+    match val {
+        mlua::Value::Integer(n) => Ok(*n as u64),
+        mlua::Value::String(s) => {
+            let txt = s.to_str()?;
+            validate_key_len(&txt, "rpc key")?;
+            Ok(if txt.is_empty() {
+                0
+            } else {
+                hash_canonical_str(&txt)
+            })
+        }
+        _ => Ok(0),
+    }
+}
+
+const LUA_RPC_EXPORTS_REG_KEY: &str = "__backlot_rpc_exports";
 
 impl LuaPluginSandbox {
     pub fn new(
@@ -358,6 +574,24 @@ impl LuaPluginSandbox {
         instruction_budget: u64,
         plugin_dir: Option<PathBuf>,
         config: BTreeMap<String, String>,
+    ) -> Result<Self, LuaSandboxError> {
+        Self::with_plugin_dir_config_and_rpc(
+            plugin_name,
+            memory_limit_bytes,
+            instruction_budget,
+            plugin_dir,
+            config,
+            Arc::new(RpcRegistry::new()),
+        )
+    }
+
+    pub fn with_plugin_dir_config_and_rpc(
+        plugin_name: impl Into<String>,
+        memory_limit_bytes: usize,
+        instruction_budget: u64,
+        plugin_dir: Option<PathBuf>,
+        config: BTreeMap<String, String>,
+        rpc: Arc<RpcRegistry>,
     ) -> Result<Self, LuaSandboxError> {
         let plugin_name = plugin_name.into();
         let plugin_id_hash = hash_canonical_str(&plugin_name);
@@ -422,7 +656,9 @@ impl LuaPluginSandbox {
         let staged_meters = Arc::new(Mutex::new(Vec::<HudMeterEntry>::new()));
         let staged_menu_tabs = Arc::new(Mutex::new(Vec::<MenuTab>::new()));
         let staged_menu_items = Arc::new(Mutex::new(Vec::<MenuItem>::new()));
+        let staged_rpc_exports = Arc::new(Mutex::new(Vec::<u64>::new()));
         let active_imports = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
+        lua.set_named_registry_value(LUA_RPC_EXPORTS_REG_KEY, lua.create_table()?)?;
 
         // Expose minimal safe `host` API table with lossless 64-bit integer bitcasting.
         let host = lua.create_table()?;
@@ -2202,6 +2438,252 @@ impl LuaPluginSandbox {
             )?,
         )?;
 
+        let rpc_exports_ref = Arc::clone(&staged_rpc_exports);
+        host.set(
+            "export",
+            lua.create_function(move |lua_ctx, (fn_name, callback): (String, Function)| {
+                if fn_name.is_empty() {
+                    return Ok(false);
+                }
+                validate_key_len(&fn_name, "rpc fn")?;
+                let fn_hash = hash_canonical_str(&fn_name);
+                let reg_tbl: Table = lua_ctx.named_registry_value(LUA_RPC_EXPORTS_REG_KEY)?;
+                reg_tbl.set(fn_hash as i64, callback)?;
+                let mut guard = rpc_exports_ref.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_rpc_exports lock poisoned".into())
+                })?;
+                if !guard.contains(&fn_hash) {
+                    guard.push(fn_hash);
+                }
+                Ok(true)
+            })?,
+        )?;
+
+        let rpc_call_ref = Arc::clone(&rpc);
+        host.set(
+            "call_export",
+            lua.create_function(
+                move |_, (plugin_val, fn_val, payload_opt): (mlua::Value, mlua::Value, Option<String>)| {
+                    let plugin_hash = resolve_hash_or_name(&plugin_val)?;
+                    let fn_hash = resolve_hash_or_name(&fn_val)?;
+                    if plugin_hash == 0 || fn_hash == 0 {
+                        return Ok((false, None::<String>, "invalid_handle"));
+                    }
+                    let payload = payload_opt.unwrap_or_default();
+                    if payload.len() > MAX_RPC_PAYLOAD_BYTES {
+                        return Ok((false, None::<String>, "buffer_too_small"));
+                    }
+                    match rpc_call_ref.call_export(plugin_hash, fn_hash, &payload) {
+                        Ok(res) => Ok((true, Some(res), "ok")),
+                        Err(status) => Ok((false, None::<String>, rpc_status_str(status))),
+                    }
+                },
+            )?,
+        )?;
+
+        let rpc_has_ref = Arc::clone(&rpc);
+        host.set(
+            "has_export",
+            lua.create_function(move |_, (plugin_val, fn_val): (mlua::Value, mlua::Value)| {
+                let plugin_hash = resolve_hash_or_name(&plugin_val)?;
+                let fn_hash = resolve_hash_or_name(&fn_val)?;
+                Ok(rpc_has_ref.has_export(plugin_hash, fn_hash))
+            })?,
+        )?;
+
+        let st_play_clip = Arc::clone(&staged_triggers);
+        host.set(
+            "play_clip",
+            lua.create_function(
+                move |_, (actor_handle, clip_ref, opts_opt): (i64, String, Option<Table>)| {
+                    if actor_handle == 0 || clip_ref.trim().is_empty() {
+                        return Ok(false);
+                    }
+                    validate_key_len(&clip_ref, "clip_ref")?;
+                    let mut looping = None;
+                    let mut rate = 1.0f32;
+                    let mut blend_in_sec = 0.25f32;
+                    let mut blend_out_sec = 0.25f32;
+                    let mut bone_mask = hash_canonical_str("__backlot_direct_clip");
+                    let mut additive = None;
+                    let mut duration_sec = None;
+
+                    if let Some(opts) = opts_opt {
+                        if let Some(lp) = opts.get::<Option<bool>>("looping")? {
+                            looping = Some(lp);
+                        }
+                        if let Some(r) = opts.get::<Option<f32>>("rate")? {
+                            if !r.is_finite() || r <= 0.0 {
+                                return Ok(false);
+                            }
+                            rate = r;
+                        }
+                        if let Some(bi) = opts.get::<Option<f32>>("blend_in_sec")? {
+                            if !bi.is_finite() || bi < 0.0 {
+                                return Ok(false);
+                            }
+                            blend_in_sec = bi;
+                        }
+                        if let Some(bo) = opts.get::<Option<f32>>("blend_out_sec")? {
+                            if !bo.is_finite() || bo < 0.0 {
+                                return Ok(false);
+                            }
+                            blend_out_sec = bo;
+                        }
+                        if let Some(bm) = opts.get::<Option<mlua::Value>>("bone_mask")? {
+                            let resolved = match bm {
+                                mlua::Value::Integer(n) => n as u64,
+                                mlua::Value::String(s) => {
+                                    let txt = s.to_str()?;
+                                    validate_key_len(&txt, "bone_mask")?;
+                                    if txt.is_empty() {
+                                        bone_mask
+                                    } else {
+                                        hash_canonical_str(&txt)
+                                    }
+                                }
+                                _ => return Ok(false),
+                            };
+                            bone_mask = resolved;
+                        }
+                        if let Some(ad) = opts.get::<Option<bool>>("additive")? {
+                            additive = Some(ad);
+                        }
+                        if let Some(dur) = opts.get::<Option<f32>>("duration_sec")? {
+                            if !dur.is_finite() || dur <= 0.0 {
+                                return Ok(false);
+                            }
+                            duration_sec = Some(dur);
+                        }
+                    }
+
+                    let mut guard = st_play_clip.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::PlayClip {
+                        owner_id: plugin_id_hash,
+                        actor_handle: actor_handle as u64,
+                        clip_ref,
+                        looping,
+                        rate,
+                        blend_in_sec,
+                        blend_out_sec,
+                        bone_mask,
+                        additive,
+                        duration_sec,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_stop_clip = Arc::clone(&staged_triggers);
+        host.set(
+            "stop_clip",
+            lua.create_function(move |_, (actor_handle, blend_out_opt): (i64, Option<f32>)| {
+                if actor_handle == 0 {
+                    return Ok(false);
+                }
+                if let Some(b) = blend_out_opt {
+                    if !b.is_finite() || b < 0.0 {
+                        return Ok(false);
+                    }
+                }
+                let mut guard = st_stop_clip.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::StopClip {
+                    actor_handle: actor_handle as u64,
+                    blend_out_sec: blend_out_opt,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let qs_is_playing = Arc::clone(&query_state);
+        host.set(
+            "is_playing_clip",
+            lua.create_function(move |_, (actor_handle, filter_opt): (i64, Option<String>)| {
+                if actor_handle == 0 {
+                    return Ok(false);
+                }
+                let qs = qs_is_playing
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let Some(active) = qs.active_direct_clips.get(&(actor_handle as u64)) else {
+                    return Ok(false);
+                };
+                match filter_opt.as_deref().map(str::trim) {
+                    None | Some("") => Ok(true),
+                    Some(target) => Ok(active == target
+                        || active.ends_with(&format!("/{target}"))
+                        || active.ends_with(&format!("/{target}.bclip"))),
+                }
+            })?,
+        )?;
+
+        let qs_core_meter = Arc::clone(&query_state);
+        host.set(
+            "get_core_meter",
+            lua.create_function(move |_, (actor_handle, meter_val): (i64, mlua::Value)| {
+                if actor_handle == 0 {
+                    return Ok(None::<f32>);
+                }
+                let meter_id = match meter_val {
+                    mlua::Value::Integer(n) if (0..=4).contains(&n) => Some(n as u32),
+                    mlua::Value::String(s) => {
+                        let name = s.to_str()?;
+                        match name.trim().to_ascii_lowercase().as_str() {
+                            "health" => Some(0),
+                            "stamina" => Some(1),
+                            "comfort" => Some(2),
+                            "stress" => Some(3),
+                            "engagement" => Some(4),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(id) = meter_id else {
+                    return Ok(None::<f32>);
+                };
+                let qs = qs_core_meter
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let h = actor_handle as u64;
+                let out = match id {
+                    0 => qs.actors.get(&h).map(|s| s.health_norm),
+                    1 => qs.actors.get(&h).map(|s| s.stamina_norm),
+                    2 => qs.core_meters.get(&h).map(|m| m[0]),
+                    3 => qs.core_meters.get(&h).map(|m| m[1]),
+                    4 => qs.core_meters.get(&h).map(|m| m[2]),
+                    _ => None,
+                };
+                Ok(out)
+            })?,
+        )?;
+
+        let qs_world_tick = Arc::clone(&query_state);
+        host.set(
+            "get_world_tick",
+            lua.create_function(move |_, ()| {
+                let qs = qs_world_tick
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.world_tick as i64)
+            })?,
+        )?;
+
         globals.set("host", host)?;
 
         // Install a persistent instruction-budget hook for the entire lifetime of `lua`
@@ -2239,6 +2721,7 @@ impl LuaPluginSandbox {
             active_tick,
             empty_query_state,
             query_state,
+            rpc,
             staged_aborts,
             staged_triggers,
             staged_prompts,
@@ -2246,9 +2729,11 @@ impl LuaPluginSandbox {
             staged_meters,
             staged_menu_tabs,
             staged_menu_items,
+            staged_rpc_exports,
             committed_ui: Mutex::new(UiRegistry::default()),
             committed_menu: Mutex::new(MenuHost::new()),
             committed_hotkeys: Mutex::new(HotkeyRegistry::new()),
+            committed_rpc_exports: Mutex::new(Vec::new()),
         })
     }
 
@@ -2291,6 +2776,12 @@ impl LuaPluginSandbox {
             HookKind::OnFrame => "on_frame",
             HookKind::OnGarmentStateChanged => "on_garment_state_changed",
             HookKind::OnApproachFailed => "on_approach_failed",
+            HookKind::OnActorDamaged => "on_actor_damaged",
+            HookKind::OnMeleeImpact => "on_melee_impact",
+            HookKind::OnWeaponFired => "on_weapon_fired",
+            HookKind::OnEntityCreated => "on_entity_created",
+            HookKind::OnEntityRemoved => "on_entity_removed",
+            HookKind::OnShockingEvent => "on_shocking_event",
         }
     }
 
@@ -2330,6 +2821,9 @@ impl LuaPluginSandbox {
         if let Ok(mut g) = self.staged_menu_items.lock() {
             g.clear();
         }
+        if let Ok(mut g) = self.staged_rpc_exports.lock() {
+            g.clear();
+        }
     }
 
     fn commit_staged_ui_and_menu(&self) {
@@ -2362,7 +2856,88 @@ impl LuaPluginSandbox {
                 }
             }
         }
+        if let Ok(mut committed) = self.committed_rpc_exports.lock() {
+            if let Ok(mut g) = self.staged_rpc_exports.lock() {
+                for h in g.drain(..) {
+                    if !committed.contains(&h) {
+                        committed.push(h);
+                    }
+                }
+            }
+        }
         self.clear_staged_ui_and_menu();
+    }
+
+    /// Bind any newly committed `host.export(...)` Lua callbacks onto `rpc`.
+    pub fn bind_rpc_exports(sandbox: &Arc<Mutex<Self>>, rpc: &RpcRegistry) {
+        let (plugin_hash, export_hashes) = {
+            let Ok(guard) = sandbox.lock() else {
+                return;
+            };
+            let ph = guard.plugin_id_hash;
+            let hashes = if let Ok(mut g) = guard.committed_rpc_exports.lock() {
+                std::mem::take(&mut *g)
+            } else {
+                Vec::new()
+            };
+            (ph, hashes)
+        };
+        for fn_hash in export_hashes {
+            let weak = Arc::downgrade(sandbox);
+            rpc.export(
+                plugin_hash,
+                fn_hash,
+                Arc::new(move |payload| {
+                    let Some(sb) = weak.upgrade() else {
+                        return Err(SdkStatus::NotFound);
+                    };
+                    let Ok(guard) = sb.try_lock() else {
+                        return Err(SdkStatus::Busy);
+                    };
+                    guard.invoke_rpc_export(fn_hash, payload)
+                }),
+            );
+        }
+    }
+
+    /// Execute a previously registered Lua `host.export(name, fn)` callback inside the sandbox budget.
+    pub fn invoke_rpc_export(&self, fn_hash: u64, payload: &str) -> Result<String, SdkStatus> {
+        let budget = self.instruction_budget;
+        let res = self.with_instruction_budget_limit(budget, || {
+            let reg_tbl: Table = self.lua.named_registry_value(LUA_RPC_EXPORTS_REG_KEY)?;
+            let func: Option<Function> = reg_tbl.get(fn_hash as i64)?;
+            let Some(f) = func else {
+                return Err(mlua::Error::RuntimeError("__RPC_NOT_FOUND__".into()));
+            };
+            let ret: mlua::Value = f.call(payload)?;
+            match ret {
+                mlua::Value::Nil => Ok(String::new()),
+                mlua::Value::String(s) => Ok(s.to_str()?.to_string()),
+                mlua::Value::Integer(n) => Ok(n.to_string()),
+                mlua::Value::Number(n) => Ok(n.to_string()),
+                mlua::Value::Boolean(b) => Ok(if b { "true".into() } else { "false".into() }),
+                _ => Err(mlua::Error::RuntimeError(
+                    "host.export callback must return string, number, boolean, or nil".into(),
+                )),
+            }
+        });
+        match res {
+            Ok(out) => {
+                if out.len() > MAX_RPC_PAYLOAD_BYTES {
+                    Err(SdkStatus::BufferTooSmall)
+                } else {
+                    Ok(out)
+                }
+            }
+            Err(LuaSandboxError::BudgetExceeded { .. }) => Err(SdkStatus::BudgetExceeded),
+            Err(LuaSandboxError::Lua(e)) => {
+                if e.to_string().contains("__RPC_NOT_FOUND__") {
+                    Err(SdkStatus::NotFound)
+                } else {
+                    Err(SdkStatus::InternalError)
+                }
+            }
+        }
     }
 
     pub fn drain_ui_into(&self, target: &mut UiRegistry) {
@@ -2436,6 +3011,7 @@ impl LuaPluginSandbox {
     }
 
     pub fn load_script(&self, source: &str) -> Result<(), LuaSandboxError> {
+        let _rpc_guard = self.rpc.enter_plugin(self.plugin_id_hash);
         self.clear_staged_ui_and_menu();
         self.clear_staged_hotkeys();
         let res = self.with_instruction_budget(|| {
@@ -2456,6 +3032,60 @@ impl LuaPluginSandbox {
                 self.clear_staged_ui_and_menu();
                 self.clear_staged_hotkeys();
                 Err(err)
+            }
+        }
+    }
+
+    fn begin_callback_scope(&self, tick: u64, ctx: &HookDispatchContext) {
+        self.active_tick.store(tick, Ordering::Release);
+        if let Ok(mut qs) = self.query_state.lock() {
+            *qs = Arc::clone(&ctx.query);
+        }
+        if let Ok(mut g) = self.staged_aborts.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.staged_triggers.lock() {
+            g.clear();
+        }
+        self.clear_staged_ui_and_menu();
+    }
+
+    fn finish_callback_scope<T>(
+        &self,
+        res: Result<T, LuaSandboxError>,
+        ctx: &mut HookDispatchContext,
+    ) -> Result<T, SdkStatus> {
+        self.active_tick.store(u64::MAX, Ordering::Release);
+        if let Ok(mut qs) = self.query_state.lock() {
+            *qs = Arc::clone(&self.empty_query_state);
+        }
+        match res {
+            Ok(val) => {
+                if let Ok(mut g) = self.staged_aborts.lock() {
+                    for scene_id in g.drain(..) {
+                        let _ = ctx.queue_abort_scene(scene_id);
+                    }
+                }
+                if let Ok(mut g) = self.staged_triggers.lock() {
+                    for action in g.drain(..) {
+                        let _ = ctx.queue_deferred_action(action);
+                    }
+                }
+                self.commit_staged_ui_and_menu();
+                Ok(val)
+            }
+            Err(err) => {
+                if let Ok(mut g) = self.staged_aborts.lock() {
+                    g.clear();
+                }
+                if let Ok(mut g) = self.staged_triggers.lock() {
+                    g.clear();
+                }
+                self.clear_staged_ui_and_menu();
+                match err {
+                    LuaSandboxError::BudgetExceeded { .. } => Err(SdkStatus::BudgetExceeded),
+                    LuaSandboxError::Lua(_) => Err(SdkStatus::InternalError),
+                }
             }
         }
     }
@@ -2490,18 +3120,10 @@ impl LuaPluginSandbox {
         } else {
             delta_sec * 1_000.0
         };
+        let payload_hash = ctx.query.event_payload_hash;
 
-        self.active_tick.store(event.tick, Ordering::Release);
-        if let Ok(mut qs) = self.query_state.lock() {
-            *qs = Arc::clone(&ctx.query);
-        }
-        if let Ok(mut g) = self.staged_aborts.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.staged_triggers.lock() {
-            g.clear();
-        }
-        self.clear_staged_ui_and_menu();
+        let _rpc_guard = self.rpc.enter_plugin(self.plugin_id_hash);
+        self.begin_callback_scope(event.tick, ctx);
 
         let res = self.with_instruction_budget_limit(budget, || {
             let globals = self.lua.globals();
@@ -2513,6 +3135,7 @@ impl LuaPluginSandbox {
                 scene_handle: event.scene_handle,
                 actor_handle: event.actor_handle,
                 param_hash: event.param_hash,
+                payload_hash,
                 delta_sec,
                 delta_ms,
                 active_tick: Arc::clone(&self.active_tick),
@@ -2526,40 +3149,145 @@ impl LuaPluginSandbox {
             }
         });
 
-        // Invalidate epoch and release the shared query snapshot so host Arc refcount returns to 1.
-        self.active_tick.store(u64::MAX, Ordering::Release);
-        if let Ok(mut qs) = self.query_state.lock() {
-            *qs = Arc::clone(&self.empty_query_state);
-        }
+        self.finish_callback_scope(res, ctx)
+    }
 
-        match res {
-            Ok(hook_res) => {
-                // Only commit staged actions, UI & menu when the callback completed without error/budget trip.
-                if let Ok(mut g) = self.staged_aborts.lock() {
-                    for scene_id in g.drain(..) {
-                        let _ = ctx.queue_abort_scene(scene_id);
+    /// Invoke a mutable pre-resolution Lua event callback (ABI v0.9+), supporting
+    /// field mutation on `ev` and `"allow"` / `"modify"` / `"cancel"` (or table override) returns.
+    pub fn invoke_mutable_hook(
+        &self,
+        event: &mut MutableHookEvent,
+        ctx: &mut HookDispatchContext,
+    ) -> Result<HookVerdict, SdkStatus> {
+        let Some(kind) = event.hook_kind() else {
+            return Err(SdkStatus::InvalidHandle);
+        };
+        let fn_name = Self::lua_callback_name(kind);
+        let budget = self.instruction_budget_for_hook(kind);
+        let prev_event = *event;
+        let shared_ev = Arc::new(Mutex::new(*event));
+        let mutated = Arc::new(AtomicBool::new(false));
+
+        let _rpc_guard = self.rpc.enter_plugin(self.plugin_id_hash);
+        self.begin_callback_scope(prev_event.tick, ctx);
+
+        let res = self.with_instruction_budget_limit(budget, || {
+            let globals = self.lua.globals();
+            let Ok(func) = globals.get::<Function>(fn_name) else {
+                return Ok(HookVerdict::Allow);
+            };
+            let ev_view = MutableHookEventView {
+                event: Arc::clone(&shared_ev),
+                mutated: Arc::clone(&mutated),
+                active_tick: Arc::clone(&self.active_tick),
+                expected_tick: prev_event.tick,
+            };
+            let ret: mlua::Value = func.call(ev_view)?;
+            match ret {
+                mlua::Value::Nil => Ok(if mutated.load(Ordering::Acquire) {
+                    HookVerdict::Modify
+                } else {
+                    HookVerdict::Allow
+                }),
+                mlua::Value::String(s) => {
+                    let verdict_str = s.to_str()?.trim().to_ascii_lowercase();
+                    match verdict_str.as_str() {
+                        "cancel" | "drop" | "handled" => Ok(HookVerdict::Cancel),
+                        "modify" | "rewrite" => Ok(HookVerdict::Modify),
+                        "allow" | "pass_through" | "" => Ok(if mutated.load(Ordering::Acquire) {
+                            HookVerdict::Modify
+                        } else {
+                            HookVerdict::Allow
+                        }),
+                        other => Err(mlua::Error::RuntimeError(format!(
+                            "invalid mutable hook verdict `{other}`"
+                        ))),
                     }
                 }
-                if let Ok(mut g) = self.staged_triggers.lock() {
-                    for action in g.drain(..) {
-                        let _ = ctx.queue_deferred_action(action);
+                mlua::Value::Table(tbl) => {
+                    let mut guard = shared_ev.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("mutable event lock poisoned".into())
+                    })?;
+                    let mut did_modify = mutated.load(Ordering::Acquire);
+                    if let Some(v) = tbl.get::<Option<i64>>("event_type_hash")? {
+                        guard.event_type_hash = v as u32;
+                        did_modify = true;
+                    }
+                    if let Some(v) = tbl.get::<Option<i64>>("flags")? {
+                        guard.flags = v as u32;
+                        did_modify = true;
+                    }
+                    if let Some(v) = tbl.get::<Option<i64>>("source_actor")? {
+                        guard.source_actor = v as u64;
+                        did_modify = true;
+                    }
+                    if let Some(v) = tbl.get::<Option<i64>>("target_actor")? {
+                        guard.target_actor = v as u64;
+                        did_modify = true;
+                    }
+                    if let Some(v) = tbl
+                        .get::<Option<i64>>("payload_u64")?
+                        .or(tbl.get::<Option<i64>>("payload_hash")?)
+                    {
+                        guard.payload_u64 = v as u64;
+                        did_modify = true;
+                    }
+                    if let Some(r) = tbl.get::<Option<f32>>("radius_m")? {
+                        if !r.is_finite() || r < 0.0 {
+                            return Err(mlua::Error::RuntimeError(
+                                "radius_m must be finite and >= 0".into(),
+                            ));
+                        }
+                        guard.radius_m = r;
+                        did_modify = true;
+                    }
+                    if let Some(a) = tbl.get::<Option<f32>>("amount")? {
+                        if !a.is_finite() {
+                            return Err(mlua::Error::RuntimeError("amount must be finite".into()));
+                        }
+                        guard.amount = a;
+                        did_modify = true;
+                    }
+                    if let Some(pos_tbl) = tbl.get::<Option<Table>>("pos")? {
+                        guard.world_pos = parse_lua_pos_tbl(&pos_tbl)?;
+                        did_modify = true;
+                    }
+                    if did_modify {
+                        mutated.store(true, Ordering::Release);
+                    }
+                    let explicit = tbl
+                        .get::<Option<String>>("verdict")?
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    match explicit.as_deref() {
+                        Some("cancel") | Some("drop") | Some("handled") => Ok(HookVerdict::Cancel),
+                        Some("modify") | Some("rewrite") => Ok(HookVerdict::Modify),
+                        None | Some("allow") | Some("pass_through") | Some("") => Ok(if did_modify {
+                            HookVerdict::Modify
+                        } else {
+                            HookVerdict::Allow
+                        }),
+                        Some(other) => Err(mlua::Error::RuntimeError(format!(
+                            "invalid mutable hook table verdict `{other}`"
+                        ))),
                     }
                 }
-                self.commit_staged_ui_and_menu();
-                Ok(hook_res)
+                _ => Err(mlua::Error::RuntimeError(
+                    "mutable hook must return verdict string, table, or nil".into(),
+                )),
             }
-            Err(err) => {
-                if let Ok(mut g) = self.staged_aborts.lock() {
-                    g.clear();
+        });
+
+        let out = self.finish_callback_scope(res, ctx);
+        match out {
+            Ok(verdict) => {
+                if let Ok(guard) = shared_ev.lock() {
+                    *event = *guard;
                 }
-                if let Ok(mut g) = self.staged_triggers.lock() {
-                    g.clear();
-                }
-                self.clear_staged_ui_and_menu();
-                match err {
-                    LuaSandboxError::BudgetExceeded { .. } => Err(SdkStatus::BudgetExceeded),
-                    LuaSandboxError::Lua(_) => Err(SdkStatus::InternalError),
-                }
+                Ok(verdict)
+            }
+            Err(status) => {
+                *event = prev_event;
+                Err(status)
             }
         }
     }
@@ -2893,5 +3621,130 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn v09_lua_rpc_play_clip_core_meters_and_mutable_hooks_work() {
+        let rpc = Arc::new(RpcRegistry::new());
+        let sb_a = Arc::new(Mutex::new(
+            LuaPluginSandbox::with_plugin_dir_config_and_rpc(
+                "alpha",
+                DEFAULT_LUA_MEMORY_BYTES,
+                DEFAULT_LUA_INSTRUCTION_BUDGET,
+                None,
+                BTreeMap::new(),
+                Arc::clone(&rpc),
+            )
+            .unwrap(),
+        ));
+        sb_a.lock()
+            .unwrap()
+            .load_script(
+                r#"
+                host.export("add_ten", function(payload)
+                    local n = tonumber(payload) or 0
+                    return tostring(n + 10)
+                end)
+                host.export("bounce_b", function(payload)
+                    local ok, res, status = host.call_export("beta", "echo", payload)
+                    return status .. ":" .. tostring(res)
+                end)
+                "#,
+            )
+            .unwrap();
+        LuaPluginSandbox::bind_rpc_exports(&sb_a, &rpc);
+
+        let sb_b = Arc::new(Mutex::new(
+            LuaPluginSandbox::with_plugin_dir_config_and_rpc(
+                "beta",
+                DEFAULT_LUA_MEMORY_BYTES,
+                DEFAULT_LUA_INSTRUCTION_BUDGET,
+                None,
+                BTreeMap::new(),
+                Arc::clone(&rpc),
+            )
+            .unwrap(),
+        ));
+        sb_b.lock()
+            .unwrap()
+            .load_script(
+                r#"
+                host.export("echo", function(payload)
+                    local ok, res, status = host.call_export("alpha", "add_ten", payload)
+                    return status .. ":" .. tostring(ok)
+                end)
+                function on_tick_1hz(ev)
+                    assert(ev.payload_hash == 98765)
+                    assert(host.get_world_tick() == 42)
+                    assert(math.abs(host.get_core_meter(ev.actor_handle, "health") - 0.85) < 1e-5)
+                    assert(math.abs(host.get_core_meter(ev.actor_handle, 2) - 0.55) < 1e-5)
+                    assert(host.has_export("alpha", "add_ten"))
+                    local ok, res, st = host.call_export("alpha", "add_ten", "32")
+                    assert(ok and res == "42" and st == "ok")
+                    local ok2, res2, st2 = host.call_export("alpha", "bounce_b", "1")
+                    assert(ok2 and res2 == "busy:nil" and st2 == "ok")
+                    assert(host.is_playing_clip(ev.actor_handle, "floss"))
+                    assert(host.play_clip(ev.actor_handle, "floss", { looping = true, bone_mask = "upper_body", rate = 1.25 }))
+                    assert(host.stop_clip(ev.actor_handle, 0.2))
+                    return "handled"
+                end
+                function on_actor_damaged(ev)
+                    assert(ev.amount == 50.0)
+                    ev.amount = 10.0
+                    ev.pos = { x = 3.0, y = 4.0, z = 5.0 }
+                    return "modify"
+                end
+                "#,
+            )
+            .unwrap();
+        LuaPluginSandbox::bind_rpc_exports(&sb_b, &rpc);
+
+        let actor = crate::abi::pack_opaque_handle(4, 1);
+        let mut qs = HookQueryState {
+            world_tick: 42,
+            event_payload_hash: 98765,
+            ..HookQueryState::default()
+        };
+        qs.actors.insert(
+            actor,
+            crate::abi::ActorQuerySnapshot {
+                actor_handle: actor,
+                health_norm: 0.85,
+                stamina_norm: 0.75,
+                in_scene: 0,
+                flags: 0,
+                region_hash: 0,
+                pos_xyz: [0.0; 3],
+                _pad: 0,
+            },
+        );
+        qs.core_meters.insert(actor, [0.55, 0.25, 0.75]);
+        qs.active_direct_clips
+            .insert(actor, "clips/floss.bclip".to_string());
+
+        let mut ctx = HookDispatchContext::with_query_state(vec![], qs);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 5, 0, actor, 0);
+        assert_eq!(sb_b.lock().unwrap().invoke_hook(&ev, &mut ctx), Ok(HookResult::Handled));
+        let actions = ctx.drain_actions();
+        assert_eq!(actions.len(), 2);
+
+        let mut mev = MutableHookEvent::new(
+            HookKind::OnActorDamaged,
+            6,
+            1,
+            0,
+            actor,
+            actor,
+            [0.0; 3],
+            0.0,
+            0,
+            50.0,
+        );
+        assert_eq!(
+            sb_b.lock().unwrap().invoke_mutable_hook(&mut mev, &mut ctx),
+            Ok(HookVerdict::Modify)
+        );
+        assert!((mev.amount - 10.0).abs() < 1e-5);
+        assert_eq!(mev.world_pos, [3.0, 4.0, 5.0]);
     }
 }
