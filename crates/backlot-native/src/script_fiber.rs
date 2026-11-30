@@ -65,7 +65,8 @@ pub enum NativeFiberCommand {
         state: u8,
     },
     /// Align two actors at a shared origin and play paired animations (using an engine anim scene
-    /// when optional `slot_a`/`slot_b` hints are supplied, or synchronized `TASK_PLAY_ANIM`).
+    /// when optional `slot_a`/`slot_b` hints are supplied, or synchronized `TASK_PLAY_ANIM` with
+    /// pairwise no-collision, root anchoring, and per-actor alignment offsets).
     PlayPairedAnim {
         actor_a: u32,
         actor_b: u32,
@@ -75,6 +76,20 @@ pub enum NativeFiberCommand {
         playlist: Option<String>,
         slot_a: Option<String>,
         slot_b: Option<String>,
+        offset_xyz: [f32; 3],
+        heading_offset_deg: f32,
+        disable_collision: bool,
+    },
+    /// Live-adjust alignment offsets `(offset_xyz, heading_offset_deg)` on the active paired clip.
+    UpdatePairedNudge {
+        offset_xyz: [f32; 3],
+        heading_offset_deg: f32,
+    },
+    /// Mutually pacify two actors on the live script fiber (`clear_combat` stops active fighting).
+    SetActorPacified {
+        actor_a: u32,
+        actor_b: u32,
+        pacified: bool,
     },
     /// Restore an actor's default outfit preset.
     RestoreActorOutfit { actor: u32 },
@@ -137,6 +152,10 @@ pub mod rdr2_hashes {
     pub const VAR_STRING: u64 = 0xFA92_5AC0_0EB8_30B9;
     pub const GET_ENTITY_HEADING: u64 = 0xC230_DD95_6E2F_5507;
     pub const SET_ENTITY_COORDS_AND_HEADING: u64 = 0x203B_EFFD_BE12_E96A;
+    pub const SET_ENTITY_NO_COLLISION_ENTITY: u64 = 0xA53E_D552_0C07_654A;
+    pub const FREEZE_ENTITY_POSITION: u64 = 0x7D9E_FB7A_D6B1_9754;
+    pub const CLEAR_PED_SECONDARY_TASK: u64 = 0x176C_E0A8_F20C_2C14;
+    pub const PLAY_SOUND_FRONTEND: u64 = 0x67C5_40AA_08E4_A6F5;
     pub const REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY: u64 = 0xDF63_1E4B_CE1B_1FC4;
     pub const REMOVE_TAG_FROM_META_PED: u64 = 0xD710_A500_7C2A_C539;
     pub const UPDATE_PED_VARIATION: u64 = 0xCC8C_A3E8_8256_E58F;
@@ -249,10 +268,55 @@ fn direct_key_vk(hint: &str) -> Option<i32> {
     }
 }
 
+/// Sentinel prompt ID hash used by automatic `More...` focus-prompt pagination.
+pub const MORE_PROMPTS_SENTINEL_HASH: u64 = 0x424C_4D4F_5245_0001;
+/// Maximum simultaneous mod rows shown alongside native Greet + Antagonize (~5 total rows).
+pub const MAX_VISIBLE_MOD_PROMPTS: usize = 3;
+
+/// Compute the visible prompt slice for `page` given `all_prompts` and `max_visible_slots` (`>= 2`).
+/// When `all_prompts.len() <= max_visible_slots`, returns all prompts directly with no `More...` row.
+/// Otherwise returns `(max_visible_slots - 1)` prompts for `page` plus a synthetic `More... (p/N)` row.
+pub fn paginate_prompts(
+    all_prompts: &[NativePromptSpec],
+    page: usize,
+    max_visible_slots: usize,
+) -> (Vec<NativePromptSpec>, usize) {
+    let cap = max_visible_slots.max(2);
+    if all_prompts.len() <= cap {
+        return (all_prompts.to_vec(), 1);
+    }
+    let per_page = cap - 1;
+    let total_pages = all_prompts.len().div_ceil(per_page);
+    let safe_page = page % total_pages;
+    let start = safe_page * per_page;
+    let end = (start + per_page).min(all_prompts.len());
+    let mut out = all_prompts[start..end].to_vec();
+    out.push(NativePromptSpec {
+        id_hash: MORE_PROMPTS_SENTINEL_HASH,
+        label: format!("More... ({}/{})", safe_page + 1, total_pages),
+        input_hint: String::new(),
+        priority: i32::MIN,
+    });
+    (out, total_pages)
+}
+
 fn control_hash_for(hint: &str, used_controls: &[u32]) -> Option<u32> {
     match hint.trim() {
-        "<" | "," => Some(rdr2_hashes::UNBOUND_CONTEXT),
-        ">" | "." => Some(rdr2_hashes::UNBOUND_CONTEXT_SECONDARY),
+        "<" | "," | ">" | "." => {
+            // Prefer a visible bound control slot so RDR2's Scaleform box never hides the row,
+            // while direct VK polling (`direct_vk`) still listens to `<` / `>`.
+            rdr2_hashes::CONTROL_SLOTS
+                .iter()
+                .copied()
+                .find(|h| !used_controls.contains(h))
+                .or_else(|| {
+                    Some(if matches!(hint.trim(), "<" | ",") {
+                        rdr2_hashes::UNBOUND_CONTEXT
+                    } else {
+                        rdr2_hashes::UNBOUND_CONTEXT_SECONDARY
+                    })
+                })
+        }
         other => {
             if let Some(preferred) = rdr2_hashes::resolve_control_hash_for_hint(other) {
                 if !used_controls.contains(&preferred) {
@@ -305,9 +369,23 @@ struct PendingPairedAnim {
     slot_b: Option<String>,
     clip_a: String,
     clip_b: String,
+    offset_xyz: [f32; 3],
+    heading_offset_deg: f32,
+    disable_collision: bool,
     scene: i32,
     bound: bool,
     frames_remaining: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActivePairedFallback {
+    actor_a: u32,
+    actor_b: u32,
+    origin_xyz: [f32; 3],
+    base_heading_deg: f32,
+    offset_xyz: [f32; 3],
+    heading_offset_deg: f32,
+    collision_disabled: bool,
 }
 
 #[derive(Debug)]
@@ -350,14 +428,46 @@ pub struct Rdr2NativePromptAdapter {
     cached_cash_cents: i64,
     cached_reputation: i32,
     active_prompts: Vec<ActiveNativePrompt>,
+    prompt_page: usize,
+    prompt_total_pages: usize,
     pending_anims: Vec<PendingAnimRequest>,
     pending_scenes: Vec<PendingPairedAnim>,
     live_scenes: Vec<LiveAnimScene>,
+    active_paired: Option<ActivePairedFallback>,
+    /// Actors whose garments were modified via `SetGarmentState`, preventing accidental preset-0 resets.
+    stripped_actors: std::collections::BTreeMap<u32, Vec<u8>>,
     /// Active NPCs currently tasked via `SetActorFollow`/`TaskGoToCoord`/`PlayNamedAnim`
     /// so `host.query_actor(actor)` remains live even after the player stops focusing them.
     tracked_actors: Vec<u32>,
     /// Keep the most recent subtitle C-string alive until replaced.
     last_subtitle_cstr: Vec<u8>,
+}
+
+/// Compute `actor_b`'s world `(coords, heading_deg)` from `actor_a`'s `(origin, heading_deg)`
+/// and local offsets `(offset_xyz: [right_m, forward_m, up_m], heading_offset_deg)`.
+pub fn compute_paired_actor_b_pose(
+    origin_xyz: [f32; 3],
+    base_heading_deg: f32,
+    offset_xyz: [f32; 3],
+    heading_offset_deg: f32,
+) -> ([f32; 3], f32) {
+    let rad = base_heading_deg.to_radians();
+    // In RAGE world space, heading 0 faces +Y (`forward = (-sin(h), cos(h))`, `right = (cos(h), sin(h))`).
+    let sin_h = rad.sin();
+    let cos_h = rad.cos();
+    let ox = if offset_xyz[0].is_finite() { offset_xyz[0] } else { 0.0 };
+    let oy = if offset_xyz[1].is_finite() { offset_xyz[1] } else { 0.0 };
+    let oz = if offset_xyz[2].is_finite() { offset_xyz[2] } else { 0.0 };
+    let wx = origin_xyz[0] + ox * cos_h - oy * sin_h;
+    let wy = origin_xyz[1] + ox * sin_h + oy * cos_h;
+    let wz = origin_xyz[2] + oz;
+    let dh = if heading_offset_deg.is_finite() {
+        heading_offset_deg
+    } else {
+        0.0
+    };
+    let h = (base_heading_deg + dh).rem_euclid(360.0);
+    ([wx, wy, wz], h)
 }
 
 const LITERAL_STRING_CSTR: &[u8] = b"LITERAL_STRING\0";
@@ -538,29 +648,18 @@ impl Rdr2NativePromptAdapter {
             || group_id != self.active_group_id
             || state.prompts_revision != self.applied_revision
         {
-            self.clear_all_prompts(invoker);
-            self.active_target_entity = target_entity;
-            self.active_group_id = group_id;
-            self.applied_revision = state.prompts_revision;
-
-            let mut used_controls: Vec<u32> = Vec::with_capacity(8);
-            for spec in state.desired_prompts.iter().take(8) {
-                let Some(control_hash) = control_hash_for(&spec.input_hint, &used_controls) else {
-                    continue;
-                };
-                if direct_key_vk(&spec.input_hint).is_none() {
-                    used_controls.push(control_hash);
-                }
-                if let Some(created) =
-                    self.register_single_prompt(invoker, spec, group_id, control_hash)
-                {
-                    self.active_prompts.push(created);
-                }
+            if target_entity != self.active_target_entity
+                || state.prompts_revision != self.applied_revision
+            {
+                self.prompt_page = 0;
             }
+            self.applied_revision = state.prompts_revision;
+            self.rebuild_visible_prompts(invoker, &state.desired_prompts, target_entity, group_id);
         }
 
         // Poll each active native prompt for completion (player pressed the bottom-right key).
         if self.trigger_cooldown_frames == 0 {
+            let mut turn_page = false;
             for p in &mut self.active_prompts {
                 let mut fired = false;
                 if let Some(vk) = p.direct_vk {
@@ -578,16 +677,58 @@ impl Rdr2NativePromptAdapter {
                     ) && chk_ctx.result_bool();
                 }
                 if fired {
-                    state
-                        .pending_triggered
-                        .push((p.prompt_id_hash, target_entity as u32));
+                    if p.prompt_id_hash == MORE_PROMPTS_SENTINEL_HASH {
+                        turn_page = true;
+                    } else {
+                        state
+                            .pending_triggered
+                            .push((p.prompt_id_hash, target_entity as u32));
+                    }
                     self.trigger_cooldown_frames = 15;
                     break;
                 }
             }
+            if turn_page {
+                let total = self.prompt_total_pages.max(1);
+                self.prompt_page = (self.prompt_page + 1) % total;
+                self.rebuild_visible_prompts(
+                    invoker,
+                    &state.desired_prompts,
+                    target_entity,
+                    group_id,
+                );
+            }
         }
 
         state.probe.active_native_prompts = self.active_prompts.len();
+    }
+
+    fn rebuild_visible_prompts(
+        &mut self,
+        invoker: &mut LiveNativeInvoker,
+        desired: &[NativePromptSpec],
+        target_entity: i32,
+        group_id: i32,
+    ) {
+        self.clear_all_prompts(invoker);
+        self.active_target_entity = target_entity;
+        self.active_group_id = group_id;
+        let (page_specs, total_pages) =
+            paginate_prompts(desired, self.prompt_page, MAX_VISIBLE_MOD_PROMPTS);
+        self.prompt_total_pages = total_pages;
+
+        let mut used_controls: Vec<u32> = Vec::with_capacity(MAX_VISIBLE_MOD_PROMPTS);
+        for spec in &page_specs {
+            let Some(control_hash) = control_hash_for(&spec.input_hint, &used_controls) else {
+                continue;
+            };
+            used_controls.push(control_hash);
+            if let Some(created) =
+                self.register_single_prompt(invoker, spec, group_id, control_hash)
+            {
+                self.active_prompts.push(created);
+            }
+        }
     }
 
     fn query_focused_ped(
@@ -655,7 +796,11 @@ impl Rdr2NativePromptAdapter {
         ctrl_ctx.push_u64(u64::from(control_hash));
         let _ = invoker.invoke_on_fiber(rdr2_hashes::UI_PROMPT_SET_CONTROL_ACTION, &mut ctrl_ctx);
 
-        let mut label_cstr = spec.label.as_bytes().to_vec();
+        let mut label_cstr = if direct_vk.is_some() && !spec.label.contains('[') {
+            format!("{} [{}]", spec.label, spec.input_hint.trim()).into_bytes()
+        } else {
+            spec.label.as_bytes().to_vec()
+        };
         label_cstr.retain(|&b| b != 0);
         if label_cstr.is_empty() {
             label_cstr.extend_from_slice(b"Interact");
@@ -838,6 +983,7 @@ impl Rdr2NativePromptAdapter {
                 let mut inc_ctx = ScrNativeCallContext::new();
                 inc_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
                 inc_ctx.push_i32(delta);
+                let mut updated = false;
                 if invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_INCREMENT_INT, &mut inc_ctx) {
                     let mut cur_honor: i32 = self.cached_reputation.saturating_add(delta).clamp(-320, 320);
                     let mut get_ctx = ScrNativeCallContext::new();
@@ -845,6 +991,7 @@ impl Rdr2NativePromptAdapter {
                     get_ctx.push_u64((&mut cur_honor as *mut i32) as usize as u64);
                     let _ = invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_GET_INT, &mut get_ctx);
                     self.cached_reputation = cur_honor;
+                    updated = true;
                 } else {
                     let mut cur_honor: i32 = self.cached_reputation;
                     let mut get_ctx = ScrNativeCallContext::new();
@@ -859,7 +1006,23 @@ impl Rdr2NativePromptAdapter {
                     set_ctx.push_bool(true);
                     if invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_SET_INT, &mut set_ctx) {
                         self.cached_reputation = next_honor;
+                        updated = true;
                     }
+                }
+                if updated && delta != 0 {
+                    // Fail-safe audio feedback chime so Honor changes are perceivable in-game.
+                    let sound_name = if delta > 0 {
+                        c"Honor_Up"
+                    } else {
+                        c"Honor_Down"
+                    };
+                    let sound_set = c"HUD_HONOR_SOUNDS";
+                    let mut sfx_ctx = ScrNativeCallContext::new();
+                    sfx_ctx.push_u64(sound_name.as_ptr() as usize as u64);
+                    sfx_ctx.push_u64(sound_set.as_ptr() as usize as u64);
+                    sfx_ctx.push_bool(true);
+                    sfx_ctx.push_i32(0);
+                    let _ = invoker.invoke_on_fiber(rdr2_hashes::PLAY_SOUND_FRONTEND, &mut sfx_ctx);
                 }
             }
             NativeFiberCommand::SetActorFollow {
@@ -949,6 +1112,19 @@ impl Rdr2NativePromptAdapter {
             }
             NativeFiberCommand::ClearActorTasks { actor } => {
                 self.tracked_actors.retain(|&a| a != actor);
+                // Always unfreeze the actor and release any active paired fallback collision lock.
+                self.set_entity_frozen(invoker, actor, false);
+                if let Some(paired) = self.active_paired {
+                    if paired.actor_a == actor || paired.actor_b == actor {
+                        self.set_entity_frozen(invoker, paired.actor_a, false);
+                        self.set_entity_frozen(invoker, paired.actor_b, false);
+                        if paired.collision_disabled {
+                            self.set_pair_collision(invoker, paired.actor_a, paired.actor_b, true);
+                        }
+                        self.active_paired = None;
+                    }
+                }
+
                 let mut keep_ctx = ScrNativeCallContext::new();
                 keep_ctx.push_i32(actor as i32);
                 keep_ctx.push_bool(false);
@@ -1016,6 +1192,9 @@ impl Rdr2NativePromptAdapter {
                 playlist,
                 slot_a,
                 slot_b,
+                offset_xyz,
+                heading_offset_deg,
+                disable_collision,
             } => {
                 self.track_actor(actor_a, player_ped_handle);
                 self.track_actor(actor_b, player_ped_handle);
@@ -1035,10 +1214,67 @@ impl Rdr2NativePromptAdapter {
                     slot_b,
                     clip_a,
                     clip_b,
+                    offset_xyz,
+                    heading_offset_deg,
+                    disable_collision,
                     scene: 0,
                     bound: false,
                     frames_remaining: 180,
                 });
+            }
+            NativeFiberCommand::UpdatePairedNudge {
+                offset_xyz,
+                heading_offset_deg,
+            } => {
+                if let Some(mut paired) = self.active_paired {
+                    paired.offset_xyz = offset_xyz;
+                    paired.heading_offset_deg = heading_offset_deg;
+                    let (b_coords, b_heading) = compute_paired_actor_b_pose(
+                        paired.origin_xyz,
+                        paired.base_heading_deg,
+                        paired.offset_xyz,
+                        paired.heading_offset_deg,
+                    );
+                    let mut place = ScrNativeCallContext::new();
+                    place.push_i32(paired.actor_b as i32);
+                    place.push_f32(b_coords[0]);
+                    place.push_f32(b_coords[1]);
+                    place.push_f32(b_coords[2]);
+                    place.push_f32(b_heading);
+                    place.push_bool(false);
+                    place.push_bool(false);
+                    place.push_bool(false);
+                    let _ = invoker
+                        .invoke_on_fiber(rdr2_hashes::SET_ENTITY_COORDS_AND_HEADING, &mut place);
+                    self.active_paired = Some(paired);
+                }
+            }
+            NativeFiberCommand::SetActorPacified {
+                actor_a,
+                actor_b,
+                pacified,
+            } => {
+                for actor in [actor_a, actor_b] {
+                    if actor == 0 || actor == player_ped_handle {
+                        continue;
+                    }
+                    self.track_actor(actor, player_ped_handle);
+                    let mut blk_ctx = ScrNativeCallContext::new();
+                    blk_ctx.push_i32(actor as i32);
+                    blk_ctx.push_bool(pacified);
+                    let _ = invoker.invoke_on_fiber(
+                        rdr2_hashes::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                        &mut blk_ctx,
+                    );
+                    if pacified {
+                        let mut clr_ctx = ScrNativeCallContext::new();
+                        clr_ctx.push_i32(actor as i32);
+                        clr_ctx.push_bool(true);
+                        clr_ctx.push_bool(true);
+                        let _ =
+                            invoker.invoke_on_fiber(rdr2_hashes::CLEAR_PED_TASKS, &mut clr_ctx);
+                    }
+                }
             }
             NativeFiberCommand::RestoreActorOutfit { actor } => {
                 self.restore_outfit(invoker, actor);
@@ -1086,6 +1322,37 @@ impl Rdr2NativePromptAdapter {
         }
     }
 
+    fn set_entity_frozen(&self, invoker: &mut LiveNativeInvoker, actor: u32, frozen: bool) {
+        if actor == 0 {
+            return;
+        }
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(actor as i32);
+        ctx.push_bool(frozen);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::FREEZE_ENTITY_POSITION, &mut ctx);
+    }
+
+    fn set_pair_collision(
+        &self,
+        invoker: &mut LiveNativeInvoker,
+        actor_a: u32,
+        actor_b: u32,
+        collide: bool,
+    ) {
+        if actor_a == 0 || actor_b == 0 || actor_a == actor_b {
+            return;
+        }
+        // `SET_ENTITY_NO_COLLISION_ENTITY(ent1, ent2, thisFrameOnly=false)` disables collision.
+        // Passing `true` for the third parameter releases persistent no-collision on next tick.
+        for (a, b) in [(actor_a, actor_b), (actor_b, actor_a)] {
+            let mut ctx = ScrNativeCallContext::new();
+            ctx.push_i32(a as i32);
+            ctx.push_i32(b as i32);
+            ctx.push_bool(collide);
+            let _ = invoker.invoke_on_fiber(rdr2_hashes::SET_ENTITY_NO_COLLISION_ENTITY, &mut ctx);
+        }
+    }
+
     fn apply_garment_state(
         &mut self,
         invoker: &mut LiveNativeInvoker,
@@ -1097,8 +1364,10 @@ impl Rdr2NativePromptAdapter {
             return;
         }
         // State 3 ("removed") strips the RDR2 component categories mapped to this canonical slot.
-        // State 0 ("worn") can be restored in full via `host.restore_outfit(actor)`.
-        if state != 3 {
+        // State 1/2 ("open"/"displaced") on outerwear (slot 3) strips coats/vests so the layer
+        // beneath is visible. State 0 ("worn") can be restored in full via `host.restore_outfit`.
+        let should_strip = state == 3 || ((state == 1 || state == 2) && slot == 3);
+        if !should_strip {
             return;
         }
         let categories = rdr2_categories_for_garment_slot(slot);
@@ -1122,11 +1391,20 @@ impl Rdr2NativePromptAdapter {
             tag.push_i32(0);
             let _ = invoker.invoke_on_fiber(rdr2_hashes::REMOVE_TAG_FROM_META_PED, &mut tag);
         }
+        let slots = self.stripped_actors.entry(actor).or_default();
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
         self.update_ped_variation(invoker, actor);
     }
 
     fn restore_outfit(&mut self, invoker: &mut LiveNativeInvoker, actor: u32) {
         if actor == 0 {
+            return;
+        }
+        // Only reset peds whose garments Backlot actually modified, avoiding resetting untouched
+        // custom-dressed NPCs to outfit preset 0.
+        if self.stripped_actors.remove(&actor).is_none() {
             return;
         }
         let mut ctx = ScrNativeCallContext::new();
@@ -1435,6 +1713,10 @@ impl Rdr2NativePromptAdapter {
         let dict = self.pending_scenes[index].dict_cstr.clone();
         let clip_a = cstring_bytes(&self.pending_scenes[index].clip_a);
         let clip_b = cstring_bytes(&self.pending_scenes[index].clip_b);
+        let offset_xyz = self.pending_scenes[index].offset_xyz;
+        let heading_offset_deg = self.pending_scenes[index].heading_offset_deg;
+        let disable_collision = self.pending_scenes[index].disable_collision;
+
         let (coords, _, _) = self.query_entity_basics(invoker, actor_a as i32);
         let mut heading_ctx = ScrNativeCallContext::new();
         heading_ctx.push_i32(actor_a as i32);
@@ -1444,19 +1726,54 @@ impl Rdr2NativePromptAdapter {
         } else {
             0.0
         };
+
+        // Prevent RAGE's physics capsules from shoving overlapping actors apart and lock out
+        // ambient scenario drift while paired clips play.
+        if disable_collision {
+            self.set_pair_collision(invoker, actor_a, actor_b, false);
+        }
         for actor in [actor_a, actor_b] {
+            let mut blk = ScrNativeCallContext::new();
+            blk.push_i32(actor as i32);
+            blk.push_bool(true);
+            let _ = invoker
+                .invoke_on_fiber(rdr2_hashes::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &mut blk);
+
+            let mut clr = ScrNativeCallContext::new();
+            clr.push_i32(actor as i32);
+            clr.push_bool(true);
+            clr.push_bool(true);
+            let _ = invoker.invoke_on_fiber(rdr2_hashes::CLEAR_PED_TASKS, &mut clr);
+
+            self.set_entity_frozen(invoker, actor, true);
+        }
+
+        let (b_coords, b_heading) =
+            compute_paired_actor_b_pose(coords, heading, offset_xyz, heading_offset_deg);
+        for (actor, pos, hdg) in [(actor_a, coords, heading), (actor_b, b_coords, b_heading)] {
             let mut place = ScrNativeCallContext::new();
             place.push_i32(actor as i32);
-            place.push_f32(coords[0]);
-            place.push_f32(coords[1]);
-            place.push_f32(coords[2]);
-            place.push_f32(heading);
+            place.push_f32(pos[0]);
+            place.push_f32(pos[1]);
+            place.push_f32(pos[2]);
+            place.push_f32(hdg);
             place.push_bool(false);
             place.push_bool(false);
             place.push_bool(false);
             let _ =
                 invoker.invoke_on_fiber(rdr2_hashes::SET_ENTITY_COORDS_AND_HEADING, &mut place);
         }
+
+        self.active_paired = Some(ActivePairedFallback {
+            actor_a,
+            actor_b,
+            origin_xyz: coords,
+            base_heading_deg: heading,
+            offset_xyz,
+            heading_offset_deg,
+            collision_disabled: disable_collision,
+        });
+
         if let Some(clip) = clip_a {
             self.queue_named_anim(actor_a, dict.clone(), clip);
         }
@@ -1729,16 +2046,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn angle_bracket_hints_use_direct_keys_and_skip_control_slots() {
+    fn angle_bracket_hints_use_direct_keys_and_prefer_visible_control_slots() {
         assert_eq!(direct_key_vk("<"), Some(0xBC));
         assert_eq!(direct_key_vk(">"), Some(0xBE));
         assert_eq!(direct_key_vk("E"), None);
+        // Prefer a visible bound control slot so RDR2's Scaleform box renders the row.
         assert_eq!(
             control_hash_for("<", &[]),
+            Some(rdr2_hashes::CONTROL_SLOTS[0])
+        );
+        // When all visible slots are used, fall back to UNBOUND_CONTEXT* cleanly.
+        assert_eq!(
+            control_hash_for("<", &rdr2_hashes::CONTROL_SLOTS),
             Some(rdr2_hashes::UNBOUND_CONTEXT)
         );
         assert_eq!(
-            control_hash_for(">", &[]),
+            control_hash_for(">", &rdr2_hashes::CONTROL_SLOTS),
             Some(rdr2_hashes::UNBOUND_CONTEXT_SECONDARY)
         );
         assert_eq!(
@@ -1750,6 +2073,67 @@ mod tests {
             Some(rdr2_hashes::CONTROL_SLOTS[0])
         );
         assert_eq!(control_hash_for("R", &rdr2_hashes::CONTROL_SLOTS), None);
+    }
+
+    #[test]
+    fn paginate_prompts_splits_more_than_three_rows_and_wraps_pages() {
+        let make = |n: usize| -> Vec<NativePromptSpec> {
+            (0..n)
+                .map(|i| NativePromptSpec {
+                    id_hash: (i + 1) as u64,
+                    label: format!("Action {}", i + 1),
+                    input_hint: String::new(),
+                    priority: 50 - i as i32,
+                })
+                .collect()
+        };
+
+        // <= 3 prompts: no More... row needed.
+        let (vis3, pages3) = paginate_prompts(&make(3), 0, MAX_VISIBLE_MOD_PROMPTS);
+        assert_eq!(pages3, 1);
+        assert_eq!(vis3.len(), 3);
+        assert!(vis3.iter().all(|p| p.id_hash != MORE_PROMPTS_SENTINEL_HASH));
+
+        // 5 prompts with 3 visible slots -> 2 per page + More... => 3 pages.
+        let five = make(5);
+        let (p0, total) = paginate_prompts(&five, 0, MAX_VISIBLE_MOD_PROMPTS);
+        assert_eq!(total, 3);
+        assert_eq!(p0.len(), 3);
+        assert_eq!(p0[0].id_hash, 1);
+        assert_eq!(p0[1].id_hash, 2);
+        assert_eq!(p0[2].id_hash, MORE_PROMPTS_SENTINEL_HASH);
+        assert_eq!(p0[2].label, "More... (1/3)");
+
+        let (p1, _) = paginate_prompts(&five, 1, MAX_VISIBLE_MOD_PROMPTS);
+        assert_eq!(p1[0].id_hash, 3);
+        assert_eq!(p1[1].id_hash, 4);
+        assert_eq!(p1[2].label, "More... (2/3)");
+
+        let (p2, _) = paginate_prompts(&five, 2, MAX_VISIBLE_MOD_PROMPTS);
+        assert_eq!(p2.len(), 2);
+        assert_eq!(p2[0].id_hash, 5);
+        assert_eq!(p2[1].label, "More... (3/3)");
+
+        // Page 3 wraps back to page 0.
+        let (p_wrap, _) = paginate_prompts(&five, 3, MAX_VISIBLE_MOD_PROMPTS);
+        assert_eq!(p_wrap[0].id_hash, 1);
+    }
+
+    #[test]
+    fn compute_paired_actor_b_pose_applies_local_offsets_and_heading_rotation() {
+        // Heading 0° faces +Y, right is +X.
+        let (pos, hdg) = compute_paired_actor_b_pose([10.0, 20.0, 30.0], 0.0, [0.5, 1.0, 0.2], 180.0);
+        assert!((pos[0] - 10.5).abs() < 1e-4);
+        assert!((pos[1] - 21.0).abs() < 1e-4);
+        assert!((pos[2] - 30.2).abs() < 1e-4);
+        assert!((hdg - 180.0).abs() < 1e-4);
+
+        // Heading 90° faces -X, right is +Y.
+        let (pos90, hdg90) =
+            compute_paired_actor_b_pose([10.0, 20.0, 30.0], 90.0, [0.0, 1.0, 0.0], -100.0);
+        assert!((pos90[0] - 9.0).abs() < 1e-4);
+        assert!((pos90[1] - 20.0).abs() < 1e-4);
+        assert!((hdg90 - 350.0).abs() < 1e-4);
     }
 
     static MOCK_FRAME: AtomicI32 = AtomicI32::new(1);
@@ -2127,5 +2511,139 @@ mod tests {
         CMD_FRAME.store(11, Ordering::SeqCst);
         adapter.tick_on_fiber(&mut inv, &shared, 42);
         assert_eq!(CMD_ANIM_PLAY_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    static PAIRED_NO_COLL_CALLS: AtomicU32 = AtomicU32::new(0);
+    static PAIRED_FREEZE_TRUE: AtomicU32 = AtomicU32::new(0);
+    static PAIRED_FREEZE_FALSE: AtomicU32 = AtomicU32::new(0);
+    static PAIRED_SET_COORDS: AtomicU32 = AtomicU32::new(0);
+    static PAIRED_OUTFIT_RESET: AtomicU32 = AtomicU32::new(0);
+    static PAIRED_BLK_EVENTS: AtomicU32 = AtomicU32::new(0);
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_no_collision(_ctx: *mut ScrNativeCallContext) {
+        PAIRED_NO_COLL_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_freeze_entity(ctx: *mut ScrNativeCallContext) {
+        let frozen = unsafe { *(*ctx).args.add(1) } != 0;
+        if frozen {
+            PAIRED_FREEZE_TRUE.fetch_add(1, Ordering::SeqCst);
+        } else {
+            PAIRED_FREEZE_FALSE.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_set_coords(_ctx: *mut ScrNativeCallContext) {
+        PAIRED_SET_COORDS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_outfit_reset(_ctx: *mut ScrNativeCallContext) {
+        PAIRED_OUTFIT_RESET.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn mock_block_events(_ctx: *mut ScrNativeCallContext) {
+        PAIRED_BLK_EVENTS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn sprint_d_paired_alignment_nudge_pacify_and_guarded_outfit_restore() {
+        CMD_FRAME.store(50, Ordering::SeqCst);
+        PAIRED_NO_COLL_CALLS.store(0, Ordering::SeqCst);
+        PAIRED_FREEZE_TRUE.store(0, Ordering::SeqCst);
+        PAIRED_FREEZE_FALSE.store(0, Ordering::SeqCst);
+        PAIRED_SET_COORDS.store(0, Ordering::SeqCst);
+        PAIRED_OUTFIT_RESET.store(0, Ordering::SeqCst);
+        PAIRED_BLK_EVENTS.store(0, Ordering::SeqCst);
+
+        let mut inv = LiveNativeInvoker::new();
+        inv.register_handler_va(rdr2_hashes::GET_FRAME_COUNT, cmd_frame_count as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::PLAYER_ID, mock_player_id as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_ENTITY_COORDS, cmd_entity_coords as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_ENTITY_MODEL, cmd_entity_model as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::GET_ENTITY_HEALTH, cmd_entity_health as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::SET_ENTITY_NO_COLLISION_ENTITY, mock_no_collision as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::FREEZE_ENTITY_POSITION, mock_freeze_entity as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::SET_ENTITY_COORDS_AND_HEADING, mock_set_coords as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, mock_block_events as *const () as usize as u64);
+        inv.register_handler_va(rdr2_hashes::EQUIP_META_PED_OUTFIT_PRESET, mock_outfit_reset as *const () as usize as u64);
+        for h in [
+            rdr2_hashes::REQUEST_ANIM_DICT,
+            rdr2_hashes::CLEAR_PED_TASKS,
+            rdr2_hashes::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+            rdr2_hashes::REMOVE_TAG_FROM_META_PED,
+            rdr2_hashes::UPDATE_PED_VARIATION,
+            rdr2_hashes::SET_PED_KEEP_TASK,
+        ] {
+            inv.register_handler_va(h, mock_noop as *const () as usize as u64);
+        }
+        inv.bind_current_thread_as_fiber();
+
+        let shared = Arc::new(Mutex::new(NativePromptBridgeState::default()));
+        {
+            let mut st = shared.lock().unwrap();
+            // Restoring an unmodified ped must NOT invoke EQUIP_META_PED_OUTFIT_PRESET(0).
+            st.pending_commands.push(NativeFiberCommand::RestoreActorOutfit { actor: 99 });
+            // Displacing outerwear (slot 3, state 2) tracks actor 99 so subsequent restore works.
+            st.pending_commands.push(NativeFiberCommand::SetGarmentState {
+                actor: 99,
+                slot: 3,
+                state: 2,
+            });
+            st.pending_commands.push(NativeFiberCommand::RestoreActorOutfit { actor: 99 });
+            // Bidirectional pacify on actor 99 (and player 42 skipped).
+            st.pending_commands.push(NativeFiberCommand::SetActorPacified {
+                actor_a: 42,
+                actor_b: 99,
+                pacified: true,
+            });
+            // Paired anim without animscene slots -> fallback disables collision + freezes + aligns.
+            st.pending_commands.push(NativeFiberCommand::PlayPairedAnim {
+                actor_a: 42,
+                actor_b: 99,
+                anim_dict: "amb_misc@test".into(),
+                clip_a: "a".into(),
+                clip_b: "b".into(),
+                playlist: None,
+                slot_a: None,
+                slot_b: None,
+                offset_xyz: [0.0, 0.75, 0.0],
+                heading_offset_deg: 180.0,
+                disable_collision: true,
+            });
+        }
+
+        let mut adapter = Rdr2NativePromptAdapter::new();
+        // Frame 50 executes commands (queues pending_scene).
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+        // Frame 51 steps pending_scenes -> runs fallback_paired_clips.
+        CMD_FRAME.store(51, Ordering::SeqCst);
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+
+        assert_eq!(PAIRED_OUTFIT_RESET.load(Ordering::SeqCst), 1, "only stripped ped restored");
+        assert_eq!(PAIRED_NO_COLL_CALLS.load(Ordering::SeqCst), 2, "a->b and b->a no-collision");
+        assert_eq!(PAIRED_FREEZE_TRUE.load(Ordering::SeqCst), 2, "both actors frozen");
+        assert_eq!(PAIRED_SET_COORDS.load(Ordering::SeqCst), 2, "both actors positioned");
+        assert!(PAIRED_BLK_EVENTS.load(Ordering::SeqCst) >= 3);
+
+        // Live alignment nudge repositions actor_b without restarting the scene.
+        shared.lock().unwrap().pending_commands.push(NativeFiberCommand::UpdatePairedNudge {
+            offset_xyz: [0.1, 0.6, 0.05],
+            heading_offset_deg: 175.0,
+        });
+        CMD_FRAME.store(52, Ordering::SeqCst);
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+        assert_eq!(PAIRED_SET_COORDS.load(Ordering::SeqCst), 3, "nudge moved actor_b");
+
+        // ClearActorTasks unfreezes both actors and restores pair collision.
+        shared.lock().unwrap().pending_commands.push(NativeFiberCommand::ClearActorTasks { actor: 99 });
+        CMD_FRAME.store(53, Ordering::SeqCst);
+        adapter.tick_on_fiber(&mut inv, &shared, 42);
+        assert!(PAIRED_FREEZE_FALSE.load(Ordering::SeqCst) >= 2);
+        assert_eq!(PAIRED_NO_COLL_CALLS.load(Ordering::SeqCst), 4, "collision restored");
     }
 }

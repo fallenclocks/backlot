@@ -217,6 +217,9 @@ pub enum OverlayCommand {
     RebindPromptKey { prompt_id_hash: u64, label: String, key_hint: String },
     RebindPluginHotkey { action_id_hash: u64, label: String, vk: u16 },
     SetPluginEnabled { plugin_id: String, title: String, enabled: bool },
+    /// Live paired-animation alignment nudge from the F9 Inspector tab:
+    /// `axis`: `0=X`, `1=Y`, `2=Z`, `3=Yaw (deg)`, `4=Reset all to zero`.
+    AdjustPairedNudge { axis: u8, new_value: f32 },
     ResetKeybinds,
     HotReloadPacks,
     TriggerNativeDump,
@@ -230,6 +233,8 @@ pub enum OverlayItemKind {
     Slider { value: f32, min: f32, max: f32, step: f32 },
     Choice { selected: usize, options: Vec<String> },
     Action,
+    /// Action button that also displays a live readout value next to the `[Run]` button.
+    ActionValue(String),
     ReadOnly(String),
 }
 
@@ -275,6 +280,40 @@ pub struct OverlayProfilerView {
     pub error_count: u64,
 }
 
+/// Live world / NPC / alignment / log telemetry displayed in the F9 `Inspector & Logs` tab.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OverlayInspectorView {
+    pub focused_handle: u32,
+    pub focused_model_hash: u32,
+    pub focused_coords: [f32; 3],
+    pub focused_distance_m: f32,
+    pub player_cash_cents: i64,
+    pub world_reputation: i32,
+    pub time_of_day_sec: u32,
+    pub active_native_prompts: usize,
+    pub pending_fiber_commands: usize,
+    pub paired_offset_xyz: [f32; 3],
+    pub paired_yaw_deg: f32,
+    /// Recent plugin logs / Lua errors as `(severity, message)` where `0=info, 1=warn, 2=error`.
+    pub recent_logs: Vec<(u8, String)>,
+}
+
+/// Returns true if two or more active keybinds share the same non-empty, non-Auto key label.
+pub fn keybind_has_conflict(snap: &OverlaySnapshot, key_label: &str) -> bool {
+    let norm = key_label.trim();
+    if norm.is_empty()
+        || norm.eq_ignore_ascii_case("auto")
+        || norm.eq_ignore_ascii_case("unbound")
+    {
+        return false;
+    }
+    snap.keybinds
+        .iter()
+        .filter(|kb| kb.key_label.trim().eq_ignore_ascii_case(norm))
+        .count()
+        > 1
+}
+
 /// Read-only snapshot published from `LiveBootstrapSession` for the overlay thread to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlaySnapshot {
@@ -293,6 +332,7 @@ pub struct OverlaySnapshot {
     pub profiler: Vec<OverlayProfilerView>,
     pub keybinds: Vec<OverlayKeybindView>,
     pub overlay_keys: [u16; 3],
+    pub inspector: OverlayInspectorView,
 }
 
 impl Default for OverlaySnapshot {
@@ -313,6 +353,7 @@ impl Default for OverlaySnapshot {
             profiler: Vec::new(),
             keybinds: Vec::new(),
             overlay_keys: [DEFAULT_VK_DRAWER, DEFAULT_VK_HUD, DEFAULT_VK_RELOAD],
+            inspector: OverlayInspectorView::default(),
         }
     }
 }
@@ -347,7 +388,7 @@ impl OverlaySharedState {
         }
     }
 
-    /// Queue a command while coalescing repeated slider drags for the same `item_id_hash`.
+    /// Queue a command while coalescing repeated slider drags for the same `item_id_hash` or nudge axis.
     pub fn push_command_coalesced(&mut self, cmd: OverlayCommand) {
         if let OverlayCommand::AdjustSlider { item_id_hash, .. } = &cmd {
             if let Some(existing) = self.pending_commands.iter_mut().rev().find(|c| {
@@ -356,6 +397,17 @@ impl OverlaySharedState {
                     OverlayCommand::AdjustSlider {
                         item_id_hash: id, ..
                     } if id == item_id_hash
+                )
+            }) {
+                *existing = cmd;
+                return;
+            }
+        }
+        if let OverlayCommand::AdjustPairedNudge { axis, .. } = &cmd {
+            if let Some(existing) = self.pending_commands.iter_mut().rev().find(|c| {
+                matches!(
+                    c,
+                    OverlayCommand::AdjustPairedNudge { axis: a, .. } if a == axis
                 )
             }) {
                 *existing = cmd;
@@ -393,19 +445,37 @@ pub const SIDEBAR_ROW_H: usize = 44;
 pub const RIGHT_X: usize = SIDEBAR_W + 16;
 pub const RIGHT_W: usize = MANAGER_W - SIDEBAR_W - 32;
 pub const MOD_SETTINGS_Y: usize = HEADER_H + 146;
+pub const MOD_VISIBLE_ROWS: usize = 7;
 pub const KEYBINDS_LIST_Y: usize = HEADER_H + 106;
 pub const KEYBINDS_VISIBLE_ROWS: usize = 8;
+pub const INSPECTOR_NUDGE_Y: usize = HEADER_H + 128;
+pub const INSPECTOR_ROW_H: usize = 30;
+pub const INSPECTOR_LOG_ROWS: usize = 7;
 pub const RUNTIME_ACTIONS_Y: usize = HEADER_H + 126;
 pub const SETTING_ROW_H: usize = 40;
 pub const SLIDER_TRACK_W: usize = 160;
 pub const SLIDER_TRACK_X_FROM_RIGHT: usize = 228; // bar + 54px value readout + 14px margin
+pub const PROMPT_KEY_PILL_RIGHT_START: usize = 140;
+pub const PROMPT_KEY_PILL_W: usize = 58;
+
+/// Synthetic slider ID base for optimistic 120 Hz dragging of the 4 Inspector alignment sliders.
+pub const INSPECTOR_SLIDER_ID_BASE: u64 = 0xFFFF_494E_5350_0000;
+/// `(label, min, max, step)` for Inspector alignment axes `0=X, 1=Y, 2=Z, 3=Yaw`.
+pub const INSPECTOR_NUDGE_SPECS: [(&str, f32, f32, f32); 4] = [
+    ("Paired Offset X (Right m)", -1.5, 1.5, 0.02),
+    ("Paired Offset Y (Forward m)", -1.5, 1.5, 0.02),
+    ("Paired Offset Z (Height m)", -1.0, 1.0, 0.02),
+    ("Paired Heading Yaw (deg)", -180.0, 180.0, 5.0),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagerHit {
     Outside,
     CloseButton,
+    HeaderDrag,
     SidebarEntry(usize),
     SettingItem(usize),
+    PromptKeyPill(usize),
     SliderTrack { idx: usize, norm_bp: u32 },
     Inside,
 }
@@ -421,31 +491,45 @@ pub struct OverlayController {
     pub hovered_sidebar: Option<usize>,
     pub hovered_item: Option<usize>,
     pub dragging_slider_item: Option<usize>,
+    /// True while dragging the F9 window header bar to reposition the panel.
+    pub dragging_header: bool,
+    /// User-dragged window offset `(dx, dy)` relative to the centered game-window position.
+    pub window_offset: (i32, i32),
     /// Optimistic local slider value overrides `(item_id_hash, value)` for zero-lag 120 Hz dragging.
     pub optimistic_slider: Option<(u64, f32)>,
     /// When `Some`, the next keyboard press is captured and bound to this target (Esc cancels).
     pub capturing_keybind: Option<KeybindTarget>,
+    /// First visible row index when scrolling the active Mod Settings pane.
+    pub mod_scroll: usize,
     /// First visible row index when scrolling the `Keybinds` pane.
     pub keybind_scroll: usize,
+    /// First visible log line when scrolling the `Inspector & Logs` feed.
+    pub inspector_log_scroll: usize,
 }
 
 impl OverlayController {
-    /// Total left-sidebar entries including the built-in `Keybinds` and `Backlot Runtime` entries.
+    /// Total left-sidebar entries including built-in `Keybinds`, `Inspector & Logs`, and `Backlot Runtime`.
     pub fn total_sidebar_entries(snap: &OverlaySnapshot) -> usize {
-        snap.mods.len() + 2
+        snap.mods.len() + 3
     }
 
     pub fn is_keybinds_selected(&self, snap: &OverlaySnapshot) -> bool {
         self.selected_mod == snap.mods.len()
     }
 
+    pub fn is_inspector_selected(&self, snap: &OverlaySnapshot) -> bool {
+        self.selected_mod == snap.mods.len() + 1
+    }
+
     pub fn is_runtime_selected(&self, snap: &OverlaySnapshot) -> bool {
-        self.selected_mod > snap.mods.len()
+        self.selected_mod >= snap.mods.len() + 2
     }
 
     pub fn current_item_count(&self, snap: &OverlaySnapshot) -> usize {
         if self.is_keybinds_selected(snap) {
             snap.keybinds.len() + 1 // +1 trailing "Reset All Keybinds to Defaults" row
+        } else if self.is_inspector_selected(snap) {
+            5 // 0..=3: X/Y/Z/Yaw paired alignment nudge sliders, 4: Reset offsets
         } else if self.is_runtime_selected(snap) {
             4 // 0: Toggle Gameplay HUD, 1: Hot-Reload Mods, 2: Dump Live Natives, 3: Save Settings
         } else {
@@ -465,24 +549,100 @@ impl OverlayController {
         if items == 0 {
             self.selected_item = 0;
             self.keybind_scroll = 0;
+            self.mod_scroll = 0;
         } else {
             if self.selected_item >= items {
                 self.selected_item = items - 1;
             }
             if self.is_keybinds_selected(snap) {
-                if self.selected_item < self.keybind_scroll {
-                    self.keybind_scroll = self.selected_item;
-                } else if self.selected_item >= self.keybind_scroll + KEYBINDS_VISIBLE_ROWS {
-                    self.keybind_scroll = self.selected_item + 1 - KEYBINDS_VISIBLE_ROWS;
-                }
                 let max_scroll = items.saturating_sub(KEYBINDS_VISIBLE_ROWS);
                 if self.keybind_scroll > max_scroll {
                     self.keybind_scroll = max_scroll;
                 }
+                self.mod_scroll = 0;
+            } else if !self.is_inspector_selected(snap) && !self.is_runtime_selected(snap) {
+                let max_scroll = items.saturating_sub(MOD_VISIBLE_ROWS);
+                if self.mod_scroll > max_scroll {
+                    self.mod_scroll = max_scroll;
+                }
+                self.keybind_scroll = 0;
             } else {
                 self.keybind_scroll = 0;
+                self.mod_scroll = 0;
             }
         }
+        let max_log_scroll = snap
+            .inspector
+            .recent_logs
+            .len()
+            .saturating_sub(INSPECTOR_LOG_ROWS);
+        if self.inspector_log_scroll > max_log_scroll {
+            self.inspector_log_scroll = max_log_scroll;
+        }
+    }
+
+    fn ensure_selected_visible(&mut self, snap: &OverlaySnapshot) {
+        if self.is_keybinds_selected(snap) {
+            if self.selected_item < self.keybind_scroll {
+                self.keybind_scroll = self.selected_item;
+            } else if self.selected_item >= self.keybind_scroll + KEYBINDS_VISIBLE_ROWS {
+                self.keybind_scroll = self.selected_item + 1 - KEYBINDS_VISIBLE_ROWS;
+            }
+        } else if !self.is_inspector_selected(snap) && !self.is_runtime_selected(snap) {
+            if self.selected_item < self.mod_scroll {
+                self.mod_scroll = self.selected_item;
+            } else if self.selected_item >= self.mod_scroll + MOD_VISIBLE_ROWS {
+                self.mod_scroll = self.selected_item + 1 - MOD_VISIBLE_ROWS;
+            }
+        }
+    }
+
+    /// Scroll the active scrollable list (Mod Settings, Keybinds, or Inspector Logs) by `delta_rows`
+    /// (`> 0` scrolls down, `< 0` scrolls up). Returns `true` if the scroll offset changed.
+    pub fn handle_scroll(&mut self, snap: &OverlaySnapshot, delta_rows: i32) -> bool {
+        if !self.drawer_open || delta_rows == 0 {
+            return false;
+        }
+        if self.is_keybinds_selected(snap) {
+            let max_s = self
+                .current_item_count(snap)
+                .saturating_sub(KEYBINDS_VISIBLE_ROWS);
+            let next = (self.keybind_scroll as i32 + delta_rows).clamp(0, max_s as i32) as usize;
+            let changed = next != self.keybind_scroll;
+            self.keybind_scroll = next;
+            changed
+        } else if self.is_inspector_selected(snap) {
+            let max_s = snap
+                .inspector
+                .recent_logs
+                .len()
+                .saturating_sub(INSPECTOR_LOG_ROWS);
+            let next =
+                (self.inspector_log_scroll as i32 + delta_rows).clamp(0, max_s as i32) as usize;
+            let changed = next != self.inspector_log_scroll;
+            self.inspector_log_scroll = next;
+            changed
+        } else if !self.is_runtime_selected(snap) {
+            let max_s = self
+                .current_item_count(snap)
+                .saturating_sub(MOD_VISIBLE_ROWS);
+            let next = (self.mod_scroll as i32 + delta_rows).clamp(0, max_s as i32) as usize;
+            let changed = next != self.mod_scroll;
+            self.mod_scroll = next;
+            changed
+        } else {
+            false
+        }
+    }
+
+    /// Apply a screen-space mouse drag delta `(dx, dy)` to the window position offset.
+    pub fn apply_window_drag(&mut self, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        self.window_offset.0 = self.window_offset.0.saturating_add(dx).clamp(-1600, 1600);
+        self.window_offset.1 = self.window_offset.1.saturating_add(dy).clamp(-900, 900);
+        true
     }
 
     /// Handle a raw Windows Virtual-Key press while [`Self::capturing_keybind`] is active.
@@ -541,6 +701,18 @@ impl OverlayController {
         }
     }
 
+    /// Return the current Inspector alignment axis value (`0=X, 1=Y, 2=Z, 3=Yaw`).
+    pub fn inspector_axis_value(&self, snap: &OverlaySnapshot, axis: usize) -> f32 {
+        let auth = match axis {
+            0 => snap.inspector.paired_offset_xyz[0],
+            1 => snap.inspector.paired_offset_xyz[1],
+            2 => snap.inspector.paired_offset_xyz[2],
+            3 => snap.inspector.paired_yaw_deg,
+            _ => 0.0,
+        };
+        self.effective_slider_value(INSPECTOR_SLIDER_ID_BASE + axis as u64, auth)
+    }
+
     /// Deterministic hit-test in panel-local coordinates `(mx, my)` within `0..MANAGER_W x 0..MANAGER_H`.
     pub fn hit_test(&self, snap: &OverlaySnapshot, mx: i32, my: i32) -> ManagerHit {
         if !self.drawer_open || mx < 0 || my < 0 {
@@ -557,6 +729,11 @@ impl OverlayController {
             return ManagerHit::CloseButton;
         }
 
+        // Draggable header bar (excluding the [X] close button)
+        if my < HEADER_H {
+            return ManagerHit::HeaderDrag;
+        }
+
         // Left sidebar mod entries
         if (8..SIDEBAR_W - 8).contains(&mx)
             && (SIDEBAR_LIST_Y..MANAGER_H - FOOTER_H - 6).contains(&my)
@@ -564,6 +741,32 @@ impl OverlayController {
             let idx = (my - SIDEBAR_LIST_Y) / SIDEBAR_ROW_H;
             if idx < Self::total_sidebar_entries(snap) {
                 return ManagerHit::SidebarEntry(idx);
+            }
+            return ManagerHit::Inside;
+        }
+
+        // Inspector & Logs tab: 4 paired alignment nudge sliders + 1 Reset row
+        if self.is_inspector_selected(snap) {
+            let list_end = INSPECTOR_NUDGE_Y + 5 * INSPECTOR_ROW_H;
+            if (RIGHT_X..RIGHT_X + RIGHT_W).contains(&mx)
+                && (INSPECTOR_NUDGE_Y..list_end).contains(&my)
+            {
+                let idx = (my - INSPECTOR_NUDGE_Y) / INSPECTOR_ROW_H;
+                if idx < 4 {
+                    let bar_x = RIGHT_X + RIGHT_W - SLIDER_TRACK_X_FROM_RIGHT;
+                    if mx + 8 >= bar_x && mx <= bar_x + SLIDER_TRACK_W + 8 {
+                        let clamped = mx.saturating_sub(bar_x).min(SLIDER_TRACK_W);
+                        let bp =
+                            ((clamped as f32 / SLIDER_TRACK_W as f32) * 10_000.0).round() as u32;
+                        return ManagerHit::SliderTrack {
+                            idx,
+                            norm_bp: bp.min(10_000),
+                        };
+                    }
+                }
+                if idx < 5 {
+                    return ManagerHit::SettingItem(idx);
+                }
             }
             return ManagerHit::Inside;
         }
@@ -576,34 +779,50 @@ impl OverlayController {
         } else {
             MOD_SETTINGS_Y
         };
+        let max_vis = if self.is_keybinds_selected(snap) {
+            KEYBINDS_VISIBLE_ROWS
+        } else if self.is_runtime_selected(snap) {
+            4
+        } else {
+            MOD_VISIBLE_ROWS
+        };
         if (RIGHT_X..RIGHT_X + RIGHT_W).contains(&mx)
             && (list_y..MANAGER_H - FOOTER_H - 8).contains(&my)
         {
             let rel_idx = (my - list_y) / SETTING_ROW_H;
+            if rel_idx >= max_vis {
+                return ManagerHit::Inside;
+            }
             let idx = if self.is_keybinds_selected(snap) {
                 self.keybind_scroll + rel_idx
+            } else if !self.is_runtime_selected(snap) {
+                self.mod_scroll + rel_idx
             } else {
                 rel_idx
             };
             if idx < self.current_item_count(snap) {
                 if !self.is_runtime_selected(snap) && !self.is_keybinds_selected(snap) {
-                    if let Some(item) = snap
-                        .mods
-                        .get(self.selected_mod)
-                        .and_then(|m| m.items.get(idx))
-                    {
-                        if matches!(item.kind, OverlayItemKind::Slider { .. }) {
-                            let bar_x = RIGHT_X + RIGHT_W - SLIDER_TRACK_X_FROM_RIGHT;
-                            // Generous +/- 8px horizontal grab zone on both ends of the track
-                            if mx + 8 >= bar_x && mx <= bar_x + SLIDER_TRACK_W + 8 {
-                                let clamped = mx.saturating_sub(bar_x).min(SLIDER_TRACK_W);
-                                let bp =
-                                    ((clamped as f32 / SLIDER_TRACK_W as f32) * 10_000.0).round()
-                                        as u32;
-                                return ManagerHit::SliderTrack {
-                                    idx,
-                                    norm_bp: bp.min(10_000),
-                                };
+                    if let Some(m) = snap.mods.get(self.selected_mod) {
+                        if let Some(item) = m.items.get(idx) {
+                            if matches!(item.kind, OverlayItemKind::Slider { .. }) {
+                                let bar_x = RIGHT_X + RIGHT_W - SLIDER_TRACK_X_FROM_RIGHT;
+                                // Generous +/- 8px horizontal grab zone on both ends of the track
+                                if mx + 8 >= bar_x && mx <= bar_x + SLIDER_TRACK_W + 8 {
+                                    let clamped = mx.saturating_sub(bar_x).min(SLIDER_TRACK_W);
+                                    let bp = ((clamped as f32 / SLIDER_TRACK_W as f32) * 10_000.0)
+                                        .round() as u32;
+                                    return ManagerHit::SliderTrack {
+                                        idx,
+                                        norm_bp: bp.min(10_000),
+                                    };
+                                }
+                            }
+                        } else {
+                            // Prompt row: clicking its [Key] pill starts live keybind capture
+                            // directly without triggering the prompt.
+                            let pill_x = RIGHT_X + RIGHT_W - PROMPT_KEY_PILL_RIGHT_START;
+                            if (pill_x..pill_x + PROMPT_KEY_PILL_W).contains(&mx) {
+                                return ManagerHit::PromptKeyPill(idx);
                             }
                         }
                     }
@@ -626,32 +845,59 @@ impl OverlayController {
             ManagerHit::Outside | ManagerHit::CloseButton => {
                 self.drawer_open = false;
                 self.dragging_slider_item = None;
+                self.dragging_header = false;
                 self.optimistic_slider = None;
+                self.capturing_keybind = None;
+                None
+            }
+            ManagerHit::HeaderDrag => {
+                self.dragging_header = true;
+                self.dragging_slider_item = None;
                 self.capturing_keybind = None;
                 None
             }
             ManagerHit::SidebarEntry(idx) => {
                 self.selected_mod = idx;
                 self.selected_item = 0;
+                self.mod_scroll = 0;
                 self.keybind_scroll = 0;
                 self.dragging_slider_item = None;
+                self.dragging_header = false;
                 self.optimistic_slider = None;
                 self.capturing_keybind = None;
+                None
+            }
+            ManagerHit::PromptKeyPill(idx) => {
+                self.selected_item = idx;
+                self.dragging_slider_item = None;
+                self.dragging_header = false;
+                if let Some(m) = snap.mods.get(self.selected_mod) {
+                    let prompt_idx = idx.saturating_sub(m.items.len());
+                    if let Some(p) = m.prompts.get(prompt_idx) {
+                        self.capturing_keybind = Some(KeybindTarget::Prompt {
+                            prompt_id_hash: p.id_hash,
+                            label: p.label.clone(),
+                        });
+                    }
+                }
                 None
             }
             ManagerHit::SliderTrack { idx, norm_bp } => {
                 self.selected_item = idx;
                 self.dragging_slider_item = Some(idx);
+                self.dragging_header = false;
                 self.capturing_keybind = None;
                 self.slider_command_from_norm(snap, idx, norm_bp as f32 / 10_000.0)
             }
             ManagerHit::SettingItem(idx) => {
                 self.selected_item = idx;
                 self.dragging_slider_item = None;
+                self.dragging_header = false;
                 self.handle_input(OverlayInput::Activate, snap)
             }
             ManagerHit::Inside => {
                 self.dragging_slider_item = None;
+                self.dragging_header = false;
                 self.capturing_keybind = None;
                 None
             }
@@ -670,6 +916,7 @@ impl OverlayController {
             self.hovered_sidebar = None;
             self.hovered_item = None;
             self.dragging_slider_item = None;
+            self.dragging_header = false;
             return (false, None);
         }
         if left_down {
@@ -681,8 +928,9 @@ impl OverlayController {
                 let changed = prev != self.optimistic_slider;
                 return (changed, if changed { cmd } else { None });
             }
-        } else if self.dragging_slider_item.is_some() {
+        } else {
             self.dragging_slider_item = None;
+            self.dragging_header = false;
         }
 
         let prev_side = self.hovered_sidebar;
@@ -692,7 +940,9 @@ impl OverlayController {
                 self.hovered_sidebar = Some(idx);
                 self.hovered_item = None;
             }
-            ManagerHit::SettingItem(idx) | ManagerHit::SliderTrack { idx, .. } => {
+            ManagerHit::SettingItem(idx)
+            | ManagerHit::PromptKeyPill(idx)
+            | ManagerHit::SliderTrack { idx, .. } => {
                 self.hovered_sidebar = None;
                 self.hovered_item = Some(idx);
             }
@@ -713,6 +963,16 @@ impl OverlayController {
         idx: usize,
         norm: f32,
     ) -> Option<OverlayCommand> {
+        if self.is_inspector_selected(snap) {
+            let (_, min, max, step) = *INSPECTOR_NUDGE_SPECS.get(idx)?;
+            let raw = min + norm.clamp(0.0, 1.0) * (max - min);
+            let snapped = (((raw - min) / step).round() * step + min).clamp(min, max);
+            self.optimistic_slider = Some((INSPECTOR_SLIDER_ID_BASE + idx as u64, snapped));
+            return Some(OverlayCommand::AdjustPairedNudge {
+                axis: idx as u8,
+                new_value: snapped,
+            });
+        }
         let item = snap
             .mods
             .get(self.selected_mod)
@@ -747,6 +1007,7 @@ impl OverlayController {
                 self.drawer_open = !self.drawer_open;
                 if !self.drawer_open {
                     self.dragging_slider_item = None;
+                    self.dragging_header = false;
                     self.optimistic_slider = None;
                     self.capturing_keybind = None;
                 }
@@ -763,6 +1024,7 @@ impl OverlayController {
                 }
                 self.drawer_open = false;
                 self.dragging_slider_item = None;
+                self.dragging_header = false;
                 self.optimistic_slider = None;
                 None
             }
@@ -771,6 +1033,7 @@ impl OverlayController {
                 let total = Self::total_sidebar_entries(snap).max(1);
                 self.selected_mod = (self.selected_mod + 1) % total;
                 self.selected_item = 0;
+                self.mod_scroll = 0;
                 self.keybind_scroll = 0;
                 self.optimistic_slider = None;
                 self.capturing_keybind = None;
@@ -784,6 +1047,7 @@ impl OverlayController {
                     self.selected_mod - 1
                 };
                 self.selected_item = 0;
+                self.mod_scroll = 0;
                 self.keybind_scroll = 0;
                 self.optimistic_slider = None;
                 self.capturing_keybind = None;
@@ -797,6 +1061,7 @@ impl OverlayController {
                     } else {
                         self.selected_item - 1
                     };
+                    self.ensure_selected_visible(snap);
                     self.clamp_selection(snap);
                 }
                 None
@@ -805,6 +1070,7 @@ impl OverlayController {
                 let count = self.current_item_count(snap);
                 if count > 0 {
                     self.selected_item = (self.selected_item + 1) % count;
+                    self.ensure_selected_visible(snap);
                     self.clamp_selection(snap);
                 }
                 None
@@ -826,6 +1092,20 @@ impl OverlayController {
                                 key_hint: next.into(),
                             });
                         }
+                    }
+                    return None;
+                }
+                if self.is_inspector_selected(snap) {
+                    if let Some((_, min, max, step)) = INSPECTOR_NUDGE_SPECS.get(self.selected_item)
+                    {
+                        let cur = self.inspector_axis_value(snap, self.selected_item);
+                        let next = (cur + delta * *step).clamp(*min, *max);
+                        self.optimistic_slider =
+                            Some((INSPECTOR_SLIDER_ID_BASE + self.selected_item as u64, next));
+                        return Some(OverlayCommand::AdjustPairedNudge {
+                            axis: self.selected_item as u8,
+                            new_value: next,
+                        });
                     }
                     return None;
                 }
@@ -908,6 +1188,16 @@ impl OverlayController {
                     }
                     return None;
                 }
+                if self.is_inspector_selected(snap) {
+                    if self.selected_item == 4 {
+                        self.optimistic_slider = None;
+                        return Some(OverlayCommand::AdjustPairedNudge {
+                            axis: 4,
+                            new_value: 0.0,
+                        });
+                    }
+                    return None;
+                }
                 if self.is_runtime_selected(snap) {
                     return match self.selected_item {
                         0 => {
@@ -923,7 +1213,9 @@ impl OverlayController {
                 let m = snap.mods.get(self.selected_mod)?;
                 if let Some(item) = m.items.get(self.selected_item) {
                     return match &item.kind {
-                        OverlayItemKind::Toggle(_) | OverlayItemKind::Action => {
+                        OverlayItemKind::Toggle(_)
+                        | OverlayItemKind::Action
+                        | OverlayItemKind::ActionValue(_) => {
                             Some(OverlayCommand::ActivateMenuItem {
                                 item_id_hash: item.id_hash,
                                 label: item.label.clone(),
@@ -1005,7 +1297,7 @@ mod win32 {
         ffi::OsStr,
         os::windows::ffi::OsStrExt,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicI32, Ordering},
             Arc, Mutex,
         },
         thread::{self, JoinHandle},
@@ -1013,10 +1305,12 @@ mod win32 {
     };
 
     use super::{
-        OverlayController, OverlayInput, OverlayItemKind, OverlaySharedState, OverlaySnapshot,
-        FOOTER_H, HEADER_H, MANAGER_H, MANAGER_W, MOD_SETTINGS_Y, RIGHT_W, RIGHT_X,
-        RUNTIME_ACTIONS_Y, SETTING_ROW_H, SIDEBAR_LIST_Y, SIDEBAR_ROW_H, SIDEBAR_W,
-        SLIDER_TRACK_W, SLIDER_TRACK_X_FROM_RIGHT,
+        keybind_has_conflict, KeybindTarget, OverlayController, OverlayInput, OverlayItemKind,
+        OverlaySharedState, OverlaySnapshot, FOOTER_H, HEADER_H, INSPECTOR_LOG_ROWS,
+        INSPECTOR_NUDGE_SPECS, INSPECTOR_NUDGE_Y, INSPECTOR_ROW_H, MANAGER_H, MANAGER_W,
+        MOD_SETTINGS_Y, MOD_VISIBLE_ROWS, PROMPT_KEY_PILL_RIGHT_START, PROMPT_KEY_PILL_W,
+        RIGHT_W, RIGHT_X, RUNTIME_ACTIONS_Y, SETTING_ROW_H, SIDEBAR_LIST_Y, SIDEBAR_ROW_H,
+        SIDEBAR_W, SLIDER_TRACK_W, SLIDER_TRACK_X_FROM_RIGHT,
     };
 
     type Hwnd = *mut c_void;
@@ -1225,6 +1519,7 @@ mod win32 {
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const GWL_EXSTYLE: i32 = -20;
     const WM_SETCURSOR: u32 = 0x0020;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
     const IDC_ARROW: *const u16 = 32512usize as *const u16;
     const VK_LBUTTON: i32 = 0x01;
     const SWP_FRAMECHANGED: u32 = 0x0020;
@@ -1263,6 +1558,8 @@ mod win32 {
         OsStr::new(s).encode_wide().chain(core::iter::once(0)).collect()
     }
 
+    static PENDING_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
+
     unsafe extern "system" fn overlay_wnd_proc(
         hwnd: Hwnd,
         msg: u32,
@@ -1275,6 +1572,11 @@ mod win32 {
                 let _ = SetCursor(arrow);
                 return 1;
             }
+        }
+        if msg == WM_MOUSEWHEEL {
+            let delta = ((w_param >> 16) as u16) as i16 as i32;
+            PENDING_WHEEL_DELTA.fetch_add(delta, Ordering::AcqRel);
+            return 0;
         }
         DefWindowProcW(hwnd, msg, w_param, l_param)
     }
@@ -1723,6 +2025,7 @@ mod win32 {
             let mut is_shown = false;
             let mut interactive_mode = false;
             let mut prev_lbtn = false;
+            let mut last_drag_screen_pt: Option<(i32, i32)> = None;
             let mut last_game_hwnd: Hwnd = core::ptr::null_mut();
             let mut last_render_tick_bucket: u64 = u64::MAX;
             let mut last_rendered_toast: Option<String> = None;
@@ -1920,11 +2223,17 @@ mod win32 {
                 }
 
                 // Compute exact compact panel rect (only as large as the visible panel!).
-                let (win_x, win_y, win_w, win_h) = if ctrl.drawer_open {
+                let (mut win_x, mut win_y, win_w, win_h) = if ctrl.drawer_open {
                     let pw = (MANAGER_W as i32).min(gw - 24);
                     let ph = (MANAGER_H as i32).min(gh - 24);
-                    let px = game_rect.left + (gw - pw) / 2;
-                    let py = game_rect.top + (gh - ph) / 2;
+                    let base_x = game_rect.left + (gw - pw) / 2;
+                    let base_y = game_rect.top + (gh - ph) / 2;
+                    let min_x = game_rect.left + 8;
+                    let max_x = (game_rect.right - pw - 8).max(min_x);
+                    let min_y = game_rect.top + 8;
+                    let max_y = (game_rect.bottom - ph - 8).max(min_y);
+                    let px = (base_x + ctrl.window_offset.0).clamp(min_x, max_x);
+                    let py = (base_y + ctrl.window_offset.1).clamp(min_y, max_y);
                     (px, py, pw as usize, ph as usize)
                 } else if ctrl.hud_visible {
                     // Compact Rockstar-native bottom-right prompt + meter HUD bar
@@ -2023,57 +2332,106 @@ mod win32 {
 
                 if interactive_mode {
                     let _ = ClipCursor(core::ptr::null());
-                    let mut pt = Point::default();
-                    if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
-                        let lbtn = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
-                        if lbtn && !prev_lbtn {
-                            dirty = true;
-                            let prev_cap = ctrl.capturing_keybind.is_some();
-                            if let Some(cmd) = ctrl.handle_mouse_down(&snap, pt.x, pt.y) {
-                                cmds.push(cmd);
-                            }
-                            if !prev_cap && ctrl.capturing_keybind.is_some() {
-                                keys.prime_capture();
-                            }
+                    // Drain any accumulated mouse-wheel notches captured by overlay_wnd_proc.
+                    let wheel = PENDING_WHEEL_DELTA.swap(0, Ordering::AcqRel);
+                    if wheel != 0 {
+                        let notches = -(wheel / 120);
+                        let rows = if notches == 0 {
+                            if wheel > 0 { -1 } else { 1 }
                         } else {
-                            let (vis_changed, cmd) =
-                                ctrl.handle_mouse_move(&snap, pt.x, pt.y, lbtn);
-                            if vis_changed {
-                                dirty = true;
-                            }
-                            if let Some(c) = cmd {
-                                cmds.push(c);
-                            }
+                            notches
+                        };
+                        if ctrl.handle_scroll(&snap, rows) {
+                            dirty = true;
                         }
-                        prev_lbtn = lbtn;
+                    }
 
-                        if !ctrl.drawer_open {
-                            if !ctrl.hud_visible {
-                                destroy_hwnd(
-                                    &mut hwnd,
-                                    &mut canvas,
-                                    &mut is_shown,
-                                    &mut interactive_mode,
-                                    last_game_hwnd,
-                                );
-                            } else {
-                                set_window_mode(
-                                    hwnd,
-                                    ex_passthrough,
-                                    win_x,
-                                    win_y,
-                                    win_w as i32,
-                                    win_h as i32,
-                                    false,
-                                );
-                                interactive_mode = false;
+                    let mut screen_pt = Point::default();
+                    if GetCursorPos(&mut screen_pt) != 0 {
+                        let mut pt = screen_pt;
+                        if ScreenToClient(hwnd, &mut pt) != 0 {
+                            let lbtn = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
+                            if lbtn && !prev_lbtn {
                                 dirty = true;
-                                if !last_game_hwnd.is_null() {
-                                    let _ = SetForegroundWindow(last_game_hwnd);
+                                let prev_cap = ctrl.capturing_keybind.is_some();
+                                if let Some(cmd) = ctrl.handle_mouse_down(&snap, pt.x, pt.y) {
+                                    cmds.push(cmd);
+                                }
+                                if ctrl.dragging_header {
+                                    last_drag_screen_pt = Some((screen_pt.x, screen_pt.y));
+                                } else {
+                                    last_drag_screen_pt = None;
+                                }
+                                if !prev_cap && ctrl.capturing_keybind.is_some() {
+                                    keys.prime_capture();
+                                }
+                            } else if lbtn && ctrl.dragging_header {
+                                if let Some((lx, ly)) = last_drag_screen_pt {
+                                    let dx = screen_pt.x - lx;
+                                    let dy = screen_pt.y - ly;
+                                    if ctrl.apply_window_drag(dx, dy) {
+                                        let pw = win_w as i32;
+                                        let ph = win_h as i32;
+                                        let base_x = game_rect.left + (gw - pw) / 2;
+                                        let base_y = game_rect.top + (gh - ph) / 2;
+                                        let min_x = game_rect.left + 8;
+                                        let max_x = (game_rect.right - pw - 8).max(min_x);
+                                        let min_y = game_rect.top + 8;
+                                        let max_y = (game_rect.bottom - ph - 8).max(min_y);
+                                        win_x = (base_x + ctrl.window_offset.0).clamp(min_x, max_x);
+                                        win_y = (base_y + ctrl.window_offset.1).clamp(min_y, max_y);
+                                        dirty = true;
+                                    }
+                                }
+                                last_drag_screen_pt = Some((screen_pt.x, screen_pt.y));
+                            } else {
+                                if !lbtn {
+                                    ctrl.dragging_header = false;
+                                    last_drag_screen_pt = None;
+                                }
+                                let (vis_changed, cmd) =
+                                    ctrl.handle_mouse_move(&snap, pt.x, pt.y, lbtn);
+                                if vis_changed {
+                                    dirty = true;
+                                }
+                                if let Some(c) = cmd {
+                                    cmds.push(c);
+                                }
+                            }
+                            prev_lbtn = lbtn;
+
+                            if !ctrl.drawer_open {
+                                last_drag_screen_pt = None;
+                                if !ctrl.hud_visible {
+                                    destroy_hwnd(
+                                        &mut hwnd,
+                                        &mut canvas,
+                                        &mut is_shown,
+                                        &mut interactive_mode,
+                                        last_game_hwnd,
+                                    );
+                                } else {
+                                    set_window_mode(
+                                        hwnd,
+                                        ex_passthrough,
+                                        win_x,
+                                        win_y,
+                                        win_w as i32,
+                                        win_h as i32,
+                                        false,
+                                    );
+                                    interactive_mode = false;
+                                    dirty = true;
+                                    if !last_game_hwnd.is_null() {
+                                        let _ = SetForegroundWindow(last_game_hwnd);
+                                    }
                                 }
                             }
                         }
                     }
+                } else {
+                    PENDING_WHEEL_DELTA.store(0, Ordering::Release);
+                    last_drag_screen_pt = None;
                 }
 
                 if !cmds.is_empty() {
@@ -2088,10 +2446,12 @@ mod win32 {
                     continue;
                 }
 
-                // Only refresh on a 2 Hz timer while the Backlot Runtime diagnostics pane is open.
+                // Refresh at 2 Hz while the Inspector or Backlot Runtime pane is open.
                 // When showing the gameplay F10 HUD, redraw strictly on actual HUD meter/prompt/toast changes
                 // so Windows DWM / Vulkan DirectFlip is never poked unnecessarily.
-                let tick_bucket = if ctrl.drawer_open && ctrl.is_runtime_selected(&snap) {
+                let tick_bucket = if ctrl.drawer_open
+                    && (ctrl.is_runtime_selected(&snap) || ctrl.is_inspector_selected(&snap))
+                {
                     snap.tick / 10
                 } else {
                     last_render_tick_bucket
@@ -2125,7 +2485,12 @@ mod win32 {
                     .wrapping_mul(31)
                     .wrapping_add(meters_sig)
                     .wrapping_add(snap.prompts.len().wrapping_mul(17))
-                    .wrapping_add(kb_sig);
+                    .wrapping_add(kb_sig)
+                    .wrapping_add(
+                        (snap.inspector.focused_handle as usize)
+                            .wrapping_mul(23)
+                            .wrapping_add(snap.inspector.recent_logs.len().wrapping_mul(41)),
+                    );
                 if tick_bucket != last_render_tick_bucket
                     || toast != last_rendered_toast
                     || mods_sig != last_rendered_mods_sig
@@ -2483,6 +2848,14 @@ mod win32 {
                 (m.title.as_str(), m.subtitle.as_str(), dot)
             } else if idx == snap.mods.len() {
                 ("Keybinds", "Overlay, Prompts & Hotkeys", (126, 178, 228))
+            } else if idx == snap.mods.len() + 1 {
+                let has_errs = snap.inspector.recent_logs.iter().any(|(lvl, _)| *lvl >= 2);
+                let dot = if has_errs {
+                    (236, 118, 86)
+                } else {
+                    (122, 214, 186)
+                };
+                ("Inspector & Logs", "Live NPC, Alignment & Lua", dot)
             } else {
                 let dot = if snap.selftest_passed {
                     (204, 166, 98)
@@ -2533,6 +2906,17 @@ mod win32 {
                 snap,
                 ctrl,
             );
+        } else if ctrl.is_inspector_selected(snap) {
+            render_inspector_pane(
+                surf,
+                scratch,
+                font_title,
+                font_section,
+                font_body,
+                font_small,
+                snap,
+                ctrl,
+            );
         } else if ctrl.is_runtime_selected(snap) {
             render_runtime_pane(
                 surf,
@@ -2552,6 +2936,7 @@ mod win32 {
                 font_section,
                 font_body,
                 font_small,
+                snap,
                 m,
                 ctrl,
             );
@@ -2596,6 +2981,7 @@ mod win32 {
         font_section: Hfont,
         font_body: Hfont,
         font_small: Hfont,
+        snap: &OverlaySnapshot,
         m: &super::OverlayModEntry,
         ctrl: &OverlayController,
     ) {
@@ -2656,14 +3042,25 @@ mod win32 {
             dy += 19;
         }
 
+        let total_rows = m.items.len() + m.prompts.len();
+        let hdr_txt = if total_rows > MOD_VISIBLE_ROWS {
+            format!(
+                "MOD SETTINGS ({}-{} OF {})",
+                ctrl.mod_scroll + 1,
+                (ctrl.mod_scroll + MOD_VISIBLE_ROWS).min(total_rows),
+                total_rows
+            )
+        } else {
+            "MOD SETTINGS".to_string()
+        };
         // Settings section header
         surf.draw_text(
             scratch,
             font_section,
-            "MOD SETTINGS",
+            &hdr_txt,
             rx,
             MOD_SETTINGS_Y - 22,
-            200,
+            280,
             18,
             196,
             162,
@@ -2672,7 +3069,7 @@ mod win32 {
         );
 
         let mut cy = MOD_SETTINGS_Y;
-        if m.items.is_empty() && m.prompts.is_empty() {
+        if total_rows == 0 {
             surf.draw_text(
                 scratch,
                 font_body,
@@ -2688,139 +3085,193 @@ mod win32 {
             );
             cy += 36;
         } else {
-            for (idx, item) in m.items.iter().enumerate() {
-                if cy + SETTING_ROW_H > surf.height - FOOTER_H - 12 {
+            let start = ctrl.mod_scroll.min(total_rows);
+            let end = (start + MOD_VISIBLE_ROWS).min(total_rows);
+            for row_idx in start..end {
+                if cy + SETTING_ROW_H > surf.height - FOOTER_H - 8 {
                     break;
                 }
-                let selected = idx == ctrl.selected_item;
-                let hovered = ctrl.hovered_item == Some(idx);
+                let selected = row_idx == ctrl.selected_item;
+                let hovered = ctrl.hovered_item == Some(row_idx);
                 if selected {
                     surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 42, 34, 34, 255);
                     surf.fill_rect(rx, cy, 3, SETTING_ROW_H - 4, 204, 38, 38, 255);
                 } else if hovered {
                     surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 30, 28, 27, 255);
                 }
-                surf.draw_text(
-                    scratch,
-                    font_body,
-                    &item.label,
-                    rx + 14,
-                    cy + 7,
-                    rw.saturating_sub(SLIDER_TRACK_X_FROM_RIGHT + 20),
-                    22,
-                    242,
-                    236,
-                    226,
-                    false,
-                );
 
-                let (val_str, vr, vg, vb) = match &item.kind {
-                    OverlayItemKind::Toggle(true)
-                    | OverlayItemKind::PluginToggle { enabled: true, .. } => {
-                        surf.fill_rect(rx + rw - 66, cy + 8, 52, 20, 34, 78, 54, 255);
-                        ("ON".to_string(), 110, 224, 156)
-                    }
-                    OverlayItemKind::Toggle(false)
-                    | OverlayItemKind::PluginToggle { enabled: false, .. } => {
-                        surf.fill_rect(rx + rw - 66, cy + 8, 52, 20, 48, 44, 42, 255);
-                        ("OFF".to_string(), 164, 156, 148)
-                    }
-                    OverlayItemKind::Slider {
-                        value, min, max, ..
-                    } => {
-                        let cur = ctrl.effective_slider_value(item.id_hash, *value);
-                        let norm = if (*max - *min).abs() > 1e-6 {
-                            ((cur - min) / (max - min)).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let bar_x = rx + rw - SLIDER_TRACK_X_FROM_RIGHT;
-                        let fill_w = ((SLIDER_TRACK_W as f32) * norm) as usize;
-                        surf.fill_rect(bar_x, cy + 15, SLIDER_TRACK_W, 6, 46, 42, 40, 255);
-                        if fill_w > 0 {
-                            surf.fill_rect(bar_x, cy + 15, fill_w, 6, 204, 38, 38, 255);
+                if let Some(item) = m.items.get(row_idx) {
+                    surf.draw_text(
+                        scratch,
+                        font_body,
+                        &item.label,
+                        rx + 14,
+                        cy + 7,
+                        rw.saturating_sub(SLIDER_TRACK_X_FROM_RIGHT + 20),
+                        22,
+                        242,
+                        236,
+                        226,
+                        false,
+                    );
+
+                    let (val_str, vr, vg, vb) = match &item.kind {
+                        OverlayItemKind::Toggle(true)
+                        | OverlayItemKind::PluginToggle { enabled: true, .. } => {
+                            surf.fill_rect(rx + rw - 66, cy + 8, 52, 20, 34, 78, 54, 255);
+                            ("ON".to_string(), 110, 224, 156)
                         }
-                        let thumb_x = bar_x + fill_w.min(SLIDER_TRACK_W.saturating_sub(8));
-                        surf.fill_rect(thumb_x, cy + 10, 8, 16, 244, 238, 228, 255);
-                        (format!("{cur:.2}"), 224, 184, 112)
+                        OverlayItemKind::Toggle(false)
+                        | OverlayItemKind::PluginToggle { enabled: false, .. } => {
+                            surf.fill_rect(rx + rw - 66, cy + 8, 52, 20, 48, 44, 42, 255);
+                            ("OFF".to_string(), 164, 156, 148)
+                        }
+                        OverlayItemKind::Slider {
+                            value, min, max, ..
+                        } => {
+                            let cur = ctrl.effective_slider_value(item.id_hash, *value);
+                            let norm = if (*max - *min).abs() > 1e-6 {
+                                ((cur - min) / (max - min)).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let bar_x = rx + rw - SLIDER_TRACK_X_FROM_RIGHT;
+                            let fill_w = ((SLIDER_TRACK_W as f32) * norm) as usize;
+                            surf.fill_rect(bar_x, cy + 15, SLIDER_TRACK_W, 6, 46, 42, 40, 255);
+                            if fill_w > 0 {
+                                surf.fill_rect(bar_x, cy + 15, fill_w, 6, 204, 38, 38, 255);
+                            }
+                            let thumb_x = bar_x + fill_w.min(SLIDER_TRACK_W.saturating_sub(8));
+                            surf.fill_rect(thumb_x, cy + 10, 8, 16, 244, 238, 228, 255);
+                            (format!("{cur:.2}"), 224, 184, 112)
+                        }
+                        OverlayItemKind::Choice { selected, options } => {
+                            let txt = options
+                                .get(*selected)
+                                .map(|s| format!("< {s} >"))
+                                .unwrap_or_else(|| "< - >".into());
+                            (txt, 224, 184, 112)
+                        }
+                        OverlayItemKind::Action => {
+                            surf.fill_rect(rx + rw - 74, cy + 7, 62, 22, 54, 44, 42, 255);
+                            surf.stroke_rect(rx + rw - 74, cy + 7, 62, 22, 132, 94, 72, 255);
+                            ("Run".to_string(), 244, 238, 228)
+                        }
+                        OverlayItemKind::ActionValue(live_val) => {
+                            surf.draw_text(
+                                scratch,
+                                font_small,
+                                live_val,
+                                rx + rw - 178,
+                                cy + 8,
+                                98,
+                                20,
+                                224,
+                                184,
+                                112,
+                                true,
+                            );
+                            surf.fill_rect(rx + rw - 74, cy + 7, 62, 22, 54, 44, 42, 255);
+                            surf.stroke_rect(rx + rw - 74, cy + 7, 62, 22, 132, 94, 72, 255);
+                            ("Run".to_string(), 244, 238, 228)
+                        }
+                        OverlayItemKind::ReadOnly(s) => (s.clone(), 164, 156, 148),
+                    };
+                    surf.draw_text(
+                        scratch,
+                        font_body,
+                        &val_str,
+                        rx + rw - 72,
+                        cy + 7,
+                        58,
+                        22,
+                        vr,
+                        vg,
+                        vb,
+                        true,
+                    );
+                } else if let Some(prompt) = m.prompts.get(row_idx.saturating_sub(m.items.len())) {
+                    let is_capturing = matches!(
+                        &ctrl.capturing_keybind,
+                        Some(KeybindTarget::Prompt { prompt_id_hash, .. })
+                            if *prompt_id_hash == prompt.id_hash
+                    );
+                    let conflict = keybind_has_conflict(snap, &prompt.input_hint);
+                    surf.draw_text(
+                        scratch,
+                        font_body,
+                        &format!("Prompt: {}", prompt.label),
+                        rx + 14,
+                        cy + 7,
+                        rw.saturating_sub(186),
+                        22,
+                        224,
+                        218,
+                        208,
+                        false,
+                    );
+                    if conflict {
+                        surf.draw_text(
+                            scratch,
+                            font_small,
+                            "[!]",
+                            rx + rw - PROMPT_KEY_PILL_RIGHT_START - 26,
+                            cy + 8,
+                            24,
+                            20,
+                            244,
+                            184,
+                            72,
+                            true,
+                        );
                     }
-                    OverlayItemKind::Choice { selected, options } => {
-                        let txt = options
-                            .get(*selected)
-                            .map(|s| format!("< {s} >"))
-                            .unwrap_or_else(|| "< - >".into());
-                        (txt, 224, 184, 112)
-                    }
-                    OverlayItemKind::Action => {
-                        surf.fill_rect(rx + rw - 74, cy + 7, 62, 22, 54, 44, 42, 255);
-                        surf.stroke_rect(rx + rw - 74, cy + 7, 62, 22, 132, 94, 72, 255);
-                        ("Run".to_string(), 244, 238, 228)
-                    }
-                    OverlayItemKind::ReadOnly(s) => (s.clone(), 164, 156, 148),
-                };
-                surf.draw_text(
-                    scratch,
-                    font_body,
-                    &val_str,
-                    rx + rw - 72,
-                    cy + 7,
-                    58,
-                    22,
-                    vr,
-                    vg,
-                    vb,
-                    true,
-                );
+                    // Clickable [Key] pill (rebinds directly without triggering the prompt)
+                    let pill_x = rx + rw - PROMPT_KEY_PILL_RIGHT_START;
+                    let (pbg, pbd, ptxt_rgb, ptxt) = if is_capturing {
+                        ((168, 36, 36), (236, 186, 98), (255, 248, 232), "KEY...")
+                    } else if conflict {
+                        ((74, 52, 26), (236, 176, 68), (250, 212, 118), prompt.input_hint.as_str())
+                    } else {
+                        ((42, 38, 36), (112, 90, 72), (236, 214, 168), prompt.input_hint.as_str())
+                    };
+                    surf.fill_rect(pill_x, cy + 7, PROMPT_KEY_PILL_W, 22, pbg.0, pbg.1, pbg.2, 255);
+                    surf.stroke_rect(pill_x, cy + 7, PROMPT_KEY_PILL_W, 22, pbd.0, pbd.1, pbd.2, 255);
+                    surf.draw_text(
+                        scratch,
+                        font_small,
+                        ptxt,
+                        pill_x + 2,
+                        cy + 8,
+                        PROMPT_KEY_PILL_W - 4,
+                        20,
+                        ptxt_rgb.0,
+                        ptxt_rgb.1,
+                        ptxt_rgb.2,
+                        true,
+                    );
+
+                    // [Trigger] button
+                    surf.fill_rect(rx + rw - 76, cy + 7, 64, 22, 54, 44, 42, 255);
+                    surf.stroke_rect(rx + rw - 76, cy + 7, 64, 22, 132, 94, 72, 255);
+                    surf.draw_text(
+                        scratch,
+                        font_small,
+                        "Trigger",
+                        rx + rw - 74,
+                        cy + 8,
+                        60,
+                        20,
+                        244,
+                        238,
+                        228,
+                        true,
+                    );
+                }
                 cy += SETTING_ROW_H;
             }
         }
 
-        // Clickable registered prompts (fire real HookKind::OnPromptSelected into Lua!)
-        for (p_idx, prompt) in m.prompts.iter().enumerate() {
-            if cy + SETTING_ROW_H > surf.height - FOOTER_H - 46 {
-                break;
-            }
-            let row_idx = m.items.len() + p_idx;
-            let selected = row_idx == ctrl.selected_item;
-            let hovered = ctrl.hovered_item == Some(row_idx);
-            if selected {
-                surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 42, 34, 34, 255);
-                surf.fill_rect(rx, cy, 3, SETTING_ROW_H - 4, 204, 38, 38, 255);
-            } else if hovered {
-                surf.fill_rect(rx, cy, rw, SETTING_ROW_H - 4, 30, 28, 27, 255);
-            }
-            surf.draw_text(
-                scratch,
-                font_body,
-                &format!("Prompt: {} [{}]", prompt.label, prompt.input_hint),
-                rx + 14,
-                cy + 7,
-                rw.saturating_sub(110),
-                22,
-                224,
-                218,
-                208,
-                false,
-            );
-            surf.fill_rect(rx + rw - 76, cy + 7, 64, 22, 54, 44, 42, 255);
-            surf.stroke_rect(rx + rw - 76, cy + 7, 64, 22, 132, 94, 72, 255);
-            surf.draw_text(
-                scratch,
-                font_small,
-                "Trigger",
-                rx + rw - 74,
-                cy + 8,
-                60,
-                20,
-                244,
-                238,
-                228,
-                true,
-            );
-            cy += SETTING_ROW_H;
-        }
-
-        // Live meters owned by this mod
+        // Live meters owned by this mod (shown when space remains below settings)
         if !m.meters.is_empty() && cy + 52 < surf.height - FOOTER_H - 8 {
             cy += 10;
             surf.draw_text(
@@ -2838,6 +3289,9 @@ mod win32 {
             );
             cy += 22;
             for meter in m.meters.iter().take(2) {
+                if cy + 34 > surf.height - FOOTER_H - 6 {
+                    break;
+                }
                 let pct = (meter.value_norm.clamp(0.0, 1.0) * 100.0).round() as u32;
                 surf.draw_text(
                     scratch,
@@ -3194,10 +3648,28 @@ mod win32 {
                     false,
                 );
 
+                let conflict = keybind_has_conflict(snap, &kb.key_label);
                 let pill_w = if is_capturing { 112 } else { 88 };
                 let pill_x = rx + rw - pill_w - 12;
+                if conflict && !is_capturing {
+                    surf.draw_text(
+                        scratch,
+                        font_small,
+                        "[!]",
+                        pill_x.saturating_sub(26),
+                        cy + 8,
+                        24,
+                        20,
+                        244,
+                        184,
+                        72,
+                        true,
+                    );
+                }
                 let (bg, border, txt_rgb, pill_txt) = if is_capturing {
                     ((168, 36, 36), (236, 186, 98), (255, 248, 232), "PRESS KEY...")
+                } else if conflict {
+                    ((74, 52, 26), (236, 176, 68), (250, 212, 118), kb.key_label.as_str())
                 } else {
                     ((48, 42, 40), (118, 92, 72), (244, 224, 178), kb.key_label.as_str())
                 };
@@ -3247,6 +3719,276 @@ mod win32 {
                 );
             }
             cy += SETTING_ROW_H;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_inspector_pane(
+        surf: &mut DibSurface,
+        scratch: &mut DibSurface,
+        font_title: Hfont,
+        font_section: Hfont,
+        _font_body: Hfont,
+        font_small: Hfont,
+        snap: &OverlaySnapshot,
+        ctrl: &OverlayController,
+    ) {
+        let rx = RIGHT_X;
+        let rw = RIGHT_W;
+        let top = HEADER_H + 12;
+        let insp = &snap.inspector;
+
+        // Top live telemetry card: Focused NPC + Player World Stats
+        surf.fill_rect(rx, top, rw, 86, 24, 22, 22, 255);
+        surf.stroke_rect(rx, top, rw, 86, 62, 56, 52, 255);
+        surf.draw_text(
+            scratch,
+            font_title,
+            "Live Inspector & Logs",
+            rx + 14,
+            top + 6,
+            240,
+            22,
+            246,
+            240,
+            230,
+            false,
+        );
+        let focus_line = if insp.focused_handle != 0 {
+            format!(
+                "NPC #{}  •  model 0x{:08X}  •  ({:.1}, {:.1}, {:.1})  •  {:.1}m",
+                insp.focused_handle,
+                insp.focused_model_hash,
+                insp.focused_coords[0],
+                insp.focused_coords[1],
+                insp.focused_coords[2],
+                insp.focused_distance_m
+            )
+        } else {
+            "Focused NPC: none (aim/lock-on to an NPC to inspect live)".to_string()
+        };
+        surf.draw_text(
+            scratch,
+            font_small,
+            &focus_line,
+            rx + 14,
+            top + 32,
+            rw - 28,
+            16,
+            196,
+            224,
+            210,
+            false,
+        );
+        let hh = (insp.time_of_day_sec / 3600) % 24;
+        let mm = (insp.time_of_day_sec / 60) % 60;
+        let cash_dollars = insp.player_cash_cents as f64 / 100.0;
+        let world_line = format!(
+            "Cash: ${cash_dollars:.2}  •  Honor: {:+}  •  Time: {:02}:{:02}  •  Prompts: {}  •  Queue: {}",
+            insp.world_reputation,
+            hh,
+            mm,
+            insp.active_native_prompts,
+            insp.pending_fiber_commands
+        );
+        surf.draw_text(
+            scratch,
+            font_small,
+            &world_line,
+            rx + 14,
+            top + 54,
+            rw - 28,
+            16,
+            204,
+            192,
+            174,
+            false,
+        );
+
+        // Live Paired Alignment Nudge Sliders
+        surf.draw_text(
+            scratch,
+            font_section,
+            "LIVE PAIRED ALIGNMENT NUDGE (X / Y / Z / YAW)",
+            rx,
+            INSPECTOR_NUDGE_Y - 20,
+            340,
+            16,
+            196,
+            162,
+            104,
+            false,
+        );
+
+        let mut cy = INSPECTOR_NUDGE_Y;
+        for (idx, &(label, min, max, _step)) in INSPECTOR_NUDGE_SPECS.iter().enumerate() {
+            let selected = idx == ctrl.selected_item;
+            let hovered = ctrl.hovered_item == Some(idx);
+            if selected {
+                surf.fill_rect(rx, cy, rw, INSPECTOR_ROW_H - 3, 42, 34, 34, 255);
+                surf.fill_rect(rx, cy, 3, INSPECTOR_ROW_H - 3, 204, 38, 38, 255);
+            } else if hovered {
+                surf.fill_rect(rx, cy, rw, INSPECTOR_ROW_H - 3, 30, 28, 27, 255);
+            }
+            surf.draw_text(
+                scratch,
+                font_small,
+                label,
+                rx + 12,
+                cy + 5,
+                rw.saturating_sub(SLIDER_TRACK_X_FROM_RIGHT + 18),
+                18,
+                238,
+                232,
+                222,
+                false,
+            );
+            let cur = ctrl.inspector_axis_value(snap, idx);
+            let norm = ((cur - min) / (max - min)).clamp(0.0, 1.0);
+            let bar_x = rx + rw - SLIDER_TRACK_X_FROM_RIGHT;
+            let fill_w = ((SLIDER_TRACK_W as f32) * norm) as usize;
+            surf.fill_rect(bar_x, cy + 11, SLIDER_TRACK_W, 5, 46, 42, 40, 255);
+            if fill_w > 0 {
+                surf.fill_rect(bar_x, cy + 11, fill_w, 5, 118, 198, 174, 255);
+            }
+            let thumb_x = bar_x + fill_w.min(SLIDER_TRACK_W.saturating_sub(8));
+            surf.fill_rect(thumb_x, cy + 6, 8, 15, 244, 238, 228, 255);
+            let readout = if idx == 3 {
+                format!("{cur:+.0}°")
+            } else {
+                format!("{cur:+.2}")
+            };
+            surf.draw_text(
+                scratch,
+                font_small,
+                &readout,
+                rx + rw - 64,
+                cy + 5,
+                56,
+                18,
+                224,
+                184,
+                112,
+                true,
+            );
+            cy += INSPECTOR_ROW_H;
+        }
+
+        // Row 4: Reset alignment offsets button
+        {
+            let selected = ctrl.selected_item == 4;
+            let hovered = ctrl.hovered_item == Some(4);
+            if selected {
+                surf.fill_rect(rx, cy, rw, INSPECTOR_ROW_H - 3, 42, 34, 34, 255);
+                surf.fill_rect(rx, cy, 3, INSPECTOR_ROW_H - 3, 204, 38, 38, 255);
+            } else if hovered {
+                surf.fill_rect(rx, cy, rw, INSPECTOR_ROW_H - 3, 30, 28, 27, 255);
+            }
+            surf.draw_text(
+                scratch,
+                font_small,
+                "Reset Live Alignment Offsets to Zero",
+                rx + 12,
+                cy + 5,
+                rw - 96,
+                18,
+                228,
+                174,
+                112,
+                false,
+            );
+            surf.fill_rect(rx + rw - 72, cy + 4, 60, 20, 54, 40, 38, 255);
+            surf.stroke_rect(rx + rw - 72, cy + 4, 60, 20, 168, 84, 72, 255);
+            surf.draw_text(
+                scratch,
+                font_small,
+                "Reset",
+                rx + rw - 70,
+                cy + 5,
+                56,
+                18,
+                244,
+                230,
+                216,
+                true,
+            );
+            cy += INSPECTOR_ROW_H + 8;
+        }
+
+        // Scrollable Recent Logs & Lua Errors Feed
+        let total_logs = insp.recent_logs.len();
+        let log_hdr = if total_logs > INSPECTOR_LOG_ROWS {
+            format!(
+                "RECENT LOGS & LUA ERRORS ({}-{} OF {}, SCROLL)",
+                ctrl.inspector_log_scroll + 1,
+                (ctrl.inspector_log_scroll + INSPECTOR_LOG_ROWS).min(total_logs),
+                total_logs
+            )
+        } else {
+            format!("RECENT LOGS & LUA ERRORS ({total_logs})")
+        };
+        surf.draw_text(
+            scratch,
+            font_section,
+            &log_hdr,
+            rx,
+            cy,
+            rw,
+            16,
+            196,
+            162,
+            104,
+            false,
+        );
+        cy += 20;
+
+        let log_box_h = surf.height.saturating_sub(FOOTER_H + 8 + cy);
+        if log_box_h > 20 {
+            surf.fill_rect(rx, cy, rw, log_box_h, 18, 17, 17, 255);
+            surf.stroke_rect(rx, cy, rw, log_box_h, 54, 48, 44, 255);
+            let mut ly = cy + 4;
+            if insp.recent_logs.is_empty() {
+                surf.draw_text(
+                    scratch,
+                    font_small,
+                    "No recent plugin logs or Lua errors.",
+                    rx + 8,
+                    ly,
+                    rw - 16,
+                    16,
+                    144,
+                    138,
+                    130,
+                    false,
+                );
+            } else {
+                let start = ctrl.inspector_log_scroll.min(total_logs);
+                let end = (start + INSPECTOR_LOG_ROWS).min(total_logs);
+                for (lvl, msg) in &insp.recent_logs[start..end] {
+                    if ly + 17 > cy + log_box_h {
+                        break;
+                    }
+                    let (lr, lg, lb) = match *lvl {
+                        2 => (240, 108, 96),
+                        1 => (240, 194, 98),
+                        _ => (196, 190, 182),
+                    };
+                    surf.draw_text(
+                        scratch,
+                        font_small,
+                        msg,
+                        rx + 8,
+                        ly,
+                        rw - 16,
+                        16,
+                        lr,
+                        lg,
+                        lb,
+                        false,
+                    );
+                    ly += 17;
+                }
+            }
         }
     }
 }
@@ -3333,6 +4075,7 @@ mod tests {
                 },
             ],
             overlay_keys: [DEFAULT_VK_DRAWER, DEFAULT_VK_HUD, DEFAULT_VK_RELOAD],
+            inspector: OverlayInspectorView::default(),
         }
     }
 
@@ -3418,9 +4161,19 @@ mod tests {
             })
         );
 
-        // Click sidebar entry 2 ("Backlot Runtime") and toggle Gameplay HUD (row 0)
+        // Click sidebar entry 2 ("Inspector & Logs") -> verify live alignment nudge slider & reset
         let side2_y = (SIDEBAR_LIST_Y + 2 * SIDEBAR_ROW_H + 12) as i32;
         assert!(ctrl.handle_mouse_down(&snap, 50, side2_y).is_none());
+        assert!(ctrl.is_inspector_selected(&snap));
+        let nudge_cmd = ctrl.handle_input(OverlayInput::Right, &snap);
+        assert!(matches!(
+            nudge_cmd,
+            Some(OverlayCommand::AdjustPairedNudge { axis: 0, .. })
+        ));
+
+        // Click sidebar entry 3 ("Backlot Runtime") and toggle Gameplay HUD (row 0)
+        let side3_y = (SIDEBAR_LIST_Y + 3 * SIDEBAR_ROW_H + 12) as i32;
+        assert!(ctrl.handle_mouse_down(&snap, 50, side3_y).is_none());
         assert!(ctrl.is_runtime_selected(&snap));
         let rt_row0_y = (RUNTIME_ACTIONS_Y + 12) as i32;
         assert!(ctrl
@@ -3433,6 +4186,87 @@ mod tests {
             .handle_mouse_down(&snap, (MANAGER_W - 20) as i32, 20)
             .is_none());
         assert!(!ctrl.drawer_open);
+    }
+
+    #[test]
+    fn sprint_d_mod_scroll_prompt_pill_rebind_conflict_and_header_drag() {
+        let mut snap = sample_snapshot();
+        // Add 9 items so the mod pane overflows MOD_VISIBLE_ROWS (7).
+        for i in 10..17u64 {
+            snap.mods[0].items.push(OverlayItemView {
+                id_hash: i,
+                label: format!("Setting {i}"),
+                kind: OverlayItemKind::ActionValue(format!("{i}x")),
+            });
+        }
+        // Add a conflicting keybind on "E".
+        snap.keybinds.push(OverlayKeybindView {
+            target: KeybindTarget::Prompt {
+                prompt_id_hash: 501,
+                label: "Second Prompt".into(),
+            },
+            label: "Second Prompt".into(),
+            category: "NPC Focus Prompt".into(),
+            key_label: "E".into(),
+        });
+        // Populate 12 inspector logs so log scrolling works.
+        snap.inspector.recent_logs = (0..12).map(|i| (i as u8 % 3, format!("Log {i}"))).collect();
+
+        assert!(keybind_has_conflict(&snap, "E"));
+        assert!(!keybind_has_conflict(&snap, "F9"));
+        assert!(!keybind_has_conflict(&snap, "Auto"));
+
+        let mut ctrl = OverlayController::default();
+        ctrl.handle_input(OverlayInput::ToggleDrawer, &snap);
+
+        // Header drag starts cleanly and applies window offset.
+        assert_eq!(ctrl.hit_test(&snap, 120, 20), ManagerHit::HeaderDrag);
+        assert!(ctrl.handle_mouse_down(&snap, 120, 20).is_none());
+        assert!(ctrl.dragging_header);
+        assert!(ctrl.apply_window_drag(40, -25));
+        assert_eq!(ctrl.window_offset, (40, -25));
+
+        // Mouse wheel scrolls mod settings down so prompt row (index 10) becomes visible.
+        assert!(ctrl.handle_scroll(&snap, 4));
+        assert_eq!(ctrl.mod_scroll, 4);
+        // Prompt is at index 10 -> rel_idx = 10 - 4 = 6.
+        let prompt_y = (MOD_SETTINGS_Y + 6 * SETTING_ROW_H + 14) as i32;
+        let pill_x = (RIGHT_X + RIGHT_W - PROMPT_KEY_PILL_RIGHT_START + 12) as i32;
+        // Clicking the prompt's [Key] pill enters live capture without firing TriggerPrompt.
+        assert!(ctrl.handle_mouse_down(&snap, pill_x, prompt_y).is_none());
+        assert_eq!(
+            ctrl.capturing_keybind,
+            Some(KeybindTarget::Prompt {
+                prompt_id_hash: 500,
+                label: "Greet & Check In".into(),
+            })
+        );
+        ctrl.capturing_keybind = None;
+
+        // Clicking [Trigger] still triggers the prompt.
+        let trig_x = (RIGHT_X + RIGHT_W - 40) as i32;
+        assert_eq!(
+            ctrl.handle_mouse_down(&snap, trig_x, prompt_y),
+            Some(OverlayCommand::TriggerPrompt {
+                prompt_id_hash: 500,
+                label: "Greet & Check In".into(),
+            })
+        );
+
+        // Switch to Inspector & Logs -> scroll logs and click Reset button (row 4).
+        let side2_y = (SIDEBAR_LIST_Y + 2 * SIDEBAR_ROW_H + 12) as i32;
+        ctrl.handle_mouse_down(&snap, 50, side2_y);
+        assert!(ctrl.is_inspector_selected(&snap));
+        assert!(ctrl.handle_scroll(&snap, 3));
+        assert_eq!(ctrl.inspector_log_scroll, 3);
+        let reset_y = (INSPECTOR_NUDGE_Y + 4 * INSPECTOR_ROW_H + 10) as i32;
+        assert_eq!(
+            ctrl.handle_mouse_down(&snap, (RIGHT_X + 20) as i32, reset_y),
+            Some(OverlayCommand::AdjustPairedNudge {
+                axis: 4,
+                new_value: 0.0,
+            })
+        );
     }
 
     #[test]

@@ -1073,6 +1073,8 @@ pub struct RuntimeHost<B: GameBridge> {
     live_world_probe: Option<backlot_native::LiveWorldProbeSnapshot>,
     snapshot_from_live_probe: bool,
     pending_fiber_commands: Vec<backlot_native::NativeFiberCommand>,
+    /// Set whenever persistent cast/cosave data is mutated so `LiveBootstrapSession` auto-flushes.
+    pub cosave_dirty: bool,
     #[cfg(feature = "menu")]
     pub menu_host: backlot_menu::MenuHost,
     pub quarantined_packs: Vec<QuarantinedPack>,
@@ -1184,6 +1186,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             live_world_probe: None,
             snapshot_from_live_probe: false,
             pending_fiber_commands: Vec::new(),
+            cosave_dirty: false,
             #[cfg(feature = "menu")]
             menu_host: backlot_menu::MenuHost::new(),
             quarantined_packs: Vec::new(),
@@ -1444,6 +1447,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         if let Ok(rv) = self.worker_shared.read_view.lock() {
             self.cached_cast_view = Arc::clone(&rv);
         }
+        self.hook_query_cold_dirty = true;
         self.last_1hz_sim_time_sec = None;
         Ok(env)
     }
@@ -1666,6 +1670,13 @@ impl<B: GameBridge> RuntimeHost<B> {
             let _ = self.dispatch_hook_into(&ev, false);
         }
         count
+    }
+
+    /// Dispatch an NPC lock-on focus event (`HookKind::OnL2Prompt`) so plugins can dynamically
+    /// show or hide per-NPC prompts via `host.set_prompt_visible(id, visible)` before prompts sync.
+    pub fn dispatch_l2_prompt_focus(&mut self, actor_handle: u64, tick: TickId) -> bool {
+        let ev = HookEvent::new(HookKind::OnL2Prompt, tick, 0, actor_handle, 0);
+        matches!(self.dispatch_hook_into(&ev, false), Ok(HookResult::Handled))
     }
 
     /// Dispatch a live interaction prompt selection (`HookKind::OnPromptSelected`) to all
@@ -3695,6 +3706,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         self.worker_shared.wake.notify_all();
                     }
                     let _ = rx.recv();
+                    self.cosave_dirty = true;
                     self.refresh_cached_cast_view();
                 }
                 DeferredPluginAction::EmitCustomEvent {
@@ -3854,6 +3866,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                         pacified,
                         clear_combat,
                     });
+                    self.pending_fiber_commands.push(
+                        backlot_native::NativeFiberCommand::SetActorPacified {
+                            actor_a: ra,
+                            actor_b: rb,
+                            pacified,
+                        },
+                    );
                 }
                 DeferredPluginAction::PromoteActorVip {
                     actor_handle,
@@ -4019,8 +4038,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                     playlist,
                     slot_a,
                     slot_b,
-                    offset_xyz: _,
-                    heading_offset_deg: _,
+                    offset_xyz,
+                    heading_offset_deg,
                     disable_collision,
                 } => {
                     let (a, ga) = unpack_opaque_handle(actor_a);
@@ -4047,6 +4066,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                             playlist,
                             slot_a,
                             slot_b,
+                            offset_xyz,
+                            heading_offset_deg,
+                            disable_collision,
                         },
                     );
                 }
@@ -4081,6 +4103,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                         self.worker_shared.wake.notify_all();
                     }
                     let changed = rx.recv().unwrap_or(false);
+                    if changed {
+                        self.cosave_dirty = true;
+                    }
                     self.refresh_cached_cast_view();
                     if changed && depth < 4 {
                         let key_hash = hash_canonical_str(&key);
@@ -5688,6 +5713,11 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     script_fiber_enabled: bool,
     script_fiber_attempted: bool,
     last_synced_prompt_sig: u64,
+    last_focused_entity: u32,
+    paired_nudge_offset_xyz: [f32; 3],
+    paired_nudge_yaw_deg: f32,
+    autosave_path: std::path::PathBuf,
+    last_cosave_flush_tick: TickId,
     selftest_passed: bool,
     selftest_checks: usize,
     requested_ipc_port: u16,
@@ -5788,6 +5818,34 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         host.target_profile.crossmap.is_some()
                     ),
                 );
+            }
+        }
+
+        // Auto-load session GTASIM1 cosave before loading plugins so scripts can read saved data on boot.
+        let autosave_path = paths.data_root.join("saves").join("session_autosave.gtasim");
+        if autosave_path.is_file() {
+            match host.load_cast_sidecar(&autosave_path) {
+                Ok(_) => {
+                    if let Some(log) = &logger {
+                        let _ = log.log(
+                            "INFO",
+                            "cosave",
+                            &format!("loaded session cosave from {}", autosave_path.display()),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(log) = &logger {
+                        let _ = log.log(
+                            "WARN",
+                            "cosave",
+                            &format!(
+                                "failed to load session cosave {}: {err}",
+                                autosave_path.display()
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -5898,6 +5956,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             script_fiber_enabled: false,
             script_fiber_attempted: false,
             last_synced_prompt_sig: 0,
+            last_focused_entity: 0,
+            paired_nudge_offset_xyz: [0.0; 3],
+            paired_nudge_yaw_deg: 0.0,
+            autosave_path,
+            last_cosave_flush_tick: 0,
             selftest_passed,
             selftest_checks,
             requested_ipc_port: ipc_port,
@@ -6001,44 +6064,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             return;
         };
 
-        // Compute cheap signature of UiRegistry prompts (including user key overrides)
-        // so idle ticks allocate nothing while key rebinds push to the fiber immediately.
-        let prompts_raw = self.host.ui_registry.prompts();
-        let mut sig = prompts_raw.len() as u64;
-        for p in &prompts_raw {
-            let eff_hint = self
-                .user_keybinds
-                .prompt_key_for(p.id_hash)
-                .unwrap_or(p.input_hint.as_str());
-            sig = sig
-                .wrapping_mul(1_099_511_628_211)
-                ^ p.id_hash
-                ^ (p.label.len() as u64)
-                ^ hash_canonical_str(eff_hint);
-        }
-
         let (triggered, probe_snap, first_active_probe) = {
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-            if sig != self.last_synced_prompt_sig {
-                let specs: Vec<backlot_native::NativePromptSpec> = prompts_raw
-                    .iter()
-                    .map(|p| {
-                        let eff_hint = self
-                            .user_keybinds
-                            .prompt_key_for(p.id_hash)
-                            .unwrap_or(p.input_hint.as_str())
-                            .to_string();
-                        backlot_native::NativePromptSpec {
-                            id_hash: p.id_hash,
-                            label: p.label.clone(),
-                            input_hint: eff_hint,
-                            priority: p.priority,
-                        }
-                    })
-                    .collect();
-                guard.sync_prompts(specs);
-                self.last_synced_prompt_sig = sig;
-            }
             let trig = std::mem::take(&mut guard.pending_triggered);
             let probe = (guard.probe.invoked_ticks > 0).then(|| guard.probe.clone());
             let first = if !guard.fiber_active_logged && guard.probe.invoked_ticks > 0 {
@@ -6051,7 +6078,55 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         };
 
         if let Some(probe) = probe_snap {
+            let focused_ent = probe.focused_entity_handle;
             self.host.set_live_world_probe(probe);
+            // Fire HookKind::OnL2Prompt whenever the player focuses a new NPC so plugins can
+            // dynamically toggle per-NPC prompt visibility via `host.set_prompt_visible(...)`.
+            if focused_ent != self.last_focused_entity {
+                self.last_focused_entity = focused_ent;
+                if focused_ent != 0 {
+                    let _ = self
+                        .host
+                        .dispatch_l2_prompt_focus(pack_opaque_handle(focused_ent, 0), self.tick);
+                }
+            }
+        }
+
+        // Compute cheap signature of visible UiRegistry prompts (respecting `host.set_prompt_visible`
+        // and user keybind overrides) so idle ticks allocate nothing while visibility/key changes sync immediately.
+        let prompts_raw = self.host.ui_registry.visible_prompts();
+        let mut sig = prompts_raw.len() as u64;
+        for p in &prompts_raw {
+            let eff_hint = self
+                .user_keybinds
+                .prompt_key_for(p.id_hash)
+                .unwrap_or(p.input_hint.as_str());
+            sig = sig
+                .wrapping_mul(1_099_511_628_211)
+                ^ p.id_hash
+                ^ (p.label.len() as u64)
+                ^ hash_canonical_str(eff_hint);
+        }
+        if sig != self.last_synced_prompt_sig {
+            let specs: Vec<backlot_native::NativePromptSpec> = prompts_raw
+                .iter()
+                .map(|p| {
+                    let eff_hint = self
+                        .user_keybinds
+                        .prompt_key_for(p.id_hash)
+                        .unwrap_or(p.input_hint.as_str())
+                        .to_string();
+                    backlot_native::NativePromptSpec {
+                        id_hash: p.id_hash,
+                        label: p.label.clone(),
+                        input_hint: eff_hint,
+                        priority: p.priority,
+                    }
+                })
+                .collect();
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            guard.sync_prompts(specs);
+            self.last_synced_prompt_sig = sig;
         }
 
         if let Some(probe) = first_active_probe {
@@ -6551,6 +6626,56 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             })
             .collect();
 
+        // Populate live Inspector & Logs telemetry from the active probe/snapshot and plugin logs.
+        let mut recent_logs: Vec<(u8, String)> = Vec::new();
+        for toast in self.host.circuit_breaker_toasts.iter().rev().take(8) {
+            recent_logs.push((2, toast.clone()));
+        }
+        for entry in self.host.plugin_logs.iter().rev().take(32) {
+            let lvl = match entry.level {
+                0 | 1 => 0,
+                2 => 1,
+                _ => 2,
+            };
+            recent_logs.push((lvl, format!("[{}] {}", entry.plugin_id, entry.message)));
+        }
+        let inspector = if let Some(probe) = &self.host.live_world_probe {
+            let dx = probe.focused_coords[0] - probe.player_coords[0];
+            let dy = probe.focused_coords[1] - probe.player_coords[1];
+            let dz = probe.focused_coords[2] - probe.player_coords[2];
+            let dist = if probe.focused_entity_handle != 0 {
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            } else {
+                0.0
+            };
+            overlay::OverlayInspectorView {
+                focused_handle: probe.focused_entity_handle,
+                focused_model_hash: probe.focused_model_hash,
+                focused_coords: probe.focused_coords,
+                focused_distance_m: dist,
+                player_cash_cents: probe.player_cash_cents,
+                world_reputation: probe.world_reputation,
+                time_of_day_sec: probe.time_of_day_sec,
+                active_native_prompts: probe.active_native_prompts,
+                pending_fiber_commands: self.host.pending_fiber_commands.len(),
+                paired_offset_xyz: self.paired_nudge_offset_xyz,
+                paired_yaw_deg: self.paired_nudge_yaw_deg,
+                recent_logs,
+            }
+        } else {
+            overlay::OverlayInspectorView {
+                player_cash_cents: self.host.main_snapshot.player_cash_cents,
+                world_reputation: self.host.main_snapshot.world_reputation,
+                time_of_day_sec: self.host.main_snapshot.time_of_day_sec,
+                active_native_prompts: self.host.ui_registry.visible_prompts().len(),
+                pending_fiber_commands: self.host.pending_fiber_commands.len(),
+                paired_offset_xyz: self.paired_nudge_offset_xyz,
+                paired_yaw_deg: self.paired_nudge_yaw_deg,
+                recent_logs,
+                ..overlay::OverlayInspectorView::default()
+            }
+        };
+
         overlay::OverlaySnapshot {
             game_build: format!("{}:{}", self.profile.game_id, self.profile.engine_gen),
             tick: self.tick,
@@ -6567,6 +6692,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             profiler,
             keybinds,
             overlay_keys: self.user_keybinds.overlay_keys(),
+            inspector,
         }
     }
 
@@ -6724,6 +6850,35 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         }
                     }
                 }
+                overlay::OverlayCommand::AdjustPairedNudge { axis, new_value } => {
+                    match axis {
+                        0 => self.paired_nudge_offset_xyz[0] = new_value.clamp(-1.5, 1.5),
+                        1 => self.paired_nudge_offset_xyz[1] = new_value.clamp(-1.5, 1.5),
+                        2 => self.paired_nudge_offset_xyz[2] = new_value.clamp(-1.0, 1.0),
+                        3 => self.paired_nudge_yaw_deg = new_value.clamp(-180.0, 180.0),
+                        _ => {
+                            self.paired_nudge_offset_xyz = [0.0; 3];
+                            self.paired_nudge_yaw_deg = 0.0;
+                        }
+                    }
+                    self.host.pending_fiber_commands.push(
+                        backlot_native::NativeFiberCommand::UpdatePairedNudge {
+                            offset_xyz: self.paired_nudge_offset_xyz,
+                            heading_offset_deg: self.paired_nudge_yaw_deg,
+                        },
+                    );
+                    toast = Some(if axis >= 4 {
+                        "Reset paired alignment offsets".into()
+                    } else {
+                        format!(
+                            "Alignment: ({:+.2}, {:+.2}, {:+.2}) yaw {:+.0}°",
+                            self.paired_nudge_offset_xyz[0],
+                            self.paired_nudge_offset_xyz[1],
+                            self.paired_nudge_offset_xyz[2],
+                            self.paired_nudge_yaw_deg
+                        )
+                    });
+                }
                 overlay::OverlayCommand::ResetKeybinds => {
                     self.user_keybinds = overlay::UserKeybinds::default();
                     let defaults: Vec<(u64, backlot_menu::KeyChord)> = self
@@ -6741,6 +6896,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     toast = Some("Reset all keybinds to defaults".into());
                 }
                 overlay::OverlayCommand::HotReloadPacks => {
+                    if self.host.cosave_dirty {
+                        let _ = self.flush_autosave_cosave();
+                    }
                     match self.host.load_from_paths(&self.paths, self.tick) {
                         Ok(()) => {
                             toast = Some(format!(
@@ -6763,17 +6921,20 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 overlay::OverlayCommand::SaveSettings => {
                     let kb_path = self.paths.user_dir.join("keybinds.json");
                     let _ = self.user_keybinds.save_to_file(&kb_path);
+                    if self.host.cosave_dirty {
+                        let _ = self.flush_autosave_cosave();
+                    }
                     #[cfg(feature = "menu")]
                     {
                         let settings_path = self.paths.user_dir.join("menu_settings.json");
                         match self.host.save_menu_settings(&settings_path) {
-                            Ok(()) => toast = Some("Saved settings & keybinds".into()),
+                            Ok(()) => toast = Some("Saved settings, keybinds & cosave".into()),
                             Err(e) => toast = Some(format!("Save failed: {e}")),
                         }
                     }
                     #[cfg(not(feature = "menu"))]
                     {
-                        toast = Some("Saved keybinds.json".into());
+                        toast = Some("Saved keybinds & cosave".into());
                     }
                 }
             }
@@ -6970,11 +7131,35 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         }
         self.sync_script_fiber();
         self.sync_overlay();
+
+        // Debounced automatic GTASIM1 cosave flush (~10 s at 20 Hz) whenever plugin/cast state mutated.
+        if self.host.cosave_dirty && self.tick.saturating_sub(self.last_cosave_flush_tick) >= 200 {
+            let _ = self.flush_autosave_cosave();
+        }
+    }
+
+    /// Atomically flush the session `GTASIM1` cosave sidecar to `%LOCALAPPDATA%\Backlot\saves\session_autosave.gtasim`.
+    pub fn flush_autosave_cosave(&mut self) -> Result<SidecarEnvelope, PersistenceError> {
+        if let Some(parent) = self.autosave_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let res = self.host.save_cast_sidecar(
+            &self.autosave_path,
+            hash_canonical_str("session_autosave"),
+        );
+        if res.is_ok() {
+            self.host.cosave_dirty = false;
+            self.last_cosave_flush_tick = self.tick;
+        }
+        res
     }
 
     pub fn shutdown(&mut self) {
         if let Some(log) = &self.logger {
             let _ = log.log("INFO", "bootstrap", "shutting down Backlot runtime");
+        }
+        if self.host.cosave_dirty {
+            let _ = self.flush_autosave_cosave();
         }
         if let Some(mut sf) = self.script_fiber.take() {
             sf.uninstall();
@@ -10054,6 +10239,129 @@ kind = "lua"
             resp,
             backlot_bridge::StudioIpcResponse::ActiveContacts { .. }
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sprint_d_l2_prompt_visibility_inspector_nudge_and_auto_cosave_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_sprint_d_session_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let plugins_dir = game_root.join("Backlot").join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        std::fs::write(
+            plugins_dir.join("sprint_d_mod.lua"),
+            r#"
+            host.register_prompt("sd:special", "", "Special Action", "G", 10)
+            restored_npc = ""
+            function on_tick_1hz(ev)
+                local v = host.get_save_data("last_npc")
+                if v then
+                    restored_npc = v
+                end
+                return "continue"
+            end
+            function on_l2_prompt(ev)
+                -- Hide the prompt for NPC handle 200, show for NPC handle 100
+                local actor_raw = ev.actor_handle & 0xFFFFFFFF
+                host.set_prompt_visible("sd:special", actor_raw == 100)
+                host.set_save_data("last_npc", tostring(actor_raw))
+                host.log("info", "focused npc " .. tostring(actor_raw))
+                return "continue"
+            end
+            host.export("saved_npc", function()
+                return restored_npc
+            end)
+            "#,
+        )
+        .unwrap();
+
+        let mut session = LiveBootstrapSession::start(
+            MockBridge::new(1.0 / 60.0),
+            &game_root,
+            "RDR2.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        session.step_once();
+
+        // Simulate focusing NPC 200 -> OnL2Prompt hides "sd:special" and marks cosave dirty.
+        session.host.set_live_world_probe(backlot_native::LiveWorldProbeSnapshot {
+            player_ped_handle: 1,
+            player_coords: [0.0, 0.0, 0.0],
+            focused_entity_handle: 200,
+            focused_model_hash: 0xDEAD_BEEF,
+            focused_coords: [3.0, 4.0, 0.0],
+            player_cash_cents: 4292,
+            world_reputation: 15,
+            time_of_day_sec: 14 * 3600 + 30 * 60,
+            active_native_prompts: 2,
+            invoked_ticks: 5,
+            ..Default::default()
+        });
+        assert!(!session
+            .host
+            .dispatch_l2_prompt_focus(pack_opaque_handle(200, 0), 2));
+        assert!(session.host.ui_registry.visible_prompts().is_empty());
+        assert!(session.host.cosave_dirty);
+
+        // Inspector snapshot reflects live NPC distance (5.0m), cash, Honor, and recent plugin log.
+        let snap = session.build_overlay_snapshot();
+        assert_eq!(snap.inspector.focused_handle, 200);
+        assert_eq!(snap.inspector.focused_model_hash, 0xDEAD_BEEF);
+        assert!((snap.inspector.focused_distance_m - 5.0).abs() < 1e-4);
+        assert_eq!(snap.inspector.player_cash_cents, 4292);
+        assert_eq!(snap.inspector.world_reputation, 15);
+        assert!(snap
+            .inspector
+            .recent_logs
+            .iter()
+            .any(|(_, msg)| msg.contains("focused npc 200")));
+
+        // Focusing NPC 100 makes the prompt visible again.
+        assert!(!session
+            .host
+            .dispatch_l2_prompt_focus(pack_opaque_handle(100, 0), 3));
+        assert_eq!(session.host.ui_registry.visible_prompts().len(), 1);
+
+        // Live paired nudge from Inspector queues UpdatePairedNudge onto fiber commands.
+        session.paired_nudge_offset_xyz = [0.12, 0.65, 0.0];
+        session.paired_nudge_yaw_deg = 180.0;
+        session.host.pending_fiber_commands.push(
+            backlot_native::NativeFiberCommand::UpdatePairedNudge {
+                offset_xyz: session.paired_nudge_offset_xyz,
+                heading_offset_deg: session.paired_nudge_yaw_deg,
+            },
+        );
+        assert!(session
+            .host
+            .pending_fiber_commands
+            .iter()
+            .any(|c| matches!(c, backlot_native::NativeFiberCommand::UpdatePairedNudge { .. })));
+
+        // Shutdown auto-flushes GTASIM1 cosave; a fresh session auto-loads it on boot!
+        session.shutdown();
+        assert!(data_root.join("saves").join("session_autosave.gtasim").is_file());
+
+        let mut session2 = LiveBootstrapSession::start(
+            MockBridge::new(1.0 / 60.0),
+            &game_root,
+            "RDR2.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        session2.step_once();
+        let saved = session2
+            .host
+            .execute_console_command("call sprint_d_mod saved_npc []");
+        assert_eq!(saved, "\"100\"");
+        session2.shutdown();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

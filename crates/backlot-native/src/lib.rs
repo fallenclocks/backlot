@@ -30,8 +30,9 @@ pub use native_invoker::{
     MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS, RAGE_NATIVE_BUCKET_COUNT, RAGE_NATIVE_NODE_CAPACITY,
 };
 pub use script_fiber::{
-    rdr2_hashes, LiveScriptFiberHost, NativeFiberCommand, NativePromptBridgeState,
-    NativePromptSpec, Rdr2NativePromptAdapter,
+    compute_paired_actor_b_pose, paginate_prompts, rdr2_hashes, LiveScriptFiberHost,
+    NativeFiberCommand, NativePromptBridgeState, NativePromptSpec, Rdr2NativePromptAdapter,
+    MAX_VISIBLE_MOD_PROMPTS, MORE_PROMPTS_SENTINEL_HASH,
 };
 
 /// Canonical game-agnostic `AddressLib` symbol names shared across RAGE 8 (`rdr2_testbed`)
