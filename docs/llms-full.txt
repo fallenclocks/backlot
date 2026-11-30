@@ -82,11 +82,12 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (66 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (67 Functions)
 
 ### Core, Config, Imports, Events, RPC & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
 - `host.get_config(key: string) -> string | nil`
+- `host.log(level: string, msg: string) -> boolean` *(non-transactional log to `logs/backlot.log`, survives error rollback)*
 - `host.verify_view_epoch(view_tick: integer) -> boolean` *(throws if stale)*
 - `host.import(rel_path: string) -> any`
 - `host.get_save_data(key: string) -> string | nil`
@@ -192,8 +193,8 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 
 ## 6. Declarative `plugin.toml` & `menu.toml`
 
-- **`plugin.toml`:** `schema_version = 1`, `[plugin]` (`id`, `name`, `version`, `entry = "plugin.lua"` or native binary, `capabilities = []` — add `"on_frame"` to opt a Lua plugin into `on_frame(ev)`), `[config]` (default string key-values overridden by `user/overrides.toml`).
-- **`menu.toml`:** `schema_version = 1`, `[tab]` (`id`, `title`, `priority`), `[[items]]` (`kind = "toggle" | "slider" | "choice" | "action" | "read_only"`), `[[hotkeys]]` (`action_id`, `label`, `vk_code`, `modifiers`, `allow_conflict`). Changes persist automatically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
+- **`plugin.toml`:** Flat top-level keys (`id`, `name`, `version`, `entry = "plugin.lua"` or native binary, optional `kind`, `enabled`, `dependencies`, `capabilities = []` — add `"on_frame"` to opt a Lua plugin into `on_frame(ev)`), plus `[default_config]` (default string key-values overridden by `user/overrides.toml`). No `[plugin]` table or `schema_version` key.
+- **`menu.toml`:** `[tab]` (`id`, `title`, `priority`), `[[items]]` (`kind = "toggle" | "slider" | "choice" | "action" | "read_only"`), `[[hotkeys]]` (`id`, `label`, `vk`, `modifiers`, `allow_conflict`). No `schema_version` key. Changes persist automatically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
 
 ---
 

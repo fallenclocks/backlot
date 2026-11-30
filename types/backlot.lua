@@ -162,10 +162,17 @@ host = {}
 ---@return InternedHash
 function host.intern(s) end
 
---- Reads a merged configuration value from `plugin.toml` `[config]` + `%LOCALAPPDATA%\Backlot\user\overrides.toml`.
+--- Reads a merged configuration value from `plugin.toml` `[default_config]` + `%LOCALAPPDATA%\Backlot\user\overrides.toml`.
 ---@param key string Config key (<= 1024 bytes).
 ---@return string | nil
 function host.get_config(key) end
+
+--- Emits a non-transactional structured log entry into `logs/backlot.log`.
+--- Preserved even if the enclosing hook callback subsequently throws an error or rolls back.
+---@param level "debug"|"info"|"warn"|"error"|string
+---@param msg string Log message (trimmed, truncated cleanly at 1,024 UTF-8 bytes).
+---@return boolean
+function host.log(level, msg) end
 
 --- Explicitly asserts that `view_tick` matches the currently executing hook's tick epoch.
 --- Raises a Lua runtime error if called with a stale tick.

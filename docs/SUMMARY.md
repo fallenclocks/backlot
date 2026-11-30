@@ -11,7 +11,7 @@
 - [Blender Rig & Export Spec (rage9_biped_v1)](BLENDER_RIG_SPEC.md)
 
 # For Plugin & Framework Developers
-- [Plugin & SDK Guide (Lua 5.4 & C-ABI v0.8)](plugin-sdk-guide.md)
+- [Plugin & SDK Guide (Lua 5.4 & C-ABI v0.9)](plugin-sdk-guide.md)
 - [Lua 5.4 API Reference & Cookbook](lua-api-reference.md)
 - [SDK Primitives Expansion Plan](sdk-primitives-roadmap.md)
 

@@ -838,6 +838,7 @@ pub struct RuntimeHost<B: GameBridge> {
     hook_query_hot_refreshes: u64,
     last_tick: TickId,
     crash_log_path: Option<std::path::PathBuf>,
+    logger: Option<Arc<StructuredFileLogger>>,
     worker_shared: Arc<CastWorkerShared>,
     worker_handle: Option<JoinHandle<()>>,
     loaded_plugins: Vec<LoadedPluginSet>,
@@ -953,6 +954,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             hook_query_hot_refreshes: 0,
             last_tick: 0,
             crash_log_path: None,
+            logger: None,
             worker_shared,
             worker_handle: Some(worker_handle),
             loaded_plugins: Vec::new(),
@@ -1131,6 +1133,82 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.stamped_scratch.clear();
     }
 
+    /// Attach a rotating structured logger so boot, pack, plugin, and Lua diagnostics persist
+    /// automatically to `logs/backlot.log`.
+    pub fn set_logger(&mut self, logger: Arc<StructuredFileLogger>) {
+        self.logger = Some(logger);
+    }
+
+    fn log_msg(&self, level: &str, target: &str, msg: &str) {
+        if let Some(logger) = &self.logger {
+            let _ = logger.log(level, target, msg);
+        }
+    }
+
+    fn log_quarantined_packs(&self, packs: &[QuarantinedPack]) {
+        for q in packs {
+            let mut summary = String::new();
+            for (idx, issue) in q.issues.iter().take(4).enumerate() {
+                if idx > 0 {
+                    summary.push_str("; ");
+                }
+                summary.push_str(&format!("[{}] {}", issue.code, issue.message));
+            }
+            if q.issues.len() > 4 {
+                summary.push_str(&format!("; (+{} more)", q.issues.len() - 4));
+            }
+            self.log_msg(
+                "WARN",
+                "pack_loader",
+                &format!(
+                    "quarantined pack `{}` ({}): {}",
+                    q.pack_id.as_deref().unwrap_or("<unknown>"),
+                    q.path.display(),
+                    summary
+                ),
+            );
+        }
+    }
+
+    /// Drain pending Lua `host.log` messages and hook/circuit-breaker diagnostics into the logger.
+    pub fn flush_plugin_diagnostics(&mut self) {
+        let diags = self.hooks.drain_diagnostics();
+        for d in diags {
+            self.log_msg(
+                d.level,
+                &format!("hook:{}", d.plugin_id),
+                &format!("[tick={}] {}", d.tick, d.message),
+            );
+        }
+        let mut logs = Vec::new();
+        for set in &self.loaded_plugins {
+            logs.extend(set.drain_lua_logs());
+        }
+        for entry in logs {
+            self.log_msg(
+                entry.level,
+                &format!("plugin:{}", entry.plugin_name),
+                &entry.message,
+            );
+        }
+    }
+
+    /// Collect all plugin load failures recorded during plugin directory loading.
+    pub fn plugin_load_failures(&self) -> Vec<&backlot_sdk::PluginLoadFailure> {
+        self.loaded_plugins
+            .iter()
+            .flat_map(|s| s.failures.iter())
+            .collect()
+    }
+
+    /// Collect all hotkey registration conflicts detected during plugin loading.
+    pub fn hotkey_conflicts(&self) -> Vec<&backlot_sdk::HotkeyConflict> {
+        self.loaded_plugins
+            .iter()
+            .flat_map(|s| s.hotkey_conflicts.iter())
+            .collect()
+    }
+
     /// Load `.lua` and native C-ABI plugins from `dir`, wiring hooks, retaining loaded
     /// native libraries and Lua sandboxes for the lifetime of the host, and merging
     /// declarative UI and menu entries.
@@ -1156,6 +1234,40 @@ impl<B: GameBridge> RuntimeHost<B> {
                 Arc::clone(&self.rpc),
             )?
         };
+        for entry in &set.load_logs {
+            self.log_msg(
+                entry.level,
+                &format!("plugin:{}", entry.plugin_name),
+                &entry.message,
+            );
+        }
+        for fail in &set.failures {
+            self.log_msg(
+                "ERROR",
+                "plugin_loader",
+                &format!(
+                    "failed to load {:?} plugin `{}`: {}",
+                    fail.kind,
+                    fail.path.display(),
+                    fail.error
+                ),
+            );
+        }
+        for c in &set.hotkey_conflicts {
+            self.log_msg(
+                "WARN",
+                "hotkeys",
+                &format!(
+                    "hotkey conflict (vk=0x{:02X} mods=0x{:02X}): kept action=0x{:x} (owner={}), skipped action=0x{:x} (owner={})",
+                    c.chord.vk_code,
+                    c.chord.modifiers,
+                    c.existing_action,
+                    c.existing_owner,
+                    c.requested_action,
+                    c.requested_owner,
+                ),
+            );
+        }
         self.ui_registry.merge_from(set.ui.clone());
         for reg in set.hotkeys.all() {
             let _ = self.hotkeys.register(reg.clone());
@@ -1245,6 +1357,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 call_count: p.call_count,
                 error_count: p.error_count,
                 disabled_hooks: p.disabled_hooks,
+                last_error: p.last_error,
             })
             .collect();
         for (kind, suffix) in [
@@ -1263,6 +1376,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     call_count: h.call_count,
                     error_count: h.error_count,
                     disabled_hooks: u32::from(h.disabled),
+                    last_error: h.last_error,
                 });
             }
         }
@@ -1836,6 +1950,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             let qset = load_packs_quarantined(&paths.packs_dir)
                 .map_err(|e| format!("failed to scan packs directory: {}", e.message))?;
             self.quarantined_packs = qset.quarantined;
+            self.log_quarantined_packs(&self.quarantined_packs);
             let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
                 .loaded
                 .packs
@@ -2286,6 +2401,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             Err(e) => return Some(Err(e)),
         };
         self.quarantined_packs = qset.quarantined;
+        self.log_quarantined_packs(&self.quarantined_packs);
         let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
             .loaded
             .packs
@@ -2693,6 +2809,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let res = self.hooks.dispatch(event, &mut hctx);
         let actions = hctx.drain_actions();
         drop(hctx);
+        self.flush_plugin_diagnostics();
         self.drain_plugin_ui();
         self.apply_deferred_actions_into_depth(actions, event.tick, in_tick, depth);
         self.drain_plugin_ui();
@@ -2721,6 +2838,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let res = self.hooks.dispatch_mutable(event, &mut hctx);
         let actions = hctx.drain_actions();
         drop(hctx);
+        self.flush_plugin_diagnostics();
         self.drain_plugin_ui();
         self.apply_deferred_actions_into_depth(actions, event.tick, in_tick, 0);
         self.drain_plugin_ui();
@@ -2884,6 +3002,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let _ = self.hooks.dispatch(&ev, &mut hctx);
         let actions = hctx.drain_actions();
         drop(hctx);
+        self.flush_plugin_diagnostics();
         self.apply_deferred_actions_into(actions, tick, in_tick);
         self.drain_plugin_ui();
     }
@@ -3969,6 +4088,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.cmd_scratch.clear();
             self.stamped_scratch.clear();
             warn!(tick, "trapped panic at backlot-asi FFI boundary");
+            self.log_msg(
+                "ERROR",
+                "runtime",
+                &format!("trapped panic at FFI boundary (tick={tick})"),
+            );
             self.crash_ring.push(tick, "panic_caught", "backlot-asi");
             if let Some(path) = self.crash_log_path.clone() {
                 let _ = self.flush_crash_ring_to_file(&path);
@@ -4324,7 +4448,7 @@ pub fn load_optional_crossmap(backlot_root: &Path, game_id: &str) -> Option<Nati
 pub struct LiveBootstrapSession<B: GameBridge> {
     pub paths: BacklotPaths,
     pub profile: GameTargetProfile,
-    pub logger: Option<StructuredFileLogger>,
+    pub logger: Option<Arc<StructuredFileLogger>>,
     pub ipc: Option<StudioIpcServer>,
     pub host: RuntimeHost<B>,
     tick: TickId,
@@ -4346,7 +4470,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         let paths = BacklotPaths::resolve(game_root, data_root_override);
         let _ = paths.ensure_dirs();
 
-        let logger = StructuredFileLogger::new(&paths.logs_dir, DEFAULT_MAX_LOG_BYTES).ok();
+        let logger = StructuredFileLogger::new(&paths.logs_dir, DEFAULT_MAX_LOG_BYTES)
+            .ok()
+            .map(Arc::new);
         if let Some(log) = &logger {
             let _ = log.log(
                 "INFO",
@@ -4364,6 +4490,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         let mut host = RuntimeHost::new(bridge, &[]);
         host.target_profile = profile.clone();
         host.set_crash_log_path(paths.logs_dir.join("BacklotCrash.json"));
+        if let Some(log) = &logger {
+            host.set_logger(Arc::clone(log));
+        }
 
         let addr_lib = load_optional_address_lib(&paths.backlot_root);
         let crossmap = load_optional_crossmap(&paths.backlot_root, &profile.game_id);
@@ -8355,6 +8484,122 @@ end
             hash_canonical_str("acme.alpha"),
             hash_canonical_str("scale_damage")
         ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_session_logs_quarantine_load_errors_hotkey_conflicts_and_lua_tracebacks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_runtime_diag_logs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root.clone()));
+        paths.ensure_dirs().unwrap();
+
+        // 1. Quarantined broken pack.
+        let bad_pack = paths.packs_dir.join("broken_pack");
+        std::fs::create_dir_all(&bad_pack).unwrap();
+        std::fs::write(bad_pack.join("manifest.toml"), "not valid toml = [[[").unwrap();
+
+        // 2. Broken plugin (syntax error) -> logged by plugin_loader.
+        let bad_plugin = paths.plugins_dir.join("00_broken");
+        std::fs::create_dir_all(&bad_plugin).unwrap();
+        std::fs::write(
+            bad_plugin.join("plugin.toml"),
+            "id = \"acme.broken\"\nname = \"Broken\"\nentry = \"plugin.lua\"\nkind = \"lua\"\n",
+        )
+        .unwrap();
+        std::fs::write(bad_plugin.join("plugin.lua"), "function invalid(").unwrap();
+
+        // 3 & 4. Healthy Lua plugins: hotkey conflict + host.log + runtime traceback + breaker trip.
+        let alpha = paths.plugins_dir.join("01_alpha");
+        let beta = paths.plugins_dir.join("02_beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(
+            alpha.join("plugin.toml"),
+            "id = \"acme.alpha_log\"\nname = \"Alpha Log\"\nentry = \"plugin.lua\"\nkind = \"lua\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alpha.join("plugin.lua"),
+            r#"
+host.log("info", "alpha top-level init ok")
+host.register_hotkey("acme.alpha.hk", "Shared Key", 0x4C, {}, false)
+function on_tick_1hz(ev)
+    host.log("warn", "alpha inside hook before traceback")
+    error("exploded_in_alpha_hook")
+end
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            beta.join("plugin.toml"),
+            "id = \"acme.beta_hk\"\nname = \"Beta Hk\"\nentry = \"plugin.lua\"\nkind = \"lua\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            beta.join("plugin.lua"),
+            r#"
+host.register_hotkey("acme.beta.hk", "Colliding Key", 0x4C, {}, false)
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            backlot_bridge::SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut session =
+            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        assert_eq!(session.host.quarantined_packs.len(), 1);
+        assert_eq!(session.host.plugin_load_failures().len(), 1);
+        assert_eq!(session.host.hotkey_conflicts().len(), 1);
+
+        // Advance past 3+ seconds of mock simulation time so `on_tick_1hz` fires 3 times and trips the breaker.
+        for _ in 0..200 {
+            session.step_once();
+        }
+
+        let log_path = paths.logs_dir.join("backlot.log");
+        let log_txt = std::fs::read_to_string(&log_path).expect("read backlot.log");
+        assert!(log_txt.contains("pack_loader"), "missing quarantine log:\n{log_txt}");
+        assert!(log_txt.contains("plugin_loader"), "missing plugin_loader log:\n{log_txt}");
+        assert!(log_txt.contains("hotkeys"), "missing hotkey conflict log:\n{log_txt}");
+        assert!(
+            log_txt.contains("alpha top-level init ok"),
+            "missing top-level host.log:\n{log_txt}"
+        );
+        assert!(
+            log_txt.contains("alpha inside hook before traceback"),
+            "missing pre-error host.log:\n{log_txt}"
+        );
+        assert!(
+            log_txt.contains("exploded_in_alpha_hook"),
+            "missing Lua traceback error:\n{log_txt}"
+        );
+        assert!(
+            log_txt.contains("circuit breaker tripped"),
+            "missing circuit-breaker alert:\n{log_txt}"
+        );
+
+        let prof = session.host.hooks.profiler_snapshot();
+        let alpha_stats = prof
+            .iter()
+            .find(|p| p.plugin_id == "acme.alpha_log")
+            .expect("alpha profiler entry");
+        assert!(alpha_stats
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("exploded_in_alpha_hook")));
+        assert_eq!(alpha_stats.disabled_hooks, 1);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

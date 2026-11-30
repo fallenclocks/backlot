@@ -1,6 +1,6 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.9` (66 `host.*` APIs · 25 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.9` (67 `host.*` APIs · 25 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
 > Looking for C-ABI v0.9 / C++17 / Rust bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
@@ -29,7 +29,8 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | Function | Parameters | Returns | Used For & Notes |
 | :--- | :--- | :--- | :--- |
 | `host.intern(s)` | `s: string` (`<= 1024 B`) | `integer` (`i64`) | Losslessly computes Backlot's 64-bit FNV-1a hash (`InternedId`). Cache hashes at top-level load time to compare against `ev.param_hash`. |
-| `host.get_config(key)` | `key: string` | `string \| nil` | Reads merged plugin settings from `plugin.toml` `[config]` overridden by `%LOCALAPPDATA%\Backlot\user\overrides.toml`. |
+| `host.get_config(key)` | `key: string` | `string \| nil` | Reads merged plugin settings from `plugin.toml` `[default_config]` overridden by `%LOCALAPPDATA%\Backlot\user\overrides.toml`. |
+| `host.log(level, msg)` | `level: string`, `msg: string` | `boolean` | Writes a non-transactional structured log entry (`"debug"`, `"info"`, `"warn"`, `"error"`) to `logs/backlot.log` (preserved even if the callback errors/rolls back). |
 | `host.verify_view_epoch(view_tick)` | `view_tick: integer` | `boolean` | Explicitly asserts `view_tick` matches the currently executing hook tick; throws a runtime error on stale ticks. |
 | `host.import(rel_path)` | `rel_path: string` | `any` | Loads and evaluates a sibling Lua file inside your plugin directory (`<= 2 MiB`, text-only, path-traversal blocked, circular imports rejected). |
 | `host.get_save_data(key)` | `key: string` | `string \| nil` | Reads a string from this plugin's isolated namespace in the current save slot's `GTASIM1` sidecar file. |

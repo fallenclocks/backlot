@@ -1,4 +1,4 @@
--- Starter event-driven Lua 5.4 plugin for `backlot-sdk` v0.3 (`mlua` sandbox).
+-- Starter event-driven Lua 5.4 plugin for `backlot-sdk` v0.9 (`mlua` sandbox).
 -- Test directly with:
 --   cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
 
@@ -6,13 +6,11 @@ local PLUGIN_ID = "acme.sample-lua-plugin"
 local METER_KEY = host.intern("needs:composure")
 local GREETING_MODE = host.get_config("greeting_mode") or "friendly"
 
+-- Static menu controls are declared in `menu.toml` alongside `plugin.toml` and read via `host.get_menu_*`.
+host.log("info", "sample-lua-plugin initialized (mode=" .. GREETING_MODE .. ")")
 host.register_prompt("acme.lua.prompt.greet", "scene:greeting", "Friendly Greeting", "E", 10)
 host.register_radial("acme.lua.radial.wave", "social", "action:wave", "Wave Hello", 10)
 host.set_hud_meter("acme.lua.meter.composure", "needs:composure", "Composure", 0.85, true)
-
-host.register_menu_tab("acme.sample_lua.tab", "Sample Lua Mod", 10)
-host.register_menu_toggle("acme.sample_lua.tab", "acme.lua.enable", "Enable Greeting", true, 20)
-host.register_menu_slider("acme.sample_lua.tab", "acme.lua.scale", "Composure Scale", 0.85, 0.0, 1.0, 0.05, 10)
 
 function on_scene_start(ev)
     -- Always verify transient event views are accessed in-tick.
@@ -32,7 +30,12 @@ end
 
 function on_tick_1hz(ev)
     host.verify_view_epoch(ev.tick)
-    host.set_hud_meter("acme.lua.meter.composure", "needs:composure", "Composure", 0.85, true)
+    local enabled = host.get_menu_toggle("acme.sample_lua.enabled")
+    if enabled == false then
+        return "pass_through"
+    end
+    local intensity = host.get_menu_slider("acme.sample_lua.intensity") or 0.85
+    host.set_hud_meter("acme.lua.meter.composure", "needs:composure", "Composure", intensity, true)
     return "pass_through"
 end
 

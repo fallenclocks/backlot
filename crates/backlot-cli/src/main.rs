@@ -1215,26 +1215,30 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
         // 4. Backlot-Creator-SDK
         fs::create_dir_all(sdk_dir.join("include"))?;
         fs::create_dir_all(sdk_dir.join("schemas"))?;
+        fs::create_dir_all(sdk_dir.join("types"))?;
         fs::create_dir_all(sdk_dir.join("tools/blender"))?;
-        let _ = copy_if_exists(
-            &repo_root.join("include/plugin_sdk.h"),
-            &sdk_dir.join("include/plugin_sdk.h"),
-        )?;
-        let _ = copy_if_exists(
-            &repo_root.join("include/backlot_menu.h"),
-            &sdk_dir.join("include/backlot_menu.h"),
-        )?;
-        let _ = copy_if_exists(
-            &repo_root.join("schemas/manifest.schema.json"),
-            &sdk_dir.join("schemas/manifest.schema.json"),
-        )?;
-        let _ = copy_if_exists(
-            &repo_root.join("tools/blender/backlot_export.py"),
-            &sdk_dir.join("tools/blender/backlot_export.py"),
-        )?;
+        fs::create_dir_all(sdk_dir.join("docs"))?;
+        for rel in [
+            "include/plugin_sdk.h",
+            "include/backlot_sdk.hpp",
+            "include/backlot_menu.h",
+            "include/README.md",
+            "schemas/manifest.schema.json",
+            "schemas/plugin.schema.json",
+            "schemas/menu.schema.json",
+            "types/backlot.lua",
+            "tools/blender/backlot_export.py",
+            "tools/blender/create_starter_rig.py",
+            "docs/llms.txt",
+            "docs/llms-full.txt",
+        ] {
+            let _ = copy_if_exists(&repo_root.join(rel), &sdk_dir.join(rel))?;
+        }
         fs::write(
             sdk_dir.join("README.txt"),
-            format!("Backlot Creator SDK v{version}\nIncludes C-ABI headers, schema, and Blender exporter.\n"),
+            format!(
+                "Backlot Creator SDK v{version}\nIncludes C/C++17 headers (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot_menu.h`), JSON schemas (`manifest`, `plugin`, `menu`), LuaLS stubs (`types/backlot.lua`), Blender tools (`backlot_export.py`, `create_starter_rig.py`), and LLM reference docs (`docs/llms.txt`, `docs/llms-full.txt`).\n"
+            ),
         )?;
 
         // 5. Backlot-AllInOne-FOMOD
@@ -1508,16 +1512,21 @@ fn cmd_profile(args: &[String], format: OutputFormat) -> ExitCode {
     ) {
         Ok(backlot_bridge::StudioIpcResponse::ProfilerStats { entries }) => {
             for e in entries {
+                let err_suffix = e
+                    .last_error
+                    .as_deref()
+                    .map(|s| format!(" last_error={s}"))
+                    .unwrap_or_default();
                 report.push(Diagnostic {
                     code: "I0800".into(),
                     severity: Severity::Info,
                     path: None,
                     field: Some(e.plugin_id.clone()),
                     message: format!(
-                        "{}: calls={} ema={:.2}us avg={:.2}us max={}us errors={}",
+                        "{}: calls={} ema={:.2}us avg={:.2}us max={}us errors={}{err_suffix}",
                         e.plugin_id, e.call_count, e.ema_us, e.avg_us, e.max_us, e.error_count
                     ),
-                    hint: None,
+                    hint: e.last_error,
                 });
             }
             println!("{}", report.render(format));

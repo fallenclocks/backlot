@@ -13,6 +13,20 @@ use crate::abi::{
 /// Maximum number of actor handles permitted in a single `TriggerSceneMulti` request.
 pub const MAX_TRIGGER_SCENE_ACTORS: usize = 32;
 
+const MAX_PENDING_DIAGNOSTICS: usize = 128;
+
+/// Structured diagnostic event emitted by [`HookDispatcher`] when a hook fails, panics, or trips
+/// the circuit breaker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookDiagnosticEvent {
+    pub plugin_id: String,
+    pub kind: HookKind,
+    pub tick: u64,
+    pub level: &'static str,
+    pub message: String,
+    pub circuit_breaker_tripped: bool,
+}
+
 /// Mutations requested by plugins during hook callbacks are staged here and drained
 /// after the hook chain finishes, preventing re-entrancy hazards.
 #[derive(Debug, Clone, PartialEq)]
@@ -205,6 +219,7 @@ pub struct PluginProfileStats {
     pub ema_ns: f64,
     pub error_count: u64,
     pub disabled_hooks: u32,
+    pub last_error: Option<String>,
 }
 
 impl PluginProfileStats {
@@ -239,6 +254,7 @@ pub struct HookProfileStats {
     pub ema_ns: f64,
     pub error_count: u64,
     pub disabled: bool,
+    pub last_error: Option<String>,
 }
 
 impl HookProfileStats {
@@ -364,6 +380,7 @@ pub struct HookDispatchContext {
     deferred: Vec<DeferredPluginAction>,
     valid_scenes: Vec<SceneInstanceId>,
     pub query: Arc<HookQueryState>,
+    last_callback_error: Option<String>,
 }
 
 impl HookDispatchContext {
@@ -372,6 +389,7 @@ impl HookDispatchContext {
             deferred: Vec::new(),
             valid_scenes,
             query: Arc::new(HookQueryState::default()),
+            last_callback_error: None,
         }
     }
 
@@ -387,7 +405,18 @@ impl HookDispatchContext {
             deferred: Vec::new(),
             valid_scenes,
             query,
+            last_callback_error: None,
         }
+    }
+
+    /// Record a rich error/traceback detail for the currently executing hook callback.
+    pub fn set_last_callback_error(&mut self, msg: impl Into<String>) {
+        self.last_callback_error = Some(msg.into());
+    }
+
+    /// Take and clear any rich error/traceback detail recorded by the last callback.
+    pub fn take_last_callback_error(&mut self) -> Option<String> {
+        self.last_callback_error.take()
     }
 
     pub fn queue_abort_scene(&mut self, scene_id: SceneInstanceId) -> SdkStatus {
@@ -755,6 +784,7 @@ pub struct HookDispatcher {
     mutable_chains: BTreeMap<HookKind, Vec<RegisteredMutableHook>>,
     profiler: BTreeMap<u64, PluginProfileStats>,
     hook_profiler: BTreeMap<(u64, HookKind), HookProfileStats>,
+    pending_diagnostics: Vec<HookDiagnosticEvent>,
     max_consecutive_errors: u32,
     in_dispatch: bool,
 }
@@ -772,9 +802,15 @@ impl HookDispatcher {
             mutable_chains: BTreeMap::new(),
             profiler: BTreeMap::new(),
             hook_profiler: BTreeMap::new(),
+            pending_diagnostics: Vec::new(),
             max_consecutive_errors: max_consecutive_errors.max(1),
             in_dispatch: false,
         }
+    }
+
+    /// Drain pending hook failure, panic, and circuit-breaker diagnostics for host logging.
+    pub fn drain_diagnostics(&mut self) -> Vec<HookDiagnosticEvent> {
+        std::mem::take(&mut self.pending_diagnostics)
     }
 
     /// Returns `true` if at least one non-disabled listener is registered for `kind`.
@@ -915,7 +951,7 @@ impl HookDispatcher {
         plugin_id_hash: u64,
         kind: HookKind,
         elapsed_ns: u64,
-        error_tripped: Option<bool>,
+        error_detail: Option<(bool, &str)>,
     ) {
         let entry = profiler
             .entry(plugin_id_hash)
@@ -929,6 +965,7 @@ impl HookDispatcher {
                 ema_ns: elapsed_ns as f64,
                 error_count: 0,
                 disabled_hooks: 0,
+                last_error: None,
             });
         entry.call_count += 1;
         entry.total_ns = entry.total_ns.saturating_add(elapsed_ns);
@@ -953,6 +990,7 @@ impl HookDispatcher {
                 ema_ns: elapsed_ns as f64,
                 error_count: 0,
                 disabled: false,
+                last_error: None,
             });
         hook_entry.call_count += 1;
         hook_entry.total_ns = hook_entry.total_ns.saturating_add(elapsed_ns);
@@ -964,13 +1002,44 @@ impl HookDispatcher {
             0.8 * hook_entry.ema_ns + 0.2 * (elapsed_ns as f64)
         };
 
-        if let Some(tripped) = error_tripped {
+        if let Some((tripped, msg)) = error_detail {
             entry.error_count += 1;
+            entry.last_error = Some(msg.to_string());
             hook_entry.error_count += 1;
+            hook_entry.last_error = Some(msg.to_string());
             if tripped {
                 entry.disabled_hooks += 1;
                 hook_entry.disabled = true;
             }
+        }
+    }
+
+    fn format_failure_message(
+        kind: HookKind,
+        status: Option<SdkStatus>,
+        panic_payload: Option<&(dyn std::any::Any + Send)>,
+        ctx: &mut HookDispatchContext,
+    ) -> String {
+        if let Some(payload) = panic_payload {
+            let panic_msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "unknown panic payload"
+            };
+            let _ = ctx.take_last_callback_error();
+            return format!("panic in hook {kind:?}: {panic_msg}");
+        }
+        ctx.take_last_callback_error().unwrap_or_else(|| match status {
+            Some(st) => format!("hook {kind:?} returned {st:?}"),
+            None => format!("hook {kind:?} failed"),
+        })
+    }
+
+    fn push_diagnostic_event(&mut self, event: HookDiagnosticEvent) {
+        if self.pending_diagnostics.len() < MAX_PENDING_DIAGNOSTICS {
+            self.pending_diagnostics.push(event);
         }
     }
 
@@ -990,33 +1059,48 @@ impl HookDispatcher {
         self.in_dispatch = true;
 
         let mut final_result = HookResult::PassThrough;
+        let mut new_diags = Vec::new();
         if let Some(chain) = self.chains.get_mut(&kind) {
             for hook in chain.iter_mut() {
                 if hook.disabled {
                     continue;
                 }
+                let _ = ctx.take_last_callback_error();
                 let start = std::time::Instant::now();
                 let call_res = catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)));
                 let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-                let (error_tripped, handled) = match call_res {
+                let mut failure_msg: Option<(bool, String)> = None;
+                let mut handled = false;
+                match call_res {
                     Ok(Ok(HookResult::Handled)) => {
                         hook.consecutive_errors = 0;
-                        (None, true)
+                        handled = true;
                     }
                     Ok(Ok(HookResult::PassThrough)) => {
                         hook.consecutive_errors = 0;
-                        (None, false)
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(status)) => {
                         hook.consecutive_errors += 1;
                         let tri = hook.consecutive_errors >= self.max_consecutive_errors;
                         if tri {
                             hook.disabled = true;
                         }
-                        (Some(tri), false)
+                        let msg = Self::format_failure_message(kind, Some(status), None, ctx);
+                        failure_msg = Some((tri, msg));
                     }
-                };
+                    Err(payload) => {
+                        hook.consecutive_errors += 1;
+                        let tri = hook.consecutive_errors >= self.max_consecutive_errors;
+                        if tri {
+                            hook.disabled = true;
+                        }
+                        let msg =
+                            Self::format_failure_message(kind, None, Some(payload.as_ref()), ctx);
+                        failure_msg = Some((tri, msg));
+                    }
+                }
+                let error_detail = failure_msg.as_ref().map(|(tri, msg)| (*tri, msg.as_str()));
                 Self::record_profile_timing(
                     &mut self.profiler,
                     &mut self.hook_profiler,
@@ -1024,13 +1108,30 @@ impl HookDispatcher {
                     hook.plugin_id_hash,
                     kind,
                     elapsed_ns,
-                    error_tripped,
+                    error_detail,
                 );
+                if let Some((tri, msg)) = failure_msg {
+                    new_diags.push(HookDiagnosticEvent {
+                        plugin_id: hook.plugin_id.clone(),
+                        kind,
+                        tick: event.tick,
+                        level: if tri { "ERROR" } else { "WARN" },
+                        message: if tri {
+                            format!("{msg} [circuit breaker tripped — hook disabled]")
+                        } else {
+                            msg
+                        },
+                        circuit_breaker_tripped: tri,
+                    });
+                }
                 if handled {
                     final_result = HookResult::Handled;
                     break;
                 }
             }
+        }
+        for d in new_diags {
+            self.push_diagnostic_event(d);
         }
 
         self.in_dispatch = false;
@@ -1056,43 +1157,58 @@ impl HookDispatcher {
         self.in_dispatch = true;
 
         let mut final_verdict = HookVerdict::Allow;
+        let mut new_diags = Vec::new();
         if let Some(chain) = self.mutable_chains.get_mut(&kind) {
             for hook in chain.iter_mut() {
                 if hook.disabled {
                     continue;
                 }
+                let _ = ctx.take_last_callback_error();
                 let prev_event = *event;
                 let start = std::time::Instant::now();
                 let call_res = catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)));
                 let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-                let (error_tripped, cancel) = match call_res {
+                let mut failure_msg: Option<(bool, String)> = None;
+                let mut cancel = false;
+                match call_res {
                     Ok(Ok(HookVerdict::Cancel)) => {
                         hook.consecutive_errors = 0;
                         final_verdict = HookVerdict::Cancel;
-                        (None, true)
+                        cancel = true;
                     }
                     Ok(Ok(HookVerdict::Modify)) => {
                         hook.consecutive_errors = 0;
                         if final_verdict == HookVerdict::Allow {
                             final_verdict = HookVerdict::Modify;
                         }
-                        (None, false)
                     }
                     Ok(Ok(HookVerdict::Allow)) => {
                         hook.consecutive_errors = 0;
-                        (None, false)
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(status)) => {
                         *event = prev_event;
                         hook.consecutive_errors += 1;
                         let tri = hook.consecutive_errors >= self.max_consecutive_errors;
                         if tri {
                             hook.disabled = true;
                         }
-                        (Some(tri), false)
+                        let msg = Self::format_failure_message(kind, Some(status), None, ctx);
+                        failure_msg = Some((tri, msg));
                     }
-                };
+                    Err(payload) => {
+                        *event = prev_event;
+                        hook.consecutive_errors += 1;
+                        let tri = hook.consecutive_errors >= self.max_consecutive_errors;
+                        if tri {
+                            hook.disabled = true;
+                        }
+                        let msg =
+                            Self::format_failure_message(kind, None, Some(payload.as_ref()), ctx);
+                        failure_msg = Some((tri, msg));
+                    }
+                }
+                let error_detail = failure_msg.as_ref().map(|(tri, msg)| (*tri, msg.as_str()));
                 Self::record_profile_timing(
                     &mut self.profiler,
                     &mut self.hook_profiler,
@@ -1100,12 +1216,29 @@ impl HookDispatcher {
                     hook.plugin_id_hash,
                     kind,
                     elapsed_ns,
-                    error_tripped,
+                    error_detail,
                 );
+                if let Some((tri, msg)) = failure_msg {
+                    new_diags.push(HookDiagnosticEvent {
+                        plugin_id: hook.plugin_id.clone(),
+                        kind,
+                        tick: prev_event.tick,
+                        level: if tri { "ERROR" } else { "WARN" },
+                        message: if tri {
+                            format!("{msg} [circuit breaker tripped — hook disabled]")
+                        } else {
+                            msg
+                        },
+                        circuit_breaker_tripped: tri,
+                    });
+                }
                 if cancel {
                     break;
                 }
             }
+        }
+        for d in new_diags {
+            self.push_diagnostic_event(d);
         }
 
         self.in_dispatch = false;

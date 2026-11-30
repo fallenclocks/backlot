@@ -13,7 +13,7 @@ use crate::{
     hooks::{AddressLookupTable, HookDispatcher},
     loader::{load_native_plugin_with_env_and_rpc, LoadedNativePlugin},
     lua_sandbox::{
-        LuaPluginSandbox, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
+        LuaPluginSandbox, PluginLogEntry, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
     },
     menu_manifest::{apply_menu_manifest, load_menu_manifest_bounded},
     plugin_manifest::{
@@ -51,6 +51,7 @@ pub struct PluginLoadFailure {
 pub struct LoadedPluginSet {
     pub loaded: Vec<LoadedPluginRecord>,
     pub failures: Vec<PluginLoadFailure>,
+    pub load_logs: Vec<PluginLogEntry>,
     pub ui: UiRegistry,
     pub hotkeys: HotkeyRegistry,
     pub hotkey_conflicts: Vec<HotkeyConflict>,
@@ -114,6 +115,17 @@ impl LoadedPluginSet {
         for native in &self.native_plugins {
             native.drain_hotkeys_into(target);
         }
+    }
+
+    /// Drain non-transactional `host.log(...)` messages emitted by retained Lua sandboxes.
+    pub fn drain_lua_logs(&self) -> Vec<PluginLogEntry> {
+        let mut out = Vec::new();
+        for sandbox in &self.lua_sandboxes {
+            if let Ok(guard) = sandbox.lock() {
+                out.extend(guard.drain_logs());
+            }
+        }
+        out
     }
 
     pub fn drain_rpc_exports_into(&self, rpc: &RpcRegistry) {
@@ -246,6 +258,7 @@ fn load_lua_plugin(
     ui: &mut UiRegistry,
     menu: &mut MenuHost,
     hotkeys: &mut HotkeyRegistry,
+    load_logs: &mut Vec<PluginLogEntry>,
 ) -> Result<(LoadedPluginRecord, Arc<Mutex<LuaPluginSandbox>>), String> {
     let name = name_override.unwrap_or_else(|| lua_plugin_name(dir, path));
     let source = read_bounded_lua_script(path)?;
@@ -260,7 +273,9 @@ fn load_lua_plugin(
     )
     .map_err(|e| e.to_string())?;
     sandbox.set_allow_on_frame(allow_on_frame);
-    sandbox.load_script(&source).map_err(|e| e.to_string())?;
+    let load_res = sandbox.load_script(&source);
+    load_logs.extend(sandbox.drain_logs());
+    load_res.map_err(|e| e.to_string())?;
     sandbox.drain_ui_into(ui);
     sandbox.drain_menu_into(menu);
     sandbox.drain_hotkeys_into(hotkeys);
@@ -490,6 +505,7 @@ pub fn load_plugins_from_dir_with_env_and_rpc(
                     &mut set.ui,
                     menu,
                     &mut set.hotkeys,
+                    &mut set.load_logs,
                 ) {
                     Ok((record, sandbox)) => {
                         set.hotkey_conflicts
@@ -602,6 +618,7 @@ pub fn load_plugins_from_dir_with_env_and_rpc(
                     &mut set.ui,
                     menu,
                     &mut set.hotkeys,
+                    &mut set.load_logs,
                 ) {
                     Ok((record, sandbox)) => {
                         set.hotkey_conflicts

@@ -2,7 +2,7 @@
 
 > **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the updated 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.
 
-**Baseline Commit:** `79128fa` (Phase 1 Live RDR2 Core) + Phase 2 Universal Game Bridge Refactor (`C-ABI v0.9`, `66` Lua `host.*` APIs, `25` hooks)
+**Baseline Commit:** `9a2ce02` (Phase 2 Universal Game Bridge Refactor — `C-ABI v0.9`, `67` Lua `host.*` APIs, `25` hooks; **Phase 3.5** DX/Observability/Player QoL Polish scheduled ahead of Phase 4 in [`docs/ARCHITECTURE.md`](ARCHITECTURE.md))
 **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for current Phase 0–4 completion checklists, CI baselines, and Phase 1 PoCs ([`showcase/phase1-pocs/`](../showcase/phase1-pocs/README.md)).
 **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned  
 

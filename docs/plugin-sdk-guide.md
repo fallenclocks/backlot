@@ -186,12 +186,12 @@ Native plugins invoke these functions during `plugin_init` or inside hook callba
 
 Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a Pause Menu tab, items (`toggle`, `slider`, `choice`, `action`, `read_only`), and `[[hotkeys]]` with zero code. `HotkeyRegistry` arbitrates collisions deterministically, and user changes persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
 
-### Lua 5.4 Host API Reference (66 `host.*` Functions)
+### Lua 5.4 Host API Reference (67 `host.*` Functions)
 
 > **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See [`docs/lua-api-reference.md`](lua-api-reference.md) for exact parameter types, return table schemas, and 11 genre recipes, and drop [`types/backlot.lua`](../types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
 
 - **Core / Config / Events / RPC / Cosave:**
-  - `host.intern(s)`, `host.get_config(key)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB)*
+  - `host.intern(s)`, `host.get_config(key)`, `host.log(level, msg)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB; `log` persists even on error rollback)*
   - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*
   - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus forwarding `payload_hash`)*
   - `host.export(fn_name, callback)`, `host.call_export(plugin_id, fn_name, payload?)`, `host.has_export(plugin_id, fn_name)` *(synchronous host-mediated RPC with `Busy` cycle protection)*

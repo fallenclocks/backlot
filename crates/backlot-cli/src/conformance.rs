@@ -536,6 +536,7 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             .load_script(
                 r#"
                 function on_tick_1hz(ev)
+                    host.log("info", "conformance check")
                     if host.get_world_tick() ~= 77 then return "pass_through" end
                     local h = host.get_core_meter(ev.actor_handle, "health")
                     if not h or math.abs(h - 0.8) > 1e-5 then return "pass_through" end
@@ -594,6 +595,10 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             return false;
         }
         if ctx.drain_actions().len() != 2 {
+            return false;
+        }
+        let logs = sb.drain_logs();
+        if logs.len() != 1 || logs[0].level != "INFO" || logs[0].message != "conformance check" {
             return false;
         }
 
@@ -788,16 +793,23 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                                 ),
                                 hint: None,
                             }),
-                            (e1, e2, e3, e4, e5, e6, e7, e8) => report.push(Diagnostic {
-                                code: "E0613".into(),
-                                severity: Severity::Error,
-                                path: Some(path.clone()),
-                                field: None,
-                                message: format!(
-                                    "FAIL: plugin callback error (start={e1:?}, input={e2:?}, tick1hz={e3:?}, tick_sim={e7:?}, frame={e8:?}, prompt={e4:?}, radial={e5:?}, menu={e6:?})"
-                                ),
-                                hint: None,
-                            }),
+                            (e1, e2, e3, e4, e5, e6, e7, e8) => {
+                                let last_err = sb.last_error();
+                                let detail = last_err
+                                    .as_deref()
+                                    .map(|s| format!(" | last_error={s}"))
+                                    .unwrap_or_default();
+                                report.push(Diagnostic {
+                                    code: "E0613".into(),
+                                    severity: Severity::Error,
+                                    path: Some(path.clone()),
+                                    field: None,
+                                    message: format!(
+                                        "FAIL: plugin callback error (start={e1:?}, input={e2:?}, tick1hz={e3:?}, tick_sim={e7:?}, frame={e8:?}, prompt={e4:?}, radial={e5:?}, menu={e6:?}){detail}"
+                                    ),
+                                    hint: last_err,
+                                });
+                            }
                         }
                     }
                     Err(e) => report.push(Diagnostic {

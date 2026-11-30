@@ -38,9 +38,11 @@ Backlot separates **portable mod files** (installed in your game directory) from
 
 ```text
 <GTA6_ROOT>/
-├── Backlot.asi                        # Full runtime (or BacklotMenu.asi for menu-only)
+├── version.dll                          # Proxy loader (or another ASI loader)
+├── BacklotLoader.toml                   # Optional loader allow/deny & AC config
 └── Backlot/
-    ├── packs/                         # Drop-in animation & override packs (1-click extract)
+    ├── Backlot.asi                      # Full runtime (or BacklotMenu.asi for menu-only)
+    ├── packs/                           # Drop-in animation & override packs (1-click extract)
     │   ├── acme.grappling-core/
     │   │   └── manifest.toml
     │   └── acme.combat-overrides/

@@ -1129,7 +1129,7 @@ impl LoadedNativePlugin {
 }
 
 /// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
-/// invoke `plugin_init(&HostApiVTable)` against a full v0.8 host trampoline, merge
+/// invoke `plugin_init(&HostApiVTable)` against a full v0.9 host trampoline, merge
 /// declarative UI and menu entries, register native hooks into `dispatcher`, and retain
 /// the loaded library handle.
 pub fn load_native_plugin_full(

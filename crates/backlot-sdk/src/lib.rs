@@ -25,8 +25,8 @@ pub use backlot_menu::{
 };
 pub use hooks::{
     ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookCallback,
-    HookDispatchContext, HookDispatcher, HookProfileStats, HookQueryState, LayerTraceSummary,
-    MutableHookCallback, PluginProfileStats, PoliceBoloQuery, SceneCatalogItem,
+    HookDiagnosticEvent, HookDispatchContext, HookDispatcher, HookProfileStats, HookQueryState,
+    LayerTraceSummary, MutableHookCallback, PluginProfileStats, PoliceBoloQuery, SceneCatalogItem,
     VehicleQuerySnapshot,
 };
 pub use rpc::{
@@ -43,7 +43,7 @@ pub use loader::{
     LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
 };
 pub use lua_sandbox::{
-    LuaPluginSandbox, LuaSandboxError, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
+    LuaPluginSandbox, LuaSandboxError, PluginLogEntry, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
     DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
     DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET, MAX_IMPORT_BYTES, MAX_INTERN_KEY_LEN,
 };
@@ -1370,5 +1370,50 @@ end
         assert_eq!(triggered, vec![backlot_bridge::hash_canonical_str("acme.floss")]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_dispatcher_emits_diagnostics_and_last_error_on_error_panic_and_breaker() {
+        let mut dispatcher = HookDispatcher::new(2);
+        let hash_err = backlot_bridge::hash_canonical_str("err.mod");
+        let hash_panic = backlot_bridge::hash_canonical_str("panic.mod");
+        dispatcher.register(
+            HookKind::OnTick1Hz,
+            "err.mod",
+            hash_err,
+            10,
+            Box::new(|_ev, ctx| {
+                ctx.set_last_callback_error("lua stack: line 42 bad field");
+                Err(SdkStatus::InternalError)
+            }),
+        );
+        dispatcher.register(
+            HookKind::OnTick1Hz,
+            "panic.mod",
+            hash_panic,
+            5,
+            Box::new(|_ev, _ctx| panic!("native panic inside callback")),
+        );
+
+        let mut ctx = HookDispatchContext::new(vec![]);
+        let ev1 = HookEvent::new(HookKind::OnTick1Hz, 1, 0, 0, 0);
+        assert_eq!(dispatcher.dispatch(&ev1, &mut ctx), Ok(HookResult::PassThrough));
+        let ev2 = HookEvent::new(HookKind::OnTick1Hz, 2, 0, 0, 0);
+        assert_eq!(dispatcher.dispatch(&ev2, &mut ctx), Ok(HookResult::PassThrough));
+
+        let diags = dispatcher.drain_diagnostics();
+        assert_eq!(diags.len(), 4);
+        assert_eq!(diags[0].level, "WARN");
+        assert!(diags[0].message.contains("line 42"));
+        assert!(!diags[0].circuit_breaker_tripped);
+        assert_eq!(diags[2].level, "ERROR");
+        assert!(diags[2].circuit_breaker_tripped);
+        assert!(diags[2].message.contains("circuit breaker tripped"));
+        assert!(diags[3].message.contains("native panic inside callback"));
+
+        let prof = dispatcher.profiler_snapshot();
+        let err_stats = prof.iter().find(|p| p.plugin_id == "err.mod").unwrap();
+        assert_eq!(err_stats.last_error.as_deref(), Some("lua stack: line 42 bad field"));
+        assert_eq!(err_stats.disabled_hooks, 1);
     }
 }

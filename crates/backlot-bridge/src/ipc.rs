@@ -78,6 +78,8 @@ pub struct LivePluginProfileEntry {
     pub max_us: u64,
     pub error_count: u64,
     pub disabled_hooks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -9,7 +9,7 @@ Backlot follows a two-phase release strategy designed around **Grand Theft Auto 
 *Goal: Build release artifact history, validate headless tooling, and host human + AI documentation while the repository remains private until GTA VI PC launches.*
 
 - **Repository Visibility:** Private on GitHub (`fallenclocks/backlot`) until GTA VI PC launch; dual-licensed `MIT OR Apache-2.0`.
-- **Versioning:** Keep workspace crates at `0.1.0` (`0.1.0-preview.N` git tags) while C-ABI advances independently (`ABI_MAJOR = 0`, `ABI_MINOR = 8`).
+- **Versioning:** Keep workspace crates at `0.1.0` (`0.1.0-preview.N` git tags) while C-ABI advances independently (`ABI_MAJOR = 0`, `ABI_MINOR = 9`).
 - **Documentation Hosting (GitHub Pages via `mdBook`):**
   - Workflow: `.github/workflows/docs.yml` builds `book.toml` + `docs/SUMMARY.md` on every push to `main` (or manual dispatch), bundles `docs/llms.txt` and `schemas/*.schema.json` into the published site root, and deploys to GitHub Pages.
   - Serves both **human readers** (`mdBook` searchable multi-track guides) and **AI coding agents** (`/llms.txt`, `docs/llms-full.txt`, and `/schemas/{manifest,plugin,menu}.schema.json`).
@@ -48,6 +48,6 @@ Backlot follows a two-phase release strategy designed around **Grand Theft Auto 
 
 ```sh
 # 1. Ensure CI is green and CHANGELOG.md is updated
-git tag -a v0.1.0-preview.6 -m "Backlot 0.1.0-preview.6 (C-ABI v0.8)"
+git tag -a v0.1.0-preview.6 -m "Backlot 0.1.0-preview.6 (C-ABI v0.9)"
 git push origin v0.1.0-preview.6
 ```

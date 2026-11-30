@@ -41,6 +41,37 @@ pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 
 const MAX_STAGED_ACTIONS: usize = 64;
 const DROP_INSTRUCTION_BUDGET: u64 = 1_000;
+const MAX_PENDING_LOGS: usize = 128;
+const MAX_LOG_MSG_LEN: usize = 1024;
+
+/// Non-transactional structured log entry emitted by a Lua plugin via `host.log(level, msg)`.
+/// Preserved across callback errors and rollbacks so developers always see debug output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLogEntry {
+    pub plugin_name: String,
+    pub level: &'static str,
+    pub message: String,
+}
+
+fn normalize_log_level(level: &str) -> &'static str {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "debug" | "dbg" => "DEBUG",
+        "warn" | "warning" => "WARN",
+        "error" | "err" => "ERROR",
+        _ => "INFO",
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 #[derive(Debug, Error)]
 pub enum LuaSandboxError {
@@ -509,6 +540,8 @@ pub struct LuaPluginSandbox {
     committed_menu: Mutex<MenuHost>,
     committed_hotkeys: Mutex<HotkeyRegistry>,
     committed_rpc_exports: Mutex<Vec<u64>>,
+    pending_logs: Arc<Mutex<Vec<PluginLogEntry>>>,
+    last_error: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for LuaPluginSandbox {
@@ -658,6 +691,7 @@ impl LuaPluginSandbox {
         let staged_menu_items = Arc::new(Mutex::new(Vec::<MenuItem>::new()));
         let staged_rpc_exports = Arc::new(Mutex::new(Vec::<u64>::new()));
         let active_imports = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
+        let pending_logs = Arc::new(Mutex::new(Vec::<PluginLogEntry>::new()));
         lua.set_named_registry_value(LUA_RPC_EXPORTS_REG_KEY, lua.create_table()?)?;
 
         // Expose minimal safe `host` API table with lossless 64-bit integer bitcasting.
@@ -667,6 +701,31 @@ impl LuaPluginSandbox {
             lua.create_function(|_, s: String| {
                 validate_key_len(&s, "intern key")?;
                 Ok(hash_canonical_str(&s) as i64)
+            })?,
+        )?;
+
+        let logs_ref = Arc::clone(&pending_logs);
+        let log_plugin_name = plugin_name.clone();
+        host.set(
+            "log",
+            lua.create_function(move |_, (level, msg): (String, String)| {
+                let trimmed = msg.trim();
+                if trimmed.is_empty() {
+                    return Ok(false);
+                }
+                let entry = PluginLogEntry {
+                    plugin_name: log_plugin_name.clone(),
+                    level: normalize_log_level(&level),
+                    message: truncate_utf8(trimmed, MAX_LOG_MSG_LEN).to_string(),
+                };
+                let mut guard = logs_ref.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("pending_logs lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_PENDING_LOGS {
+                    return Ok(false);
+                }
+                guard.push(entry);
+                Ok(true)
             })?,
         )?;
 
@@ -2734,7 +2793,34 @@ impl LuaPluginSandbox {
             committed_menu: Mutex::new(MenuHost::new()),
             committed_hotkeys: Mutex::new(HotkeyRegistry::new()),
             committed_rpc_exports: Mutex::new(Vec::new()),
+            pending_logs,
+            last_error: Mutex::new(None),
         })
+    }
+
+    /// Return the most recent Lua load/hook/RPC error & traceback captured by this sandbox, if any.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Take and clear the most recent Lua load/hook/RPC error & traceback captured by this sandbox.
+    pub fn take_last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Drain non-transactional `host.log(...)` messages emitted by this plugin.
+    pub fn drain_logs(&self) -> Vec<PluginLogEntry> {
+        if let Ok(mut g) = self.pending_logs.lock() {
+            std::mem::take(&mut *g)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn set_last_error(&self, err: Option<String>) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = err;
+        }
     }
 
     pub fn plugin_name(&self) -> &str {
@@ -2924,16 +3010,24 @@ impl LuaPluginSandbox {
         match res {
             Ok(out) => {
                 if out.len() > MAX_RPC_PAYLOAD_BYTES {
+                    self.set_last_error(Some(format!(
+                        "RPC export result exceeded MAX_RPC_PAYLOAD_BYTES ({MAX_RPC_PAYLOAD_BYTES} bytes)"
+                    )));
                     Err(SdkStatus::BufferTooSmall)
                 } else {
+                    self.set_last_error(None);
                     Ok(out)
                 }
             }
-            Err(LuaSandboxError::BudgetExceeded { .. }) => Err(SdkStatus::BudgetExceeded),
+            Err(err @ LuaSandboxError::BudgetExceeded { .. }) => {
+                self.set_last_error(Some(err.to_string()));
+                Err(SdkStatus::BudgetExceeded)
+            }
             Err(LuaSandboxError::Lua(e)) => {
                 if e.to_string().contains("__RPC_NOT_FOUND__") {
                     Err(SdkStatus::NotFound)
                 } else {
+                    self.set_last_error(Some(LuaSandboxError::Lua(e).to_string()));
                     Err(SdkStatus::InternalError)
                 }
             }
@@ -3024,11 +3118,13 @@ impl LuaPluginSandbox {
         });
         match res {
             Ok(()) => {
+                self.set_last_error(None);
                 self.commit_staged_ui_and_menu();
                 self.commit_staged_hotkeys();
                 Ok(())
             }
             Err(err) => {
+                self.set_last_error(Some(err.to_string()));
                 self.clear_staged_ui_and_menu();
                 self.clear_staged_hotkeys();
                 Err(err)
@@ -3061,6 +3157,7 @@ impl LuaPluginSandbox {
         }
         match res {
             Ok(val) => {
+                self.set_last_error(None);
                 if let Ok(mut g) = self.staged_aborts.lock() {
                     for scene_id in g.drain(..) {
                         let _ = ctx.queue_abort_scene(scene_id);
@@ -3075,6 +3172,9 @@ impl LuaPluginSandbox {
                 Ok(val)
             }
             Err(err) => {
+                let msg = err.to_string();
+                self.set_last_error(Some(msg.clone()));
+                ctx.set_last_callback_error(msg);
                 if let Ok(mut g) = self.staged_aborts.lock() {
                     g.clear();
                 }
@@ -3746,5 +3846,50 @@ mod tests {
         );
         assert!((mev.amount - 10.0).abs() < 1e-5);
         assert_eq!(mev.world_pos, [3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn host_log_survives_rollback_and_last_error_captures_lua_traceback() {
+        let sb = LuaPluginSandbox::new("log_trace_mod", DEFAULT_LUA_MEMORY_BYTES, 10_000).unwrap();
+        sb.load_script(
+            r#"
+            host.log("debug", "top-level init before error")
+            local function helper()
+                error("boom_at_line_5")
+            end
+            function on_tick_1hz(ev)
+                host.log("warn", "inside hook before failure")
+                host.set_custom_meter(ev.actor_handle, "should_rollback", 0.5)
+                helper()
+            end
+            "#,
+        )
+        .unwrap();
+
+        let top_logs = sb.drain_logs();
+        assert_eq!(top_logs.len(), 1);
+        assert_eq!(top_logs[0].level, "DEBUG");
+        assert_eq!(top_logs[0].message, "top-level init before error");
+
+        let actor = crate::abi::pack_opaque_handle(4, 1);
+        let qs = HookQueryState {
+            world_tick: 7,
+            ..HookQueryState::default()
+        };
+        let mut ctx = HookDispatchContext::with_query_state(vec![], qs);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 7, 0, actor, 0);
+        assert_eq!(sb.invoke_hook(&ev, &mut ctx), Err(SdkStatus::InternalError));
+
+        // Transactional action rolled back, while non-transactional `host.log` survived!
+        assert!(ctx.drain_actions().is_empty());
+        let hook_logs = sb.drain_logs();
+        assert_eq!(hook_logs.len(), 1);
+        assert_eq!(hook_logs[0].level, "WARN");
+        assert_eq!(hook_logs[0].message, "inside hook before failure");
+
+        let ctx_err = ctx.take_last_callback_error().expect("ctx error captured");
+        assert!(ctx_err.contains("boom_at_line_5"), "err={ctx_err}");
+        let sb_err = sb.last_error().expect("sandbox last_error preserved");
+        assert!(sb_err.contains("boom_at_line_5"), "sb_err={sb_err}");
     }
 }

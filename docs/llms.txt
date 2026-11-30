@@ -12,12 +12,12 @@
   - `docs/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
   - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
   - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
-  - `docs/plugin-sdk-guide.md` — C-ABI `v0.9` (`30` vtable functions, `25` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `66` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
+  - `docs/plugin-sdk-guide.md` — C-ABI `v0.9` (`30` vtable functions, `25` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `67` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
   - `docs/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and `11` copy-pasteable genre recipes.
   - `docs/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs and `.bsdf` local SDF bake workflow.
   - `docs/sdk-primitives-roadmap.md` — Stage 10C SDK primitives, RAGE 9 Native Partner architecture, auto-boot self-test, and dual Human/AI docs strategy.
   - `docs/DISCOVERY_PLAYBOOK.md` — Anchor-first RAGE 8 (`rdr2_testbed`) -> RAGE 9 (`gta6`) discovery, 10-domain hook map, `auto-sig`, `dump-anchors`, live Studio IPC struct-diff probe, and x64/skeleton invariants.
-  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `66` Lua APIs, `25` hooks, and C-ABI `v0.9` (`30` vtable functions).
+  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `67` Lua APIs, `25` hooks, and C-ABI `v0.9` (`30` vtable functions).
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
   - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
   - `docs/ROADMAP.md` — Stage tracker (Phase 0–2 complete; Phase 3–4 roadmap tracked in `docs/ARCHITECTURE.md`).
@@ -67,9 +67,9 @@
 
 ---
 
-## 4. Lua 5.4 `host.*` API Summary (66 Functions)
+## 4. Lua 5.4 `host.*` API Summary (67 Functions)
 
-- **Core / Config / Events / RPC / Cosave:** `intern`, `get_config`, `verify_view_epoch`, `import`, `get_save_data`, `set_save_data`, `emit_event`, `export`, `call_export`, `has_export`, `inject_game_event`
+- **Core / Config / Events / RPC / Cosave:** `intern`, `get_config`, `log`, `verify_view_epoch`, `import`, `get_save_data`, `set_save_data`, `emit_event`, `export`, `call_export`, `has_export`, `inject_game_event`
 - **UI / Menu / Hotkeys:** `register_prompt`, `register_native_prompt`, `remove_prompt`, `set_prompt_state`, `register_radial`, `set_hud_meter`, `register_menu_tab`, `register_menu_toggle`, `register_menu_slider`, `register_menu_action`, `get_menu_toggle`, `get_menu_slider`, `get_menu_choice`, `register_hotkey`
 - **Scenes, Direct Clips & Garments:** `queue_abort_scene`, `queue_trigger_scene`, `query_scenes`, `set_scene_intensity`, `submit_scene_input`, `jump_to_node`, `set_scene_phase_warp`, `get_contact_telemetry`, `set_spring_bone_scale`, `set_garment_state`, `get_garment_state`, `play_clip`, `stop_clip`, `is_playing_clip`
 - **World / Actors / Vehicles / Meters:** `query_actor`, `get_core_meter`, `get_custom_meter`, `set_custom_meter`, `get_player`, `get_lock_on_target`, `get_wanted_level`, `find_nearby_actors`, `get_vehicles`, `get_game_clock`, `get_delta_sec`, `get_world_tick`
