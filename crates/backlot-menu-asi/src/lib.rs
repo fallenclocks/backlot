@@ -583,6 +583,15 @@ mod win32_entry {
 mod tests {
     use super::*;
 
+    static MENU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn drain_all_test_actions() {
+        let (mut t, mut i, mut o) = (0u64, 0u64, 0u64);
+        unsafe {
+            while backlot_menu_drain_action(&mut t, &mut i, &mut o) == BACKLOT_MENU_OK {}
+        }
+    }
+
     #[test]
     fn api_version_matches_header_constants() {
         assert_eq!(backlot_menu_api_version(), 2);
@@ -590,6 +599,10 @@ mod tests {
 
     #[test]
     fn c_abi_round_trip_and_owner_cleanup() {
+        let _guard = MENU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drain_all_test_actions();
         let owner_a = 0xA001_u64;
         let owner_b = 0xB002_u64;
         backlot_menu_clear_owner(owner_a);
@@ -727,6 +740,10 @@ mod tests {
 
     #[test]
     fn v02_choice_readonly_and_activate_work() {
+        let _guard = MENU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drain_all_test_actions();
         let owner = 0xC003_u64;
         backlot_menu_clear_owner(owner);
         unsafe {
@@ -779,6 +796,7 @@ mod tests {
             );
             assert_eq!(backlot_menu_activate_item(4003), BACKLOT_MENU_OK);
         }
+        drain_all_test_actions();
         backlot_menu_clear_owner(owner);
     }
 }
