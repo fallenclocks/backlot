@@ -1,7 +1,7 @@
 # Backlot Roadmap & Stage Tracker
 
-**Baseline Commit:** `2d7d3c1` (`Fix Windows-only compilation and clippy issues in loader, scan, and diagnostics`)  
-**Verification Baseline:** `150/150` workspace unit tests + `18/18` `backlot-bridge --all-features` tests passing, `0` clippy warnings (`-D warnings`).  
+**Baseline Commit:** `6016369` (+ Stage 10C Discovery Kit, Deep Interception Core, Native Prompts & MCM Backend)  
+**Verification Baseline:** `314/314` workspace unit & integration tests + `28/28` `backlot-bridge --all-features` tests passing, `0` clippy warnings (`-D warnings`).  
 **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned  
 
 > **Maintenance Rule:** Update the checkboxes and baseline commit above as each stage or sprint completes so any new session can resume immediately with full context.
@@ -127,11 +127,11 @@
 - [ ] **Runtime-writable plugin settings & per-mod storage:** `settings.set` + atomic `settings.save` to per-mod `settings.toml`, plus sandboxed atomic per-mod file I/O (`read_mod_file` / `write_mod_file`).
 - [ ] **Signed Mod Store & CLI installer:** Signed `store/mods.toml` index (SHA-256, size, ABI version validation) + `backlot-cli install <id>`.
 - [ ] **SDK Primitives, Archetype Coverage & Dual Human/AI Docs:** Full primitive expansion covering living-world social/choreographed encounters, combat/martial-arts, status/lifestyle extensions, ability/gameplay systems, and companion/economy mods (entity lifecycle, `base_signature`, appearance/decals, live scene/alignment control, social memory, micro-directing, actor-bound cosave, damage/impulse/VFX/time-scale/stat-modifiers, spatial/LOS/AoE queries, managed spawning, economy/blips/modals), plus Blender/Lua ergonomics and single-source-of-truth docs (`types/backlot.lua`, `api-reference.md`, `llms-full.txt`, Genre Cookbooks) — see full specification in [`docs/sdk-primitives-roadmap.md`](sdk-primitives-roadmap.md).
-- [ ] **Day-1 RE & Tier 0→2 Accelerator Kit (Rehearsed on `rdr2_testbed`):**
-  - Upgrade `backlot-native/src/detour.rs` with a full x64 instruction decoder (`iced-x86` or `MinHook`/`safetyhook` backend) so retail LTCG/AVX function prologues relocate safely.
-  - Add `backlot-cli auto-sig <pe_dump> <rva>` to synthesize unique, update-resilient wildcarded AoB patterns and emit `SignatureChain` / `AddressLib` (`BLAL`) entries automatically.
-  - Add `backlot-cli dump-anchors` exporting `.rdata` strings, MSVC RTTI vtables, native handler RVAs, and 1-hop callees to JSON for AI-assisted decompilation workflows (Ghidra / Binary Ninja / IDA MCP + cross-gen BinDiff from RDR2).
-  - Add a live before/after struct-diff memory probe in `backlot-asi` (SEH-guarded `try_read_mem` + Studio IPC) for rapid `CPed` / `CWanted` / `Wearables` offset discovery, and validate the full inject → dump → invoke → bone-override loop live on `rdr2_testbed` (RAGE 8).
+- **Day-1 RE & Tier 0→2 Accelerator Kit:**
+  - [x] Upgrade `backlot-native/src/detour.rs` with `iced-x86` instruction decoding, RIP-relative/short-branch relocation, and W^X `±2 GiB` near-trampoline allocation, plus hardened RAGE `scrNativeCallContext` (`ScrVector3` copy-back + `ScriptFiberToken`), `BoneIdMap` (`rage9` ↔ `rage8`), RAGE-to-Backlot basis helpers, and `RageMat34V` DFS `crSkeleton` propagation.
+  - [x] Add `backlot-cli auto-sig <pe_dump> <rva>` and `backlot-cli dump-anchors` (10 discovery domains, `.rdata` strings, RIP xrefs, 1-hop `CALL` callees, ASLR-corrected MSVC RTTI vtables, binary `diff_struct_snapshots`) + [`docs/DISCOVERY_PLAYBOOK.md`](DISCOVERY_PLAYBOOK.md).
+  - [x] Add live before/after struct-diff memory probe (`StructProbeCapture` / `StructProbeDiff`) + Studio IPC dumps (`Anchors`, `Databinding`, `Events`), `EventInterceptionPipeline`, native prompt lifecycle (`SyncNativePrompt` / `RemoveNativePrompt`), `NativeDatabindingMenuBackend` MCM backend, `InputArbiter`, and live Lua/C-ABI menu value getters.
+  - [ ] Validate the full inject → dump → invoke → bone-override → prompt/MCM loop live on `rdr2_testbed` (`RDR2.exe` on Windows host).
 
 ---
 

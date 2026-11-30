@@ -1394,6 +1394,8 @@ fn main() -> ExitCode {
         Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
         Some("conformance") => conformance::cmd_conformance(&args[1..], format),
         Some("addresslib") => cmd_addresslib(&args[1..], format),
+        Some("auto-sig") => cmd_auto_sig(&args[1..], format),
+        Some("dump-anchors") => cmd_dump_anchors(&args[1..], format),
         Some("profile") => cmd_profile(&args[1..], format),
         Some("doctor") => cmd_doctor(&args[1..], format),
         Some("studio") => studio::cmd_studio(&args[1..]),
@@ -1404,7 +1406,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, profile".into(),
+                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, dump-anchors, profile".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));
@@ -1860,6 +1862,470 @@ mod doctor_tests {
             .as_deref()
             .unwrap()
             .ends_with("boot_selftest.json"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if value_flags.contains(&args[i].as_str()) {
+            i += 2;
+        } else if args[i].starts_with("--") {
+            i += 1;
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_hex_u64(raw: &str) -> Result<u64, std::num::ParseIntError> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    u64::from_str_radix(trimmed, 16)
+}
+
+fn parse_pe_auto_layout(bytes: &[u8], force_file_layout: bool) -> Result<(backlot_scan::PeImageView<'_>, bool), backlot_scan::ScanError> {
+    let is_mapped = !force_file_layout;
+    let pe = backlot_scan::PeImageView::parse(bytes, is_mapped)?;
+    if is_mapped
+        && pe
+            .sections
+            .iter()
+            .filter(|s| s.is_executable())
+            .all(|s| pe.section_slice(s).is_none())
+    {
+        if let Ok(unmapped) = backlot_scan::PeImageView::parse(bytes, false) {
+            return Ok((unmapped, false));
+        }
+    }
+    Ok((pe, is_mapped))
+}
+
+fn run_auto_sig_report(args: &[String]) -> DiagnosticReport {
+    let mut report = DiagnosticReport::new("auto-sig");
+    let pos = positional_args(
+        args,
+        &["--symbol", "--max-bytes", "--out-blal", "--format"],
+    );
+    if pos.len() < 2 {
+        report.push(Diagnostic {
+            code: "E0751".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli auto-sig <pe_dump> <rva_hex> [--symbol <name>] [--max-bytes 64] [--file] [--out-blal <path>] [--format human|json]".into(),
+            hint: Some("Pass a memory-mapped or on-disk PE32+ image and target RVA (e.g. 0x1029).".into()),
+        });
+        return report;
+    }
+
+    let pe_path = Path::new(&pos[0]);
+    let target_rva = match parse_hex_u64(&pos[1]).ok().and_then(|v| u32::try_from(v).ok()) {
+        Some(v) => v,
+        None => {
+            report.push(Diagnostic {
+                code: "E0752".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: Some("rva".into()),
+                message: format!("invalid 32-bit hex RVA `{}`", pos[1]),
+                hint: Some("Use a 32-bit hex offset such as `0x123450`.".into()),
+            });
+            return report;
+        }
+    };
+
+    let bytes = match fs::read(pe_path) {
+        Ok(b) => b,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0753".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("failed to read PE image: {e}"),
+                hint: None,
+            });
+            return report;
+        }
+    };
+
+    let force_file = args.iter().any(|a| a == "--file");
+    let (pe, is_mapped) = match parse_pe_auto_layout(&bytes, force_file) {
+        Ok(v) => v,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0754".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("invalid PE32+ image: {e}"),
+                hint: None,
+            });
+            return report;
+        }
+    };
+
+    let symbol = flag_value(args, "--symbol").unwrap_or("discovered_symbol");
+    let max_bytes = flag_value(args, "--max-bytes")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(64);
+
+    let sig = match backlot_scan::synthesize_unique_signature(&pe, target_rva, symbol, max_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0755".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: Some(symbol.into()),
+                message: format!("signature synthesis failed at RVA 0x{target_rva:x}: {e}"),
+                hint: Some("Try increasing `--max-bytes` (up to 128) or targeting a unique caller.".into()),
+            });
+            return report;
+        }
+    };
+
+    if let Some(out_blal) = flag_value(args, "--out-blal") {
+        let out_path = Path::new(out_blal);
+        let module_name = pe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("target.exe")
+            .to_string();
+        let mut lib = backlot_scan::AddressLib::new(backlot_scan::AddressLibHeader {
+            game_id: "discovered".into(),
+            build_version: format!("ts_{:08x}", pe.time_date_stamp),
+            pe_timestamp: pe.time_date_stamp,
+            module_name,
+        });
+        lib.insert(
+            hash_canonical_str(symbol),
+            target_rva as u64,
+            Some(symbol.to_string()),
+        );
+        let payload = if out_path.extension().and_then(|e| e.to_str()) == Some("json") {
+            serde_json::to_vec_pretty(&lib).unwrap_or_default()
+        } else {
+            lib.to_bytes()
+        };
+        if let Err(e) = backlot_bridge::write_file_atomic(out_path, &payload) {
+            report.push(Diagnostic {
+                code: "E0756".into(),
+                severity: Severity::Error,
+                path: Some(out_path.display().to_string()),
+                field: None,
+                message: format!("failed to write AddressLib output: {e}"),
+                hint: None,
+            });
+            return report;
+        }
+    }
+
+    report.push(Diagnostic {
+        code: "I0750".into(),
+        severity: Severity::Info,
+        path: Some(pe_path.display().to_string()),
+        field: Some(symbol.into()),
+        message: format!(
+            "rva=0x{:x} pattern=\"{}\" bytes={} insns={} wildcards={} layout={}",
+            sig.target_rva,
+            sig.ida_pattern,
+            sig.byte_len,
+            sig.insn_count,
+            sig.wildcard_count,
+            if is_mapped { "mapped" } else { "file" }
+        ),
+        hint: Some(sig.rust_snippet),
+    });
+    report
+}
+
+fn cmd_auto_sig(args: &[String], format: OutputFormat) -> ExitCode {
+    let report = run_auto_sig_report(args);
+    println!("{}", report.render(format));
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run_dump_anchors_report(args: &[String]) -> DiagnosticReport {
+    let mut report = DiagnosticReport::new("dump-anchors");
+    let pos = positional_args(
+        args,
+        &["--base", "--domains", "--max-xrefs", "--out", "--format"],
+    );
+    let Some(pe_arg) = pos.first() else {
+        report.push(Diagnostic {
+            code: "E0761".into(),
+            severity: Severity::Error,
+            path: None,
+            field: None,
+            message: "usage: backlot-cli dump-anchors <pe_dump> [--base <hex>] [--domains all|ui,animation,events,...] [--max-xrefs 32] [--file] [--out <anchors.json>] [--format human|json]".into(),
+            hint: None,
+        });
+        return report;
+    };
+
+    let domains = match flag_value(args, "--domains") {
+        None | Some("all") => backlot_scan::DiscoveryDomain::ALL.to_vec(),
+        Some(csv) => {
+            let mut list = Vec::new();
+            for item in csv.split(',').filter(|s| !s.trim().is_empty()) {
+                match backlot_scan::DiscoveryDomain::from_str_lossy(item) {
+                    Some(d) => list.push(d),
+                    None => {
+                        report.push(Diagnostic {
+                            code: "E0762".into(),
+                            severity: Severity::Error,
+                            path: None,
+                            field: Some("domains".into()),
+                            message: format!("unknown discovery domain `{item}`"),
+                            hint: Some("Valid domains: script_vm, ui, animation, events, entities, camera, audio, input, physics_cloth, appearance_wanted.".into()),
+                        });
+                        return report;
+                    }
+                }
+            }
+            if list.is_empty() {
+                backlot_scan::DiscoveryDomain::ALL.to_vec()
+            } else {
+                list
+            }
+        }
+    };
+
+    let pe_path = Path::new(pe_arg);
+    let bytes = match fs::read(pe_path) {
+        Ok(b) => b,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0763".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("failed to read PE dump: {e}"),
+                hint: None,
+            });
+            return report;
+        }
+    };
+
+    let force_file = args.iter().any(|a| a == "--file");
+    let (pe, _) = match parse_pe_auto_layout(&bytes, force_file) {
+        Ok(v) => v,
+        Err(e) => {
+            report.push(Diagnostic {
+                code: "E0764".into(),
+                severity: Severity::Error,
+                path: Some(pe_path.display().to_string()),
+                field: None,
+                message: format!("invalid PE32+ image: {e}"),
+                hint: None,
+            });
+            return report;
+        }
+    };
+
+    let actual_base = match flag_value(args, "--base") {
+        Some(raw) => match parse_hex_u64(raw) {
+            Ok(b) => b,
+            Err(_) => {
+                report.push(Diagnostic {
+                    code: "E0765".into(),
+                    severity: Severity::Error,
+                    path: Some(pe_path.display().to_string()),
+                    field: Some("base".into()),
+                    message: format!("invalid hex image base `{raw}`"),
+                    hint: None,
+                });
+                return report;
+            }
+        },
+        None => pe.image_base,
+    };
+
+    let max_xrefs = flag_value(args, "--max-xrefs")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(32);
+
+    let anchors = backlot_scan::scan_pe_anchors(&pe, actual_base, &domains, max_xrefs);
+
+    if let Some(out_file) = flag_value(args, "--out") {
+        let out_path = Path::new(out_file);
+        let json = serde_json::to_vec_pretty(&anchors).unwrap_or_default();
+        if let Err(e) = backlot_bridge::write_file_atomic(out_path, &json) {
+            report.push(Diagnostic {
+                code: "E0766".into(),
+                severity: Severity::Error,
+                path: Some(out_path.display().to_string()),
+                field: None,
+                message: format!("failed to write anchors JSON: {e}"),
+                hint: None,
+            });
+            return report;
+        }
+        report.push(Diagnostic {
+            code: "I0761".into(),
+            severity: Severity::Info,
+            path: Some(out_path.display().to_string()),
+            field: None,
+            message: format!(
+                "wrote anchor report across {} domain(s) (base=0x{:x}, ts=0x{:08x})",
+                anchors.domains.len(),
+                actual_base,
+                pe.time_date_stamp
+            ),
+            hint: None,
+        });
+    }
+
+    for dom in &anchors.domains {
+        let xref_count: usize = dom.string_hits.iter().map(|s| s.xrefs.len()).sum();
+        let callee_count: usize = dom
+            .string_hits
+            .iter()
+            .map(|s| s.one_hop_callees.len())
+            .sum();
+        report.push(Diagnostic {
+            code: "I0760".into(),
+            severity: Severity::Info,
+            path: Some(pe_path.display().to_string()),
+            field: Some(dom.domain.as_str().into()),
+            message: format!(
+                "domain={} strings={} xrefs={} one_hop_callees={} rtti_vtables={}",
+                dom.domain.as_str(),
+                dom.string_hits.len(),
+                xref_count,
+                callee_count,
+                dom.rtti_vtables.len()
+            ),
+            hint: None,
+        });
+    }
+
+    report
+}
+
+fn cmd_dump_anchors(args: &[String], format: OutputFormat) -> ExitCode {
+    let report = run_dump_anchors_report(args);
+    println!("{}", report.render(format));
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod discovery_cli_tests {
+    use super::*;
+    use backlot_scan::{IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ};
+
+    fn make_synthetic_mapped_pe(runtime_base: u64) -> Vec<u8> {
+        let mut img = vec![0u8; 0x4000];
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0x84 + 2..0x84 + 4].copy_from_slice(&2u16.to_le_bytes());
+        img[0x84 + 4..0x84 + 8].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        img[0x84 + 16..0x84 + 18].copy_from_slice(&0x00F0u16.to_le_bytes());
+        let opt = 0x84 + 20;
+        img[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        img[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        img[opt + 0x38..opt + 0x3c].copy_from_slice(&0x4000u32.to_le_bytes());
+        img[opt + 0x3c..opt + 0x40].copy_from_slice(&0x400u32.to_le_bytes());
+
+        let sec0 = opt + 0xF0;
+        img[sec0..sec0 + 5].copy_from_slice(b".text");
+        img[sec0 + 8..sec0 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 16..sec0 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 20..sec0 + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 36..sec0 + 40].copy_from_slice(
+            &(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ).to_le_bytes(),
+        );
+
+        let sec1 = sec0 + 40;
+        img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        img[sec1 + 8..sec1 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec1 + 16..sec1 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec1 + 20..sec1 + 24].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec1 + 36..sec1 + 40].copy_from_slice(&IMAGE_SCN_MEM_READ.to_le_bytes());
+
+        img[0x2010..0x201C].copy_from_slice(b"DATABINDING\0");
+        img[0x1020..0x1029].copy_from_slice(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x20]);
+        img[0x1029..0x102C].copy_from_slice(&[0x48, 0x8D, 0x0D]);
+        img[0x102C..0x1030].copy_from_slice(&0x0FE0i32.to_le_bytes());
+        img[0x1030] = 0xE8;
+        img[0x1031..0x1035].copy_from_slice(&0x01CBi32.to_le_bytes());
+        img[0x1035] = 0xC3;
+        img[0x1200] = 0xC3;
+
+        img[0x2110..0x2123].copy_from_slice(b".?AVcrSkeletonData\0");
+        img[0x2200..0x2204].copy_from_slice(&1u32.to_le_bytes());
+        img[0x220C..0x2210].copy_from_slice(&0x2100u32.to_le_bytes());
+        img[0x2214..0x2218].copy_from_slice(&0x2200u32.to_le_bytes());
+        img[0x2300..0x2308].copy_from_slice(&(runtime_base + 0x2200).to_le_bytes());
+        img[0x2308..0x2310].copy_from_slice(&(runtime_base + 0x1020).to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn cli_auto_sig_and_dump_anchors_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("backlot_cli_discovery_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let runtime_base = 0x0000_7FF6_1000_0000u64;
+        let pe_path = dir.join("game_dump.bin");
+        let blal_path = dir.join("sig.blal");
+        let anchors_path = dir.join("anchors.json");
+        fs::write(&pe_path, make_synthetic_mapped_pe(runtime_base)).unwrap();
+
+        let sig_report = run_auto_sig_report(&[
+            pe_path.display().to_string(),
+            "0x1029".into(),
+            "--symbol".into(),
+            "rage_databinding_mgr".into(),
+            "--out-blal".into(),
+            blal_path.display().to_string(),
+        ]);
+        assert!(sig_report.ok, "auto-sig failed: {sig_report:?}");
+        assert!(blal_path.is_file());
+        let lib = backlot_scan::AddressLib::from_bytes(&fs::read(&blal_path).unwrap()).unwrap();
+        assert_eq!(lib.resolve_rva_by_name("rage_databinding_mgr"), Some(0x1029));
+
+        let anchor_report = run_dump_anchors_report(&[
+            pe_path.display().to_string(),
+            "--base".into(),
+            format!("0x{runtime_base:x}"),
+            "--domains".into(),
+            "ui,animation".into(),
+            "--out".into(),
+            anchors_path.display().to_string(),
+        ]);
+        assert!(anchor_report.ok, "dump-anchors failed: {anchor_report:?}");
+        let parsed: backlot_scan::AnchorDumpReport =
+            serde_json::from_slice(&fs::read(&anchors_path).unwrap()).unwrap();
+        assert_eq!(parsed.domains.len(), 2);
+        assert!(parsed.domains[0]
+            .string_hits
+            .iter()
+            .any(|s| s.query == "DATABINDING" && s.one_hop_callees.contains(&0x1200)));
+        assert_eq!(parsed.domains[1].rtti_vtables.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

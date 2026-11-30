@@ -2,6 +2,8 @@
 
 pub mod creator_overlay;
 pub mod hotkeys;
+pub mod input_arbiter;
+pub mod native_mcm;
 
 pub use creator_overlay::{
     CreatorOverlayAction, CreatorOverlayState, OverlayTimelineState, OverlayTuningSliders,
@@ -9,6 +11,13 @@ pub use creator_overlay::{
 };
 pub use hotkeys::{
     HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MAX_HOTKEYS,
+};
+pub use input_arbiter::{
+    InputArbiter, InputFocusLevel, KeyTransition, DEFAULT_MAX_DOWN_MS,
+    DEFAULT_POST_CLOSE_GRACE_MS,
+};
+pub use native_mcm::{
+    DatabindingOp, NativeDatabindingMenuBackend, NativeUiEvent, NativeUiEventKind,
 };
 
 use std::collections::BTreeMap;
@@ -300,6 +309,35 @@ impl MenuHost {
             .collect()
     }
 
+    pub fn get_item(&self, item_id_hash: u64) -> Option<&MenuItem> {
+        self.items.iter().find(|item| item.id_hash == item_id_hash)
+    }
+
+    pub fn get_value(&self, item_id_hash: u64) -> Option<&MenuValue> {
+        self.get_item(item_id_hash).map(|item| &item.value)
+    }
+
+    pub fn get_toggle(&self, item_id_hash: u64) -> Option<bool> {
+        match self.get_value(item_id_hash)? {
+            MenuValue::Toggle(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn get_slider(&self, item_id_hash: u64) -> Option<f32> {
+        match self.get_value(item_id_hash)? {
+            MenuValue::Slider { value, .. } => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn get_choice(&self, item_id_hash: u64) -> Option<usize> {
+        match self.get_value(item_id_hash)? {
+            MenuValue::Choice { selected, .. } => Some(*selected),
+            _ => None,
+        }
+    }
+
     pub fn welcome_guide(&self) -> &WelcomeGuideState {
         &self.welcome_guide
     }
@@ -325,14 +363,47 @@ impl MenuHost {
         Ok(())
     }
 
-    /// Register or update a menu item in-place, sanitizing slider/choice values.
+    /// Register or update a menu item in-place, sanitizing slider/choice values while
+    /// preserving live user-modified values when updating an item of the same widget kind.
     pub fn register_item(&mut self, mut item: MenuItem) -> Result<(), MenuError> {
         if item.id_hash == 0 || item.tab_id_hash == 0 {
             return Err(MenuError::InvalidId);
         }
         item.value = item.value.sanitized();
         if let Some(existing) = self.items.iter_mut().find(|i| i.id_hash == item.id_hash) {
-            *existing = item;
+            let preserved_value = match (&existing.value, item.value) {
+                (MenuValue::Toggle(cur), MenuValue::Toggle(_)) => MenuValue::Toggle(*cur),
+                (
+                    MenuValue::Slider { value: cur, .. },
+                    MenuValue::Slider { min, max, step, .. },
+                ) => MenuValue::Slider {
+                    value: if cur.is_finite() {
+                        cur.clamp(min, max)
+                    } else {
+                        min
+                    },
+                    min,
+                    max,
+                    step,
+                },
+                (
+                    MenuValue::Choice { selected: cur, .. },
+                    MenuValue::Choice { options, .. },
+                ) => MenuValue::Choice {
+                    selected: if options.is_empty() {
+                        0
+                    } else {
+                        (*cur).min(options.len() - 1)
+                    },
+                    options,
+                },
+                (_, new_val) => new_val,
+            };
+            existing.tab_id_hash = item.tab_id_hash;
+            existing.owner_id = item.owner_id;
+            existing.label = item.label;
+            existing.value = preserved_value;
+            existing.priority = item.priority;
         } else {
             if self.items.len() >= MAX_MENU_ITEMS {
                 return Err(MenuError::CapacityExceeded);
@@ -442,6 +513,15 @@ impl MenuHost {
     /// Drain all queued menu action events in FIFO order.
     pub fn drain_actions(&mut self) -> Vec<MenuActionEvent> {
         std::mem::take(&mut self.action_queue)
+    }
+
+    /// Pop the oldest queued menu action event in FIFO order.
+    pub fn pop_action(&mut self) -> Option<MenuActionEvent> {
+        if self.action_queue.is_empty() {
+            None
+        } else {
+            Some(self.action_queue.remove(0))
+        }
     }
 
     /// Remove all tabs, items, and queued actions owned by `owner_id`.
@@ -829,7 +909,9 @@ mod tests {
                 allow_conflict: false,
             })
             .unwrap();
-        assert!(conflict.is_some());
+        let c = conflict.expect("conflict must be reported");
+        assert_eq!(c.existing_owner, "mod_a");
+        assert_eq!(c.requested_owner, "mod_b");
         assert_eq!(hk.conflicts().len(), 1);
         assert!(!hk.get(202).unwrap().active_chord.is_bound());
         assert_eq!(hk.dispatch_key_press(chord_f5), vec![101]);
@@ -854,5 +936,220 @@ mod tests {
         .unwrap();
         hk2.apply_user_overrides(&overrides);
         assert_eq!(hk2.dispatch_key_press(chord_f6), vec![202]);
+    }
+
+    #[test]
+    fn re_registering_item_preserves_user_value_and_getters_work() {
+        let mut host = MenuHost::new();
+        host.register_tab(MenuTab {
+            id_hash: 1,
+            owner_id: 1,
+            title: "Settings".into(),
+            priority: 1,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 10,
+            tab_id_hash: 1,
+            owner_id: 1,
+            label: "Enable".into(),
+            value: MenuValue::Toggle(false),
+            priority: 2,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 11,
+            tab_id_hash: 1,
+            owner_id: 1,
+            label: "Scale".into(),
+            value: MenuValue::Slider {
+                value: 1.0,
+                min: 0.0,
+                max: 5.0,
+                step: 0.5,
+            },
+            priority: 1,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 12,
+            tab_id_hash: 1,
+            owner_id: 1,
+            label: "Style".into(),
+            value: MenuValue::Choice {
+                selected: 0,
+                options: vec!["A".into(), "B".into(), "C".into()],
+            },
+            priority: 0,
+        })
+        .unwrap();
+
+        host.set_toggle(10, true).unwrap();
+        host.set_slider(11, 4.0).unwrap();
+        host.set_choice(12, 2).unwrap();
+        assert_eq!(host.get_toggle(10), Some(true));
+        assert_eq!(host.get_slider(11), Some(4.0));
+        assert_eq!(host.get_choice(12), Some(2));
+        assert_eq!(host.get_toggle(11), None);
+
+        // Re-registering with updated labels/bounds must preserve user choices/toggles (clamped).
+        host.register_item(MenuItem {
+            id_hash: 10,
+            tab_id_hash: 1,
+            owner_id: 1,
+            label: "Enable Feature".into(),
+            value: MenuValue::Toggle(false),
+            priority: 2,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 11,
+            tab_id_hash: 1,
+            owner_id: 1,
+            label: "Scale (Updated)".into(),
+            value: MenuValue::Slider {
+                value: 1.0,
+                min: 0.0,
+                max: 3.0,
+                step: 0.25,
+            },
+            priority: 1,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 12,
+            tab_id_hash: 1,
+            owner_id: 1,
+            label: "Style (Updated)".into(),
+            value: MenuValue::Choice {
+                selected: 0,
+                options: vec!["A".into(), "B".into()],
+            },
+            priority: 0,
+        })
+        .unwrap();
+
+        assert_eq!(host.get_toggle(10), Some(true));
+        assert_eq!(host.get_slider(11), Some(3.0));
+        assert_eq!(host.get_choice(12), Some(1));
+        assert_eq!(host.get_item(10).unwrap().label, "Enable Feature");
+    }
+
+    #[test]
+    fn input_arbiter_handles_focus_grace_window_and_stale_keys() {
+        let mut arb = InputArbiter::new();
+        assert!(arb.allows_mod_hotkeys());
+        assert!(!arb.should_suppress_game_controls(100));
+
+        // Opening menu blocks mod hotkeys and suppresses game controls.
+        arb.set_focus(InputFocusLevel::MenuDrawer, 100);
+        assert!(!arb.allows_mod_hotkeys());
+        assert!(arb.should_suppress_game_controls(150));
+
+        // Closing menu keeps 200ms post-close grace window active before releasing controls.
+        arb.set_focus(InputFocusLevel::Gameplay, 200);
+        assert!(arb.allows_mod_hotkeys());
+        assert!(arb.should_suppress_game_controls(300));
+        assert!(!arb.should_suppress_game_controls(400));
+
+        // Stale held key expires after 5000ms (Alt-Tab stuck-key guard), and focus loss clears keys.
+        assert_eq!(arb.on_key_event(0x74, true, 500), KeyTransition::Pressed);
+        assert_eq!(arb.on_key_event(0x74, true, 600), KeyTransition::HeldRepeat);
+        assert!(arb.is_key_down(0x74, 1_000));
+        assert!(!arb.is_key_down(0x74, 6_000));
+        assert_eq!(arb.on_key_event(0x41, true, 6_100), KeyTransition::Pressed);
+        arb.on_focus_lost();
+        assert!(!arb.is_key_down(0x41, 6_150));
+    }
+
+    #[test]
+    fn native_databinding_mcm_diffs_and_applies_ui_events() {
+        let mut host = MenuHost::new();
+        host.register_tab(MenuTab {
+            id_hash: 1,
+            owner_id: 7,
+            title: "Living World".into(),
+            priority: 10,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 10,
+            tab_id_hash: 1,
+            owner_id: 7,
+            label: "Enable Greetings".into(),
+            value: MenuValue::Toggle(false),
+            priority: 5,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 11,
+            tab_id_hash: 1,
+            owner_id: 7,
+            label: "Chatter Rate".into(),
+            value: MenuValue::Slider {
+                value: 0.5,
+                min: 0.0,
+                max: 1.0,
+                step: 0.1,
+            },
+            priority: 4,
+        })
+        .unwrap();
+
+        let mut backend = NativeDatabindingMenuBackend::default();
+        backend.render(&host.snapshot()).unwrap();
+        let initial_ops = backend.drain_ops();
+        assert!(initial_ops
+            .iter()
+            .any(|op| matches!(op, DatabindingOp::InsertToggleRow { item_id_hash: 10, value: false, .. })));
+        assert!(initial_ops
+            .iter()
+            .any(|op| matches!(op, DatabindingOp::InsertSliderRow { item_id_hash: 11, .. })));
+
+        // Simulate user interacting with native pause-menu UIEVENTS -> updates MenuHost.
+        backend
+            .apply_native_event(
+                &mut host,
+                &NativeUiEvent {
+                    kind: NativeUiEventKind::ToggleChanged,
+                    item_id_hash: 10,
+                    bool_val: true,
+                    float_val: 0.0,
+                    int_val: 0,
+                },
+            )
+            .unwrap();
+        backend
+            .apply_native_event(
+                &mut host,
+                &NativeUiEvent {
+                    kind: NativeUiEventKind::SliderChanged,
+                    item_id_hash: 11,
+                    bool_val: false,
+                    float_val: 0.9,
+                    int_val: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(host.get_toggle(10), Some(true));
+        assert_eq!(host.get_slider(11), Some(0.9));
+        assert_eq!(host.drain_actions().len(), 2);
+
+        // Next render emits minimal WriteBool/WriteFloat diffs without ClearList rebuild!
+        backend.render(&host.snapshot()).unwrap();
+        let diff_ops = backend.drain_ops();
+        assert_eq!(
+            diff_ops,
+            vec![
+                DatabindingOp::WriteBool {
+                    item_id_hash: 10,
+                    value: true,
+                },
+                DatabindingOp::WriteFloat {
+                    item_id_hash: 11,
+                    value: 0.9,
+                },
+            ]
+        );
     }
 }

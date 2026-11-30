@@ -39,7 +39,7 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
-### Host API Functions (`GtaHostApiVTable` v0.6)
+### Host API Functions (`GtaHostApiVTable` v0.8 — 22 Functions)
 
 | Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
@@ -62,6 +62,10 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `resolve_address_id` | `uint32_t (*)(void* ctx, uint64_t address_id, uint64_t* out_va)` | Resolves a patch-resilient `AddressLib` ID to a live virtual address (v0.6+). |
 | `resolve_native_hash` | `uint32_t (*)(void* ctx, uint64_t canonical_hash, uint64_t* out_current_hash)` | Translates a canonical native hash via `NativeCrossmap` to the active game build hash (v0.6+). |
 | `register_hotkey` | `uint32_t (*)(void* ctx, const GtaHotkeyDesc* desc)` | Registers a conflict-aware `HotkeyRegistry` binding (`GtaHotkeyDesc`) (v0.6+). |
+| `set_scene_phase_warp` | `int32_t (*)(void* ctx, uint64_t scene_handle, uint8_t profile)` | Sets the active scene phase-warp cadence profile (`0..=3`: linear, snap_apex, heavy_impact, beat_synced) (v0.8+). |
+| `set_spring_bone_scale` | `int32_t (*)(void* ctx, uint64_t scene_handle, float scale)` | Scales spring-bone secondary motion amplitude (`>= 0.0`) for an active scene (v0.8+). |
+| `set_garment_state` | `int32_t (*)(void* ctx, uint64_t actor_handle, uint8_t slot, uint8_t state)` | Stages a semantic garment transition (`slot 0..=10`, `state 0..=3`) (v0.8+). |
+| `get_contact_telemetry` | `int32_t (*)(void* ctx, uint64_t scene_handle, uint64_t corridor_hash, float* out_6_floats)` | Writes 6 floats (`depth_m`, `normalized_depth`, `radial_x`, `radial_z`, `radial_strain`, `axial_velocity_mps`) for an active corridor socket (v0.8+). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -132,7 +136,7 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 ### Deferred Mutation Queue (`HookDispatchContext`)
 
-Plugins never mutate `SceneRunner` state inline during a hook chain. Instead, `HookDispatchContext` stages mutations (`DeferredPluginAction::AbortScene`, `DeferredPluginAction::TriggerScene`) via `queue_abort_scene(scene_id)` and `queue_trigger_scene(scene_hash, actor_handle)`. `RuntimeHost::dispatch_hook` drains and applies these actions only after the hook chain finishes. Invalid or stale `scene_id` handles are rejected immediately with `SdkStatus::InvalidHandle`.
+Plugins never mutate `SceneRunner` or world state inline during a hook chain. Instead, `HookDispatchContext` stages mutations (`DeferredPluginAction::AbortScene`, `TriggerScene`, `SetSceneIntensity`, `SetGarmentState`, `SetCustomMeter`, `AddStatusTag`/`RemoveStatusTag`, `AcquireLease`/`ProposeConsequence`, `RemovePrompt`/`SetPromptState`, `InjectGameEvent`, etc.) for post-hook execution. `RuntimeHost` drains plugin UI updates (`drain_plugin_ui`) before applying deferred actions so single-callback UI registrations followed by prompt visibility/removal calls take effect in order. Invalid or stale `scene_id` handles are rejected immediately with `SdkStatus::InvalidHandle`.
 
 ---
 
@@ -160,28 +164,33 @@ Native plugins invoke these functions during `plugin_init` or inside hook callba
 
 Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a Pause Menu tab, items (`toggle`, `slider`, `choice`, `action`, `read_only`), and `[[hotkeys]]` with zero code. `HotkeyRegistry` arbitrates collisions deterministically, and user changes persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
 
-### Lua 5.4 Host API Reference (46 `host.*` Functions)
+### Lua 5.4 Host API Reference (58 `host.*` Functions)
 
-> **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See [`docs/lua-api-reference.md`](lua-api-reference.md) for exact parameter types, return table schemas, and genre recipes, and drop [`types/backlot.lua`](../types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
+> **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See [`docs/lua-api-reference.md`](lua-api-reference.md) for exact parameter types, return table schemas, and 11 genre recipes, and drop [`types/backlot.lua`](../types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
 
 - **Core / Config / Events / Cosave:**
   - `host.intern(s)`, `host.get_config(key)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB)*
   - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*
   - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus)*
+  - `host.inject_game_event(event_hash, opts?)` *(native/custom RAGE shocking or AI event injection via `Rage9Bridge`)*
 - **UI, Menu & Hotkeys:**
   - `host.register_prompt(id_str, scene_id_str, label, input_hint?, priority)`
+  - `host.register_native_prompt(id_str, label, opts?)` *(Press/Release/Hold/Mash mode, `target_entity`, `group_id`, `tab_index`, `radius_m`, `visible`, `enabled`)*
+  - `host.remove_prompt(id_str)`, `host.set_prompt_state(id_str, visible, enabled)`
   - `host.register_radial(id_str, category_str, action_str, label, priority)`
   - `host.set_hud_meter(id_str, meter_key_str, label, value_norm, visible)`
   - `host.register_menu_tab(tab_id_str, title, priority)`
   - `host.register_menu_toggle(tab_id_str, item_id_str, label, default_bool, priority)`
   - `host.register_menu_slider(tab_id_str, item_id_str, label, default_val, min_val, max_val, step_val, priority)`
   - `host.register_menu_action(tab_id_str, item_id_str, label, priority)`
+  - `host.get_menu_toggle(item_id)`, `host.get_menu_slider(item_id)`, `host.get_menu_choice(item_id)` *(live `MenuHost` values reflected on ticks & menu actions)*
   - `host.register_hotkey(action_id, label, vk_code, modifiers_opt?, allow_conflict_opt?)`
 - **Scene Control & Queries:**
-  - `host.queue_abort_scene(scene_handle)`
-  - `host.queue_trigger_scene(scene_id_str, actor_handle_or_tbl, anchor_str_opt?)`
-  - `host.query_scenes(filter?)`, `host.set_scene_intensity(scene_handle, intensity)`, `host.submit_scene_input(scene_handle, role, action)`, `host.jump_to_node(scene_handle, node_id)`
-- **World / Actors / Vehicles / Meters:**
+  - `host.queue_abort_scene(scene_handle)`, `host.queue_trigger_scene(scene_id_str, actor_handle_or_tbl, anchor_str_opt?)`
+  - `host.query_scenes(filter?)`, `host.set_scene_intensity(scene_handle, intensity)`, `host.submit_scene_input(scene_handle, role, action)`
+  - `host.jump_to_node(scene_handle, node_id, opts?)`, `host.set_scene_phase_warp(scene_handle, profile)`, `host.get_contact_telemetry(scene_handle, socket_id)`, `host.set_spring_bone_scale(scene_handle, scale)`
+  - `host.set_garment_state(actor, slot, state)`, `host.get_garment_state(actor, slot)`
+- **World, Actors, Vehicles & Meters:**
   - `host.query_actor(actor_handle)`, `host.get_custom_meter(actor_handle, key_str)`, `host.set_custom_meter(actor_handle, key, value, decay_opt?, min_opt?, max_opt?)`
   - `host.get_player()`, `host.get_lock_on_target()`, `host.get_wanted_level()`, `host.find_nearby_actors(x, y, z, radius_m)`
   - `host.get_vehicles()`, `host.get_game_clock()`, `host.get_delta_sec()`
@@ -195,7 +204,7 @@ Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a P
   - `host.set_lethal_interception(actor_handle, enabled, floor_opt?)`, `host.set_pacified(actor_a, actor_b, pacified, clear_combat_opt?)`
   - `host.promote_actor_vip(actor_handle, alias_opt?)`, `host.set_game_timer(actor_handle, key, delay_game_sec, repeat_opt?)`
 
-Lua UI and menu calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`, `staged_menu_tabs`, `staged_menu_items`) and committed only when the chunk or hook finishes cleanly without error or budget exhaustion. Hosts drain dynamic updates via `LoadedPluginSet::drain_lua_ui_into` and `LoadedPluginSet::drain_lua_menu_into`.
+Lua UI and menu calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`, `staged_menu_tabs`, `staged_menu_items`) and committed only when the chunk or hook finishes cleanly without error or budget exhaustion. Hosts drain dynamic updates via `LoadedPluginSet::drain_all_ui_into` and `LoadedPluginSet::drain_all_menu_into`. When `RuntimeHost` drains menu actions in `guarded_tick`, it automatically persists updated values to `%LOCALAPPDATA%\Backlot\user\menu_settings.json` and refreshes `HookQueryState.menu_values`, while `sync_ui_prompts_into` diffs `UiRegistry` to emit `SyncNativePrompt` / `RemoveNativePrompt` commands cleanly.
 
 ---
 
@@ -245,7 +254,7 @@ end
 
 - `discover_plugin_paths(dir)` scans `dir` and immediate subdirectories (`depth <= 1`) deterministically for `.lua` scripts and platform native plugin binaries (`.dll` on Windows, `.dylib` on macOS, `.so` on Linux). Missing directories return `Ok(vec![])`.
 - **Optional `plugin.toml` manifests (`plugin_manifest.rs`):** Subdirectories may include a `plugin.toml` (`id`, `name`, `version`, `entry`, `kind`, `enabled`, `dependencies`, `capabilities`, `default_config`). Add `capabilities = ["on_frame"]` to opt a Lua plugin into per-frame `on_frame(ev)` callbacks. `load_plugins_from_dir_with_config` topologically sorts manifested plugins by `dependencies`, merges `user/overrides.toml` `[plugin_config]` overrides, and wires `MenuHost` + `HookDispatcher` + `UiRegistry`.
-- **Standalone `backlot-menu` (`include/backlot_menu.h` & `crates/backlot-menu-asi`):** Mods that only want a Pause Menu / settings drawer without full Backlot can target `include/backlot_menu.h` (`BacklotMenu.asi` or `backlot-asi` with `menu` feature enabled). See `templates/sample-menu-mod/menu_mod.cpp`.
+- **Standalone `backlot-menu` (`include/backlot_menu.h` & `crates/backlot-menu-asi`):** Mods that only want a Pause Menu / settings drawer without full Backlot can target `include/backlot_menu.h` (`BacklotMenu.asi` or `backlot-asi` with `menu` feature enabled). `backlot-menu` also provides `InputArbiter` (focus stack + 200 ms post-close grace suppression) and `NativeDatabindingMenuBackend`, while `include/backlot_menu.h` exposes `backlot_menu_{get,set}_{toggle,slider,choice}` and `backlot_menu_drain_action`. See `templates/sample-menu-mod/menu_mod.cpp`.
 - **Lifetime retention & safe unload:** `LoadedPluginSet` retains loaded native plugin libraries (`native_plugins: Vec<LoadedNativePlugin>`) and Lua sandboxes, and `LoadedPluginSet::unload(&mut dispatcher)` unregisters hooks and invokes optional `plugin_shutdown()` before unloading dynamic libraries.
 - **Fault isolation:** Any script or native binary that exceeds size limits or fails ABI negotiation, dependency resolution, initialization, or Lua sandbox loading is recorded in `LoadedPluginSet.failures` without preventing healthy sibling plugins from loading.
 
@@ -295,3 +304,5 @@ cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-lua/pl
 - `I0601` / `E0601`: Lua 5.4 sandbox load check.
 - `I0602` / `E0602`: Native binary load, `plugin_query_info`, ABI check, and `plugin_init` via `load_and_verify_native_plugin`.
 - `I0610`–`I0614` / `E0610`–`E0614`: Conformance checks for ABI mismatch rejection (`0610`), priority hook chain + stale handle + circuit breaker (`0611`), Lua sandbox hardening (`coroutine` stripped, `__gc` rejected) + instruction budget trap (`0612`), user Lua callbacks (`0613`), and user native C-ABI handshake/init (`0614`).
+- `I0615` / `E0615`: Tiered periodic ticks (`OnTickSim` 10k Lua instruction cap, `OnFrame` 3k Lua instruction cap), circuit breaker isolation, and zero-cost idle-listener tracking.
+- `I0616` / `E0616`: Phase 4–5 Lua `host.*` APIs (corridor telemetry, phase warp, spring bone scale, garment state, appearance lease) and transactional rollback on instruction-budget exhaustion.

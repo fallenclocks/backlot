@@ -1,3 +1,4 @@
+use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderError, DecoderOptions, Instruction, InstructionBlock, OpKind};
 use thiserror::Error;
 
 /// Minimum byte length of an x86-64 absolute indirect jump `FF 25 00 00 00 00 <u64>`.
@@ -20,167 +21,63 @@ pub struct DecodedInsn {
     pub rip_disp_offset: Option<usize>,
 }
 
-/// Decode common x86-64 function prologue instructions until at least `min_bytes` are covered.
+/// Decode x86-64 function prologue instructions with `iced-x86` until at least `min_bytes` are covered.
 pub fn analyze_x64_prologue(code: &[u8], min_bytes: usize) -> Result<Vec<DecodedInsn>, DetourError> {
+    if code.len() < min_bytes {
+        return Err(DetourError::BufferTooShort {
+            need: min_bytes,
+            got: code.len(),
+        });
+    }
+    let mut decoder = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
     let mut insns = Vec::new();
-    let mut i = 0usize;
-    while i < min_bytes {
-        if i >= code.len() {
+    let mut covered = 0usize;
+
+    while covered < min_bytes {
+        if !decoder.can_decode() {
             return Err(DetourError::BufferTooShort {
                 need: min_bytes,
                 got: code.len(),
             });
         }
-        let start = i;
-        // Skip optional REX prefix (0x40..=0x4F)
-        let has_rex = (0x40..=0x4F).contains(&code[i]);
-        let rex = if has_rex {
-            let r = code[i];
-            i += 1;
-            if i >= code.len() {
+        let insn = decoder.decode();
+        if insn.is_invalid() || insn.len() == 0 {
+            if decoder.last_error() == DecoderError::NoMoreBytes {
                 return Err(DetourError::BufferTooShort {
-                    need: i + 1,
+                    need: min_bytes,
                     got: code.len(),
                 });
             }
-            r
-        } else {
-            0
-        };
-        let op = code[i];
-        let mut rip_disp_offset = None;
-        let step_after_op = match op {
-            // NOP / RET / INT3
-            0x90 | 0xC3 | 0xCC => 1,
-            // PUSH r64 / POP r64 (0x50..=0x5F)
-            0x50..=0x5F => 1,
-            // CALL rel32 / JMP rel32
-            0xE8 | 0xE9 => {
-                if i + 5 > code.len() {
-                    return Err(DetourError::BufferTooShort {
-                        need: i + 5,
-                        got: code.len(),
-                    });
-                }
-                rip_disp_offset = Some((i + 1) - start);
-                5
-            }
-            // JMP rel8
-            0xEB => {
-                if i + 2 > code.len() {
-                    return Err(DetourError::BufferTooShort {
-                        need: i + 2,
-                        got: code.len(),
-                    });
-                }
-                2
-            }
-            // ADD/OR/ADC/SBB/AND/SUB/XOR/CMP r/m, imm8 (0x83 /reg ib)
-            0x83 => {
-                let (modrm_len, rip_off) = modrm_operand_len(code, i + 1, start)?;
-                rip_disp_offset = rip_off;
-                1 + modrm_len + 1
-            }
-            // ADD/SUB/CMP r/m, imm32 (0x81 /reg id)
-            0x81 => {
-                let (modrm_len, rip_off) = modrm_operand_len(code, i + 1, start)?;
-                rip_disp_offset = rip_off;
-                1 + modrm_len + 4
-            }
-            // MOV r/m, r | MOV r, r/m | LEA r, m | TEST r/m, r | CMP r/m, r | XOR r/m, r
-            0x89 | 0x8B | 0x8D | 0x85 | 0x39 | 0x3B | 0x31 | 0x33 => {
-                let (modrm_len, rip_off) = modrm_operand_len(code, i + 1, start)?;
-                rip_disp_offset = rip_off;
-                1 + modrm_len
-            }
-            // MOV r64, imm64 (REX.W + 0xB8..0xBF) or MOV r32, imm32
-            0xB8..=0xBF => {
-                let imm_len = if (rex & 0x08) != 0 { 8 } else { 4 };
-                1 + imm_len
-            }
-            // Two-byte 0x0F ... (e.g. movzx, conditional jumps)
-            0x0F => {
-                if i + 2 > code.len() {
-                    return Err(DetourError::BufferTooShort {
-                        need: i + 2,
-                        got: code.len(),
-                    });
-                }
-                let op2 = code[i + 1];
-                if (0x80..=0x8F).contains(&op2) {
-                    rip_disp_offset = Some((i + 2) - start);
-                    6
-                } else {
-                    return Err(DetourError::UnsupportedOpcode(op2, start));
-                }
-            }
-            other => return Err(DetourError::UnsupportedOpcode(other, start)),
-        };
-
-        let end = i + step_after_op;
-        if end > code.len() {
-            return Err(DetourError::BufferTooShort {
-                need: end,
-                got: code.len(),
-            });
+            let off = (insn.ip() as usize).min(code.len().saturating_sub(1));
+            return Err(DetourError::UnsupportedOpcode(code[off], off));
         }
+
+        let co = decoder.get_constant_offsets(&insn);
+        let rip_disp_offset =
+            if co.has_displacement() && insn.is_ip_rel_memory_operand() && co.displacement_size() == 4
+            {
+                Some(co.displacement_offset())
+            } else if co.has_immediate()
+                && matches!(
+                    insn.op0_kind(),
+                    OpKind::NearBranch32 | OpKind::NearBranch64
+                )
+                && co.immediate_size() == 4
+            {
+                Some(co.immediate_offset())
+            } else {
+                None
+            };
+
+        let len = insn.len();
         insns.push(DecodedInsn {
-            offset: start,
-            len: end - start,
+            offset: insn.ip() as usize,
+            len,
             rip_disp_offset,
         });
-        i = end;
+        covered += len;
     }
     Ok(insns)
-}
-
-fn modrm_operand_len(
-    code: &[u8],
-    modrm_idx: usize,
-    insn_start: usize,
-) -> Result<(usize, Option<usize>), DetourError> {
-    if modrm_idx >= code.len() {
-        return Err(DetourError::BufferTooShort {
-            need: modrm_idx + 1,
-            got: code.len(),
-        });
-    }
-    let modrm = code[modrm_idx];
-    let md = (modrm >> 6) & 0x03;
-    let rm = modrm & 0x07;
-    if md == 3 {
-        return Ok((1, None));
-    }
-    let has_sib = rm == 4;
-    let sib_len = usize::from(has_sib);
-    if md == 0 && rm == 5 {
-        // [RIP + disp32]
-        return Ok((1 + 4, Some((modrm_idx + 1) - insn_start)));
-    }
-    let disp_len = match md {
-        0 => {
-            if has_sib {
-                let sib_idx = modrm_idx + 1;
-                if sib_idx >= code.len() {
-                    return Err(DetourError::BufferTooShort {
-                        need: sib_idx + 1,
-                        got: code.len(),
-                    });
-                }
-                if (code[sib_idx] & 0x07) == 5 {
-                    4
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        }
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    Ok((1 + sib_len + disp_len, None))
 }
 
 /// Self-contained x86-64 absolute detour + relocated trampoline blueprint.
@@ -204,7 +101,8 @@ pub fn encode_abs_jmp(dest: u64) -> [u8; X64_ABS_JMP_LEN] {
     out
 }
 
-/// Build an x64 absolute-jump detour patch and relocated trampoline (with RIP-relative `disp32` fixup).
+/// Build an x64 absolute-jump detour patch and `iced-x86` relocated trampoline (including short
+/// branch widening, RIP-relative displacements, and AVX/LTCG prologues).
 pub fn build_abs_jmp_detour(
     target_addr: u64,
     hook_addr: u64,
@@ -221,25 +119,22 @@ pub fn build_abs_jmp_detour(
         patch_bytes.push(0x90); // NOP pad
     }
 
-    let mut trampoline_bytes = original_bytes.clone();
-    for insn in &insns {
-        if let Some(disp_rel) = insn.rip_disp_offset {
-            let disp_pos = insn.offset + disp_rel;
-            let orig_disp = i32::from_le_bytes([
-                trampoline_bytes[disp_pos],
-                trampoline_bytes[disp_pos + 1],
-                trampoline_bytes[disp_pos + 2],
-                trampoline_bytes[disp_pos + 3],
-            ]);
-            let orig_next_rip = target_addr.wrapping_add((insn.offset + insn.len) as u64);
-            let abs_target = orig_next_rip.wrapping_add_signed(orig_disp as i64);
-            let new_next_rip = trampoline_addr.wrapping_add((insn.offset + insn.len) as u64);
-            let delta = (abs_target as i128) - (new_next_rip as i128);
-            let new_disp = i32::try_from(delta)
-                .map_err(|_| DetourError::RelocationOutOfRange(insn.offset))?;
-            trampoline_bytes[disp_pos..disp_pos + 4].copy_from_slice(&new_disp.to_le_bytes());
+    let mut decoder = Decoder::with_ip(64, &original_bytes, target_addr, DecoderOptions::NONE);
+    let mut decoded: Vec<Instruction> = Vec::with_capacity(insns.len());
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        if insn.is_invalid() || insn.len() == 0 {
+            let off = (insn.ip().saturating_sub(target_addr) as usize)
+                .min(original_bytes.len().saturating_sub(1));
+            return Err(DetourError::UnsupportedOpcode(original_bytes[off], off));
         }
+        decoded.push(insn);
     }
+
+    let block = InstructionBlock::new(&decoded, trampoline_addr);
+    let encoded = BlockEncoder::encode(64, block, BlockEncoderOptions::NONE)
+        .map_err(|_| DetourError::RelocationOutOfRange(0))?;
+    let mut trampoline_bytes = encoded.code_buffer;
     trampoline_bytes.extend_from_slice(&encode_abs_jmp(target_addr.wrapping_add(stolen_len as u64)));
 
     Ok(DetourPatch {
@@ -259,9 +154,28 @@ pub mod win32 {
 
     use core::ffi::c_void;
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad0: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        mem_type: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
+        fn VirtualQuery(
+            lp_address: *const c_void,
+            lp_buffer: *mut MemoryBasicInformation,
+            dw_length: usize,
+        ) -> usize;
         fn VirtualAlloc(
             lp_address: *mut c_void,
             dw_size: usize,
@@ -283,7 +197,86 @@ pub mod win32 {
 
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    const MEM_FREE: u32 = 0x10000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const MAX_REL32_SPAN: u64 = 0x7000_0000;
+
+    /// Allocate writable memory within `±1.75 GiB` of `target_addr` so relocated RIP-relative
+    /// instructions stay in `rel32` range. Call [`finalize_trampoline_rx`] after writing bytes.
+    ///
+    /// # Safety
+    /// Caller owns the returned allocation for the lifetime of the hook.
+    pub unsafe fn alloc_trampoline_near(target_addr: u64, size: usize) -> *mut u8 {
+        let req_size = size.max(64);
+        let min_addr = target_addr.saturating_sub(MAX_REL32_SPAN).max(0x10000);
+        let max_addr = target_addr.saturating_add(MAX_REL32_SPAN);
+        let mut cursor = min_addr;
+        let mut mbi = core::mem::zeroed::<MemoryBasicInformation>();
+
+        while cursor < max_addr {
+            let queried = VirtualQuery(
+                cursor as *const c_void,
+                &mut mbi,
+                core::mem::size_of::<MemoryBasicInformation>(),
+            );
+            if queried == 0 || mbi.region_size == 0 {
+                break;
+            }
+            let region_base = mbi.base_address as u64;
+            let aligned_base = (region_base.max(min_addr).saturating_add(0xFFFF)) & !0xFFFFu64;
+            let region_end = region_base.saturating_add(mbi.region_size as u64);
+            if mbi.state == MEM_FREE
+                && aligned_base < region_end
+                && region_end - aligned_base >= req_size as u64
+            {
+                let ptr = VirtualAlloc(
+                    aligned_base as *mut c_void,
+                    req_size,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                ) as *mut u8;
+                if !ptr.is_null() {
+                    return ptr;
+                }
+            }
+            let next = region_base.saturating_add(mbi.region_size as u64);
+            if next <= cursor {
+                break;
+            }
+            cursor = next;
+        }
+
+        VirtualAlloc(
+            core::ptr::null_mut(),
+            req_size,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        ) as *mut u8
+    }
+
+    /// Transition a trampoline page from `PAGE_READWRITE` to `PAGE_EXECUTE_READ` (W^X) and flush I-cache.
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid committed allocation of at least `size` bytes.
+    pub unsafe fn finalize_trampoline_rx(ptr: *mut u8, size: usize) -> bool {
+        if ptr.is_null() || size == 0 {
+            return false;
+        }
+        let mut old_prot = 0u32;
+        if VirtualProtect(
+            ptr as *mut c_void,
+            size,
+            PAGE_EXECUTE_READ,
+            &mut old_prot,
+        ) == 0
+        {
+            return false;
+        }
+        let _ = FlushInstructionCache(GetCurrentProcess(), ptr as *const c_void, size);
+        true
+    }
 
     /// Allocate executable memory for a detour trampoline.
     ///

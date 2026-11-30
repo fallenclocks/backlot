@@ -3,6 +3,7 @@
 //! PE timestamp offset caching. Fully testable offline against byte slices.
 
 pub mod address_lib;
+pub mod discovery;
 pub mod memory;
 pub mod pe;
 pub mod rtti;
@@ -13,6 +14,11 @@ pub use address_lib::{
     AddressLib, AddressLibError, AddressLibHeader, NativeCrossmap, ADDRESS_LIB_MAGIC,
     ADDRESS_LIB_VERSION, CROSSMAP_MAGIC, MAX_ADDRESS_LIB_ENTRIES,
 };
+pub use discovery::{
+    diff_struct_snapshots, scan_pe_anchors, synthesize_unique_signature, AnchorCatalogSpec,
+    AnchorDumpReport, DiscoveryDomain, DomainAnchorReport, StringAnchorHit, StructFieldDiff,
+    SynthesizedSignature, DEFAULT_RAGE_ANCHOR_CATALOG,
+};
 
 pub use memory::{dump_pe_module, MemoryReader, MemoryRegion, SliceMemoryReader, MAX_PE_DUMP_BYTES};
 pub use pe::{
@@ -20,8 +26,9 @@ pub use pe::{
     IMAGE_SCN_MEM_WRITE,
 };
 pub use rtti::{
-    find_all_fast, find_ascii_string_rvas, find_msvc_rtti_vtables, find_rip_xrefs,
-    scan_unique_fast, RttiVtableHit, XrefHit, XrefKind,
+    find_all_fast, find_ascii_string_rvas, find_msvc_rtti_vtables,
+    find_msvc_rtti_vtables_with_base, find_rip_xrefs, scan_unique_fast, RttiVtableHit, XrefHit,
+    XrefKind,
 };
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +55,10 @@ pub struct AobPattern {
 }
 
 impl AobPattern {
+    pub fn from_tokens(bytes: Vec<Option<u8>>) -> Self {
+        Self { bytes }
+    }
+
     pub fn tokens(&self) -> &[Option<u8>] {
         &self.bytes
     }
@@ -455,5 +466,140 @@ mod tests {
         assert_eq!(cm.reverse_lookup(0xAA00_0000_0000_0002), Some(0x4F0E_0001_0000_0002));
         let cm_bin = cm.to_bytes();
         assert_eq!(NativeCrossmap::from_bytes(&cm_bin).unwrap(), cm);
+    }
+
+    fn build_mapped_discovery_pe(preferred_base: u64, runtime_base: u64) -> Vec<u8> {
+        let mut img = vec![0u8; 0x4000];
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0x84 + 2..0x84 + 4].copy_from_slice(&2u16.to_le_bytes());
+        img[0x84 + 4..0x84 + 8].copy_from_slice(&0x6677_8899u32.to_le_bytes());
+        img[0x84 + 16..0x84 + 18].copy_from_slice(&0x00F0u16.to_le_bytes());
+
+        let opt = 0x84 + 20;
+        img[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        img[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 24..opt + 32].copy_from_slice(&preferred_base.to_le_bytes());
+        img[opt + 0x38..opt + 0x3c].copy_from_slice(&0x4000u32.to_le_bytes());
+        img[opt + 0x3c..opt + 0x40].copy_from_slice(&0x400u32.to_le_bytes());
+
+        let sec0 = opt + 0xF0;
+        img[sec0..sec0 + 5].copy_from_slice(b".text");
+        img[sec0 + 8..sec0 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 16..sec0 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 20..sec0 + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec0 + 36..sec0 + 40].copy_from_slice(
+            &(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ).to_le_bytes(),
+        );
+
+        let sec1 = sec0 + 40;
+        img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        img[sec1 + 8..sec1 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec1 + 16..sec1 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec1 + 20..sec1 + 24].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec1 + 36..sec1 + 40].copy_from_slice(&IMAGE_SCN_MEM_READ.to_le_bytes());
+
+        // .rdata strings for multiple domains
+        img[0x2010..0x201C].copy_from_slice(b"DATABINDING\0");
+        img[0x2030..0x203A].copy_from_slice(b"SKEL_ROOT\0");
+
+        // Function at 0x1020:
+        //   48 89 5C 24 08       mov [rsp+8], rbx
+        //   48 83 EC 20          sub rsp, 20h
+        //   48 8D 0D <disp>      lea rcx, [rip + 0x2010]   (instr at 0x1029, next 0x1030 -> disp = 0xFE0)
+        //   E8 <disp>            call 0x1200                (instr at 0x1030, next 0x1035 -> disp = 0x1CB)
+        //   48 8B 05 <disp>      mov rax, [rip + 0x2030]   (instr at 0x1035, next 0x103C -> disp = 0xFF4)
+        //   48 3B 05 <disp>      cmp rax, [rip + 0x2030]   (instr at 0x103C, next 0x1043 -> disp = 0xFED)
+        //   C3                   ret
+        img[0x1020..0x1029].copy_from_slice(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x20]);
+        img[0x1029..0x102C].copy_from_slice(&[0x48, 0x8D, 0x0D]);
+        img[0x102C..0x1030].copy_from_slice(&0x0FE0i32.to_le_bytes());
+        img[0x1030] = 0xE8;
+        img[0x1031..0x1035].copy_from_slice(&0x01CBi32.to_le_bytes());
+        img[0x1035..0x1038].copy_from_slice(&[0x48, 0x8B, 0x05]);
+        img[0x1038..0x103C].copy_from_slice(&0x0FF4i32.to_le_bytes());
+        img[0x103C..0x103F].copy_from_slice(&[0x48, 0x3B, 0x05]);
+        img[0x103F..0x1043].copy_from_slice(&0x0FEDi32.to_le_bytes());
+        img[0x1043] = 0xC3;
+
+        // Non-REX 32-bit MOV eax, [rip + 0x2030] at 0x1050 (next 0x1056 -> disp = 0xFDA)
+        img[0x1050..0x1052].copy_from_slice(&[0x8B, 0x05]);
+        img[0x1052..0x1056].copy_from_slice(&0x0FDAi32.to_le_bytes());
+        // Callee stub at 0x1200
+        img[0x1200] = 0xC3;
+
+        // Relocated ASLR RTTI for crSkeleton at runtime_base + ...
+        img[0x2110..0x211F].copy_from_slice(b".?AVcrSkeleton\0");
+        img[0x2200..0x2204].copy_from_slice(&1u32.to_le_bytes());
+        img[0x220C..0x2210].copy_from_slice(&0x2100u32.to_le_bytes());
+        img[0x2214..0x2218].copy_from_slice(&0x2200u32.to_le_bytes());
+        img[0x2300..0x2308].copy_from_slice(&(runtime_base + 0x2200).to_le_bytes());
+        img[0x2308..0x2310].copy_from_slice(&(runtime_base + 0x1020).to_le_bytes());
+
+        img
+    }
+
+    #[test]
+    fn discovery_rtti_aslr_xrefs_autosig_and_struct_diff_work() {
+        let preferred_base = 0x0000_0001_4000_0000;
+        let runtime_base = 0x0000_7FF7_5500_0000;
+        let img = build_mapped_discovery_pe(preferred_base, runtime_base);
+        let pe = PeImageView::parse(&img, true).unwrap();
+
+        // 1. ASLR relocated RTTI works with actual_image_base (and fails with un-relocated pe.image_base).
+        assert!(find_msvc_rtti_vtables(&pe, "crSkeleton", 8).is_empty());
+        let rtti = find_msvc_rtti_vtables_with_base(&pe, runtime_base, "crSkeleton", 8);
+        assert_eq!(rtti.len(), 1);
+        assert_eq!(rtti[0].vtable_rva, 0x2308);
+        assert_eq!(rtti[0].method_rvas, vec![0x1020]);
+
+        // 2. RIP-relative MOV and CMP xrefs are discovered.
+        let xrefs = find_rip_xrefs(&pe, 0x2030);
+        assert!(xrefs.iter().any(|x| x.instr_rva == 0x1035 && x.kind == XrefKind::Mov));
+        assert!(xrefs.iter().any(|x| x.instr_rva == 0x103C && x.kind == XrefKind::Cmp));
+        assert!(xrefs.iter().any(|x| x.instr_rva == 0x1050 && x.kind == XrefKind::Mov));
+
+        // 3. Auto-sig produces a unique signature and preserves wildcarding on RIP-rel32 when reached.
+        let sig = synthesize_unique_signature(&pe, 0x1029, "ui_db_xref", 64).unwrap();
+        assert!(sig.wildcard_count >= 4, "expected rel32 wildcards in {sig:?}");
+        let parsed = AobPattern::parse(&sig.ida_pattern).unwrap();
+        assert_eq!(scan_unique_fast(&parsed, "ui_db_xref", &img[0x1000..0x2000]).unwrap(), 0x29);
+
+        // 4. Multi-domain anchor scan extracts strings, xrefs, 1-hop callees, and RTTI vtables.
+        let report = scan_pe_anchors(
+            &pe,
+            runtime_base,
+            &[DiscoveryDomain::Ui, DiscoveryDomain::Animation],
+            16,
+        );
+        assert_eq!(report.domains.len(), 2);
+        let ui_domain = &report.domains[0];
+        assert_eq!(ui_domain.domain, DiscoveryDomain::Ui);
+        assert!(ui_domain
+            .string_hits
+            .iter()
+            .any(|h| h.query == "DATABINDING" && h.one_hop_callees.contains(&0x1200)));
+        let anim_domain = &report.domains[1];
+        assert_eq!(anim_domain.rtti_vtables.len(), 1);
+
+        // 5. Struct field diff detects changed u32 flags, pointers, and floats.
+        let mut before = vec![0u8; 24];
+        let mut after = vec![0u8; 24];
+        before[4..8].copy_from_slice(&100.0f32.to_le_bytes());
+        after[4..8].copy_from_slice(&50.0f32.to_le_bytes());
+        before[8..16].copy_from_slice(&0x0000_7FF7_0000_1000u64.to_le_bytes());
+        after[8..16].copy_from_slice(&0x0000_7FF7_0000_2000u64.to_le_bytes());
+        let diffs = diff_struct_snapshots(&before, &after, 0x100);
+        assert_eq!(diffs.len(), 2);
+        assert_eq!(diffs[0].offset, 0x104);
+        assert_eq!(diffs[0].size, 4);
+        assert_eq!(diffs[0].before_f32, Some(100.0));
+        assert_eq!(diffs[0].after_f32, Some(50.0));
+        assert_eq!(diffs[1].offset, 0x108);
+        assert_eq!(diffs[1].size, 8);
+        assert_eq!(diffs[1].after_u64, 0x0000_7FF7_0000_2000);
     }
 }

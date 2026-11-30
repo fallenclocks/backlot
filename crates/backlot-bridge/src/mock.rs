@@ -35,6 +35,8 @@ struct MockAppearanceSnapshot {
 pub type ClothCapsuleTuple = ([f32; 3], [f32; 3], f32);
 pub type EuphoriaBoneVelocityTuple = (u16, [f32; 3], [f32; 3]);
 pub type EuphoriaHandoffTuple = (f32, Vec<EuphoriaBoneVelocityTuple>);
+pub type MockInjectedEventTuple = (u32, Option<EntityHandle>, Option<EntityHandle>, [f32; 3], f32);
+pub type MockNativePromptTuple = (String, bool, bool, Option<EntityHandle>);
 
 #[derive(Debug, Clone)]
 struct MockActor {
@@ -95,6 +97,9 @@ pub struct MockBridge {
     weather_hash: InternedId,
     police_bolo: PoliceBoloSnapshot,
     pending_witnesses: Vec<WitnessEvent>,
+    injected_events: Vec<MockInjectedEventTuple>,
+    active_native_prompts: BTreeMap<u64, MockNativePromptTuple>,
+    last_control_suppression: Option<(bool, Vec<u32>)>,
     recorder: Option<TraceRecorder>,
     last_snapshot_hash: u64,
 }
@@ -134,6 +139,9 @@ impl MockBridge {
             weather_hash: 0,
             police_bolo: PoliceBoloSnapshot::default(),
             pending_witnesses: Vec::new(),
+            injected_events: Vec::new(),
+            active_native_prompts: BTreeMap::new(),
+            last_control_suppression: None,
             recorder: None,
             last_snapshot_hash: 0,
         }
@@ -303,6 +311,22 @@ impl MockBridge {
 
     pub fn set_police_bolo(&mut self, bolo: PoliceBoloSnapshot) {
         self.police_bolo = bolo;
+    }
+
+    pub fn injected_events(&self) -> &[MockInjectedEventTuple] {
+        &self.injected_events
+    }
+
+    pub fn active_native_prompt_count(&self) -> usize {
+        self.active_native_prompts.len()
+    }
+
+    pub fn native_prompt_state(&self, prompt_id: u64) -> Option<&MockNativePromptTuple> {
+        self.active_native_prompts.get(&prompt_id)
+    }
+
+    pub fn last_control_suppression(&self) -> Option<&(bool, Vec<u32>)> {
+        self.last_control_suppression.as_ref()
     }
 
     /// Record a police visual sighting of `actor`, capturing their current wearables & outfit
@@ -1109,6 +1133,67 @@ impl GameBridge for MockBridge {
                     if !self.is_valid_actor(*actor) {
                         dropped_stale += 1;
                     }
+                }
+                SceneCommand::InjectGameEvent {
+                    event_hash,
+                    source_actor,
+                    target_actor,
+                    world_pos,
+                    radius_m,
+                } => {
+                    if source_actor.is_some_and(|a| !self.is_valid_actor(a))
+                        || target_actor.is_some_and(|a| !self.is_valid_actor(a))
+                    {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    self.injected_events.push((
+                        *event_hash,
+                        *source_actor,
+                        *target_actor,
+                        *world_pos,
+                        *radius_m,
+                    ));
+                }
+                SceneCommand::SetActorRootTransform {
+                    actor,
+                    position,
+                    rotation,
+                    ..
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.snapshot.root = TransformPod {
+                            position: *position,
+                            rotation: *rotation,
+                        };
+                    }
+                }
+                SceneCommand::SuppressGameControls { all, action_hashes } => {
+                    self.last_control_suppression = Some((*all, action_hashes.clone()));
+                }
+                SceneCommand::SyncNativePrompt {
+                    prompt_id,
+                    label,
+                    target_entity,
+                    visible,
+                    enabled,
+                    ..
+                } => {
+                    if target_entity.is_some_and(|e| !self.is_valid_actor(e)) {
+                        dropped_stale += 1;
+                        continue;
+                    }
+                    self.active_native_prompts.insert(
+                        *prompt_id,
+                        (label.clone(), *visible, *enabled, *target_entity),
+                    );
+                }
+                SceneCommand::RemoveNativePrompt { prompt_id } => {
+                    self.active_native_prompts.remove(prompt_id);
                 }
             }
         }

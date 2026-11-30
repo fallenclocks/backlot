@@ -51,7 +51,7 @@ jobs:
           Compress-Archive -Path tools/blender/backlot_export.py,tools/blender/create_starter_rig.py,docs/BLENDER_RIG_SPEC.md -DestinationPath dist/backlot-blender-addon.zip -Force
           New-Item -ItemType Directory -Force -Path dist/sdk_stage | Out-Null
           Copy-Item -Recurse include,templates,schemas,types dist/sdk_stage/
-          Copy-Item docs/llms.txt,docs/llms-full.txt,docs/body-wardrobe-override-guide.md dist/sdk_stage/
+          Copy-Item docs/llms.txt,docs/llms-full.txt,docs/body-wardrobe-override-guide.md,docs/DISCOVERY_PLAYBOOK.md dist/sdk_stage/
           New-Item -ItemType Directory -Force -Path dist/sdk_stage/.agents | Out-Null
           Copy-Item -Recurse .agents/skills dist/sdk_stage/.agents/
           Compress-Archive -Path dist/sdk_stage/* -DestinationPath dist/Backlot-Creator-SDK.zip -Force

@@ -1,5 +1,5 @@
 ---@meta
---- Backlot Lua 5.4 Plugin SDK Type Definitions (C-ABI v0.7 / SDK v0.7)
+--- Backlot Lua 5.4 Plugin SDK Type Definitions (C-ABI v0.8 / SDK v0.8)
 --- Drop this file into your editor workspace (VS Code / Cursor / Neovim with LuaLS)
 --- for full autocomplete, inline hover documentation, and static type checking.
 ---
@@ -24,7 +24,7 @@
 --- Canonical wearable slot name accepted by `host.set_wearable`.
 ---@alias WearableName '"hat"' | '"glasses"' | '"mask"' | '"jacket"' | '"gloves"' | '"bag"' | '"exposed_torso"' | '"exposed_lower"' | '"uniform"'
 
---- Entity lease scope accepted by `host.acquire_lease` (canonical name or numeric discriminant `0..=4`).
+--- Entity lease scope accepted by `host.acquire_lease` (canonical name or numeric discriminant `0..=5`).
 ---@alias LeaseScope '"observe_only"' | '"observe"' | '"gaze_and_speech"' | '"gaze"' | '"speech"' | '"upper_body_gesture"' | '"upper_body"' | '"full_body_scene"' | '"full_body"' | '"vehicle_seat"' | '"vehicle"' | '"appearance"' | 0 | 1 | 2 | 3 | 4 | 5
 ---@alias GarmentSlot '"hat"' | '"eyewear"' | '"mask"' | '"outerwear"' | '"top"' | '"under_top"' | '"bottom"' | '"under_bottom"' | '"footwear"' | '"gloves"' | '"accessory"' | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10
 ---@alias GarmentState '"worn"' | '"open"' | '"displaced"' | '"removed"' | 0 | 1 | 2 | 3
@@ -251,6 +251,46 @@ function host.register_menu_action(tab_id_str, item_id_str, label, priority) end
 ---@param allow_conflict_opt? boolean If `true`, shares the binding instead of yielding on collision (default `false`).
 ---@return boolean
 function host.register_hotkey(action_id, label, vk_code, modifiers_opt, allow_conflict_opt) end
+
+--- Reads the current boolean value of a registered toggle item from `MenuHost`, or `nil` if missing/wrong kind.
+---@param item_id string Canonical menu item ID.
+---@return boolean | nil
+function host.get_menu_toggle(item_id) end
+
+--- Reads the current float value of a registered slider item from `MenuHost`, or `nil` if missing/wrong kind.
+---@param item_id string Canonical menu item ID.
+---@return number | nil
+function host.get_menu_slider(item_id) end
+
+--- Reads the current 0-based selected index of a registered choice item from `MenuHost`, or `nil` if missing/wrong kind.
+---@param item_id string Canonical menu item ID.
+---@return integer | nil
+function host.get_menu_choice(item_id) end
+
+--- Registers or updates a native RAGE prompt with Press/Release/Hold/Mash mode, entity binding, grouping, and visibility.
+---@param id_str string Unique prompt identifier within this plugin.
+---@param label string Display text shown on the native HUD prompt.
+---@param opts? { scene_id?: string, input_hint?: string, priority?: integer, mode?: "press" | "release" | "hold" | "mash", hold_ms?: integer, mash_count?: integer, target_entity?: EntityHandle, group_id?: integer | string, tab_index?: integer, radius_m?: number, visible?: boolean, enabled?: boolean }
+---@return boolean
+function host.register_native_prompt(id_str, label, opts) end
+
+--- Stages removing a registered interaction or native prompt (syncs native prompt deletion).
+---@param id_str string Unique prompt identifier.
+---@return boolean
+function host.remove_prompt(id_str) end
+
+--- Stages toggling visibility and enabled/disabled state for a registered prompt.
+---@param id_str string Unique prompt identifier.
+---@param visible boolean Whether the prompt is visible.
+---@param enabled boolean Whether the prompt can be triggered.
+---@return boolean
+function host.set_prompt_state(id_str, visible, enabled) end
+
+--- Stages injecting a native/custom RAGE game event (`u32` hash or string JOAAT-hashed lowercased) into the AI/shocking event bridge.
+---@param event_hash integer | string Non-zero 32-bit event hash or canonical event name string.
+---@param opts? { source_actor?: EntityHandle, target_actor?: EntityHandle, pos?: { x?: number, y?: number, z?: number } | number[], radius_m?: number }
+---@return boolean
+function host.inject_game_event(event_hash, opts) end
 
 -- ============================================================================
 -- Scene Control & Catalog Queries

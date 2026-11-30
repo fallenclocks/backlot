@@ -1,6 +1,6 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.8` (50 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.8` (58 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
 > Looking for C-ABI v0.8 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
@@ -35,6 +35,7 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.get_save_data(key)` | `key: string` | `string \| nil` | Reads a string from this plugin's isolated namespace in the current save slot's `GTASIM1` sidecar file. |
 | `host.set_save_data(key, value)` | `key: string`, `value: string` (`<= 4096 B`) | `boolean` | Persists a string in this plugin's `GTASIM1` cosave namespace (up to 256 keys per plugin). Returns `false` on empty key or oversized value. |
 | `host.emit_event(topic, actor?, payload?)` | `topic: string`, `actor?: integer`, `payload?: string \| integer` | `boolean` | Publishes an async inter-plugin event dispatched to all plugins defining `on_custom_event(ev)`. String payloads are interned into a 64-bit hash. |
+| `host.inject_game_event(event_hash, opts?)` | `event_hash: integer \| string`, `opts?: { source_actor?, target_actor?, pos?, radius_m? }` | `boolean` | Stages injecting a native or custom RAGE game/shocking event into `Rage9Bridge` (`string` is lowercase JOAAT-hashed; `radius_m` defaults to `15.0`). |
 
 ---
 
@@ -45,12 +46,18 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | Function | Parameters | Returns | Used For & Notes |
 | :--- | :--- | :--- | :--- |
 | `host.register_prompt(id, scene_id, label, input_hint?, priority)` | `id, scene_id, label: string`, `input_hint?: string`, `priority: integer` | `boolean` | Registers/updates a contextual L2 focus prompt. Set `scene_id = ""` to handle selection manually in `on_prompt_selected(ev)`. |
+| `host.register_native_prompt(id, label, opts?)` | `id, label: string`, `opts?: { scene_id?, input_hint?, priority?, mode?, hold_ms?, mash_count?, target_entity?, group_id?, tab_index?, radius_m?, visible?, enabled? }` | `boolean` | Registers/updates a rich native RAGE prompt supporting `"press"`, `"release"`, `"hold"`, and `"mash"` modes, entity attachment, group/tab organization, and live state. |
+| `host.remove_prompt(id)` | `id: string` | `boolean` | Removes a registered prompt and dispatches native prompt deletion. |
+| `host.set_prompt_state(id, visible, enabled)` | `id: string`, `visible: boolean`, `enabled: boolean` | `boolean` | Updates prompt visibility and enabled state and syncs it to the native UI bridge. |
 | `host.register_radial(id, category, action, label, priority)` | `id, category, action, label: string`, `priority: integer` | `boolean` | Adds/updates a Backlot radial wheel slice. Selection triggers `on_radial_selected(ev)` with `ev.param_hash == host.intern(action)`. |
 | `host.set_hud_meter(id, meter_key, label, value_norm, visible)` | `id, meter_key, label: string`, `value_norm: number`, `visible: boolean` | `boolean` | Displays or updates a normalized HUD bar (`0.0..=1.0`). Great for stamina, composure, suspicion, mana, or temperature widgets. |
 | `host.register_menu_tab(tab_id, title, priority)` | `tab_id, title: string`, `priority: integer` | `boolean` | Creates a plugin-owned tab in `BacklotMenu`. |
 | `host.register_menu_toggle(tab_id, item_id, label, default_bool, priority)` | `tab_id, item_id, label: string`, `default_bool: boolean`, `priority: integer` | `boolean` | Registers a persistent boolean toggle inside `tab_id` (user edits save to `menu_settings.json` and trigger `on_menu_action`). |
 | `host.register_menu_slider(tab_id, item_id, label, default, min, max, step, priority)` | `tab_id, item_id, label: string`, `default, min, max, step: number`, `priority: integer` | `boolean` | Registers a persistent numeric slider inside `tab_id`. |
 | `host.register_menu_action(tab_id, item_id, label, priority)` | `tab_id, item_id, label: string`, `priority: integer` | `boolean` | Registers a clickable button inside `tab_id` (triggers `on_menu_action(ev)` with `ev.param_hash == host.intern(item_id)`). |
+| `host.get_menu_toggle(item_id)` | `item_id: string` | `boolean \| nil` | Reads the live boolean state of a registered toggle item from `MenuHost`. |
+| `host.get_menu_slider(item_id)` | `item_id: string` | `number \| nil` | Reads the live numeric value of a registered slider item from `MenuHost`. |
+| `host.get_menu_choice(item_id)` | `item_id: string` | `integer \| nil` | Reads the live 0-based selected index of a registered choice item from `MenuHost`. |
 | `host.register_hotkey(action_id, label, vk_code, modifiers?, allow_conflict?)` | `action_id, label: string`, `vk_code: integer`, `modifiers?: string[]`, `allow_conflict?: boolean` | `boolean` | Registers a conflict-arbitrated Windows Virtual-Key binding (`modifiers` entries: `"shift"`, `"ctrl"`, `"alt"`). Fires `on_hotkey(ev)` with `ev.param_hash == host.intern(action_id)`. |
 
 ---
@@ -121,7 +128,7 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 ## 7. Genre Cookbook: "Which Primitive Should I Use?"
 
-Every recipe below uses **only APIs shipped in SDK v0.7 today** and passes `backlot-cli conformance`.
+Every recipe below uses **only APIs shipped in SDK v0.8 today** and passes `backlot-cli conformance`.
 
 ### Recipe 1: Dynamic Pack-Agnostic Scene Trigger (Social, Choreographed, or Combat)
 *Never hardcode another author's pack ID—query installed packs by tags and anchor so any compatible pack works automatically.*
@@ -434,6 +441,48 @@ function on_approach_failed(ev)
         host.queue_abort_scene(ev.scene_handle)
     end
     return "handled"
+end
+```
+
+### Recipe 11: Native Hold Prompt + Live MCM Settings + Custom Event Injection
+*Combine `host.register_native_prompt` (`"hold"` mode attached to the lock-on NPC), live MCM menu getters (`host.get_menu_toggle`, `host.get_menu_slider`), and `host.inject_game_event`.*
+
+```lua
+local PROMPT_GREET = "alerts:greet_npc"
+local PROMPT_GREET_HASH = host.intern(PROMPT_GREET)
+
+function on_tick_1hz(ev)
+    local enabled = host.get_menu_toggle("alerts:enabled")
+    if enabled == nil then enabled = true end
+    local target = host.get_lock_on_target()
+    if enabled and target then
+        host.register_native_prompt(PROMPT_GREET, "Say Hello", {
+            input_hint = "INPUT_CONTEXT",
+            mode = "hold",
+            hold_ms = 500,
+            target_entity = target,
+            priority = 60,
+        })
+    else
+        host.remove_prompt(PROMPT_GREET)
+    end
+    return "pass_through"
+end
+
+function on_prompt_selected(ev)
+    if ev.param_hash ~= PROMPT_GREET_HASH then return "pass_through" end
+    local player = host.get_player()
+    local target = host.get_lock_on_target()
+    local radius = host.get_menu_slider("alerts:radius") or 20.0
+    if player and target then
+        host.inject_game_event("EVENT_SHOCKING_VISIBLE_WEAPON", {
+            source_actor = player,
+            target_actor = target,
+            radius_m = radius,
+        })
+        return "handled"
+    end
+    return "pass_through"
 end
 ```
 

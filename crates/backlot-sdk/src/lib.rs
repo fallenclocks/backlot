@@ -48,8 +48,8 @@ pub use plugin_manifest::{
     PluginManifest, PluginManifestError, CAPABILITY_ON_FRAME, MAX_PLUGIN_MANIFEST_BYTES,
 };
 pub use ui::{
-    HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS, MAX_PROMPTS,
-    MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
+    HudMeterEntry, InteractionPrompt, PromptMode, RadialMenuEntry, UiRegistry, MAX_HUD_METERS,
+    MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
 };
 
 #[cfg(test)]
@@ -269,83 +269,41 @@ mod tests {
 
         // Reject invalid id_hash / empty label / oversized label.
         assert_eq!(
-            reg.register_prompt(InteractionPrompt {
-                id_hash: 0,
-                plugin_id_hash: 1,
-                scene_hash: 10,
-                label: "Wave".into(),
-                input_hint: "E".into(),
-                priority: 1,
-            }),
+            reg.register_prompt(InteractionPrompt::simple(0, 1, 10, "Wave", "E", 1)),
             SdkStatus::InvalidHandle
         );
         assert_eq!(
-            reg.register_prompt(InteractionPrompt {
-                id_hash: 1,
-                plugin_id_hash: 1,
-                scene_hash: 10,
-                label: String::new(),
-                input_hint: "E".into(),
-                priority: 1,
-            }),
+            reg.register_prompt(InteractionPrompt::simple(1, 1, 10, String::new(), "E", 1)),
             SdkStatus::InvalidHandle
         );
         assert_eq!(
-            reg.register_prompt(InteractionPrompt {
-                id_hash: 1,
-                plugin_id_hash: 1,
-                scene_hash: 10,
-                label: "x".repeat(MAX_UI_LABEL_LEN + 1),
-                input_hint: "E".into(),
-                priority: 1,
-            }),
+            reg.register_prompt(InteractionPrompt::simple(
+                1,
+                1,
+                10,
+                "x".repeat(MAX_UI_LABEL_LEN + 1),
+                "E",
+                1
+            )),
             SdkStatus::BufferTooSmall
         );
 
         // Priority descending + ascending id_hash tie-breaker, plus dedup by id_hash.
         assert_eq!(
-            reg.register_prompt(InteractionPrompt {
-                id_hash: 20,
-                plugin_id_hash: 100,
-                scene_hash: 1,
-                label: "Low".into(),
-                input_hint: "E".into(),
-                priority: 5,
-            }),
+            reg.register_prompt(InteractionPrompt::simple(20, 100, 1, "Low", "E", 5)),
             SdkStatus::Ok
         );
         assert_eq!(
-            reg.register_prompt(InteractionPrompt {
-                id_hash: 10,
-                plugin_id_hash: 100,
-                scene_hash: 1,
-                label: "HighA".into(),
-                input_hint: "F".into(),
-                priority: 50,
-            }),
+            reg.register_prompt(InteractionPrompt::simple(10, 100, 1, "HighA", "F", 50)),
             SdkStatus::Ok
         );
         assert_eq!(
-            reg.register_prompt(InteractionPrompt {
-                id_hash: 15,
-                plugin_id_hash: 200,
-                scene_hash: 1,
-                label: "HighB".into(),
-                input_hint: "G".into(),
-                priority: 50,
-            }),
+            reg.register_prompt(InteractionPrompt::simple(15, 200, 1, "HighB", "G", 50)),
             SdkStatus::Ok
         );
         // Update id_hash=20 in place.
         assert_eq!(
-            reg.register_prompt(InteractionPrompt {
-                id_hash: 20,
-                plugin_id_hash: 100,
-                scene_hash: 1,
-                label: "Updated".into(),
-                input_hint: "R".into(),
-                priority: 5,
-            }),
+            reg.register_prompt(InteractionPrompt::simple(20, 100, 1, "Updated", "R", 5)),
             SdkStatus::Ok
         );
         let prompts = reg.prompts();
@@ -354,6 +312,29 @@ mod tests {
         assert_eq!(prompts[1].id_hash, 15);
         assert_eq!(prompts[2].id_hash, 20);
         assert_eq!(prompts[2].label, "Updated");
+        assert!(prompts[2].visible && prompts[2].enabled);
+
+        assert!(reg.set_prompt_state(20, false, false));
+        assert!(!reg.set_prompt_state(99999, true, true));
+        let p20 = reg.prompts().into_iter().find(|p| p.id_hash == 20).unwrap();
+        assert!(!p20.visible && !p20.enabled);
+        assert!(reg.remove_prompt(20));
+        assert!(!reg.remove_prompt(20));
+        assert_eq!(reg.prompts().len(), 2);
+
+        assert_eq!(
+            reg.register_radial_entry(RadialMenuEntry {
+                id_hash: 50,
+                plugin_id_hash: 100,
+                category_hash: 1,
+                action_hash: 2,
+                label: "RadialA".into(),
+                priority: 10,
+            }),
+            SdkStatus::Ok
+        );
+        assert!(reg.remove_radial_entry(50));
+        assert!(!reg.remove_radial_entry(50));
 
         // NaN / out-of-range meter value sanitization.
         assert_eq!(
@@ -415,6 +396,8 @@ mod tests {
         assert_eq!(remaining_prompts.len(), 1);
         assert_eq!(remaining_prompts[0].plugin_id_hash, 200);
         assert!(reg.hud_meters().iter().all(|m| m.plugin_id_hash != 100));
+        assert!(reg.remove_hud_meter(31));
+        assert!(!reg.remove_hud_meter(31));
     }
 
     #[test]

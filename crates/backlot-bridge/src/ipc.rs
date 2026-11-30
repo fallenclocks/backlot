@@ -11,6 +11,19 @@ pub enum DumpKind {
     Natives,
     Skeleton,
     AnimDicts,
+    Anchors,
+    Databinding,
+    Events,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveStructDiffEntry {
+    pub offset: usize,
+    pub size: u8,
+    pub before_u64: u64,
+    pub after_u64: u64,
+    pub before_f32: Option<f32>,
+    pub after_f32: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +160,15 @@ pub enum StudioIpcRequest {
         state: u8,
     },
     GetBootSelfTest,
+    StructProbeCapture {
+        label: String,
+        base_addr: u64,
+        len: usize,
+    },
+    StructProbeDiff {
+        before_label: String,
+        after_label: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +200,9 @@ pub enum StudioIpcResponse {
         message: String,
     },
     BootSelfTest(LiveBootSelfTestSummary),
+    StructProbeDiffResult {
+        diffs: Vec<LiveStructDiffEntry>,
+    },
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {

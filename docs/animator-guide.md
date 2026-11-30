@@ -344,7 +344,7 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 ### Per-Pack Quarantine vs. Strict `backlot-cli lint`
 
 * **In-Game Per-Pack Quarantine (`pack_loader`):** At runtime, Backlot isolates broken, malformed, or conflicting packs (and their dependents) instead of crashing healthy packs, logging diagnostics to `%LOCALAPPDATA%\Backlot\logs\`.
-* **Creator Gate (`backlot-cli lint`):** Before releasing a pack, always run `backlot-cli lint <pack-dir> --format json` (and `backlot-cli lint <packs-dir>`) to catch all `E0200`–`E0227` errors and resolve `W0201`–`W0206` warnings.
+* **Creator Gate (`backlot-cli lint`):** Before releasing a pack, always run `backlot-cli lint <pack-dir> --format json` (and `backlot-cli lint <packs-dir>`) to catch all `E0200`–`E0229` errors and resolve `W0201`–`W0206` warnings.
 
 ---
 
@@ -352,7 +352,7 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 
 * **`[[distributions]]` (SPID-Style Entity Tagging):** Assign runtime tags (`add_tags`) with provenance (`pack_id`, `rule_id`) to actors matching `match_archetypes`, `match_flags` (supports `!` negation), `match_wearables`, and `match_regions` with deterministic `chance` (`0.0..=1.0`). Backlot also emits built-in `rage9.native` tags for `wearable:*`, `bolo:recognized`, and `bolo:disguise_reduced`.
 * **`[[anim_layers]]` (OAR-Style Always-On Conditional Layers):** Layer `.bclip` or native clips onto slots (`idle_full`, `idle_upper`, `locomotion`, `seated`, `vehicle_passenger`, `custom`) using nested `and` / `or` / `not` boolean condition trees (`has_tag`, `wearable_present`, `flag_set`, `flag_clear`, `meter_gte`, `meter_lte`, `weather_in`, `wanted_gte`, `wanted_lte`, `bolo_match_gte`, `bolo_match_lte`, `time_range`). Conditional layers automatically yield when an actor enters an active `SceneRunner` scene, and `host.trace_anim_layers` exposes structured per-layer pass/fail traces.
-* **Coexistence (`EntityLeaseRegistry` & `ConsequenceRegistry`):** Plugins coordinate control over NPCs via scoped TTL leases (`observe_only`, `gaze_and_speech`, `upper_body_gesture`, `full_body_scene`, `vehicle_seat`) with `EmergencyReleaseMask` auto-release, and resolve defeat/outcome handoffs cleanly via prioritized/weighted `ConsequenceRegistry` bids.
+* **Coexistence (`EntityLeaseRegistry` & `ConsequenceRegistry`):** Plugins coordinate control over NPCs via scoped TTL leases (`observe_only`, `gaze_and_speech`, `upper_body_gesture`, `full_body_scene`, `vehicle_seat`, `appearance`) with `EmergencyReleaseMask` auto-release, and resolve defeat/outcome handoffs cleanly via prioritized/weighted `ConsequenceRegistry` bids.
 
 ### Packaging a Clean `.zip` for Distribution
 

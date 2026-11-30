@@ -235,6 +235,45 @@ pub enum SceneCommand {
         visible: bool,
         near_clip_m: f32,
     },
+
+    // --- Deep Event Injection, Root Transform, Controls & Native Prompts ---
+    /// Inject a native or custom RAGE game event into AI / shocking event systems.
+    InjectGameEvent {
+        event_hash: u32,
+        source_actor: Option<EntityHandle>,
+        target_actor: Option<EntityHandle>,
+        world_pos: [f32; 3],
+        radius_m: f32,
+    },
+    /// Synchronize entity world matrix/root transform (default `no_offset = true` avoids +1m Z lift).
+    SetActorRootTransform {
+        actor: EntityHandle,
+        position: [f32; 3],
+        rotation: [f32; 4],
+        no_offset: bool,
+    },
+    /// Suppress gameplay/camera/pause controls for this frame (including post-close grace window).
+    SuppressGameControls {
+        all: bool,
+        action_hashes: Vec<u32>,
+    },
+    /// Register or update a native RAGE prompt (`HUD::_UI_PROMPT_*`).
+    SyncNativePrompt {
+        prompt_id: u64,
+        control_action_hash: u32,
+        label: String,
+        mode: u8,
+        hold_ms: u32,
+        target_entity: Option<EntityHandle>,
+        group_id: u64,
+        tab_index: u8,
+        visible: bool,
+        enabled: bool,
+    },
+    /// Delete a registered native RAGE prompt (`HUD::_UI_PROMPT_DELETE`).
+    RemoveNativePrompt {
+        prompt_id: u64,
+    },
 }
 
 impl SceneCommand {
@@ -251,7 +290,9 @@ impl SceneCommand {
             | Self::InjectClothColliders { .. }
             | Self::SetEuphoriaVelocityHandoff { .. }
             | Self::SetCinematicCamera { .. }
-            | Self::SetFirstPersonHeadVisibility { .. } => CommandChannel::PerFrame,
+            | Self::SetFirstPersonHeadVisibility { .. }
+            | Self::SetActorRootTransform { .. }
+            | Self::SuppressGameControls { .. } => CommandChannel::PerFrame,
             _ => CommandChannel::Lifecycle,
         }
     }

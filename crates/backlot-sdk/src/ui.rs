@@ -7,6 +7,35 @@ pub const MAX_RADIAL_ENTRIES: usize = 64;
 pub const MAX_HUD_METERS: usize = 32;
 pub const MAX_UI_LABEL_LEN: usize = 128;
 
+/// Native RAGE prompt activation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PromptMode {
+    #[default]
+    Press,
+    Release,
+    Hold {
+        duration_ms: u32,
+    },
+    Mash {
+        count: u16,
+    },
+}
+
+impl PromptMode {
+    pub fn to_wire_code(&self) -> (u8, u32) {
+        match self {
+            Self::Press => (0, 0),
+            Self::Release => (1, 0),
+            Self::Hold { duration_ms } => (2, *duration_ms),
+            Self::Mash { count } => (3, *count as u32),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InteractionPrompt {
     pub id_hash: u64,
@@ -15,6 +44,47 @@ pub struct InteractionPrompt {
     pub label: String,
     pub input_hint: String,
     pub priority: i32,
+    #[serde(default)]
+    pub mode: PromptMode,
+    #[serde(default)]
+    pub target_entity: Option<u64>,
+    #[serde(default)]
+    pub group_id: u64,
+    #[serde(default)]
+    pub tab_index: u8,
+    #[serde(default)]
+    pub radius_m: f32,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl InteractionPrompt {
+    pub fn simple(
+        id_hash: u64,
+        plugin_id_hash: u64,
+        scene_hash: u64,
+        label: impl Into<String>,
+        input_hint: impl Into<String>,
+        priority: i32,
+    ) -> Self {
+        Self {
+            id_hash,
+            plugin_id_hash,
+            scene_hash,
+            label: label.into(),
+            input_hint: input_hint.into(),
+            priority,
+            mode: PromptMode::Press,
+            target_entity: None,
+            group_id: 0,
+            tab_index: 0,
+            radius_m: 0.0,
+            visible: true,
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,9 +152,12 @@ pub struct UiRegistry {
 }
 
 impl UiRegistry {
-    pub fn register_prompt(&mut self, prompt: InteractionPrompt) -> SdkStatus {
+    pub fn register_prompt(&mut self, mut prompt: InteractionPrompt) -> SdkStatus {
         if prompt.input_hint.len() > MAX_UI_LABEL_LEN {
             return SdkStatus::BufferTooSmall;
+        }
+        if !prompt.radius_m.is_finite() || prompt.radius_m < 0.0 {
+            prompt.radius_m = 0.0;
         }
         let id_hash = prompt.id_hash;
         let label_len_check = prompt.label.clone();
@@ -96,6 +169,34 @@ impl UiRegistry {
             prompt,
             |p| p.id_hash,
         )
+    }
+
+    pub fn remove_prompt(&mut self, id_hash: u64) -> bool {
+        let before = self.prompts.len();
+        self.prompts.retain(|p| p.id_hash != id_hash);
+        self.prompts.len() != before
+    }
+
+    pub fn set_prompt_state(&mut self, id_hash: u64, visible: bool, enabled: bool) -> bool {
+        if let Some(p) = self.prompts.iter_mut().find(|p| p.id_hash == id_hash) {
+            p.visible = visible;
+            p.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_radial_entry(&mut self, id_hash: u64) -> bool {
+        let before = self.radial_entries.len();
+        self.radial_entries.retain(|e| e.id_hash != id_hash);
+        self.radial_entries.len() != before
+    }
+
+    pub fn remove_hud_meter(&mut self, id_hash: u64) -> bool {
+        let before = self.hud_meters.len();
+        self.hud_meters.retain(|m| m.id_hash != id_hash);
+        self.hud_meters.len() != before
     }
 
     pub fn register_radial_entry(&mut self, entry: RadialMenuEntry) -> SdkStatus {

@@ -3,10 +3,59 @@
 
 use backlot_bridge::{EntityHandle, SkeletonMetrics, TransformPod};
 
-/// Row-major 3x4 affine bone transform matrix matching RAGE `crSkeleton` local/object buffers.
+/// Row-major 3x4 affine bone transform matrix (`48` bytes) used internally by Backlot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrBoneMatrix3x4 {
     pub rows: [[f32; 4]; 3],
+}
+
+/// RAGE native `rage::Mat34V` SIMD skeleton buffer entry (`64` bytes, 16-byte aligned).
+/// Stores column-major basis vectors `[Right, Forward, Up, Pos]` as four `Vec4V` rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C, align(16))]
+pub struct RageMat34V {
+    pub right: [f32; 4],
+    pub forward: [f32; 4],
+    pub up: [f32; 4],
+    pub pos: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<RageMat34V>() == 64);
+
+impl Default for RageMat34V {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl RageMat34V {
+    pub const IDENTITY: Self = Self {
+        right: [1.0, 0.0, 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0, 0.0],
+        pos: [0.0, 0.0, 0.0, 1.0],
+    };
+
+    /// Convert RAGE 64-byte `Mat34V` into Backlot 48-byte row-major [`CrBoneMatrix3x4`].
+    pub fn to_bone_matrix_3x4(&self) -> CrBoneMatrix3x4 {
+        CrBoneMatrix3x4 {
+            rows: [
+                [self.right[0], self.forward[0], self.up[0], self.pos[0]],
+                [self.right[1], self.forward[1], self.up[1], self.pos[1]],
+                [self.right[2], self.forward[2], self.up[2], self.pos[2]],
+            ],
+        }
+    }
+
+    /// Convert Backlot [`CrBoneMatrix3x4`] into RAGE 64-byte SIMD `Mat34V`.
+    pub fn from_bone_matrix_3x4(m: &CrBoneMatrix3x4) -> Self {
+        Self {
+            right: [m.rows[0][0], m.rows[1][0], m.rows[2][0], 0.0],
+            forward: [m.rows[0][1], m.rows[1][1], m.rows[2][1], 0.0],
+            up: [m.rows[0][2], m.rows[1][2], m.rows[2][2], 0.0],
+            pos: [m.rows[0][3], m.rows[1][3], m.rows[2][3], 1.0],
+        }
+    }
 }
 
 impl Default for CrBoneMatrix3x4 {
@@ -172,33 +221,59 @@ pub struct CrSkeletonHookContract {
 }
 
 /// Rebuild RAGE object-space bone matrices from parent indices and local-space matrices,
-/// enforcing the parent-to-child propagation invariant (`object[i] = object[parent] * local[i]`).
+/// enforcing `object[i] = object[parent] * local[i]` even when `parent_indices` are out-of-order
+/// (using memoized resolution with a cycle guard).
 pub fn rebuild_object_matrices(
     parent_indices: &[i16],
     local_matrices: &[CrBoneMatrix3x4],
 ) -> Vec<CrBoneMatrix3x4> {
     let count = local_matrices.len();
-    let mut object: Vec<CrBoneMatrix3x4> = Vec::with_capacity(count);
-    for (i, local) in local_matrices.iter().enumerate() {
-        let parent_idx = parent_indices.get(i).copied().unwrap_or(-1);
+    let mut object = vec![CrBoneMatrix3x4::IDENTITY; count];
+    // state: 0 = unvisited, 1 = visiting (cycle guard), 2 = resolved
+    let mut state = vec![0u8; count];
+
+    fn resolve(
+        idx: usize,
+        parent_indices: &[i16],
+        local_matrices: &[CrBoneMatrix3x4],
+        object: &mut [CrBoneMatrix3x4],
+        state: &mut [u8],
+    ) {
+        if state[idx] == 2 {
+            return;
+        }
+        if state[idx] == 1 {
+            // Cycle guard: fall back to local matrix.
+            object[idx] = local_matrices[idx];
+            state[idx] = 2;
+            return;
+        }
+        state[idx] = 1;
+        let parent_idx = parent_indices.get(idx).copied().unwrap_or(-1);
         let obj = if parent_idx >= 0 {
             let p = parent_idx as usize;
-            if p < i {
-                object[p].mul(local)
+            if p < local_matrices.len() && p != idx {
+                resolve(p, parent_indices, local_matrices, object, state);
+                object[p].mul(&local_matrices[idx])
             } else {
-                *local
+                local_matrices[idx]
             }
         } else {
-            *local
+            local_matrices[idx]
         };
-        object.push(obj);
+        object[idx] = obj;
+        state[idx] = 2;
+    }
+
+    for i in 0..count {
+        resolve(i, parent_indices, local_matrices, &mut object, &mut state);
     }
     object
 }
 
-/// Returns `true` when a secondary/physics bone (`PH_*`, `MH_*`, `CLOTH_*`, `HAIR_*`)
-/// should be preserved by the native solver rather than overwritten by procedural animation,
-/// unless its `bone_id` is present in `explicitly_driven_bones`.
+/// Returns `true` when a secondary/physics/helper bone (`PH_*`, `MH_*`, `CLOTH_*`, `HAIR_*`,
+/// `RB_*`, `SH_*`, `OH_*`, `GC_*`, `CP_*`) should be preserved by the native solver rather than
+/// overwritten by procedural animation, unless its `bone_id` is present in `explicitly_driven_bones`.
 pub fn should_preserve_physics_bone(
     bone_name: &str,
     explicitly_driven_bones: &[u16],
@@ -211,6 +286,11 @@ pub fn should_preserve_physics_bone(
         || bone_name.starts_with("MH_")
         || bone_name.starts_with("CLOTH_")
         || bone_name.starts_with("HAIR_")
+        || bone_name.starts_with("RB_")
+        || bone_name.starts_with("SH_")
+        || bone_name.starts_with("OH_")
+        || bone_name.starts_with("GC_")
+        || bone_name.starts_with("CP_")
 }
 
 /// Two-pass `crSkeleton::Update` hook execution order matching RAGE 8/9 animation pipeline.
@@ -218,13 +298,17 @@ pub fn should_preserve_physics_bone(
 pub enum CrSkeletonPassOrder {
     /// Runs after clip evaluation, before matrix skinning and cloth simulation.
     PostAnimPreSkinning,
-    /// Runs after RAGE's facial rig and `MH_*` helper solver passes.
+    /// Runs after RAGE's facial rig (`FACIAL_*`/`FB_*`) and `MH_*`/`RB_*` helper solver passes.
     PostFacialAndHelper,
 }
 
-/// Returns `true` if `bone_name` belongs to the post-facial / helper pass (`FACIAL_*` or `MH_*`).
+/// Returns `true` if `bone_name` belongs to the post-facial / helper pass (`FACIAL_*`, `FB_*`,
+/// `MH_*`, or `RB_*`).
 pub fn is_post_facial_or_helper_bone(bone_name: &str) -> bool {
-    bone_name.starts_with("FACIAL_") || bone_name.starts_with("MH_")
+    bone_name.starts_with("FACIAL_")
+        || bone_name.starts_with("FB_")
+        || bone_name.starts_with("MH_")
+        || bone_name.starts_with("RB_")
 }
 
 /// Splits procedural bone matrix writes into two passes so `FACIAL_*` and `MH_*` helper

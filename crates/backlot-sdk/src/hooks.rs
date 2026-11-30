@@ -138,6 +138,21 @@ pub enum DeferredPluginAction {
         modifiers: u32,
         allow_conflict: bool,
     },
+    RemovePrompt {
+        id_hash: u64,
+    },
+    SetPromptState {
+        id_hash: u64,
+        visible: bool,
+        enabled: bool,
+    },
+    InjectGameEvent {
+        event_hash: u32,
+        source_actor: u64,
+        target_actor: u64,
+        pos_xyz: [f32; 3],
+        radius_m: f32,
+    },
 }
 
 /// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
@@ -320,6 +335,7 @@ pub struct HookQueryState {
     pub garment_states: BTreeMap<(EntityHandle, u8), u8>,
     pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
     pub config: BTreeMap<String, String>,
+    pub menu_values: BTreeMap<u64, backlot_menu::MenuConfigValue>,
 }
 
 /// Host staging buffer passed to hooks during dispatch.
@@ -583,6 +599,26 @@ impl HookDispatchContext {
                 ..
             } => {
                 if *action_id_hash == 0 || label.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RemovePrompt { id_hash }
+            | DeferredPluginAction::SetPromptState { id_hash, .. } => {
+                if *id_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::InjectGameEvent {
+                event_hash,
+                pos_xyz,
+                radius_m,
+                ..
+            } => {
+                if *event_hash == 0
+                    || !radius_m.is_finite()
+                    || *radius_m < 0.0
+                    || !pos_xyz.iter().all(|v| v.is_finite())
+                {
                     return SdkStatus::InvalidHandle;
                 }
             }

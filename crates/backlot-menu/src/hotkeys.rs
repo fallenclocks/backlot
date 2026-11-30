@@ -129,7 +129,12 @@ impl HotkeyRegistry {
             return Err(MenuError::CapacityExceeded);
         }
 
-        let conflict = self.find_conflict(reg.action_id_hash, reg.active_chord, reg.allow_conflict);
+        let conflict = self.find_conflict(
+            reg.action_id_hash,
+            reg.active_chord,
+            reg.allow_conflict,
+            &reg.owner_name,
+        );
         if let Some(ref c) = conflict {
             // Unbind conflicting new registration so two mods don't collide silently.
             reg.active_chord = KeyChord::default();
@@ -144,13 +149,15 @@ impl HotkeyRegistry {
         action_id_hash: u64,
         new_chord: KeyChord,
     ) -> Result<Option<HotkeyConflict>, MenuError> {
-        let allow_conflict = self
-            .bindings
-            .get(&action_id_hash)
-            .ok_or(MenuError::NotFound)?
-            .allow_conflict;
+        let (allow_conflict, owner_name) = {
+            let reg = self
+                .bindings
+                .get(&action_id_hash)
+                .ok_or(MenuError::NotFound)?;
+            (reg.allow_conflict, reg.owner_name.clone())
+        };
 
-        let conflict = self.find_conflict(action_id_hash, new_chord, allow_conflict);
+        let conflict = self.find_conflict(action_id_hash, new_chord, allow_conflict, &owner_name);
         if let Some(ref c) = conflict {
             self.conflicts.push(c.clone());
             return Ok(conflict);
@@ -200,15 +207,11 @@ impl HotkeyRegistry {
         action_id_hash: u64,
         chord: KeyChord,
         allow_conflict: bool,
+        requested_owner: &str,
     ) -> Option<HotkeyConflict> {
         if !chord.is_bound() || allow_conflict {
             return None;
         }
-        let requested_owner = self
-            .bindings
-            .get(&action_id_hash)
-            .map(|b| b.owner_name.clone())
-            .unwrap_or_default();
         self.bindings.values().find_map(|existing| {
             if existing.action_id_hash != action_id_hash
                 && !existing.allow_conflict
@@ -219,7 +222,7 @@ impl HotkeyRegistry {
                     existing_action: existing.action_id_hash,
                     existing_owner: existing.owner_name.clone(),
                     requested_action: action_id_hash,
-                    requested_owner: requested_owner.clone(),
+                    requested_owner: requested_owner.to_string(),
                 })
             } else {
                 None

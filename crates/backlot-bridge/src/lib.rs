@@ -27,7 +27,7 @@ pub use command_queue::{
 pub use fs_util::{backup_path_for, write_file_atomic, write_file_atomic_with_backup};
 pub use ipc::{
     decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LivePluginProfileEntry,
-    LiveSessionStatus, LiveWorldSummary, StudioIpcRequest, StudioIpcResponse,
+    LiveSessionStatus, LiveStructDiffEntry, LiveWorldSummary, StudioIpcRequest, StudioIpcResponse,
     DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,
 };
 #[cfg(feature = "mock")]

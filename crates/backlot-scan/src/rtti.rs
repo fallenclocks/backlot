@@ -1,5 +1,7 @@
 use crate::{pe::PeImageView, AobPattern, ScanError};
 
+const COMMON_PROLOGUE_BYTES: &[u8] = &[0x00, 0x48, 0x4C, 0x89, 0x8B, 0x90, 0xCC, 0xFF];
+
 /// Fast anchor-byte accelerated AoB scan (100% safe Rust).
 pub fn find_all_fast(pattern: &AobPattern, haystack: &[u8]) -> Vec<usize> {
     let pat = pattern.tokens();
@@ -7,11 +9,16 @@ pub fn find_all_fast(pattern: &AobPattern, haystack: &[u8]) -> Vec<usize> {
     if pat_len == 0 || pat_len > haystack.len() {
         return Vec::new();
     }
-    let Some((anchor_idx, anchor_byte)) = pat
+    let anchor = pat
         .iter()
         .enumerate()
-        .find_map(|(i, b)| b.map(|byte| (i, byte)))
-    else {
+        .find_map(|(i, b)| b.filter(|byte| !COMMON_PROLOGUE_BYTES.contains(byte)).map(|byte| (i, byte)))
+        .or_else(|| {
+            pat.iter()
+                .enumerate()
+                .find_map(|(i, b)| b.map(|byte| (i, byte)))
+        });
+    let Some((anchor_idx, anchor_byte)) = anchor else {
         return pattern.find_all(haystack);
     };
 
@@ -80,22 +87,26 @@ pub fn find_ascii_string_rvas(pe: &PeImageView<'_>, needle: &str) -> Vec<u32> {
     rvas
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum XrefKind {
     Lea,
     Call,
     Jmp,
+    Mov,
+    Cmp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct XrefHit {
     pub instr_rva: u32,
     pub target_rva: u32,
     pub kind: XrefKind,
 }
 
-/// Scan executable sections for x86-64 RIP-relative `LEA` (`48/4C 8D modrm rel32`), `CALL` (`E8 rel32`),
-/// and `JMP` (`E9 rel32`) instructions targeting `target_rva`.
+/// Scan executable sections for x86-64 RIP-relative `LEA` (`48/4C 8D modrm rel32`),
+/// `MOV` (`[48/4C] 89/8B modrm rel32`), `CMP` (`48/4C 39/3B modrm rel32`),
+/// `CALL` (`E8 rel32`), and `JMP` (`E9 rel32`) instructions targeting `target_rva`.
 pub fn find_rip_xrefs(pe: &PeImageView<'_>, target_rva: u32) -> Vec<XrefHit> {
     let mut hits = Vec::new();
     for sec in &pe.sections {
@@ -124,20 +135,42 @@ pub fn find_rip_xrefs(pe: &PeImageView<'_>, target_rva: u32) -> Vec<XrefHit> {
                     });
                 }
             }
-            // REX.W (0x48 or 0x4C) + 0x8D (LEA) + ModRM (mod=00, rm=101 => (modrm & 0xC7) == 0x05) + rel32 (7 bytes)
+            // REX.W (0x48 or 0x4C) + opcode (LEA=0x8D, MOV=0x89/0x8B, CMP=0x39/0x3B) + ModRM (mod=00, rm=101) + rel32 (7 bytes)
             if i + 7 <= code.len()
                 && (code[i] == 0x48 || code[i] == 0x4C)
-                && code[i + 1] == 0x8D
+                && matches!(code[i + 1], 0x8D | 0x89 | 0x8B | 0x39 | 0x3B)
                 && (code[i + 2] & 0xC7) == 0x05
             {
                 let disp = i32::from_le_bytes([code[i + 3], code[i + 4], code[i + 5], code[i + 6]]);
                 let instr_rva = base_rva + i as u32;
                 let next_rva = instr_rva.wrapping_add(7);
                 if next_rva.wrapping_add_signed(disp) == target_rva {
+                    let kind = match code[i + 1] {
+                        0x8D => XrefKind::Lea,
+                        0x89 | 0x8B => XrefKind::Mov,
+                        _ => XrefKind::Cmp,
+                    };
                     hits.push(XrefHit {
                         instr_rva,
                         target_rva,
-                        kind: XrefKind::Lea,
+                        kind,
+                    });
+                }
+            }
+            // Non-REX 32-bit MOV (0x89 / 0x8B) + ModRM (mod=00, rm=101) + rel32 (6 bytes)
+            if i + 6 <= code.len()
+                && (i == 0 || (code[i - 1] != 0x48 && code[i - 1] != 0x4C))
+                && (code[i] == 0x89 || code[i] == 0x8B)
+                && (code[i + 1] & 0xC7) == 0x05
+            {
+                let disp = i32::from_le_bytes([code[i + 2], code[i + 3], code[i + 4], code[i + 5]]);
+                let instr_rva = base_rva + i as u32;
+                let next_rva = instr_rva.wrapping_add(6);
+                if next_rva.wrapping_add_signed(disp) == target_rva {
+                    hits.push(XrefHit {
+                        instr_rva,
+                        target_rva,
+                        kind: XrefKind::Mov,
                     });
                 }
             }
@@ -148,7 +181,7 @@ pub fn find_rip_xrefs(pe: &PeImageView<'_>, target_rva: u32) -> Vec<XrefHit> {
 }
 
 /// Discovered x64 MSVC RTTI vtable entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RttiVtableHit {
     pub type_name: String,
     pub type_descriptor_rva: u32,
@@ -157,9 +190,20 @@ pub struct RttiVtableHit {
     pub method_rvas: Vec<u32>,
 }
 
-/// Locate x64 MSVC `RTTICompleteObjectLocator` records matching `name_substr` and resolve their vtables.
+/// Locate x64 MSVC `RTTICompleteObjectLocator` records matching `name_substr` using `pe.image_base`.
 pub fn find_msvc_rtti_vtables(
     pe: &PeImageView<'_>,
+    name_substr: &str,
+    max_methods: usize,
+) -> Vec<RttiVtableHit> {
+    find_msvc_rtti_vtables_with_base(pe, pe.image_base, name_substr, max_methods)
+}
+
+/// Locate x64 MSVC `RTTICompleteObjectLocator` records matching `name_substr` against a relocated
+/// ASLR `actual_image_base`, resolving their vtables and executable method RVAs.
+pub fn find_msvc_rtti_vtables_with_base(
+    pe: &PeImageView<'_>,
+    actual_image_base: u64,
     name_substr: &str,
     max_methods: usize,
 ) -> Vec<RttiVtableHit> {
@@ -229,18 +273,20 @@ pub fn find_msvc_rtti_vtables(
                     continue;
                 }
 
-                // Search for pointer `image_base + col_rva` in readable non-exec sections (vtable[-1]).
-                let col_va = pe.image_base.wrapping_add(col_rva as u64);
+                // Search for pointer `actual_image_base + col_rva` in readable non-exec sections (vtable[-1]).
+                let col_va = actual_image_base.wrapping_add(col_rva as u64);
                 if let Some(vtable_rva) = find_pointer_rva(pe, col_va).map(|r| r + 8) {
                     let mut method_rvas = Vec::new();
                     for m in 0..max_methods {
                         let Some(slot_va) = pe.read_u64_at_rva(vtable_rva + (m as u32) * 8) else {
                             break;
                         };
-                        if slot_va < pe.image_base {
+                        if slot_va < actual_image_base {
                             break;
                         }
-                        let method_rva = (slot_va - pe.image_base) as u32;
+                        let Ok(method_rva) = u32::try_from(slot_va - actual_image_base) else {
+                            break;
+                        };
                         if !is_rva_executable(pe, method_rva) {
                             break;
                         }

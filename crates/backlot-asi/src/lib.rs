@@ -4,7 +4,7 @@
 //! live behind `#[cfg(target_os = "windows")]`.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
@@ -34,10 +34,11 @@ use backlot_bridge::{
     ipc::{
         LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry, LiveTelemetryPayload,
     },
-    joaat, triple_buffered_snapshot, ActorStateFlags, BacklotPaths, CommandConsumer,
-    CommandProducer, DumpKind, EntityHandle, GameBridge, InternedId, LiveActorSummary,
-    LivePluginProfileEntry, LiveWorldSummary, SceneCommand, SceneInstanceId, SnapshotReader,
-    SnapshotWriter, StampedCommand, TickId, WearableFlags, WorldSnapshot, RAGE9_BIPED_V1_BONES,
+    joaat, triple_buffered_snapshot, write_file_atomic, ActorStateFlags, BacklotPaths,
+    CommandConsumer, CommandProducer, DumpKind, EntityHandle, GameBridge, InternedId,
+    LiveActorSummary, LivePluginProfileEntry, LiveWorldSummary, SceneCommand, SceneInstanceId,
+    SnapshotReader, SnapshotWriter, StampedCommand, TickId, WearableFlags, WorldSnapshot,
+    RAGE9_BIPED_V1_BONES,
 };
 use backlot_cast::{
     load_sidecar_with_backup, save_sidecar_atomic_with_plugin_data, ActorSignature, ActorSim,
@@ -45,8 +46,10 @@ use backlot_cast::{
 };
 use backlot_native::{
     write_anim_dict_dump, write_native_table_dump, write_skeleton_rig_dump, AddressLib,
-    AnimDictDumpEntry, AnimDictTableDump, GameTargetProfile, NativeCrossmap, NativeDumpEntry,
-    NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
+    AnimDictDumpEntry, AnimDictTableDump, EventInterceptionPipeline, EventSource,
+    GameTargetProfile, InterceptedGameEvent, NativeCrossmap, NativeDumpEntry, NativeTableDump,
+    RuntimeSnifferLog, SkeletonBoneDump, SkeletonRigDump, RAGE9_SIGNATURE_CHAINS,
+    RDR2_TESTBED_SIGNATURE_CHAINS,
 };
 #[cfg(feature = "menu")]
 use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
@@ -618,8 +621,13 @@ pub struct RuntimeHost<B: GameBridge> {
     pub hotkeys: HotkeyRegistry,
     pub address_table: Arc<AddressLookupTable>,
     pub target_profile: GameTargetProfile,
+    pub sniffer_log: RuntimeSnifferLog,
+    pub event_pipeline: EventInterceptionPipeline,
     #[cfg(feature = "menu")]
     pub menu_host: backlot_menu::MenuHost,
+    #[cfg(feature = "menu")]
+    menu_settings_path: Option<std::path::PathBuf>,
+    synced_prompts: BTreeMap<u64, InteractionPrompt>,
     pub quarantined_packs: Vec<QuarantinedPack>,
     pub user_overrides: UserOverrides,
     pub crash_ring: CrashRingBuffer,
@@ -710,8 +718,13 @@ impl<B: GameBridge> RuntimeHost<B> {
             hotkeys: HotkeyRegistry::new(),
             address_table: Arc::new(AddressLookupTable::default()),
             target_profile: GameTargetProfile::gta6_default(),
+            sniffer_log: RuntimeSnifferLog::default(),
+            event_pipeline: EventInterceptionPipeline::default(),
             #[cfg(feature = "menu")]
             menu_host: backlot_menu::MenuHost::new(),
+            #[cfg(feature = "menu")]
+            menu_settings_path: None,
+            synced_prompts: BTreeMap::new(),
             quarantined_packs: Vec::new(),
             user_overrides: UserOverrides::default(),
             crash_ring: CrashRingBuffer::default(),
@@ -750,6 +763,12 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// Configure an optional path where trapped FFI panics automatically flush the crash ring.
     pub fn set_crash_log_path(&mut self, path: impl Into<std::path::PathBuf>) {
         self.crash_log_path = Some(path.into());
+    }
+
+    /// Configure the path where `menu_settings.json` is automatically saved when menu actions occur.
+    #[cfg(feature = "menu")]
+    pub fn set_menu_settings_path(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.menu_settings_path = Some(path.into());
     }
 
     /// Configure the Tier 2 fixed-timestep `OnTickSim` frequency in Hz (clamped to `10.0..=30.0`, default `20.0`).
@@ -921,6 +940,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             let _ = self.hotkeys.register(reg.clone());
         }
         self.loaded_plugins.push(set);
+        self.hook_query_cold_dirty = true;
         self.crash_ring
             .push(self.last_tick, "plugins_loaded", "backlot-sdk");
         Ok(self
@@ -966,6 +986,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let snap = load_menu_settings(path)?;
         let count = self.menu_host.apply_item_values(&snap.item_values);
         self.hotkeys.apply_user_overrides(&snap.hotkey_overrides);
+        self.hook_query_cold_dirty = true;
         Ok(count)
     }
 
@@ -1354,6 +1375,46 @@ impl<B: GameBridge> RuntimeHost<B> {
                     let dump = self.build_anim_dict_dump();
                     write_anim_dict_dump(&out_path, &dump)
                 }
+                DumpKind::Anchors => {
+                    let chains: Vec<&str> = if self.target_profile.engine_gen == "rage8" {
+                        RDR2_TESTBED_SIGNATURE_CHAINS.iter().map(|c| c.symbol).collect()
+                    } else {
+                        RAGE9_SIGNATURE_CHAINS.iter().map(|c| c.symbol).collect()
+                    };
+                    let domains: Vec<&str> = backlot_scan::DiscoveryDomain::ALL
+                        .iter()
+                        .map(|d| d.as_str())
+                        .collect();
+                    let payload = serde_json::json!({
+                        "schema_version": 1,
+                        "game_id": self.target_profile.game_id,
+                        "engine_gen": self.target_profile.engine_gen,
+                        "image_base": self.address_table.image_base,
+                        "domains": domains,
+                        "signature_chains": chains,
+                        "resolved_rva_count": self.address_table.rvas.len(),
+                    });
+                    write_json_dump(&out_path, &payload)
+                }
+                DumpKind::Databinding => {
+                    let payload = serde_json::json!({
+                        "schema_version": 1,
+                        "tick": self.last_tick,
+                        "databinding_entries": self.sniffer_log.databinding_entries,
+                        "uiapp_transitions": self.sniffer_log.uiapp_transitions,
+                    });
+                    write_json_dump(&out_path, &payload)
+                }
+                DumpKind::Events => {
+                    let payload = serde_json::json!({
+                        "schema_version": 1,
+                        "tick": self.last_tick,
+                        "stats": self.event_pipeline.stats(),
+                        "rule_count": self.event_pipeline.rule_count(),
+                        "events": self.sniffer_log.event_entries,
+                    });
+                    write_json_dump(&out_path, &payload)
+                }
             };
             if res.is_ok() {
                 self.crash_ring
@@ -1565,6 +1626,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         #[cfg(feature = "menu")]
         {
             let menu_settings = paths.user_dir.join("menu_settings.json");
+            self.menu_settings_path = Some(menu_settings.clone());
             if menu_settings.is_file() {
                 let _ = self.load_menu_settings(&menu_settings);
             }
@@ -1579,10 +1641,16 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Drain dynamic UI and menu updates produced by retained Lua and native plugins.
     pub fn drain_plugin_ui(&mut self) {
+        #[cfg(feature = "menu")]
+        let prev_items = self.menu_host.item_count();
         for set in &self.loaded_plugins {
             set.drain_all_ui_into(&mut self.ui_registry);
             #[cfg(feature = "menu")]
             set.drain_all_menu_into(&mut self.menu_host);
+        }
+        #[cfg(feature = "menu")]
+        if self.menu_host.item_count() != prev_items {
+            self.hook_query_cold_dirty = true;
         }
     }
 
@@ -1628,14 +1696,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .unwrap_or_else(|| spec.display_name.clone());
             match trig.mode {
                 TriggerMode::L2Prompt => {
-                    let _ = self.ui_registry.register_prompt(InteractionPrompt {
-                        id_hash: hash_canonical_str(&format!("trigger:{full_id}")),
-                        plugin_id_hash: owner_hash,
+                    let _ = self.ui_registry.register_prompt(InteractionPrompt::simple(
+                        hash_canonical_str(&format!("trigger:{full_id}")),
+                        owner_hash,
                         scene_hash,
                         label,
-                        input_hint: trig.input_hint.clone().unwrap_or_default(),
-                        priority: spec.priority as i32,
-                    });
+                        trig.input_hint.clone().unwrap_or_default(),
+                        spec.priority as i32,
+                    ));
                 }
                 TriggerMode::Radial => {
                     let cat = trig.radial_category.as_deref().unwrap_or("scenes");
@@ -1885,6 +1953,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             &mut qs.corridor_telemetry,
         );
         qs.garment_states.clone_from(&self.garment_states);
+        #[cfg(feature = "menu")]
+        {
+            qs.menu_values = self.menu_host.export_item_values();
+        }
 
         for actor in &self.main_snapshot.actors {
             let opaque = pack_opaque_handle(actor.handle.raw, actor.handle.gen);
@@ -2068,6 +2140,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let res = self.hooks.dispatch(event, &mut hctx);
         let actions = hctx.drain_actions();
         drop(hctx);
+        self.drain_plugin_ui();
         self.apply_deferred_actions_into_depth(actions, event.tick, in_tick, depth);
         self.drain_plugin_ui();
         res
@@ -2608,10 +2681,115 @@ impl<B: GameBridge> RuntimeHost<B> {
                         allow_conflict,
                     });
                 }
+                DeferredPluginAction::RemovePrompt { id_hash } => {
+                    self.ui_registry.remove_prompt(id_hash);
+                }
+                DeferredPluginAction::SetPromptState {
+                    id_hash,
+                    visible,
+                    enabled,
+                } => {
+                    self.ui_registry.set_prompt_state(id_hash, visible, enabled);
+                }
+                DeferredPluginAction::InjectGameEvent {
+                    event_hash,
+                    source_actor,
+                    target_actor,
+                    pos_xyz,
+                    radius_m,
+                } => {
+                    let source_opt = (source_actor != 0).then(|| {
+                        let (r, g) = unpack_opaque_handle(source_actor);
+                        EntityHandle::new(r, g)
+                    });
+                    let target_opt = (target_actor != 0).then(|| {
+                        let (r, g) = unpack_opaque_handle(target_actor);
+                        EntityHandle::new(r, g)
+                    });
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::InjectGameEvent {
+                        event_hash,
+                        source_actor: source_opt,
+                        target_actor: target_opt,
+                        world_pos: pos_xyz,
+                        radius_m,
+                    });
+                    self.event_pipeline.record_injected();
+                    self.sniffer_log.push_event(
+                        InterceptedGameEvent {
+                            tick,
+                            source: EventSource::CustomInjected,
+                            event_type_hash: event_hash,
+                            source_actor: source_opt,
+                            target_actor: target_opt,
+                            world_pos: pos_xyz,
+                            radius_m,
+                            payload_u64: 0,
+                        },
+                        "injected",
+                    );
+                }
             }
         }
         for ev in custom_events {
             let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
+        }
+    }
+
+    fn parse_control_action_hash(hint: &str) -> u32 {
+        let trimmed = hint.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            if let Ok(val) = u32::from_str_radix(hex, 16) {
+                return val;
+            }
+        }
+        joaat(trimmed)
+    }
+
+    fn sync_ui_prompts_into(&mut self) {
+        let current_prompts: Vec<InteractionPrompt> =
+            self.ui_registry.prompts().into_iter().cloned().collect();
+        let mut live_ids = BTreeSet::new();
+        for p in current_prompts {
+            live_ids.insert(p.id_hash);
+            if self.synced_prompts.get(&p.id_hash) != Some(&p) {
+                let (mode, hold_ms) = p.mode.to_wire_code();
+                let target_entity = p.target_entity.filter(|&h| h != 0).map(|h| {
+                    let (raw, gen) = unpack_opaque_handle(h);
+                    EntityHandle::new(raw, gen)
+                });
+                self.cmd_scratch.push(SceneCommand::SyncNativePrompt {
+                    prompt_id: p.id_hash,
+                    control_action_hash: Self::parse_control_action_hash(&p.input_hint),
+                    label: p.label.clone(),
+                    mode,
+                    hold_ms,
+                    target_entity,
+                    group_id: p.group_id,
+                    tab_index: p.tab_index,
+                    visible: p.visible,
+                    enabled: p.enabled,
+                });
+                self.synced_prompts.insert(p.id_hash, p);
+            }
+        }
+        let removed: Vec<u64> = self
+            .synced_prompts
+            .keys()
+            .copied()
+            .filter(|id| !live_ids.contains(id))
+            .collect();
+        for prompt_id in removed {
+            self.synced_prompts.remove(&prompt_id);
+            self.cmd_scratch
+                .push(SceneCommand::RemoveNativePrompt { prompt_id });
         }
     }
 
@@ -2742,9 +2920,15 @@ impl<B: GameBridge> RuntimeHost<B> {
             #[cfg(feature = "menu")]
             {
                 let menu_actions = self.menu_host.drain_actions();
-                for act in menu_actions {
-                    let ev = HookEvent::new(HookKind::OnMenuAction, tick, 0, 0, act.item_id_hash);
-                    let _ = self.dispatch_hook_into(&ev, true);
+                if !menu_actions.is_empty() {
+                    self.hook_query_cold_dirty = true;
+                    if let Some(path) = self.menu_settings_path.clone() {
+                        let _ = self.save_menu_settings(&path);
+                    }
+                    for act in menu_actions {
+                        let ev = HookEvent::new(HookKind::OnMenuAction, tick, 0, 0, act.item_id_hash);
+                        let _ = self.dispatch_hook_into(&ev, true);
+                    }
                 }
             }
 
@@ -2905,6 +3089,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
 
+            self.drain_plugin_ui();
+            self.sync_ui_prompts_into();
+
             for command in self.pending_init_cmds.drain(..) {
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
@@ -2969,6 +3156,27 @@ pub fn detect_target_profile(exe_name: &str) -> GameTargetProfile {
     } else {
         GameTargetProfile::gta6_default()
     }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn detect_live_module_base() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut core::ffi::c_void;
+    }
+    // SAFETY: Null pointer requests the base address (`HMODULE`) of the current process executable.
+    unsafe { GetModuleHandleW(core::ptr::null()) as usize as u64 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_live_module_base() -> u64 {
+    0
+}
+
+fn write_json_dump(path: &Path, payload: &serde_json::Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(payload).map_err(std::io::Error::other)?;
+    write_file_atomic(path, &bytes)
 }
 
 fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
@@ -3060,8 +3268,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
         let addr_lib = load_optional_address_lib(&paths.backlot_root);
         let crossmap = load_optional_crossmap(&paths.backlot_root, &profile.game_id);
+        let live_image_base = detect_live_module_base();
         if addr_lib.is_some() || crossmap.is_some() {
-            host.set_address_lib_and_crossmap(0, addr_lib.as_ref(), crossmap.as_ref());
+            host.set_address_lib_and_crossmap(live_image_base, addr_lib.as_ref(), crossmap.as_ref());
             host.target_profile.address_lib = addr_lib;
             host.target_profile.crossmap = crossmap;
             if let Some(log) = &logger {
@@ -5856,6 +6065,310 @@ end
         assert!((updated.dz_m - 0.010).abs() < 1e-5);
 
         session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn lua_reads_live_menu_getters_and_guarded_tick_autosaves_settings() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_asi_menu_getters_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings_path = tmp.join("menu_settings.json");
+
+        std::fs::write(
+            tmp.join("menu_getters.lua"),
+            r#"
+            host.register_menu_tab("t1", "Getters Tab", 10)
+            host.register_menu_toggle("t1", "m:tog", "Enable Feature", false, 20)
+            host.register_menu_slider("t1", "m:sld", "Feature Rate", 0.5, 0.0, 2.0, 0.1, 10)
+
+            function on_tick_1hz(ev)
+                local tog = host.get_menu_toggle("m:tog")
+                local sld = host.get_menu_slider("m:sld")
+                host.set_hud_meter("h:tog", "hud_tog", "Tog", tog and 1.0 or 0.0, true)
+                host.set_hud_meter("h:sld", "hud_sld", "Sld", (sld or 0.0) / 2.0, true)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut host = RuntimeHost::new(MockBridge::new(1.0), &[]);
+        host.set_menu_settings_path(settings_path.clone());
+        host.load_plugins_from_dir(&tmp).unwrap();
+
+        assert!(host.guarded_tick(1));
+        let meters = host.ui_registry.hud_meters();
+        assert_eq!(meters.len(), 2);
+        let h_tog = hash_canonical_str("h:tog");
+        let h_sld = hash_canonical_str("h:sld");
+        assert!(
+            meters
+                .iter()
+                .find(|m| m.id_hash == h_tog)
+                .is_some_and(|m| m.value_norm == 0.0)
+        );
+        assert!(
+            meters
+                .iter()
+                .find(|m| m.id_hash == h_sld)
+                .is_some_and(|m| (m.value_norm - 0.25).abs() < 1e-4)
+        );
+
+        host.menu_host
+            .set_toggle(hash_canonical_str("m:tog"), true)
+            .unwrap();
+        host.menu_host
+            .set_slider(hash_canonical_str("m:sld"), 1.5)
+            .unwrap();
+
+        assert!(host.guarded_tick(2));
+        assert!(
+            settings_path.is_file(),
+            "menu action must trigger automatic menu_settings.json save"
+        );
+
+        let persisted = backlot_sdk::load_menu_settings(&settings_path).unwrap();
+        assert_eq!(
+            persisted.item_values.get(&hash_canonical_str("m:tog")),
+            Some(&backlot_menu::MenuConfigValue::Toggle(true))
+        );
+        assert_eq!(
+            persisted.item_values.get(&hash_canonical_str("m:sld")),
+            Some(&backlot_menu::MenuConfigValue::Slider(1.5))
+        );
+
+        let updated_meters = host.ui_registry.hud_meters();
+        assert!(
+            updated_meters
+                .iter()
+                .find(|m| m.id_hash == h_tog)
+                .is_some_and(|m| (m.value_norm - 1.0).abs() < 1e-4),
+            "on_tick_1hz must observe updated toggle value"
+        );
+        assert!(
+            updated_meters
+                .iter()
+                .find(|m| m.id_hash == h_sld)
+                .is_some_and(|m| (m.value_norm - 0.75).abs() < 1e-4),
+            "on_tick_1hz must observe updated slider value"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lua_native_prompt_lifecycle_syncs_with_mock_bridge() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_asi_native_prompt_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("prompt_lifecycle.lua"),
+            r#"
+            function on_tick_1hz(ev)
+                local p = host.get_player()
+                if ev.tick == 1 then
+                    assert(host.register_native_prompt("p:wave", "Wave Hello", {
+                        input_hint = "INPUT_CONTEXT",
+                        mode = "hold",
+                        hold_ms = 500,
+                        target_entity = p,
+                        priority = 40,
+                    }) == true)
+                elseif ev.tick == 2 then
+                    assert(host.set_prompt_state("p:wave", true, false) == true)
+                elseif ev.tick == 3 then
+                    assert(host.remove_prompt("p:wave") == true)
+                end
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::new(1.0);
+        let player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_plugins_from_dir(&tmp).unwrap();
+
+        let prompt_id = hash_canonical_str("p:wave");
+        assert!(host.guarded_tick(1));
+        assert_eq!(host.bridge.active_native_prompt_count(), 1);
+        assert_eq!(
+            host.bridge.native_prompt_state(prompt_id),
+            Some(&("Wave Hello".to_string(), true, true, Some(player)))
+        );
+
+        assert!(host.guarded_tick(2));
+        assert_eq!(host.bridge.active_native_prompt_count(), 1);
+        assert_eq!(
+            host.bridge.native_prompt_state(prompt_id),
+            Some(&("Wave Hello".to_string(), true, false, Some(player)))
+        );
+
+        assert!(host.guarded_tick(3));
+        assert_eq!(host.bridge.active_native_prompt_count(), 0);
+        assert!(host.bridge.native_prompt_state(prompt_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lua_inject_game_event_forwards_to_bridge_pipeline_and_sniffer() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_asi_inject_event_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("inject_event.lua"),
+            r#"
+            function on_tick_1hz(ev)
+                if ev.tick == 1 then
+                    local p = host.get_player()
+                    assert(host.inject_game_event("EVENT_SHOT_FIRED", {
+                        source_actor = p,
+                        pos = { x = 12.0, y = -3.0, z = 4.5 },
+                        radius_m = 40.0,
+                    }) == true)
+                end
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::new(1.0);
+        let player = bridge.spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_plugins_from_dir(&tmp).unwrap();
+
+        assert!(host.guarded_tick(1));
+        let injected = host.bridge.injected_events();
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].0, joaat("EVENT_SHOT_FIRED"));
+        assert_eq!(injected[0].1, Some(player));
+        assert_eq!(injected[0].2, None);
+        assert_eq!(injected[0].3, [12.0, -3.0, 4.5]);
+        assert!((injected[0].4 - 40.0).abs() < 1e-5);
+        assert_eq!(host.event_pipeline.stats().injected, 1);
+        assert_eq!(host.sniffer_log.event_entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ipc_struct_probe_diff_and_new_dump_kinds_work_e2e() {
+        use backlot_bridge::{encode_ipc_line, StudioIpcRequest, StudioIpcResponse};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_asi_probe_and_dumps_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let logs_dir = tmp.join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let base_addr = 0x7FF7_0010_0000u64;
+        state
+            .lock()
+            .unwrap()
+            .mock_probe_memory
+            .insert(base_addr, vec![0u8; 32]);
+
+        let cap_req = encode_ipc_line(&StudioIpcRequest::StructProbeCapture {
+            label: "before".into(),
+            base_addr,
+            len: 32,
+        })
+        .unwrap();
+        let cap_line = std::str::from_utf8(&cap_req).unwrap();
+        let cap_resp: StudioIpcResponse =
+            serde_json::from_str(dispatch_ipc_line(cap_line, &state).trim()).unwrap();
+        assert!(matches!(
+            cap_resp,
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        {
+            let mut g = state.lock().unwrap();
+            let buf = g.mock_probe_memory.get_mut(&base_addr).unwrap();
+            buf[0x08..0x0C].copy_from_slice(&42.5f32.to_le_bytes());
+            buf[0x14..0x18].copy_from_slice(&7u32.to_le_bytes());
+        }
+
+        let after_req = encode_ipc_line(&StudioIpcRequest::StructProbeCapture {
+            label: "after".into(),
+            base_addr,
+            len: 32,
+        })
+        .unwrap();
+        let after_resp: StudioIpcResponse = serde_json::from_str(
+            dispatch_ipc_line(std::str::from_utf8(&after_req).unwrap(), &state).trim(),
+        )
+        .unwrap();
+        assert!(matches!(
+            after_resp,
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        let diff_req = encode_ipc_line(&StudioIpcRequest::StructProbeDiff {
+            before_label: "before".into(),
+            after_label: "after".into(),
+        })
+        .unwrap();
+        let diff_line = std::str::from_utf8(&diff_req).unwrap();
+        let diff_resp: StudioIpcResponse =
+            serde_json::from_str(dispatch_ipc_line(diff_line, &state).trim()).unwrap();
+        match diff_resp {
+            StudioIpcResponse::StructProbeDiffResult { diffs, .. } => {
+                assert!(diffs.iter().any(|d| {
+                    d.offset == 0x08 && d.after_f32.is_some_and(|v| (v - 42.5).abs() < 1e-4)
+                }));
+                assert!(diffs.iter().any(|d| d.offset == 0x14 && d.after_u64 == 7));
+            }
+            other => panic!("expected StructProbeDiffResult, got {other:?}"),
+        }
+
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        host.sniffer_log
+            .push_databinding(backlot_native::SniffedDatabindingEntry {
+                op: "set_bool".into(),
+                path: "backlot.sample.enabled".into(),
+                alias: "Backlot Sample".into(),
+                value_preview: "true".into(),
+                tick: 5,
+            });
+        for kind in [DumpKind::Anchors, DumpKind::Databinding, DumpKind::Events] {
+            let dump_req = encode_ipc_line(&StudioIpcRequest::TriggerDump { kind }).unwrap();
+            let _ = dispatch_ipc_line(std::str::from_utf8(&dump_req).unwrap(), &state);
+        }
+
+        let results = host.process_ipc_dumps(&state, &logs_dir);
+        assert_eq!(results.len(), 3);
+        for (_, res) in results {
+            let p = res.expect("dump file write must succeed");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            assert_eq!(parsed["schema_version"], 1);
+        }
+        let db_val: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(logs_dir.join("databinding_dump.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db_val["databinding_entries"].as_array().unwrap().len(), 1);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,7 +1,7 @@
 # Backlot — Complete AI Agent Reference Bundle (`llms-full.txt`)
 
-> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI v0.7 plugins (C++17 / Rust / C#).
-> **Status:** `0.1.0-preview` · **C-ABI:** `v0.7` (`ABI_MAJOR=0`, `ABI_MINOR=7`, backward-compatible with `v0.1`–`v0.6`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
+> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI `v0.8` plugins (C++17 / Rust / C#).
+> **Status:** `0.1.0-preview` · **C-ABI:** `v0.8` (`ABI_MAJOR=0`, `ABI_MINOR=8`, backward-compatible with `v0.1`–`v0.7`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
 
 ---
 
@@ -25,7 +25,7 @@ cargo run -p backlot-cli -- audit <pack_or_dir> --matrix fast --profile auto --f
 # Simulate multi-pack runtime deterministically
 cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json
 
-# Verify Lua or native plugin against SDK v0.7 contract & per-tier sandbox budgets
+# Verify Lua or native plugin against SDK v0.8 contract & per-tier sandbox budgets
 cargo run -p backlot-cli -- conformance <plugin.lua | plugin.dll | plugin.dylib> --format json
 
 # Inspect a .bclip animation file at timestamp t
@@ -33,6 +33,10 @@ cargo run -p backlot-cli -- inspect-clip <clip.bclip> --time 0.5 --format json
 
 # Verify height & body-build IK solver presets (6ft5-to-5ft0, skinny-to-heavy, heavy-to-skinny, muscular-to-skinny)
 cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
+
+# Offline PE discovery (see docs/DISCOVERY_PLAYBOOK.md)
+cargo run -p backlot-cli -- dump-anchors <pe_dump> --base <0x...> --domains all --out anchors.json --format json
+cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-blal sig.blal --format json
 ```
 
 ---
@@ -72,7 +76,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (50 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (58 Functions)
 
 ### Core, Config, Imports, Events & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -82,15 +86,22 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - `host.get_save_data(key: string) -> string | nil`
 - `host.set_save_data(key: string, value: string) -> boolean` *(value <= 4096 B)*
 - `host.emit_event(topic: string, actor?: integer, payload?: string | integer) -> boolean`
+- `host.inject_game_event(event_hash: integer | string, opts?: { source_actor?, target_actor?, pos?, radius_m? }) -> boolean`
 
 ### UI, Pause Menu & Hotkeys
 - `host.register_prompt(id, scene_id, label, input_hint?, priority) -> boolean`
+- `host.register_native_prompt(id, label, opts?: { scene_id?, input_hint?, priority?, mode?, hold_ms?, mash_count?, target_entity?, group_id?, tab_index?, radius_m?, visible?, enabled? }) -> boolean`
+- `host.remove_prompt(id) -> boolean`
+- `host.set_prompt_state(id, visible, enabled) -> boolean`
 - `host.register_radial(id, category, action, label, priority) -> boolean`
 - `host.set_hud_meter(id, meter_key, label, value_norm, visible) -> boolean`
 - `host.register_menu_tab(tab_id, title, priority) -> boolean`
 - `host.register_menu_toggle(tab_id, item_id, label, default_bool, priority) -> boolean`
 - `host.register_menu_slider(tab_id, item_id, label, default, min, max, step, priority) -> boolean`
 - `host.register_menu_action(tab_id, item_id, label, priority) -> boolean`
+- `host.get_menu_toggle(item_id) -> boolean | nil`
+- `host.get_menu_slider(item_id) -> number | nil`
+- `host.get_menu_choice(item_id) -> integer | nil`
 - `host.register_hotkey(action_id, label, vk_code, modifiers?: ("shift"|"ctrl"|"alt")[], allow_conflict?) -> boolean`
 
 ### Scene Control & Queries
@@ -172,9 +183,9 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 
 ---
 
-## 7. C-ABI `v0.7` Native Plugin Contract
+## 7. C-ABI `v0.8` Native Plugin Contract
 
-- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.7`, backward-compatible with `v0.1`–`v0.6`), `include/backlot_sdk.hpp` (C++17), `include/BacklotSdk.cs` (C# NativeAOT), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
+- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.8`, backward-compatible with `v0.1`–`v0.7`), `include/backlot_sdk.hpp` (C++17), `include/BacklotSdk.cs` (C# NativeAOT), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
 - **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t) -> uint32_t`, `plugin_init(const GtaHostApiVTable*) -> uint32_t`, optional `plugin_shutdown(void)`. Wrap exports in `catch_unwind` / `try-catch` (never unwind across `extern "C"`).
-- **VTable (`18` functions):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`.
+- **VTable (`22` functions):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`, `set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`.
 - **Status Codes (`GtaSdkStatus`):** `0=Ok`, `1=InvalidHandle`, `2=BufferTooSmall`, `3=AbiMismatch`, `4=ReentrancyDenied`, `5=BudgetExceeded`, `6=InternalError`, `7=NotFound`.

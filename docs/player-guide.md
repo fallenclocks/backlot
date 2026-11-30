@@ -10,8 +10,8 @@ Backlot ships in two modular `.asi` configurations so you only install what you 
 
 | Module | What It Includes | Best For |
 | :--- | :--- | :--- |
-| **`Backlot.asi`** *(Full Runtime)* | Complete scene & IK engine (`backlot-stage`), ambient NPC simulation (`backlot-cast`), C-ABI/Lua plugin host (`backlot-sdk`), and Pause Menu / settings drawer (`backlot-menu`). | Players running animation packs, Living-World mods, and gameplay plugins. |
-| **`BacklotMenu.asi`** *(Standalone Menu)* | Lightweight Pause Menu / settings drawer, radial wheel, and interaction prompt host (`backlot-menu` only — zero simulation or Lua dependencies). | Players and modders who **only** want the Pause Menu / settings UI for menu-driven mods. |
+| **`Backlot.asi`** *(Full Runtime)* | Complete scene & IK engine (`backlot-stage`), ambient NPC simulation (`backlot-cast`), C-ABI/Lua plugin host (`backlot-sdk`), and Pause Menu / settings drawer (`backlot-menu` + auto-saved `menu_settings.json`). | Players running animation packs, Living-World mods, and gameplay plugins. |
+| **`BacklotMenu.asi`** *(Standalone Menu)* | Lightweight Pause Menu / MCM settings drawer (`NativeDatabindingMenuBackend` + `InputArbiter`), radial wheel, and interaction prompt host (`backlot-menu` only — zero simulation or Lua dependencies). | Players and modders who **only** want the Pause Menu / settings UI for menu-driven mods. |
 
 ### Installing with Vortex (Recommended — "Install From File")
 1. Download **`Backlot-AllInOne-FOMOD.zip`** from the GitHub Release (or Nexus Mods once public).
@@ -116,8 +116,8 @@ fatigue_multiplier = 1.25
 
 If you install a broken, outdated, or conflicting pack into `<GTA6_ROOT>/Backlot/packs/`, Backlot does **not** crash the game or disable your entire load order. Instead, `backlot-stage::pack_loader` performs **per-pack quarantine**:
 
-1. **Isolation:** Any pack with a malformed `manifest.toml`, lint error (`E0200`–`E0218`), missing `[dependencies]` requirement (`E0220`), SemVer mismatch (`E0221`), `[conflicts]` collision (`E0222`), duplicate `pack.id` (`E0223`), or dependency cycle (`E0224`) is quarantined along with any packs that depend on it.
-2. **Healthy Packs Keep Running:** All remaining valid packs are topologically sorted and loaded normally.
+1. **Isolation:** Any pack with a malformed `manifest.toml`, lint error (`E0200`–`E0229`), missing `[dependencies]` requirement (`E0220`), SemVer mismatch (`E0221`), `[conflicts]` collision (`E0222`), duplicate `pack.id` (`E0223`), or dependency cycle (`E0224`) is quarantined along with any packs that depend on it.
+2. **Healthy Packs Keep Running:** All remaining valid packs are topologically sorted and loaded normally. Menu toggles, sliders, and hotkey overrides auto-save atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
 3. **Clear Diagnostics:** Quarantine reasons and exact error codes are logged to `%LOCALAPPDATA%\Backlot\logs\` (and surfaced in the Pause Menu / Backlot Live Studio) so you can see exactly which pack was quarantined and why, or disable it in `overrides.toml`.
 
 ---

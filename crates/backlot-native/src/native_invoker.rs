@@ -1,11 +1,138 @@
+use core::ffi::c_char;
+use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
 pub const MAX_NATIVE_ARGS: usize = 32;
 pub const MAX_NATIVE_RESULTS: usize = 4;
+pub const DEFAULT_STRING_ARENA_CHUNK_BYTES: usize = 16 * 1024;
 
-/// ABI-compatible RAGE script native invocation context (`scrNativeCallContext`).
+/// RAGE script-VM aligned 3D vector (`sizeof == 24`, 8-byte slots).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C, align(8))]
+pub struct ScrVector3 {
+    pub x: f32,
+    pub _p0: u32,
+    pub y: f32,
+    pub _p1: u32,
+    pub z: f32,
+    pub _p2: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ScrVector3>() == 24);
+
+impl ScrVector3 {
+    pub const fn from_array(v: [f32; 3]) -> Self {
+        Self {
+            x: v[0],
+            _p0: 0,
+            y: v[1],
+            _p1: 0,
+            z: v[2],
+            _p2: 0,
+        }
+    }
+
+    pub const fn to_array(self) -> [f32; 3] {
+        [self.x, self.y, self.z]
+    }
+}
+
+/// Zero-sized `!Send + !Sync` capability token proving execution is currently on the host
+/// game's RAGE script fiber for the active frame.
+#[derive(Debug)]
+pub struct ScriptFiberToken<'a>(PhantomData<(*mut (), &'a ())>);
+
+impl<'a> ScriptFiberToken<'a> {
+    #[allow(dead_code)]
+    pub(crate) fn mint() -> Self {
+        Self(PhantomData)
+    }
+
+    /// Construct a fiber token inside a verified native script-fiber callback boundary.
+    pub fn new_for_verified_fiber() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Non-moving chunked arena for null-terminated UTF-8 strings passed into RAGE natives.
+/// Previously returned pointers remain valid across additional pushes until `reset()` is called.
+#[derive(Debug)]
+pub struct NativeStringArena {
+    chunks: Vec<Box<[u8]>>,
+    chunk_idx: usize,
+    offset: usize,
+    chunk_size: usize,
+}
+
+impl Default for NativeStringArena {
+    fn default() -> Self {
+        Self::new(DEFAULT_STRING_ARENA_CHUNK_BYTES)
+    }
+}
+
+impl NativeStringArena {
+    pub fn new(chunk_size: usize) -> Self {
+        let cap = chunk_size.max(256);
+        Self {
+            chunks: vec![vec![0u8; cap].into_boxed_slice()],
+            chunk_idx: 0,
+            offset: 0,
+            chunk_size: cap,
+        }
+    }
+
+    /// Copy `s` as a null-terminated UTF-8 string into the arena (stripping any interior NULs).
+    /// The returned pointer stays valid until [`Self::reset`] or dropping the arena.
+    pub fn push_cstr(&mut self, s: &str) -> *const c_char {
+        let non_nul_len = s.bytes().filter(|&b| b != 0).count();
+        let needed = non_nul_len + 1;
+
+        if self.offset + needed > self.chunks[self.chunk_idx].len() {
+            let mut found = None;
+            for (idx, chunk) in self.chunks.iter().enumerate().skip(self.chunk_idx + 1) {
+                if chunk.len() >= needed {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found {
+                self.chunk_idx = idx;
+                self.offset = 0;
+            } else {
+                let cap = self.chunk_size.max(needed);
+                self.chunks.push(vec![0u8; cap].into_boxed_slice());
+                self.chunk_idx = self.chunks.len() - 1;
+                self.offset = 0;
+            }
+        }
+
+        let start = self.offset;
+        let dst = &mut self.chunks[self.chunk_idx][start..start + needed];
+        let mut w = 0usize;
+        for b in s.bytes() {
+            if b != 0 {
+                dst[w] = b;
+                w += 1;
+            }
+        }
+        dst[w] = 0;
+        self.offset += needed;
+        dst.as_ptr().cast::<c_char>()
+    }
+
+    pub fn reset(&mut self) {
+        self.chunk_idx = 0;
+        self.offset = 0;
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
+/// ABI-compatible RAGE script native invocation context (`rage::scrNativeCallContext`).
 #[derive(Debug, Clone)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct ScrNativeCallContext {
     pub return_value: *mut u64,
     pub arg_count: u32,
@@ -13,9 +140,15 @@ pub struct ScrNativeCallContext {
     pub args: *mut u64,
     pub data_count: u32,
     pub _pad1: u32,
+    pub orig_vectors: [*mut ScrVector3; MAX_NATIVE_RESULTS],
+    pub copy_vectors: [[f32; 4]; MAX_NATIVE_RESULTS],
     pub arg_storage: [u64; MAX_NATIVE_ARGS],
     pub result_storage: [u64; MAX_NATIVE_RESULTS],
 }
+
+const _: () = assert!(core::mem::offset_of!(ScrNativeCallContext, orig_vectors) == 0x20);
+const _: () = assert!(core::mem::offset_of!(ScrNativeCallContext, copy_vectors) == 0x40);
+const _: () = assert!(core::mem::offset_of!(ScrNativeCallContext, arg_storage) == 0x80);
 
 impl Default for ScrNativeCallContext {
     fn default() -> Self {
@@ -32,6 +165,8 @@ impl ScrNativeCallContext {
             args: core::ptr::null_mut(),
             data_count: 0,
             _pad1: 0,
+            orig_vectors: [core::ptr::null_mut(); MAX_NATIVE_RESULTS],
+            copy_vectors: [[0.0; 4]; MAX_NATIVE_RESULTS],
             arg_storage: [0; MAX_NATIVE_ARGS],
             result_storage: [0; MAX_NATIVE_RESULTS],
         }
@@ -40,8 +175,16 @@ impl ScrNativeCallContext {
     pub fn reset(&mut self) {
         self.arg_count = 0;
         self.data_count = 0;
+        self.orig_vectors = [core::ptr::null_mut(); MAX_NATIVE_RESULTS];
+        self.copy_vectors = [[0.0; 4]; MAX_NATIVE_RESULTS];
         self.arg_storage = [0; MAX_NATIVE_ARGS];
         self.result_storage = [0; MAX_NATIVE_RESULTS];
+    }
+
+    /// Bind `return_value` and `args` self-pointers to internal storage before a live RAGE call.
+    pub fn bind_storage_ptrs(&mut self) {
+        self.return_value = self.result_storage.as_mut_ptr();
+        self.args = self.arg_storage.as_mut_ptr();
     }
 
     pub fn push_u64(&mut self, val: u64) -> bool {
@@ -54,8 +197,9 @@ impl ScrNativeCallContext {
         true
     }
 
+    /// Zero-extend 32-bit signed integers into 64-bit native slots (matching `nativeCaller.h`).
     pub fn push_i32(&mut self, val: i32) -> bool {
-        self.push_u64(val as i64 as u64)
+        self.push_u64(val as u32 as u64)
     }
 
     pub fn push_f32(&mut self, val: f32) -> bool {
@@ -64,6 +208,10 @@ impl ScrNativeCallContext {
 
     pub fn push_bool(&mut self, val: bool) -> bool {
         self.push_u64(u64::from(val))
+    }
+
+    pub fn push_ptr<T>(&mut self, ptr: *mut T) -> bool {
+        self.push_u64(ptr as usize as u64)
     }
 
     pub fn push_vec3(&mut self, v: [f32; 3]) -> bool {
@@ -90,6 +238,12 @@ impl ScrNativeCallContext {
         self.result_storage[0] = val.to_bits() as u64;
     }
 
+    pub fn set_result_vec3(&mut self, v: [f32; 3]) {
+        self.result_storage[0] = v[0].to_bits() as u64;
+        self.result_storage[1] = v[1].to_bits() as u64;
+        self.result_storage[2] = v[2].to_bits() as u64;
+    }
+
     pub fn result_u64(&self) -> u64 {
         self.result_storage[0]
     }
@@ -104,6 +258,36 @@ impl ScrNativeCallContext {
 
     pub fn result_f32(&self) -> f32 {
         f32::from_bits(self.result_storage[0] as u32)
+    }
+
+    pub fn result_vec3(&self) -> [f32; 3] {
+        [
+            f32::from_bits(self.result_storage[0] as u32),
+            f32::from_bits(self.result_storage[1] as u32),
+            f32::from_bits(self.result_storage[2] as u32),
+        ]
+    }
+
+    /// Flush buffered vector results back into `orig_vectors` (`rage::scrNativeCallContext::SetVectorResults`).
+    ///
+    /// # Safety
+    /// Every non-null pointer in `orig_vectors[0..data_count]` must point to valid writable [`ScrVector3`].
+    #[allow(unsafe_code)]
+    pub unsafe fn copy_referenced_vectors_out(&mut self) {
+        let count = (self.data_count as usize).min(MAX_NATIVE_RESULTS);
+        for i in 0..count {
+            let dst = self.orig_vectors[i];
+            if !dst.is_null() {
+                // SAFETY: Caller guarantees non-null `orig_vectors[i]` is valid writable `ScrVector3`.
+                unsafe {
+                    (*dst).x = self.copy_vectors[i][0];
+                    (*dst).y = self.copy_vectors[i][1];
+                    (*dst).z = self.copy_vectors[i][2];
+                }
+                self.orig_vectors[i] = core::ptr::null_mut();
+            }
+        }
+        self.data_count = 0;
     }
 }
 

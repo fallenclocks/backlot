@@ -13,8 +13,8 @@ use std::{
 use backlot_bridge::{
     decode_ipc_line, encode_ipc_line,
     ipc::{LiveBootSelfTestSummary, LiveTelemetryPayload},
-    DumpKind, LivePluginProfileEntry, LiveSessionStatus, LiveWorldSummary, StudioIpcRequest,
-    StudioIpcResponse, MAX_IPC_LINE_BYTES,
+    DumpKind, LivePluginProfileEntry, LiveSessionStatus, LiveStructDiffEntry, LiveWorldSummary,
+    StudioIpcRequest, StudioIpcResponse, MAX_IPC_LINE_BYTES,
 };
 
 #[derive(Debug, Default)]
@@ -29,6 +29,8 @@ pub struct LiveIpcState {
     pub pending_jumps: Vec<(u64, String, u8)>,
     pub pending_hot_reload: bool,
     pub pending_garments: Vec<(u64, u8, u8)>,
+    pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
+    pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
 }
 
 /// Localhost-only NDJSON IPC server attaching **Backlot Live Studio** to a live session.
@@ -139,6 +141,9 @@ pub fn dump_filename(kind: DumpKind) -> &'static str {
         DumpKind::Natives => "natives_dump.json",
         DumpKind::Skeleton => "skeleton_dump.json",
         DumpKind::AnimDicts => "anim_dicts_dump.json",
+        DumpKind::Anchors => "anchors_dump.json",
+        DumpKind::Databinding => "databinding_dump.json",
+        DumpKind::Events => "events_dump.json",
     }
 }
 
@@ -205,6 +210,78 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
         }
         StudioIpcRequest::GetBootSelfTest => {
             StudioIpcResponse::BootSelfTest(guard.boot_selftest.clone())
+        }
+        StudioIpcRequest::StructProbeCapture {
+            label,
+            base_addr,
+            len,
+        } => {
+            let clamped_len = len.clamp(1, 64 * 1024);
+            if label.is_empty() || base_addr == 0 {
+                return StudioIpcResponse::Error {
+                    message: "StructProbeCapture requires non-empty label and non-zero base_addr"
+                        .into(),
+                };
+            }
+            let captured = if let Some(mock_bytes) = guard.mock_probe_memory.get(&base_addr) {
+                let take = mock_bytes.len().min(clamped_len);
+                Some(mock_bytes[..take].to_vec())
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    let mut buf = vec![0u8; clamped_len];
+                    crate::diagnostics::win32::try_read_process_bytes(base_addr as usize, &mut buf)
+                        .then_some(buf)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    None
+                }
+            };
+            match captured {
+                Some(bytes) => {
+                    let byte_len = bytes.len();
+                    guard.struct_probe_snapshots.insert(label.clone(), (base_addr, bytes));
+                    StudioIpcResponse::ActionAck {
+                        ok: true,
+                        message: format!(
+                            "captured {byte_len} bytes at 0x{base_addr:x} as `{label}`"
+                        ),
+                    }
+                }
+                None => StudioIpcResponse::Error {
+                    message: format!(
+                        "failed to read {clamped_len} bytes at 0x{base_addr:x}"
+                    ),
+                },
+            }
+        }
+        StudioIpcRequest::StructProbeDiff {
+            before_label,
+            after_label,
+        } => {
+            let Some((_, before)) = guard.struct_probe_snapshots.get(&before_label) else {
+                return StudioIpcResponse::Error {
+                    message: format!("unknown probe snapshot `{before_label}`"),
+                };
+            };
+            let Some((_, after)) = guard.struct_probe_snapshots.get(&after_label) else {
+                return StudioIpcResponse::Error {
+                    message: format!("unknown probe snapshot `{after_label}`"),
+                };
+            };
+            let diffs = backlot_scan::diff_struct_snapshots(before, after, 0)
+                .into_iter()
+                .map(|d| LiveStructDiffEntry {
+                    offset: d.offset,
+                    size: d.size,
+                    before_u64: d.before_u64,
+                    after_u64: d.after_u64,
+                    before_f32: d.before_f32,
+                    after_f32: d.after_f32,
+                })
+                .collect();
+            StudioIpcResponse::StructProbeDiffResult { diffs }
         }
     }
 }

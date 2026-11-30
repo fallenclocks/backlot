@@ -3,6 +3,19 @@
 All notable changes to Backlot are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.0-preview.6] - 2026-11-30
+
+### Added
+- **Day-1 RE & Discovery Kit (`backlot-scan`, `backlot-cli`, `docs/DISCOVERY_PLAYBOOK.md`):**
+  - Added `iced-x86` (`1.22.0`) PE analysis, `synthesize_unique_signature` (`backlot-cli auto-sig`), 10-domain `scan_pe_anchors` (`backlot-cli dump-anchors` with `.rdata` strings, RIP `LEA`/`MOV`/`CMP`/`CALL`/`JMP` xrefs, 1-hop `CALL` callees, and ASLR-relocated MSVC RTTI vtables), `1 GiB` `MAX_PE_DUMP_BYTES`, and binary `diff_struct_snapshots`.
+- **Deep Interception & Injection Core (`backlot-native`, `backlot-bridge`, `backlot-asi`):**
+  - Replaced hand-coded x64 length decoding with `iced-x86` `Decoder` + `BlockEncoder` relocation and W^X `±1.75 GiB` near-trampoline allocation (`detour::win32`).
+  - Hardened RAGE `scrNativeCallContext` offsets (`+0x20` / `+0x40` / `+0x80`), 24-byte `ScrVector3` copy-back, `ScriptFiberToken`, `NativeStringArena`, `BoneIdMap` (`rage8` ↔ `rage9`), RAGE↔Backlot `basis` transforms, and `RageMat34V` DFS `crSkeleton` propagation.
+  - Added `EventInterceptionPipeline`, `RuntimeSnifferLog`, `AnimStringRegistry`, 5 new `SceneCommand` variants (`InjectGameEvent`, `SetActorRootTransform`, `SuppressGameControls`, `SyncNativePrompt`, `RemoveNativePrompt`), Studio IPC `StructProbeCapture`/`StructProbeDiff` + `DumpKind::{Anchors, Databinding, Events}`, and lock-free `veh_handler` diagnostics.
+- **Native Prompts, MCM Backend & Live Menu Getters (`backlot-menu`, `backlot-menu-asi`, `backlot-sdk`, `backlot-asi`):**
+  - Added `InputArbiter` (focus stack, stuck-key TTL, focus-loss clearing, 200 ms grace window), `NativeDatabindingMenuBackend`, live `MenuHost` value getters & re-registration preservation, and `backlot_menu_{get,set}_{toggle,slider,choice}` / `backlot_menu_drain_action` C-ABI exports.
+  - Added `PromptMode` (`Press`, `Release`, `Hold`, `Mash`) + rich `InteractionPrompt` lifecycle syncing (`sync_ui_prompts_into`), automatic `menu_settings.json` persistence, and `58` Lua `host.*` APIs (adding `get_menu_toggle`, `get_menu_slider`, `get_menu_choice`, `register_native_prompt`, `remove_prompt`, `set_prompt_state`, `inject_game_event`) synced across `types/backlot.lua`, `docs/lua-api-reference.md`, and `docs/llms-full.txt`.
+
 ## [0.1.0-preview.5] - 2026-11-29
 
 ### Added

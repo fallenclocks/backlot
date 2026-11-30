@@ -1,29 +1,45 @@
 //! Isolated RAGE 8/9 FFI backend (strictly bound to the host RAGE script fiber).
 //! All Windows-specific hooking lives behind `#[cfg(target_os = "windows")]`.
 
+pub mod basis;
+pub mod bone_map;
 pub mod cr_skeleton;
 pub mod detour;
 pub mod dumpers;
+pub mod intercept;
 pub mod native_invoker;
 
+pub use basis::{
+    backlot_heading_rad_to_rage_deg, backlot_to_rage_transform, euler_xyz_deg_to_rage_yxz_deg,
+    ground_root_to_rage_entity_coords, rage_entity_coords_to_ground_root,
+    rage_heading_deg_to_backlot_rad, rage_to_backlot_transform, rage_yxz_deg_to_euler_xyz_deg,
+};
+pub use bone_map::{BoneIdMap, CanonicalBoneId, EngineBoneId, SkeletonBoneIndex};
 pub use cr_skeleton::{
     derive_skeleton_metrics_from_cr_skeleton, is_post_facial_or_helper_bone,
     rebuild_object_matrices, reconcile_root_motion_with_entity_matrix,
     should_preserve_physics_bone, ClothColliderCapsule, CrBoneMatrix3x4, CrSkeletonHookContract,
     CrSkeletonPassOrder, CrSkeletonPoseView, CrSkeletonWriteBatch, EuphoriaHandoffPayload,
+    RageMat34V,
 };
 pub use detour::{
     analyze_x64_prologue, build_abs_jmp_detour, encode_abs_jmp, DecodedInsn, DetourError,
     DetourPatch, X64_ABS_JMP_LEN,
 };
 pub use dumpers::{
-    validate_rig_dump_against_biped_v1, write_anim_dict_dump, write_native_table_dump,
-    write_skeleton_rig_dump, AnimDictDumpEntry, AnimDictTableDump, NativeDumpEntry,
-    NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
+    validate_rig_dump_against_biped_v1, validate_rig_dump_with_map, write_anim_dict_dump,
+    write_native_table_dump, write_skeleton_rig_dump, AnimDictDumpEntry, AnimDictTableDump,
+    NativeDumpEntry, NativeTableDump, SkeletonBoneDump, SkeletonRigDump,
+};
+pub use intercept::{
+    AnimStringRegistry, EventInterceptionDecision, EventInterceptionPipeline,
+    EventInterceptionRule, EventInterceptionStats, EventSource, InterceptedGameEvent,
+    RuntimeSnifferLog, SniffedDatabindingEntry, SniffedEventEntry, SniffedUiAppTransition,
+    DEFAULT_SNIFFER_RING_CAP,
 };
 pub use native_invoker::{
-    NativeHandlerTable, SafeNativeHandler, ScrNativeCallContext, MAX_NATIVE_ARGS,
-    MAX_NATIVE_RESULTS,
+    NativeHandlerTable, NativeStringArena, SafeNativeHandler, ScrNativeCallContext, ScrVector3,
+    ScriptFiberToken, DEFAULT_STRING_ARENA_CHUNK_BYTES, MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS,
 };
 
 use std::{
@@ -49,6 +65,7 @@ pub struct GameTargetProfile {
     pub module_name: String,
     pub address_lib: Option<AddressLib>,
     pub crossmap: Option<NativeCrossmap>,
+    pub bone_map: BoneIdMap,
 }
 
 impl GameTargetProfile {
@@ -59,6 +76,7 @@ impl GameTargetProfile {
             module_name: "GTA6.exe".into(),
             address_lib: None,
             crossmap: None,
+            bone_map: BoneIdMap::gta5_canonical(),
         }
     }
 
@@ -71,6 +89,7 @@ impl GameTargetProfile {
             module_name: "RDR2.exe".into(),
             address_lib: None,
             crossmap: None,
+            bone_map: BoneIdMap::rdr2_rage8(),
         }
     }
 }
@@ -110,11 +129,39 @@ pub const RAGE9_SIGNATURE_CHAINS: &[SignatureChain] = &[
         symbol: "rage_wanted_bolo_tracker",
         patterns: &[],
     },
+    SignatureChain {
+        symbol: "rage_ped_intelligence_add_event",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_shocking_events_add_event",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_databinding_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_uiapps_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_cr_skeleton_update",
+        patterns: &[],
+    },
 ];
 
 /// Placeholder AoB signature table for the optional RDR2 (RAGE 8) testbed profile.
 /// Every offset must pass `SignatureChain::resolve` (unique match) before any hook activates.
 pub const RDR2_TESTBED_SIGNATURE_CHAINS: &[SignatureChain] = &[
+    SignatureChain {
+        symbol: "rdr2_script_fiber_tick",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_native_registration_table",
+        patterns: &[],
+    },
     SignatureChain {
         symbol: "rdr2_cr_skeleton_update",
         patterns: &[],
@@ -129,6 +176,18 @@ pub const RDR2_TESTBED_SIGNATURE_CHAINS: &[SignatureChain] = &[
     },
     SignatureChain {
         symbol: "rdr2_ped_appearance_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_ped_intelligence_add_event",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_databinding_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_ui_prompt_mgr",
         patterns: &[],
     },
 ];
@@ -342,6 +401,37 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         visible: bool,
         near_clip_m: f32,
     );
+    fn inject_game_event(
+        &mut self,
+        event_hash: u32,
+        source_actor: Option<EntityHandle>,
+        target_actor: Option<EntityHandle>,
+        world_pos: [f32; 3],
+        radius_m: f32,
+    );
+    fn set_actor_root_transform(
+        &mut self,
+        actor: EntityHandle,
+        position: [f32; 3],
+        rotation: [f32; 4],
+        no_offset: bool,
+    );
+    fn suppress_game_controls(&mut self, all: bool, action_hashes: &[u32]);
+    #[allow(clippy::too_many_arguments)]
+    fn sync_native_prompt(
+        &mut self,
+        prompt_id: u64,
+        control_action_hash: u32,
+        label: &str,
+        mode: u8,
+        hold_ms: u32,
+        target_entity: Option<EntityHandle>,
+        group_id: u64,
+        tab_index: u8,
+        visible: bool,
+        enabled: bool,
+    );
+    fn remove_native_prompt(&mut self, prompt_id: u64);
 
     fn raycast_surface(
         &self,
@@ -506,6 +596,38 @@ pub enum RecordedNativeCall {
         actor: EntityHandle,
         visible: bool,
         near_clip_m: f32,
+    },
+    InjectGameEvent {
+        event_hash: u32,
+        source_actor: Option<EntityHandle>,
+        target_actor: Option<EntityHandle>,
+        world_pos: [f32; 3],
+        radius_m: f32,
+    },
+    SetActorRootTransform {
+        actor: EntityHandle,
+        position: [f32; 3],
+        rotation: [f32; 4],
+        no_offset: bool,
+    },
+    SuppressGameControls {
+        all: bool,
+        action_hashes: Vec<u32>,
+    },
+    SyncNativePrompt {
+        prompt_id: u64,
+        control_action_hash: u32,
+        label: String,
+        mode: u8,
+        hold_ms: u32,
+        target_entity: Option<EntityHandle>,
+        group_id: u64,
+        tab_index: u8,
+        visible: bool,
+        enabled: bool,
+    },
+    RemoveNativePrompt {
+        prompt_id: u64,
     },
 }
 
@@ -1161,6 +1283,81 @@ impl Rage9NativeOps for StubNativeOps {
             });
     }
 
+    fn inject_game_event(
+        &mut self,
+        event_hash: u32,
+        source_actor: Option<EntityHandle>,
+        target_actor: Option<EntityHandle>,
+        world_pos: [f32; 3],
+        radius_m: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::InjectGameEvent {
+                event_hash,
+                source_actor,
+                target_actor,
+                world_pos,
+                radius_m,
+            });
+    }
+
+    fn set_actor_root_transform(
+        &mut self,
+        actor: EntityHandle,
+        position: [f32; 3],
+        rotation: [f32; 4],
+        no_offset: bool,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetActorRootTransform {
+                actor,
+                position,
+                rotation,
+                no_offset,
+            });
+    }
+
+    fn suppress_game_controls(&mut self, all: bool, action_hashes: &[u32]) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SuppressGameControls {
+                all,
+                action_hashes: action_hashes.to_vec(),
+            });
+    }
+
+    fn sync_native_prompt(
+        &mut self,
+        prompt_id: u64,
+        control_action_hash: u32,
+        label: &str,
+        mode: u8,
+        hold_ms: u32,
+        target_entity: Option<EntityHandle>,
+        group_id: u64,
+        tab_index: u8,
+        visible: bool,
+        enabled: bool,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SyncNativePrompt {
+                prompt_id,
+                control_action_hash,
+                label: label.to_string(),
+                mode,
+                hold_ms,
+                target_entity,
+                group_id,
+                tab_index,
+                visible,
+                enabled,
+            });
+    }
+
+    fn remove_native_prompt(&mut self, prompt_id: u64) {
+        self.recorded_calls
+            .push(RecordedNativeCall::RemoveNativePrompt { prompt_id });
+    }
+
     fn raycast_surface(
         &self,
         origin: [f32; 3],
@@ -1481,6 +1678,64 @@ impl Rage9NativeOps for Win32Rage9Ops {
             .set_first_person_head_visibility(actor, visible, near_clip_m);
     }
 
+    fn inject_game_event(
+        &mut self,
+        event_hash: u32,
+        source_actor: Option<EntityHandle>,
+        target_actor: Option<EntityHandle>,
+        world_pos: [f32; 3],
+        radius_m: f32,
+    ) {
+        self.inner
+            .inject_game_event(event_hash, source_actor, target_actor, world_pos, radius_m);
+    }
+
+    fn set_actor_root_transform(
+        &mut self,
+        actor: EntityHandle,
+        position: [f32; 3],
+        rotation: [f32; 4],
+        no_offset: bool,
+    ) {
+        self.inner
+            .set_actor_root_transform(actor, position, rotation, no_offset);
+    }
+
+    fn suppress_game_controls(&mut self, all: bool, action_hashes: &[u32]) {
+        self.inner.suppress_game_controls(all, action_hashes);
+    }
+
+    fn sync_native_prompt(
+        &mut self,
+        prompt_id: u64,
+        control_action_hash: u32,
+        label: &str,
+        mode: u8,
+        hold_ms: u32,
+        target_entity: Option<EntityHandle>,
+        group_id: u64,
+        tab_index: u8,
+        visible: bool,
+        enabled: bool,
+    ) {
+        self.inner.sync_native_prompt(
+            prompt_id,
+            control_action_hash,
+            label,
+            mode,
+            hold_ms,
+            target_entity,
+            group_id,
+            tab_index,
+            visible,
+            enabled,
+        );
+    }
+
+    fn remove_native_prompt(&mut self, prompt_id: u64) {
+        self.inner.remove_native_prompt(prompt_id);
+    }
+
     fn raycast_surface(
         &self,
         origin: [f32; 3],
@@ -1566,6 +1821,7 @@ pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     dict_states: BTreeMap<AnimDictHash, AnimDictStatus>,
     active_cameras: BTreeSet<SceneInstanceId>,
     cleared_camera_ticks: BTreeMap<SceneInstanceId, TickId>,
+    pairwise_no_collision: BTreeSet<(EntityHandle, EntityHandle)>,
 }
 
 impl Default for Rage9Bridge<StubNativeOps> {
@@ -1588,6 +1844,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             dict_states: BTreeMap::new(),
             active_cameras: BTreeSet::new(),
             cleared_camera_ticks: BTreeMap::new(),
+            pairwise_no_collision: BTreeSet::new(),
         }
     }
 
@@ -1631,6 +1888,49 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
     /// Number of active cinematic cameras currently tracked.
     pub fn active_camera_count(&self) -> usize {
         self.active_cameras.len()
+    }
+
+    fn canonical_pair(a: EntityHandle, b: EntityHandle) -> (EntityHandle, EntityHandle) {
+        if (a.raw, a.gen) <= (b.raw, b.gen) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// Detect a RAGE script-VM reload (same OS thread, changed Win32 script fiber pointer)
+    /// and rebind the fiber pointer without logging a thread-affinity violation.
+    pub fn detect_script_vm_reset(&mut self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(expected_tid) = self.fiber_thread {
+                if std::thread::current().id() == expected_tid {
+                    let current = win32_fiber::current_fiber_id();
+                    if current != self.fiber_ptr {
+                        self.fiber_ptr = current;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Re-apply per-frame RAGE invariants (such as `SET_ENTITY_NO_COLLISION_ENTITY(..., thisFrameOnly=true)`
+    /// across N>2 active scene actor pairs) while pruning despawned pairs.
+    pub fn reapply_frame_invariants(&mut self) {
+        if !self.enforce_fiber_affinity() {
+            return;
+        }
+        let pairs: Vec<(EntityHandle, EntityHandle)> =
+            self.pairwise_no_collision.iter().copied().collect();
+        for (a, b) in pairs {
+            if self.is_valid_entity(a) && self.is_valid_entity(b) {
+                self.ops.set_pairwise_no_collision(a, b, true);
+            } else {
+                self.pairwise_no_collision.remove(&(a, b));
+            }
+        }
     }
 
     fn check_fiber_affinity(&self) -> bool {
@@ -1748,9 +2048,16 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     }
                 }
                 SceneCommand::SetPairwiseNoCollision { a, b, suppress } => {
+                    let pair = Self::canonical_pair(*a, *b);
+                    if !*suppress {
+                        self.pairwise_no_collision.remove(&pair);
+                    }
                     if !self.is_valid_entity(*a) || !self.is_valid_entity(*b) {
                         dropped += 1;
                         continue;
+                    }
+                    if *suppress {
+                        self.pairwise_no_collision.insert(pair);
                     }
                     self.ops.set_pairwise_no_collision(*a, *b, *suppress);
                 }
@@ -2158,6 +2465,75 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                     }
                     self.ops
                         .set_first_person_head_visibility(*actor, *visible, *near_clip_m);
+                }
+                SceneCommand::InjectGameEvent {
+                    event_hash,
+                    source_actor,
+                    target_actor,
+                    world_pos,
+                    radius_m,
+                } => {
+                    if source_actor.is_some_and(|a| !self.is_valid_entity(a))
+                        || target_actor.is_some_and(|a| !self.is_valid_entity(a))
+                    {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.inject_game_event(
+                        *event_hash,
+                        *source_actor,
+                        *target_actor,
+                        *world_pos,
+                        *radius_m,
+                    );
+                }
+                SceneCommand::SetActorRootTransform {
+                    actor,
+                    position,
+                    rotation,
+                    no_offset,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops
+                        .set_actor_root_transform(*actor, *position, *rotation, *no_offset);
+                }
+                SceneCommand::SuppressGameControls { all, action_hashes } => {
+                    self.ops.suppress_game_controls(*all, action_hashes);
+                }
+                SceneCommand::SyncNativePrompt {
+                    prompt_id,
+                    control_action_hash,
+                    label,
+                    mode,
+                    hold_ms,
+                    target_entity,
+                    group_id,
+                    tab_index,
+                    visible,
+                    enabled,
+                } => {
+                    if target_entity.is_some_and(|e| !self.is_valid_entity(e)) {
+                        dropped += 1;
+                        continue;
+                    }
+                    self.ops.sync_native_prompt(
+                        *prompt_id,
+                        *control_action_hash,
+                        label,
+                        *mode,
+                        *hold_ms,
+                        *target_entity,
+                        *group_id,
+                        *tab_index,
+                        *visible,
+                        *enabled,
+                    );
+                }
+                SceneCommand::RemoveNativePrompt { prompt_id } => {
+                    self.ops.remove_native_prompt(*prompt_id);
                 }
             }
         }
@@ -3095,7 +3471,8 @@ mod tests {
             }
         );
 
-        assert_eq!(RDR2_TESTBED_SIGNATURE_CHAINS.len(), 4);
+        assert_eq!(RDR2_TESTBED_SIGNATURE_CHAINS.len(), 9);
+        assert_eq!(RAGE9_SIGNATURE_CHAINS.len(), 13);
     }
 
     #[test]
@@ -3245,5 +3622,291 @@ mod tests {
                 near_clip_m: 0.025,
             }]
         );
+    }
+
+    #[test]
+    fn iced_detour_relocates_short_branches_multibyte_nop_and_avx() {
+        // 0F 1F 44 00 00        nop dword ptr [rax+rax+0] (5 B)
+        // EB 04                 jmp +4 -> target+11         (2 B)
+        // 74 02                 je  +2 -> target+11         (2 B)
+        // C5 F8 28 05 00 01 00 00 vmovaps xmm0, [rip+0x100] (8 B)
+        let code: [u8; 17] = [
+            0x0F, 0x1F, 0x44, 0x00, 0x00,
+            0xEB, 0x04,
+            0x74, 0x02,
+            0xC5, 0xF8, 0x28, 0x05, 0x00, 0x01, 0x00, 0x00,
+        ];
+        let target_addr = 0x7FF7_0010_0000u64;
+        let hook_addr = 0x7FF8_0020_0000u64;
+        let trampoline_addr = 0x7FF7_0012_0000u64;
+
+        let patch = build_abs_jmp_detour(target_addr, hook_addr, &code, trampoline_addr).unwrap();
+        assert_eq!(patch.stolen_len, 17);
+        assert!(patch.trampoline_bytes.len() > 17);
+
+        // Decode relocated trampoline with iced-x86 and verify widened JMP/JCC targets & VMOVAPS target.
+        let mut decoder = iced_x86::Decoder::with_ip(
+            64,
+            &patch.trampoline_bytes,
+            trampoline_addr,
+            iced_x86::DecoderOptions::NONE,
+        );
+        let mut decoded = Vec::new();
+        while decoder.can_decode() {
+            decoded.push(decoder.decode());
+        }
+        // Check widened JMP & JCC still target original target_addr + 11.
+        assert_eq!(decoded[1].near_branch_target(), target_addr + 11);
+        assert_eq!(decoded[2].near_branch_target(), target_addr + 11);
+        // Check VMOVAPS RIP-rel operand still points to target_addr + 17 + 0x100.
+        assert_eq!(decoded[3].ip_rel_memory_address(), target_addr + 17 + 0x100);
+        // Trailing abs jump returns to target_addr + 17.
+        assert!(patch.trampoline_bytes.ends_with(&encode_abs_jmp(target_addr + 17)));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn scr_context_abi_vector_writeback_and_string_arena_work() {
+        assert_eq!(core::mem::size_of::<ScrVector3>(), 24);
+        assert_eq!(core::mem::offset_of!(ScrNativeCallContext, orig_vectors), 0x20);
+        assert_eq!(core::mem::offset_of!(ScrNativeCallContext, copy_vectors), 0x40);
+        assert_eq!(core::mem::offset_of!(ScrNativeCallContext, arg_storage), 0x80);
+
+        let mut ctx = ScrNativeCallContext::new();
+        assert!(ctx.push_i32(-1));
+        assert_eq!(ctx.arg_u64(0), Some(0xFFFF_FFFF));
+        ctx.bind_storage_ptrs();
+        assert_eq!(ctx.args, ctx.arg_storage.as_mut_ptr());
+        assert_eq!(ctx.return_value, ctx.result_storage.as_mut_ptr());
+
+        let mut out_vec = ScrVector3::default();
+        ctx.orig_vectors[0] = &mut out_vec;
+        ctx.copy_vectors[0] = [1.25, -2.5, 3.75, 0.0];
+        ctx.data_count = 1;
+        unsafe { ctx.copy_referenced_vectors_out() };
+        assert_eq!(out_vec.to_array(), [1.25, -2.5, 3.75]);
+        assert_eq!(ctx.data_count, 0);
+
+        let mut arena = NativeStringArena::new(256);
+        let p1 = arena.push_cstr("LITERAL_STRING");
+        let big = "x".repeat(300);
+        let p2 = arena.push_cstr(&big);
+        assert_eq!(arena.chunk_count(), 2);
+        // p1 remains valid even after forcing a second chunk allocation.
+        let s1 = unsafe { core::ffi::CStr::from_ptr(p1).to_str().unwrap() };
+        let s2 = unsafe { core::ffi::CStr::from_ptr(p2).to_str().unwrap() };
+        assert_eq!(s1, "LITERAL_STRING");
+        assert_eq!(s2.len(), 300);
+        arena.reset();
+        let p3 = arena.push_cstr("ok");
+        assert_eq!(unsafe { core::ffi::CStr::from_ptr(p3).to_str().unwrap() }, "ok");
+    }
+
+    #[test]
+    fn bone_map_mat34v_out_of_order_skeleton_and_basis_conversions_roundtrip() {
+        // 1. RDR2 bone mapping + from_rig_dump name normalization
+        let rdr2 = BoneIdMap::rdr2_rage8();
+        assert_eq!(
+            rdr2.to_engine(CanonicalBoneId(backlot_bridge::bones::SKEL_HEAD)),
+            EngineBoneId(21030)
+        );
+        assert_eq!(
+            rdr2.to_canonical(EngineBoneId(22798)),
+            CanonicalBoneId(backlot_bridge::bones::SKEL_R_HAND)
+        );
+        let rdr2_dump = SkeletonRigDump {
+            schema_version: 1,
+            rig_name: "rdr2_biped".into(),
+            bones: backlot_bridge::RAGE9_BIPED_V1_BONES
+                .iter()
+                .enumerate()
+                .map(|(i, &(name, canon))| {
+                    let eng = rdr2.to_engine(CanonicalBoneId(canon)).0;
+                    let rdr2_name = if name == "SKEL_Neck_1" {
+                        "SKEL_Neck1".to_string()
+                    } else {
+                        name.to_string()
+                    };
+                    SkeletonBoneDump {
+                        bone_id: eng,
+                        index: i as u16,
+                        parent_index: if i == 0 { -1 } else { 0 },
+                        name: rdr2_name,
+                    }
+                })
+                .collect(),
+        };
+        assert!(validate_rig_dump_against_biped_v1(&rdr2_dump).len() > 15);
+        assert!(validate_rig_dump_with_map(&rdr2_dump, &rdr2).is_empty());
+        let auto_map = BoneIdMap::from_rig_dump(&rdr2_dump);
+        assert_eq!(auto_map.mapped_count(), 22);
+
+        // 2. RageMat34V (64B) <-> CrBoneMatrix3x4 (48B) exact roundtrip
+        let tf = TransformPod::from_glam(
+            glam::Vec3::new(1.5, -2.25, 0.75),
+            glam::Quat::from_euler(glam::EulerRot::XYZ, 0.2, -0.4, 0.8),
+        );
+        let m3x4 = CrBoneMatrix3x4::from_transform_pod(tf);
+        let mat34v = RageMat34V::from_bone_matrix_3x4(&m3x4);
+        assert_eq!(core::mem::size_of::<RageMat34V>(), 64);
+        let round = mat34v.to_bone_matrix_3x4().to_transform_pod();
+        for i in 0..3 {
+            assert!((round.position[i] - tf.position[i]).abs() < 1e-5);
+        }
+        assert!(round.rotation_quat().dot(tf.rotation_quat()).abs() > 0.9999);
+
+        // 3. Out-of-order parent_indices in rebuild_object_matrices
+        let locals = vec![
+            CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                position: [0.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            }),
+            CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                position: [1.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+            }),
+        ];
+        // Child at index 0 references parent at index 1!
+        let objs = rebuild_object_matrices(&[1, -1], &locals);
+        let child_world = objs[0].to_transform_pod();
+        // +2Y rotated +90Z around (1,0,0) -> (-1, 0, 0)
+        assert!((child_world.position[0] - (-1.0)).abs() < 1e-5);
+        assert!(child_world.position[1].abs() < 1e-5);
+
+        // 4. RDR2 FB_ / RB_ / SH_ / GC_ / CP_ prefixes
+        assert!(is_post_facial_or_helper_bone("FB_Jaw"));
+        assert!(is_post_facial_or_helper_bone("RB_L_ForearmRoll"));
+        assert!(should_preserve_physics_bone("SH_Satchel", &[], 123));
+        assert!(should_preserve_physics_bone("GC_HeelHeight", &[], 124));
+        assert!(should_preserve_physics_bone("CP_Belly", &[], 125));
+
+        // 5. Basis conversions
+        assert!((backlot_heading_rad_to_rage_deg(0.0) - 180.0).abs() < 1e-4);
+        assert!(rage_heading_deg_to_backlot_rad(180.0).abs() < 1e-4);
+        assert!((backlot_heading_rad_to_rage_deg(core::f32::consts::FRAC_PI_2) - 270.0).abs() < 1e-4);
+        let back_tf = rage_to_backlot_transform(tf);
+        let restored = backlot_to_rage_transform(back_tf);
+        assert!(restored.rotation_quat().dot(tf.rotation_quat()).abs() > 0.9999);
+        let xyz = [15.0, -25.0, 40.0];
+        let yxz = euler_xyz_deg_to_rage_yxz_deg(xyz);
+        let xyz_back = rage_yxz_deg_to_euler_xyz_deg(yxz);
+        for i in 0..3 {
+            assert!((xyz[i] - xyz_back[i]).abs() < 1e-3);
+        }
+        let ground = rage_entity_coords_to_ground_root([1.0, 2.0, 3.0], 0.98);
+        assert_eq!(ground_root_to_rage_entity_coords(ground, 0.98), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn event_pipeline_sniffer_anim_strings_and_new_bridge_commands_work() {
+        let mut pipe = EventInterceptionPipeline::default();
+        pipe.add_rule(EventInterceptionRule {
+            rule_id: "drop_shocking".into(),
+            priority: 10,
+            source_filter: Some(EventSource::ShockingEventsAddEvent),
+            event_type_hash: Some(0xAAAA_0001),
+            target_actor: None,
+            drop: true,
+            rewrite_event_type: None,
+        });
+        pipe.add_rule(EventInterceptionRule {
+            rule_id: "rewrite_dmg".into(),
+            priority: 5,
+            source_filter: Some(EventSource::PedIntelligenceAddEvent),
+            event_type_hash: Some(0xBBBB_0002),
+            target_actor: None,
+            drop: false,
+            rewrite_event_type: Some(0xCCCC_0003),
+        });
+
+        let ev_drop = InterceptedGameEvent {
+            tick: 1,
+            source: EventSource::ShockingEventsAddEvent,
+            event_type_hash: 0xAAAA_0001,
+            source_actor: None,
+            target_actor: None,
+            world_pos: [0.0; 3],
+            radius_m: 10.0,
+            payload_u64: 0,
+        };
+        assert_eq!(pipe.evaluate(&ev_drop), EventInterceptionDecision::Drop);
+
+        let ev_rw = InterceptedGameEvent {
+            source: EventSource::PedIntelligenceAddEvent,
+            event_type_hash: 0xBBBB_0002,
+            ..ev_drop.clone()
+        };
+        match pipe.evaluate(&ev_rw) {
+            EventInterceptionDecision::Rewrite(r) => assert_eq!(r.event_type_hash, 0xCCCC_0003),
+            other => panic!("expected Rewrite, got {other:?}"),
+        }
+        assert_eq!(pipe.stats().dropped, 1);
+        assert_eq!(pipe.stats().rewritten, 1);
+
+        let mut anims = AnimStringRegistry::default();
+        let d_hash = anims.register_dict("script_amb@greet");
+        let c_hash = anims.register_clip("wave_hello");
+        assert_eq!(anims.dict_name(d_hash), Some("script_amb@greet"));
+        assert_eq!(anims.clip_name(c_hash), Some("wave_hello"));
+
+        let mut ops = StubNativeOps::default();
+        let a = ops.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = ops.spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        let mut bridge = Rage9Bridge::new(ops);
+        bridge.bind_current_thread_as_script_fiber();
+        bridge.capture_snapshot(0, &mut WorldSnapshot::default());
+
+        let dropped = bridge.execute_commands(
+            1,
+            &[
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SetPairwiseNoCollision {
+                        a,
+                        b,
+                        suppress: true,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::InjectGameEvent {
+                        event_hash: 0x1234_5678,
+                        source_actor: Some(a),
+                        target_actor: Some(b),
+                        world_pos: [1.0, 2.0, 0.0],
+                        radius_m: 12.0,
+                    },
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: SceneCommand::SyncNativePrompt {
+                        prompt_id: 99,
+                        control_action_hash: 0xDEADBEEF,
+                        label: "Say Hello".into(),
+                        mode: 2,
+                        hold_ms: 400,
+                        target_entity: Some(b),
+                        group_id: 77,
+                        tab_index: 1,
+                        visible: true,
+                        enabled: true,
+                    },
+                },
+            ],
+        );
+        assert_eq!(dropped, 0);
+        bridge.reapply_frame_invariants();
+        let pairwise_calls = bridge
+            .ops()
+            .recorded_calls()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    RecordedNativeCall::SetPairwiseNoCollision { suppress: true, .. }
+                )
+            })
+            .count();
+        assert_eq!(pairwise_calls, 2);
     }
 }

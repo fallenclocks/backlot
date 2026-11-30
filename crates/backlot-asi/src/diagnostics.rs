@@ -559,7 +559,10 @@ pub mod win32 {
     use core::ffi::c_void;
     use std::{
         path::{Path, PathBuf},
-        sync::{Mutex, OnceLock},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            OnceLock,
+        },
     };
 
     use super::{
@@ -669,8 +672,9 @@ pub mod win32 {
     const PAGE_NOACCESS: u32 = 0x01;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
-    static VEH_LOGS_DIR: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+    static VEH_LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
     static VEH_INSTALLED: OnceLock<bool> = OnceLock::new();
+    static MINIDUMP_WRITE_DUMP_FN: AtomicUsize = AtomicUsize::new(0);
 
     pub fn try_read_process_bytes(addr: usize, out: &mut [u8]) -> bool {
         let mut mbi = MemoryBasicInformation::default();
@@ -712,11 +716,19 @@ pub mod win32 {
     }
 
     /// Install a process-wide Vectored Exception Handler that records crash reports & minidumps
-    /// into `logs_dir`.
+    /// into `logs_dir` without acquiring locks or loading DLLs inside `veh_handler`.
     pub fn install_veh_crash_handler(logs_dir: PathBuf) -> bool {
-        let cell = VEH_LOGS_DIR.get_or_init(|| Mutex::new(logs_dir.clone()));
-        if let Ok(mut g) = cell.lock() {
-            *g = logs_dir;
+        let _ = VEH_LOGS_DIR.set(logs_dir);
+        if MINIDUMP_WRITE_DUMP_FN.load(Ordering::Acquire) == 0 {
+            let dbghelp = unsafe { LoadLibraryA(c"dbghelp.dll".as_ptr().cast::<u8>()) };
+            if !dbghelp.is_null() {
+                let proc = unsafe {
+                    GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr().cast::<u8>())
+                };
+                if !proc.is_null() {
+                    MINIDUMP_WRITE_DUMP_FN.store(proc as usize, Ordering::Release);
+                }
+            }
         }
         *VEH_INSTALLED.get_or_init(|| {
             let h = unsafe { AddVectoredExceptionHandler(1, veh_handler) };
@@ -743,20 +755,18 @@ pub mod win32 {
         let addr = (*rec).exception_address as u64;
         let breadcrumbs = snapshot_veh_breadcrumbs();
         let stack_frames = capture_stack_frames();
-        if let Some(cell) = VEH_LOGS_DIR.get() {
-            if let Ok(dir) = cell.lock() {
-                let dmp_path = dir.join(format!("crash_{}.dmp", now_unix_ms()));
-                let dmp_written = write_minidump_best_effort(&dmp_path, info);
-                let report = build_crash_report_with_frames(
-                    code,
-                    addr,
-                    "fatal exception captured by Backlot VEH",
-                    &breadcrumbs,
-                    dmp_written.then(|| dmp_path.display().to_string()),
-                    stack_frames,
-                );
-                let _ = write_crash_report_atomic(&dir, &report);
-            }
+        if let Some(dir) = VEH_LOGS_DIR.get() {
+            let dmp_path = dir.join(format!("crash_{}.dmp", now_unix_ms()));
+            let dmp_written = write_minidump_best_effort(&dmp_path, info);
+            let report = build_crash_report_with_frames(
+                code,
+                addr,
+                "fatal exception captured by Backlot VEH",
+                &breadcrumbs,
+                dmp_written.then(|| dmp_path.display().to_string()),
+                stack_frames,
+            );
+            let _ = write_crash_report_atomic(dir, &report);
         }
         EXCEPTION_CONTINUE_SEARCH
     }
@@ -794,14 +804,11 @@ pub mod win32 {
 
     unsafe fn write_minidump_best_effort(path: &Path, info: *mut ExceptionPointers) -> bool {
         use std::os::windows::ffi::OsStrExt;
-        let dbghelp = LoadLibraryA(c"dbghelp.dll".as_ptr().cast::<u8>());
-        if dbghelp.is_null() {
+        let proc_addr = MINIDUMP_WRITE_DUMP_FN.load(Ordering::Acquire);
+        if proc_addr == 0 {
             return false;
         }
-        let proc = GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr().cast::<u8>());
-        if proc.is_null() {
-            return false;
-        }
+        let proc = proc_addr as *mut c_void;
         let wide: Vec<u16> = path
             .as_os_str()
             .encode_wide()

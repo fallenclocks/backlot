@@ -229,14 +229,14 @@ unsafe extern "C" fn host_register_prompt(ctx: *mut c_void, desc: *const PromptD
             Ok(s) => s,
             Err(e) => return e,
         };
-        ui.register_prompt(InteractionPrompt {
-            id_hash: d.id_hash,
+        ui.register_prompt(InteractionPrompt::simple(
+            d.id_hash,
             plugin_id_hash,
-            scene_hash: d.scene_hash,
+            d.scene_hash,
             label,
             input_hint,
-            priority: d.priority,
-        })
+            d.priority,
+        ))
     })
 }
 

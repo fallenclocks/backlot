@@ -50,8 +50,8 @@ impl<'a> MemoryReader for SliceMemoryReader<'a> {
     }
 }
 
-/// Maximum single-module PE dump size (256 MiB).
-pub const MAX_PE_DUMP_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum single-module PE dump size (1 GiB).
+pub const MAX_PE_DUMP_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Dump a mapped PE32+ module from `reader` starting at `base_addr`, reading page-by-page
 /// so unreadable guard pages do not abort the dump.

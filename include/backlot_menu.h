@@ -17,6 +17,7 @@ extern "C" {
 #define BACKLOT_MENU_ERR_INVALID_UTF8 2u
 #define BACKLOT_MENU_ERR_CAPACITY     3u
 #define BACKLOT_MENU_ERR_INTERNAL     4u
+#define BACKLOT_MENU_ERR_EMPTY        5u
 
 /* Packed ABI version: (major << 16) | minor. */
 uint32_t backlot_menu_api_version(void);
@@ -68,6 +69,17 @@ void backlot_menu_set_open(uint32_t open);
 
 size_t backlot_menu_tab_count(void);
 size_t backlot_menu_item_count(void);
+
+uint32_t backlot_menu_get_toggle(uint64_t item_id_hash, uint32_t* out_val);
+uint32_t backlot_menu_get_slider(uint64_t item_id_hash, float* out_val);
+uint32_t backlot_menu_get_choice(uint64_t item_id_hash, uint32_t* out_index);
+uint32_t backlot_menu_set_toggle(uint64_t item_id_hash, uint32_t value);
+uint32_t backlot_menu_set_slider(uint64_t item_id_hash, float value);
+uint32_t backlot_menu_drain_action(
+    uint64_t* out_tab_hash,
+    uint64_t* out_item_hash,
+    uint64_t* out_owner_id
+);
 
 #ifdef __cplusplus
 }

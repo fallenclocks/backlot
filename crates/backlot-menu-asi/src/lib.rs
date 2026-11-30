@@ -19,6 +19,7 @@ pub const BACKLOT_MENU_ERR_INVALID_ARG: u32 = 1;
 pub const BACKLOT_MENU_ERR_INVALID_UTF8: u32 = 2;
 pub const BACKLOT_MENU_ERR_CAPACITY: u32 = 3;
 pub const BACKLOT_MENU_ERR_INTERNAL: u32 = 4;
+pub const BACKLOT_MENU_ERR_EMPTY: u32 = 5;
 
 const MAX_MENU_TEXT_BYTES: usize = 256;
 
@@ -259,6 +260,130 @@ pub extern "C" fn backlot_menu_item_count() -> usize {
     catch_unwind(AssertUnwindSafe(|| with_host(|host| host.item_count()))).unwrap_or(0)
 }
 
+/// Read the current boolean toggle state for `item_id_hash`.
+///
+/// # Safety
+/// `out_val` must be non-null and writable for `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_get_toggle(item_id_hash: u64, out_val: *mut u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 || out_val.is_null() {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.get_toggle(item_id_hash) {
+            Some(v) => {
+                // SAFETY: `out_val` validated non-null by guard above.
+                unsafe { *out_val = u32::from(v) };
+                BACKLOT_MENU_OK
+            }
+            None => BACKLOT_MENU_ERR_INVALID_ARG,
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Read the current float slider value for `item_id_hash`.
+///
+/// # Safety
+/// `out_val` must be non-null and writable for `f32`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_get_slider(item_id_hash: u64, out_val: *mut f32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 || out_val.is_null() {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.get_slider(item_id_hash) {
+            Some(v) => {
+                // SAFETY: `out_val` validated non-null by guard above.
+                unsafe { *out_val = v };
+                BACKLOT_MENU_OK
+            }
+            None => BACKLOT_MENU_ERR_INVALID_ARG,
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Read the current 0-based choice index for `item_id_hash`.
+///
+/// # Safety
+/// `out_index` must be non-null and writable for `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_get_choice(item_id_hash: u64, out_index: *mut u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 || out_index.is_null() {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.get_choice(item_id_hash) {
+            Some(idx) => {
+                // SAFETY: `out_index` validated non-null by guard above.
+                unsafe { *out_index = idx as u32 };
+                BACKLOT_MENU_OK
+            }
+            None => BACKLOT_MENU_ERR_INVALID_ARG,
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_set_toggle(item_id_hash: u64, value: u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.set_toggle(item_id_hash, value != 0) {
+            Ok(()) => BACKLOT_MENU_OK,
+            Err(e) => map_menu_err(e),
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub extern "C" fn backlot_menu_set_slider(item_id_hash: u64, value: f32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if item_id_hash == 0 {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.set_slider(item_id_hash, value) {
+            Ok(()) => BACKLOT_MENU_OK,
+            Err(e) => map_menu_err(e),
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
+/// Pop one queued menu action event into caller-provided `out_*` pointers (`BACKLOT_MENU_ERR_EMPTY` if empty).
+///
+/// # Safety
+/// All three `out_*` pointers must be non-null and writable for `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_menu_drain_action(
+    out_tab_hash: *mut u64,
+    out_item_hash: *mut u64,
+    out_owner_id: *mut u64,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_tab_hash.is_null() || out_item_hash.is_null() || out_owner_id.is_null() {
+            return BACKLOT_MENU_ERR_INVALID_ARG;
+        }
+        with_host(|host| match host.pop_action() {
+            Some(first) => {
+                // SAFETY: Non-null validated above.
+                unsafe {
+                    *out_tab_hash = first.tab_id_hash;
+                    *out_item_hash = first.item_id_hash;
+                    *out_owner_id = first.owner_id;
+                }
+                BACKLOT_MENU_OK
+            }
+            None => BACKLOT_MENU_ERR_EMPTY,
+        })
+    }))
+    .unwrap_or(BACKLOT_MENU_ERR_INTERNAL)
+}
+
 #[cfg(target_os = "windows")]
 mod win32_entry {
     use core::ffi::c_void;
@@ -358,6 +483,39 @@ mod tests {
 
         assert!(backlot_menu_tab_count() >= 1);
         assert!(backlot_menu_item_count() >= 3);
+
+        unsafe {
+            let mut toggle_val = 99u32;
+            assert_eq!(backlot_menu_get_toggle(2001, &mut toggle_val), BACKLOT_MENU_OK);
+            assert_eq!(toggle_val, 1);
+
+            let mut slider_val = 0.0f32;
+            assert_eq!(backlot_menu_get_slider(2002, &mut slider_val), BACKLOT_MENU_OK);
+            assert!((slider_val - 0.5).abs() < 1e-5);
+
+            assert_eq!(backlot_menu_set_toggle(2001, 0), BACKLOT_MENU_OK);
+            assert_eq!(backlot_menu_set_slider(2002, 0.8), BACKLOT_MENU_OK);
+            assert_eq!(backlot_menu_get_toggle(2001, &mut toggle_val), BACKLOT_MENU_OK);
+            assert_eq!(toggle_val, 0);
+            assert_eq!(backlot_menu_get_slider(2002, &mut slider_val), BACKLOT_MENU_OK);
+            assert!((slider_val - 0.8).abs() < 1e-5);
+
+            let (mut tab_h, mut item_h, mut owner_h) = (0u64, 0u64, 0u64);
+            assert_eq!(
+                backlot_menu_drain_action(&mut tab_h, &mut item_h, &mut owner_h),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!((tab_h, item_h, owner_h), (1001, 2001, owner_a));
+            assert_eq!(
+                backlot_menu_drain_action(&mut tab_h, &mut item_h, &mut owner_h),
+                BACKLOT_MENU_OK
+            );
+            assert_eq!((tab_h, item_h, owner_h), (1001, 2002, owner_a));
+            assert_eq!(
+                backlot_menu_drain_action(&mut tab_h, &mut item_h, &mut owner_h),
+                BACKLOT_MENU_ERR_EMPTY
+            );
+        }
 
         backlot_menu_set_open(1);
         assert_eq!(backlot_menu_is_open(), 1);

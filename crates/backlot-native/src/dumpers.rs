@@ -3,6 +3,8 @@ use std::{collections::BTreeSet, io, path::Path};
 use backlot_bridge::{write_file_atomic, RAGE9_BIPED_V1_BONES};
 use serde::{Deserialize, Serialize};
 
+use crate::bone_map::BoneIdMap;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeDumpEntry {
     pub hash: u64,
@@ -51,6 +53,20 @@ pub fn validate_rig_dump_against_biped_v1(dump: &SkeletonRigDump) -> Vec<&'stati
     RAGE9_BIPED_V1_BONES
         .iter()
         .filter_map(|&(name, id)| (!present_ids.contains(&id)).then_some(name))
+        .collect()
+}
+
+/// Verify which canonical `rage9_biped_v1` bones are missing from `dump` after mapping engine
+/// bone IDs through `map` (essential for non-GTA5 targets such as `rdr2_testbed` and `gta6`).
+pub fn validate_rig_dump_with_map(dump: &SkeletonRigDump, map: &BoneIdMap) -> Vec<&'static str> {
+    let present_canon: BTreeSet<u16> = dump
+        .bones
+        .iter()
+        .map(|b| map.to_canonical(crate::bone_map::EngineBoneId(b.bone_id)).0)
+        .collect();
+    RAGE9_BIPED_V1_BONES
+        .iter()
+        .filter_map(|&(name, id)| (!present_canon.contains(&id)).then_some(name))
         .collect()
 }
 

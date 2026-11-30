@@ -10,7 +10,9 @@ use std::{
 };
 
 use backlot_bridge::{hash_canonical_str, EntityHandle};
-use backlot_menu::{MenuHost, MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS};
+use backlot_menu::{
+    MenuConfigValue, MenuHost, MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS,
+};
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
     VmState,
@@ -21,8 +23,8 @@ use crate::{
     abi::{unpack_opaque_handle, HookEvent, HookKind, HookResult, SdkStatus},
     hooks::{DeferredPluginAction, HookDispatchContext, HookQueryState, MAX_TRIGGER_SCENE_ACTORS},
     ui::{
-        HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS,
-        MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
+        HudMeterEntry, InteractionPrompt, PromptMode, RadialMenuEntry, UiRegistry,
+        MAX_HUD_METERS, MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
     },
 };
 
@@ -122,6 +124,20 @@ fn hash_optional_key(s: &str) -> u64 {
     } else {
         hash_canonical_str(s)
     }
+}
+
+fn joaat_u32(input: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for &b in input.as_bytes() {
+        let lower = b.to_ascii_lowercase();
+        hash = hash.wrapping_add(lower as u32);
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash = hash.wrapping_add(hash << 15);
+    hash
 }
 
 fn stage_upsert<T>(
@@ -600,13 +616,15 @@ impl LuaPluginSandbox {
                         &id_str,
                         label,
                         |p| p.id_hash,
-                        |id_hash, label| InteractionPrompt {
-                            id_hash,
-                            plugin_id_hash,
-                            scene_hash: hash_optional_key(&scene_id_str),
-                            label,
-                            input_hint,
-                            priority,
+                        |id_hash, label| {
+                            InteractionPrompt::simple(
+                                id_hash,
+                                plugin_id_hash,
+                                hash_optional_key(&scene_id_str),
+                                label,
+                                input_hint,
+                                priority,
+                            )
                         },
                     )
                 },
@@ -1891,6 +1909,297 @@ impl LuaPluginSandbox {
             )?,
         )?;
 
+        let qs_menu_toggle = Arc::clone(&query_state);
+        host.set(
+            "get_menu_toggle",
+            lua.create_function(move |_, item_id: String| {
+                validate_key_len(&item_id, "menu item_id")?;
+                if item_id.is_empty() {
+                    return Ok(None::<bool>);
+                }
+                let hash = hash_canonical_str(&item_id);
+                let qs = qs_menu_toggle
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(match qs.menu_values.get(&hash) {
+                    Some(MenuConfigValue::Toggle(v)) => Some(*v),
+                    _ => None,
+                })
+            })?,
+        )?;
+
+        let qs_menu_slider = Arc::clone(&query_state);
+        host.set(
+            "get_menu_slider",
+            lua.create_function(move |_, item_id: String| {
+                validate_key_len(&item_id, "menu item_id")?;
+                if item_id.is_empty() {
+                    return Ok(None::<f32>);
+                }
+                let hash = hash_canonical_str(&item_id);
+                let qs = qs_menu_slider
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(match qs.menu_values.get(&hash) {
+                    Some(MenuConfigValue::Slider(v)) => Some(*v),
+                    _ => None,
+                })
+            })?,
+        )?;
+
+        let qs_menu_choice = Arc::clone(&query_state);
+        host.set(
+            "get_menu_choice",
+            lua.create_function(move |_, item_id: String| {
+                validate_key_len(&item_id, "menu item_id")?;
+                if item_id.is_empty() {
+                    return Ok(None::<usize>);
+                }
+                let hash = hash_canonical_str(&item_id);
+                let qs = qs_menu_choice
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(match qs.menu_values.get(&hash) {
+                    Some(MenuConfigValue::Choice(idx)) => Some(*idx),
+                    _ => None,
+                })
+            })?,
+        )?;
+
+        let native_prompts_ref = Arc::clone(&staged_prompts);
+        host.set(
+            "register_native_prompt",
+            lua.create_function(
+                move |_, (id_str, label, opts_opt): (String, String, Option<Table>)| {
+                    let mut scene_id_str = String::new();
+                    let mut input_hint = String::new();
+                    let mut priority = 0i32;
+                    let mut mode_str = "press".to_string();
+                    let mut hold_ms = None;
+                    let mut mash_count = None;
+                    let mut target_entity: Option<u64> = None;
+                    let mut group_id = 0u64;
+                    let mut tab_index = 0u8;
+                    let mut radius_m = 0.0f32;
+                    let mut visible = true;
+                    let mut enabled = true;
+
+                    if let Some(tbl) = opts_opt {
+                        if let Some(s) = tbl.get::<Option<String>>("scene_id")? {
+                            validate_key_len(&s, "scene_id")?;
+                            scene_id_str = s;
+                        }
+                        if let Some(h) = tbl.get::<Option<String>>("input_hint")? {
+                            if h.len() > MAX_UI_LABEL_LEN {
+                                return Err(mlua::Error::RuntimeError(
+                                    "input_hint exceeds MAX_UI_LABEL_LEN".into(),
+                                ));
+                            }
+                            input_hint = h;
+                        }
+                        if let Some(p) = tbl.get::<Option<i32>>("priority")? {
+                            priority = p;
+                        }
+                        if let Some(m) = tbl.get::<Option<String>>("mode")? {
+                            mode_str = m;
+                        }
+                        hold_ms = tbl.get::<Option<u32>>("hold_ms")?;
+                        mash_count = tbl.get::<Option<u16>>("mash_count")?;
+                        if let Some(t) = tbl.get::<Option<i64>>("target_entity")? {
+                            if t != 0 {
+                                target_entity = Some(t as u64);
+                            }
+                        }
+                        match tbl.get::<mlua::Value>("group_id")? {
+                            mlua::Value::Integer(i) => group_id = i as u64,
+                            mlua::Value::String(s) => {
+                                let gs = s.to_str()?;
+                                validate_key_len(&gs, "group_id")?;
+                                group_id = hash_optional_key(&gs);
+                            }
+                            _ => {}
+                        }
+                        if let Some(ti) = tbl.get::<Option<u8>>("tab_index")? {
+                            tab_index = ti;
+                        }
+                        if let Some(r) = tbl.get::<Option<f32>>("radius_m")? {
+                            if !r.is_finite() || r < 0.0 {
+                                return Ok(false);
+                            }
+                            radius_m = r;
+                        }
+                        if let Some(v) = tbl.get::<Option<bool>>("visible")? {
+                            visible = v;
+                        }
+                        if let Some(e) = tbl.get::<Option<bool>>("enabled")? {
+                            enabled = e;
+                        }
+                    }
+
+                    let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+                        "press" => PromptMode::Press,
+                        "release" => PromptMode::Release,
+                        "hold" => PromptMode::Hold {
+                            duration_ms: hold_ms.unwrap_or(1000),
+                        },
+                        "mash" => PromptMode::Mash {
+                            count: mash_count.unwrap_or(5).max(1),
+                        },
+                        _ => return Ok(false),
+                    };
+
+                    stage_upsert(
+                        &native_prompts_ref,
+                        MAX_PROMPTS,
+                        &id_str,
+                        label,
+                        |p| p.id_hash,
+                        |id_hash, label| InteractionPrompt {
+                            id_hash,
+                            plugin_id_hash,
+                            scene_hash: hash_optional_key(&scene_id_str),
+                            label,
+                            input_hint,
+                            priority,
+                            mode,
+                            target_entity,
+                            group_id,
+                            tab_index,
+                            radius_m,
+                            visible,
+                            enabled,
+                        },
+                    )
+                },
+            )?,
+        )?;
+
+        let st_rem_prompt = Arc::clone(&staged_triggers);
+        host.set(
+            "remove_prompt",
+            lua.create_function(move |_, id_str: String| {
+                validate_key_len(&id_str, "UI id")?;
+                if id_str.is_empty() {
+                    return Ok(false);
+                }
+                let mut guard = st_rem_prompt.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::RemovePrompt {
+                    id_hash: hash_canonical_str(&id_str),
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_state_prompt = Arc::clone(&staged_triggers);
+        host.set(
+            "set_prompt_state",
+            lua.create_function(move |_, (id_str, visible, enabled): (String, bool, bool)| {
+                validate_key_len(&id_str, "UI id")?;
+                if id_str.is_empty() {
+                    return Ok(false);
+                }
+                let mut guard = st_state_prompt.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::SetPromptState {
+                    id_hash: hash_canonical_str(&id_str),
+                    visible,
+                    enabled,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_inj_event = Arc::clone(&staged_triggers);
+        host.set(
+            "inject_game_event",
+            lua.create_function(
+                move |_, (event_hash_val, opts_opt): (mlua::Value, Option<Table>)| {
+                    let event_hash = match event_hash_val {
+                        mlua::Value::Integer(i) => i as u32,
+                        mlua::Value::String(s) => {
+                            let name = s.to_str()?;
+                            validate_key_len(&name, "event_hash")?;
+                            if name.is_empty() {
+                                0
+                            } else {
+                                joaat_u32(&name)
+                            }
+                        }
+                        _ => return Ok(false),
+                    };
+                    if event_hash == 0 {
+                        return Ok(false);
+                    }
+
+                    let mut source_actor = 0u64;
+                    let mut target_actor = 0u64;
+                    let mut pos_xyz = [0.0f32; 3];
+                    let mut radius_m = 15.0f32;
+
+                    if let Some(tbl) = opts_opt {
+                        if let Some(s) = tbl.get::<Option<i64>>("source_actor")? {
+                            source_actor = s as u64;
+                        }
+                        if let Some(t) = tbl.get::<Option<i64>>("target_actor")? {
+                            target_actor = t as u64;
+                        }
+                        if let Some(pos_tbl) = tbl.get::<Option<Table>>("pos")? {
+                            let (x, y, z) = if pos_tbl.contains_key("x")?
+                                || pos_tbl.contains_key("y")?
+                                || pos_tbl.contains_key("z")?
+                            {
+                                (
+                                    pos_tbl.get::<Option<f32>>("x")?.unwrap_or(0.0),
+                                    pos_tbl.get::<Option<f32>>("y")?.unwrap_or(0.0),
+                                    pos_tbl.get::<Option<f32>>("z")?.unwrap_or(0.0),
+                                )
+                            } else {
+                                (
+                                    pos_tbl.get::<Option<f32>>(1)?.unwrap_or(0.0),
+                                    pos_tbl.get::<Option<f32>>(2)?.unwrap_or(0.0),
+                                    pos_tbl.get::<Option<f32>>(3)?.unwrap_or(0.0),
+                                )
+                            };
+                            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                                return Ok(false);
+                            }
+                            pos_xyz = [x, y, z];
+                        }
+                        if let Some(r) = tbl.get::<Option<f32>>("radius_m")? {
+                            if !r.is_finite() || r < 0.0 {
+                                return Ok(false);
+                            }
+                            radius_m = r;
+                        }
+                    }
+
+                    let mut guard = st_inj_event.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::InjectGameEvent {
+                        event_hash,
+                        source_actor,
+                        target_actor,
+                        pos_xyz,
+                        radius_m,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
         globals.set("host", host)?;
 
         // Install a persistent instruction-budget hook for the entire lifetime of `lua`
@@ -2418,6 +2727,111 @@ mod tests {
                     priority: 1,
                     ttl_sec: None,
                     emergency_mask: 0b111,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn milestone3_native_prompts_menu_getters_and_event_injection_work() {
+        let sb = LuaPluginSandbox::new("m3_lua", 2 * 1024 * 1024, 50_000).unwrap();
+        let target_handle = crate::abi::pack_opaque_handle(22, 3);
+        sb.load_script(
+            r#"
+            function on_tick_1hz(ev)
+                assert(host.get_menu_toggle("mod:enabled") == true)
+                assert(math.abs(host.get_menu_slider("mod:rate") - 1.5) < 1e-5)
+                assert(host.get_menu_choice("mod:style") == 2)
+                assert(host.get_menu_toggle("mod:missing") == nil)
+                assert(host.get_menu_toggle("") == nil)
+
+                assert(host.register_native_prompt("p:greet", "Greet Stranger", {
+                    scene_id = "acme.pack:greet",
+                    input_hint = "INPUT_CONTEXT",
+                    priority = 75,
+                    mode = "hold",
+                    hold_ms = 650,
+                    target_entity = ev.actor_handle,
+                    group_id = "social_prompts",
+                    tab_index = 1,
+                    radius_m = 3.5,
+                    visible = true,
+                    enabled = true,
+                }) == true)
+                assert(host.register_native_prompt("p:bad_mode", "Bad", { mode = "invalid" }) == false)
+                assert(host.register_native_prompt("p:bad_rad", "Bad", { radius_m = -1.0 }) == false)
+
+                assert(host.set_prompt_state("p:greet", true, false) == true)
+                assert(host.remove_prompt("p:greet") == true)
+                assert(host.remove_prompt("") == false)
+                assert(host.set_prompt_state("", true, true) == false)
+
+                assert(host.inject_game_event("EVENT_SHOCKING_VISIBLE_WEAPON", {
+                    source_actor = ev.actor_handle,
+                    target_actor = ev.actor_handle,
+                    pos = { x = 1.0, y = 2.0, z = 3.0 },
+                    radius_m = 25.0,
+                }) == true)
+                assert(host.inject_game_event(0x12345678, { pos = { 4.0, 5.0, 6.0 } }) == true)
+                assert(host.inject_game_event(0) == false)
+                assert(host.inject_game_event("") == false)
+                assert(host.inject_game_event(0x1234, { radius_m = -5.0 }) == false)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut qs = HookQueryState::default();
+        qs.menu_values
+            .insert(hash_canonical_str("mod:enabled"), MenuConfigValue::Toggle(true));
+        qs.menu_values
+            .insert(hash_canonical_str("mod:rate"), MenuConfigValue::Slider(1.5));
+        qs.menu_values
+            .insert(hash_canonical_str("mod:style"), MenuConfigValue::Choice(2));
+
+        let mut ctx = HookDispatchContext::with_query_state(vec![], qs);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 1, 0, target_handle, 0);
+        assert_eq!(sb.invoke_hook(&ev, &mut ctx), Ok(HookResult::Handled));
+
+        let mut ui = UiRegistry::default();
+        sb.drain_ui_into(&mut ui);
+        let prompts = ui.prompts();
+        assert_eq!(prompts.len(), 1);
+        let p = prompts[0];
+        assert_eq!(p.id_hash, hash_canonical_str("p:greet"));
+        assert_eq!(p.mode, PromptMode::Hold { duration_ms: 650 });
+        assert_eq!(p.target_entity, Some(target_handle));
+        assert_eq!(p.group_id, hash_canonical_str("social_prompts"));
+        assert_eq!(p.tab_index, 1);
+        assert!((p.radius_m - 3.5).abs() < 1e-5);
+        assert!(p.visible && p.enabled);
+
+        let actions = ctx.drain_actions();
+        assert_eq!(
+            actions,
+            vec![
+                DeferredPluginAction::SetPromptState {
+                    id_hash: hash_canonical_str("p:greet"),
+                    visible: true,
+                    enabled: false,
+                },
+                DeferredPluginAction::RemovePrompt {
+                    id_hash: hash_canonical_str("p:greet"),
+                },
+                DeferredPluginAction::InjectGameEvent {
+                    event_hash: joaat_u32("EVENT_SHOCKING_VISIBLE_WEAPON"),
+                    source_actor: target_handle,
+                    target_actor: target_handle,
+                    pos_xyz: [1.0, 2.0, 3.0],
+                    radius_m: 25.0,
+                },
+                DeferredPluginAction::InjectGameEvent {
+                    event_hash: 0x12345678,
+                    source_actor: 0,
+                    target_actor: 0,
+                    pos_xyz: [4.0, 5.0, 6.0],
+                    radius_m: 15.0,
                 },
             ]
         );
