@@ -72,7 +72,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (60 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (62 Functions)
 
 ### Core, Config, Imports, Events & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -128,6 +128,8 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - `host.task_go_to_coord(actor: integer, x: number, y: number, z: number, speed?: number) -> boolean` *(task an NPC to walk/run to world coords)*
 - `host.clear_actor_tasks(actor: integer) -> boolean` *(clear active scripted movement/anim tasks)*
 - `host.play_anim(actor: integer, anim_dict: string, anim_clip: string, duration_ms?: integer, flags?: integer) -> boolean` *(stream dict & play native animation clip)*
+- `host.play_paired_anim(actor_a: integer, actor_b: integer, anim_dict: string, clip_a: string, clip_b: string, opts?: { playlist?, slot_a?, slot_b? }) -> boolean` *(align two actors & play paired clips with optional scene-slot hints)*
+- `host.restore_outfit(actor: integer) -> boolean` *(restore actor's default outfit preset)*
 
 ### Tags, Wearables, Police BOLO & Layer Traces
 - `host.add_status_tag(actor, tag, duration_sec?) -> boolean` *(`nil` = permanent)*

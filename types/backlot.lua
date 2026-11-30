@@ -442,6 +442,22 @@ function host.clear_actor_tasks(actor_handle) end
 ---@return boolean
 function host.play_anim(actor_handle, anim_dict, anim_clip, duration_ms, flags) end
 
+--- Aligns `actor_a` and `actor_b` at a shared origin and plays paired clips from `anim_dict`.
+--- Optional `opts` table (`{ playlist?, slot_a?, slot_b? }`) lets engine adapters bind native anim-scene slots when available.
+---@param actor_a EntityHandle
+---@param actor_b EntityHandle
+---@param anim_dict string
+---@param clip_a string
+---@param clip_b string
+---@param opts? { playlist?: string, slot_a?: string, slot_b?: string }
+---@return boolean
+function host.play_paired_anim(actor_a, actor_b, anim_dict, clip_a, clip_b, opts) end
+
+--- Restores `actor_handle`'s default outfit preset after garment changes.
+---@param actor_handle EntityHandle
+---@return boolean
+function host.restore_outfit(actor_handle) end
+
 -- ============================================================================
 -- Status Tags, Entity Distributions, Wearables, Police BOLO & Layer Traces
 -- ============================================================================

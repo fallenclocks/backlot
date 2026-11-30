@@ -1038,20 +1038,22 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// declarative UI and menu entries.
     pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<&LoadedPluginSet> {
         #[cfg(feature = "menu")]
-        let set = backlot_sdk::load_plugins_from_dir_with_config(
+        let set = backlot_sdk::load_plugins_from_dir_with_overrides(
             dir,
             &mut self.hooks,
             &mut self.menu_host,
             &self.user_overrides.plugin_config,
+            &self.user_overrides.disabled_plugins,
         )?;
         #[cfg(not(feature = "menu"))]
         let set = {
             let mut scratch_menu = backlot_sdk::MenuHost::new();
-            backlot_sdk::load_plugins_from_dir_with_config(
+            backlot_sdk::load_plugins_from_dir_with_overrides(
                 dir,
                 &mut self.hooks,
                 &mut scratch_menu,
                 &self.user_overrides.plugin_config,
+                &self.user_overrides.disabled_plugins,
             )?
         };
         self.ui_registry.merge_from(set.ui.clone());
@@ -2592,6 +2594,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 DeferredPluginAction::SetGarmentState { actor, slot, state } => {
                     self.garment_states.insert((actor, slot), state);
+                    self.pending_fiber_commands.push(
+                        backlot_native::NativeFiberCommand::SetGarmentState {
+                            actor: actor.raw,
+                            slot,
+                            state,
+                        },
+                    );
                     let out_cmds = if in_tick {
                         &mut self.cmd_scratch
                     } else {
@@ -2990,6 +2999,36 @@ impl<B: GameBridge> RuntimeHost<B> {
                             flags,
                         },
                     );
+                }
+                DeferredPluginAction::PlayPairedAnim {
+                    actor_a,
+                    actor_b,
+                    anim_dict,
+                    clip_a,
+                    clip_b,
+                    playlist,
+                    slot_a,
+                    slot_b,
+                } => {
+                    let (a, _) = unpack_opaque_handle(actor_a);
+                    let (b, _) = unpack_opaque_handle(actor_b);
+                    self.pending_fiber_commands.push(
+                        backlot_native::NativeFiberCommand::PlayPairedAnim {
+                            actor_a: a,
+                            actor_b: b,
+                            anim_dict,
+                            clip_a,
+                            clip_b,
+                            playlist,
+                            slot_a,
+                            slot_b,
+                        },
+                    );
+                }
+                DeferredPluginAction::RestoreActorOutfit { actor_handle } => {
+                    let (actor, _) = unpack_opaque_handle(actor_handle);
+                    self.pending_fiber_commands
+                        .push(backlot_native::NativeFiberCommand::RestoreActorOutfit { actor });
                 }
             }
         }
@@ -3908,43 +3947,56 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         for t in self.host.menu_host.tabs() {
             represented_owners.insert(t.owner_id);
             let meta = plugin_meta_by_hash.get(&t.owner_id).copied();
-            let items: Vec<overlay::OverlayItemView> = self
-                .host
-                .menu_host
-                .items_for_tab(t.id_hash)
-                .into_iter()
-                .map(|item| {
-                    let kind = match &item.value {
-                        backlot_menu::MenuValue::Toggle(v) => overlay::OverlayItemKind::Toggle(*v),
-                        backlot_menu::MenuValue::Slider {
-                            value,
-                            min,
-                            max,
-                            step,
-                        } => overlay::OverlayItemKind::Slider {
-                            value: *value,
-                            min: *min,
-                            max: *max,
-                            step: *step,
-                        },
-                        backlot_menu::MenuValue::Choice { selected, options } => {
-                            overlay::OverlayItemKind::Choice {
-                                selected: *selected,
-                                options: options.clone(),
+            let mut items: Vec<overlay::OverlayItemView> = Vec::new();
+            if let Some(rec) = meta {
+                items.push(overlay::OverlayItemView {
+                    id_hash: hash_canonical_str(&format!("__plugin_toggle:{}", rec.name)),
+                    label: "Mod Enabled".into(),
+                    kind: overlay::OverlayItemKind::PluginToggle {
+                        plugin_id: rec.name.clone(),
+                        enabled: true,
+                    },
+                });
+            }
+            items.extend(
+                self.host
+                    .menu_host
+                    .items_for_tab(t.id_hash)
+                    .into_iter()
+                    .map(|item| {
+                        let kind = match &item.value {
+                            backlot_menu::MenuValue::Toggle(v) => {
+                                overlay::OverlayItemKind::Toggle(*v)
                             }
+                            backlot_menu::MenuValue::Slider {
+                                value,
+                                min,
+                                max,
+                                step,
+                            } => overlay::OverlayItemKind::Slider {
+                                value: *value,
+                                min: *min,
+                                max: *max,
+                                step: *step,
+                            },
+                            backlot_menu::MenuValue::Choice { selected, options } => {
+                                overlay::OverlayItemKind::Choice {
+                                    selected: *selected,
+                                    options: options.clone(),
+                                }
+                            }
+                            backlot_menu::MenuValue::Action => overlay::OverlayItemKind::Action,
+                            backlot_menu::MenuValue::ReadOnly(s) => {
+                                overlay::OverlayItemKind::ReadOnly(s.clone())
+                            }
+                        };
+                        overlay::OverlayItemView {
+                            id_hash: item.id_hash,
+                            label: item.label.clone(),
+                            kind,
                         }
-                        backlot_menu::MenuValue::Action => overlay::OverlayItemKind::Action,
-                        backlot_menu::MenuValue::ReadOnly(s) => {
-                            overlay::OverlayItemKind::ReadOnly(s.clone())
-                        }
-                    };
-                    overlay::OverlayItemView {
-                        id_hash: item.id_hash,
-                        label: item.label.clone(),
-                        kind,
-                    }
-                })
-                .collect();
+                    }),
+            );
 
             let owner_meters: Vec<overlay::OverlayHudMeterView> = hud_meters_raw
                 .iter()
@@ -4100,9 +4152,55 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     kind_badge: "ACTIVE".into(),
                     healthy: true,
                     detail_lines,
-                    items: Vec::new(),
+                    items: vec![overlay::OverlayItemView {
+                        id_hash: hash_canonical_str(&format!("__plugin_toggle:{}", rec.name)),
+                        label: "Mod Enabled".into(),
+                        kind: overlay::OverlayItemKind::PluginToggle {
+                            plugin_id: rec.name.clone(),
+                            enabled: true,
+                        },
+                    }],
                     meters: owner_meters,
                     prompts: owner_prompts,
+                });
+            }
+        }
+
+        // Surface user-disabled plugins so they can be re-enabled in one click from F9.
+        for set in &self.host.loaded_plugins {
+            for rec in &set.disabled {
+                let mut detail_lines = Vec::new();
+                if let Some(desc) = rec.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                    detail_lines.push(desc.trim().to_string());
+                }
+                detail_lines.push("Disabled in user/overrides.toml (hooks & prompts paused).".into());
+                detail_lines.push(format!("Path: {}", rec.path.display()));
+                let subtitle = match (
+                    rec.version.as_deref(),
+                    rec.author.as_deref().filter(|a| !a.trim().is_empty()),
+                ) {
+                    (Some(v), Some(a)) => format!("v{v}  •  {a}  •  Disabled"),
+                    (Some(v), None) => format!("v{v}  •  Disabled"),
+                    (None, Some(a)) => format!("by {a}  •  Disabled"),
+                    (None, None) => "Disabled plugin".into(),
+                };
+                mods.push(overlay::OverlayModEntry {
+                    id_hash: rec.plugin_id_hash,
+                    title: rec.display_name.clone().unwrap_or_else(|| rec.name.clone()),
+                    subtitle,
+                    kind_badge: "DISABLED".into(),
+                    healthy: false,
+                    detail_lines,
+                    items: vec![overlay::OverlayItemView {
+                        id_hash: hash_canonical_str(&format!("__plugin_toggle:{}", rec.name)),
+                        label: "Mod Enabled".into(),
+                        kind: overlay::OverlayItemKind::PluginToggle {
+                            plugin_id: rec.name.clone(),
+                            enabled: false,
+                        },
+                    }],
+                    meters: Vec::new(),
+                    prompts: Vec::new(),
                 });
             }
         }
@@ -4387,6 +4485,33 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         "Bound {label} -> [{}] (saved)",
                         overlay::vk_display_name(vk)
                     ));
+                }
+                overlay::OverlayCommand::SetPluginEnabled {
+                    plugin_id,
+                    title,
+                    enabled,
+                } => {
+                    if enabled {
+                        self.host.user_overrides.disabled_plugins.remove(&plugin_id);
+                    } else {
+                        self.host.user_overrides.disabled_plugins.insert(plugin_id.clone());
+                    }
+                    let ovr_path = self.paths.user_overrides_path();
+                    if let Err(e) =
+                        backlot_stage::save_user_overrides_atomic(&ovr_path, &self.host.user_overrides)
+                    {
+                        toast = Some(format!("Failed saving overrides.toml: {e}"));
+                    } else {
+                        match self.host.load_from_paths(&self.paths, self.tick) {
+                            Ok(()) => {
+                                let state = if enabled { "Enabled" } else { "Disabled" };
+                                toast = Some(format!("{state} {title} (saved)"));
+                            }
+                            Err(e) => {
+                                toast = Some(format!("Reload error: {e}"));
+                            }
+                        }
+                    }
                 }
                 overlay::OverlayCommand::ResetKeybinds => {
                     self.user_keybinds = overlay::UserKeybinds::default();

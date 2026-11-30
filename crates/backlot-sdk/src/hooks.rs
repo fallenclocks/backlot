@@ -171,6 +171,19 @@ pub enum DeferredPluginAction {
         duration_ms: i32,
         flags: i32,
     },
+    PlayPairedAnim {
+        actor_a: u64,
+        actor_b: u64,
+        anim_dict: String,
+        clip_a: String,
+        clip_b: String,
+        playlist: Option<String>,
+        slot_a: Option<String>,
+        slot_b: Option<String>,
+    },
+    RestoreActorOutfit {
+        actor_handle: u64,
+    },
 }
 
 /// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
@@ -683,6 +696,28 @@ impl HookDispatchContext {
                 ..
             } => {
                 if *actor_handle == 0 || anim_dict.is_empty() || anim_clip.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::PlayPairedAnim {
+                actor_a,
+                actor_b,
+                anim_dict,
+                clip_a,
+                clip_b,
+                ..
+            } => {
+                if *actor_a == 0
+                    || *actor_b == 0
+                    || anim_dict.is_empty()
+                    || clip_a.is_empty()
+                    || clip_b.is_empty()
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RestoreActorOutfit { actor_handle } => {
+                if *actor_handle == 0 {
                     return SdkStatus::InvalidHandle;
                 }
             }

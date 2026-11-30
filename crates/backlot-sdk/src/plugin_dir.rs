@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -53,6 +53,7 @@ pub struct PluginLoadFailure {
 #[derive(Debug, Default)]
 pub struct LoadedPluginSet {
     pub loaded: Vec<LoadedPluginRecord>,
+    pub disabled: Vec<LoadedPluginRecord>,
     pub failures: Vec<PluginLoadFailure>,
     pub ui: UiRegistry,
     pub hotkeys: HotkeyRegistry,
@@ -127,6 +128,7 @@ impl LoadedPluginSet {
         self.native_plugins.clear();
         self.lua_sandboxes.clear();
         self.loaded.clear();
+        self.disabled.clear();
     }
 }
 
@@ -333,6 +335,19 @@ pub fn load_plugins_from_dir_with_config(
     menu: &mut MenuHost,
     config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> std::io::Result<LoadedPluginSet> {
+    let disabled = BTreeSet::new();
+    load_plugins_from_dir_with_overrides(dir, dispatcher, menu, config_overrides, &disabled)
+}
+
+/// Fault-isolated automatic loader for `/plugins` directories with `plugin.toml` dependency
+/// sorting, per-plugin config overrides, `disabled_plugins` filtering, and `MenuHost` wiring.
+pub fn load_plugins_from_dir_with_overrides(
+    dir: &Path,
+    dispatcher: &mut HookDispatcher,
+    menu: &mut MenuHost,
+    config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    disabled_plugins: &BTreeSet<String>,
+) -> std::io::Result<LoadedPluginSet> {
     let mut set = LoadedPluginSet::default();
     if !dir.exists() {
         return Ok(set);
@@ -402,6 +417,19 @@ pub fn load_plugins_from_dir_with_config(
 
     // Load dependency-sorted manifested plugins first, then unmanifested plugins.
     for (manifest, (entry_path, kind)) in sorted_manifested {
+        if disabled_plugins.contains(&manifest.id) {
+            set.disabled.push(LoadedPluginRecord {
+                name: manifest.id.clone(),
+                path: entry_path,
+                kind,
+                plugin_id_hash: backlot_bridge::hash_canonical_str(&manifest.id),
+                display_name: Some(manifest.name.clone()),
+                version: Some(manifest.version.clone()),
+                author: manifest.author.clone(),
+                description: manifest.description.clone(),
+            });
+            continue;
+        }
         let mut merged_config = manifest.default_config.clone();
         if let Some(ovr) = config_overrides.get(&manifest.id) {
             for (k, v) in ovr {
@@ -520,6 +548,19 @@ pub fn load_plugins_from_dir_with_config(
         match kind {
             PluginKind::Lua54 => {
                 let name = lua_plugin_name(dir, &path);
+                if disabled_plugins.contains(&name) {
+                    set.disabled.push(LoadedPluginRecord {
+                        plugin_id_hash: backlot_bridge::hash_canonical_str(&name),
+                        name,
+                        path,
+                        kind,
+                        display_name: None,
+                        version: None,
+                        author: None,
+                        description: None,
+                    });
+                    continue;
+                }
                 let cfg = config_overrides.get(&name).cloned().unwrap_or_default();
                 match load_lua_plugin(dir, &path, None, cfg, false, dispatcher, &mut set.ui, menu) {
                     Ok((record, sandbox)) => {

@@ -58,6 +58,26 @@ pub enum NativeFiberCommand {
         duration_ms: i32,
         flags: i32,
     },
+    /// Apply a canonical Backlot garment slot state transition (`slot: 0..=10`, `state: 0..=3`).
+    SetGarmentState {
+        actor: u32,
+        slot: u8,
+        state: u8,
+    },
+    /// Align two actors at a shared origin and play paired animations (using an engine anim scene
+    /// when optional `slot_a`/`slot_b` hints are supplied, or synchronized `TASK_PLAY_ANIM`).
+    PlayPairedAnim {
+        actor_a: u32,
+        actor_b: u32,
+        anim_dict: String,
+        clip_a: String,
+        clip_b: String,
+        playlist: Option<String>,
+        slot_a: Option<String>,
+        slot_b: Option<String>,
+    },
+    /// Restore an actor's default outfit preset.
+    RestoreActorOutfit { actor: u32 },
 }
 
 /// Shared lock-light state between `LiveBootstrapSession` (20 Hz background thread) and the
@@ -104,14 +124,35 @@ pub mod rdr2_hashes {
     pub const MONEY_DECREMENT_CASH_BALANCE: u64 = 0x466B_C876_9CF2_6A7A;
     pub const STAT_ID_GET_INT: u64 = 0x767F_BC2A_C802_EF3E;
     pub const STAT_ID_SET_INT: u64 = 0xA4DD_F5DF_95E6_5EEE;
+    pub const STAT_ID_INCREMENT_INT: u64 = 0x6A01_84E9_04CD_F25E;
     pub const UI_FEED_POST_OBJECTIVE: u64 = 0xCEDB_F17E_FCC0_E4A4;
     pub const TASK_FOLLOW_TO_OFFSET_OF_ENTITY: u64 = 0x304A_E42E_357B_8C7E;
     pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x5BC4_48CB_78FA_3E88;
     pub const CLEAR_PED_TASKS: u64 = 0xE1EF_3C12_16AF_F2CD;
+    pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9F8A_A94D_6D97_DBF4;
+    pub const SET_PED_KEEP_TASK: u64 = 0x971D_3876_0FBC_02EF;
     pub const REQUEST_ANIM_DICT: u64 = 0xA862_A2AD_321F_94B4;
     pub const HAS_ANIM_DICT_LOADED: u64 = 0x27FF_6FE8_009B_40CA;
     pub const TASK_PLAY_ANIM: u64 = 0xEA47_FE37_1916_5B94;
     pub const VAR_STRING: u64 = 0xFA92_5AC0_0EB8_30B9;
+    pub const GET_ENTITY_HEADING: u64 = 0xC230_DD95_6E2F_5507;
+    pub const SET_ENTITY_COORDS_AND_HEADING: u64 = 0x203B_EFFD_BE12_E96A;
+    pub const REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY: u64 = 0xDF63_1E4B_CE1B_1FC4;
+    pub const REMOVE_TAG_FROM_META_PED: u64 = 0xD710_A500_7C2A_C539;
+    pub const UPDATE_PED_VARIATION: u64 = 0xCC8C_A3E8_8256_E58F;
+    pub const EQUIP_META_PED_OUTFIT_PRESET: u64 = 0x77FF_8D35_EEC6_BBC4;
+    pub const CREATE_ANIM_SCENE: u64 = 0x1FCA_98E3_3C14_37B3;
+    pub const SET_ANIM_SCENE_ORIGIN: u64 = 0x0208_94BF_17A0_2EF2;
+    pub const SET_ANIM_SCENE_ENTITY: u64 = 0x8B72_0AD4_51CA_2AB3;
+    pub const LOAD_ANIM_SCENE: u64 = 0xAF06_8580_194D_9DC7;
+    pub const IS_ANIM_SCENE_LOADED: u64 = 0x4771_22B8_D05E_7968;
+    pub const START_ANIM_SCENE: u64 = 0xF4D9_4AF7_6176_8700;
+    pub const DELETE_ANIM_SCENE: u64 = 0x84EE_DB2C_6E65_0000;
+    pub const DOES_ENTITY_WITH_ID_EXIST_IN_ANIM_SCENE: u64 = 0x6F1F_0B17_1093_09DA;
+    pub const DOES_ANIM_SCENE_PLAY_LIST_EXIST: u64 = 0xA901_6536_015D_E29D;
+    pub const REQUEST_ANIM_SCENE_PLAY_LIST: u64 = 0xDF7B_5144_E25C_D3FE;
+    pub const IS_ANIM_SCENE_PLAYBACK_LIST_PHASE_LOADED: u64 = 0x23E3_3CB9_F4A3_F547;
+    pub const SET_ANIM_SCENE_PLAYBACK_LIST: u64 = 0xAB5E_7CAB_074D_6B84;
 
     /// JOAAT("ADD_REASON_DEFAULT") used by `_MONEY_INCREMENT_CASH_BALANCE`.
     pub const ADD_REASON_DEFAULT: u32 = backlot_bridge::joaat("ADD_REASON_DEFAULT");
@@ -254,6 +295,47 @@ struct PendingAnimRequest {
     frames_remaining: u32,
 }
 
+#[derive(Debug)]
+struct PendingPairedAnim {
+    actor_a: u32,
+    actor_b: u32,
+    dict_cstr: Vec<u8>,
+    playlist_cstr: Option<Vec<u8>>,
+    slot_a: Option<String>,
+    slot_b: Option<String>,
+    clip_a: String,
+    clip_b: String,
+    scene: i32,
+    bound: bool,
+    frames_remaining: u32,
+}
+
+#[derive(Debug)]
+struct LiveAnimScene {
+    actor_a: u32,
+    actor_b: u32,
+    scene: i32,
+}
+
+/// Maps canonical Backlot `GarmentSlot` (`0..=10`) to RDR2 ped component category hashes.
+/// Strictly isolated to the `rdr2_testbed` adapter.
+fn rdr2_categories_for_garment_slot(slot: u8) -> &'static [u32] {
+    match slot {
+        0 => &[0x9925_C067],                                                 // hat
+        1 => &[0x05E4_7CA6],                                                 // eyewear
+        2 => &[0x7505_EF42],                                                 // mask
+        3 => &[0xE06D_30CE, 0x0662_AC34, 0x3C1A_74CD, 0xAF14_310B, 0x485E_E834], // outerwear (coats/cloaks/ponchos/vests)
+        4 => &[0x2026_C46D, 0xA292_6F9B, 0x5FC2_9285, 0x7A96_FACA],          // top (shirts/dresses/neckwear)
+        5 => &[0x2026_C46D],                                                 // under_top
+        6 => &[0x1D4C_528A, 0xA0E3_AB7F, 0xA292_6F9B, 0x3107_499B, 0x76F0_E272], // bottom (pants/skirts/dresses/chaps/aprons)
+        7 => &[0x1D4C_528A, 0xA0E3_AB7F],                                    // under_bottom
+        8 => &[0x777E_C6EF, 0x514A_DCEA],                                    // footwear (boots/spats)
+        9 => &[0xEABE_0032],                                                 // gloves
+        10 => &[0x9B2C_8B89, 0xA6D1_34C6, 0x877A_2CF7, 0x9450_4D26],         // accessory (gunbelts/belts/suspenders/satchels)
+        _ => &[],
+    }
+}
+
 /// Isolated `rdr2_testbed` native bottom-right NPC focus-prompt & world-bridge adapter running
 /// strictly on the RDR2 script fiber.
 #[derive(Debug, Default)]
@@ -269,6 +351,8 @@ pub struct Rdr2NativePromptAdapter {
     cached_reputation: i32,
     active_prompts: Vec<ActiveNativePrompt>,
     pending_anims: Vec<PendingAnimRequest>,
+    pending_scenes: Vec<PendingPairedAnim>,
+    live_scenes: Vec<LiveAnimScene>,
     /// Active NPCs currently tasked via `SetActorFollow`/`TaskGoToCoord`/`PlayNamedAnim`
     /// so `host.query_actor(actor)` remains live even after the player stops focusing them.
     tracked_actors: Vec<u32>,
@@ -277,6 +361,16 @@ pub struct Rdr2NativePromptAdapter {
 }
 
 const LITERAL_STRING_CSTR: &[u8] = b"LITERAL_STRING\0";
+
+fn cstring_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.retain(|&b| b != 0);
+    if bytes.is_empty() {
+        return None;
+    }
+    bytes.push(0);
+    Some(bytes)
+}
 
 impl Rdr2NativePromptAdapter {
     pub fn new() -> Self {
@@ -344,6 +438,7 @@ impl Rdr2NativePromptAdapter {
 
         // Advance any queued anim-dict streaming requests waiting for HAS_ANIM_DICT_LOADED.
         self.step_pending_anims(invoker);
+        self.step_pending_scenes(invoker);
 
         // Non-blocking try_lock: never stall RDR2's script fiber.
         let Ok(mut state) = shared.try_lock() else {
@@ -740,19 +835,31 @@ impl Rdr2NativePromptAdapter {
             }
             NativeFiberCommand::AdjustWorldReputation { delta } => {
                 let mut stat_id: [u64; 2] = [u64::from(rdr2_hashes::STAT_HONOR_CURRENT), 0];
-                let mut cur_honor: i32 = self.cached_reputation;
-                let mut get_ctx = ScrNativeCallContext::new();
-                get_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
-                get_ctx.push_u64((&mut cur_honor as *mut i32) as usize as u64);
-                let _ = invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_GET_INT, &mut get_ctx);
+                let mut inc_ctx = ScrNativeCallContext::new();
+                inc_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
+                inc_ctx.push_i32(delta);
+                if invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_INCREMENT_INT, &mut inc_ctx) {
+                    let mut cur_honor: i32 = self.cached_reputation.saturating_add(delta).clamp(-320, 320);
+                    let mut get_ctx = ScrNativeCallContext::new();
+                    get_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
+                    get_ctx.push_u64((&mut cur_honor as *mut i32) as usize as u64);
+                    let _ = invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_GET_INT, &mut get_ctx);
+                    self.cached_reputation = cur_honor;
+                } else {
+                    let mut cur_honor: i32 = self.cached_reputation;
+                    let mut get_ctx = ScrNativeCallContext::new();
+                    get_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
+                    get_ctx.push_u64((&mut cur_honor as *mut i32) as usize as u64);
+                    let _ = invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_GET_INT, &mut get_ctx);
 
-                let next_honor = cur_honor.saturating_add(delta).clamp(-320, 320);
-                let mut set_ctx = ScrNativeCallContext::new();
-                set_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
-                set_ctx.push_i32(next_honor);
-                set_ctx.push_bool(true);
-                if invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_SET_INT, &mut set_ctx) {
-                    self.cached_reputation = next_honor;
+                    let next_honor = cur_honor.saturating_add(delta).clamp(-320, 320);
+                    let mut set_ctx = ScrNativeCallContext::new();
+                    set_ctx.push_u64(stat_id.as_mut_ptr() as usize as u64);
+                    set_ctx.push_i32(next_honor);
+                    set_ctx.push_bool(true);
+                    if invoker.invoke_on_fiber(rdr2_hashes::STAT_ID_SET_INT, &mut set_ctx) {
+                        self.cached_reputation = next_honor;
+                    }
                 }
             }
             NativeFiberCommand::SetActorFollow {
@@ -762,6 +869,22 @@ impl Rdr2NativePromptAdapter {
                 stop_dist_m,
             } => {
                 self.track_actor(actor, player_ped_handle);
+                // Block ambient scenario reactions and clear current idle scenario so the NPC
+                // actually breaks out of camp/street AI and follows the target.
+                let mut blk_ctx = ScrNativeCallContext::new();
+                blk_ctx.push_i32(actor as i32);
+                blk_ctx.push_bool(true);
+                let _ = invoker.invoke_on_fiber(
+                    rdr2_hashes::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &mut blk_ctx,
+                );
+
+                let mut clr_ctx = ScrNativeCallContext::new();
+                clr_ctx.push_i32(actor as i32);
+                clr_ctx.push_bool(true);
+                clr_ctx.push_bool(true);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::CLEAR_PED_TASKS, &mut clr_ctx);
+
                 let mut ctx = ScrNativeCallContext::new();
                 ctx.push_i32(actor as i32);
                 ctx.push_i32(target as i32);
@@ -779,6 +902,11 @@ impl Rdr2NativePromptAdapter {
                 ctx.push_bool(false);
                 let _ = invoker
                     .invoke_on_fiber(rdr2_hashes::TASK_FOLLOW_TO_OFFSET_OF_ENTITY, &mut ctx);
+
+                let mut keep_ctx = ScrNativeCallContext::new();
+                keep_ctx.push_i32(actor as i32);
+                keep_ctx.push_bool(true);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::SET_PED_KEEP_TASK, &mut keep_ctx);
             }
             NativeFiberCommand::TaskGoToCoord {
                 actor,
@@ -788,6 +916,20 @@ impl Rdr2NativePromptAdapter {
                 speed,
             } => {
                 self.track_actor(actor, player_ped_handle);
+                let mut blk_ctx = ScrNativeCallContext::new();
+                blk_ctx.push_i32(actor as i32);
+                blk_ctx.push_bool(true);
+                let _ = invoker.invoke_on_fiber(
+                    rdr2_hashes::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &mut blk_ctx,
+                );
+
+                let mut clr_ctx = ScrNativeCallContext::new();
+                clr_ctx.push_i32(actor as i32);
+                clr_ctx.push_bool(true);
+                clr_ctx.push_bool(true);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::CLEAR_PED_TASKS, &mut clr_ctx);
+
                 let mut ctx = ScrNativeCallContext::new();
                 ctx.push_i32(actor as i32);
                 ctx.push_f32(x);
@@ -799,14 +941,33 @@ impl Rdr2NativePromptAdapter {
                 ctx.push_i32(786_603);
                 ctx.push_f32(0.0);
                 let _ = invoker.invoke_on_fiber(rdr2_hashes::TASK_GO_TO_COORD_ANY_MEANS, &mut ctx);
+
+                let mut keep_ctx = ScrNativeCallContext::new();
+                keep_ctx.push_i32(actor as i32);
+                keep_ctx.push_bool(true);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::SET_PED_KEEP_TASK, &mut keep_ctx);
             }
             NativeFiberCommand::ClearActorTasks { actor } => {
                 self.tracked_actors.retain(|&a| a != actor);
+                let mut keep_ctx = ScrNativeCallContext::new();
+                keep_ctx.push_i32(actor as i32);
+                keep_ctx.push_bool(false);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::SET_PED_KEEP_TASK, &mut keep_ctx);
+
+                let mut blk_ctx = ScrNativeCallContext::new();
+                blk_ctx.push_i32(actor as i32);
+                blk_ctx.push_bool(false);
+                let _ = invoker.invoke_on_fiber(
+                    rdr2_hashes::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &mut blk_ctx,
+                );
+
                 let mut ctx = ScrNativeCallContext::new();
                 ctx.push_i32(actor as i32);
                 ctx.push_bool(true);
                 ctx.push_bool(true);
                 let _ = invoker.invoke_on_fiber(rdr2_hashes::CLEAR_PED_TASKS, &mut ctx);
+                self.release_scenes_for(invoker, actor);
             }
             NativeFiberCommand::PlayNamedAnim {
                 actor,
@@ -841,6 +1002,46 @@ impl Rdr2NativePromptAdapter {
                     flags,
                     frames_remaining: 120,
                 });
+            }
+            NativeFiberCommand::SetGarmentState { actor, slot, state } => {
+                self.track_actor(actor, player_ped_handle);
+                self.apply_garment_state(invoker, actor, slot, state);
+            }
+            NativeFiberCommand::PlayPairedAnim {
+                actor_a,
+                actor_b,
+                anim_dict,
+                clip_a,
+                clip_b,
+                playlist,
+                slot_a,
+                slot_b,
+            } => {
+                self.track_actor(actor_a, player_ped_handle);
+                self.track_actor(actor_b, player_ped_handle);
+                let Some(dict_cstr) = cstring_bytes(&anim_dict) else {
+                    return;
+                };
+                let playlist_cstr = playlist.as_deref().and_then(cstring_bytes);
+                if self.pending_scenes.len() >= 4 {
+                    self.pending_scenes.remove(0);
+                }
+                self.pending_scenes.push(PendingPairedAnim {
+                    actor_a,
+                    actor_b,
+                    dict_cstr,
+                    playlist_cstr,
+                    slot_a,
+                    slot_b,
+                    clip_a,
+                    clip_b,
+                    scene: 0,
+                    bound: false,
+                    frames_remaining: 180,
+                });
+            }
+            NativeFiberCommand::RestoreActorOutfit { actor } => {
+                self.restore_outfit(invoker, actor);
             }
         }
     }
@@ -883,6 +1084,399 @@ impl Rdr2NativePromptAdapter {
                 }
             }
         }
+    }
+
+    fn apply_garment_state(
+        &mut self,
+        invoker: &mut LiveNativeInvoker,
+        actor: u32,
+        slot: u8,
+        state: u8,
+    ) {
+        if actor == 0 {
+            return;
+        }
+        // State 3 ("removed") strips the RDR2 component categories mapped to this canonical slot.
+        // State 0 ("worn") can be restored in full via `host.restore_outfit(actor)`.
+        if state != 3 {
+            return;
+        }
+        let categories = rdr2_categories_for_garment_slot(slot);
+        if categories.is_empty() {
+            return;
+        }
+        for &category in categories {
+            let mut shop = ScrNativeCallContext::new();
+            shop.push_i32(actor as i32);
+            shop.push_u64(u64::from(category));
+            shop.push_i32(0);
+            shop.push_bool(false);
+            let _ = invoker.invoke_on_fiber(
+                rdr2_hashes::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+                &mut shop,
+            );
+
+            let mut tag = ScrNativeCallContext::new();
+            tag.push_i32(actor as i32);
+            tag.push_u64(u64::from(category));
+            tag.push_i32(0);
+            let _ = invoker.invoke_on_fiber(rdr2_hashes::REMOVE_TAG_FROM_META_PED, &mut tag);
+        }
+        self.update_ped_variation(invoker, actor);
+    }
+
+    fn restore_outfit(&mut self, invoker: &mut LiveNativeInvoker, actor: u32) {
+        if actor == 0 {
+            return;
+        }
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(actor as i32);
+        ctx.push_i32(0);
+        ctx.push_bool(false);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::EQUIP_META_PED_OUTFIT_PRESET, &mut ctx);
+        self.update_ped_variation(invoker, actor);
+    }
+
+    fn update_ped_variation(&mut self, invoker: &mut LiveNativeInvoker, actor: u32) {
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(actor as i32);
+        ctx.push_bool(false);
+        ctx.push_bool(true);
+        ctx.push_bool(true);
+        ctx.push_bool(true);
+        ctx.push_bool(false);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::UPDATE_PED_VARIATION, &mut ctx);
+    }
+
+    fn release_scenes_for(&mut self, invoker: &mut LiveNativeInvoker, actor: u32) {
+        let mut doomed = Vec::new();
+        self.pending_scenes.retain(|scene| {
+            if scene.actor_a == actor || scene.actor_b == actor {
+                if scene.scene != 0 {
+                    doomed.push(scene.scene);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.live_scenes.retain(|scene| {
+            if scene.actor_a == actor || scene.actor_b == actor {
+                doomed.push(scene.scene);
+                false
+            } else {
+                true
+            }
+        });
+        for scene in doomed {
+            self.delete_scene(invoker, scene);
+        }
+    }
+
+    fn step_pending_scenes(&mut self, invoker: &mut LiveNativeInvoker) {
+        if self.pending_scenes.is_empty() {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.pending_scenes.len() {
+            if self.pending_scenes[i].scene == 0 {
+                if !self.begin_paired_scene(invoker, i) {
+                    self.fallback_paired_clips(invoker, i);
+                    self.pending_scenes.remove(i);
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            let scene = self.pending_scenes[i].scene;
+            let mut loaded = ScrNativeCallContext::new();
+            loaded.push_i32(scene);
+            loaded.push_bool(true);
+            loaded.push_bool(false);
+            let is_loaded = invoker
+                .invoke_on_fiber(rdr2_hashes::IS_ANIM_SCENE_LOADED, &mut loaded)
+                && loaded.result_bool();
+            if !is_loaded {
+                self.pending_scenes[i].frames_remaining =
+                    self.pending_scenes[i].frames_remaining.saturating_sub(1);
+                if self.pending_scenes[i].frames_remaining == 0 {
+                    self.delete_scene(invoker, scene);
+                    self.fallback_paired_clips(invoker, i);
+                    self.pending_scenes.remove(i);
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if !self.pending_scenes[i].bound {
+                if !self.bind_paired_entities(invoker, i) {
+                    self.delete_scene(invoker, scene);
+                    self.fallback_paired_clips(invoker, i);
+                    self.pending_scenes.remove(i);
+                    continue;
+                }
+                self.pending_scenes[i].bound = true;
+            }
+
+            let Some(playlist_ptr) = self.pending_scenes[i]
+                .playlist_cstr
+                .as_ref()
+                .map(|b| b.as_ptr() as usize as u64)
+            else {
+                let mut start = ScrNativeCallContext::new();
+                start.push_i32(scene);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::START_ANIM_SCENE, &mut start);
+                let finished = self.pending_scenes.remove(i);
+                self.live_scenes.push(LiveAnimScene {
+                    actor_a: finished.actor_a,
+                    actor_b: finished.actor_b,
+                    scene: finished.scene,
+                });
+                continue;
+            };
+            let mut phase = ScrNativeCallContext::new();
+            phase.push_i32(scene);
+            phase.push_u64(playlist_ptr);
+            let phase_ready = invoker.invoke_on_fiber(
+                rdr2_hashes::IS_ANIM_SCENE_PLAYBACK_LIST_PHASE_LOADED,
+                &mut phase,
+            ) && phase.result_bool();
+            if phase_ready {
+                let mut set_list = ScrNativeCallContext::new();
+                set_list.push_i32(scene);
+                set_list.push_u64(playlist_ptr);
+                let _ = invoker
+                    .invoke_on_fiber(rdr2_hashes::SET_ANIM_SCENE_PLAYBACK_LIST, &mut set_list);
+                let mut start = ScrNativeCallContext::new();
+                start.push_i32(scene);
+                let _ = invoker.invoke_on_fiber(rdr2_hashes::START_ANIM_SCENE, &mut start);
+                let finished = self.pending_scenes.remove(i);
+                self.live_scenes.push(LiveAnimScene {
+                    actor_a: finished.actor_a,
+                    actor_b: finished.actor_b,
+                    scene: finished.scene,
+                });
+            } else {
+                self.pending_scenes[i].frames_remaining =
+                    self.pending_scenes[i].frames_remaining.saturating_sub(1);
+                if self.pending_scenes[i].frames_remaining == 0 {
+                    self.delete_scene(invoker, scene);
+                    self.fallback_paired_clips(invoker, i);
+                    self.pending_scenes.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn begin_paired_scene(&mut self, invoker: &mut LiveNativeInvoker, index: usize) -> bool {
+        let dict_ptr = self.pending_scenes[index].dict_cstr.as_ptr() as usize as u64;
+        let mut req_dict = ScrNativeCallContext::new();
+        req_dict.push_u64(dict_ptr);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::REQUEST_ANIM_DICT, &mut req_dict);
+
+        // Only use RDR2's ANIMSCENE pipeline when caller supplied explicit actor slot hints;
+        // otherwise go straight to synchronized paired clip playback.
+        if self.pending_scenes[index].slot_a.is_none()
+            || self.pending_scenes[index].slot_b.is_none()
+        {
+            return false;
+        }
+        let list_ptr = self.pending_scenes[index]
+            .playlist_cstr
+            .as_ref()
+            .map(|b| b.as_ptr() as usize as u64)
+            .unwrap_or(0);
+
+        let mut create = ScrNativeCallContext::new();
+        create.push_u64(dict_ptr);
+        create.push_i32(0);
+        create.push_u64(list_ptr);
+        create.push_bool(false);
+        create.push_bool(true);
+        if !invoker.invoke_on_fiber(rdr2_hashes::CREATE_ANIM_SCENE, &mut create) {
+            return false;
+        }
+        let scene = create.result_i32();
+        if scene == 0 {
+            return false;
+        }
+        self.pending_scenes[index].scene = scene;
+
+        let actor_a = self.pending_scenes[index].actor_a as i32;
+        let (coords, _, _) = self.query_entity_basics(invoker, actor_a);
+        let mut heading_ctx = ScrNativeCallContext::new();
+        heading_ctx.push_i32(actor_a);
+        let heading = if invoker.invoke_on_fiber(rdr2_hashes::GET_ENTITY_HEADING, &mut heading_ctx)
+        {
+            heading_ctx.result_f32()
+        } else {
+            0.0
+        };
+        let mut origin = ScrNativeCallContext::new();
+        origin.push_i32(scene);
+        origin.push_f32(coords[0]);
+        origin.push_f32(coords[1]);
+        origin.push_f32(coords[2]);
+        origin.push_f32(0.0);
+        origin.push_f32(0.0);
+        origin.push_f32(heading);
+        origin.push_i32(2);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::SET_ANIM_SCENE_ORIGIN, &mut origin);
+
+        let mut load = ScrNativeCallContext::new();
+        load.push_i32(scene);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::LOAD_ANIM_SCENE, &mut load);
+        true
+    }
+
+    fn bind_paired_entities(&mut self, invoker: &mut LiveNativeInvoker, index: usize) -> bool {
+        let scene = self.pending_scenes[index].scene;
+        let actor_a = self.pending_scenes[index].actor_a;
+        let actor_b = self.pending_scenes[index].actor_b;
+        let (Some(slot_a), Some(slot_b)) = (
+            self.pending_scenes[index]
+                .slot_a
+                .as_deref()
+                .and_then(cstring_bytes),
+            self.pending_scenes[index]
+                .slot_b
+                .as_deref()
+                .and_then(cstring_bytes),
+        ) else {
+            return false;
+        };
+
+        if !self.anim_entity_exists(invoker, scene, &slot_a)
+            || !self.anim_entity_exists(invoker, scene, &slot_b)
+        {
+            return false;
+        }
+        if let Some(preferred_list) = self.pending_scenes[index].playlist_cstr.clone() {
+            if let Some(list) = self.choose_playlist(invoker, scene, &preferred_list) {
+                self.pending_scenes[index].playlist_cstr = Some(list);
+            }
+        }
+        self.bind_anim_entity(invoker, scene, &slot_a, actor_a);
+        self.bind_anim_entity(invoker, scene, &slot_b, actor_b);
+        if let Some(list) = self.pending_scenes[index].playlist_cstr.as_ref() {
+            let mut request = ScrNativeCallContext::new();
+            request.push_i32(scene);
+            request.push_u64(list.as_ptr() as usize as u64);
+            let _ = invoker.invoke_on_fiber(rdr2_hashes::REQUEST_ANIM_SCENE_PLAY_LIST, &mut request);
+        }
+        true
+    }
+
+    fn choose_playlist(
+        &self,
+        invoker: &mut LiveNativeInvoker,
+        scene: i32,
+        preferred: &[u8],
+    ) -> Option<Vec<u8>> {
+        if self.playlist_exists(invoker, scene, preferred) {
+            return Some(preferred.to_vec());
+        }
+        for name in ["loop", "Loop", "base", "pl_loop", "idle", "action"] {
+            let bytes = cstring_bytes(name)?;
+            if self.playlist_exists(invoker, scene, &bytes) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    fn playlist_exists(&self, invoker: &mut LiveNativeInvoker, scene: i32, name: &[u8]) -> bool {
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(scene);
+        ctx.push_u64(name.as_ptr() as usize as u64);
+        invoker.invoke_on_fiber(rdr2_hashes::DOES_ANIM_SCENE_PLAY_LIST_EXIST, &mut ctx)
+            && ctx.result_bool()
+    }
+
+    fn anim_entity_exists(&self, invoker: &mut LiveNativeInvoker, scene: i32, name: &[u8]) -> bool {
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(scene);
+        ctx.push_u64(name.as_ptr() as usize as u64);
+        invoker.invoke_on_fiber(rdr2_hashes::DOES_ENTITY_WITH_ID_EXIST_IN_ANIM_SCENE, &mut ctx)
+            && ctx.result_bool()
+    }
+
+    fn bind_anim_entity(
+        &self,
+        invoker: &mut LiveNativeInvoker,
+        scene: i32,
+        name: &[u8],
+        actor: u32,
+    ) {
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(scene);
+        ctx.push_u64(name.as_ptr() as usize as u64);
+        ctx.push_i32(actor as i32);
+        ctx.push_i32(0);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::SET_ANIM_SCENE_ENTITY, &mut ctx);
+    }
+
+    fn delete_scene(&self, invoker: &mut LiveNativeInvoker, scene: i32) {
+        if scene == 0 {
+            return;
+        }
+        let mut ctx = ScrNativeCallContext::new();
+        ctx.push_i32(scene);
+        let _ = invoker.invoke_on_fiber(rdr2_hashes::DELETE_ANIM_SCENE, &mut ctx);
+    }
+
+    fn fallback_paired_clips(&mut self, invoker: &mut LiveNativeInvoker, index: usize) {
+        let actor_a = self.pending_scenes[index].actor_a;
+        let actor_b = self.pending_scenes[index].actor_b;
+        let dict = self.pending_scenes[index].dict_cstr.clone();
+        let clip_a = cstring_bytes(&self.pending_scenes[index].clip_a);
+        let clip_b = cstring_bytes(&self.pending_scenes[index].clip_b);
+        let (coords, _, _) = self.query_entity_basics(invoker, actor_a as i32);
+        let mut heading_ctx = ScrNativeCallContext::new();
+        heading_ctx.push_i32(actor_a as i32);
+        let heading = if invoker.invoke_on_fiber(rdr2_hashes::GET_ENTITY_HEADING, &mut heading_ctx)
+        {
+            heading_ctx.result_f32()
+        } else {
+            0.0
+        };
+        for actor in [actor_a, actor_b] {
+            let mut place = ScrNativeCallContext::new();
+            place.push_i32(actor as i32);
+            place.push_f32(coords[0]);
+            place.push_f32(coords[1]);
+            place.push_f32(coords[2]);
+            place.push_f32(heading);
+            place.push_bool(false);
+            place.push_bool(false);
+            place.push_bool(false);
+            let _ =
+                invoker.invoke_on_fiber(rdr2_hashes::SET_ENTITY_COORDS_AND_HEADING, &mut place);
+        }
+        if let Some(clip) = clip_a {
+            self.queue_named_anim(actor_a, dict.clone(), clip);
+        }
+        if let Some(clip) = clip_b {
+            self.queue_named_anim(actor_b, dict, clip);
+        }
+    }
+
+    fn queue_named_anim(&mut self, actor: u32, dict_cstr: Vec<u8>, clip_cstr: Vec<u8>) {
+        if self.pending_anims.len() >= 16 {
+            self.pending_anims.remove(0);
+        }
+        self.pending_anims.push(PendingAnimRequest {
+            actor,
+            dict_cstr,
+            clip_cstr,
+            duration_ms: -1,
+            flags: 1,
+            frames_remaining: 120,
+        });
     }
 }
 
@@ -1525,7 +2119,7 @@ mod tests {
         assert_eq!(CMD_SUBTITLE_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(CMD_FOLLOW_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(CMD_GOTO_CALLS.load(Ordering::SeqCst), 1);
-        assert_eq!(CMD_CLEAR_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CMD_CLEAR_CALLS.load(Ordering::SeqCst), 3);
         assert_eq!(CMD_ANIM_PLAY_CALLS.load(Ordering::SeqCst), 0, "anim dict not loaded yet");
 
         // Next frame: dict finishes loading -> TASK_PLAY_ANIM fires.

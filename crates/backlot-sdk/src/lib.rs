@@ -41,7 +41,8 @@ pub use lua_sandbox::{
 };
 pub use plugin_dir::{
     discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
-    LoadedPluginRecord, LoadedPluginSet, PluginKind, PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+    load_plugins_from_dir_with_overrides, LoadedPluginRecord, LoadedPluginSet, PluginKind,
+    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
 };
 pub use plugin_manifest::{
     load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,

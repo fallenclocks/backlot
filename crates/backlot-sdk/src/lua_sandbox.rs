@@ -2120,6 +2120,91 @@ impl LuaPluginSandbox {
             )?,
         )?;
 
+        let st_restore = Arc::clone(&staged_triggers);
+        host.set(
+            "restore_outfit",
+            lua.create_function(move |_, actor_handle: i64| {
+                if actor_handle == 0 {
+                    return Ok(false);
+                }
+                let mut guard = st_restore.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::RestoreActorOutfit {
+                    actor_handle: actor_handle as u64,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_paired = Arc::clone(&staged_triggers);
+        host.set(
+            "play_paired_anim",
+            lua.create_function(
+                move |_,
+                      (actor_a, actor_b, anim_dict, clip_a, clip_b, opts): (
+                    i64,
+                    i64,
+                    String,
+                    String,
+                    String,
+                    Option<Table>,
+                )| {
+                    if actor_a == 0
+                        || actor_b == 0
+                        || anim_dict.is_empty()
+                        || clip_a.is_empty()
+                        || clip_b.is_empty()
+                        || anim_dict.len() > 256
+                        || clip_a.len() > 256
+                        || clip_b.len() > 256
+                    {
+                        return Ok(false);
+                    }
+                    let mut playlist: Option<String> = None;
+                    let mut slot_a: Option<String> = None;
+                    let mut slot_b: Option<String> = None;
+                    if let Some(tbl) = opts {
+                        if let Ok(Some(s)) = tbl.get::<Option<String>>("playlist") {
+                            if !s.is_empty() && s.len() <= 128 {
+                                playlist = Some(s);
+                            }
+                        }
+                        if let Ok(Some(s)) = tbl.get::<Option<String>>("slot_a") {
+                            if !s.is_empty() && s.len() <= 128 {
+                                slot_a = Some(s);
+                            }
+                        }
+                        if let Ok(Some(s)) = tbl.get::<Option<String>>("slot_b") {
+                            if !s.is_empty() && s.len() <= 128 {
+                                slot_b = Some(s);
+                            }
+                        }
+                    }
+                    let mut guard = st_paired.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::PlayPairedAnim {
+                        actor_a: actor_a as u64,
+                        actor_b: actor_b as u64,
+                        anim_dict,
+                        clip_a,
+                        clip_b,
+                        playlist,
+                        slot_a,
+                        slot_b,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
         globals.set("host", host)?;
 
         // Install a persistent instruction-budget hook for the entire lifetime of `lua`

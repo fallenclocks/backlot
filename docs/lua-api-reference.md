@@ -1,6 +1,6 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.8` (60 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.8` (62 `host.*` APIs · 19 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
 > Looking for C-ABI v0.8 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
@@ -97,6 +97,8 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.task_go_to_coord(actor, x, y, z, speed?)` | `actor: integer`, `x, y, z: number`, `speed?: number` | `boolean` | Tasks `actor` to walk/navigate to `(x, y, z)` (default `speed = 1.0`). |
 | `host.clear_actor_tasks(actor)` | `actor: integer` | `boolean` | Clears active movement/animation tasks on `actor`. |
 | `host.play_anim(actor, anim_dict, anim_clip, duration_ms?, flags?)` | `actor: integer`, `anim_dict, anim_clip: string`, `duration_ms?: integer`, `flags?: integer` | `boolean` | Streams `anim_dict` and plays `anim_clip` on `actor` via the active game's native task bridge. |
+| `host.play_paired_anim(actor_a, actor_b, anim_dict, clip_a, clip_b, opts?)` | `actor_a, actor_b: integer`, `anim_dict, clip_a, clip_b: string`, `opts?: { playlist?, slot_a?, slot_b? }` | `boolean` | Aligns two actors at a shared origin and plays paired animations (with optional adapter slot/playlist hints). |
+| `host.restore_outfit(actor)` | `actor: integer` | `boolean` | Restores `actor`'s default outfit preset after garment state transitions. |
 
 ---
 

@@ -216,6 +216,7 @@ pub enum OverlayCommand {
     RebindOverlayKey { slot: OverlayHotkeySlot, vk: u16 },
     RebindPromptKey { prompt_id_hash: u64, label: String, key_hint: String },
     RebindPluginHotkey { action_id_hash: u64, label: String, vk: u16 },
+    SetPluginEnabled { plugin_id: String, title: String, enabled: bool },
     ResetKeybinds,
     HotReloadPacks,
     TriggerNativeDump,
@@ -225,6 +226,7 @@ pub enum OverlayCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayItemKind {
     Toggle(bool),
+    PluginToggle { plugin_id: String, enabled: bool },
     Slider { value: f32, min: f32, max: f32, step: f32 },
     Choice { selected: usize, options: Vec<String> },
     Action,
@@ -840,6 +842,13 @@ impl OverlayController {
                             item_id_hash: item.id_hash,
                             label: item.label.clone(),
                         }),
+                        OverlayItemKind::PluginToggle { plugin_id, enabled } => {
+                            Some(OverlayCommand::SetPluginEnabled {
+                                plugin_id: plugin_id.clone(),
+                                title: m.title.clone(),
+                                enabled: !*enabled,
+                            })
+                        }
                         OverlayItemKind::Slider {
                             value,
                             min,
@@ -918,6 +927,13 @@ impl OverlayController {
                             Some(OverlayCommand::ActivateMenuItem {
                                 item_id_hash: item.id_hash,
                                 label: item.label.clone(),
+                            })
+                        }
+                        OverlayItemKind::PluginToggle { plugin_id, enabled } => {
+                            Some(OverlayCommand::SetPluginEnabled {
+                                plugin_id: plugin_id.clone(),
+                                title: m.title.clone(),
+                                enabled: !*enabled,
                             })
                         }
                         OverlayItemKind::Choice { selected, options } if !options.is_empty() => {
@@ -2104,7 +2120,7 @@ mod win32 {
                 let mods_sig = snap
                     .mods
                     .iter()
-                    .map(|m| m.items.len() + m.prompts.len() * 7)
+                    .map(|m| m.items.len() + m.prompts.len() * 7 + usize::from(m.healthy) * 19)
                     .sum::<usize>()
                     .wrapping_mul(31)
                     .wrapping_add(meters_sig)
@@ -2459,6 +2475,8 @@ mod win32 {
             let (title, sub, dot_rgb) = if let Some(m) = snap.mods.get(idx) {
                 let dot = if m.healthy {
                     (92, 204, 138)
+                } else if m.kind_badge == "DISABLED" {
+                    (124, 120, 116)
                 } else {
                     (226, 72, 72)
                 };
@@ -2697,11 +2715,13 @@ mod win32 {
                 );
 
                 let (val_str, vr, vg, vb) = match &item.kind {
-                    OverlayItemKind::Toggle(true) => {
+                    OverlayItemKind::Toggle(true)
+                    | OverlayItemKind::PluginToggle { enabled: true, .. } => {
                         surf.fill_rect(rx + rw - 66, cy + 8, 52, 20, 34, 78, 54, 255);
                         ("ON".to_string(), 110, 224, 156)
                     }
-                    OverlayItemKind::Toggle(false) => {
+                    OverlayItemKind::Toggle(false)
+                    | OverlayItemKind::PluginToggle { enabled: false, .. } => {
                         surf.fill_rect(rx + rw - 66, cy + 8, 52, 20, 48, 44, 42, 255);
                         ("OFF".to_string(), 164, 156, 148)
                     }
