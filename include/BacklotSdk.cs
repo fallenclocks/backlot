@@ -1,4 +1,4 @@
-// Ergonomic C# (.NET 8 NativeAOT) wrapper matching Backlot C-ABI v0.8 (`plugin_sdk.h`).
+// Ergonomic C# (.NET 8 NativeAOT) wrapper matching Backlot C-ABI v0.9 (`plugin_sdk.h`).
 
 using System;
 using System.Runtime.InteropServices;
@@ -9,7 +9,7 @@ namespace Backlot.Sdk
     public static class BacklotAbi
     {
         public const ushort AbiMajor = 0;
-        public const ushort AbiMinor = 8;
+        public const ushort AbiMinor = 9;
         public const uint SdkOk = 0;
         public const uint HookPassThrough = 0;
         public const uint HookHandled = 1;
@@ -33,6 +33,10 @@ namespace Backlot.Sdk
         public const uint HookOnFrame = 16;
         public const uint HookOnGarmentStateChanged = 17;
         public const uint HookOnApproachFailed = 18;
+        public const uint HookOnStateChanged = 19;
+        public const uint HookOnRegionChanged = 20;
+        public const uint HookOnTimeSkip = 21;
+        public const uint HookOnConsoleCommand = 22;
 
         public static ulong Fnv1a64(string text)
         {
@@ -112,5 +116,8 @@ namespace Backlot.Sdk
         public delegate* unmanaged[Cdecl]<IntPtr, ulong, float, int> SetSpringBoneScale;
         public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte, byte, int> SetGarmentState;
         public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong, float*, int> GetContactTelemetry;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, uint, IntPtr*, uint> QueryInterface;
+        public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong, IntPtr, uint> GetContactTelemetryV1;
+        public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> GetHookPayload;
     }
 }

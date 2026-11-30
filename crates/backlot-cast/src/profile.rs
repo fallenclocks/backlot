@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use backlot_bridge::{hash_canonical_str, InternedId, TickId};
+use backlot_bridge::{hash_canonical_str, GameplayTag, InternedId, TickId};
 use serde::{Deserialize, Serialize};
 
 const KEY_INTERN_PRUNE_THRESHOLD: usize = 2048;
@@ -125,6 +125,39 @@ pub struct GameClockTimer {
     pub repeat_interval_sec: Option<f64>,
 }
 
+/// Composable stat modifier operation (`Add`, `Mul`, `Override`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatModifierOp {
+    Add,
+    #[default]
+    Mul,
+    Override,
+}
+
+impl StatModifierOp {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "add" | "flat" => Some(Self::Add),
+            "mul" | "mult" | "multiply" => Some(Self::Mul),
+            "override" | "set" => Some(Self::Override),
+            _ => None,
+        }
+    }
+}
+
+/// Keyed, stackable per-actor stat modifier (`move_speed_mult`, `attack_speed_mult`,
+/// `damage_dealt_mult`, `damage_taken_mult`, `stamina_regen_mult`, etc.).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatModifierEntry {
+    pub stat: String,
+    #[serde(default)]
+    pub op: StatModifierOp,
+    pub value: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_sec: Option<f64>,
+}
+
 /// Persistent NPC profile stored in the bounded LRU registry and serialized to JSON sidecars.
 /// Custom meters and status tags serialize by canonical UTF-8 key (never raw interned integers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +166,9 @@ pub struct ActorProfile {
     pub personality: PersonalityTraits,
     #[serde(default = "default_promoted_tier")]
     pub tier: ActorTier,
+    /// Pre-override Rockstar baseline signature recorded before any mod alters outfits/wearables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_signature: Option<ActorSignature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<ActorSignature>,
     #[serde(default = "default_one")]
@@ -148,6 +184,9 @@ pub struct ActorProfile {
     /// Canonical tag name -> optional expiry simulation timestamp (`None` = permanent).
     #[serde(default)]
     pub status_tags: BTreeMap<String, Option<f64>>,
+    /// Keyed composable stat modifiers (`key -> StatModifierEntry`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stat_modifiers: BTreeMap<String, StatModifierEntry>,
     /// In-game clock timers keyed by canonical timer name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub game_timers: BTreeMap<String, GameClockTimer>,
@@ -174,6 +213,7 @@ impl ActorProfile {
             actor_seed,
             personality: PersonalityTraits::from_seed(actor_seed),
             tier: ActorTier::Promoted,
+            base_signature: None,
             signature: None,
             stamina: 1.0,
             comfort: 0.6,
@@ -181,10 +221,52 @@ impl ActorProfile {
             engagement: 0.5,
             custom_meters: BTreeMap::new(),
             status_tags: BTreeMap::new(),
+            stat_modifiers: BTreeMap::new(),
             game_timers: BTreeMap::new(),
             relationships: BTreeMap::new(),
             last_touched_tick: tick,
         }
+    }
+
+    /// Evaluate effective stat value from `base` applying active `Add`, `Mul`, then `Override`
+    /// modifiers in deterministic key order.
+    pub fn compute_stat(&self, stat: &str, base: f32, now_sec: Option<f64>) -> f32 {
+        let mut add_sum = 0.0f32;
+        let mut mul_prod = 1.0f32;
+        let mut override_val: Option<f32> = None;
+
+        for entry in self.stat_modifiers.values() {
+            if entry.stat != stat || !entry.value.is_finite() {
+                continue;
+            }
+            if let (Some(exp), Some(now)) = (entry.expires_at_sec, now_sec) {
+                if exp <= now {
+                    continue;
+                }
+            }
+            match entry.op {
+                StatModifierOp::Add => add_sum += entry.value,
+                StatModifierOp::Mul => mul_prod *= entry.value,
+                StatModifierOp::Override => override_val = Some(entry.value),
+            }
+        }
+
+        if let Some(ov) = override_val {
+            ov
+        } else {
+            (base + add_sum) * mul_prod
+        }
+    }
+
+    /// Prefix-aware GameplayTag check (`"Status.Restrained"` matches `"Status.Restrained.HandsBound"`).
+    pub fn has_gameplay_tag(&self, raw_prefix: &str, now_sec: Option<f64>) -> bool {
+        self.status_tags.iter().any(|(tag, exp)| {
+            let alive = match (exp, now_sec) {
+                (Some(e), Some(now)) => *e > now,
+                _ => true,
+            };
+            alive && GameplayTag::str_matches_prefix(tag, raw_prefix)
+        })
     }
 }
 

@@ -5,6 +5,7 @@ pub mod anim_layer;
 pub mod audit;
 pub mod bclip;
 pub mod body_proxy;
+pub mod channel_arbiter;
 pub mod consequence;
 pub mod contact_driver;
 pub mod corridor;
@@ -52,6 +53,10 @@ pub use body_proxy::{
     target_bone_or_socket_to_proxy_parts, ActorBodyVolume, ExpectedContact, OrientedCapsule,
     OrientedEllipsoid, PenetrationSample, VolumePairContact,
 };
+pub use channel_arbiter::{
+    agency_flags, ai_flags, ambient_suspend, control_lock, ChannelArbiter, ChannelClaim,
+    ChannelKind, ChannelTarget, ChannelValue,
+};
 pub use consequence::{
     ConsequenceProposal, ConsequenceRegistry, ResolvedConsequence, MAX_PENDING_CONSEQUENCES,
 };
@@ -94,11 +99,12 @@ pub use local_sdf::{
     LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary, LocalSdfSample,
 };
 pub use manifest::{
-    parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
-    ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec, ContactRuleMode, ContactRuleSpec,
-    ContentRating, DistributionRuleSpec, DistributionTargetKind, EffectorSpec, LayerConditionNode,
-    ManifestParseError, PackAssetsSpec, PackManifest, PartialOverrideSpec, PostureState,
-    SceneTriggerSpec, SocketKind, SocketSpec, TriggerMode,
+    parse_manifest_toml, parse_manifest_toml_with_base_dir, AnimLayerSlot, AnimLayerSpec,
+    ApproachSpec, ApproachSpeed, ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec,
+    ContactRuleMode, ContactRuleSpec, ContentRating, DistributionRuleSpec, DistributionTargetKind,
+    EffectBundleSpec, EffectMeterDeltaSpec, EffectStatModSpec, EffectorSpec, LayerConditionNode,
+    ManifestFragment, ManifestParseError, PackAssetsSpec, PackManifest, PartialOverrideSpec,
+    PostureState, SceneTriggerSpec, SocketKind, SocketSpec, TriggerMode,
 };
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{

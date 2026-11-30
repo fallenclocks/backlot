@@ -14,13 +14,14 @@ pub use chronicle::{
 
 pub use persistence::{
     compute_envelope_checksum, compute_payload_checksum, load_sidecar, load_sidecar_with_backup,
-    save_sidecar_atomic, save_sidecar_atomic_with_plugin_data, PersistenceError, SidecarEnvelope,
-    SidecarPayload, MAX_PLUGIN_COSAVE_KEYS, MAX_PLUGIN_COSAVE_PLUGINS, MAX_PLUGIN_COSAVE_VAL_BYTES,
-    MAX_SIDECAR_BYTES, MAX_SIDECAR_PROFILES, SIDECAR_MAGIC, SIDECAR_SCHEMA_VERSION,
+    save_sidecar_atomic, save_sidecar_atomic_full, save_sidecar_atomic_with_plugin_data,
+    PersistenceError, SidecarEnvelope, SidecarPayload, MAX_PLUGIN_COSAVE_KEYS,
+    MAX_PLUGIN_COSAVE_PLUGINS, MAX_PLUGIN_COSAVE_VAL_BYTES, MAX_SIDECAR_BYTES,
+    MAX_SIDECAR_PROFILES, SIDECAR_MAGIC, SIDECAR_SCHEMA_VERSION,
 };
 pub use profile::{
     ActorProfile, ActorSignature, ActorTier, CustomMeterState, GameClockTimer, PersonalityTraits,
-    ProfileRegistry, RelationshipMemory,
+    ProfileRegistry, RelationshipMemory, StatModifierEntry, StatModifierOp,
 };
 pub use sim::{ActorSim, CastReadView, LodRing, SimProposal};
 
@@ -449,6 +450,7 @@ mod tests {
         let payload = SidecarPayload {
             profiles: vec![prof],
             plugin_data: Default::default(),
+            state_bag: None,
         };
         let env = SidecarEnvelope {
             magic: SIDECAR_MAGIC.to_string(),
@@ -497,6 +499,7 @@ mod tests {
         let payload = SidecarPayload {
             profiles,
             plugin_data: Default::default(),
+            state_bag: None,
         };
         let checksum =
             compute_envelope_checksum(SIDECAR_SCHEMA_VERSION, 7, 1.0, &payload).unwrap();

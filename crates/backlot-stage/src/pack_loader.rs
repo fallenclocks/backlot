@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     linter::{lint_manifest_with_externals, LintSeverity},
-    manifest::{parse_manifest_toml, PackManifest},
+    manifest::{parse_manifest_toml_with_base_dir, PackManifest},
 };
 
 /// Maximum permitted byte size of a `manifest.toml` file (4 MiB).
@@ -345,7 +345,8 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
             }
         };
 
-        let manifest = match parse_manifest_toml(&content) {
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let manifest = match parse_manifest_toml_with_base_dir(&content, base_dir) {
             Ok(m) => m,
             Err(err) => {
                 issues.push(PackLoadIssue {
@@ -483,7 +484,8 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
             }
         };
 
-        let manifest = match parse_manifest_toml(&content) {
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let manifest = match parse_manifest_toml_with_base_dir(&content, base_dir) {
             Ok(m) => m,
             Err(err) => {
                 quarantined.push(QuarantinedPack {

@@ -693,15 +693,66 @@ impl SkeletonMetrics {
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct ActorStateFlags: u32 {
-        const IS_PLAYER      = 1 << 0;
-        const IN_COMBAT      = 1 << 1;
-        const RAGDOLL        = 1 << 2;
-        const IN_VEHICLE     = 1 << 3;
-        const DEAD           = 1 << 4;
-        const DOWNED         = 1 << 5;
-        const MASKED         = 1 << 6;
-        const LETHAL_PENDING = 1 << 7;
+        const IS_PLAYER       = 1 << 0;
+        const IN_COMBAT       = 1 << 1;
+        const RAGDOLL         = 1 << 2;
+        const IN_VEHICLE      = 1 << 3;
+        const DEAD            = 1 << 4;
+        const DOWNED          = 1 << 5;
+        const MASKED          = 1 << 6;
+        const LETHAL_PENDING  = 1 << 7;
+        // Sprint A extended posture/activity & identity flags (thin RAGE 9 read bridge)
+        const SWIMMING        = 1 << 8;
+        const CROUCHING       = 1 << 9;
+        const SPRINTING       = 1 << 10;
+        const FALLING         = 1 << 11;
+        const WEAPON_DRAWN    = 1 << 12;
+        const SEATED          = 1 << 13;
+        const TRESPASSING     = 1 << 14;
+        const ARRESTED        = 1 << 15;
+        const LAW_ENFORCEMENT = 1 << 16;
+        const COMPANION       = 1 << 17;
+        const FEMALE_BODY     = 1 << 18;
+        const NON_HUMAN       = 1 << 19;
     }
+}
+
+impl ActorStateFlags {
+    /// Coarse posture label derived from extended RAGE posture/activity flags.
+    pub const fn posture_label(self) -> &'static str {
+        if self.contains(Self::SWIMMING) {
+            "swimming"
+        } else if self.contains(Self::FALLING) {
+            "falling"
+        } else if self.contains(Self::RAGDOLL) {
+            "ragdoll"
+        } else if self.contains(Self::IN_VEHICLE) || self.contains(Self::SEATED) {
+            "seated"
+        } else if self.contains(Self::DOWNED) {
+            "prone"
+        } else if self.contains(Self::CROUCHING) {
+            "crouching"
+        } else if self.contains(Self::SPRINTING) {
+            "sprinting"
+        } else {
+            "standing"
+        }
+    }
+}
+
+/// Read-only actor identity & demographic summary derived from `ActorSnapshot` + `ActorProfile`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActorIdentitySnapshot {
+    pub actor_handle: EntityHandle,
+    pub display_name: String,
+    pub model_hash: u64,
+    pub body_type: &'static str,
+    pub species: &'static str,
+    pub rig_profile: &'static str,
+    pub posture: &'static str,
+    pub is_law_enforcement: bool,
+    pub is_companion: bool,
+    pub heading_yaw_rad: f32,
 }
 
 bitflags! {

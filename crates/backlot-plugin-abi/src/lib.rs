@@ -1,13 +1,14 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.8).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.9).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
-//! status/hook discriminants, opaque handle helpers, and the versioned [`HostApiVTable`].
+//! status/hook discriminants, opaque handle helpers, versioned interface structs,
+//! and the versioned [`HostApiVTable`].
 
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 8;
+pub const ABI_MINOR: u16 = 9;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -104,6 +105,14 @@ pub enum HookKind {
     OnGarmentStateChanged = 17,
     /// Fired when a far-actor approach/rendezvous fails or times out (v0.8+).
     OnApproachFailed = 18,
+    /// Fired when a unified `StateBag` key changes (v0.9+).
+    OnStateChanged = 19,
+    /// Fired when the player or tracked actor enters a new dotted `Region.*` (v0.9+).
+    OnRegionChanged = 20,
+    /// Fired when the in-game clock jumps forward (sleep, wait, or `advance_game_clock`) (v0.9+).
+    OnTimeSkip = 21,
+    /// Fired when a registered developer console command is invoked (v0.9+).
+    OnConsoleCommand = 22,
 }
 
 impl HookKind {
@@ -128,6 +137,10 @@ impl HookKind {
             16 => Some(Self::OnFrame),
             17 => Some(Self::OnGarmentStateChanged),
             18 => Some(Self::OnApproachFailed),
+            19 => Some(Self::OnStateChanged),
+            20 => Some(Self::OnRegionChanged),
+            21 => Some(Self::OnTimeSkip),
+            22 => Some(Self::OnConsoleCommand),
             _ => None,
         }
     }
@@ -309,6 +322,113 @@ pub struct HotkeyDesc {
     pub _pad: u32,
 }
 
+/// Versioned corridor contact telemetry descriptor (C-ABI v0.9+).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct ContactTelemetryV1 {
+    pub struct_size: u32,
+    pub entry_contact: u32,
+    pub depth_m: f32,
+    pub normalized_depth: f32,
+    pub radial_offset_x: f32,
+    pub radial_offset_z: f32,
+    pub radial_strain: f32,
+    pub axial_velocity_mps: f32,
+}
+
+/// Extensible read-only payload view for structured hook events (C-ABI v0.9+).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct HookPayloadView {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub topic_hash: u64,
+    pub payload_utf8: *const u8,
+    pub payload_len: usize,
+    pub extra_u64: u64,
+    pub extra_f32: f32,
+    pub _pad: u32,
+}
+
+/// Canonical domain interface hashes for `HostApiVTable::query_interface` (C-ABI v0.9+).
+pub const IFACE_STATE_BAG_V1: u64 = hash_canonical_str("backlot.iface.state_bag");
+pub const IFACE_CHANNEL_ARBITER_V1: u64 = hash_canonical_str("backlot.iface.channel_arbiter");
+pub const IFACE_TAG_TRIE_V1: u64 = hash_canonical_str("backlot.iface.tag_trie");
+
+/// Versioned `StateBag` interface returned via `query_interface(IFACE_STATE_BAG_V1, 1, ...)`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct StateBagApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub get_str: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        target_kind: u8,
+        target_id: u64,
+        key_utf8: *const u8,
+        key_len: usize,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> u32,
+    pub set_str: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        target_kind: u8,
+        target_id: u64,
+        key_utf8: *const u8,
+        key_len: usize,
+        val_utf8: *const u8,
+        val_len: usize,
+        flags: u32,
+        ttl_sec: f32,
+    ) -> u32,
+}
+
+/// Versioned `ChannelArbiter` interface returned via `query_interface(IFACE_CHANNEL_ARBITER_V1, 1, ...)`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct ChannelArbiterApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub acquire_mask: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        channel: u8,
+        key_utf8: *const u8,
+        key_len: usize,
+        mask: u64,
+        ttl_sec: f32,
+    ) -> u32,
+    pub release: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        channel: u8,
+        key_utf8: *const u8,
+        key_len: usize,
+    ) -> u32,
+    pub query_mask: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        channel: u8,
+        out_mask: *mut u64,
+    ) -> u32,
+}
+
+/// Versioned `GameplayTag` interface returned via `query_interface(IFACE_TAG_TRIE_V1, 1, ...)`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct TagTrieApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub has_tag_prefix: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        prefix_utf8: *const u8,
+        prefix_len: usize,
+        out_matched: *mut u32,
+    ) -> u32,
+}
+
 /// Host-provided versioned vtable passed to `plugin_init(const HostApiVTable*)`.
 /// Trailing function pointers may be appended in future minor ABI versions while
 /// keeping `struct_size` backward-compatible.
@@ -377,11 +497,31 @@ pub struct HostApiVTable {
     ) -> u32,
     pub register_hotkey:
         unsafe extern "C" fn(ctx: *mut c_void, desc: *const HotkeyDesc) -> u32,
-    // v0.8 additions
-    pub set_scene_phase_warp: Option<extern "C" fn(*mut c_void, u64, u8) -> i32>,
-    pub set_spring_bone_scale: Option<extern "C" fn(*mut c_void, u64, f32) -> i32>,
-    pub set_garment_state: Option<extern "C" fn(*mut c_void, u64, u8, u8) -> i32>,
-    pub get_contact_telemetry: Option<extern "C" fn(*mut c_void, u64, u64, *mut f32) -> i32>,
+    // v0.8 additions (layout preserved for v0.8 plugins)
+    pub set_scene_phase_warp: Option<unsafe extern "C" fn(*mut c_void, u64, u8) -> i32>,
+    pub set_spring_bone_scale: Option<unsafe extern "C" fn(*mut c_void, u64, f32) -> i32>,
+    pub set_garment_state: Option<unsafe extern "C" fn(*mut c_void, u64, u8, u8) -> i32>,
+    pub get_contact_telemetry: Option<unsafe extern "C" fn(*mut c_void, u64, u64, *mut f32) -> i32>,
+    // v0.9 additions (modular domain interfaces + versioned structs)
+    pub query_interface: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            iface_id: u64,
+            min_ver: u32,
+            out_iface: *mut *const c_void,
+        ) -> u32,
+    >,
+    pub get_contact_telemetry_v1: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            scene_handle: u64,
+            corridor_hash: u64,
+            out_telemetry: *mut ContactTelemetryV1,
+        ) -> u32,
+    >,
+    pub get_hook_payload: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, out_payload: *mut HookPayloadView) -> u32,
+    >,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
@@ -453,11 +593,11 @@ mod tests {
         assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
         assert_eq!(HookResult::from_u32(2), None);
 
-        for raw in 0..=18 {
+        for raw in 0..=22 {
             let kind = HookKind::from_u32(raw).expect("valid HookKind");
             assert_eq!(kind as u32, raw);
         }
-        assert_eq!(HookKind::from_u32(19), None);
+        assert_eq!(HookKind::from_u32(23), None);
 
         let dt_us = pack_delta_us(0.05);
         assert_eq!(dt_us, 50_000);

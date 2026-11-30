@@ -12,7 +12,9 @@ use std::{
     },
 };
 
-use backlot_bridge::{hash_canonical_str, EntityHandle};
+use backlot_bridge::{
+    hash_canonical_str, EntityHandle, StateSetOptions, StateTarget, StateValue,
+};
 use backlot_menu::{
     HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuError, MenuHost, MenuItem,
     MenuTab, MenuValue,
@@ -22,14 +24,15 @@ use thiserror::Error;
 
 use crate::{
     abi::{
-        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, HostApiVTable, HookEvent,
-        HookKind, HookResult, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn,
-        PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR,
-        ABI_MINOR,
+        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, ChannelArbiterApiV1,
+        ContactTelemetryV1, HookEvent, HookKind, HookPayloadView, HookResult, HostApiVTable,
+        HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc,
+        RadialEntryDesc, SdkStatus, StateBagApiV1, TagTrieApiV1, TriggerSceneDesc, ABI_MAJOR,
+        ABI_MINOR, IFACE_CHANNEL_ARBITER_V1, IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1,
     },
     hooks::{
-        AddressLookupTable, DeferredPluginAction, HookDispatcher, HookQueryState,
-        MAX_TRIGGER_SCENE_ACTORS,
+        AddressLookupTable, ColdQueryProvider, DeferredPluginAction, HookDispatcher,
+        HookPayloadData, HookQueryState, MAX_TRIGGER_SCENE_ACTORS,
     },
     ui::{HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_UI_LABEL_LEN},
 };
@@ -69,6 +72,8 @@ struct HostTrampolineState {
     hooks: Mutex<Vec<NativeRegisteredHook>>,
     empty_query_state: Arc<HookQueryState>,
     query_state: Mutex<Arc<HookQueryState>>,
+    cold_query: Mutex<Option<Arc<dyn ColdQueryProvider>>>,
+    active_payload: Mutex<Option<HookPayloadData>>,
     deferred_actions: Mutex<Vec<DeferredPluginAction>>,
     address_table: Mutex<Arc<AddressLookupTable>>,
     hotkeys: Mutex<HotkeyRegistry>,
@@ -576,7 +581,7 @@ unsafe extern "C" fn host_register_hotkey(ctx: *mut c_void, desc: *const HotkeyD
     })
 }
 
-extern "C" fn host_set_scene_phase_warp(
+unsafe extern "C" fn host_set_scene_phase_warp(
     ctx: *mut c_void,
     scene_handle: u64,
     profile: u8,
@@ -596,7 +601,7 @@ extern "C" fn host_set_scene_phase_warp(
     })
 }
 
-extern "C" fn host_set_spring_bone_scale(
+unsafe extern "C" fn host_set_spring_bone_scale(
     ctx: *mut c_void,
     scene_handle: u64,
     scale: f32,
@@ -616,7 +621,7 @@ extern "C" fn host_set_spring_bone_scale(
     })
 }
 
-extern "C" fn host_set_garment_state(
+unsafe extern "C" fn host_set_garment_state(
     ctx: *mut c_void,
     actor_handle: u64,
     slot: u8,
@@ -639,7 +644,7 @@ extern "C" fn host_set_garment_state(
     })
 }
 
-extern "C" fn host_get_contact_telemetry(
+unsafe extern "C" fn host_get_contact_telemetry(
     ctx: *mut c_void,
     scene_handle: u64,
     corridor_hash: u64,
@@ -672,6 +677,349 @@ extern "C" fn host_get_contact_telemetry(
             unsafe { out_buf.add(idx).write_unaligned(val) };
         }
         SdkStatus::Ok as i32
+    })
+}
+
+fn decode_state_target(target_kind: u8, target_id: u64) -> Option<StateTarget> {
+    match target_kind {
+        0 => Some(StateTarget::World),
+        1 if target_id != 0 => Some(StateTarget::Plugin(target_id)),
+        2 if target_id != 0 => Some(StateTarget::Actor(target_id)),
+        3 if target_id != 0 => Some(StateTarget::Vehicle(target_id)),
+        4 if target_id != 0 => Some(StateTarget::Scene(target_id)),
+        _ => None,
+    }
+}
+
+unsafe extern "C" fn iface_state_bag_get_str(
+    ctx: *mut c_void,
+    target_kind: u8,
+    target_id: u64,
+    key_utf8: *const u8,
+    key_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if out_written.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Some(target) = decode_state_target(target_kind, target_id) else {
+            return SdkStatus::InvalidHandle as u32;
+        };
+        let key = match unsafe { read_c_utf8_bounded(key_utf8, key_len, MAX_CONFIG_KEY_LEN, false) }
+        {
+            Ok(k) => k,
+            Err(e) => return e as u32,
+        };
+        let Ok(cq) = state.cold_query.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some(provider) = cq.as_ref() else {
+            return SdkStatus::NotFound as u32;
+        };
+        let owner = format!("native:{:#x}", state.plugin_id_hash.load(Ordering::Acquire));
+        let Some(val) = provider.state_get(target, &key, &owner) else {
+            return SdkStatus::NotFound as u32;
+        };
+        let encoded = match val {
+            StateValue::Null => String::new(),
+            StateValue::Bool(b) => b.to_string(),
+            StateValue::Int(i) => i.to_string(),
+            StateValue::Float(f) => f.to_string(),
+            StateValue::String(s) => s,
+        };
+        let bytes = encoded.as_bytes();
+        unsafe { out_written.write_unaligned(bytes.len()) };
+        if out_buf.is_null() || out_cap < bytes.len() {
+            return SdkStatus::BufferTooSmall as u32;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+        }
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_state_bag_set_str(
+    ctx: *mut c_void,
+    target_kind: u8,
+    target_id: u64,
+    key_utf8: *const u8,
+    key_len: usize,
+    val_utf8: *const u8,
+    val_len: usize,
+    flags: u32,
+    ttl_sec: f32,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        let Some(target) = decode_state_target(target_kind, target_id) else {
+            return SdkStatus::InvalidHandle as u32;
+        };
+        let key = match unsafe { read_c_utf8_bounded(key_utf8, key_len, MAX_CONFIG_KEY_LEN, false) }
+        {
+            Ok(k) => k,
+            Err(e) => return e as u32,
+        };
+        let val = match unsafe { read_c_utf8_bounded(val_utf8, val_len, 4096, true) } {
+            Ok(v) => v,
+            Err(e) => return e as u32,
+        };
+        let owner = format!("native:{:#x}", state.plugin_id_hash.load(Ordering::Acquire));
+        let options = StateSetOptions {
+            persist: (flags & 1) != 0,
+            shared: (flags & 2) == 0,
+            ttl_sec: if ttl_sec.is_finite() && ttl_sec > 0.0 {
+                Some(ttl_sec as f64)
+            } else {
+                None
+            },
+        };
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::StateSet {
+            target,
+            key,
+            value: StateValue::String(val),
+            owner,
+            options,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_channel_acquire_mask(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    channel: u8,
+    key_utf8: *const u8,
+    key_len: usize,
+    mask: u64,
+    ttl_sec: f32,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if channel > 11 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let key = match unsafe { read_c_utf8_bounded(key_utf8, key_len, 128, false) } {
+            Ok(k) => k,
+            Err(e) => return e as u32,
+        };
+        let owner = format!("native:{:#x}", state.plugin_id_hash.load(Ordering::Acquire));
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::AcquireChannel {
+            actor_handle,
+            channel_id: channel,
+            owner,
+            key,
+            mask,
+            scalar: None,
+            flag: Some(mask != 0),
+            ttl_sec: if ttl_sec.is_finite() && ttl_sec > 0.0 {
+                Some(ttl_sec)
+            } else {
+                None
+            },
+            emergency_mask: 0,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_channel_release(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    channel: u8,
+    key_utf8: *const u8,
+    key_len: usize,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if channel > 11 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let key = match unsafe { read_c_utf8_bounded(key_utf8, key_len, 128, false) } {
+            Ok(k) => k,
+            Err(e) => return e as u32,
+        };
+        let owner = format!("native:{:#x}", state.plugin_id_hash.load(Ordering::Acquire));
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::ReleaseChannel {
+            actor_handle,
+            channel_id: channel,
+            owner,
+            key,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_channel_query_mask(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    channel: u8,
+    out_mask: *mut u64,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if channel > 11 || out_mask.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(cq) = state.cold_query.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let mask = cq
+            .as_ref()
+            .map(|p| p.query_channel(actor_handle, channel).mask)
+            .unwrap_or(0);
+        unsafe { out_mask.write_unaligned(mask) };
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_tag_has_prefix(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    prefix_utf8: *const u8,
+    prefix_len: usize,
+    out_matched: *mut u32,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0 || out_matched.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let prefix = match unsafe { read_c_utf8_bounded(prefix_utf8, prefix_len, 256, false) } {
+            Ok(p) => p,
+            Err(e) => return e as u32,
+        };
+        let Ok(cq) = state.cold_query.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let matched = cq
+            .as_ref()
+            .is_some_and(|p| p.has_tag_prefix(actor_handle, &prefix));
+        unsafe { out_matched.write_unaligned(u32::from(matched)) };
+        SdkStatus::Ok as u32
+    })
+}
+
+static STATE_BAG_API_V1: StateBagApiV1 = StateBagApiV1 {
+    struct_size: std::mem::size_of::<StateBagApiV1>() as u32,
+    version: 1,
+    get_str: iface_state_bag_get_str,
+    set_str: iface_state_bag_set_str,
+};
+
+static CHANNEL_ARBITER_API_V1: ChannelArbiterApiV1 = ChannelArbiterApiV1 {
+    struct_size: std::mem::size_of::<ChannelArbiterApiV1>() as u32,
+    version: 1,
+    acquire_mask: iface_channel_acquire_mask,
+    release: iface_channel_release,
+    query_mask: iface_channel_query_mask,
+};
+
+static TAG_TRIE_API_V1: TagTrieApiV1 = TagTrieApiV1 {
+    struct_size: std::mem::size_of::<TagTrieApiV1>() as u32,
+    version: 1,
+    has_tag_prefix: iface_tag_has_prefix,
+};
+
+unsafe extern "C" fn host_query_interface(
+    ctx: *mut c_void,
+    iface_id: u64,
+    min_ver: u32,
+    out_iface: *mut *const c_void,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |_state| {
+        if out_iface.is_null() || iface_id == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        if min_ver > 1 {
+            return SdkStatus::AbiMismatch as u32;
+        }
+        let ptr: *const c_void = match iface_id {
+            x if x == IFACE_STATE_BAG_V1 => (&STATE_BAG_API_V1 as *const StateBagApiV1).cast(),
+            x if x == IFACE_CHANNEL_ARBITER_V1 => {
+                (&CHANNEL_ARBITER_API_V1 as *const ChannelArbiterApiV1).cast()
+            }
+            x if x == IFACE_TAG_TRIE_V1 => (&TAG_TRIE_API_V1 as *const TagTrieApiV1).cast(),
+            _ => return SdkStatus::NotFound as u32,
+        };
+        unsafe { out_iface.write_unaligned(ptr) };
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_get_contact_telemetry_v1(
+    ctx: *mut c_void,
+    scene_handle: u64,
+    corridor_hash: u64,
+    out_telemetry: *mut ContactTelemetryV1,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if scene_handle == 0 || corridor_hash == 0 || out_telemetry.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(qs) = state.query_state.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some((_, tel)) = qs
+            .corridor_telemetry
+            .iter()
+            .find(|((s, name), _)| *s == scene_handle && hash_canonical_str(name) == corridor_hash)
+        else {
+            return SdkStatus::NotFound as u32;
+        };
+        let out = ContactTelemetryV1 {
+            struct_size: std::mem::size_of::<ContactTelemetryV1>() as u32,
+            entry_contact: u32::from(tel.entry_contact),
+            depth_m: tel.depth_m,
+            normalized_depth: tel.normalized_depth,
+            radial_offset_x: tel.radial_offset_m[0],
+            radial_offset_z: tel.radial_offset_m[1],
+            radial_strain: tel.radial_strain,
+            axial_velocity_mps: tel.axial_velocity_mps,
+        };
+        unsafe { out_telemetry.write_unaligned(out) };
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_get_hook_payload(
+    ctx: *mut c_void,
+    out_payload: *mut HookPayloadView,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if out_payload.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(guard) = state.active_payload.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some(data) = guard.as_ref() else {
+            return SdkStatus::NotFound as u32;
+        };
+        let bytes = data.payload_utf8.as_bytes();
+        let view = HookPayloadView {
+            struct_size: std::mem::size_of::<HookPayloadView>() as u32,
+            kind: data.kind,
+            topic_hash: data.topic_hash,
+            payload_utf8: if bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                bytes.as_ptr()
+            },
+            payload_len: bytes.len(),
+            extra_u64: data.extra_u64,
+            extra_f32: data.extra_f32,
+            _pad: 0,
+        };
+        unsafe { out_payload.write_unaligned(view) };
+        SdkStatus::Ok as u32
     })
 }
 
@@ -840,6 +1188,8 @@ pub fn load_native_plugin_full(
         hooks: Mutex::new(Vec::new()),
         query_state: Mutex::new(Arc::clone(&empty_query_state)),
         empty_query_state,
+        cold_query: Mutex::new(None),
+        active_payload: Mutex::new(None),
         deferred_actions: Mutex::new(Vec::new()),
         address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
         hotkeys: Mutex::new(HotkeyRegistry::new()),
@@ -873,6 +1223,9 @@ pub fn load_native_plugin_full(
         set_spring_bone_scale: Some(host_set_spring_bone_scale),
         set_garment_state: Some(host_set_garment_state),
         get_contact_telemetry: Some(host_get_contact_telemetry),
+        query_interface: Some(host_query_interface),
+        get_contact_telemetry_v1: Some(host_get_contact_telemetry_v1),
+        get_hook_payload: Some(host_get_hook_payload),
     });
 
     let guard = LoadedLibGuard {
@@ -983,6 +1336,12 @@ pub fn load_native_plugin_full(
                     if let Ok(mut qs) = st.query_state.lock() {
                         *qs = Arc::clone(&ctx.query);
                     }
+                    if let Ok(mut cq) = st.cold_query.lock() {
+                        *cq = ctx.cold_query().cloned();
+                    }
+                    if let Ok(mut ap) = st.active_payload.lock() {
+                        *ap = ctx.active_payload().cloned();
+                    }
                     if let Ok(mut da) = st.deferred_actions.lock() {
                         da.clear();
                     }
@@ -991,6 +1350,12 @@ pub fn load_native_plugin_full(
 
                     if let Ok(mut qs) = st.query_state.lock() {
                         *qs = Arc::clone(&st.empty_query_state);
+                    }
+                    if let Ok(mut cq) = st.cold_query.lock() {
+                        *cq = None;
+                    }
+                    if let Ok(mut ap) = st.active_payload.lock() {
+                        *ap = None;
                     }
                     if let Ok(mut da) = st.deferred_actions.lock() {
                         for action in da.drain(..) {
@@ -1107,6 +1472,8 @@ mod tests {
             hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
+            cold_query: Mutex::new(None),
+            active_payload: Mutex::new(None),
             deferred_actions: Mutex::new(Vec::new()),
             address_table: Mutex::new(Arc::new(AddressLookupTable {
                 image_base: 0x7FF6_0000_0000,
@@ -1269,6 +1636,8 @@ mod tests {
             hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
+            cold_query: Mutex::new(None),
+            active_payload: Mutex::new(None),
             deferred_actions: Mutex::new(Vec::new()),
             address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
             hotkeys: Mutex::new(HotkeyRegistry::new()),
@@ -1277,30 +1646,71 @@ mod tests {
         let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
         let actor = crate::abi::pack_opaque_handle(9, 3);
 
-        assert_eq!(host_set_scene_phase_warp(ctx, 77, 2), SdkStatus::Ok as i32);
-        assert_eq!(host_set_scene_phase_warp(ctx, 77, 9), SdkStatus::InvalidHandle as i32);
-        assert_eq!(host_set_spring_bone_scale(ctx, 77, 1.5), SdkStatus::Ok as i32);
-        assert_eq!(host_set_spring_bone_scale(ctx, 77, f32::NAN), SdkStatus::InvalidHandle as i32);
-        assert_eq!(host_set_garment_state(ctx, actor, 3, 2), SdkStatus::Ok as i32);
-        assert_eq!(host_set_garment_state(ctx, actor, 99, 2), SdkStatus::InvalidHandle as i32);
+        unsafe {
+            assert_eq!(host_set_scene_phase_warp(ctx, 77, 2), SdkStatus::Ok as i32);
+            assert_eq!(host_set_scene_phase_warp(ctx, 77, 9), SdkStatus::InvalidHandle as i32);
+            assert_eq!(host_set_spring_bone_scale(ctx, 77, 1.5), SdkStatus::Ok as i32);
+            assert_eq!(host_set_spring_bone_scale(ctx, 77, f32::NAN), SdkStatus::InvalidHandle as i32);
+            assert_eq!(host_set_garment_state(ctx, actor, 3, 2), SdkStatus::Ok as i32);
+            assert_eq!(host_set_garment_state(ctx, actor, 99, 2), SdkStatus::InvalidHandle as i32);
 
-        let mut tel = [0.0f32; 6];
-        let mouth_hash = hash_canonical_str("mouth");
-        assert_eq!(
-            host_get_contact_telemetry(ctx, 77, mouth_hash, tel.as_mut_ptr()),
-            SdkStatus::Ok as i32
-        );
-        assert!((tel[0] - 0.12).abs() < 1e-6);
-        assert!((tel[1] - 0.6).abs() < 1e-6);
-        assert!((tel[2] - 0.01).abs() < 1e-6);
-        assert!((tel[3] - (-0.02)).abs() < 1e-6);
-        assert!((tel[4] - 0.15).abs() < 1e-6);
-        assert!((tel[5] - 0.45).abs() < 1e-6);
+            let mut tel = [0.0f32; 6];
+            let mouth_hash = hash_canonical_str("mouth");
+            assert_eq!(
+                host_get_contact_telemetry(ctx, 77, mouth_hash, tel.as_mut_ptr()),
+                SdkStatus::Ok as i32
+            );
+            assert!((tel[0] - 0.12).abs() < 1e-6);
+            assert!((tel[1] - 0.6).abs() < 1e-6);
+            assert!((tel[2] - 0.01).abs() < 1e-6);
+            assert!((tel[3] - (-0.02)).abs() < 1e-6);
+            assert!((tel[4] - 0.15).abs() < 1e-6);
+            assert!((tel[5] - 0.45).abs() < 1e-6);
 
-        assert_eq!(
-            host_get_contact_telemetry(ctx, 77, hash_canonical_str("missing"), tel.as_mut_ptr()),
-            SdkStatus::NotFound as i32
-        );
+            let mut tel_v1 = ContactTelemetryV1 {
+                struct_size: 0,
+                entry_contact: 0,
+                depth_m: 0.0,
+                normalized_depth: 0.0,
+                radial_offset_x: 0.0,
+                radial_offset_z: 0.0,
+                radial_strain: 0.0,
+                axial_velocity_mps: 0.0,
+            };
+            assert_eq!(
+                host_get_contact_telemetry_v1(ctx, 77, mouth_hash, &mut tel_v1),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(tel_v1.entry_contact, 1);
+            assert!((tel_v1.depth_m - 0.12).abs() < 1e-6);
+
+            // Query modular v0.9 interfaces
+            let mut iface_ptr: *const c_void = std::ptr::null();
+            assert_eq!(
+                host_query_interface(ctx, IFACE_STATE_BAG_V1, 1, &mut iface_ptr),
+                SdkStatus::Ok as u32
+            );
+            assert!(!iface_ptr.is_null());
+            assert_eq!(
+                host_query_interface(ctx, IFACE_CHANNEL_ARBITER_V1, 1, &mut iface_ptr),
+                SdkStatus::Ok as u32
+            );
+            assert!(!iface_ptr.is_null());
+            assert_eq!(
+                host_query_interface(ctx, IFACE_TAG_TRIE_V1, 1, &mut iface_ptr),
+                SdkStatus::Ok as u32
+            );
+            assert!(!iface_ptr.is_null());
+            assert_eq!(
+                host_query_interface(ctx, IFACE_STATE_BAG_V1, 2, &mut iface_ptr),
+                SdkStatus::AbiMismatch as u32
+            );
+
+            assert_eq!(
+                host_get_contact_telemetry(ctx, 77, hash_canonical_str("missing"), tel.as_mut_ptr()),
+                SdkStatus::NotFound as i32
+            );
+        }
 
         let deferred = state.deferred_actions.lock().unwrap().clone();
         assert_eq!(

@@ -9,17 +9,22 @@ use std::{
     },
 };
 
-use backlot_bridge::{hash_canonical_str, EntityHandle};
+use backlot_bridge::{
+    hash_canonical_str, EntityHandle, GameplayTag, StateSetOptions, StateTarget, StateValue,
+};
 use backlot_menu::{MenuHost, MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS};
 use mlua::{
-    ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
-    VmState,
+    ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table,
+    Thread, ThreadStatus, UserData, UserDataFields, VmState,
 };
 use thiserror::Error;
 
 use crate::{
     abi::{unpack_opaque_handle, HookEvent, HookKind, HookResult, SdkStatus},
-    hooks::{DeferredPluginAction, HookDispatchContext, HookQueryState, MAX_TRIGGER_SCENE_ACTORS},
+    hooks::{
+        ColdQueryProvider, DeferredPluginAction, HookDispatchContext, HookPayloadData,
+        HookQueryState, MAX_TRIGGER_SCENE_ACTORS,
+    },
     ui::{
         HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_HUD_METERS,
         MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
@@ -37,6 +42,13 @@ pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 
 const MAX_STAGED_ACTIONS: usize = 64;
 const DROP_INSTRUCTION_BUDGET: u64 = 1_000;
+const MAX_MOD_FILE_BYTES: usize = 256 * 1024;
+const MAX_SPAWNED_TASKS: usize = 32;
+const MAX_SUBSCRIPTIONS_PER_HOOK: usize = 32;
+const MAX_EXPORTS_PER_PLUGIN: usize = 64;
+const MAX_JSON_DEPTH: usize = 16;
+const MAX_JSON_TABLE_ENTRIES: usize = 256;
+const MAX_STRING_REPLACE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum LuaSandboxError {
@@ -225,6 +237,298 @@ fn read_bounded_import_file(plugin_dir: &Path, rel_path: &str) -> mlua::Result<(
     Ok((canonical_target, src))
 }
 
+fn lua_value_to_json(val: &mlua::Value, depth: usize) -> mlua::Result<serde_json::Value> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(mlua::Error::RuntimeError(
+            "value nesting exceeds maximum depth (16)".into(),
+        ));
+    }
+    match val {
+        mlua::Value::Nil => Ok(serde_json::Value::Null),
+        mlua::Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
+        mlua::Value::Integer(i) => Ok(serde_json::Value::Number((*i).into())),
+        mlua::Value::Number(f) => {
+            if !f.is_finite() {
+                return Ok(serde_json::Value::Null);
+            }
+            Ok(serde_json::Number::from_f64(*f)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null))
+        }
+        mlua::Value::String(s) => Ok(serde_json::Value::String(s.to_str()?.to_string())),
+        mlua::Value::Table(tbl) => {
+            let mut count = 0usize;
+            let mut is_array = true;
+            let mut max_idx = 0usize;
+            for pair in tbl.pairs::<mlua::Value, mlua::Value>() {
+                let (k, _) = pair?;
+                count += 1;
+                if count > MAX_JSON_TABLE_ENTRIES {
+                    return Err(mlua::Error::RuntimeError(
+                        "table exceeds maximum serialized entry count (256)".into(),
+                    ));
+                }
+                match k {
+                    mlua::Value::Integer(i) if i >= 1 => {
+                        max_idx = max_idx.max(i as usize);
+                    }
+                    _ => is_array = false,
+                }
+            }
+            if count > 0 && is_array && max_idx == count {
+                let mut arr = Vec::with_capacity(count);
+                for i in 1..=count {
+                    let v: mlua::Value = tbl.get(i)?;
+                    arr.push(lua_value_to_json(&v, depth + 1)?);
+                }
+                Ok(serde_json::Value::Array(arr))
+            } else {
+                let mut map = serde_json::Map::new();
+                for pair in tbl.pairs::<mlua::Value, mlua::Value>() {
+                    let (k, v) = pair?;
+                    let key_str = match k {
+                        mlua::Value::String(s) => s.to_str()?.to_string(),
+                        mlua::Value::Integer(i) => i.to_string(),
+                        mlua::Value::Number(f) => f.to_string(),
+                        mlua::Value::Boolean(b) => b.to_string(),
+                        _ => continue,
+                    };
+                    map.insert(key_str, lua_value_to_json(&v, depth + 1)?);
+                }
+                Ok(serde_json::Value::Object(map))
+            }
+        }
+        _ => Err(mlua::Error::RuntimeError(
+            "unsupported Lua value type for serialization".into(),
+        )),
+    }
+}
+
+fn json_to_lua_value(lua: &Lua, val: &serde_json::Value, depth: usize) -> mlua::Result<mlua::Value> {
+    if depth > MAX_JSON_DEPTH {
+        return Ok(mlua::Value::Nil);
+    }
+    match val {
+        serde_json::Value::Null => Ok(mlua::Value::Nil),
+        serde_json::Value::Bool(b) => Ok(mlua::Value::Boolean(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(mlua::Value::Integer(i))
+            } else if let Some(f) = n.as_f64() {
+                Ok(mlua::Value::Number(f))
+            } else {
+                Ok(mlua::Value::Nil)
+            }
+        }
+        serde_json::Value::String(s) => Ok(mlua::Value::String(lua.create_string(s)?)),
+        serde_json::Value::Array(arr) => {
+            let tbl = lua.create_table()?;
+            for (i, item) in arr.iter().take(MAX_JSON_TABLE_ENTRIES).enumerate() {
+                tbl.set(i + 1, json_to_lua_value(lua, item, depth + 1)?)?;
+            }
+            Ok(mlua::Value::Table(tbl))
+        }
+        serde_json::Value::Object(map) => {
+            let tbl = lua.create_table()?;
+            for (k, v) in map.iter().take(MAX_JSON_TABLE_ENTRIES) {
+                tbl.set(k.as_str(), json_to_lua_value(lua, v, depth + 1)?)?;
+            }
+            Ok(mlua::Value::Table(tbl))
+        }
+    }
+}
+
+fn parse_state_target(kind: &str, id: Option<i64>, plugin_id_hash: u64) -> Option<StateTarget> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "world" => Some(StateTarget::World),
+        "plugin" => Some(StateTarget::Plugin(
+            id.filter(|&v| v != 0).map_or(plugin_id_hash, |v| v as u64),
+        )),
+        "actor" => id.filter(|&v| v != 0).map(|v| StateTarget::Actor(v as u64)),
+        "vehicle" => id
+            .filter(|&v| v != 0)
+            .map(|v| StateTarget::Vehicle(v as u64)),
+        "scene" => id.filter(|&v| v != 0).map(|v| StateTarget::Scene(v as u64)),
+        _ => None,
+    }
+}
+
+fn parse_channel_id(val: &mlua::Value) -> mlua::Result<Option<u8>> {
+    match val {
+        mlua::Value::Integer(n) if (0..=11).contains(n) => Ok(Some(*n as u8)),
+        mlua::Value::Number(f)
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=11.0).contains(f) =>
+        {
+            Ok(Some(*f as u8))
+        }
+        mlua::Value::String(s) => {
+            let name = s.to_str()?;
+            Ok(match name.trim().to_ascii_lowercase().as_str() {
+                "control_lock" => Some(0),
+                "hud_hidden" => Some(1),
+                "fast_travel" => Some(2),
+                "time_scale" => Some(3),
+                "combat_ignored" => Some(4),
+                "ambient_suspend" => Some(5),
+                "ai_flags" => Some(6),
+                "agency_flags" => Some(7),
+                "forbid_scene" => Some(8),
+                "transform_pin" => Some(9),
+                "gravity_scale" => Some(10),
+                "invincible" => Some(11),
+                _ => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_hook_kind_name(name: &str) -> Option<HookKind> {
+    let norm = name.trim().to_ascii_lowercase();
+    let trimmed = norm.strip_prefix("on_").unwrap_or(&norm);
+    match trimmed {
+        "scene_start" => Some(HookKind::OnSceneStart),
+        "scene_end" => Some(HookKind::OnSceneEnd),
+        "input_override" => Some(HookKind::OnInputOverride),
+        "tick_1hz" => Some(HookKind::OnTick1Hz),
+        "l2_prompt" => Some(HookKind::OnL2Prompt),
+        "prompt_selected" => Some(HookKind::OnPromptSelected),
+        "radial_selected" => Some(HookKind::OnRadialSelected),
+        "menu_action" => Some(HookKind::OnMenuAction),
+        "custom_event" => Some(HookKind::OnCustomEvent),
+        "witness_alert" => Some(HookKind::OnWitnessAlert),
+        "pre_death" => Some(HookKind::OnPreDeath),
+        "consequence_resolve" => Some(HookKind::OnConsequenceResolve),
+        "handoff" => Some(HookKind::OnHandoff),
+        "game_timer" => Some(HookKind::OnGameTimer),
+        "hotkey" => Some(HookKind::OnHotkey),
+        "tick_sim" => Some(HookKind::OnTickSim),
+        "frame" => Some(HookKind::OnFrame),
+        "garment_state_changed" => Some(HookKind::OnGarmentStateChanged),
+        "approach_failed" => Some(HookKind::OnApproachFailed),
+        "state_changed" => Some(HookKind::OnStateChanged),
+        "region_changed" => Some(HookKind::OnRegionChanged),
+        "time_skip" => Some(HookKind::OnTimeSkip),
+        "console_command" => Some(HookKind::OnConsoleCommand),
+        _ => None,
+    }
+}
+
+fn resolve_sandboxed_mod_path(
+    plugin_dir: &Path,
+    subdir: &str,
+    rel_path: &str,
+    create_parents: bool,
+) -> mlua::Result<PathBuf> {
+    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.len() > 256 {
+        return Err(mlua::Error::RuntimeError(
+            "mod file path must be non-empty and <= 256 bytes".into(),
+        ));
+    }
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return Err(mlua::Error::RuntimeError(
+            "absolute paths are disallowed in mod file I/O".into(),
+        ));
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(mlua::Error::RuntimeError(
+                    "path traversal is disallowed in mod file I/O".into(),
+                ));
+            }
+        }
+    }
+    let root = plugin_dir.join(subdir);
+    if create_parents {
+        fs::create_dir_all(&root).map_err(|e| {
+            mlua::Error::RuntimeError(format!("failed to create mod subdir `{subdir}`: {e}"))
+        })?;
+    }
+    let target = root.join(rel);
+    if create_parents {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                mlua::Error::RuntimeError(format!("failed to create parent directory: {e}"))
+            })?;
+        }
+    }
+    if root.exists() {
+        let canon_root = fs::canonicalize(&root).map_err(|e| {
+            mlua::Error::RuntimeError(format!("failed to canonicalize mod subdir: {e}"))
+        })?;
+        let check_dir = if target.exists() {
+            fs::canonicalize(&target).map_err(|e| {
+                mlua::Error::RuntimeError(format!("failed to canonicalize mod path: {e}"))
+            })?
+        } else if let Some(parent) = target.parent() {
+            if parent.exists() {
+                fs::canonicalize(parent).map_err(|e| {
+                    mlua::Error::RuntimeError(format!("failed to canonicalize parent: {e}"))
+                })?
+            } else {
+                canon_root.clone()
+            }
+        } else {
+            canon_root.clone()
+        };
+        if !check_dir.starts_with(&canon_root) {
+            return Err(mlua::Error::RuntimeError(
+                "mod file path escapes plugin directory".into(),
+            ));
+        }
+    }
+    Ok(target)
+}
+
+#[derive(Debug, Clone)]
+enum TaskWaitState {
+    Ready,
+    WaitSec(f64),
+    WaitEvent(u64),
+}
+
+struct SpawnedLuaTask {
+    thread_key: RegistryKey,
+    wait: TaskWaitState,
+    started: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct HookFilter {
+    topic_hash: Option<u64>,
+    scene_hash: Option<u64>,
+    actor_handle: Option<u64>,
+}
+
+impl HookFilter {
+    fn matches(&self, ev: &HookEvent) -> bool {
+        if let Some(t) = self.topic_hash {
+            if ev.param_hash != t {
+                return false;
+            }
+        }
+        if let Some(s) = self.scene_hash {
+            if ev.scene_handle != s {
+                return false;
+            }
+        }
+        if let Some(a) = self.actor_handle {
+            if ev.actor_handle != a {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct LuaHookSubscription {
+    filter: HookFilter,
+    func_key: RegistryKey,
+}
+
 /// Epoch-guarded event view passed to Lua hook callbacks. Accessing any field outside
 /// the tick epoch in which the callback executes raises a Lua runtime error.
 struct HookEventView {
@@ -234,6 +538,7 @@ struct HookEventView {
     param_hash: u64,
     delta_sec: f32,
     delta_ms: f32,
+    payload: Option<HookPayloadData>,
     active_tick: Arc<AtomicU64>,
 }
 
@@ -275,6 +580,28 @@ impl UserData for HookEventView {
             this.check_epoch()?;
             Ok(this.delta_ms)
         });
+        fields.add_field_method_get("payload", |lua, this| {
+            this.check_epoch()?;
+            let Some(ref data) = this.payload else {
+                return Ok(mlua::Value::Nil);
+            };
+            if data.payload_utf8.is_empty() {
+                return Ok(mlua::Value::Nil);
+            }
+            if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&data.payload_utf8) {
+                json_to_lua_value(lua, &json_val, 0)
+            } else {
+                Ok(mlua::Value::String(lua.create_string(&data.payload_utf8)?))
+            }
+        });
+        fields.add_field_method_get("extra_u64", |_, this| {
+            this.check_epoch()?;
+            Ok(this.payload.as_ref().map_or(0i64, |p| p.extra_u64 as i64))
+        });
+        fields.add_field_method_get("extra_f32", |_, this| {
+            this.check_epoch()?;
+            Ok(this.payload.as_ref().map_or(0.0f32, |p| p.extra_f32))
+        });
     }
 }
 
@@ -295,9 +622,11 @@ pub struct LuaPluginSandbox {
     hook_counter: Arc<AtomicU64>,
     hook_budget: Arc<AtomicU64>,
     hook_tripped: Arc<AtomicBool>,
+    in_export: Arc<AtomicBool>,
     active_tick: Arc<AtomicU64>,
     empty_query_state: Arc<HookQueryState>,
     query_state: Arc<Mutex<Arc<HookQueryState>>>,
+    cold_query: Arc<Mutex<Option<Arc<dyn ColdQueryProvider>>>>,
     staged_aborts: Arc<Mutex<Vec<u64>>>,
     staged_triggers: Arc<Mutex<Vec<DeferredPluginAction>>>,
     staged_prompts: Arc<Mutex<Vec<InteractionPrompt>>>,
@@ -305,6 +634,10 @@ pub struct LuaPluginSandbox {
     staged_meters: Arc<Mutex<Vec<HudMeterEntry>>>,
     staged_menu_tabs: Arc<Mutex<Vec<MenuTab>>>,
     staged_menu_items: Arc<Mutex<Vec<MenuItem>>>,
+    subscriptions: Arc<Mutex<BTreeMap<HookKind, Vec<LuaHookSubscription>>>>,
+    exports: Arc<Mutex<BTreeMap<String, RegistryKey>>>,
+    tasks: Arc<Mutex<Vec<SpawnedLuaTask>>>,
+    raw_yield_key: RegistryKey,
     committed_ui: Mutex<UiRegistry>,
     committed_menu: Mutex<MenuHost>,
 }
@@ -344,13 +677,37 @@ impl LuaPluginSandbox {
         let plugin_name = plugin_name.into();
         let plugin_id_hash = hash_canonical_str(&plugin_name);
         let lua = Lua::new_with(
-            StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH,
+            StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH | StdLib::COROUTINE,
             LuaOptions::default(),
         )?;
         lua.set_memory_limit(memory_limit_bytes)?;
 
-        // Strip remaining dynamic-load, coroutine, GC, protected-call, warn, and C-pattern DoS vectors.
+        // Privately build a pure-Lua `ctx` factory wrapping `coroutine.yield` for budgeted `backlot.spawn` tasks
+        // BEFORE stripping the global `coroutine` table so scripts cannot create unmanaged coroutines.
         let globals = lua.globals();
+        let raw_yield_fn: Function = globals.get::<Table>("coroutine")?.get("yield")?;
+        let task_ctx_factory: Function = lua
+            .load(
+                r#"
+                local _yield = ...
+                return function()
+                    return {
+                        wait_sec = function(_, sec)
+                            return _yield("wait_sec", sec)
+                        end,
+                        wait_event = function(_, topic)
+                            return _yield("wait_event", topic)
+                        end,
+                    }
+                end
+                "#,
+            )
+            .set_mode(ChunkMode::Text)
+            .set_name("@backlot_task_ctx")
+            .call(raw_yield_fn)?;
+        let raw_yield_key = lua.create_registry_value(task_ctx_factory)?;
+
+        // Strip remaining dynamic-load, coroutine, GC, protected-call, warn, and C-pattern DoS vectors.
         for forbidden in [
             "io",
             "os",
@@ -391,11 +748,77 @@ impl LuaPluginSandbox {
             for pat_fn in ["find", "match", "gmatch", "gsub"] {
                 str_tbl.set(pat_fn, mlua::Value::Nil)?;
             }
+            // Safe O(N) literal string helpers (no regex / ReDoS backtracking).
+            str_tbl.set(
+                "split",
+                lua.create_function(
+                    |lua, (input, sep, max_splits): (String, String, Option<usize>)| {
+                        let out = lua.create_table()?;
+                        if sep.is_empty() {
+                            out.set(1, input)?;
+                            return Ok(out);
+                        }
+                        let limit = max_splits.unwrap_or(256).clamp(1, 1024);
+                        for (idx, part) in input.splitn(limit, &sep).enumerate() {
+                            out.set(idx + 1, part)?;
+                        }
+                        Ok(out)
+                    },
+                )?,
+            )?;
+            str_tbl.set(
+                "trim",
+                lua.create_function(|_, input: String| Ok(input.trim().to_string()))?,
+            )?;
+            str_tbl.set(
+                "replace",
+                lua.create_function(|_, (input, from, to): (String, String, String)| {
+                    if from.is_empty() {
+                        return Ok(input);
+                    }
+                    if input.len() > MAX_STRING_REPLACE_BYTES
+                        || to.len() > MAX_STRING_REPLACE_BYTES
+                    {
+                        return Err(mlua::Error::RuntimeError(
+                            "string.replace input exceeds size limit".into(),
+                        ));
+                    }
+                    let count = input.matches(&from).count();
+                    let out_len = input
+                        .len()
+                        .saturating_sub(count.saturating_mul(from.len()))
+                        .saturating_add(count.saturating_mul(to.len()));
+                    if out_len > MAX_STRING_REPLACE_BYTES {
+                        return Err(mlua::Error::RuntimeError(
+                            "string.replace output exceeds size limit".into(),
+                        ));
+                    }
+                    Ok(input.replace(&from, &to))
+                })?,
+            )?;
+            str_tbl.set(
+                "starts_with",
+                lua.create_function(|_, (input, prefix): (String, String)| {
+                    Ok(input.starts_with(&prefix))
+                })?,
+            )?;
+            str_tbl.set(
+                "ends_with",
+                lua.create_function(|_, (input, suffix): (String, String)| {
+                    Ok(input.ends_with(&suffix))
+                })?,
+            )?;
         }
 
+        let hook_counter = Arc::new(AtomicU64::new(0));
+        let hook_budget = Arc::new(AtomicU64::new(DROP_INSTRUCTION_BUDGET));
+        let hook_tripped = Arc::new(AtomicBool::new(false));
+        let in_export = Arc::new(AtomicBool::new(false));
         let active_tick = Arc::new(AtomicU64::new(u64::MAX));
         let empty_query_state = Arc::new(HookQueryState::default());
         let query_state = Arc::new(Mutex::new(Arc::clone(&empty_query_state)));
+        let cold_query: Arc<Mutex<Option<Arc<dyn ColdQueryProvider>>>> =
+            Arc::new(Mutex::new(None));
         let config = Arc::new(config);
         let staged_aborts = Arc::new(Mutex::new(Vec::new()));
         let staged_triggers = Arc::new(Mutex::new(Vec::new()));
@@ -404,7 +827,13 @@ impl LuaPluginSandbox {
         let staged_meters = Arc::new(Mutex::new(Vec::<HudMeterEntry>::new()));
         let staged_menu_tabs = Arc::new(Mutex::new(Vec::<MenuTab>::new()));
         let staged_menu_items = Arc::new(Mutex::new(Vec::<MenuItem>::new()));
+        let subscriptions: Arc<Mutex<BTreeMap<HookKind, Vec<LuaHookSubscription>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let exports: Arc<Mutex<BTreeMap<String, RegistryKey>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let tasks: Arc<Mutex<Vec<SpawnedLuaTask>>> = Arc::new(Mutex::new(Vec::new()));
         let active_imports = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
+        let mod_io_dir = plugin_dir.clone();
 
         // Expose minimal safe `host` API table with lossless 64-bit integer bitcasting.
         let host = lua.create_table()?;
@@ -1373,27 +1802,60 @@ impl LuaPluginSandbox {
                         return Ok(false);
                     }
                     validate_key_len(&topic_str, "topic")?;
-                    let payload_hash = match payload_opt {
-                        Some(mlua::Value::String(s)) => {
-                            let s_ref = s.to_str()?;
-                            validate_key_len(&s_ref, "payload")?;
-                            hash_canonical_str(&s_ref)
-                        }
-                        Some(mlua::Value::Integer(n)) => n as u64,
-                        _ => 0,
-                    };
+                    let topic_hash = hash_canonical_str(&topic_str);
+                    let actor_handle = actor_opt.unwrap_or(0) as u64;
                     let mut guard = st_emit.lock().map_err(|_| {
                         mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
                     })?;
                     if guard.len() >= MAX_STAGED_ACTIONS {
                         return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
                     }
-                    guard.push(DeferredPluginAction::EmitCustomEvent {
-                        sender_hash: plugin_id_hash,
-                        topic_hash: hash_canonical_str(&topic_str),
-                        actor_handle: actor_opt.unwrap_or(0) as u64,
-                        payload_hash,
-                    });
+                    match payload_opt {
+                        Some(mlua::Value::Table(tbl)) => {
+                            let json_val = lua_value_to_json(&mlua::Value::Table(tbl), 0)?;
+                            let payload_json = serde_json::to_string(&json_val).map_err(|e| {
+                                mlua::Error::RuntimeError(format!("payload JSON error: {e}"))
+                            })?;
+                            if payload_json.len() > 16 * 1024 {
+                                return Err(mlua::Error::RuntimeError(
+                                    "event payload exceeds 16 KiB limit".into(),
+                                ));
+                            }
+                            guard.push(DeferredPluginAction::EmitStructuredEvent {
+                                sender_hash: plugin_id_hash,
+                                topic: topic_str,
+                                topic_hash,
+                                actor_handle,
+                                payload_json,
+                            });
+                        }
+                        Some(mlua::Value::String(s)) => {
+                            let s_ref = s.to_str()?;
+                            validate_key_len(&s_ref, "payload")?;
+                            guard.push(DeferredPluginAction::EmitCustomEvent {
+                                sender_hash: plugin_id_hash,
+                                topic_hash,
+                                actor_handle,
+                                payload_hash: hash_canonical_str(&s_ref),
+                            });
+                        }
+                        Some(mlua::Value::Integer(n)) => {
+                            guard.push(DeferredPluginAction::EmitCustomEvent {
+                                sender_hash: plugin_id_hash,
+                                topic_hash,
+                                actor_handle,
+                                payload_hash: n as u64,
+                            });
+                        }
+                        _ => {
+                            guard.push(DeferredPluginAction::EmitCustomEvent {
+                                sender_hash: plugin_id_hash,
+                                topic_hash,
+                                actor_handle,
+                                payload_hash: 0,
+                            });
+                        }
+                    }
                     Ok(true)
                 },
             )?,
@@ -2205,13 +2667,1103 @@ impl LuaPluginSandbox {
             )?,
         )?;
 
+        // --- Stage 10C Sprint A: StateBag, ChannelArbiter, GameplayTag, Cold Pull Queries, RPC & Ergonomics ---
+        let cq_state_get = Arc::clone(&cold_query);
+        let owner_state_get = plugin_name.clone();
+        host.set(
+            "state_get",
+            lua.create_function(
+                move |lua, (target_kind, target_id_opt, key): (String, Option<i64>, String)| {
+                    if key.is_empty() {
+                        return Ok(mlua::Value::Nil);
+                    }
+                    validate_key_len(&key, "state key")?;
+                    let Some(target) = parse_state_target(&target_kind, target_id_opt, plugin_id_hash)
+                    else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    let cq = cq_state_get
+                        .lock()
+                        .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                    let Some(provider) = cq.as_ref() else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    let Some(val) = provider.state_get(target, &key, &owner_state_get) else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    Ok(match val {
+                        StateValue::Null => mlua::Value::Nil,
+                        StateValue::Bool(b) => mlua::Value::Boolean(b),
+                        StateValue::Int(i) => mlua::Value::Integer(i),
+                        StateValue::Float(f) => mlua::Value::Number(f),
+                        StateValue::String(s) => mlua::Value::String(lua.create_string(&s)?),
+                    })
+                },
+            )?,
+        )?;
+
+        let st_state_set = Arc::clone(&staged_triggers);
+        let owner_state_set = plugin_name.clone();
+        host.set(
+            "state_set",
+            lua.create_function(
+                move |_,
+                      (target_kind, target_id_opt, key, val, opts_opt): (
+                    String,
+                    Option<i64>,
+                    String,
+                    mlua::Value,
+                    Option<Table>,
+                )| {
+                    if key.is_empty() || key.len() > 128 {
+                        return Ok(false);
+                    }
+                    let Some(target) = parse_state_target(&target_kind, target_id_opt, plugin_id_hash)
+                    else {
+                        return Ok(false);
+                    };
+                    let state_val = match val {
+                        mlua::Value::Nil => StateValue::Null,
+                        mlua::Value::Boolean(b) => StateValue::Bool(b),
+                        mlua::Value::Integer(i) => StateValue::Int(i),
+                        mlua::Value::Number(f) => {
+                            if !f.is_finite() {
+                                return Ok(false);
+                            }
+                            StateValue::Float(f)
+                        }
+                        mlua::Value::String(s) => {
+                            let st = s.to_str()?.to_string();
+                            if st.len() > 4096 {
+                                return Ok(false);
+                            }
+                            StateValue::String(st)
+                        }
+                        _ => return Ok(false),
+                    };
+                    let mut options = StateSetOptions::default();
+                    if let Some(opts) = opts_opt {
+                        if let Ok(Some(p)) = opts.get::<Option<bool>>("persist") {
+                            options.persist = p;
+                        }
+                        if let Ok(Some(sh)) = opts.get::<Option<bool>>("shared") {
+                            options.shared = sh;
+                        }
+                        if let Ok(Some(ttl)) = opts.get::<Option<f64>>("ttl_sec") {
+                            if !ttl.is_finite() || ttl <= 0.0 {
+                                return Ok(false);
+                            }
+                            options.ttl_sec = Some(ttl);
+                        }
+                    }
+                    let mut guard = st_state_set.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::StateSet {
+                        target,
+                        key,
+                        value: state_val,
+                        owner: owner_state_set.clone(),
+                        options,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_acq_ch = Arc::clone(&staged_triggers);
+        let owner_acq_ch = plugin_name.clone();
+        host.set(
+            "acquire_channel",
+            lua.create_function(
+                move |_,
+                      (actor_handle, channel_val, key, value_val, ttl_opt): (
+                    i64,
+                    mlua::Value,
+                    String,
+                    mlua::Value,
+                    Option<f32>,
+                )| {
+                    if key.is_empty() || key.len() > 128 {
+                        return Ok(false);
+                    }
+                    let Some(channel_id) = parse_channel_id(&channel_val)? else {
+                        return Ok(false);
+                    };
+                    if ttl_opt.is_some_and(|t| !t.is_finite() || t <= 0.0) {
+                        return Ok(false);
+                    }
+                    let (mask, scalar, flag, ttl_sec, emergency_mask) = match value_val {
+                        mlua::Value::Boolean(b) => (u64::from(b), None, Some(b), ttl_opt, 0u32),
+                        mlua::Value::Integer(i) => (i as u64, Some(i as f32), Some(i != 0), ttl_opt, 0u32),
+                        mlua::Value::Number(f) => {
+                            if !f.is_finite() {
+                                return Ok(false);
+                            }
+                            (f as u64, Some(f as f32), Some(f != 0.0), ttl_opt, 0u32)
+                        }
+                        mlua::Value::Table(tbl) => {
+                            let m = tbl.get::<Option<i64>>("mask")?.unwrap_or(0) as u64;
+                            let sc = tbl.get::<Option<f32>>("scalar")?;
+                            if sc.is_some_and(|v| !v.is_finite()) {
+                                return Ok(false);
+                            }
+                            let fl = tbl.get::<Option<bool>>("flag")?;
+                            let ttl = tbl.get::<Option<f32>>("ttl_sec")?.or(ttl_opt);
+                            if ttl.is_some_and(|t| !t.is_finite() || t <= 0.0) {
+                                return Ok(false);
+                            }
+                            let em = tbl.get::<Option<u32>>("emergency_mask")?.unwrap_or(0);
+                            (m, sc, fl, ttl, em)
+                        }
+                        _ => return Ok(false),
+                    };
+                    let mut guard = st_acq_ch.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::AcquireChannel {
+                        actor_handle: actor_handle as u64,
+                        channel_id,
+                        owner: owner_acq_ch.clone(),
+                        key,
+                        mask,
+                        scalar,
+                        flag,
+                        ttl_sec,
+                        emergency_mask,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_rel_ch = Arc::clone(&staged_triggers);
+        let owner_rel_ch = plugin_name.clone();
+        host.set(
+            "release_channel",
+            lua.create_function(
+                move |_, (actor_handle, channel_val, key): (i64, mlua::Value, String)| {
+                    if key.is_empty() || key.len() > 128 {
+                        return Ok(false);
+                    }
+                    let Some(channel_id) = parse_channel_id(&channel_val)? else {
+                        return Ok(false);
+                    };
+                    let mut guard = st_rel_ch.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::ReleaseChannel {
+                        actor_handle: actor_handle as u64,
+                        channel_id,
+                        owner: owner_rel_ch.clone(),
+                        key,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let cq_ch = Arc::clone(&cold_query);
+        host.set(
+            "query_channel",
+            lua.create_function(move |lua, (actor_handle, channel_val): (i64, mlua::Value)| {
+                let Some(channel_id) = parse_channel_id(&channel_val)? else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let cq = cq_ch
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                let snap = cq
+                    .as_ref()
+                    .map(|p| p.query_channel(actor_handle as u64, channel_id))
+                    .unwrap_or_default();
+                let tbl = lua.create_table()?;
+                tbl.set("mask", snap.mask as i64)?;
+                tbl.set("scalar", snap.scalar)?;
+                tbl.set("flag", snap.flag)?;
+                tbl.set("owner_count", snap.owner_count)?;
+                Ok(mlua::Value::Table(tbl))
+            })?,
+        )?;
+
+        let cq_tag = Arc::clone(&cold_query);
+        let qs_tag = Arc::clone(&query_state);
+        host.set(
+            "has_tag",
+            lua.create_function(move |_, (actor_handle, prefix): (i64, String)| {
+                let h = actor_handle as u64;
+                if h == 0 || prefix.is_empty() {
+                    return Ok(false);
+                }
+                if let Ok(cq) = cq_tag.lock() {
+                    if let Some(provider) = cq.as_ref() {
+                        if provider.has_tag_prefix(h, &prefix) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                let Some(needle) = GameplayTag::parse(&prefix) else {
+                    return Ok(false);
+                };
+                let qs = qs_tag
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.entity_tags.get(&h).is_some_and(|list| {
+                    list.iter().any(|entry| {
+                        GameplayTag::parse(&entry.tag)
+                            .is_some_and(|parsed| parsed.matches_prefix(&needle))
+                    })
+                }))
+            })?,
+        )?;
+
+        let st_add_gtag = Arc::clone(&staged_triggers);
+        host.set(
+            "add_tag",
+            lua.create_function(
+                move |_, (actor_handle, tag, duration_opt): (i64, String, Option<f64>)| {
+                    if actor_handle == 0 || tag.is_empty() {
+                        return Ok(false);
+                    }
+                    if duration_opt.is_some_and(|d| !d.is_finite() || d <= 0.0) {
+                        return Ok(false);
+                    }
+                    let Some(parsed) = GameplayTag::parse(&tag) else {
+                        return Ok(false);
+                    };
+                    let mut guard = st_add_gtag.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::AddStatusTag {
+                        actor_handle: actor_handle as u64,
+                        tag: parsed.as_str().to_string(),
+                        duration_sec: duration_opt,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_rem_gtag = Arc::clone(&staged_triggers);
+        host.set(
+            "remove_tag",
+            lua.create_function(move |_, (actor_handle, tag): (i64, String)| {
+                if actor_handle == 0 || tag.is_empty() {
+                    return Ok(false);
+                }
+                let Some(parsed) = GameplayTag::parse(&tag) else {
+                    return Ok(false);
+                };
+                let mut guard = st_rem_gtag.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::RemoveStatusTag {
+                    actor_handle: actor_handle as u64,
+                    tag: parsed.as_str().to_string(),
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let cq_zone = Arc::clone(&cold_query);
+        host.set(
+            "is_body_zone_exposed",
+            lua.create_function(move |_, (actor_handle, zone_tag): (i64, String)| {
+                let h = actor_handle as u64;
+                if h == 0 || zone_tag.is_empty() {
+                    return Ok(false);
+                }
+                let cq = cq_zone
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                Ok(cq
+                    .as_ref()
+                    .is_some_and(|p| p.is_body_zone_exposed(h, &zone_tag)))
+            })?,
+        )?;
+
+        let cq_ident = Arc::clone(&cold_query);
+        host.set(
+            "get_actor_identity",
+            lua.create_function(move |lua, actor_handle: i64| {
+                let h = actor_handle as u64;
+                if h == 0 {
+                    return Ok(mlua::Value::Nil);
+                }
+                let cq = cq_ident
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                let Some(id) = cq.as_ref().and_then(|p| p.get_actor_identity(h)) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("display_name", id.display_name)?;
+                tbl.set("model_hash", id.model_hash as i64)?;
+                tbl.set("body_type", id.body_type)?;
+                tbl.set("species", id.species)?;
+                tbl.set("rig_profile", id.rig_profile)?;
+                tbl.set("posture", id.posture)?;
+                tbl.set("is_companion", id.is_companion)?;
+                tbl.set("is_law_enforcement", id.is_law_enforcement)?;
+                tbl.set("heading_yaw_rad", id.heading_yaw_rad)?;
+                Ok(mlua::Value::Table(tbl))
+            })?,
+        )?;
+
+        let cq_comp = Arc::clone(&cold_query);
+        host.set(
+            "get_player_companions",
+            lua.create_function(move |lua, ()| {
+                let out = lua.create_table()?;
+                let cq = cq_comp
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                if let Some(provider) = cq.as_ref() {
+                    for (idx, h) in provider.get_player_companions().into_iter().enumerate() {
+                        out.set(idx + 1, h as i64)?;
+                    }
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let cq_tracked = Arc::clone(&cold_query);
+        host.set(
+            "list_tracked_actors",
+            lua.create_function(move |lua, ()| {
+                let out = lua.create_table()?;
+                let cq = cq_tracked
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                if let Some(provider) = cq.as_ref() {
+                    for (idx, h) in provider.list_tracked_actors().into_iter().enumerate() {
+                        out.set(idx + 1, h as i64)?;
+                    }
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let cq_rel = Arc::clone(&cold_query);
+        host.set(
+            "get_relationship",
+            lua.create_function(move |lua, (actor_a, actor_b): (i64, i64)| {
+                if actor_a == 0 || actor_b == 0 {
+                    return Ok(mlua::Value::Nil);
+                }
+                let cq = cq_rel
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                let Some(rel) = cq
+                    .as_ref()
+                    .and_then(|p| p.get_relationship(actor_a as u64, actor_b as u64))
+                else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("affinity", rel.affinity)?;
+                tbl.set("trust", rel.trust)?;
+                tbl.set("tension", rel.tension)?;
+                tbl.set("interaction_count", rel.interaction_count)?;
+                tbl.set("last_interaction_tick", rel.last_interaction_tick as i64)?;
+                Ok(mlua::Value::Table(tbl))
+            })?,
+        )?;
+
+        let st_rel = Arc::clone(&staged_triggers);
+        host.set(
+            "adjust_relationship",
+            lua.create_function(
+                move |_,
+                      (actor_a, actor_b, affinity_delta, trust_opt, tension_opt): (
+                    i64,
+                    i64,
+                    f32,
+                    Option<f32>,
+                    Option<f32>,
+                )| {
+                    let trust_delta = trust_opt.unwrap_or(0.0);
+                    let tension_delta = tension_opt.unwrap_or(0.0);
+                    if actor_a == 0
+                        || actor_b == 0
+                        || !affinity_delta.is_finite()
+                        || !trust_delta.is_finite()
+                        || !tension_delta.is_finite()
+                    {
+                        return Ok(false);
+                    }
+                    let mut guard = st_rel.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::AdjustRelationship {
+                        actor_a: actor_a as u64,
+                        actor_b: actor_b as u64,
+                        affinity_delta,
+                        trust_delta,
+                        tension_delta,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let cq_rumors = Arc::clone(&cold_query);
+        host.set(
+            "get_district_rumors",
+            lua.create_function(move |lua, district_val: mlua::Value| {
+                let district_hash = match district_val {
+                    mlua::Value::Integer(i) => i as u64,
+                    mlua::Value::String(s) => hash_canonical_str(&s.to_str()?),
+                    _ => 0,
+                };
+                let out = lua.create_table()?;
+                if district_hash == 0 {
+                    return Ok(out);
+                }
+                let cq = cq_rumors
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                if let Some(provider) = cq.as_ref() {
+                    for (idx, r) in provider.get_district_rumors(district_hash).into_iter().enumerate() {
+                        let row = lua.create_table()?;
+                        row.set("kind", r.kind)?;
+                        row.set("actor_handle", r.actor_handle as i64)?;
+                        row.set("intensity", r.intensity)?;
+                        row.set("tick", r.tick as i64)?;
+                        out.set(idx + 1, row)?;
+                    }
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let st_rumor = Arc::clone(&staged_triggers);
+        host.set(
+            "record_rumor",
+            lua.create_function(
+                move |_,
+                      (district_val, actor_handle, kind, intensity_opt): (
+                    mlua::Value,
+                    i64,
+                    String,
+                    Option<f32>,
+                )| {
+                    let district_hash = match district_val {
+                        mlua::Value::Integer(i) => i as u64,
+                        mlua::Value::String(s) => hash_canonical_str(&s.to_str()?),
+                        _ => 0,
+                    };
+                    let intensity = intensity_opt.unwrap_or(1.0);
+                    if district_hash == 0
+                        || kind.is_empty()
+                        || kind.len() > 128
+                        || !intensity.is_finite()
+                        || intensity <= 0.0
+                    {
+                        return Ok(false);
+                    }
+                    let mut guard = st_rumor.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::RecordRumor {
+                        district_hash,
+                        actor_handle: actor_handle as u64,
+                        kind,
+                        intensity,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_stat_mod = Arc::clone(&staged_triggers);
+        host.set(
+            "set_stat_modifier",
+            lua.create_function(
+                move |_,
+                      (actor_handle, stat_key, mod_key, op_val, value, ttl_opt): (
+                    i64,
+                    String,
+                    String,
+                    mlua::Value,
+                    f32,
+                    Option<f64>,
+                )| {
+                    if actor_handle == 0
+                        || stat_key.is_empty()
+                        || mod_key.is_empty()
+                        || !value.is_finite()
+                        || ttl_opt.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                    {
+                        return Ok(false);
+                    }
+                    let op = match op_val {
+                        mlua::Value::Integer(i) if (0..=2).contains(&i) => i as u8,
+                        mlua::Value::String(s) => match s.to_str()?.trim().to_ascii_lowercase().as_str() {
+                            "add" => 0,
+                            "mul" | "multiply" => 1,
+                            "override" | "set" => 2,
+                            _ => return Ok(false),
+                        },
+                        _ => return Ok(false),
+                    };
+                    let mut guard = st_stat_mod.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::SetStatModifier {
+                        actor_handle: actor_handle as u64,
+                        stat_key,
+                        mod_key,
+                        op,
+                        value,
+                        ttl_sec: ttl_opt,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_clear_stat = Arc::clone(&staged_triggers);
+        host.set(
+            "clear_stat_modifier",
+            lua.create_function(
+                move |_, (actor_handle, stat_key, mod_key): (i64, String, String)| {
+                    if actor_handle == 0 || stat_key.is_empty() || mod_key.is_empty() {
+                        return Ok(false);
+                    }
+                    let mut guard = st_clear_stat.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::ClearStatModifier {
+                        actor_handle: actor_handle as u64,
+                        stat_key,
+                        mod_key,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let cq_stat = Arc::clone(&cold_query);
+        host.set(
+            "get_effective_stat",
+            lua.create_function(
+                move |_, (actor_handle, stat_key, base_opt): (i64, String, Option<f32>)| {
+                    let base = base_opt.unwrap_or(1.0);
+                    if actor_handle == 0 || stat_key.is_empty() {
+                        return Ok(base);
+                    }
+                    let cq = cq_stat
+                        .lock()
+                        .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                    Ok(cq
+                        .as_ref()
+                        .map_or(base, |p| p.get_effective_stat(actor_handle as u64, &stat_key, base)))
+                },
+            )?,
+        )?;
+
+        let st_clock_adv = Arc::clone(&staged_triggers);
+        host.set(
+            "advance_game_clock",
+            lua.create_function(move |_, delta_sec: f64| {
+                if !delta_sec.is_finite() || delta_sec <= 0.0 {
+                    return Ok(false);
+                }
+                let mut guard = st_clock_adv.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::AdvanceGameClock { delta_sec });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_conseq = Arc::clone(&staged_triggers);
+        host.set(
+            "resolve_consequences",
+            lua.create_function(
+                move |_, (target_actor, category_opt): (i64, Option<mlua::Value>)| {
+                    if target_actor == 0 {
+                        return Ok(false);
+                    }
+                    let category_hash = match category_opt {
+                        Some(mlua::Value::Integer(i)) => i as u64,
+                        Some(mlua::Value::String(s)) => hash_optional_key(&s.to_str()?),
+                        _ => 0,
+                    };
+                    let mut guard = st_conseq.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::ResolveConsequences {
+                        target_actor: target_actor as u64,
+                        category_hash,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let cq_plugin_loaded = Arc::clone(&cold_query);
+        host.set(
+            "is_plugin_loaded",
+            lua.create_function(move |_, plugin_id: String| {
+                if plugin_id.is_empty() {
+                    return Ok(false);
+                }
+                let cq = cq_plugin_loaded
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                Ok(cq.as_ref().is_some_and(|p| p.is_plugin_loaded(&plugin_id)))
+            })?,
+        )?;
+
+        let cq_pack_loaded = Arc::clone(&cold_query);
+        host.set(
+            "is_pack_loaded",
+            lua.create_function(move |_, pack_id: String| {
+                if pack_id.is_empty() {
+                    return Ok(false);
+                }
+                let cq = cq_pack_loaded
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                Ok(cq.as_ref().is_some_and(|p| p.is_pack_loaded(&pack_id)))
+            })?,
+        )?;
+
+        // Safe `host.try_call(fn, ...)`: catches ordinary Lua errors while ALWAYS re-raising
+        // budget-exceeded and memory-limit errors.
+        let tripped_try = Arc::clone(&hook_tripped);
+        host.set(
+            "try_call",
+            lua.create_function(move |lua, (func, args): (Function, MultiValue)| {
+                match func.call::<mlua::Value>(args) {
+                    Ok(val) => {
+                        let mut out = MultiValue::new();
+                        out.push_back(mlua::Value::Boolean(true));
+                        out.push_back(val);
+                        Ok(out)
+                    }
+                    Err(err) => {
+                        if tripped_try.load(Ordering::Acquire)
+                            || matches!(err, mlua::Error::MemoryError(_))
+                            || err.to_string().contains("LUA_BUDGET_EXCEEDED")
+                        {
+                            return Err(err);
+                        }
+                        let mut out = MultiValue::new();
+                        out.push_back(mlua::Value::Boolean(false));
+                        out.push_back(mlua::Value::String(lua.create_string(err.to_string())?));
+                        Ok(out)
+                    }
+                }
+            })?,
+        )?;
+
+        // Filtered hook subscription: `host.on(hook_name, fn)` or `host.on(hook_name, filter_tbl, fn)`
+        let subs_ref = Arc::clone(&subscriptions);
+        host.set(
+            "on",
+            lua.create_function(
+                move |lua, (hook_name, arg2, arg3): (String, mlua::Value, Option<Function>)| {
+                    let Some(kind) = parse_hook_kind_name(&hook_name) else {
+                        return Ok(false);
+                    };
+                    let (filter, func) = match (arg2, arg3) {
+                        (mlua::Value::Function(f), None) => (HookFilter::default(), f),
+                        (mlua::Value::Table(tbl), Some(f)) => {
+                            let mut flt = HookFilter::default();
+                            if let Ok(Some(topic_val)) = tbl.get::<Option<mlua::Value>>("topic") {
+                                match topic_val {
+                                    mlua::Value::String(s) => {
+                                        flt.topic_hash = Some(hash_canonical_str(&s.to_str()?));
+                                    }
+                                    mlua::Value::Integer(i) => flt.topic_hash = Some(i as u64),
+                                    _ => {}
+                                }
+                            }
+                            if let Ok(Some(sc)) = tbl.get::<Option<i64>>("scene_hash") {
+                                flt.scene_hash = Some(sc as u64);
+                            }
+                            if let Ok(Some(act)) = tbl.get::<Option<i64>>("actor") {
+                                flt.actor_handle = Some(act as u64);
+                            }
+                            (flt, f)
+                        }
+                        _ => return Ok(false),
+                    };
+                    let func_key = lua.create_registry_value(func)?;
+                    let mut guard = subs_ref.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("subscriptions lock poisoned".into())
+                    })?;
+                    let list = guard.entry(kind).or_default();
+                    if list.len() >= MAX_SUBSCRIPTIONS_PER_HOOK {
+                        return Err(mlua::Error::RuntimeError(
+                            "maximum subscriptions per hook exceeded".into(),
+                        ));
+                    }
+                    list.push(LuaHookSubscription { filter, func_key });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        // Inter-mod RPC: `host.export(name, fn)` & `host.call_export(plugin_id, name, ...)`
+        let exports_ref = Arc::clone(&exports);
+        host.set(
+            "export",
+            lua.create_function(move |lua, (name, func): (String, Function)| {
+                if name.is_empty() || name.len() > 128 {
+                    return Ok(false);
+                }
+                let mut guard = exports_ref
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("exports lock poisoned".into()))?;
+                if !guard.contains_key(&name) && guard.len() >= MAX_EXPORTS_PER_PLUGIN {
+                    return Err(mlua::Error::RuntimeError(
+                        "maximum exports per plugin exceeded".into(),
+                    ));
+                }
+                let key = lua.create_registry_value(func)?;
+                guard.insert(name, key);
+                Ok(true)
+            })?,
+        )?;
+
+        let cq_rpc = Arc::clone(&cold_query);
+        let self_name_rpc = plugin_name.clone();
+        host.set(
+            "call_export",
+            lua.create_function(
+                move |lua, (target_plugin, export_name, args): (String, String, MultiValue)| {
+                    if target_plugin.is_empty() || export_name.is_empty() {
+                        return Err(mlua::Error::RuntimeError(
+                            "call_export requires plugin_id and export_name".into(),
+                        ));
+                    }
+                    if target_plugin == self_name_rpc {
+                        return Err(mlua::Error::RuntimeError(
+                            "re-entrant self call_export is denied".into(),
+                        ));
+                    }
+                    let mut arr = Vec::new();
+                    for v in args.into_iter().take(16) {
+                        arr.push(lua_value_to_json(&v, 0)?);
+                    }
+                    let args_json = serde_json::to_string(&serde_json::Value::Array(arr))
+                        .map_err(|e| mlua::Error::RuntimeError(format!("args JSON error: {e}")))?;
+                    let provider = {
+                        let cq = cq_rpc.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("cold_query lock poisoned".into())
+                        })?;
+                        cq.clone()
+                    };
+                    let Some(provider) = provider else {
+                        return Err(mlua::Error::RuntimeError(
+                            "call_export unavailable without host provider".into(),
+                        ));
+                    };
+                    match provider.call_export(&target_plugin, &export_name, &args_json) {
+                        Ok(res_json) => {
+                            let val: serde_json::Value = serde_json::from_str(&res_json)
+                                .unwrap_or(serde_json::Value::Null);
+                            json_to_lua_value(lua, &val, 0)
+                        }
+                        Err(status) => Err(mlua::Error::RuntimeError(format!(
+                            "call_export `{target_plugin}.{export_name}` failed: {status:?}"
+                        ))),
+                    }
+                },
+            )?,
+        )?;
+
+        // Sandboxed per-mod file I/O, JSON presets, locale & structured logging
+        let read_dir = mod_io_dir.clone();
+        host.set(
+            "read_mod_file",
+            lua.create_function(move |_, rel_path: String| {
+                let Some(ref root) = read_dir else {
+                    return Ok(None);
+                };
+                let target = resolve_sandboxed_mod_path(root, "data", &rel_path, false)?;
+                if !target.exists() {
+                    return Ok(None);
+                }
+                let file = fs::File::open(&target).map_err(|e| {
+                    mlua::Error::RuntimeError(format!("read_mod_file failed: {e}"))
+                })?;
+                let meta = file.metadata().map_err(|e| {
+                    mlua::Error::RuntimeError(format!("read_mod_file stat failed: {e}"))
+                })?;
+                if meta.len() > MAX_MOD_FILE_BYTES as u64 {
+                    return Err(mlua::Error::RuntimeError(
+                        "mod file exceeds 256 KiB limit".into(),
+                    ));
+                }
+                let mut buf = Vec::new();
+                file.take((MAX_MOD_FILE_BYTES as u64) + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("read_mod_file error: {e}")))?;
+                if buf.len() > MAX_MOD_FILE_BYTES {
+                    return Err(mlua::Error::RuntimeError(
+                        "mod file exceeds 256 KiB limit".into(),
+                    ));
+                }
+                let text = String::from_utf8(buf).map_err(|e| {
+                    mlua::Error::RuntimeError(format!("mod file is not valid UTF-8: {e}"))
+                })?;
+                Ok(Some(text))
+            })?,
+        )?;
+
+        let write_dir = mod_io_dir.clone();
+        host.set(
+            "write_mod_file",
+            lua.create_function(move |_, (rel_path, content): (String, String)| {
+                let Some(ref root) = write_dir else {
+                    return Ok(false);
+                };
+                if content.len() > MAX_MOD_FILE_BYTES {
+                    return Err(mlua::Error::RuntimeError(
+                        "write_mod_file content exceeds 256 KiB limit".into(),
+                    ));
+                }
+                let target = resolve_sandboxed_mod_path(root, "data", &rel_path, true)?;
+                fs::write(&target, content.as_bytes()).map_err(|e| {
+                    mlua::Error::RuntimeError(format!("write_mod_file failed: {e}"))
+                })?;
+                Ok(true)
+            })?,
+        )?;
+
+        let preset_w_dir = mod_io_dir.clone();
+        host.set(
+            "export_preset",
+            lua.create_function(move |_, (name, tbl): (String, Table)| {
+                let Some(ref root) = preset_w_dir else {
+                    return Ok(false);
+                };
+                if name.is_empty()
+                    || name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Ok(false);
+                }
+                let json_val = lua_value_to_json(&mlua::Value::Table(tbl), 0)?;
+                let serialized = serde_json::to_string_pretty(&json_val)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("preset JSON error: {e}")))?;
+                if serialized.len() > MAX_MOD_FILE_BYTES {
+                    return Err(mlua::Error::RuntimeError(
+                        "preset exceeds 256 KiB limit".into(),
+                    ));
+                }
+                let target =
+                    resolve_sandboxed_mod_path(root, "presets", &format!("{name}.json"), true)?;
+                fs::write(&target, serialized.as_bytes()).map_err(|e| {
+                    mlua::Error::RuntimeError(format!("export_preset failed: {e}"))
+                })?;
+                Ok(true)
+            })?,
+        )?;
+
+        let preset_r_dir = mod_io_dir.clone();
+        host.set(
+            "import_preset",
+            lua.create_function(move |lua, name: String| {
+                let Some(ref root) = preset_r_dir else {
+                    return Ok(mlua::Value::Nil);
+                };
+                if name.is_empty()
+                    || name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Ok(mlua::Value::Nil);
+                }
+                let target =
+                    resolve_sandboxed_mod_path(root, "presets", &format!("{name}.json"), false)?;
+                if !target.exists() {
+                    return Ok(mlua::Value::Nil);
+                }
+                let text = fs::read_to_string(&target).map_err(|e| {
+                    mlua::Error::RuntimeError(format!("import_preset failed: {e}"))
+                })?;
+                if text.len() > MAX_MOD_FILE_BYTES {
+                    return Err(mlua::Error::RuntimeError(
+                        "preset exceeds 256 KiB limit".into(),
+                    ));
+                }
+                let json_val: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("invalid preset JSON: {e}")))?;
+                json_to_lua_value(lua, &json_val, 0)
+            })?,
+        )?;
+
+        let cfg_locale = Arc::clone(&config);
+        let qs_locale = Arc::clone(&query_state);
+        host.set(
+            "get_locale",
+            lua.create_function(move |_, ()| {
+                if let Some(loc) = cfg_locale.get("locale") {
+                    return Ok(loc.clone());
+                }
+                let qs = qs_locale
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs
+                    .config
+                    .get("locale")
+                    .cloned()
+                    .unwrap_or_else(|| "en-US".to_string()))
+            })?,
+        )?;
+
+        let st_log = Arc::clone(&staged_triggers);
+        let log_plugin = plugin_name.clone();
+        host.set(
+            "log",
+            lua.create_function(move |_, (level_val, msg): (mlua::Value, String)| {
+                let level: u8 = match level_val {
+                    mlua::Value::Integer(i) if (0..=3).contains(&i) => i as u8,
+                    mlua::Value::String(s) => match s.to_str()?.trim().to_ascii_lowercase().as_str() {
+                        "debug" => 0,
+                        "info" => 1,
+                        "warn" | "warning" => 2,
+                        "error" => 3,
+                        _ => 1,
+                    },
+                    _ => 1,
+                };
+                let trimmed = if msg.len() > 2048 {
+                    msg.chars().take(512).collect()
+                } else {
+                    msg
+                };
+                let mut guard = st_log.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::LogMessage {
+                    plugin_id: log_plugin.clone(),
+                    level,
+                    message: trimmed,
+                });
+                Ok(true)
+            })?,
+        )?;
+
         globals.set("host", host)?;
+
+        // Budget-enforced cooperative task helper: `backlot.spawn(function(ctx) ... end)`.
+        // Raw `coroutine` remains stripped; every spawned thread gets the exact same `LUA_MASKCOUNT`
+        // instruction-budget hook installed directly via `Thread::set_hook`.
+        let backlot_tbl = lua.create_table()?;
+        let tasks_spawn = Arc::clone(&tasks);
+        let spawn_counter = Arc::clone(&hook_counter);
+        let spawn_budget = Arc::clone(&hook_budget);
+        let spawn_tripped = Arc::clone(&hook_tripped);
+        backlot_tbl.set(
+            "spawn",
+            lua.create_function(move |lua, func: Function| {
+                let mut guard = tasks_spawn
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("tasks lock poisoned".into()))?;
+                if guard.len() >= MAX_SPAWNED_TASKS {
+                    return Err(mlua::Error::RuntimeError(
+                        "maximum concurrent spawned tasks (32) exceeded".into(),
+                    ));
+                }
+                let thread = lua.create_thread(func)?;
+                let counter = Arc::clone(&spawn_counter);
+                let budget = Arc::clone(&spawn_budget);
+                let tripped = Arc::clone(&spawn_tripped);
+                thread.set_hook(
+                    HookTriggers::new().every_nth_instruction(1_000),
+                    move |_lua, _debug| {
+                        let steps = counter.fetch_add(1_000, Ordering::Relaxed) + 1_000;
+                        if steps >= budget.load(Ordering::Acquire) {
+                            tripped.store(true, Ordering::Release);
+                            Err(mlua::Error::RuntimeError("LUA_BUDGET_EXCEEDED".into()))
+                        } else {
+                            Ok(VmState::Continue)
+                        }
+                    },
+                );
+                let thread_key = lua.create_registry_value(thread)?;
+                guard.push(SpawnedLuaTask {
+                    thread_key,
+                    wait: TaskWaitState::Ready,
+                    started: false,
+                });
+                Ok(true)
+            })?,
+        )?;
+        globals.set("backlot", backlot_tbl)?;
 
         // Install a persistent instruction-budget hook for the entire lifetime of `lua`
         // so that even code running during VM drop (`lua_close`) cannot hang the host.
-        let hook_counter = Arc::new(AtomicU64::new(0));
-        let hook_budget = Arc::new(AtomicU64::new(DROP_INSTRUCTION_BUDGET));
-        let hook_tripped = Arc::new(AtomicBool::new(false));
         {
             let counter = Arc::clone(&hook_counter);
             let budget = Arc::clone(&hook_budget);
@@ -2239,9 +3791,11 @@ impl LuaPluginSandbox {
             hook_counter,
             hook_budget,
             hook_tripped,
+            in_export,
             active_tick,
             empty_query_state,
             query_state,
+            cold_query,
             staged_aborts,
             staged_triggers,
             staged_prompts,
@@ -2249,6 +3803,10 @@ impl LuaPluginSandbox {
             staged_meters,
             staged_menu_tabs,
             staged_menu_items,
+            subscriptions,
+            exports,
+            tasks,
+            raw_yield_key,
             committed_ui: Mutex::new(UiRegistry::default()),
             committed_menu: Mutex::new(MenuHost::new()),
         })
@@ -2293,6 +3851,10 @@ impl LuaPluginSandbox {
             HookKind::OnFrame => "on_frame",
             HookKind::OnGarmentStateChanged => "on_garment_state_changed",
             HookKind::OnApproachFailed => "on_approach_failed",
+            HookKind::OnStateChanged => "on_state_changed",
+            HookKind::OnRegionChanged => "on_region_changed",
+            HookKind::OnTimeSkip => "on_time_skip",
+            HookKind::OnConsoleCommand => "on_console_command",
         }
     }
 
@@ -2306,14 +3868,314 @@ impl LuaPluginSandbox {
         self.instruction_budget.min(tier_cap).max(1_000)
     }
 
-    /// Returns `true` if the loaded Lua script defines the global function for `kind`
+    /// Returns `true` if the loaded Lua script defines the global function for `kind`,
+    /// registered any `host.on(kind, ...)` subscription, or has spawned cooperative tasks
     /// (and, for `HookKind::OnFrame`, has the `on_frame` capability enabled).
     pub fn has_hook_callback(&self, kind: HookKind) -> bool {
         if kind == HookKind::OnFrame && !self.allow_on_frame {
             return false;
         }
         let fn_name = Self::lua_callback_name(kind);
-        self.lua.globals().get::<Function>(fn_name).is_ok()
+        if self.lua.globals().get::<Function>(fn_name).is_ok() {
+            return true;
+        }
+        if let Ok(subs) = self.subscriptions.lock() {
+            if subs.get(&kind).is_some_and(|list| !list.is_empty()) {
+                return true;
+            }
+        }
+        if matches!(
+            kind,
+            HookKind::OnTick1Hz | HookKind::OnTickSim | HookKind::OnCustomEvent
+        ) {
+            if let Ok(tasks) = self.tasks.lock() {
+                if !tasks.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn has_active_tasks(&self) -> bool {
+        self.tasks.lock().is_ok_and(|t| !t.is_empty())
+    }
+
+    pub fn export_names(&self) -> Vec<String> {
+        self.exports
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Invoke a Lua function previously registered via `host.export(name, fn)` under instruction budget
+    /// and a re-entrancy guard.
+    pub fn invoke_export(&self, name: &str, args_json: &str) -> Result<String, SdkStatus> {
+        if self
+            .in_export
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(SdkStatus::ReentrancyDenied);
+        }
+        struct ResetGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetGuard(&self.in_export);
+
+        let res = self.with_instruction_budget(|| {
+            let func: Function = {
+                let guard = self
+                    .exports
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("exports lock poisoned".into()))?;
+                let Some(key) = guard.get(name) else {
+                    return Err(mlua::Error::RuntimeError("EXPORT_NOT_FOUND".into()));
+                };
+                self.lua.registry_value(key)?
+            };
+            let parsed_args: serde_json::Value =
+                serde_json::from_str(args_json).unwrap_or(serde_json::Value::Array(Vec::new()));
+            let mut mv = MultiValue::new();
+            if let serde_json::Value::Array(arr) = parsed_args {
+                for item in arr.into_iter().take(16) {
+                    mv.push_back(json_to_lua_value(&self.lua, &item, 0)?);
+                }
+            }
+            let ret: mlua::Value = func.call(mv)?;
+            let ret_json = lua_value_to_json(&ret, 0)?;
+            serde_json::to_string(&ret_json)
+                .map_err(|e| mlua::Error::RuntimeError(format!("export return JSON error: {e}")))
+        });
+
+        match res {
+            Ok(json) => Ok(json),
+            Err(LuaSandboxError::BudgetExceeded { .. }) => Err(SdkStatus::BudgetExceeded),
+            Err(LuaSandboxError::Lua(e)) => {
+                if e.to_string().contains("EXPORT_NOT_FOUND") {
+                    Err(SdkStatus::NotFound)
+                } else {
+                    Err(SdkStatus::InternalError)
+                }
+            }
+        }
+    }
+
+    /// Invoke optional `on_reload_save()` before live hot-reload and return JSON-encoded state.
+    pub fn capture_reload_state(&self) -> Option<String> {
+        let Ok(func) = self.lua.globals().get::<Function>("on_reload_save") else {
+            return None;
+        };
+        let res = self.with_instruction_budget(|| {
+            let val: mlua::Value = func.call(())?;
+            let json_val = lua_value_to_json(&val, 0)?;
+            serde_json::to_string(&json_val)
+                .map_err(|e| mlua::Error::RuntimeError(format!("reload state JSON error: {e}")))
+        });
+        res.ok()
+    }
+
+    /// Invoke optional `on_reload_restore(state)` after live hot-reload with previously captured JSON.
+    pub fn restore_reload_state(&self, state_json: &str) -> Result<(), LuaSandboxError> {
+        let Ok(func) = self.lua.globals().get::<Function>("on_reload_restore") else {
+            return Ok(());
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(state_json).unwrap_or(serde_json::Value::Null);
+        self.with_instruction_budget(|| {
+            let val = json_to_lua_value(&self.lua, &parsed, 0)?;
+            func.call::<()>(val)?;
+            Ok(())
+        })
+    }
+
+    /// Evaluate an interactive console Lua expression or statement under a tight instruction budget.
+    pub fn eval_console_expr(
+        &self,
+        expr: &str,
+        ctx: &mut HookDispatchContext,
+    ) -> Result<String, String> {
+        if expr.trim().is_empty() {
+            return Ok(String::new());
+        }
+        self.active_tick.store(ctx.query.world_tick, Ordering::Release);
+        if let Ok(mut qs) = self.query_state.lock() {
+            *qs = Arc::clone(&ctx.query);
+        }
+        if let Ok(mut cq) = self.cold_query.lock() {
+            *cq = ctx.cold_query().cloned();
+        }
+        if let Ok(mut g) = self.staged_aborts.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.staged_triggers.lock() {
+            g.clear();
+        }
+
+        let trimmed = expr.trim();
+        let res = self.with_instruction_budget_limit(10_000, || {
+            let expr_chunk = format!("return ({trimmed})");
+            let val: mlua::Value = match self
+                .lua
+                .load(&expr_chunk)
+                .set_mode(ChunkMode::Text)
+                .set_name("=console")
+                .eval()
+            {
+                Ok(v) => v,
+                Err(_) => self
+                    .lua
+                    .load(trimmed)
+                    .set_mode(ChunkMode::Text)
+                    .set_name("=console")
+                    .eval()?,
+            };
+            match val {
+                mlua::Value::Nil => Ok("nil".to_string()),
+                mlua::Value::Boolean(b) => Ok(b.to_string()),
+                mlua::Value::Integer(i) => Ok(i.to_string()),
+                mlua::Value::Number(f) => Ok(format!("{f}")),
+                mlua::Value::String(s) => Ok(s.to_str()?.to_string()),
+                other => {
+                    if let Ok(jv) = lua_value_to_json(&other, 0) {
+                        Ok(serde_json::to_string(&jv).unwrap_or_else(|_| "<table?>".to_string()))
+                    } else {
+                        Ok(format!("{other:?}"))
+                    }
+                }
+            }
+        });
+
+        self.active_tick.store(u64::MAX, Ordering::Release);
+        if let Ok(mut qs) = self.query_state.lock() {
+            *qs = Arc::clone(&self.empty_query_state);
+        }
+        if let Ok(mut cq) = self.cold_query.lock() {
+            *cq = None;
+        }
+
+        match res {
+            Ok(out) => {
+                if let Ok(mut g) = self.staged_aborts.lock() {
+                    for scene_id in g.drain(..) {
+                        let _ = ctx.queue_abort_scene(scene_id);
+                    }
+                }
+                if let Ok(mut g) = self.staged_triggers.lock() {
+                    for action in g.drain(..) {
+                        let _ = ctx.queue_deferred_action(action);
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.staged_aborts.lock() {
+                    g.clear();
+                }
+                if let Ok(mut g) = self.staged_triggers.lock() {
+                    g.clear();
+                }
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn step_tasks(&self, kind: HookKind, delta_sec: f64, event_topic_hash: u64) -> mlua::Result<()> {
+        let mut pending = {
+            let Ok(mut guard) = self.tasks.lock() else {
+                return Ok(());
+            };
+            if guard.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *guard)
+        };
+
+        let ctx_factory: Function = self.lua.registry_value(&self.raw_yield_key)?;
+        let mut survivors = Vec::with_capacity(pending.len());
+
+        for mut task in pending.drain(..) {
+            let should_resume = match &mut task.wait {
+                TaskWaitState::Ready => true,
+                TaskWaitState::WaitSec(rem) => {
+                    if matches!(kind, HookKind::OnTick1Hz | HookKind::OnTickSim) {
+                        *rem -= delta_sec.max(0.0);
+                        *rem <= 0.0
+                    } else {
+                        false
+                    }
+                }
+                TaskWaitState::WaitEvent(topic) => {
+                    kind == HookKind::OnCustomEvent && *topic == event_topic_hash
+                }
+            };
+
+            if !should_resume {
+                survivors.push(task);
+                continue;
+            }
+
+            let thread: Thread = self.lua.registry_value(&task.thread_key)?;
+            if thread.status() != ThreadStatus::Resumable {
+                let _ = self.lua.remove_registry_value(task.thread_key);
+                continue;
+            }
+
+            let resume_res: mlua::Result<(Option<String>, mlua::Value)> = if !task.started {
+                task.started = true;
+                let task_ctx: Table = ctx_factory.call(())?;
+                thread.resume(task_ctx)
+            } else {
+                thread.resume(())
+            };
+
+            match resume_res {
+                Ok((yield_kind, yield_arg)) => {
+                    if thread.status() == ThreadStatus::Resumable {
+                        task.wait = match yield_kind.as_deref() {
+                            Some("wait_sec") => {
+                                let sec = match yield_arg {
+                                    mlua::Value::Number(f) if f.is_finite() => f.max(0.0),
+                                    mlua::Value::Integer(i) => (i as f64).max(0.0),
+                                    _ => 0.0,
+                                };
+                                TaskWaitState::WaitSec(sec)
+                            }
+                            Some("wait_event") => {
+                                let topic_hash = match yield_arg {
+                                    mlua::Value::String(s) => hash_canonical_str(&s.to_str()?),
+                                    mlua::Value::Integer(i) => i as u64,
+                                    _ => 0,
+                                };
+                                TaskWaitState::WaitEvent(topic_hash)
+                            }
+                            _ => TaskWaitState::Ready,
+                        };
+                        survivors.push(task);
+                    } else {
+                        let _ = self.lua.remove_registry_value(task.thread_key);
+                    }
+                }
+                Err(err) => {
+                    let _ = self.lua.remove_registry_value(task.thread_key);
+                    // Put remaining survivors back before propagating error.
+                    if let Ok(mut guard) = self.tasks.lock() {
+                        guard.extend(survivors);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.tasks.lock() {
+            // Preserve any newly spawned tasks added while stepping.
+            survivors.append(&mut *guard);
+            *guard = survivors;
+        }
+        Ok(())
     }
 
     fn clear_staged_ui_and_menu(&self) {
@@ -2442,6 +4304,9 @@ impl LuaPluginSandbox {
         if let Ok(mut qs) = self.query_state.lock() {
             *qs = Arc::clone(&ctx.query);
         }
+        if let Ok(mut cq) = self.cold_query.lock() {
+            *cq = ctx.cold_query().cloned();
+        }
         if let Ok(mut g) = self.staged_aborts.lock() {
             g.clear();
         }
@@ -2450,33 +4315,87 @@ impl LuaPluginSandbox {
         }
         self.clear_staged_ui_and_menu();
 
+        let payload_clone = ctx.active_payload().cloned();
+
         let res = self.with_instruction_budget_limit(budget, || {
             let globals = self.lua.globals();
-            let Ok(func) = globals.get::<Function>(fn_name) else {
-                return Ok(HookResult::PassThrough);
-            };
-            let ev_view = HookEventView {
-                tick: event.tick,
-                scene_handle: event.scene_handle,
-                actor_handle: event.actor_handle,
-                param_hash: event.param_hash,
-                delta_sec,
-                delta_ms,
-                active_tick: Arc::clone(&self.active_tick),
-            };
+            let mut hook_res = HookResult::PassThrough;
 
-            let ret: Option<String> = func.call(ev_view)?;
-            if ret.as_deref() == Some("handled") {
-                Ok(HookResult::Handled)
-            } else {
-                Ok(HookResult::PassThrough)
+            if let Ok(func) = globals.get::<Function>(fn_name) {
+                let ev_view = HookEventView {
+                    tick: event.tick,
+                    scene_handle: event.scene_handle,
+                    actor_handle: event.actor_handle,
+                    param_hash: event.param_hash,
+                    delta_sec,
+                    delta_ms,
+                    payload: payload_clone.clone(),
+                    active_tick: Arc::clone(&self.active_tick),
+                };
+                let ret: Option<String> = func.call(ev_view)?;
+                if ret.as_deref() == Some("handled") {
+                    hook_res = HookResult::Handled;
+                }
             }
+
+            if hook_res != HookResult::Handled {
+                let matching_funcs: Vec<Function> = {
+                    let guard = self.subscriptions.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("subscriptions lock poisoned".into())
+                    })?;
+                    let mut list = Vec::new();
+                    if let Some(subs) = guard.get(&kind) {
+                        for sub in subs {
+                            if sub.filter.matches(event) {
+                                list.push(self.lua.registry_value(&sub.func_key)?);
+                            }
+                        }
+                    }
+                    list
+                };
+                for sub_fn in matching_funcs {
+                    let ev_view = HookEventView {
+                        tick: event.tick,
+                        scene_handle: event.scene_handle,
+                        actor_handle: event.actor_handle,
+                        param_hash: event.param_hash,
+                        delta_sec,
+                        delta_ms,
+                        payload: payload_clone.clone(),
+                        active_tick: Arc::clone(&self.active_tick),
+                    };
+                    let ret: Option<String> = sub_fn.call(ev_view)?;
+                    if ret.as_deref() == Some("handled") {
+                        hook_res = HookResult::Handled;
+                        break;
+                    }
+                }
+            }
+
+            if matches!(
+                kind,
+                HookKind::OnTick1Hz | HookKind::OnTickSim | HookKind::OnCustomEvent
+            ) {
+                let dt = if delta_sec > 0.0 {
+                    delta_sec as f64
+                } else if kind == HookKind::OnTick1Hz {
+                    1.0
+                } else {
+                    0.05
+                };
+                self.step_tasks(kind, dt, event.param_hash)?;
+            }
+
+            Ok(hook_res)
         });
 
         // Invalidate epoch and release the shared query snapshot so host Arc refcount returns to 1.
         self.active_tick.store(u64::MAX, Ordering::Release);
         if let Ok(mut qs) = self.query_state.lock() {
             *qs = Arc::clone(&self.empty_query_state);
+        }
+        if let Ok(mut cq) = self.cold_query.lock() {
+            *cq = None;
         }
 
         match res {
@@ -2735,5 +4654,338 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn sprint_a_string_helpers_try_call_and_budgeted_spawn_tasks() {
+        let sb = LuaPluginSandbox::new("sprint_a_tasks", 2 * 1024 * 1024, 15_000).unwrap();
+        sb.load_script(
+            r#"
+            assert(coroutine == nil, "raw coroutine must remain stripped")
+            assert(string.find == nil, "regex string.find must remain stripped")
+
+            -- O(N) string helpers
+            local parts = string.split("a,b,c", ",")
+            assert(#parts == 3 and parts[1] == "a" and parts[3] == "c")
+            assert(string.trim("  hello \t\n ") == "hello")
+            assert(string.replace("foo bar foo", "foo", "baz") == "baz bar baz")
+            assert(string.starts_with("Status.Defeated.Cuffed", "Status.Defeated") == true)
+            assert(string.ends_with("plugin.lua", ".lua") == true)
+
+            -- Safe host.try_call catches ordinary errors
+            local ok1, val1 = host.try_call(function(x) return x * 2 end, 21)
+            assert(ok1 == true and val1 == 42)
+            local ok2, err2 = host.try_call(function() error("boom") end)
+            assert(ok2 == false and string.starts_with(err2, "runtime error") or err2 ~= nil)
+
+            -- Cooperative budgeted task
+            backlot.spawn(function(ctx)
+                host.log("info", "step1")
+                ctx:wait_sec(2.0)
+                host.log("info", "step2")
+                ctx:wait_event("wake_up")
+                host.log("info", "step3")
+            end)
+
+            function on_tick_1hz(ev)
+                return "pass"
+            end
+            "#,
+        )
+        .expect("load script");
+
+        let mut ctx = HookDispatchContext::new(vec![]);
+        // Tick 1: starts task -> logs step1, yields wait_sec(2.0)
+        let ev1 = HookEvent::new(HookKind::OnTick1Hz, 1, 0, 0, crate::abi::pack_delta_us(1.0));
+        sb.invoke_hook(&ev1, &mut ctx).unwrap();
+        let a1 = ctx.drain_actions();
+        assert_eq!(a1.len(), 1);
+
+        // Tick 2 (1.0s elapsed): remaining 1.0s -> does not resume yet
+        let ev2 = HookEvent::new(HookKind::OnTick1Hz, 2, 0, 0, crate::abi::pack_delta_us(1.0));
+        sb.invoke_hook(&ev2, &mut ctx).unwrap();
+        assert!(ctx.drain_actions().is_empty());
+
+        // Tick 3 (2.0s elapsed): resumes -> logs step2, yields wait_event("wake_up")
+        let ev3 = HookEvent::new(HookKind::OnTick1Hz, 3, 0, 0, crate::abi::pack_delta_us(1.0));
+        sb.invoke_hook(&ev3, &mut ctx).unwrap();
+        assert_eq!(ctx.drain_actions().len(), 1);
+
+        // Custom event wake_up: resumes -> logs step3 and finishes
+        let ev_wake = HookEvent::new(
+            HookKind::OnCustomEvent,
+            4,
+            0,
+            0,
+            hash_canonical_str("wake_up"),
+        );
+        sb.invoke_hook(&ev_wake, &mut ctx).unwrap();
+        assert_eq!(ctx.drain_actions().len(), 1);
+        assert!(!sb.has_active_tasks());
+
+        // Verify infinite loop inside `backlot.spawn` STILL trips `BudgetExceeded`,
+        // and `host.try_call` cannot swallow `BudgetExceeded`.
+        let sb_dos = LuaPluginSandbox::new("dos_task", 2 * 1024 * 1024, 5_000).unwrap();
+        sb_dos
+            .load_script(
+                r#"
+                backlot.spawn(function(ctx)
+                    host.try_call(function()
+                        while true do end
+                    end)
+                end)
+                "#,
+            )
+            .unwrap();
+        let mut ctx2 = HookDispatchContext::new(vec![]);
+        let ev_dos = HookEvent::new(HookKind::OnTick1Hz, 1, 0, 0, crate::abi::pack_delta_us(1.0));
+        assert_eq!(sb_dos.invoke_hook(&ev_dos, &mut ctx2), Err(SdkStatus::BudgetExceeded));
+    }
+
+    #[test]
+    fn sprint_a_cold_queries_filtered_hooks_exports_mod_io_and_hot_reload() {
+        use crate::hooks::{
+            ChannelQuerySnapshot, RelationshipSnapshot, RumorSnapshot,
+        };
+        use crate::plugin_dir::load_plugins_from_dir;
+
+        #[derive(Debug)]
+        struct FakeCold;
+        impl ColdQueryProvider for FakeCold {
+            fn state_get(
+                &self,
+                target: StateTarget,
+                key: &str,
+                _owner: &str,
+            ) -> Option<StateValue> {
+                if target == StateTarget::World && key == "heat" {
+                    Some(StateValue::Int(7))
+                } else {
+                    None
+                }
+            }
+            fn query_channel(&self, _actor: u64, channel_id: u8) -> ChannelQuerySnapshot {
+                if channel_id == 0 {
+                    ChannelQuerySnapshot {
+                        mask: 0b101,
+                        scalar: 1.0,
+                        flag: true,
+                        owner_count: 1,
+                    }
+                } else {
+                    ChannelQuerySnapshot::default()
+                }
+            }
+            fn has_tag_prefix(&self, _actor: u64, prefix: &str) -> bool {
+                prefix == "Status.Defeated"
+            }
+            fn is_body_zone_exposed(&self, _actor: u64, zone_tag: &str) -> bool {
+                zone_tag == "BodyZone.Torso"
+            }
+            fn get_actor_identity(
+                &self,
+                actor: u64,
+            ) -> Option<backlot_bridge::ActorIdentitySnapshot> {
+                let (raw, gen) = unpack_opaque_handle(actor);
+                Some(backlot_bridge::ActorIdentitySnapshot {
+                    actor_handle: EntityHandle::new(raw, gen),
+                    display_name: "Sheriff".to_string(),
+                    model_hash: 0xAA55,
+                    body_type: "masculine",
+                    species: "human",
+                    rig_profile: "human_biped",
+                    posture: "standing",
+                    is_law_enforcement: true,
+                    is_companion: false,
+                    heading_yaw_rad: 0.5,
+                })
+            }
+            fn get_player_companions(&self) -> Vec<u64> {
+                vec![99]
+            }
+            fn list_tracked_actors(&self) -> Vec<u64> {
+                vec![10, 99]
+            }
+            fn get_relationship(&self, _a: u64, _b: u64) -> Option<RelationshipSnapshot> {
+                Some(RelationshipSnapshot {
+                    affinity: 0.6,
+                    trust: 0.4,
+                    tension: 0.1,
+                    interaction_count: 3,
+                    last_interaction_tick: 50,
+                })
+            }
+            fn get_district_rumors(&self, _d: u64) -> Vec<RumorSnapshot> {
+                vec![RumorSnapshot {
+                    kind: "brawl".to_string(),
+                    actor_handle: 10,
+                    intensity: 0.8,
+                    tick: 12,
+                }]
+            }
+            fn get_effective_stat(&self, _actor: u64, _stat: &str, base: f32) -> f32 {
+                base * 1.5
+            }
+            fn is_plugin_loaded(&self, id: &str) -> bool {
+                id == "partner_mod"
+            }
+            fn is_pack_loaded(&self, id: &str) -> bool {
+                id == "core_pack"
+            }
+            fn call_export(
+                &self,
+                plugin_id: &str,
+                export_name: &str,
+                args_json: &str,
+            ) -> Result<String, SdkStatus> {
+                if plugin_id == "partner_mod" && export_name == "double" {
+                    let arr: Vec<i64> = serde_json::from_str(args_json).unwrap_or_default();
+                    return Ok(format!("{}", arr.first().copied().unwrap_or(0) * 2));
+                }
+                Err(SdkStatus::NotFound)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_sprint_a_lua_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sb = LuaPluginSandbox::with_plugin_dir_and_config(
+            "tester_mod",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+            Some(tmp.clone()),
+            BTreeMap::from([("locale".to_string(), "fr-FR".to_string())]),
+        )
+        .unwrap();
+
+        sb.load_script(
+            r#"
+            host.export("greet", function(name) return "hi " .. name end)
+
+            host.on("custom_event", { topic = "quest.update" }, function(ev)
+                assert(ev.payload.stage == 2)
+                assert(host.state_get("world", 0, "heat") == 7)
+                assert(host.query_channel(ev.actor_handle, "control_lock").mask == 5)
+                assert(host.has_tag(ev.actor_handle, "Status.Defeated") == true)
+                assert(host.is_body_zone_exposed(ev.actor_handle, "BodyZone.Torso") == true)
+                local id = host.get_actor_identity(ev.actor_handle)
+                assert(id.display_name == "Sheriff" and id.is_law_enforcement == true)
+                assert(#host.get_player_companions() == 1)
+                assert(#host.list_tracked_actors() == 2)
+                assert(math.abs(host.get_relationship(10, 99).affinity - 0.6) < 1e-4)
+                assert(#host.get_district_rumors("valentine") == 1)
+                assert(math.abs(host.get_effective_stat(10, "speed", 2.0) - 3.0) < 1e-4)
+                assert(host.is_plugin_loaded("partner_mod") == true)
+                assert(host.is_pack_loaded("core_pack") == true)
+                assert(host.call_export("partner_mod", "double", 21) == 42)
+                assert(host.get_locale() == "fr-FR")
+
+                assert(host.write_mod_file("notes.txt", "hello world") == true)
+                assert(host.read_mod_file("notes.txt") == "hello world")
+                assert(host.export_preset("default", { intensity = 0.75 }) == true)
+                local p = host.import_preset("default")
+                assert(math.abs(p.intensity - 0.75) < 1e-5)
+
+                assert(host.state_set("world", 0, "heat", 9, { persist = true }) == true)
+                assert(host.acquire_channel(ev.actor_handle, "control_lock", "cuffs", 3, 5.0) == true)
+                assert(host.release_channel(ev.actor_handle, "control_lock", "cuffs") == true)
+                assert(host.add_tag(ev.actor_handle, "Status.Defeated.Bound", 30.0) == true)
+                assert(host.remove_tag(ev.actor_handle, "Status.Defeated.Bound") == true)
+                assert(host.adjust_relationship(10, 99, 0.2, 0.1, -0.05) == true)
+                assert(host.record_rumor("valentine", 10, "brawl", 0.9) == true)
+                assert(host.set_stat_modifier(10, "speed", "debuff", "mul", 0.8, 10.0) == true)
+                assert(host.clear_stat_modifier(10, "speed", "debuff") == true)
+                assert(host.advance_game_clock(120.0) == true)
+                assert(host.resolve_consequences(10, "defeat") == true)
+                assert(host.emit_event("custom.struct", 10, { ok = true, n = 3 }) == true)
+                return "handled"
+            end)
+            "#,
+        )
+        .expect("load script");
+
+        assert_eq!(sb.export_names(), vec!["greet".to_string()]);
+        assert_eq!(
+            sb.invoke_export("greet", r#"["Arthur"]"#).unwrap(),
+            r#""hi Arthur""#
+        );
+
+        let actor = crate::abi::pack_opaque_handle(10, 1);
+        let mut ctx = HookDispatchContext::new(vec![])
+            .with_cold_query(Arc::new(FakeCold))
+            .with_payload(HookPayloadData {
+                kind: HookKind::OnCustomEvent as u32,
+                topic_hash: hash_canonical_str("quest.update"),
+                payload_utf8: r#"{"stage":2}"#.to_string(),
+                extra_u64: 0,
+                extra_f32: 0.0,
+            });
+        let ev = HookEvent::new(
+            HookKind::OnCustomEvent,
+            5,
+            0,
+            actor,
+            hash_canonical_str("quest.update"),
+        );
+        assert_eq!(sb.invoke_hook(&ev, &mut ctx), Ok(HookResult::Handled));
+        assert_eq!(ctx.drain_actions().len(), 12);
+
+        // REPL evaluation
+        let repl_out = sb.eval_console_expr("2 + 2", &mut ctx).unwrap();
+        assert_eq!(repl_out, "4");
+
+        // Live hot-reload with state preservation & rollback on syntax error
+        let reload_dir = tmp.join("plugins_reload");
+        fs::create_dir_all(&reload_dir).unwrap();
+        let mod_path = reload_dir.join("counter.lua");
+        fs::write(
+            &mod_path,
+            r#"
+            count = 1
+            function on_reload_save() return { count = count } end
+            function on_reload_restore(st) count = st.count end
+            function on_tick_1hz(ev) count = count + 1 end
+            host.export("get_count", function() return count end)
+            "#,
+        )
+        .unwrap();
+
+        let mut dispatcher = crate::hooks::HookDispatcher::default();
+        let mut set = load_plugins_from_dir(&reload_dir, &mut dispatcher).unwrap();
+        let mut ui = UiRegistry::default();
+        let mut menu = MenuHost::new();
+        let tick_ev = HookEvent::new(HookKind::OnTick1Hz, 1, 0, 0, 0);
+        dispatcher.dispatch(&tick_ev, &mut ctx).unwrap();
+        assert_eq!(set.call_lua_export("counter", "get_count", "[]").unwrap(), "2");
+
+        // Edit script to add +10 per tick, reload -> count preserved at 2!
+        fs::write(
+            &mod_path,
+            r#"
+            count = 0
+            function on_reload_save() return { count = count } end
+            function on_reload_restore(st) count = st.count end
+            function on_tick_1hz(ev) count = count + 10 end
+            host.export("get_count", function() return count end)
+            "#,
+        )
+        .unwrap();
+        let outcome = set.reload_lua_plugin("counter", &mut dispatcher, &mut ui, &mut menu);
+        assert!(outcome.succeeded && outcome.state_preserved);
+        assert_eq!(set.call_lua_export("counter", "get_count", "[]").unwrap(), "2");
+        dispatcher.dispatch(&tick_ev, &mut ctx).unwrap();
+        assert_eq!(set.call_lua_export("counter", "get_count", "[]").unwrap(), "12");
+
+        // Write broken syntax -> reload fails cleanly and previous sandbox keeps working!
+        fs::write(&mod_path, "function broken( end").unwrap();
+        let bad_outcome = set.reload_lua_plugin("counter", &mut dispatcher, &mut ui, &mut menu);
+        assert!(!bad_outcome.succeeded);
+        assert_eq!(set.call_lua_export("counter", "get_count", "[]").unwrap(), "12");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

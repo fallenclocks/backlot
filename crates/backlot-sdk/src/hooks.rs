@@ -4,7 +4,9 @@ use std::{
     sync::Arc,
 };
 
-use backlot_bridge::{EntityHandle, SceneInstanceId};
+use backlot_bridge::{
+    ActorIdentitySnapshot, EntityHandle, SceneInstanceId, StateSetOptions, StateTarget, StateValue,
+};
 
 use crate::abi::{ActorQuerySnapshot, HookEvent, HookKind, HookResult, SdkStatus};
 
@@ -184,6 +186,195 @@ pub enum DeferredPluginAction {
     RestoreActorOutfit {
         actor_handle: u64,
     },
+    // Sprint A orthogonal primitives
+    StateSet {
+        target: StateTarget,
+        key: String,
+        value: StateValue,
+        owner: String,
+        options: StateSetOptions,
+    },
+    AcquireChannel {
+        actor_handle: u64,
+        channel_id: u8,
+        owner: String,
+        key: String,
+        mask: u64,
+        scalar: Option<f32>,
+        flag: Option<bool>,
+        ttl_sec: Option<f32>,
+        emergency_mask: u32,
+    },
+    ReleaseChannel {
+        actor_handle: u64,
+        channel_id: u8,
+        owner: String,
+        key: String,
+    },
+    AdjustRelationship {
+        actor_a: u64,
+        actor_b: u64,
+        affinity_delta: f32,
+        trust_delta: f32,
+        tension_delta: f32,
+    },
+    RecordRumor {
+        district_hash: u64,
+        actor_handle: u64,
+        kind: String,
+        intensity: f32,
+    },
+    SetStatModifier {
+        actor_handle: u64,
+        stat_key: String,
+        mod_key: String,
+        op: u8,
+        value: f32,
+        ttl_sec: Option<f64>,
+    },
+    ClearStatModifier {
+        actor_handle: u64,
+        stat_key: String,
+        mod_key: String,
+    },
+    AdvanceGameClock {
+        delta_sec: f64,
+    },
+    ResolveConsequences {
+        target_actor: u64,
+        category_hash: u64,
+    },
+    EmitStructuredEvent {
+        sender_hash: u64,
+        topic: String,
+        topic_hash: u64,
+        actor_handle: u64,
+        payload_json: String,
+    },
+    LogMessage {
+        plugin_id: String,
+        level: u8,
+        message: String,
+    },
+}
+
+/// Pairwise relationship summary returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RelationshipSnapshot {
+    pub affinity: f32,
+    pub trust: f32,
+    pub tension: f32,
+    pub interaction_count: u32,
+    pub last_interaction_tick: u64,
+}
+
+/// District rumor summary returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RumorSnapshot {
+    pub kind: String,
+    pub actor_handle: u64,
+    pub intensity: f32,
+    pub tick: u64,
+}
+
+/// Composed channel value snapshot returned by [`ColdQueryProvider`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChannelQuerySnapshot {
+    pub mask: u64,
+    pub scalar: f32,
+    pub flag: bool,
+    pub owner_count: usize,
+}
+
+/// Extensible payload data attached to a hook dispatch (backs Lua `ev.payload` and C-ABI `v0.9` `get_hook_payload`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HookPayloadData {
+    pub kind: u32,
+    pub topic_hash: u64,
+    pub payload_utf8: String,
+    pub extra_u64: u64,
+    pub extra_f32: f32,
+}
+
+/// Read-only pull-query interface for cold/low-frequency world & sim data.
+/// Keeps [`HookQueryState`] focused on hot per-tick scalars with zero per-frame HashMap cloning.
+pub trait ColdQueryProvider: Send + Sync + std::fmt::Debug {
+    fn state_get(&self, _target: StateTarget, _key: &str, _reader_owner: &str) -> Option<StateValue> {
+        None
+    }
+
+    fn query_channel(&self, _actor_handle: u64, _channel_id: u8) -> ChannelQuerySnapshot {
+        ChannelQuerySnapshot::default()
+    }
+
+    fn has_tag_prefix(&self, _actor_handle: u64, _prefix: &str) -> bool {
+        false
+    }
+
+    fn list_actor_tags(&self, _actor_handle: u64) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn is_body_zone_exposed(&self, _actor_handle: u64, _zone_tag: &str) -> bool {
+        false
+    }
+
+    fn get_actor_identity(&self, _actor_handle: u64) -> Option<ActorIdentitySnapshot> {
+        None
+    }
+
+    fn get_player_companions(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn list_tracked_actors(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn get_relationship(&self, _actor_a: u64, _actor_b: u64) -> Option<RelationshipSnapshot> {
+        None
+    }
+
+    fn get_district_rumors(&self, _district_hash: u64) -> Vec<RumorSnapshot> {
+        Vec::new()
+    }
+
+    fn get_effective_stat(&self, _actor_handle: u64, _stat_key: &str, base: f32) -> f32 {
+        base
+    }
+
+    fn is_plugin_loaded(&self, _plugin_id: &str) -> bool {
+        false
+    }
+
+    fn is_pack_loaded(&self, _pack_id: &str) -> bool {
+        false
+    }
+
+    fn call_export(
+        &self,
+        _plugin_id: &str,
+        _export_name: &str,
+        _args_json: &str,
+    ) -> Result<String, SdkStatus> {
+        Err(SdkStatus::NotFound)
+    }
+}
+
+/// No-op [`ColdQueryProvider`] used when no live host provider is attached.
+#[derive(Debug, Default)]
+pub struct EmptyColdQueryProvider;
+
+impl ColdQueryProvider for EmptyColdQueryProvider {}
+
+/// Diagnostic record emitted whenever [`HookDispatcher`] trips a plugin hook's circuit breaker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CircuitBreakerTrip {
+    pub plugin_id: String,
+    pub plugin_id_hash: u64,
+    pub kind: HookKind,
+    pub consecutive_errors: u32,
+    pub reason: String,
 }
 
 /// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
@@ -378,6 +569,8 @@ pub struct HookDispatchContext {
     deferred: Vec<DeferredPluginAction>,
     valid_scenes: Vec<SceneInstanceId>,
     pub query: Arc<HookQueryState>,
+    cold_query: Option<Arc<dyn ColdQueryProvider>>,
+    active_payload: Option<HookPayloadData>,
 }
 
 impl HookDispatchContext {
@@ -386,6 +579,8 @@ impl HookDispatchContext {
             deferred: Vec::new(),
             valid_scenes,
             query: Arc::new(HookQueryState::default()),
+            cold_query: None,
+            active_payload: None,
         }
     }
 
@@ -401,7 +596,35 @@ impl HookDispatchContext {
             deferred: Vec::new(),
             valid_scenes,
             query,
+            cold_query: None,
+            active_payload: None,
         }
+    }
+
+    pub fn with_cold_query(mut self, provider: Arc<dyn ColdQueryProvider>) -> Self {
+        self.cold_query = Some(provider);
+        self
+    }
+
+    pub fn set_cold_query(&mut self, provider: Option<Arc<dyn ColdQueryProvider>>) {
+        self.cold_query = provider;
+    }
+
+    pub fn cold_query(&self) -> Option<&Arc<dyn ColdQueryProvider>> {
+        self.cold_query.as_ref()
+    }
+
+    pub fn with_payload(mut self, payload: HookPayloadData) -> Self {
+        self.active_payload = Some(payload);
+        self
+    }
+
+    pub fn set_payload(&mut self, payload: Option<HookPayloadData>) {
+        self.active_payload = payload;
+    }
+
+    pub fn active_payload(&self) -> Option<&HookPayloadData> {
+        self.active_payload.as_ref()
     }
 
     pub fn queue_abort_scene(&mut self, scene_id: SceneInstanceId) -> SdkStatus {
@@ -721,6 +944,134 @@ impl HookDispatchContext {
                     return SdkStatus::InvalidHandle;
                 }
             }
+            DeferredPluginAction::StateSet {
+                key,
+                owner,
+                options,
+                ..
+            } => {
+                if key.is_empty()
+                    || key.len() > 256
+                    || owner.is_empty()
+                    || options.ttl_sec.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AcquireChannel {
+                channel_id,
+                owner,
+                key,
+                scalar,
+                ttl_sec,
+                ..
+            } => {
+                if *channel_id > 11
+                    || owner.is_empty()
+                    || key.is_empty()
+                    || scalar.is_some_and(|s| !s.is_finite())
+                    || ttl_sec.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ReleaseChannel {
+                channel_id,
+                owner,
+                key,
+                ..
+            } => {
+                if *channel_id > 11 || owner.is_empty() || key.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AdjustRelationship {
+                actor_a,
+                actor_b,
+                affinity_delta,
+                trust_delta,
+                tension_delta,
+            } => {
+                if *actor_a == 0
+                    || *actor_b == 0
+                    || !affinity_delta.is_finite()
+                    || !trust_delta.is_finite()
+                    || !tension_delta.is_finite()
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RecordRumor {
+                district_hash,
+                kind,
+                intensity,
+                ..
+            } => {
+                if *district_hash == 0
+                    || kind.is_empty()
+                    || kind.len() > 128
+                    || !intensity.is_finite()
+                    || *intensity <= 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetStatModifier {
+                actor_handle,
+                stat_key,
+                mod_key,
+                op,
+                value,
+                ttl_sec,
+            } => {
+                if *actor_handle == 0
+                    || stat_key.is_empty()
+                    || mod_key.is_empty()
+                    || *op > 2
+                    || !value.is_finite()
+                    || ttl_sec.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ClearStatModifier {
+                actor_handle,
+                stat_key,
+                mod_key,
+            } => {
+                if *actor_handle == 0 || stat_key.is_empty() || mod_key.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::AdvanceGameClock { delta_sec } => {
+                if !delta_sec.is_finite() || *delta_sec <= 0.0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ResolveConsequences { target_actor, .. } => {
+                if *target_actor == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::EmitStructuredEvent {
+                topic,
+                topic_hash,
+                payload_json,
+                ..
+            } => {
+                if *topic_hash == 0 || topic.is_empty() || payload_json.len() > 16 * 1024 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::LogMessage {
+                plugin_id,
+                level,
+                message,
+            } => {
+                if plugin_id.is_empty() || *level > 3 || message.len() > 2048 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
         }
         self.deferred.push(action);
         SdkStatus::Ok
@@ -776,6 +1127,7 @@ pub struct HookDispatcher {
     chains: BTreeMap<HookKind, Vec<RegisteredHook>>,
     profiler: BTreeMap<u64, PluginProfileStats>,
     hook_profiler: BTreeMap<(u64, HookKind), HookProfileStats>,
+    recent_trips: Vec<CircuitBreakerTrip>,
     max_consecutive_errors: u32,
     in_dispatch: bool,
 }
@@ -792,8 +1144,33 @@ impl HookDispatcher {
             chains: BTreeMap::new(),
             profiler: BTreeMap::new(),
             hook_profiler: BTreeMap::new(),
+            recent_trips: Vec::new(),
             max_consecutive_errors: max_consecutive_errors.max(1),
             in_dispatch: false,
+        }
+    }
+
+    pub fn drain_circuit_breaker_trips(&mut self) -> Vec<CircuitBreakerTrip> {
+        std::mem::take(&mut self.recent_trips)
+    }
+
+    /// Re-enable all hooks for a plugin (e.g., after hot-reload or console recovery).
+    pub fn reset_plugin_circuit_breaker(&mut self, plugin_id_hash: u64) {
+        for chain in self.chains.values_mut() {
+            for hook in chain.iter_mut() {
+                if hook.plugin_id_hash == plugin_id_hash {
+                    hook.disabled = false;
+                    hook.consecutive_errors = 0;
+                }
+            }
+        }
+        if let Some(stats) = self.profiler.get_mut(&plugin_id_hash) {
+            stats.disabled_hooks = 0;
+        }
+        for ((id_hash, _), stats) in self.hook_profiler.iter_mut() {
+            if *id_hash == plugin_id_hash {
+                stats.disabled = false;
+            }
         }
     }
 
@@ -970,7 +1347,7 @@ impl HookDispatcher {
                     Ok(Ok(HookResult::PassThrough)) => {
                         hook.consecutive_errors = 0;
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(status)) => {
                         entry.error_count += 1;
                         hook_entry.error_count += 1;
                         hook.consecutive_errors += 1;
@@ -978,6 +1355,35 @@ impl HookDispatcher {
                             hook.disabled = true;
                             entry.disabled_hooks += 1;
                             hook_entry.disabled = true;
+                            self.recent_trips.push(CircuitBreakerTrip {
+                                plugin_id: hook.plugin_id.clone(),
+                                plugin_id_hash: hook.plugin_id_hash,
+                                kind,
+                                consecutive_errors: hook.consecutive_errors,
+                                reason: format!("{status:?}"),
+                            });
+                        }
+                    }
+                    Err(panic_payload) => {
+                        entry.error_count += 1;
+                        hook_entry.error_count += 1;
+                        hook.consecutive_errors += 1;
+                        if hook.consecutive_errors >= self.max_consecutive_errors {
+                            hook.disabled = true;
+                            entry.disabled_hooks += 1;
+                            hook_entry.disabled = true;
+                            let panic_msg = panic_payload
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_string())
+                                .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "panic".to_string());
+                            self.recent_trips.push(CircuitBreakerTrip {
+                                plugin_id: hook.plugin_id.clone(),
+                                plugin_id_hash: hook.plugin_id_hash,
+                                kind,
+                                consecutive_errors: hook.consecutive_errors,
+                                reason: format!("panic: {panic_msg}"),
+                            });
                         }
                     }
                 }

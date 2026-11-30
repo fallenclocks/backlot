@@ -1,0 +1,239 @@
+{
+  "schema_version": 1,
+  "abi_major": 0,
+  "abi_minor": 9,
+  "cabi_interfaces": [
+    {
+      "name": "backlot.iface.state_bag",
+      "id_hex": "0x7de0355f7f3d329f",
+      "version": 1
+    },
+    {
+      "name": "backlot.iface.channel_arbiter",
+      "id_hex": "0x567e5ebfec22c45e",
+      "version": 1
+    },
+    {
+      "name": "backlot.iface.tag_trie",
+      "id_hex": "0xb1addf662ba30904",
+      "version": 1
+    }
+  ],
+  "hook_kinds": [
+    {
+      "id": 0,
+      "lua_callback": "on_scene_start"
+    },
+    {
+      "id": 1,
+      "lua_callback": "on_scene_end"
+    },
+    {
+      "id": 2,
+      "lua_callback": "on_input_override"
+    },
+    {
+      "id": 3,
+      "lua_callback": "on_tick_1hz"
+    },
+    {
+      "id": 4,
+      "lua_callback": "on_l2_prompt"
+    },
+    {
+      "id": 5,
+      "lua_callback": "on_prompt_selected"
+    },
+    {
+      "id": 6,
+      "lua_callback": "on_radial_selected"
+    },
+    {
+      "id": 7,
+      "lua_callback": "on_menu_action"
+    },
+    {
+      "id": 8,
+      "lua_callback": "on_custom_event"
+    },
+    {
+      "id": 9,
+      "lua_callback": "on_witness_alert"
+    },
+    {
+      "id": 10,
+      "lua_callback": "on_pre_death"
+    },
+    {
+      "id": 11,
+      "lua_callback": "on_consequence_resolve"
+    },
+    {
+      "id": 12,
+      "lua_callback": "on_handoff"
+    },
+    {
+      "id": 13,
+      "lua_callback": "on_game_timer"
+    },
+    {
+      "id": 14,
+      "lua_callback": "on_hotkey"
+    },
+    {
+      "id": 15,
+      "lua_callback": "on_tick_sim"
+    },
+    {
+      "id": 16,
+      "lua_callback": "on_frame"
+    },
+    {
+      "id": 17,
+      "lua_callback": "on_garment_state_changed"
+    },
+    {
+      "id": 18,
+      "lua_callback": "on_approach_failed"
+    },
+    {
+      "id": 19,
+      "lua_callback": "on_state_changed"
+    },
+    {
+      "id": 20,
+      "lua_callback": "on_region_changed"
+    },
+    {
+      "id": 21,
+      "lua_callback": "on_time_skip"
+    },
+    {
+      "id": 22,
+      "lua_callback": "on_console_command"
+    }
+  ],
+  "channels": [
+    "control_lock",
+    "hud_hidden",
+    "fast_travel",
+    "time_scale",
+    "combat_ignored",
+    "ambient_suspend",
+    "ai_flags",
+    "agency_flags",
+    "forbid_scene",
+    "transform_pin",
+    "gravity_scale",
+    "invincible"
+  ],
+  "lua_host_functions": [
+    "acquire_channel",
+    "acquire_lease",
+    "add_status_tag",
+    "add_tag",
+    "adjust_player_cash",
+    "adjust_relationship",
+    "adjust_world_reputation",
+    "advance_game_clock",
+    "call_export",
+    "clear_actor_tasks",
+    "clear_stat_modifier",
+    "emit_event",
+    "export",
+    "export_preset",
+    "find_nearby_actors",
+    "get_actor_identity",
+    "get_config",
+    "get_contact_telemetry",
+    "get_custom_meter",
+    "get_delta_sec",
+    "get_district_rumors",
+    "get_effective_stat",
+    "get_entity_tags",
+    "get_game_clock",
+    "get_garment_state",
+    "get_locale",
+    "get_lock_on_target",
+    "get_player",
+    "get_player_cash",
+    "get_player_companions",
+    "get_police_bolo",
+    "get_relationship",
+    "get_save_data",
+    "get_time_of_day",
+    "get_vehicles",
+    "get_wanted_level",
+    "get_wearables",
+    "get_world_reputation",
+    "has_entity_tag",
+    "has_tag",
+    "import",
+    "import_preset",
+    "intern",
+    "is_body_zone_exposed",
+    "is_pack_loaded",
+    "is_plugin_loaded",
+    "jump_to_node",
+    "list_tracked_actors",
+    "log",
+    "on",
+    "play_anim",
+    "play_paired_anim",
+    "promote_actor_vip",
+    "propose_consequence",
+    "query_actor",
+    "query_channel",
+    "query_scenes",
+    "queue_abort_scene",
+    "queue_trigger_scene",
+    "read_mod_file",
+    "record_rumor",
+    "register_hotkey",
+    "register_menu_action",
+    "register_menu_slider",
+    "register_menu_tab",
+    "register_menu_toggle",
+    "register_prompt",
+    "register_radial",
+    "release_channel",
+    "release_leases",
+    "remove_status_tag",
+    "remove_tag",
+    "resolve_consequences",
+    "restore_outfit",
+    "set_actor_follow",
+    "set_custom_meter",
+    "set_game_timer",
+    "set_garment_state",
+    "set_hud_meter",
+    "set_lethal_interception",
+    "set_pacified",
+    "set_save_data",
+    "set_scene_intensity",
+    "set_scene_phase_warp",
+    "set_spring_bone_scale",
+    "set_stat_modifier",
+    "set_wearable",
+    "show_subtitle",
+    "state_get",
+    "state_set",
+    "submit_scene_input",
+    "task_go_to_coord",
+    "trace_anim_layers",
+    "try_call",
+    "verify_view_epoch",
+    "write_mod_file"
+  ],
+  "lua_string_helpers": [
+    "string.split",
+    "string.trim",
+    "string.replace",
+    "string.starts_with",
+    "string.ends_with"
+  ],
+  "lua_globals": [
+    "host",
+    "backlot.spawn"
+  ]
+}

@@ -566,6 +566,236 @@ function host.promote_actor_vip(actor_handle, alias_opt) end
 function host.set_game_timer(actor_handle, key, delay_game_sec, repeat_opt) end
 
 -- ============================================================================
+-- Stage 10C Sprint A: StateBag, ChannelArbiter, GameplayTags, Pull Queries & Ergonomics
+-- ============================================================================
+
+---@alias StateTargetKind "world" | "plugin" | "actor" | "vehicle" | "scene"
+---@alias ChannelName "control_lock" | "hud_hidden" | "fast_travel" | "time_scale" | "combat_ignored" | "ambient_suspend" | "ai_flags" | "agency_flags" | "forbid_scene" | "transform_pin" | "gravity_scale" | "invincible"
+---@alias StatModOp "add" | "mul" | "override" | 0 | 1 | 2
+
+--- Reads a value from the unified `StateBagRegistry` for `(target_kind, target_id, key)`.
+---@param target_kind StateTargetKind
+---@param target_id? integer Target handle or plugin hash (`0` for `"world"`).
+---@param key string
+---@return boolean | integer | number | string | nil
+function host.state_get(target_kind, target_id, key) end
+
+--- Writes a typed value to the unified `StateBagRegistry` (`opts = { persist?, shared?, ttl_sec? }`).
+---@param target_kind StateTargetKind
+---@param target_id? integer
+---@param key string
+---@param value boolean | integer | number | string | nil
+---@param opts? { persist?: boolean, shared?: boolean, ttl_sec?: number }
+---@return boolean
+function host.state_set(target_kind, target_id, key, value, opts) end
+
+--- Acquires a keyed claim on an arbitrated channel (`control_lock`, `agency_flags`, `time_scale`, etc.).
+---@param actor_handle EntityHandle Use `0` for world-scoped channels.
+---@param channel ChannelName | integer
+---@param key string Unique claim key within this plugin.
+---@param value boolean | integer | number | { mask?: integer, scalar?: number, flag?: boolean, ttl_sec?: number, emergency_mask?: integer }
+---@param ttl_sec? number
+---@return boolean
+function host.acquire_channel(actor_handle, channel, key, value, ttl_sec) end
+
+--- Releases a keyed claim on an arbitrated channel.
+---@param actor_handle EntityHandle
+---@param channel ChannelName | integer
+---@param key string
+---@return boolean
+function host.release_channel(actor_handle, channel, key) end
+
+--- Queries the composed value and claim count for an arbitrated channel.
+---@param actor_handle EntityHandle
+---@param channel ChannelName | integer
+---@return { mask: integer, scalar: number, flag: boolean, owner_count: integer } | nil
+function host.query_channel(actor_handle, channel) end
+
+--- Hierarchical dotted `GameplayTag` prefix check (e.g. `"Status.Defeated"` matches `"Status.Defeated.Bound"`).
+---@param actor_handle EntityHandle
+---@param prefix string
+---@return boolean
+function host.has_tag(actor_handle, prefix) end
+
+--- Adds a canonical dotted `GameplayTag` to `actor_handle` with optional TTL in seconds.
+---@param actor_handle EntityHandle
+---@param tag string
+---@param duration_sec? number
+---@return boolean
+function host.add_tag(actor_handle, tag, duration_sec) end
+
+--- Removes a canonical dotted `GameplayTag` from `actor_handle`.
+---@param actor_handle EntityHandle
+---@param tag string
+---@return boolean
+function host.remove_tag(actor_handle, tag) end
+
+--- Returns `true` if `zone_tag` (e.g. `"BodyZone.Torso"`, `"BodyZone.Lower"`) is exposed per single-truth `GarmentState`.
+---@param actor_handle EntityHandle
+---@param zone_tag string
+---@return boolean
+function host.is_body_zone_exposed(actor_handle, zone_tag) end
+
+--- Pulls cold actor identity metadata (`display_name`, `model_hash`, `body_type`, `species`, `posture`, `is_companion`, `is_law_enforcement`).
+---@param actor_handle EntityHandle
+---@return { display_name: string, model_hash: integer, body_type: string, species: string, rig_profile: string, posture: string, is_companion: boolean, is_law_enforcement: boolean, heading_yaw_rad: number } | nil
+function host.get_actor_identity(actor_handle) end
+
+--- Returns active companion actor handles following or allied with the player.
+---@return EntityHandle[]
+function host.get_player_companions() end
+
+--- Returns all actor handles currently tracked by `ActorSim`.
+---@return EntityHandle[]
+function host.list_tracked_actors() end
+
+--- Pulls pairwise relationship memory (`affinity`, `trust`, `tension`) between two actors.
+---@param actor_a EntityHandle
+---@param actor_b EntityHandle
+---@return { affinity: number, trust: number, tension: number, interaction_count: integer, last_interaction_tick: integer } | nil
+function host.get_relationship(actor_a, actor_b) end
+
+--- Stages an incremental adjustment to pairwise relationship memory between two actors.
+---@param actor_a EntityHandle
+---@param actor_b EntityHandle
+---@param affinity_delta number
+---@param trust_delta? number
+---@param tension_delta? number
+---@return boolean
+function host.adjust_relationship(actor_a, actor_b, affinity_delta, trust_delta, tension_delta) end
+
+--- Pulls active rumors recorded in `WorldChronicle` for `district` (name or hash).
+---@param district string | integer
+---@return { kind: string, actor_handle: EntityHandle, intensity: number, tick: integer }[]
+function host.get_district_rumors(district) end
+
+--- Records a rumor in `WorldChronicle` for `district` (name or hash).
+---@param district string | integer
+---@param actor_handle EntityHandle
+---@param kind string
+---@param intensity? number
+---@return boolean
+function host.record_rumor(district, actor_handle, kind, intensity) end
+
+--- Attaches a keyed composable stat modifier (`"add"`, `"mul"`, or `"override"`) on `actor_handle`.
+---@param actor_handle EntityHandle
+---@param stat_key string
+---@param mod_key string
+---@param op StatModOp
+---@param value number
+---@param ttl_sec? number
+---@return boolean
+function host.set_stat_modifier(actor_handle, stat_key, mod_key, op, value, ttl_sec) end
+
+--- Removes a keyed stat modifier from `actor_handle`.
+---@param actor_handle EntityHandle
+---@param stat_key string
+---@param mod_key string
+---@return boolean
+function host.clear_stat_modifier(actor_handle, stat_key, mod_key) end
+
+--- Computes the effective stat value on `actor_handle` after applying all active modifiers to `base_value` (default `1.0`).
+---@param actor_handle EntityHandle
+---@param stat_key string
+---@param base_value? number
+---@return number
+function host.get_effective_stat(actor_handle, stat_key, base_value) end
+
+--- Advances the in-game clock by `delta_sec` seconds (firing `on_time_skip` for jumps `>= 60` s and expiring timers).
+---@param delta_sec number
+---@return boolean
+function host.advance_game_clock(delta_sec) end
+
+--- Triggers immediate resolution of queued proposals in `ConsequenceRegistry` for `target_actor`.
+---@param target_actor EntityHandle
+---@param category? string | integer
+---@return boolean
+function host.resolve_consequences(target_actor, category) end
+
+--- Returns `true` if another plugin with `plugin_id` is currently loaded.
+---@param plugin_id string
+---@return boolean
+function host.is_plugin_loaded(plugin_id) end
+
+--- Returns `true` if an animation/content pack with `pack_id` is currently loaded.
+---@param pack_id string
+---@return boolean
+function host.is_pack_loaded(pack_id) end
+
+--- Safe error-catching wrapper around `fn(...)`; catches ordinary runtime/RPC errors while never swallowing budget or memory limits.
+---@param fn function
+---@param ... any
+---@return boolean, any
+function host.try_call(fn, ...) end
+
+--- Registers a filtered hook callback (`host.on("custom_event", { topic = "..." }, fn)` or `host.on("tick_1hz", fn)`).
+---@param hook_name string
+---@param filter_or_fn function | { topic?: string | integer, scene_hash?: integer, actor?: EntityHandle }
+---@param fn? fun(ev: HookEventView): HookResult?
+---@return boolean
+function host.on(hook_name, filter_or_fn, fn) end
+
+--- Exports a named Lua function for synchronous inter-mod RPC via `host.call_export`.
+---@param name string
+---@param fn function
+---@return boolean
+function host.export(name, fn) end
+
+--- Synchronously invokes an exported RPC function on another loaded Lua plugin (re-entrancy guarded).
+---@param plugin_id string
+---@param name string
+---@param ... any
+---@return any
+function host.call_export(plugin_id, name, ...) end
+
+--- Reads a UTF-8 file (`<= 256 KiB`) strictly confined to `<plugin_dir>/data/`.
+---@param rel_path string
+---@return string | nil
+function host.read_mod_file(rel_path) end
+
+--- Writes a UTF-8 file (`<= 256 KiB`) strictly confined to `<plugin_dir>/data/`.
+---@param rel_path string
+---@param content string
+---@return boolean
+function host.write_mod_file(rel_path, content) end
+
+--- Serializes a Lua table as JSON (`<= 256 KiB`) to `<plugin_dir>/presets/<name>.json`.
+---@param name string
+---@param tbl table
+---@return boolean
+function host.export_preset(name, tbl) end
+
+--- Loads a JSON preset table from `<plugin_dir>/presets/<name>.json`, or `nil` if absent.
+---@param name string
+---@return table | nil
+function host.import_preset(name) end
+
+--- Returns the active user locale code (e.g. `"en-US"`).
+---@return string
+function host.get_locale() end
+
+--- Emits a structured log message (`level`: `"debug" | "info" | "warn" | "error"` or `0..3`).
+---@param level "debug" | "info" | "warn" | "error" | integer
+---@param message string
+---@return boolean
+function host.log(level, message) end
+
+---@class BacklotTaskCtx
+local BacklotTaskCtx = {}
+---@param sec number
+function BacklotTaskCtx:wait_sec(sec) end
+---@param topic string | integer
+function BacklotTaskCtx:wait_event(topic) end
+
+---@class BacklotGlobal
+backlot = {}
+
+--- Spawns a budget-enforced cooperative task (`backlot.spawn(function(ctx) ctx:wait_sec(1.0) end)`).
+---@param fn fun(ctx: BacklotTaskCtx)
+---@return boolean
+function backlot.spawn(fn) end
+
+-- ============================================================================
 -- Optional Global Hook Callbacks (Define any subset in your `plugin.lua`)
 -- ============================================================================
 
@@ -646,3 +876,27 @@ on_garment_state_changed = nil
 --- Called when a far-actor approach/rendezvous fails or times out (`ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` = reason hash).
 ---@type fun(ev: HookEventView): HookResult?
 on_approach_failed = nil
+
+--- Called when a `StateBagRegistry` key changes (`ev.scene_handle` = target kind, `ev.actor_handle` = target id, `ev.param_hash` = key hash, `ev.payload` = key name).
+---@type fun(ev: HookEventView): HookResult?
+on_state_changed = nil
+
+--- Called when the player transitions regions/venues (`ev.scene_handle` = prev region hash, `ev.actor_handle` = player, `ev.param_hash` = new region hash).
+---@type fun(ev: HookEventView): HookResult?
+on_region_changed = nil
+
+--- Called when the in-game clock jumps forward by `>= 60` seconds (`ev.extra_f32` = delta game seconds).
+---@type fun(ev: HookEventView): HookResult?
+on_time_skip = nil
+
+--- Called when an unrecognized command is entered in the in-game developer console (`ev.param_hash` = command hash, `ev.payload` = argument string).
+---@type fun(ev: HookEventView): HookResult?
+on_console_command = nil
+
+--- Optional live hot-reload hook: return a JSON-serializable table to preserve across reload.
+---@type fun(): table?
+on_reload_save = nil
+
+--- Optional live hot-reload hook: receives the table returned by `on_reload_save()`.
+---@type fun(state: table)
+on_reload_restore = nil

@@ -229,6 +229,54 @@ impl WorldChronicle {
         self.regions.get(&region_id)
     }
 
+    pub fn record_rumor_by_id(
+        &mut self,
+        region_id: RegionId,
+        subject_seed: u64,
+        tag: &str,
+        severity: f32,
+        sim_time_sec: f64,
+        ttl_sec: f64,
+    ) -> u64 {
+        let region_name = self
+            .regions
+            .entry(region_id)
+            .or_insert_with(|| RegionReputation {
+                region_id,
+                region_name: format!("region:{region_id:#x}"),
+                heat: 0.0,
+                goodwill: 0.0,
+                rumor_count: 0,
+            })
+            .region_name
+            .clone();
+        self.next_rumor_id = self.next_rumor_id.saturating_add(1);
+        let id = self.next_rumor_id;
+        let clamped_sev = if severity.is_finite() {
+            severity.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
+        let event = RumorEvent {
+            id,
+            region_id,
+            region_name,
+            subject_seed: (subject_seed != 0).then_some(subject_seed),
+            anonymous_masked: false,
+            tag: tag.to_string(),
+            severity: clamped_sev,
+            created_time_sec: sim_time_sec,
+            ttl_sec: ttl_sec.max(1.0),
+            spread_hops: 0,
+        };
+        self.push_rumor(event);
+        if let Some(rep) = self.regions.get_mut(&region_id) {
+            rep.heat = (rep.heat + clamped_sev * 0.65).clamp(0.0, 1.0);
+        }
+        self.recompute_rumor_counts();
+        id
+    }
+
     pub fn rumors(&self) -> &[RumorEvent] {
         &self.rumors
     }

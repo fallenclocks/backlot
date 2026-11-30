@@ -4,13 +4,14 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use backlot_menu::{HotkeyConflict, HotkeyRegistry, MenuHost};
 
 use crate::{
     abi::{HookKind, SdkStatus},
-    hooks::{AddressLookupTable, HookDispatcher},
+    hooks::{AddressLookupTable, HookDispatchContext, HookDispatcher},
     loader::{load_native_plugin_full, LoadedNativePlugin},
     lua_sandbox::{
         LuaPluginSandbox, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
@@ -50,6 +51,115 @@ pub struct PluginLoadFailure {
     pub error: String,
 }
 
+/// Lightweight thread-safe router for synchronous inter-mod Lua RPC (`host.call_export`).
+#[derive(Debug, Clone, Default)]
+pub struct PluginExportRouter {
+    slots: Vec<(String, Arc<Mutex<LuaPluginSandbox>>)>,
+}
+
+impl PluginExportRouter {
+    pub fn call_export(
+        &self,
+        plugin_id: &str,
+        export_name: &str,
+        args_json: &str,
+    ) -> Result<String, SdkStatus> {
+        let Some((_, sb)) = self.slots.iter().find(|(name, _)| name == plugin_id) else {
+            return Err(SdkStatus::NotFound);
+        };
+        let Ok(guard) = sb.try_lock() else {
+            return Err(SdkStatus::ReentrancyDenied);
+        };
+        guard.invoke_export(export_name, args_json)
+    }
+
+    pub fn extend_from(&mut self, other: &PluginExportRouter) {
+        self.slots.extend(other.slots.iter().cloned());
+    }
+}
+
+/// Result of a live Lua plugin hot-reload attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginReloadOutcome {
+    pub plugin_name: String,
+    pub path: PathBuf,
+    pub succeeded: bool,
+    pub state_preserved: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+struct LuaPluginSlot {
+    name: String,
+    plugin_id_hash: u64,
+    path: PathBuf,
+    config: BTreeMap<String, String>,
+    allow_on_frame: bool,
+    last_modified: Option<SystemTime>,
+    sandbox: Arc<Mutex<LuaPluginSandbox>>,
+}
+
+const ALL_LUA_HOOK_KINDS: [HookKind; 23] = [
+    HookKind::OnSceneStart,
+    HookKind::OnSceneEnd,
+    HookKind::OnInputOverride,
+    HookKind::OnTick1Hz,
+    HookKind::OnL2Prompt,
+    HookKind::OnPromptSelected,
+    HookKind::OnRadialSelected,
+    HookKind::OnMenuAction,
+    HookKind::OnCustomEvent,
+    HookKind::OnWitnessAlert,
+    HookKind::OnPreDeath,
+    HookKind::OnConsequenceResolve,
+    HookKind::OnHandoff,
+    HookKind::OnGameTimer,
+    HookKind::OnHotkey,
+    HookKind::OnTickSim,
+    HookKind::OnFrame,
+    HookKind::OnGarmentStateChanged,
+    HookKind::OnApproachFailed,
+    HookKind::OnStateChanged,
+    HookKind::OnRegionChanged,
+    HookKind::OnTimeSkip,
+    HookKind::OnConsoleCommand,
+];
+
+fn register_lua_sandbox_hooks(
+    name: &str,
+    plugin_id_hash: u64,
+    shared: &Arc<Mutex<LuaPluginSandbox>>,
+    dispatcher: &mut HookDispatcher,
+) {
+    let defined_hooks: Vec<HookKind> = {
+        let Ok(guard) = shared.lock() else {
+            return;
+        };
+        ALL_LUA_HOOK_KINDS
+            .into_iter()
+            .filter(|&kind| guard.has_hook_callback(kind))
+            .collect()
+    };
+
+    for kind in defined_hooks {
+        let sb = Arc::clone(shared);
+        dispatcher.register(
+            kind,
+            name.to_string(),
+            plugin_id_hash,
+            0,
+            Box::new(move |ev, ctx| {
+                let guard = sb.lock().map_err(|_| SdkStatus::InternalError)?;
+                guard.invoke_hook(ev, ctx)
+            }),
+        );
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 #[derive(Debug, Default)]
 pub struct LoadedPluginSet {
     pub loaded: Vec<LoadedPluginRecord>,
@@ -59,15 +169,15 @@ pub struct LoadedPluginSet {
     pub hotkeys: HotkeyRegistry,
     pub hotkey_conflicts: Vec<HotkeyConflict>,
     pub native_plugins: Vec<LoadedNativePlugin>,
-    lua_sandboxes: Vec<Arc<Mutex<LuaPluginSandbox>>>,
+    lua_slots: Vec<LuaPluginSlot>,
 }
 
 impl LoadedPluginSet {
     /// Drain committed dynamic UI updates produced by retained Lua plugins (for example,
     /// during `on_tick_1hz` or `on_scene_start` callbacks) into `target`.
     pub fn drain_lua_ui_into(&self, target: &mut UiRegistry) {
-        for sandbox in &self.lua_sandboxes {
-            if let Ok(guard) = sandbox.lock() {
+        for slot in &self.lua_slots {
+            if let Ok(guard) = slot.sandbox.lock() {
                 guard.drain_ui_into(target);
             }
         }
@@ -75,8 +185,8 @@ impl LoadedPluginSet {
 
     /// Drain committed dynamic menu tabs/items produced by retained Lua plugins into `target`.
     pub fn drain_lua_menu_into(&self, target: &mut MenuHost) {
-        for sandbox in &self.lua_sandboxes {
-            if let Ok(guard) = sandbox.lock() {
+        for slot in &self.lua_slots {
+            if let Ok(guard) = slot.sandbox.lock() {
                 guard.drain_menu_into(target);
             }
         }
@@ -120,15 +230,207 @@ impl LoadedPluginSet {
         }
     }
 
+    /// Invoke an exported Lua RPC function (`host.export`) by plugin id and export name.
+    pub fn call_lua_export(
+        &self,
+        plugin_id: &str,
+        export_name: &str,
+        args_json: &str,
+    ) -> Result<String, SdkStatus> {
+        let Some(slot) = self.lua_slots.iter().find(|s| s.name == plugin_id) else {
+            return Err(SdkStatus::NotFound);
+        };
+        let Ok(guard) = slot.sandbox.try_lock() else {
+            return Err(SdkStatus::ReentrancyDenied);
+        };
+        guard.invoke_export(export_name, args_json)
+    }
+
+    /// Build a lightweight [`PluginExportRouter`] snapshot for routing `host.call_export` during hooks.
+    pub fn export_router(&self) -> PluginExportRouter {
+        PluginExportRouter {
+            slots: self
+                .lua_slots
+                .iter()
+                .map(|s| (s.name.clone(), Arc::clone(&s.sandbox)))
+                .collect(),
+        }
+    }
+
+    /// List all Lua plugins and their exported RPC function names.
+    pub fn list_exports(&self) -> Vec<(String, Vec<String>)> {
+        self.lua_slots
+            .iter()
+            .filter_map(|slot| {
+                let guard = slot.sandbox.lock().ok()?;
+                let names = guard.export_names();
+                if names.is_empty() {
+                    None
+                } else {
+                    Some((slot.name.clone(), names))
+                }
+            })
+            .collect()
+    }
+
+    /// Evaluate a console Lua expression inside a named Lua plugin sandbox (or a fresh ephemeral REPL sandbox).
+    pub fn eval_console_lua(
+        &self,
+        plugin_id: Option<&str>,
+        expr: &str,
+        ctx: &mut HookDispatchContext,
+    ) -> Result<String, String> {
+        if let Some(pid) = plugin_id {
+            let Some(slot) = self.lua_slots.iter().find(|s| s.name == pid) else {
+                return Err(format!("plugin `{pid}` not found"));
+            };
+            let guard = slot
+                .sandbox
+                .lock()
+                .map_err(|_| "plugin sandbox lock poisoned".to_string())?;
+            return guard.eval_console_expr(expr, ctx);
+        }
+        let repl = LuaPluginSandbox::new(
+            "backlot_console_repl",
+            DEFAULT_LUA_MEMORY_BYTES,
+            DEFAULT_LUA_INSTRUCTION_BUDGET,
+        )
+        .map_err(|e| e.to_string())?;
+        repl.eval_console_expr(expr, ctx)
+    }
+
+    /// Reload a single Lua plugin by name, preserving state via `on_reload_save()` /
+    /// `on_reload_restore(state)` and rolling back cleanly if the modified script fails to load.
+    pub fn reload_lua_plugin(
+        &mut self,
+        plugin_name: &str,
+        dispatcher: &mut HookDispatcher,
+        ui: &mut UiRegistry,
+        menu: &mut MenuHost,
+    ) -> PluginReloadOutcome {
+        let Some(slot) = self.lua_slots.iter_mut().find(|s| s.name == plugin_name) else {
+            return PluginReloadOutcome {
+                plugin_name: plugin_name.to_string(),
+                path: PathBuf::new(),
+                succeeded: false,
+                state_preserved: false,
+                error: Some(format!("Lua plugin `{plugin_name}` not loaded")),
+            };
+        };
+        reload_lua_slot(slot, dispatcher, ui, menu)
+    }
+
+    /// Poll all loaded Lua plugin script files for mtime changes and hot-reload modified scripts.
+    pub fn poll_lua_hot_reload(
+        &mut self,
+        dispatcher: &mut HookDispatcher,
+        ui: &mut UiRegistry,
+        menu: &mut MenuHost,
+    ) -> Vec<PluginReloadOutcome> {
+        let mut outcomes = Vec::new();
+        for slot in &mut self.lua_slots {
+            let current_mtime = file_mtime(&slot.path);
+            if current_mtime.is_some() && current_mtime != slot.last_modified {
+                outcomes.push(reload_lua_slot(slot, dispatcher, ui, menu));
+            }
+        }
+        outcomes
+    }
+
     /// Unregister all loaded plugin hooks from `dispatcher` and drop retained libraries/sandboxes.
     pub fn unload(&mut self, dispatcher: &mut HookDispatcher) {
         for rec in &self.loaded {
             dispatcher.unregister_plugin(rec.plugin_id_hash);
         }
         self.native_plugins.clear();
-        self.lua_sandboxes.clear();
+        self.lua_slots.clear();
         self.loaded.clear();
         self.disabled.clear();
+    }
+}
+
+fn reload_lua_slot(
+    slot: &mut LuaPluginSlot,
+    dispatcher: &mut HookDispatcher,
+    ui: &mut UiRegistry,
+    menu: &mut MenuHost,
+) -> PluginReloadOutcome {
+    let new_mtime = file_mtime(&slot.path);
+    let source = match read_bounded_lua_script(&slot.path) {
+        Ok(src) => src,
+        Err(err) => {
+            slot.last_modified = new_mtime;
+            return PluginReloadOutcome {
+                plugin_name: slot.name.clone(),
+                path: slot.path.clone(),
+                succeeded: false,
+                state_preserved: false,
+                error: Some(err),
+            };
+        }
+    };
+
+    let saved_state = slot
+        .sandbox
+        .lock()
+        .ok()
+        .and_then(|sb| sb.capture_reload_state());
+
+    let plugin_dir = slot.path.parent().map(Path::to_path_buf);
+    let mut next = match LuaPluginSandbox::with_plugin_dir_and_config(
+        slot.name.clone(),
+        DEFAULT_LUA_MEMORY_BYTES,
+        DEFAULT_LUA_INSTRUCTION_BUDGET,
+        plugin_dir,
+        slot.config.clone(),
+    ) {
+        Ok(sb) => sb,
+        Err(err) => {
+            slot.last_modified = new_mtime;
+            return PluginReloadOutcome {
+                plugin_name: slot.name.clone(),
+                path: slot.path.clone(),
+                succeeded: false,
+                state_preserved: false,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+    next.set_allow_on_frame(slot.allow_on_frame);
+    if let Err(err) = next.load_script(&source) {
+        // Keep the existing running sandbox intact on syntax/runtime error!
+        slot.last_modified = new_mtime;
+        return PluginReloadOutcome {
+            plugin_name: slot.name.clone(),
+            path: slot.path.clone(),
+            succeeded: false,
+            state_preserved: false,
+            error: Some(err.to_string()),
+        };
+    }
+
+    let mut state_preserved = false;
+    if let Some(ref json) = saved_state {
+        if next.restore_reload_state(json).is_ok() {
+            state_preserved = true;
+        }
+    }
+
+    next.drain_ui_into(ui);
+    next.drain_menu_into(menu);
+
+    let shared = Arc::new(Mutex::new(next));
+    dispatcher.unregister_plugin(slot.plugin_id_hash);
+    register_lua_sandbox_hooks(&slot.name, slot.plugin_id_hash, &shared, dispatcher);
+    slot.sandbox = shared;
+    slot.last_modified = new_mtime;
+
+    PluginReloadOutcome {
+        plugin_name: slot.name.clone(),
+        path: slot.path.clone(),
+        succeeded: true,
+        state_preserved,
+        error: None,
     }
 }
 
@@ -243,7 +545,7 @@ fn load_lua_plugin(
     dispatcher: &mut HookDispatcher,
     ui: &mut UiRegistry,
     menu: &mut MenuHost,
-) -> Result<(LoadedPluginRecord, Arc<Mutex<LuaPluginSandbox>>), String> {
+) -> Result<(LoadedPluginRecord, LuaPluginSlot), String> {
     let name = name_override.unwrap_or_else(|| lua_plugin_name(dir, path));
     let source = read_bounded_lua_script(path)?;
     let plugin_dir = path.parent().map(Path::to_path_buf);
@@ -252,7 +554,7 @@ fn load_lua_plugin(
         DEFAULT_LUA_MEMORY_BYTES,
         DEFAULT_LUA_INSTRUCTION_BUDGET,
         plugin_dir,
-        config,
+        config.clone(),
     )
     .map_err(|e| e.to_string())?;
     sandbox.set_allow_on_frame(allow_on_frame);
@@ -261,45 +563,18 @@ fn load_lua_plugin(
     sandbox.drain_menu_into(menu);
 
     let plugin_id_hash = sandbox.plugin_id_hash();
-    let defined_hooks: Vec<HookKind> = [
-        HookKind::OnSceneStart,
-        HookKind::OnSceneEnd,
-        HookKind::OnInputOverride,
-        HookKind::OnTick1Hz,
-        HookKind::OnL2Prompt,
-        HookKind::OnPromptSelected,
-        HookKind::OnRadialSelected,
-        HookKind::OnMenuAction,
-        HookKind::OnCustomEvent,
-        HookKind::OnWitnessAlert,
-        HookKind::OnPreDeath,
-        HookKind::OnConsequenceResolve,
-        HookKind::OnHandoff,
-        HookKind::OnGameTimer,
-        HookKind::OnHotkey,
-        HookKind::OnTickSim,
-        HookKind::OnFrame,
-        HookKind::OnGarmentStateChanged,
-        HookKind::OnApproachFailed,
-    ]
-    .into_iter()
-    .filter(|&kind| sandbox.has_hook_callback(kind))
-    .collect();
-
     let shared = Arc::new(Mutex::new(sandbox));
-    for kind in defined_hooks {
-        let sb = Arc::clone(&shared);
-        dispatcher.register(
-            kind,
-            name.clone(),
-            plugin_id_hash,
-            0,
-            Box::new(move |ev, ctx| {
-                let guard = sb.lock().map_err(|_| SdkStatus::InternalError)?;
-                guard.invoke_hook(ev, ctx)
-            }),
-        );
-    }
+    register_lua_sandbox_hooks(&name, plugin_id_hash, &shared, dispatcher);
+
+    let slot = LuaPluginSlot {
+        name: name.clone(),
+        plugin_id_hash,
+        path: path.to_path_buf(),
+        config,
+        allow_on_frame,
+        last_modified: file_mtime(path),
+        sandbox: shared,
+    };
 
     Ok((
         LoadedPluginRecord {
@@ -312,7 +587,7 @@ fn load_lua_plugin(
             author: None,
             description: None,
         },
-        shared,
+        slot,
     ))
 }
 
@@ -478,7 +753,7 @@ pub fn load_plugins_from_dir_with_overrides(
                             }
                         }
                         set.loaded.push(record);
-                        set.lua_sandboxes.push(sandbox);
+                        set.lua_slots.push(sandbox);
                     }
                     Err(error) => set.failures.push(PluginLoadFailure {
                         path: entry_path,
@@ -565,7 +840,7 @@ pub fn load_plugins_from_dir_with_overrides(
                 match load_lua_plugin(dir, &path, None, cfg, false, dispatcher, &mut set.ui, menu) {
                     Ok((record, sandbox)) => {
                         set.loaded.push(record);
-                        set.lua_sandboxes.push(sandbox);
+                        set.lua_slots.push(sandbox);
                     }
                     Err(error) => set.failures.push(PluginLoadFailure { path, kind, error }),
                 }

@@ -12,18 +12,22 @@ pub mod ui;
 
 pub use abi::{
     pack_delta_us, pack_opaque_handle, unpack_delta_sec, unpack_opaque_handle, validate_plugin_abi,
-    ActorQuerySnapshot, HookEvent, HookKind, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc,
-    MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
-    TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1,
+    ActorQuerySnapshot, ChannelArbiterApiV1, ContactTelemetryV1, HookEvent, HookKind,
+    HookPayloadView, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc, MenuItemDesc,
+    MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, StateBagApiV1,
+    TagTrieApiV1, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, IFACE_CHANNEL_ARBITER_V1,
+    IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1, MIN_PLUGIN_INFO_SIZE_V0_1,
 };
 pub use backlot_menu::{
     HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuHost,
     MenuSettingsSnapshot, PersistedMenuValue,
 };
 pub use hooks::{
-    ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookCallback,
-    HookDispatchContext, HookDispatcher, HookProfileStats, HookQueryState, LayerTraceSummary,
-    PluginProfileStats, PoliceBoloQuery, SceneCatalogItem, VehicleQuerySnapshot,
+    ActorWearableSnapshot, AddressLookupTable, ChannelQuerySnapshot, CircuitBreakerTrip,
+    ColdQueryProvider, DeferredPluginAction, EmptyColdQueryProvider, EntityTagEntry, HookCallback,
+    HookDispatchContext, HookDispatcher, HookPayloadData, HookProfileStats, HookQueryState,
+    LayerTraceSummary, PluginProfileStats, PoliceBoloQuery, RelationshipSnapshot, RumorSnapshot,
+    SceneCatalogItem, VehicleQuerySnapshot,
 };
 pub use menu_manifest::{
     apply_menu_manifest, load_menu_manifest_bounded, load_menu_settings, save_menu_settings_atomic,
@@ -41,8 +45,8 @@ pub use lua_sandbox::{
 };
 pub use plugin_dir::{
     discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
-    load_plugins_from_dir_with_overrides, LoadedPluginRecord, LoadedPluginSet, PluginKind,
-    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+    load_plugins_from_dir_with_overrides, LoadedPluginRecord, LoadedPluginSet, PluginExportRouter,
+    PluginKind, PluginLoadFailure, PluginReloadOutcome, MAX_LUA_SCRIPT_BYTES,
 };
 pub use plugin_manifest::{
     load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,
@@ -242,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v08_accepts_v01_through_v08_and_rejects_v09() {
+    fn abi_v09_accepts_v01_through_v09_and_rejects_v010() {
         let name = b"compat_plugin";
         let base = PluginInfo {
             abi_major: ABI_MAJOR,
@@ -252,14 +256,14 @@ mod tests {
             name_utf8: name.as_ptr(),
             name_len: name.len(),
         };
-        for minor in 1..=8 {
+        for minor in 1..=9 {
             assert_eq!(
                 validate_plugin_abi(&PluginInfo { abi_minor: minor, ..base }),
                 Ok(())
             );
         }
         assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 9, ..base }),
+            validate_plugin_abi(&PluginInfo { abi_minor: 10, ..base }),
             Err(SdkStatus::AbiMismatch)
         );
     }

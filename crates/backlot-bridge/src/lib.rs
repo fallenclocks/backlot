@@ -10,6 +10,8 @@ pub mod ipc;
 pub mod mock;
 pub mod paths;
 pub mod snapshot_buffer;
+pub mod state_bag;
+pub mod tags;
 pub mod trace;
 pub mod types;
 
@@ -34,12 +36,20 @@ pub use ipc::{
 pub use mock::MockBridge;
 pub use paths::BacklotPaths;
 pub use snapshot_buffer::{triple_buffered_snapshot, SnapshotReader, SnapshotWriter};
+pub use state_bag::{
+    PersistedStateBag, StateBagRegistry, StateChangeEvent, StateEntry, StateSetOptions,
+    StateTarget, StateValue, MAX_STATE_KEY_BYTES, MAX_STATE_STRING_BYTES,
+};
+pub use tags::{
+    GameplayTag, GameplayTagSet, GameplayTagTrie, MAX_GAMEPLAY_TAG_BYTES, MAX_GAMEPLAY_TAG_DEPTH,
+};
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
-    hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnchorSnapshot,
-    AnimClipHash, AnimDictHash, BodyBuild, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
-    PoliceBoloSnapshot, RegionId, SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance,
-    SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldSnapshot,
+    hash_canonical_str, joaat, quantize_mm_5, ActorIdentitySnapshot, ActorSnapshot,
+    ActorStateFlags, AnchorSnapshot, AnimClipHash, AnimDictHash, BodyBuild, BonePoseOverride,
+    EntityHandle, InternedId, LimbSlot, PoliceBoloSnapshot, RegionId, SceneInstanceId,
+    SkeletonHash, SkeletonMetrics, SpatialClearance, SurfaceHit, TickId, TransformPod,
+    VehicleSnapshot, WearableFlags, WitnessEvent, WorldSnapshot,
 };
 
 #[cfg(test)]

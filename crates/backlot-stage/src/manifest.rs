@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -17,6 +18,8 @@ pub enum ManifestParseError {
     Toml(#[from] toml::de::Error),
     #[error("unsupported schema_version {0} (expected 1)")]
     UnsupportedSchemaVersion(u32),
+    #[error("invalid manifest include `{path}`: {reason}")]
+    InvalidInclude { path: String, reason: String },
 }
 
 /// Optional pack-local asset paths and streaming declarations.
@@ -43,6 +46,8 @@ pub struct PackManifest {
     #[serde(default)]
     pub assets: PackAssetsSpec,
     #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
     pub bone_masks: BTreeMap<String, BoneMaskSpec>,
     #[serde(default)]
     pub sockets: BTreeMap<String, SocketSpec>,
@@ -62,6 +67,80 @@ pub struct PackManifest {
     pub spring_bones: Vec<SpringBoneSpec>,
     #[serde(default)]
     pub garment_states: BTreeMap<String, GarmentRuleSpec>,
+    #[serde(default)]
+    pub effects: BTreeMap<String, EffectBundleSpec>,
+}
+
+/// Declarative stat-modifier entry bundled inside `[effects.<id>]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectStatModSpec {
+    pub stat: String,
+    #[serde(default = "default_mul_op")]
+    pub op: String,
+    pub value: f32,
+}
+
+fn default_mul_op() -> String {
+    "mul".into()
+}
+
+/// Declarative meter-delta entry bundled inside `[effects.<id>]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectMeterDeltaSpec {
+    pub meter: String,
+    pub delta: f32,
+}
+
+/// GAS-style declarative effect bundle combining dotted `Status.*` tags, stat modifiers,
+/// meter deltas, and optional screen FX under one TTL & stacking rule.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectBundleSpec {
+    #[serde(default)]
+    pub status_tags: Vec<String>,
+    #[serde(default)]
+    pub stat_modifiers: Vec<EffectStatModSpec>,
+    #[serde(default)]
+    pub meter_deltas: Vec<EffectMeterDeltaSpec>,
+    #[serde(default)]
+    pub screen_fx: Option<String>,
+    #[serde(default)]
+    pub ttl_sec: Option<f64>,
+    #[serde(default)]
+    pub stack_mode: Option<String>,
+}
+
+/// Partial manifest fragment loaded via `include = ["generated.scenes.toml", ...]`,
+/// protecting hand-authored `manifest.toml` gameplay logic from Blender re-export overwrites.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestFragment {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub bone_masks: BTreeMap<String, BoneMaskSpec>,
+    #[serde(default)]
+    pub sockets: BTreeMap<String, SocketSpec>,
+    #[serde(default)]
+    pub contact_profiles: BTreeMap<String, ContactProfileSpec>,
+    #[serde(default)]
+    pub scenes: Vec<SceneSpec>,
+    #[serde(default)]
+    pub overrides: Vec<PartialOverrideSpec>,
+    #[serde(default)]
+    pub distributions: Vec<DistributionRuleSpec>,
+    #[serde(default)]
+    pub anim_layers: Vec<AnimLayerSpec>,
+    #[serde(default)]
+    pub contact_drivers: Vec<ContactDriverSpec>,
+    #[serde(default)]
+    pub spring_bones: Vec<SpringBoneSpec>,
+    #[serde(default)]
+    pub garment_states: BTreeMap<String, GarmentRuleSpec>,
+    #[serde(default)]
+    pub effects: BTreeMap<String, EffectBundleSpec>,
 }
 
 /// Content rating taxonomy for pack/scene catalog filtering.
@@ -807,6 +886,111 @@ pub fn parse_manifest_toml(input: &str) -> Result<PackManifest, ManifestParseErr
         return Err(ManifestParseError::UnsupportedSchemaVersion(
             manifest.schema_version,
         ));
+    }
+    Ok(manifest)
+}
+
+const MAX_INCLUDE_DEPTH: usize = 4;
+
+fn validate_safe_rel_include(rel: &str) -> Result<PathBuf, ManifestParseError> {
+    let p = Path::new(rel);
+    if rel.trim().is_empty() || p.is_absolute() {
+        return Err(ManifestParseError::InvalidInclude {
+            path: rel.to_string(),
+            reason: "include path must be a non-empty relative path".into(),
+        });
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => {
+                return Err(ManifestParseError::InvalidInclude {
+                    path: rel.to_string(),
+                    reason: "parent traversal (`..`) and root prefixes are disallowed".into(),
+                });
+            }
+        }
+    }
+    Ok(p.to_path_buf())
+}
+
+fn merge_fragment_into(manifest: &mut PackManifest, frag: ManifestFragment) {
+    // Included fragments provide base/generated items; primary manifest entries take precedence on map keys.
+    for (k, v) in frag.bone_masks {
+        manifest.bone_masks.entry(k).or_insert(v);
+    }
+    for (k, v) in frag.sockets {
+        manifest.sockets.entry(k).or_insert(v);
+    }
+    for (k, v) in frag.contact_profiles {
+        manifest.contact_profiles.entry(k).or_insert(v);
+    }
+    for (k, v) in frag.garment_states {
+        manifest.garment_states.entry(k).or_insert(v);
+    }
+    for (k, v) in frag.effects {
+        manifest.effects.entry(k).or_insert(v);
+    }
+    manifest.scenes.extend(frag.scenes);
+    manifest.overrides.extend(frag.overrides);
+    manifest.distributions.extend(frag.distributions);
+    manifest.anim_layers.extend(frag.anim_layers);
+    manifest.contact_drivers.extend(frag.contact_drivers);
+    manifest.spring_bones.extend(frag.spring_bones);
+}
+
+fn resolve_includes_rec(
+    base_dir: &Path,
+    includes: &[String],
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    manifest: &mut PackManifest,
+) -> Result<(), ManifestParseError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(ManifestParseError::InvalidInclude {
+            path: includes.first().cloned().unwrap_or_default(),
+            reason: format!("exceeded maximum include depth ({MAX_INCLUDE_DEPTH})"),
+        });
+    }
+    for rel in includes {
+        let rel_path = validate_safe_rel_include(rel)?;
+        let full = base_dir.join(&rel_path);
+        let canon = std::fs::canonicalize(&full).map_err(|e| ManifestParseError::InvalidInclude {
+            path: rel.clone(),
+            reason: format!("failed to locate include file: {e}"),
+        })?;
+        if !visited.insert(canon.clone()) {
+            return Err(ManifestParseError::InvalidInclude {
+                path: rel.clone(),
+                reason: "circular include detected".into(),
+            });
+        }
+        let text = std::fs::read_to_string(&canon).map_err(|e| ManifestParseError::InvalidInclude {
+            path: rel.clone(),
+            reason: format!("failed to read include file: {e}"),
+        })?;
+        let frag: ManifestFragment = toml::from_str(&text)?;
+        let nested = frag.include.clone();
+        let nested_base = canon.parent().unwrap_or(base_dir);
+        merge_fragment_into(manifest, frag);
+        if !nested.is_empty() {
+            resolve_includes_rec(nested_base, &nested, depth + 1, visited, manifest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse a `manifest.toml` from `input` and resolve any relative `include = [...]` fragments
+/// anchored at `manifest_path`'s parent directory.
+pub fn parse_manifest_toml_with_base_dir(
+    input: &str,
+    base_dir: &Path,
+) -> Result<PackManifest, ManifestParseError> {
+    let mut manifest = parse_manifest_toml(input)?;
+    if !manifest.include.is_empty() {
+        let includes = manifest.include.clone();
+        let mut visited = BTreeSet::new();
+        resolve_includes_rec(base_dir, &includes, 1, &mut visited, &mut manifest)?;
     }
     Ok(manifest)
 }

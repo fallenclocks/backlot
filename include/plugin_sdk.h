@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 8
+#define GTA_SCENE_ABI_MINOR 9
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -57,7 +57,12 @@ enum {
     GTA_HOOK_ON_FRAME = 16,
     /* v0.8 garment state transition & approach failure hooks */
     GTA_HOOK_ON_GARMENT_STATE_CHANGED = 17,
-    GTA_HOOK_ON_APPROACH_FAILED = 18
+    GTA_HOOK_ON_APPROACH_FAILED = 18,
+    /* v0.9 state-bag, region, time-skip, and console hooks */
+    GTA_HOOK_ON_STATE_CHANGED = 19,
+    GTA_HOOK_ON_REGION_CHANGED = 20,
+    GTA_HOOK_ON_TIME_SKIP = 21,
+    GTA_HOOK_ON_CONSOLE_COMMAND = 22
 };
 
 typedef struct GtaPluginInfo {
@@ -167,6 +172,28 @@ typedef struct GtaHotkeyDesc {
     uint32_t _pad;
 } GtaHotkeyDesc;
 
+typedef struct GtaContactTelemetryV1 {
+    uint32_t struct_size;
+    uint32_t entry_contact;
+    float depth_m;
+    float normalized_depth;
+    float radial_offset_x;
+    float radial_offset_z;
+    float radial_strain;
+    float axial_velocity_mps;
+} GtaContactTelemetryV1;
+
+typedef struct GtaHookPayloadView {
+    uint32_t struct_size;
+    uint32_t kind;
+    uint64_t topic_hash;
+    const uint8_t* payload_utf8;
+    size_t payload_len;
+    uint64_t extra_u64;
+    float extra_f32;
+    uint32_t _pad;
+} GtaHookPayloadView;
+
 typedef struct GtaHostApiVTable {
     /* v0.1 prefix */
     uint16_t abi_major;
@@ -225,6 +252,23 @@ typedef struct GtaHostApiVTable {
         uint64_t scene_handle,
         uint64_t corridor_hash,
         float* out_6_floats
+    );
+    /* v0.9 additions */
+    uint32_t (*query_interface)(
+        void* ctx,
+        uint64_t iface_id,
+        uint32_t min_ver,
+        const void** out_iface
+    );
+    uint32_t (*get_contact_telemetry_v1)(
+        void* ctx,
+        uint64_t scene_handle,
+        uint64_t corridor_hash,
+        GtaContactTelemetryV1* out_telemetry
+    );
+    uint32_t (*get_hook_payload)(
+        void* ctx,
+        GtaHookPayloadView* out_payload
     );
 } GtaHostApiVTable;
 

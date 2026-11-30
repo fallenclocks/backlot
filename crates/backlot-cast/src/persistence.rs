@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use backlot_bridge::{backup_path_for, write_file_atomic_with_backup};
+use backlot_bridge::{backup_path_for, write_file_atomic_with_backup, PersistedStateBag};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -40,6 +40,8 @@ pub struct SidecarPayload {
     pub profiles: Vec<ActorProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_bag: Option<PersistedStateBag>,
 }
 
 /// Versioned, checksummed UTF-8 JSON sidecar envelope isolated per native game save slot.
@@ -173,6 +175,18 @@ pub fn save_sidecar_atomic_with_plugin_data(
     registry: &ProfileRegistry,
     plugin_data: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<SidecarEnvelope, PersistenceError> {
+    save_sidecar_atomic_full(path, save_slot_hash, saved_at_sim_sec, registry, plugin_data, None)
+}
+
+/// Atomically serialize profiles, plugin cosave data, and optional persisted `StateBag` entries.
+pub fn save_sidecar_atomic_full(
+    path: &Path,
+    save_slot_hash: u64,
+    saved_at_sim_sec: f64,
+    registry: &ProfileRegistry,
+    plugin_data: &BTreeMap<String, BTreeMap<String, String>>,
+    state_bag: Option<PersistedStateBag>,
+) -> Result<SidecarEnvelope, PersistenceError> {
     if !saved_at_sim_sec.is_finite() {
         return Err(PersistenceError::InvalidData(
             "saved_at_sim_sec must be finite".into(),
@@ -195,9 +209,11 @@ pub fn save_sidecar_atomic_with_plugin_data(
         validate_profile(p)?;
     }
 
+    let state_bag = state_bag.filter(|b| !b.entries.is_empty());
     let payload = SidecarPayload {
         profiles,
         plugin_data: plugin_data.clone(),
+        state_bag,
     };
     let checksum = compute_envelope_checksum(
         SIDECAR_SCHEMA_VERSION,

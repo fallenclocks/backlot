@@ -16,6 +16,7 @@ dependencies = [
  "backlot-cast",
  "backlot-menu",
  "backlot-native",
+ "backlot-scan",
  "backlot-sdk",
  "backlot-stage",
  "serde",
@@ -56,6 +57,7 @@ dependencies = [
  "backlot-scan",
  "backlot-sdk",
  "backlot-stage",
+ "mlua",
  "serde",
  "serde_json",
 ]

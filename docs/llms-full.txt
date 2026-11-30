@@ -1,7 +1,7 @@
 # Backlot — Complete AI Agent Reference Bundle (`llms-full.txt`)
 
-> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI v0.7 plugins (C++17 / Rust / C#).
-> **Status:** `0.1.0-preview` · **C-ABI:** `v0.7` (`ABI_MAJOR=0`, `ABI_MINOR=7`, backward-compatible with `v0.1`–`v0.6`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
+> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI v0.9 plugins (C++17 / Rust / C#).
+> **Status:** `0.1.0-preview` · **C-ABI:** `v0.9` (`ABI_MAJOR=0`, `ABI_MINOR=9`, backward-compatible with `v0.1`–`v0.8`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua` · **Canonical API Schema:** `schemas/sdk_api.json`
 
 ---
 
@@ -28,6 +28,15 @@ cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json
 # Verify Lua or native plugin against SDK v0.7 contract & per-tier sandbox budgets
 cargo run -p backlot-cli -- conformance <plugin.lua | plugin.dll | plugin.dylib> --format json
 
+# Verify SDK API schema, LuaLS types, LLM docs, and C-ABI header parity
+cargo run -p backlot-cli -- export-docs --check --format json
+
+# Scaffold a new split-manifest pack or Lua 5.4 plugin (with headless tests)
+cargo run -p backlot-cli -- new <pack|plugin> <target_dir> --id <id> --format json
+
+# Run headless MockWorld Lua TDD tests for a plugin
+cargo run -p backlot-cli -- test <plugin_dir> --format json
+
 # Inspect a .bclip animation file at timestamp t
 cargo run -p backlot-cli -- inspect-clip <clip.bclip> --time 0.5 --format json
 
@@ -46,7 +55,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - **Transactional staging:** Mutating/UI calls roll back if a hook errors or exceeds its instruction/memory budget.
 - **HookEventView (`ev`):** `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Never store `ev` across ticks. Return `"handled"` to stop propagation or `"pass_through"` (or `nil`) to continue.
 
-### All 19 Hook Callbacks (`HookKind` `0..=18`)
+### All 23 Hook Callbacks (`HookKind` `0..=22`)
 
 | ID | C Constant | Lua Global Function | Typical `ev.param_hash` |
 | :--- | :--- | :--- | :--- |
@@ -58,7 +67,7 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 | `5` | `GTA_HOOK_ON_PROMPT_SELECTED` | `on_prompt_selected(ev)` | `host.intern(prompt_id)` |
 | `6` | `GTA_HOOK_ON_RADIAL_SELECTED` | `on_radial_selected(ev)` | `host.intern(action)` |
 | `7` | `GTA_HOOK_ON_MENU_ACTION` | `on_menu_action(ev)` | `host.intern(item_id)` |
-| `8` | `GTA_HOOK_ON_CUSTOM_EVENT` | `on_custom_event(ev)` | `host.intern(topic)` / payload hash |
+| `8` | `GTA_HOOK_ON_CUSTOM_EVENT` | `on_custom_event(ev)` | `host.intern(topic)` / `ev.payload` |
 | `9` | `GTA_HOOK_ON_WITNESS_ALERT` | `on_witness_alert(ev)` | Witness tag hash |
 | `10` | `GTA_HOOK_ON_PRE_DEATH` | `on_pre_death(ev)` | `0` |
 | `11` | `GTA_HOOK_ON_CONSEQUENCE_RESOLVE` | `on_consequence_resolve(ev)` | `host.intern(consequence)` |
@@ -69,10 +78,14 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 | `16` | `GTA_HOOK_ON_FRAME` | `on_frame(ev)` | Microsecond delta (60+ Hz, 3k Lua budget; requires `capabilities = ["on_frame"]`) |
 | `17` | `GTA_HOOK_ON_GARMENT_STATE_CHANGED` | `on_garment_state_changed(ev)` | `actor_handle` = ped, `param_hash = (slot << 8) \| state` |
 | `18` | `GTA_HOOK_ON_APPROACH_FAILED` | `on_approach_failed(ev)` | `scene_handle`, `actor_handle`, `param_hash` = reason hash |
+| `19` | `GTA_HOOK_ON_STATE_CHANGED` | `on_state_changed(ev)` | `host.intern(key)` (`ev.payload` = key name) |
+| `20` | `GTA_HOOK_ON_REGION_CHANGED` | `on_region_changed(ev)` | New region hash (`ev.scene_handle` = previous region hash) |
+| `21` | `GTA_HOOK_ON_TIME_SKIP` | `on_time_skip(ev)` | Delta game seconds (`ev.extra_f32` = exact float seconds) |
+| `22` | `GTA_HOOK_ON_CONSOLE_COMMAND` | `on_console_command(ev)` | `host.intern(command)` (`ev.payload` = arg string) |
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (62 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (96 Functions)
 
 ### Core, Config, Imports, Events & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -151,6 +164,42 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 - `host.promote_actor_vip(actor, alias?) -> boolean`
 - `host.set_game_timer(actor, key, delay_game_sec, repeat_sec?) -> boolean`
 
+### Sprint A: StateBag, ChannelArbiter, GameplayTags, Pull Queries & Ergonomics
+- `host.state_get(target_kind, target_id?, key) -> bool | int | number | string | nil`
+- `host.state_set(target_kind, target_id?, key, value, opts?: { persist?, shared?, ttl_sec? }) -> boolean`
+- `host.acquire_channel(actor, channel, key, value, ttl_sec?) -> boolean`
+- `host.release_channel(actor, channel, key) -> boolean`
+- `host.query_channel(actor, channel) -> { mask, scalar, flag, owner_count } | nil`
+- `host.has_tag(actor, prefix) -> boolean` *(hierarchical dotted `GameplayTag` prefix match)*
+- `host.add_tag(actor, tag, duration_sec?) -> boolean`
+- `host.remove_tag(actor, tag) -> boolean`
+- `host.is_body_zone_exposed(actor, zone_tag) -> boolean` *(single-truth `GarmentState` derivation)*
+- `host.get_actor_identity(actor) -> { display_name, model_hash, body_type, species, rig_profile, posture, is_companion, is_law_enforcement, heading_yaw_rad } | nil`
+- `host.get_player_companions() -> integer[]`
+- `host.list_tracked_actors() -> integer[]`
+- `host.get_relationship(actor_a, actor_b) -> { affinity, trust, tension, interaction_count, last_interaction_tick } | nil`
+- `host.adjust_relationship(actor_a, actor_b, affinity_delta, trust_delta?, tension_delta?) -> boolean`
+- `host.get_district_rumors(district) -> [{ kind, actor_handle, intensity, tick }]`
+- `host.record_rumor(district, actor, kind, intensity?) -> boolean`
+- `host.set_stat_modifier(actor, stat_key, mod_key, op, value, ttl_sec?) -> boolean`
+- `host.clear_stat_modifier(actor, stat_key, mod_key) -> boolean`
+- `host.get_effective_stat(actor, stat_key, base?) -> number`
+- `host.advance_game_clock(delta_sec) -> boolean`
+- `host.resolve_consequences(target_actor, category?) -> boolean`
+- `host.is_plugin_loaded(plugin_id) -> boolean`
+- `host.is_pack_loaded(pack_id) -> boolean`
+- `host.try_call(fn, ...) -> boolean, any` *(never swallows budget/memory limits)*
+- `host.on(hook_name, filter_or_fn, fn?) -> boolean` *(filtered subscriptions `{ topic?, scene_hash?, actor? }`)*
+- `host.export(name, fn) -> boolean`
+- `host.call_export(plugin_id, name, ...) -> any` *(synchronous inter-mod RPC)*
+- `host.read_mod_file(rel_path) -> string | nil` *(confined to `<plugin_dir>/data/`, <= 256 KiB)*
+- `host.write_mod_file(rel_path, content) -> boolean`
+- `host.export_preset(name, tbl) -> boolean` *(JSON in `<plugin_dir>/presets/<name>.json`)*
+- `host.import_preset(name) -> table | nil`
+- `host.get_locale() -> string`
+- `host.log(level, message) -> boolean`
+- Plus O(N) non-ReDoS `string.split`, `string.trim`, `string.replace`, `string.starts_with`, `string.ends_with`, and budget-enforced cooperative tasks `backlot.spawn(function(ctx) ctx:wait_sec(1.0) end)`.
+
 ---
 
 ## 5. `manifest.toml` v1 & Blender Rig Essentials
@@ -184,9 +233,9 @@ cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 
 ---
 
-## 7. C-ABI `v0.7` Native Plugin Contract
+## 7. C-ABI `v0.9` Native Plugin Contract
 
-- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.7`, backward-compatible with `v0.1`–`v0.6`), `include/backlot_sdk.hpp` (C++17), `include/BacklotSdk.cs` (C# NativeAOT), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
+- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.9`, backward-compatible with `v0.1`–`v0.8`), `include/backlot_sdk.hpp` (C++17), `include/BacklotSdk.cs` (C# NativeAOT), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
 - **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t) -> uint32_t`, `plugin_init(const GtaHostApiVTable*) -> uint32_t`, optional `plugin_shutdown(void)`. Wrap exports in `catch_unwind` / `try-catch` (never unwind across `extern "C"`).
-- **VTable (`18` functions):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`.
+- **VTable (`25` functions + `query_interface`):** Core v0.1–v0.6 (`intern_str`..`register_hotkey`), v0.8 (`set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`), and v0.9 (`query_interface` for `StateBagApiV1` / `ChannelArbiterApiV1` / `TagTrieApiV1`, `get_contact_telemetry_v1`, `get_hook_payload`).
 - **Status Codes (`GtaSdkStatus`):** `0=Ok`, `1=InvalidHandle`, `2=BufferTooSmall`, `3=AbiMismatch`, `4=ReentrancyDenied`, `5=BudgetExceeded`, `6=InternalError`, `7=NotFound`.

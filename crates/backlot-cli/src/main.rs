@@ -1,6 +1,7 @@
 mod audit_cli;
 mod conformance;
 mod diagnostics;
+mod sdk_tools;
 mod studio;
 
 use std::{
@@ -20,8 +21,9 @@ use backlot_bridge::{
     SkeletonMetrics, StampedCommand, TraceRecorder, TransformPod, WorldSnapshot,
 };
 use backlot_stage::{
-    lint_manifest, load_packs_from_dir, parse_manifest_toml, solve_pair_alignment_probe,
-    AlignmentProbeReport, Bclip, LintSeverity, ManifestManager, SceneRunner,
+    lint_manifest, load_packs_from_dir, parse_manifest_toml, parse_manifest_toml_with_base_dir,
+    solve_pair_alignment_probe, AlignmentProbeReport, Bclip, LintSeverity, ManifestManager,
+    SceneRunner,
 };
 
 fn parse_format(args: &[String]) -> OutputFormat {
@@ -129,7 +131,10 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
         }
     };
 
-    let manifest = match parse_manifest_toml(&content) {
+    let manifest = match parse_manifest_toml_with_base_dir(
+        &content,
+        path.parent().unwrap_or_else(|| Path::new(".")),
+    ) {
         Ok(m) => m,
         Err(e) => {
             report.push(Diagnostic {
@@ -1399,6 +1404,9 @@ fn main() -> ExitCode {
         Some("dump-anchors") => cmd_dump_anchors(&args[1..], format),
         Some("profile") => cmd_profile(&args[1..], format),
         Some("doctor") => cmd_doctor(&args[1..], format),
+        Some("export-docs") => sdk_tools::cmd_export_docs(&args[1..], format),
+        Some("new") => sdk_tools::cmd_new(&args[1..], format),
+        Some("test") => sdk_tools::cmd_test(&args[1..], format),
         Some("studio") => studio::cmd_studio(&args[1..]),
         _ => {
             let mut report = DiagnosticReport::new("help");
@@ -1407,7 +1415,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, scan-pattern, dump-anchors, profile".into(),
+                message: "subcommands: studio, audit, doctor, export-docs, new, test, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, scan-pattern, dump-anchors, profile".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));

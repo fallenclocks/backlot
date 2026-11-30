@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use backlot_bridge::{SkeletonMetrics, WearableFlags};
+use backlot_bridge::{GameplayTagSet, SkeletonMetrics, WearableFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{SocketKind, SocketSpec};
@@ -312,6 +312,115 @@ impl GarmentRegistry {
             .into_iter()
             .map(|(bits, enabled)| (WearableFlags::from_bits_retain(bits), enabled))
             .collect()
+    }
+
+    /// Single-truth projection: derive full [`WearableFlags`] from an actor's current
+    /// `GarmentSlot -> GarmentState` map (preserving non-slot flags like `BAG`/`UNIFORM`
+    /// from `base_flags`).
+    pub fn derive_wearable_flags(
+        states: &BTreeMap<GarmentSlot, GarmentState>,
+        base_flags: WearableFlags,
+    ) -> WearableFlags {
+        let mut flags = base_flags & (WearableFlags::BAG | WearableFlags::UNIFORM);
+        let state_of = |slot: GarmentSlot| states.get(&slot).copied().unwrap_or(GarmentState::Worn);
+
+        if state_of(GarmentSlot::Hat) != GarmentState::Removed {
+            flags |= WearableFlags::HAT;
+        }
+        if state_of(GarmentSlot::Eyewear) != GarmentState::Removed {
+            flags |= WearableFlags::GLASSES;
+        }
+        if state_of(GarmentSlot::Mask) != GarmentState::Removed {
+            flags |= WearableFlags::MASK;
+        }
+        if matches!(
+            state_of(GarmentSlot::Outerwear),
+            GarmentState::Worn | GarmentState::Open
+        ) {
+            flags |= WearableFlags::JACKET;
+        }
+        if state_of(GarmentSlot::Gloves) != GarmentState::Removed {
+            flags |= WearableFlags::GLOVES;
+        }
+        if matches!(
+            state_of(GarmentSlot::Top),
+            GarmentState::Displaced | GarmentState::Removed
+        ) && matches!(
+            state_of(GarmentSlot::UnderTop),
+            GarmentState::Displaced | GarmentState::Removed
+        ) {
+            flags |= WearableFlags::EXPOSED_TORSO;
+        }
+        if matches!(
+            state_of(GarmentSlot::Bottom),
+            GarmentState::Displaced | GarmentState::Removed
+        ) && matches!(
+            state_of(GarmentSlot::UnderBottom),
+            GarmentState::Displaced | GarmentState::Removed
+        ) {
+            flags |= WearableFlags::EXPOSED_LOWER;
+        }
+        flags
+    }
+
+    /// Single-truth projection: compute fine-grained exposed dotted `BodyZone.*` tags
+    /// from an actor's active garment states.
+    pub fn derive_exposed_body_zones(
+        states: &BTreeMap<GarmentSlot, GarmentState>,
+    ) -> GameplayTagSet {
+        let mut zones = GameplayTagSet::new();
+        let state_of = |slot: GarmentSlot| states.get(&slot).copied().unwrap_or(GarmentState::Worn);
+        let is_open_or_gone = |s: GarmentState| matches!(s, GarmentState::Displaced | GarmentState::Removed);
+
+        if state_of(GarmentSlot::Mask) == GarmentState::Removed {
+            zones.insert("BodyZone.Head.Face", None);
+        }
+        if state_of(GarmentSlot::Hat) == GarmentState::Removed {
+            zones.insert("BodyZone.Head.Scalp", None);
+        }
+
+        let outer_open = state_of(GarmentSlot::Outerwear) != GarmentState::Worn;
+        let top_open = is_open_or_gone(state_of(GarmentSlot::Top));
+        let under_top_open = is_open_or_gone(state_of(GarmentSlot::UnderTop));
+
+        if outer_open && top_open && under_top_open {
+            zones.insert("BodyZone.Torso.Chest", None);
+        }
+        if outer_open && top_open {
+            zones.insert("BodyZone.Torso.Belly", None);
+        }
+        if state_of(GarmentSlot::Outerwear) == GarmentState::Removed
+            && state_of(GarmentSlot::Top) == GarmentState::Removed
+        {
+            zones.insert("BodyZone.Torso.Back", None);
+        }
+
+        let bottom_open = is_open_or_gone(state_of(GarmentSlot::Bottom));
+        let under_bottom_open = is_open_or_gone(state_of(GarmentSlot::UnderBottom));
+        if bottom_open && under_bottom_open {
+            zones.insert("BodyZone.Lower.Pelvis", None);
+        }
+        if bottom_open {
+            zones.insert("BodyZone.Legs.Thighs", None);
+        }
+        if state_of(GarmentSlot::Bottom) == GarmentState::Removed {
+            zones.insert("BodyZone.Legs.Calves", None);
+        }
+        if state_of(GarmentSlot::Gloves) == GarmentState::Removed {
+            zones.insert("BodyZone.Arms.Hands", None);
+        }
+        if state_of(GarmentSlot::Footwear) == GarmentState::Removed {
+            zones.insert("BodyZone.Legs.Feet", None);
+        }
+        zones
+    }
+
+    /// Check whether a dotted `BodyZone.*` tag (or prefix like `"BodyZone.Torso"`) is exposed.
+    pub fn is_body_zone_exposed(
+        states: &BTreeMap<GarmentSlot, GarmentState>,
+        zone_tag: &str,
+    ) -> bool {
+        Self::derive_exposed_body_zones(states).has_prefix(zone_tag)
     }
 }
 

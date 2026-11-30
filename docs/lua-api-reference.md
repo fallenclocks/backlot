@@ -131,6 +131,48 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 ---
 
+## 6b. Sprint A Primitives: StateBag, ChannelArbiter, GameplayTags, Pull Queries & Ergonomics
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.state_get(target_kind, target_id?, key)` | `target_kind: "world"\|"plugin"\|"actor"\|"vehicle"\|"scene"`, `target_id?: integer`, `key: string` | `bool\|int\|number\|string\|nil` | Reads from the unified `StateBagRegistry`. |
+| `host.state_set(target_kind, target_id?, key, value, opts?)` | `target_kind`, `target_id?`, `key: string`, `value`, `opts?: { persist?, shared?, ttl_sec? }` | `boolean` | Writes typed values to `StateBagRegistry` with optional `GTASIM1` persistence, visibility, and TTL. |
+| `host.acquire_channel(actor, channel, key, value, ttl_sec?)` | `actor: integer` (`0` = world), `channel: string\|0..11`, `key: string`, `value`, `ttl_sec?: number` | `boolean` | Claims a composable channel (`control_lock`, `hud_hidden`, `fast_travel`, `time_scale`, `combat_ignored`, `ambient_suspend`, `ai_flags`, `agency_flags`, `forbid_scene`, `transform_pin`, `gravity_scale`, `invincible`). |
+| `host.release_channel(actor, channel, key)` | `actor: integer`, `channel: string\|0..11`, `key: string` | `boolean` | Releases a keyed channel claim. |
+| `host.query_channel(actor, channel)` | `actor: integer`, `channel: string\|0..11` | `{ mask, scalar, flag, owner_count }\|nil` | Reads composed bitmask/scalar/flag state for an arbitrated channel. |
+| `host.has_tag(actor, prefix)` | `actor: integer`, `prefix: string` | `boolean` | Hierarchical dotted `GameplayTag` prefix check (`"Status.Defeated"` matches `"Status.Defeated.Bound"`). |
+| `host.add_tag(actor, tag, duration_sec?)` | `actor: integer`, `tag: string`, `duration_sec?: number` | `boolean` | Adds a dotted `GameplayTag` with optional TTL. |
+| `host.remove_tag(actor, tag)` | `actor: integer`, `tag: string` | `boolean` | Removes a dotted `GameplayTag`. |
+| `host.is_body_zone_exposed(actor, zone_tag)` | `actor: integer`, `zone_tag: string` | `boolean` | Single-truth body-zone exposure query derived from `GarmentState` (e.g. `"BodyZone.Torso"`). |
+| `host.get_actor_identity(actor)` | `actor: integer` | `table\|nil` | Pulls cold identity metadata (`display_name`, `model_hash`, `body_type`, `species`, `rig_profile`, `posture`, `is_companion`, `is_law_enforcement`, `heading_yaw_rad`). |
+| `host.get_player_companions()` | *(none)* | `integer[]` | Returns active companion actor handles. |
+| `host.list_tracked_actors()` | *(none)* | `integer[]` | Returns all actor handles currently tracked by `ActorSim`. |
+| `host.get_relationship(actor_a, actor_b)` | `actor_a, actor_b: integer` | `table\|nil` | Pulls pairwise `{ affinity, trust, tension, interaction_count, last_interaction_tick }`. |
+| `host.adjust_relationship(actor_a, actor_b, affinity, trust?, tension?)` | `actor_a, actor_b: integer`, deltas | `boolean` | Adjusts pairwise relationship memory. |
+| `host.get_district_rumors(district)` | `district: string\|integer` | `table[]` | Pulls active rumors from `WorldChronicle`. |
+| `host.record_rumor(district, actor, kind, intensity?)` | `district: string\|integer`, `actor: integer`, `kind: string`, `intensity?: number` | `boolean` | Records a new district rumor in `WorldChronicle`. |
+| `host.set_stat_modifier(actor, stat_key, mod_key, op, value, ttl_sec?)` | `actor: integer`, `stat_key, mod_key: string`, `op: "add"\|"mul"\|"override"`, `value: number`, `ttl_sec?: number` | `boolean` | Adds a keyed composable stat modifier on an actor. |
+| `host.clear_stat_modifier(actor, stat_key, mod_key)` | `actor: integer`, `stat_key, mod_key: string` | `boolean` | Clears a keyed stat modifier. |
+| `host.get_effective_stat(actor, stat_key, base?)` | `actor: integer`, `stat_key: string`, `base?: number` | `number` | Evaluates the effective stat after applying all active modifiers to `base` (default `1.0`). |
+| `host.advance_game_clock(delta_sec)` | `delta_sec: number` | `boolean` | Advances the in-game clock and fires `on_time_skip` for jumps `>= 60` s. |
+| `host.resolve_consequences(target_actor, category?)` | `target_actor: integer`, `category?: string\|integer` | `boolean` | Resolves queued `ConsequenceRegistry` proposals immediately. |
+| `host.is_plugin_loaded(plugin_id)` | `plugin_id: string` | `boolean` | Soft-dependency check for another loaded plugin. |
+| `host.is_pack_loaded(pack_id)` | `pack_id: string` | `boolean` | Soft-dependency check for a loaded animation/content pack. |
+| `host.try_call(fn, ...)` | `fn: function`, `...` | `boolean, any` | Catches ordinary Lua/RPC errors while ALWAYS re-raising budget/memory limit errors. |
+| `host.on(hook_name, filter_or_fn, fn?)` | `hook_name: string`, optional `{ topic?, scene_hash?, actor? }`, `fn` | `boolean` | Registers a filtered hook callback without manual dispatch boilerplate. |
+| `host.export(name, fn)` | `name: string`, `fn: function` | `boolean` | Exports a named function for synchronous inter-mod RPC. |
+| `host.call_export(plugin_id, name, ...)` | `plugin_id, name: string`, `...` | `any` | Calls an exported function on another plugin (re-entrancy guarded). |
+| `host.read_mod_file(rel_path)` | `rel_path: string` | `string\|nil` | Reads a UTF-8 file (`<= 256 KiB`) inside `<plugin_dir>/data/`. |
+| `host.write_mod_file(rel_path, content)` | `rel_path, content: string` | `boolean` | Writes a UTF-8 file (`<= 256 KiB`) inside `<plugin_dir>/data/`. |
+| `host.export_preset(name, tbl)` | `name: string`, `tbl: table` | `boolean` | Exports a JSON preset to `<plugin_dir>/presets/<name>.json`. |
+| `host.import_preset(name)` | `name: string` | `table\|nil` | Imports a JSON preset from `<plugin_dir>/presets/<name>.json`. |
+| `host.get_locale()` | *(none)* | `string` | Returns the active user locale code (e.g. `"en-US"`). |
+| `host.log(level, message)` | `level: "debug"\|"info"\|"warn"\|"error"`, `message: string` | `boolean` | Writes a structured message to the Backlot plugin log buffer. |
+
+*Also available in Sprint A:* O(N) non-ReDoS `string.split`, `string.trim`, `string.replace`, `string.starts_with`, `string.ends_with`, and budget-enforced cooperative tasks via `backlot.spawn(function(ctx) ctx:wait_sec(1.0); ctx:wait_event("topic") end)`.
+
+---
+
 ## 7. Genre Cookbook: "Which Primitive Should I Use?"
 
 Every recipe below uses **only APIs shipped in SDK v0.7 today** and passes `backlot-cli conformance`.

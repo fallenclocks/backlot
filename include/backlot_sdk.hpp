@@ -223,6 +223,41 @@ public:
         return std::nullopt;
     }
 
+    // v0.9 additions
+    template <typename T>
+    const T* query_interface(uint64_t iface_id, uint32_t min_ver = 1) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->query_interface) return nullptr;
+        const void* ptr = nullptr;
+        if (vt_->query_interface(vt_->host_ctx, iface_id, min_ver, &ptr) == GTA_SDK_OK) {
+            return static_cast<const T*>(ptr);
+        }
+        return nullptr;
+    }
+
+    std::optional<GtaContactTelemetryV1> get_contact_telemetry_v1(
+        uint64_t scene_handle,
+        uint64_t corridor_hash
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->get_contact_telemetry_v1) return std::nullopt;
+        GtaContactTelemetryV1 out{};
+        out.struct_size = static_cast<uint32_t>(sizeof(GtaContactTelemetryV1));
+        if (vt_->get_contact_telemetry_v1(vt_->host_ctx, scene_handle, corridor_hash, &out) ==
+            GTA_SDK_OK) {
+            return out;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<GtaHookPayloadView> get_hook_payload() const noexcept {
+        if (!vt_ || vt_->abi_minor < 9 || !vt_->get_hook_payload) return std::nullopt;
+        GtaHookPayloadView out{};
+        out.struct_size = static_cast<uint32_t>(sizeof(GtaHookPayloadView));
+        if (vt_->get_hook_payload(vt_->host_ctx, &out) == GTA_SDK_OK) {
+            return out;
+        }
+        return std::nullopt;
+    }
+
 private:
     const GtaHostApiVTable* vt_;
 };
