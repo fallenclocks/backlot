@@ -1044,10 +1044,8 @@ pub mod win32_dx12 {
                     return 0;
                 }
             }
-            WM_CHAR => {
-                if q.is_modal_input_swallow() {
-                    return 0;
-                }
+            WM_CHAR if q.is_modal_input_swallow() => {
+                return 0;
             }
             _ => {}
         }
