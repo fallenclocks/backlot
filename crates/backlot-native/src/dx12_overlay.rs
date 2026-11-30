@@ -992,7 +992,7 @@ pub mod win32_dx12 {
                 let prev = SetWindowLongPtrW(
                     desc.output_window,
                     GWLP_WNDPROC,
-                    hooked_wnd_proc as usize as isize,
+                    hooked_wnd_proc as *const () as usize as isize,
                 );
                 ORIG_WNDPROC.store(prev, Ordering::Release);
             }
@@ -1219,7 +1219,7 @@ pub mod win32_dx12 {
 
             let Some(present_patch) = install_vtable_detour(
                 present_addr,
-                hooked_present as usize,
+                hooked_present as *const () as usize,
                 &ORIG_PRESENT_ADDR,
             ) else {
                 HOOK_ACTIVE.store(false, Ordering::Release);
@@ -1229,7 +1229,7 @@ pub mod win32_dx12 {
             let mut patches = vec![present_patch];
             if let Some(resize_patch) = install_vtable_detour(
                 resize_addr,
-                hooked_resize_buffers as usize,
+                hooked_resize_buffers as *const () as usize,
                 &ORIG_RESIZE_ADDR,
             ) {
                 patches.push(resize_patch);
