@@ -1,0 +1,161 @@
+# Backlot Universal Architecture & Execution Roadmap
+
+> **Maintenance Rule (Living Document):** This file is the single architectural source of truth for **Backlot** across **RDR2 (`rdr2_testbed` / RAGE 8)** and **Grand Theft Auto VI (`rage9` / Windows `x86_64`)**. Whenever a phase milestone, crate change, or bug fix lands, check off `[ ]` -> `[x]`, update the **Baseline** below, and prune superseded notes immediately so no dead legacy documentation accumulates.
+
+- **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned
+- **Baseline:** `0.1.0-preview.6` (`246e625`) + Phase 0 Cleanup & Bug Remediation (`C-ABI v0.8`, `58` Lua `host.*` APIs, `19` `HookKind`s)
+- **License & Policy:** Clean-room, open-source (`MIT OR Apache-2.0`), **strictly single-player only** (fail-closed Online & anti-cheat gate; zero Rockstar copyrighted binaries, keys, or assets shipped).
+
+---
+
+## 1. North Star & Why Skyrim / Cyberpunk 2077 Scaled Past GTA V / RDR2
+
+Skyrim Special Edition (`~145,800+` Nexus mods) and Cyberpunk 2077 (`~27,900+` mods in 5 years **without** a Creation Kit at launch) proved that even a closed proprietary engine unlocks massive community creativity once four technical walls are removed. Legacy GTA V (`ScriptHookV` / `RPH` / `SHVDN` / `OpenIV`) and RDR2 (`~6,760+` mods) stalled because of solvable engineering friction:
+
+| Solvable Technical Wall in Legacy GTA V / RDR2 | How Backlot Eliminates It |
+| :--- | :--- |
+| **1. Monolithic `.rpf` & Last-File-Wins `.ymt`/`.meta` + Pool Crashes** | **Virtual Asset Mounting + Load-Time Delta Patching + Auto Pool Scaling (`backlot-vfs`, Phase 3):** Mount drop-in loose/compressed assets cleanly without touching `.rpf` or `dlclist.xml`, apply composable TOML/YAML record deltas (`catalog_sp`, `metapeds`, `handling`, `weapons`, `crimevalues`, `timecycle`) before RAGE bakes physics, and auto-scale entity/packfile/heap limits (no `gameconfig.xml` guesswork or LML ghost towns). |
+| **2. Closed-Source Single-Maintainer ScriptHook Cliff & Loader Wars** | **Open-Source Self-Healing Bridge (`backlot-scan` + `backlot-native`):** `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), `dump-anchors`, `auto-sig`, and `Backlot.asi` as the single script-fiber owner end multi-week Title Update blackouts and `SHV` vs `RPH` vs `SHVDN` fiber collisions. |
+| **3. Impossible 1-Click Modpacks** | **Split Storage + Conflict Linting + Signed Mod Store:** `<GAME_ROOT>/Backlot/{packs,plugins}` + `%LOCALAPPDATA%\Backlot\{user,saves,logs}`, SemVer conflict resolution, `backlot-cli install`, and VEH crash-blame attribution let players stack large modlists without XML surgery. |
+| **4. Missing High-Level Creative Primitives** | **Universal Game Bridge + Animation/World Modules:** First-class 1-line custom clips (`.bclip` + Multi-Chain 6-DoF IK + `.bsdf` without `.ycd` hell), persistent `QuestGraph` & `DynamicAlias`, 24h AI Packages, shared DX12/Vulkan HUD & overlay hook, and 3D `.ogg`/`.wav` spatial audio + lip-sync. |
+
+---
+
+## 2. Target 4-Layer Architecture & Naming Convention
+
+```text
++----------------------------------------------------------------------------------+
+| LAYER 3 -- FIRST-PARTY FRAMEWORKS & USER MODS (all equal citizens on the Bridge) |
+|   [Animation & Scenes (backlot-stage)]  [Living World & Quests (backlot-cast)]   |
+|   [MCM / HUD / Prompts (backlot-menu)]  [Freecam / Chaos / Economy / NSFW / RPG] |
++----------------------------------------------------------------------------------+
+| LAYER 2 -- PLUGIN SDK & HOST-MEDIATED RPC (backlot-plugin-abi + backlot-sdk)     |
+|   Frozen C-ABI vtable (Rust + C/C++17) + sandboxed Lua 5.4 (`host.*`)            |
+|   Hash-dispatched `export` / `call_export(plugin_hash, fn_hash, payload)` RPC    |
+|   Owner-scoped RAII teardown, instruction/frame budgets, fail-closed safety      |
++----------------------------------------------------------------------------------+
+| LAYER 1 -- UNIVERSAL GAME BRIDGE & RUNTIME (backlot-bridge + backlot-runtime)    |
+|   Clean domain APIs: Native Invoker · Script Globals · Async Streaming · Entity  |
+|   Ped · Vehicle · Weapon · Economy · Camera · Input · Events · 1-Line PlayClip   |
+|   Lean 2-Rule Arbitration (surfaced `EntityLeaseRegistry` + `ForceImmediate`,    |
+|   stateless per-frame reducers for native states) · Triple-Buffered Snapshots    |
++----------------------------------------------------------------------------------+
+| LAYER 0 -- DISCOVERY, REFLECTION & ENGINE HOOKS (backlot-scan + backlot-native)  |
+|   Single RAGE ScriptFiber · SEH (__try/__except) Native Calls & Mem Reads        |
+|   Read-only `parManager` dumper · `RegisterNative` + `.ysc` crossmap analyzer    |
+|   `iced-x86` detours (VTable/IAT/fiber-first) · Double-buffered `CrSkeleton`     |
+|   DX12/Vulkan Present + WndProc (Phase 1) · `fiDevice`/VFS + `backlot-audio` (P3)|
++----------------------------------------------------------------------------------+
+```
+
+### Crate Naming Policy
+- **Keep the `backlot-*` umbrella prefix** across the entire platform so modders and players see one cohesive, mutually compatible suite rather than 10 unrelated tool brands.
+- **Use boring, literal subsystem names** for every newly extracted/added crate and avoid ambiguous metaphors in API docs:
+  - **Existing Core (`Layer 0–3`):** `backlot-loader`, `backlot-scan`, `backlot-native`, `backlot-bridge`, `backlot-plugin-abi`, `backlot-sdk`, `backlot-menu`, `backlot-menu-asi`, `backlot-asi`, `backlot-cli`.
+  - **New Extracted/Future Crates:**
+    - `backlot-runtime` *(Phase 2 — extract `RuntimeHost`, worker scheduler, IPC, and diagnostics out of the `backlot-asi` `cdylib` shell)*.
+    - `backlot-vfs` *(Phase 3 — virtual `.rpf`/asset mounting, load-time `.meta`/`.ymt` delta patching, `AutoPoolAdjuster`)*.
+    - `backlot-audio` *(Phase 3 — 3D spatial `.ogg`/`.wav` mixer, Virtual Radio, `FACIAL_*` viseme lip-sync)*.
+  - **Planned `v0.2` Cleanup Rename:** When cutting a major SDK cleanup (`0.2.0`), align `backlot-stage` -> `backlot-anim` (animations, `.bclip`, IK, scenes) and `backlot-cast` -> `backlot-world` (NPC sim, chronicles, relationships, quests) so crate names match their modules one-for-one.
+
+---
+
+## 3. Adversarial Red-Team Guardrails (Non-Negotiable Engineering Rules)
+
+Every design choice in this roadmap must obey these hard guardrails derived from red-teaming RAGE engine realities:
+
+1. **NO Live-RAM `parManager` / `parStructure` Mutation:** Never mutate deserialized `CHandlingData`, `CBaseModelInfo`, or `parStructure` instances in RAM. Mutating live PSO structs does not recompute baked Havok `phArchetypeDamp` inverse-inertia tensors, races `CStreaming` worker threads, and corrupts `sysMemAllocator` free-lists on `atArray`/string reallocation. Use `parManager` **strictly read-only for offline/boot discovery**, and perform all record delta patching at **load/parse time via `fiDevice` (`backlot-vfs`)** before RAGE bakes physics or GPU buffers.
+2. **NO Transactional World Undo Journal:** Never try to invert arbitrary past gameplay mutations (`+$5,000` cash, spawned shootout peds) via an undo log on plugin hot-reload. Use **strict owner-scoped RAII cleanup** on plugin unload/reload: despawn plugin-owned entities/blips/VFX, release active leases, decrement streaming refcounts, and clear registered hooks/UI/hotkeys.
+3. **NO Hot-Path String URI Property Graph (`entity://ped/<id>/...`):** Never parse string URIs at 60–120 FPS or hide incompatible engine semantics behind one `get`/`set` interface. Expose **typed, batched POD snapshots** (`ActorSnapshot`, `VehicleSnapshot`, `CameraState`) and explicit APIs that reflect true RAGE semantics: fast cached reads, side-effectful script-fiber natives, and refcounted async streaming (`request_model(hash, on_loaded)`).
+4. **NO Cached Foreign COM VTable Pointers Across Hot-Reloads:** Never hand raw DLL vtable pointers (`*const ForeignVTable`) directly from Plugin A to Plugin B where `FreeLibrary` causes `0xC0000005` UAF crashes on reload. Inter-mod APIs go through **host-mediated, hash-dispatched RPC (`export` / `call_export(plugin_hash, fn_hash, payload)`)** inside `backlot-sdk` with zero retained foreign pointers.
+5. **NO Lua or Plugin Callbacks on `sysTaskManager` Worker Threads:** RAGE evaluates `crMotionTree` / `crFrame` / `fwAnimDirector` across parallel worker threads. Never invoke `mlua` or arbitrary plugin callbacks off those workers (which deadlocks, races `sysTaskManager`, or corrupts Lua VMs). All plugin code runs strictly on the **single RAGE script fiber**; pose overrides flow through a **double-buffered, lock-free `CrSkeletonWriteBatch` (`RageMat34V`)** consumed by `backlot-native`'s C++/Rust post-anim pass.
+6. **NO Blanket Gameplay Tracing vs. Arxan:** Never detour thousands of RAGE functions simultaneously at runtime. Rely on offline `backlot-cli dump-anchors` / `auto-sig`, targeted single-entity `StructProbeDiff`, and selective whitelisted sniffing (`DATABINDING`, `CEvent`, opted-in native hashes).
+7. **Mandatory Live-Game Safety & Binding Discipline:**
+   - Wrap all live native invocations (`ScrNativeCallContext`) and raw game memory reads in **Win32 SEH (`__try/__except`)** — Rust `panic = "unwind"` cannot catch `0xC0000005`.
+   - Prefer **VTable swaps, IAT hooks, script-thread hooks, and data pointers** before `.text` inline prologues where Arxan checksum guards run.
+   - Fix **BattlEye / Anti-Cheat timing races** in `backlot-loader` + `backlot-asi`: defer the Online/AC check past initial proxy `DllMain` / periodically verify on-thread before enabling any hook (never only once before `BEClient_x64.dll` maps).
+   - **Freeze native language targets to Rust + C/C++17 + Lua 5.4** until the live Windows RAGE runtime is proven end-to-end (stale C# bindings removed in Phase 0; reconsider C# only post-Phase 2).
+8. **Lean 2-Rule Arbitration (Avoid Over-Arbitration):**
+   - Coarse **`EntityLeaseRegistry`** with **surfaced conflict results** (never silent `let _ = leases.acquire(...)`) plus a **`ForceImmediate` escape hatch** for zero-lag Freecam, Photo Mode, and VR camera overrides.
+   - **Stateless per-frame reducers** for shared native states (`min` time-scale, OR'd `SuppressGameControls` bitmask), reserving **keyed modifier stacks** strictly for Backlot-owned state (`custom_meters`, `status_tags`) and load-time `backlot-vfs` record patches (eliminating base-value drift against `.ysc` writers).
+
+---
+
+## 4. 18-Archetype Popular Mod Coverage Matrix
+
+Backlot is explicitly engineered so builders can create **any** major single-player mod archetype cleanly on top of the Bridge without writing bespoke loaders, DirectX hooks, or competing script hooks:
+
+| # | Mod Archetype (Skyrim / CP2077 / GTA V / RDR2 Examples) | Required Engine Primitives | Backlot Delivery Module |
+| :-: | :--- | :--- | :--- |
+| **1** | **Law Enforcement & Career** *(LSPDFR, ELS, RDRFR)* | `CEvent`/`CShockingEvents`, dispatch suppression, `CWanted`, sirens, cuff/surrender agency, prompts/CAD UI | Phase 1–2 Bridge + `backlot-menu` |
+| **2** | **Chaos / Live Directors** *(Chaos Mod V, Crowd Control)* | Keyed `time_scale`/`gravity`/`screen_fx`, pool iterators, control invert/remap, timers, `.ogg`/`.wav` cues | Phase 2 Bridge + `backlot-audio` |
+| **3** | **Trainers & World Sandboxes** *(Rampage, Menyoo, AMM)* | Fast pool enum, `spawn_*`, variation enum, gizmo `SetActorRootTransform`, dev console (`m.console`), hotkeys | Phase 1–2 Bridge + `backlot-menu` |
+| **4** | **Visuals, Weather & PostFX** *(NaturalVision, Vestigia, ENB)* | Virtual `timecycle`/`visualsettings`/`weather` patching, shared DX12/Vulkan `Present` + depth hook | Phase 1 Render + `backlot-vfs` (P3) |
+| **5** | **Euphoria Physics & Damage** *(PDO, WERO, PLANCK)* | `OnActorDamaged`/`OnMeleeImpact` (modify/veto), `SendEuphoriaMessage` (`CFragInstNM`), `apply_impulse`, `OnPreDeath` | Phase 2 Bridge + `backlot-vfs` (P3) |
+| **6** | **Wardrobe, Weapons & Vehicles** *(WhyEm's DLC, ArchiveXL, TweakXL)* | Virtual `.ydd`/`.ytd`/`.ydr`/`.yft` mount, load-time `catalog_sp`/`metapeds`/`handling`/`weapons` deltas, auto pools | `backlot-vfs` (Phase 3) + Stage/Bridge |
+| **7** | **Crime, Stealth & Law Balancing** *(Crime & Law Rebalanced)* | `on_shocking_event` (cancel/rewrite), LOS `raycast`, noise/light exposure, `PoliceBoloSnapshot`, `CWanted` tuning | `backlot-native` + Phase 2 Bridge |
+| **8** | **Quests, Bounties & Heists** *(Bounty Hunting Exp., LotD)* | Persistent `QuestGraph`, `DynamicAlias` rebinding, blips/waypoints, door locks, `.ysc` script suppression, cosave | `backlot-cast` + Phase 3 Quests |
+| **9** | **Economy, Banking & Businesses** *(Old American Art, Atelier)* | `get/adjust_money`, `OnTimeSkip`, shop/inventory registry, `PropertyRegistry`, teleport/fade, vehicles | Phase 2 Bridge + `backlot-cast` |
+| **10** | **Survival, Needs, Camp & Medical** *(Basic Needs, Frostfall)* | Native stat/core sync, lifestyle `custom_meters`, `status_tags`, conditional `[[anim_layers]]`, decals, `ScreenFx` | `backlot-stage` + `backlot-cast` + P2 |
+| **11** | **Companions, Gangs & Choreographed Scenes** *(Inigo, NFF, OStim)* | 24h AI Packages (follow/sandbox), multi-actor `.bclip` + 6-DoF IK + `[sockets]` + `.bsdf`, VIP memory, `Lease`s | **`backlot-stage` + `backlot-cast`** |
+| **12** | **AI / LLM Autonomous NPCs** *(Mantella, CHIM, Sentient Streets)* | Live context stream (`localhost_ipc`), `WorldChronicle`, PCM/OGG TTS playback + `FACIAL_*` viseme lip-sync | `backlot-asi` IPC + `backlot-audio` (P3) |
+| **13** | **Combat, Gunplay & Movesets** *(MCO-ADXP, OAR, TDM)* | `OnTickSim`/`OnFrame`, OAR `[[anim_layers]]`, `SuppressGameControls`, hit/parry windows, `OnWeaponFired`, hitstop | `backlot-stage` + Phase 2 Combat |
+| **14** | **Interiors (MLOs), Housing & Swaps** *(CodeWalker, BOS)* | Virtual `.ymap`/`.ytyp`/`.ybn` + `.occl` carve-out, `[[world_swaps]]` (Base Object Swapper), `CDoor`/interior lights | `backlot-vfs` (Phase 3) |
+| **15** | **UI, HUD & Radial Overhauls** *(SkyUI, TrueHUD, Wheeler)* | Unified `BacklotMenu` (`DATABINDING` MCM + `InputArbiter`), vanilla HUD toggles, 2D canvas & world widgets, radials | `backlot-menu` + Phase 1 Render |
+| **16** | **Radio, Audio & Voice** *(RadioExt, Dynamic Audio Replacer)* | 3D spatial `.ogg`/`.wav` mixer (kills `.awc` repacking), Virtual Radio registry, `[[audio_overrides]]`, subtitles | `backlot-audio` (Phase 3) |
+| **17** | **Camera, Photo Mode, FP & VR** *(Otis_Inf, SmoothCam, Luke Ross VR)* | `ForceImmediate` camera override, `camBaseCamera` matrix/FOV/near-clip, frame freeze/step, FP head hide, stereo depth | Phase 1–2 Camera/Render Bridge |
+| **18** | **Co-op & Multiplayer Frameworks** *(RageCoop, Skyrim Together)* | Serializable `WorldSnapshot` + `SharedStateBags`, `EntityHandle` <-> `NetId`, deterministic clips, `OnEntityCreated` | `backlot-bridge` + Phase 2–3 |
+
+---
+
+## 5. Generic Extensibility for High-Detail Character, Custom Anatomy & Mature / NSFW Content
+
+Backlot's open-source engine core stays **100% neutral** (shipping zero explicit assets or adult content) while providing **every geometric, skeletal, wardrobe, behavioral, and privacy primitive** needed so external third-party adult/NSFW packs, biomechanical character rigs, or detailed medical/wardrobe mods work seamlessly out of the box:
+
+- **Auxiliary Bones & Non-Standard Skeletons:** Arbitrary bone naming via `resolve_bone_id`, generic `RigProfile` (`crates/backlot-stage/src/rig_profile.rs`), 256-track `.bclip` keyframes, and `BoneIdMap` (`rage8` <-> `rage9`), supporting pelvic/auxiliary chains, facial rigs (`FACIAL_*`), and custom appendages without touching core code.
+- **Typed Anatomical Sockets, Corridors & Soft-Tissue Deformation:** `[sockets.<name>]` (`point`, `corridor`, `chain`, `surface_patch`), sliding-axis `CorridorAlign` with entry cones/bend splines + live `CorridorContactTelemetry`, `.bsdf` quantized 3D signed-distance grids, bidirectional soft-tissue proxy yielding (`ActorBodyVolume`), `[[contact_drivers]]`, and second-order `[[spring_bones]]` (secondary soft-body / cloth / appendage motion).
+- **Non-Destructive Custom Anatomy & Dynamic Clothing States:** Semantic `[garment_states.*]` (`worn` -> `open` -> `displaced` -> `removed` with exact `drawable_id`, `texture_id`, `thickness_mm`, and `WearableFlags` exposure), socket-only `[[overrides]]` packs for body proportions, and Phase 3 `backlot-vfs` virtual `.ydd`/`.ytd` + load-time `metapeds` delta patching so custom high-detail body meshes/morphs stack cleanly without replacing base game files.
+- **Authoring Ergonomics & World Coexistence:** Both **1-line `play_clip`** emotes/loops and synchronized N-actor **`SceneRunner`** (regional volume retargeting, posture BFS, `PhaseWarpProfile` cadence control, live `AlignmentNudgeStore`, `FirstPersonStabilizer`), paired with opt-in `ContentRating` (`sfw` / `mature`), `WorldChronicle` privacy/witness reaction awareness, and `GTASIM1` isolated cosaves.
+
+---
+
+## 6. Phased Execution Plan & Progress Tracker
+
+### Phase 0 — Architecture Lock, Legacy Purge & Audit Bug Remediation *(Current)*
+- [x] Author living [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) capturing 4-layer architecture, red-team guardrails, 18-archetype matrix, NSFW extensibility primitives, and literal naming guide.
+- [x] Purge dead legacy docs (`docs/internal/*`) and unverified C# stubs (`include/BacklotSdk.cs`, `templates/sample-plugin-csharp/`), plus clean dead `has_external_menu_host()` / duplicate `host_get_config_str` lock / `backlot-menu-asi` workspace dep.
+- [x] Fix `MockBridge` cargo feature leak in `crates/backlot-stage/Cargo.toml` so release `Backlot.asi` excludes mock code (`audit` feature-gated).
+- [x] Fix `host_get_core_meter` (read real `health_norm`, `stamina_norm`, `comfort`, `stress`, `engagement`; return `NotFound` when absent instead of hardcoded `0.85`).
+- [x] Fix `AddressLib` / `NativeCrossmap` visibility during native `plugin_init()`, unmanifested native hotkey draining, Lua top-level `host.register_hotkey(...)` commit, and Lua `acquire_lease` default mask (`0b101101`).
+- [x] Fix `HotReloadPacks` plugin duplication leak, `SetGarmentState` rule lookup via `GarmentRegistry::lookup_any_for_slot`, and Blender `backlot_export.py` / `create_starter_rig.py` BVH ID & socket schema (`curve_bend_deg` `[f32; 2]`, `patch_radii_m` `[f32; 3]`) bugs.
+
+### Phase 1 — Live RDR2 Proof-of-Life ("Minimum Killer Core" on `rdr2_testbed`)
+- [ ] Populate initial `RDR2_TESTBED_SIGNATURE_CHAINS` (script fiber tick, `scrNativeRegistrationTable`, ped/vehicle pools, `crSkeleton::Update`, `CDataFileMgr`).
+- [ ] Hook an actual RAGE script fiber in `win32_entry.rs` (replacing the `sleep(50ms)` thread) and switch to `Rage9Bridge::new_strict()` + `bind_current_thread_as_script_fiber()`.
+- [ ] Implement SEH-guarded (`__try/__except`) `ScrNativeCallContext` invocation and live pool `WorldSnapshot` capture inside `Win32Rage9Ops` (VTable/script-thread hooks first to stay Arxan-safe).
+- [ ] Fix BattlEye/Anti-Cheat startup race in `backlot-loader` & `backlot-asi` (continuous/deferred gate verification before any hook activation).
+- [ ] Wire `hudhook` (DX12) + `WndProc` into `backlot-asi` so `CreatorOverlayState`, unified `backlot-menu`, and 3D world-to-screen debug lines render live in-game.
+- [ ] Prove live double-buffered `CrSkeletonWriteBatch` (`RageMat34V`) pose injection in `crSkeleton::Update` + validate 3 live PoC mods together at 60+ FPS across hot-reload:
+  1. **Freecam** (`ForceImmediate` camera + control suppress)
+  2. **1-Line Custom Emote ("Floss")** (`.bclip` + `BoneIdMap` `rage8`)
+  3. **Gameplay Sandbox** (money/weapon/vehicle manipulation + `OnShockingEvent` / event cancel)
+
+### Phase 2 — Universal Game Bridge Refactor & SDK Unification
+- [ ] Extract `crates/backlot-runtime` out of `backlot-asi` so `Backlot.asi` is a thin Win32 DLL shell sharing `RuntimeHost`, IPC, and diagnostics cleanly with `backlot-cli`.
+- [ ] Break `SceneCommand` into clean domain command streams (Native/Globals, Entity/Spawn, Ped/Weapon, Vehicle/Handling, Economy/Stats, Camera/Input, World/FX, Events, Anim/Clip, Menu/UI) with refcounted async streaming (`request_model`/`anim_dict`/`ptfx` auto-released on unload).
+- [ ] Unify `BacklotMenu` (`BacklotMenu.asi` <-> `RuntimeHost::menu_host`), remove `UiRegistry` radial/HUD drift, and wire `NativeDatabindingMenuBackend` + `InputArbiter` into `RuntimeHost`.
+- [ ] Wire `EventInterceptionPipeline::evaluate()` directly into `RuntimeHost` & expose typed mutable hook verdicts (`Allow`, `Rewrite`, `Drop`) + `OnActorDamaged`, `OnMeleeImpact`, `OnWeaponFired`, `OnEntityCreated`/`Removed`, `OnShockingEvent`.
+- [ ] Add **1-line `play_clip(actor, clip, opts)`** (masking, blend-in/out, loop, zero scene-manifest boilerplate) alongside `SceneRunner`.
+- [ ] Add **host-mediated sync inter-mod RPC** (`export` / `call_export(plugin_hash, fn_hash, payload)`), unify C-ABI + Lua 5.4 parity across all host/cast/bridge APIs, replace blocking `sync_channel` cast round-trips with CoW async batching, and fix `OnCustomEvent` payload forwarding + `register_hotkey` dispatch.
+
+### Phase 3 — Skyrim-Scale Multipliers (`backlot-vfs`, `Quests`, `backlot-audio`)
+- [ ] Build **`backlot-vfs`**: `fiDevice`/`fiPackfile`/`CStreaming` virtual mounting, load-time TOML/YAML `.meta`/`.ymt` delta patching (`catalog_sp`, `metapeds`, `handling`, `weapons`, `crimevalues`, `physicstasks`, `timecycle`), `.ymap`/`.ytyp`/`.occl` MLO carve-outs + `[[world_swaps]]`, and boot-time `AutoPoolAdjuster` (ending `gameconfig.xml` crashes).
+- [ ] Generalize `SceneRunner` + `ActorTier::Vip` into persistent **`QuestGraph` + `DynamicAlias`** state machines and **24h AI Packages** (`follow`, `guard`, `sandbox`, `ride-along`).
+- [ ] Build **`backlot-audio`**: off-thread 3D spatial `.ogg`/`.wav`/PCM mixer (entity/bone attached, interior-aware), **Virtual Radio Station** injection, `[[audio_overrides]]`, and procedural `FACIAL_*` viseme lip-sync (powering voiced quests & AI/LLM NPCs).
+- [ ] Ship Stage 10C remaining DX items: in-game dev console (`m.console`), `ask_text` modals, runtime-writable `settings.toml`, and signed `store/mods.toml` + `backlot-cli install`.
+
+### Phase 4 — GTA VI PC Day-1 Bring-Up (`rage9` -> `1.0.0`)
+- [ ] Run Tier-0 Safe Discovery Mode against retail `GTA6.exe` (read-only `anchors`, read-only `parManager` schema dump, early `RegisterNative` + `.ysc` arity/crossmap generation, `crSkeletonData`, `DATABINDING`) to emit candidate `BLAL` / `BLCM` / `BoneIdMap`.
+- [ ] Pass automated in-game `boot_selftest.json` across `Win32Rage9Ops`, `crSkeleton::Update`, `backlot-vfs`, and `BacklotMenu`.
+- [ ] Map official Leonida district hashes, audio cues, prop hashes, and tune `WorldChronicle` + `backlot-vfs` against GTA VI ambient systems.
+- [ ] Cut `v1.0.0` (open public release, Nexus Mods modular archives + FOMOD, signed Windows installers, optional `backlot-plugin-abi` `crates.io` publish).

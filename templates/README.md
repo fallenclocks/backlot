@@ -9,7 +9,6 @@ Copy any template below to start a new animation pack, conditional override, men
 | `sample-plugin-lua/` | Lua 5.4 Plugin | Event-driven `plugin.toml` + `menu.toml` + `plugin.lua` using `host.*` APIs. |
 | `sample-plugin-cpp/` | C++17 Native Plugin | Native DLL using `include/backlot_sdk.hpp` + `include/plugin_sdk.h` (C-ABI `v0.8`). |
 | `sample-plugin-rust/` | Rust `cdylib` Plugin | Zero-dep Rust plugin using `backlot-plugin-abi` + `src/backlot_wrapper.rs` (C-ABI `v0.8`). |
-| `sample-plugin-csharp/` | C# .NET 8 NativeAOT | NativeAOT unmanaged C-ABI `v0.8` plugin (`SamplePlugin.csproj`). |
 | `sample-menu-mod/` | Standalone Menu Mod | C++17 `.asi` targeting `include/backlot_menu.h` (`BacklotMenu.asi`). |
 
 ## Verification Commands

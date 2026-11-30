@@ -1,6 +1,6 @@
 # Backlot Plugin SDK Guide
 
-Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for native plugins (**C++17**, **Rust `cdylib`**, and **C# NativeAOT**) alongside a hardened **Lua 5.4** (`mlua`) sandbox for event-driven gameplay scripting, declarative UI/HUD registration, and automatic `/plugins` directory loading.
+Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for native plugins (**C++17** and **Rust `cdylib`**) alongside a hardened **Lua 5.4** (`mlua`) sandbox for event-driven gameplay scripting, declarative UI/HUD registration, and automatic `/plugins` directory loading.
 
 ---
 
@@ -8,10 +8,9 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.8** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 8`; `ABI_MAJOR = 0`, `ABI_MINOR = 8`), maintaining full backward compatibility with compiled `v0.1`–`v0.7` native plugins.
 
-Ergonomic language wrappers are provided out of the box:
+Ergonomic language wrappers are provided out of the box (C# / .NET bindings are deferred until the live Windows runtime is verified in Phase 1; see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)):
 - **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
 - **Rust (`cdylib`):** `templates/sample-plugin-rust/src/backlot_wrapper.rs` (depends only on zero-dep `backlot-plugin-abi`)
-- **C# (.NET 8 NativeAOT):** `include/BacklotSdk.cs` (`Backlot.Sdk`)
 - **Standalone Menu C-ABI (`BacklotMenu.asi`):** `include/backlot_menu.h` (`v0.1`)
 
 ### Required & Optional Plugin Exports
@@ -147,9 +146,9 @@ To keep third-party plugins decoupled from DirectX / ImGui / Scaleform rendering
 - **Capacity & Label Bounds:** `MAX_PROMPTS = 64`, `MAX_RADIAL_ENTRIES = 64`, `MAX_HUD_METERS = 32`, `MAX_UI_LABEL_LEN = 128` bytes. Exceeding capacities returns `SdkStatus::BudgetExceeded` (`5`); labels longer than 128 bytes return `SdkStatus::BufferTooSmall` (`2`); empty labels or zero `id_hash` return `SdkStatus::InvalidHandle` (`1`).
 - **Deterministic Ordering:** `prompts()` and `radial_entries()` sort by descending `priority`, then ascending `id_hash`; `hud_meters()` sorts by ascending `id_hash`. Upserting an existing `id_hash` updates the entry in place.
 
-### C / C++ / Rust / C# Native Descriptors (`include/plugin_sdk.h`)
+### C / C++ / Rust Native Descriptors (`include/plugin_sdk.h`)
 
-Native plugins invoke these functions during `plugin_init` or inside hook callbacks (see `include/backlot_sdk.hpp` for C++17, `templates/sample-plugin-rust/src/backlot_wrapper.rs` for Rust, and `include/BacklotSdk.cs` for C# NativeAOT):
+Native plugins invoke these functions during `plugin_init` or inside hook callbacks (see `include/backlot_sdk.hpp` for C++17 and `templates/sample-plugin-rust/src/backlot_wrapper.rs` for Rust):
 
 - **`register_prompt(host_ctx, &GtaPromptDesc)`** (`PromptDesc` in Rust):
   - Fields: `id_hash`, `scene_hash`, `label_utf8` / `label_len`, `input_hint_utf8` / `input_hint_len`, `priority`, `_pad`.
@@ -262,7 +261,7 @@ end
 
 ## 6. Starter Templates & Building Native Plugins
 
-All four starter templates live under `templates/`:
+All three starter templates live under `templates/` (C++17, Rust `cdylib`, and Lua 5.4):
 
 - **C++17 (`templates/sample-plugin-cpp/plugin.cpp`):**
   ```bash
@@ -275,8 +274,6 @@ All four starter templates live under `templates/`:
   ```bash
   cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml --offline
   ```
-- **C# .NET 8 NativeAOT (`templates/sample-plugin-csharp/SamplePlugin.cs` & `SamplePlugin.csproj`):**
-  Uses `[StructLayout(LayoutKind.Sequential)]` structs (`GtaPluginInfo`, `GtaHostApiVTable`, `GtaMenuTabDesc`, `GtaMenuItemDesc`) and `[UnmanagedCallersOnly(EntryPoint = "...", CallConvs = new[] { typeof(CallConvCdecl) })]` exports compiled with `dotnet publish -c Release` (`PublishAot=true`).
 - **Lua 5.4 (`templates/sample-plugin-lua/plugin.lua` & `plugin.toml`):**
   Loaded directly as UTF-8 text by `LuaPluginSandbox`.
 

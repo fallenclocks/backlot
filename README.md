@@ -7,7 +7,7 @@
 ![Stage](https://img.shields.io/badge/status-0.1.0--preview-yellow)
 ![Mode](https://img.shields.io/badge/mode-single--player%20only-green)
 
-**Backlot is a modding platform for Grand Theft Auto VI (single-player).** Build multi-character scenes in Blender, give NPCs memory and moods that persist across saves, and extend the game with plugins in C++, Rust, C#, or Lua. Drop packs and plugins into folders and they just work, without overwriting game files.
+**Backlot is a modding platform for Grand Theft Auto VI (single-player).** Build multi-character scenes in Blender, give NPCs memory and moods that persist across saves, and extend the game with plugins in C++, Rust, or Lua. Drop packs and plugins into folders and they just work, without overwriting game files.
 
 ---
 
@@ -27,9 +27,9 @@
 | :--- | :--- | :--- |
 | **Animator / pack maker** | [Animator & Pack Creator Guide](docs/animator-guide.md) | 1-click Blender exporter (`create_starter_rig.py`, BVH/Mixamo import), `manifest.toml` scenes, typed `[sockets]`, `[contact_profiles]`, `[[contact_drivers]]`, `[[spring_bones]]`, `[garment_states]`, `.bsdf` SDFs, `backlot-cli audit`, **Backlot Live Studio** |
 | **Lua / framework modder** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Lua Reference](docs/lua-api-reference.md) | Sandboxed Lua 5.4 (`58` `host.*` APIs, `19` tiered hooks, `types/backlot.lua`), native prompts (`register_native_prompt`), live MCM menu getters (`get_menu_*`), `plugin.toml`, declarative `menu.toml`, scoped leases (`appearance`) & consequences, `conformance` |
-| **Native C++ / Rust / C# dev** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Headers](include/README.md) | C-ABI `v0.8` (`plugin_sdk.h`, `backlot_sdk.hpp`, `BacklotSdk.cs`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
+| **Native C++ / Rust dev** | [Plugin SDK Guide](docs/plugin-sdk-guide.md) · [Headers](include/README.md) | C-ABI `v0.8` (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
 | **Player / modpack curator** | [Player & Modpack Guide](docs/player-guide.md) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
-| **Core contributor / AI agent** | [Crate Map](crates/README.md) · [Discovery Playbook](docs/DISCOVERY_PLAYBOOK.md) · [AI Index (`llms.txt`)](docs/llms.txt) | 12-crate acyclic DAG, RAGE 8/9 discovery & interception playbook, `schemas/*.schema.json`, `ROADMAP.md`, `PUBLISHING.md`, CI |
+| **Core contributor / AI agent** | [Universal Architecture](docs/ARCHITECTURE.md) · [Crate Map](crates/README.md) · [Discovery Playbook](docs/DISCOVERY_PLAYBOOK.md) · [AI Index (`llms.txt`)](docs/llms.txt) | 4-layer platform roadmap, 12-crate acyclic DAG, RAGE 8/9 discovery & interception playbook, `schemas/*.schema.json`, `ROADMAP.md`, `PUBLISHING.md`, CI |
 
 ---
 
@@ -38,7 +38,7 @@
 ```mermaid
 flowchart LR
     A["Blender<br/>(scenes, IK pins, markers)"] --> P["/packs<br/>manifest.toml + overrides"]
-    L["/plugins<br/>C++ / Rust / C# / Lua"] --> R
+    L["/plugins<br/>C++ / Rust / Lua"] --> R
     P --> R["Backlot Runtime<br/>scenes, IK, NPC memory, hooks"]
     R --> G["GTA VI (single-player)"]
     R --> S["Live Studio + CLI<br/>preview, lint, simulate"]
@@ -114,12 +114,13 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 
 ## Documentation
 
+- [Universal Architecture & Execution Roadmap](docs/ARCHITECTURE.md): 4-layer Universal Game Bridge architecture, red-team guardrails, 18-archetype mod coverage, and Phase 0–4 roadmap
 - [Publishing & Release Plan](docs/PUBLISHING.md): Pre-Launch Creator Preview (`0.1.0-preview`) & GTA VI PC (`1.0.0`) rollout
 - [Roadmap & Stage Tracker](docs/ROADMAP.md): completed foundations (Stages 1–10C) and Stage 11 launch targets
 - [Player & Modpack Guide](docs/player-guide.md): `backlot-loader`, split storage layout, `overrides.toml`, `menu_settings.json`, logs & crash reports
 - [Animator & Pack Creator Guide](docs/animator-guide.md): `manifest.toml`, regional body-volume retargeting, `[sockets]`, `[contact_profiles]`, `bone_to_bone` anchors, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender pipeline, `backlot-cli audit`, 3D Live Studio, lint/audit codes (`E0200`–`E0229`, `E1001`–`E1007`)
 - [Body & Wardrobe Override Pack Guide](docs/body-wardrobe-override-guide.md): zero-code typed sockets, `.bsdf` local SDF baking, `[[contact_drivers]]`, `[[spring_bones]]`, and semantic `[garment_states]`
-- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.8 (`22` vtable functions, `19` hooks: `OnTick1Hz` / `OnTickSim` / `OnFrame` / `OnGarmentStateChanged` / `OnApproachFailed`), `58` Lua `host.*` APIs, `menu.toml`, hotkeys, C++17/Rust/C# wrappers
+- [Plugin SDK Guide](docs/plugin-sdk-guide.md): C-ABI v0.8 (`22` vtable functions, `19` hooks: `OnTick1Hz` / `OnTickSim` / `OnFrame` / `OnGarmentStateChanged` / `OnApproachFailed`), `58` Lua `host.*` APIs, `menu.toml`, hotkeys, C++17 & Rust wrappers
 - [Lua 5.4 API Reference & Cookbook](docs/lua-api-reference.md) · [LuaLS Types (`types/backlot.lua`)](types/backlot.lua): per-function parameter/return-table reference, `11` genre recipes, and IDE autocomplete
 - [SDK Primitives Expansion Plan](docs/sdk-primitives-roadmap.md): Stage 10C primitives, RAGE 9 Native Partner architecture, and dual Human/AI docs strategy
 - [RAGE 8 / RAGE 9 Discovery & Interception Playbook](docs/DISCOVERY_PLAYBOOK.md): `dump-anchors`, `auto-sig`, 10-domain hook map, live Studio IPC struct-diff probe, and RAGE 8 → RAGE 9 invariants
@@ -146,10 +147,10 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 | `crates/backlot-cli` | `18` subcommands: `lint`, `audit`, `ik-probe`, `sim`, `inspect-save`, `inspect-clip`, `inject`, `package`, `diff`, `smoke-mock`, `abi-check`, `conformance`, `addresslib`, `auto-sig`, `dump-anchors`, `profile`, `doctor`, `studio` |
 | `showcase/living-world/` | Flagship Living-World demo pack & Lua plugin ([README](showcase/living-world/README.md)) |
 | `tools/blender/` | Blender 4.x / 5.x 1-click `.bclip` & `manifest.toml` exporter ([README](tools/blender/README.md)) |
-| `include/` | `plugin_sdk.h` (`C-ABI v0.8`), `backlot_sdk.hpp` (C++17), `BacklotSdk.cs` (C#), `backlot_menu.h` ([README](include/README.md)) |
+| `include/` | `plugin_sdk.h` (`C-ABI v0.8`), `backlot_sdk.hpp` (C++17), `backlot_menu.h` ([README](include/README.md)) |
 | `types/` | `backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI accuracy |
 | `schemas/` | JSON Schemas for `manifest.toml`, `plugin.toml`, and `menu.toml` |
-| `templates/` | 7 starter packs & plugins for animators, Lua, C++, Rust, C#, and menu mods ([README](templates/README.md)) |
+| `templates/` | 6 starter packs & plugins for animators, Lua, C++, Rust, and menu mods ([README](templates/README.md)) |
 
 ---
 

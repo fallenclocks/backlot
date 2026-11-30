@@ -167,7 +167,7 @@ def build_starter_rig() -> object:
             "entry_radius_m": 0.025,
             "min_depth_m": 0.02,
             "max_depth_m": 0.14,
-            "curve_bend_deg": 15.0,
+            "curve_bend_deg": [15.0, 0.0],
         },
     )
     _create_socket_empty(

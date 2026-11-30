@@ -5,7 +5,7 @@ use backlot_plugin_abi::{
     NativeHookFn, SdkStatus,
 };
 
-/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.7 for native `.dll` plugins.
+/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.8 for native `.dll` plugins.
 pub struct HostApi<'a> {
     vt: &'a HostApiVTable,
 }

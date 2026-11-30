@@ -1,7 +1,7 @@
 //! Runtime `.asi` composition root.
 //! Compiled with `panic = "unwind"` so `catch_unwind` isolates panics at every FFI boundary.
-//! Windows `DllMain`, `hudhook` ImGui Creator Studio, and single-player anti-cheat gate
-//! live behind `#[cfg(target_os = "windows")]`.
+//! Windows `DllMain` and single-player anti-cheat gate live behind
+//! `#[cfg(target_os = "windows")]` (DX12 `hudhook` overlay integration is planned for Phase 1 in `docs/ARCHITECTURE.md`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -65,8 +65,8 @@ use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
     load_user_overrides, AlignmentNudgeStore, BclipLibrary, ConditionalLayerRunner,
     ConsequenceProposal, ConsequenceRegistry, EmergencyReleaseMask, EntityLeaseRegistry,
-    EntryMatchMode, LeaseScope, ManifestManager, NudgeKey, PackManifest, PhaseWarpProfile,
-    QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
+    EntryMatchMode, GarmentSlot, GarmentState, LeaseScope, ManifestManager, NudgeKey,
+    PackManifest, PhaseWarpProfile, QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
 };
 use serde::Serialize;
 use tracing::warn;
@@ -187,38 +187,6 @@ mod win32_sp_gate {
                 "-online" | "--online" | "-multiplayer" | "--multiplayer"
             )
         })
-    }
-}
-
-/// Returns `true` if a standalone `BacklotMenu.asi` / `backlot_menu_asi.dll` module
-/// is already loaded into the host process so `Backlot.asi` can defer to it.
-pub fn has_external_menu_host() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        win32_menu_probe::is_loaded()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod win32_menu_probe {
-    #![allow(unsafe_code)]
-    use core::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
-    }
-
-    pub fn is_loaded() -> bool {
-        // SAFETY: Null-terminated static ASCII module names passed to `GetModuleHandleA`.
-        unsafe {
-            !GetModuleHandleA(c"BacklotMenu.asi".as_ptr().cast::<u8>()).is_null()
-                || !GetModuleHandleA(c"backlot_menu_asi.dll".as_ptr().cast::<u8>()).is_null()
-        }
     }
 }
 
@@ -918,24 +886,25 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// declarative UI and menu entries.
     pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<&LoadedPluginSet> {
         #[cfg(feature = "menu")]
-        let set = backlot_sdk::load_plugins_from_dir_with_config(
+        let set = backlot_sdk::load_plugins_from_dir_with_env(
             dir,
             &mut self.hooks,
             &mut self.menu_host,
             &self.user_overrides.plugin_config,
+            Arc::clone(&self.address_table),
         )?;
         #[cfg(not(feature = "menu"))]
         let set = {
             let mut scratch_menu = backlot_sdk::MenuHost::new();
-            backlot_sdk::load_plugins_from_dir_with_config(
+            backlot_sdk::load_plugins_from_dir_with_env(
                 dir,
                 &mut self.hooks,
                 &mut scratch_menu,
                 &self.user_overrides.plugin_config,
+                Arc::clone(&self.address_table),
             )?
         };
         self.ui_registry.merge_from(set.ui.clone());
-        set.set_address_table(Arc::clone(&self.address_table));
         for reg in set.hotkeys.all() {
             let _ = self.hotkeys.register(reg.clone());
         }
@@ -947,6 +916,26 @@ impl<B: GameBridge> RuntimeHost<B> {
             .loaded_plugins
             .last()
             .expect("loaded_plugins cannot be empty after push"))
+    }
+
+    fn resolve_garment_variant(&self, actor: EntityHandle, slot_u8: u8, state_u8: u8) -> (i32, i32, f32) {
+        let (Some(slot), Some(state)) = (GarmentSlot::from_u8(slot_u8), GarmentState::from_u8(state_u8))
+        else {
+            return (-1, -1, 0.0);
+        };
+        let model_hash = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == actor)
+            .map(|a| a.archetype_hash)
+            .filter(|&h| h != 0);
+        self.manifests
+            .current()
+            .garments
+            .lookup_any_for_slot(model_hash, slot, state)
+            .map(|v| (v.drawable_id, v.texture_id, v.thickness_mm))
+            .unwrap_or((-1, -1, 0.0))
     }
 
     pub fn set_address_lib_and_crossmap(
@@ -1321,13 +1310,15 @@ impl<B: GameBridge> RuntimeHost<B> {
                     gen: 0,
                 });
             self.garment_states.insert((actor, slot), state);
+            let (drawable, texture, thickness_mm) =
+                self.resolve_garment_variant(actor, slot, state);
             self.pending_init_cmds.push(SceneCommand::SetGarmentState {
                 actor,
                 slot,
                 state,
-                drawable: -1,
-                texture: -1,
-                thickness_mm: 0.0,
+                drawable,
+                texture,
+                thickness_mm,
             });
             applied += 1;
         }
@@ -1618,6 +1609,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.swap_packs(&filtered, tick);
         }
 
+        for mut set in self.loaded_plugins.drain(..) {
+            set.unload(&mut self.hooks);
+        }
         if paths.plugins_dir.exists() {
             self.load_plugins_from_dir(&paths.plugins_dir)
                 .map_err(|e| format!("failed to load plugins: {e}"))?;
@@ -2352,6 +2346,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 DeferredPluginAction::SetGarmentState { actor, slot, state } => {
                     self.garment_states.insert((actor, slot), state);
+                    let (drawable, texture, thickness_mm) =
+                        self.resolve_garment_variant(actor, slot, state);
                     let out_cmds = if in_tick {
                         &mut self.cmd_scratch
                     } else {
@@ -2361,9 +2357,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                         actor,
                         slot,
                         state,
-                        drawable: -1,
-                        texture: -1,
-                        thickness_mm: 0.0,
+                        drawable,
+                        texture,
+                        thickness_mm,
                     });
                     if depth < 4 {
                         custom_events.push(HookEvent::new(
@@ -4537,7 +4533,6 @@ entry = "plugin.lua"
 
         assert_eq!(host.quarantined_packs.len(), 1);
         assert_eq!(host.manifests.current().scenes.len(), 2);
-        assert!(!has_external_menu_host());
 
         #[cfg(feature = "menu")]
         {
@@ -6370,5 +6365,115 @@ end
         assert_eq!(db_val["databinding_entries"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_from_paths_reload_does_not_duplicate_loaded_plugins_or_hooks() {
+        let base = std::env::temp_dir().join(format!(
+            "backlot_asi_reload_no_dup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = BacklotPaths::resolve(base.join("game"), Some(base.join("data")));
+        paths.ensure_dirs().unwrap();
+
+        let plugin_dir = paths.plugins_dir.join("tick_counter");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            r#"
+id = "acme.tick_counter"
+name = "Tick Counter"
+version = "0.1.0"
+entry = "plugin.lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.lua"),
+            r#"
+            function on_tick_1hz(ev)
+                return "pass_through"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        host.load_from_paths(&paths, 1).unwrap();
+        host.load_from_paths(&paths, 2).unwrap();
+
+        assert_eq!(host.loaded_plugins.len(), 1);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 3, 0, 0, pack_delta_us(1.0));
+        host.dispatch_hook_into(&ev, false).unwrap();
+        let stats = host.hooks.hook_profiler_snapshot_for_kind(HookKind::OnTick1Hz);
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].call_count, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn set_garment_state_resolves_rule_from_loaded_garment_registry() {
+        let manifest_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.garment-resolve"
+name = "Garment Resolve Test"
+version = "0.1.0"
+
+[garment_states.casual_jacket]
+slot = "outerwear"
+worn_drawable_id = 5
+worn_thickness_mm = 12.0
+
+[garment_states.casual_jacket.open]
+drawable_id = 12
+texture_id = 3
+thickness_mm = 8.5
+exposes_flags = ["exposed_torso"]
+"#;
+        let pack = backlot_stage::parse_manifest_toml(manifest_toml).unwrap();
+        let mut bridge = MockBridge::default();
+        let actor = bridge.spawn_actor(
+            42,
+            backlot_bridge::TransformPod::IDENTITY,
+            backlot_bridge::SkeletonMetrics::preset_average(),
+            true,
+        );
+
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        assert!(host.guarded_tick(1));
+        host.pending_init_cmds.clear();
+
+        host.apply_deferred_actions_into(
+            vec![DeferredPluginAction::SetGarmentState {
+                actor,
+                slot: GarmentSlot::Outerwear.as_u8(),
+                state: GarmentState::Open.as_u8(),
+            }],
+            10,
+            false,
+        );
+
+        assert!(
+            host.pending_init_cmds.iter().any(|cmd| matches!(
+                cmd,
+                SceneCommand::SetGarmentState {
+                    actor: cmd_actor,
+                    slot,
+                    state,
+                    drawable: 12,
+                    texture: 3,
+                    thickness_mm,
+                } if *cmd_actor == actor
+                    && *slot == GarmentSlot::Outerwear.as_u8()
+                    && *state == GarmentState::Open.as_u8()
+                    && (*thickness_mm - 8.5).abs() < 1e-4
+            )),
+            "expected resolved drawable=12, texture=3, thickness_mm=8.5, got {:?}",
+            host.pending_init_cmds
+        );
     }
 }

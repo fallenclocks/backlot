@@ -11,7 +11,8 @@ use std::{
 
 use backlot_bridge::{hash_canonical_str, EntityHandle};
 use backlot_menu::{
-    MenuConfigValue, MenuHost, MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS,
+    HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuConfigValue, MenuHost,
+    MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS,
 };
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
@@ -323,6 +324,7 @@ pub struct LuaPluginSandbox {
     staged_menu_items: Arc<Mutex<Vec<MenuItem>>>,
     committed_ui: Mutex<UiRegistry>,
     committed_menu: Mutex<MenuHost>,
+    committed_hotkeys: Mutex<HotkeyRegistry>,
 }
 
 impl std::fmt::Debug for LuaPluginSandbox {
@@ -1695,7 +1697,7 @@ impl LuaPluginSandbox {
                         scope,
                         priority: priority_opt.unwrap_or(0),
                         ttl_sec: ttl_opt,
-                        emergency_mask: mask_opt.unwrap_or(0b111),
+                        emergency_mask: mask_opt.unwrap_or(0b101101),
                     });
                     Ok(true)
                 },
@@ -2246,6 +2248,7 @@ impl LuaPluginSandbox {
             staged_menu_items,
             committed_ui: Mutex::new(UiRegistry::default()),
             committed_menu: Mutex::new(MenuHost::new()),
+            committed_hotkeys: Mutex::new(HotkeyRegistry::new()),
         })
     }
 
@@ -2380,8 +2383,61 @@ impl LuaPluginSandbox {
         }
     }
 
+    /// Drain committed top-level `host.register_hotkey(...)` registrations into `target`.
+    pub fn drain_hotkeys_into(&self, target: &mut HotkeyRegistry) {
+        if let Ok(mut hk) = self.committed_hotkeys.lock() {
+            let drained = std::mem::take(&mut *hk);
+            for reg in drained.all() {
+                let _ = target.register(reg.clone());
+            }
+        }
+    }
+
+    fn clear_staged_hotkeys(&self) {
+        if let Ok(mut g) = self.staged_triggers.lock() {
+            g.retain(|act| !matches!(act, DeferredPluginAction::RegisterHotkey { .. }));
+        }
+    }
+
+    fn commit_staged_hotkeys(&self) {
+        let regs: Vec<DeferredPluginAction> = if let Ok(mut g) = self.staged_triggers.lock() {
+            std::mem::take(&mut *g)
+        } else {
+            Vec::new()
+        };
+        if let Ok(mut hk) = self.committed_hotkeys.lock() {
+            for act in regs {
+                if let DeferredPluginAction::RegisterHotkey {
+                    owner_id,
+                    owner_name,
+                    action_id_hash,
+                    label,
+                    vk_code,
+                    modifiers,
+                    allow_conflict,
+                } = act
+                {
+                    let chord = KeyChord::new(
+                        vk_code,
+                        KeyModifiers::from_bits_truncate(modifiers).bits(),
+                    );
+                    let _ = hk.register(HotkeyRegistration {
+                        action_id_hash,
+                        owner_id,
+                        owner_name,
+                        label,
+                        default_chord: chord,
+                        active_chord: chord,
+                        allow_conflict,
+                    });
+                }
+            }
+        }
+    }
+
     pub fn load_script(&self, source: &str) -> Result<(), LuaSandboxError> {
         self.clear_staged_ui_and_menu();
+        self.clear_staged_hotkeys();
         let res = self.with_instruction_budget(|| {
             self.lua
                 .load(source)
@@ -2393,10 +2449,12 @@ impl LuaPluginSandbox {
         match res {
             Ok(()) => {
                 self.commit_staged_ui_and_menu();
+                self.commit_staged_hotkeys();
                 Ok(())
             }
             Err(err) => {
                 self.clear_staged_ui_and_menu();
+                self.clear_staged_hotkeys();
                 Err(err)
             }
         }
@@ -2718,7 +2776,7 @@ mod tests {
                     scope: 5,
                     priority: 5,
                     ttl_sec: Some(10.0),
-                    emergency_mask: 0b111,
+                    emergency_mask: 0b101101,
                 },
                 DeferredPluginAction::AcquireLease {
                     actor_handle,
@@ -2726,7 +2784,7 @@ mod tests {
                     scope: 5,
                     priority: 1,
                     ttl_sec: None,
-                    emergency_mask: 0b111,
+                    emergency_mask: 0b101101,
                 },
             ]
         );

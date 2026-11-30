@@ -2,6 +2,7 @@
 //! `AnimStreamLedger`, semantic linter, and 6-step analytic Two-Bone IK solver.
 
 pub mod anim_layer;
+#[cfg(any(test, feature = "mock"))]
 pub mod audit;
 pub mod bclip;
 pub mod body_proxy;
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 pub use anim_layer::{
     ActorLayerEvalTrace, ConditionTraceNode, ConditionalLayerRunner, LayerCandidateTrace,
 };
+#[cfg(any(test, feature = "mock"))]
 pub use audit::{
     audit_pack_set, audit_scene, build_matrix_pairs, canonical_audit_builds,
     resolve_scene_profile, AuditBudgets, AuditConfig, AuditFlagKind, AuditKeyFrame,

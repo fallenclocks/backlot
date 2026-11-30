@@ -452,7 +452,7 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
                 scope: 5,
                 priority: 5,
                 ttl_sec: Some(10.0),
-                emergency_mask: 0b111,
+                emergency_mask: 0b101101,
             },
         ];
         if actions != expected {

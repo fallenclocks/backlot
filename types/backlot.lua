@@ -481,7 +481,7 @@ function host.trace_anim_layers(actor_handle) end
 ---@param scope_val LeaseScope Lease scope (`"observe_only"`, `"gaze_and_speech"`, `"upper_body_gesture"`, `"full_body_scene"`, `"vehicle_seat"`, `"appearance"`, or `0..=5`).
 ---@param priority_opt? integer Preemption priority (default `0`).
 ---@param ttl_opt? number Optional lease TTL in seconds (auto-expires if not renewed).
----@param mask_opt? integer `EmergencyReleaseMask` bitmask (default `0b111` = release on combat, ragdoll, or death/downed).
+---@param mask_opt? integer `EmergencyReleaseMask` bitmask (default `0b101101` = release on dead, ragdoll, combat, or despawned).
 ---@return boolean
 function host.acquire_lease(actor_handle, scope_val, priority_opt, ttl_opt, mask_opt) end
 

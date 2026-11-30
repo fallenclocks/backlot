@@ -4,14 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+mock = ["backlot-bridge/mock"]
+
 [lints]
 workspace = true
 
 [dependencies]
-backlot-bridge = { workspace = true, features = ["mock"] }
+backlot-bridge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 semver.workspace = true
 glam.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+backlot-bridge = { workspace = true, features = ["mock"] }

@@ -8,7 +8,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-backlot-menu = { path = "../backlot-menu" }
+backlot-menu.workspace = true
 
 [lints]
 workspace = true

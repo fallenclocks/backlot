@@ -16,6 +16,7 @@
 - [SDK Primitives Expansion Plan](sdk-primitives-roadmap.md)
 
 # Project & AI Agent Index
+- [Universal Architecture & Execution Roadmap](ARCHITECTURE.md)
 - [RAGE 8 / RAGE 9 Discovery & Interception Playbook](DISCOVERY_PLAYBOOK.md)
 - [Publishing & Release Plan](PUBLISHING.md)
 - [Roadmap & Stage Tracker](ROADMAP.md)

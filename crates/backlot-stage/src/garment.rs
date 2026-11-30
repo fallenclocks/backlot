@@ -221,6 +221,41 @@ impl GarmentRegistry {
         target_state: GarmentState,
     ) -> Option<&GarmentVariantSpec> {
         let rule = self.get_rule(model_hash, slot, worn_drawable_id)?;
+        Self::variant_for_rule(rule, target_state)
+    }
+
+    /// Look up the first matching [`GarmentVariantSpec`] for `(model_hash, slot, target_state)`
+    /// across all worn drawable rules when the caller does not know the actor's active drawable ID.
+    /// Checks exact `model_hash` rules first, then `None` wildcard rules.
+    pub fn lookup_any_for_slot(
+        &self,
+        model_hash: Option<u64>,
+        slot: GarmentSlot,
+        target_state: GarmentState,
+    ) -> Option<&GarmentVariantSpec> {
+        if target_state == GarmentState::Worn {
+            return None;
+        }
+        if let Some(hash) = model_hash {
+            if let Some(found) = self
+                .rules
+                .iter()
+                .filter(|((mh, s, _), _)| *mh == Some(hash) && *s == slot)
+                .find_map(|(_, rule)| Self::variant_for_rule(rule, target_state))
+            {
+                return Some(found);
+            }
+        }
+        self.rules
+            .iter()
+            .filter(|((mh, s, _), _)| mh.is_none() && *s == slot)
+            .find_map(|(_, rule)| Self::variant_for_rule(rule, target_state))
+    }
+
+    fn variant_for_rule(
+        rule: &GarmentRuleSpec,
+        target_state: GarmentState,
+    ) -> Option<&GarmentVariantSpec> {
         match target_state {
             GarmentState::Worn => None,
             GarmentState::Open => rule.open.as_ref(),

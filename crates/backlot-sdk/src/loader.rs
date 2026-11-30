@@ -182,20 +182,21 @@ unsafe extern "C" fn host_get_core_meter(
         if actor_handle == 0 || out_val.is_null() {
             return SdkStatus::InvalidHandle as u32;
         }
-        let val = if let Ok(qs) = state.query_state.lock() {
-            if let Some(snap) = qs.actors.get(&actor_handle) {
-                match meter_id {
-                    0 => snap.health_norm,
-                    1 => snap.stamina_norm,
-                    _ => 0.85,
-                }
-            } else {
-                0.85
-            }
-        } else {
-            0.85
+        let Ok(qs) = state.query_state.lock() else {
+            return SdkStatus::InternalError as u32;
         };
-        unsafe { out_val.write_unaligned(val) };
+        let val = match meter_id {
+            0 => qs.actors.get(&actor_handle).map(|snap| snap.health_norm),
+            1 => qs.actors.get(&actor_handle).map(|snap| snap.stamina_norm),
+            2 => qs.core_meters.get(&actor_handle).map(|m| m[0]),
+            3 => qs.core_meters.get(&actor_handle).map(|m| m[1]),
+            4 => qs.core_meters.get(&actor_handle).map(|m| m[2]),
+            _ => None,
+        };
+        let Some(v) = val else {
+            return SdkStatus::NotFound as u32;
+        };
+        unsafe { out_val.write_unaligned(v) };
         SdkStatus::Ok as u32
     })
 }
@@ -470,16 +471,6 @@ unsafe extern "C" fn host_get_config_str(
             Ok(k) => k,
             Err(e) => return e as u32,
         };
-        let val = state.config.get(&key).map(String::as_str).or_else(|| {
-            state
-                .query_state
-                .lock()
-                .ok()
-                .and_then(|qs| qs.config.get(&key).cloned())
-                .as_deref()
-                .map(|_| "")
-        });
-        // Check `state.config` first; if absent, check `query_state.config` without lifetime escape.
         let found: Option<String> = state.config.get(&key).cloned().or_else(|| {
             state
                 .query_state
@@ -487,7 +478,6 @@ unsafe extern "C" fn host_get_config_str(
                 .ok()
                 .and_then(|qs| qs.config.get(&key).cloned())
         });
-        let _ = val;
         let Some(value) = found else {
             return SdkStatus::NotFound as u32;
         };
@@ -813,7 +803,7 @@ impl LoadedNativePlugin {
 }
 
 /// Dynamically load a native C-ABI plugin binary, validate its two-way ABI handshake,
-/// invoke `plugin_init(&HostApiVTable)` against a full v0.6 host trampoline, merge
+/// invoke `plugin_init(&HostApiVTable)` against a full v0.8 host trampoline, merge
 /// declarative UI and menu entries, register native hooks into `dispatcher`, and retain
 /// the loaded library handle.
 pub fn load_native_plugin_full(
@@ -822,6 +812,27 @@ pub fn load_native_plugin_full(
     menu: &mut MenuHost,
     dispatcher: &mut HookDispatcher,
     config: BTreeMap<String, String>,
+) -> Result<LoadedNativePlugin, NativeLoadError> {
+    load_native_plugin_with_env(
+        path,
+        ui,
+        menu,
+        dispatcher,
+        config,
+        Arc::new(AddressLookupTable::default()),
+    )
+}
+
+/// Like [`load_native_plugin_full`], pre-populating `address_table` before invoking
+/// `plugin_init` so native plugins can resolve `AddressLib` IDs and native crossmap hashes
+/// during initialization.
+pub fn load_native_plugin_with_env(
+    path: &Path,
+    ui: &mut UiRegistry,
+    menu: &mut MenuHost,
+    dispatcher: &mut HookDispatcher,
+    config: BTreeMap<String, String>,
+    address_table: Arc<AddressLookupTable>,
 ) -> Result<LoadedNativePlugin, NativeLoadError> {
     let lib = unsafe { Library::new(path)? };
     let alive = Arc::new(AtomicBool::new(true));
@@ -841,7 +852,7 @@ pub fn load_native_plugin_full(
         query_state: Mutex::new(Arc::clone(&empty_query_state)),
         empty_query_state,
         deferred_actions: Mutex::new(Vec::new()),
-        address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
+        address_table: Mutex::new(address_table),
         hotkeys: Mutex::new(HotkeyRegistry::new()),
         config,
     }));
@@ -1321,5 +1332,70 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn host_get_core_meter_reads_real_values_and_returns_not_found_when_absent() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let actor = crate::abi::pack_opaque_handle(12, 4);
+        let missing_actor = crate::abi::pack_opaque_handle(99, 1);
+
+        let mut qs = HookQueryState::default();
+        qs.actors.insert(
+            actor,
+            ActorQuerySnapshot {
+                actor_handle: actor,
+                health_norm: 0.72,
+                stamina_norm: 0.48,
+                in_scene: 0,
+                flags: 0,
+                region_hash: 0,
+                pos_xyz: [0.0; 3],
+                _pad: 0,
+            },
+        );
+        qs.core_meters.insert(actor, [0.31, 0.42, 0.53]);
+
+        let state = Box::new(HostTrampolineState {
+            intern_calls: AtomicU64::new(0),
+            abort_calls: AtomicU64::new(0),
+            plugin_id_hash: AtomicU64::new(0x1010),
+            alive,
+            ui: Mutex::new(UiRegistry::default()),
+            menu: Mutex::new(MenuHost::new()),
+            hooks: Mutex::new(Vec::new()),
+            empty_query_state: Arc::new(HookQueryState::default()),
+            query_state: Mutex::new(Arc::new(qs)),
+            deferred_actions: Mutex::new(Vec::new()),
+            address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
+            hotkeys: Mutex::new(HotkeyRegistry::new()),
+            config: BTreeMap::new(),
+        });
+        let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
+
+        let mut val = -1.0f32;
+        unsafe {
+            assert_eq!(host_get_core_meter(ctx, actor, 0, &mut val), SdkStatus::Ok as u32);
+            assert!((val - 0.72).abs() < 1e-5);
+            assert_eq!(host_get_core_meter(ctx, actor, 1, &mut val), SdkStatus::Ok as u32);
+            assert!((val - 0.48).abs() < 1e-5);
+            assert_eq!(host_get_core_meter(ctx, actor, 2, &mut val), SdkStatus::Ok as u32);
+            assert!((val - 0.31).abs() < 1e-5);
+            assert_eq!(host_get_core_meter(ctx, actor, 3, &mut val), SdkStatus::Ok as u32);
+            assert!((val - 0.42).abs() < 1e-5);
+            assert_eq!(host_get_core_meter(ctx, actor, 4, &mut val), SdkStatus::Ok as u32);
+            assert!((val - 0.53).abs() < 1e-5);
+
+            val = 999.0;
+            assert_eq!(
+                host_get_core_meter(ctx, actor, 5, &mut val),
+                SdkStatus::NotFound as u32
+            );
+            assert_eq!(
+                host_get_core_meter(ctx, missing_actor, 0, &mut val),
+                SdkStatus::NotFound as u32
+            );
+            assert!((val - 999.0).abs() < 1e-5);
+        }
     }
 }

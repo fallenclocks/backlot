@@ -1,6 +1,6 @@
 # Backlot — Complete AI Agent Reference Bundle (`llms-full.txt`)
 
-> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI `v0.8` plugins (C++17 / Rust / C#).
+> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI `v0.8` plugins (C++17 / Rust). See `docs/ARCHITECTURE.md` for the 4-layer platform architecture and phase roadmap.
 > **Status:** `0.1.0-preview` · **C-ABI:** `v0.8` (`ABI_MAJOR=0`, `ABI_MINOR=8`, backward-compatible with `v0.1`–`v0.7`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
 
 ---
@@ -142,7 +142,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 
 ### Living-World Guardrails
 - `host.acquire_lease(actor, scope, priority?, ttl_sec?, emergency_mask?) -> boolean`
-  - `scope`: `"observe_only"` (`0`), `"gaze_and_speech"` (`1`), `"upper_body_gesture"` (`2`), `"full_body_scene"` (`3`), `"vehicle_seat"` (`4`), `"appearance"` (`5`); `emergency_mask` default `0b111`.
+  - `scope`: `"observe_only"` (`0`), `"gaze_and_speech"` (`1`), `"upper_body_gesture"` (`2`), `"full_body_scene"` (`3`), `"vehicle_seat"` (`4`), `"appearance"` (`5`); `emergency_mask` default `0b101101`.
 - `host.release_leases() -> boolean`
 - `host.propose_consequence(target_actor, category, consequence, priority, weight, handoff_scene?) -> boolean`
 - `host.set_lethal_interception(actor, enabled, floor_norm?) -> boolean` *(default `floor_norm=0.05`)*
@@ -185,7 +185,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 
 ## 7. C-ABI `v0.8` Native Plugin Contract
 
-- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.8`, backward-compatible with `v0.1`–`v0.7`), `include/backlot_sdk.hpp` (C++17), `include/BacklotSdk.cs` (C# NativeAOT), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
+- **Headers & Wrappers:** `include/plugin_sdk.h` (`v0.8`, backward-compatible with `v0.1`–`v0.7`), `include/backlot_sdk.hpp` (C++17), `crates/backlot-plugin-abi` + `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Rust `cdylib`), `include/backlot_menu.h` (standalone `BacklotMenu.asi`).
 - **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t) -> uint32_t`, `plugin_init(const GtaHostApiVTable*) -> uint32_t`, optional `plugin_shutdown(void)`. Wrap exports in `catch_unwind` / `try-catch` (never unwind across `extern "C"`).
 - **VTable (`22` functions):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`, `set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`.
 - **Status Codes (`GtaSdkStatus`):** `0=Ok`, `1=InvalidHandle`, `2=BufferTooSmall`, `3=AbiMismatch`, `4=ReentrancyDenied`, `5=BudgetExceeded`, `6=InternalError`, `7=NotFound`.

@@ -238,8 +238,8 @@ To ensure every exposed Rust, Lua, and C-ABI primitive actually works in real ga
    * Exercises every exposed Lua & C-ABI primitive end-to-end (actor/vehicle/clock/delta queries, custom meters, status tags, wearables & BOLO, entity leases & preemption, consequence proposals, persistent game timers, tiered `on_tick_1hz`/`on_tick_sim`/`on_frame` cadences, scene trigger + clean teardown, and transactional error rollback).
    * Outputs a per-primitive pass/fail/latency JSON report so both Backlot maintainers (after GTA VI Title Updates) and mod authors (debugging pack/plugin conflicts) can verify the entire stack in seconds.
 
-### 3. Native & Engine Modders (C++17 / Rust / C#)
-* Maintain strict C-ABI backward compatibility (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`, `BacklotSdk.cs`), expose `OnFrame` for native-speed physics/rendering, and keep `AddressLib` + `NativeCrossmap` available for optional heavy modules (`BacklotVisuals`, `BacklotAudio`, `BacklotCombat`).
+### 3. Native & Engine Modders (C++17 / Rust)
+* Maintain strict C-ABI backward compatibility (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), expose `OnFrame` for native-speed physics/rendering, and keep `AddressLib` + `NativeCrossmap` available for optional modules (`backlot-vfs`, `backlot-audio`, and combat/visual extensions in `docs/ARCHITECTURE.md`).
 
 ---
 

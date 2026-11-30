@@ -32,7 +32,8 @@ pub use menu_manifest::{
 };
 pub use loader::{
     load_and_verify_native_plugin, load_native_plugin_full, load_native_plugin_retained,
-    load_native_plugin_with_ui, LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
+    load_native_plugin_with_env, load_native_plugin_with_ui, LoadedNativePlugin,
+    LoadedNativePluginSummary, NativeLoadError,
 };
 pub use lua_sandbox::{
     LuaPluginSandbox, LuaSandboxError, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
@@ -41,7 +42,8 @@ pub use lua_sandbox::{
 };
 pub use plugin_dir::{
     discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
-    LoadedPluginRecord, LoadedPluginSet, PluginKind, PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+    load_plugins_from_dir_with_env, LoadedPluginRecord, LoadedPluginSet, PluginKind,
+    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
 };
 pub use plugin_manifest::{
     load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,
@@ -1304,6 +1306,61 @@ end
         assert_eq!(dispatcher2.dispatch(&ev_frame, &mut ctx), Ok(HookResult::Handled));
         // Default plugin's forbidden on_frame did not fire or error.
         assert!(!dispatcher2.is_plugin_disabled(HookKind::OnFrame, "community.default_tick"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lua_top_level_register_hotkey_commits_on_load_and_rolls_back_on_error() {
+        let sb = LuaPluginSandbox::new("hotkey_top_level", 2 * 1024 * 1024, 50_000).unwrap();
+
+        // Failing chunk must discard top-level hotkey registrations.
+        assert!(sb
+            .load_script(
+                r#"
+                host.register_hotkey("acme.fail", "Fail Key", 0x4B, {"ctrl"}, false)
+                error_nonexistent_fn()
+                "#,
+            )
+            .is_err());
+        let mut hk_empty = HotkeyRegistry::new();
+        sb.drain_hotkeys_into(&mut hk_empty);
+        assert!(hk_empty.is_empty());
+
+        // Valid chunk must commit top-level hotkey and drain via load_plugins_from_dir_with_env.
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_sdk_lua_hotkey_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("floss_hotkey.lua"),
+            r#"
+            host.register_hotkey("acme.floss", "Toggle Floss", 0x4B, {"ctrl"}, false)
+            function on_hotkey(ev)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let mut dispatcher = HookDispatcher::default();
+        let mut menu = MenuHost::new();
+        let set = load_plugins_from_dir_with_env(
+            &dir,
+            &mut dispatcher,
+            &mut menu,
+            &std::collections::BTreeMap::new(),
+            std::sync::Arc::new(AddressLookupTable::default()),
+        )
+        .unwrap();
+        assert!(set.failures.is_empty(), "{:?}", set.failures);
+
+        let triggered = set
+            .hotkeys
+            .dispatch_key_press(KeyChord::new(0x4B, KeyModifiers::CTRL.bits()));
+        assert_eq!(triggered, vec![backlot_bridge::hash_canonical_str("acme.floss")]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

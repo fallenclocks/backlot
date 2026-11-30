@@ -53,8 +53,8 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# Explicitly use unwind so catch_unwind at FFI/hudhook boundaries in backlot-asi
-# traps panics cleanly instead of aborting the host game process.
+# Explicitly use unwind so catch_unwind at FFI/plugin boundaries in backlot-asi
+# traps panics cleanly instead of aborting the host game process (DX12 overlay planned in Phase 1).
 [profile.dev]
 panic = "unwind"
 

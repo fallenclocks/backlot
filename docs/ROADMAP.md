@@ -1,7 +1,9 @@
 # Backlot Roadmap & Stage Tracker
 
-**Baseline Commit:** `6016369` (+ Stage 10C Discovery Kit, Deep Interception Core, Native Prompts & MCM Backend)  
-**Verification Baseline:** `314/314` workspace unit & integration tests + `28/28` `backlot-bridge --all-features` tests passing, `0` clippy warnings (`-D warnings`).  
+> **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the updated 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.
+
+**Baseline Commit:** `246e625` (+ `0.1.0-preview.6` & Phase 0 Architecture Alignment / Audit Bug Remediation)
+**Verification Baseline:** `318/318` workspace unit & integration tests + `28/28` `backlot-bridge --all-features` tests passing, `0` clippy warnings (`-D warnings`).  
 **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned  
 
 > **Maintenance Rule:** Update the checkboxes and baseline commit above as each stage or sprint completes so any new session can resume immediately with full context.
@@ -34,7 +36,7 @@
 - [x] **Stages 1–3 — Core Foundation:** Acyclic crate DAG (`backlot-scan`, `backlot-bridge`, `backlot-stage`, `backlot-cast`, `backlot-sdk`, `backlot-asi`, `backlot-cli`), `manifest.toml` parser/linter, N-actor `SceneRunner` + Two-Bone IK + posture BFS + `AlignmentNudgeStore`, `1Hz` `ActorSim` + `GTASIM1` checksummed sidecars, C-ABI v0.1 + Lua 5.4 sandbox, Blender 4.x/5.x add-on (`tools/blender/backlot_export.py`), Backlot Live Studio (`127.0.0.1:7878`), and dual-OS CI (`macos-latest` + `windows-latest`).
 - [x] **Stage 4 (Sprints 4B & 4C) — Conditional Overrides, Camera & `Rage9Bridge`:** Conditional partial overrides (`[[overrides]]` / `PartialOverrideSpec`), spring-arm `SetCinematicCamera` / `ClearCinematicCamera`, `Rage9Bridge<O: Rage9NativeOps>` + `StubNativeOps` + `Win32Rage9Ops`, `AsiLifecycleController`, atomic `CrashRingBuffer` flush, and loader-lock-safe Windows `DllMain`.
 - [x] **Stage 5 (Sprints 5A, 5B & 5C) — Multi-Pack Loader, Save/Load Recovery & UI SDK v0.2:** Dependency-ordered multi-pack loader & `PackDirWatcher` (`E0220`–`E0225`), `RuntimeHost<Rage9Bridge>` hot-reload & save/load recovery, C-ABI v0.2 declarative `UiRegistry` + Lua `host.*` UI bindings + fault-isolated `/plugins` loader, adoption-focused `README.md`, `docs/animator-guide.md`, and `docs/plugin-sdk-guide.md`.
-- [x] **Hardening Pass — Code Review Remediation (`70dda9a`):** All `C1–C5`, `H1–H11`, `M1–M12`, and `L1–L2` findings resolved and documented in [`docs/internal/CODE_REVIEW.md`](internal/CODE_REVIEW.md) (`85/85` workspace tests + `9/9` `backlot-bridge --all-features`, `0` clippy warnings).
+- [x] **Hardening Pass — Code Review Remediation (`70dda9a`):** Resolved `C1–C5`, `H1–H11`, `M1–M12`, and `L1–L2` findings (`85/85` workspace tests + `9/9` `backlot-bridge --all-features`, `0` clippy warnings).
 
 ---
 
@@ -42,10 +44,10 @@
 
 - [x] Extract zero-dependency `crates/backlot-plugin-abi` and update `templates/sample-plugin-rust` to depend only on `backlot-plugin-abi`.
 - [x] Build standalone `crates/backlot-menu` (depends only on `serde`) + `include/backlot_menu.h` + `MenuFrontendBackend` trait (Day-1 pause drawer + future native GTA VI Pause Menu tab backend), Pause Menu settings tree, radial wheel, L2 interaction prompts, and first-boot welcome guide.
-- [x] Build optional standalone `crates/backlot-menu-asi` (`BacklotMenu.asi`) and feature-gate `backlot-asi` (`menu` feature + runtime detection of an already-loaded `BacklotMenu.asi`).
-- [x] Upgrade Plugin SDK to C-ABI v0.3: native `register_hook`, `plugin_shutdown`, multi-actor `queue_trigger_scene`, live cast/world/UI query APIs, `OnPromptSelected` / `OnRadialSelected` callbacks, Lua parity (`host.import`, `host.get_config`), `SamplePlugin.csproj`, and `templates/sample-menu-mod/`.
+- [x] Build optional standalone `crates/backlot-menu-asi` (`BacklotMenu.asi`) and feature-gate `backlot-asi` (`menu` feature).
+- [x] Upgrade Plugin SDK to C-ABI v0.3: native `register_hook`, `plugin_shutdown`, multi-actor `queue_trigger_scene`, live cast/world/UI query APIs, `OnPromptSelected` / `OnRadialSelected` callbacks, Lua parity (`host.import`, `host.get_config`), and `templates/sample-menu-mod/`.
 - [x] Pack & storage ergonomics: canonical split path resolver (`<GTA6_ROOT>/Backlot/{packs,plugins}` + `%LOCALAPPDATA%\Backlot\{user,saves,logs}`), `[scenes.trigger]` & `[assets]` in `manifest.toml` + `schemas/manifest.schema.json`, pack-namespaced `bone_masks`, `plugin.toml` manifests, per-pack quarantine in `pack_loader.rs`, and non-destructive `user/overrides.toml`.
-- [x] Reorganize internal engineering notes into `docs/internal/` (`ANTIGRAVITY_HANDOFF.md`, `ARCHITECTURE_HANDOFF.md`, `CODE_REVIEW.md`) and update `README.md` + Player/Creator/mod-archive packaging guides.
+- [x] Reorganize documentation and update `README.md` + Player/Creator/mod-archive packaging guides (superseded internal handoffs later consolidated into [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)).
 
 ---
 
@@ -109,7 +111,7 @@
 - [x] Disk-backed `AddressLib` (`BLAL` binary + JSON + FNV-1a checksum) + `NativeCrossmap` (`BLCM` binary + text crossmap parser) + `GameTargetProfile` (`gta6_default` RAGE 9 primary target + optional `rdr2_testbed` RAGE 8 profile for pre-launch validation) + C-ABI v0.6 lookup (`resolve_address_id`, `resolve_native_hash`).
 - [x] VEH crash handler hardening (lock-free atomic `VEH_SLOTS` breadcrumb ring, `attribute_crash_blame`, real `MinidumpExceptionInformation` + `RtlCaptureStackBackTrace` on Windows) + per-plugin latency profiler (`HookDispatcher::profiler_snapshot`, Studio IPC `GetProfilerStats`, `backlot-cli profile`/`addresslib`).
 - [x] Centralized conflict-aware `HotkeyRegistry` (`OnHotkey = 14`, `host.register_hotkey`, C-ABI `register_hotkey`) + declarative `menu.toml` + atomic `menu_settings.json` persistence (`save_menu_settings_atomic` / `load_menu_settings`).
-- [x] Ergonomic C++17 (`include/backlot_sdk.hpp`), Rust (`templates/sample-plugin-rust/src/backlot_wrapper.rs`), and C# (`include/BacklotSdk.cs`) wrapper SDKs + updated starter templates.
+- [x] Ergonomic C++17 (`include/backlot_sdk.hpp`) and Rust (`templates/sample-plugin-rust/src/backlot_wrapper.rs`) wrapper SDKs + updated starter templates.
 
 ---
 

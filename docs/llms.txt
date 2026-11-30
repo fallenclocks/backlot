@@ -8,6 +8,7 @@
 ## 1. Canonical File Map
 
 - **Guides (Humans & Agents):**
+  - `docs/ARCHITECTURE.md` — Master 4-layer platform architecture, red-team guardrails, 18-archetype mod coverage, NSFW/anatomy extensibility primitives, and phased execution tracker.
   - `docs/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
   - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
   - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
@@ -27,11 +28,10 @@
 - **Headers & Language Wrappers:**
   - `include/plugin_sdk.h` (C-ABI `v0.8`)
   - `include/backlot_sdk.hpp` (C++17 wrapper)
-  - `include/BacklotSdk.cs` (.NET 8 NativeAOT wrapper)
   - `include/backlot_menu.h` (Standalone `BacklotMenu.asi` C-ABI `v0.1` + live getters/setters & action draining)
   - `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Safe Rust wrapper over `backlot-plugin-abi` `v0.8`)
 - **Starter Templates & Showcase:**
-  - `templates/sample-anim-pack/`, `templates/sample-override-pack/`, `templates/sample-plugin-lua/`, `templates/sample-plugin-cpp/`, `templates/sample-plugin-rust/`, `templates/sample-plugin-csharp/`, `templates/sample-menu-mod/`
+  - `templates/sample-anim-pack/`, `templates/sample-override-pack/`, `templates/sample-plugin-lua/`, `templates/sample-plugin-cpp/`, `templates/sample-plugin-rust/`, `templates/sample-menu-mod/`
   - `showcase/living-world/` (Flagship Living-World pack + Lua plugin using public SDK only)
 
 ---

@@ -10,9 +10,9 @@ host.register_prompt("acme.lua.prompt.greet", "scene:greeting", "Friendly Greeti
 host.register_radial("acme.lua.radial.wave", "social", "action:wave", "Wave Hello", 10)
 host.set_hud_meter("acme.lua.meter.composure", "needs:composure", "Composure", 0.85, true)
 
-host.register_menu_tab("acme.lua.tab", "Sample Lua Plugin", 10)
-host.register_menu_toggle("acme.lua.tab", "acme.lua.enable", "Enable Greeting", true, 20)
-host.register_menu_slider("acme.lua.tab", "acme.lua.scale", "Composure Scale", 0.85, 0.0, 1.0, 0.05, 10)
+host.register_menu_tab("acme.sample_lua.tab", "Sample Lua Mod", 10)
+host.register_menu_toggle("acme.sample_lua.tab", "acme.lua.enable", "Enable Greeting", true, 20)
+host.register_menu_slider("acme.sample_lua.tab", "acme.lua.scale", "Composure Scale", 0.85, 0.0, 1.0, 0.05, 10)
 
 function on_scene_start(ev)
     -- Always verify transient event views are accessed in-tick.

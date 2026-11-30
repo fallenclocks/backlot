@@ -11,7 +11,7 @@ use backlot_menu::{HotkeyConflict, HotkeyRegistry, MenuHost};
 use crate::{
     abi::{HookKind, SdkStatus},
     hooks::{AddressLookupTable, HookDispatcher},
-    loader::{load_native_plugin_full, LoadedNativePlugin},
+    loader::{load_native_plugin_with_env, LoadedNativePlugin},
     lua_sandbox::{
         LuaPluginSandbox, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
     },
@@ -237,6 +237,7 @@ fn load_lua_plugin(
     dispatcher: &mut HookDispatcher,
     ui: &mut UiRegistry,
     menu: &mut MenuHost,
+    hotkeys: &mut HotkeyRegistry,
 ) -> Result<(LoadedPluginRecord, Arc<Mutex<LuaPluginSandbox>>), String> {
     let name = name_override.unwrap_or_else(|| lua_plugin_name(dir, path));
     let source = read_bounded_lua_script(path)?;
@@ -253,6 +254,7 @@ fn load_lua_plugin(
     sandbox.load_script(&source).map_err(|e| e.to_string())?;
     sandbox.drain_ui_into(ui);
     sandbox.drain_menu_into(menu);
+    sandbox.drain_hotkeys_into(hotkeys);
 
     let plugin_id_hash = sandbox.plugin_id_hash();
     let defined_hooks: Vec<HookKind> = [
@@ -324,6 +326,25 @@ pub fn load_plugins_from_dir_with_config(
     dispatcher: &mut HookDispatcher,
     menu: &mut MenuHost,
     config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+) -> std::io::Result<LoadedPluginSet> {
+    load_plugins_from_dir_with_env(
+        dir,
+        dispatcher,
+        menu,
+        config_overrides,
+        Arc::new(AddressLookupTable::default()),
+    )
+}
+
+/// Fault-isolated automatic loader for `/plugins` directories with `plugin.toml` dependency
+/// sorting, per-plugin config overrides, `MenuHost` wiring, and a pre-populated `address_table`
+/// available inside native plugins' `plugin_init`.
+pub fn load_plugins_from_dir_with_env(
+    dir: &Path,
+    dispatcher: &mut HookDispatcher,
+    menu: &mut MenuHost,
+    config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    address_table: Arc<AddressLookupTable>,
 ) -> std::io::Result<LoadedPluginSet> {
     let mut set = LoadedPluginSet::default();
     if !dir.exists() {
@@ -403,6 +424,7 @@ pub fn load_plugins_from_dir_with_config(
         match kind {
             PluginKind::Lua54 => {
                 let allow_on_frame = manifest.has_capability(CAPABILITY_ON_FRAME);
+                let prev_conflicts = set.hotkeys.conflicts().len();
                 match load_lua_plugin(
                     dir,
                     &entry_path,
@@ -412,8 +434,11 @@ pub fn load_plugins_from_dir_with_config(
                     dispatcher,
                     &mut set.ui,
                     menu,
+                    &mut set.hotkeys,
                 ) {
                     Ok((record, sandbox)) => {
+                        set.hotkey_conflicts
+                            .extend(set.hotkeys.conflicts()[prev_conflicts..].iter().cloned());
                         let plugin_hash = record.plugin_id_hash;
                         if let Some(plugin_folder) = entry_path.parent() {
                             let menu_toml = plugin_folder.join("menu.toml");
@@ -448,18 +473,22 @@ pub fn load_plugins_from_dir_with_config(
                 }
             }
             PluginKind::NativeCAbi => {
-                match load_native_plugin_full(
+                let prev_conflicts = set.hotkeys.conflicts().len();
+                match load_native_plugin_with_env(
                     &entry_path,
                     &mut set.ui,
                     menu,
                     dispatcher,
                     merged_config,
+                    Arc::clone(&address_table),
                 ) {
                     Ok(plugin) => {
                         let summary = plugin.summary();
                         let plugin_hash = summary.plugin_id_hash;
                         let plugin_name = summary.name.clone();
                         plugin.drain_hotkeys_into(&mut set.hotkeys);
+                        set.hotkey_conflicts
+                            .extend(set.hotkeys.conflicts()[prev_conflicts..].iter().cloned());
                         if let Some(plugin_folder) = entry_path.parent() {
                             let menu_toml = plugin_folder.join("menu.toml");
                             if menu_toml.is_file() {
@@ -505,8 +534,21 @@ pub fn load_plugins_from_dir_with_config(
             PluginKind::Lua54 => {
                 let name = lua_plugin_name(dir, &path);
                 let cfg = config_overrides.get(&name).cloned().unwrap_or_default();
-                match load_lua_plugin(dir, &path, None, cfg, false, dispatcher, &mut set.ui, menu) {
+                let prev_conflicts = set.hotkeys.conflicts().len();
+                match load_lua_plugin(
+                    dir,
+                    &path,
+                    None,
+                    cfg,
+                    false,
+                    dispatcher,
+                    &mut set.ui,
+                    menu,
+                    &mut set.hotkeys,
+                ) {
                     Ok((record, sandbox)) => {
+                        set.hotkey_conflicts
+                            .extend(set.hotkeys.conflicts()[prev_conflicts..].iter().cloned());
                         set.loaded.push(record);
                         set.lua_sandboxes.push(sandbox);
                     }
@@ -520,9 +562,20 @@ pub fn load_plugins_from_dir_with_config(
                     .and_then(|stem| config_overrides.get(stem))
                     .cloned()
                     .unwrap_or_default();
-                match load_native_plugin_full(&path, &mut set.ui, menu, dispatcher, cfg) {
+                let prev_conflicts = set.hotkeys.conflicts().len();
+                match load_native_plugin_with_env(
+                    &path,
+                    &mut set.ui,
+                    menu,
+                    dispatcher,
+                    cfg,
+                    Arc::clone(&address_table),
+                ) {
                     Ok(plugin) => {
                         let summary = plugin.summary();
+                        plugin.drain_hotkeys_into(&mut set.hotkeys);
+                        set.hotkey_conflicts
+                            .extend(set.hotkeys.conflicts()[prev_conflicts..].iter().cloned());
                         set.loaded.push(LoadedPluginRecord {
                             name: summary.name.clone(),
                             path,

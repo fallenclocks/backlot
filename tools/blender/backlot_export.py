@@ -390,11 +390,11 @@ class SocketData:
     entry_radius_m: Optional[float] = None
     min_depth_m: Optional[float] = None
     max_depth_m: Optional[float] = None
-    curve_bend_deg: Optional[float] = None
+    curve_bend_deg: Optional[Tuple[float, float]] = None
     chain_bones: Optional[List[str]] = None
     segment_radii_m: Optional[List[float]] = None
     max_bend_per_joint_deg: Optional[float] = None
-    patch_radii_m: Optional[Tuple[float, float]] = None
+    patch_radii_m: Optional[Tuple[float, float, float]] = None
     compliance: Optional[float] = None
     max_squish_mm: Optional[float] = None
     sdf_path: Optional[str] = None
@@ -916,8 +916,9 @@ def convert_bvh_file_to_pack(
     bclip_path.write_bytes(raw_bytes)
 
     duration_sec = max(1e-3, clip.duration_ms / 1000.0)
+    pack_slug = re.sub(r"[^a-z0-9-]+", "-", resolved_id.lower()).strip("-") or "clip"
     scene_data = SceneExportData(
-        pack_id=f"bvh_{resolved_id}".lower(),
+        pack_id=f"bvh.{pack_slug}",
         pack_name=f"BVH Import ({resolved_id})",
         pack_version="0.1.0",
         scene_id=f"bvh_{resolved_id}".lower(),
@@ -1672,7 +1673,6 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
             "entry_radius_m",
             "min_depth_m",
             "max_depth_m",
-            "curve_bend_deg",
             "max_bend_per_joint_deg",
             "compliance",
             "max_squish_mm",
@@ -1680,6 +1680,11 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
             fval = getattr(sock, fname)
             if fval is not None and not math.isfinite(float(fval)):
                 errors.append(f"Socket '{sock.name}' {fname} must be a finite float")
+        if sock.curve_bend_deg is not None:
+            if len(sock.curve_bend_deg) != 2 or not all(
+                math.isfinite(float(v)) for v in sock.curve_bend_deg
+            ):
+                errors.append(f"Socket '{sock.name}' curve_bend_deg must contain 2 finite floats")
         if sock.entry_radius_m is not None and float(sock.entry_radius_m) <= 0.0:
             errors.append(f"Socket '{sock.name}' entry_radius_m must be > 0")
         if (
@@ -1696,10 +1701,10 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
             if not all(math.isfinite(float(v)) and float(v) > 0.0 for v in sock.segment_radii_m):
                 errors.append(f"Socket '{sock.name}' segment_radii_m values must be finite floats > 0")
         if sock.patch_radii_m is not None:
-            if len(sock.patch_radii_m) != 2 or not all(
+            if len(sock.patch_radii_m) != 3 or not all(
                 math.isfinite(float(v)) and float(v) > 0.0 for v in sock.patch_radii_m
             ):
-                errors.append(f"Socket '{sock.name}' patch_radii_m must contain 2 finite floats > 0")
+                errors.append(f"Socket '{sock.name}' patch_radii_m must contain 3 finite floats > 0")
         if sock.sdf_path is not None and not str(sock.sdf_path).strip():
             errors.append(f"Socket '{sock.name}' sdf_path cannot be empty")
 
@@ -1838,7 +1843,8 @@ def render_manifest_toml(data: SceneExportData) -> str:
         if sock.max_depth_m is not None:
             lines.append(f"max_depth_m = {float(sock.max_depth_m):.4f}")
         if sock.curve_bend_deg is not None:
-            lines.append(f"curve_bend_deg = {float(sock.curve_bend_deg):.2f}")
+            bend_str = ", ".join(f"{float(v):.2f}" for v in sock.curve_bend_deg)
+            lines.append(f"curve_bend_deg = [{bend_str}]")
         if sock.chain_bones is not None:
             lines.append(f"chain_bones = {_toml_val(list(sock.chain_bones))}")
         if sock.segment_radii_m is not None:
@@ -3089,8 +3095,24 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
             except TypeError:
                 return None
 
+        raw_bend = _sock_prop("curve_bend_deg")
+        curve_bend: Optional[Tuple[float, float]] = None
+        if raw_bend is not None and raw_bend != "":
+            if isinstance(raw_bend, (int, float)):
+                curve_bend = (float(raw_bend), 0.0)
+            else:
+                bend_vals = _opt_float_list("curve_bend_deg")
+                if bend_vals:
+                    curve_bend = (
+                        bend_vals[0],
+                        bend_vals[1] if len(bend_vals) > 1 else 0.0,
+                    )
+
         raw_patch = _opt_float_list("patch_radii_m")
-        patch_radii = (raw_patch[0], raw_patch[1]) if (raw_patch is not None and len(raw_patch) >= 2) else None
+        patch_radii: Optional[Tuple[float, float, float]] = None
+        if raw_patch is not None and len(raw_patch) >= 2:
+            r2 = raw_patch[2] if len(raw_patch) >= 3 else min(raw_patch[0], raw_patch[1])
+            patch_radii = (raw_patch[0], raw_patch[1], r2)
         raw_sdf = _sock_prop("sdf_path")
         sdf_path = str(raw_sdf).strip() if raw_sdf is not None and str(raw_sdf).strip() else None
 
@@ -3105,7 +3127,7 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 entry_radius_m=_opt_float("entry_radius_m"),
                 min_depth_m=_opt_float("min_depth_m"),
                 max_depth_m=_opt_float("max_depth_m"),
-                curve_bend_deg=_opt_float("curve_bend_deg"),
+                curve_bend_deg=curve_bend,
                 chain_bones=_opt_str_list("chain_bones"),
                 segment_radii_m=_opt_float_list("segment_radii_m"),
                 max_bend_per_joint_deg=_opt_float("max_bend_per_joint_deg"),
@@ -3845,10 +3867,11 @@ if HAS_BPY:
             max=2.0,
             precision=4,
         )
-        curve_bend_deg: bpy.props.FloatProperty(  # type: ignore
+        curve_bend_deg: bpy.props.FloatVectorProperty(  # type: ignore
             name="Curve Bend (deg)",
-            description="Corridor centerline bend angle in degrees",
-            default=15.0,
+            description="Corridor centerline bend angles [pitch_deg, yaw_deg]",
+            size=2,
+            default=(15.0, 0.0),
             min=-90.0,
             max=90.0,
             precision=2,
@@ -3873,9 +3896,9 @@ if HAS_BPY:
         )
         patch_radii_m: bpy.props.FloatVectorProperty(  # type: ignore
             name="Patch Radii (m)",
-            description="Surface patch (u, v) half-extents in meters",
-            size=2,
-            default=(0.06, 0.05),
+            description="Surface patch (rx, ry, rz) half-extents in meters",
+            size=3,
+            default=(0.06, 0.05, 0.04),
             min=0.001,
             max=1.0,
             precision=4,
@@ -4034,7 +4057,7 @@ if HAS_BPY:
                 sock_obj["entry_radius_m"] = float(self.entry_radius_m)
                 sock_obj["min_depth_m"] = float(self.min_depth_m)
                 sock_obj["max_depth_m"] = float(self.max_depth_m)
-                sock_obj["curve_bend_deg"] = float(self.curve_bend_deg)
+                sock_obj["curve_bend_deg"] = [float(self.curve_bend_deg[0]), float(self.curve_bend_deg[1])]
             elif self.kind == "chain":
                 if self.chain_bones.strip():
                     sock_obj["chain_bones"] = [b.strip() for b in self.chain_bones.split(",") if b.strip()]
@@ -4048,7 +4071,11 @@ if HAS_BPY:
                         return {"CANCELLED"}
                 sock_obj["max_bend_per_joint_deg"] = float(self.max_bend_per_joint_deg)
             elif self.kind == "surface_patch":
-                sock_obj["patch_radii_m"] = [float(self.patch_radii_m[0]), float(self.patch_radii_m[1])]
+                sock_obj["patch_radii_m"] = [
+                    float(self.patch_radii_m[0]),
+                    float(self.patch_radii_m[1]),
+                    float(self.patch_radii_m[2]),
+                ]
                 sock_obj["compliance"] = float(self.compliance)
                 sock_obj["max_squish_mm"] = float(self.max_squish_mm)
 

@@ -9,7 +9,7 @@ workspace = true
 
 [dependencies]
 backlot-bridge = { workspace = true, features = ["mock"] }
-backlot-stage.workspace = true
+backlot-stage = { workspace = true, features = ["mock"] }
 backlot-cast.workspace = true
 backlot-sdk.workspace = true
 backlot-scan.workspace = true
