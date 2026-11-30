@@ -94,6 +94,20 @@ pub struct ExternalMenuAsiClient {
 }
 
 #[cfg(all(feature = "menu", target_os = "windows"))]
+type RegisterChoiceFn = unsafe extern "C" fn(
+    u64,
+    u64,
+    u64,
+    *const u8,
+    usize,
+    u32,
+    *const u8,
+    usize,
+    u8,
+    i32,
+) -> u32;
+
+#[cfg(all(feature = "menu", target_os = "windows"))]
 #[allow(unsafe_code)]
 #[derive(Clone, Copy)]
 struct Win32MenuAsiFns {
@@ -102,20 +116,7 @@ struct Win32MenuAsiFns {
     set_open: unsafe extern "C" fn(u32),
     clear_owner: unsafe extern "C" fn(u64) -> u32,
     drain_action: unsafe extern "C" fn(*mut u64, *mut u64, *mut u64) -> u32,
-    register_choice: Option<
-        unsafe extern "C" fn(
-            u64,
-            u64,
-            u64,
-            *const u8,
-            usize,
-            u32,
-            *const u8,
-            usize,
-            u8,
-            i32,
-        ) -> u32,
-    >,
+    register_choice: Option<RegisterChoiceFn>,
 }
 
 #[cfg(feature = "menu")]
@@ -132,38 +133,37 @@ impl ExternalMenuAsiClient {
     #[cfg(target_os = "windows")]
     #[allow(unsafe_code)]
     pub fn try_connect_loaded() -> Option<Self> {
-        use core::ffi::c_void;
+        use core::ffi::{c_char, c_void, CStr};
         #[link(name = "kernel32")]
         extern "system" {
-            fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
-            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+            fn GetModuleHandleA(lp_module_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
         }
         // SAFETY: Null-terminated ASCII module name; non-owning handle lookup.
-        let module = unsafe { GetModuleHandleA(b"BacklotMenu.asi\0".as_ptr()) };
+        let module = unsafe { GetModuleHandleA(c"BacklotMenu.asi".as_ptr()) };
         if module.is_null() {
             return None;
         }
-        let load = |sym: &[u8]| -> Option<*mut c_void> {
+        let load = |sym: &CStr| -> Option<*mut c_void> {
             // SAFETY: `module` is valid non-null HMODULE, `sym` is NUL-terminated.
             let p = unsafe { GetProcAddress(module, sym.as_ptr()) };
             (!p.is_null()).then_some(p)
         };
-        let api_version: unsafe extern "C" fn() -> u32 = unsafe {
-            core::mem::transmute(load(b"backlot_menu_api_version\0")?)
-        };
+        let api_version: unsafe extern "C" fn() -> u32 =
+            unsafe { core::mem::transmute(load(c"backlot_menu_api_version")?) };
         let is_open: unsafe extern "C" fn() -> u32 =
-            unsafe { core::mem::transmute(load(b"backlot_menu_is_open\0")?) };
+            unsafe { core::mem::transmute(load(c"backlot_menu_is_open")?) };
         let set_open: unsafe extern "C" fn(u32) =
-            unsafe { core::mem::transmute(load(b"backlot_menu_set_open\0")?) };
+            unsafe { core::mem::transmute(load(c"backlot_menu_set_open")?) };
         let clear_owner: unsafe extern "C" fn(u64) -> u32 =
-            unsafe { core::mem::transmute(load(b"backlot_menu_clear_owner\0")?) };
+            unsafe { core::mem::transmute(load(c"backlot_menu_clear_owner")?) };
         let drain_action: unsafe extern "C" fn(*mut u64, *mut u64, *mut u64) -> u32 =
-            unsafe { core::mem::transmute(load(b"backlot_menu_drain_action\0")?) };
+            unsafe { core::mem::transmute(load(c"backlot_menu_drain_action")?) };
         // SAFETY: `api_version` resolved cleanly above.
         let ver = unsafe { api_version() };
-        let register_choice = if (ver & 0xFFFF) >= 2 {
-            load(b"backlot_menu_register_choice\0")
-                .map(|p| unsafe { core::mem::transmute(p) })
+        let register_choice: Option<RegisterChoiceFn> = if (ver & 0xFFFF) >= 2 {
+            load(c"backlot_menu_register_choice")
+                .map(|p| unsafe { core::mem::transmute::<*mut c_void, RegisterChoiceFn>(p) })
         } else {
             None
         };
