@@ -46,6 +46,11 @@ pub trait GameBridge: Send + 'static {
         ignore: &[EntityHandle],
     ) -> Option<SurfaceHit>;
 
+    /// Returns `true` when an online / multiplayer network session is active (fail-closed safety gate).
+    fn is_online_session_active(&mut self) -> bool {
+        false
+    }
+
     /// Synchronous ground-slope & bounding clearance probe before entering Stage 2.
     fn check_spatial_clearance(
         &self,

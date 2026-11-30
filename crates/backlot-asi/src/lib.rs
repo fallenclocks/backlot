@@ -171,12 +171,22 @@ mod win32_sp_gate {
     }
 
     pub fn is_online_or_anticheat_active() -> bool {
+        const FORBIDDEN_DLLS: &[&core::ffi::CStr] = &[
+            c"BEClient_x64.dll",
+            c"BEClient2_x64.dll",
+            c"BEService_x64.dll",
+            c"EasyAntiCheat_x64.dll",
+            c"EasyAntiCheat_EOS_x64.dll",
+            c"EasyAntiCheat_EOS.dll",
+            c"EasyAntiCheat.dll",
+            c"EasyAntiCheat_WOW64.dll",
+            c"RockstarAntiCheat.dll",
+        ];
         // SAFETY: Null-terminated static ASCII module names passed to `GetModuleHandleA`.
         let anticheat_loaded = unsafe {
-            !GetModuleHandleA(c"BEClient_x64.dll".as_ptr().cast::<u8>()).is_null()
-                || !GetModuleHandleA(c"BEService_x64.dll".as_ptr().cast::<u8>()).is_null()
-                || !GetModuleHandleA(c"EasyAntiCheat_x64.dll".as_ptr().cast::<u8>()).is_null()
-                || !GetModuleHandleA(c"EasyAntiCheat_EOS_x64.dll".as_ptr().cast::<u8>()).is_null()
+            FORBIDDEN_DLLS
+                .iter()
+                .any(|name| !GetModuleHandleA(name.as_ptr().cast::<u8>()).is_null())
         };
         if anticheat_loaded {
             return true;
@@ -184,7 +194,13 @@ mod win32_sp_gate {
         std::env::args().any(|arg| {
             matches!(
                 arg.to_ascii_lowercase().as_str(),
-                "-online" | "--online" | "-multiplayer" | "--multiplayer"
+                "-online"
+                    | "--online"
+                    | "-multiplayer"
+                    | "--multiplayer"
+                    | "-gtaonline"
+                    | "-rdronline"
+                    | "-sconlineonly"
             )
         })
     }
@@ -3137,6 +3153,130 @@ impl<B: GameBridge> RuntimeHost<B> {
     pub fn loaded_plugin_count(&self) -> usize {
         self.loaded_plugins.iter().map(|s| s.loaded.len()).sum()
     }
+
+    /// Build a tear-free 2D/3D DX12 [`backlot_native::OverlayDrawList`] from current snapshot,
+    /// active scenes, and menu host state without mutating simulation state.
+    pub fn build_overlay_draw_list(
+        &self,
+        tick: u64,
+        camera: Option<&backlot_native::CameraProjection>,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> backlot_native::OverlayDrawList {
+        use backlot_native::{push_world_axes_3d, push_world_box_3d, OverlayColor, OverlayDrawList};
+
+        let mut dl = OverlayDrawList::default();
+        dl.clear_for_tick(tick, viewport_w.max(1), viewport_h.max(1));
+
+        if let Some(proj) = camera {
+            for actor in self.main_snapshot.actors.iter().take(16) {
+                let is_player = actor.handle == self.main_snapshot.player_handle;
+                let color = if is_player {
+                    OverlayColor::CYAN
+                } else {
+                    OverlayColor::AMBER
+                };
+                let center = [
+                    actor.root.position[0],
+                    actor.root.position[1],
+                    actor.root.position[2] + 0.9,
+                ];
+                let _ = push_world_box_3d(&mut dl, proj, center, [0.35, 0.35, 0.9], 1.5, color);
+                if is_player {
+                    let _ = push_world_axes_3d(&mut dl, proj, actor.root.position, 0.75, 2.0);
+                }
+            }
+        }
+
+        #[cfg(feature = "menu")]
+        {
+            if self.menu_host.is_open() {
+                dl.push_filled_rect(24.0, 24.0, 440.0, 320.0, OverlayColor::PANEL_BG);
+                dl.push_filled_rect(24.0, 24.0, 440.0, 28.0, OverlayColor::HEADER_BG);
+                dl.push_rect_outline(24.0, 24.0, 440.0, 320.0, 1.5, OverlayColor::ACCENT);
+                dl.push_text(
+                    34.0,
+                    31.0,
+                    1.0,
+                    OverlayColor::WHITE,
+                    "BACKLOT LIVE MENU [F4]",
+                );
+                dl.push_text(
+                    34.0,
+                    60.0,
+                    1.0,
+                    OverlayColor::CYAN,
+                    format!(
+                        "tick={} actors={} scenes={} packs={} plugins={} nudges={}",
+                        tick,
+                        self.main_snapshot.actors.len(),
+                        self.runner.active_count(),
+                        self.loaded_pack_count(),
+                        self.loaded_plugin_count(),
+                        self.nudges.len(),
+                    ),
+                );
+                let tabs = self.menu_host.tabs();
+                let mut row_y = 84.0f32;
+                for tab in tabs.iter().take(4) {
+                    dl.push_text(
+                        34.0,
+                        row_y,
+                        1.0,
+                        OverlayColor::AMBER,
+                        format!("[{}]", tab.title),
+                    );
+                    row_y += 20.0;
+                    for item in self.menu_host.items_for_tab(tab.id_hash).into_iter().take(6) {
+                        let val_str = match &item.value {
+                            backlot_menu::MenuValue::Toggle(v) => {
+                                if *v { "[ON]".to_string() } else { "[OFF]".to_string() }
+                            }
+                            backlot_menu::MenuValue::Slider { value, .. } => {
+                                format!("{value:.2}")
+                            }
+                            backlot_menu::MenuValue::Choice { selected, options } => options
+                                .get(*selected)
+                                .cloned()
+                                .unwrap_or_else(|| format!("#{selected}")),
+                            backlot_menu::MenuValue::Action => "[RUN]".to_string(),
+                            backlot_menu::MenuValue::ReadOnly(s) => s.clone(),
+                        };
+                        dl.push_text(
+                            46.0,
+                            row_y,
+                            1.0,
+                            OverlayColor::WHITE,
+                            format!("{}: {}", item.label, val_str),
+                        );
+                        row_y += 18.0;
+                        if row_y > 322.0 {
+                            break;
+                        }
+                    }
+                    if row_y > 322.0 {
+                        break;
+                    }
+                }
+                return dl;
+            }
+        }
+
+        dl.push_filled_rect(24.0, 24.0, 290.0, 26.0, OverlayColor::PANEL_BG);
+        dl.push_rect_outline(24.0, 24.0, 290.0, 26.0, 1.0, OverlayColor::ACCENT);
+        dl.push_text(
+            32.0,
+            30.0,
+            1.0,
+            OverlayColor::WHITE,
+            format!(
+                "BACKLOT [F4] | actors={} scenes={}",
+                self.main_snapshot.actors.len(),
+                self.runner.active_count(),
+            ),
+        );
+        dl
+    }
 }
 
 /// Detect the active `GameTargetProfile` from the host executable name.
@@ -3156,7 +3296,7 @@ pub fn detect_target_profile(exe_name: &str) -> GameTargetProfile {
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn detect_live_module_base() -> u64 {
+pub(crate) fn detect_live_module_base() -> u64 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut core::ffi::c_void;
@@ -3166,7 +3306,8 @@ fn detect_live_module_base() -> u64 {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn detect_live_module_base() -> u64 {
+#[allow(dead_code)]
+pub(crate) fn detect_live_module_base() -> u64 {
     0
 }
 
@@ -3175,7 +3316,7 @@ fn write_json_dump(path: &Path, payload: &serde_json::Value) -> std::io::Result<
     write_file_atomic(path, &bytes)
 }
 
-fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
+pub(crate) fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
     let blal = backlot_root.join("addresslib.blal");
     if blal.is_file() {
         if let Ok(bytes) = std::fs::read(&blal) {
@@ -3195,7 +3336,7 @@ fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
     None
 }
 
-fn load_optional_crossmap(backlot_root: &Path, game_id: &str) -> Option<NativeCrossmap> {
+pub(crate) fn load_optional_crossmap(backlot_root: &Path, game_id: &str) -> Option<NativeCrossmap> {
     let blcm = backlot_root.join("crossmap.blcm");
     if blcm.is_file() {
         if let Ok(bytes) = std::fs::read(&blcm) {
@@ -3229,6 +3370,7 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     applied_nudges_count: u64,
     processed_dump_count: u64,
     recent_dumps: Vec<(DumpKind, std::path::PathBuf)>,
+    halted_by_safety_gate: bool,
 }
 
 impl<B: GameBridge> LiveBootstrapSession<B> {
@@ -3365,7 +3507,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             applied_nudges_count: 0,
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
+            halted_by_safety_gate: false,
         }
+    }
+
+    /// Returns `true` when the continuous anti-cheat or Online network session gate tripped.
+    pub fn is_halted_by_safety_gate(&self) -> bool {
+        self.halted_by_safety_gate
     }
 
     pub fn ipc_port(&self) -> Option<u16> {
@@ -3388,7 +3536,45 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     }
 
     pub fn step_once(&mut self) {
+        if self.halted_by_safety_gate {
+            return;
+        }
         self.tick = self.tick.saturating_add(1);
+
+        let online_now = self.host.bridge.is_online_session_active();
+        let periodic_ac_blocked = if self.tick == 1 || self.tick.is_multiple_of(30) {
+            is_online_or_anticheat_active()
+        } else {
+            false
+        };
+        if online_now || periodic_ac_blocked {
+            self.halted_by_safety_gate = true;
+            let _ = self.host.prepare_for_save_or_load(self.tick);
+            if let Some(log) = &self.logger {
+                let _ = log.log(
+                    "ERROR",
+                    "gate",
+                    "single-player / Online safety gate tripped; halted runtime and restored actors",
+                );
+            }
+            let cleared = self.host.build_overlay_draw_list(self.tick, None, 1920, 1080);
+            let _ = backlot_native::global_overlay_queue().publish_draw_list(&cleared);
+            return;
+        }
+
+        // Drain keyboard transitions captured by DX12 WndProc wait-free before running hooks.
+        let mut keys = Vec::new();
+        backlot_native::global_overlay_queue().drain_keys(32, &mut keys);
+        for ev in keys {
+            if ev.is_down && !ev.was_down {
+                #[cfg(feature = "menu")]
+                if ev.vk == 0x73 {
+                    let next_open = !self.host.menu_host.is_open();
+                    self.host.menu_host.set_open(next_open);
+                }
+                let _ = self.host.dispatch_key_press(KeyChord::new(ev.vk, 0), self.tick);
+            }
+        }
 
         // When a world snapshot is already available (tick 2+), apply pending Studio nudges
         // before ticking so IK retargeting reflects them on this tick immediately.
@@ -3471,6 +3657,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 }
             }
         }
+
+        let overlay = self.host.build_overlay_draw_list(self.tick, None, 1920, 1080);
+        let _ = backlot_native::global_overlay_queue().publish_draw_list(&overlay);
     }
 
     pub fn shutdown(&mut self) {
@@ -6475,5 +6664,171 @@ exposes_flags = ["exposed_torso"]
             "expected resolved drawable=12, texture=3, thickness_mm=8.5, got {:?}",
             host.pending_init_cmds
         );
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_recursive(&path, &target);
+            } else {
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn phase1_pocs_load_together_hot_reload_render_overlay_and_enforce_online_gate() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_phase1_pocs_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let poc_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs");
+
+        copy_dir_recursive(
+            &poc_root.join("freecam/packs/backlot.poc.freecam"),
+            &game_root.join("Backlot/packs/backlot.poc.freecam"),
+        );
+        copy_dir_recursive(
+            &poc_root.join("floss-emote/packs/backlot.poc.floss"),
+            &game_root.join("Backlot/packs/backlot.poc.floss"),
+        );
+        for (src, dst) in [
+            ("freecam/plugins/freecam", "freecam"),
+            ("floss-emote/plugins/floss-emote", "floss-emote"),
+            ("gameplay-sandbox/plugins/gameplay-sandbox", "gameplay-sandbox"),
+        ] {
+            copy_dir_recursive(
+                &poc_root.join(src),
+                &game_root.join("Backlot/plugins").join(dst),
+            );
+        }
+
+        let mut bridge = MockBridge::default();
+        let player = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            backlot_bridge::SkeletonMetrics::preset_average(),
+            true,
+        );
+
+        let mut session = LiveBootstrapSession::start(
+            bridge,
+            &game_root,
+            "RDR2.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        assert_eq!(session.profile.game_id, "rdr2_testbed");
+        assert_eq!(session.host.loaded_pack_count(), 2);
+        assert_eq!(session.host.loaded_plugin_count(), 3);
+        assert!(!session.host.bclip_library.is_empty());
+
+        // Drain any stale key events before stepping.
+        let mut stale_keys = Vec::new();
+        backlot_native::global_overlay_queue().drain_keys(128, &mut stale_keys);
+
+        // Warmup tick populates main_snapshot.player_handle & HookQueryState before hotkey triggers.
+        session.step_once();
+
+        // Trigger F6 (Freecam PoC) + F8 (Sandbox Quick Cash PoC) via WndProc overlay key ring.
+        assert!(backlot_native::global_overlay_queue().push_key(
+            backlot_native::OverlayKeyEvent {
+                vk: 0x73, // VK_F4 menu open
+                is_down: true,
+                was_down: false,
+            }
+        ));
+        assert!(backlot_native::global_overlay_queue().push_key(
+            backlot_native::OverlayKeyEvent {
+                vk: 0x75, // F6 freecam
+                is_down: true,
+                was_down: false,
+            }
+        ));
+        assert!(backlot_native::global_overlay_queue().push_key(
+            backlot_native::OverlayKeyEvent {
+                vk: 0x77, // F8 sandbox quick cash
+                is_down: true,
+                was_down: false,
+            }
+        ));
+
+        for _ in 0..4 {
+            session.step_once();
+        }
+        assert!(!session.is_halted_by_safety_gate());
+        assert!(
+            session.host.runner.active_count() >= 1,
+            "expected PoC scene active after hotkey trigger"
+        );
+
+        // Verify DX12 OverlayDrawList + 3D projection + wait-free queue consumption.
+        let cam = backlot_native::CameraProjection::from_pose(
+            [0.0, -5.0, 2.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            60.0,
+            1280,
+            720,
+        );
+        let draw_3d = session.host.build_overlay_draw_list(4, Some(&cam), 1280, 720);
+        assert!(
+            draw_3d
+                .commands
+                .iter()
+                .any(|c| matches!(c, backlot_native::OverlayCommand::Line2D { .. })),
+            "expected projected 3D actor wireframe lines in overlay draw list"
+        );
+        #[cfg(feature = "menu")]
+        {
+            assert!(session.host.menu_host.is_open());
+            assert!(session.host.menu_host.tab_count() >= 3);
+            assert!(draw_3d
+                .commands
+                .iter()
+                .any(|c| matches!(c, backlot_native::OverlayCommand::FilledRect { .. })));
+        }
+        let rgba = backlot_native::rasterize_draw_list_rgba(&draw_3d, 320, 180);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        // Verify Floss Emote trigger (F7) & hot-reload preserve plugin count without duplication.
+        assert!(backlot_native::global_overlay_queue().push_key(
+            backlot_native::OverlayKeyEvent {
+                vk: 0x76, // F7 floss
+                is_down: true,
+                was_down: false,
+            }
+        ));
+        session.step_once();
+
+        let _ = session.host.swap_packs(&[], 10);
+        assert_eq!(session.host.loaded_plugin_count(), 3);
+        let _ = player;
+
+        // Flip Online network flag -> continuous safety gate must halt runtime immediately!
+        session.host.bridge.online_session_active = true;
+        session.step_once();
+        assert!(session.is_halted_by_safety_gate());
+        assert_eq!(session.host.runner.active_count(), 0);
+        let halted_tick = session.tick;
+        session.step_once();
+        assert_eq!(
+            session.tick, halted_tick,
+            "halted session must not advance simulation ticks"
+        );
+
+        session.shutdown();
+        let log_contents = std::fs::read_to_string(data_root.join("logs/backlot.log")).unwrap();
+        assert!(log_contents.contains("safety gate tripped"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

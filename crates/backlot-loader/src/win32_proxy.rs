@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     append_loader_log, discover_asi_modules, evaluate_single_player_gate, load_loader_config,
-    resolve_log_path, LoaderConfig,
+    resolve_log_path, LoaderConfig, FORBIDDEN_ANTICHEAT_PROBE_DLLS,
 };
 
 #[link(name = "kernel32")]
@@ -39,6 +39,24 @@ extern "system" {
     fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
     fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
     fn GetLastError() -> u32;
+    fn Sleep(dw_milliseconds: u32);
+}
+
+unsafe fn check_win32_single_player_gate() -> crate::SinglePlayerGateVerdict {
+    let mut detected = Vec::new();
+    for &dll in FORBIDDEN_ANTICHEAT_PROBE_DLLS {
+        let mut cbuf = [0u8; 64];
+        if dll.len() < cbuf.len() {
+            cbuf[..dll.len()].copy_from_slice(dll.as_bytes());
+            cbuf[dll.len()] = 0;
+            if !GetModuleHandleA(cbuf.as_ptr()).is_null() {
+                detected.push(dll);
+            }
+        }
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    evaluate_single_player_gate(&detected, &arg_refs)
 }
 
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -168,20 +186,16 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
         }
 
         if cfg.require_single_player_gate {
-            let mut detected = Vec::new();
-            for probe in [
-                "BEClient_x64.dll\0",
-                "BEService_x64.dll\0",
-                "EasyAntiCheat_x64.dll\0",
-                "EasyAntiCheat_EOS_x64.dll\0",
-            ] {
-                if !GetModuleHandleA(probe.as_ptr()).is_null() {
-                    detected.push(probe.trim_end_matches('\0'));
-                }
+            if cfg.gate_settle_delay_ms > 0 {
+                let delay_ms = u32::try_from(cfg.gate_settle_delay_ms.min(15_000)).unwrap_or(15_000);
+                append_loader_log(
+                    log_ref,
+                    "INFO",
+                    &format!("waiting {delay_ms}ms for anti-cheat settle before single-player gate"),
+                );
+                Sleep(delay_ms);
             }
-            let args: Vec<String> = std::env::args().collect();
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let verdict = evaluate_single_player_gate(&detected, &arg_refs);
+            let verdict = check_win32_single_player_gate();
             if !verdict.allowed {
                 append_loader_log(
                     log_ref,
@@ -206,6 +220,20 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
                     &format!("discovered {} .asi module(s)", modules.len()),
                 );
                 for asi_path in modules {
+                    if cfg.require_single_player_gate {
+                        let pre_load = check_win32_single_player_gate();
+                        if !pre_load.allowed {
+                            append_loader_log(
+                                log_ref,
+                                "ERROR",
+                                pre_load
+                                    .reason
+                                    .as_deref()
+                                    .unwrap_or("anti-cheat detected before LoadLibraryW; aborting"),
+                            );
+                            return;
+                        }
+                    }
                     let wide = to_wide_null(asi_path.as_os_str());
                     let handle = LoadLibraryW(wide.as_ptr());
                     if handle.is_null() {

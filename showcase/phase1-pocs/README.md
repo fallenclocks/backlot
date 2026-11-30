@@ -1,0 +1,24 @@
+# Backlot Phase 1 Live PoCs (`rdr2_testbed` + Headless CI)
+
+Three self-contained proof-of-life mods validating Backlot's Phase 1 native RDR2 core end-to-end:
+
+1. **`freecam/`** (`backlot.poc.freecam` + `freecam/plugin.lua`)
+   - **Hotkey:** `F6` (`0x75`) toggles free-orbit scripted camera mode (`CREATE_CAM_WITH_PARAMS`, `SET_CAM_COORD`, `POINT_CAM_AT_COORD`, `RENDER_SCRIPT_CAMS`, `DISABLE_ALL_CONTROL_ACTIONS`).
+   - **UI:** Registers a `Freecam PoC` tab in `BacklotMenu` (`[F4]` in DX12 overlay) with live toggle and FOV (`40..110`) / speed sliders.
+
+2. **`floss-emote/`** (`backlot.poc.floss` + `floss-emote/plugin.lua`)
+   - **Custom Clip Pipeline:** Generated from a multi-frame BVH via `tools/blender/backlot_export.py --convert-bvh` into `clips/floss_initiator.bclip` and `manifest.toml` using RDR2 `BoneIdMap::rdr2_rage8()` and wait-free `CrSkeletonWriteQueue` (`RageMat34V`) pose injection.
+   - **Hotkey & Radial:** `F7` (`0x76`) or `"Floss Emote"` radial wheel slice triggers `host.queue_trigger_scene("backlot.poc.floss:floss_dance", { player }, "open_ground")`.
+
+3. **`gameplay-sandbox/`** (`gameplay-sandbox/plugin.lua`)
+   - **Systems Exercised:** Cash adjustment telemetry (`MONEY_*`), weapon loadout (`GIVE_DELAYED_WEAPON_TO_PED`), single-player vehicle stream/spawn (`CREATE_VEHICLE` with `isNetwork = false`), shocking/game event injection (`host.inject_game_event`), input override (`on_input_override`), and `BacklotMenu` tab actions bound to `F8` (`0x77`).
+
+## Validate Locally
+
+```bash
+cargo run -p backlot-cli -- lint showcase/phase1-pocs/freecam/packs/backlot.poc.freecam/manifest.toml --format json
+cargo run -p backlot-cli -- lint showcase/phase1-pocs/floss-emote/packs/backlot.poc.floss/manifest.toml --format json
+cargo run -p backlot-cli -- conformance showcase/phase1-pocs/freecam/plugins/freecam/plugin.lua --format json
+cargo run -p backlot-cli -- conformance showcase/phase1-pocs/floss-emote/plugins/floss-emote/plugin.lua --format json
+cargo run -p backlot-cli -- conformance showcase/phase1-pocs/gameplay-sandbox/plugins/gameplay-sandbox/plugin.lua --format json
+```

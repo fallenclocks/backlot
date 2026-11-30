@@ -2,8 +2,8 @@
 
 > **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the updated 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.
 
-**Baseline Commit:** `246e625` (+ `0.1.0-preview.6` & Phase 0 Architecture Alignment / Audit Bug Remediation)
-**Verification Baseline:** `318/318` workspace unit & integration tests + `28/28` `backlot-bridge --all-features` tests passing, `0` clippy warnings (`-D warnings`).  
+**Baseline Commit:** `a561d84` (Phase 0 Architecture Alignment) + Phase 1 Live RDR2 Core (`rdr2_testbed`)
+**Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for current Phase 0–4 completion checklists, CI baselines, and Phase 1 PoCs ([`showcase/phase1-pocs/`](../showcase/phase1-pocs/README.md)).
 **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned  
 
 > **Maintenance Rule:** Update the checkboxes and baseline commit above as each stage or sprint completes so any new session can resume immediately with full context.
@@ -133,7 +133,7 @@
   - [x] Upgrade `backlot-native/src/detour.rs` with `iced-x86` instruction decoding, RIP-relative/short-branch relocation, and W^X `±2 GiB` near-trampoline allocation, plus hardened RAGE `scrNativeCallContext` (`ScrVector3` copy-back + `ScriptFiberToken`), `BoneIdMap` (`rage9` ↔ `rage8`), RAGE-to-Backlot basis helpers, and `RageMat34V` DFS `crSkeleton` propagation.
   - [x] Add `backlot-cli auto-sig <pe_dump> <rva>` and `backlot-cli dump-anchors` (10 discovery domains, `.rdata` strings, RIP xrefs, 1-hop `CALL` callees, ASLR-corrected MSVC RTTI vtables, binary `diff_struct_snapshots`) + [`docs/DISCOVERY_PLAYBOOK.md`](DISCOVERY_PLAYBOOK.md).
   - [x] Add live before/after struct-diff memory probe (`StructProbeCapture` / `StructProbeDiff`) + Studio IPC dumps (`Anchors`, `Databinding`, `Events`), `EventInterceptionPipeline`, native prompt lifecycle (`SyncNativePrompt` / `RemoveNativePrompt`), `NativeDatabindingMenuBackend` MCM backend, `InputArbiter`, and live Lua/C-ABI menu value getters.
-  - [ ] Validate the full inject → dump → invoke → bone-override → prompt/MCM loop live on `rdr2_testbed` (`RDR2.exe` on Windows host).
+  - [-] Ship Phase 1 live `rdr2_testbed` implementation (`Win32Rage9Ops` dual `ScriptHookRdr2`/`DirectRage` dispatch, MSVC SEH + VEH guard, dynamic DX12 `Present`/`WndProc` hook + 3D `OverlayFrameQueue`, lock-free `CrSkeletonWriteQueue`, continuous AC/Online gate, and [`showcase/phase1-pocs/`](../showcase/phase1-pocs/README.md)); awaiting retail `RDR2.exe` smoke verification on Windows hardware.
 
 ---
 

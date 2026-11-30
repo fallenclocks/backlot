@@ -58,13 +58,13 @@ flowchart LR
 
 ## Project Status
 
-| Ready today (headless on macOS and Windows) | Activates on GTA VI PC release |
+| Ready today (CI & `rdr2_testbed` Phase 1 core) | Next phases (Phases 2–4 / GTA VI PC launch) |
 | :--- | :--- |
-| Scene engine, Multi-Chain 6-DoF IK, `.bclip` & `.bsdf`, NPC simulation | Real RAGE 9 signatures and offsets |
-| Blender exporter, 3D Live Studio, CLI tooling (`18` subcommands) | Live in-game native bridge (`Win32Rage9Ops`) |
-| Discovery & Interception Kit (`auto-sig`, `dump-anchors`, `iced-x86` detours, struct-diff probe) + `rdr2_testbed` profile | Official single-player / anti-cheat detection |
-| Plugin SDK (`C-ABI v0.8`, `58` Lua `host.*` APIs, native prompt & MCM sync) | In-game overlay rendering & live `DATABINDING` hooks |
-| Multi-pack loading, hot-reload, save/load recovery, Linux/Windows CI | Final `rage9_biped_v1` skeleton dumps |
+| Scene engine, Multi-Chain 6-DoF IK, `.bclip` & `.bsdf`, NPC simulation | `backlot-runtime` extraction & domain command streams (Phase 2) |
+| Dual-mode `Win32Rage9Ops` (`ScriptHookRdr2` fiber + `DirectRage` SEH/VEH), lock-free `CrSkeletonWriteQueue`, `rdr2_natives` | Event interception verdicts, 1-line `play_clip`, sync inter-mod RPC (Phase 2) |
+| Dynamic DX12/DXGI `Present`/`WndProc` hook, triple-buffered 2D/3D `OverlayFrameQueue` & `[F4]` menu draw list | `backlot-vfs`, `QuestGraph`, `backlot-audio`, dev console (Phase 3) |
+| Continuous 30-tick + Online-native safety gate (`is_online_session_active`) & 9-DLL AC settle loader (`backlot-loader`) | Retail `GTA6.exe` AoB signatures, Tier-0 discovery & `v1.0.0` (Phase 4) |
+| Multi-pack loading, hot-reload, save/load recovery, Blender pipeline, 3D Live Studio, CLI (`18` subcommands), [Phase 1 PoCs](showcase/phase1-pocs/README.md) | Live GPU gameplay QA on retail `RDR2.exe` hardware & GTA VI PC |
 
 Until the game ships, everything runs against a deterministic headless mock bridge, so you can author and test packs and plugins today.
 
@@ -141,11 +141,12 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 | `crates/backlot-cast` | Off-thread 1Hz NPC simulation: 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, custom meters, status tags, checksummed save sidecars |
 | `crates/backlot-sdk` | Plugin platform: C-ABI `v0.8` loader (`22` vtable functions, `19` hooks), hardened Lua 5.4 sandbox (`58` `host.*` APIs), latency profiler, `menu.toml` loader, `/plugins` loader, `UiRegistry` |
 | `crates/backlot-bridge` | Engine-agnostic contracts: handles, `WorldSnapshot`, `VehicleSnapshot`, `SkeletonMetrics` regional volumes, `WearableFlags`, `PoliceBoloSnapshot`, `GameBridge`, `MockBridge` |
-| `crates/backlot-native` | RAGE bridge (`Rage9Bridge`), `GameTargetProfile` (`gta6_default` + dev `rdr2_testbed`), `iced-x86` relocatable detours + W^X trampolines, `ScrNativeCallContext`, `BoneIdMap`, RAGE↔Backlot `basis`, `EventInterceptionPipeline`, `RuntimeSnifferLog`, Day-1 dumpers |
+| `crates/backlot-native` | RAGE bridge (`Rage9Bridge`, dual-mode `Win32Rage9Ops` + `ScriptHookRdr2Exports`), MSVC `__try`/`__except` SEH C-shim, dynamic DX12/DXGI `Present`/`WndProc` detours & `OverlayFrameQueue`, wait-free `CrSkeletonWriteQueue`, `rdr2_natives` + `joaat`, `iced-x86` detours, `ScrNativeCallContext`, `BoneIdMap`, RAGE↔Backlot `basis` |
 | `crates/backlot-scan` | PE32+ section/RTTI/vtable/xref analyzer, `iced-x86` `auto-sig`, 10-domain `dump-anchors`, `diff_struct_snapshots`, `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), AoB scanner |
-| `crates/backlot-asi` | Production `.asi` runtime host: tiered tick dispatch, hot-reload, save/load recovery, lock-free VEH diagnostics, localhost Studio IPC (struct-diff probe + domain dumps), auto-saved `menu_settings.json`, Windows `DllMain` |
+| `crates/backlot-asi` | Production `.asi` runtime host: cooperative RAGE script fiber bootstrap, tiered tick dispatch, hot-reload, save/load recovery, SEH-cooperating VEH diagnostics, continuous Online/AC safety gate, `[F4]` DX12 overlay feed, localhost Studio IPC, auto-saved `menu_settings.json` |
 | `crates/backlot-cli` | `18` subcommands: `lint`, `audit`, `ik-probe`, `sim`, `inspect-save`, `inspect-clip`, `inject`, `package`, `diff`, `smoke-mock`, `abi-check`, `conformance`, `addresslib`, `auto-sig`, `dump-anchors`, `profile`, `doctor`, `studio` |
 | `showcase/living-world/` | Flagship Living-World demo pack & Lua plugin ([README](showcase/living-world/README.md)) |
+| `showcase/phase1-pocs/` | Phase 1 RDR2 PoCs: Freecam, BVH-converted `.bclip` Floss Emote & Gameplay Sandbox ([README](showcase/phase1-pocs/README.md)) |
 | `tools/blender/` | Blender 4.x / 5.x 1-click `.bclip` & `manifest.toml` exporter ([README](tools/blender/README.md)) |
 | `include/` | `plugin_sdk.h` (`C-ABI v0.8`), `backlot_sdk.hpp` (C++17), `backlot_menu.h` ([README](include/README.md)) |
 | `types/` | `backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI accuracy |

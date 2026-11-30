@@ -1,0 +1,9 @@
+id = "backlot.poc.floss-plugin"
+name = "Phase 1 PoC: Floss Emote"
+version = "0.1.0"
+entry = "plugin.lua"
+kind = "lua"
+enabled = true
+
+[default_config]
+rate = "1.0"

@@ -130,15 +130,15 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
 - [x] Fix `HotReloadPacks` plugin duplication leak, `SetGarmentState` rule lookup via `GarmentRegistry::lookup_any_for_slot`, and Blender `backlot_export.py` / `create_starter_rig.py` BVH ID & socket schema (`curve_bend_deg` `[f32; 2]`, `patch_radii_m` `[f32; 3]`) bugs.
 
 ### Phase 1 — Live RDR2 Proof-of-Life ("Minimum Killer Core" on `rdr2_testbed`)
-- [ ] Populate initial `RDR2_TESTBED_SIGNATURE_CHAINS` (script fiber tick, `scrNativeRegistrationTable`, ped/vehicle pools, `crSkeleton::Update`, `CDataFileMgr`).
-- [ ] Hook an actual RAGE script fiber in `win32_entry.rs` (replacing the `sleep(50ms)` thread) and switch to `Rage9Bridge::new_strict()` + `bind_current_thread_as_script_fiber()`.
-- [ ] Implement SEH-guarded (`__try/__except`) `ScrNativeCallContext` invocation and live pool `WorldSnapshot` capture inside `Win32Rage9Ops` (VTable/script-thread hooks first to stay Arxan-safe).
-- [ ] Fix BattlEye/Anti-Cheat startup race in `backlot-loader` & `backlot-asi` (continuous/deferred gate verification before any hook activation).
-- [ ] Wire `hudhook` (DX12) + `WndProc` into `backlot-asi` so `CreatorOverlayState`, unified `backlot-menu`, and 3D world-to-screen debug lines render live in-game.
-- [ ] Prove live double-buffered `CrSkeletonWriteBatch` (`RageMat34V`) pose injection in `crSkeleton::Update` + validate 3 live PoC mods together at 60+ FPS across hot-reload:
-  1. **Freecam** (`ForceImmediate` camera + control suppress)
-  2. **1-Line Custom Emote ("Floss")** (`.bclip` + `BoneIdMap` `rage8`)
-  3. **Gameplay Sandbox** (money/weapon/vehicle manipulation + `OnShockingEvent` / event cancel)
+- [x] Populate initial `RDR2_TESTBED_SIGNATURE_CHAINS` symbols (`rdr2_script_fiber_tick`, `rdr2_ped_pool`, `rdr2_vehicle_pool`, `rdr2_native_registration_table`, `rdr2_data_file_mgr`, `crSkeleton::Update`, NM/cloth/UI chains; AoB patterns stay clean-room / offline-scanned via `backlot-cli scan`) and ship 64 verified RDR2 native hashes + `joaat` (`crates/backlot-native/src/rdr2_natives.rs`).
+- [x] Hook an actual RAGE script fiber in `win32_entry.rs` via zero-static-link `ScriptHookRDR2.dll` PE exports (`scriptRegister`/`scriptWait`/`scriptUnregister` + `hinst_dll` pass-through) and switch to `Rage9Bridge::new_strict()` + `bind_current_thread_as_script_fiber()`.
+- [x] Implement MSVC SEH (`c_src/seh_shim.c` + `try_seh` + `veh_handler` suppression cooperation), `LiveNativeHandlerTable::invoke_live_seh`, `ScrNativeCallContext::push_cstr`, and live dual-mode (`ScriptHookRdr2` / `DirectRage` / `StubFallback`) native & `WorldSnapshot` capture inside `Win32Rage9Ops`.
+- [x] Fix BattlEye/Anti-Cheat startup race in `backlot-loader` & `backlot-asi` (`gate_settle_delay_ms`, 9-DLL probe + pre-`LoadLibraryW` re-check, `GameBridge::is_online_session_active()`, and continuous 30-tick / Online-native fail-closed halt in `LiveBootstrapSession`).
+- [x] Wire dynamic DX12/DXGI `Present` + `ResizeBuffers` + `WndProc` detours + lock-free triple-buffered `OverlayFrameQueue` & 3D `CameraProjection` into `backlot-native` and `RuntimeHost::build_overlay_draw_list` (zero static `.lib` links).
+- [x] Implement wait-free triple-buffered `CrSkeletonWriteQueue` (`RageMat34V`) pose injection in `backlot-native::cr_skeleton` & validate 3 live-ready Phase 1 PoC mods (`showcase/phase1-pocs/`):
+  1. **Freecam** (`backlot.poc.freecam` + `F6` toggle + menu sliders)
+  2. **1-Line Custom Emote ("Floss")** (`backlot.poc.floss` BVH-converted `.bclip` + `F7` / radial trigger)
+  3. **Gameplay Sandbox** (`gameplay-sandbox` cash / weapon / vehicle / `EVENT_SHOCKING_GUNSHOT_FIRED` + `F8` toggle)
 
 ### Phase 2 — Universal Game Bridge Refactor & SDK Unification
 - [ ] Extract `crates/backlot-runtime` out of `backlot-asi` so `Backlot.asi` is a thin Win32 DLL shell sharing `RuntimeHost`, IPC, and diagnostics cleanly with `backlot-cli`.

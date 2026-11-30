@@ -41,8 +41,14 @@ pub struct LoaderConfig {
     pub deny_list: Vec<String>,
     #[serde(default = "default_true")]
     pub require_single_player_gate: bool,
+    #[serde(default = "default_gate_settle_delay_ms")]
+    pub gate_settle_delay_ms: u64,
     #[serde(default)]
     pub log_file: Option<String>,
+}
+
+const fn default_gate_settle_delay_ms() -> u64 {
+    2500
 }
 
 fn default_true() -> bool {
@@ -61,6 +67,7 @@ impl Default for LoaderConfig {
             allow_list: Vec::new(),
             deny_list: Vec::new(),
             require_single_player_gate: true,
+            gate_settle_delay_ms: default_gate_settle_delay_ms(),
             log_file: Some("BacklotLoader.log".into()),
         }
     }
@@ -86,16 +93,38 @@ pub struct SinglePlayerGateVerdict {
     pub reason: Option<String>,
 }
 
+/// Known anti-cheat / online client DLL filenames probed dynamically via `GetModuleHandleA`.
+pub const FORBIDDEN_ANTICHEAT_PROBE_DLLS: &[&str] = &[
+    "BEClient_x64.dll",
+    "BEClient2_x64.dll",
+    "BEService_x64.dll",
+    "EasyAntiCheat_x64.dll",
+    "EasyAntiCheat_EOS_x64.dll",
+    "EasyAntiCheat_EOS.dll",
+    "EasyAntiCheat.dll",
+    "EasyAntiCheat_WOW64.dll",
+    "RockstarAntiCheat.dll",
+];
+
 const FORBIDDEN_ANTICHEAT_MODULES: &[&str] = &[
     "beclient",
     "beservice",
     "battleye",
     "easyanticheat",
     "eac_launcher",
+    "rockstaranticheat",
     "vgk",
 ];
 
-const FORBIDDEN_ONLINE_FLAGS: &[&str] = &["-online", "--online", "-multiplayer", "--multiplayer"];
+const FORBIDDEN_ONLINE_FLAGS: &[&str] = &[
+    "-online",
+    "--online",
+    "-multiplayer",
+    "--multiplayer",
+    "-gtaonline",
+    "-rdronline",
+    "-sconlineonly",
+];
 
 /// Evaluate whether the current process is safe for single-player `.asi` loading.
 pub fn evaluate_single_player_gate(
@@ -259,6 +288,16 @@ mod tests {
         let online = evaluate_single_player_gate(&["kernel32.dll"], &["GTA6.exe", "-online"]);
         assert!(!online.allowed);
         assert!(online.reason.unwrap().contains("-online"));
+
+        for dll in FORBIDDEN_ANTICHEAT_PROBE_DLLS {
+            let verdict = evaluate_single_player_gate(&[dll], &["RDR2.exe"]);
+            assert!(!verdict.allowed, "expected `{dll}` to fail gate");
+        }
+        for flag in ["-gtaonline", "-rdronline", "-sconlineonly"] {
+            let verdict = evaluate_single_player_gate(&["kernel32.dll"], &["RDR2.exe", flag]);
+            assert!(!verdict.allowed, "expected `{flag}` to fail gate");
+        }
+        assert_eq!(LoaderConfig::default().gate_settle_delay_ms, 2500);
     }
 
     #[test]

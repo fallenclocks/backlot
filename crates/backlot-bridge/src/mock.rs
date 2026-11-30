@@ -102,6 +102,7 @@ pub struct MockBridge {
     last_control_suppression: Option<(bool, Vec<u32>)>,
     recorder: Option<TraceRecorder>,
     last_snapshot_hash: u64,
+    pub online_session_active: bool,
 }
 
 impl Default for MockBridge {
@@ -144,6 +145,7 @@ impl MockBridge {
             last_control_suppression: None,
             recorder: None,
             last_snapshot_hash: 0,
+            online_session_active: false,
         }
     }
 
@@ -1245,6 +1247,10 @@ impl GameBridge for MockBridge {
             distance: t,
             hit_entity: None,
         })
+    }
+
+    fn is_online_session_active(&mut self) -> bool {
+        self.online_session_active
     }
 }
 

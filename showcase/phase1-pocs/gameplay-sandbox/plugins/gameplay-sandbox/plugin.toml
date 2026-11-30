@@ -1,0 +1,11 @@
+id = "backlot.poc.gameplay-sandbox-plugin"
+name = "Phase 1 PoC: Gameplay Sandbox"
+version = "0.1.0"
+entry = "plugin.lua"
+kind = "lua"
+enabled = true
+
+[default_config]
+default_cash_delta_cents = "5000"
+default_weapon = "WEAPON_REVOLVER_CATTLEMAN"
+default_vehicle = "stagecoach01x"

@@ -7,6 +7,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[build-dependencies]
+cc = "1.0"
+
 [dependencies]
 backlot-bridge.workspace = true
 backlot-scan.workspace = true

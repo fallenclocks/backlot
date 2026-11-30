@@ -1,0 +1,57 @@
+schema_version = 1
+
+[pack]
+id = "backlot.poc.freecam"
+name = "Backlot Phase 1 PoC: Freecam"
+version = "0.1.0"
+authors = ["Backlot Framework"]
+min_framework_version = "0.1.0"
+tags = ["camera", "freecam", "showcase"]
+
+[assets]
+anim_dicts = ["backlot@poc@freecam"]
+
+[bone_masks.camera_anchor]
+mode = "override"
+bones = ["SKEL_Head"]
+include_children = false
+preserve_cloth_hair = true
+
+[[scenes]]
+id = "freecam_orbit"
+display_name = "Freecam Free-Orbit Mode"
+entry_node = "orbit_loop"
+priority = 80
+tags = ["freecam", "camera"]
+visibility_tags = ["camera_override"]
+wanted_escalation = "none"
+allowed_anchors = ["open_ground"]
+camera_hint = "free_orbit"
+
+  [scenes.trigger]
+  mode = "manual"
+  max_distance_m = 4.0
+  require_idle = false
+  cooldown_sec = 0.5
+
+  [[scenes.roles]]
+  slot = "camera_subject"
+  required = true
+  allow_pelvis_compensation = false
+  max_knee_flex_deg = 45.0
+
+  [[scenes.nodes]]
+  id = "orbit_loop"
+  duration_sec = 10.0
+  looping = true
+  posture_in = "standing"
+  posture_out = "standing"
+
+    [[scenes.nodes.clips]]
+    role = "camera_subject"
+    anim_dict = "backlot@poc@freecam"
+    anim_clip = "idle_anchor"
+    bone_mask = "camera_anchor"
+    blend_in_sec = 0.15
+    blend_out_sec = 0.15
+    rate = 1.0

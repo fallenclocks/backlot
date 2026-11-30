@@ -1,0 +1,27 @@
+{
+  "pack_id": "bvh.backlot-floss",
+  "scene_id": "bvh_backlot_floss",
+  "fps": 60,
+  "unit_scale": 1.0,
+  "roles": [
+    "initiator"
+  ],
+  "sockets": [],
+  "bclips": [
+    "clips/backlot_floss_initiator.bclip"
+  ],
+  "nodes": [
+    {
+      "id": "backlot_floss",
+      "start_frame": 1,
+      "end_frame": 64,
+      "duration_sec": 1.067,
+      "posture": "standing -> standing",
+      "contact_anchor": null,
+      "ik_pin_count": 0,
+      "window_count": 0,
+      "keyframe_count": 0,
+      "root_motion": {}
+    }
+  ]
+}

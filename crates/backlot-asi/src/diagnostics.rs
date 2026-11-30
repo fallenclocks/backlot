@@ -16,6 +16,12 @@ use crate::CrashBreadcrumb;
 
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Returns `true` when the calling OS thread is currently inside an active MSVC SEH block in
+/// `backlot-native`, telling the Vectored Exception Handler not to treat expected SEH probes as crashes.
+pub fn should_veh_suppress_for_seh() -> bool {
+    backlot_native::seh::is_seh_guard_active_on_current_thread()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrashReport {
     pub timestamp_unix_ms: u64,
@@ -737,6 +743,9 @@ pub mod win32 {
     }
 
     unsafe extern "system" fn veh_handler(info: *mut ExceptionPointers) -> i32 {
+        if crate::diagnostics::should_veh_suppress_for_seh() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         if info.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -880,5 +889,14 @@ mod tests {
         let decoded: BootSelfTestReport = serde_json::from_str(&raw).expect("parse boot_selftest");
         assert_eq!(decoded, report);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn veh_suppress_flag_tracks_backlot_native_seh_guard() {
+        assert!(!should_veh_suppress_for_seh());
+        let inside = backlot_native::seh::try_seh(should_veh_suppress_for_seh)
+            .expect("try_seh succeeds");
+        assert!(inside);
+        assert!(!should_veh_suppress_for_seh());
     }
 }

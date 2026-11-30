@@ -3,6 +3,8 @@
 
 use backlot_bridge::{EntityHandle, SkeletonMetrics, TransformPod};
 
+use crate::triple_buffer::TripleBuffer;
+
 /// Row-major 3x4 affine bone transform matrix (`48` bytes) used internally by Backlot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrBoneMatrix3x4 {
@@ -429,4 +431,148 @@ pub fn reconcile_root_motion_with_entity_matrix(
         entity_world.position[2] += excess[2];
     }
     (entity_world, residual)
+}
+
+/// Per-actor bone override batch queued for application inside `crSkeleton::Update`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CrActorSkeletonOverride {
+    pub actor: EntityHandle,
+    pub batch: CrSkeletonWriteBatch,
+}
+
+/// Snapshot of all procedural skeleton bone overrides published for one simulation tick.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CrSkeletonFrame {
+    pub tick: u64,
+    pub actors: Vec<CrActorSkeletonOverride>,
+}
+
+/// Lock-free / wait-free triple-buffered queue delivering [`CrSkeletonFrame`] batches from the
+/// RAGE script fiber to the `crSkeleton::Update` worker thread(s).
+#[derive(Debug, Default)]
+pub struct CrSkeletonWriteQueue {
+    inner: TripleBuffer<CrSkeletonFrame>,
+}
+
+impl CrSkeletonWriteQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_published(&self) -> bool {
+        self.inner.has_published()
+    }
+
+    /// Clear and populate the producer back-buffer for `tick`, then swap it into `shared`.
+    pub fn publish_tick(
+        &self,
+        tick: u64,
+        fill: impl FnOnce(&mut Vec<CrActorSkeletonOverride>),
+    ) -> bool {
+        self.inner.publish_with(|frame| {
+            frame.tick = tick;
+            frame.actors.clear();
+            fill(&mut frame.actors);
+        })
+    }
+
+    /// Consume and inspect the latest published skeleton frame without blocking.
+    pub fn consume_latest<R>(&self, f: impl FnOnce(&CrSkeletonFrame, bool) -> R) -> Option<R> {
+        self.inner.consume_latest(f)
+    }
+
+    /// Apply queued procedural matrices for `actor` in `pass` directly into a live `RageMat34V`
+    /// skeleton buffer. Returns the number of bones written.
+    pub fn try_apply_for_actor(
+        &self,
+        actor: EntityHandle,
+        pass: CrSkeletonPassOrder,
+        skeleton_matrices: &mut [RageMat34V],
+    ) -> usize {
+        if !self.inner.has_published() {
+            return 0;
+        }
+        self.inner
+            .consume_latest(|frame, _fresh| {
+                let mut written = 0usize;
+                for entry in &frame.actors {
+                    if entry.actor != actor {
+                        continue;
+                    }
+                    for &(bone_idx, ref mat3x4) in entry.batch.writes_for_pass(pass) {
+                        let idx = bone_idx as usize;
+                        if idx < skeleton_matrices.len() {
+                            skeleton_matrices[idx] = RageMat34V::from_bone_matrix_3x4(mat3x4);
+                            written += 1;
+                        }
+                    }
+                }
+                written
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    use super::*;
+
+    #[test]
+    fn cr_skeleton_write_queue_multi_thread_stress_is_monotonic_and_tear_free() {
+        let queue = Arc::new(CrSkeletonWriteQueue::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let actor = EntityHandle::new(42, 1);
+
+        let q_prod = Arc::clone(&queue);
+        let d_prod = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            for tick in 1..=5_000u64 {
+                let val = tick as f32;
+                let mut mat = CrBoneMatrix3x4::IDENTITY;
+                mat.rows[0][3] = val;
+                mat.rows[1][3] = val + 1.0;
+                mat.rows[2][3] = val + 2.0;
+
+                assert!(q_prod.publish_tick(tick, |actors| {
+                    let mut batch = CrSkeletonWriteBatch::new();
+                    batch.push(3, Some("SKEL_Spine0"), mat);
+                    batch.push(1, Some("FACIAL_jaw"), mat);
+                    actors.push(CrActorSkeletonOverride { actor, batch });
+                }));
+            }
+            d_prod.store(true, Ordering::Release);
+        });
+
+        let mut last_tick = 0u64;
+        let mut skeleton = [RageMat34V::IDENTITY; 8];
+        let mut applied_samples = 0usize;
+        while !done.load(Ordering::Acquire) || applied_samples == 0 {
+            let written = queue.try_apply_for_actor(
+                actor,
+                CrSkeletonPassOrder::PostAnimPreSkinning,
+                &mut skeleton,
+            );
+            if written > 0 {
+                applied_samples += 1;
+                assert_eq!(written, 1);
+                let pos = skeleton[3].pos;
+                assert_eq!(pos[1], pos[0] + 1.0);
+                assert_eq!(pos[2], pos[0] + 2.0);
+            }
+            if let Some(tick) = queue.consume_latest(|f, _| f.tick) {
+                assert!(tick >= last_tick, "tick went backwards: {tick} < {last_tick}");
+                last_tick = tick;
+            }
+        }
+        producer.join().expect("producer thread completes");
+        assert_eq!(
+            queue.consume_latest(|f, _| f.tick).expect("final consume"),
+            5_000
+        );
+    }
 }

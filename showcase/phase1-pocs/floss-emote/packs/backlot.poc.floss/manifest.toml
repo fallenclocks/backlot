@@ -1,0 +1,77 @@
+schema_version = 1
+
+[pack]
+id = "backlot.poc.floss"
+name = "Backlot Phase 1 PoC: Floss Emote"
+version = "0.1.0"
+authors = ["Backlot Framework"]
+min_framework_version = "0.1.0"
+tags = ["emote", "dance", "showcase"]
+
+[blender]
+coordinate_space = "z_up_rh"
+forward_axis = "-Y"
+unit_scale = 1.0
+fps = 60
+rig_profile = "rage9_biped_v1"
+root_motion_bone = "SKEL_ROOT"
+
+[assets]
+clips_dir = "clips"
+
+[bone_masks.full_body_locomotion]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+preserve_cloth_hair = true
+
+[bone_masks.upper_body_additive]
+mode = "additive"
+bones = ["SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_L_UpperArm", "SKEL_R_UpperArm"]
+preserve_cloth_hair = true
+
+[[scenes]]
+id = "floss_dance"
+display_name = "Floss Emote"
+entry_node = "floss_loop"
+priority = 65
+tags = ["emote", "dance"]
+visibility_tags = ["public_social"]
+wanted_escalation = "none"
+allowed_anchors = ["open_ground"]
+
+[scenes.trigger]
+mode = "radial"
+radial_category = "emote"
+max_distance_m = 4.0
+require_idle = false
+cooldown_sec = 0.5
+
+[scenes.approach]
+move_speed = "walk"
+max_slope_deg = 15.0
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+
+[[scenes.nodes]]
+id = "floss_loop"
+duration_sec = 1.067
+looping = true
+posture_in = "standing"
+posture_out = "standing"
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "backlot@poc@floss"
+  anim_clip = "backlot_floss_initiator"
+  bclip_path = "clips/backlot_floss_initiator.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.15
+  blend_out_sec = 0.15
+  rate = 1.0

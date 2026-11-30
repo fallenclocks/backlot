@@ -1,0 +1,203 @@
+//! Verified RDR2 (RAGE 8, build 1207–1491) 64-bit native hashes and RAGE JOAAT helpers.
+//!
+//! Every hash in this module was verified against `ScriptHookRDR2` SDK `natives.h` and is meant
+//! strictly for single-player `rdr2_testbed` operation ahead of GTA VI PC launch.
+
+/// Compute case-folded lowercase RAGE Jenkins One-At-A-Time hash (`GAMEPLAY::GET_HASH_KEY`).
+pub const fn joaat(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let mut hash: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut b = bytes[i];
+        if b >= b'A' && b <= b'Z' {
+            b += 32;
+        }
+        hash = hash.wrapping_add(b as u32);
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+        i += 1;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash = hash.wrapping_add(hash << 15);
+    hash
+}
+
+// --- PLAYER / PED / ENTITY ---
+pub const PLAYER_PED_ID: u64 = 0x0962_7588_9B8E_0EE0;
+pub const PLAYER_ID: u64 = 0x217E_9DC4_8139_933D;
+pub const DOES_ENTITY_EXIST: u64 = 0xD42B_D6EB_2E0F_1677;
+pub const GET_ENTITY_COORDS: u64 = 0xA86D_5F06_9399_F44D;
+pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x239A_3351_AC1D_A385;
+pub const GET_ENTITY_HEADING: u64 = 0xC230_DD95_6E2F_5507;
+pub const SET_ENTITY_HEADING: u64 = 0xCF2B_9C06_45C4_651B;
+pub const GET_ENTITY_ROTATION: u64 = 0xE09C_AF86_C32C_B48F;
+pub const SET_ENTITY_ROTATION: u64 = 0x9CC8_314D_FEDE_441E;
+pub const GET_ENTITY_VELOCITY: u64 = 0x4805_D2B1_D8CF_94A9;
+pub const GET_ENTITY_MODEL: u64 = 0xDA76_A9F3_9210_D365;
+pub const GET_ENTITY_HEALTH: u64 = 0x8236_8787_EA73_C0F7;
+pub const GET_ENTITY_MAX_HEALTH: u64 = 0x15D7_5760_6D17_0C3C;
+pub const IS_ENTITY_DEAD: u64 = 0x7D5B_1F88_E750_4BBA;
+pub const SET_ENTITY_NO_COLLISION_ENTITY: u64 = 0xE037_BF06_8223_C38D;
+pub const IS_PED_IN_COMBAT: u64 = 0x4859_F1FC_66A6_278E;
+pub const IS_PED_RAGDOLL: u64 = 0x47E4_E977_581C_5B55;
+pub const IS_PED_IN_ANY_VEHICLE: u64 = 0x997A_BD67_1D25_CA0B;
+pub const GET_VEHICLE_PED_IS_IN: u64 = 0x9A91_12A0_FE9A_4713;
+pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9F8A_A94D_6D97_DBF4;
+pub const CLEAR_PED_TASKS: u64 = 0xE1EF_3C12_16AF_F2CD;
+pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x5BC4_48CB_78FA_3E88;
+pub const TASK_LOOK_AT_COORD: u64 = 0x6FA4_6612_594F_7973;
+pub const GET_PED_BONE_COORDS: u64 = 0x17C0_7FC6_40E8_6B4E;
+
+// --- ANIMATION ---
+pub const REQUEST_ANIM_DICT: u64 = 0xA862_A2AD_321F_94B4;
+pub const HAS_ANIM_DICT_LOADED: u64 = 0x27FF_6FE8_009B_40CA;
+pub const REMOVE_ANIM_DICT: u64 = 0x4763_1450_53A3_3D46;
+pub const TASK_PLAY_ANIM: u64 = 0xEA47_FE37_1916_5B94;
+pub const STOP_ANIM_TASK: u64 = 0x97FF_36A1_D40E_A00A;
+
+// --- CAMERA ---
+pub const CREATE_CAM_WITH_PARAMS: u64 = 0x40C2_3491_CE83_708E;
+pub const SET_CAM_COORD: u64 = 0xF9EE_7D41_9EE4_9DE6;
+pub const SET_CAM_ROT: u64 = 0x63DF_A681_0AD7_8719;
+pub const SET_CAM_FOV: u64 = 0x2766_6E59_88D9_D429;
+pub const SET_CAM_ACTIVE: u64 = 0x8729_5BCA_6138_00C8;
+pub const POINT_CAM_AT_COORD: u64 = 0x948B_3934_1C3A_40C2;
+pub const RENDER_SCRIPT_CAMS: u64 = 0x3328_1167_E494_2E4F;
+pub const DESTROY_CAM: u64 = 0x4E67_E0B6_D7FD_5145;
+pub const DOES_CAM_EXIST: u64 = 0x153A_D457_764F_D704;
+
+// --- CONTROLS ---
+pub const DISABLE_ALL_CONTROL_ACTIONS: u64 = 0x5F4B_6931_816E_599B;
+pub const DISABLE_CONTROL_ACTION: u64 = 0xFE99_B66D_079C_F6BC;
+
+// --- UI PROMPTS & STRINGS ---
+pub const UI_PROMPT_REGISTER_BEGIN: u64 = 0x04F9_7DE4_5A51_9419;
+pub const UI_PROMPT_SET_CONTROL_ACTION: u64 = 0xB535_2B74_94A0_8258;
+pub const UI_PROMPT_SET_TEXT: u64 = 0x5DD0_2A83_1842_0DD7;
+pub const UI_PROMPT_REGISTER_END: u64 = 0xF7AA_2696_A22A_D8B9;
+pub const UI_PROMPT_DELETE: u64 = 0x00ED_E88D_4D13_CF59;
+pub const UI_PROMPT_SET_VISIBLE: u64 = 0x7121_5ACC_FDE0_75EE;
+pub const UI_PROMPT_SET_ENABLED: u64 = 0x8A0F_B4D0_3A63_0D21;
+pub const UI_PROMPT_SET_STANDARD_MODE: u64 = 0xCC66_5679_9977_741B;
+pub const UI_PROMPT_SET_HOLD_MODE: u64 = 0x9407_3D5C_A3F1_6B7B;
+pub const UI_PROMPT_SET_GROUP: u64 = 0x2F11_D3A2_5416_9EA4;
+pub const VAR_STRING: u64 = 0xFA92_5AC0_0EB8_30B9;
+
+// --- ECONOMY / WEAPON / VEHICLE / STREAMING / SHAPETEST / FRAME ---
+pub const MONEY_DECREMENT_CASH_BALANCE: u64 = 0x466B_C876_9CF2_6A7A;
+pub const MONEY_INCREMENT_CASH_BALANCE: u64 = 0xBC34_22DC_9166_7621;
+pub const MONEY_GET_CASH_BALANCE: u64 = 0x0C02_DABF_A3B9_8176;
+pub const GIVE_DELAYED_WEAPON_TO_PED: u64 = 0xB282_DC6E_BD80_3C75;
+pub const REQUEST_MODEL: u64 = 0xFA28_FE3A_6246_FC30;
+pub const HAS_MODEL_LOADED: u64 = 0x1283_B8B8_9DD5_D1B6;
+pub const CREATE_VEHICLE: u64 = 0xAF35_D0D2_5830_51B0;
+pub const START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE: u64 = 0x3779_06D8_A31E_5586;
+pub const GET_SHAPE_TEST_RESULT: u64 = 0xEDE8_AC7C_5108_FB1D;
+pub const GET_FRAME_TIME: u64 = 0x5E72_0229_14CE_3C38;
+
+// --- ONLINE SESSION GATE (fail-closed if any returns non-zero) ---
+pub const NETWORK_IS_SESSION_STARTED: u64 = 0x9DE6_24D2_FC4B_603F;
+pub const NETWORK_IS_IN_SESSION: u64 = 0xCA97_2461_03B6_3917;
+pub const NETWORK_IS_GAME_IN_PROGRESS: u64 = 0x10FA_B354_28CC_C9D7;
+
+/// Complete list of Phase 1 verified RDR2 native hashes paired with canonical symbol names.
+pub const RDR2_PHASE1_NATIVE_CATALOG: &[(u64, &str)] = &[
+    (PLAYER_PED_ID, "PLAYER_PED_ID"),
+    (PLAYER_ID, "PLAYER_ID"),
+    (DOES_ENTITY_EXIST, "DOES_ENTITY_EXIST"),
+    (GET_ENTITY_COORDS, "GET_ENTITY_COORDS"),
+    (SET_ENTITY_COORDS_NO_OFFSET, "SET_ENTITY_COORDS_NO_OFFSET"),
+    (GET_ENTITY_HEADING, "GET_ENTITY_HEADING"),
+    (SET_ENTITY_HEADING, "SET_ENTITY_HEADING"),
+    (GET_ENTITY_ROTATION, "GET_ENTITY_ROTATION"),
+    (SET_ENTITY_ROTATION, "SET_ENTITY_ROTATION"),
+    (GET_ENTITY_VELOCITY, "GET_ENTITY_VELOCITY"),
+    (GET_ENTITY_MODEL, "GET_ENTITY_MODEL"),
+    (GET_ENTITY_HEALTH, "GET_ENTITY_HEALTH"),
+    (GET_ENTITY_MAX_HEALTH, "GET_ENTITY_MAX_HEALTH"),
+    (IS_ENTITY_DEAD, "IS_ENTITY_DEAD"),
+    (SET_ENTITY_NO_COLLISION_ENTITY, "SET_ENTITY_NO_COLLISION_ENTITY"),
+    (IS_PED_IN_COMBAT, "IS_PED_IN_COMBAT"),
+    (IS_PED_RAGDOLL, "IS_PED_RAGDOLL"),
+    (IS_PED_IN_ANY_VEHICLE, "IS_PED_IN_ANY_VEHICLE"),
+    (GET_VEHICLE_PED_IS_IN, "GET_VEHICLE_PED_IS_IN"),
+    (SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS"),
+    (CLEAR_PED_TASKS, "CLEAR_PED_TASKS"),
+    (TASK_GO_TO_COORD_ANY_MEANS, "TASK_GO_TO_COORD_ANY_MEANS"),
+    (TASK_LOOK_AT_COORD, "TASK_LOOK_AT_COORD"),
+    (GET_PED_BONE_COORDS, "GET_PED_BONE_COORDS"),
+    (REQUEST_ANIM_DICT, "REQUEST_ANIM_DICT"),
+    (HAS_ANIM_DICT_LOADED, "HAS_ANIM_DICT_LOADED"),
+    (REMOVE_ANIM_DICT, "REMOVE_ANIM_DICT"),
+    (TASK_PLAY_ANIM, "TASK_PLAY_ANIM"),
+    (STOP_ANIM_TASK, "STOP_ANIM_TASK"),
+    (CREATE_CAM_WITH_PARAMS, "CREATE_CAM_WITH_PARAMS"),
+    (SET_CAM_COORD, "SET_CAM_COORD"),
+    (SET_CAM_ROT, "SET_CAM_ROT"),
+    (SET_CAM_FOV, "SET_CAM_FOV"),
+    (SET_CAM_ACTIVE, "SET_CAM_ACTIVE"),
+    (POINT_CAM_AT_COORD, "POINT_CAM_AT_COORD"),
+    (RENDER_SCRIPT_CAMS, "RENDER_SCRIPT_CAMS"),
+    (DESTROY_CAM, "DESTROY_CAM"),
+    (DOES_CAM_EXIST, "DOES_CAM_EXIST"),
+    (DISABLE_ALL_CONTROL_ACTIONS, "DISABLE_ALL_CONTROL_ACTIONS"),
+    (DISABLE_CONTROL_ACTION, "DISABLE_CONTROL_ACTION"),
+    (UI_PROMPT_REGISTER_BEGIN, "UI_PROMPT_REGISTER_BEGIN"),
+    (UI_PROMPT_SET_CONTROL_ACTION, "UI_PROMPT_SET_CONTROL_ACTION"),
+    (UI_PROMPT_SET_TEXT, "UI_PROMPT_SET_TEXT"),
+    (UI_PROMPT_REGISTER_END, "UI_PROMPT_REGISTER_END"),
+    (UI_PROMPT_DELETE, "UI_PROMPT_DELETE"),
+    (UI_PROMPT_SET_VISIBLE, "UI_PROMPT_SET_VISIBLE"),
+    (UI_PROMPT_SET_ENABLED, "UI_PROMPT_SET_ENABLED"),
+    (UI_PROMPT_SET_STANDARD_MODE, "UI_PROMPT_SET_STANDARD_MODE"),
+    (UI_PROMPT_SET_HOLD_MODE, "UI_PROMPT_SET_HOLD_MODE"),
+    (UI_PROMPT_SET_GROUP, "UI_PROMPT_SET_GROUP"),
+    (VAR_STRING, "VAR_STRING"),
+    (MONEY_DECREMENT_CASH_BALANCE, "MONEY_DECREMENT_CASH_BALANCE"),
+    (MONEY_INCREMENT_CASH_BALANCE, "MONEY_INCREMENT_CASH_BALANCE"),
+    (MONEY_GET_CASH_BALANCE, "MONEY_GET_CASH_BALANCE"),
+    (GIVE_DELAYED_WEAPON_TO_PED, "GIVE_DELAYED_WEAPON_TO_PED"),
+    (REQUEST_MODEL, "REQUEST_MODEL"),
+    (HAS_MODEL_LOADED, "HAS_MODEL_LOADED"),
+    (CREATE_VEHICLE, "CREATE_VEHICLE"),
+    (
+        START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+        "START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE",
+    ),
+    (GET_SHAPE_TEST_RESULT, "GET_SHAPE_TEST_RESULT"),
+    (GET_FRAME_TIME, "GET_FRAME_TIME"),
+    (NETWORK_IS_SESSION_STARTED, "NETWORK_IS_SESSION_STARTED"),
+    (NETWORK_IS_IN_SESSION, "NETWORK_IS_IN_SESSION"),
+    (NETWORK_IS_GAME_IN_PROGRESS, "NETWORK_IS_GAME_IN_PROGRESS"),
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn phase1_rdr2_native_catalog_has_no_duplicate_hashes_or_names() {
+        let mut hashes = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for &(hash, name) in RDR2_PHASE1_NATIVE_CATALOG {
+            assert_ne!(hash, 0, "native `{name}` must not have zero hash");
+            assert!(
+                hashes.insert(hash),
+                "duplicate RDR2 native hash 0x{hash:016X} for `{name}`"
+            );
+            assert!(names.insert(name), "duplicate RDR2 native name `{name}`");
+        }
+        assert!(hashes.len() >= 60);
+    }
+
+    #[test]
+    fn joaat_is_case_insensitive() {
+        assert_eq!(joaat("WEAPON_REVOLVER_CATTLEMAN"), joaat("weapon_revolver_cattleman"));
+        assert_eq!(joaat(""), 0);
+        assert_ne!(joaat("A_C_Horse_Morgan_Bay"), joaat("stagecoach01x"));
+    }
+}

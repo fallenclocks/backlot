@@ -1,0 +1,1363 @@
+//! Cross-platform DX12 overlay draw-list IR, 3D world-to-screen projection, lock-free
+//! [`OverlayFrameQueue`], wait-free keyboard transition ring, and dynamic Win32 DX12/DXGI
+//! `IDXGISwapChain::Present` hook (zero static links to `d3d12.lib` or `dxgi.lib`).
+
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+use glam::{Mat4, Vec3, Vec4};
+
+use crate::triple_buffer::TripleBuffer;
+
+/// RGBA8 color used across overlay primitives and software rasterization tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl OverlayColor {
+    pub const BLACK: Self = Self::rgba(0, 0, 0, 255);
+    pub const WHITE: Self = Self::rgba(255, 255, 255, 255);
+    pub const PANEL_BG: Self = Self::rgba(16, 20, 28, 224);
+    pub const HEADER_BG: Self = Self::rgba(28, 38, 56, 245);
+    pub const ACCENT: Self = Self::rgba(74, 163, 255, 255);
+    pub const GREEN: Self = Self::rgba(80, 220, 130, 255);
+    pub const AMBER: Self = Self::rgba(245, 185, 66, 255);
+    pub const RED: Self = Self::rgba(240, 82, 82, 255);
+    pub const CYAN: Self = Self::rgba(66, 214, 245, 255);
+    pub const YELLOW: Self = Self::rgba(250, 230, 90, 255);
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn to_abgr_u32(self) -> u32 {
+        ((self.a as u32) << 24)
+            | ((self.b as u32) << 16)
+            | ((self.g as u32) << 8)
+            | (self.r as u32)
+    }
+
+    pub const fn to_rgba_bytes(self) -> [u8; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+}
+
+/// Draw primitive produced on the simulation thread and consumed tear-free in `Present`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayCommand {
+    FilledRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: OverlayColor,
+    },
+    RectOutline {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        thickness: f32,
+        color: OverlayColor,
+    },
+    Line2D {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: OverlayColor,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: OverlayColor,
+        text: String,
+    },
+}
+
+/// Complete per-frame 2D draw list for the overlay renderer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OverlayDrawList {
+    pub tick: u64,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub commands: Vec<OverlayCommand>,
+}
+
+impl OverlayDrawList {
+    pub fn clear_for_tick(&mut self, tick: u64, viewport_w: u32, viewport_h: u32) {
+        self.tick = tick;
+        self.viewport_w = viewport_w;
+        self.viewport_h = viewport_h;
+        self.commands.clear();
+    }
+
+    pub fn push_filled_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: OverlayColor) {
+        self.commands
+            .push(OverlayCommand::FilledRect { x, y, w, h, color });
+    }
+
+    pub fn push_rect_outline(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        thickness: f32,
+        color: OverlayColor,
+    ) {
+        self.commands.push(OverlayCommand::RectOutline {
+            x,
+            y,
+            w,
+            h,
+            thickness,
+            color,
+        });
+    }
+
+    pub fn push_line_2d(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: OverlayColor,
+    ) {
+        self.commands.push(OverlayCommand::Line2D {
+            x0,
+            y0,
+            x1,
+            y1,
+            thickness,
+            color,
+        });
+    }
+
+    pub fn push_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: OverlayColor,
+        text: impl Into<String>,
+    ) {
+        self.commands.push(OverlayCommand::Text {
+            x,
+            y,
+            scale,
+            color,
+            text: text.into(),
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+}
+
+/// Camera view-projection configuration used for projecting 3D gizmos into screen space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraProjection {
+    pub view_proj: Mat4,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+}
+
+impl CameraProjection {
+    /// Build a perspective camera projection from RAGE Z-up world position, forward vector, and FOV.
+    pub fn from_pose(
+        eye: [f32; 3],
+        forward: [f32; 3],
+        up_hint: [f32; 3],
+        fov_y_deg: f32,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> Self {
+        let w = viewport_w.max(1) as f32;
+        let h = viewport_h.max(1) as f32;
+        let eye_v = Vec3::from_array(eye);
+        let fwd_raw = Vec3::from_array(forward);
+        let fwd_v = if fwd_raw.length_squared() > 1e-6 {
+            fwd_raw.normalize()
+        } else {
+            Vec3::Y
+        };
+        let up_raw = Vec3::from_array(up_hint);
+        let mut up_v = if up_raw.length_squared() > 1e-6 {
+            up_raw.normalize()
+        } else {
+            Vec3::Z
+        };
+        if fwd_v.dot(up_v).abs() > 0.999 {
+            up_v = Vec3::X;
+        }
+        let view = Mat4::look_to_rh(eye_v, fwd_v, up_v);
+        let fov_rad = fov_y_deg.clamp(10.0, 150.0).to_radians();
+        let proj = Mat4::perspective_rh(fov_rad, w / h, 0.05, 2000.0);
+        Self {
+            view_proj: proj * view,
+            viewport_w: w,
+            viewport_h: h,
+        }
+    }
+
+    /// Build a camera projection from yaw/pitch/roll RAGE degrees (Z-up: yaw=0 -> +Y north).
+    pub fn from_rage_euler_deg(
+        eye: [f32; 3],
+        rot_deg: [f32; 3],
+        fov_y_deg: f32,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> Self {
+        let pitch = rot_deg[0].to_radians();
+        let yaw = rot_deg[2].to_radians();
+        let cp = pitch.cos();
+        let forward = [-yaw.sin() * cp, yaw.cos() * cp, pitch.sin()];
+        Self::from_pose(eye, forward, [0.0, 0.0, 1.0], fov_y_deg, viewport_w, viewport_h)
+    }
+
+    pub fn from_view_proj(view_proj: Mat4, viewport_w: u32, viewport_h: u32) -> Self {
+        Self {
+            view_proj,
+            viewport_w: viewport_w.max(1) as f32,
+            viewport_h: viewport_h.max(1) as f32,
+        }
+    }
+}
+
+/// Project a 3D world point to 2D pixel coordinates `(x, y)` if in front of the camera.
+pub fn project_world_to_screen(proj: &CameraProjection, world_pos: [f32; 3]) -> Option<[f32; 2]> {
+    if !world_pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let clip = proj.view_proj * Vec4::new(world_pos[0], world_pos[1], world_pos[2], 1.0);
+    if !clip.is_finite() || clip.w <= 1e-4 {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    if ndc.z < 0.0 || ndc.z > 1.0 {
+        return None;
+    }
+    let sx = (ndc.x + 1.0) * 0.5 * proj.viewport_w;
+    let sy = (1.0 - ndc.y) * 0.5 * proj.viewport_h;
+    Some([sx, sy])
+}
+
+/// Project two 3D world points and push a `Line2D` command when both endpoints project forward.
+pub fn push_world_line_3d(
+    draw: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    a: [f32; 3],
+    b: [f32; 3],
+    thickness: f32,
+    color: OverlayColor,
+) -> bool {
+    let Some(pa) = project_world_to_screen(proj, a) else {
+        return false;
+    };
+    let Some(pb) = project_world_to_screen(proj, b) else {
+        return false;
+    };
+    draw.push_line_2d(pa[0], pa[1], pb[0], pb[1], thickness, color);
+    true
+}
+
+/// Project the 12 wireframe edges of a 3D axis-aligned box into `draw`.
+/// Returns the number of visible edges pushed (`0..=12`).
+pub fn push_world_box_3d(
+    draw: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    center: [f32; 3],
+    half_extents: [f32; 3],
+    thickness: f32,
+    color: OverlayColor,
+) -> usize {
+    let [cx, cy, cz] = center;
+    let [hx, hy, hz] = [
+        half_extents[0].abs(),
+        half_extents[1].abs(),
+        half_extents[2].abs(),
+    ];
+    let corners = [
+        [cx - hx, cy - hy, cz - hz],
+        [cx + hx, cy - hy, cz - hz],
+        [cx + hx, cy + hy, cz - hz],
+        [cx - hx, cy + hy, cz - hz],
+        [cx - hx, cy - hy, cz + hz],
+        [cx + hx, cy - hy, cz + hz],
+        [cx + hx, cy + hy, cz + hz],
+        [cx - hx, cy + hy, cz + hz],
+    ];
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let mut count = 0usize;
+    for (i, j) in EDGES {
+        if push_world_line_3d(draw, proj, corners[i], corners[j], thickness, color) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Draw an RGB XYZ world-space axis gizmo at `origin`.
+pub fn push_world_axes_3d(
+    draw: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    origin: [f32; 3],
+    arm_len_m: f32,
+    thickness: f32,
+) -> usize {
+    let len = arm_len_m.max(0.01);
+    let mut drawn = 0;
+    if push_world_line_3d(
+        draw,
+        proj,
+        origin,
+        [origin[0] + len, origin[1], origin[2]],
+        thickness,
+        OverlayColor::RED,
+    ) {
+        drawn += 1;
+    }
+    if push_world_line_3d(
+        draw,
+        proj,
+        origin,
+        [origin[0], origin[1] + len, origin[2]],
+        thickness,
+        OverlayColor::GREEN,
+    ) {
+        drawn += 1;
+    }
+    if push_world_line_3d(
+        draw,
+        proj,
+        origin,
+        [origin[0], origin[1], origin[2] + len],
+        thickness,
+        OverlayColor::ACCENT,
+    ) {
+        drawn += 1;
+    }
+    drawn
+}
+
+/// Virtual-key transition captured by `WndProc` on the swap-chain thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayKeyEvent {
+    pub vk: u32,
+    pub is_down: bool,
+    pub was_down: bool,
+}
+
+impl OverlayKeyEvent {
+    const fn pack(self) -> u64 {
+        ((self.vk as u64) & 0xFFFF_FFFF)
+            | ((self.is_down as u64) << 32)
+            | ((self.was_down as u64) << 33)
+            | (1u64 << 63)
+    }
+
+    const fn unpack(raw: u64) -> Option<Self> {
+        if (raw & (1u64 << 63)) == 0 {
+            return None;
+        }
+        Some(Self {
+            vk: (raw & 0xFFFF_FFFF) as u32,
+            is_down: ((raw >> 32) & 1) != 0,
+            was_down: ((raw >> 33) & 1) != 0,
+        })
+    }
+}
+
+const KEY_RING_CAP: usize = 128;
+
+/// Wait-free SPSC keyboard transition ring buffer (safe to call from `WndProc`).
+#[derive(Debug)]
+pub struct OverlayKeyRing {
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    slots: [AtomicU64; KEY_RING_CAP],
+}
+
+impl Default for OverlayKeyRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverlayKeyRing {
+    pub const fn new() -> Self {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const ZERO_SLOT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            slots: [ZERO_SLOT; KEY_RING_CAP],
+        }
+    }
+
+    pub fn push(&self, ev: OverlayKeyEvent) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= KEY_RING_CAP {
+            return false;
+        }
+        let idx = head % KEY_RING_CAP;
+        self.slots[idx].store(ev.pack(), Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    pub fn pop(&self) -> Option<OverlayKeyEvent> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let idx = tail % KEY_RING_CAP;
+        let raw = self.slots[idx].swap(0, Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        OverlayKeyEvent::unpack(raw)
+    }
+}
+
+/// Wait-free render-to-sim / sim-to-render overlay mailbox + live telemetry counters.
+#[derive(Debug)]
+pub struct OverlayFrameQueue {
+    draw_lists: TripleBuffer<OverlayDrawList>,
+    keys: OverlayKeyRing,
+    present_count: AtomicU64,
+    resize_count: AtomicU64,
+    last_consumed_tick: AtomicU64,
+    last_command_count: AtomicU64,
+    hook_installed: AtomicBool,
+}
+
+impl Default for OverlayFrameQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverlayFrameQueue {
+    pub fn new() -> Self {
+        Self {
+            draw_lists: TripleBuffer::default(),
+            keys: OverlayKeyRing::new(),
+            present_count: AtomicU64::new(0),
+            resize_count: AtomicU64::new(0),
+            last_consumed_tick: AtomicU64::new(0),
+            last_command_count: AtomicU64::new(0),
+            hook_installed: AtomicBool::new(false),
+        }
+    }
+
+    /// Copy `src` into the producer triple-buffer slot without allocating when capacity suffices.
+    pub fn publish_draw_list(&self, src: &OverlayDrawList) -> bool {
+        self.draw_lists.publish_with(|dst| {
+            dst.clear_for_tick(src.tick, src.viewport_w, src.viewport_h);
+            dst.commands.extend_from_slice(&src.commands);
+        })
+    }
+
+    /// Consume the latest published `OverlayDrawList` on the DX12 render thread without blocking.
+    pub fn consume_draw_list<R>(&self, f: impl FnOnce(&OverlayDrawList, bool) -> R) -> Option<R> {
+        self.draw_lists.consume_latest(|dl, fresh| {
+            self.present_count.fetch_add(1, Ordering::Relaxed);
+            self.last_consumed_tick.store(dl.tick, Ordering::Release);
+            self.last_command_count
+                .store(dl.commands.len() as u64, Ordering::Release);
+            f(dl, fresh)
+        })
+    }
+
+    pub fn record_resize(&self) {
+        self.resize_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn push_key(&self, ev: OverlayKeyEvent) -> bool {
+        self.keys.push(ev)
+    }
+
+    pub fn drain_keys(&self, max: usize, out: &mut Vec<OverlayKeyEvent>) {
+        out.clear();
+        for _ in 0..max {
+            let Some(ev) = self.keys.pop() else {
+                break;
+            };
+            out.push(ev);
+        }
+    }
+
+    pub fn present_count(&self) -> u64 {
+        self.present_count.load(Ordering::Relaxed)
+    }
+
+    pub fn resize_count(&self) -> u64 {
+        self.resize_count.load(Ordering::Relaxed)
+    }
+
+    pub fn last_consumed_tick(&self) -> u64 {
+        self.last_consumed_tick.load(Ordering::Acquire)
+    }
+
+    pub fn last_command_count(&self) -> u64 {
+        self.last_command_count.load(Ordering::Acquire)
+    }
+
+    pub fn is_hook_installed(&self) -> bool {
+        self.hook_installed.load(Ordering::Acquire)
+    }
+
+    pub fn set_hook_installed(&self, installed: bool) {
+        self.hook_installed.store(installed, Ordering::Release);
+    }
+}
+
+static GLOBAL_OVERLAY_QUEUE: OnceLock<OverlayFrameQueue> = OnceLock::new();
+
+/// Process-wide wait-free DX12 overlay mailbox shared between `RuntimeHost` and DX12 `Present`.
+pub fn global_overlay_queue() -> &'static OverlayFrameQueue {
+    GLOBAL_OVERLAY_QUEUE.get_or_init(OverlayFrameQueue::new)
+}
+
+/// Deterministic software RGBA rasterizer for testing `OverlayDrawList` geometry offscreen.
+pub fn rasterize_draw_list_rgba(draw: &OverlayDrawList, width: u32, height: u32) -> Vec<u8> {
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    let mut fb = vec![0u8; w * h * 4];
+
+    for cmd in &draw.commands {
+        match cmd {
+            OverlayCommand::FilledRect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                color,
+            } => {
+                fill_rect_rgba(&mut fb, w, h, *x, *y, *rw, *rh, *color);
+            }
+            OverlayCommand::RectOutline {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                thickness,
+                color,
+            } => {
+                let t = thickness.max(1.0);
+                fill_rect_rgba(&mut fb, w, h, *x, *y, *rw, t, *color);
+                fill_rect_rgba(&mut fb, w, h, *x, *y + *rh - t, *rw, t, *color);
+                fill_rect_rgba(&mut fb, w, h, *x, *y, t, *rh, *color);
+                fill_rect_rgba(&mut fb, w, h, *x + *rw - t, *y, t, *rh, *color);
+            }
+            OverlayCommand::Line2D {
+                x0,
+                y0,
+                x1,
+                y1,
+                thickness,
+                color,
+            } => {
+                draw_line_rgba(&mut fb, w, h, *x0, *y0, *x1, *y1, *thickness, *color);
+            }
+            OverlayCommand::Text {
+                x,
+                y,
+                scale,
+                color,
+                text,
+            } => {
+                // Lightweight glyph block footprint for deterministic offscreen bounds tests.
+                let glyph_w = 6.0 * scale.max(0.5);
+                let glyph_h = 8.0 * scale.max(0.5);
+                if !text.is_empty() {
+                    fill_rect_rgba(
+                        &mut fb,
+                        w,
+                        h,
+                        *x,
+                        *y,
+                        (text.len() as f32) * glyph_w,
+                        glyph_h,
+                        *color,
+                    );
+                }
+            }
+        }
+    }
+    fb
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_pixel(fb: &mut [u8], w: usize, h: usize, px: i32, py: i32, c: OverlayColor) {
+    if px < 0 || py < 0 {
+        return;
+    }
+    let ux = px as usize;
+    let uy = py as usize;
+    if ux >= w || uy >= h || c.a == 0 {
+        return;
+    }
+    let off = (uy * w + ux) * 4;
+    if c.a == 255 {
+        fb[off] = c.r;
+        fb[off + 1] = c.g;
+        fb[off + 2] = c.b;
+        fb[off + 3] = 255;
+        return;
+    }
+    let a = c.a as u32;
+    let inv = 255 - a;
+    fb[off] = ((c.r as u32 * a + fb[off] as u32 * inv) / 255) as u8;
+    fb[off + 1] = ((c.g as u32 * a + fb[off + 1] as u32 * inv) / 255) as u8;
+    fb[off + 2] = ((c.b as u32 * a + fb[off + 2] as u32 * inv) / 255) as u8;
+    fb[off + 3] = fb[off + 3].saturating_add(c.a);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect_rgba(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    rw: f32,
+    rh: f32,
+    c: OverlayColor,
+) {
+    let x0 = x.floor().max(0.0) as i32;
+    let y0 = y.floor().max(0.0) as i32;
+    let x1 = (x + rw).ceil().min(w as f32) as i32;
+    let y1 = (y + rh).ceil().min(h as f32) as i32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_pixel(fb, w, h, px, py, c);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_line_rgba(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    c: OverlayColor,
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    let r = (thickness.max(1.0) * 0.5).floor() as i32;
+    for i in 0..=steps {
+        let t = (i as f32) / (steps as f32);
+        let cx = (x0 + dx * t).round() as i32;
+        let cy = (y0 + dy * t).round() as i32;
+        for oy in -r..=r {
+            for ox in -r..=r {
+                blend_pixel(fb, w, h, cx + ox, cy + oy, c);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub mod win32_dx12 {
+    //! Dynamic zero-static-link Win32 DX12/DXGI `Present` + `WndProc` hook implementation.
+
+    #![allow(unsafe_code)]
+
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    use crate::detour::{self, DetourPatch};
+    use crate::seh::try_seh;
+
+    use super::{global_overlay_queue, OverlayKeyEvent};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExA(lpwcx: *const WndClassExA) -> u16;
+        fn UnregisterClassA(lp_class_name: *const u8, h_instance: *mut c_void) -> i32;
+        fn CreateWindowExA(
+            dw_ex_style: u32,
+            lp_class_name: *const u8,
+            lp_window_name: *const u8,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(h_wnd: *mut c_void) -> i32;
+        fn DefWindowProcA(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn DefWindowProcW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn SetWindowLongPtrW(h_wnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        fn CallWindowProcW(
+            lp_prev_wnd_func: isize,
+            h_wnd: *mut c_void,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize;
+    }
+
+    const GWLP_WNDPROC: i32 = -4;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+
+    const D3D_FEATURE_LEVEL_11_0: u32 = 0xB000;
+    const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+    const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x0000_0020;
+    const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const IID_ID3D12_DEVICE: Guid = Guid {
+        data1: 0x1898_19f1,
+        data2: 0x1db6,
+        data3: 0x4b57,
+        data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    };
+    const IID_ID3D12_COMMAND_QUEUE: Guid = Guid {
+        data1: 0x0ec8_70a6,
+        data2: 0x5d7e,
+        data3: 0x4c22,
+        data4: [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+    };
+    const IID_IDXGIFACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WndClassExA {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u8,
+        lpsz_class_name: *const u8,
+        h_icon_sm: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct D3d12CommandQueueDesc {
+        ty: i32,
+        priority: i32,
+        flags: u32,
+        node_mask: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct DxgiRational {
+        numerator: u32,
+        denominator: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct DxgiModeDesc {
+        width: u32,
+        height: u32,
+        refresh_rate: DxgiRational,
+        format: u32,
+        scanline_ordering: u32,
+        scaling: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct DxgiSampleDesc {
+        count: u32,
+        quality: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct DxgiSwapChainDesc {
+        buffer_desc: DxgiModeDesc,
+        sample_desc: DxgiSampleDesc,
+        buffer_usage: u32,
+        buffer_count: u32,
+        output_window: *mut c_void,
+        windowed: i32,
+        swap_effect: u32,
+        flags: u32,
+    }
+
+    type FnD3d12CreateDevice =
+        unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32;
+    type FnCreateDxgiFactory1 = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+    type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+    type FnCreateCommandQueue = unsafe extern "system" fn(
+        *mut c_void,
+        *const D3d12CommandQueueDesc,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> i32;
+    type FnCreateSwapChain = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const DxgiSwapChainDesc,
+        *mut *mut c_void,
+    ) -> i32;
+    type FnSwapChainPresent = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+    type FnSwapChainGetDesc =
+        unsafe extern "system" fn(*mut c_void, *mut DxgiSwapChainDesc) -> i32;
+    type FnSwapChainResizeBuffers =
+        unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, u32) -> i32;
+
+    static ORIG_PRESENT_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_RESIZE_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static SUBCLASSED_HWND: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static INSTALLED_PATCHES: OnceLock<std::sync::Mutex<Vec<DetourPatch>>> = OnceLock::new();
+
+    /// Probe status returned by dynamic `d3d12.dll` / `dxgi.dll` discovery.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Dx12DllAvailability {
+        pub d3d12_loaded_or_found: bool,
+        pub dxgi_loaded_or_found: bool,
+        pub has_d3d12_create_device: bool,
+        pub has_create_dxgi_factory1: bool,
+    }
+
+    /// Status of installing the live DX12 `Present` hook.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Dx12HookStatus {
+        Installed {
+            present_addr: usize,
+            resize_addr: usize,
+        },
+        AlreadyInstalled,
+        Dx12Unavailable,
+        DeviceOrSwapChainFailed,
+        PrologueUnsupported,
+    }
+
+    /// Check dynamically whether `d3d12.dll` and `dxgi.dll` expose their factory entry points.
+    pub fn probe_dll_availability() -> Dx12DllAvailability {
+        unsafe {
+            let mut d3d12 = GetModuleHandleA(c"d3d12.dll".as_ptr().cast::<u8>());
+            if d3d12.is_null() {
+                d3d12 = LoadLibraryA(c"d3d12.dll".as_ptr().cast::<u8>());
+            }
+            let mut dxgi = GetModuleHandleA(c"dxgi.dll".as_ptr().cast::<u8>());
+            if dxgi.is_null() {
+                dxgi = LoadLibraryA(c"dxgi.dll".as_ptr().cast::<u8>());
+            }
+            let has_dev = !d3d12.is_null()
+                && !GetProcAddress(d3d12, c"D3D12CreateDevice".as_ptr().cast::<u8>()).is_null();
+            let has_fac = !dxgi.is_null()
+                && !GetProcAddress(dxgi, c"CreateDXGIFactory1".as_ptr().cast::<u8>()).is_null();
+            Dx12DllAvailability {
+                d3d12_loaded_or_found: !d3d12.is_null(),
+                dxgi_loaded_or_found: !dxgi.is_null(),
+                has_d3d12_create_device: has_dev,
+                has_create_dxgi_factory1: has_fac,
+            }
+        }
+    }
+
+    unsafe fn vtable_slot<T: Copy>(obj: *mut c_void, slot: usize) -> T {
+        let vtbl = *(obj as *const *const usize);
+        let addr = *vtbl.add(slot);
+        core::mem::transmute_copy::<usize, T>(&addr)
+    }
+
+    unsafe fn com_release(obj: *mut c_void) {
+        if !obj.is_null() {
+            let release: FnComRelease = vtable_slot(obj, 2);
+            let _ = release(obj);
+        }
+    }
+
+    unsafe extern "system" fn dummy_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        DefWindowProcA(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn hooked_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let was_down = ((lparam >> 30) & 1) != 0;
+                global_overlay_queue().push_key(OverlayKeyEvent {
+                    vk: wparam as u32,
+                    is_down: true,
+                    was_down,
+                });
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                global_overlay_queue().push_key(OverlayKeyEvent {
+                    vk: wparam as u32,
+                    is_down: false,
+                    was_down: true,
+                });
+            }
+            _ => {}
+        }
+        let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    unsafe fn maybe_subclass_swapchain_window(swap_chain: *mut c_void) {
+        if SUBCLASSED_HWND.load(Ordering::Acquire) != 0 || swap_chain.is_null() {
+            return;
+        }
+        let get_desc: FnSwapChainGetDesc = vtable_slot(swap_chain, 12);
+        let mut desc: DxgiSwapChainDesc = core::mem::zeroed();
+        if get_desc(swap_chain, &mut desc) >= 0 && !desc.output_window.is_null() {
+            let hwnd_val = desc.output_window as usize;
+            if SUBCLASSED_HWND
+                .compare_exchange(0, hwnd_val, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let prev = SetWindowLongPtrW(
+                    desc.output_window,
+                    GWLP_WNDPROC,
+                    hooked_wnd_proc as usize as isize,
+                );
+                ORIG_WNDPROC.store(prev, Ordering::Release);
+            }
+        }
+    }
+
+    unsafe extern "system" fn hooked_present(
+        swap_chain: *mut c_void,
+        sync_interval: u32,
+        flags: u32,
+    ) -> i32 {
+        let _ = try_seh(|| unsafe {
+            maybe_subclass_swapchain_window(swap_chain);
+            let _ = global_overlay_queue().consume_draw_list(|_dl, _fresh| {});
+        });
+
+        let tramp = ORIG_PRESENT_ADDR.load(Ordering::Acquire);
+        if tramp != 0 {
+            let orig = core::mem::transmute::<*const c_void, FnSwapChainPresent>(
+                tramp as *const c_void,
+            );
+            orig(swap_chain, sync_interval, flags)
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "system" fn hooked_resize_buffers(
+        swap_chain: *mut c_void,
+        buffer_count: u32,
+        width: u32,
+        height: u32,
+        new_format: u32,
+        flags: u32,
+    ) -> i32 {
+        global_overlay_queue().record_resize();
+        let tramp = ORIG_RESIZE_ADDR.load(Ordering::Acquire);
+        if tramp != 0 {
+            let orig = core::mem::transmute::<*const c_void, FnSwapChainResizeBuffers>(
+                tramp as *const c_void,
+            );
+            orig(swap_chain, buffer_count, width, height, new_format, flags)
+        } else {
+            0
+        }
+    }
+
+    unsafe fn install_vtable_detour(
+        target_addr: usize,
+        hook_addr: usize,
+        trampoline_slot: &AtomicUsize,
+    ) -> Option<DetourPatch> {
+        let code_slice = try_seh(|| unsafe {
+            core::slice::from_raw_parts(target_addr as *const u8, 64).to_vec()
+        })
+        .ok()?;
+        let tramp_ptr = detour::win32::alloc_trampoline_near(target_addr as u64, 128);
+        if tramp_ptr.is_null() {
+            return None;
+        }
+        let patch = detour::build_abs_jmp_detour(
+            target_addr as u64,
+            hook_addr as u64,
+            &code_slice,
+            tramp_ptr as u64,
+        )
+        .ok()?;
+        if patch.trampoline_bytes.len() > 128 {
+            return None;
+        }
+        core::ptr::copy_nonoverlapping(
+            patch.trampoline_bytes.as_ptr(),
+            tramp_ptr,
+            patch.trampoline_bytes.len(),
+        );
+        if !detour::win32::finalize_trampoline_rx(tramp_ptr, patch.trampoline_bytes.len()) {
+            return None;
+        }
+        trampoline_slot.store(patch.trampoline_addr as usize, Ordering::Release);
+        if !detour::win32::write_code_patch(patch.target_addr, &patch.patch_bytes) {
+            trampoline_slot.store(0, Ordering::Release);
+            return None;
+        }
+        Some(patch)
+    }
+
+    /// Resolve `IDXGISwapChain::{Present, ResizeBuffers}` dynamically from a temporary DX12 swap
+    /// chain and install SEH-guarded detours. Safe to call repeatedly; fails cleanly without panics.
+    pub fn try_install_dx12_present_hook() -> Dx12HookStatus {
+        if HOOK_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Dx12HookStatus::AlreadyInstalled;
+        }
+
+        let avail = probe_dll_availability();
+        if !avail.has_d3d12_create_device || !avail.has_create_dxgi_factory1 {
+            HOOK_ACTIVE.store(false, Ordering::Release);
+            return Dx12HookStatus::Dx12Unavailable;
+        }
+
+        unsafe {
+            let d3d12 = GetModuleHandleA(c"d3d12.dll".as_ptr().cast::<u8>());
+            let dxgi = GetModuleHandleA(c"dxgi.dll".as_ptr().cast::<u8>());
+            let create_dev_raw = GetProcAddress(d3d12, c"D3D12CreateDevice".as_ptr().cast::<u8>());
+            let create_fac_raw =
+                GetProcAddress(dxgi, c"CreateDXGIFactory1".as_ptr().cast::<u8>());
+            if create_dev_raw.is_null() || create_fac_raw.is_null() {
+                HOOK_ACTIVE.store(false, Ordering::Release);
+                return Dx12HookStatus::Dx12Unavailable;
+            }
+            let d3d12_create_device =
+                core::mem::transmute::<*mut c_void, FnD3d12CreateDevice>(create_dev_raw);
+            let create_dxgi_factory1 =
+                core::mem::transmute::<*mut c_void, FnCreateDxgiFactory1>(create_fac_raw);
+
+            let class_name = c"BacklotDx12ProbeWnd".as_ptr().cast::<u8>();
+            let wc = WndClassExA {
+                cb_size: core::mem::size_of::<WndClassExA>() as u32,
+                style: 0,
+                lpfn_wnd_proc: dummy_wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: GetModuleHandleA(core::ptr::null()),
+                h_icon: core::ptr::null_mut(),
+                h_cursor: core::ptr::null_mut(),
+                hbr_background: core::ptr::null_mut(),
+                lpsz_menu_name: core::ptr::null(),
+                lpsz_class_name: class_name,
+                h_icon_sm: core::ptr::null_mut(),
+            };
+            let _ = RegisterClassExA(&wc);
+            let hwnd = CreateWindowExA(
+                0,
+                class_name,
+                c"BacklotProbe".as_ptr().cast::<u8>(),
+                0,
+                0,
+                0,
+                64,
+                64,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                wc.h_instance,
+                core::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                let _ = UnregisterClassA(class_name, wc.h_instance);
+                HOOK_ACTIVE.store(false, Ordering::Release);
+                return Dx12HookStatus::DeviceOrSwapChainFailed;
+            }
+
+            let mut device: *mut c_void = core::ptr::null_mut();
+            let mut queue: *mut c_void = core::ptr::null_mut();
+            let mut factory: *mut c_void = core::ptr::null_mut();
+            let mut swap_chain: *mut c_void = core::ptr::null_mut();
+
+            let dev_hr = d3d12_create_device(
+                core::ptr::null_mut(),
+                D3D_FEATURE_LEVEL_11_0,
+                &IID_ID3D12_DEVICE,
+                &mut device,
+            );
+            let fac_hr = create_dxgi_factory1(&IID_IDXGIFACTORY1, &mut factory);
+
+            let mut present_addr = 0usize;
+            let mut resize_addr = 0usize;
+
+            if dev_hr >= 0 && fac_hr >= 0 && !device.is_null() && !factory.is_null() {
+                let qdesc = D3d12CommandQueueDesc {
+                    ty: 0,
+                    priority: 0,
+                    flags: 0,
+                    node_mask: 0,
+                };
+                let create_queue: FnCreateCommandQueue = vtable_slot(device, 8);
+                let q_hr = create_queue(device, &qdesc, &IID_ID3D12_COMMAND_QUEUE, &mut queue);
+                if q_hr >= 0 && !queue.is_null() {
+                    let sc_desc = DxgiSwapChainDesc {
+                        buffer_desc: DxgiModeDesc {
+                            width: 64,
+                            height: 64,
+                            refresh_rate: DxgiRational {
+                                numerator: 60,
+                                denominator: 1,
+                            },
+                            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            scanline_ordering: 0,
+                            scaling: 0,
+                        },
+                        sample_desc: DxgiSampleDesc {
+                            count: 1,
+                            quality: 0,
+                        },
+                        buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        buffer_count: 2,
+                        output_window: hwnd,
+                        windowed: 1,
+                        swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        flags: 0,
+                    };
+                    let create_sc: FnCreateSwapChain = vtable_slot(factory, 10);
+                    let sc_hr = create_sc(factory, queue, &sc_desc, &mut swap_chain);
+                    if sc_hr >= 0 && !swap_chain.is_null() {
+                        let vtbl = *(swap_chain as *const *const usize);
+                        present_addr = *vtbl.add(8);
+                        resize_addr = *vtbl.add(13);
+                    }
+                }
+            }
+
+            com_release(swap_chain);
+            com_release(queue);
+            com_release(factory);
+            com_release(device);
+            let _ = DestroyWindow(hwnd);
+            let _ = UnregisterClassA(class_name, wc.h_instance);
+
+            if present_addr == 0 || resize_addr == 0 {
+                HOOK_ACTIVE.store(false, Ordering::Release);
+                return Dx12HookStatus::DeviceOrSwapChainFailed;
+            }
+
+            let Some(present_patch) = install_vtable_detour(
+                present_addr,
+                hooked_present as usize,
+                &ORIG_PRESENT_ADDR,
+            ) else {
+                HOOK_ACTIVE.store(false, Ordering::Release);
+                return Dx12HookStatus::PrologueUnsupported;
+            };
+
+            let mut patches = vec![present_patch];
+            if let Some(resize_patch) = install_vtable_detour(
+                resize_addr,
+                hooked_resize_buffers as usize,
+                &ORIG_RESIZE_ADDR,
+            ) {
+                patches.push(resize_patch);
+            }
+
+            let lock = INSTALLED_PATCHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            if let Ok(mut guard) = lock.lock() {
+                guard.extend(patches);
+            }
+            global_overlay_queue().set_hook_installed(true);
+            Dx12HookStatus::Installed {
+                present_addr,
+                resize_addr,
+            }
+        }
+    }
+
+    /// Restore original `WndProc` and unpatch DX12 detours cleanly before DLL unload.
+    pub fn uninstall_dx12_present_hook() {
+        unsafe {
+            let hwnd = SUBCLASSED_HWND.swap(0, Ordering::AcqRel);
+            let orig_proc = ORIG_WNDPROC.swap(0, Ordering::AcqRel);
+            if hwnd != 0 && orig_proc != 0 {
+                let _ = SetWindowLongPtrW(hwnd as *mut c_void, GWLP_WNDPROC, orig_proc);
+            }
+            if let Some(lock) = INSTALLED_PATCHES.get() {
+                if let Ok(mut patches) = lock.lock() {
+                    for patch in patches.drain(..) {
+                        let _ =
+                            detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes);
+                    }
+                }
+            }
+            ORIG_PRESENT_ADDR.store(0, Ordering::Release);
+            ORIG_RESIZE_ADDR.store(0, Ordering::Release);
+            HOOK_ACTIVE.store(false, Ordering::Release);
+            global_overlay_queue().set_hook_installed(false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_projection_maps_forward_point_to_center_and_rejects_behind() {
+        let proj = CameraProjection::from_pose(
+            [0.0, 0.0, 2.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            60.0,
+            1920,
+            1080,
+        );
+        let center = project_world_to_screen(&proj, [0.0, 10.0, 2.0]).expect("in front");
+        assert!((center[0] - 960.0).abs() < 1.0, "center x={}", center[0]);
+        assert!((center[1] - 540.0).abs() < 1.0, "center y={}", center[1]);
+
+        let right = project_world_to_screen(&proj, [2.0, 10.0, 2.0]).expect("right point");
+        assert!(right[0] > center[0]);
+
+        let above = project_world_to_screen(&proj, [0.0, 10.0, 4.0]).expect("above point");
+        assert!(above[1] < center[1]);
+
+        assert!(project_world_to_screen(&proj, [0.0, -5.0, 2.0]).is_none());
+    }
+
+    #[test]
+    fn overlay_frame_queue_publishes_consumes_and_rasterizes_box_gizmo() {
+        let queue = OverlayFrameQueue::new();
+        let proj = CameraProjection::from_pose(
+            [0.0, -6.0, 2.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            60.0,
+            320,
+            240,
+        );
+        let mut draw = OverlayDrawList::default();
+        draw.clear_for_tick(7, 320, 240);
+        draw.push_filled_rect(8.0, 8.0, 100.0, 32.0, OverlayColor::PANEL_BG);
+        draw.push_text(14.0, 14.0, 1.0, OverlayColor::WHITE, "BACKLOT");
+        let edges = push_world_box_3d(&mut draw, &proj, [0.0, 2.0, 1.0], [0.5, 0.5, 1.0], 1.5, OverlayColor::CYAN);
+        assert_eq!(edges, 12);
+
+        assert!(queue.publish_draw_list(&draw));
+        let consumed = queue
+            .consume_draw_list(|dl, fresh| {
+                assert!(fresh);
+                assert_eq!(dl.tick, 7);
+                rasterize_draw_list_rgba(dl, 320, 240)
+            })
+            .expect("consume succeeds");
+        assert_eq!(queue.present_count(), 1);
+        assert_eq!(queue.last_consumed_tick(), 7);
+        assert!(consumed.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn key_ring_roundtrips_transitions_wait_free() {
+        let queue = OverlayFrameQueue::new();
+        assert!(queue.push_key(OverlayKeyEvent {
+            vk: 0x73, // VK_F4
+            is_down: true,
+            was_down: false,
+        }));
+        let mut out = Vec::new();
+        queue.drain_keys(16, &mut out);
+        assert_eq!(
+            out,
+            vec![OverlayKeyEvent {
+                vk: 0x73,
+                is_down: true,
+                was_down: false,
+            }]
+        );
+        queue.drain_keys(16, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_dx12_dlls_are_resolvable_dynamically() {
+        let avail = win32_dx12::probe_dll_availability();
+        assert!(avail.d3d12_loaded_or_found);
+        assert!(avail.dxgi_loaded_or_found);
+        assert!(avail.has_d3d12_create_device);
+        assert!(avail.has_create_dxgi_factory1);
+    }
+}

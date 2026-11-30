@@ -90,6 +90,7 @@ version = "0.1.0"
 dependencies = [
  "backlot-bridge",
  "backlot-scan",
+ "cc",
  "glam",
  "iced-x86",
  "serde",

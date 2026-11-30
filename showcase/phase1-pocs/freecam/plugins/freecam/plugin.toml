@@ -1,0 +1,10 @@
+id = "backlot.poc.freecam-plugin"
+name = "Phase 1 PoC: Freecam"
+version = "0.1.0"
+entry = "plugin.lua"
+kind = "lua"
+enabled = true
+
+[default_config]
+default_fov = "65.0"
+orbit_speed = "4.0"

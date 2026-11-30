@@ -354,3 +354,141 @@ impl NativeHandlerTable {
         true
     }
 }
+
+/// RAGE 8/9 x64 native handler ABI function pointer (`rage::scrNativeHandler`).
+pub type NativeHandlerFn = unsafe extern "C" fn(*mut ScrNativeCallContext);
+
+impl ScrNativeCallContext {
+    /// Intern `s` into `arena` as a NUL-terminated UTF-8 string and push its pointer argument.
+    pub fn push_cstr(&mut self, arena: &mut NativeStringArena, s: &str) -> bool {
+        let ptr = arena.push_cstr(s);
+        self.push_ptr(ptr.cast_mut())
+    }
+}
+
+/// Direct-RAGE live native handler table backed by raw `NativeHandlerFn` pointers resolved from
+/// the game's native registration table (`scrNativeRegistrationTable`).
+#[derive(Default, Clone)]
+pub struct LiveNativeHandlerTable {
+    handlers: BTreeMap<u64, NativeHandlerFn>,
+}
+
+impl std::fmt::Debug for LiveNativeHandlerTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveNativeHandlerTable")
+            .field("count", &self.handlers.len())
+            .finish()
+    }
+}
+
+impl LiveNativeHandlerTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, hash: u64, handler: NativeHandlerFn) {
+        self.handlers.insert(hash, handler);
+    }
+
+    /// Register a handler resolved dynamically from a live RAGE registration table RVA/VA.
+    ///
+    /// # Safety
+    /// `addr` must point to a valid x64 `rage::scrNativeHandler` matching `NativeHandlerFn`.
+    #[allow(unsafe_code)]
+    pub unsafe fn register_raw_addr(&mut self, hash: u64, addr: usize) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        // SAFETY: Caller guarantees `addr` is a valid non-null RAGE native handler function pointer.
+        let handler = unsafe {
+            core::mem::transmute::<*const core::ffi::c_void, NativeHandlerFn>(
+                addr as *const core::ffi::c_void,
+            )
+        };
+        self.handlers.insert(hash, handler);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.handlers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
+    }
+
+    pub fn resolve(
+        &self,
+        crossmap: Option<&backlot_scan::NativeCrossmap>,
+        canonical_hash: u64,
+    ) -> Option<NativeHandlerFn> {
+        let translated = match crossmap {
+            Some(map) => map.translate(canonical_hash)?,
+            None => canonical_hash,
+        };
+        self.handlers.get(&translated).copied()
+    }
+
+    /// Invoke the resolved native handler inside MSVC SEH + `copy_referenced_vectors_out`.
+    ///
+    /// Returns `Ok(true)` if invoked cleanly, `Ok(false)` if missing from the table/crossmap,
+    /// or `Err(SehFault)` if the underlying RAGE native handler raised a hardware exception.
+    ///
+    /// # Safety
+    /// Caller must run strictly on the active RAGE script fiber with valid native arguments pushed
+    /// onto `ctx`.
+    #[allow(unsafe_code)]
+    pub unsafe fn invoke_live_seh(
+        &self,
+        crossmap: Option<&backlot_scan::NativeCrossmap>,
+        canonical_hash: u64,
+        ctx: &mut ScrNativeCallContext,
+    ) -> Result<bool, crate::seh::SehFault> {
+        let Some(handler) = self.resolve(crossmap, canonical_hash) else {
+            return Ok(false);
+        };
+        ctx.bind_storage_ptrs();
+        let ctx_ptr = ctx as *mut ScrNativeCallContext;
+        crate::seh::try_seh(|| unsafe {
+            handler(ctx_ptr);
+        })?;
+        unsafe {
+            ctx.copy_referenced_vectors_out();
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn mock_add_handler(ctx: *mut ScrNativeCallContext) {
+        let ctx = unsafe { &mut *ctx };
+        let a = ctx.arg_u64(0).unwrap_or(0);
+        let b = ctx.arg_u64(1).unwrap_or(0);
+        ctx.set_result_u64(a + b);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn live_native_handler_table_invokes_via_crossmap_and_push_cstr() {
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(0xDEAD_BEEF, mock_add_handler);
+
+        let mut crossmap = backlot_scan::NativeCrossmap::new("rdr2_testbed", "1491");
+        crossmap.insert(0xCAFE_BABE, 0xDEAD_BEEF);
+        let mut ctx = ScrNativeCallContext::new();
+        let mut arena = NativeStringArena::new(256);
+        assert!(ctx.push_u64(19));
+        assert!(ctx.push_u64(23));
+        assert!(ctx.push_cstr(&mut arena, "amb_rest"));
+
+        // SAFETY: `mock_add_handler` operates strictly on `ctx`.
+        let invoked = unsafe { table.invoke_live_seh(Some(&crossmap), 0xCAFE_BABE, &mut ctx) }
+            .expect("mock SEH call succeeds");
+        assert!(invoked);
+        assert_eq!(ctx.result_u64(), 42);
+    }
+}

@@ -6,8 +6,13 @@ pub mod bone_map;
 pub mod cr_skeleton;
 pub mod detour;
 pub mod dumpers;
+pub mod dx12_overlay;
 pub mod intercept;
 pub mod native_invoker;
+pub mod rdr2_natives;
+pub mod scripthook_rdr2;
+pub mod seh;
+pub mod triple_buffer;
 
 pub use basis::{
     backlot_heading_rad_to_rage_deg, backlot_to_rage_transform, euler_xyz_deg_to_rage_yxz_deg,
@@ -18,9 +23,9 @@ pub use bone_map::{BoneIdMap, CanonicalBoneId, EngineBoneId, SkeletonBoneIndex};
 pub use cr_skeleton::{
     derive_skeleton_metrics_from_cr_skeleton, is_post_facial_or_helper_bone,
     rebuild_object_matrices, reconcile_root_motion_with_entity_matrix,
-    should_preserve_physics_bone, ClothColliderCapsule, CrBoneMatrix3x4, CrSkeletonHookContract,
-    CrSkeletonPassOrder, CrSkeletonPoseView, CrSkeletonWriteBatch, EuphoriaHandoffPayload,
-    RageMat34V,
+    should_preserve_physics_bone, ClothColliderCapsule, CrActorSkeletonOverride, CrBoneMatrix3x4,
+    CrSkeletonFrame, CrSkeletonHookContract, CrSkeletonPassOrder, CrSkeletonPoseView,
+    CrSkeletonWriteBatch, CrSkeletonWriteQueue, EuphoriaHandoffPayload, RageMat34V,
 };
 pub use detour::{
     analyze_x64_prologue, build_abs_jmp_detour, encode_abs_jmp, DecodedInsn, DetourError,
@@ -37,10 +42,19 @@ pub use intercept::{
     RuntimeSnifferLog, SniffedDatabindingEntry, SniffedEventEntry, SniffedUiAppTransition,
     DEFAULT_SNIFFER_RING_CAP,
 };
-pub use native_invoker::{
-    NativeHandlerTable, NativeStringArena, SafeNativeHandler, ScrNativeCallContext, ScrVector3,
-    ScriptFiberToken, DEFAULT_STRING_ARENA_CHUNK_BYTES, MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS,
+pub use dx12_overlay::{
+    global_overlay_queue, project_world_to_screen, push_world_axes_3d, push_world_box_3d,
+    push_world_line_3d, rasterize_draw_list_rgba, CameraProjection, OverlayColor, OverlayCommand,
+    OverlayDrawList, OverlayFrameQueue, OverlayKeyEvent,
 };
+pub use native_invoker::{
+    LiveNativeHandlerTable, NativeHandlerFn, NativeHandlerTable, NativeStringArena,
+    SafeNativeHandler, ScrNativeCallContext, ScrVector3, ScriptFiberToken,
+    DEFAULT_STRING_ARENA_CHUNK_BYTES, MAX_NATIVE_ARGS, MAX_NATIVE_RESULTS,
+};
+pub use rdr2_natives::joaat;
+pub use scripthook_rdr2::ScriptHookRdr2Exports;
+pub use seh::{is_seh_guard_active_on_current_thread, seh_probe_read_u64, try_seh, SehFault};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,7 +65,7 @@ use backlot_bridge::{
     default_biped_bones, ActorSnapshot, ActorStateFlags, AnimClipHash, AnimDictHash,
     AnimDictStatus, BonePoseOverride, BridgeCapabilities, EntityHandle, GameBridge, InternedId,
     LimbSlot, SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand,
-    SurfaceHit, TickId, TransformPod, WearableFlags, WorldSnapshot,
+    SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags, WorldSnapshot,
 };
 pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
 
@@ -159,7 +173,19 @@ pub const RDR2_TESTBED_SIGNATURE_CHAINS: &[SignatureChain] = &[
         patterns: &[],
     },
     SignatureChain {
+        symbol: "rdr2_ped_pool",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_vehicle_pool",
+        patterns: &[],
+    },
+    SignatureChain {
         symbol: "rdr2_native_registration_table",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_data_file_mgr",
         patterns: &[],
     },
     SignatureChain {
@@ -440,6 +466,18 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         max_dist: f32,
         ignore: &[EntityHandle],
     ) -> Option<SurfaceHit>;
+
+    fn is_online_session_active(&mut self) -> bool {
+        false
+    }
+
+    fn configure_runtime_tables(
+        &mut self,
+        _address_lib: Option<AddressLib>,
+        _crossmap: Option<NativeCrossmap>,
+        _module_base: u64,
+    ) {
+    }
 }
 
 /// Recorded native invocation captured by `StubNativeOps` for deterministic assertions.
@@ -656,9 +694,13 @@ pub struct StubNativeOps {
     ground_normal_override: Option<[f32; 3]>,
     ground_missing: bool,
     obstructions: Vec<StubObstructionBox>,
+    online_session_active: bool,
 }
 
 impl StubNativeOps {
+    pub fn set_online_session_active(&mut self, active: bool) {
+        self.online_session_active = active;
+    }
     pub fn spawn_actor(
         &mut self,
         actor_seed: u64,
@@ -1394,40 +1436,620 @@ impl Rage9NativeOps for StubNativeOps {
 
         best
     }
+
+    fn is_online_session_active(&mut self) -> bool {
+        self.online_session_active
+    }
 }
 
-/// Windows RAGE 9 native ops adapter; delegates safely to `StubNativeOps` until launch-day
-/// PC offsets pass `SignatureChain::resolve`.
-#[cfg(target_os = "windows")]
-#[derive(Debug, Default)]
+/// Execution backend selected for [`Win32Rage9Ops`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveBackendMode {
+    /// Offline / pre-attach deterministic stub mode (`StubNativeOps`).
+    StubFallback,
+    /// Cooperative RAGE script fiber backed by dynamic `ScriptHookRDR2.dll` PE exports.
+    ScriptHookRdr2,
+    /// Direct RAGE native handler table mode (`LiveNativeHandlerTable` + `NativeCrossmap`).
+    DirectRage,
+}
+
+/// RAGE 8/9 native ops adapter supporting `ScriptHookRdr2`, `DirectRage`, and deterministic
+/// `StubFallback` execution. All live native calls execute inside MSVC SEH + script-fiber guards.
+#[derive(Debug)]
 pub struct Win32Rage9Ops {
+    mode: LiveBackendMode,
     inner: StubNativeOps,
+    scripthook: Option<crate::scripthook_rdr2::ScriptHookRdr2Exports>,
+    direct_natives: LiveNativeHandlerTable,
+    address_lib: Option<AddressLib>,
+    crossmap: Option<NativeCrossmap>,
+    module_base: u64,
+    string_arena: NativeStringArena,
+    sim_time_accum_sec: f64,
+    anim_dicts_by_hash: BTreeMap<AnimDictHash, String>,
+    clip_names_by_hash: BTreeMap<AnimClipHash, String>,
+    active_cam_handles: BTreeMap<SceneInstanceId, i32>,
+    registered_prompts: BTreeMap<u64, i32>,
+    skeleton_queue: CrSkeletonWriteQueue,
+    skeleton_tick: u64,
+    pending_skeleton_actors: Vec<CrActorSkeletonOverride>,
 }
 
-#[cfg(target_os = "windows")]
+impl Default for Win32Rage9Ops {
+    fn default() -> Self {
+        Self::new_stub_fallback()
+    }
+}
+
+impl Win32Rage9Ops {
+    pub fn new_stub_fallback() -> Self {
+        Self {
+            mode: LiveBackendMode::StubFallback,
+            inner: StubNativeOps::default(),
+            scripthook: None,
+            direct_natives: LiveNativeHandlerTable::new(),
+            address_lib: None,
+            crossmap: None,
+            module_base: 0,
+            string_arena: NativeStringArena::new(DEFAULT_STRING_ARENA_CHUNK_BYTES),
+            sim_time_accum_sec: 0.0,
+            anim_dicts_by_hash: BTreeMap::new(),
+            clip_names_by_hash: BTreeMap::new(),
+            active_cam_handles: BTreeMap::new(),
+            registered_prompts: BTreeMap::new(),
+            skeleton_queue: CrSkeletonWriteQueue::new(),
+            skeleton_tick: 0,
+            pending_skeleton_actors: Vec::new(),
+        }
+    }
+
+    /// Attempt to connect to an already-loaded `ScriptHookRDR2.dll`, falling back cleanly to
+    /// `StubFallback` when running offline or without `ScriptHookRDR2.dll`.
+    pub fn auto_connected() -> Self {
+        let mut ops = Self::new_stub_fallback();
+        let _ = ops.auto_connect();
+        ops
+    }
+
+    /// Construct a `Win32Rage9Ops` pinned directly to resolved `ScriptHookRdr2Exports`.
+    pub fn from_scripthook(scripthook: crate::scripthook_rdr2::ScriptHookRdr2Exports) -> Self {
+        let mut ops = Self::new_stub_fallback();
+        ops.scripthook = Some(scripthook);
+        ops.mode = LiveBackendMode::ScriptHookRdr2;
+        ops
+    }
+
+    /// Construct a `Win32Rage9Ops` backed directly by a resolved `LiveNativeHandlerTable`.
+    pub fn from_direct_natives(
+        direct_natives: LiveNativeHandlerTable,
+        crossmap: Option<NativeCrossmap>,
+        address_lib: Option<AddressLib>,
+        module_base: u64,
+    ) -> Self {
+        let mut ops = Self::new_stub_fallback();
+        ops.direct_natives = direct_natives;
+        ops.crossmap = crossmap;
+        ops.address_lib = address_lib;
+        ops.module_base = module_base;
+        if !ops.direct_natives.is_empty() {
+            ops.mode = LiveBackendMode::DirectRage;
+        }
+        ops
+    }
+
+    pub fn auto_connect(&mut self) -> LiveBackendMode {
+        if let Some(sh) = crate::scripthook_rdr2::ScriptHookRdr2Exports::try_connect_loaded() {
+            self.scripthook = Some(sh);
+            self.mode = LiveBackendMode::ScriptHookRdr2;
+        } else if !self.direct_natives.is_empty() {
+            self.mode = LiveBackendMode::DirectRage;
+        } else {
+            self.mode = LiveBackendMode::StubFallback;
+        }
+        self.mode
+    }
+
+    pub fn mode(&self) -> LiveBackendMode {
+        self.mode
+    }
+
+    pub fn stub_inner(&self) -> &StubNativeOps {
+        &self.inner
+    }
+
+    pub fn stub_inner_mut(&mut self) -> &mut StubNativeOps {
+        &mut self.inner
+    }
+
+    pub fn skeleton_queue(&self) -> &CrSkeletonWriteQueue {
+        &self.skeleton_queue
+    }
+
+    pub fn register_anim_dict_name(&mut self, dict: AnimDictHash, name: impl Into<String>) {
+        self.anim_dicts_by_hash.insert(dict, name.into());
+    }
+
+    pub fn register_clip_name(&mut self, clip: AnimClipHash, name: impl Into<String>) {
+        self.clip_names_by_hash.insert(clip, name.into());
+    }
+
+    #[inline]
+    fn resolve_entity_id(handle: EntityHandle) -> i32 {
+        (handle.raw & 0x7FFF_FFFF) as i32
+    }
+
+    fn translate_hash(&self, canonical_hash: u64) -> u64 {
+        self.crossmap
+            .as_ref()
+            .and_then(|m| m.translate(canonical_hash))
+            .unwrap_or(canonical_hash)
+    }
+
+    #[allow(unsafe_code)]
+    fn call_native_readonly(&self, canonical_hash: u64, args: &[u64]) -> Option<[u64; 3]> {
+        match self.mode {
+            LiveBackendMode::StubFallback => None,
+            LiveBackendMode::ScriptHookRdr2 => {
+                let sh = self.scripthook.as_ref()?;
+                let hash = self.translate_hash(canonical_hash);
+                // SAFETY: Caller (`Rage9Bridge`) enforces execution strictly on the RAGE script fiber,
+                // and `invoke_raw_slots` executes inside `crate::seh::try_seh`.
+                unsafe { sh.invoke_raw_slots(hash, args) }.ok()
+            }
+            LiveBackendMode::DirectRage => {
+                let mut ctx = ScrNativeCallContext::new();
+                for &arg in args {
+                    if !ctx.push_u64(arg) {
+                        return None;
+                    }
+                }
+                // SAFETY: Caller enforces active RAGE script fiber; handler invokes inside MSVC SEH.
+                let ok = unsafe {
+                    self.direct_natives
+                        .invoke_live_seh(self.crossmap.as_ref(), canonical_hash, &mut ctx)
+                }
+                .ok()?;
+                ok.then_some([
+                    ctx.result_storage[0],
+                    ctx.result_storage[1],
+                    ctx.result_storage[2],
+                ])
+            }
+        }
+    }
+
+    fn push_cstr_ptr(&mut self, s: &str) -> u64 {
+        self.string_arena.push_cstr(s) as usize as u64
+    }
+
+    #[allow(unsafe_code)]
+    fn query_live_peds_and_vehicles(&self, player_ped: i32) -> (Vec<i32>, Vec<i32>) {
+        let mut peds = match (&self.mode, &self.scripthook) {
+            (LiveBackendMode::ScriptHookRdr2, Some(sh)) => {
+                // SAFETY: Executed on active RAGE script fiber with SEH inside `world_get_all_peds`.
+                unsafe { sh.world_get_all_peds(128) }
+            }
+            _ => Vec::new(),
+        };
+        if player_ped != 0 && !peds.contains(&player_ped) {
+            peds.insert(0, player_ped);
+        }
+        let vehicles = match (&self.mode, &self.scripthook) {
+            (LiveBackendMode::ScriptHookRdr2, Some(sh)) => {
+                // SAFETY: Executed on active RAGE script fiber with SEH inside `world_get_all_vehicles`.
+                unsafe { sh.world_get_all_vehicles(64) }
+            }
+            _ => Vec::new(),
+        };
+        (peds, vehicles)
+    }
+
+    /// Increment or decrement story-mode player cash balance in cents via RDR2 money natives.
+    pub fn adjust_cash_cents(&mut self, delta_cents: i32) -> i32 {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::arg_i32;
+
+        if self.mode == LiveBackendMode::StubFallback {
+            return 0;
+        }
+        if delta_cents > 0 {
+            let _ = self.call_native_readonly(
+                rdr2_natives::MONEY_INCREMENT_CASH_BALANCE,
+                &[arg_i32(delta_cents), 0x2FA7_9502],
+            );
+        } else if delta_cents < 0 {
+            let amount = delta_cents.saturating_abs();
+            let _ = self.call_native_readonly(
+                rdr2_natives::MONEY_DECREMENT_CASH_BALANCE,
+                &[arg_i32(amount), 0, 0x2FA7_9502],
+            );
+        }
+        self.call_native_readonly(rdr2_natives::MONEY_GET_CASH_BALANCE, &[])
+            .map(|r| r[0] as i32)
+            .unwrap_or(0)
+    }
+
+    /// Grant a weapon (e.g. `joaat("WEAPON_REVOLVER_CATTLEMAN")`) to `ped`.
+    pub fn give_weapon(
+        &mut self,
+        ped: EntityHandle,
+        weapon_hash: u32,
+        ammo: i32,
+        equip_now: bool,
+    ) -> bool {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        let ped_id = Self::resolve_entity_id(ped);
+        if self.mode == LiveBackendMode::StubFallback || ped_id == 0 {
+            return false;
+        }
+        self.call_native_readonly(
+            rdr2_natives::GIVE_DELAYED_WEAPON_TO_PED,
+            &[
+                arg_i32(ped_id),
+                u64::from(weapon_hash),
+                arg_i32(ammo.max(0)),
+                arg_bool(equip_now),
+                0x2CD4_19DC, // ADD_REASON_DEFAULT
+            ],
+        )
+        .is_some()
+    }
+
+    /// Request a vehicle model stream and spawn when already resident, returning its handle.
+    pub fn spawn_vehicle_at(
+        &mut self,
+        model_hash: u32,
+        pos: [f32; 3],
+        heading_deg: f32,
+    ) -> Option<EntityHandle> {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32};
+
+        if self.mode == LiveBackendMode::StubFallback || model_hash == 0 {
+            return None;
+        }
+        let _ = self.call_native_readonly(
+            rdr2_natives::REQUEST_MODEL,
+            &[u64::from(model_hash), arg_bool(false)],
+        );
+        let loaded = self
+            .call_native_readonly(rdr2_natives::HAS_MODEL_LOADED, &[u64::from(model_hash)])
+            .is_some_and(|r| (r[0] & 1) != 0);
+        if !loaded {
+            return None;
+        }
+        let res = self.call_native_readonly(
+            rdr2_natives::CREATE_VEHICLE,
+            &[
+                u64::from(model_hash),
+                arg_f32(pos[0]),
+                arg_f32(pos[1]),
+                arg_f32(pos[2]),
+                arg_f32(heading_deg),
+                arg_bool(false), // isNetwork = false (strictly single-player)
+                arg_bool(false),
+                arg_bool(false),
+                arg_bool(true),
+            ],
+        )?;
+        let handle_raw = res[0] as i32;
+        (handle_raw != 0).then(|| EntityHandle::new(handle_raw as u32, 1))
+    }
+}
+
 impl Rage9NativeOps for Win32Rage9Ops {
     fn capabilities(&self) -> BridgeCapabilities {
         self.inner.capabilities()
     }
 
     fn is_entity_valid(&self, handle: EntityHandle) -> bool {
-        self.inner.is_entity_valid(handle)
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.is_entity_valid(handle);
+        }
+        let ent = Self::resolve_entity_id(handle);
+        if ent == 0 {
+            return false;
+        }
+        self.call_native_readonly(
+            crate::rdr2_natives::DOES_ENTITY_EXIST,
+            &[crate::scripthook_rdr2::arg_i32(ent)],
+        )
+        .is_some_and(|r| (r[0] & 1) != 0)
+    }
+
+    fn is_online_session_active(&mut self) -> bool {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.is_online_session_active();
+        }
+        for hash in [
+            crate::rdr2_natives::NETWORK_IS_SESSION_STARTED,
+            crate::rdr2_natives::NETWORK_IS_IN_SESSION,
+            crate::rdr2_natives::NETWORK_IS_GAME_IN_PROGRESS,
+        ] {
+            if self
+                .call_native_readonly(hash, &[])
+                .is_some_and(|r| (r[0] & 0xFFFF_FFFF) != 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn configure_runtime_tables(
+        &mut self,
+        address_lib: Option<AddressLib>,
+        crossmap: Option<NativeCrossmap>,
+        module_base: u64,
+    ) {
+        if address_lib.is_some() {
+            self.address_lib = address_lib;
+        }
+        if crossmap.is_some() {
+            self.crossmap = crossmap;
+        }
+        if module_base != 0 {
+            self.module_base = module_base;
+        }
     }
 
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
-        self.inner.capture_snapshot(tick, out);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.capture_snapshot(tick, out);
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32, decode_vec3};
+
+        // Publish accumulated skeleton overrides from the previous tick wait-free before capturing.
+        self.skeleton_tick = tick;
+        if !self.pending_skeleton_actors.is_empty() {
+            let pending = core::mem::take(&mut self.pending_skeleton_actors);
+            let _ = self.skeleton_queue.publish_tick(tick, |actors| {
+                actors.extend(pending);
+            });
+        }
+
+        out.clear_in_place();
+        out.tick = tick;
+        self.string_arena.reset();
+
+        let delta_sec = self
+            .call_native_readonly(rdr2_natives::GET_FRAME_TIME, &[])
+            .map(|r| f32::from_bits(r[0] as u32))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.0005, 0.25);
+        out.delta_sec = delta_sec;
+        self.sim_time_accum_sec += delta_sec as f64;
+        out.sim_time_sec = self.sim_time_accum_sec;
+
+        let player_ped = self
+            .call_native_readonly(rdr2_natives::PLAYER_PED_ID, &[])
+            .map(|r| r[0] as i32)
+            .unwrap_or(0);
+        if player_ped != 0 {
+            out.player_handle = EntityHandle::new(player_ped as u32, 1);
+        }
+
+        let (peds, vehicles) = self.query_live_peds_and_vehicles(player_ped);
+        let default_skel = SkeletonMetrics::preset_average();
+
+        for ped_id in peds.into_iter().take(64) {
+            if ped_id == 0 {
+                continue;
+            }
+            let ped_arg = arg_i32(ped_id);
+            let exists = self
+                .call_native_readonly(rdr2_natives::DOES_ENTITY_EXIST, &[ped_arg])
+                .is_some_and(|r| (r[0] & 1) != 0);
+            if !exists {
+                continue;
+            }
+            let rage_coords = self
+                .call_native_readonly(
+                    rdr2_natives::GET_ENTITY_COORDS,
+                    &[ped_arg, arg_bool(false), arg_bool(false)],
+                )
+                .map(decode_vec3)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let heading_deg = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_HEADING, &[ped_arg])
+                .map(|r| f32::from_bits(r[0] as u32))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let velocity = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_VELOCITY, &[ped_arg])
+                .map(decode_vec3)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let model_hash = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_MODEL, &[ped_arg])
+                .map(|r| r[0] & 0xFFFF_FFFF)
+                .unwrap_or(0);
+            let hp = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_HEALTH, &[ped_arg])
+                .map(|r| r[0] as i32 as f32)
+                .unwrap_or(100.0);
+            let max_hp = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_MAX_HEALTH, &[ped_arg])
+                .map(|r| (r[0] as i32).max(1) as f32)
+                .unwrap_or(100.0);
+            let is_dead = self
+                .call_native_readonly(rdr2_natives::IS_ENTITY_DEAD, &[ped_arg])
+                .is_some_and(|r| (r[0] & 1) != 0);
+            let in_combat = self
+                .call_native_readonly(rdr2_natives::IS_PED_IN_COMBAT, &[ped_arg, 0])
+                .is_some_and(|r| (r[0] & 1) != 0);
+            let is_ragdoll = self
+                .call_native_readonly(rdr2_natives::IS_PED_RAGDOLL, &[ped_arg])
+                .is_some_and(|r| (r[0] & 1) != 0);
+            let in_vehicle = self
+                .call_native_readonly(rdr2_natives::IS_PED_IN_ANY_VEHICLE, &[ped_arg, arg_bool(false)])
+                .is_some_and(|r| (r[0] & 1) != 0);
+            let vehicle_handle = if in_vehicle {
+                self.call_native_readonly(
+                    rdr2_natives::GET_VEHICLE_PED_IS_IN,
+                    &[ped_arg, arg_bool(false)],
+                )
+                .map(|r| r[0] as i32)
+                .filter(|&vh| vh != 0)
+                .map(|vh| EntityHandle::new(vh as u32, 1))
+            } else {
+                None
+            };
+
+            let mut flags = ActorStateFlags::empty();
+            if ped_id == player_ped {
+                flags.insert(ActorStateFlags::IS_PLAYER);
+            }
+            if is_dead {
+                flags.insert(ActorStateFlags::DEAD);
+            }
+            if in_combat {
+                flags.insert(ActorStateFlags::IN_COMBAT);
+            }
+            if is_ragdoll {
+                flags.insert(ActorStateFlags::RAGDOLL);
+            }
+            if in_vehicle {
+                flags.insert(ActorStateFlags::IN_VEHICLE);
+            }
+
+            let ground_pos = rage_entity_coords_to_ground_root(rage_coords, 0.9);
+            let yaw_rad = rage_heading_deg_to_backlot_rad(heading_deg);
+            let root = TransformPod::from_glam(
+                glam::Vec3::from_array(ground_pos),
+                glam::Quat::from_rotation_z(yaw_rad),
+            );
+            let bones = default_biped_bones(root, default_skel);
+            let start = out.bones.len() as u32;
+            let len = bones.len() as u16;
+            out.bones.extend(bones);
+
+            out.actors.push(ActorSnapshot {
+                handle: EntityHandle::new(ped_id as u32, 1),
+                actor_seed: ped_id as u64,
+                archetype_hash: model_hash,
+                root,
+                velocity,
+                ground_normal: [0.0, 0.0, 1.0],
+                skeleton: default_skel,
+                bone_slice: (start, len),
+                flags,
+                wearables: WearableFlags::empty(),
+                outfit_hash: model_hash,
+                health_norm: (hp / max_hp).clamp(0.0, 1.0),
+                stamina_norm: 1.0,
+                active_anchor_id: None,
+                vehicle_handle,
+                vehicle_seat: None,
+            });
+        }
+
+        for veh_id in vehicles.into_iter().take(32) {
+            if veh_id == 0 {
+                continue;
+            }
+            let veh_arg = arg_i32(veh_id);
+            let rage_coords = self
+                .call_native_readonly(
+                    rdr2_natives::GET_ENTITY_COORDS,
+                    &[veh_arg, arg_bool(false), arg_bool(false)],
+                )
+                .map(decode_vec3)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let heading_deg = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_HEADING, &[veh_arg])
+                .map(|r| f32::from_bits(r[0] as u32))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let velocity = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_VELOCITY, &[veh_arg])
+                .map(decode_vec3)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let model_hash = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_MODEL, &[veh_arg])
+                .map(|r| r[0] & 0xFFFF_FFFF)
+                .unwrap_or(0);
+            let yaw_rad = rage_heading_deg_to_backlot_rad(heading_deg);
+            out.vehicles.push(VehicleSnapshot {
+                handle: EntityHandle::new(veh_id as u32, 1),
+                model_hash,
+                class_hash: 0,
+                root: TransformPod::from_glam(
+                    glam::Vec3::from_array(rage_coords),
+                    glam::Quat::from_rotation_z(yaw_rad),
+                ),
+                velocity,
+                bounds_half_extents: [1.0, 2.2, 0.9],
+                seat_count: 2,
+                occupants: Vec::new(),
+                engine_running: true,
+                locked: false,
+                health_norm: 1.0,
+                plate_hash: 0,
+            });
+        }
+
+        let loaded_dicts: Vec<AnimDictHash> = self
+            .anim_dicts_by_hash
+            .keys()
+            .copied()
+            .filter(|&d| self.anim_dict_status(d) == AnimDictStatus::Loaded)
+            .collect();
+        out.loaded_anim_dicts.extend(loaded_dicts);
     }
 
     fn request_anim_dict(&mut self, dict: AnimDictHash) {
-        self.inner.request_anim_dict(dict);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.request_anim_dict(dict);
+            return;
+        }
+        if let Some(name) = self.anim_dicts_by_hash.get(&dict).cloned() {
+            let ptr = self.push_cstr_ptr(&name);
+            let _ = self.call_native_readonly(crate::rdr2_natives::REQUEST_ANIM_DICT, &[ptr]);
+        } else {
+            self.inner.request_anim_dict(dict);
+        }
     }
 
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.anim_dict_status(dict);
+        }
+        if let Some(name) = self.anim_dicts_by_hash.get(&dict) {
+            if name.len() < 255 {
+                let mut buf = [0u8; 256];
+                buf[..name.len()].copy_from_slice(name.as_bytes());
+                buf[name.len()] = 0;
+                if let Some(res) = self.call_native_readonly(
+                    crate::rdr2_natives::HAS_ANIM_DICT_LOADED,
+                    &[buf.as_ptr() as usize as u64],
+                ) {
+                    return if (res[0] & 1) != 0 {
+                        AnimDictStatus::Loaded
+                    } else {
+                        AnimDictStatus::Loading
+                    };
+                }
+            }
+        }
         self.inner.anim_dict_status(dict)
     }
 
     fn release_anim_dict(&mut self, dict: AnimDictHash) {
-        self.inner.release_anim_dict(dict);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.release_anim_dict(dict);
+            return;
+        }
+        if let Some(name) = self.anim_dicts_by_hash.get(&dict).cloned() {
+            let ptr = self.push_cstr_ptr(&name);
+            let _ = self.call_native_readonly(crate::rdr2_natives::REMOVE_ANIM_DICT, &[ptr]);
+        } else {
+            self.inner.release_anim_dict(dict);
+        }
     }
 
     fn alloc_outfit_snapshot(
@@ -1447,11 +2069,41 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn set_pairwise_no_collision(&mut self, a: EntityHandle, b: EntityHandle, suppress: bool) {
-        self.inner.set_pairwise_no_collision(a, b, suppress);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_pairwise_no_collision(a, b, suppress);
+            return;
+        }
+        if suppress {
+            let ea = Self::resolve_entity_id(a);
+            let eb = Self::resolve_entity_id(b);
+            if ea != 0 && eb != 0 {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::SET_ENTITY_NO_COLLISION_ENTITY,
+                    &[
+                        crate::scripthook_rdr2::arg_i32(ea),
+                        crate::scripthook_rdr2::arg_i32(eb),
+                        crate::scripthook_rdr2::arg_bool(true),
+                    ],
+                );
+            }
+        }
     }
 
     fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool) {
-        self.inner.set_ambient_ai_lock(actor, locked);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_ambient_ai_lock(actor, locked);
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ped),
+                    crate::scripthook_rdr2::arg_bool(locked),
+                ],
+            );
+        }
     }
 
     fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool {
@@ -1466,20 +2118,97 @@ impl Rage9NativeOps for Win32Rage9Ops {
         stop_radius_m: f32,
         speed_mps: f32,
     ) {
-        self.inner
-            .navigate_to_anchor(actor, target_world, heading_rad, stop_radius_m, speed_mps);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner
+                .navigate_to_anchor(actor, target_world, heading_rad, stop_radius_m, speed_mps);
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped != 0 {
+            use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::TASK_GO_TO_COORD_ANY_MEANS,
+                &[
+                    arg_i32(ped),
+                    arg_f32(target_world[0]),
+                    arg_f32(target_world[1]),
+                    arg_f32(target_world[2]),
+                    arg_f32(speed_mps.max(0.5)),
+                    0,
+                    arg_bool(false),
+                    arg_i32(786_603),
+                    arg_f32(stop_radius_m.max(0.0)),
+                ],
+            );
+        }
     }
 
     fn cancel_navigation(&mut self, actor: EntityHandle) {
-        self.inner.cancel_navigation(actor);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.cancel_navigation(actor);
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped != 0 {
+            use crate::scripthook_rdr2::{arg_bool, arg_i32};
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::CLEAR_PED_TASKS,
+                &[arg_i32(ped), arg_bool(true), arg_bool(false)],
+            );
+        }
     }
 
     fn play_layered_clip(&mut self, params: LayeredClipParams) {
-        self.inner.play_layered_clip(params);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.play_layered_clip(params);
+            return;
+        }
+        let ped = Self::resolve_entity_id(params.actor);
+        let dict = self.anim_dicts_by_hash.get(&params.dict).cloned();
+        let clip = self.clip_names_by_hash.get(&params.clip).cloned();
+        if ped != 0 {
+            if let (Some(dict_s), Some(clip_s)) = (dict, clip) {
+                use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+                let d_ptr = self.push_cstr_ptr(&dict_s);
+                let c_ptr = self.push_cstr_ptr(&clip_s);
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::TASK_PLAY_ANIM,
+                    &[
+                        arg_i32(ped),
+                        d_ptr,
+                        c_ptr,
+                        arg_f32(params.blend_in_sec.max(0.05)),
+                        arg_f32(params.blend_out_sec.max(0.05)),
+                        arg_i32(-1),
+                        arg_i32(if params.bone_mask != 0 { 16 } else { 1 }),
+                        arg_f32(params.phase.clamp(0.0, 1.0)),
+                        arg_bool(false),
+                        0,
+                        arg_bool(false),
+                        0,
+                        arg_bool(false),
+                    ],
+                );
+            }
+        }
     }
 
     fn stop_layered_clip(&mut self, actor: EntityHandle, bone_mask: InternedId, blend_out_sec: f32) {
-        self.inner.stop_layered_clip(actor, bone_mask, blend_out_sec);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.stop_layered_clip(actor, bone_mask, blend_out_sec);
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped != 0 {
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::CLEAR_PED_TASKS,
+                &[
+                    crate::scripthook_rdr2::arg_i32(ped),
+                    crate::scripthook_rdr2::arg_bool(false),
+                    crate::scripthook_rdr2::arg_bool(false),
+                ],
+            );
+        }
     }
 
     fn set_two_bone_ik_pin(
@@ -1514,7 +2243,27 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn set_gaze_target(&mut self, actor: EntityHandle, target_world: [f32; 3], weight: f32) {
-        self.inner.set_gaze_target(actor, target_world, weight);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_gaze_target(actor, target_world, weight);
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped != 0 && weight > 0.01 {
+            use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+            let _ = self.call_native_readonly(
+                crate::rdr2_natives::TASK_LOOK_AT_COORD,
+                &[
+                    arg_i32(ped),
+                    arg_f32(target_world[0]),
+                    arg_f32(target_world[1]),
+                    arg_f32(target_world[2]),
+                    arg_i32(1500),
+                    0,
+                    0,
+                    arg_bool(false),
+                ],
+            );
+        }
     }
 
     fn set_facial_expression(
@@ -1523,8 +2272,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         expression: InternedId,
         weight: f32,
     ) {
-        self.inner
-            .set_facial_expression(actor, expression, weight);
+        self.inner.set_facial_expression(actor, expression, weight);
     }
 
     fn set_playback_rate(&mut self, actor: EntityHandle, bone_mask: InternedId, rate: f32) {
@@ -1540,14 +2288,34 @@ impl Rage9NativeOps for Win32Rage9Ops {
         weight: f32,
         overrides: &[BonePoseOverride],
     ) {
-        self.inner.apply_bone_pose_overrides(
-            actor,
-            clip_hash,
-            bone_mask,
-            additive,
-            weight,
-            overrides,
-        );
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.apply_bone_pose_overrides(
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight,
+                overrides,
+            );
+        }
+        if overrides.is_empty() || weight <= 0.0 {
+            return;
+        }
+        let mut batch = CrSkeletonWriteBatch::new();
+        for ov in overrides {
+            let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
+                rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            });
+            batch.push(ov.bone_id, None, mat);
+        }
+        self.pending_skeleton_actors
+            .push(CrActorSkeletonOverride { actor, batch });
+        self.skeleton_tick = self.skeleton_tick.saturating_add(1);
+        let tick = self.skeleton_tick;
+        let _ = self.skeleton_queue.publish_tick(tick, |dst| {
+            dst.extend(self.pending_skeleton_actors.iter().cloned());
+        });
     }
 
     fn attach_prop(
@@ -1661,11 +2429,114 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn set_cinematic_camera(&mut self, params: CinematicCameraParams) {
-        self.inner.set_cinematic_camera(params);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_cinematic_camera(params);
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+
+        let eye = [
+            params.focus_world[0] + params.desired_offset[0],
+            params.focus_world[1] + params.desired_offset[1],
+            params.focus_world[2] + params.desired_offset[2],
+        ];
+        let mut cam = self
+            .active_cam_handles
+            .get(&params.scene)
+            .copied()
+            .unwrap_or(0);
+        if cam == 0 {
+            let name_ptr = self.push_cstr_ptr("DEFAULT_SCRIPTED_CAMERA");
+            if let Some(res) = self.call_native_readonly(
+                rdr2_natives::CREATE_CAM_WITH_PARAMS,
+                &[
+                    name_ptr,
+                    arg_f32(eye[0]),
+                    arg_f32(eye[1]),
+                    arg_f32(eye[2]),
+                    0,
+                    0,
+                    0,
+                    arg_f32(params.fov_deg.clamp(10.0, 140.0)),
+                    arg_bool(true),
+                    arg_i32(2),
+                ],
+            ) {
+                cam = res[0] as i32;
+                if cam != 0 {
+                    self.active_cam_handles.insert(params.scene, cam);
+                }
+            }
+        }
+        if cam != 0 {
+            let cam_arg = arg_i32(cam);
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_CAM_COORD,
+                &[cam_arg, arg_f32(eye[0]), arg_f32(eye[1]), arg_f32(eye[2])],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_CAM_FOV,
+                &[cam_arg, arg_f32(params.fov_deg.clamp(10.0, 140.0))],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::POINT_CAM_AT_COORD,
+                &[
+                    cam_arg,
+                    arg_f32(params.focus_world[0]),
+                    arg_f32(params.focus_world[1]),
+                    arg_f32(params.focus_world[2]),
+                ],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_CAM_ACTIVE,
+                &[cam_arg, arg_bool(true)],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::RENDER_SCRIPT_CAMS,
+                &[
+                    arg_bool(true),
+                    arg_bool(params.blend_sec > 0.0),
+                    arg_i32((params.blend_sec.max(0.0) * 1000.0) as i32),
+                    arg_bool(true),
+                    arg_bool(false),
+                    0,
+                ],
+            );
+        }
     }
 
     fn clear_cinematic_camera(&mut self, scene: SceneInstanceId, blend_out_sec: f32) {
-        self.inner.clear_cinematic_camera(scene, blend_out_sec);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.clear_cinematic_camera(scene, blend_out_sec);
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        if let Some(cam) = self.active_cam_handles.remove(&scene) {
+            let _ = self.call_native_readonly(
+                rdr2_natives::RENDER_SCRIPT_CAMS,
+                &[
+                    arg_bool(false),
+                    arg_bool(blend_out_sec > 0.0),
+                    arg_i32((blend_out_sec.max(0.0) * 1000.0) as i32),
+                    arg_bool(true),
+                    arg_bool(false),
+                    0,
+                ],
+            );
+            if cam != 0 {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_CAM_ACTIVE,
+                    &[arg_i32(cam), arg_bool(false)],
+                );
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DESTROY_CAM,
+                    &[arg_i32(cam), arg_bool(false)],
+                );
+            }
+        }
     }
 
     fn set_first_person_head_visibility(
@@ -1697,12 +2568,59 @@ impl Rage9NativeOps for Win32Rage9Ops {
         rotation: [f32; 4],
         no_offset: bool,
     ) {
-        self.inner
-            .set_actor_root_transform(actor, position, rotation, no_offset);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner
+                .set_actor_root_transform(actor, position, rotation, no_offset);
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped != 0 {
+            use crate::rdr2_natives;
+            use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+            let tf = TransformPod { position, rotation };
+            let (yaw_z, _, _) = tf.rotation_quat().to_euler(glam::EulerRot::ZXY);
+            let heading_deg = backlot_heading_rad_to_rage_deg(yaw_z);
+            let rage_pos = ground_root_to_rage_entity_coords(position, 0.9);
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET,
+                &[
+                    arg_i32(ped),
+                    arg_f32(rage_pos[0]),
+                    arg_f32(rage_pos[1]),
+                    arg_f32(rage_pos[2]),
+                    arg_bool(false),
+                    arg_bool(false),
+                    arg_bool(false),
+                ],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_ENTITY_HEADING,
+                &[arg_i32(ped), arg_f32(heading_deg)],
+            );
+        }
     }
 
     fn suppress_game_controls(&mut self, all: bool, action_hashes: &[u32]) {
-        self.inner.suppress_game_controls(all, action_hashes);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.suppress_game_controls(all, action_hashes);
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        if all {
+            let _ = self.call_native_readonly(
+                rdr2_natives::DISABLE_ALL_CONTROL_ACTIONS,
+                &[arg_i32(0)],
+            );
+        } else {
+            for &hash in action_hashes {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::DISABLE_CONTROL_ACTION,
+                    &[arg_i32(0), u64::from(hash), arg_bool(true)],
+                );
+            }
+        }
     }
 
     fn sync_native_prompt(
@@ -1718,22 +2636,90 @@ impl Rage9NativeOps for Win32Rage9Ops {
         visible: bool,
         enabled: bool,
     ) {
-        self.inner.sync_native_prompt(
-            prompt_id,
-            control_action_hash,
-            label,
-            mode,
-            hold_ms,
-            target_entity,
-            group_id,
-            tab_index,
-            visible,
-            enabled,
-        );
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.sync_native_prompt(
+                prompt_id,
+                control_action_hash,
+                label,
+                mode,
+                hold_ms,
+                target_entity,
+                group_id,
+                tab_index,
+                visible,
+                enabled,
+            );
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        let mut handle = self.registered_prompts.get(&prompt_id).copied().unwrap_or(0);
+        if handle == 0 {
+            if let Some(res) = self.call_native_readonly(rdr2_natives::UI_PROMPT_REGISTER_BEGIN, &[])
+            {
+                handle = res[0] as i32;
+            }
+            if handle != 0 {
+                let h = arg_i32(handle);
+                let _ = self.call_native_readonly(
+                    rdr2_natives::UI_PROMPT_SET_CONTROL_ACTION,
+                    &[h, u64::from(control_action_hash)],
+                );
+                let fmt_ptr = self.push_cstr_ptr("%s");
+                let text_ptr = self.push_cstr_ptr(label);
+                let var_str = self
+                    .call_native_readonly(rdr2_natives::VAR_STRING, &[10, fmt_ptr, text_ptr])
+                    .map(|r| r[0])
+                    .unwrap_or(text_ptr);
+                let _ = self.call_native_readonly(rdr2_natives::UI_PROMPT_SET_TEXT, &[h, var_str]);
+                if mode == 0 {
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::UI_PROMPT_SET_STANDARD_MODE,
+                        &[h, arg_bool(false)],
+                    );
+                } else {
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::UI_PROMPT_SET_HOLD_MODE,
+                        &[h, u64::from(hold_ms.max(250))],
+                    );
+                }
+                if group_id != 0 {
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::UI_PROMPT_SET_GROUP,
+                        &[h, arg_i32(group_id as i32), arg_i32(i32::from(tab_index))],
+                    );
+                }
+                let _ = self.call_native_readonly(rdr2_natives::UI_PROMPT_REGISTER_END, &[h]);
+                self.registered_prompts.insert(prompt_id, handle);
+            }
+        }
+        if handle != 0 {
+            let h = arg_i32(handle);
+            let _ = self.call_native_readonly(
+                rdr2_natives::UI_PROMPT_SET_VISIBLE,
+                &[h, arg_bool(visible)],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::UI_PROMPT_SET_ENABLED,
+                &[h, arg_bool(enabled)],
+            );
+        }
     }
 
     fn remove_native_prompt(&mut self, prompt_id: u64) {
-        self.inner.remove_native_prompt(prompt_id);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.remove_native_prompt(prompt_id);
+            return;
+        }
+        if let Some(handle) = self.registered_prompts.remove(&prompt_id) {
+            if handle != 0 {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::UI_PROMPT_DELETE,
+                    &[crate::scripthook_rdr2::arg_i32(handle)],
+                );
+            }
+        }
     }
 
     fn raycast_surface(
@@ -1743,7 +2729,76 @@ impl Rage9NativeOps for Win32Rage9Ops {
         max_dist: f32,
         ignore: &[EntityHandle],
     ) -> Option<SurfaceHit> {
-        self.inner.raycast_surface(origin, dir, max_dist, ignore)
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.raycast_surface(origin, dir, max_dist, ignore);
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_f32, arg_i32};
+
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !len.is_finite() || len <= 1e-6 {
+            return None;
+        }
+        let d = [dir[0] / len, dir[1] / len, dir[2] / len];
+        let dist = max_dist.max(0.01);
+        let end = [
+            origin[0] + d[0] * dist,
+            origin[1] + d[1] * dist,
+            origin[2] + d[2] * dist,
+        ];
+        let ignore_ent = ignore.first().copied().map(Self::resolve_entity_id).unwrap_or(0);
+
+        let sh_handle = self
+            .call_native_readonly(
+                rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+                &[
+                    arg_f32(origin[0]),
+                    arg_f32(origin[1]),
+                    arg_f32(origin[2]),
+                    arg_f32(end[0]),
+                    arg_f32(end[1]),
+                    arg_f32(end[2]),
+                    arg_i32(-1),
+                    arg_i32(ignore_ent),
+                    arg_i32(7),
+                ],
+            )
+            .map(|r| r[0] as i32)
+            .unwrap_or(0);
+        if sh_handle == 0 {
+            return None;
+        }
+
+        let mut hit: i32 = 0;
+        let mut end_coords = ScrVector3::default();
+        let mut surface_normal = ScrVector3::default();
+        let mut entity_hit: i32 = 0;
+        let ok = self
+            .call_native_readonly(
+                rdr2_natives::GET_SHAPE_TEST_RESULT,
+                &[
+                    arg_i32(sh_handle),
+                    (&raw mut hit) as usize as u64,
+                    (&raw mut end_coords) as usize as u64,
+                    (&raw mut surface_normal) as usize as u64,
+                    (&raw mut entity_hit) as usize as u64,
+                ],
+            )
+            .is_some();
+        if !ok || hit == 0 {
+            return None;
+        }
+        let hit_pos = [end_coords.x, end_coords.y, end_coords.z];
+        let dx = hit_pos[0] - origin[0];
+        let dy = hit_pos[1] - origin[1];
+        let dz = hit_pos[2] - origin[2];
+        let hit_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        Some(SurfaceHit {
+            position: hit_pos,
+            normal: [surface_normal.x, surface_normal.y, surface_normal.z],
+            distance: hit_dist,
+            hit_entity: (entity_hit != 0).then(|| EntityHandle::new(entity_hit as u32, 1)),
+        })
     }
 }
 
@@ -1862,6 +2917,16 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
 
     pub fn ops_mut(&mut self) -> &mut O {
         &mut self.ops
+    }
+
+    pub fn configure_runtime_tables(
+        &mut self,
+        address_lib: Option<AddressLib>,
+        crossmap: Option<NativeCrossmap>,
+        module_base: u64,
+    ) {
+        self.ops
+            .configure_runtime_tables(address_lib, crossmap, module_base);
     }
 
     /// Pin the calling thread (and active Win32 fiber, when applicable) as the sole authorized
@@ -2628,6 +3693,13 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             ground_slope_deg: worst_slope_deg,
             obstruction_dist_m: min_obstruction_dist,
         }
+    }
+
+    fn is_online_session_active(&mut self) -> bool {
+        if !self.check_fiber_affinity() {
+            return false;
+        }
+        self.ops.is_online_session_active()
     }
 }
 
@@ -3471,7 +4543,7 @@ mod tests {
             }
         );
 
-        assert_eq!(RDR2_TESTBED_SIGNATURE_CHAINS.len(), 9);
+        assert_eq!(RDR2_TESTBED_SIGNATURE_CHAINS.len(), 12);
         assert_eq!(RAGE9_SIGNATURE_CHAINS.len(), 13);
     }
 
@@ -3908,5 +4980,120 @@ mod tests {
             })
             .count();
         assert_eq!(pairwise_calls, 2);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_drives_live_scripthook_and_direct_rage_native_paths() {
+        use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+        static ONLINE_MOCK: AtomicBool = AtomicBool::new(false);
+        static ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+        unsafe extern "C" fn sh_reg(_h: *mut core::ffi::c_void, _f: crate::scripthook_rdr2::ScriptMainFn) {}
+        unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+        unsafe extern "C" fn sh_wait(_ms: u32) {}
+        unsafe extern "C" fn sh_init(hash: u64) {
+            LAST_HASH.store(hash, Ordering::SeqCst);
+            if let Ok(mut g) = ARGS.lock() {
+                g.clear();
+            }
+        }
+        unsafe extern "C" fn sh_push(arg: u64) {
+            if let Ok(mut g) = ARGS.lock() {
+                g.push(arg);
+            }
+        }
+        unsafe extern "C" fn sh_call() -> *mut u64 {
+            let h = LAST_HASH.load(Ordering::SeqCst);
+            match h {
+                crate::rdr2_natives::PLAYER_PED_ID => {
+                    RET[0].store(77, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::DOES_ENTITY_EXIST => {
+                    let exists = ARGS.lock().ok().and_then(|g| g.first().copied()) == Some(77);
+                    RET[0].store(u64::from(exists), Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_FRAME_TIME => {
+                    RET[0].store((1.0f32 / 60.0).to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_ENTITY_COORDS => {
+                    RET[0].store(10.0f32.to_bits() as u64, Ordering::SeqCst);
+                    RET[1].store(20.0f32.to_bits() as u64, Ordering::SeqCst);
+                    RET[2].store(3.0f32.to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_ENTITY_HEADING => {
+                    RET[0].store(90.0f32.to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_ENTITY_HEALTH | crate::rdr2_natives::GET_ENTITY_MAX_HEALTH => {
+                    RET[0].store(100, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::CREATE_CAM_WITH_PARAMS => {
+                    RET[0].store(555, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::NETWORK_IS_SESSION_STARTED => {
+                    RET[0].store(u64::from(ONLINE_MOCK.load(Ordering::SeqCst)), Ordering::SeqCst);
+                }
+                crate::rdr2_natives::MONEY_GET_CASH_BALANCE => {
+                    RET[0].store(12_500, Ordering::SeqCst);
+                }
+                _ => {
+                    RET[0].store(0, Ordering::SeqCst);
+                }
+            }
+            RET[0].as_ptr()
+        }
+
+        let sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+            sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+        );
+        let mut ops = Win32Rage9Ops::from_scripthook(sh);
+        assert_eq!(ops.mode(), LiveBackendMode::ScriptHookRdr2);
+
+        let mut snap = WorldSnapshot::with_capacity(8, 256, 4, 4);
+        ops.capture_snapshot(1, &mut snap);
+        assert_eq!(snap.player_handle, EntityHandle::new(77, 1));
+        assert_eq!(snap.actors.len(), 1);
+        assert!((snap.actors[0].root.position[0] - 10.0).abs() < 1e-3);
+        assert!((snap.actors[0].root.position[2] - 2.1).abs() < 1e-3);
+        assert_eq!(ops.adjust_cash_cents(500), 12_500);
+
+        ONLINE_MOCK.store(false, Ordering::SeqCst);
+        assert!(!ops.is_online_session_active());
+        ONLINE_MOCK.store(true, Ordering::SeqCst);
+        assert!(ops.is_online_session_active());
+        ONLINE_MOCK.store(false, Ordering::SeqCst);
+
+        ops.set_cinematic_camera(CinematicCameraParams {
+            scene: 9,
+            preset: 0,
+            focus_world: [0.0, 0.0, 2.0],
+            desired_offset: [0.0, -3.0, 1.0],
+            fov_deg: 55.0,
+            blend_sec: 0.2,
+            spring_arm_collision: true,
+        });
+        assert_eq!(ops.active_cam_handles.get(&9), Some(&555));
+        ops.clear_cinematic_camera(9, 0.2);
+        assert!(!ops.active_cam_handles.contains_key(&9));
+
+        // Verify DirectRage mode dispatch via LiveNativeHandlerTable + NativeCrossmap.
+        unsafe extern "C" fn direct_online_handler(ctx: *mut ScrNativeCallContext) {
+            let ctx = unsafe { &mut *ctx };
+            ctx.set_result_u64(1);
+        }
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(0x1111_2222_3333_4444, direct_online_handler);
+        let mut cm = NativeCrossmap::new("rdr2_testbed", "1491");
+        cm.insert(
+            crate::rdr2_natives::NETWORK_IS_SESSION_STARTED,
+            0x1111_2222_3333_4444,
+        );
+        let mut direct_ops = Win32Rage9Ops::from_direct_natives(table, Some(cm), None, 0);
+        assert_eq!(direct_ops.mode(), LiveBackendMode::DirectRage);
+        assert!(direct_ops.is_online_session_active());
     }
 }
