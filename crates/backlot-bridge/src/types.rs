@@ -302,6 +302,13 @@ impl SkeletonMetrics {
         self
     }
 
+    /// Override footwear heel height (5 mm quantized) and recompute the cache hash.
+    pub fn with_heel_offset_mm(mut self, heel_offset_mm: u16) -> Self {
+        self.heel_offset_mm = quantize_mm_5(heel_offset_mm);
+        self.recompute_hash();
+        self
+    }
+
     /// Scale regional body volumes from the rig's height using a canonical `BodyBuild` profile.
     pub fn with_body_build(self, build: BodyBuild) -> Self {
         let sh = self.shoulder_height_mm as f32;
@@ -714,6 +721,7 @@ bitflags! {
         const COMPANION       = 1 << 17;
         const FEMALE_BODY     = 1 << 18;
         const NON_HUMAN       = 1 << 19;
+        const CUTSCENE        = 1 << 20;
     }
 }
 
@@ -854,7 +862,39 @@ pub struct BonePoseOverride {
     pub bone_id: u16,
     pub local_translation: Option<[f32; 3]>,
     pub local_rotation: Option<[f32; 4]>,
+    #[serde(default)]
+    pub local_scale: Option<[f32; 3]>,
     pub weight: f32,
+}
+
+impl BonePoseOverride {
+    /// Sanitize a per-bone local scale vector, clamping each finite axis into `[0.25, 4.0]`
+    /// and replacing non-finite values with `1.0`.
+    pub fn sanitize_scale(scale: [f32; 3]) -> [f32; 3] {
+        [
+            if scale[0].is_finite() {
+                scale[0].clamp(0.25, 4.0)
+            } else {
+                1.0
+            },
+            if scale[1].is_finite() {
+                scale[1].clamp(0.25, 4.0)
+            } else {
+                1.0
+            },
+            if scale[2].is_finite() {
+                scale[2].clamp(0.25, 4.0)
+            } else {
+                1.0
+            },
+        ]
+    }
+
+    /// Builder helper to attach a sanitized `local_scale` to a bone pose override.
+    pub fn with_scale(mut self, scale: [f32; 3]) -> Self {
+        self.local_scale = Some(Self::sanitize_scale(scale));
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

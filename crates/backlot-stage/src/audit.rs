@@ -2529,7 +2529,7 @@ contact_rules = [
                 bone_id: SKEL_PELVIS,
                 local_translation: Some([0.0, 0.0, -0.15]),
                 local_rotation: None,
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             }],
         };
 

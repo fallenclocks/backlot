@@ -1369,13 +1369,13 @@ mod tests {
             bone_id: 24818,
             local_translation: Some([0.0, 0.0, 0.1]),
             local_rotation: None,
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         }];
         let ov_b = vec![BonePoseOverride {
             bone_id: 31086,
             local_translation: Some([0.0, 0.2, 0.0]),
             local_rotation: None,
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         }];
 
         let cmds = [

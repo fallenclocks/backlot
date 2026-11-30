@@ -2685,6 +2685,9 @@ impl LuaPluginSandbox {
                     let mut playlist: Option<String> = None;
                     let mut slot_a: Option<String> = None;
                     let mut slot_b: Option<String> = None;
+                    let mut offset_xyz = [0.0f32; 3];
+                    let mut heading_offset_deg = 0.0f32;
+                    let mut disable_collision = true;
                     if let Some(tbl) = opts {
                         if let Ok(Some(s)) = tbl.get::<Option<String>>("playlist") {
                             if !s.is_empty() && s.len() <= 128 {
@@ -2700,6 +2703,29 @@ impl LuaPluginSandbox {
                             if !s.is_empty() && s.len() <= 128 {
                                 slot_b = Some(s);
                             }
+                        }
+                        if let Ok(Some(v)) = tbl.get::<Option<f32>>("offset_x") {
+                            if v.is_finite() {
+                                offset_xyz[0] = v;
+                            }
+                        }
+                        if let Ok(Some(v)) = tbl.get::<Option<f32>>("offset_y") {
+                            if v.is_finite() {
+                                offset_xyz[1] = v;
+                            }
+                        }
+                        if let Ok(Some(v)) = tbl.get::<Option<f32>>("offset_z") {
+                            if v.is_finite() {
+                                offset_xyz[2] = v;
+                            }
+                        }
+                        if let Ok(Some(v)) = tbl.get::<Option<f32>>("heading_offset_deg") {
+                            if v.is_finite() {
+                                heading_offset_deg = v;
+                            }
+                        }
+                        if let Ok(Some(b)) = tbl.get::<Option<bool>>("disable_collision") {
+                            disable_collision = b;
                         }
                     }
                     let mut guard = st_paired.lock().map_err(|_| {
@@ -2717,6 +2743,9 @@ impl LuaPluginSandbox {
                         playlist,
                         slot_a,
                         slot_b,
+                        offset_xyz,
+                        heading_offset_deg,
+                        disable_collision,
                     });
                     Ok(true)
                 },
@@ -4734,6 +4763,166 @@ impl LuaPluginSandbox {
                     Ok(true)
                 },
             )?,
+        )?;
+
+        // --- Stage 10C Sprint C: Corridor v2 Contacts, World Bone Reads, 3D Debug Draw & Prompt Visibility ---
+        let cq_contacts = Arc::clone(&cold_query);
+        let qs_contacts = Arc::clone(&query_state);
+        host.set(
+            "get_active_contacts",
+            lua.create_function(move |lua, scene_handle: i64| {
+                let out = lua.create_table()?;
+                if scene_handle == 0 {
+                    return Ok(out);
+                }
+                let sid = scene_handle as u64;
+                let mut rows: Vec<(String, crate::hooks::CorridorTelemetrySnapshot)> = Vec::new();
+                if let Ok(cq) = cq_contacts.lock() {
+                    if let Some(provider) = cq.as_ref() {
+                        rows = provider.get_active_contacts(sid);
+                    }
+                }
+                if rows.is_empty() {
+                    if let Ok(qs) = qs_contacts.lock() {
+                        for ((s, sock), tel) in &qs.corridor_telemetry {
+                            if *s == sid {
+                                rows.push((sock.clone(), *tel));
+                            }
+                        }
+                    }
+                }
+                for (idx, (sock, tel)) in rows.into_iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("socket_id", sock)?;
+                    row.set("entry_contact", tel.entry_contact)?;
+                    row.set("depth_m", tel.depth_m)?;
+                    row.set("normalized_depth", tel.normalized_depth)?;
+                    row.set("radial_offset_x", tel.radial_offset_m[0])?;
+                    row.set("radial_offset_z", tel.radial_offset_m[1])?;
+                    row.set("radial_strain", tel.radial_strain)?;
+                    row.set("axial_velocity_mps", tel.axial_velocity_mps)?;
+                    out.set(idx + 1, row)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        let cq_bone = Arc::clone(&cold_query);
+        host.set(
+            "get_world_bone_transform",
+            lua.create_function(move |lua, (actor_handle, bone_val): (i64, mlua::Value)| {
+                if actor_handle == 0 {
+                    return Ok(mlua::Value::Nil);
+                }
+                let bone_id: u16 = match bone_val {
+                    mlua::Value::Integer(n) if (0..=u16::MAX as i64).contains(&n) => n as u16,
+                    mlua::Value::String(s) => backlot_bridge::resolve_bone_id(&s.to_str()?),
+                    _ => return Ok(mlua::Value::Nil),
+                };
+                let cq = cq_bone
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("cold_query lock poisoned".into()))?;
+                let Some((pos, rot, scale)) = cq
+                    .as_ref()
+                    .and_then(|p| p.get_world_bone_transform(actor_handle as u64, bone_id))
+                else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("x", pos[0])?;
+                tbl.set("y", pos[1])?;
+                tbl.set("z", pos[2])?;
+                tbl.set("qx", rot[0])?;
+                tbl.set("qy", rot[1])?;
+                tbl.set("qz", rot[2])?;
+                tbl.set("qw", rot[3])?;
+                tbl.set("sx", scale[0])?;
+                tbl.set("sy", scale[1])?;
+                tbl.set("sz", scale[2])?;
+                Ok(mlua::Value::Table(tbl))
+            })?,
+        )?;
+
+        let st_dline = Arc::clone(&staged_triggers);
+        type DebugLineArgs = (f32, f32, f32, f32, f32, f32, Option<u32>, Option<f32>);
+        host.set(
+            "draw_debug_line",
+            lua.create_function(
+                move |_, (x1, y1, z1, x2, y2, z2, rgba_opt, ttl_opt): DebugLineArgs| {
+                    let ttl_sec = ttl_opt.unwrap_or(0.0);
+                    if ![x1, y1, z1, x2, y2, z2, ttl_sec].iter().all(|v| v.is_finite())
+                        || ttl_sec < 0.0
+                    {
+                        return Ok(false);
+                    }
+                    let mut guard = st_dline.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::DrawDebugLine {
+                        start_xyz: [x1, y1, z1],
+                        end_xyz: [x2, y2, z2],
+                        rgba: rgba_opt.unwrap_or(0xFF00_FF00),
+                        ttl_sec,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_dsphere = Arc::clone(&staged_triggers);
+        type DebugSphereArgs = (f32, f32, f32, f32, Option<u32>, Option<f32>);
+        host.set(
+            "draw_debug_sphere",
+            lua.create_function(
+                move |_, (x, y, z, radius_m, rgba_opt, ttl_opt): DebugSphereArgs| {
+                    let ttl_sec = ttl_opt.unwrap_or(0.0);
+                    if ![x, y, z, radius_m, ttl_sec].iter().all(|v| v.is_finite())
+                        || radius_m <= 0.0
+                        || ttl_sec < 0.0
+                    {
+                        return Ok(false);
+                    }
+                    let mut guard = st_dsphere.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                    }
+                    guard.push(DeferredPluginAction::DrawDebugSphere {
+                        center_xyz: [x, y, z],
+                        radius_m,
+                        rgba: rgba_opt.unwrap_or(0xFF00_FFFF),
+                        ttl_sec,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_pvis = Arc::clone(&staged_triggers);
+        host.set(
+            "set_prompt_visible",
+            lua.create_function(move |_, (prompt_id, visible): (String, bool)| {
+                if prompt_id.is_empty() {
+                    return Ok(false);
+                }
+                validate_key_len(&prompt_id, "prompt_id")?;
+                let mut guard = st_pvis.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError("staged action limit exceeded".into()));
+                }
+                guard.push(DeferredPluginAction::SetPromptVisible {
+                    owner_id: plugin_id_hash,
+                    prompt_id_hash: hash_canonical_str(&prompt_id),
+                    visible,
+                });
+                Ok(true)
+            })?,
         )?;
 
         globals.set("host", host)?;

@@ -207,6 +207,59 @@ typedef struct GtaHookPayloadView {
     uint32_t _pad;
 } GtaHookPayloadView;
 
+typedef struct GtaBoneTransformV1 {
+    float pos_xyz[3];
+    float rot_xyzw[4];
+    float scale_xyz[3];
+} GtaBoneTransformV1;
+
+typedef struct GtaBonePoseOverrideV1 {
+    uint16_t bone_id;
+    uint16_t flags; /* bit 0=translation, bit 1=rotation, bit 2=scale */
+    float weight;
+    float local_translation[3];
+    float local_rotation[4];
+    float local_scale[3];
+} GtaBonePoseOverrideV1;
+
+typedef struct GtaPhysicsApiV1 {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t (*get_world_bone_transform)(
+        void* ctx,
+        uint64_t actor_handle,
+        uint16_t bone_id,
+        GtaBoneTransformV1* out_transform
+    );
+    uint32_t (*apply_bone_pose_overrides)(
+        void* ctx,
+        uint64_t actor_handle,
+        uint32_t additive,
+        float weight,
+        const GtaBonePoseOverrideV1* overrides,
+        size_t override_count
+    );
+} GtaPhysicsApiV1;
+
+typedef struct GtaDebugDrawApiV1 {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t (*draw_line)(
+        void* ctx,
+        const float* start_xyz,
+        const float* end_xyz,
+        uint32_t rgba,
+        float ttl_sec
+    );
+    uint32_t (*draw_sphere)(
+        void* ctx,
+        const float* center_xyz,
+        float radius_m,
+        uint32_t rgba,
+        float ttl_sec
+    );
+} GtaDebugDrawApiV1;
+
 typedef struct GtaHostApiVTable {
     /* v0.1 prefix */
     uint16_t abi_major;

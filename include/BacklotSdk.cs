@@ -132,4 +132,23 @@ namespace Backlot.Sdk
         public delegate* unmanaged[Cdecl]<IntPtr, ulong, ulong, IntPtr, uint> GetContactTelemetryV1;
         public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint> GetHookPayload;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GtaBoneTransformV1
+    {
+        public float PosX, PosY, PosZ;
+        public float RotX, RotY, RotZ, RotW;
+        public float ScaleX, ScaleY, ScaleZ;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GtaBonePoseOverrideV1
+    {
+        public ushort BoneId;
+        public ushort Flags;
+        public float Weight;
+        public float TransX, TransY, TransZ;
+        public float RotX, RotY, RotZ, RotW;
+        public float ScaleX, ScaleY, ScaleZ;
+    }
 }

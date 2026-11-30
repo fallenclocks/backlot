@@ -531,6 +531,9 @@ pub struct SocketSpec {
     pub max_depth_m: Option<f32>,
     #[serde(default)]
     pub curve_bend_deg: Option<[f32; 2]>,
+    /// Optional multi-waypoint centerline spline in corridor-local coordinates (`Corridor v2`).
+    #[serde(default)]
+    pub waypoints_local: Vec<[f32; 3]>,
     #[serde(default)]
     pub chain_bones: Vec<String>,
     #[serde(default)]

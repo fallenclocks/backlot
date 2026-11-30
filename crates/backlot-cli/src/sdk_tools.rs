@@ -17,7 +17,7 @@ use backlot_sdk::{
     HookDispatcher, HookEvent, HookKind, HookPayloadData, HookQueryState, LuaPluginSandbox,
     RelationshipSnapshot, RumorSnapshot, SdkStatus, ABI_MAJOR, ABI_MINOR,
     DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES, IFACE_CHANNEL_ARBITER_V1,
-    IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1,
+    IFACE_DEBUG_DRAW_V1, IFACE_PHYSICS_V1, IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1,
 };
 use backlot_stage::{ChannelArbiter, ChannelKind, ChannelTarget, ChannelValue, EmergencyReleaseMask};
 use mlua::{ChunkMode, Function, Lua, LuaOptions, StdLib};
@@ -190,6 +190,16 @@ pub fn build_live_sdk_api_schema() -> Result<SdkApiSchema, String> {
         CabiInterfaceSpec {
             name: "backlot.iface.tag_trie".to_string(),
             id_hex: format!("0x{IFACE_TAG_TRIE_V1:016x}"),
+            version: 1,
+        },
+        CabiInterfaceSpec {
+            name: "backlot.iface.physics".to_string(),
+            id_hex: format!("0x{IFACE_PHYSICS_V1:016x}"),
+            version: 1,
+        },
+        CabiInterfaceSpec {
+            name: "backlot.iface.debug_draw".to_string(),
+            id_hex: format!("0x{IFACE_DEBUG_DRAW_V1:016x}"),
             version: 1,
         },
     ];

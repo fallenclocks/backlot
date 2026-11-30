@@ -442,6 +442,7 @@ pub fn run_boot_selftest() -> BootSelfTestReport {
                 max_depth_m: 0.4,
                 curve_bend_deg: [0.0, 0.0],
                 max_cone_deg: 35.0,
+                waypoints_local: Vec::new(),
             },
             probe_base_world: probe_base,
             probe_tip_world: probe_tip.position_vec3(),
@@ -496,6 +497,7 @@ pub fn run_boot_selftest() -> BootSelfTestReport {
             max_offset_mm: 40.0,
             max_rot_deg: 20.0,
             gravity_bias: [0.0, 0.0, -1.0],
+            ..Default::default()
         }];
         let poses = [(800u16, TransformPod::IDENTITY)];
         let out = rt.step(&specs, &poses, &[], 1.0 / 60.0);

@@ -2867,7 +2867,7 @@ mod tests {
             bone_id: 57005,
             local_translation: Some([0.01, 0.02, 0.03]),
             local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         }];
         let cmds = [
             stamp(SceneCommand::ApplyBonePoseOverrides {

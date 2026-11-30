@@ -12,11 +12,12 @@ pub mod ui;
 
 pub use abi::{
     pack_delta_us, pack_opaque_handle, unpack_delta_sec, unpack_opaque_handle, validate_plugin_abi,
-    ActorQuerySnapshot, ChannelArbiterApiV1, ContactTelemetryV1, HookEvent, HookKind,
-    HookPayloadView, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc, MenuItemDesc,
-    MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, StateBagApiV1,
-    TagTrieApiV1, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, IFACE_CHANNEL_ARBITER_V1,
-    IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1, MIN_PLUGIN_INFO_SIZE_V0_1,
+    ActorQuerySnapshot, BonePoseOverrideV1, BoneTransformV1, ChannelArbiterApiV1,
+    ContactTelemetryV1, DebugDrawApiV1, HookEvent, HookKind, HookPayloadView, HookResult,
+    HostApiVTable, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, PhysicsApiV1,
+    PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus, StateBagApiV1, TagTrieApiV1,
+    TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, IFACE_CHANNEL_ARBITER_V1, IFACE_DEBUG_DRAW_V1,
+    IFACE_PHYSICS_V1, IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1, MIN_PLUGIN_INFO_SIZE_V0_1,
 };
 pub use backlot_menu::{
     gamepad_vk, ChoiceModalOutcome, ChoiceModalRequest, ChoiceModalState, ChoiceOption,

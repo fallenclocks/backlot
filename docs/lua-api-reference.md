@@ -1,6 +1,6 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.9` (128 `host.*` APIs · 35 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.9` (133 `host.*` APIs · 35 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
 > Looking for C-ABI v0.8 / C++17 / Rust / C# bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
@@ -209,6 +209,18 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.cancel_qte()` | *(none)* | `boolean` | Cancels the active QTE. |
 | `host.update_menu_item(item_id, opts)` | `item_id: string`, `{ label?, toggle?, slider?, text?, selected? }` | `boolean` | Dynamically updates a registered menu item (e.g., from `on_menu_open`). |
 | `host.ask_text(req_id, title, default_opt?)` | `req_id`, `title: string`, `default_opt?: string` | `boolean` | Queues an interactive text-entry prompt request. |
+
+---
+
+## 6d. Sprint C Primitives: Corridor v2 Contacts, World Bone Reads, 3D Debug Draw & Conditional Prompt Visibility
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.get_active_contacts(scene_handle)` | `scene_handle: integer` | `table[]` | Returns all active corridor contact telemetry records `{ socket_id, entry_contact, depth_m, normalized_depth, radial_offset_x, radial_offset_z, radial_strain, axial_velocity_mps }` on a scene. |
+| `host.get_world_bone_transform(actor_handle, bone)` | `actor_handle: integer`, `bone: string\|integer` | `table\|nil` | Reads the live world-space bone transform `{ x, y, z, qx, qy, qz, qw, sx, sy, sz }` for a canonical or custom bone. |
+| `host.draw_debug_line(x1, y1, z1, x2, y2, z2, rgba?, ttl_sec?)` | start/end coords, `rgba?: integer`, `ttl_sec?: number` | `boolean` | Queues a 3D wireframe debug line segment for live alignment & physics inspection. |
+| `host.draw_debug_sphere(x, y, z, radius_m, rgba?, ttl_sec?)` | center coords, `radius_m: number`, `rgba?: integer`, `ttl_sec?: number` | `boolean` | Queues a 3D wireframe debug sphere gizmo. |
+| `host.set_prompt_visible(prompt_id, visible)` | `prompt_id: string`, `visible: boolean` | `boolean` | Dynamically shows or hides an owned interaction prompt (e.g., from `on_l2_prompt` based on focused NPC `model_hash`, distance, or time of day). |
 
 ---
 

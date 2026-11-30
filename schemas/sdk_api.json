@@ -17,6 +17,16 @@
       "name": "backlot.iface.tag_trie",
       "id_hex": "0xb1addf662ba30904",
       "version": 1
+    },
+    {
+      "name": "backlot.iface.physics",
+      "id_hex": "0x559e8aa4824f746e",
+      "version": 1
+    },
+    {
+      "name": "backlot.iface.debug_draw",
+      "id_hex": "0x26528af5f64dd82f",
+      "version": 1
     }
   ],
   "hook_kinds": [
@@ -193,11 +203,14 @@
     "clear_decals",
     "clear_facial_layer",
     "clear_stat_modifier",
+    "draw_debug_line",
+    "draw_debug_sphere",
     "emit_event",
     "emit_sound_stimulus",
     "export",
     "export_preset",
     "find_nearby_actors",
+    "get_active_contacts",
     "get_actor_identity",
     "get_config",
     "get_contact_telemetry",
@@ -223,6 +236,7 @@
     "get_vehicles",
     "get_wanted_level",
     "get_wearables",
+    "get_world_bone_transform",
     "get_world_reputation",
     "has_entity_tag",
     "has_tag",
@@ -275,6 +289,7 @@
     "set_hud_meter",
     "set_lethal_interception",
     "set_pacified",
+    "set_prompt_visible",
     "set_save_data",
     "set_scene_intensity",
     "set_scene_phase_warp",

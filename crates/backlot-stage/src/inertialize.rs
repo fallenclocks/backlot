@@ -411,7 +411,7 @@ impl ActorInertializer {
                 bone_id,
                 local_translation,
                 local_rotation: Some(local_rot.to_array()),
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             });
         }
 
@@ -433,6 +433,7 @@ impl ActorInertializer {
                     None
                 },
                 local_rotation: Some(local_rot.to_array()),
+                local_scale: None,
                 weight: 1.0,
             });
         }
@@ -494,6 +495,7 @@ impl ActorInertializer {
                     bone_id: ov.bone_id,
                     local_translation,
                     local_rotation,
+                    local_scale: ov.local_scale,
                     weight: ov.weight,
                 });
 
@@ -546,6 +548,7 @@ impl ActorInertializer {
                                 None
                             },
                             local_rotation: Some(out_rot.to_array()),
+                            local_scale: None,
                             weight: 1.0,
                         });
                     }
@@ -661,7 +664,7 @@ mod tests {
             bone_id,
             local_translation: pos,
             local_rotation: Some(rot.to_array()),
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         }
     }
 

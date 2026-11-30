@@ -182,6 +182,9 @@ pub enum DeferredPluginAction {
         playlist: Option<String>,
         slot_a: Option<String>,
         slot_b: Option<String>,
+        offset_xyz: [f32; 3],
+        heading_offset_deg: f32,
+        disable_collision: bool,
     },
     RestoreActorOutfit {
         actor_handle: u64,
@@ -412,6 +415,31 @@ pub enum DeferredPluginAction {
         title: String,
         default_text: String,
     },
+    // Sprint C: Lease-gated native pose overrides, 3D debug draw & conditional prompt visibility
+    ApplyBonePoseOverrides {
+        owner_hash: u64,
+        actor_handle: u64,
+        additive: bool,
+        weight: f32,
+        overrides: Vec<backlot_bridge::BonePoseOverride>,
+    },
+    DrawDebugLine {
+        start_xyz: [f32; 3],
+        end_xyz: [f32; 3],
+        rgba: u32,
+        ttl_sec: f32,
+    },
+    DrawDebugSphere {
+        center_xyz: [f32; 3],
+        radius_m: f32,
+        rgba: u32,
+        ttl_sec: f32,
+    },
+    SetPromptVisible {
+        owner_id: u64,
+        prompt_id_hash: u64,
+        visible: bool,
+    },
 }
 
 /// Multi-slot anchor furniture slot summary returned by [`ColdQueryProvider`].
@@ -592,6 +620,18 @@ pub trait ColdQueryProvider: Send + Sync + std::fmt::Debug {
     }
 
     fn stash_list(&self, _container_id: &str) -> Vec<StashItemSnapshot> {
+        Vec::new()
+    }
+
+    fn get_world_bone_transform(
+        &self,
+        _actor_handle: u64,
+        _bone_id: u16,
+    ) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+        None
+    }
+
+    fn get_active_contacts(&self, _scene_id: u64) -> Vec<(String, CorridorTelemetrySnapshot)> {
         Vec::new()
     }
 }
@@ -1584,6 +1624,50 @@ impl HookDispatchContext {
                     return SdkStatus::InvalidHandle;
                 }
             }
+            DeferredPluginAction::ApplyBonePoseOverrides {
+                actor_handle,
+                weight,
+                overrides,
+                ..
+            } => {
+                if *actor_handle == 0 || !weight.is_finite() || overrides.is_empty() || overrides.len() > 256 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::DrawDebugLine {
+                start_xyz,
+                end_xyz,
+                ttl_sec,
+                ..
+            } => {
+                if !start_xyz.iter().all(|v| v.is_finite())
+                    || !end_xyz.iter().all(|v| v.is_finite())
+                    || !ttl_sec.is_finite()
+                    || *ttl_sec < 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::DrawDebugSphere {
+                center_xyz,
+                radius_m,
+                ttl_sec,
+                ..
+            } => {
+                if !center_xyz.iter().all(|v| v.is_finite())
+                    || !radius_m.is_finite()
+                    || *radius_m <= 0.0
+                    || !ttl_sec.is_finite()
+                    || *ttl_sec < 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetPromptVisible { prompt_id_hash, .. } => {
+                if *prompt_id_hash == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
         }
         self.deferred.push(action);
         SdkStatus::Ok
@@ -1784,6 +1868,18 @@ impl HookDispatcher {
         event: &HookEvent,
         ctx: &mut HookDispatchContext,
     ) -> Result<HookResult, SdkStatus> {
+        self.dispatch_with_preferred_owner(event, None, ctx)
+    }
+
+    /// Dispatch `event` giving `preferred_owner` first turn before remaining priority-ordered
+    /// listeners (used for owner-first `OnPromptSelected` / `OnRadialSelected` routing so an
+    /// unrelated plugin can never accidentally swallow another mod's prompt click).
+    pub fn dispatch_with_preferred_owner(
+        &mut self,
+        event: &HookEvent,
+        preferred_owner: Option<u64>,
+        ctx: &mut HookDispatchContext,
+    ) -> Result<HookResult, SdkStatus> {
         if self.in_dispatch {
             return Err(SdkStatus::ReentrancyDenied);
         }
@@ -1794,7 +1890,23 @@ impl HookDispatcher {
 
         let mut final_result = HookResult::PassThrough;
         if let Some(chain) = self.chains.get_mut(&kind) {
-            for hook in chain.iter_mut() {
+            let mut order: Vec<usize> = Vec::with_capacity(chain.len());
+            if let Some(owner) = preferred_owner.filter(|&o| o != 0) {
+                for (i, h) in chain.iter().enumerate() {
+                    if h.plugin_id_hash == owner {
+                        order.push(i);
+                    }
+                }
+                for (i, h) in chain.iter().enumerate() {
+                    if h.plugin_id_hash != owner {
+                        order.push(i);
+                    }
+                }
+            } else {
+                order.extend(0..chain.len());
+            }
+            for idx in order {
+                let hook = &mut chain[idx];
                 if hook.disabled {
                     continue;
                 }

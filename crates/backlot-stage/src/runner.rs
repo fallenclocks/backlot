@@ -3750,6 +3750,9 @@ impl SceneRunner {
                 .and_then(|s| s.curve_bend_deg)
                 .unwrap_or([0.0, 0.0]),
             max_cone_deg: anchor.max_cone_deg.unwrap_or(25.0),
+            waypoints_local: corridor_socket
+                .map(|s| s.waypoints_local.clone())
+                .unwrap_or_default(),
         };
 
         let chain = probe_socket.and_then(|s| {

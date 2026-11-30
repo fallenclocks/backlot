@@ -2,11 +2,12 @@
 //!
 //! Uses `z_up_rh` coordinates (`-Y` forward, `+Z` up, `+X` left, `-X` right).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::PI;
 
-use backlot_bridge::bones::{resolve_bone_id, SKEL_SPINE2, SKEL_SPINE3};
-use backlot_bridge::types::{BonePoseOverride, TransformPod};
+use backlot_bridge::bones::{is_canonical_biped_bone, resolve_bone_id, SKEL_SPINE2, SKEL_SPINE3};
+use backlot_bridge::types::{ActorStateFlags, BonePoseOverride, EntityHandle, TransformPod, WorldSnapshot};
+use backlot_bridge::{hash_canonical_str, SceneCommand};
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,33 @@ const fn default_max_offset_mm() -> f32 {
 
 const fn default_max_rot_deg() -> f32 {
     18.0
+}
+
+const fn default_unit_gain() -> f32 {
+    1.0
+}
+
+/// Execution scope controlling where a [`SpringBoneSpec`] is evaluated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpringScope {
+    /// Evaluated only while the actor participates in an active Backlot scene (default).
+    #[default]
+    SceneOnly,
+    /// Evaluated outside scenes by the opt-in LOD-gated [`AmbientSpringRunner`].
+    Ambient,
+    /// Evaluated both inside scenes and in ambient gameplay.
+    Both,
+}
+
+/// Spherical collider attached to a reference bone for CBPC-style spring deflection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpringColliderSpec {
+    pub bone: String,
+    #[serde(default)]
+    pub offset_local: [f32; 3],
+    pub radius_m: f32,
 }
 
 /// Authoring specification for a single secondary-motion spring bone channel.
@@ -44,6 +72,16 @@ pub struct SpringBoneSpec {
     pub max_rot_deg: f32,
     #[serde(default)]
     pub gravity_bias: [f32; 3],
+    #[serde(default)]
+    pub scope: SpringScope,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default = "default_unit_gain")]
+    pub linear_gain: f32,
+    #[serde(default = "default_unit_gain")]
+    pub rot_gain: f32,
+    #[serde(default)]
+    pub colliders: Vec<SpringColliderSpec>,
 }
 
 impl Default for SpringBoneSpec {
@@ -57,6 +95,11 @@ impl Default for SpringBoneSpec {
             max_offset_mm: default_max_offset_mm(),
             max_rot_deg: default_max_rot_deg(),
             gravity_bias: [0.0; 3],
+            scope: SpringScope::SceneOnly,
+            condition: None,
+            linear_gain: default_unit_gain(),
+            rot_gain: default_unit_gain(),
+            colliders: Vec::new(),
         }
     }
 }
@@ -208,8 +251,46 @@ impl ActorSpringBoneRuntime {
                 state.yd = Vec3::ZERO;
             }
 
-            let max_offset_m =
-                sanitize_non_neg(spec.max_offset_mm, default_max_offset_mm()) * 0.001 * effective_scale;
+            // Apply CBPC-style spherical collider deflection if any configured collider overlaps.
+            for col in &spec.colliders {
+                if !col.radius_m.is_finite() || col.radius_m <= 0.0 {
+                    continue;
+                }
+                let col_bone = resolve_bone_id(&col.bone);
+                if let Some(col_pod) = pose_map.get(&col_bone) {
+                    let col_center = col_pod.position_vec3()
+                        + col_pod.rotation_quat() * Vec3::from_array(col.offset_local);
+                    let bone_world = x_curr + state.y;
+                    let diff = bone_world - col_center;
+                    let dist = diff.length();
+                    if dist.is_finite() && dist < col.radius_m {
+                        let normal = if dist > 1e-5 {
+                            diff / dist
+                        } else {
+                            Vec3::Y
+                        };
+                        let push = normal * (col.radius_m - dist);
+                        state.y += push;
+                        state.yd += push / dt.max(1e-3);
+                    }
+                }
+            }
+
+            let linear_gain = if spec.linear_gain.is_finite() {
+                spec.linear_gain.clamp(0.0, 4.0)
+            } else {
+                1.0
+            };
+            let rot_gain = if spec.rot_gain.is_finite() {
+                spec.rot_gain.clamp(0.0, 4.0)
+            } else {
+                1.0
+            };
+
+            let max_offset_m = sanitize_non_neg(spec.max_offset_mm, default_max_offset_mm())
+                * 0.001
+                * effective_scale
+                * linear_gain;
             if max_offset_m <= 0.0 {
                 state.y = Vec3::ZERO;
             } else {
@@ -219,21 +300,159 @@ impl ActorSpringBoneRuntime {
                 }
             }
 
-            let local_offset = q_world.inverse() * state.y;
+            let local_offset = (q_world.inverse() * state.y) * linear_gain;
             let max_rot_rad = sanitize_non_neg(spec.max_rot_deg, default_max_rot_deg())
                 .to_radians()
-                * effective_scale;
+                * effective_scale
+                * rot_gain;
             let local_rot = offset_to_clamped_rotation(local_offset, max_offset_m, max_rot_rad);
 
             overrides.push(BonePoseOverride {
                 bone_id,
                 local_translation: Some(local_offset.to_array()),
                 local_rotation: Some(local_rot.to_array()),
+                local_scale: None,
                 weight: 1.0,
             });
         }
 
         overrides
+    }
+}
+
+/// Opt-in LOD-gated ambient spring runner for custom/non-RAGE secondary-motion bones.
+///
+/// By default (`allow_canonical_bones = false`), skips all 22 canonical biped bones so RAGE's
+/// native hair/cloth simulation is never fought, and automatically suspends/resets actors in
+/// `DEAD`, `RAGDOLL`, or `CUTSCENE` states.
+#[derive(Debug, Clone)]
+pub struct AmbientSpringRunner {
+    pub enabled: bool,
+    pub lod_radius_m: f32,
+    pub max_active_actors: usize,
+    pub allow_canonical_bones: bool,
+    runtimes: BTreeMap<EntityHandle, ActorSpringBoneRuntime>,
+}
+
+impl Default for AmbientSpringRunner {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lod_radius_m: 15.0,
+            max_active_actors: 16,
+            allow_canonical_bones: false,
+            runtimes: BTreeMap::new(),
+        }
+    }
+}
+
+impl AmbientSpringRunner {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    pub fn active_actor_count(&self) -> usize {
+        self.runtimes.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.runtimes.clear();
+    }
+
+    /// Evaluate ambient spring specs for eligible nearby actors and emit additive
+    /// `SceneCommand::ApplyBonePoseOverrides` commands.
+    pub fn tick(
+        &mut self,
+        world: &WorldSnapshot,
+        specs: &[SpringBoneSpec],
+        active_scene_actors: &[EntityHandle],
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        if !self.enabled || specs.is_empty() {
+            self.runtimes.clear();
+            return;
+        }
+        let dt = world.delta_sec;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let ambient_specs: Vec<SpringBoneSpec> = specs
+            .iter()
+            .filter(|s| matches!(s.scope, SpringScope::Ambient | SpringScope::Both))
+            .filter(|s| self.allow_canonical_bones || !is_canonical_biped_bone(resolve_bone_id(&s.bone)))
+            .cloned()
+            .collect();
+        if ambient_specs.is_empty() {
+            self.runtimes.clear();
+            return;
+        }
+
+        let focus_pos = world
+            .actors
+            .iter()
+            .find(|a| a.handle == world.player_handle)
+            .map(|a| a.root.position_vec3())
+            .unwrap_or(Vec3::ZERO);
+        let lod_r = if self.lod_radius_m.is_finite() && self.lod_radius_m > 0.0 {
+            self.lod_radius_m
+        } else {
+            15.0
+        };
+        let blocked_flags =
+            ActorStateFlags::DEAD | ActorStateFlags::RAGDOLL | ActorStateFlags::CUTSCENE;
+
+        let mut candidates: Vec<(f32, usize)> = Vec::new();
+        for (idx, actor) in world.actors.iter().enumerate() {
+            if !actor.handle.is_valid()
+                || actor.flags.intersects(blocked_flags)
+                || active_scene_actors.contains(&actor.handle)
+            {
+                continue;
+            }
+            let dist = actor.root.position_vec3().distance(focus_pos);
+            if dist.is_finite() && dist <= lod_r {
+                candidates.push((dist, idx));
+            }
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        candidates.truncate(self.max_active_actors.max(1));
+
+        let mut kept: BTreeSet<EntityHandle> = BTreeSet::new();
+        let clip_hash = hash_canonical_str("backlot:ambient_springs");
+
+        for (_, idx) in candidates {
+            let actor = &world.actors[idx];
+            kept.insert(actor.handle);
+            let mut poses: Vec<(u16, TransformPod)> = Vec::new();
+            let (start, len) = actor.bone_slice;
+            let start_u = start as usize;
+            let end_u = start_u.saturating_add(len as usize);
+            if let Some(slice) = world.bones.get(start_u..end_u) {
+                poses.extend_from_slice(slice);
+            }
+            if poses.is_empty() {
+                for sp in &ambient_specs {
+                    poses.push((resolve_bone_id(&sp.bone), actor.root));
+                }
+            }
+            let rt = self.runtimes.entry(actor.handle).or_default();
+            let overrides = rt.step(&ambient_specs, &poses, &[], dt);
+            if !overrides.is_empty() {
+                out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                    actor: actor.handle,
+                    clip_hash,
+                    bone_mask: u64::MAX,
+                    additive: true,
+                    weight: 1.0,
+                    overrides,
+                });
+            }
+        }
+
+        self.runtimes.retain(|h, _| kept.contains(h));
     }
 }
 
@@ -296,13 +515,13 @@ pub fn compute_procedural_breathing(
             bone_id: SKEL_SPINE2,
             local_translation: Some(spine2_trans.to_array()),
             local_rotation: Some(spine2_rot.to_array()),
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         },
         BonePoseOverride {
             bone_id: SKEL_SPINE3,
             local_translation: Some(spine3_trans.to_array()),
             local_rotation: Some(spine3_rot.to_array()),
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         },
     ]
 }
@@ -364,6 +583,7 @@ mod tests {
             max_offset_mm: 25.0,
             max_rot_deg: 18.0,
             gravity_bias: [0.0, 0.0, -1.5],
+            ..Default::default()
         }
     }
 
@@ -423,6 +643,7 @@ mod tests {
             max_offset_mm: 30.0,
             max_rot_deg: 20.0,
             gravity_bias: [0.0, 0.0, 0.0],
+            ..Default::default()
         };
         let bone_id = resolve_bone_id(&spec.bone);
         let pose = TransformPod::IDENTITY;
@@ -539,6 +760,7 @@ mod tests {
             max_offset_mm: 40.0,
             max_rot_deg: 20.0,
             gravity_bias: [0.0, 0.0, -1.0],
+            ..Default::default()
         }];
         let bone_id = resolve_bone_id("800");
         let poses = [(
@@ -637,5 +859,73 @@ mod tests {
         }
         let settled_b2 = rt.channel_state(b2).unwrap().y.length();
         assert!(settled_b2 < 1e-3, "expected 3-bone prop to settle, got {settled_b2}");
+    }
+
+    #[test]
+    fn ambient_spring_runner_lod_gates_skips_dead_and_protects_canonical_bones() {
+        let mut runner = AmbientSpringRunner::new(true);
+        runner.lod_radius_m = 10.0;
+
+        let specs = vec![
+            SpringBoneSpec {
+                id: "custom_pendant".to_string(),
+                bone: "PROP_Pendant_01".to_string(),
+                scope: SpringScope::Ambient,
+                gravity_bias: [0.0, 0.0, -9.81],
+                ..Default::default()
+            },
+            SpringBoneSpec {
+                id: "canonical_blocked".to_string(),
+                bone: "SKEL_Head".to_string(),
+                scope: SpringScope::Ambient,
+                ..Default::default()
+            },
+        ];
+
+        let mut world = WorldSnapshot::with_capacity(8, 64, 4, 4);
+        world.delta_sec = 1.0 / 60.0;
+        let player = EntityHandle::new(1, 1);
+        let dead_npc = EntityHandle::new(2, 1);
+        let far_npc = EntityHandle::new(3, 1);
+        world.player_handle = player;
+
+        let make_actor = |handle, pos, flags| backlot_bridge::ActorSnapshot {
+            handle,
+            actor_seed: u64::from(handle.raw),
+            archetype_hash: 1,
+            root: TransformPod {
+                position: pos,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: backlot_bridge::SkeletonMetrics::preset_average(),
+            bone_slice: (0, 0),
+            flags,
+            wearables: backlot_bridge::WearableFlags::empty(),
+            outfit_hash: 0,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
+        };
+
+        world.actors.push(make_actor(player, [0.0, 0.0, 0.0], ActorStateFlags::IS_PLAYER));
+        world.actors.push(make_actor(dead_npc, [2.0, 0.0, 0.0], ActorStateFlags::DEAD));
+        world.actors.push(make_actor(far_npc, [25.0, 0.0, 0.0], ActorStateFlags::empty()));
+
+        let mut cmds = Vec::new();
+        runner.tick(&world, &specs, &[], &mut cmds);
+        assert_eq!(runner.active_actor_count(), 1);
+        assert_eq!(cmds.len(), 1);
+        if let SceneCommand::ApplyBonePoseOverrides { actor, overrides, .. } = &cmds[0] {
+            assert_eq!(*actor, player);
+            // Canonical bone `SKEL_Head` was skipped because `allow_canonical_bones == false`.
+            assert_eq!(overrides.len(), 1);
+            assert_eq!(overrides[0].bone_id, resolve_bone_id("PROP_Pendant_01"));
+        } else {
+            panic!("expected ApplyBonePoseOverrides");
+        }
     }
 }

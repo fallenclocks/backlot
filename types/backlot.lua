@@ -1004,6 +1004,49 @@ function host.update_menu_item(item_id, opts) end
 ---@return boolean
 function host.ask_text(req_id, title, default_opt) end
 
+-- ============================================================================
+-- Sprint C: Corridor v2 Contacts, World Bone Reads, 3D Debug Draw & Prompt Visibility
+-- ============================================================================
+
+--- Returns all active corridor contact telemetry records on `scene_handle` (Corridor v2 / haptics / AI-NPCs).
+---@param scene_handle SceneHandle
+---@return { socket_id: string, entry_contact: boolean, depth_m: number, normalized_depth: number, radial_offset_x: number, radial_offset_z: number, radial_strain: number, axial_velocity_mps: number }[]
+function host.get_active_contacts(scene_handle) end
+
+--- Reads the live world-space bone transform (`{ x, y, z, qx, qy, qz, qw, sx, sy, sz }`) for `bone_name_or_id` on `actor_handle`, or `nil`.
+---@param actor_handle EntityHandle
+---@param bone_name_or_id string | integer
+---@return { x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number, sx: number, sy: number, sz: number } | nil
+function host.get_world_bone_transform(actor_handle, bone_name_or_id) end
+
+--- Draws a 3D debug line segment from `(x1, y1, z1)` to `(x2, y2, z2)` with packed `rgba` color and optional `ttl_sec`.
+---@param x1 number
+---@param y1 number
+---@param z1 number
+---@param x2 number
+---@param y2 number
+---@param z2 number
+---@param rgba_opt? integer
+---@param ttl_opt? number
+---@return boolean
+function host.draw_debug_line(x1, y1, z1, x2, y2, z2, rgba_opt, ttl_opt) end
+
+--- Draws a 3D wireframe debug sphere centered at `(x, y, z)` with `radius_m`, packed `rgba`, and optional `ttl_sec`.
+---@param x number
+---@param y number
+---@param z number
+---@param radius_m number
+---@param rgba_opt? integer
+---@param ttl_opt? number
+---@return boolean
+function host.draw_debug_sphere(x, y, z, radius_m, rgba_opt, ttl_opt) end
+
+--- Dynamically shows or hides an owned interaction prompt (e.g., inside `on_l2_prompt` based on focused NPC `model_hash`, distance, or time of day).
+---@param prompt_id string
+---@param visible boolean
+---@return boolean
+function host.set_prompt_visible(prompt_id, visible) end
+
 ---@class BacklotTaskCtx
 local BacklotTaskCtx = {}
 ---@param sec number

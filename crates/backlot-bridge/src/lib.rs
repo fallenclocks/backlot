@@ -18,8 +18,9 @@ pub mod types;
 pub use bones::{
     bone_id_to_name, bone_name_to_id, bone_parent_id, canonical_bone_children,
     default_biped_bones, default_biped_local_bones, is_canonical_biped_bone,
-    limb_chain_bone_ids, resolve_bone_id, solve_fk_world_bones, solve_fk_world_bones_layered,
-    solve_fk_world_bones_with_mode, BIPED_V1_PARENTS, RAGE9_BIPED_V1_BONES,
+    is_scale_safe_leaf_bone, limb_chain_bone_ids, resolve_bone_id, solve_fk_world_bones,
+    solve_fk_world_bones_layered, solve_fk_world_bones_with_mode,
+    solve_fk_world_bones_with_scales, BIPED_V1_PARENTS, RAGE9_BIPED_V1_BONES,
 };
 pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
 pub use command_queue::{
@@ -568,7 +569,7 @@ mod tests {
                 bone_id: 31086,
                 local_translation: None,
                 local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             }],
         };
         let attach_cmd = SceneCommand::AttachProp {
@@ -603,7 +604,7 @@ mod tests {
             bone_id: 57005,
             local_translation: Some([0.0, 0.0, 0.05]),
             local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
-            weight: 0.85,
+            local_scale: None, weight: 0.85,
         }];
         let dropped = bridge.execute_commands(
             1,
@@ -833,31 +834,31 @@ mod tests {
                     bone_id: bones::SKEL_SPINE2,
                     local_translation: None,
                     local_rotation: Some(Quat::from_rotation_x(0.35).to_array()),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 },
                 BonePoseOverride {
                     bone_id: bones::SKEL_R_UPPER_ARM,
                     local_translation: None,
                     local_rotation: Some(Quat::from_rotation_x(-0.85).to_array()),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 },
                 BonePoseOverride {
                     bone_id: bones::SKEL_R_FOREARM,
                     local_translation: None,
                     local_rotation: Some(Quat::from_rotation_x(-0.65).to_array()),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 },
                 BonePoseOverride {
                     bone_id: bones::SKEL_L_THIGH,
                     local_translation: None,
                     local_rotation: Some(Quat::from_rotation_x(-0.70).to_array()),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 },
                 BonePoseOverride {
                     bone_id: bones::SKEL_L_CALF,
                     local_translation: None,
                     local_rotation: Some(Quat::from_rotation_x(0.90).to_array()),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 },
             ];
             let posed = solve_fk_world_bones(root, skel, &rot_overrides);
@@ -911,7 +912,7 @@ mod tests {
                 bone_id: bones::SKEL_R_UPPER_ARM,
                 local_translation: None,
                 local_rotation: Some(Quat::from_rotation_x(-1.2).to_array()),
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             }];
             bridge.execute_commands(
                 1,

@@ -292,6 +292,19 @@ pub fn solve_fk_world_bones_with_mode(
     solve_fk_world_bones_layered(root, skel, &[(overrides, additive, blend_weight)])
 }
 
+/// Returns `true` for leaf canonical bones or custom/deform non-canonical bones where
+/// `local_scale` can be applied directly without introducing child-bone shear.
+pub const fn is_scale_safe_leaf_bone(bone_id: u16) -> bool {
+    match bone_id {
+        SKEL_HEAD | SKEL_L_HAND | SKEL_R_HAND | SKEL_L_FOOT | SKEL_R_FOOT => true,
+        SKEL_ROOT | SKEL_PELVIS | SKEL_SPINE0 | SKEL_SPINE1 | SKEL_SPINE2 | SKEL_SPINE3
+        | SKEL_NECK_1 | SKEL_L_CLAVICLE | SKEL_L_UPPER_ARM | SKEL_L_FOREARM
+        | SKEL_R_CLAVICLE | SKEL_R_UPPER_ARM | SKEL_R_FOREARM | SKEL_L_THIGH | SKEL_L_CALF
+        | SKEL_R_THIGH | SKEL_R_CALF => false,
+        _ => true,
+    }
+}
+
 /// Compute 22-bone world-space `TransformPod`s via Forward Kinematics across an ordered slice
 /// of `(overrides, additive, blend_weight)` layers in a single parent-to-child FK pass.
 pub fn solve_fk_world_bones_layered(
@@ -299,9 +312,23 @@ pub fn solve_fk_world_bones_layered(
     skel: SkeletonMetrics,
     layers: &[(&[crate::types::BonePoseOverride], bool, f32)],
 ) -> Vec<(u16, TransformPod)> {
+    solve_fk_world_bones_with_scales(root, skel, layers)
+        .into_iter()
+        .map(|(id, tf, _)| (id, tf))
+        .collect()
+}
+
+/// Compute 22-bone world-space `TransformPod`s AND clamped per-bone `local_scale` vectors
+/// using scale-stripped child propagation (parent scale never shears child world transforms).
+pub fn solve_fk_world_bones_with_scales(
+    root: TransformPod,
+    skel: SkeletonMetrics,
+    layers: &[(&[crate::types::BonePoseOverride], bool, f32)],
+) -> Vec<(u16, TransformPod, [f32; 3])> {
     let local_rest = default_biped_local_bones(skel);
     let mut local_pos = [Vec3::ZERO; 22];
     let mut local_rot = [Quat::IDENTITY; 22];
+    let mut local_scale = [Vec3::ONE; 22];
     for (i, (_, tf)) in local_rest.iter().enumerate() {
         local_pos[i] = tf.position_vec3();
         local_rot[i] = tf.rotation_quat();
@@ -356,6 +383,15 @@ pub fn solve_fk_world_bones_layered(
                     }
                 }
             }
+            if let Some(s) = ov.local_scale {
+                let sv = Vec3::from_array(crate::types::BonePoseOverride::sanitize_scale(s));
+                if additive {
+                    let delta = Vec3::ONE.lerp(sv, w);
+                    local_scale[idx] = (local_scale[idx] * delta).clamp(Vec3::splat(0.25), Vec3::splat(4.0));
+                } else {
+                    local_scale[idx] = local_scale[idx].lerp(sv, w).clamp(Vec3::splat(0.25), Vec3::splat(4.0));
+                }
+            }
         }
     }
 
@@ -373,9 +409,14 @@ pub fn solve_fk_world_bones_layered(
             Some(pi) => (world_pos[pi], world_rot[pi]),
             None => (root_pos, root_rot),
         };
+        // Scale-stripped child propagation: parent `local_scale` never shears child transforms.
         world_pos[i] = p_pos + p_rot * local_pos[i];
         world_rot[i] = (p_rot * local_rot[i]).normalize();
-        out.push((bone_id, TransformPod::from_glam(world_pos[i], world_rot[i])));
+        out.push((
+            bone_id,
+            TransformPod::from_glam(world_pos[i], world_rot[i]),
+            local_scale[i].to_array(),
+        ));
     }
 
     out

@@ -608,7 +608,7 @@ impl Bclip {
                 bone_id: track.bone_id,
                 local_translation,
                 local_rotation,
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             });
         }
 

@@ -67,7 +67,8 @@ pub use contact_driver::{
     ContactDriverTargetSpec, PhaseWarpProfile,
 };
 pub use corridor::{
-    solve_corridor_contact, ChainProbeGeometry, CorridorContactTelemetry, CorridorGeometry,
+    auto_bind_compatible_sockets, solve_corridor_contact, solve_corridor_contact_scaled,
+    ActiveContactRecord, ChainProbeGeometry, CorridorContactTelemetry, CorridorGeometry,
     CorridorSolveInput, CorridorSolveOutput,
 };
 pub use distribution::{
@@ -145,7 +146,8 @@ pub use snapshot::{
     SceneCatalogQuery, MAX_RETIRED_GENERATIONS,
 };
 pub use spring_bones::{
-    compute_procedural_breathing, ActorSpringBoneRuntime, SpringBoneChannelState, SpringBoneSpec,
+    compute_procedural_breathing, ActorSpringBoneRuntime, AmbientSpringRunner,
+    SpringBoneChannelState, SpringBoneSpec, SpringColliderSpec, SpringScope,
 };
 pub use user_overrides::{
     apply_user_overrides, load_user_overrides, save_user_overrides_atomic, UserOverrides,
@@ -4341,7 +4343,7 @@ contact_rules = [
                 bone_id: resolve_bone_id("FACIAL_jaw"),
                 local_translation: None,
                 local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             }],
             Some(mask),
         );
@@ -5812,7 +5814,7 @@ duration_sec = 2.0
                 bone_id: SKEL_SPINE2,
                 local_translation: None,
                 local_rotation: Some(Quat::from_rotation_x(0.08).to_array()),
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             }],
         }];
 
@@ -5825,6 +5827,7 @@ duration_sec = 2.0
                 max_depth_m: 0.4,
                 curve_bend_deg: [0.0, 0.0],
                 max_cone_deg: 35.0,
+                waypoints_local: Vec::new(),
             },
             probe_base_world: TransformPod::from_glam(Vec3::new(0.0, -0.25, 0.9), Quat::IDENTITY),
             probe_tip_world: Vec3::new(0.0, 0.05, 0.9),
@@ -5844,7 +5847,7 @@ duration_sec = 2.0
                 bone_id: SKEL_SPINE3,
                 local_translation: None,
                 local_rotation: Some(Quat::from_rotation_z(0.05).to_array()),
-                weight: 1.0,
+                local_scale: None, weight: 1.0,
             }],
         }];
 
@@ -5873,6 +5876,7 @@ duration_sec = 2.0
                 max_offset_mm: 40.0,
                 max_rot_deg: 8.0,
                 gravity_bias: [0.0; 3],
+                ..Default::default()
             }],
             &[(SKEL_HEAD, TransformPod::IDENTITY)],
             &[(SKEL_HEAD, Vec3::new(0.0, 0.0, driver_val))],
@@ -5895,7 +5899,7 @@ duration_sec = 2.0
                     bone_id: SKEL_EYE_L,
                     local_translation: None,
                     local_rotation: Some(eye_rot),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 }],
             ),
             (
@@ -5904,7 +5908,7 @@ duration_sec = 2.0
                     bone_id: SKEL_JAW,
                     local_translation: None,
                     local_rotation: Some(mouth_audio_rot),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 }],
             ),
             (
@@ -5913,7 +5917,7 @@ duration_sec = 2.0
                     bone_id: SKEL_JAW,
                     local_translation: None,
                     local_rotation: Some(mouth_contact_rot),
-                    weight: 1.0,
+                    local_scale: None, weight: 1.0,
                 }],
             ),
         ];

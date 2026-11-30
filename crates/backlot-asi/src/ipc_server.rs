@@ -265,6 +265,11 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
         StudioIpcRequest::GetBootSelfTest => {
             StudioIpcResponse::BootSelfTest(guard.boot_selftest.clone())
         }
+        StudioIpcRequest::GetActiveContacts => StudioIpcResponse::ActiveContacts {
+            tick: guard.telemetry.tick,
+            sim_time_sec: guard.telemetry.sim_time_sec,
+            contacts: guard.telemetry.corridors.clone(),
+        },
     }
 }
 

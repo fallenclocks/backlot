@@ -287,13 +287,13 @@ mod tests {
             bone_id: SKEL_SPINE2,
             local_translation: None,
             local_rotation: Some(Quat::from_rotation_x(0.25).to_array()),
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         }];
         let add = [BonePoseOverride {
             bone_id: SKEL_HEAD,
             local_translation: Some([0.0, -0.02, 0.01]),
             local_rotation: Some(Quat::from_rotation_z(-0.3).to_array()),
-            weight: 0.5,
+            local_scale: None, weight: 0.5,
         }];
         let layers: [(&[BonePoseOverride], bool, f32); 2] = [(&base, false, 1.0), (&add, true, 0.8)];
 
@@ -333,7 +333,7 @@ mod tests {
             bone_id: 101,
             local_translation: None,
             local_rotation: Some(Quat::from_rotation_x(FRAC_PI_2).to_array()),
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         }];
         let world = solve_fk_with_profile(root, &profile, &[(&ov, false, 1.0)]);
         assert_eq!(world.len(), 4);
@@ -369,7 +369,7 @@ mod tests {
             bone_id: 501,
             local_translation: None,
             local_rotation: Some(Quat::from_rotation_z(FRAC_PI_2).to_array()),
-            weight: 1.0,
+            local_scale: None, weight: 1.0,
         }];
         let world = solve_fk_with_profile(TransformPod::IDENTITY, &profile, &[(&ov, false, 1.0)]);
         assert_eq!(world.len(), 3);
@@ -382,7 +382,7 @@ mod tests {
             bone_id: 501,
             local_translation: Some([f32::NAN, 0.0, 0.0]),
             local_rotation: Some([f32::NAN, 0.0, 0.0, 1.0]),
-            weight: f32::INFINITY,
+            local_scale: None, weight: f32::INFINITY,
         }];
         let safe = solve_fk_with_profile(TransformPod::IDENTITY, &profile, &[(&bad_ov, false, f32::NAN)]);
         for (_, tf) in safe {

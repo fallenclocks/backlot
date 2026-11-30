@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 
 use backlot_bridge::{resolve_bone_id, BonePoseOverride};
-use glam::{EulerRot, Quat};
+use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::corridor::CorridorContactTelemetry;
@@ -32,6 +32,14 @@ pub enum ContactDriverChannel {
     PosYMm,
     PosZMm,
     ExpressionWeight,
+    /// Scale-safe per-axis local bone scale offset (additive to `1.0`, clamped `[0.25, 4.0]`).
+    ScaleX,
+    ScaleY,
+    ScaleZ,
+    /// Spring-bone velocity impulse injected into `ActorSpringBoneRuntime::step` (m/s).
+    SpringImpulseX,
+    SpringImpulseY,
+    SpringImpulseZ,
 }
 
 /// Single bone/channel target driven by a [`ContactDriverSpec`].
@@ -61,6 +69,9 @@ pub struct ContactDriverTargetSpec {
 #[serde(deny_unknown_fields)]
 pub struct ContactDriverSpec {
     pub id: String,
+    /// Optional scene role scope (e.g. `"receiver"` or `"initiator"`); `None` applies to all roles.
+    #[serde(default)]
+    pub role: Option<String>,
     #[serde(default)]
     pub source_socket: Option<String>,
     #[serde(default)]
@@ -125,6 +136,8 @@ struct BoneAccumulator {
     has_rot: bool,
     pos_mm: [f32; 3],
     has_pos: bool,
+    scale_delta: [f32; 3],
+    has_scale: bool,
     expr_weight: f32,
     has_expr: bool,
 }
@@ -151,10 +164,30 @@ impl ContactDriverRuntime {
         part_contacts: &BTreeMap<String, (f32, f32)>,
         dt: f32,
     ) -> Vec<BonePoseOverride> {
+        self.evaluate_for_role_with_impulses(drivers, None, corridors, part_contacts, dt)
+            .0
+    }
+
+    /// Evaluate role-filtered `drivers`, returning both merged [`BonePoseOverride`]s and
+    /// spring-bone velocity impulses `(bone_id, Vec3)` for `ActorSpringBoneRuntime::step`.
+    pub fn evaluate_for_role_with_impulses(
+        &mut self,
+        drivers: &[ContactDriverSpec],
+        role_filter: Option<&str>,
+        corridors: &BTreeMap<String, CorridorContactTelemetry>,
+        part_contacts: &BTreeMap<String, (f32, f32)>,
+        dt: f32,
+    ) -> (Vec<BonePoseOverride>, Vec<(u16, Vec3)>) {
         let mut accumulators: BTreeMap<u16, BoneAccumulator> = BTreeMap::new();
+        let mut impulses: BTreeMap<u16, Vec3> = BTreeMap::new();
         let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
 
         for driver in drivers {
+            if let (Some(req_role), Some(active_role)) = (driver.role.as_deref(), role_filter) {
+                if !req_role.eq_ignore_ascii_case(active_role) {
+                    continue;
+                }
+            }
             let corridor = driver
                 .source_socket
                 .as_deref()
@@ -207,6 +240,21 @@ impl ContactDriverRuntime {
                 }
 
                 let bone_id = resolve_bone_id(&target.bone);
+                match target.channel {
+                    ContactDriverChannel::SpringImpulseX => {
+                        impulses.entry(bone_id).or_insert(Vec3::ZERO).x += value;
+                        continue;
+                    }
+                    ContactDriverChannel::SpringImpulseY => {
+                        impulses.entry(bone_id).or_insert(Vec3::ZERO).y += value;
+                        continue;
+                    }
+                    ContactDriverChannel::SpringImpulseZ => {
+                        impulses.entry(bone_id).or_insert(Vec3::ZERO).z += value;
+                        continue;
+                    }
+                    _ => {}
+                }
                 let acc = accumulators.entry(bone_id).or_default();
                 match target.channel {
                     ContactDriverChannel::RotXDeg => {
@@ -233,15 +281,30 @@ impl ContactDriverRuntime {
                         acc.pos_mm[2] += value;
                         acc.has_pos = true;
                     }
+                    ContactDriverChannel::ScaleX => {
+                        acc.scale_delta[0] += value;
+                        acc.has_scale = true;
+                    }
+                    ContactDriverChannel::ScaleY => {
+                        acc.scale_delta[1] += value;
+                        acc.has_scale = true;
+                    }
+                    ContactDriverChannel::ScaleZ => {
+                        acc.scale_delta[2] += value;
+                        acc.has_scale = true;
+                    }
                     ContactDriverChannel::ExpressionWeight => {
                         acc.expr_weight += value;
                         acc.has_expr = true;
                     }
+                    ContactDriverChannel::SpringImpulseX
+                    | ContactDriverChannel::SpringImpulseY
+                    | ContactDriverChannel::SpringImpulseZ => {}
                 }
             }
         }
 
-        accumulators
+        let overrides = accumulators
             .into_iter()
             .map(|(bone_id, acc)| {
                 let local_translation = acc.has_pos.then_some([
@@ -262,6 +325,13 @@ impl ContactDriverRuntime {
                         Quat::IDENTITY.to_array()
                     }
                 });
+                let local_scale = acc.has_scale.then(|| {
+                    BonePoseOverride::sanitize_scale([
+                        1.0 + acc.scale_delta[0],
+                        1.0 + acc.scale_delta[1],
+                        1.0 + acc.scale_delta[2],
+                    ])
+                });
                 let weight = if acc.has_expr {
                     sanitize_finite(acc.expr_weight, 0.0).clamp(0.0, 1.0)
                 } else {
@@ -271,10 +341,17 @@ impl ContactDriverRuntime {
                     bone_id,
                     local_translation,
                     local_rotation,
+                    local_scale,
                     weight,
                 }
             })
-            .collect()
+            .collect();
+
+        let impulse_vec: Vec<(u16, Vec3)> = impulses
+            .into_iter()
+            .filter(|(_, v)| v.is_finite() && v.length_squared() > 1e-8)
+            .collect();
+        (overrides, impulse_vec)
     }
 
     fn step_spring(
@@ -455,6 +532,7 @@ mod tests {
     fn oral_jaw_opening_and_asymmetric_cheek_bulge() {
         let driver = ContactDriverSpec {
             id: "oral_contact".to_string(),
+            role: None,
             source_socket: Some("framework:oral_cavity".to_string()),
             source_part: None,
             inputs: vec!["normalized_depth".to_string()],
@@ -533,6 +611,7 @@ mod tests {
     fn belly_impact_recoil_with_spring_smoothing() {
         let driver = ContactDriverSpec {
             id: "belly_recoil".to_string(),
+            role: None,
             source_socket: None,
             source_part: Some("actor_b:belly".to_string()),
             inputs: vec!["penetration_mm".to_string()],

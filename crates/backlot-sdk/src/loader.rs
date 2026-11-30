@@ -24,11 +24,13 @@ use thiserror::Error;
 
 use crate::{
     abi::{
-        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, ChannelArbiterApiV1,
-        ContactTelemetryV1, HookEvent, HookKind, HookPayloadView, HookResult, HostApiVTable,
-        HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, PluginInfo, PromptDesc,
+        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, BonePoseOverrideV1,
+        BoneTransformV1, ChannelArbiterApiV1, ContactTelemetryV1, DebugDrawApiV1, HookEvent,
+        HookKind, HookPayloadView, HookResult, HostApiVTable, HotkeyDesc, HudMeterDesc,
+        MenuItemDesc, MenuTabDesc, NativeHookFn, PhysicsApiV1, PluginInfo, PromptDesc,
         RadialEntryDesc, SdkStatus, StateBagApiV1, TagTrieApiV1, TriggerSceneDesc, ABI_MAJOR,
-        ABI_MINOR, IFACE_CHANNEL_ARBITER_V1, IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1,
+        ABI_MINOR, IFACE_CHANNEL_ARBITER_V1, IFACE_DEBUG_DRAW_V1, IFACE_PHYSICS_V1,
+        IFACE_STATE_BAG_V1, IFACE_TAG_TRIE_V1,
     },
     hooks::{
         AddressLookupTable, ColdQueryProvider, DeferredPluginAction, HookDispatcher,
@@ -907,6 +909,150 @@ unsafe extern "C" fn iface_tag_has_prefix(
     })
 }
 
+unsafe extern "C" fn iface_physics_get_world_bone_transform(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    bone_id: u16,
+    out_transform: *mut BoneTransformV1,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0 || out_transform.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(cq) = state.cold_query.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        let Some((pos_xyz, rot_xyzw, scale_xyz)) = cq
+            .as_ref()
+            .and_then(|p| p.get_world_bone_transform(actor_handle, bone_id))
+        else {
+            return SdkStatus::NotFound as u32;
+        };
+        unsafe {
+            out_transform.write_unaligned(BoneTransformV1 {
+                pos_xyz,
+                rot_xyzw,
+                scale_xyz,
+            });
+        }
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_physics_apply_bone_pose_overrides(
+    ctx: *mut c_void,
+    actor_handle: u64,
+    additive: u32,
+    weight: f32,
+    overrides: *const BonePoseOverrideV1,
+    override_count: usize,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0
+            || !weight.is_finite()
+            || overrides.is_null()
+            || override_count == 0
+            || override_count > 256
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let mut converted = Vec::with_capacity(override_count);
+        for i in 0..override_count {
+            let raw = unsafe { overrides.add(i).read_unaligned() };
+            if !raw.weight.is_finite() {
+                return SdkStatus::InvalidHandle as u32;
+            }
+            converted.push(backlot_bridge::BonePoseOverride {
+                bone_id: raw.bone_id,
+                local_translation: ((raw.flags & 1) != 0).then_some(raw.local_translation),
+                local_rotation: ((raw.flags & 2) != 0).then_some(raw.local_rotation),
+                local_scale: ((raw.flags & 4) != 0)
+                    .then(|| backlot_bridge::BonePoseOverride::sanitize_scale(raw.local_scale)),
+                weight: raw.weight.clamp(0.0, 1.0),
+            });
+        }
+        let Ok(mut actions) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        actions.push(DeferredPluginAction::ApplyBonePoseOverrides {
+            owner_hash: state.plugin_id_hash.load(Ordering::Acquire),
+            actor_handle,
+            additive: additive != 0,
+            weight: weight.clamp(0.0, 1.0),
+            overrides: converted,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_debug_draw_line(
+    ctx: *mut c_void,
+    start_xyz: *const f32,
+    end_xyz: *const f32,
+    rgba: u32,
+    ttl_sec: f32,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if start_xyz.is_null() || end_xyz.is_null() || !ttl_sec.is_finite() || ttl_sec < 0.0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let s = unsafe { [start_xyz.read_unaligned(), start_xyz.add(1).read_unaligned(), start_xyz.add(2).read_unaligned()] };
+        let e = unsafe { [end_xyz.read_unaligned(), end_xyz.add(1).read_unaligned(), end_xyz.add(2).read_unaligned()] };
+        if !s.iter().all(|v| v.is_finite()) || !e.iter().all(|v| v.is_finite()) {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut actions) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        actions.push(DeferredPluginAction::DrawDebugLine {
+            start_xyz: s,
+            end_xyz: e,
+            rgba,
+            ttl_sec,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn iface_debug_draw_sphere(
+    ctx: *mut c_void,
+    center_xyz: *const f32,
+    radius_m: f32,
+    rgba: u32,
+    ttl_sec: f32,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if center_xyz.is_null()
+            || !radius_m.is_finite()
+            || radius_m <= 0.0
+            || !ttl_sec.is_finite()
+            || ttl_sec < 0.0
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let c = unsafe {
+            [
+                center_xyz.read_unaligned(),
+                center_xyz.add(1).read_unaligned(),
+                center_xyz.add(2).read_unaligned(),
+            ]
+        };
+        if !c.iter().all(|v| v.is_finite()) {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut actions) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        actions.push(DeferredPluginAction::DrawDebugSphere {
+            center_xyz: c,
+            radius_m,
+            rgba,
+            ttl_sec,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
 static STATE_BAG_API_V1: StateBagApiV1 = StateBagApiV1 {
     struct_size: std::mem::size_of::<StateBagApiV1>() as u32,
     version: 1,
@@ -928,6 +1074,20 @@ static TAG_TRIE_API_V1: TagTrieApiV1 = TagTrieApiV1 {
     has_tag_prefix: iface_tag_has_prefix,
 };
 
+static PHYSICS_API_V1: PhysicsApiV1 = PhysicsApiV1 {
+    struct_size: std::mem::size_of::<PhysicsApiV1>() as u32,
+    version: 1,
+    get_world_bone_transform: iface_physics_get_world_bone_transform,
+    apply_bone_pose_overrides: iface_physics_apply_bone_pose_overrides,
+};
+
+static DEBUG_DRAW_API_V1: DebugDrawApiV1 = DebugDrawApiV1 {
+    struct_size: std::mem::size_of::<DebugDrawApiV1>() as u32,
+    version: 1,
+    draw_line: iface_debug_draw_line,
+    draw_sphere: iface_debug_draw_sphere,
+};
+
 unsafe extern "C" fn host_query_interface(
     ctx: *mut c_void,
     iface_id: u64,
@@ -947,6 +1107,8 @@ unsafe extern "C" fn host_query_interface(
                 (&CHANNEL_ARBITER_API_V1 as *const ChannelArbiterApiV1).cast()
             }
             x if x == IFACE_TAG_TRIE_V1 => (&TAG_TRIE_API_V1 as *const TagTrieApiV1).cast(),
+            x if x == IFACE_PHYSICS_V1 => (&PHYSICS_API_V1 as *const PhysicsApiV1).cast(),
+            x if x == IFACE_DEBUG_DRAW_V1 => (&DEBUG_DRAW_API_V1 as *const DebugDrawApiV1).cast(),
             _ => return SdkStatus::NotFound as u32,
         };
         unsafe { out_iface.write_unaligned(ptr) };
@@ -1698,6 +1860,16 @@ mod tests {
             assert!(!iface_ptr.is_null());
             assert_eq!(
                 host_query_interface(ctx, IFACE_TAG_TRIE_V1, 1, &mut iface_ptr),
+                SdkStatus::Ok as u32
+            );
+            assert!(!iface_ptr.is_null());
+            assert_eq!(
+                host_query_interface(ctx, IFACE_PHYSICS_V1, 1, &mut iface_ptr),
+                SdkStatus::Ok as u32
+            );
+            assert!(!iface_ptr.is_null());
+            assert_eq!(
+                host_query_interface(ctx, IFACE_DEBUG_DRAW_V1, 1, &mut iface_ptr),
                 SdkStatus::Ok as u32
             );
             assert!(!iface_ptr.is_null());

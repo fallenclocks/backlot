@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::abi::SdkStatus;
@@ -79,6 +81,7 @@ pub struct UiRegistry {
     prompts: Vec<InteractionPrompt>,
     radial_entries: Vec<RadialMenuEntry>,
     hud_meters: Vec<HudMeterEntry>,
+    hidden_prompts: BTreeSet<u64>,
 }
 
 impl UiRegistry {
@@ -142,6 +145,15 @@ impl UiRegistry {
     }
 
     pub fn clear_plugin(&mut self, plugin_id_hash: u64) {
+        let removed_prompts: Vec<u64> = self
+            .prompts
+            .iter()
+            .filter(|p| p.plugin_id_hash == plugin_id_hash)
+            .map(|p| p.id_hash)
+            .collect();
+        for pid in removed_prompts {
+            self.hidden_prompts.remove(&pid);
+        }
         self.prompts
             .retain(|p| p.plugin_id_hash != plugin_id_hash);
         self.radial_entries
@@ -154,6 +166,44 @@ impl UiRegistry {
         self.clear_plugin(owner_hash);
     }
 
+    /// Dynamically show or hide an owned prompt (e.g., from `on_l2_prompt` based on focused NPC).
+    pub fn set_prompt_visible(&mut self, owner_id: u64, prompt_id_hash: u64, visible: bool) -> bool {
+        let owned = self
+            .prompts
+            .iter()
+            .any(|p| p.id_hash == prompt_id_hash && (owner_id == 0 || p.plugin_id_hash == owner_id));
+        if !owned {
+            return false;
+        }
+        if visible {
+            self.hidden_prompts.remove(&prompt_id_hash);
+        } else {
+            self.hidden_prompts.insert(prompt_id_hash);
+        }
+        true
+    }
+
+    /// Returns `true` unless the prompt was explicitly hidden via [`UiRegistry::set_prompt_visible`].
+    pub fn is_prompt_visible(&self, prompt_id_hash: u64) -> bool {
+        !self.hidden_prompts.contains(&prompt_id_hash)
+    }
+
+    /// Look up the owning `plugin_id_hash` for a registered prompt (for owner-first `OnPromptSelected` routing).
+    pub fn prompt_owner(&self, prompt_id_hash: u64) -> Option<u64> {
+        self.prompts
+            .iter()
+            .find(|p| p.id_hash == prompt_id_hash)
+            .map(|p| p.plugin_id_hash)
+    }
+
+    /// Look up the owning `plugin_id_hash` for a registered radial entry action.
+    pub fn radial_owner(&self, action_hash: u64) -> Option<u64> {
+        self.radial_entries
+            .iter()
+            .find(|e| e.action_hash == action_hash || e.id_hash == action_hash)
+            .map(|e| e.plugin_id_hash)
+    }
+
     pub fn prompts(&self) -> Vec<&InteractionPrompt> {
         let mut out: Vec<&InteractionPrompt> = self.prompts.iter().collect();
         out.sort_by(|a, b| {
@@ -162,6 +212,14 @@ impl UiRegistry {
                 .then_with(|| a.id_hash.cmp(&b.id_hash))
         });
         out
+    }
+
+    /// Return currently visible prompts sorted by priority (excluding conditionally hidden prompts).
+    pub fn visible_prompts(&self) -> Vec<&InteractionPrompt> {
+        self.prompts()
+            .into_iter()
+            .filter(|p| !self.hidden_prompts.contains(&p.id_hash))
+            .collect()
     }
 
     pub fn radial_entries(&self) -> Vec<&RadialMenuEntry> {

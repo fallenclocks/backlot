@@ -176,6 +176,9 @@ pub struct GarmentRuleSpec {
     pub never_remove: bool,
     #[serde(default)]
     pub strip_layer: u8,
+    /// Optional footwear heel height override (in millimeters) when `slot == Footwear` and worn.
+    #[serde(default)]
+    pub heel_offset_mm: Option<u16>,
 }
 
 /// Summary metadata returned by [`GarmentRegistry::get_garment_info`].
@@ -249,6 +252,27 @@ impl GarmentRegistry {
             GarmentState::Displaced => rule.displaced.as_ref(),
             GarmentState::Removed => rule.removed.as_ref(),
         }
+    }
+
+    /// Compute effective footwear heel height in millimeters for `actor`'s footwear state:
+    /// returns `0` when `Footwear` is `Removed`, or the matching rule's `heel_offset_mm` when `Worn`,
+    /// falling back to `base_heel_mm`.
+    pub fn effective_heel_offset_mm(
+        &self,
+        model_hash: Option<u64>,
+        footwear_drawable_id: i32,
+        footwear_state: GarmentState,
+        base_heel_mm: u16,
+    ) -> u16 {
+        if footwear_state == GarmentState::Removed {
+            return 0;
+        }
+        if let Some(rule) = self.get_rule(model_hash, GarmentSlot::Footwear, footwear_drawable_id) {
+            if let Some(h) = rule.heel_offset_mm {
+                return backlot_bridge::quantize_mm_5(h);
+            }
+        }
+        base_heel_mm
     }
 
     /// Return rich garment metadata & strip policy (`always_remove` / `never_remove` / `strip_layer`)
@@ -515,6 +539,7 @@ pub fn standard_garment_socket(
         min_depth_m: None,
         max_depth_m: None,
         curve_bend_deg: None,
+        waypoints_local: Vec::new(),
         chain_bones: Vec::new(),
         segment_radii_m: Vec::new(),
         max_bend_per_joint_deg: None,
@@ -594,6 +619,7 @@ mod tests {
             always_remove: false,
             never_remove: false,
             strip_layer: 0,
+            heel_offset_mm: None,
         });
         reg.insert(GarmentRuleSpec {
             model_hash: Some(0xDEAD_BEEF),
@@ -611,6 +637,7 @@ mod tests {
             always_remove: false,
             never_remove: false,
             strip_layer: 0,
+            heel_offset_mm: None,
         });
 
         let exact = reg

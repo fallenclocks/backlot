@@ -10,6 +10,7 @@ use crate::ik::split_delta_by_yield;
 
 /// Geometric definition of a cylindrical/curved contact corridor in its own
 /// local frame (origin at entry `0`, inward axis `+Y`, radial plane `X/Z`).
+/// Optional `waypoints_local` (`Corridor v2`) defines a multi-waypoint centerline spline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorridorGeometry {
     pub entry_radius_m: f32,
@@ -17,6 +18,137 @@ pub struct CorridorGeometry {
     pub max_depth_m: f32,
     pub curve_bend_deg: [f32; 2],
     pub max_cone_deg: f32,
+    #[serde(default)]
+    pub waypoints_local: Vec<[f32; 3]>,
+}
+
+impl CorridorGeometry {
+    /// Sample `(center_local, unit_tangent_local)` along the corridor centerline at arc-length
+    /// `depth_m` scaled by `scale`. Uses piecewise-linear arc-length interpolation across
+    /// `waypoints_local` when `>= 2` waypoints are provided, otherwise falls back to straight `+Y`.
+    pub fn sample_centerline(&self, depth_m: f32, scale: f32) -> (Vec3, Vec3) {
+        if self.waypoints_local.len() < 2 {
+            return (Vec3::new(0.0, depth_m, 0.0), Vec3::Y);
+        }
+        let pts: Vec<Vec3> = self
+            .waypoints_local
+            .iter()
+            .map(|p| sanitize_vec3(Vec3::from_array(*p) * scale, Vec3::ZERO))
+            .collect();
+        if depth_m <= 0.0 {
+            let tan = (pts[1] - pts[0]).try_normalize().unwrap_or(Vec3::Y);
+            return (pts[0] + tan * depth_m, tan);
+        }
+        let mut accum = 0.0f32;
+        for seg in pts.windows(2) {
+            let delta = seg[1] - seg[0];
+            let seg_len = delta.length();
+            if seg_len <= 1e-6 {
+                continue;
+            }
+            let tan = delta / seg_len;
+            if accum + seg_len >= depth_m {
+                let local_t = ((depth_m - accum) / seg_len).clamp(0.0, 1.0);
+                return (seg[0].lerp(seg[1], local_t), tan);
+            }
+            accum += seg_len;
+        }
+        let last = pts[pts.len() - 1];
+        let prev = pts[pts.len() - 2];
+        let tan = (last - prev).try_normalize().unwrap_or(Vec3::Y);
+        (last + tan * (depth_m - accum), tan)
+    }
+
+    /// Project `point_local` onto the closest arc-length position along `waypoints_local`,
+    /// returning `(arc_depth_m, closest_center_local, unit_tangent_local)`.
+    pub fn project_onto_centerline(&self, point_local: Vec3, scale: f32) -> (f32, Vec3, Vec3) {
+        if self.waypoints_local.len() < 2 {
+            let y = if point_local.y.is_finite() {
+                point_local.y
+            } else {
+                0.0
+            };
+            return (y, Vec3::new(0.0, y, 0.0), Vec3::Y);
+        }
+        let pts: Vec<Vec3> = self
+            .waypoints_local
+            .iter()
+            .map(|p| sanitize_vec3(Vec3::from_array(*p) * scale, Vec3::ZERO))
+            .collect();
+        let mut best_dist_sq = f32::INFINITY;
+        let mut best = (0.0f32, pts[0], Vec3::Y);
+        let mut accum = 0.0f32;
+        for (idx, seg) in pts.windows(2).enumerate() {
+            let delta = seg[1] - seg[0];
+            let seg_len = delta.length();
+            if seg_len <= 1e-6 {
+                continue;
+            }
+            let tan = delta / seg_len;
+            let raw_proj = (point_local - seg[0]).dot(tan);
+            // Allow negative approach depth before the first segment and overshoot after the last.
+            let proj = if (idx == 0 && raw_proj < 0.0)
+                || (idx + 2 == pts.len() && raw_proj > seg_len)
+            {
+                raw_proj
+            } else {
+                raw_proj.clamp(0.0, seg_len)
+            };
+            let closest = seg[0] + tan * proj;
+            let d2 = (point_local - closest).length_squared();
+            if d2 < best_dist_sq {
+                best_dist_sq = d2;
+                best = (accum + proj, closest, tan);
+            }
+            accum += seg_len;
+        }
+        best
+    }
+}
+
+/// Summary of an active corridor contact pair exposed to Lua (`host.get_active_contacts`) and IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveContactRecord {
+    pub socket_id: String,
+    pub telemetry: CorridorContactTelemetry,
+}
+
+/// Greedy closest-pair auto-binding between compatible probe and corridor sockets within `max_dist_m`.
+/// Each slice entry is `(role_slot, socket_id, world_pos)`. Returns matched `(probe_idx, corridor_idx)` pairs.
+pub fn auto_bind_compatible_sockets(
+    probes: &[(&str, &str, Vec3)],
+    corridors: &[(&str, &str, Vec3)],
+    max_dist_m: f32,
+) -> Vec<(usize, usize)> {
+    let limit = if max_dist_m.is_finite() && max_dist_m > 0.0 {
+        max_dist_m
+    } else {
+        0.35
+    };
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    for (pi, (p_role, _, p_pos)) in probes.iter().enumerate() {
+        for (ci, (c_role, _, c_pos)) in corridors.iter().enumerate() {
+            if p_role == c_role {
+                continue;
+            }
+            let dist = p_pos.distance(*c_pos);
+            if dist.is_finite() && dist <= limit {
+                candidates.push((dist, pi, ci));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut used_p = vec![false; probes.len()];
+    let mut used_c = vec![false; corridors.len()];
+    let mut out = Vec::new();
+    for (_, pi, ci) in candidates {
+        if !used_p[pi] && !used_c[ci] {
+            used_p[pi] = true;
+            used_c[ci] = true;
+            out.push((pi, ci));
+        }
+    }
+    out
 }
 
 /// Optional multi-bone chain attached to the probe for spline conformance.
@@ -195,6 +327,7 @@ fn solve_chain_conformance(
             bone_id,
             local_translation: None,
             local_rotation: Some(attenuated_rot.to_array()),
+            local_scale: None,
             weight,
         })
         .collect()
@@ -224,16 +357,30 @@ pub fn solve_corridor_contact_scaled(
     let probe_base_rot = input.probe_base_world.rotation_quat();
     let probe_tip_pos = sanitize_vec3(input.probe_tip_world, probe_base_pos);
 
-    // 1. Frame Projection into corridor local space (origin = entry, +Y = inward, X/Z = radial).
+    // 1. Frame Projection into corridor local space (origin = entry, +Y = inward, X/Z = radial,
+    //    or multi-waypoint spline centerline when `waypoints_local.len() >= 2`).
     let inv_corridor_rot = corridor_rot.inverse();
     let tip_local = inv_corridor_rot * (probe_tip_pos - corridor_pos);
 
-    let dx = if tip_local.x.is_finite() { tip_local.x } else { 0.0 };
-    let dz = if tip_local.z.is_finite() { tip_local.z } else { 0.0 };
-    let depth_m = if tip_local.y.is_finite() { tip_local.y } else { 0.0 };
+    let (depth_m, center_local, tangent_local) = if input.corridor.waypoints_local.len() >= 2 {
+        input.corridor.project_onto_centerline(tip_local, scale)
+    } else {
+        let y = if tip_local.y.is_finite() { tip_local.y } else { 0.0 };
+        (y, Vec3::new(0.0, y, 0.0), Vec3::Y)
+    };
+    let radial_vec_local = sanitize_vec3(tip_local - center_local, Vec3::ZERO);
+    let dx = if radial_vec_local.x.is_finite() {
+        radial_vec_local.x
+    } else {
+        0.0
+    };
+    let dz = if radial_vec_local.z.is_finite() {
+        radial_vec_local.z
+    } else {
+        0.0
+    };
 
     // 2. Lateral Centering (2 DoF) & 4. Bounded Axial Slide (1 DoF).
-    let radial_corr_local = -Vec3::new(dx, 0.0, dz);
     let entry_radius = if input.corridor.entry_radius_m.is_finite() {
         (input.corridor.entry_radius_m * scale).max(1e-4)
     } else {
@@ -253,15 +400,23 @@ pub fn solve_corridor_contact_scaled(
         min_depth
     };
     let clamped_depth_m = depth_m.clamp(min_depth, max_depth);
-    let axial_corr_local = Vec3::new(0.0, clamped_depth_m - depth_m, 0.0);
+    let (clamped_center_local, clamped_tangent_local) = if input.corridor.waypoints_local.len() >= 2
+    {
+        input.corridor.sample_centerline(clamped_depth_m, scale)
+    } else {
+        (Vec3::new(0.0, clamped_depth_m, 0.0), tangent_local)
+    };
+    let total_corr_local = sanitize_vec3(clamped_center_local - tip_local, Vec3::ZERO);
 
-    let total_corr_world = corridor_rot * (radial_corr_local + axial_corr_local);
+    let total_corr_world = corridor_rot * total_corr_local;
     let (probe_position_correction_world, corridor_delta_to_probe) =
         split_delta_by_yield(total_corr_world, input.probe_yield, input.corridor_yield);
     let corridor_position_correction_world = -corridor_delta_to_probe;
 
-    // 3. Angular Cone Alignment (2 DoF).
-    let corridor_inward_world = corridor_rot * Vec3::Y;
+    // 3. Angular Cone Alignment (2 DoF) against local spline tangent (or straight +Y).
+    let corridor_inward_world = (corridor_rot * clamped_tangent_local)
+        .try_normalize()
+        .unwrap_or(corridor_rot * Vec3::Y);
     let probe_axis_world = (probe_tip_pos - probe_base_pos)
         .try_normalize()
         .unwrap_or(corridor_inward_world);
@@ -323,6 +478,7 @@ mod tests {
             max_depth_m: 0.20,
             curve_bend_deg: [0.0, 0.0],
             max_cone_deg: 25.0,
+            waypoints_local: Vec::new(),
         }
     }
 
@@ -521,5 +677,31 @@ mod tests {
         assert!(out.clamped_depth_m.is_finite());
         assert!(out.telemetry.radial_strain.is_finite());
         assert!(out.telemetry.axial_velocity_mps.is_finite());
+    }
+
+    #[test]
+    fn corridor_v2_waypoint_spline_and_auto_bind() {
+        let mut input = base_input();
+        input.corridor.waypoints_local = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.10, 0.02],
+            [0.0, 0.20, 0.08],
+        ];
+        input.probe_tip_world = Vec3::new(0.02, 0.10, 0.05);
+        let out = solve_corridor_contact(&input);
+        assert!(out.telemetry.entry_contact);
+        assert!(out.clamped_depth_m > 0.05);
+        assert!(out.probe_position_correction_world.is_finite());
+
+        let probes = vec![
+            ("role_a", "probe_1", Vec3::new(0.0, 0.0, 0.9)),
+            ("role_a", "probe_2", Vec3::new(2.0, 0.0, 0.9)),
+        ];
+        let corridors = vec![
+            ("role_b", "corr_1", Vec3::new(0.0, 0.08, 0.9)),
+            ("role_a", "corr_same_role", Vec3::new(0.0, 0.01, 0.9)),
+        ];
+        let pairs = auto_bind_compatible_sockets(&probes, &corridors, 0.25);
+        assert_eq!(pairs, vec![(0, 0)]);
     }
 }

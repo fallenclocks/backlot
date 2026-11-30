@@ -390,6 +390,8 @@ pub struct HookPayloadView {
 pub const IFACE_STATE_BAG_V1: u64 = hash_canonical_str("backlot.iface.state_bag");
 pub const IFACE_CHANNEL_ARBITER_V1: u64 = hash_canonical_str("backlot.iface.channel_arbiter");
 pub const IFACE_TAG_TRIE_V1: u64 = hash_canonical_str("backlot.iface.tag_trie");
+pub const IFACE_PHYSICS_V1: u64 = hash_canonical_str("backlot.iface.physics");
+pub const IFACE_DEBUG_DRAW_V1: u64 = hash_canonical_str("backlot.iface.debug_draw");
 
 /// Versioned `StateBag` interface returned via `query_interface(IFACE_STATE_BAG_V1, 1, ...)`.
 #[derive(Debug, Clone, Copy)]
@@ -462,6 +464,73 @@ pub struct TagTrieApiV1 {
         prefix_utf8: *const u8,
         prefix_len: usize,
         out_matched: *mut u32,
+    ) -> u32,
+}
+
+/// World-space bone transform returned by [`PhysicsApiV1::get_world_bone_transform`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct BoneTransformV1 {
+    pub pos_xyz: [f32; 3],
+    pub rot_xyzw: [f32; 4],
+    pub scale_xyz: [f32; 3],
+}
+
+/// C-ABI per-bone pose override submitted via [`PhysicsApiV1::apply_bone_pose_overrides`].
+/// `flags`: bit `0` = has `local_translation`, bit `1` = has `local_rotation`, bit `2` = has `local_scale`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct BonePoseOverrideV1 {
+    pub bone_id: u16,
+    pub flags: u16,
+    pub weight: f32,
+    pub local_translation: [f32; 3],
+    pub local_rotation: [f32; 4],
+    pub local_scale: [f32; 3],
+}
+
+/// Versioned native physics/pose interface returned via `query_interface(IFACE_PHYSICS_V1, 1, ...)`.
+/// Reads live world bone transforms and stages lease-gated bone pose overrides.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct PhysicsApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub get_world_bone_transform: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        bone_id: u16,
+        out_transform: *mut BoneTransformV1,
+    ) -> u32,
+    pub apply_bone_pose_overrides: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        actor_handle: u64,
+        additive: u32,
+        weight: f32,
+        overrides: *const BonePoseOverrideV1,
+        override_count: usize,
+    ) -> u32,
+}
+
+/// Versioned 3D wireframe/gizmo debug-draw interface returned via `query_interface(IFACE_DEBUG_DRAW_V1, 1, ...)`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct DebugDrawApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub draw_line: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        start_xyz: *const f32,
+        end_xyz: *const f32,
+        rgba: u32,
+        ttl_sec: f32,
+    ) -> u32,
+    pub draw_sphere: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        center_xyz: *const f32,
+        radius_m: f32,
+        rgba: u32,
+        ttl_sec: f32,
     ) -> u32,
 }
 

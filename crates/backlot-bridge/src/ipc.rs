@@ -149,6 +149,8 @@ pub enum StudioIpcRequest {
         state: u8,
     },
     GetBootSelfTest,
+    /// Query active corridor/contact telemetry for external AI-NPCs and haptics controllers.
+    GetActiveContacts,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +182,11 @@ pub enum StudioIpcResponse {
         message: String,
     },
     BootSelfTest(LiveBootSelfTestSummary),
+    ActiveContacts {
+        tick: TickId,
+        sim_time_sec: f64,
+        contacts: Vec<LiveCorridorTelemetryEntry>,
+    },
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {

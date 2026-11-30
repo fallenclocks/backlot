@@ -66,12 +66,13 @@ use backlot_sdk::{
 };
 use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
-    load_user_overrides, sort_roles_for_scene, AlignmentNudgeStore, BclipLibrary, ChannelArbiter,
-    ChannelKind, ChannelTarget, ChannelValue, ConditionalLayerRunner, ConsequenceProposal,
-    ConsequenceRegistry, DecalRegistry, EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode,
-    FacialLayer, FacialMixer, GarmentRegistry, GarmentSlot, GarmentState, LeaseScope,
-    ManifestManager, ManifestSnapshot, NudgeKey, PackManifest, PhaseWarpProfile, QuarantinedPack,
-    SceneRunner, StashRegistry, TriggerMode, TriggerZone, UserOverrides, ZoneRegistry,
+    load_user_overrides, sort_roles_for_scene, AlignmentNudgeStore, AmbientSpringRunner,
+    BclipLibrary, ChannelArbiter, ChannelKind, ChannelTarget, ChannelValue, ConditionalLayerRunner,
+    ConsequenceProposal, ConsequenceRegistry, DecalRegistry, EmergencyReleaseMask,
+    EntityLeaseRegistry, EntryMatchMode, FacialLayer, FacialMixer, GarmentRegistry, GarmentSlot,
+    GarmentState, LeaseScope, ManifestManager, ManifestSnapshot, NudgeKey, PackManifest,
+    PhaseWarpProfile, QuarantinedPack, SceneRunner, StashRegistry, TriggerMode, TriggerZone,
+    UserOverrides, ZoneRegistry,
 };
 use serde::Serialize;
 use tracing::warn;
@@ -764,6 +765,20 @@ pub struct PluginLogEntry {
     pub message: String,
 }
 
+/// 3D wireframe/gizmo debug primitive staged via `GtaDebugDrawApiV1` or Lua `host.draw_debug_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct DebugDrawPrimitive {
+    /// `0` = line segment (`a_xyz -> b_xyz`), `1` = wireframe sphere (`a_xyz`, `radius_m`).
+    pub kind: u8,
+    pub a_xyz: [f32; 3],
+    pub b_xyz: [f32; 3],
+    pub radius_m: f32,
+    pub rgba: u32,
+    pub ttl_remaining_sec: f32,
+}
+
+type WorldBoneTransformTuple = ([f32; 3], [f32; 4], [f32; 3]);
+
 #[derive(Debug)]
 struct RuntimeColdQueryProvider {
     cast_view: Arc<CastReadView>,
@@ -773,6 +788,8 @@ struct RuntimeColdQueryProvider {
     stashes: StashRegistry,
     garment_states: BTreeMap<(EntityHandle, u8), u8>,
     actor_identities: BTreeMap<u64, ActorIdentitySnapshot>,
+    world_bones: BTreeMap<(u64, u16), WorldBoneTransformTuple>,
+    active_contacts: BTreeMap<u64, Vec<(String, CorridorTelemetrySnapshot)>>,
     companions: Vec<u64>,
     loaded_plugins: Vec<String>,
     loaded_packs: Vec<String>,
@@ -1004,6 +1021,21 @@ impl ColdQueryProvider for RuntimeColdQueryProvider {
             })
             .collect()
     }
+
+    fn get_world_bone_transform(
+        &self,
+        actor_handle: u64,
+        bone_id: u16,
+    ) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+        self.world_bones.get(&(actor_handle, bone_id)).copied()
+    }
+
+    fn get_active_contacts(&self, scene_id: u64) -> Vec<(String, CorridorTelemetrySnapshot)> {
+        self.active_contacts
+            .get(&scene_id)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
@@ -1025,6 +1057,8 @@ pub struct RuntimeHost<B: GameBridge> {
     pub choice_modal: ChoiceModalState,
     pub qte: QteState,
     pub pending_text_prompts: VecDeque<(u64, u64, String, String)>,
+    pub ambient_springs: AmbientSpringRunner,
+    pub debug_draw_queue: Vec<DebugDrawPrimitive>,
     pub hooks: HookDispatcher,
     pub ui_registry: UiRegistry,
     pub hotkeys: HotkeyRegistry,
@@ -1134,6 +1168,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             choice_modal: ChoiceModalState::new(),
             qte: QteState::new(),
             pending_text_prompts: VecDeque::with_capacity(32),
+            ambient_springs: AmbientSpringRunner::default(),
+            debug_draw_queue: Vec::with_capacity(64),
             hooks: HookDispatcher::default(),
             ui_registry: UiRegistry::default(),
             hotkeys: HotkeyRegistry::new(),
@@ -2945,6 +2981,44 @@ impl<B: GameBridge> RuntimeHost<B> {
         loaded_packs.sort();
         loaded_packs.dedup();
 
+        let mut world_bones = BTreeMap::new();
+        for a in &self.main_snapshot.actors {
+            let opaque = pack_opaque_handle(a.handle.raw, a.handle.gen);
+            let start = a.bone_slice.0 as usize;
+            let end = start.saturating_add(a.bone_slice.1 as usize);
+            if let Some(slice) = self.main_snapshot.bones.get(start..end) {
+                for &(bone_id, tf) in slice {
+                    world_bones.insert((opaque, bone_id), (tf.position, tf.rotation, [1.0, 1.0, 1.0]));
+                }
+            }
+        }
+        let mut active_contacts = BTreeMap::new();
+        let mut active_sids = Vec::new();
+        self.runner.active_scene_ids(&mut active_sids);
+        for sid in active_sids {
+            let entries: Vec<(String, CorridorTelemetrySnapshot)> = self
+                .runner
+                .all_corridor_telemetry(sid)
+                .into_iter()
+                .map(|(sock, tel)| {
+                    (
+                        sock,
+                        CorridorTelemetrySnapshot {
+                            entry_contact: tel.entry_contact,
+                            depth_m: tel.depth_m,
+                            normalized_depth: tel.normalized_depth,
+                            radial_offset_m: tel.radial_offset_m,
+                            radial_strain: tel.radial_strain,
+                            axial_velocity_mps: tel.axial_velocity_mps,
+                        },
+                    )
+                })
+                .collect();
+            if !entries.is_empty() {
+                active_contacts.insert(sid, entries);
+            }
+        }
+
         Arc::new(RuntimeColdQueryProvider {
             cast_view: Arc::clone(&self.cached_cast_view),
             manifest_snapshot: self.manifests.current(),
@@ -2953,6 +3027,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             stashes: self.stashes.clone(),
             garment_states: self.garment_states.clone(),
             actor_identities,
+            world_bones,
+            active_contacts,
             companions,
             loaded_plugins,
             loaded_packs,
@@ -3262,7 +3338,14 @@ impl<B: GameBridge> RuntimeHost<B> {
             hctx.set_payload(Some(p));
         }
         record_veh_breadcrumb(event.tick, "hook_dispatch", "backlot-sdk");
-        let res = self.hooks.dispatch(event, &mut hctx);
+        let preferred_owner = match kind {
+            HookKind::OnPromptSelected => self.ui_registry.prompt_owner(event.param_hash),
+            HookKind::OnRadialSelected => self.ui_registry.radial_owner(event.param_hash),
+            _ => None,
+        };
+        let res = self
+            .hooks
+            .dispatch_with_preferred_owner(event, preferred_owner, &mut hctx);
         let actions = hctx.drain_actions();
         drop(hctx);
         self.drain_circuit_breaker_toasts();
@@ -3936,9 +4019,24 @@ impl<B: GameBridge> RuntimeHost<B> {
                     playlist,
                     slot_a,
                     slot_b,
+                    offset_xyz: _,
+                    heading_offset_deg: _,
+                    disable_collision,
                 } => {
-                    let (a, _) = unpack_opaque_handle(actor_a);
-                    let (b, _) = unpack_opaque_handle(actor_b);
+                    let (a, ga) = unpack_opaque_handle(actor_a);
+                    let (b, gb) = unpack_opaque_handle(actor_b);
+                    if disable_collision {
+                        let out_cmds = if in_tick {
+                            &mut self.cmd_scratch
+                        } else {
+                            &mut self.pending_init_cmds
+                        };
+                        out_cmds.push(SceneCommand::SetPairwiseNoCollision {
+                            a: EntityHandle::new(a, ga),
+                            b: EntityHandle::new(b, gb),
+                            suppress: true,
+                        });
+                    }
                     self.pending_fiber_commands.push(
                         backlot_native::NativeFiberCommand::PlayPairedAnim {
                             actor_a: a,
@@ -4852,6 +4950,82 @@ impl<B: GameBridge> RuntimeHost<B> {
                     self.pending_text_prompts
                         .push_back((request_id, owner_id, title, default_text));
                 }
+                DeferredPluginAction::ApplyBonePoseOverrides {
+                    owner_hash,
+                    actor_handle,
+                    additive,
+                    weight,
+                    overrides,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor = EntityHandle::new(raw, gen);
+                    // Lease-gated: reject if a different owner holds a conflicting FullBodyScene lease.
+                    let blocked_by_other = self
+                        .leases
+                        .leases_for(actor)
+                        .iter()
+                        .any(|l| l.scope == LeaseScope::FullBodyScene && l.owner_id != owner_hash);
+                    if !blocked_by_other {
+                        let out_cmds = if in_tick {
+                            &mut self.cmd_scratch
+                        } else {
+                            &mut self.pending_init_cmds
+                        };
+                        out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                            actor,
+                            clip_hash: owner_hash,
+                            bone_mask: u64::MAX,
+                            additive,
+                            weight: weight.clamp(0.0, 1.0),
+                            overrides,
+                        });
+                    }
+                }
+                DeferredPluginAction::DrawDebugLine {
+                    start_xyz,
+                    end_xyz,
+                    rgba,
+                    ttl_sec,
+                } => {
+                    if self.debug_draw_queue.len() >= 256 {
+                        self.debug_draw_queue.remove(0);
+                    }
+                    self.debug_draw_queue.push(DebugDrawPrimitive {
+                        kind: 0,
+                        a_xyz: start_xyz,
+                        b_xyz: end_xyz,
+                        radius_m: 0.0,
+                        rgba,
+                        ttl_remaining_sec: ttl_sec,
+                    });
+                }
+                DeferredPluginAction::DrawDebugSphere {
+                    center_xyz,
+                    radius_m,
+                    rgba,
+                    ttl_sec,
+                } => {
+                    if self.debug_draw_queue.len() >= 256 {
+                        self.debug_draw_queue.remove(0);
+                    }
+                    self.debug_draw_queue.push(DebugDrawPrimitive {
+                        kind: 1,
+                        a_xyz: center_xyz,
+                        b_xyz: [0.0; 3],
+                        radius_m,
+                        rgba,
+                        ttl_remaining_sec: ttl_sec,
+                    });
+                }
+                DeferredPluginAction::SetPromptVisible {
+                    owner_id,
+                    prompt_id_hash,
+                    visible,
+                } => {
+                    let _ = self
+                        .ui_registry
+                        .set_prompt_visible(owner_id, prompt_id_hash, visible);
+                }
             }
         }
         for (ev, payload) in custom_events {
@@ -5339,6 +5513,24 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.drain_choice_modal_outcomes(tick, true);
             self.qte.tick(frame_dt_sec as f32);
             self.drain_qte_outcomes(tick, true);
+            {
+                let cur_snap = self.manifests.current();
+                self.ambient_springs.tick(
+                    &self.main_snapshot,
+                    &cur_snap.spring_bones,
+                    &active_scene_actors,
+                    &mut self.cmd_scratch,
+                );
+            }
+            let dt_f32 = frame_dt_sec as f32;
+            self.debug_draw_queue.retain_mut(|p| {
+                if p.ttl_remaining_sec <= 0.0 {
+                    false
+                } else {
+                    p.ttl_remaining_sec -= dt_f32;
+                    p.ttl_remaining_sec > 0.0
+                }
+            });
             self.runner
                 .active_scene_ids(&mut self.post_tick_scene_ids_scratch);
             for i in 0..self.active_scene_ids_scratch.len() {
@@ -9756,6 +9948,112 @@ kind = "lua"
         assert_eq!(stats["zone"], true);
         assert_eq!(stats["choice"], "accept");
         assert_eq!(stats["qte"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sprint_c_owner_first_prompt_routing_visibility_debug_draw_and_world_bones() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_sprint_c_runtime_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let plugins_dir = tmp.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        // Mod A registers a prompt and expects to handle its own clicks even if Mod B has higher hook priority.
+        std::fs::write(
+            plugins_dir.join("aaa_owner.lua"),
+            r#"
+            host.register_prompt("owner:talk", "", "Talk", "E", 10)
+            my_clicks = 0
+            saw_bone = false
+
+            function on_prompt_selected(ev)
+                if ev.param_hash == host.intern("owner:talk") then
+                    my_clicks = my_clicks + 1
+                    local p = host.get_player()
+                    local head = host.get_world_bone_transform(p, "SKEL_Head")
+                    if head and head.z > 0.5 then
+                        saw_bone = true
+                    end
+                    host.draw_debug_line(0, 0, 0, 1, 2, 3, 0xFF00FF00, 2.0)
+                    host.draw_debug_sphere(0, 0, 1, 0.25, 0xFF00FFFF, 2.0)
+                    host.set_prompt_visible("owner:talk", false)
+                    return "handled"
+                end
+            end
+
+            host.export("info", function()
+                return { clicks = my_clicks, saw_bone = saw_bone }
+            end)
+            "#,
+        )
+        .unwrap();
+
+        // Mod B blindly returns "handled" on every OnPromptSelected — owner-first routing must prevent hijacking!
+        std::fs::write(
+            plugins_dir.join("zzz_greedy.lua"),
+            r#"
+            hijacks = 0
+            function on_prompt_selected(ev)
+                hijacks = hijacks + 1
+                return "handled"
+            end
+            host.export("hijacks", function() return hijacks end)
+            "#,
+        )
+        .unwrap();
+
+        let mut bridge = backlot_bridge::MockBridge::new(1.0 / 60.0);
+        let _player = bridge.spawn_actor(
+            1,
+            backlot_bridge::TransformPod::IDENTITY,
+            backlot_bridge::SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_plugins_from_dir(&plugins_dir).unwrap();
+        assert!(host.guarded_tick(1));
+
+        // Prompt starts visible
+        assert!(host
+            .ui_registry
+            .is_prompt_visible(hash_canonical_str("owner:talk")));
+
+        // Fire OnPromptSelected for "owner:talk" -> owner gets it first, greedy mod gets 0 hijacks!
+        let ev = HookEvent::new(
+            HookKind::OnPromptSelected,
+            2,
+            0,
+            0,
+            hash_canonical_str("owner:talk"),
+        );
+        assert_eq!(host.dispatch_hook(&ev), Ok(HookResult::Handled));
+
+        let info_json = host.execute_console_command("call aaa_owner info []");
+        let info: serde_json::Value = serde_json::from_str(&info_json).unwrap();
+        assert_eq!(info["clicks"], 1);
+        assert_eq!(info["saw_bone"], true);
+        assert_eq!(host.execute_console_command("call zzz_greedy hijacks []"), "0");
+        assert!(!host
+            .ui_registry
+            .is_prompt_visible(hash_canonical_str("owner:talk")));
+        assert_eq!(host.debug_draw_queue.len(), 2);
+
+        // Verify IPC GetActiveContacts round-trip
+        let ipc_state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let req_line =
+            String::from_utf8(backlot_bridge::encode_ipc_line(&backlot_bridge::StudioIpcRequest::GetActiveContacts).unwrap())
+                .unwrap();
+        let resp_line = dispatch_ipc_line(&req_line, &ipc_state);
+        let resp: backlot_bridge::StudioIpcResponse =
+            backlot_bridge::decode_ipc_line(&resp_line).unwrap();
+        assert!(matches!(
+            resp,
+            backlot_bridge::StudioIpcResponse::ActiveContacts { .. }
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
