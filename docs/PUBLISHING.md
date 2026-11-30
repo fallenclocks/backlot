@@ -16,7 +16,7 @@ Backlot follows a two-phase release strategy designed around **Grand Theft Auto 
 - **Automated Preview Releases (`.github/workflows/release.yml`):**
   - Triggered on `v*` tags (e.g. `v0.1.0-preview.1`) or `workflow_dispatch`.
   - Publishes prerelease artifacts with `SHA256SUMS.txt`:
-    1. `backlot-cli-windows-x86_64.zip` and `backlot-cli-macos.tar.gz`
+    1. `backlot-cli-windows-x86_64.zip` (macOS/Linux creators can build `backlot-cli` locally via `cargo build --release -p backlot-cli`)
     2. `backlot-blender-addon.zip` (`tools/blender/backlot_export.py` + `docs/BLENDER_RIG_SPEC.md`)
     3. `Backlot-Creator-SDK.zip` (`include/`, `templates/`, `schemas/`, `docs/llms.txt`)
     4. Vortex/MO2-ready FOMOD & modular archives (`Backlot-AllInOne-FOMOD.zip`, `Backlot-Core.zip`, `BacklotMenu-Standalone.zip`, `Backlot-LivingWorld-Showcase.zip`)

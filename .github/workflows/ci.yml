@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout repository
@@ -76,12 +76,12 @@ jobs:
       - name: Verify backlot-cli inject dry-run gate
         run: cargo run -p backlot-cli -- inject --dry-run 1234 Backlot.asi --format json
 
-      - name: Build and verify C++17 native plugin & menu mod conformance (macOS)
-        if: runner.os == 'macOS'
+      - name: Build and verify C++17 native plugin & menu mod conformance (Linux)
+        if: runner.os == 'Linux'
         run: |
-          clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o "${{ runner.temp }}/sample_cpp_plugin.dylib"
-          cargo run -p backlot-cli -- conformance "${{ runner.temp }}/sample_cpp_plugin.dylib" --format json
-          clang++ -std=c++17 -fPIC -I include -c templates/sample-menu-mod/menu_mod.cpp -o "${{ runner.temp }}/sample_menu_mod.o"
+          g++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o "${{ runner.temp }}/sample_cpp_plugin.so"
+          cargo run -p backlot-cli -- conformance "${{ runner.temp }}/sample_cpp_plugin.so" --format json
+          g++ -std=c++17 -fPIC -I include -c templates/sample-menu-mod/menu_mod.cpp -o "${{ runner.temp }}/sample_menu_mod.o"
 
       - name: Build and verify C++17 native plugin & menu mod conformance (Windows)
         if: runner.os == 'Windows'
@@ -91,11 +91,11 @@ jobs:
           cargo run -p backlot-cli -- conformance "${{ runner.temp }}\sample_cpp_plugin.dll" --format json
           cl /nologo /c /std:c++17 /Iinclude templates\sample-menu-mod\menu_mod.cpp /Fo:"${{ runner.temp }}\sample_menu_mod.obj"
 
-      - name: Build and verify standalone Rust plugin conformance (macOS)
-        if: runner.os == 'macOS'
+      - name: Build and verify standalone Rust plugin conformance (Linux)
+        if: runner.os == 'Linux'
         run: |
           cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml
-          cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/libsample_plugin_rust.dylib --format json
+          cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/libsample_plugin_rust.so --format json
 
       - name: Build and verify standalone Rust plugin conformance (Windows)
         if: runner.os == 'Windows'
@@ -110,8 +110,8 @@ jobs:
           cargo run -p backlot-cli -- conformance showcase/living-world/plugins/living-world/plugin.lua --format json
           cargo run -p backlot-cli -- package --out "${{ runner.temp }}/backlot-release" --format json
 
-      - name: Verify Blender exporter CLI -> backlot-cli lint & inspect-clip (macOS)
-        if: runner.os == 'macOS'
+      - name: Verify Blender exporter CLI -> backlot-cli lint & inspect-clip (Linux)
+        if: runner.os == 'Linux'
         run: |
           python3 tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
           cargo run -p backlot-cli -- inspect-clip "${{ runner.temp }}/blender-demo-out/clips/pin_enter_initiator.bclip" --time 0.5 --format json
@@ -122,8 +122,8 @@ jobs:
           python tools/blender/backlot_export.py --demo-export "${{ runner.temp }}/blender-demo-out" --lint
           cargo run -p backlot-cli -- inspect-clip "${{ runner.temp }}/blender-demo-out/clips/pin_enter_initiator.bclip" --time 0.5 --format json
 
-      - name: Verify rustdoc, JSON schemas, and ABI version consistency (macOS)
-        if: runner.os == 'macOS'
+      - name: Verify rustdoc, JSON schemas, and ABI version consistency (Linux)
+        if: runner.os == 'Linux'
         run: |
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
           python3 -c '

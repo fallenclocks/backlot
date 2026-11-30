@@ -64,7 +64,7 @@ flowchart LR
 | Blender exporter, 3D Live Studio, CLI tooling (`18` subcommands) | Live in-game native bridge (`Win32Rage9Ops`) |
 | Discovery & Interception Kit (`auto-sig`, `dump-anchors`, `iced-x86` detours, struct-diff probe) + `rdr2_testbed` profile | Official single-player / anti-cheat detection |
 | Plugin SDK (`C-ABI v0.8`, `58` Lua `host.*` APIs, native prompt & MCM sync) | In-game overlay rendering & live `DATABINDING` hooks |
-| Multi-pack loading, hot-reload, save/load recovery, macOS/Windows CI | Final `rage9_biped_v1` skeleton dumps |
+| Multi-pack loading, hot-reload, save/load recovery, Linux/Windows CI | Final `rage9_biped_v1` skeleton dumps |
 
 Until the game ships, everything runs against a deterministic headless mock bridge, so you can author and test packs and plugins today.
 
