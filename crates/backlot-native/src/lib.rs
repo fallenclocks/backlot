@@ -2167,6 +2167,19 @@ pub enum LiveBackendMode {
     DirectRage,
 }
 
+/// Pending `TASK_PLAY_ANIM` queued while its RDR2 archive dictionary finishes streaming.
+#[derive(Debug, Clone)]
+struct PendingAnimPlay {
+    ped: i32,
+    dict: String,
+    clip: String,
+    blend_in_speed: f32,
+    blend_out_speed: f32,
+    flags: i32,
+    phase: f32,
+    retries: u8,
+}
+
 /// RAGE 8/9 native ops adapter supporting `ScriptHookRdr2`, `DirectRage`, and deterministic
 /// `StubFallback` execution. All live native calls execute inside MSVC SEH + script-fiber guards.
 #[derive(Debug)]
@@ -2196,6 +2209,8 @@ pub struct Win32Rage9Ops {
     pending_skeleton_actors: Vec<CrActorSkeletonOverride>,
     /// Queued vehicle spawns awaiting async `REQUEST_MODEL` / `HAS_MODEL_LOADED` completion.
     pending_vehicle_spawns: Vec<(u32, [f32; 3], f32, u8)>,
+    /// Queued `TASK_PLAY_ANIM` calls awaiting async `REQUEST_ANIM_DICT` / `HAS_ANIM_DICT_LOADED`.
+    pending_anim_plays: Vec<PendingAnimPlay>,
     /// Ring buffer of recent live native / animation / camera calls for `backlot-cli live trace`.
     native_trace: VecDeque<LiveNativeTraceEntry>,
     native_trace_seq: u64,
@@ -2258,6 +2273,7 @@ impl Win32Rage9Ops {
             skeleton_tick: 0,
             pending_skeleton_actors: Vec::new(),
             pending_vehicle_spawns: Vec::new(),
+            pending_anim_plays: Vec::new(),
             native_trace: VecDeque::with_capacity(128),
             native_trace_seq: 0,
             last_trace_tick: 0,
@@ -2824,6 +2840,63 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
         }
 
+        // Drain any queued animations once their streamed anim dict finishes loading.
+        if !self.pending_anim_plays.is_empty() {
+            let pending = core::mem::take(&mut self.pending_anim_plays);
+            for mut item in pending {
+                let d_ptr = self.push_cstr_ptr(&item.dict);
+                let loaded = self
+                    .call_native_readonly(rdr2_natives::HAS_ANIM_DICT_LOADED, &[d_ptr])
+                    .is_some_and(|r| (r[0] & 1) != 0);
+                if loaded {
+                    let d_ptr2 = self.push_cstr_ptr(&item.dict);
+                    let c_ptr = self.push_cstr_ptr(&item.clip);
+                    let ok = self
+                        .call_native_readonly(
+                            rdr2_natives::TASK_PLAY_ANIM,
+                            &[
+                                arg_i32(item.ped),
+                                d_ptr2,
+                                c_ptr,
+                                crate::scripthook_rdr2::arg_f32(item.blend_in_speed),
+                                crate::scripthook_rdr2::arg_f32(item.blend_out_speed),
+                                arg_i32(-1),
+                                arg_i32(item.flags),
+                                crate::scripthook_rdr2::arg_f32(item.phase),
+                                arg_bool(false),
+                                0,
+                                arg_bool(false),
+                                0,
+                                arg_bool(false),
+                            ],
+                        )
+                        .is_some();
+                    self.record_native_trace(
+                        "TASK_PLAY_ANIM",
+                        format!(
+                            "ped={} dict=`{}` clip=`{}` flags={} (async) ok={ok}",
+                            item.ped, item.dict, item.clip, item.flags
+                        ),
+                        ok,
+                    );
+                } else if item.retries > 1 {
+                    let d_ptr2 = self.push_cstr_ptr(&item.dict);
+                    let _ = self.call_native_readonly(rdr2_natives::REQUEST_ANIM_DICT, &[d_ptr2]);
+                    item.retries -= 1;
+                    self.pending_anim_plays.push(item);
+                } else {
+                    self.record_native_trace(
+                        "TASK_PLAY_ANIM",
+                        format!(
+                            "ped={} dict=`{}` clip=`{}` timed out waiting for dict load",
+                            item.ped, item.dict, item.clip
+                        ),
+                        false,
+                    );
+                }
+            }
+        }
+
         // Capture live RAGE rendered camera pose & FOV for 3D overlay projection and Freecam init.
         let cam_pos = self
             .call_native_readonly(rdr2_natives::GET_FINAL_RENDERED_CAM_COORD, &[])
@@ -3274,8 +3347,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 if let Some((live_dict, live_clip)) = Self::resolve_live_anim_pair(&dict_s, &clip_s)
                 {
                     use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
-                    let d_ptr = self.push_cstr_ptr(live_dict);
-                    let c_ptr = self.push_cstr_ptr(live_clip);
+                    let live_dict_s = live_dict.to_string();
+                    let live_clip_s = live_clip.to_string();
                     let blend_in_speed = (1.0 / params.blend_in_sec.max(0.05)).clamp(1.0, 16.0);
                     let blend_out_speed = -(1.0 / params.blend_out_sec.max(0.05)).clamp(1.0, 16.0);
                     let flags = if params.bone_mask != 0 && dict_s != "backlot@poc@floss" {
@@ -3283,33 +3356,63 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     } else {
                         1 // full-body loop
                     };
-                    let ok = self
-                        .call_native_readonly(
-                            crate::rdr2_natives::TASK_PLAY_ANIM,
-                            &[
-                                arg_i32(ped),
-                                d_ptr,
-                                c_ptr,
-                                arg_f32(blend_in_speed),
-                                arg_f32(blend_out_speed),
-                                arg_i32(-1),
-                                arg_i32(flags),
-                                arg_f32(params.phase.clamp(0.0, 1.0)),
-                                arg_bool(false),
-                                0,
-                                arg_bool(false),
-                                0,
-                                arg_bool(false),
-                            ],
-                        )
-                        .is_some();
-                    self.record_native_trace(
-                        "TASK_PLAY_ANIM",
-                        format!(
-                            "ped={ped} dict=`{live_dict}` clip=`{live_clip}` flags={flags} blend={blend_in_speed:.1} ok={ok}"
-                        ),
-                        ok,
-                    );
+                    let d_ptr = self.push_cstr_ptr(&live_dict_s);
+                    let loaded = self
+                        .call_native_readonly(crate::rdr2_natives::HAS_ANIM_DICT_LOADED, &[d_ptr])
+                        .is_some_and(|r| (r[0] & 1) != 0);
+                    if !loaded {
+                        let d_ptr2 = self.push_cstr_ptr(&live_dict_s);
+                        let _ = self.call_native_readonly(
+                            crate::rdr2_natives::REQUEST_ANIM_DICT,
+                            &[d_ptr2],
+                        );
+                        self.pending_anim_plays.retain(|p| p.ped != ped);
+                        self.pending_anim_plays.push(PendingAnimPlay {
+                            ped,
+                            dict: live_dict_s.clone(),
+                            clip: live_clip_s.clone(),
+                            blend_in_speed,
+                            blend_out_speed,
+                            flags,
+                            phase: params.phase.clamp(0.0, 1.0),
+                            retries: 120,
+                        });
+                        self.record_native_trace(
+                            "REQUEST_ANIM_DICT",
+                            format!("streaming dict=`{live_dict_s}` for ped={ped} clip=`{live_clip_s}`"),
+                            true,
+                        );
+                    } else {
+                        let d_ptr2 = self.push_cstr_ptr(&live_dict_s);
+                        let c_ptr = self.push_cstr_ptr(&live_clip_s);
+                        let ok = self
+                            .call_native_readonly(
+                                crate::rdr2_natives::TASK_PLAY_ANIM,
+                                &[
+                                    arg_i32(ped),
+                                    d_ptr2,
+                                    c_ptr,
+                                    arg_f32(blend_in_speed),
+                                    arg_f32(blend_out_speed),
+                                    arg_i32(-1),
+                                    arg_i32(flags),
+                                    arg_f32(params.phase.clamp(0.0, 1.0)),
+                                    arg_bool(false),
+                                    0,
+                                    arg_bool(false),
+                                    0,
+                                    arg_bool(false),
+                                ],
+                            )
+                            .is_some();
+                        self.record_native_trace(
+                            "TASK_PLAY_ANIM",
+                            format!(
+                                "ped={ped} dict=`{live_dict_s}` clip=`{live_clip_s}` flags={flags} blend={blend_in_speed:.1} ok={ok}"
+                            ),
+                            ok,
+                        );
+                    }
                 }
             }
         }
@@ -3338,6 +3441,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
+            self.pending_anim_plays.retain(|p| p.ped != ped);
             let mut stopped_any_task = false;
             for (dict_h, clip_h) in to_stop {
                 if let (Some(dict_s), Some(clip_s)) = (
@@ -3349,16 +3453,23 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     {
                         let d_ptr = self.push_cstr_ptr(live_dict);
                         let c_ptr = self.push_cstr_ptr(live_clip);
-                        let _ = self.call_native_readonly(
-                            crate::rdr2_natives::STOP_ANIM_TASK,
-                            &[
-                                crate::scripthook_rdr2::arg_i32(ped),
-                                d_ptr,
-                                c_ptr,
-                                crate::scripthook_rdr2::arg_f32(
-                                    -blend_out_sec.max(0.05).recip().min(8.0),
-                                ),
-                            ],
+                        let ok = self
+                            .call_native_readonly(
+                                crate::rdr2_natives::STOP_ANIM_TASK,
+                                &[
+                                    crate::scripthook_rdr2::arg_i32(ped),
+                                    d_ptr,
+                                    c_ptr,
+                                    crate::scripthook_rdr2::arg_f32(
+                                        -blend_out_sec.max(0.05).recip().min(8.0),
+                                    ),
+                                ],
+                            )
+                            .is_some();
+                        self.record_native_trace(
+                            "STOP_ANIM_TASK",
+                            format!("ped={ped} dict=`{live_dict}` clip=`{live_clip}` ok={ok}"),
+                            ok,
                         );
                         stopped_any_task = true;
                     }

@@ -10,6 +10,7 @@ local ITEM_PLAY = "poc.floss.play"
 local PLAY_HASH = host.intern(ITEM_PLAY)
 
 local active_floss_handle = nil
+local expected_scene_hash = nil
 
 host.register_menu_tab(TAB_ID, "Floss Emote", 30)
 host.register_menu_action(TAB_ID, ITEM_PLAY, "Play / Stop Floss (F7)", 10)
@@ -33,6 +34,7 @@ local function toggle_floss()
         anchor = "open_ground",
     })
     if #matches > 0 then
+        expected_scene_hash = host.intern(matches[1].id)
         host.queue_trigger_scene(matches[1].id, { player }, "open_ground")
         return true
     end
@@ -41,7 +43,7 @@ end
 
 function on_scene_start(ev)
     host.verify_view_epoch(ev.tick)
-    if ev.actor_handle ~= 0 and ev.param_hash == host.intern("floss_dance") then
+    if ev.actor_handle ~= 0 and (expected_scene_hash == nil or ev.param_hash == expected_scene_hash) then
         active_floss_handle = ev.scene_handle
     end
     return "pass_through"

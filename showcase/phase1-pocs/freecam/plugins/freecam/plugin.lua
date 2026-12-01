@@ -11,6 +11,7 @@ local PROMPT_ID = "poc.freecam.prompt"
 local PROMPT_HASH = host.intern(PROMPT_ID)
 
 local active_scene_handle = nil
+local expected_scene_hash = nil
 
 host.register_menu_tab(MENU_TAB, "Freecam PoC", 20)
 host.register_menu_toggle(MENU_TAB, MENU_ITEM_ENABLE, "Freecam Active", false, 10)
@@ -43,6 +44,7 @@ local function toggle_freecam()
         max_roles = 1,
     })
     if #matches > 0 then
+        expected_scene_hash = host.intern(matches[1].id)
         host.queue_trigger_scene(matches[1].id, { player }, "open_ground")
         host.emit_event("poc:freecam_state", player, "on")
         return true
@@ -52,7 +54,7 @@ end
 
 function on_scene_start(ev)
     host.verify_view_epoch(ev.tick)
-    if ev.actor_handle ~= 0 and ev.param_hash == host.intern("freecam_orbit") then
+    if ev.actor_handle ~= 0 and (expected_scene_hash == nil or ev.param_hash == expected_scene_hash) then
         active_scene_handle = ev.scene_handle
     end
     return "pass_through"

@@ -65,13 +65,15 @@ all = { level = "warn", priority = -1 }
 [profile.dev]
 panic = "unwind"
 
-# Fast incremental profile for live RDR2 dev iteration: dependencies stay optimized (cached once),
-# while workspace crates rebuild incrementally in ~10-25s instead of ~4m full thin-LTO release.
+# Fast incremental profile for live RDR2 dev iteration: inherits full release semantics
+# (no debug assertions / debug CRT flags) while disabling LTO and enabling parallel incremental codegen.
 [profile.dev-fast]
-inherits = "dev"
+inherits = "release"
 opt-level = 1
+lto = false
+codegen-units = 256
 incremental = true
-debug = "line-tables-only"
+debug = false
 panic = "unwind"
 
 [profile.dev-fast.package."*"]

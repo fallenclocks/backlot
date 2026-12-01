@@ -958,6 +958,7 @@ pub struct RuntimeHost<B: GameBridge> {
     live_freecam_rot_deg: [f32; 3],
     live_freecam_fov_deg: f32,
     live_freecam_held_keys: BTreeSet<u32>,
+    bridge_anim_names_synced: bool,
     #[cfg(feature = "menu")]
     last_nudge_dz_mm: f32,
     #[cfg(feature = "menu")]
@@ -1127,6 +1128,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             live_freecam_rot_deg: [0.0, 0.0, 0.0],
             live_freecam_fov_deg: 65.0,
             live_freecam_held_keys: BTreeSet::new(),
+            bridge_anim_names_synced: false,
             #[cfg(feature = "menu")]
             last_nudge_dz_mm: 0.0,
             #[cfg(feature = "menu")]
@@ -2270,18 +2272,25 @@ impl<B: GameBridge> RuntimeHost<B> {
         };
 
         let mut applied = 0usize;
-        if hot_reload && self.load_from_paths(paths, self.last_tick).is_ok() {
-            #[cfg(feature = "menu")]
-            self.sync_builtin_system_tabs();
-            self.push_toast_success(
-                "IPC Hot Reload",
-                format!(
-                    "Reloaded {} pack(s), {} plugin(s)",
-                    self.loaded_pack_count(),
-                    self.loaded_plugin_count()
-                ),
-            );
-            applied += 1;
+        if hot_reload {
+            self.runner.active_scene_ids(&mut self.active_scene_ids_scratch);
+            let active_sids: Vec<_> = self.active_scene_ids_scratch.clone();
+            for sid in active_sids {
+                let _ = self.abort_scene(sid);
+            }
+            if self.load_from_paths(paths, self.last_tick).is_ok() {
+                #[cfg(feature = "menu")]
+                self.sync_builtin_system_tabs();
+                self.push_toast_success(
+                    "IPC Hot Reload",
+                    format!(
+                        "Reloaded {} pack(s), {} plugin(s)",
+                        self.loaded_pack_count(),
+                        self.loaded_plugin_count()
+                    ),
+                );
+                applied += 1;
+            }
         }
         for (name_or_hash, args, tx) in native_calls {
             let result = self.bridge.invoke_live_native(&name_or_hash, &args);
@@ -3909,6 +3918,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let next_gen = self.manifests.swap_packs(next_packs, &mut self.cmd_scratch);
         self.rebuild_vfs_from_packs(next_packs, pack_dirs);
         self.register_pack_anim_names();
+        self.bridge_anim_names_synced = false;
         self.hook_query_cold_dirty = true;
         self.register_pack_triggers();
         self.flush_pending_and_scratch_commands(tick);
@@ -6010,6 +6020,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.last_tick = tick;
             self.cmd_scratch.clear();
             self.stamped_scratch.clear();
+            if !self.bridge_anim_names_synced {
+                self.register_pack_anim_names();
+                self.bridge_anim_names_synced = true;
+            }
 
             let t_brg = std::time::Instant::now();
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
