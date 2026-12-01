@@ -539,6 +539,8 @@ mod tests {
                 active_anchor_id: None,
                 vehicle_handle: None,
                 vehicle_seat: None,
+                interior_id: 0,
+                active_weapon_hash: 0,
             }],
             ..WorldSnapshot::default()
         };
@@ -604,6 +606,8 @@ mod tests {
                 active_anchor_id: None,
                 vehicle_handle: None,
                 vehicle_seat: None,
+                interior_id: 0,
+                active_weapon_hash: 0,
             }],
             ..WorldSnapshot::default()
         };

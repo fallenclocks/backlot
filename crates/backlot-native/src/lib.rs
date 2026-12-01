@@ -58,6 +58,7 @@ pub use seh::{is_seh_guard_active_on_current_thread, seh_probe_read_u64, try_seh
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::{Arc, RwLock},
     thread::ThreadId,
 };
 
@@ -166,6 +167,30 @@ pub const RAGE9_SIGNATURE_CHAINS: &[SignatureChain] = &[
         symbol: "rage_cr_skeleton_update",
         patterns: &[],
     },
+    SignatureChain {
+        symbol: "rage_data_file_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_fi_device_mount",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_streaming_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rage_pool_config_table",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "aud_speech_play",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "aud_radio_set_station",
+        patterns: &[],
+    },
 ];
 
 /// Placeholder AoB signature table for the optional RDR2 (RAGE 8) testbed profile.
@@ -219,7 +244,67 @@ pub const RDR2_TESTBED_SIGNATURE_CHAINS: &[SignatureChain] = &[
         symbol: "rdr2_ui_prompt_mgr",
         patterns: &[],
     },
+    SignatureChain {
+        symbol: "rdr2_fi_device_mount",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_streaming_mgr",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_pool_config_table",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_aud_speech_play",
+        patterns: &[],
+    },
+    SignatureChain {
+        symbol: "rdr2_aud_radio_set_station",
+        patterns: &[],
+    },
 ];
+
+/// Thread-safe read-only holder for the active [`backlot_vfs::VfsMountSnapshot`], consulted by
+/// `fiDevice` hooks at asset load/parse time (never mutating live RAM `parManager` structs).
+#[derive(Debug, Default)]
+pub struct VfsDeviceInterceptor {
+    snapshot: RwLock<Arc<backlot_vfs::VfsMountSnapshot>>,
+}
+
+impl VfsDeviceInterceptor {
+    /// Create a new empty VFS interceptor.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Atomically publish a new [`backlot_vfs::VfsMountSnapshot`].
+    pub fn swap_snapshot(&self, next: Arc<backlot_vfs::VfsMountSnapshot>) {
+        let mut guard = match self.snapshot.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = next;
+    }
+
+    /// Clone a handle to the active snapshot.
+    pub fn snapshot(&self) -> Arc<backlot_vfs::VfsMountSnapshot> {
+        let guard = match self.snapshot.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        Arc::clone(&guard)
+    }
+
+    /// Resolve and read a virtual asset path if mounted in the active VFS snapshot.
+    pub fn resolve_virtual_asset(
+        &self,
+        virtual_path: &str,
+    ) -> Result<Option<Vec<u8>>, backlot_vfs::VfsError> {
+        self.snapshot().read_virtual(virtual_path)
+    }
+}
 
 /// Returns true only when compiled for Windows targets where RAGE hooking is supported.
 pub const fn is_rage_target_supported() -> bool {
@@ -538,6 +623,43 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     fn clear_ped_tasks_ex(&mut self, _ped: EntityHandle, _immediately: bool) {}
     fn set_ped_ragdoll(&mut self, _ped: EntityHandle, _duration_ms: i32, _ragdoll_type: i32) {}
     fn set_core_meter(&mut self, _ped: EntityHandle, _core_index: u8, _value: f32) {}
+    fn follow_entity(
+        &mut self,
+        _ped: EntityHandle,
+        _target: EntityHandle,
+        _min_dist_m: f32,
+        _max_dist_m: f32,
+    ) {
+    }
+    fn guard_position(
+        &mut self,
+        _ped: EntityHandle,
+        _anchor_pos: [f32; 3],
+        _radius_m: f32,
+        _engage_hostiles: bool,
+    ) {
+    }
+    fn sandbox_scenario(
+        &mut self,
+        _ped: EntityHandle,
+        _anchor_pos: [f32; 3],
+        _radius_m: f32,
+        _scenario_hash: u64,
+    ) {
+    }
+    fn exit_vehicle(&mut self, _ped: EntityHandle, _vehicle: EntityHandle, _immediate: bool) {}
+    fn set_blip(
+        &mut self,
+        _blip_id: InternedId,
+        _position: [f32; 3],
+        _target_entity: Option<EntityHandle>,
+        _sprite: u32,
+        _color: u32,
+        _label: &str,
+    ) {
+    }
+    fn remove_blip(&mut self, _blip_id: InternedId) {}
+    fn set_door_locked(&mut self, _door_hash: u64, _locked: bool) {}
 
     fn spawn_vehicle_at(
         &mut self,
@@ -981,6 +1103,8 @@ impl StubNativeOps {
                 active_anchor_id: None,
                 vehicle_handle: None,
                 vehicle_seat: None,
+                interior_id: 0,
+                active_weapon_hash: 0,
             },
         );
         handle
@@ -1029,6 +1153,8 @@ impl StubNativeOps {
                 active_anchor_id: None,
                 vehicle_handle: None,
                 vehicle_seat: None,
+                interior_id: 0,
+                active_weapon_hash: 0,
             },
         );
         handle
@@ -2548,6 +2674,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 active_anchor_id: None,
                 vehicle_handle,
                 vehicle_seat: None,
+                interior_id: 0,
+                active_weapon_hash: 0,
             });
         }
 
@@ -4314,6 +4442,7 @@ pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     pairwise_no_collision: BTreeSet<(EntityHandle, EntityHandle)>,
     interception_pipeline: EventInterceptionPipeline,
     inbound_events: Vec<InterceptedGameEvent>,
+    vfs_interceptor: VfsDeviceInterceptor,
 }
 
 impl Default for Rage9Bridge<StubNativeOps> {
@@ -4339,7 +4468,21 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             pairwise_no_collision: BTreeSet::new(),
             interception_pipeline: EventInterceptionPipeline::default(),
             inbound_events: Vec::new(),
+            vfs_interceptor: VfsDeviceInterceptor::new(),
         }
+    }
+
+    /// Publish a new virtual mount snapshot into the bridge's read-only `fiDevice` interceptor.
+    pub fn set_vfs_snapshot(&self, snapshot: Arc<backlot_vfs::VfsMountSnapshot>) {
+        self.vfs_interceptor.swap_snapshot(snapshot);
+    }
+
+    /// Resolve virtual asset bytes from the active `fiDevice` snapshot at load/parse time.
+    pub fn resolve_virtual_asset(
+        &self,
+        virtual_path: &str,
+    ) -> Result<Option<Vec<u8>>, backlot_vfs::VfsError> {
+        self.vfs_interceptor.resolve_virtual_asset(virtual_path)
     }
 
     pub fn interception_pipeline(&self) -> &EventInterceptionPipeline {
@@ -4936,6 +5079,56 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     }
                     self.ops.set_core_meter(*ped, *core_index, *value);
                 }
+                PedCommand::FollowEntity {
+                    ped,
+                    target,
+                    min_dist_m,
+                    max_dist_m,
+                } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops
+                        .follow_entity(*ped, *target, *min_dist_m, *max_dist_m);
+                }
+                PedCommand::GuardPosition {
+                    ped,
+                    anchor_pos,
+                    radius_m,
+                    engage_hostiles,
+                } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops
+                        .guard_position(*ped, *anchor_pos, *radius_m, *engage_hostiles);
+                }
+                PedCommand::SandboxScenario {
+                    ped,
+                    anchor_pos,
+                    radius_m,
+                    scenario_hash,
+                } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops
+                        .sandbox_scenario(*ped, *anchor_pos, *radius_m, *scenario_hash);
+                }
+                PedCommand::ExitVehicle {
+                    ped,
+                    vehicle,
+                    immediate,
+                } => {
+                    if !self.is_valid_entity(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.ops.exit_vehicle(*ped, *vehicle, *immediate);
+                }
             },
             _ => {}
         }
@@ -5204,6 +5397,29 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 }
                 WorldFxCommand::StopScreenEffect { name } => {
                     self.ops.stop_screen_effect(name);
+                }
+                WorldFxCommand::SetBlip {
+                    blip_id,
+                    position,
+                    target_entity,
+                    sprite,
+                    color,
+                    label,
+                } => {
+                    self.ops.set_blip(
+                        *blip_id,
+                        *position,
+                        *target_entity,
+                        *sprite,
+                        *color,
+                        label,
+                    );
+                }
+                WorldFxCommand::RemoveBlip { blip_id } => {
+                    self.ops.remove_blip(*blip_id);
+                }
+                WorldFxCommand::SetDoorLocked { door_hash, locked } => {
+                    self.ops.set_door_locked(*door_hash, *locked);
                 }
             },
             _ => {}
@@ -6389,8 +6605,8 @@ mod tests {
             }
         );
 
-        assert_eq!(RDR2_TESTBED_SIGNATURE_CHAINS.len(), 12);
-        assert_eq!(RAGE9_SIGNATURE_CHAINS.len(), 13);
+        assert_eq!(RDR2_TESTBED_SIGNATURE_CHAINS.len(), 17);
+        assert_eq!(RAGE9_SIGNATURE_CHAINS.len(), 19);
     }
 
     #[test]

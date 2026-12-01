@@ -41,6 +41,18 @@ pub enum SimProposal {
         actor_seed: u64,
         timer_key: String,
     },
+    /// Quest stage transitioned inside [`crate::QuestGraphRuntime`].
+    QuestStageChanged {
+        quest_id: String,
+        from_stage: String,
+        to_stage: String,
+    },
+    /// Quest dynamic alias bound or rebound to a live NPC seed.
+    QuestAliasRebound {
+        quest_id: String,
+        alias_id: String,
+        actor_seed: u64,
+    },
 }
 
 const WITNESS_COOLDOWN_SEC: f64 = 10.0;
@@ -516,6 +528,10 @@ impl CastReadView {
 
     pub fn plugin_data(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
         &self.plugin_data
+    }
+
+    pub fn registry(&self) -> &ProfileRegistry {
+        &self.registry
     }
 
     pub fn actor_seed_for_handle(&self, actor: EntityHandle) -> Option<u64> {

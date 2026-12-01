@@ -7,6 +7,8 @@ members = [
     "crates/backlot-loader",
     "crates/backlot-scan",
     "crates/backlot-bridge",
+    "crates/backlot-vfs",
+    "crates/backlot-audio",
     "crates/backlot-native",
     "crates/backlot-stage",
     "crates/backlot-cast",
@@ -28,6 +30,8 @@ backlot-plugin-abi = { path = "crates/backlot-plugin-abi" }
 backlot-menu = { path = "crates/backlot-menu" }
 backlot-scan = { path = "crates/backlot-scan" }
 backlot-bridge = { path = "crates/backlot-bridge" }
+backlot-vfs = { path = "crates/backlot-vfs" }
+backlot-audio = { path = "crates/backlot-audio" }
 backlot-native = { path = "crates/backlot-native" }
 backlot-stage = { path = "crates/backlot-stage" }
 backlot-cast = { path = "crates/backlot-cast" }

@@ -134,8 +134,8 @@ fn live_lua_host_matches_types_and_docs() {
     let root = workspace_root();
     let live_keys = live_lua_host_keys();
     assert!(
-        live_keys.len() >= 67,
-        "expected at least 67 live host.* APIs, found {}",
+        live_keys.len() >= 79,
+        "expected at least 79 live host.* APIs, found {}",
         live_keys.len()
     );
 

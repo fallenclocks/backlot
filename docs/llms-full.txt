@@ -82,7 +82,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (67 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (79 Functions)
 
 ### Core, Config, Imports, Events, RPC & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -164,6 +164,22 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.set_pacified(actor_a, actor_b, pacified, clear_combat?) -> boolean` *(default `clear_combat=true`)*
 - `host.promote_actor_vip(actor, alias?) -> boolean`
 - `host.set_game_timer(actor, key, delay_game_sec, repeat_sec?) -> boolean`
+
+### Spatial Audio, Virtual Radio, Per-Mod Settings/Storage & Dev Console (Phase 3)
+- `host.play_audio(path_or_id, opts?) -> integer` *(`opts = { actor_handle?, bone?, pos?, volume?, pitch?, looping?, bus?, lipsync? }`)*
+- `host.stop_audio(voice_id) -> boolean`
+- `host.set_radio_station(station_id?) -> boolean`
+- `host.setting_get(key) -> boolean | number | string | nil` *(shorthand `settings.get`)*
+- `host.setting_set(key, value) -> boolean` *(shorthand `settings.set`)*
+- `host.setting_save() -> boolean` *(shorthand `settings.save`, atomic per-mod `settings.toml`)*
+- `host.read_mod_file(rel_path) -> string | nil` *(confined to `<data_root>/user/mods/<id>/files/`)*
+- `host.write_mod_file(rel_path, content) -> boolean`
+- `host.console_print(msg, level?) -> boolean` *(shorthand `m.console`)*
+- `host.register_console_command(name, help_text?) -> boolean` *(shorthand `m.command`, emits `"backlot:console_cmd:<name>"`)*
+- `host.ask_text(prompt_id, title, opts?) -> boolean` *(shorthand `m.ask_text`, emits `"backlot:text_prompt_submitted"`)*
+- `host.get_text_prompt_result(prompt_id) -> string | nil`
+
+*Phase 3 CLI & Manifest Additions:* `[[vfs_mounts]]`, `[[meta_patches]]`, `[[mlo_carve_outs]]`, `[[world_swaps]]`, `[[pool_hints]]`, `[[audio_overrides]]`, `[[radio_stations]]`, `QuestGraph` + `DynamicAlias` + 24h AI Schedules, and `backlot-cli install <mod_id>` from signed `store/mods.toml`.
 
 ---
 

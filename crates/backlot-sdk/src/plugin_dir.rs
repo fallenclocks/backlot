@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use backlot_menu::{HotkeyConflict, HotkeyRegistry, MenuHost};
+use backlot_menu::{DevConsoleState, HotkeyConflict, HotkeyRegistry, MenuHost};
 
 use crate::{
     abi::{HookKind, SdkStatus},
@@ -126,6 +126,15 @@ impl LoadedPluginSet {
             }
         }
         out
+    }
+
+    /// Drain committed `m.command` and `m.console` entries from retained Lua sandboxes.
+    pub fn drain_lua_console_into(&self, target: &mut DevConsoleState) {
+        for sandbox in &self.lua_sandboxes {
+            if let Ok(guard) = sandbox.lock() {
+                guard.drain_console_into(target);
+            }
+        }
     }
 
     pub fn drain_rpc_exports_into(&self, rpc: &RpcRegistry) {
@@ -254,6 +263,7 @@ fn load_lua_plugin(
     config: BTreeMap<String, String>,
     allow_on_frame: bool,
     rpc: Arc<RpcRegistry>,
+    mod_storage_root: Option<&Path>,
     dispatcher: &mut HookDispatcher,
     ui: &mut UiRegistry,
     menu: &mut MenuHost,
@@ -263,13 +273,14 @@ fn load_lua_plugin(
     let name = name_override.unwrap_or_else(|| lua_plugin_name(dir, path));
     let source = read_bounded_lua_script(path)?;
     let plugin_dir = path.parent().map(Path::to_path_buf);
-    let mut sandbox = LuaPluginSandbox::with_plugin_dir_config_and_rpc(
+    let mut sandbox = LuaPluginSandbox::with_plugin_dir_config_rpc_and_storage(
         name.clone(),
         DEFAULT_LUA_MEMORY_BYTES,
         DEFAULT_LUA_INSTRUCTION_BUDGET,
         plugin_dir,
         config,
         Arc::clone(&rpc),
+        mod_storage_root.map(Path::to_path_buf),
     )
     .map_err(|e| e.to_string())?;
     sandbox.set_allow_on_frame(allow_on_frame);
@@ -415,6 +426,28 @@ pub fn load_plugins_from_dir_with_env_and_rpc(
     address_table: Arc<AddressLookupTable>,
     rpc: Arc<RpcRegistry>,
 ) -> std::io::Result<LoadedPluginSet> {
+    load_plugins_from_dir_with_storage(
+        dir,
+        dispatcher,
+        menu,
+        config_overrides,
+        address_table,
+        rpc,
+        None,
+    )
+}
+
+/// Fault-isolated automatic loader for `/plugins` directories sharing `address_table`, `rpc`, and
+/// persistent per-mod `mod_storage_root` (`<data_root>/user/mods`).
+pub fn load_plugins_from_dir_with_storage(
+    dir: &Path,
+    dispatcher: &mut HookDispatcher,
+    menu: &mut MenuHost,
+    config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    address_table: Arc<AddressLookupTable>,
+    rpc: Arc<RpcRegistry>,
+    mod_storage_root: Option<&Path>,
+) -> std::io::Result<LoadedPluginSet> {
     let mut set = LoadedPluginSet::default();
     if !dir.exists() {
         return Ok(set);
@@ -501,6 +534,7 @@ pub fn load_plugins_from_dir_with_env_and_rpc(
                     merged_config,
                     allow_on_frame,
                     Arc::clone(&rpc),
+                    mod_storage_root,
                     dispatcher,
                     &mut set.ui,
                     menu,
@@ -614,6 +648,7 @@ pub fn load_plugins_from_dir_with_env_and_rpc(
                     cfg,
                     false,
                     Arc::clone(&rpc),
+                    mod_storage_root,
                     dispatcher,
                     &mut set.ui,
                     menu,

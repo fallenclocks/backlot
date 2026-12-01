@@ -28,20 +28,27 @@ pub use ipc_server::{
 
 #[cfg(feature = "menu")]
 use backlot_bridge::MenuUiCommand;
+use backlot_audio::{
+    AudioAttachment, AudioBus, AudioClipBuffer, AudioEngine, AudioOverrideRegistry,
+    AudioPlayRequest, LipsyncAnalyzer, ResolvedAudioOverride, VirtualRadioRegistry,
+    DEFAULT_OUTPUT_SAMPLE_RATE,
+};
 use backlot_bridge::{
     bone_id_to_name, canonical_bone_children, command_queue_pair, hash_canonical_str,
     ipc::{
         LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry, LiveTelemetryPayload,
     },
-    joaat, triple_buffered_snapshot, write_file_atomic, ActorStateFlags, BacklotPaths,
-    CommandConsumer, CommandProducer, DumpKind, EntityHandle, GameBridge, InternedId,
-    LiveActorSummary, LivePluginProfileEntry, LiveWorldSummary, NativeCommand, SceneCommand,
-    SceneInstanceId, SnapshotReader, SnapshotWriter, StampedCommand, TickId, WearableFlags,
-    WorldSnapshot, RAGE9_BIPED_V1_BONES,
+    joaat, resolve_bone_id, triple_buffered_snapshot, write_file_atomic, ActorStateFlags,
+    BacklotPaths, CommandConsumer, CommandProducer, DumpKind, EntityHandle, GameBridge,
+    InternedId, LiveActorSummary, LivePluginProfileEntry, LiveWorldSummary, NativeCommand,
+    SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter, StampedCommand, TickId,
+    WearableFlags, WorldSnapshot, RAGE9_BIPED_V1_BONES,
 };
 use backlot_cast::{
-    load_sidecar_with_backup, save_sidecar_atomic_with_plugin_data, ActorSignature, ActorSim,
-    ActorTier, CastReadView, CustomMeterState, PersistenceError, SidecarEnvelope, SimProposal,
+    load_sidecar_with_backup, save_sidecar_atomic_full, ActorScheduleSpec, ActorSignature,
+    ActorSim, ActorTier, CastReadView, CustomMeterState, PersistenceError, QuestEventInput,
+    QuestGraphRuntime, QuestRuntimeState, QuestSpec, ScheduleEvaluator, SidecarEnvelope,
+    SimProposal,
 };
 use backlot_native::{
     write_anim_dict_dump, write_native_table_dump, write_skeleton_rig_dump, AddressLib,
@@ -59,11 +66,13 @@ use backlot_menu::{
 };
 use backlot_sdk::{
     hooks::CorridorTelemetrySnapshot, pack_delta_us, pack_opaque_handle, unpack_opaque_handle,
-    ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction,
-    EntityTagEntry, HookDispatchContext, HookDispatcher, HookEvent, HookKind, HookQueryState,
-    HookResult, HookVerdict, HotkeyRegistration, HotkeyRegistry, InteractionPrompt, KeyChord,
-    KeyModifiers, LayerTraceSummary, LoadedPluginSet, MutableHookEvent, PoliceBoloQuery,
-    RadialMenuEntry, RpcRegistry, SceneCatalogItem, SdkStatus, UiRegistry, VehicleQuerySnapshot,
+    ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, ConsoleCommandResult,
+    DeferredPluginAction, DevConsoleState, EntityTagEntry, HookDispatchContext, HookDispatcher,
+    HookEvent, HookKind, HookQueryState, HookResult, HookVerdict, HotkeyRegistration,
+    HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers, LayerTraceSummary, LoadedPluginSet,
+    MutableHookEvent, PoliceBoloQuery, RadialMenuEntry, RpcRegistry, SceneCatalogItem, SdkStatus,
+    TextPromptQueue, TextPromptRequest, TextPromptResult, UiRegistry, VehicleQuerySnapshot,
+    BUILT_IN_COMMANDS,
 };
 use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
@@ -72,6 +81,11 @@ use backlot_stage::{
     EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode, GarmentSlot, GarmentState,
     LeaseScope, ManifestManager, NudgeKey, PackManifest, PhaseWarpProfile, QuarantinedPack,
     SceneRunner, TriggerMode, UserOverrides,
+};
+use backlot_vfs::{
+    AutoPoolAdjuster, MetaDocument, MetaPatchSpec, MloCarveOutSpec, PoolAdjustmentPlan,
+    PoolHintSpec, ResolvedWorldSwap, VfsMountBuilder, VfsMountSnapshot, WorldSwapEngine,
+    WorldSwapSpec,
 };
 use serde::Serialize;
 use tracing::warn;
@@ -85,6 +99,45 @@ pub const MIN_SIM_TICK_HZ: f32 = 10.0;
 pub const MAX_SIM_TICK_HZ: f32 = 30.0;
 /// Maximum frame delta accumulated into `OnTickSim` per frame (`100ms`), preventing spiral-of-death catch-up bursts.
 pub const MAX_SIM_TICK_ACCUM_DELTA_SEC: f64 = 0.1;
+
+/// Geometric boundary shape for spatial zone entry/exit event diffing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpatialZoneShape {
+    Sphere { center: [f32; 3], radius_m: f32 },
+    Box { min: [f32; 3], max: [f32; 3] },
+}
+
+impl SpatialZoneShape {
+    /// Returns `true` when `point` falls within the configured spatial volume.
+    pub fn contains(&self, point: [f32; 3]) -> bool {
+        match self {
+            Self::Sphere { center, radius_m } => {
+                if !radius_m.is_finite() || *radius_m < 0.0 {
+                    return false;
+                }
+                let dx = point[0] - center[0];
+                let dy = point[1] - center[1];
+                let dz = point[2] - center[2];
+                dx * dx + dy * dy + dz * dz <= (*radius_m) * (*radius_m)
+            }
+            Self::Box { min, max } => {
+                point[0] >= min[0]
+                    && point[0] <= max[0]
+                    && point[1] >= min[1]
+                    && point[1] <= max[1]
+                    && point[2] >= min[2]
+                    && point[2] <= max[2]
+            }
+        }
+    }
+}
+
+/// Named spatial trigger volume tracked by [`RuntimeHost`] for quest & plugin events.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpatialZoneSpec {
+    pub id: String,
+    pub shape: SpatialZoneShape,
+}
 
 #[cfg(feature = "menu")]
 #[derive(Clone, Copy)]
@@ -514,6 +567,8 @@ enum WorkerRequest {
         path: std::path::PathBuf,
         save_slot_hash: u64,
         sim_time_sec: f64,
+        quests: BTreeMap<String, QuestRuntimeState>,
+        active_schedules: BTreeMap<u64, String>,
         reply: mpsc::SyncSender<Result<SidecarEnvelope, PersistenceError>>,
     },
     LoadSidecar {
@@ -708,14 +763,18 @@ fn run_cast_worker(
                         path,
                         save_slot_hash,
                         sim_time_sec,
+                        quests,
+                        active_schedules,
                         reply,
                     } => {
-                        let res = save_sidecar_atomic_with_plugin_data(
+                        let res = save_sidecar_atomic_full(
                             &path,
                             save_slot_hash,
                             sim_time_sec,
                             &sim.registry,
                             &sim.plugin_data,
+                            &quests,
+                            &active_schedules,
                         );
                         let _ = reply.send(res);
                     }
@@ -813,6 +872,29 @@ pub struct RuntimeHost<B: GameBridge> {
     pub nudges: AlignmentNudgeStore,
     pub bclip_library: BclipLibrary,
     pub direct_clips: DirectClipPlayer,
+    pub vfs_snapshot: Arc<VfsMountSnapshot>,
+    pub pool_plan: PoolAdjustmentPlan,
+    pub world_swaps: WorldSwapEngine,
+    pub mlo_carve_outs: Vec<MloCarveOutSpec>,
+    pub quests: QuestGraphRuntime,
+    pub schedules: ScheduleEvaluator,
+    pub audio: AudioEngine,
+    pub radio: VirtualRadioRegistry,
+    pub audio_overrides: AudioOverrideRegistry,
+    pub lipsync: LipsyncAnalyzer,
+    pub dev_console: DevConsoleState,
+    pub text_prompts: TextPromptQueue,
+    text_prompt_results: BTreeMap<u64, String>,
+    audio_handle_map: BTreeMap<u64, u64>,
+    mod_storage_root: Option<std::path::PathBuf>,
+    pack_root_dirs: BTreeMap<String, std::path::PathBuf>,
+    spatial_zones: BTreeMap<String, SpatialZoneSpec>,
+    zones_occupied: BTreeSet<String>,
+    prev_player_dead: bool,
+    prev_player_vehicle: Option<EntityHandle>,
+    prev_player_weapon: u32,
+    prev_player_interior: u32,
+    player_diff_initialized: bool,
     snapshot_writer: SnapshotWriter,
     cast_cmd_consumer: CommandConsumer,
     cached_cast_view: Arc<CastReadView>,
@@ -929,6 +1011,29 @@ impl<B: GameBridge> RuntimeHost<B> {
             nudges: AlignmentNudgeStore::default(),
             bclip_library: BclipLibrary::new(),
             direct_clips: DirectClipPlayer::new(),
+            vfs_snapshot: Arc::new(VfsMountSnapshot::default()),
+            pool_plan: PoolAdjustmentPlan::default(),
+            world_swaps: WorldSwapEngine::default(),
+            mlo_carve_outs: Vec::new(),
+            quests: QuestGraphRuntime::new(),
+            schedules: ScheduleEvaluator::new(),
+            audio: AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
+            radio: VirtualRadioRegistry::new(),
+            audio_overrides: AudioOverrideRegistry::default(),
+            lipsync: LipsyncAnalyzer::new(),
+            dev_console: DevConsoleState::new(),
+            text_prompts: TextPromptQueue::new(),
+            text_prompt_results: BTreeMap::new(),
+            audio_handle_map: BTreeMap::new(),
+            mod_storage_root: None,
+            pack_root_dirs: BTreeMap::new(),
+            spatial_zones: BTreeMap::new(),
+            zones_occupied: BTreeSet::new(),
+            prev_player_dead: false,
+            prev_player_vehicle: None,
+            prev_player_weapon: 0,
+            prev_player_interior: 0,
+            player_diff_initialized: false,
             snapshot_writer,
             cast_cmd_consumer,
             cached_cast_view: initial_view,
@@ -1060,6 +1165,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 path: path.to_path_buf(),
                 save_slot_hash,
                 sim_time_sec: self.main_snapshot.sim_time_sec,
+                quests: self.quests.snapshot_states(),
+                active_schedules: self.schedules.snapshot_active(),
                 reply: tx,
             });
             self.worker_shared.wake.notify_all();
@@ -1091,6 +1198,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                 "cast worker unavailable".into(),
             ))
         })?;
+        self.quests.restore_states(env.payload.quests.clone());
+        self.schedules
+            .restore_active(env.payload.active_schedules.clone());
         if let Ok(rv) = self.worker_shared.read_view.lock() {
             self.local_mutation_seq = self.local_mutation_seq.max(rv.0);
             self.cached_cast_view = Arc::clone(&rv.1);
@@ -1214,24 +1324,26 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// declarative UI and menu entries.
     pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<&LoadedPluginSet> {
         #[cfg(feature = "menu")]
-        let set = backlot_sdk::load_plugins_from_dir_with_env_and_rpc(
+        let set = backlot_sdk::load_plugins_from_dir_with_storage(
             dir,
             &mut self.hooks,
             &mut self.menu_host,
             &self.user_overrides.plugin_config,
             Arc::clone(&self.address_table),
             Arc::clone(&self.rpc),
+            self.mod_storage_root.as_deref(),
         )?;
         #[cfg(not(feature = "menu"))]
         let set = {
             let mut scratch_menu = backlot_sdk::MenuHost::new();
-            backlot_sdk::load_plugins_from_dir_with_env_and_rpc(
+            backlot_sdk::load_plugins_from_dir_with_storage(
                 dir,
                 &mut self.hooks,
                 &mut scratch_menu,
                 &self.user_overrides.plugin_config,
                 Arc::clone(&self.address_table),
                 Arc::clone(&self.rpc),
+                self.mod_storage_root.as_deref(),
             )?
         };
         for entry in &set.load_logs {
@@ -1269,6 +1381,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             );
         }
         self.ui_registry.merge_from(set.ui.clone());
+        set.drain_lua_console_into(&mut self.dev_console);
         for reg in set.hotkeys.all() {
             let _ = self.hotkeys.register(reg.clone());
         }
@@ -1963,19 +2076,10 @@ impl<B: GameBridge> RuntimeHost<B> {
                 })
                 .collect();
             let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
-            self.bclip_library.clear();
-            for pack in &filtered {
-                if let Some(clips_dir) = &pack.assets.clips_dir {
-                    if let Some(base_dir) = pack_dirs.get(&pack.pack.id) {
-                        let _ = self
-                            .bclip_library
-                            .load_dir_for_pack(&pack.pack.id, base_dir, clips_dir);
-                    }
-                }
-            }
-            self.swap_packs(&filtered, tick);
+            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
         } else {
             self.bclip_library.clear();
+            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
         }
 
         let _ = self
@@ -1994,6 +2098,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         self.unload_loaded_plugins();
+        self.mod_storage_root = Some(paths.user_dir.join("mods"));
         if paths.plugins_dir.exists() {
             self.load_plugins_from_dir(&paths.plugins_dir)
                 .map_err(|e| format!("failed to load plugins: {e}"))?;
@@ -2023,6 +2128,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             set.drain_all_ui_into(&mut self.ui_registry);
             set.drain_native_hotkeys_into(&mut self.hotkeys);
             set.drain_rpc_exports_into(&self.rpc);
+            set.drain_lua_console_into(&mut self.dev_console);
             #[cfg(feature = "menu")]
             set.drain_all_menu_into(&mut self.menu_host);
         }
@@ -2046,6 +2152,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.rpc.clear_owner(rec.plugin_id_hash);
                 self.hotkeys.clear_owner(rec.plugin_id_hash);
                 self.ui_registry.clear_owner(rec.plugin_id_hash);
+                self.dev_console.unregister_owner(rec.plugin_id_hash);
+                self.text_prompts.clear_owner(rec.plugin_id_hash);
                 #[cfg(feature = "menu")]
                 {
                     self.menu_host.clear_owner(rec.plugin_id_hash);
@@ -2132,6 +2240,354 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     pub fn last_evaluated_events(&self) -> &[InterceptedGameEvent] {
         &self.last_evaluated_events
+    }
+
+    /// Register or replace a persistent branching [`QuestSpec`].
+    pub fn register_quest(&mut self, spec: QuestSpec) {
+        self.quests.register_quest(spec);
+    }
+
+    /// Start (or restart if `restart`) a registered quest at current simulation time.
+    pub fn start_quest(&mut self, quest_id: &str, restart: bool) -> bool {
+        self.quests
+            .start_quest(quest_id, self.main_snapshot.sim_time_sec, restart)
+    }
+
+    /// Mark an objective completed inside a started quest.
+    pub fn complete_quest_objective(&mut self, quest_id: &str, objective_id: &str) -> bool {
+        self.quests.complete_objective(quest_id, objective_id)
+    }
+
+    /// Force-advance a registered quest to `next_stage`.
+    pub fn advance_quest_stage(&mut self, quest_id: &str, next_stage: &str) -> bool {
+        self.quests
+            .force_stage(quest_id, next_stage, self.main_snapshot.sim_time_sec)
+    }
+
+    /// Read current runtime state for a registered quest.
+    pub fn quest_state(&self, quest_id: &str) -> Option<&QuestRuntimeState> {
+        self.quests.state(quest_id)
+    }
+
+    /// Register or replace a 24-hour AI [`ActorScheduleSpec`].
+    pub fn register_actor_schedule(&mut self, spec: ActorScheduleSpec) {
+        self.schedules.register_schedule(spec);
+    }
+
+    /// Remove an actor's 24-hour AI schedule.
+    pub fn unregister_actor_schedule(&mut self, actor_seed: u64) -> bool {
+        self.schedules.unregister_schedule(actor_seed)
+    }
+
+    /// Register or replace a named [`SpatialZoneSpec`] for runtime entry/exit event tracking.
+    pub fn register_spatial_zone(&mut self, zone: SpatialZoneSpec) {
+        self.spatial_zones.insert(zone.id.clone(), zone);
+    }
+
+    /// Remove a registered spatial zone and clear any occupied tracking for it.
+    pub fn unregister_spatial_zone(&mut self, zone_id: &str) -> bool {
+        self.zones_occupied.remove(zone_id);
+        self.spatial_zones.remove(zone_id).is_some()
+    }
+
+    /// Execute a line in the in-game developer console (`DevConsoleState`), handling built-ins
+    /// and forwarding plugin-registered custom commands as `backlot:console_cmd:<name>`.
+    pub fn execute_console_command(&mut self, line: &str, tick: TickId) -> ConsoleCommandResult {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return ConsoleCommandResult {
+                ok: true,
+                lines: Vec::new(),
+            };
+        }
+        self.dev_console.push_history(trimmed);
+        self.dev_console.print_line("CMD", format!("> {trimmed}"));
+
+        let tokens = DevConsoleState::tokenize_command_line(trimmed);
+        let Some(cmd_raw) = tokens.first() else {
+            return ConsoleCommandResult {
+                ok: true,
+                lines: Vec::new(),
+            };
+        };
+        let cmd = cmd_raw.to_ascii_lowercase();
+        let mut ok = true;
+        let mut out_lines = Vec::new();
+
+        match cmd.as_str() {
+            "help" => {
+                for (name, desc) in BUILT_IN_COMMANDS {
+                    out_lines.push(format!("  {name:<12} - {desc}"));
+                }
+                for c in self.dev_console.custom_commands() {
+                    out_lines.push(format!("  {:<12} - {}", c.name, c.help));
+                }
+            }
+            "clear" => {
+                self.dev_console.clear_output();
+                return ConsoleCommandResult {
+                    ok: true,
+                    lines: out_lines,
+                };
+            }
+            "mods" => {
+                out_lines.push(format!(
+                    "packs={} plugins={} quarantined={}",
+                    self.loaded_pack_count(),
+                    self.loaded_plugin_count(),
+                    self.quarantined_packs.len()
+                ));
+                for set in &self.loaded_plugins {
+                    for rec in &set.loaded {
+                        out_lines.push(format!("  plugin: {} ({:?})", rec.name, rec.kind));
+                    }
+                }
+            }
+            "exports" => {
+                out_lines.push(format!("registered RPC exports: {}", self.rpc.export_count()));
+            }
+            "emit" => {
+                if tokens.len() < 2 {
+                    ok = false;
+                    out_lines.push("usage: emit <topic> [payload]".into());
+                } else {
+                    let topic = &tokens[1];
+                    let payload_hash = tokens.get(2).map_or(0, |p| hash_canonical_str(p));
+                    let player_opaque = self.current_player_opaque();
+                    self.emit_system_custom_event(
+                        tick,
+                        "backlot.console",
+                        topic,
+                        player_opaque,
+                        payload_hash,
+                    );
+                    out_lines.push(format!("emitted custom event `{topic}`"));
+                }
+            }
+            "call" => {
+                if tokens.len() < 3 {
+                    ok = false;
+                    out_lines.push("usage: call <plugin_id> <fn_name> [payload]".into());
+                } else {
+                    let ph = hash_canonical_str(&tokens[1]);
+                    let fh = hash_canonical_str(&tokens[2]);
+                    let payload = tokens.get(3).map(String::as_str).unwrap_or("");
+                    match self.rpc.call_export(ph, fh, payload) {
+                        Ok(res) => out_lines.push(format!("=> {res}")),
+                        Err(status) => {
+                            ok = false;
+                            out_lines.push(format!("rpc error: {status:?}"));
+                        }
+                    }
+                }
+            }
+            "profile" => {
+                let mut stats = self.hooks.profiler_snapshot();
+                stats.sort_by_key(|a| std::cmp::Reverse(a.max_ns));
+                if stats.is_empty() {
+                    out_lines.push("no hook invocations recorded yet".into());
+                } else {
+                    for s in stats.iter().take(10) {
+                        out_lines.push(format!(
+                            "  {}: calls={} ema_us={:.1} max_us={} errs={}",
+                            s.plugin_id,
+                            s.call_count,
+                            s.ema_us(),
+                            s.max_us(),
+                            s.error_count
+                        ));
+                    }
+                }
+            }
+            "selftest" => {
+                let rep = run_boot_selftest();
+                ok = rep.passed;
+                out_lines.push(format!(
+                    "boot_selftest: passed={} checks={} elapsed_us={}",
+                    rep.passed,
+                    rep.checks.len(),
+                    rep.total_elapsed_us
+                ));
+            }
+            "audio" => {
+                out_lines.push(format!(
+                    "audio: active_voices={} radio_stations={} audio_overrides={}",
+                    self.audio.active_voice_count(),
+                    self.radio.station_count(),
+                    self.audio_overrides.rule_count()
+                ));
+            }
+            "radio" => {
+                if let Some(arg) = tokens.get(1) {
+                    if arg.eq_ignore_ascii_case("off") {
+                        let _ = self.radio.tune(None);
+                        out_lines.push("radio tuned off".into());
+                    } else if self.radio.tune(Some(arg)) {
+                        if let Some(np) = self.radio.now_playing(self.main_snapshot.game_clock_sec)
+                        {
+                            out_lines.push(format!(
+                                "tuned `{}`: {} - {} ({:.1}s)",
+                                np.station_id, np.artist, np.title, np.offset_sec
+                            ));
+                        } else {
+                            out_lines.push(format!("tuned station `{arg}`"));
+                        }
+                    } else {
+                        ok = false;
+                        out_lines.push(format!("unknown radio station `{arg}`"));
+                    }
+                } else {
+                    let active = self.radio.active_station_id().unwrap_or("off").to_string();
+                    let names: Vec<String> = self.radio.stations().map(|s| s.id.clone()).collect();
+                    out_lines.push(format!("active={active} stations=[{}]", names.join(", ")));
+                }
+            }
+            "quests" => {
+                let states = self.quests.snapshot_states();
+                if states.is_empty() {
+                    out_lines.push("no registered quests".into());
+                } else {
+                    for (qid, st) in states {
+                        out_lines.push(format!(
+                            "  {qid}: stage={} started={} completed={} failed={}",
+                            st.current_stage, st.started, st.completed, st.failed
+                        ));
+                    }
+                }
+            }
+            "vfs" => {
+                out_lines.push(format!(
+                    "vfs: mounts={} pool_entries={} mlo_carve_outs={}",
+                    self.vfs_snapshot.len(),
+                    self.pool_plan.capacities.len(),
+                    self.mlo_carve_outs.len()
+                ));
+            }
+            _ => {
+                if self.dev_console.get_custom_command(&cmd).is_some() {
+                    let topic = format!("backlot:console_cmd:{cmd}");
+                    let payload_hash = if tokens.len() > 1 {
+                        hash_canonical_str(&tokens[1..].join(" "))
+                    } else {
+                        0
+                    };
+                    let player_opaque = self.current_player_opaque();
+                    self.emit_system_custom_event(
+                        tick,
+                        "backlot.console",
+                        &topic,
+                        player_opaque,
+                        payload_hash,
+                    );
+                    out_lines.push(format!("dispatched `{cmd}`"));
+                } else {
+                    ok = false;
+                    out_lines.push(format!("unknown command `{cmd}` (run `help`)"));
+                }
+            }
+        }
+
+        let level = if ok { "INFO" } else { "ERROR" };
+        for l in &out_lines {
+            self.dev_console.print_line(level, l.clone());
+        }
+        ConsoleCommandResult {
+            ok,
+            lines: out_lines,
+        }
+    }
+
+    /// Accept and submit the currently active `m.ask_text(...)` modal prompt.
+    pub fn submit_text_prompt(
+        &mut self,
+        text: impl Into<String>,
+        tick: TickId,
+    ) -> Option<TextPromptResult> {
+        let res = self.text_prompts.submit_active(text.into())?;
+        self.text_prompt_results
+            .insert(res.prompt_id_hash, res.text.clone());
+        self.hook_query_cold_dirty = true;
+        let player_opaque = self.current_player_opaque();
+        self.emit_system_custom_event(
+            tick,
+            "backlot.ui",
+            "backlot:text_prompt_submitted",
+            player_opaque,
+            res.prompt_id_hash,
+        );
+        Some(res)
+    }
+
+    /// Cancel the currently active `m.ask_text(...)` modal prompt.
+    pub fn cancel_text_prompt(&mut self, tick: TickId) -> Option<TextPromptResult> {
+        let res = self.text_prompts.cancel_active()?;
+        let player_opaque = self.current_player_opaque();
+        self.emit_system_custom_event(
+            tick,
+            "backlot.ui",
+            "backlot:text_prompt_cancelled",
+            player_opaque,
+            res.prompt_id_hash,
+        );
+        Some(res)
+    }
+
+    fn resolve_and_decode_audio(
+        &self,
+        path_or_id: &str,
+    ) -> Result<(AudioClipBuffer, Option<ResolvedAudioOverride>), backlot_audio::AudioError> {
+        let ovr = self.audio_overrides.resolve(path_or_id, None, self.last_tick);
+        let effective = ovr
+            .as_ref()
+            .map_or(path_or_id, |o| o.replacement_path.as_str());
+
+        let bytes = if effective.contains(':') {
+            match self.resolve_virtual_asset(effective) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    return Err(backlot_audio::AudioError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("virtual audio path `{effective}` not found"),
+                    )));
+                }
+                Err(e) => {
+                    return Err(backlot_audio::AudioError::InvalidWav(e.to_string()));
+                }
+            }
+        } else {
+            let rel = backlot_vfs::validate_relative_source_path(effective)
+                .map_err(|e| backlot_audio::AudioError::InvalidWav(e.to_string()))?;
+            let mut found = None;
+            for base_dir in self.pack_root_dirs.values().map(std::path::PathBuf::as_path).chain(
+                self.loaded_plugins
+                    .iter()
+                    .flat_map(|s| s.loaded.iter())
+                    .filter_map(|r| r.path.parent()),
+            ) {
+                let candidate = base_dir.join(&rel);
+                if candidate.is_file() {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            let Some(path) = found else {
+                return Err(backlot_audio::AudioError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("audio asset `{effective}` not found in loaded packs or plugins"),
+                )));
+            };
+            let meta = std::fs::metadata(&path)?;
+            if meta.len() as usize > backlot_audio::MAX_AUDIO_FILE_BYTES {
+                return Err(backlot_audio::AudioError::TooLarge {
+                    size: meta.len() as usize,
+                    max: backlot_audio::MAX_AUDIO_FILE_BYTES,
+                });
+            }
+            std::fs::read(&path)?
+        };
+
+        let clip = AudioClipBuffer::from_ogg_or_pcm_fallback(&bytes)?;
+        Ok((clip, ovr))
     }
 
     #[cfg(feature = "menu")]
@@ -2289,13 +2745,235 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
     pub fn swap_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
+        self.swap_packs_with_dirs(next_packs, &BTreeMap::new(), tick)
+    }
+
+    fn apply_loaded_packs_with_dirs(
+        &mut self,
+        filtered: &[PackManifest],
+        pack_dirs: &BTreeMap<String, std::path::PathBuf>,
+        tick: TickId,
+    ) -> u64 {
+        self.bclip_library.clear();
+        for pack in filtered {
+            if let Some(clips_dir) = &pack.assets.clips_dir {
+                if let Some(base_dir) = pack_dirs.get(&pack.pack.id) {
+                    let _ = self
+                        .bclip_library
+                        .load_dir_for_pack(&pack.pack.id, base_dir, clips_dir);
+                }
+            }
+        }
+        self.swap_packs_with_dirs(filtered, pack_dirs, tick)
+    }
+
+    fn swap_packs_with_dirs(
+        &mut self,
+        next_packs: &[PackManifest],
+        pack_dirs: &BTreeMap<String, std::path::PathBuf>,
+        tick: TickId,
+    ) -> u64 {
         let next_gen = self.manifests.swap_packs(next_packs, &mut self.cmd_scratch);
+        self.rebuild_vfs_from_packs(next_packs, pack_dirs);
         self.register_pack_anim_names();
         self.hook_query_cold_dirty = true;
         self.register_pack_triggers();
         self.flush_pending_and_scratch_commands(tick);
         self.crash_ring.push(tick, "hot_reload_swap", "backlot-asi");
         next_gen
+    }
+
+    fn rebuild_vfs_from_packs(
+        &mut self,
+        packs: &[PackManifest],
+        pack_dirs: &BTreeMap<String, std::path::PathBuf>,
+    ) {
+        let mut base_builder = VfsMountBuilder::new();
+        let mut mounted_count = 0usize;
+        let mut carve_outs = Vec::new();
+        let mut pool_hints: Vec<PoolHintSpec> = Vec::new();
+        let mut swap_sources: Vec<(&str, &[WorldSwapSpec])> = Vec::new();
+        let mut audio_ovr_sources: Vec<(&str, &[backlot_audio::AudioOverrideSpec])> = Vec::new();
+        let prev_station = self.radio.active_station_id().map(ToString::to_string);
+        self.radio.clear();
+        let mut grouped_patches: BTreeMap<String, Vec<(&str, MetaPatchSpec)>> = BTreeMap::new();
+
+        for pack in packs {
+            let pid = pack.pack.id.as_str();
+            if let Some(dir) = pack_dirs.get(pid) {
+                for m in &pack.vfs_mounts {
+                    match base_builder.mount_pack_file(pid, dir, m) {
+                        Ok(()) => mounted_count += 1,
+                        Err(err) => self.log_msg(
+                            "WARN",
+                            "vfs",
+                            &format!("pack `{pid}` vfs_mount skipped: {err}"),
+                        ),
+                    }
+                }
+            }
+            for mlo in &pack.mlo_carve_outs {
+                carve_outs.push(mlo.clone());
+            }
+            pool_hints.extend(pack.pool_hints.iter().cloned());
+            if !pack.world_swaps.is_empty() {
+                swap_sources.push((pid, &pack.world_swaps));
+            }
+            if !pack.audio_overrides.is_empty() {
+                audio_ovr_sources.push((pid, &pack.audio_overrides));
+            }
+            for st in &pack.radio_stations {
+                self.radio.register_station(st.clone());
+            }
+            for patch in &pack.meta_patches {
+                let target = patch
+                    .target_virtual_path
+                    .as_deref()
+                    .or_else(|| patch.domain.default_virtual_path());
+                if let Some(vpath) = target {
+                    if let Ok(norm) = backlot_vfs::normalize_virtual_path(vpath) {
+                        grouped_patches
+                            .entry(norm)
+                            .or_default()
+                            .push((pid, patch.clone()));
+                    }
+                }
+            }
+        }
+
+        let plan = AutoPoolAdjuster::compute_plan(
+            packs.len(),
+            mounted_count,
+            carve_outs.len(),
+            &pool_hints,
+        );
+        for gp in plan.to_gameconfig_patches() {
+            if let Some(vp) = &gp.target_virtual_path {
+                if let Ok(norm) = backlot_vfs::normalize_virtual_path(vp) {
+                    grouped_patches
+                        .entry(norm)
+                        .or_default()
+                        .push(("backlot.autopool", gp));
+                }
+            }
+        }
+
+        let base_snap = base_builder.build();
+        let mut final_builder = VfsMountBuilder::new();
+        for (vpath, entry) in &base_snap.entries {
+            match &entry.origin {
+                backlot_vfs::VfsOrigin::FilePath(p) => {
+                    if let Some(base_dir) = pack_dirs.get(&entry.owner_pack) {
+                        if let Ok(rel) = p.strip_prefix(base_dir) {
+                            let spec = backlot_vfs::VfsMountSpec {
+                                virtual_path: vpath.clone(),
+                                source_path: rel.to_string_lossy().into_owned(),
+                                priority: entry.priority,
+                                format: entry.format.clone(),
+                            };
+                            let _ = final_builder.mount_pack_file(
+                                entry.owner_pack.clone(),
+                                base_dir,
+                                &spec,
+                            );
+                        }
+                    }
+                }
+                backlot_vfs::VfsOrigin::VirtualBytes(bytes) => {
+                    let _ = final_builder.mount_virtual_bytes(
+                        entry.owner_pack.clone(),
+                        vpath,
+                        entry.priority,
+                        entry.format.clone(),
+                        bytes.clone(),
+                    );
+                }
+            }
+        }
+
+        for (vpath, plist) in &grouped_patches {
+            let mut doc = if let Ok(Some(raw_bytes)) = base_snap.read_virtual(vpath) {
+                let txt = String::from_utf8_lossy(&raw_bytes);
+                let trimmed = txt.trim_start();
+                if trimmed.starts_with('<') {
+                    MetaDocument::from_rage_xml_str(&txt).unwrap_or_default()
+                } else if trimmed.starts_with('{') {
+                    MetaDocument::from_json_bytes(&raw_bytes).unwrap_or_default()
+                } else {
+                    MetaDocument::from_toml_str(&txt).unwrap_or_default()
+                }
+            } else {
+                MetaDocument::new()
+            };
+            let refs: Vec<(&str, &MetaPatchSpec)> =
+                plist.iter().map(|(pid, p)| (*pid, p)).collect();
+            let _report = doc.apply_patches(&refs);
+            let is_xml = vpath.ends_with(".xml") || vpath.ends_with(".meta");
+            let encoded = if is_xml {
+                doc.to_rage_xml_string("BacklotMeta").into_bytes()
+            } else {
+                doc.to_json_bytes().unwrap_or_default()
+            };
+            let _ = final_builder.mount_virtual_bytes(
+                "backlot.vfs.patched",
+                vpath,
+                1000,
+                Some(if is_xml { "xml" } else { "json" }.to_string()),
+                encoded,
+            );
+        }
+
+        let snap = final_builder.build();
+        for conflict in &base_snap.conflicts {
+            self.log_msg(
+                "WARN",
+                "vfs",
+                &format!(
+                    "VFS conflict `{}`: `{}` shadowed `{}`",
+                    conflict.normalized_path, conflict.winner_pack, conflict.overridden_pack
+                ),
+            );
+        }
+        self.log_msg(
+            "INFO",
+            "vfs",
+            &format!(
+                "VFS rebuilt: mounts={} patched_docs={} mlo_carve_outs={} world_swap_packs={}",
+                snap.len(),
+                grouped_patches.len(),
+                carve_outs.len(),
+                swap_sources.len()
+            ),
+        );
+
+        if let Some(st) = prev_station {
+            let _ = self.radio.tune(Some(&st));
+        }
+        self.pack_root_dirs.clone_from(pack_dirs);
+        self.audio_overrides = AudioOverrideRegistry::from_pack_rules(audio_ovr_sources);
+        self.world_swaps = WorldSwapEngine::from_pack_rules(swap_sources);
+        self.mlo_carve_outs = carve_outs;
+        self.pool_plan = plan;
+        self.vfs_snapshot = Arc::new(snap);
+    }
+
+    /// Resolve a virtual asset mounted by loaded packs or synthesized by load-time `.meta` patching.
+    pub fn resolve_virtual_asset(
+        &self,
+        virtual_path: &str,
+    ) -> Result<Option<Vec<u8>>, backlot_vfs::VfsError> {
+        self.vfs_snapshot.read_virtual(virtual_path)
+    }
+
+    /// Resolve a deterministic BOS-style world prop/model swap at `world_pos`.
+    pub fn resolve_world_swap(
+        &self,
+        source_model: &str,
+        world_pos: [f32; 3],
+        region: Option<&str>,
+    ) -> Option<ResolvedWorldSwap> {
+        self.world_swaps
+            .resolve_by_name(source_model, world_pos, region)
     }
 
     fn register_pack_anim_names(&mut self) {
@@ -2414,17 +3092,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             })
             .collect();
         let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
-        self.bclip_library.clear();
-        for pack in &filtered {
-            if let Some(clips_dir) = &pack.assets.clips_dir {
-                if let Some(base_dir) = pack_dirs.get(&pack.pack.id) {
-                    let _ = self
-                        .bclip_library
-                        .load_dir_for_pack(&pack.pack.id, base_dir, clips_dir);
-                }
-            }
-        }
-        Some(Ok(self.swap_packs(&filtered, tick)))
+        Some(Ok(
+            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick)
+        ))
     }
 
     /// Deterministically abort all active scenes and flush restoration commands before native save/load.
@@ -2633,6 +3303,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             &mut qs.corridor_telemetry,
         );
         qs.garment_states.clone_from(&self.garment_states);
+        qs.text_prompt_results.clone_from(&self.text_prompt_results);
         #[cfg(feature = "menu")]
         {
             qs.menu_values = self.menu_host.export_item_values();
@@ -2761,6 +3432,183 @@ impl<B: GameBridge> RuntimeHost<B> {
             &mut qs.corridor_telemetry,
         );
         qs.garment_states.clone_from(&self.garment_states);
+    }
+
+    fn current_player_opaque(&self) -> u64 {
+        if self.main_snapshot.player_handle.is_valid() {
+            pack_opaque_handle(
+                self.main_snapshot.player_handle.raw,
+                self.main_snapshot.player_handle.gen,
+            )
+        } else {
+            0
+        }
+    }
+
+    fn actor_opaque_by_seed(&self, actor_seed: u64) -> u64 {
+        self.main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.actor_seed == actor_seed)
+            .map_or(actor_seed, |a| pack_opaque_handle(a.handle.raw, a.handle.gen))
+    }
+
+    fn emit_system_custom_event(
+        &mut self,
+        tick: TickId,
+        sender: &str,
+        topic: &str,
+        actor_opaque: u64,
+        payload_hash: u64,
+    ) {
+        if !self.hooks.has_active_listeners(HookKind::OnCustomEvent) {
+            return;
+        }
+        let prev_payload = self.active_custom_event_payload_hash;
+        self.active_custom_event_payload_hash = payload_hash;
+        let ev = HookEvent::new(
+            HookKind::OnCustomEvent,
+            tick,
+            hash_canonical_str(sender),
+            actor_opaque,
+            hash_canonical_str(topic),
+        );
+        let _ = self.dispatch_hook_into(&ev, true);
+        self.active_custom_event_payload_hash = prev_payload;
+    }
+
+    fn diff_player_and_zone_events(
+        &mut self,
+        tick: TickId,
+        quest_events: &mut Vec<QuestEventInput>,
+    ) {
+        let player_handle = self.main_snapshot.player_handle;
+        let Some((pos, is_dead, vehicle, weapon, interior)) = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == player_handle)
+            .map(|a| {
+                let interior = if a.interior_id != 0 {
+                    a.interior_id
+                } else {
+                    self.main_snapshot.interior_id
+                };
+                (
+                    a.root.position,
+                    a.flags.contains(ActorStateFlags::DEAD),
+                    a.vehicle_handle,
+                    a.active_weapon_hash,
+                    interior,
+                )
+            })
+        else {
+            return;
+        };
+        let player_opaque = pack_opaque_handle(player_handle.raw, player_handle.gen);
+
+        if !self.player_diff_initialized {
+            self.prev_player_dead = is_dead;
+            self.prev_player_vehicle = vehicle;
+            self.prev_player_weapon = weapon;
+            self.prev_player_interior = interior;
+            self.player_diff_initialized = true;
+        } else {
+            if is_dead && !self.prev_player_dead {
+                self.emit_system_custom_event(
+                    tick,
+                    "backlot.player",
+                    "backlot:player_died",
+                    player_opaque,
+                    0,
+                );
+            }
+            if vehicle != self.prev_player_vehicle {
+                if let Some(old_v) = self.prev_player_vehicle {
+                    self.emit_system_custom_event(
+                        tick,
+                        "backlot.player",
+                        "backlot:left_vehicle",
+                        player_opaque,
+                        pack_opaque_handle(old_v.raw, old_v.gen),
+                    );
+                }
+                if let Some(new_v) = vehicle {
+                    self.emit_system_custom_event(
+                        tick,
+                        "backlot.player",
+                        "backlot:entered_vehicle",
+                        player_opaque,
+                        pack_opaque_handle(new_v.raw, new_v.gen),
+                    );
+                }
+            }
+            if weapon != self.prev_player_weapon {
+                self.emit_system_custom_event(
+                    tick,
+                    "backlot.player",
+                    "backlot:weapon_changed",
+                    player_opaque,
+                    u64::from(weapon),
+                );
+            }
+            if interior != self.prev_player_interior {
+                self.emit_system_custom_event(
+                    tick,
+                    "backlot.player",
+                    "backlot:interior_changed",
+                    player_opaque,
+                    u64::from(interior),
+                );
+            }
+            self.prev_player_dead = is_dead;
+            self.prev_player_vehicle = vehicle;
+            self.prev_player_weapon = weapon;
+            self.prev_player_interior = interior;
+        }
+
+        if self.spatial_zones.is_empty() && self.zones_occupied.is_empty() {
+            return;
+        }
+        let now_occupied: BTreeSet<String> = self
+            .spatial_zones
+            .iter()
+            .filter(|(_, z)| z.shape.contains(pos))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let entered: Vec<String> = now_occupied
+            .difference(&self.zones_occupied)
+            .cloned()
+            .collect();
+        let exited: Vec<String> = self
+            .zones_occupied
+            .difference(&now_occupied)
+            .cloned()
+            .collect();
+        self.zones_occupied = now_occupied;
+
+        for zid in entered {
+            let zid_hash = hash_canonical_str(&zid);
+            quest_events.push(QuestEventInput::ZoneEntered(zid));
+            self.emit_system_custom_event(
+                tick,
+                "backlot.spatial",
+                "backlot:zone_enter",
+                player_opaque,
+                zid_hash,
+            );
+        }
+        for zid in exited {
+            let zid_hash = hash_canonical_str(&zid);
+            quest_events.push(QuestEventInput::ZoneExited(zid));
+            self.emit_system_custom_event(
+                tick,
+                "backlot.spatial",
+                "backlot:zone_exit",
+                player_opaque,
+                zid_hash,
+            );
+        }
     }
 
     fn dispatch_hook_into(
@@ -3580,6 +4428,88 @@ impl<B: GameBridge> RuntimeHost<B> {
                     let actor = EntityHandle::new(raw, gen);
                     let _ = self.stop_clip(actor, blend_out_sec);
                 }
+                DeferredPluginAction::PlayAudio {
+                    owner_id: _,
+                    request_id,
+                    path_or_id,
+                    actor_handle,
+                    bone_name,
+                    pos_xyz,
+                    volume,
+                    pitch,
+                    looping,
+                    bus,
+                    lipsync,
+                } => match self.resolve_and_decode_audio(&path_or_id) {
+                    Ok((clip, ovr)) => {
+                        let resolved_bus = ovr
+                            .as_ref()
+                            .map_or_else(|| AudioBus::from_canonical_name(&bus), |o| o.bus);
+                        let effective_vol =
+                            volume * ovr.as_ref().map_or(1.0, |o| o.volume_scale);
+                        let effective_pitch =
+                            pitch * ovr.as_ref().map_or(1.0, |o| o.pitch_scale);
+                        let effective_lipsync =
+                            lipsync || ovr.as_ref().is_some_and(|o| o.enable_lipsync);
+                        let attachment = if let Some(ah) = actor_handle {
+                            let (raw, gen) = unpack_opaque_handle(ah);
+                            AudioAttachment::Entity {
+                                handle: EntityHandle::new(raw, gen),
+                                bone_id: bone_name.as_deref().map(resolve_bone_id),
+                                offset: pos_xyz.unwrap_or([0.0; 3]),
+                            }
+                        } else if let Some(pos) = pos_xyz {
+                            AudioAttachment::WorldPosition(pos)
+                        } else {
+                            AudioAttachment::NonSpatial
+                        };
+                        let voice_id = self.audio.play(AudioPlayRequest {
+                            clip,
+                            bus: resolved_bus,
+                            attachment,
+                            volume: effective_vol,
+                            pitch: effective_pitch,
+                            looping,
+                            enable_lipsync: effective_lipsync,
+                            ..AudioPlayRequest::default()
+                        });
+                        if voice_id != 0 {
+                            self.audio_handle_map.insert(request_id, voice_id);
+                        }
+                    }
+                    Err(err) => {
+                        self.log_msg(
+                            "WARN",
+                            "audio",
+                            &format!("play_audio `{path_or_id}` failed: {err}"),
+                        );
+                    }
+                },
+                DeferredPluginAction::StopAudio { voice_id } => {
+                    let engine_id = self.audio_handle_map.remove(&voice_id).unwrap_or(voice_id);
+                    self.audio.stop(engine_id);
+                }
+                DeferredPluginAction::SetRadioStation { station_id } => {
+                    let _ = self.radio.tune(station_id.as_deref());
+                }
+                DeferredPluginAction::AskText {
+                    owner_id,
+                    prompt_id,
+                    title,
+                    placeholder,
+                    initial_value,
+                    max_len,
+                } => {
+                    let _ = self.text_prompts.enqueue(TextPromptRequest {
+                        prompt_id_hash: hash_canonical_str(&prompt_id),
+                        prompt_id,
+                        owner_id,
+                        title,
+                        placeholder,
+                        initial_value,
+                        max_len,
+                    });
+                }
             }
         }
         for (ev, payload_hash) in custom_events {
@@ -3791,12 +4721,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         actor_seed,
                         timer_key,
                     } => {
-                        let actor_opaque = self
-                            .main_snapshot
-                            .actors
-                            .iter()
-                            .find(|a| a.actor_seed == actor_seed)
-                            .map_or(actor_seed, |a| pack_opaque_handle(a.handle.raw, a.handle.gen));
+                        let actor_opaque = self.actor_opaque_by_seed(actor_seed);
                         let ev = HookEvent::new(
                             HookKind::OnGameTimer,
                             tick,
@@ -3805,6 +4730,34 @@ impl<B: GameBridge> RuntimeHost<B> {
                             hash_canonical_str(&timer_key),
                         );
                         let _ = self.dispatch_hook_into(&ev, true);
+                    }
+                    SimProposal::QuestStageChanged {
+                        quest_id,
+                        from_stage: _,
+                        to_stage,
+                    } => {
+                        let player_opaque = self.current_player_opaque();
+                        self.emit_system_custom_event(
+                            tick,
+                            &quest_id,
+                            "backlot:quest_stage_changed",
+                            player_opaque,
+                            hash_canonical_str(&to_stage),
+                        );
+                    }
+                    SimProposal::QuestAliasRebound {
+                        quest_id,
+                        alias_id,
+                        actor_seed,
+                    } => {
+                        let actor_opaque = self.actor_opaque_by_seed(actor_seed);
+                        self.emit_system_custom_event(
+                            tick,
+                            &quest_id,
+                            "backlot:quest_alias_rebound",
+                            actor_opaque,
+                            hash_canonical_str(&alias_id),
+                        );
                     }
                 }
             }
@@ -3981,6 +4934,102 @@ impl<B: GameBridge> RuntimeHost<B> {
                 &active_scene_actors,
                 &mut self.cmd_scratch,
             );
+            let mut quest_events = Vec::new();
+            self.diff_player_and_zone_events(tick, &mut quest_events);
+            let quest_out = self.quests.tick(
+                &self.main_snapshot,
+                self.cached_cast_view.registry(),
+                self.cached_cast_view.as_ref(),
+                &quest_events,
+            );
+            if !quest_out.commands.is_empty() {
+                self.cmd_scratch.extend(quest_out.commands);
+            }
+            for (quest_id, _from_stage, to_stage) in quest_out.stage_changes {
+                let player_opaque = self.current_player_opaque();
+                self.emit_system_custom_event(
+                    tick,
+                    &quest_id,
+                    "backlot:quest_stage_changed",
+                    player_opaque,
+                    hash_canonical_str(&to_stage),
+                );
+            }
+            for (topic, payload) in quest_out.custom_events {
+                let player_opaque = self.current_player_opaque();
+                let payload_hash = payload.as_deref().map_or(0, hash_canonical_str);
+                self.emit_system_custom_event(
+                    tick,
+                    "backlot.quest",
+                    &topic,
+                    player_opaque,
+                    payload_hash,
+                );
+            }
+            for prop in quest_out.proposals {
+                if let SimProposal::QuestAliasRebound {
+                    quest_id,
+                    alias_id,
+                    actor_seed,
+                } = prop
+                {
+                    let actor_opaque = self.actor_opaque_by_seed(actor_seed);
+                    self.emit_system_custom_event(
+                        tick,
+                        &quest_id,
+                        "backlot:quest_alias_rebound",
+                        actor_opaque,
+                        hash_canonical_str(&alias_id),
+                    );
+                }
+            }
+            self.schedules.tick_with_scene_actors(
+                &self.main_snapshot,
+                &mut self.leases,
+                &active_scene_actors,
+                &mut self.cmd_scratch,
+            );
+            self.audio.sync_world(&self.main_snapshot);
+            if self.audio.has_active_voices() || self.lipsync.active_entity_count() > 0 {
+                let dt = if frame_dt_sec.is_finite() && frame_dt_sec > 0.0 {
+                    frame_dt_sec as f32
+                } else {
+                    0.016
+                };
+                let frames =
+                    ((dt * DEFAULT_OUTPUT_SAMPLE_RATE as f32).round() as usize).clamp(64, 4096);
+                let (_pcm, mix_stats) = self.audio.render_offline_frames(frames);
+                let mut speaking = BTreeSet::new();
+                let layer_id = hash_canonical_str("backlot.audio.lipsync");
+                for (ent, win, sr) in mix_stats.lipsync_windows {
+                    speaking.insert(ent);
+                    let frame = self.lipsync.analyze_pcm_window(ent, &win, sr);
+                    let overrides = LipsyncAnalyzer::to_bone_pose_overrides(&frame);
+                    self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
+                        actor: ent,
+                        clip_hash: layer_id,
+                        bone_mask: layer_id,
+                        additive: true,
+                        weight: 1.0,
+                        overrides,
+                    });
+                }
+                for (ent, clear_overrides) in self.lipsync.decay_silent_entities(&speaking, dt) {
+                    let weight = if clear_overrides.iter().all(|o| o.weight <= 0.001) {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
+                        actor: ent,
+                        clip_hash: layer_id,
+                        bone_mask: layer_id,
+                        additive: true,
+                        weight,
+                        overrides: clear_overrides,
+                    });
+                }
+            }
             self.runner
                 .active_scene_ids(&mut self.post_tick_scene_ids_scratch);
             for i in 0..self.active_scene_ids_scratch.len() {
@@ -4004,11 +5053,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
 
             let _now_ms = (self.main_snapshot.sim_time_sec.max(0.0) * 1000.0) as u64;
+            let console_or_modal = self.dev_console.is_open() || self.text_prompts.is_open();
             let ui_suppress = {
                 #[cfg(feature = "menu")]
                 {
                     self.ui_ctrl.sync_focus(
-                        self.menu_host.is_open(),
+                        self.menu_host.is_open() || console_or_modal,
                         self.native_pause_open,
                         _now_ms,
                     );
@@ -4018,7 +5068,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 #[cfg(not(feature = "menu"))]
                 {
-                    false
+                    console_or_modal
                 }
             };
             if ui_suppress {
@@ -8599,6 +9649,740 @@ host.register_hotkey("acme.beta.hk", "Colliding Key", 0x4C, {}, false)
             .as_deref()
             .is_some_and(|e| e.contains("exploded_in_alpha_hook")));
         assert_eq!(alpha_stats.disabled_hooks, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase3_part1_vfs_quest_schedule_and_gameplay_diff_e2e() {
+        use backlot_bridge::mock::MockAiPackageTask;
+        use backlot_bridge::StampedCommand;
+        use backlot_cast::{
+            AiPackageKind, DynamicAliasSpec, DynamicAliasStrategy, QuestActionSpec, QuestSpec,
+            QuestStageSpec, QuestTransitionSpec, QuestTriggerKind, ScheduleWindow,
+        };
+        use backlot_stage::{EmergencyReleaseMask, LeaseScope};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_p3p1_e2e_{}_{}",
+            std::process::id(),
+            9101
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("BacklotData");
+        std::fs::create_dir_all(&game_root).unwrap();
+        std::fs::write(game_root.join("RDR2.exe"), b"MZ").unwrap();
+
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root.clone()));
+        paths.ensure_dirs().expect("ensure_dirs");
+        let get_ev = |view: &CastReadView, key: &str| -> Option<String> {
+            view.plugin_data()
+                .get("test.events")
+                .and_then(|m| m.get(key))
+                .cloned()
+        };
+
+        // (a) VFS mount + RAGE XML meta patch + pool hints + BOS world swap pack.
+        let pack_dir = paths.packs_dir.join("p3_pack");
+        let vfs_file_dir = pack_dir.join("vfs/common/data");
+        std::fs::create_dir_all(&vfs_file_dir).unwrap();
+        std::fs::write(
+            vfs_file_dir.join("catalog_sp.ymt"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<CDataFileMgr>
+  <Items>
+    <Item>
+      <Name>vip_01</Name>
+      <Health value="100" />
+    </Item>
+  </Items>
+</CDataFileMgr>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+
+[pack]
+id = "acme.p3-world"
+name = "Phase 3 VFS Test Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+min_framework_version = "0.1.0"
+
+[[vfs_mounts]]
+virtual_path = "common:/data/catalog_sp.ymt"
+source_path = "vfs/common/data/catalog_sp.ymt"
+priority = 10
+
+[[meta_patches]]
+id = "vip_hp_buff"
+domain = "catalog_sp"
+target_virtual_path = "common:/data/catalog_sp.ymt"
+record_key = "vip_01"
+ops = [{ op = "set_field", field = "Health", value = 250 }]
+
+[[pool_hints]]
+pool = "c_ped"
+min_capacity = 512
+add_entries = 128
+
+[[world_swaps]]
+id = "velvet_bench"
+source_model = "prop_bench_01"
+target_models = ["prop_bench_velvet"]
+chance = 1.0
+"#,
+        )
+        .unwrap();
+
+        // (d) Lua plugin listening for gameplay diff, spatial zones, and quest events.
+        let plug_dir = paths.plugins_dir.join("test_events");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        std::fs::write(
+            plug_dir.join("plugin.toml"),
+            "id = \"test.events\"\nname = \"Phase 3 Event Listener\"\nversion = \"0.1.0\"\nentry = \"plugin.lua\"\nkind = \"lua\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plug_dir.join("plugin.lua"),
+            r#"
+local TOPICS = {
+    zone_enter = host.intern("backlot:zone_enter"),
+    zone_exit = host.intern("backlot:zone_exit"),
+    entered_veh = host.intern("backlot:entered_vehicle"),
+    left_veh = host.intern("backlot:left_vehicle"),
+    weapon = host.intern("backlot:weapon_changed"),
+    interior = host.intern("backlot:interior_changed"),
+    died = host.intern("backlot:player_died"),
+    quest_stage = host.intern("backlot:quest_stage_changed"),
+    quest_rebind = host.intern("backlot:quest_alias_rebound"),
+}
+function on_custom_event(ev)
+    for k, h in pairs(TOPICS) do
+        if ev.param_hash == h then
+            host.set_save_data("ev:" .. k, tostring(ev.payload_hash))
+        end
+    end
+    return "pass_through"
+end
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let player = bridge.spawn_actor(
+            1,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let vip = bridge.spawn_actor(
+            1001,
+            TransformPod {
+                position: [2.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let sched_npc = bridge.spawn_actor(
+            2002,
+            TransformPod {
+                position: [5.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let car = bridge.spawn_vehicle(
+            0xABCD,
+            hash_canonical_str("sedan"),
+            TransformPod::IDENTITY,
+            2,
+        );
+        bridge.set_time_of_day_sec(43_200);
+
+        let mut session =
+            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        assert!(
+            session.host.quarantined_packs.is_empty(),
+            "quarantined: {:?}",
+            session.host.quarantined_packs
+        );
+
+        // Verify VFS patched XML + pool hints + BOS swap.
+        let catalog_bytes = session
+            .host
+            .resolve_virtual_asset("common:/data/catalog_sp.ymt")
+            .expect("vfs read")
+            .expect("patched catalog exists");
+        assert!(
+            String::from_utf8_lossy(&catalog_bytes).contains("250"),
+            "patched XML should reflect Health=250"
+        );
+        assert!(!session.host.pool_plan.to_gameconfig_patches().is_empty());
+        let swap = session
+            .host
+            .resolve_world_swap("prop_bench_01", [1.0, 2.0, 0.0], None)
+            .expect("world swap rule matched");
+        assert_eq!(swap.target_model, "prop_bench_velvet");
+
+        // Promote VIP into cast registry so base_signature survives outfit changes & despawns.
+        let vip_sig = ActorSignature {
+            archetype_hash: 0x1000,
+            skeleton_hash: 0,
+            outfit_hash: 1001 ^ 0x5A5A,
+            wearables_bits: 0,
+            alias: Some("club_vip".into()),
+        };
+        Arc::make_mut(&mut session.host.cached_cast_view).apply_promote_actor(
+            1001,
+            ActorTier::Vip,
+            Some(vip_sig.clone()),
+        );
+        session
+            .host
+            .enqueue_cast_mutation(CastMutation::PromoteActorVip {
+                actor_seed: 1001,
+                tier: ActorTier::Vip,
+                signature: Some(vip_sig.clone()),
+            });
+        session.host.flush_cast_worker();
+
+        // Register spatial zone + persistent branching QuestSpec.
+        session.host.register_spatial_zone(SpatialZoneSpec {
+            id: "club_vip".into(),
+            shape: SpatialZoneShape::Sphere {
+                center: [20.0, 0.0, 0.0],
+                radius_m: 5.0,
+            },
+        });
+        let quest_spec = QuestSpec {
+            id: "vip_escort".into(),
+            title: "VIP Escort".into(),
+            initial_stage: "meet".into(),
+            aliases: vec![DynamicAliasSpec {
+                id: "vip".into(),
+                strategy: DynamicAliasStrategy::BySignature {
+                    signature: vip_sig,
+                },
+                optional: false,
+                allow_dead: false,
+                rebind_on_despawn: true,
+            }],
+            stages: vec![
+                QuestStageSpec {
+                    id: "meet".into(),
+                    terminal: false,
+                    completed_status: false,
+                    objectives: Vec::new(),
+                    on_enter: vec![
+                        QuestActionSpec::SetBlip {
+                            blip_id: "vip_blip".into(),
+                            target_alias: Some("vip".into()),
+                            position: [2.0, 0.0, 0.0],
+                            sprite: 1,
+                            color: 3,
+                            label: "VIP".into(),
+                        },
+                        QuestActionSpec::SetDoorLocked {
+                            door_hash: 0xD001,
+                            locked: true,
+                        },
+                    ],
+                    on_exit: Vec::new(),
+                    transitions: vec![QuestTransitionSpec {
+                        to_stage: "inside".into(),
+                        trigger: QuestTriggerKind::EnterZone {
+                            zone_id: "club_vip".into(),
+                        },
+                        conditions: Vec::new(),
+                    }],
+                },
+                QuestStageSpec {
+                    id: "inside".into(),
+                    terminal: true,
+                    completed_status: true,
+                    objectives: Vec::new(),
+                    on_enter: vec![
+                        QuestActionSpec::SetDoorLocked {
+                            door_hash: 0xD001,
+                            locked: false,
+                        },
+                        QuestActionSpec::RemoveBlip {
+                            blip_id: "vip_blip".into(),
+                        },
+                    ],
+                    on_exit: Vec::new(),
+                    transitions: Vec::new(),
+                },
+            ],
+        };
+        session.host.register_quest(quest_spec.clone());
+        assert!(session.host.start_quest("vip_escort", false));
+
+        // Register 24h AI schedule (day Guard + night midnight-wraparound Sandbox).
+        session.host.register_actor_schedule(ActorScheduleSpec {
+            actor_seed: 2002,
+            windows: vec![
+                ScheduleWindow {
+                    id: "day_guard".into(),
+                    start_sec_of_day: 21_600,
+                    end_sec_of_day: 79_200,
+                    priority: 5,
+                    package: AiPackageKind::Guard {
+                        anchor_pos: [5.0, 0.0, 0.0],
+                        radius_m: 6.0,
+                        engage_hostiles: true,
+                    },
+                },
+                ScheduleWindow {
+                    id: "night_sandbox".into(),
+                    start_sec_of_day: 79_200,
+                    end_sec_of_day: 21_600,
+                    priority: 10,
+                    package: AiPackageKind::Sandbox {
+                        anchor_pos: [5.0, 0.0, 0.0],
+                        radius_m: 4.0,
+                        scenario_tag: "WORLD_HUMAN_SMOKING".into(),
+                    },
+                },
+            ],
+        });
+
+        // Tick 1 (noon, outside zone): zero false diff events; quest & day schedule activate.
+        session.step_once();
+        for ev_key in [
+            "ev:zone_enter",
+            "ev:zone_exit",
+            "ev:entered_veh",
+            "ev:left_veh",
+            "ev:weapon",
+            "ev:interior",
+            "ev:died",
+        ] {
+            assert_eq!(
+                get_ev(&session.host.cached_cast_view, ev_key),
+                None,
+                "unexpected tick-1 false positive for {ev_key}"
+            );
+        }
+        let st1 = session.host.quest_state("vip_escort").expect("quest state");
+        assert_eq!(st1.current_stage, "meet");
+        assert_eq!(st1.aliases["vip"].live_handle, Some(vip));
+        assert_eq!(st1.aliases["vip"].resolved_count, 1);
+        assert!(session
+            .host
+            .bridge
+            .active_blips()
+            .contains_key(&hash_canonical_str("vip_blip")));
+        assert_eq!(
+            session.host.bridge.door_locks().get(&0xD001),
+            Some(&true)
+        );
+        assert_eq!(
+            session.host.schedules.active_window_id(2002),
+            Some("day_guard")
+        );
+        assert!(matches!(
+            session.host.bridge.active_ai_packages().get(&sched_npc),
+            Some(MockAiPackageTask::GuardPosition { .. })
+        ));
+
+        // Nighttime switch -> night_sandbox, then FullBodyScene lease preemption & release resume.
+        session.host.bridge.set_time_of_day_sec(82_800);
+        session.step_once();
+        assert_eq!(
+            session.host.schedules.active_window_id(2002),
+            Some("night_sandbox")
+        );
+        assert!(matches!(
+            session.host.bridge.active_ai_packages().get(&sched_npc),
+            Some(MockAiPackageTask::SandboxScenario { .. })
+        ));
+
+        let mut tmp_cmds = Vec::new();
+        let lease_id = session
+            .host
+            .leases
+            .acquire(
+                sched_npc,
+                hash_canonical_str("test.scene"),
+                LeaseScope::FullBodyScene,
+                50,
+                None,
+                EmergencyReleaseMask::empty(),
+                &mut tmp_cmds,
+            )
+            .expect("scene lease acquired");
+        session.step_once();
+        assert_eq!(session.host.schedules.active_window_id(2002), None);
+        assert!(session.host.leases.release(lease_id, &mut tmp_cmds));
+        session.step_once();
+        assert_eq!(
+            session.host.schedules.active_window_id(2002),
+            Some("night_sandbox")
+        );
+
+        // Despawn VIP and respawn with modified outfit -> DynamicAlias rebinds via base_signature.
+        assert!(session.host.bridge.despawn_actor(vip));
+        session.step_once();
+        assert_eq!(
+            session.host.quest_state("vip_escort").unwrap().aliases["vip"].live_handle,
+            None
+        );
+        let vip2 = session.host.bridge.spawn_actor(
+            1001,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        assert!(session
+            .host
+            .bridge
+            .set_actor_outfit_hash(vip2, 0x9999_AAAA));
+        session.step_once();
+        let st_rebound = session.host.quest_state("vip_escort").unwrap();
+        assert_eq!(st_rebound.aliases["vip"].live_handle, Some(vip2));
+        assert!(st_rebound.aliases["vip"].resolved_count >= 2);
+        assert!(get_ev(&session.host.cached_cast_view, "ev:quest_rebind").is_some());
+
+        // Move player into "club_vip" -> ZoneEntered + quest advances to "inside" + door unlocks + blip removed.
+        session.host.bridge.execute_commands(
+            900,
+            &[StampedCommand {
+                issued_tick: 900,
+                command: SceneCommand::SetActorRootTransform {
+                    actor: player,
+                    position: [20.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    no_offset: true,
+                },
+            }],
+        );
+        session.step_once();
+        let st_done = session.host.quest_state("vip_escort").unwrap();
+        assert_eq!(st_done.current_stage, "inside");
+        assert!(st_done.completed);
+        assert_eq!(
+            session.host.bridge.door_locks().get(&0xD001),
+            Some(&false)
+        );
+        assert!(session.host.bridge.active_blips().is_empty());
+
+        // Exit zone, enter/leave vehicle, weapon change, interior change, player death.
+        session.host.bridge.execute_commands(
+            901,
+            &[StampedCommand {
+                issued_tick: 901,
+                command: SceneCommand::SetActorRootTransform {
+                    actor: player,
+                    position: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    no_offset: true,
+                },
+            }],
+        );
+        session.step_once();
+
+        assert!(session
+            .host
+            .bridge
+            .set_actor_vehicle_seat(player, Some((car, -1))));
+        session.step_once();
+        assert!(session.host.bridge.set_actor_vehicle_seat(player, None));
+        session.step_once();
+
+        session.host.bridge.set_actor_weapon(player, 0x1B06_D571);
+        session.step_once();
+
+        session.host.bridge.set_actor_interior(player, 42);
+        session.step_once();
+
+        assert!(session
+            .host
+            .bridge
+            .set_actor_flags(player, ActorStateFlags::IS_PLAYER | ActorStateFlags::DEAD));
+        session.step_once();
+
+        for ev_key in [
+            "ev:zone_enter",
+            "ev:zone_exit",
+            "ev:entered_veh",
+            "ev:left_veh",
+            "ev:weapon",
+            "ev:interior",
+            "ev:died",
+            "ev:quest_stage",
+            "ev:quest_rebind",
+        ] {
+            assert!(
+                get_ev(&session.host.cached_cast_view, ev_key).is_some(),
+                "missing Lua on_custom_event delivery for {ev_key}"
+            );
+        }
+
+        // Save GTASIM1 sidecar and reload into a fresh RuntimeHost.
+        let sidecar_path = tmp.join("save.gtasim");
+        session
+            .host
+            .save_cast_sidecar(&sidecar_path, 0xCAFE_BEEF)
+            .expect("save GTASIM1 sidecar");
+
+        let mut restored = RuntimeHost::new(MockBridge::default(), &[]);
+        restored
+            .load_cast_sidecar(&sidecar_path)
+            .expect("load GTASIM1 sidecar");
+        restored.register_quest(quest_spec);
+        let st_restored = restored
+            .quest_state("vip_escort")
+            .expect("restored quest state");
+        assert_eq!(st_restored.current_stage, "inside");
+        assert!(st_restored.completed);
+        assert_eq!(
+            restored.schedules.active_window_id(2002),
+            Some("night_sandbox")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase3_part2_audio_console_ask_text_and_mod_storage_e2e() {
+        use backlot_sdk::{pack_opaque_handle, ModSettingsStore};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_p3p2_e2e_{}_{}",
+            std::process::id(),
+            9202
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("BacklotData");
+        std::fs::create_dir_all(&game_root).unwrap();
+        std::fs::write(game_root.join("RDR2.exe"), b"MZ").unwrap();
+
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root.clone()));
+        paths.ensure_dirs().expect("ensure_dirs");
+
+        // 1. Pack with [[audio_overrides]], [[radio_stations]], and generated speech WAV.
+        let pack_dir = paths.packs_dir.join("p3_audio");
+        let audio_dir = pack_dir.join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let speech_samples: Vec<f32> = (0..5_760)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                (2.0 * std::f32::consts::PI * 190.0 * t).sin() * 0.75
+            })
+            .collect();
+        let wav_bytes = AudioClipBuffer::encode_wav_pcm16_mono(&speech_samples, 48_000);
+        std::fs::write(audio_dir.join("npc_greet.wav"), &wav_bytes).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+
+[pack]
+id = "acme.p3-audio"
+name = "Phase 3 Audio Test Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+
+[[audio_overrides]]
+id = "friendly_greet_ovr"
+target_sound_name = "GREETING_FRIENDLY"
+replacement_paths = ["audio/npc_greet.wav"]
+chance = 1.0
+volume_scale = 1.1
+bus = "voice"
+enable_lipsync = true
+
+[[radio_stations]]
+id = "vice_wave"
+display_name = "Vice Wave"
+genre = "Synthwave"
+frequency_mhz = 104.3
+[[radio_stations.tracks]]
+id = "t1"
+title = "Sunset Run"
+artist = "Neon"
+source_path = "audio/npc_greet.wav"
+duration_sec = 90.0
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let _player = bridge.spawn_actor(
+            1,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let npc = bridge.spawn_actor(
+            77,
+            TransformPod {
+                position: [2.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let npc_opaque = pack_opaque_handle(npc.raw, npc.gen);
+
+        // 2. Lua plugin exercising m.command, m.console, m.ask_text, settings.*, mod file I/O, and audio/radio.
+        let plug_dir = paths.plugins_dir.join("dx_audio");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        std::fs::write(
+            plug_dir.join("plugin.toml"),
+            "id = \"acme.dx-audio\"\nname = \"DX Audio Plugin\"\nversion = \"0.1.0\"\nentry = \"plugin.lua\"\nkind = \"lua\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plug_dir.join("plugin.lua"),
+            format!(
+                r#"
+m.command("wave_npc", "Greet NPC with voice and ask text")
+m.console("dx_audio initialized")
+settings.set("speech_gain", 1.25)
+settings.set("enabled", true)
+settings.save()
+host.write_mod_file("notes/bio.txt", "Leonida voice mod")
+assert(host.read_mod_file("notes/bio.txt") == "Leonida voice mod")
+
+local CMD_WAVE = host.intern("backlot:console_cmd:wave_npc")
+local PROMPT_DONE = host.intern("backlot:text_prompt_submitted")
+local NPC_HANDLE = {npc_opaque}
+
+function on_custom_event(ev)
+    if ev.param_hash == CMD_WAVE then
+        local vid = host.play_audio("GREETING_FRIENDLY", {{
+            actor_handle = NPC_HANDLE,
+            volume = 0.9,
+        }})
+        if vid > 0 then
+            host.set_save_data("played_voice", tostring(vid))
+        end
+        host.set_radio_station("vice_wave")
+        m.ask_text("reply_prompt", "What should Lucia say?", {{
+            placeholder = "Type line...",
+            max_len = 64,
+        }})
+        host.set_save_data("cmd_ran", "yes")
+    elseif ev.param_hash == PROMPT_DONE then
+        local txt = host.get_text_prompt_result("reply_prompt")
+        if txt then
+            host.set_save_data("prompt_reply", txt)
+        end
+    end
+    return "pass_through"
+end
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut session =
+            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root.clone()));
+        assert!(
+            session.host.quarantined_packs.is_empty(),
+            "quarantined: {:?}",
+            session.host.quarantined_packs
+        );
+        assert!(
+            session.host.plugin_load_failures().is_empty(),
+            "plugin failures: {:?}",
+            session.host.plugin_load_failures()
+        );
+
+        session.step_once();
+
+        // Check tab completion + initial console print + atomic settings.toml persistence.
+        assert!(session
+            .host
+            .dev_console
+            .complete_prefix("wa")
+            .contains(&"wave_npc".to_string()));
+        assert!(session
+            .host
+            .dev_console
+            .lines()
+            .iter()
+            .any(|l| l.text.contains("dx_audio initialized")));
+
+        let mut store = ModSettingsStore::open_for_plugin(
+            &data_root.join("user/mods"),
+            "acme.dx-audio",
+        )
+        .expect("open persisted mod settings");
+        assert_eq!(store.get("enabled").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            store.get("speech_gain").and_then(|v| v.as_float()),
+            Some(1.25)
+        );
+        assert_eq!(
+            store.read_mod_file("notes/bio.txt").unwrap().as_deref(),
+            Some("Leonida voice mod")
+        );
+        assert!(store.write_mod_file("../escape.txt", "bad").is_err());
+
+        // Check all core console built-ins.
+        for cmd in ["help", "mods", "quests", "vfs", "radio", "profile", "selftest", "audio"] {
+            let res = session.host.execute_console_command(cmd, 5);
+            assert!(res.ok, "built-in console command `{cmd}` failed: {:?}", res.lines);
+        }
+
+        // Dispatch plugin console command -> plays overridden WAV on NPC, tunes radio, opens ask_text.
+        let custom_res = session.host.execute_console_command("wave_npc hello", 10);
+        assert!(custom_res.ok, "custom command failed: {:?}", custom_res.lines);
+        assert_eq!(
+            session.host.radio.active_station_id(),
+            Some("vice_wave")
+        );
+        assert!(session.host.text_prompts.is_open());
+
+        // Advance a tick -> audio mixer renders PCM window and emits FACIAL_jaw pose overrides.
+        session.step_once();
+        let jaw_id = resolve_bone_id("FACIAL_jaw");
+        let ovs = session
+            .host
+            .bridge
+            .last_pose_overrides(npc)
+            .expect("facial lipsync bone overrides emitted during speech");
+        assert!(ovs.iter().any(|o| o.bone_id == jaw_id && o.weight > 0.0));
+
+        // Submit modal ask_text prompt -> Lua reads reply cleanly.
+        let sub = session
+            .host
+            .submit_text_prompt("Meet me at Ocean View", 12)
+            .expect("submit ask_text");
+        assert!(sub.accepted);
+        assert!(!session.host.text_prompts.is_open());
+        assert_eq!(
+            session
+                .host
+                .cached_cast_view
+                .plugin_data()
+                .get("acme.dx-audio")
+                .and_then(|m| m.get("prompt_reply"))
+                .map(String::as_str),
+            Some("Meet me at Ocean View")
+        );
+
+        // Advance past the 0.12s WAV clip (~8 ticks) plus ~0.4s smooth jaw decay back to neutral.
+        for _ in 0..35 {
+            session.step_once();
+        }
+        assert_eq!(session.host.audio.active_voice_count(), 0);
+        assert_eq!(session.host.lipsync.active_entity_count(), 0);
+        assert!(
+            session.host.bridge.last_pose_overrides(npc).is_none(),
+            "facial lipsync layer should clear back to neutral after speech ends"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

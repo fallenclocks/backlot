@@ -113,6 +113,29 @@ pub enum PedCommand {
         core_index: u8,
         value: f32,
     },
+    FollowEntity {
+        ped: EntityHandle,
+        target: EntityHandle,
+        min_dist_m: f32,
+        max_dist_m: f32,
+    },
+    GuardPosition {
+        ped: EntityHandle,
+        anchor_pos: [f32; 3],
+        radius_m: f32,
+        engage_hostiles: bool,
+    },
+    SandboxScenario {
+        ped: EntityHandle,
+        anchor_pos: [f32; 3],
+        radius_m: f32,
+        scenario_hash: u64,
+    },
+    ExitVehicle {
+        ped: EntityHandle,
+        vehicle: EntityHandle,
+        immediate: bool,
+    },
 }
 
 impl PedCommand {
@@ -212,6 +235,21 @@ pub enum WorldFxCommand {
     },
     StopScreenEffect {
         name: String,
+    },
+    SetBlip {
+        blip_id: InternedId,
+        position: [f32; 3],
+        target_entity: Option<EntityHandle>,
+        sprite: u32,
+        color: u32,
+        label: String,
+    },
+    RemoveBlip {
+        blip_id: InternedId,
+    },
+    SetDoorLocked {
+        door_hash: u64,
+        locked: bool,
     },
 }
 

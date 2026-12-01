@@ -1,0 +1,31 @@
+schema_version = 1
+generated_unix_sec = 1796083200
+
+[signature]
+algorithm = "hmac-sha256"
+key_id = "backlot-official-v1"
+signature_hex = "a3c8bb25b5e2f711dc708fc9727a7c7b54ef6b23e1a1a401b35d9e34c1fddea1"
+
+[[mods]]
+id = "acme.grappling-core"
+name = "Acme Multi-Scene Sample Pack"
+version = "1.0.0"
+kind = "pack"
+source_path = "templates/sample-anim-pack"
+sha256 = "5eed4db38c4a97d22f3ac1cba78094078371ef7de3221f142d25cfe3d1eda238"
+size_bytes = 6617
+abi_version = "0.9.0"
+description = "Reference N-actor grappling scene pack."
+authors = ["Backlot Framework"]
+
+[[mods]]
+id = "acme.sample-lua-plugin"
+name = "Sample Lua Plugin"
+version = "0.3.0"
+kind = "plugin"
+source_path = "templates/sample-plugin-lua"
+sha256 = "51e1ba5c94ee04bbe9507b50d615b5a9402d1f00ed8bc37124ed8054ae0071ce"
+size_bytes = 2918
+abi_version = "0.9.0"
+description = "Reference Lua 5.4 plugin with native menu, hotkeys, and direct clip playback."
+authors = ["Backlot Framework"]

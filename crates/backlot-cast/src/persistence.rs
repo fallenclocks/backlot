@@ -9,7 +9,10 @@ use backlot_bridge::{backup_path_for, write_file_atomic_with_backup};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::profile::{ActorProfile, ProfileRegistry};
+use crate::{
+    profile::{ActorProfile, ProfileRegistry},
+    quest::QuestRuntimeState,
+};
 
 pub const SIDECAR_MAGIC: &str = "GTASIM1";
 pub const SIDECAR_SCHEMA_VERSION: u32 = 1;
@@ -18,6 +21,8 @@ pub const MAX_SIDECAR_PROFILES: usize = 16_384;
 pub const MAX_PLUGIN_COSAVE_PLUGINS: usize = 64;
 pub const MAX_PLUGIN_COSAVE_KEYS: usize = 256;
 pub const MAX_PLUGIN_COSAVE_VAL_BYTES: usize = 4096;
+pub const MAX_SIDECAR_QUESTS: usize = 256;
+pub const MAX_SIDECAR_SCHEDULES: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum PersistenceError {
@@ -40,6 +45,10 @@ pub struct SidecarPayload {
     pub profiles: Vec<ActorProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quests: BTreeMap<String, QuestRuntimeState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_schedules: BTreeMap<u64, String>,
 }
 
 /// Versioned, checksummed UTF-8 JSON sidecar envelope isolated per native game save slot.
@@ -173,12 +182,36 @@ pub fn save_sidecar_atomic_with_plugin_data(
     registry: &ProfileRegistry,
     plugin_data: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<SidecarEnvelope, PersistenceError> {
+    save_sidecar_atomic_full(
+        path,
+        save_slot_hash,
+        saved_at_sim_sec,
+        registry,
+        plugin_data,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+/// Atomically write the full `GTASIM1` sidecar JSON file including profiles, plugin cosave data,
+/// persistent quest graph states, and active 24h NPC schedule windows.
+pub fn save_sidecar_atomic_full(
+    path: &Path,
+    save_slot_hash: u64,
+    saved_at_sim_sec: f64,
+    registry: &ProfileRegistry,
+    plugin_data: &BTreeMap<String, BTreeMap<String, String>>,
+    quests: &BTreeMap<String, QuestRuntimeState>,
+    active_schedules: &BTreeMap<u64, String>,
+) -> Result<SidecarEnvelope, PersistenceError> {
     if !saved_at_sim_sec.is_finite() {
         return Err(PersistenceError::InvalidData(
             "saved_at_sim_sec must be finite".into(),
         ));
     }
     validate_plugin_data(plugin_data)?;
+    validate_quests(quests)?;
+    validate_active_schedules(active_schedules)?;
 
     let mut profiles: Vec<ActorProfile> = registry
         .values()
@@ -198,6 +231,8 @@ pub fn save_sidecar_atomic_with_plugin_data(
     let payload = SidecarPayload {
         profiles,
         plugin_data: plugin_data.clone(),
+        quests: quests.clone(),
+        active_schedules: active_schedules.clone(),
     };
     let checksum = compute_envelope_checksum(
         SIDECAR_SCHEMA_VERSION,
@@ -298,7 +333,45 @@ pub fn load_sidecar(path: &Path) -> Result<SidecarEnvelope, PersistenceError> {
         validate_profile(p)?;
     }
     validate_plugin_data(&env.payload.plugin_data)?;
+    validate_quests(&env.payload.quests)?;
+    validate_active_schedules(&env.payload.active_schedules)?;
     Ok(env)
+}
+
+fn validate_quests(
+    quests: &BTreeMap<String, QuestRuntimeState>,
+) -> Result<(), PersistenceError> {
+    if quests.len() > MAX_SIDECAR_QUESTS {
+        return Err(PersistenceError::InvalidData(format!(
+            "quest count {} exceeds limit of {MAX_SIDECAR_QUESTS}",
+            quests.len()
+        )));
+    }
+    for (id, st) in quests {
+        if id.is_empty() || id.len() > 128 || !st.stage_entered_game_sec.is_finite() {
+            return Err(PersistenceError::InvalidData(format!(
+                "invalid quest state entry `{id}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_active_schedules(schedules: &BTreeMap<u64, String>) -> Result<(), PersistenceError> {
+    if schedules.len() > MAX_SIDECAR_SCHEDULES {
+        return Err(PersistenceError::InvalidData(format!(
+            "active schedule count {} exceeds limit of {MAX_SIDECAR_SCHEDULES}",
+            schedules.len()
+        )));
+    }
+    for (&seed, win_id) in schedules {
+        if win_id.is_empty() || win_id.len() > 128 {
+            return Err(PersistenceError::InvalidData(format!(
+                "invalid schedule window id for actor {seed}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_plugin_data(

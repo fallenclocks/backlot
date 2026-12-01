@@ -135,6 +135,9 @@ pub struct ActorProfile {
     pub tier: ActorTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<ActorSignature>,
+    /// Pre-override appearance signature preserved across outfit changes for DynamicAlias rebinding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_signature: Option<ActorSignature>,
     #[serde(default = "default_one")]
     pub stamina: f32,
     #[serde(default = "default_half")]
@@ -175,6 +178,7 @@ impl ActorProfile {
             personality: PersonalityTraits::from_seed(actor_seed),
             tier: ActorTier::Promoted,
             signature: None,
+            base_signature: None,
             stamina: 1.0,
             comfort: 0.6,
             stress: 0.1,
@@ -279,19 +283,44 @@ impl ProfileRegistry {
         let prof = self.get_or_create_mut(actor_seed, tick);
         prof.tier = tier;
         if let Some(sig) = signature {
+            if prof.base_signature.is_none() {
+                prof.base_signature = Some(sig.clone());
+            }
             prof.signature = Some(sig);
         }
     }
 
     pub fn find_by_signature(&self, sig: &ActorSignature) -> Option<u64> {
+        let sig_matches = |s: &ActorSignature| {
+            s.archetype_hash == sig.archetype_hash
+                && s.skeleton_hash == sig.skeleton_hash
+                && s.outfit_hash == sig.outfit_hash
+        };
+        if let Some(p) = self
+            .profiles
+            .values()
+            .find(|p| p.signature.as_ref().is_some_and(sig_matches))
+        {
+            return Some(p.actor_seed);
+        }
+        self.profiles
+            .values()
+            .find(|p| p.base_signature.as_ref().is_some_and(sig_matches))
+            .map(|p| p.actor_seed)
+    }
+
+    /// Match a signature against `base_signature` or current `signature` tolerating outfit changes
+    /// (matching `archetype_hash` and `skeleton_hash`).
+    pub fn find_by_base_archetype_and_skeleton(&self, sig: &ActorSignature) -> Option<u64> {
+        let loose_matches = |s: &ActorSignature| {
+            s.archetype_hash == sig.archetype_hash
+                && (sig.skeleton_hash == 0 || s.skeleton_hash == sig.skeleton_hash)
+        };
         self.profiles
             .values()
             .find(|p| {
-                p.signature.as_ref().is_some_and(|s| {
-                    s.archetype_hash == sig.archetype_hash
-                        && s.skeleton_hash == sig.skeleton_hash
-                        && s.outfit_hash == sig.outfit_hash
-                })
+                p.base_signature.as_ref().is_some_and(loose_matches)
+                    || p.signature.as_ref().is_some_and(loose_matches)
             })
             .map(|p| p.actor_seed)
     }

@@ -606,6 +606,83 @@ function host.promote_actor_vip(actor_handle, alias_opt) end
 function host.set_game_timer(actor_handle, key, delay_game_sec, repeat_opt) end
 
 -- ============================================================================
+-- Phase 3: 3D Spatial Audio, Virtual Radio, Per-Mod Settings/Storage & Console
+-- ============================================================================
+
+--- Stages playing a `.wav`/Ogg audio file or `[[audio_overrides]]` sound ID via the off-thread 3D mixer.
+---@param path_or_id string Virtual path, pack-relative path, or overridden sound name.
+---@param opts? { actor_handle?: EntityHandle, bone?: string, pos?: { x?: number, y?: number, z?: number } | number[], volume?: number, pitch?: number, looping?: boolean, bus?: "master" | "voice" | "sfx" | "radio" | "ambient", lipsync?: boolean }
+---@return integer voice_id Non-zero handle on success (`0` on validation failure).
+function host.play_audio(path_or_id, opts) end
+
+--- Stages stopping an active audio voice returned by `host.play_audio`.
+---@param voice_id integer
+---@return boolean
+function host.stop_audio(voice_id) end
+
+--- Stages tuning the custom virtual radio station (pass `nil` or `""` to turn off).
+---@param station_id_opt? string
+---@return boolean
+function host.set_radio_station(station_id_opt) end
+
+--- Reads a typed setting from the plugin's per-mod `settings.toml` (`%LOCALAPPDATA%/Backlot/user/mods/<id>/settings.toml`).
+---@param key string
+---@return boolean | number | string | nil
+function host.setting_get(key) end
+
+--- Updates or clears (`nil`) a typed setting in the plugin's per-mod settings store.
+---@param key string
+---@param value boolean | number | string | nil
+---@return boolean
+function host.setting_set(key, value) end
+
+--- Atomically flushes the plugin's per-mod `settings.toml` to disk.
+---@return boolean
+function host.setting_save() end
+
+--- Reads a UTF-8 file relative to this plugin's sandboxed `files/` directory (`nil` if absent; rejects `..` traversal).
+---@param rel_path string
+---@return string | nil
+function host.read_mod_file(rel_path) end
+
+--- Atomically writes a UTF-8 file relative to this plugin's sandboxed `files/` directory (max `1 MiB`; rejects `..` traversal).
+---@param rel_path string
+---@param content string
+---@return boolean
+function host.write_mod_file(rel_path, content) end
+
+--- Appends a formatted line to the in-game developer console scrollback.
+---@param msg string
+---@param level_opt? "debug" | "info" | "warn" | "error"
+---@return boolean
+function host.console_print(msg, level_opt) end
+
+--- Registers a custom developer console command (`backlot:console_cmd:<name>` delivered to `on_custom_event`).
+---@param name string Lowercase command name without whitespace.
+---@param help_text_opt? string Help description listed by `help`.
+---@return boolean
+function host.register_console_command(name, help_text_opt) end
+
+--- Enqueues a modal free-text input dialog (submitting triggers `"backlot:text_prompt_submitted"` on `on_custom_event`).
+---@param prompt_id string
+---@param title string
+---@param opts? { placeholder?: string, initial_value?: string, max_len?: integer }
+---@return boolean
+function host.ask_text(prompt_id, title, opts) end
+
+--- Retrieves the latest accepted user string submitted for `prompt_id`, or `nil` if not yet submitted.
+---@param prompt_id string
+---@return string | nil
+function host.get_text_prompt_result(prompt_id) end
+
+--- Ergonomic shorthand globals referencing `host.setting_*` and console/modal APIs.
+---@type { get: fun(key: string): any, set: fun(key: string, value: any): boolean, save: fun(): boolean }
+settings = nil
+
+---@type { console: fun(msg: string, level_opt?: string): boolean, command: fun(name: string, help_text_opt?: string): boolean, ask_text: fun(prompt_id: string, title: string, opts?: table): boolean }
+m = nil
+
+-- ============================================================================
 -- Optional Global Hook Callbacks (Define any subset in your `plugin.lua`)
 -- ============================================================================
 

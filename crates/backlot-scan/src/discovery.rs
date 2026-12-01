@@ -172,10 +172,11 @@ pub enum DiscoveryDomain {
     Input,
     PhysicsCloth,
     AppearanceWanted,
+    VfsStreaming,
 }
 
 impl DiscoveryDomain {
-    pub const ALL: [DiscoveryDomain; 10] = [
+    pub const ALL: [DiscoveryDomain; 11] = [
         Self::ScriptVm,
         Self::Ui,
         Self::Animation,
@@ -186,6 +187,7 @@ impl DiscoveryDomain {
         Self::Input,
         Self::PhysicsCloth,
         Self::AppearanceWanted,
+        Self::VfsStreaming,
     ];
 
     pub fn from_str_lossy(raw: &str) -> Option<Self> {
@@ -202,6 +204,7 @@ impl DiscoveryDomain {
             "appearance_wanted" | "appearance" | "wanted" | "wearables" => {
                 Some(Self::AppearanceWanted)
             }
+            "vfs_streaming" | "vfs" | "streaming" | "par" => Some(Self::VfsStreaming),
             _ => None,
         }
     }
@@ -218,6 +221,7 @@ impl DiscoveryDomain {
             Self::Input => "input",
             Self::PhysicsCloth => "physics_cloth",
             Self::AppearanceWanted => "appearance_wanted",
+            Self::VfsStreaming => "vfs_streaming",
         }
     }
 }
@@ -290,8 +294,18 @@ pub const DEFAULT_RAGE_ANCHOR_CATALOG: &[AnchorCatalogSpec] = &[
     },
     AnchorCatalogSpec {
         domain: DiscoveryDomain::Audio,
-        strings: &["audSpeechAudioEntity"],
-        rtti_queries: &["audEntity", "audSpeechAudioEntity"],
+        strings: &[
+            "audSpeechAudioEntity",
+            "audRadioAudioEntity",
+            "audNorthAudioEngine",
+            ".awc",
+        ],
+        rtti_queries: &[
+            "audEntity",
+            "audSpeechAudioEntity",
+            "audRadioAudioEntity",
+            "audNorthAudioEngine",
+        ],
     },
     AnchorCatalogSpec {
         domain: DiscoveryDomain::Input,
@@ -307,6 +321,25 @@ pub const DEFAULT_RAGE_ANCHOR_CATALOG: &[AnchorCatalogSpec] = &[
         domain: DiscoveryDomain::AppearanceWanted,
         strings: &["CPedProp", "CWanted", "CShopPedApparel"],
         rtti_queries: &["CPedProp", "CWanted", "CShopPedApparel"],
+    },
+    AnchorCatalogSpec {
+        domain: DiscoveryDomain::VfsStreaming,
+        strings: &[
+            "fiDevice",
+            "fiPackfile",
+            "CDataFileMgr",
+            "CStreaming",
+            "parManager",
+            "gameconfig.xml",
+        ],
+        rtti_queries: &[
+            "fiDevice",
+            "fiPackfile",
+            "CDataFileMgr",
+            "CStreaming",
+            "parManager",
+            "fwBasePool",
+        ],
     },
 ];
 

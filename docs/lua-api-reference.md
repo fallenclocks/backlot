@@ -135,6 +135,27 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 ---
 
+## 6B. Spatial Audio, Virtual Radio, Per-Mod Settings/Storage & Dev Console (Phase 3)
+
+| Function | Parameters | Returns | Used For & Notes |
+| :--- | :--- | :--- | :--- |
+| `host.play_audio(path_or_id, opts?)` | `path_or_id: string`, `opts?: { actor_handle?, bone?, pos?, volume?, pitch?, looping?, bus?, lipsync? }` | `integer` | Stages playback via the off-thread 3D mixer (`[[audio_overrides]]`, VFS virtual paths, or pack/plugin `.wav`/Ogg). Setting `lipsync = true` drives real-time `FACIAL_*` viseme overrides. |
+| `host.stop_audio(voice_id)` | `voice_id: integer` | `boolean` | Stops an active audio voice returned by `host.play_audio`. |
+| `host.set_radio_station(station_id?)` | `station_id?: string \| nil` | `boolean` | Tunes the custom virtual radio station (pass `nil` or `""` to turn off). |
+| `host.setting_get(key)` | `key: string` | `bool \| num \| string \| nil` | Reads a typed setting from per-mod `settings.toml` (also exposed as `settings.get`). |
+| `host.setting_set(key, value)` | `key: string`, `value: bool \| num \| string \| nil` | `boolean` | Sets or removes (`nil`) a typed key in per-mod `settings.toml` (also exposed as `settings.set`). |
+| `host.setting_save()` | *(none)* | `boolean` | Atomically saves per-mod `settings.toml` under `%LOCALAPPDATA%\Backlot\user\mods\<id>\` (also exposed as `settings.save`). |
+| `host.read_mod_file(rel_path)` | `rel_path: string` | `string \| nil` | Safely reads UTF-8 text under `<mod_storage>/files/` (`..` traversal rejected). |
+| `host.write_mod_file(rel_path, content)` | `rel_path: string`, `content: string` | `boolean` | Atomically writes UTF-8 text (max 1 MiB) under `<mod_storage>/files/` (`..` traversal rejected). |
+| `host.console_print(msg, level?)` | `msg: string`, `level?: string` | `boolean` | Prints a line to the in-game developer console (`m.console`). |
+| `host.register_console_command(name, help_text?)` | `name: string`, `help_text?: string` | `boolean` | Registers a custom command tab-completable in the dev console (`m.command`; dispatches `"backlot:console_cmd:<name>"` on `on_custom_event`). |
+| `host.ask_text(prompt_id, title, opts?)` | `prompt_id, title: string`, `opts?: { placeholder?, initial_value?, max_len? }` | `boolean` | Enqueues a free-text input modal (`m.ask_text`; submitting emits `"backlot:text_prompt_submitted"` on `on_custom_event`). |
+| `host.get_text_prompt_result(prompt_id)` | `prompt_id: string` | `string \| nil` | Reads the latest accepted text submitted for `prompt_id`. |
+
+**Shorthand Globals:** `settings = { get, set, save }` and `m = { console, command, ask_text }` mirror the corresponding `host.*` functions directly.
+
+---
+
 ## 7. Genre Cookbook: "Which Primitive Should I Use?"
 
 Every recipe below uses **only APIs shipped in SDK v0.9 today** and passes `backlot-cli conformance`.

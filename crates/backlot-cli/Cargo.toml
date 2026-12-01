@@ -16,3 +16,6 @@ backlot-scan.workspace = true
 backlot-runtime = { workspace = true, features = ["menu"] }
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+backlot-plugin-abi.workspace = true

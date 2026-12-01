@@ -14,7 +14,14 @@
     { "required": ["sockets"] },
     { "required": ["contact_drivers"] },
     { "required": ["spring_bones"] },
-    { "required": ["garment_states"] }
+    { "required": ["garment_states"] },
+    { "required": ["vfs_mounts"] },
+    { "required": ["meta_patches"] },
+    { "required": ["mlo_carve_outs"] },
+    { "required": ["world_swaps"] },
+    { "required": ["pool_hints"] },
+    { "required": ["audio_overrides"] },
+    { "required": ["radio_stations"] }
   ],
   "properties": {
     "schema_version": {
@@ -217,6 +224,41 @@
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/GarmentRuleSpec" },
       "default": {}
+    },
+    "vfs_mounts": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "meta_patches": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "mlo_carve_outs": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "world_swaps": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "pool_hints": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "audio_overrides": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "radio_stations": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
     }
   },
   "$defs": {

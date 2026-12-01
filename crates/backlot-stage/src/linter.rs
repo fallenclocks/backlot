@@ -211,13 +211,20 @@ pub fn lint_manifest_with_externals(
         && manifest.contact_drivers.is_empty()
         && manifest.spring_bones.is_empty()
         && manifest.garment_states.is_empty()
+        && manifest.vfs_mounts.is_empty()
+        && manifest.meta_patches.is_empty()
+        && manifest.mlo_carve_outs.is_empty()
+        && manifest.world_swaps.is_empty()
+        && manifest.pool_hints.is_empty()
+        && manifest.audio_overrides.is_empty()
+        && manifest.radio_stations.is_empty()
     {
         issues.push(LintIssue {
             code: "E0203",
             severity: LintSeverity::Error,
             field: "scenes".into(),
-            message: "pack must define at least one scene, override, distribution, anim_layer, socket, contact_driver, spring_bone, or garment_state".into(),
-            hint: Some("Add at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `[sockets.<name>]`, `[[contact_drivers]]`, `[[spring_bones]]`, or `[garment_states.<name>]` entry.".into()),
+            message: "pack must define at least one scene, override, distribution, anim_layer, socket, contact_driver, spring_bone, garment_state, VFS/world/pool, or audio/radio section".into(),
+            hint: Some("Add at least one `[[scenes]]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `[sockets.<name>]`, `[[contact_drivers]]`, `[[spring_bones]]`, `[garment_states.<name>]`, `[[vfs_mounts]]`, `[[meta_patches]]`, `[[mlo_carve_outs]]`, `[[world_swaps]]`, `[[pool_hints]]`, `[[audio_overrides]]`, or `[[radio_stations]]` entry.".into()),
         });
     }
 
@@ -1583,8 +1590,202 @@ pub fn lint_manifest_with_externals(
     }
 
     lint_contact_drivers_and_spring_bones(manifest, external_sockets, &mut issues);
+    lint_vfs_and_world_sections(manifest, &mut issues);
+    lint_audio_sections(manifest, &mut issues);
 
     issues
+}
+
+fn lint_audio_sections(manifest: &PackManifest, issues: &mut Vec<LintIssue>) {
+    for (idx, ov) in manifest.audio_overrides.iter().enumerate() {
+        if ov.id.trim().is_empty()
+            || ov.target_sound_name.trim().is_empty()
+            || ov.replacement_paths.is_empty()
+        {
+            issues.push(LintIssue {
+                code: "E0232",
+                severity: LintSeverity::Error,
+                field: format!("audio_overrides[{idx}]"),
+                message: "audio_overrides entry requires non-empty `id`, `target_sound_name`, and `replacement_paths`".into(),
+                hint: None,
+            });
+        }
+        if !ov.chance.is_finite() || !(0.0..=1.0).contains(&ov.chance) {
+            issues.push(LintIssue {
+                code: "E0232",
+                severity: LintSeverity::Error,
+                field: format!("audio_overrides[{idx}].chance"),
+                message: "audio_overrides `chance` must be finite and in `0.0..=1.0`".into(),
+                hint: None,
+            });
+        }
+        if !ov.volume_scale.is_finite() || ov.volume_scale <= 0.0 || !ov.pitch_scale.is_finite() || ov.pitch_scale <= 0.0 {
+            issues.push(LintIssue {
+                code: "E0232",
+                severity: LintSeverity::Error,
+                field: format!("audio_overrides[{idx}].volume_scale"),
+                message: "audio_overrides `volume_scale` and `pitch_scale` must be finite and > 0".into(),
+                hint: None,
+            });
+        }
+        for (p_idx, rp) in ov.replacement_paths.iter().enumerate() {
+            if let Err(err) = backlot_vfs::validate_relative_source_path(rp) {
+                issues.push(LintIssue {
+                    code: "E0232",
+                    severity: LintSeverity::Error,
+                    field: format!("audio_overrides[{idx}].replacement_paths[{p_idx}]"),
+                    message: format!("invalid audio replacement path `{rp}`: {err}"),
+                    hint: Some("Use a pack-relative path (e.g. `audio/pistol.wav`) without `..` or drive letters.".into()),
+                });
+            }
+        }
+    }
+
+    for (idx, st) in manifest.radio_stations.iter().enumerate() {
+        if st.id.trim().is_empty() || st.display_name.trim().is_empty() || st.tracks.is_empty() {
+            issues.push(LintIssue {
+                code: "E0232",
+                severity: LintSeverity::Error,
+                field: format!("radio_stations[{idx}]"),
+                message: "radio_stations entry requires non-empty `id`, `display_name`, and `tracks`".into(),
+                hint: None,
+            });
+        }
+        for (t_idx, tr) in st.tracks.iter().enumerate() {
+            if tr.id.trim().is_empty() || !tr.duration_sec.is_finite() || tr.duration_sec < 0.0 {
+                issues.push(LintIssue {
+                    code: "E0232",
+                    severity: LintSeverity::Error,
+                    field: format!("radio_stations[{idx}].tracks[{t_idx}]"),
+                    message: "radio track requires non-empty `id` and finite non-negative `duration_sec`".into(),
+                    hint: None,
+                });
+            }
+            if let Err(err) = backlot_vfs::validate_relative_source_path(&tr.source_path) {
+                issues.push(LintIssue {
+                    code: "E0232",
+                    severity: LintSeverity::Error,
+                    field: format!("radio_stations[{idx}].tracks[{t_idx}].source_path"),
+                    message: format!("invalid radio track source_path `{}`: {err}", tr.source_path),
+                    hint: Some("Use a pack-relative path (e.g. `audio/track1.ogg`) without `..` or drive letters.".into()),
+                });
+            }
+        }
+    }
+}
+
+fn lint_vfs_and_world_sections(manifest: &PackManifest, issues: &mut Vec<LintIssue>) {
+    for (idx, m) in manifest.vfs_mounts.iter().enumerate() {
+        if let Err(err) = backlot_vfs::normalize_virtual_path(&m.virtual_path) {
+            issues.push(LintIssue {
+                code: "E0230",
+                severity: LintSeverity::Error,
+                field: format!("vfs_mounts[{idx}].virtual_path"),
+                message: format!("invalid virtual_path `{}`: {err}", m.virtual_path),
+                hint: Some("Use a safe RAGE virtual path like `common:/data/...` without `..` traversal.".into()),
+            });
+        }
+        if let Err(err) = backlot_vfs::validate_relative_source_path(&m.source_path) {
+            issues.push(LintIssue {
+                code: "E0230",
+                severity: LintSeverity::Error,
+                field: format!("vfs_mounts[{idx}].source_path"),
+                message: format!("invalid source_path `{}`: {err}", m.source_path),
+                hint: Some("Use a pack-relative path (e.g. `vfs/file.meta`) without `..` or drive letters.".into()),
+            });
+        }
+    }
+
+    for (idx, p) in manifest.meta_patches.iter().enumerate() {
+        if p.id.trim().is_empty() || p.record_key.trim().is_empty() || p.ops.is_empty() {
+            issues.push(LintIssue {
+                code: "E0231",
+                severity: LintSeverity::Error,
+                field: format!("meta_patches[{idx}]"),
+                message: "meta_patches entry must have non-empty `id`, `record_key`, and at least one `ops` entry".into(),
+                hint: None,
+            });
+        }
+        if let Some(vp) = &p.target_virtual_path {
+            if let Err(err) = backlot_vfs::normalize_virtual_path(vp) {
+                issues.push(LintIssue {
+                    code: "E0230",
+                    severity: LintSeverity::Error,
+                    field: format!("meta_patches[{idx}].target_virtual_path"),
+                    message: format!("invalid target_virtual_path `{vp}`: {err}"),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    for (idx, mlo) in manifest.mlo_carve_outs.iter().enumerate() {
+        let valid_bounds = (0..3).all(|axis| {
+            mlo.bounds_min[axis].is_finite()
+                && mlo.bounds_max[axis].is_finite()
+                && mlo.bounds_min[axis] <= mlo.bounds_max[axis]
+        });
+        if mlo.id.trim().is_empty() || !valid_bounds {
+            issues.push(LintIssue {
+                code: "E0230",
+                severity: LintSeverity::Error,
+                field: format!("mlo_carve_outs[{idx}]"),
+                message: format!(
+                    "mlo_carve_out `{}` requires non-empty `id` and finite `bounds_min <= bounds_max`",
+                    mlo.id
+                ),
+                hint: None,
+            });
+        }
+        for (p_idx, p) in mlo
+            .ymap_paths
+            .iter()
+            .chain(&mlo.ytyp_paths)
+            .chain(&mlo.ybn_paths)
+            .enumerate()
+        {
+            if let Err(err) = backlot_vfs::normalize_virtual_path(p) {
+                issues.push(LintIssue {
+                    code: "E0230",
+                    severity: LintSeverity::Error,
+                    field: format!("mlo_carve_outs[{idx}].paths[{p_idx}]"),
+                    message: format!("invalid MLO virtual asset path `{p}`: {err}"),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    for (idx, ws) in manifest.world_swaps.iter().enumerate() {
+        if ws.id.trim().is_empty()
+            || ws.source_model.trim().is_empty()
+            || ws.target_models.is_empty()
+            || !ws.chance.is_finite()
+            || !(0.0..=1.0).contains(&ws.chance)
+        {
+            issues.push(LintIssue {
+                code: "E0231",
+                severity: LintSeverity::Error,
+                field: format!("world_swaps[{idx}]"),
+                message: format!(
+                    "world_swap `{}` requires non-empty `id`/`source_model`/`target_models` and `chance` in 0.0..=1.0",
+                    ws.id
+                ),
+                hint: None,
+            });
+        }
+        if let (Some(lo), Some(hi)) = (ws.bounds_min, ws.bounds_max) {
+            if (0..3).any(|a| !lo[a].is_finite() || !hi[a].is_finite() || lo[a] > hi[a]) {
+                issues.push(LintIssue {
+                    code: "E0231",
+                    severity: LintSeverity::Error,
+                    field: format!("world_swaps[{idx}].bounds_min"),
+                    message: "world_swap bounds_min must be <= bounds_max and finite".into(),
+                    hint: None,
+                });
+            }
+        }
+    }
 }
 
 fn lint_contact_drivers_and_spring_bones(

@@ -67,6 +67,37 @@ struct NavGoal {
     speed_mps: f32,
 }
 
+/// Recorded map blip registered on [`MockBridge`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MockBlip {
+    pub blip_id: InternedId,
+    pub position: [f32; 3],
+    pub target_entity: Option<EntityHandle>,
+    pub sprite: u32,
+    pub color: u32,
+    pub label: String,
+}
+
+/// Active AI package task recorded on [`MockBridge`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum MockAiPackageTask {
+    FollowEntity {
+        target: EntityHandle,
+        min_dist_m: f32,
+        max_dist_m: f32,
+    },
+    GuardPosition {
+        anchor_pos: [f32; 3],
+        radius_m: f32,
+        engage_hostiles: bool,
+    },
+    SandboxScenario {
+        anchor_pos: [f32; 3],
+        radius_m: f32,
+        scenario_hash: u64,
+    },
+}
+
 /// Deterministic headless `GameBridge` implementation for CI, macOS development,
 /// IK proportion-delta stress testing, and streaming-budget leak verification.
 #[derive(Debug)]
@@ -133,6 +164,9 @@ pub struct MockBridge {
     raw_native_calls: Vec<(u64, Vec<u64>)>,
     databinding_log: Vec<(String, String, String, bool, i32)>,
     direct_clips: BTreeMap<EntityHandle, (AnimDictHash, AnimClipHash, f32, bool)>,
+    active_blips: BTreeMap<InternedId, MockBlip>,
+    door_locks: BTreeMap<u64, bool>,
+    active_ai_packages: BTreeMap<EntityHandle, MockAiPackageTask>,
 }
 
 impl Default for MockBridge {
@@ -196,6 +230,9 @@ impl MockBridge {
             raw_native_calls: Vec::new(),
             databinding_log: Vec::new(),
             direct_clips: BTreeMap::new(),
+            active_blips: BTreeMap::new(),
+            door_locks: BTreeMap::new(),
+            active_ai_packages: BTreeMap::new(),
         }
     }
 
@@ -209,6 +246,38 @@ impl MockBridge {
 
     pub fn set_streaming_delay_ticks(&mut self, ticks: u8) {
         self.streaming_delay_ticks = ticks;
+    }
+
+    pub fn set_time_of_day_sec(&mut self, sec: u32) {
+        self.time_of_day_sec = sec % 86_400;
+    }
+
+    pub fn set_actor_interior(&mut self, actor: EntityHandle, interior_id: u32) {
+        if let Some(a) = self.actors.get_mut(&actor.raw) {
+            if a.snapshot.handle.gen == actor.gen {
+                a.snapshot.interior_id = interior_id;
+            }
+        }
+    }
+
+    pub fn set_actor_weapon(&mut self, actor: EntityHandle, weapon_hash: u32) {
+        if let Some(a) = self.actors.get_mut(&actor.raw) {
+            if a.snapshot.handle.gen == actor.gen {
+                a.snapshot.active_weapon_hash = weapon_hash;
+            }
+        }
+    }
+
+    pub fn active_blips(&self) -> &BTreeMap<InternedId, MockBlip> {
+        &self.active_blips
+    }
+
+    pub fn door_locks(&self) -> &BTreeMap<u64, bool> {
+        &self.door_locks
+    }
+
+    pub fn active_ai_packages(&self) -> &BTreeMap<EntityHandle, MockAiPackageTask> {
+        &self.active_ai_packages
     }
 
     /// Set a simulated terrain normal for slope-clearance testing.
@@ -258,6 +327,8 @@ impl MockBridge {
             active_anchor_id: None,
             vehicle_handle: None,
             vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
         };
 
         self.actors.insert(
@@ -1110,7 +1181,7 @@ impl MockBridge {
                     ped,
                     weapon_hash,
                     ammo,
-                    ..
+                    equip_now,
                 } => {
                     if !self.is_valid_actor(*ped) {
                         *dropped += 1;
@@ -1120,6 +1191,11 @@ impl MockBridge {
                         .entry(*ped)
                         .or_default()
                         .push((*weapon_hash, (*ammo).max(0)));
+                    if *equip_now {
+                        if let Some(a) = self.actors.get_mut(&ped.raw) {
+                            a.snapshot.active_weapon_hash = *weapon_hash;
+                        }
+                    }
                 }
                 PedCommand::RemoveAllWeapons { ped } => {
                     if !self.is_valid_actor(*ped) {
@@ -1127,6 +1203,9 @@ impl MockBridge {
                         return;
                     }
                     self.ped_weapons.remove(ped);
+                    if let Some(a) = self.actors.get_mut(&ped.raw) {
+                        a.snapshot.active_weapon_hash = 0;
+                    }
                 }
                 PedCommand::SetWantedLevel { level } => {
                     self.wanted_level = *level;
@@ -1167,6 +1246,76 @@ impl MockBridge {
                         } else if *core_index == 1 {
                             a.snapshot.stamina_norm = clamped;
                         }
+                    }
+                }
+                PedCommand::FollowEntity {
+                    ped,
+                    target,
+                    min_dist_m,
+                    max_dist_m,
+                } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.active_ai_packages.insert(
+                        *ped,
+                        MockAiPackageTask::FollowEntity {
+                            target: *target,
+                            min_dist_m: *min_dist_m,
+                            max_dist_m: *max_dist_m,
+                        },
+                    );
+                }
+                PedCommand::GuardPosition {
+                    ped,
+                    anchor_pos,
+                    radius_m,
+                    engage_hostiles,
+                } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.active_ai_packages.insert(
+                        *ped,
+                        MockAiPackageTask::GuardPosition {
+                            anchor_pos: *anchor_pos,
+                            radius_m: *radius_m,
+                            engage_hostiles: *engage_hostiles,
+                        },
+                    );
+                }
+                PedCommand::SandboxScenario {
+                    ped,
+                    anchor_pos,
+                    radius_m,
+                    scenario_hash,
+                } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.active_ai_packages.insert(
+                        *ped,
+                        MockAiPackageTask::SandboxScenario {
+                            anchor_pos: *anchor_pos,
+                            radius_m: *radius_m,
+                            scenario_hash: *scenario_hash,
+                        },
+                    );
+                }
+                PedCommand::ExitVehicle { ped, vehicle, .. } => {
+                    if !self.is_valid_actor(*ped) {
+                        *dropped += 1;
+                        return;
+                    }
+                    if let Some(a) = self.actors.get_mut(&ped.raw) {
+                        a.snapshot.vehicle_handle = None;
+                        a.snapshot.vehicle_seat = None;
+                    }
+                    if let Some(v) = self.vehicles.get_mut(&vehicle.raw) {
+                        v.occupants.retain(|(_, h)| *h != *ped);
                     }
                 }
             },
@@ -1468,6 +1617,32 @@ impl MockBridge {
                 WorldFxCommand::StopScreenEffect { name } => {
                     self.active_screen_effects.remove(name);
                 }
+                WorldFxCommand::SetBlip {
+                    blip_id,
+                    position,
+                    target_entity,
+                    sprite,
+                    color,
+                    label,
+                } => {
+                    self.active_blips.insert(
+                        *blip_id,
+                        MockBlip {
+                            blip_id: *blip_id,
+                            position: *position,
+                            target_entity: *target_entity,
+                            sprite: *sprite,
+                            color: *color,
+                            label: label.clone(),
+                        },
+                    );
+                }
+                WorldFxCommand::RemoveBlip { blip_id } => {
+                    self.active_blips.remove(blip_id);
+                }
+                WorldFxCommand::SetDoorLocked { door_hash, locked } => {
+                    self.door_locks.insert(*door_hash, *locked);
+                }
             },
             _ => {}
         }
@@ -1736,6 +1911,10 @@ impl GameBridge for MockBridge {
         out.weather_hash = self.weather_hash;
         out.time_of_day_sec = self.time_of_day_sec;
         out.police_bolo = self.police_bolo;
+        if let Some(player) = self.actors.get(&self.player_handle.raw) {
+            out.interior_id = player.snapshot.interior_id;
+            out.listener_transform = Some(player.snapshot.root);
+        }
 
         for actor in self.actors.values() {
             let start = out.bones.len() as u32;

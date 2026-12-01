@@ -4,6 +4,8 @@
 pub mod chronicle;
 pub mod persistence;
 pub mod profile;
+pub mod quest;
+pub mod schedule;
 pub mod sim;
 
 pub use chronicle::{
@@ -14,21 +16,29 @@ pub use chronicle::{
 
 pub use persistence::{
     compute_envelope_checksum, compute_payload_checksum, load_sidecar, load_sidecar_with_backup,
-    save_sidecar_atomic, save_sidecar_atomic_with_plugin_data, PersistenceError, SidecarEnvelope,
-    SidecarPayload, MAX_PLUGIN_COSAVE_KEYS, MAX_PLUGIN_COSAVE_PLUGINS, MAX_PLUGIN_COSAVE_VAL_BYTES,
-    MAX_SIDECAR_BYTES, MAX_SIDECAR_PROFILES, SIDECAR_MAGIC, SIDECAR_SCHEMA_VERSION,
+    save_sidecar_atomic, save_sidecar_atomic_full, save_sidecar_atomic_with_plugin_data,
+    PersistenceError, SidecarEnvelope, SidecarPayload, MAX_PLUGIN_COSAVE_KEYS,
+    MAX_PLUGIN_COSAVE_PLUGINS, MAX_PLUGIN_COSAVE_VAL_BYTES, MAX_SIDECAR_BYTES,
+    MAX_SIDECAR_PROFILES, MAX_SIDECAR_QUESTS, MAX_SIDECAR_SCHEDULES, SIDECAR_MAGIC,
+    SIDECAR_SCHEMA_VERSION,
 };
 pub use profile::{
     ActorProfile, ActorSignature, ActorTier, CustomMeterState, GameClockTimer, PersonalityTraits,
     ProfileRegistry, RelationshipMemory,
 };
+pub use quest::{
+    DynamicAliasBinding, DynamicAliasSpec, DynamicAliasStrategy, QuestActionSpec, QuestEventInput,
+    QuestGraphRuntime, QuestObjectiveSpec, QuestRuntimeState, QuestSpec, QuestStageSpec,
+    QuestTickOutput, QuestTransitionSpec, QuestTriggerKind,
+};
+pub use schedule::{ActorScheduleSpec, AiPackageKind, ScheduleEvaluator, ScheduleWindow};
 pub use sim::{ActorSim, CastReadView, LodRing, SimProposal};
 
 #[cfg(test)]
 mod tests {
     use backlot_bridge::{
-        hash_canonical_str, ActorSnapshot, ActorStateFlags, EntityHandle, SkeletonMetrics,
-        TransformPod, WitnessEvent, WorldSnapshot,
+        hash_canonical_str, ActorSnapshot, ActorStateFlags, EntityHandle, SceneCommand,
+        SkeletonMetrics, TransformPod, WitnessEvent, WorldSnapshot,
     };
     use backlot_stage::{ActorContextView, CoreMeter, RelMetric};
 
@@ -52,6 +62,8 @@ mod tests {
             active_anchor_id: None,
             vehicle_handle: None,
             vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
         }
     }
 
@@ -449,6 +461,8 @@ mod tests {
         let payload = SidecarPayload {
             profiles: vec![prof],
             plugin_data: Default::default(),
+            quests: Default::default(),
+            active_schedules: Default::default(),
         };
         let env = SidecarEnvelope {
             magic: SIDECAR_MAGIC.to_string(),
@@ -497,6 +511,8 @@ mod tests {
         let payload = SidecarPayload {
             profiles,
             plugin_data: Default::default(),
+            quests: Default::default(),
+            active_schedules: Default::default(),
         };
         let checksum =
             compute_envelope_checksum(SIDECAR_SCHEMA_VERSION, 7, 1.0, &payload).unwrap();
@@ -642,6 +658,8 @@ mod tests {
             bone_slice: (0, 0),
             vehicle_handle: None,
             vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
         });
         world.actors.push(ActorSnapshot {
             handle: subject,
@@ -660,6 +678,8 @@ mod tests {
             bone_slice: (0, 0),
             vehicle_handle: None,
             vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
         });
         world.witnesses.push(WitnessEvent {
             witness,
@@ -734,6 +754,8 @@ mod tests {
             bone_slice: (0, 0),
             vehicle_handle: None,
             vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
         });
         let mut cmds = Vec::new();
         let _ = sim.tick_1hz_with_actor_tags(&world, &[], &mut cmds);
@@ -766,5 +788,266 @@ mod tests {
             .unwrap();
         assert!(timer.expires_at_game_sec > 5000.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_gtasim1_sidecar_omitting_quests_and_base_sig_validates_exact_checksum() {
+        let legacy_payload_raw = r#"{"profiles":[{"actor_seed":42,"personality":{"boldness":0.5,"sociability":0.6,"volatility":0.2},"tier":"promoted","stamina":1.0,"comfort":0.5,"stress":0.0,"engagement":0.5,"custom_meters":{},"status_tags":{},"relationships":{}}]}"#;
+        let legacy_bytes = legacy_payload_raw.as_bytes();
+        let mut h: u32 = 0x811c9dc5;
+        for bytes in [
+            &SIDECAR_SCHEMA_VERSION.to_le_bytes()[..],
+            &77u64.to_le_bytes()[..],
+            &12.5f64.to_bits().to_le_bytes()[..],
+            legacy_bytes,
+        ] {
+            for &b in bytes {
+                h ^= b as u32;
+                h = h.wrapping_mul(0x01000193);
+            }
+        }
+        let legacy_env_json = format!(
+            r#"{{"magic":"{SIDECAR_MAGIC}","schema_version":{SIDECAR_SCHEMA_VERSION},"save_slot_hash":77,"saved_at_sim_sec":12.5,"checksum":{h},"payload":{legacy_payload_raw}}}"#
+        );
+        let dir =
+            std::env::temp_dir().join(format!("backlot_legacy_sidecar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("legacy.simstate");
+        std::fs::write(&p, legacy_env_json).unwrap();
+
+        let loaded = load_sidecar(&p).expect("legacy v1 GTASIM1 checksum must still pass");
+        assert_eq!(loaded.payload.profiles.len(), 1);
+        assert!(loaded.payload.quests.is_empty());
+        assert!(loaded.payload.active_schedules.is_empty());
+
+        // Also confirm saving empty quests/schedules omits those keys identically.
+        let p2 = dir.join("empty_new.simstate");
+        let saved = save_sidecar_atomic(&p2, 77, 12.5, &ProfileRegistry::default()).unwrap();
+        let saved_val = serde_json::to_value(&saved.payload).unwrap();
+        assert!(saved_val.get("quests").is_none());
+        assert!(saved_val.get("active_schedules").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quest_graph_transitions_and_dynamic_alias_rebinds_across_despawn_and_outfit_change() {
+        let mut sim = ActorSim::new(16);
+        sim.promote_actor(
+            707,
+            ActorTier::Vip,
+            Some(ActorSignature {
+                archetype_hash: 0xDEAD_BEEF,
+                skeleton_hash: 0x1111,
+                outfit_hash: 0x2222,
+                wearables_bits: 0,
+                alias: Some("Contact".into()),
+            }),
+        );
+        // Simulate outfit swap preserving `base_signature`.
+        if let Some(p) = sim.registry.get_mut(707, 1) {
+            p.signature = Some(ActorSignature {
+                archetype_hash: 0xDEAD_BEEF,
+                skeleton_hash: 0x1111,
+                outfit_hash: 0x9999,
+                wearables_bits: 1,
+                alias: Some("Contact".into()),
+            });
+        }
+
+        let mut quests = QuestGraphRuntime::new();
+        quests.register_quest(QuestSpec {
+            id: "heist_intro".into(),
+            title: "Beach Rendezvous".into(),
+            initial_stage: "meet".into(),
+            aliases: vec![DynamicAliasSpec {
+                id: "vip_contact".into(),
+                strategy: DynamicAliasStrategy::BySignature {
+                    signature: ActorSignature {
+                        archetype_hash: 0xDEAD_BEEF,
+                        skeleton_hash: 0x1111,
+                        outfit_hash: 0x2222,
+                        wearables_bits: 0,
+                        alias: Some("Contact".into()),
+                    },
+                },
+                optional: false,
+                allow_dead: false,
+                rebind_on_despawn: true,
+            }],
+            stages: vec![
+                QuestStageSpec {
+                    id: "meet".into(),
+                    terminal: false,
+                    completed_status: false,
+                    objectives: vec![QuestObjectiveSpec {
+                        id: "arrive".into(),
+                        description: "Enter pier zone".into(),
+                        optional: false,
+                    }],
+                    on_enter: vec![
+                        QuestActionSpec::SetBlip {
+                            blip_id: "meet_blip".into(),
+                            target_alias: Some("vip_contact".into()),
+                            position: [10.0, 20.0, 0.0],
+                            sprite: 1,
+                            color: 2,
+                            label: "Meet Contact".into(),
+                        },
+                        QuestActionSpec::SetDoorLocked {
+                            door_hash: 0xABCD,
+                            locked: true,
+                        },
+                    ],
+                    on_exit: vec![QuestActionSpec::RemoveBlip {
+                        blip_id: "meet_blip".into(),
+                    }],
+                    transitions: vec![QuestTransitionSpec {
+                        to_stage: "vault".into(),
+                        trigger: QuestTriggerKind::EnterZone {
+                            zone_id: "pier".into(),
+                        },
+                        conditions: vec![],
+                    }],
+                },
+                QuestStageSpec {
+                    id: "vault".into(),
+                    terminal: true,
+                    completed_status: true,
+                    objectives: vec![],
+                    on_enter: vec![
+                        QuestActionSpec::SetDoorLocked {
+                            door_hash: 0xABCD,
+                            locked: false,
+                        },
+                        QuestActionSpec::AdjustCashCents {
+                            delta_cents: 50_000,
+                        },
+                    ],
+                    on_exit: vec![],
+                    transitions: vec![],
+                },
+            ],
+        });
+        assert!(quests.start_quest("heist_intro", 100.0, false));
+
+        let mut world = WorldSnapshot {
+            tick: 1,
+            game_clock_sec: 100.0,
+            ..Default::default()
+        };
+        let mut vip = make_actor(5, 707, ActorStateFlags::empty());
+        vip.archetype_hash = 0xDEAD_BEEF;
+        vip.outfit_hash = 0x9999;
+        world.actors.push(vip);
+
+        let out1 = quests.tick(&world, &sim.registry, &sim.snapshot_read_view(), &[]);
+        assert!(out1.commands.iter().any(|c| matches!(
+            c,
+            SceneCommand::WorldFx(backlot_bridge::WorldFxCommand::SetBlip { target_entity: Some(h), .. }) if h.raw == 5
+        )));
+
+        // Despawn & respawn VIP on a new handle -> DynamicAlias rebinds transparently.
+        world.actors.clear();
+        let _ = quests.tick(&world, &sim.registry, &sim.snapshot_read_view(), &[]);
+        assert!(quests.state("heist_intro").unwrap().aliases["vip_contact"].live_handle.is_none());
+
+        let mut vip2 = make_actor(9, 707, ActorStateFlags::empty());
+        vip2.archetype_hash = 0xDEAD_BEEF;
+        vip2.outfit_hash = 0x9999;
+        world.actors.push(vip2);
+        let out2 = quests.tick(
+            &world,
+            &sim.registry,
+            &sim.snapshot_read_view(),
+            &[QuestEventInput::ZoneEntered("pier".into())],
+        );
+        assert_eq!(quests.state("heist_intro").unwrap().current_stage, "vault");
+        assert!(quests.state("heist_intro").unwrap().completed);
+        assert_eq!(
+            quests.state("heist_intro").unwrap().aliases["vip_contact"].live_handle,
+            Some(EntityHandle::new(9, 1))
+        );
+        assert!(out2.stage_changes.len() == 1);
+    }
+
+    #[test]
+    fn schedule_evaluator_handles_midnight_wraparound_and_yields_to_scene_lease() {
+        let mut eval = ScheduleEvaluator::new();
+        eval.register_schedule(ActorScheduleSpec {
+            actor_seed: 55,
+            windows: vec![
+                ScheduleWindow {
+                    id: "night_guard".into(),
+                    start_sec_of_day: 22 * 3600,
+                    end_sec_of_day: 6 * 3600,
+                    priority: 10,
+                    package: AiPackageKind::Guard {
+                        anchor_pos: [10.0, 20.0, 0.0],
+                        radius_m: 8.0,
+                        engage_hostiles: true,
+                    },
+                },
+                ScheduleWindow {
+                    id: "day_sandbox".into(),
+                    start_sec_of_day: 6 * 3600,
+                    end_sec_of_day: 22 * 3600,
+                    priority: 10,
+                    package: AiPackageKind::Sandbox {
+                        anchor_pos: [0.0, 0.0, 0.0],
+                        radius_m: 4.0,
+                        scenario_tag: "smoke_bench".into(),
+                    },
+                },
+            ],
+        });
+
+        let npc = EntityHandle::new(3, 1);
+        let mut world = WorldSnapshot {
+            tick: 1,
+            sim_time_sec: 1.0,
+            time_of_day_sec: 23 * 3600,
+            ..Default::default()
+        };
+        world.actors.push(make_actor(3, 55, ActorStateFlags::empty()));
+
+        let mut leases = backlot_stage::EntityLeaseRegistry::new();
+        let mut cmds = Vec::new();
+        eval.tick(&world, &mut leases, &mut cmds);
+        assert_eq!(eval.active_window_id(55), Some("night_guard"));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::Ped(backlot_bridge::PedCommand::GuardPosition { ped, .. }) if *ped == npc
+        )));
+
+        // Advance to 01:00 (still in midnight wraparound window).
+        cmds.clear();
+        world.tick = 2;
+        world.sim_time_sec = 2.0;
+        world.time_of_day_sec = 3600;
+        eval.tick(&world, &mut leases, &mut cmds);
+        assert_eq!(eval.active_window_id(55), Some("night_guard"));
+        assert!(cmds.is_empty(), "edge-triggered should not re-emit inside same window");
+
+        // Switch to day_sandbox (08:00), then preempt with a FullBodyScene lease.
+        world.time_of_day_sec = 8 * 3600;
+        eval.tick(&world, &mut leases, &mut cmds);
+        assert_eq!(eval.active_window_id(55), Some("day_sandbox"));
+
+        leases
+            .acquire(
+                npc,
+                hash_canonical_str("test.scene"),
+                backlot_stage::LeaseScope::FullBodyScene,
+                100,
+                None,
+                backlot_stage::EmergencyReleaseMask::empty(),
+                &mut cmds,
+            )
+            .unwrap();
+        cmds.clear();
+        eval.tick(&world, &mut leases, &mut cmds);
+        assert!(eval.active_window_id(55).is_none());
+        assert!(cmds.is_empty());
     }
 }

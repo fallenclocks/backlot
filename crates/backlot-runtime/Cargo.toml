@@ -18,6 +18,8 @@ backlot-scan.workspace = true
 backlot-stage.workspace = true
 backlot-cast.workspace = true
 backlot-sdk.workspace = true
+backlot-vfs.workspace = true
+backlot-audio.workspace = true
 backlot-menu = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

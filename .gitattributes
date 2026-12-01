@@ -1,0 +1,2 @@
+templates/** text eol=lf
+store/*.toml text eol=lf

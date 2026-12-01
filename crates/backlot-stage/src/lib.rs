@@ -99,11 +99,16 @@ pub use local_sdf::{
 };
 pub use manifest::{
     parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
-    ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec, ContactRuleMode, ContactRuleSpec,
-    ContentRating, DistributionRuleSpec, DistributionTargetKind, EffectorSpec, LayerConditionNode,
-    ManifestParseError, PackAssetsSpec, PackManifest, PartialOverrideSpec, PostureState,
-    SceneTriggerSpec, SocketKind, SocketSpec, TriggerMode,
+    ConditionKind, ConditionSpec, ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec,
+    ContactRuleMode, ContactRuleSpec, ContentRating, DistributionRuleSpec, DistributionTargetKind,
+    EffectorSpec, LayerConditionNode, ManifestParseError, PackAssetsSpec, PackManifest,
+    PartialOverrideSpec, PostureState, SceneTriggerSpec, SocketKind, SocketSpec, TriggerMode,
 };
+pub use backlot_vfs::{
+    MetaPatchDomain, MetaPatchOp, MetaPatchSpec, MloCarveOutSpec, PoolHintSpec, PoolKind,
+    VfsMountSpec, WorldSwapSpec,
+};
+pub use backlot_audio::{AudioBus, AudioOverrideSpec, RadioStationSpec, RadioTrackSpec};
 pub use nudge::{AlignmentNudge, AlignmentNudgeStore, NudgeKey, MAX_NUDGE_BYTES};
 pub use pack_loader::{
     discover_manifest_paths, load_packs_from_dir, load_packs_quarantined, resolve_pack_load_order,
@@ -2945,6 +2950,8 @@ duration_sec = 2.0
             active_anchor_id: None,
             vehicle_handle: None,
             vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
         });
         let expired = reg.tick(&snap, &[actor], &mut cmds);
         assert_eq!(expired.len(), 1);

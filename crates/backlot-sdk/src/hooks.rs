@@ -185,6 +185,33 @@ pub enum DeferredPluginAction {
         actor_handle: u64,
         blend_out_sec: Option<f32>,
     },
+    PlayAudio {
+        owner_id: u64,
+        request_id: u64,
+        path_or_id: String,
+        actor_handle: Option<u64>,
+        bone_name: Option<String>,
+        pos_xyz: Option<[f32; 3]>,
+        volume: f32,
+        pitch: f32,
+        looping: bool,
+        bus: String,
+        lipsync: bool,
+    },
+    StopAudio {
+        voice_id: u64,
+    },
+    SetRadioStation {
+        station_id: Option<String>,
+    },
+    AskText {
+        owner_id: u64,
+        prompt_id: String,
+        title: String,
+        placeholder: String,
+        initial_value: String,
+        max_len: usize,
+    },
 }
 
 /// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
@@ -372,6 +399,7 @@ pub struct HookQueryState {
     pub plugin_data: BTreeMap<String, BTreeMap<String, String>>,
     pub config: BTreeMap<String, String>,
     pub menu_values: BTreeMap<u64, backlot_menu::MenuConfigValue>,
+    pub text_prompt_results: BTreeMap<u64, String>,
 }
 
 /// Host staging buffer passed to hooks during dispatch.
@@ -700,6 +728,41 @@ impl HookDispatchContext {
                 if *actor_handle == 0
                     || blend_out_sec.is_some_and(|b| !b.is_finite() || b < 0.0)
                 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::PlayAudio {
+                request_id,
+                path_or_id,
+                volume,
+                pitch,
+                pos_xyz,
+                ..
+            } => {
+                if *request_id == 0
+                    || path_or_id.trim().is_empty()
+                    || !volume.is_finite()
+                    || *volume < 0.0
+                    || !pitch.is_finite()
+                    || *pitch <= 0.0
+                    || pos_xyz.is_some_and(|p| !p.iter().all(|v| v.is_finite()))
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::StopAudio { voice_id } => {
+                if *voice_id == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetRadioStation { .. } => {}
+            DeferredPluginAction::AskText {
+                prompt_id,
+                title,
+                max_len,
+                ..
+            } => {
+                if prompt_id.trim().is_empty() || title.trim().is_empty() || *max_len == 0 {
                     return SdkStatus::InvalidHandle;
                 }
             }

@@ -852,6 +852,10 @@ pub struct ActorSnapshot {
     pub vehicle_handle: Option<EntityHandle>,
     #[serde(default)]
     pub vehicle_seat: Option<i8>,
+    #[serde(default)]
+    pub interior_id: u32,
+    #[serde(default)]
+    pub active_weapon_hash: u32,
 }
 
 /// First-class RAGE 9 vehicle snapshot with seat/occupant graph for moving-frame interactions.
@@ -903,6 +907,10 @@ pub struct WorldSnapshot {
     pub time_of_day_sec: u32,
     pub weather_hash: InternedId,
     pub venue_tag: InternedId,
+    #[serde(default)]
+    pub interior_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_transform: Option<TransformPod>,
     pub beat_bpm: f32,
     pub beat_phase: f32,
     pub actors: Vec<ActorSnapshot>,

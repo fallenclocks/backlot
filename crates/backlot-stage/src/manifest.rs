@@ -1,5 +1,9 @@
 use std::collections::BTreeMap;
 
+use backlot_audio::{AudioOverrideSpec, RadioStationSpec};
+use backlot_vfs::{
+    MetaPatchSpec, MloCarveOutSpec, PoolHintSpec, VfsMountSpec, WorldSwapSpec,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -62,6 +66,20 @@ pub struct PackManifest {
     pub spring_bones: Vec<SpringBoneSpec>,
     #[serde(default)]
     pub garment_states: BTreeMap<String, GarmentRuleSpec>,
+    #[serde(default)]
+    pub vfs_mounts: Vec<VfsMountSpec>,
+    #[serde(default)]
+    pub meta_patches: Vec<MetaPatchSpec>,
+    #[serde(default)]
+    pub mlo_carve_outs: Vec<MloCarveOutSpec>,
+    #[serde(default)]
+    pub world_swaps: Vec<WorldSwapSpec>,
+    #[serde(default)]
+    pub pool_hints: Vec<PoolHintSpec>,
+    #[serde(default)]
+    pub audio_overrides: Vec<AudioOverrideSpec>,
+    #[serde(default)]
+    pub radio_stations: Vec<RadioStationSpec>,
 }
 
 /// Content rating taxonomy for pack/scene catalog filtering.

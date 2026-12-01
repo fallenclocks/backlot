@@ -1,10 +1,17 @@
 //! Bounded, deterministic mod menu host and pluggable frontend abstraction for Backlot.
 
+pub mod console;
 pub mod creator_overlay;
 pub mod hotkeys;
 pub mod input_arbiter;
 pub mod native_mcm;
 pub mod ui_surface;
+
+pub use console::{
+    ConsoleCommandResult, ConsoleCommandSpec, ConsoleLine, DevConsoleState, TextPromptQueue,
+    TextPromptRequest, TextPromptResult, BUILT_IN_COMMANDS, MAX_CONSOLE_COMMANDS,
+    MAX_CONSOLE_HISTORY, MAX_CONSOLE_LINES, MAX_PENDING_TEXT_PROMPTS, MAX_TEXT_PROMPT_LEN,
+};
 
 pub use creator_overlay::{
     CreatorOverlayAction, CreatorOverlayState, OverlayTimelineState, OverlayTuningSliders,

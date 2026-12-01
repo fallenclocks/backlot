@@ -11,8 +11,9 @@ use std::{
 
 use backlot_bridge::{hash_canonical_str, EntityHandle};
 use backlot_menu::{
-    HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuConfigValue, MenuHost,
-    MenuItem, MenuTab, MenuValue, MAX_MENU_ITEMS, MAX_MENU_TABS,
+    ConsoleCommandSpec, ConsoleLine, DevConsoleState, HotkeyRegistration, HotkeyRegistry,
+    KeyChord, KeyModifiers, MenuConfigValue, MenuHost, MenuItem, MenuTab, MenuValue,
+    MAX_CONSOLE_COMMANDS, MAX_CONSOLE_LINES, MAX_MENU_ITEMS, MAX_MENU_TABS, MAX_TEXT_PROMPT_LEN,
 };
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
@@ -24,6 +25,7 @@ use crate::{
     abi::{unpack_opaque_handle, HookEvent, HookKind, HookResult, HookVerdict, MutableHookEvent, SdkStatus},
     hooks::{DeferredPluginAction, HookDispatchContext, HookQueryState, MAX_TRIGGER_SCENE_ACTORS},
     rpc::{RpcRegistry, MAX_RPC_PAYLOAD_BYTES},
+    mod_storage::ModSettingsStore,
     ui::{
         HudMeterEntry, InteractionPrompt, PromptMode, RadialMenuEntry, UiRegistry,
         MAX_HUD_METERS, MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
@@ -536,10 +538,14 @@ pub struct LuaPluginSandbox {
     staged_menu_tabs: Arc<Mutex<Vec<MenuTab>>>,
     staged_menu_items: Arc<Mutex<Vec<MenuItem>>>,
     staged_rpc_exports: Arc<Mutex<Vec<u64>>>,
+    staged_console_cmds: Arc<Mutex<Vec<ConsoleCommandSpec>>>,
+    staged_console_lines: Arc<Mutex<Vec<ConsoleLine>>>,
     committed_ui: Mutex<UiRegistry>,
     committed_menu: Mutex<MenuHost>,
     committed_hotkeys: Mutex<HotkeyRegistry>,
     committed_rpc_exports: Mutex<Vec<u64>>,
+    committed_console_cmds: Mutex<Vec<ConsoleCommandSpec>>,
+    committed_console_lines: Mutex<Vec<ConsoleLine>>,
     pending_logs: Arc<Mutex<Vec<PluginLogEntry>>>,
     last_error: Mutex<Option<String>>,
 }
@@ -584,6 +590,29 @@ fn resolve_hash_or_name(val: &mlua::Value) -> mlua::Result<u64> {
     }
 }
 
+fn parse_lua_pos_table(pos_tbl: &Table) -> mlua::Result<Option<[f32; 3]>> {
+    let (x, y, z) = if pos_tbl.contains_key("x")?
+        || pos_tbl.contains_key("y")?
+        || pos_tbl.contains_key("z")?
+    {
+        (
+            pos_tbl.get::<Option<f32>>("x")?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>("y")?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>("z")?.unwrap_or(0.0),
+        )
+    } else {
+        (
+            pos_tbl.get::<Option<f32>>(1)?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>(2)?.unwrap_or(0.0),
+            pos_tbl.get::<Option<f32>>(3)?.unwrap_or(0.0),
+        )
+    };
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some([x, y, z]))
+}
+
 const LUA_RPC_EXPORTS_REG_KEY: &str = "__backlot_rpc_exports";
 
 impl LuaPluginSandbox {
@@ -625,6 +654,26 @@ impl LuaPluginSandbox {
         plugin_dir: Option<PathBuf>,
         config: BTreeMap<String, String>,
         rpc: Arc<RpcRegistry>,
+    ) -> Result<Self, LuaSandboxError> {
+        Self::with_plugin_dir_config_rpc_and_storage(
+            plugin_name,
+            memory_limit_bytes,
+            instruction_budget,
+            plugin_dir,
+            config,
+            rpc,
+            None,
+        )
+    }
+
+    pub fn with_plugin_dir_config_rpc_and_storage(
+        plugin_name: impl Into<String>,
+        memory_limit_bytes: usize,
+        instruction_budget: u64,
+        plugin_dir: Option<PathBuf>,
+        config: BTreeMap<String, String>,
+        rpc: Arc<RpcRegistry>,
+        mod_storage_root: Option<PathBuf>,
     ) -> Result<Self, LuaSandboxError> {
         let plugin_name = plugin_name.into();
         let plugin_id_hash = hash_canonical_str(&plugin_name);
@@ -690,8 +739,17 @@ impl LuaPluginSandbox {
         let staged_menu_tabs = Arc::new(Mutex::new(Vec::<MenuTab>::new()));
         let staged_menu_items = Arc::new(Mutex::new(Vec::<MenuItem>::new()));
         let staged_rpc_exports = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let staged_console_cmds = Arc::new(Mutex::new(Vec::<ConsoleCommandSpec>::new()));
+        let staged_console_lines = Arc::new(Mutex::new(Vec::<ConsoleLine>::new()));
         let active_imports = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
         let pending_logs = Arc::new(Mutex::new(Vec::<PluginLogEntry>::new()));
+        let mod_store = match mod_storage_root.as_deref() {
+            Some(root) => ModSettingsStore::open_for_plugin(root, &plugin_name)
+                .unwrap_or_else(|_| ModSettingsStore::new_in_memory()),
+            None => ModSettingsStore::new_in_memory(),
+        };
+        let mod_store = Arc::new(Mutex::new(mod_store));
+        let next_audio_req_id = Arc::new(AtomicU64::new(1));
         lua.set_named_registry_value(LUA_RPC_EXPORTS_REG_KEY, lua.create_table()?)?;
 
         // Expose minimal safe `host` API table with lossless 64-bit integer bitcasting.
@@ -2743,6 +2801,372 @@ impl LuaPluginSandbox {
             })?,
         )?;
 
+        // --- Phase 3: Spatial Audio, Virtual Radio, Mod Settings/Storage, Dev Console & AskText ---
+
+        let st_play_audio = Arc::clone(&staged_triggers);
+        let req_id_audio = Arc::clone(&next_audio_req_id);
+        host.set(
+            "play_audio",
+            lua.create_function(move |_, (path_or_id, opts_opt): (String, Option<Table>)| {
+                validate_key_len(&path_or_id, "audio path_or_id")?;
+                if path_or_id.trim().is_empty() {
+                    return Ok(0i64);
+                }
+                let mut actor_handle = None;
+                let mut bone_name = None;
+                let mut pos_xyz = None;
+                let mut volume = 1.0f32;
+                let mut pitch = 1.0f32;
+                let mut looping = false;
+                let mut bus = "sfx".to_string();
+                let mut lipsync = false;
+
+                if let Some(opts) = opts_opt {
+                    if let Some(ah) = opts.get::<Option<i64>>("actor_handle")? {
+                        if ah != 0 {
+                            actor_handle = Some(ah as u64);
+                        }
+                    }
+                    if let Some(b) = opts.get::<Option<String>>("bone")? {
+                        validate_key_len(&b, "audio bone")?;
+                        if !b.trim().is_empty() {
+                            bone_name = Some(b);
+                        }
+                    }
+                    if let Some(pt) = opts.get::<Option<Table>>("pos")? {
+                        let Some(pos) = parse_lua_pos_table(&pt)? else {
+                            return Ok(0i64);
+                        };
+                        pos_xyz = Some(pos);
+                    }
+                    if let Some(v) = opts.get::<Option<f32>>("volume")? {
+                        if !v.is_finite() || v < 0.0 {
+                            return Ok(0i64);
+                        }
+                        volume = v;
+                    }
+                    if let Some(p) = opts.get::<Option<f32>>("pitch")? {
+                        if !p.is_finite() || p <= 0.0 {
+                            return Ok(0i64);
+                        }
+                        pitch = p;
+                    }
+                    if let Some(lp) = opts.get::<Option<bool>>("looping")? {
+                        looping = lp;
+                    }
+                    if let Some(b_str) = opts.get::<Option<String>>("bus")? {
+                        validate_key_len(&b_str, "audio bus")?;
+                        if !b_str.trim().is_empty() {
+                            bus = b_str;
+                        }
+                    }
+                    if let Some(ls) = opts.get::<Option<bool>>("lipsync")? {
+                        lipsync = ls;
+                    }
+                }
+
+                let mut guard = st_play_audio.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                let request_id = req_id_audio.fetch_add(1, Ordering::Relaxed).max(1);
+                guard.push(DeferredPluginAction::PlayAudio {
+                    owner_id: plugin_id_hash,
+                    request_id,
+                    path_or_id,
+                    actor_handle,
+                    bone_name,
+                    pos_xyz,
+                    volume,
+                    pitch,
+                    looping,
+                    bus,
+                    lipsync,
+                });
+                Ok(request_id as i64)
+            })?,
+        )?;
+
+        let st_stop_audio = Arc::clone(&staged_triggers);
+        host.set(
+            "stop_audio",
+            lua.create_function(move |_, voice_id: i64| {
+                if voice_id <= 0 {
+                    return Ok(false);
+                }
+                let mut guard = st_stop_audio.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::StopAudio {
+                    voice_id: voice_id as u64,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_radio = Arc::clone(&staged_triggers);
+        host.set(
+            "set_radio_station",
+            lua.create_function(move |_, station_opt: Option<String>| {
+                let station_id = match station_opt {
+                    Some(s) if !s.trim().is_empty() => {
+                        validate_key_len(&s, "radio station_id")?;
+                        Some(s)
+                    }
+                    _ => None,
+                };
+                let mut guard = st_radio.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::SetRadioStation { station_id });
+                Ok(true)
+            })?,
+        )?;
+
+        let store_get = Arc::clone(&mod_store);
+        host.set(
+            "setting_get",
+            lua.create_function(move |lua, key: String| {
+                validate_key_len(&key, "setting key")?;
+                let guard = store_get.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("mod_store lock poisoned".into())
+                })?;
+                match guard.get(&key) {
+                    None => Ok(mlua::Value::Nil),
+                    Some(toml::Value::Boolean(b)) => Ok(mlua::Value::Boolean(*b)),
+                    Some(toml::Value::Integer(i)) => Ok(mlua::Value::Integer(*i)),
+                    Some(toml::Value::Float(f)) => Ok(mlua::Value::Number(*f)),
+                    Some(toml::Value::String(s)) => {
+                        Ok(mlua::Value::String(lua.create_string(s)?))
+                    }
+                    Some(other) => {
+                        Ok(mlua::Value::String(lua.create_string(other.to_string())?))
+                    }
+                }
+            })?,
+        )?;
+
+        let store_set = Arc::clone(&mod_store);
+        host.set(
+            "setting_set",
+            lua.create_function(move |_, (key, val): (String, mlua::Value)| {
+                validate_key_len(&key, "setting key")?;
+                let mut guard = store_set.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("mod_store lock poisoned".into())
+                })?;
+                let toml_val = match val {
+                    mlua::Value::Nil => {
+                        return guard
+                            .remove(&key)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()));
+                    }
+                    mlua::Value::Boolean(b) => toml::Value::Boolean(b),
+                    mlua::Value::Integer(i) => toml::Value::Integer(i),
+                    mlua::Value::Number(f) => {
+                        if !f.is_finite() {
+                            return Ok(false);
+                        }
+                        toml::Value::Float(f)
+                    }
+                    mlua::Value::String(s) => toml::Value::String(s.to_str()?.to_string()),
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "setting_set supports boolean, integer, number, string, or nil".into(),
+                        ));
+                    }
+                };
+                guard
+                    .set(&key, toml_val)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                Ok(true)
+            })?,
+        )?;
+
+        let store_save = Arc::clone(&mod_store);
+        host.set(
+            "setting_save",
+            lua.create_function(move |_, ()| {
+                let guard = store_save.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("mod_store lock poisoned".into())
+                })?;
+                guard
+                    .save_atomic()
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                Ok(true)
+            })?,
+        )?;
+
+        let store_read = Arc::clone(&mod_store);
+        host.set(
+            "read_mod_file",
+            lua.create_function(move |_, rel_path: String| {
+                let guard = store_read.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("mod_store lock poisoned".into())
+                })?;
+                guard
+                    .read_mod_file(&rel_path)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
+            })?,
+        )?;
+
+        let store_write = Arc::clone(&mod_store);
+        host.set(
+            "write_mod_file",
+            lua.create_function(move |_, (rel_path, content): (String, String)| {
+                let mut guard = store_write.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("mod_store lock poisoned".into())
+                })?;
+                guard
+                    .write_mod_file(&rel_path, &content)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                Ok(true)
+            })?,
+        )?;
+
+        let con_lines_ref = Arc::clone(&staged_console_lines);
+        let con_plugin_name = plugin_name.clone();
+        host.set(
+            "console_print",
+            lua.create_function(move |_, (msg, level_opt): (String, Option<String>)| {
+                let trimmed = msg.trim();
+                if trimmed.is_empty() {
+                    return Ok(false);
+                }
+                let level = level_opt
+                    .as_deref()
+                    .map(normalize_log_level)
+                    .unwrap_or("INFO");
+                let mut guard = con_lines_ref.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_console_lines lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_CONSOLE_LINES {
+                    return Ok(false);
+                }
+                guard.push(ConsoleLine {
+                    level: level.to_string(),
+                    text: format!(
+                        "[{con_plugin_name}] {}",
+                        truncate_utf8(trimmed, MAX_LOG_MSG_LEN)
+                    ),
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let con_cmds_ref = Arc::clone(&staged_console_cmds);
+        host.set(
+            "register_console_command",
+            lua.create_function(move |_, (name, help_opt): (String, Option<String>)| {
+                let clean_name = name.trim().to_ascii_lowercase();
+                validate_key_len(&clean_name, "console command name")?;
+                if clean_name.is_empty() || clean_name.contains(char::is_whitespace) {
+                    return Ok(false);
+                }
+                let help = help_opt.unwrap_or_default();
+                validate_key_len(&help, "console command help")?;
+                let mut guard = con_cmds_ref.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_console_cmds lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_CONSOLE_COMMANDS {
+                    return Ok(false);
+                }
+                guard.push(ConsoleCommandSpec {
+                    name: clean_name,
+                    owner_id: plugin_id_hash,
+                    help,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_ask_text = Arc::clone(&staged_triggers);
+        host.set(
+            "ask_text",
+            lua.create_function(move |_, (prompt_id, title, opts_opt): (String, String, Option<Table>)| {
+                validate_key_len(&prompt_id, "ask_text prompt_id")?;
+                validate_key_len(&title, "ask_text title")?;
+                if prompt_id.trim().is_empty() || title.trim().is_empty() {
+                    return Ok(false);
+                }
+                let mut placeholder = String::new();
+                let mut initial_value = String::new();
+                let mut max_len = 256usize;
+                if let Some(opts) = opts_opt {
+                    if let Some(ph) = opts.get::<Option<String>>("placeholder")? {
+                        placeholder = truncate_utf8(&ph, MAX_TEXT_PROMPT_LEN).to_string();
+                    }
+                    if let Some(iv) = opts.get::<Option<String>>("initial_value")? {
+                        initial_value = truncate_utf8(&iv, MAX_TEXT_PROMPT_LEN).to_string();
+                    }
+                    if let Some(ml) = opts.get::<Option<usize>>("max_len")? {
+                        max_len = ml.clamp(1, MAX_TEXT_PROMPT_LEN);
+                    }
+                }
+                let mut guard = st_ask_text.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::AskText {
+                    owner_id: plugin_id_hash,
+                    prompt_id,
+                    title,
+                    placeholder,
+                    initial_value,
+                    max_len,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let qs_text_res = Arc::clone(&query_state);
+        host.set(
+            "get_text_prompt_result",
+            lua.create_function(move |_, prompt_id: String| {
+                validate_key_len(&prompt_id, "prompt_id")?;
+                if prompt_id.trim().is_empty() {
+                    return Ok(None::<String>);
+                }
+                let qs = qs_text_res.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("query_state lock poisoned".into())
+                })?;
+                Ok(qs
+                    .text_prompt_results
+                    .get(&hash_canonical_str(&prompt_id))
+                    .cloned())
+            })?,
+        )?;
+
+        // Ergonomic Phase 3 short globals (`settings.*` and `m.*`).
+        let settings_tbl = lua.create_table()?;
+        settings_tbl.set("get", host.get::<Function>("setting_get")?)?;
+        settings_tbl.set("set", host.get::<Function>("setting_set")?)?;
+        settings_tbl.set("save", host.get::<Function>("setting_save")?)?;
+        globals.set("settings", settings_tbl)?;
+
+        let m_tbl = lua.create_table()?;
+        m_tbl.set("console", host.get::<Function>("console_print")?)?;
+        m_tbl.set("command", host.get::<Function>("register_console_command")?)?;
+        m_tbl.set("ask_text", host.get::<Function>("ask_text")?)?;
+        globals.set("m", m_tbl)?;
+
         globals.set("host", host)?;
 
         // Install a persistent instruction-budget hook for the entire lifetime of `lua`
@@ -2789,10 +3213,14 @@ impl LuaPluginSandbox {
             staged_menu_tabs,
             staged_menu_items,
             staged_rpc_exports,
+            staged_console_cmds,
+            staged_console_lines,
             committed_ui: Mutex::new(UiRegistry::default()),
             committed_menu: Mutex::new(MenuHost::new()),
             committed_hotkeys: Mutex::new(HotkeyRegistry::new()),
             committed_rpc_exports: Mutex::new(Vec::new()),
+            committed_console_cmds: Mutex::new(Vec::new()),
+            committed_console_lines: Mutex::new(Vec::new()),
             pending_logs,
             last_error: Mutex::new(None),
         })
@@ -2910,6 +3338,12 @@ impl LuaPluginSandbox {
         if let Ok(mut g) = self.staged_rpc_exports.lock() {
             g.clear();
         }
+        if let Ok(mut g) = self.staged_console_cmds.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.staged_console_lines.lock() {
+            g.clear();
+        }
     }
 
     fn commit_staged_ui_and_menu(&self) {
@@ -2949,6 +3383,16 @@ impl LuaPluginSandbox {
                         committed.push(h);
                     }
                 }
+            }
+        }
+        if let Ok(mut committed) = self.committed_console_cmds.lock() {
+            if let Ok(mut g) = self.staged_console_cmds.lock() {
+                committed.extend(g.drain(..));
+            }
+        }
+        if let Ok(mut committed) = self.committed_console_lines.lock() {
+            if let Ok(mut g) = self.staged_console_lines.lock() {
+                committed.extend(g.drain(..));
             }
         }
         self.clear_staged_ui_and_menu();
@@ -3058,6 +3502,20 @@ impl LuaPluginSandbox {
             let drained = std::mem::take(&mut *hk);
             for reg in drained.all() {
                 let _ = target.register(reg.clone());
+            }
+        }
+    }
+
+    /// Drain committed `host.register_console_command` and `host.console_print` entries into `target`.
+    pub fn drain_console_into(&self, target: &mut DevConsoleState) {
+        if let Ok(mut cmds) = self.committed_console_cmds.lock() {
+            for spec in cmds.drain(..) {
+                let _ = target.register_command(spec);
+            }
+        }
+        if let Ok(mut lines) = self.committed_console_lines.lock() {
+            for line in lines.drain(..) {
+                target.print_line(line.level, line.text);
             }
         }
     }

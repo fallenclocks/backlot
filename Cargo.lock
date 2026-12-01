@@ -18,6 +18,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "backlot-audio"
+version = "0.1.0"
+dependencies = [
+ "backlot-bridge",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "backlot-bridge"
 version = "0.1.0"
 dependencies = [
@@ -47,12 +56,15 @@ version = "0.1.0"
 dependencies = [
  "backlot-bridge",
  "backlot-cast",
+ "backlot-plugin-abi",
  "backlot-runtime",
  "backlot-scan",
  "backlot-sdk",
  "backlot-stage",
  "serde",
  "serde_json",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -84,6 +96,7 @@ version = "0.1.0"
 dependencies = [
  "backlot-bridge",
  "backlot-scan",
+ "backlot-vfs",
  "cc",
  "glam",
  "iced-x86",
@@ -100,6 +113,7 @@ version = "0.1.0"
 name = "backlot-runtime"
 version = "0.1.0"
 dependencies = [
+ "backlot-audio",
  "backlot-bridge",
  "backlot-cast",
  "backlot-menu",
@@ -107,6 +121,7 @@ dependencies = [
  "backlot-scan",
  "backlot-sdk",
  "backlot-stage",
+ "backlot-vfs",
  "serde",
  "serde_json",
  "tracing",
@@ -141,9 +156,22 @@ dependencies = [
 name = "backlot-stage"
 version = "0.1.0"
 dependencies = [
+ "backlot-audio",
  "backlot-bridge",
+ "backlot-vfs",
  "glam",
  "semver",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "backlot-vfs"
+version = "0.1.0"
+dependencies = [
+ "backlot-bridge",
  "serde",
  "serde_json",
  "thiserror",

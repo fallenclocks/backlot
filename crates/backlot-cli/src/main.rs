@@ -1,6 +1,7 @@
 mod audit_cli;
 mod conformance;
 mod diagnostics;
+mod store;
 mod studio;
 
 use std::{
@@ -1393,6 +1394,7 @@ fn main() -> ExitCode {
         Some("inspect-clip") => cmd_inspect_clip(&args[1..], format),
         Some("inject") => cmd_inject(&args[1..], format),
         Some("package") => cmd_package(&args[1..], format),
+        Some("install") => store::cmd_install(&args[1..], format),
         Some("diff") => cmd_diff(&args[1..], format),
         Some("smoke-mock") => cmd_smoke_mock(&args[1..], format),
         Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
@@ -1410,7 +1412,7 @@ fn main() -> ExitCode {
                 severity: Severity::Info,
                 path: None,
                 field: None,
-                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, dump-anchors, profile".into(),
+                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, dump-anchors, profile".into(),
                 hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
             });
             println!("{}", report.render(format));

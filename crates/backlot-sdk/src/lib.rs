@@ -6,6 +6,7 @@ pub mod hooks;
 pub mod loader;
 pub mod lua_sandbox;
 pub mod menu_manifest;
+pub mod mod_storage;
 pub mod plugin_dir;
 pub mod plugin_manifest;
 pub mod rpc;
@@ -20,8 +21,13 @@ pub use abi::{
     PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET, PLAY_CLIP_FLAG_LOOP_VAL,
 };
 pub use backlot_menu::{
-    HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuHost,
-    MenuSettingsSnapshot, PersistedMenuValue,
+    ConsoleCommandResult, ConsoleCommandSpec, ConsoleLine, DevConsoleState, HotkeyConflict,
+    HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuHost, MenuSettingsSnapshot,
+    PersistedMenuValue, TextPromptQueue, TextPromptRequest, TextPromptResult, BUILT_IN_COMMANDS,
+};
+pub use mod_storage::{
+    sanitize_mod_dir_name, validate_mod_rel_path, ModSettingsStore, ModStorageError,
+    MAX_MOD_FILE_BYTES, MAX_SETTINGS_KEYS,
 };
 pub use hooks::{
     ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookCallback,
@@ -49,8 +55,9 @@ pub use lua_sandbox::{
 };
 pub use plugin_dir::{
     discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
-    load_plugins_from_dir_with_env, load_plugins_from_dir_with_env_and_rpc, LoadedPluginRecord,
-    LoadedPluginSet, PluginKind, PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+    load_plugins_from_dir_with_env, load_plugins_from_dir_with_env_and_rpc,
+    load_plugins_from_dir_with_storage, LoadedPluginRecord, LoadedPluginSet, PluginKind,
+    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
 };
 pub use plugin_manifest::{
     load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,

@@ -10,6 +10,7 @@ pub enum LeaseScope {
     FullBodyScene,
     VehicleSeat,
     Appearance,
+    AiPackage,
 }
 
 impl LeaseScope {
@@ -24,6 +25,7 @@ impl LeaseScope {
             | (_, Self::FullBodyScene)
             | (Self::VehicleSeat, _)
             | (_, Self::VehicleSeat) => true,
+            (Self::AiPackage, Self::AiPackage) => true,
             (Self::GazeAndSpeech, Self::GazeAndSpeech) => true,
             (Self::UpperBodyGesture, Self::UpperBodyGesture) => true,
             (Self::Appearance, Self::Appearance) => true,
@@ -32,7 +34,13 @@ impl LeaseScope {
             | (Self::Appearance, Self::GazeAndSpeech)
             | (Self::GazeAndSpeech, Self::Appearance)
             | (Self::Appearance, Self::UpperBodyGesture)
-            | (Self::UpperBodyGesture, Self::Appearance) => false,
+            | (Self::UpperBodyGesture, Self::Appearance)
+            | (Self::AiPackage, Self::GazeAndSpeech)
+            | (Self::GazeAndSpeech, Self::AiPackage)
+            | (Self::AiPackage, Self::UpperBodyGesture)
+            | (Self::UpperBodyGesture, Self::AiPackage)
+            | (Self::AiPackage, Self::Appearance)
+            | (Self::Appearance, Self::AiPackage) => false,
         }
     }
 
@@ -44,6 +52,7 @@ impl LeaseScope {
             "full_body_scene" | "full_body" => Some(Self::FullBodyScene),
             "vehicle_seat" | "vehicle" => Some(Self::VehicleSeat),
             "appearance" => Some(Self::Appearance),
+            "ai_package" | "schedule" => Some(Self::AiPackage),
             _ => None,
         }
     }
@@ -56,6 +65,7 @@ impl LeaseScope {
             3 => Some(Self::FullBodyScene),
             4 => Some(Self::VehicleSeat),
             5 => Some(Self::Appearance),
+            6 => Some(Self::AiPackage),
             _ => None,
         }
     }

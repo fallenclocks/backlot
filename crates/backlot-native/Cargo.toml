@@ -13,6 +13,7 @@ cc = "1.0"
 [dependencies]
 backlot-bridge.workspace = true
 backlot-scan.workspace = true
+backlot-vfs.workspace = true
 glam.workspace = true
 iced-x86.workspace = true
 serde.workspace = true
