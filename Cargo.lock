@@ -106,6 +106,7 @@ version = "0.1.0"
 dependencies = [
  "backlot-bridge",
  "backlot-cast",
+ "backlot-native",
  "backlot-plugin-abi",
  "backlot-runtime",
  "backlot-scan",

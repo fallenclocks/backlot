@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     command_queue::StampedCommand,
     intercept::InterceptedGameEvent,
-    ipc::{LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry},
+    ipc::{LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry, LiveSkeletonInspectResult},
     streaming::{StreamResourceKind, StreamResourceStatus},
     types::{AnimDictHash, EntityHandle, SpatialClearance, SurfaceHit, TickId, WorldSnapshot},
 };
@@ -94,6 +94,20 @@ pub trait GameBridge: Send + 'static {
     /// Return up to `limit` most recent live native / anim / camera trace entries.
     fn recent_native_traces(&self, _limit: usize) -> Vec<LiveNativeTraceEntry> {
         Vec::new()
+    }
+
+    /// Inspect an entity's live `crSkeleton` (read-only memory vs `GET_PED_BONE_COORDS`) and
+    /// optionally toggle `crSkeleton::Update` write enablement on the live script fiber.
+    fn inspect_live_skeleton(
+        &mut self,
+        _actor_raw: u32,
+        _set_write_enabled: Option<bool>,
+    ) -> LiveSkeletonInspectResult {
+        LiveSkeletonInspectResult {
+            ok: false,
+            error: Some("live skeleton inspection is not supported on this bridge".into()),
+            ..LiveSkeletonInspectResult::default()
+        }
     }
 
     /// Synchronous ground-slope & bounding clearance probe before entering Stage 2.

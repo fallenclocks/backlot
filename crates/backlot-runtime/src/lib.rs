@@ -2251,25 +2251,28 @@ impl<B: GameBridge> RuntimeHost<B> {
         ipc_state: &Mutex<LiveIpcState>,
         paths: &BacklotPaths,
     ) -> usize {
-        let (jumps, hot_reload, garments, native_calls, injected_keys) = match ipc_state.lock() {
-            Ok(mut guard) => (
-                std::mem::take(&mut guard.pending_jumps),
-                std::mem::take(&mut guard.pending_hot_reload),
-                std::mem::take(&mut guard.pending_garments),
-                std::mem::take(&mut guard.pending_native_calls),
-                std::mem::take(&mut guard.pending_injected_keys),
-            ),
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                (
+        let (jumps, hot_reload, garments, native_calls, skeleton_inspects, injected_keys) =
+            match ipc_state.lock() {
+                Ok(mut guard) => (
                     std::mem::take(&mut guard.pending_jumps),
                     std::mem::take(&mut guard.pending_hot_reload),
                     std::mem::take(&mut guard.pending_garments),
                     std::mem::take(&mut guard.pending_native_calls),
+                    std::mem::take(&mut guard.pending_skeleton_inspects),
                     std::mem::take(&mut guard.pending_injected_keys),
-                )
-            }
-        };
+                ),
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    (
+                        std::mem::take(&mut guard.pending_jumps),
+                        std::mem::take(&mut guard.pending_hot_reload),
+                        std::mem::take(&mut guard.pending_garments),
+                        std::mem::take(&mut guard.pending_native_calls),
+                        std::mem::take(&mut guard.pending_skeleton_inspects),
+                        std::mem::take(&mut guard.pending_injected_keys),
+                    )
+                }
+            };
 
         let mut applied = 0usize;
         if hot_reload {
@@ -2294,6 +2297,13 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         for (name_or_hash, args, tx) in native_calls {
             let result = self.bridge.invoke_live_native(&name_or_hash, &args);
+            let _ = tx.send(result);
+            applied += 1;
+        }
+        for (actor_raw, set_write_enabled, tx) in skeleton_inspects {
+            let result = self
+                .bridge
+                .inspect_live_skeleton(actor_raw, set_write_enabled);
             let _ = tx.send(result);
             applied += 1;
         }

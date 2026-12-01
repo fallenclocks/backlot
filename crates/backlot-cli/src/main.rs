@@ -1727,6 +1727,11 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Disassemble a native handler or RVA from an offline PE dump (RDR2 / GTA VI).
+    DisasmPe {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 fn resolve_cli_format(cli_format: Option<FormatArg>, args: &[String]) -> OutputFormat {
@@ -1813,6 +1818,7 @@ fn main() -> ExitCode {
             let fmt = resolve_cli_format(cli.format, &args);
             live_cli::cmd_live(&args, fmt)
         }
+        Some(Commands::DisasmPe { args }) => live_cli::cmd_disasm_pe(&args),
         Some(Commands::IkProbe { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_ik_probe(&args, fmt)

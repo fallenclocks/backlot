@@ -270,12 +270,57 @@ fn try_run_direct_rage_session(
         )
     };
 
-    let ops = backlot_native::Win32Rage9Ops::from_direct_natives(
+    let mut ops = backlot_native::Win32Rage9Ops::from_direct_natives(
         direct_natives,
         crossmap,
         addr_lib,
         image_base,
     );
+
+    let mut cr_skeleton_detour: Option<backlot_native::CrSkeletonUpdateDetour> = None;
+    let mut cr_skeleton_log_msg = String::from("crSkeleton=unconfigured");
+    if profile.skeleton_layout.is_verified() {
+        match backlot_native::discover_live_cr_skeleton_symbols(image_base) {
+            Ok(syms) => {
+                let update_va = image_base.wrapping_add(syms.cr_skeleton_update_rva);
+                let fast_pose_va = image_base.wrapping_add(syms.cr_frame_fast_pose_rva);
+                let handle_to_entity_va = image_base.wrapping_add(syms.handle_to_entity_rva);
+                ops.configure_cr_skeleton(
+                    handle_to_entity_va,
+                    profile.skeleton_layout,
+                    profile.bone_map.clone(),
+                );
+                let queue_arc = ops.skeleton_queue_arc();
+                match backlot_native::CrSkeletonUpdateDetour::install(
+                    update_va,
+                    fast_pose_va,
+                    handle_to_entity_va,
+                    profile.skeleton_layout,
+                    queue_arc,
+                    true,
+                ) {
+                    Ok(sk_det) => {
+                        cr_skeleton_log_msg = format!(
+                            "crSkeleton::Update=0x{update_va:x} (rva=0x{:x}), crFrame::FastPoseAndUpdate=0x{fast_pose_va:x} (rva=0x{:x}), handle_to_entity=0x{handle_to_entity_va:x} (rva=0x{:x}), hook=armed",
+                            syms.cr_skeleton_update_rva,
+                            syms.cr_frame_fast_pose_rva,
+                            syms.handle_to_entity_rva
+                        );
+                        cr_skeleton_detour = Some(sk_det);
+                    }
+                    Err(e) => {
+                        cr_skeleton_log_msg = format!(
+                            "crSkeleton::Update hook install failed (read-only still active): {e}"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                cr_skeleton_log_msg = format!("crSkeleton symbol discovery skipped: {e}");
+            }
+        }
+    }
+
     let bridge = backlot_native::Rage9Bridge::new_strict(ops);
     let session = crate::LiveBootstrapSession::start(
         bridge,
@@ -292,7 +337,7 @@ fn try_run_direct_rage_session(
             "INFO",
             "fiber",
             &format!(
-                "DirectRage self-reliant script-fiber armed (natives={native_count}, target=PLAYER_PED_ID, trampoline=0x{trampoline_va:x}, ScriptHookRDR2=not_required)"
+                "DirectRage self-reliant script-fiber armed (natives={native_count}, target=PLAYER_PED_ID, trampoline=0x{trampoline_va:x}, ScriptHookRDR2=not_required, {cr_skeleton_log_msg})"
             ),
         );
     }
@@ -310,6 +355,9 @@ fn try_run_direct_rage_session(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
+    if let Some(mut sk_det) = cr_skeleton_detour.take() {
+        sk_det.uninstall();
+    }
     detour.uninstall();
     if let Ok(mut guard) = shared_state.lock() {
         if let Some(mut st) = guard.take() {

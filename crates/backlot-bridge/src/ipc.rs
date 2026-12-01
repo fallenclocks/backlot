@@ -112,6 +112,65 @@ pub struct LiveNativeTraceEntry {
     pub ok: bool,
 }
 
+/// Sampled bone entry returned by `StudioIpcRequest::InspectSkeleton` comparing direct
+/// `crSkeleton` memory reads against `GET_PED_BONE_COORDS`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveSkeletonBoneSample {
+    pub name: String,
+    pub canonical_bone_id: u16,
+    pub engine_bone_id: u16,
+    pub bone_index: u16,
+    pub parent_index: i16,
+    pub object_pos: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_rot: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_rot: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_pos: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computed_world_pos: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_world_pos: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_m: Option<f32>,
+}
+
+/// Full read-only `crSkeleton` diagnostic + `crSkeleton::Update` hook telemetry payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveSkeletonInspectResult {
+    pub ok: bool,
+    pub entity_id: i32,
+    pub entity_ptr_hex: String,
+    pub cr_skeleton_ptr_hex: String,
+    pub transforms_ptr_hex: String,
+    pub num_sub_skeletons: u32,
+    pub total_bones: u32,
+    pub skel_scale: f32,
+    pub hook_installed: bool,
+    pub hook_write_enabled: bool,
+    pub hook_update_va_hex: String,
+    pub hook_handle_to_entity_va_hex: String,
+    pub hook_total_calls: u64,
+    pub hook_matched_calls: u64,
+    pub hook_bones_written: u64,
+    pub hook_self_collision_pushouts: u64,
+    pub hook_seh_faults: u64,
+    /// Per composite sub-skeleton `[sub_index, bone_count, attach_bone_index]`.
+    pub sub_skeleton_attachments: Vec<[u32; 3]>,
+    /// Frozen standing `foot_floor_z` from `live_skeleton_cache` (when cached).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_foot_floor_z: Option<f32>,
+    /// Bone indices currently queued in `ResolvedPoseLayer`s for this actor (X-ray visibility).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_layer_bone_indices: Vec<u16>,
+    pub bones: Vec<LiveSkeletonBoneSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LivePluginProfileEntry {
     pub plugin_id: String,
@@ -327,6 +386,14 @@ pub enum StudioIpcRequest {
     InjectKey {
         vk: u32,
     },
+    /// Inspect an entity's live `crSkeleton` (read-only memory vs `GET_PED_BONE_COORDS`) and
+    /// optionally toggle `crSkeleton::Update` bone writes for safe A/B testing.
+    InspectSkeleton {
+        #[serde(default)]
+        actor_raw: u32,
+        #[serde(default)]
+        set_write_enabled: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -371,6 +438,7 @@ pub enum StudioIpcResponse {
     NativeTrace {
         entries: Vec<LiveNativeTraceEntry>,
     },
+    SkeletonInspect(LiveSkeletonInspectResult),
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {

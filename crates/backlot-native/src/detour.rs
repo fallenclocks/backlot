@@ -148,6 +148,110 @@ pub fn build_abs_jmp_detour(
     })
 }
 
+/// Decoded x86-64 instruction summary for offline PE analysis (RDR2 / GTA VI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisasmLine {
+    pub rva: u64,
+    pub len: usize,
+    pub text: String,
+    pub call_target: Option<u64>,
+    pub is_ret: bool,
+}
+
+fn format_operand(insn: &Instruction, op: u32) -> String {
+    match insn.op_kind(op) {
+        OpKind::Register => format!("{:?}", insn.op_register(op)).to_ascii_lowercase(),
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            format!("0x{:x}", insn.near_branch_target())
+        }
+        OpKind::Immediate8 => format!("0x{:x}", insn.immediate8()),
+        OpKind::Immediate8_2nd => format!("0x{:x}", insn.immediate8_2nd()),
+        OpKind::Immediate16 => format!("0x{:x}", insn.immediate16()),
+        OpKind::Immediate32 => format!("0x{:x}", insn.immediate32()),
+        OpKind::Immediate64 => format!("0x{:x}", insn.immediate64()),
+        OpKind::Immediate8to16 => format!("0x{:x}", insn.immediate8to16() as u16),
+        OpKind::Immediate8to32 => format!("0x{:x}", insn.immediate8to32() as u32),
+        OpKind::Immediate8to64 => format!("0x{:x}", insn.immediate8to64() as u64),
+        OpKind::Immediate32to64 => format!("0x{:x}", insn.immediate32to64() as u64),
+        OpKind::Memory => {
+            if insn.is_ip_rel_memory_operand() {
+                return format!("[rip->0x{:x}]", insn.ip_rel_memory_address());
+            }
+            let base = insn.memory_base();
+            let index = insn.memory_index();
+            let scale = insn.memory_index_scale();
+            let disp = insn.memory_displacement64() as i64;
+            let mut parts = Vec::new();
+            if base != iced_x86::Register::None {
+                parts.push(format!("{base:?}").to_ascii_lowercase());
+            }
+            if index != iced_x86::Register::None {
+                let idx_s = format!("{index:?}").to_ascii_lowercase();
+                if scale > 1 {
+                    parts.push(format!("{idx_s}*{scale}"));
+                } else {
+                    parts.push(idx_s);
+                }
+            }
+            let mut body = parts.join("+");
+            if disp != 0 || body.is_empty() {
+                if disp < 0 && !body.is_empty() {
+                    body.push_str(&format!("-0x{:x}", disp.unsigned_abs()));
+                } else {
+                    if !body.is_empty() {
+                        body.push('+');
+                    }
+                    body.push_str(&format!("0x{:x}", disp as u64));
+                }
+            }
+            format!("[{body}]")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// Disassemble up to `max_insns` x86-64 instructions starting at `start_rva`.
+pub fn disassemble_x64_slice(code: &[u8], start_rva: u64, max_insns: usize) -> Vec<DisasmLine> {
+    let mut decoder = Decoder::with_ip(64, code, start_rva, DecoderOptions::NONE);
+    let mut out = Vec::with_capacity(max_insns.min(256));
+    while decoder.can_decode() && out.len() < max_insns {
+        let insn = decoder.decode();
+        if insn.is_invalid() || insn.len() == 0 {
+            break;
+        }
+        let mnem = format!("{:?}", insn.mnemonic()).to_ascii_lowercase();
+        let mut ops = Vec::with_capacity(insn.op_count() as usize);
+        for op in 0..insn.op_count() {
+            ops.push(format_operand(&insn, op));
+        }
+        let text = if ops.is_empty() {
+            mnem
+        } else {
+            format!("{mnem} {}", ops.join(", "))
+        };
+        let call_target = if matches!(
+            insn.mnemonic(),
+            iced_x86::Mnemonic::Call | iced_x86::Mnemonic::Jmp
+        ) && matches!(
+            insn.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        ) {
+            Some(insn.near_branch_target())
+        } else {
+            None
+        };
+        let is_ret = matches!(insn.mnemonic(), iced_x86::Mnemonic::Ret);
+        out.push(DisasmLine {
+            rva: insn.ip(),
+            len: insn.len(),
+            text,
+            call_target,
+            is_ret,
+        });
+    }
+    out
+}
+
 #[cfg(target_os = "windows")]
 pub mod win32 {
     #![allow(unsafe_code)]

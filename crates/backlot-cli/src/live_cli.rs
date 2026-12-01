@@ -128,10 +128,10 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--port" | "--limit" | "--format" => {
+            "--port" | "--limit" | "--format" | "--actor" | "--write-enable" => {
                 i += 2;
             }
-            "--no-color" => {
+            "--no-color" | "--all" => {
                 i += 1;
             }
             token => {
@@ -155,8 +155,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|reload|key> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live trace`, `backlot-cli live call-native PLAYER_PED_ID`.".into()),
+            message: "usage: backlot-cli live <status|trace|call-native|reload|key|skeleton> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live skeleton`, `backlot-cli live call-native PLAYER_PED_ID`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -168,6 +168,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
         "call-native" | "native" => cmd_live_call_native(port, &positional[1..], timeout, format),
         "reload" => cmd_live_reload(port, timeout, format),
         "key" | "trigger-key" => cmd_live_key(port, &positional[1..], timeout, format),
+        "skeleton" | "skel" => cmd_live_skeleton(port, args, timeout, format),
         other => {
             let mut report = DiagnosticReport::new("live");
             report.push(Diagnostic {
@@ -176,7 +177,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, trace, call-native, reload, key.".into()),
+                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -467,6 +468,364 @@ fn cmd_live_key(
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_live_skeleton(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut actor_raw: u32 = 0;
+    let mut set_write_enabled: Option<bool> = None;
+    let mut inspect_all = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--actor" if i + 1 < args.len() => {
+                actor_raw = args[i + 1].parse::<u32>().unwrap_or(0);
+                i += 2;
+            }
+            "--write-enable" if i + 1 < args.len() => {
+                set_write_enabled = match args[i + 1].to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" | "yes" => Some(true),
+                    "false" | "0" | "off" | "no" => Some(false),
+                    _ => None,
+                };
+                i += 2;
+            }
+            "--all" => {
+                inspect_all = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let targets: Vec<u32> = if inspect_all {
+        match send_ipc_request(port, &StudioIpcRequest::GetLiveSnapshot, timeout) {
+            Ok(StudioIpcResponse::LiveSnapshot(snap)) => {
+                let mut ids: Vec<u32> = snap.actors.iter().map(|a| a.handle_raw).collect();
+                if ids.is_empty() && snap.player_handle_raw != 0 {
+                    ids.push(snap.player_handle_raw);
+                }
+                if ids.is_empty() {
+                    vec![0]
+                } else {
+                    ids
+                }
+            }
+            _ => vec![0],
+        }
+    } else {
+        vec![actor_raw]
+    };
+
+    let mut results = Vec::with_capacity(targets.len());
+    for (idx, &target_actor) in targets.iter().enumerate() {
+        let write_arg = if idx == 0 { set_write_enabled } else { None };
+        match send_ipc_request(
+            port,
+            &StudioIpcRequest::InspectSkeleton {
+                actor_raw: target_actor,
+                set_write_enabled: write_arg,
+            },
+            timeout,
+        ) {
+            Ok(StudioIpcResponse::SkeletonInspect(res)) => results.push(res),
+            Ok(StudioIpcResponse::Error { message }) => {
+                eprintln!("IPC error: {message}");
+                return ExitCode::FAILURE;
+            }
+            Ok(other) => {
+                eprintln!("unexpected IPC response: {other:?}");
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("failed to inspect skeleton on 127.0.0.1:{port}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if matches!(format, OutputFormat::Json) {
+        if inspect_all {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".into())
+            );
+        } else if let Some(first) = results.first() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(first).unwrap_or_else(|_| "{}".into())
+            );
+        }
+        return if results.iter().any(|r| r.ok) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    for (idx, res) in results.iter().enumerate() {
+        if idx == 0 {
+            println!(
+                "crSkeleton::Update hook: installed={} write_enabled={} update_va={} handle_to_entity_va={}",
+                res.hook_installed,
+                res.hook_write_enabled,
+                res.hook_update_va_hex,
+                res.hook_handle_to_entity_va_hex
+            );
+            println!(
+                "  calls: total={} matched={} bones_written={} self_col_pushouts={} seh_faults={}",
+                res.hook_total_calls,
+                res.hook_matched_calls,
+                res.hook_bones_written,
+                res.hook_self_collision_pushouts,
+                res.hook_seh_faults
+            );
+        }
+        if res.ok {
+            println!(
+                "Entity {} (ptr={}, crSkeleton={}, m_Transforms={}): sub_skels={} total_bones={} scale={:.3}",
+                res.entity_id,
+                res.entity_ptr_hex,
+                res.cr_skeleton_ptr_hex,
+                res.transforms_ptr_hex,
+                res.num_sub_skeletons,
+                res.total_bones,
+                res.skel_scale
+            );
+            if !res.sub_skeleton_attachments.is_empty() {
+                let subs: Vec<String> = res
+                    .sub_skeleton_attachments
+                    .iter()
+                    .map(|a| format!("sub{}({}b->attach={})", a[0], a[1], a[2]))
+                    .collect();
+                println!("  sub-skeletons: {}", subs.join(", "));
+            }
+            if res.cached_foot_floor_z.is_some() || !res.active_layer_bone_indices.is_empty() {
+                println!(
+                    "  cache: foot_floor_z={:?} active_layer_bones={:?}",
+                    res.cached_foot_floor_z, res.active_layer_bone_indices
+                );
+            }
+            for b in &res.bones {
+                let w_str = b
+                    .computed_world_pos
+                    .map(|p| format!("[{:.3},{:.3},{:.3}]", p[0], p[1], p[2]))
+                    .unwrap_or_else(|| "n/a".into());
+                let n_str = b
+                    .native_world_pos
+                    .map(|p| format!("[{:.3},{:.3},{:.3}]", p[0], p[1], p[2]))
+                    .unwrap_or_else(|| "n/a".into());
+                let d_str = b
+                    .delta_m
+                    .map(|d| format!("{d:.4}m"))
+                    .unwrap_or_else(|| "n/a".into());
+                let lp_str = b
+                    .local_pos
+                    .map(|p| format!(" lpos=[{:.3},{:.3},{:.3}]", p[0], p[1], p[2]))
+                    .unwrap_or_default();
+                let ang_str = match (b.default_rot, b.local_rot) {
+                    (Some(dr), Some(lr)) => {
+                        let dot = (dr[0] * lr[0] + dr[1] * lr[1] + dr[2] * lr[2] + dr[3] * lr[3])
+                            .abs()
+                            .min(1.0);
+                        let deg = 2.0 * dot.acos().to_degrees();
+                        format!(" rest_diff={deg:.1}deg")
+                    }
+                    _ => String::new(),
+                };
+                println!(
+                    "  {:<16} idx={:<3} eng_id={:<5} parent={:<3} world={} native={} delta={}{}{}",
+                    b.name, b.bone_index, b.engine_bone_id, b.parent_index, w_str, n_str, d_str, lp_str, ang_str
+                );
+            }
+        } else {
+            eprintln!(
+                "Entity {} skeleton inspect failed: {}",
+                res.entity_id,
+                res.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+    }
+    if results.iter().any(|r| r.ok) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        let clean: String = hex.chars().filter(|&c| c != '_').collect();
+        u64::from_str_radix(&clean, 16).map_err(|_| format!("invalid hex `{raw}`"))
+    } else {
+        t.parse::<u64>().map_err(|_| format!("invalid integer `{raw}`"))
+    }
+}
+
+/// Offline x64 PE disassembler for native handlers & arbitrary RVAs (reusable for RDR2 & GTA VI).
+pub fn cmd_disasm_pe(args: &[String]) -> ExitCode {
+    let mut pe_path: Option<String> = None;
+    let mut native_query: Option<String> = None;
+    let mut rva_query: Option<u64> = None;
+    let mut max_insns: usize = 60;
+    let mut follow_calls = false;
+    let mut verify_cr_skeleton = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--native" if i + 1 < args.len() => {
+                native_query = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--rva" if i + 1 < args.len() => {
+                match parse_u64_hex_or_dec(&args[i + 1]) {
+                    Ok(v) => rva_query = Some(v),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--insns" if i + 1 < args.len() => {
+                max_insns = args[i + 1].parse::<usize>().unwrap_or(60).clamp(1, 512);
+                i += 2;
+            }
+            "--follow-calls" => {
+                follow_calls = true;
+                i += 1;
+            }
+            "--verify-cr-skeleton" => {
+                verify_cr_skeleton = true;
+                i += 1;
+            }
+            other if !other.starts_with("--") && pe_path.is_none() => {
+                pe_path = Some(other.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let Some(path) = pe_path else {
+        eprintln!("usage: backlot-cli disasm-pe <pe_image.bin> [--native <NAME|0xHASH> | --rva <0xRVA>] [--insns 60] [--follow-calls]");
+        return ExitCode::FAILURE;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed to read `{path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let pe = match backlot_scan::PeImageView::parse(&bytes, true)
+        .or_else(|_| backlot_scan::PeImageView::parse(&bytes, false))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("failed to parse PE `{path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if verify_cr_skeleton {
+        return match backlot_native::discover_cr_skeleton_symbols_from_pe(&pe) {
+            Ok(syms) => {
+                println!(
+                    "OK crSkeleton symbols discovered uniquely:\n  crSkeleton::Update        RVA = 0x{:08x}\n  crFrame::FastPoseAndUpdate RVA = 0x{:08x}\n  handle_to_entity          RVA = 0x{:08x}",
+                    syms.cr_skeleton_update_rva,
+                    syms.cr_frame_fast_pose_rva,
+                    syms.handle_to_entity_rva
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("crSkeleton symbol discovery FAILED: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let target_rva = if let Some(rva) = rva_query {
+        rva
+    } else if let Some(q) = native_query {
+        let Some((hash, name)) = backlot_native::rdr2_natives::resolve_native_name_or_hash(&q)
+        else {
+            eprintln!("unknown native `{q}`");
+            return ExitCode::FAILURE;
+        };
+        let entries = backlot_native::extract_canonical_native_handlers_from_pe(&pe);
+        let Some(entry) = entries.iter().find(|e| e.hash == hash) else {
+            eprintln!(
+                "native `{name}` (0x{hash:016X}) not found in {} extracted PE handlers",
+                entries.len()
+            );
+            return ExitCode::FAILURE;
+        };
+        println!(
+            "=== Native `{name}` (0x{hash:016X}) @ RVA 0x{:x} (extracted {} handlers) ===",
+            entry.handler_rva,
+            entries.len()
+        );
+        entry.handler_rva
+    } else {
+        eprintln!("specify either --native <NAME|0xHASH> or --rva <0xRVA>");
+        return ExitCode::FAILURE;
+    };
+
+    let slice_at_rva = |rva: u64| -> Option<&[u8]> {
+        for sec in &pe.sections {
+            if let Some((base_rva, slice)) = pe.section_slice(sec) {
+                let start = u64::from(base_rva);
+                let end = start + slice.len() as u64;
+                if rva >= start && rva < end {
+                    return Some(&slice[(rva - start) as usize..]);
+                }
+            }
+        }
+        None
+    };
+
+    let Some(code) = slice_at_rva(target_rva) else {
+        eprintln!("RVA 0x{target_rva:x} is outside all PE sections");
+        return ExitCode::FAILURE;
+    };
+    let lines = backlot_native::disassemble_x64_slice(code, target_rva, max_insns);
+    let mut callees = Vec::new();
+    for line in &lines {
+        println!("  0x{:08x}: {}", line.rva, line.text);
+        if let Some(t) = line.call_target {
+            if !callees.contains(&t) {
+                callees.push(t);
+            }
+        }
+        if line.is_ret {
+            break;
+        }
+    }
+
+    if follow_calls {
+        for callee in callees.into_iter().take(6) {
+            if let Some(c_code) = slice_at_rva(callee) {
+                println!("\n--- Callee @ RVA 0x{callee:08x} ---");
+                let c_lines = backlot_native::disassemble_x64_slice(c_code, callee, max_insns);
+                for line in &c_lines {
+                    println!("  0x{:08x}: {}", line.rva, line.text);
+                    if line.is_ret {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

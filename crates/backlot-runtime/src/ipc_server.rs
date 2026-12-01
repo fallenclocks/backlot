@@ -14,7 +14,8 @@ use backlot_bridge::{
     decode_ipc_line, encode_ipc_line,
     ipc::{
         LiveBootSelfTestSummary, LiveLogEntry, LiveNativeArg, LiveNativeCallResult,
-        LiveNativeTraceEntry, LivePerfSummary, LiveStreamingSnapshot, LiveTelemetryPayload,
+        LiveNativeTraceEntry, LivePerfSummary, LiveSkeletonInspectResult, LiveStreamingSnapshot,
+        LiveTelemetryPayload,
     },
     DumpKind, LivePluginProfileEntry, LiveSessionStatus, LiveStructDiffEntry, LiveWorldSummary,
     StudioIpcRequest, StudioIpcResponse, MAX_IPC_LINE_BYTES,
@@ -24,6 +25,12 @@ pub type PendingNativeCall = (
     String,
     Vec<LiveNativeArg>,
     std::sync::mpsc::SyncSender<LiveNativeCallResult>,
+);
+
+pub type PendingSkeletonInspect = (
+    u32,
+    Option<bool>,
+    std::sync::mpsc::SyncSender<LiveSkeletonInspectResult>,
 );
 
 #[derive(Debug, Default)]
@@ -44,6 +51,7 @@ pub struct LiveIpcState {
     pub pending_hot_reload: bool,
     pub pending_garments: Vec<(u64, u8, u8)>,
     pub pending_native_calls: Vec<PendingNativeCall>,
+    pub pending_skeleton_inspects: Vec<PendingSkeletonInspect>,
     pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
@@ -364,6 +372,22 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             StudioIpcResponse::ActionAck {
                 ok: true,
                 message: format!("queued virtual key 0x{vk:02X}"),
+            }
+        }
+        StudioIpcRequest::InspectSkeleton {
+            actor_raw,
+            set_write_enabled,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard
+                .pending_skeleton_inspects
+                .push((actor_raw, set_write_enabled, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(result) => StudioIpcResponse::SkeletonInspect(result),
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live script fiber to inspect skeleton".into(),
+                },
             }
         }
     }

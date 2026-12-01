@@ -2632,25 +2632,42 @@ def _extract_bclips_for_node(
                             if pbone.parent is not None
                             else pbone.matrix
                         )
-                        if wants_trans:
-                            loc = local_mat.to_translation()
-                            if bone_name == "SKEL_Pelvis":
-                                rest_bone = getattr(pbone, "bone", None)
-                                rest_mat = getattr(rest_bone, "matrix_local", None) if rest_bone is not None else None
-                                if rest_mat is not None:
-                                    parent_rest = (
-                                        getattr(getattr(pbone.parent, "bone", None), "matrix_local", None)
-                                        if pbone.parent is not None
-                                        else None
-                                    )
-                                    rest_local = (
-                                        (parent_rest.inverted() @ rest_mat).to_translation()
-                                        if parent_rest is not None
-                                        else rest_mat.to_translation()
-                                    )
-                                    loc = loc - rest_local
-                            trans_samples[slot][bone_name].append((float(loc.x), float(loc.y), float(loc.z)))
-                        quat = local_mat.to_quaternion().normalized()
+                        rest_bone = getattr(pbone, "bone", None)
+                        rest_mat = getattr(rest_bone, "matrix_local", None) if rest_bone is not None else None
+                        parent_rest = (
+                            getattr(getattr(pbone.parent, "bone", None), "matrix_local", None)
+                            if pbone.parent is not None
+                            else None
+                        )
+                        if rest_mat is not None:
+                            rest_local_mat = (
+                                parent_rest.inverted() @ rest_mat
+                                if parent_rest is not None
+                                else rest_mat
+                            )
+                            p_rest_q = (
+                                parent_rest.to_quaternion().normalized()
+                                if parent_rest is not None
+                                else local_mat.to_quaternion().identity()
+                            )
+                            if wants_trans:
+                                loc_delta_local = local_mat.to_translation() - rest_local_mat.to_translation()
+                                loc_obj = p_rest_q @ loc_delta_local
+                                trans_samples[slot][bone_name].append(
+                                    (float(loc_obj.x), float(loc_obj.y), float(loc_obj.z))
+                                )
+                            # Export canonical armature-space rest-pose delta quaternion (`IDENTITY` at rest),
+                            # matching `retarget_local_rotation`'s `CanonicalDelta` contract across RAGE 8 & 9.
+                            delta_local_q = (
+                                local_mat.to_quaternion().normalized()
+                                @ rest_local_mat.to_quaternion().normalized().inverted()
+                            ).normalized()
+                            quat = (p_rest_q @ delta_local_q @ p_rest_q.inverted()).normalized()
+                        else:
+                            if wants_trans:
+                                loc = local_mat.to_translation()
+                                trans_samples[slot][bone_name].append((float(loc.x), float(loc.y), float(loc.z)))
+                            quat = local_mat.to_quaternion().normalized()
                         rot_samples[slot][bone_name].append((float(quat.x), float(quat.y), float(quat.z), float(quat.w)))
                     else:
                         if wants_trans:

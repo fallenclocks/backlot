@@ -61,7 +61,7 @@ max_knee_flex_deg = 48.0
 
 [[scenes.nodes]]
 id = "floss_loop"
-duration_sec = 1.067
+duration_sec = 1.600
 looping = true
 posture_in = "standing"
 posture_out = "standing"

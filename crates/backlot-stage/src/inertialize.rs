@@ -394,6 +394,13 @@ impl ActorInertializer {
                 (default_local_pos, sanitize_quat(rest_tf.rotation_quat()))
             };
 
+            // Only seed inertialization for bones actually driven by `new_pose`. Otherwise
+            // entering a partial/rootless `.bclip` from live gameplay would inject synthetic
+            // overrides for un-driven bones (e.g. `SKEL_ROOT`), causing a 180° spin on entry.
+            if !new_has_translation.contains_key(&bone_id) {
+                continue;
+            }
+
             let target_uses_translation = new_has_translation
                 .get(&bone_id)
                 .copied()
@@ -416,7 +423,7 @@ impl ActorInertializer {
         }
 
         for (&bone_id, &(w_pos, w_rot)) in &live_map {
-            if world_map.contains_key(&bone_id) {
+            if world_map.contains_key(&bone_id) || !new_has_translation.contains_key(&bone_id) {
                 continue;
             }
             let local_pos = sanitize_vec3(root_rot.inverse() * (w_pos - root_pos));
