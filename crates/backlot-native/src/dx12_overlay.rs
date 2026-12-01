@@ -1197,7 +1197,7 @@ pub mod win32_dx12 {
     }
 
     fn cached_font_atlas() -> &'static (u32, u32, Vec<u8>) {
-        FONT_ATLAS_CACHE.get_or_init(crate::overlay_tessellator::build_font_atlas_rgba8)
+        FONT_ATLAS_CACHE.get_or_init(crate::overlay_tessellator::build_hd_font_atlas_rgba8)
     }
 
     /// Probe status returned by dynamic `d3d12.dll` / `dxgi.dll` discovery.

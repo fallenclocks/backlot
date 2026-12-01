@@ -39,6 +39,8 @@ pub struct UserOverrides {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub disabled_packs: BTreeSet<String>,
+    /// Plugin IDs disabled by the user in `user/overrides.toml`.
+    pub disabled_plugins: BTreeSet<String>,
     /// Scene IDs formatted as `"pack_id:scene_id"` or bare `"scene_id"`.
     pub disabled_scenes: BTreeSet<String>,
     /// Priority adjustments keyed by `"pack_id:override_id"` or bare `"override_id"`.
@@ -52,6 +54,7 @@ impl Default for UserOverrides {
         Self {
             schema_version: 1,
             disabled_packs: BTreeSet::new(),
+            disabled_plugins: BTreeSet::new(),
             disabled_scenes: BTreeSet::new(),
             override_priority_deltas: BTreeMap::new(),
             plugin_config: BTreeMap::new(),

@@ -42,6 +42,10 @@ pub struct PluginManifest {
     pub name: String,
     #[serde(default = "default_version")]
     pub version: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     pub entry: String,
     #[serde(default)]
     pub kind: Option<String>,

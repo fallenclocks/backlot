@@ -54,10 +54,11 @@ use backlot_bridge::{
         LiveTelemetryPayload,
     },
     joaat, resolve_bone_id, triple_buffered_snapshot, write_file_atomic, ActorStateFlags,
-    BacklotPaths, CommandConsumer, CommandProducer, DumpKind, EntityHandle, GameBridge,
-    InternedId, LiveActorSummary, LivePluginProfileEntry, LiveWorldSummary, NativeCommand,
-    SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter, StampedCommand, TickId,
-    WearableFlags, WorldSnapshot, RAGE9_BIPED_V1_BONES,
+    BacklotPaths, CameraInputCommand, CommandConsumer, CommandProducer, DumpKind, EconomyCommand,
+    EntityHandle, GameBridge, InternedId, LiveActorSummary, LivePluginProfileEntry,
+    LiveWorldSummary, NativeCommand, PedCommand, SceneCommand, SceneInstanceId, SnapshotReader,
+    SnapshotWriter, StampedCommand, TickId, VehicleCommand, WearableFlags, WorldSnapshot,
+    RAGE9_BIPED_V1_BONES,
 };
 use backlot_cast::{
     load_sidecar_with_backup, save_sidecar_atomic_full, ActorScheduleSpec, ActorSignature,
@@ -952,6 +953,11 @@ pub struct RuntimeHost<B: GameBridge> {
     first_person_stabilizer: bool,
     #[cfg(feature = "menu")]
     last_nudge_dy_mm: f32,
+    live_freecam_active: bool,
+    live_freecam_pos: [f32; 3],
+    live_freecam_rot_deg: [f32; 3],
+    live_freecam_fov_deg: f32,
+    live_freecam_held_keys: BTreeSet<u32>,
     #[cfg(feature = "menu")]
     last_nudge_dz_mm: f32,
     #[cfg(feature = "menu")]
@@ -1116,6 +1122,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             first_person_stabilizer: false,
             #[cfg(feature = "menu")]
             last_nudge_dy_mm: 0.0,
+            live_freecam_active: false,
+            live_freecam_pos: [0.0, 0.0, 0.0],
+            live_freecam_rot_deg: [0.0, 0.0, 0.0],
+            live_freecam_fov_deg: 65.0,
+            live_freecam_held_keys: BTreeSet::new(),
             #[cfg(feature = "menu")]
             last_nudge_dz_mm: 0.0,
             #[cfg(feature = "menu")]
@@ -1347,6 +1358,16 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     #[cfg(not(feature = "menu"))]
     fn push_toast_success(&mut self, _title: &str, _body: impl Into<String>) {
+        let _ = _body;
+    }
+
+    #[cfg(feature = "menu")]
+    fn push_toast_info(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        let _ = self.push_toast(ToastSeverity::Info, title, body);
+    }
+
+    #[cfg(not(feature = "menu"))]
+    fn push_toast_info(&mut self, _title: &str, _body: impl Into<String>) {
         let _ = _body;
     }
 
@@ -1608,7 +1629,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let filter = PluginLoadFilter {
             include_lua: true,
             include_native: false,
-            skip_ids: BTreeSet::new(),
+            skip_ids: self.user_overrides.disabled_plugins.clone(),
         };
         let set = self.load_plugins_from_dir_with_filter(plugins_dir, &filter)?;
         let report = LuaHotReloadReport {
@@ -1873,9 +1894,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 CreatorOverlayAction::TogglePause => {
                     let next = !self.runner.is_paused();
                     self.runner.set_paused(next);
+                    self.push_toast_info(
+                        "Creator Overlay",
+                        if next { "Scene playback PAUSED" } else { "Scene playback PLAYING" },
+                    );
                 }
                 CreatorOverlayAction::StepFrame => {
                     self.runner.request_step_frame();
+                    self.push_toast_info("Creator Overlay", "Stepped 1 scene frame");
                 }
                 CreatorOverlayAction::SetPlaybackRate(rate) => {
                     self.runner.set_playback_rate(rate);
@@ -1922,15 +1948,33 @@ impl<B: GameBridge> RuntimeHost<B> {
                                 near_clip_m: if on { 0.35 } else { 0.05 },
                             });
                     }
+                    self.push_toast_info(
+                        "1P Head Stabilizer",
+                        if on { "Enabled" } else { "Disabled" },
+                    );
                 }
                 CreatorOverlayAction::HotReloadPacks => {
                     if let Some(paths) = self.last_backlot_paths.clone() {
-                        let _ = self.load_from_paths(&paths, self.last_tick);
+                        let res = self.load_from_paths(&paths, self.last_tick);
+                        if res.is_ok() {
+                            self.sync_builtin_system_tabs();
+                            self.push_toast_success(
+                                "Hot Reload",
+                                format!(
+                                    "Reloaded {} pack(s), {} plugin(s)",
+                                    self.loaded_pack_count(),
+                                    self.loaded_plugin_count()
+                                ),
+                            );
+                        } else if let Err(err) = res {
+                            self.push_toast_warning("Hot Reload Failed", err);
+                        }
                     }
                 }
                 CreatorOverlayAction::SaveNudges => {
                     if let Some(paths) = &self.last_backlot_paths {
                         let _ = self.save_nudges(&paths.user_dir.join("nudges.json"));
+                        self.push_toast_success("Creator Overlay", "Saved alignment nudges");
                     }
                 }
             }
@@ -2572,10 +2616,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.unload_loaded_plugins();
         self.mod_storage_root = Some(paths.user_dir.join("mods"));
         if paths.plugins_dir.exists() {
+            let mut plugin_skip_ids = skip_ids.clone();
+            plugin_skip_ids.extend(self.user_overrides.disabled_plugins.iter().cloned());
             let filter = PluginLoadFilter {
                 include_lua: true,
                 include_native: true,
-                skip_ids: skip_ids.clone(),
+                skip_ids: plugin_skip_ids,
             };
             self.load_plugins_from_dir_with_filter(&paths.plugins_dir, &filter)
                 .map_err(|e| format!("failed to load plugins: {e}"))?;
@@ -4944,6 +4990,272 @@ impl<B: GameBridge> RuntimeHost<B> {
         Some((handle, seed))
     }
 
+    /// Bridge well-known built-in showcase custom events (`sandbox:*`, `poc:freecam_state`)
+    /// into live `SceneCommand`s so Phase 1 PoCs exercise real RAGE economy/weapon/vehicle/camera ops.
+    fn bridge_builtin_custom_event(
+        &mut self,
+        topic_hash: u64,
+        actor_handle: u64,
+        payload_hash: u64,
+        in_tick: bool,
+    ) {
+        let topic_money = hash_canonical_str("sandbox:money_delta");
+        let topic_weapon = hash_canonical_str("sandbox:give_weapon");
+        let topic_vehicle = hash_canonical_str("sandbox:spawn_vehicle");
+        let topic_shocking = hash_canonical_str("sandbox:shocking_event");
+        let topic_freecam = hash_canonical_str("poc:freecam_state");
+
+        if topic_hash == topic_money {
+            #[cfg(feature = "menu")]
+            let dollars = self
+                .menu_host
+                .get_slider(hash_canonical_str("poc.sandbox.cash_dollars"))
+                .unwrap_or(50.0);
+            #[cfg(not(feature = "menu"))]
+            let dollars = 50.0f32;
+            let delta_cents = (dollars * 100.0).round() as i32;
+            let out_cmds = if in_tick {
+                &mut self.cmd_scratch
+            } else {
+                &mut self.pending_init_cmds
+            };
+            out_cmds.push(SceneCommand::Economy(EconomyCommand::AdjustCashCents {
+                delta_cents,
+            }));
+            self.push_toast_success("Sandbox Cash", format!("+${dollars:.0} added to balance"));
+        } else if topic_hash == topic_weapon {
+            let (raw, gen) = unpack_opaque_handle(actor_handle);
+            let ped = if raw != 0 {
+                EntityHandle::new(raw, gen)
+            } else {
+                self.main_snapshot.player_handle
+            };
+            if ped.is_valid() {
+                let out_cmds = if in_tick {
+                    &mut self.cmd_scratch
+                } else {
+                    &mut self.pending_init_cmds
+                };
+                out_cmds.push(SceneCommand::Ped(PedCommand::GiveWeapon {
+                    ped,
+                    weapon_hash: joaat("WEAPON_REVOLVER_CATTLEMAN"),
+                    ammo: 120,
+                    equip_now: true,
+                }));
+                self.push_toast_success("Sandbox Weapon", "Equipped Cattleman Revolver");
+            }
+        } else if topic_hash == topic_vehicle {
+            let player_actor = self
+                .main_snapshot
+                .actors
+                .iter()
+                .find(|a| a.handle == self.main_snapshot.player_handle)
+                .or_else(|| self.main_snapshot.actors.first());
+            if let Some(actor) = player_actor {
+                let [qx, qy, qz, qw] = actor.root.rotation;
+                let fwd_x = 2.0 * (qx * qy - qw * qz);
+                let fwd_y = 1.0 - 2.0 * (qx * qx + qz * qz);
+                let pos = [
+                    actor.root.position[0] + fwd_x * 6.0,
+                    actor.root.position[1] + fwd_y * 6.0,
+                    actor.root.position[2] + 0.5,
+                ];
+                let heading_deg = (-fwd_x).atan2(fwd_y).to_degrees().rem_euclid(360.0);
+                let out_cmds = if in_tick {
+                    &mut self.cmd_scratch
+                } else {
+                    &mut self.pending_init_cmds
+                };
+                out_cmds.push(SceneCommand::Vehicle(VehicleCommand::SpawnVehicle {
+                    model_hash: joaat("stagecoach01x"),
+                    model_name: Some("stagecoach01x".to_string()),
+                    position: pos,
+                    heading_deg,
+                }));
+                self.push_toast_info("Sandbox Vehicle", "Spawning Stagecoach ahead...");
+            }
+        } else if topic_hash == topic_shocking {
+            self.push_toast_info("Sandbox Event", "Injected gunshot shocking event");
+        } else if topic_hash == topic_freecam {
+            let turn_on = payload_hash == hash_canonical_str("on");
+            if turn_on {
+                #[cfg(feature = "menu")]
+                let fov = self
+                    .menu_host
+                    .get_slider(hash_canonical_str("poc.freecam.fov"))
+                    .unwrap_or(65.0);
+                #[cfg(not(feature = "menu"))]
+                let fov = 65.0f32;
+                let (pos, rot_deg) = if let Some(listener) = self.main_snapshot.listener_transform {
+                    let [qx, qy, qz, qw] = listener.rotation;
+                    let fwd = [
+                        2.0 * (qx * qy - qw * qz),
+                        1.0 - 2.0 * (qx * qx + qz * qz),
+                        2.0 * (qy * qz + qw * qx),
+                    ];
+                    let pitch_deg = fwd[2].clamp(-1.0, 1.0).asin().to_degrees();
+                    let yaw_deg = (-fwd[0]).atan2(fwd[1]).to_degrees();
+                    (listener.position, [pitch_deg, 0.0, yaw_deg])
+                } else if let Some(player) = self
+                    .main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == self.main_snapshot.player_handle)
+                {
+                    let p = player.root.position;
+                    ([p[0], p[1] - 3.5, p[2] + 1.8], [-10.0, 0.0, 0.0])
+                } else {
+                    ([0.0, -3.5, 1.8], [0.0, 0.0, 0.0])
+                };
+                self.live_freecam_active = true;
+                self.live_freecam_pos = pos;
+                self.live_freecam_rot_deg = rot_deg;
+                self.live_freecam_fov_deg = fov.clamp(25.0, 120.0);
+                #[cfg(feature = "menu")]
+                {
+                    let _ = self
+                        .menu_host
+                        .set_toggle(hash_canonical_str("poc.freecam.enabled"), true);
+                }
+                let out_cmds = if in_tick {
+                    &mut self.cmd_scratch
+                } else {
+                    &mut self.pending_init_cmds
+                };
+                out_cmds.push(SceneCommand::CameraInput(CameraInputCommand::EnableFreeCam {
+                    enabled: true,
+                    position: self.live_freecam_pos,
+                    rotation_deg: self.live_freecam_rot_deg,
+                    fov_deg: self.live_freecam_fov_deg,
+                }));
+                self.push_toast_success(
+                    "Freecam ON",
+                    "WASD/QE move | Arrows look | Shift fast | F2 exit",
+                );
+            } else {
+                self.live_freecam_active = false;
+                self.live_freecam_held_keys.clear();
+                #[cfg(feature = "menu")]
+                {
+                    let _ = self
+                        .menu_host
+                        .set_toggle(hash_canonical_str("poc.freecam.enabled"), false);
+                }
+                let out_cmds = if in_tick {
+                    &mut self.cmd_scratch
+                } else {
+                    &mut self.pending_init_cmds
+                };
+                out_cmds.push(SceneCommand::CameraInput(CameraInputCommand::EnableFreeCam {
+                    enabled: false,
+                    position: self.live_freecam_pos,
+                    rotation_deg: self.live_freecam_rot_deg,
+                    fov_deg: self.live_freecam_fov_deg,
+                }));
+                self.push_toast_info("Freecam OFF", "Restored gameplay camera");
+            }
+        }
+    }
+
+    /// Update live flyable Freecam pose from held WndProc keys without pausing Story Mode.
+    fn step_live_freecam(&mut self) {
+        if !self.live_freecam_active {
+            return;
+        }
+        let dt = self.main_snapshot.delta_sec.clamp(0.004, 0.1);
+        #[cfg(feature = "menu")]
+        let (speed_mps, fov_deg, ui_blocks_movement) = (
+            self.menu_host
+                .get_slider(hash_canonical_str("poc.freecam.speed"))
+                .unwrap_or(6.0),
+            self.menu_host
+                .get_slider(hash_canonical_str("poc.freecam.fov"))
+                .unwrap_or(self.live_freecam_fov_deg),
+            self.menu_host.is_open() || self.ui_ctrl.creator.visible,
+        );
+        #[cfg(not(feature = "menu"))]
+        let (speed_mps, fov_deg, ui_blocks_movement) = (6.0f32, self.live_freecam_fov_deg, false);
+
+        self.live_freecam_fov_deg = fov_deg.clamp(25.0, 120.0);
+
+        if !ui_blocks_movement {
+            let held = |vk: u32| self.live_freecam_held_keys.contains(&vk);
+            let look_yaw_deg_s = 90.0f32;
+            let look_pitch_deg_s = 70.0f32;
+            if held(0x25) {
+                self.live_freecam_rot_deg[2] =
+                    (self.live_freecam_rot_deg[2] + look_yaw_deg_s * dt).rem_euclid(360.0);
+            }
+            if held(0x27) {
+                self.live_freecam_rot_deg[2] =
+                    (self.live_freecam_rot_deg[2] - look_yaw_deg_s * dt).rem_euclid(360.0);
+            }
+            if held(0x26) {
+                self.live_freecam_rot_deg[0] =
+                    (self.live_freecam_rot_deg[0] + look_pitch_deg_s * dt).clamp(-85.0, 85.0);
+            }
+            if held(0x28) {
+                self.live_freecam_rot_deg[0] =
+                    (self.live_freecam_rot_deg[0] - look_pitch_deg_s * dt).clamp(-85.0, 85.0);
+            }
+
+            let pitch = self.live_freecam_rot_deg[0].to_radians();
+            let yaw = self.live_freecam_rot_deg[2].to_radians();
+            let cp = pitch.cos();
+            let fwd = [-yaw.sin() * cp, yaw.cos() * cp, pitch.sin()];
+            let right = [yaw.cos(), yaw.sin(), 0.0];
+
+            let mult = if held(0x10) || held(0xA0) || held(0xA1) {
+                3.0
+            } else {
+                1.0
+            };
+            let step = speed_mps.max(0.5) * mult * dt;
+            let mut move_vec = [0.0f32; 3];
+            if held(0x57) {
+                for i in 0..3 {
+                    move_vec[i] += fwd[i] * step;
+                }
+            }
+            if held(0x53) {
+                for i in 0..3 {
+                    move_vec[i] -= fwd[i] * step;
+                }
+            }
+            if held(0x44) {
+                for i in 0..3 {
+                    move_vec[i] += right[i] * step;
+                }
+            }
+            if held(0x41) {
+                for i in 0..3 {
+                    move_vec[i] -= right[i] * step;
+                }
+            }
+            if held(0x45) || held(0x20) {
+                move_vec[2] += step;
+            }
+            if held(0x51) || held(0x11) || held(0xA2) {
+                move_vec[2] -= step;
+            }
+            for i in 0..3 {
+                self.live_freecam_pos[i] += move_vec[i];
+            }
+        }
+
+        self.pending_init_cmds.push(SceneCommand::CameraInput(
+            CameraInputCommand::UpdateFreeCamPose {
+                position: self.live_freecam_pos,
+                rotation_deg: self.live_freecam_rot_deg,
+                fov_deg: self.live_freecam_fov_deg,
+            },
+        ));
+        self.pending_init_cmds.push(SceneCommand::SuppressGameControls {
+            all: true,
+            action_hashes: Vec::new(),
+        });
+    }
+
     fn apply_deferred_actions_into(
         &mut self,
         actions: Vec<DeferredPluginAction>,
@@ -4995,7 +5307,10 @@ impl<B: GameBridge> RuntimeHost<B> {
                         None,
                         out_cmds,
                     ) {
-                        let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, 0, scene_hash);
+                        if scene_hash == hash_canonical_str("floss_dance") {
+                            self.push_toast_info("Floss Emote", "Playing dance emote (press F7 to stop)");
+                        }
+                        let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, actor_handle, scene_hash);
                         let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
                     }
                 }
@@ -5046,7 +5361,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                         anchor_id,
                         out_cmds,
                     ) {
-                        let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, 0, scene_hash);
+                        if scene_hash == hash_canonical_str("floss_dance") {
+                            self.push_toast_info("Floss Emote", "Playing dance emote (press F7 to stop)");
+                        }
+                        let primary_actor = actor_handles.first().copied().unwrap_or(0);
+                        let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, primary_actor, scene_hash);
                         let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
                     }
                 }
@@ -5213,6 +5532,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     actor_handle,
                     payload_hash,
                 } => {
+                    self.bridge_builtin_custom_event(topic_hash, actor_handle, payload_hash, in_tick);
                     if depth < 4 {
                         custom_events.push((
                             HookEvent::new(
@@ -7099,11 +7419,16 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 2.0 * (qy * qz - qw * qx),
                 1.0 - 2.0 * (qx * qx + qy * qy),
             ];
+            let fov = if self.host.main_snapshot.camera_fov_deg >= 10.0 {
+                self.host.main_snapshot.camera_fov_deg
+            } else {
+                50.0
+            };
             return Some(backlot_native::CameraProjection::from_pose(
                 listener.position,
                 fwd,
                 up,
-                60.0,
+                fov,
                 vw,
                 vh,
             ));
@@ -7186,16 +7511,50 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         {
             let mut pointers = Vec::new();
             backlot_native::global_overlay_queue().drain_pointers(32, &mut pointers);
-            if self.host.menu_host.is_open() {
-                for ptr in pointers {
+            let (vw, _vh) = backlot_native::global_overlay_queue().viewport_size();
+            let creator_x = (vw.max(480) as f32) - 392.0;
+            let creator_y = if self.host.perf_hud_visible { 246.0f32 } else { 180.0f32 };
+            let creator_w = 368.0f32;
+            let creator_row_y0 = creator_y + 30.0;
+            for ptr in pointers {
+                let px = ptr.x as f32;
+                let py = ptr.y as f32;
+                let mut handled_by_creator = false;
+                if self.host.ui_ctrl.creator.visible
+                    && px >= creator_x
+                    && px <= creator_x + creator_w
+                    && py >= creator_row_y0
+                {
+                    let row = ((py - creator_row_y0) / 18.0) as usize;
+                    if row < CREATOR_OVERLAY_ROW_COUNT {
+                        handled_by_creator = true;
+                        match ptr.kind {
+                            backlot_native::OverlayPointerKind::Move => {
+                                self.host.ui_ctrl.creator.selected_row = row;
+                            }
+                            backlot_native::OverlayPointerKind::LeftDown => {
+                                self.host.ui_ctrl.creator.selected_row = row;
+                                if (2..=8).contains(&row) {
+                                    let dir = if px < creator_x + creator_w * 0.5 { -1 } else { 1 };
+                                    self.host.ui_ctrl.creator.adjust_horizontal(dir);
+                                } else {
+                                    self.host.ui_ctrl.creator.activate_selected();
+                                }
+                            }
+                            backlot_native::OverlayPointerKind::Wheel
+                            | backlot_native::OverlayPointerKind::LeftUp => {}
+                        }
+                    }
+                }
+                if !handled_by_creator && self.host.menu_host.is_open() {
                     match ptr.kind {
                         backlot_native::OverlayPointerKind::Move => {
                             let _ = self.host.ui_ctrl.drawer.update_hover(
                                 &self.host.menu_host,
                                 24.0,
                                 24.0,
-                                ptr.x as f32,
-                                ptr.y as f32,
+                                px,
+                                py,
                             );
                         }
                         backlot_native::OverlayPointerKind::LeftDown => {
@@ -7203,8 +7562,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 &mut self.host.menu_host,
                                 24.0,
                                 24.0,
-                                ptr.x as f32,
-                                ptr.y as f32,
+                                px,
+                                py,
                             );
                         }
                         backlot_native::OverlayPointerKind::Wheel => {
@@ -7229,9 +7588,15 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         let _now_ms = (self.host.main_snapshot.sim_time_sec.max(0.0) * 1000.0) as u64;
         for ev in keys {
             if ev.focus_lost {
+                self.host.live_freecam_held_keys.clear();
                 #[cfg(feature = "menu")]
                 self.host.ui_ctrl.arbiter.on_focus_lost();
                 continue;
+            }
+            if ev.is_down {
+                self.host.live_freecam_held_keys.insert(ev.vk);
+            } else {
+                self.host.live_freecam_held_keys.remove(&ev.vk);
             }
             #[cfg(feature = "menu")]
             {
@@ -7472,6 +7837,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         {
             let _ = self.host.process_creator_overlay_actions();
         }
+        self.host.step_live_freecam();
 
         let _ = self.host.guarded_tick(self.tick);
 
@@ -10698,12 +11064,12 @@ exposes_flags = ["exposed_torso"]
         // Warmup tick populates main_snapshot.player_handle & HookQueryState before hotkey triggers.
         session.step_once();
 
-        // Trigger F6 (Freecam PoC) + F8 (Sandbox Quick Cash PoC) via WndProc overlay key ring.
+        // Trigger F2 (Freecam PoC) + F8 (Sandbox Quick Cash PoC) via WndProc overlay key ring.
         assert!(backlot_native::global_overlay_queue().push_key(
             backlot_native::OverlayKeyEvent::key(0x73, true, false)
         ));
         assert!(backlot_native::global_overlay_queue().push_key(
-            backlot_native::OverlayKeyEvent::key(0x75, true, false)
+            backlot_native::OverlayKeyEvent::key(0x71, true, false)
         ));
         assert!(backlot_native::global_overlay_queue().push_key(
             backlot_native::OverlayKeyEvent::key(0x77, true, false)

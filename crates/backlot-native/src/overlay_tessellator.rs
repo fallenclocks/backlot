@@ -167,6 +167,244 @@ pub fn build_font_atlas_rgba8() -> (u32, u32, Vec<u8>) {
     (FONT_ATLAS_W, FONT_ATLAS_H, rgba)
 }
 
+/// High-DPI TrueType font atlas dimensions on Windows (`16x8` grid of `16x32` Consolas cells).
+pub const HD_FONT_ATLAS_W: u32 = 256;
+pub const HD_FONT_ATLAS_H: u32 = 256;
+
+/// Build a crisp supersampled `256x256` RGBA8 TrueType font atlas (`Consolas`, `16x8` tiles of
+/// `16x32` px) on Windows via GDI for razor-sharp DX12 overlay typography, falling back to the
+/// embedded 8x8 bitmap atlas on non-Windows hosts or if GDI is unavailable.
+pub fn build_hd_font_atlas_rgba8() -> (u32, u32, Vec<u8>) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(atlas) = win32_gdi_font::build_consolas_atlas_rgba8() {
+            return atlas;
+        }
+    }
+    build_font_atlas_rgba8()
+}
+
+#[cfg(target_os = "windows")]
+mod win32_gdi_font {
+    #![allow(unsafe_code)]
+
+    use core::ffi::c_void;
+
+    use super::{FONT_ATLAS_COLS, HD_FONT_ATLAS_H, HD_FONT_ATLAS_W};
+
+    type Hdc = *mut c_void;
+    type Hbitmap = *mut c_void;
+    type Hfont = *mut c_void;
+    type Hgdiobj = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn DrawTextW(
+            hdc: Hdc,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut Rect,
+            format: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        fn DeleteDC(hdc: Hdc) -> i32;
+        fn CreateDIBSection(
+            hdc: Hdc,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> Hbitmap;
+        fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+        fn DeleteObject(ho: Hgdiobj) -> i32;
+        fn CreateFontW(
+            c_height: i32,
+            c_width: i32,
+            c_escapement: i32,
+            c_orientation: i32,
+            c_weight: i32,
+            b_italic: u32,
+            b_underline: u32,
+            b_strike_out: u32,
+            i_char_set: u32,
+            i_out_precision: u32,
+            i_clip_precision: u32,
+            i_quality: u32,
+            i_pitch_and_family: u32,
+            psz_face_name: *const u16,
+        ) -> Hfont;
+        fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+        fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    }
+
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+    const TRANSPARENT_BK: i32 = 1;
+    const ANTIALIASED_QUALITY: u32 = 4;
+    const DT_CENTER: u32 = 0x0001;
+    const DT_VCENTER: u32 = 0x0004;
+    const DT_SINGLELINE: u32 = 0x0020;
+    const DT_NOPREFIX: u32 = 0x0800;
+
+    pub fn build_consolas_atlas_rgba8() -> Option<(u32, u32, Vec<u8>)> {
+        let w = HD_FONT_ATLAS_W as usize;
+        let h = HD_FONT_ATLAS_H as usize;
+        let cell_w = (HD_FONT_ATLAS_W / FONT_ATLAS_COLS) as i32; // 16
+        let cell_h = 32i32;
+
+        unsafe {
+            let dc = CreateCompatibleDC(core::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: core::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w as i32,
+                    bi_height: -(h as i32),
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    ..BitmapInfoHeader::default()
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut c_void = core::ptr::null_mut();
+            let bmp = CreateDIBSection(
+                dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                core::ptr::null_mut(),
+                0,
+            );
+            if bmp.is_null() || bits.is_null() {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old_bmp = SelectObject(dc, bmp);
+            let px_slice = core::slice::from_raw_parts_mut(bits.cast::<u32>(), w * h);
+            px_slice.fill(0);
+
+            let face: Vec<u16> = "Consolas\0".encode_utf16().collect();
+            let font = CreateFontW(
+                -26,
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ANTIALIASED_QUALITY,
+                0,
+                face.as_ptr(),
+            );
+            if font.is_null() {
+                let _ = SelectObject(dc, old_bmp);
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old_font = SelectObject(dc, font);
+            let _ = SetBkMode(dc, TRANSPARENT_BK);
+            let _ = SetTextColor(dc, 0x00FF_FFFF);
+
+            for idx in 1..96u32 {
+                let ch = (0x20 + idx) as u16;
+                let glyph_buf = [ch, 0u16];
+                let col = (idx % FONT_ATLAS_COLS) as i32;
+                let row = (idx / FONT_ATLAS_COLS) as i32;
+                let mut rc = Rect {
+                    left: col * cell_w,
+                    top: row * cell_h,
+                    right: (col + 1) * cell_w,
+                    bottom: (row + 1) * cell_h,
+                };
+                let _ = DrawTextW(
+                    dc,
+                    glyph_buf.as_ptr(),
+                    1,
+                    &mut rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            let mut rgba = vec![0u8; w * h * 4];
+            for (i, &pixel) in px_slice.iter().enumerate() {
+                let r = ((pixel >> 16) & 0xFF) as u8;
+                let g = ((pixel >> 8) & 0xFF) as u8;
+                let b = (pixel & 0xFF) as u8;
+                let cov = r.max(g).max(b);
+                let off = i * 4;
+                rgba[off] = 255;
+                rgba[off + 1] = 255;
+                rgba[off + 2] = 255;
+                rgba[off + 3] = cov;
+            }
+
+            // Solid 6x6 opaque white block at top-left of space cell (0,0) for solid quads/lines.
+            for py in 0..6usize {
+                for px in 0..6usize {
+                    let off = (py * w + px) * 4;
+                    rgba[off] = 255;
+                    rgba[off + 1] = 255;
+                    rgba[off + 2] = 255;
+                    rgba[off + 3] = 255;
+                }
+            }
+
+            let _ = SelectObject(dc, old_font);
+            let _ = DeleteObject(font);
+            let _ = SelectObject(dc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+
+            Some((HD_FONT_ATLAS_W, HD_FONT_ATLAS_H, rgba))
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverlayVertex {
@@ -339,18 +577,22 @@ pub fn tessellate_draw_list(dl: &OverlayDrawList) -> TessellatedOverlay {
                 text,
             } => {
                 let s = scale.clamp(0.5, 8.0);
-                let adv_x = GLYPH_W as f32 * s * 0.85;
-                let gw = GLYPH_W as f32 * s;
-                let gh = GLYPH_H as f32 * s;
-                let mut cur_x = *x;
-                let mut cur_y = *y;
+                // Crisp 1:2 monospaced cell geometry matching the 16x32 HD TrueType atlas
+                // (snapped to integer screen pixels so glyphs stay razor-sharp).
+                let gw = (7.0 * s).round().max(4.0);
+                let gh = (14.0 * s).round().max(8.0);
+                let adv_x = gw;
+                let mut cur_x = x.round();
+                let mut cur_y = y.round();
                 let c = color_norm(*color);
                 let mut overflowed = false;
+                let inset_u = 0.5 / HD_FONT_ATLAS_W as f32;
+                let inset_v = 0.5 / HD_FONT_ATLAS_H as f32;
 
                 for ch in text.chars() {
                     if ch == '\n' {
-                        cur_x = *x;
-                        cur_y += gh * 1.25;
+                        cur_x = x.round();
+                        cur_y = (cur_y + gh * 1.2).round();
                         continue;
                     }
                     if ch == '\r' {
@@ -368,10 +610,10 @@ pub fn tessellate_draw_list(dl: &OverlayDrawList) -> TessellatedOverlay {
                     };
                     let col = idx % FONT_ATLAS_COLS;
                     let row = idx / FONT_ATLAS_COLS;
-                    let u0 = (col * GLYPH_W) as f32 / FONT_ATLAS_W as f32;
-                    let v0 = (row * GLYPH_H) as f32 / FONT_ATLAS_H as f32;
-                    let u1 = ((col + 1) * GLYPH_W) as f32 / FONT_ATLAS_W as f32;
-                    let v1 = ((row + 1) * GLYPH_H) as f32 / FONT_ATLAS_H as f32;
+                    let u0 = (col as f32 / FONT_ATLAS_COLS as f32) + inset_u;
+                    let v0 = (row as f32 / FONT_ATLAS_ROWS as f32) + inset_v;
+                    let u1 = ((col + 1) as f32 / FONT_ATLAS_COLS as f32) - inset_u;
+                    let v1 = ((row + 1) as f32 / FONT_ATLAS_ROWS as f32) - inset_v;
                     if !push_quad(
                         &mut out,
                         [
@@ -408,6 +650,10 @@ mod tests {
         assert_eq!((w, h), (128, 64));
         assert_eq!(rgba.len(), 128 * 64 * 4);
         assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+
+        let (hd_w, hd_h, hd_rgba) = build_hd_font_atlas_rgba8();
+        assert_eq!(hd_rgba.len(), (hd_w * hd_h * 4) as usize);
+        assert_eq!(&hd_rgba[0..4], &[255, 255, 255, 255]);
     }
 
     #[test]

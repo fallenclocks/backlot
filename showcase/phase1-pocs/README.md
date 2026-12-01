@@ -3,7 +3,7 @@
 Three self-contained proof-of-life mods validating Backlot's Phase 1 native RDR2 core end-to-end:
 
 1. **`freecam/`** (`backlot.poc.freecam` + `freecam/plugin.lua`)
-   - **Hotkey:** `F6` (`0x75`) toggles free-orbit scripted camera mode (`CREATE_CAM_WITH_PARAMS`, `SET_CAM_COORD`, `POINT_CAM_AT_COORD`, `RENDER_SCRIPT_CAMS`, `DISABLE_ALL_CONTROL_ACTIONS`).
+   - **Hotkey:** `F2` (`0x71`, avoiding RDR2's built-in `F6` Photo Mode pause) toggles free-orbit scripted camera mode (`CREATE_CAM_WITH_PARAMS`, `SET_CAM_COORD`, `POINT_CAM_AT_COORD`, `RENDER_SCRIPT_CAMS`, `DISABLE_ALL_CONTROL_ACTIONS`).
    - **UI:** Registers a `Freecam PoC` tab in `BacklotMenu` (`[F4]` in DX12 overlay) with live toggle and FOV (`40..110`) / speed sliders.
 
 2. **`floss-emote/`** (`backlot.poc.floss` + `floss-emote/plugin.lua`)

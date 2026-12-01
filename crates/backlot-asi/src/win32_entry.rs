@@ -6,7 +6,7 @@ use core::{
 };
 use std::{
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[link(name = "kernel32")]
@@ -157,6 +157,170 @@ fn run_bound_session_loop(
     controller.mark_stopped();
 }
 
+struct DirectFiberSessionState {
+    session: crate::LiveBootstrapSession<backlot_native::Rage9Bridge<backlot_native::Win32Rage9Ops>>,
+    fiber_bound: bool,
+    last_frame: i32,
+}
+
+/// Self-reliant Direct-RAGE bootstrap (zero third-party `ScriptHookRDR2.dll`):
+/// extracts canonical RAGE native handlers directly from the live host PE image and installs an
+/// `iced-x86` W^X detour on `PLAYER_PED_ID` so Backlot ticks strictly on RDR2's real script fiber.
+fn try_run_direct_rage_session(
+    controller: &'static crate::AsiLifecycleController,
+    game_root: &std::path::Path,
+    exe_name: &str,
+) -> Result<(), String> {
+    let profile = crate::detect_target_profile(exe_name);
+    let paths = backlot_bridge::BacklotPaths::resolve(game_root, None);
+    let addr_lib = crate::load_optional_address_lib(&paths.backlot_root);
+    let crossmap = crate::load_optional_crossmap(&paths.backlot_root, &profile.game_id);
+    let image_base = crate::detect_live_module_base();
+    if image_base == 0 {
+        return Err("live image_base unavailable".into());
+    }
+
+    // Give the host game a brief window to finish module decryption/startup before reading `.text`.
+    for _ in 0..20 {
+        if controller.is_shutdown_requested() {
+            return Err("shutdown requested during DirectRage startup wait".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let mut discovered = None;
+    let mut last_err = String::new();
+    for attempt in 0..12 {
+        if controller.is_shutdown_requested() {
+            return Err("shutdown requested during PE native discovery".into());
+        }
+        match backlot_native::discover_live_direct_natives(image_base) {
+            Ok(pair) => {
+                discovered = Some(pair);
+                break;
+            }
+            Err(err) => {
+                last_err = err;
+                if attempt + 1 < 12 {
+                    std::thread::sleep(std::time::Duration::from_millis(750));
+                }
+            }
+        }
+    }
+    let (mut direct_natives, entries) = discovered
+        .ok_or_else(|| format!("live PE native discovery failed after retries: {last_err}"))?;
+    let native_count = entries.len();
+
+    let player_ped_va = direct_natives
+        .resolve_handler_va(crossmap.as_ref(), backlot_native::rdr2_natives::PLAYER_PED_ID)
+        .ok_or_else(|| "PLAYER_PED_ID handler not present in extracted native table".to_string())?;
+    let frame_count_fn = direct_natives
+        .resolve(crossmap.as_ref(), backlot_native::rdr2_natives::GET_FRAME_COUNT);
+
+    let shared_state: Arc<Mutex<Option<DirectFiberSessionState>>> = Arc::new(Mutex::new(None));
+    let fiber_halted = Arc::new(AtomicBool::new(false));
+    let cb_state = Arc::clone(&shared_state);
+    let cb_halted = Arc::clone(&fiber_halted);
+
+    let mut detour = backlot_native::DirectScriptFiberDetour::install(
+        player_ped_va,
+        Box::new(move |_player_ped| {
+            if controller.is_shutdown_requested() || cb_halted.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(mut guard) = cb_state.try_lock() else {
+                return;
+            };
+            let Some(st) = guard.as_mut() else {
+                return;
+            };
+
+            // Deduplicate strictly once per host game frame via GET_FRAME_COUNT.
+            if let Some(get_frame) = frame_count_fn {
+                let mut fctx = backlot_native::ScrNativeCallContext::new();
+                fctx.bind_storage_ptrs();
+                let fctx_ptr = &mut fctx as *mut backlot_native::ScrNativeCallContext;
+                if backlot_native::try_seh(|| unsafe { get_frame(fctx_ptr) }).is_ok() {
+                    let frame = fctx.result_i32();
+                    if frame == st.last_frame {
+                        return;
+                    }
+                    st.last_frame = frame;
+                }
+            }
+
+            if !st.fiber_bound {
+                st.session.host.bridge.bind_current_thread_as_script_fiber();
+                st.fiber_bound = true;
+            }
+            let _ = st.session.host.bridge.detect_script_vm_reset();
+            st.session.step_once();
+            if st.session.is_halted_by_safety_gate() {
+                cb_halted.store(true, Ordering::Release);
+            }
+        }),
+    )?;
+
+    // Route Backlot's own PLAYER_PED_ID calls directly to the relocated trampoline (zero re-entry).
+    let trampoline_va = detour.trampoline_va();
+    let _ = unsafe {
+        direct_natives.register_raw_addr(
+            backlot_native::rdr2_natives::PLAYER_PED_ID,
+            trampoline_va as usize,
+        )
+    };
+
+    let ops = backlot_native::Win32Rage9Ops::from_direct_natives(
+        direct_natives,
+        crossmap,
+        addr_lib,
+        image_base,
+    );
+    let bridge = backlot_native::Rage9Bridge::new_strict(ops);
+    let session = crate::LiveBootstrapSession::start(
+        bridge,
+        game_root.to_path_buf(),
+        exe_name,
+        backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
+        None,
+    );
+
+    if let Ok(log) =
+        crate::StructuredFileLogger::new(&paths.logs_dir, crate::DEFAULT_MAX_LOG_BYTES)
+    {
+        let _ = log.log(
+            "INFO",
+            "fiber",
+            &format!(
+                "DirectRage self-reliant script-fiber armed (natives={native_count}, target=PLAYER_PED_ID, trampoline=0x{trampoline_va:x}, ScriptHookRDR2=not_required)"
+            ),
+        );
+    }
+
+    if let Ok(mut guard) = shared_state.lock() {
+        *guard = Some(DirectFiberSessionState {
+            session,
+            fiber_bound: false,
+            last_frame: -1,
+        });
+    }
+    detour.activate();
+
+    while !controller.is_shutdown_requested() && !fiber_halted.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    detour.uninstall();
+    if let Ok(mut guard) = shared_state.lock() {
+        if let Some(mut st) = guard.take() {
+            st.session.shutdown();
+        }
+    }
+    backlot_native::dx12_overlay::win32_dx12::uninstall_dx12_present_hook();
+    controller.mark_stopped();
+    Ok(())
+}
+
 unsafe extern "C" fn backlot_script_main() {
     let _ = std::panic::catch_unwind(|| {
         let ctx = FIBER_BOOTSTRAP_CTX
@@ -190,6 +354,10 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
             .and_then(|n| n.to_str())
             .unwrap_or("GTA6.exe")
             .to_string();
+        let exe_lower = exe_name.to_ascii_lowercase();
+        if !matches!(exe_lower.as_str(), "rdr2.exe" | "gta5.exe" | "gta6.exe") {
+            return;
+        }
 
         let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
         let _ = paths.ensure_dirs();
@@ -215,7 +383,7 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
             return;
         }
 
-        let _ = crate::diagnostics::win32::install_veh_crash_handler(paths.logs_dir);
+        let _ = crate::diagnostics::win32::install_veh_crash_handler(paths.logs_dir.clone());
 
         let _ = backlot_native::dx12_overlay::win32_dx12::try_install_dx12_present_hook();
         if let Some(sh) = backlot_native::ScriptHookRdr2Exports::try_connect_loaded() {
@@ -237,12 +405,25 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
             return;
         }
 
-        run_bound_session_loop(
-            controller,
-            game_root,
-            &exe_name,
-            || std::thread::sleep(std::time::Duration::from_millis(16)),
-        );
+        if let Err(err) = try_run_direct_rage_session(controller, &game_root, &exe_name) {
+            if let Ok(log) =
+                crate::StructuredFileLogger::new(&paths.logs_dir, crate::DEFAULT_MAX_LOG_BYTES)
+            {
+                let _ = log.log(
+                    "WARN",
+                    "fiber",
+                    &format!(
+                        "DirectRage self-reliant attach failed closed ({err}); falling back to StubFallback session"
+                    ),
+                );
+            }
+            run_bound_session_loop(
+                controller,
+                game_root,
+                &exe_name,
+                || std::thread::sleep(std::time::Duration::from_millis(16)),
+            );
+        }
     });
     0
 }

@@ -409,6 +409,41 @@ impl LiveNativeHandlerTable {
         true
     }
 
+    /// Bulk-register handlers extracted from a PE dump (`(canonical_hash, handler_rva)`).
+    ///
+    /// # Safety
+    /// Every `image_base + entry.handler_rva` must point to a valid x64 `rage::scrNativeHandler`.
+    #[allow(unsafe_code)]
+    pub unsafe fn load_from_dump_entries(
+        &mut self,
+        image_base: u64,
+        entries: &[crate::NativeDumpEntry],
+    ) -> usize {
+        if image_base == 0 {
+            return 0;
+        }
+        let mut count = 0usize;
+        for e in entries {
+            if e.hash == 0 || e.handler_rva == 0 {
+                continue;
+            }
+            let va = image_base.wrapping_add(e.handler_rva);
+            if unsafe { self.register_raw_addr(e.hash, va as usize) } {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn resolve_handler_va(
+        &self,
+        crossmap: Option<&backlot_scan::NativeCrossmap>,
+        canonical_hash: u64,
+    ) -> Option<u64> {
+        self.resolve(crossmap, canonical_hash)
+            .map(|f| f as *const () as usize as u64)
+    }
+
     pub fn len(&self) -> usize {
         self.handlers.len()
     }
@@ -459,6 +494,147 @@ impl LiveNativeHandlerTable {
     }
 }
 
+/// Game-agnostic `.text` extractor for RAGE canonical native registration call-sites.
+///
+/// Scans executable PE sections for the MSVC/RAGE registration idiom
+/// (`lea rdx, [rip + disp32]`, `mov rcx, <u64 canonical_hash>`, `call <RegisterNative>` in either
+/// `lea; mov` or `mov; lea` order), identifies the dominant `RegisterNative` helper called
+/// `>= 100` times, and returns every validated `(canonical_hash, handler_rva)` pair whose handler
+/// falls in an executable section.
+pub fn extract_canonical_native_handlers_from_pe(
+    pe: &backlot_scan::PeImageView<'_>,
+) -> Vec<crate::NativeDumpEntry> {
+    let mut by_callee: BTreeMap<u32, Vec<(u64, u32)>> = BTreeMap::new();
+
+    for sec in &pe.sections {
+        if !sec.is_executable() {
+            continue;
+        }
+        let Some((base_rva, slice)) = pe.section_slice(sec) else {
+            continue;
+        };
+        if slice.len() < 22 {
+            continue;
+        }
+        let mut i = 0usize;
+        let end = slice.len() - 22;
+        while i <= end {
+            // Pattern A: 48 8D 15 <disp32> (7B) | 48 B9 <u64 hash> (10B) | E8 <rel32> (5B)
+            let matched = if slice[i] == 0x48
+                && slice[i + 1] == 0x8D
+                && slice[i + 2] == 0x15
+                && slice[i + 7] == 0x48
+                && slice[i + 8] == 0xB9
+                && slice[i + 17] == 0xE8
+            {
+                let disp = i32::from_le_bytes([
+                    slice[i + 3],
+                    slice[i + 4],
+                    slice[i + 5],
+                    slice[i + 6],
+                ]);
+                let hash = u64::from_le_bytes([
+                    slice[i + 9],
+                    slice[i + 10],
+                    slice[i + 11],
+                    slice[i + 12],
+                    slice[i + 13],
+                    slice[i + 14],
+                    slice[i + 15],
+                    slice[i + 16],
+                ]);
+                let rel = i32::from_le_bytes([
+                    slice[i + 18],
+                    slice[i + 19],
+                    slice[i + 20],
+                    slice[i + 21],
+                ]);
+                let handler_rva = (base_rva as i64 + (i + 7) as i64 + disp as i64) as u32;
+                let callee_rva = (base_rva as i64 + (i + 22) as i64 + rel as i64) as u32;
+                Some((callee_rva, hash, handler_rva))
+            // Pattern B: 48 B9 <u64 hash> (10B) | 48 8D 15 <disp32> (7B) | E8 <rel32> (5B)
+            } else if slice[i] == 0x48
+                && slice[i + 1] == 0xB9
+                && slice[i + 10] == 0x48
+                && slice[i + 11] == 0x8D
+                && slice[i + 12] == 0x15
+                && slice[i + 17] == 0xE8
+            {
+                let hash = u64::from_le_bytes([
+                    slice[i + 2],
+                    slice[i + 3],
+                    slice[i + 4],
+                    slice[i + 5],
+                    slice[i + 6],
+                    slice[i + 7],
+                    slice[i + 8],
+                    slice[i + 9],
+                ]);
+                let disp = i32::from_le_bytes([
+                    slice[i + 13],
+                    slice[i + 14],
+                    slice[i + 15],
+                    slice[i + 16],
+                ]);
+                let rel = i32::from_le_bytes([
+                    slice[i + 18],
+                    slice[i + 19],
+                    slice[i + 20],
+                    slice[i + 21],
+                ]);
+                let handler_rva = (base_rva as i64 + (i + 17) as i64 + disp as i64) as u32;
+                let callee_rva = (base_rva as i64 + (i + 22) as i64 + rel as i64) as u32;
+                Some((callee_rva, hash, handler_rva))
+            } else {
+                None
+            };
+
+            if let Some((callee_rva, hash, handler_rva)) = matched {
+                let handler_in_exec = pe.sections.iter().any(|s| {
+                    s.is_executable()
+                        && handler_rva >= s.virtual_address
+                        && handler_rva < s.virtual_address.saturating_add(s.mapped_len())
+                });
+                let callee_in_exec = pe.sections.iter().any(|s| {
+                    s.is_executable()
+                        && callee_rva >= s.virtual_address
+                        && callee_rva < s.virtual_address.saturating_add(s.mapped_len())
+                });
+                if hash != 0 && handler_in_exec && callee_in_exec {
+                    by_callee
+                        .entry(callee_rva)
+                        .or_default()
+                        .push((hash, handler_rva));
+                    i += 22;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    let Some((_, best)) = by_callee
+        .into_iter()
+        .filter(|(_, v)| v.len() >= 100)
+        .max_by_key(|(_, v)| v.len())
+    else {
+        return Vec::new();
+    };
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(best.len());
+    for (hash, handler_rva) in best {
+        if seen.insert(hash) {
+            out.push(crate::NativeDumpEntry {
+                hash,
+                handler_rva: u64::from(handler_rva),
+                name: None,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +666,67 @@ mod tests {
             .expect("mock SEH call succeeds");
         assert!(invoked);
         assert_eq!(ctx.result_u64(), 42);
+    }
+
+    #[test]
+    fn extract_canonical_native_handlers_finds_both_msvc_patterns() {
+        // Build a synthetic PE with a .text section containing 105 native registration calls
+        // (mixed Pattern A: lea; mov; call and Pattern B: mov; lea; call) targeting a common helper.
+        let mut pe_bytes = vec![0u8; 0x4000];
+        pe_bytes[0..2].copy_from_slice(b"MZ");
+        pe_bytes[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        let pe_off = 0x80usize;
+        pe_bytes[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        pe_bytes[pe_off + 4..pe_off + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe_bytes[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe_bytes[pe_off + 20..pe_off + 22].copy_from_slice(&0xF0u16.to_le_bytes()); // opt hdr size
+        let opt = pe_off + 24;
+        pe_bytes[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe_bytes[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
+        pe_bytes[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes()); // SizeOfImage
+
+        let sec = opt + 0xF0;
+        pe_bytes[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+        pe_bytes[sec + 8..sec + 12].copy_from_slice(&0x3000u32.to_le_bytes()); // VirtualSize
+        pe_bytes[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe_bytes[sec + 16..sec + 20].copy_from_slice(&0x3000u32.to_le_bytes()); // SizeOfRawData
+        pe_bytes[sec + 20..sec + 24].copy_from_slice(&0x1000u32.to_le_bytes()); // PointerToRawData
+        pe_bytes[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // RX code
+
+        let text_rva = 0x1000i64;
+        let register_fn_rva = 0x3F00i64;
+        let handler_base_rva = 0x3800i64;
+        for idx in 0..105usize {
+            let off = 0x1000 + idx * 22;
+            let site_rva = text_rva + (idx * 22) as i64;
+            let hash = 0x1000_0000_0000_0001u64 + idx as u64;
+            let handler_rva = handler_base_rva + (idx as i64) * 4;
+            let rel_call = (register_fn_rva - (site_rva + 22)) as i32;
+            if idx % 2 == 0 {
+                // Pattern A: 48 8D 15 <disp32> | 48 B9 <hash> | E8 <rel32>
+                let disp = (handler_rva - (site_rva + 7)) as i32;
+                pe_bytes[off..off + 3].copy_from_slice(&[0x48, 0x8D, 0x15]);
+                pe_bytes[off + 3..off + 7].copy_from_slice(&disp.to_le_bytes());
+                pe_bytes[off + 7..off + 9].copy_from_slice(&[0x48, 0xB9]);
+                pe_bytes[off + 9..off + 17].copy_from_slice(&hash.to_le_bytes());
+                pe_bytes[off + 17] = 0xE8;
+                pe_bytes[off + 18..off + 22].copy_from_slice(&rel_call.to_le_bytes());
+            } else {
+                // Pattern B: 48 B9 <hash> | 48 8D 15 <disp32> | E8 <rel32>
+                let disp = (handler_rva - (site_rva + 17)) as i32;
+                pe_bytes[off..off + 2].copy_from_slice(&[0x48, 0xB9]);
+                pe_bytes[off + 2..off + 10].copy_from_slice(&hash.to_le_bytes());
+                pe_bytes[off + 10..off + 13].copy_from_slice(&[0x48, 0x8D, 0x15]);
+                pe_bytes[off + 13..off + 17].copy_from_slice(&disp.to_le_bytes());
+                pe_bytes[off + 17] = 0xE8;
+                pe_bytes[off + 18..off + 22].copy_from_slice(&rel_call.to_le_bytes());
+            }
+        }
+
+        let pe = backlot_scan::PeImageView::parse(&pe_bytes, true).expect("parse synthetic PE");
+        let extracted = extract_canonical_native_handlers_from_pe(&pe);
+        assert_eq!(extracted.len(), 105);
+        assert_eq!(extracted[0].hash, 0x1000_0000_0000_0001);
+        assert_eq!(extracted[0].handler_rva, handler_base_rva as u64);
     }
 }

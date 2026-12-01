@@ -355,7 +355,7 @@ bool ensure_device_objects_locked(ID3D12Device* dev) {
 
     D3D12_STATIC_SAMPLER_DESC sampler;
     memset(&sampler, 0, sizeof(sampler));
-    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;

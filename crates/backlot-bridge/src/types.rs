@@ -911,6 +911,9 @@ pub struct WorldSnapshot {
     pub interior_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listener_transform: Option<TransformPod>,
+    /// Live vertical camera FOV in degrees (0.0 = unspecified, runtime uses default).
+    #[serde(default)]
+    pub camera_fov_deg: f32,
     pub beat_bpm: f32,
     pub beat_phase: f32,
     pub actors: Vec<ActorSnapshot>,
@@ -950,6 +953,8 @@ impl WorldSnapshot {
         self.time_of_day_sec = 0;
         self.weather_hash = 0;
         self.venue_tag = 0;
+        self.listener_transform = None;
+        self.camera_fov_deg = 0.0;
         self.beat_bpm = 0.0;
         self.beat_phase = 0.0;
         self.actors.clear();

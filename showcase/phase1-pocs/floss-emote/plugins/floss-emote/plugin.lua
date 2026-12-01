@@ -41,7 +41,7 @@ end
 
 function on_scene_start(ev)
     host.verify_view_epoch(ev.tick)
-    if ev.actor_handle ~= 0 then
+    if ev.actor_handle ~= 0 and ev.param_hash == host.intern("floss_dance") then
         active_floss_handle = ev.scene_handle
     end
     return "pass_through"

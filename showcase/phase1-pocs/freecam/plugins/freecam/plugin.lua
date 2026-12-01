@@ -1,5 +1,5 @@
 -- Phase 1 PoC 1: Free-Orbit Camera Controller (`backlot.poc.freecam`)
--- Uses F6 (`0x75`) or the BacklotMenu tab to activate/deactivate scripted camera control.
+-- Uses F2 (`0x71`, avoiding RDR2's built-in F6 Photo Mode pause) or the BacklotMenu tab.
 
 local ACTION_TOGGLE = "poc.freecam.toggle"
 local ACTION_TOGGLE_HASH = host.intern(ACTION_TOGGLE)
@@ -16,10 +16,10 @@ host.register_menu_tab(MENU_TAB, "Freecam PoC", 20)
 host.register_menu_toggle(MENU_TAB, MENU_ITEM_ENABLE, "Freecam Active", false, 10)
 host.register_menu_slider(MENU_TAB, MENU_ITEM_FOV, "Camera FOV", 65.0, 35.0, 110.0, 1.0, 20)
 host.register_menu_slider(MENU_TAB, MENU_ITEM_SPEED, "Fly Speed", 4.0, 0.5, 25.0, 0.5, 30)
-host.register_hotkey(ACTION_TOGGLE, "Toggle Freecam", 0x75, {}, false)
-host.register_native_prompt(PROMPT_ID, "Toggle Freecam (F6)", {
+host.register_hotkey(ACTION_TOGGLE, "Toggle Freecam", 0x71, {}, false)
+host.register_native_prompt(PROMPT_ID, "Toggle Freecam (F2)", {
     scene_id = "",
-    input_hint = "F6",
+    input_hint = "F2",
     priority = 40,
     mode = "press",
     visible = true,
@@ -52,7 +52,7 @@ end
 
 function on_scene_start(ev)
     host.verify_view_epoch(ev.tick)
-    if ev.actor_handle ~= 0 then
+    if ev.actor_handle ~= 0 and ev.param_hash == host.intern("freecam_orbit") then
         active_scene_handle = ev.scene_handle
     end
     return "pass_through"
