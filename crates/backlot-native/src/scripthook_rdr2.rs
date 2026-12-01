@@ -1,8 +1,9 @@
 //! Dynamic zero-static-link `ScriptHookRDR2.dll` host interop.
 //!
-//! Resolves `ScriptHookRDR2.dll`'s MSVC C++ PE exports lazily via `GetModuleHandleA` +
-//! `GetProcAddress` (never statically linking `.lib`) so `backlot_asi.asi` degrades cleanly when
-//! `ScriptHookRDR2.dll` is absent or when running in pure direct-RAGE mode.
+//! Resolves `ScriptHookRDR2.dll`'s MSVC C++ PE exports lazily via `GetModuleHandleA` with an
+//! on-demand `LoadLibraryA` fallback (never statically linking `.lib`) so `backlot_asi.asi` works
+//! even when loaded before `ScriptHookRDR2.dll` and degrades cleanly when `ScriptHookRDR2.dll`
+//! is absent or when running in pure direct-RAGE mode.
 
 #![allow(unsafe_code)]
 
@@ -44,6 +45,7 @@ pub type FnKeyboardHandlerReg = unsafe extern "C" fn(KeyboardHandlerFn);
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+    fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
 }
 
@@ -97,11 +99,17 @@ unsafe fn resolve_required<T>(hmod: *mut c_void, sym: &[u8]) -> Option<T> {
 }
 
 impl ScriptHookRdr2Exports {
-    /// Attempt to resolve exports from an already-loaded `ScriptHookRDR2.dll` in the current process.
+    /// Attempt to resolve exports from `ScriptHookRDR2.dll`, falling back to `LoadLibraryA`
+    /// if the DLL is present in the game directory but not yet mapped in the process.
+    ///
+    /// Safe to invoke from the detached worker thread or script fiber (never from `DllMain`).
     pub fn try_connect_loaded() -> Option<Self> {
         #[cfg(target_os = "windows")]
         unsafe {
-            let hmod = GetModuleHandleA(c"ScriptHookRDR2.dll".as_ptr().cast::<u8>());
+            let mut hmod = GetModuleHandleA(c"ScriptHookRDR2.dll".as_ptr().cast::<u8>());
+            if hmod.is_null() {
+                hmod = LoadLibraryA(c"ScriptHookRDR2.dll".as_ptr().cast::<u8>());
+            }
             if hmod.is_null() {
                 return None;
             }

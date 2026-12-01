@@ -3,7 +3,7 @@
 > **Maintenance Rule (Living Document):** This file is the single architectural source of truth for **Backlot** across **RDR2 (`rdr2_testbed` / RAGE 8)** and **Grand Theft Auto VI (`rage9` / Windows `x86_64`)**. Whenever a phase milestone, crate change, or bug fix lands, check off `[ ]` -> `[x]`, update the **Baseline** below, and prune superseded notes immediately so no dead legacy documentation accumulates.
 
 - **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned
-- **Baseline:** `0.1.0-preview.6` + Phase 0–2 + Quick Hygiene Complete (`backlot-runtime`, `backlot-bridge` domain streams + `ResourceStreamLedger`, async CoW `backlot-cast`, unified `BacklotMenu`, `DirectClipPlayer` 1-line `play_clip`, **C-ABI `v0.9`**, **`67` Lua `host.*` APIs**, **`25` `HookKind`s**, `host.log` + Lua/hook tracebacks, host-mediated sync RPC)
+- **Baseline:** `v0.2.0-preview.1` + Phases 0–3.5 Complete (`backlot-runtime`, `backlot-bridge` domain streams + `ResourceStreamLedger`, async CoW `backlot-cast`, `backlot-vfs`, `backlot-audio`, `QuestGraph`, `BacklotMenu`, `DirectClipPlayer` 1-line `play_clip`, **C-ABI `v0.9`**, **`79` Lua `host.*` APIs**, **`25` `HookKind`s**, live DX12 overlay + Perf HUD, CLI DX, Safe Mode/bisect, built-in menu tabs/Toasts)
 - **License & Policy:** Clean-room, open-source (`MIT OR Apache-2.0`), **strictly single-player only** (fail-closed Online & anti-cheat gate; zero Rockstar copyrighted binaries, keys, or assets shipped).
 
 ---
