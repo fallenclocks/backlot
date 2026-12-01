@@ -212,6 +212,14 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
             append_loader_log(log_ref, "WARN", "single-player gate disabled in config");
         }
 
+        if cfg.safe_mode || crate::is_safe_mode_sentinel_active(root_dir) {
+            append_loader_log(
+                log_ref,
+                "WARN",
+                "Backlot Safe Mode active: only loading core Backlot*.asi modules",
+            );
+        }
+
         match discover_asi_modules(root_dir, &cfg) {
             Ok(modules) => {
                 append_loader_log(

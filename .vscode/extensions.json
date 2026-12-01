@@ -1,0 +1,7 @@
+{
+  "recommendations": [
+    "sumneko.lua",
+    "tamasfe.even-better-toml",
+    "rust-lang.rust-analyzer"
+  ]
+}

@@ -335,6 +335,9 @@ pub struct SceneRunner {
     max_concurrent: usize,
     active: BTreeMap<SceneInstanceId, ActiveScene>,
     pending_approach_failures: Vec<(SceneInstanceId, EntityHandle, u64)>,
+    paused: bool,
+    step_once_requested: bool,
+    playback_rate: f32,
 }
 
 struct ApproachPair {
@@ -613,7 +616,65 @@ impl SceneRunner {
             max_concurrent,
             active: BTreeMap::new(),
             pending_approach_failures: Vec::new(),
+            paused: false,
+            step_once_requested: false,
+            playback_rate: 1.0,
         }
+    }
+
+    /// Pause or resume all active scene timeline progression.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if !paused {
+            self.step_once_requested = false;
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Advance active scene timelines by a single frame on the next tick even while paused.
+    pub fn request_step_frame(&mut self) {
+        if self.paused {
+            self.step_once_requested = true;
+        }
+    }
+
+    /// Configure global scene timeline playback rate multiplier (clamped to `[0.1, 4.0]`).
+    pub fn set_playback_rate(&mut self, rate: f32) {
+        if rate.is_finite() {
+            self.playback_rate = rate.clamp(0.1, 4.0);
+        }
+    }
+
+    pub fn playback_rate(&self) -> f32 {
+        self.playback_rate
+    }
+
+    /// Update the non-linear phase-warping profile across every currently active scene.
+    pub fn set_scene_phase_warp_all(&mut self, profile: PhaseWarpProfile) {
+        for scene in self.active.values_mut() {
+            scene.phase_warp_profile = profile;
+        }
+    }
+
+    /// Inspect `(instance_id, current_node_id, normalized_phase)` for the primary active scene.
+    pub fn primary_scene_timeline(&self) -> Option<(u64, String, f32)> {
+        let (&id, scene) = self.active.iter().next()?;
+        let dur = scene
+            .snapshot
+            .scenes
+            .get(&scene.scene_hash)
+            .and_then(|s| s.nodes.iter().find(|n| n.id == scene.current_node_id))
+            .map(|n| n.duration_sec)
+            .unwrap_or(0.0);
+        let norm = if dur > 1e-6 {
+            (scene.node_elapsed_sec / dur).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some((id, scene.current_node_id.clone(), norm))
     }
 
     /// Drain approach timeout events `(instance_id, mover, scene_hash)` recorded during [`Self::tick_with_clips`].
@@ -1289,6 +1350,16 @@ impl SceneRunner {
         clips: Option<&BclipLibrary>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
+        let effective_delta_sec = if self.paused {
+            if self.step_once_requested {
+                self.step_once_requested = false;
+                world.delta_sec * self.playback_rate
+            } else {
+                0.0
+            }
+        } else {
+            world.delta_sec * self.playback_rate
+        };
         let mut finished: Vec<(SceneInstanceId, bool)> = Vec::new();
         let mut approach_failures: Vec<(SceneInstanceId, EntityHandle, u64)> = Vec::new();
 
@@ -1438,7 +1509,7 @@ impl SceneRunner {
                     timeout_sec,
                     capture_radius_m,
                 } => {
-                    *elapsed_sec += world.delta_sec;
+                    *elapsed_sec += effective_delta_sec;
                     let mover_h = *mover;
                     let cap_r = *capture_radius_m;
                     let timed_out = *elapsed_sec >= *timeout_sec;
@@ -1478,7 +1549,7 @@ impl SceneRunner {
             }
 
             let rate_scale = 0.70 + 0.80 * scene.intensity.clamp(0.0, 1.0);
-            let dt_scaled = world.delta_sec * rate_scale;
+            let dt_scaled = effective_delta_sec * rate_scale;
             scene.node_elapsed_sec += dt_scaled;
             scene.node_total_elapsed_sec += dt_scaled;
             let Some(node) = spec.nodes.iter().find(|n| n.id == scene.current_node_id) else {
@@ -1523,7 +1594,7 @@ impl SceneRunner {
                     pack_id,
                     scene.node_elapsed_sec,
                     scene.node_total_elapsed_sec,
-                    world.delta_sec,
+                    effective_delta_sec,
                     &scene.role_bindings,
                     clip_lib,
                     &mut scene.active_bclips,
@@ -1563,7 +1634,7 @@ impl SceneRunner {
                         scene.active_pelvis_offsets.insert(actor);
                     }
                 }
-                scene.warp_elapsed_sec += world.delta_sec;
+                scene.warp_elapsed_sec += effective_delta_sec;
                 if scene.warp_elapsed_sec >= scene.warp_duration_sec {
                     scene.warp_initial_delta.clear();
                 }
@@ -1614,7 +1685,7 @@ impl SceneRunner {
                 &scene.corridor_telemetry,
                 &scene.prev_world_bones,
                 scene.node_total_elapsed_sec,
-                world.delta_sec,
+                effective_delta_sec,
                 scene.spring_bone_scale,
                 ctx,
                 &mut scene.driver_runtime,

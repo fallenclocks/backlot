@@ -2,7 +2,7 @@
 //! [`OverlayFrameQueue`], wait-free keyboard transition ring, and dynamic Win32 DX12/DXGI
 //! `IDXGISwapChain::Present` hook (zero static links to `d3d12.lib` or `dxgi.lib`).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use glam::{Mat4, Vec3, Vec4};
@@ -366,6 +366,18 @@ pub fn push_world_axes_3d(
     drawn
 }
 
+/// Virtual-key codes matching Windows `VK_GAMEPAD_*` constants for unified XInput navigation.
+pub const VK_GAMEPAD_A: u32 = 0x00C3;
+pub const VK_GAMEPAD_B: u32 = 0x00C4;
+pub const VK_GAMEPAD_X: u32 = 0x00C5;
+pub const VK_GAMEPAD_Y: u32 = 0x00C6;
+pub const VK_GAMEPAD_RIGHT_SHOULDER: u32 = 0x00C7;
+pub const VK_GAMEPAD_LEFT_SHOULDER: u32 = 0x00C8;
+pub const VK_GAMEPAD_DPAD_UP: u32 = 0x00CB;
+pub const VK_GAMEPAD_DPAD_DOWN: u32 = 0x00CC;
+pub const VK_GAMEPAD_DPAD_LEFT: u32 = 0x00CD;
+pub const VK_GAMEPAD_DPAD_RIGHT: u32 = 0x00CE;
+
 /// Virtual-key transition or focus-loss signal captured by `WndProc` on the swap-chain thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlayKeyEvent {
@@ -482,15 +494,138 @@ impl OverlayKeyRing {
     }
 }
 
+/// Mouse pointer transition kind captured wait-free on `WndProc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OverlayPointerKind {
+    Move = 1,
+    LeftDown = 2,
+    LeftUp = 3,
+    Wheel = 4,
+}
+
+impl OverlayPointerKind {
+    const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Move),
+            2 => Some(Self::LeftDown),
+            3 => Some(Self::LeftUp),
+            4 => Some(Self::Wheel),
+            _ => None,
+        }
+    }
+}
+
+/// Pointer motion, click, or mouse wheel event captured on the DX12 window thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayPointerEvent {
+    pub kind: OverlayPointerKind,
+    pub x: i16,
+    pub y: i16,
+    pub wheel_delta: i16,
+}
+
+impl OverlayPointerEvent {
+    pub const fn new(kind: OverlayPointerKind, x: i16, y: i16, wheel_delta: i16) -> Self {
+        Self {
+            kind,
+            x,
+            y,
+            wheel_delta,
+        }
+    }
+
+    const fn pack(self) -> u64 {
+        ((self.x as u16) as u64)
+            | (((self.y as u16) as u64) << 16)
+            | (((self.wheel_delta as u16) as u64) << 32)
+            | (((self.kind as u8) as u64) << 48)
+            | (1u64 << 63)
+    }
+
+    const fn unpack(raw: u64) -> Option<Self> {
+        if (raw & (1u64 << 63)) == 0 {
+            return None;
+        }
+        let Some(kind) = OverlayPointerKind::from_u8(((raw >> 48) & 0x0F) as u8) else {
+            return None;
+        };
+        Some(Self {
+            kind,
+            x: (raw & 0xFFFF) as u16 as i16,
+            y: ((raw >> 16) & 0xFFFF) as u16 as i16,
+            wheel_delta: ((raw >> 32) & 0xFFFF) as u16 as i16,
+        })
+    }
+}
+
+const POINTER_RING_CAP: usize = 128;
+
+/// Wait-free SPSC mouse pointer & wheel ring buffer (safe to call from `WndProc`).
+#[derive(Debug)]
+pub struct OverlayPointerRing {
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    slots: [AtomicU64; POINTER_RING_CAP],
+}
+
+impl Default for OverlayPointerRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverlayPointerRing {
+    pub const fn new() -> Self {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const ZERO_SLOT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            slots: [ZERO_SLOT; POINTER_RING_CAP],
+        }
+    }
+
+    pub fn push(&self, ev: OverlayPointerEvent) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= POINTER_RING_CAP {
+            return false;
+        }
+        let idx = head % POINTER_RING_CAP;
+        self.slots[idx].store(ev.pack(), Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    pub fn pop(&self) -> Option<OverlayPointerEvent> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let idx = tail % POINTER_RING_CAP;
+        let raw = self.slots[idx].swap(0, Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        OverlayPointerEvent::unpack(raw)
+    }
+}
+
 /// Wait-free render-to-sim / sim-to-render overlay mailbox + live telemetry counters.
 #[derive(Debug)]
 pub struct OverlayFrameQueue {
     draw_lists: TripleBuffer<OverlayDrawList>,
     keys: OverlayKeyRing,
+    pointers: OverlayPointerRing,
     present_count: AtomicU64,
     resize_count: AtomicU64,
     last_consumed_tick: AtomicU64,
     last_command_count: AtomicU64,
+    viewport_w: AtomicU32,
+    viewport_h: AtomicU32,
+    gpu_draws_completed: AtomicU64,
+    last_vertex_count: AtomicU32,
+    last_index_count: AtomicU32,
     hook_installed: AtomicBool,
     modal_input_swallow: AtomicBool,
 }
@@ -506,13 +641,48 @@ impl OverlayFrameQueue {
         Self {
             draw_lists: TripleBuffer::default(),
             keys: OverlayKeyRing::new(),
+            pointers: OverlayPointerRing::new(),
             present_count: AtomicU64::new(0),
             resize_count: AtomicU64::new(0),
             last_consumed_tick: AtomicU64::new(0),
             last_command_count: AtomicU64::new(0),
+            viewport_w: AtomicU32::new(1920),
+            viewport_h: AtomicU32::new(1080),
+            gpu_draws_completed: AtomicU64::new(0),
+            last_vertex_count: AtomicU32::new(0),
+            last_index_count: AtomicU32::new(0),
             hook_installed: AtomicBool::new(false),
             modal_input_swallow: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_viewport_size(&self, width: u32, height: u32) {
+        self.viewport_w.store(width.max(1), Ordering::Release);
+        self.viewport_h.store(height.max(1), Ordering::Release);
+    }
+
+    pub fn viewport_size(&self) -> (u32, u32) {
+        (
+            self.viewport_w.load(Ordering::Acquire).max(1),
+            self.viewport_h.load(Ordering::Acquire).max(1),
+        )
+    }
+
+    pub fn record_gpu_draw(&self, vertex_count: u32, index_count: u32) {
+        self.gpu_draws_completed.fetch_add(1, Ordering::Relaxed);
+        self.last_vertex_count.store(vertex_count, Ordering::Release);
+        self.last_index_count.store(index_count, Ordering::Release);
+    }
+
+    pub fn gpu_draws_completed(&self) -> u64 {
+        self.gpu_draws_completed.load(Ordering::Acquire)
+    }
+
+    pub fn last_gpu_geometry(&self) -> (u32, u32) {
+        (
+            self.last_vertex_count.load(Ordering::Acquire),
+            self.last_index_count.load(Ordering::Acquire),
+        )
     }
 
     /// Copy `src` into the producer triple-buffer slot without allocating when capacity suffices.
@@ -546,6 +716,20 @@ impl OverlayFrameQueue {
         out.clear();
         for _ in 0..max {
             let Some(ev) = self.keys.pop() else {
+                break;
+            };
+            out.push(ev);
+        }
+    }
+
+    pub fn push_pointer(&self, ev: OverlayPointerEvent) -> bool {
+        self.pointers.push(ev)
+    }
+
+    pub fn drain_pointers(&self, max: usize, out: &mut Vec<OverlayPointerEvent>) {
+        out.clear();
+        for _ in 0..max {
+            let Some(ev) = self.pointers.pop() else {
                 break;
             };
             out.push(ev);
@@ -640,21 +824,7 @@ pub fn rasterize_draw_list_rgba(draw: &OverlayDrawList, width: u32, height: u32)
                 color,
                 text,
             } => {
-                // Lightweight glyph block footprint for deterministic offscreen bounds tests.
-                let glyph_w = 6.0 * scale.max(0.5);
-                let glyph_h = 8.0 * scale.max(0.5);
-                if !text.is_empty() {
-                    fill_rect_rgba(
-                        &mut fb,
-                        w,
-                        h,
-                        *x,
-                        *y,
-                        (text.len() as f32) * glyph_w,
-                        glyph_h,
-                        *color,
-                    );
-                }
+                draw_bitmap_text_rgba(&mut fb, w, h, *x, *y, *scale, *color, text);
             }
         }
     }
@@ -710,6 +880,57 @@ fn fill_rect_rgba(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_bitmap_text_rgba(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    scale: f32,
+    c: OverlayColor,
+    text: &str,
+) {
+    let s = scale.clamp(0.5, 8.0);
+    let adv_x = 8.0 * s * 0.85;
+    let line_h = 8.0 * s * 1.25;
+    let mut cur_x = x;
+    let mut cur_y = y;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            cur_x = x;
+            cur_y += line_h;
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch == ' ' {
+            cur_x += adv_x;
+            continue;
+        }
+        let rows = crate::overlay_tessellator::glyph_bitmap_8x8(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..8usize {
+                if ((bits >> rx) & 1) != 0 {
+                    fill_rect_rgba(
+                        fb,
+                        w,
+                        h,
+                        cur_x + (rx as f32) * s,
+                        cur_y + (ry as f32) * s,
+                        s.max(1.0),
+                        s.max(1.0),
+                        c,
+                    );
+                }
+            }
+        }
+        cur_x += adv_x;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_line_rgba(
     fb: &mut [u8],
     w: usize,
@@ -744,13 +965,18 @@ pub mod win32_dx12 {
     #![allow(unsafe_code)]
 
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
     use crate::detour::{self, DetourPatch};
     use crate::seh::try_seh;
 
-    use super::{global_overlay_queue, OverlayKeyEvent};
+    use super::{
+        global_overlay_queue, OverlayKeyEvent, OverlayPointerEvent, OverlayPointerKind,
+        VK_GAMEPAD_A, VK_GAMEPAD_B, VK_GAMEPAD_DPAD_DOWN, VK_GAMEPAD_DPAD_LEFT,
+        VK_GAMEPAD_DPAD_RIGHT, VK_GAMEPAD_DPAD_UP, VK_GAMEPAD_LEFT_SHOULDER,
+        VK_GAMEPAD_RIGHT_SHOULDER, VK_GAMEPAD_X, VK_GAMEPAD_Y,
+    };
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -798,6 +1024,10 @@ pub mod win32_dx12 {
     const WM_CHAR: u32 = 0x0102;
     const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_SYSKEYUP: u32 = 0x0105;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
 
     unsafe fn current_modifier_bits() -> u8 {
         let mut bits = 0u8;
@@ -935,10 +1165,40 @@ pub mod win32_dx12 {
 
     static ORIG_PRESENT_ADDR: AtomicUsize = AtomicUsize::new(0);
     static ORIG_RESIZE_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_EXECUTE_LISTS_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static CAPTURED_DIRECT_QUEUE: AtomicUsize = AtomicUsize::new(0);
     static SUBCLASSED_HWND: AtomicUsize = AtomicUsize::new(0);
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static INSTALLED_PATCHES: OnceLock<std::sync::Mutex<Vec<DetourPatch>>> = OnceLock::new();
+    static FONT_ATLAS_CACHE: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
+
+    type FnExecuteCommandLists =
+        unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+
+    extern "C" {
+        fn backlot_dx12_is_direct_queue(command_queue: *mut c_void) -> i32;
+        fn backlot_dx12_on_resize_buffers();
+        fn backlot_dx12_shutdown();
+        fn backlot_dx12_render_overlay(
+            swap_chain: *mut c_void,
+            command_queue: *mut c_void,
+            orig_exec_fn: *mut c_void,
+            vertices: *const c_void,
+            vertex_count: u32,
+            indices: *const u32,
+            index_count: u32,
+            font_atlas_rgba: *const u8,
+            atlas_w: u32,
+            atlas_h: u32,
+            viewport_w: u32,
+            viewport_h: u32,
+        ) -> i32;
+    }
+
+    fn cached_font_atlas() -> &'static (u32, u32, Vec<u8>) {
+        FONT_ATLAS_CACHE.get_or_init(crate::overlay_tessellator::build_font_atlas_rgba8)
+    }
 
     /// Probe status returned by dynamic `d3d12.dll` / `dxgi.dll` discovery.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1047,6 +1307,46 @@ pub mod win32_dx12 {
             WM_CHAR if q.is_modal_input_swallow() => {
                 return 0;
             }
+            WM_MOUSEMOVE => {
+                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
+                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                q.push_pointer(OverlayPointerEvent::new(OverlayPointerKind::Move, x, y, 0));
+            }
+            WM_LBUTTONDOWN => {
+                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
+                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                q.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::LeftDown,
+                    x,
+                    y,
+                    0,
+                ));
+                if q.is_modal_input_swallow() {
+                    return 0;
+                }
+            }
+            WM_LBUTTONUP => {
+                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
+                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                q.push_pointer(OverlayPointerEvent::new(OverlayPointerKind::LeftUp, x, y, 0));
+                if q.is_modal_input_swallow() {
+                    return 0;
+                }
+            }
+            WM_MOUSEWHEEL => {
+                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
+                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+                q.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::Wheel,
+                    x,
+                    y,
+                    delta,
+                ));
+                if q.is_modal_input_swallow() {
+                    return 0;
+                }
+            }
             _ => {}
         }
         let orig = ORIG_WNDPROC.load(Ordering::Acquire);
@@ -1079,6 +1379,37 @@ pub mod win32_dx12 {
         }
     }
 
+    unsafe extern "system" fn hooked_execute_command_lists(
+        command_queue: *mut c_void,
+        num_command_lists: u32,
+        command_lists: *const *mut c_void,
+    ) {
+        if !command_queue.is_null() && unsafe { backlot_dx12_is_direct_queue(command_queue) } != 0 {
+            CAPTURED_DIRECT_QUEUE.store(command_queue as usize, Ordering::Release);
+        }
+        let tramp = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire);
+        if tramp != 0 {
+            let orig = core::mem::transmute::<*const c_void, FnExecuteCommandLists>(
+                tramp as *const c_void,
+            );
+            orig(command_queue, num_command_lists, command_lists);
+        }
+    }
+
+    unsafe fn refresh_swapchain_viewport(swap_chain: *mut c_void) {
+        if swap_chain.is_null() {
+            return;
+        }
+        let get_desc: FnSwapChainGetDesc = vtable_slot(swap_chain, 12);
+        let mut desc: DxgiSwapChainDesc = core::mem::zeroed();
+        if get_desc(swap_chain, &mut desc) >= 0
+            && desc.buffer_desc.width > 0
+            && desc.buffer_desc.height > 0
+        {
+            global_overlay_queue().set_viewport_size(desc.buffer_desc.width, desc.buffer_desc.height);
+        }
+    }
+
     unsafe extern "system" fn hooked_present(
         swap_chain: *mut c_void,
         sync_interval: u32,
@@ -1086,7 +1417,41 @@ pub mod win32_dx12 {
     ) -> i32 {
         let _ = try_seh(|| unsafe {
             maybe_subclass_swapchain_window(swap_chain);
-            let _ = global_overlay_queue().consume_draw_list(|_dl, _fresh| {});
+            refresh_swapchain_viewport(swap_chain);
+            let _ = global_overlay_queue().consume_draw_list(|dl, _fresh| {
+                let queue = CAPTURED_DIRECT_QUEUE.load(Ordering::Acquire) as *mut c_void;
+                let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
+                if !swap_chain.is_null()
+                    && !queue.is_null()
+                    && !orig_exec.is_null()
+                    && !dl.commands.is_empty()
+                {
+                    let tess = crate::overlay_tessellator::tessellate_draw_list(dl);
+                    if !tess.vertices.is_empty() && !tess.indices.is_empty() {
+                        let (atlas_w, atlas_h, atlas_rgba) = cached_font_atlas();
+                        let ok = backlot_dx12_render_overlay(
+                            swap_chain,
+                            queue,
+                            orig_exec,
+                            tess.vertices.as_ptr().cast::<c_void>(),
+                            tess.vertices.len() as u32,
+                            tess.indices.as_ptr(),
+                            tess.indices.len() as u32,
+                            atlas_rgba.as_ptr(),
+                            *atlas_w,
+                            *atlas_h,
+                            tess.viewport_w,
+                            tess.viewport_h,
+                        );
+                        if ok != 0 {
+                            global_overlay_queue().record_gpu_draw(
+                                tess.vertices.len() as u32,
+                                tess.indices.len() as u32,
+                            );
+                        }
+                    }
+                }
+            });
         });
 
         let tramp = ORIG_PRESENT_ADDR.load(Ordering::Acquire);
@@ -1109,6 +1474,10 @@ pub mod win32_dx12 {
         flags: u32,
     ) -> i32 {
         global_overlay_queue().record_resize();
+        backlot_dx12_on_resize_buffers();
+        if width > 0 && height > 0 {
+            global_overlay_queue().set_viewport_size(width, height);
+        }
         let tramp = ORIG_RESIZE_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnSwapChainResizeBuffers>(
@@ -1241,6 +1610,7 @@ pub mod win32_dx12 {
 
             let mut present_addr = 0usize;
             let mut resize_addr = 0usize;
+            let mut exec_lists_addr = 0usize;
 
             if dev_hr >= 0 && fac_hr >= 0 && !device.is_null() && !factory.is_null() {
                 let qdesc = D3d12CommandQueueDesc {
@@ -1252,6 +1622,8 @@ pub mod win32_dx12 {
                 let create_queue: FnCreateCommandQueue = vtable_slot(device, 8);
                 let q_hr = create_queue(device, &qdesc, &IID_ID3D12_COMMAND_QUEUE, &mut queue);
                 if q_hr >= 0 && !queue.is_null() {
+                    let q_vtbl = *(queue as *const *const usize);
+                    exec_lists_addr = *q_vtbl.add(10);
                     let sc_desc = DxgiSwapChainDesc {
                         buffer_desc: DxgiModeDesc {
                             width: 64,
@@ -1314,6 +1686,15 @@ pub mod win32_dx12 {
             ) {
                 patches.push(resize_patch);
             }
+            if exec_lists_addr != 0 {
+                if let Some(exec_patch) = install_vtable_detour(
+                    exec_lists_addr,
+                    hooked_execute_command_lists as *const () as usize,
+                    &ORIG_EXECUTE_LISTS_ADDR,
+                ) {
+                    patches.push(exec_patch);
+                }
+            }
 
             let lock = INSTALLED_PATCHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
             if let Ok(mut guard) = lock.lock() {
@@ -1343,12 +1724,103 @@ pub mod win32_dx12 {
                     }
                 }
             }
+            backlot_dx12_shutdown();
+            CAPTURED_DIRECT_QUEUE.store(0, Ordering::Release);
+            ORIG_EXECUTE_LISTS_ADDR.store(0, Ordering::Release);
             ORIG_PRESENT_ADDR.store(0, Ordering::Release);
             ORIG_RESIZE_ADDR.store(0, Ordering::Release);
             HOOK_ACTIVE.store(false, Ordering::Release);
             global_overlay_queue().set_hook_installed(false);
         }
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XInputGamepad {
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XInputState {
+        packet_number: u32,
+        gamepad: XInputGamepad,
+    }
+
+    type FnXInputGetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+    static XINPUT_GET_STATE: OnceLock<Option<FnXInputGetState>> = OnceLock::new();
+    static PREV_GAMEPAD_BUTTONS: AtomicU16 = AtomicU16::new(0);
+
+    fn resolve_xinput_get_state() -> Option<FnXInputGetState> {
+        *XINPUT_GET_STATE.get_or_init(|| unsafe {
+            for dll in [
+                c"xinput1_4.dll".as_ptr().cast::<u8>(),
+                c"xinput9_1_0.dll".as_ptr().cast::<u8>(),
+            ] {
+                let mut h = GetModuleHandleA(dll);
+                if h.is_null() {
+                    h = LoadLibraryA(dll);
+                }
+                if !h.is_null() {
+                    let proc = GetProcAddress(h, c"XInputGetState".as_ptr().cast::<u8>());
+                    if !proc.is_null() {
+                        let addr = proc as usize;
+                        return Some(core::mem::transmute_copy::<usize, FnXInputGetState>(&addr));
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    /// Poll XInput controller 0 button edges into `global_overlay_queue()`.
+    pub fn poll_xinput_gamepad_to_queue() {
+        let Some(xinput_get_state) = resolve_xinput_get_state() else {
+            return;
+        };
+        let mut st = XInputState::default();
+        if unsafe { xinput_get_state(0, &mut st) } != 0 {
+            return;
+        }
+        let buttons = st.gamepad.buttons;
+        let prev = PREV_GAMEPAD_BUTTONS.swap(buttons, Ordering::AcqRel);
+        let changed = buttons ^ prev;
+        if changed == 0 {
+            return;
+        }
+        const MAP: [(u16, u32); 10] = [
+            (0x0001, VK_GAMEPAD_DPAD_UP),
+            (0x0002, VK_GAMEPAD_DPAD_DOWN),
+            (0x0004, VK_GAMEPAD_DPAD_LEFT),
+            (0x0008, VK_GAMEPAD_DPAD_RIGHT),
+            (0x0100, VK_GAMEPAD_LEFT_SHOULDER),
+            (0x0200, VK_GAMEPAD_RIGHT_SHOULDER),
+            (0x1000, VK_GAMEPAD_A),
+            (0x2000, VK_GAMEPAD_B),
+            (0x4000, VK_GAMEPAD_X),
+            (0x8000, VK_GAMEPAD_Y),
+        ];
+        let q = global_overlay_queue();
+        for (mask, vk) in MAP {
+            if (changed & mask) != 0 {
+                let is_down = (buttons & mask) != 0;
+                let was_down = (prev & mask) != 0;
+                let _ = q.push_key(OverlayKeyEvent::key(vk, is_down, was_down));
+            }
+        }
+    }
+}
+
+/// Poll XInput controller 0 button transitions into `global_overlay_queue()` on Windows (no-op elsewhere).
+pub fn poll_xinput_gamepad_to_queue() {
+    #[cfg(target_os = "windows")]
+    win32_dx12::poll_xinput_gamepad_to_queue();
 }
 
 #[cfg(test)]
@@ -1424,6 +1896,55 @@ mod tests {
             ]
         );
         queue.drain_keys(16, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn overlay_queue_tracks_viewport_and_gpu_draw_counters() {
+        let queue = OverlayFrameQueue::new();
+        assert_eq!(queue.viewport_size(), (1920, 1080));
+        queue.set_viewport_size(2560, 1440);
+        assert_eq!(queue.viewport_size(), (2560, 1440));
+        queue.set_viewport_size(0, 0);
+        assert_eq!(queue.viewport_size(), (1, 1));
+
+        queue.record_gpu_draw(64, 96);
+        assert_eq!(queue.gpu_draws_completed(), 1);
+        assert_eq!(queue.last_gpu_geometry(), (64, 96));
+    }
+
+    #[test]
+    fn pointer_ring_roundtrips_events_and_wheel_deltas() {
+        let queue = OverlayFrameQueue::new();
+        assert!(queue.push_pointer(OverlayPointerEvent::new(
+            OverlayPointerKind::Move,
+            120,
+            240,
+            0
+        )));
+        assert!(queue.push_pointer(OverlayPointerEvent::new(
+            OverlayPointerKind::LeftDown,
+            -12,
+            88,
+            0
+        )));
+        assert!(queue.push_pointer(OverlayPointerEvent::new(
+            OverlayPointerKind::Wheel,
+            120,
+            240,
+            -120
+        )));
+        let mut out = Vec::new();
+        queue.drain_pointers(16, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                OverlayPointerEvent::new(OverlayPointerKind::Move, 120, 240, 0),
+                OverlayPointerEvent::new(OverlayPointerKind::LeftDown, -12, 88, 0),
+                OverlayPointerEvent::new(OverlayPointerKind::Wheel, 120, 240, -120),
+            ]
+        );
+        queue.drain_pointers(16, &mut out);
         assert!(out.is_empty());
     }
 

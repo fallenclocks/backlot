@@ -408,6 +408,9 @@
       <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">Body Matrix Audit</button>
       <button class="tab-btn" data-tab="context" onclick="switchTab('context')">Nudges, Context &amp; Layers</button>
       <button class="tab-btn" data-tab="clips" onclick="switchTab('clips')">.bclip &amp; Live IPC</button>
+      <button class="tab-btn" data-tab="profiler" onclick="switchTab('profiler')">Profiler</button>
+      <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')">Logs</button>
+      <button class="tab-btn" data-tab="streaming" onclick="switchTab('streaming')">Streaming</button>
     </div>
 
     <!-- TAB 1: DIRECTOR & SCENE GRAPH -->
@@ -666,6 +669,75 @@
         </div>
       </div>
     </div>
+
+    <!-- TAB 5: LIVE PROFILER & PERF BUDGET -->
+    <div class="tab-pane" id="tab-profiler">
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:12px; color:var(--cyan);">Frame Budget &amp; Subsystem Breakdown</strong>
+          <div class="row">
+            <label style="font-size:11px;"><input type="checkbox" id="profilerAutoPoll" checked /> Auto-poll</label>
+            <button onclick="fetchLiveProfiler()">Refresh Profiler</button>
+          </div>
+        </div>
+        <div id="profilerSummaryBox" style="font-size:11px; color:var(--muted); margin-top:4px;">
+          Profiler offline (waiting for live IPC).
+        </div>
+        <div id="profilerBudgetBarWrap" style="height:8px; background:var(--panel2); border:1px solid var(--border); border-radius:999px; overflow:hidden; margin-top:6px;">
+          <div id="profilerBudgetBarFill" style="height:100%; width:0%; background:var(--ok); transition:width 0.15s;"></div>
+        </div>
+        <div class="table-wrap" style="max-height:170px; margin-top:8px;" id="profilerSubsystemsTable"></div>
+      </div>
+      <div class="sub-box">
+        <strong style="font-size:12px; color:var(--cyan);">Top Plugins by EMA &amp; Max Time</strong>
+        <div class="table-wrap" style="max-height:240px; margin-top:6px;" id="profilerPluginsTable"></div>
+      </div>
+    </div>
+
+    <!-- TAB 6: LIVE STRUCTURED LOGS -->
+    <div class="tab-pane" id="tab-logs">
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:12px; color:var(--cyan);">Live Game Log Tail</strong>
+          <div class="row">
+            <label style="font-size:11px;">Min Level
+              <select id="logsLevelSelect" onchange="resetAndFetchLiveLogs()">
+                <option value="ALL" selected>ALL</option>
+                <option value="DEBUG">DEBUG</option>
+                <option value="INFO">INFO</option>
+                <option value="WARN">WARN</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+            </label>
+            <input id="logsTextFilter" type="text" placeholder="Filter text / target..." oninput="renderLiveLogsTable()" style="width:150px;" />
+            <label style="font-size:11px;"><input type="checkbox" id="logsAutoTail" checked /> Auto-tail</label>
+            <button onclick="fetchLiveLogs()">Refresh</button>
+            <button onclick="clearLiveLogsView()">Clear</button>
+          </div>
+        </div>
+        <div id="liveLogsStatus" style="font-size:11px; color:var(--muted); margin-top:4px;">Logs offline.</div>
+        <div class="table-wrap" style="max-height:380px; margin-top:6px;" id="liveLogsTable"></div>
+      </div>
+    </div>
+
+    <!-- TAB 7: ANIMDICT & VFS STREAMING -->
+    <div class="tab-pane" id="tab-streaming">
+      <div class="sub-box">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:12px; color:var(--cyan);">AnimDict Residency, VFS Mounts &amp; Pool Hints</strong>
+          <div class="row">
+            <label style="font-size:11px;"><input type="checkbox" id="streamingAutoPoll" /> Auto-poll</label>
+            <button onclick="fetchLiveStreaming()">Refresh Streaming</button>
+          </div>
+        </div>
+        <div id="streamingSummaryPills" class="row" style="margin-top:6px; flex-wrap:wrap; gap:6px;"></div>
+        <div id="streamingQuarantineBox" style="font-size:11px; color:var(--muted); margin-top:6px;">Streaming stats offline.</div>
+      </div>
+      <div class="sub-box">
+        <strong style="font-size:12px; color:var(--cyan);">Tracked RAGE animDict Entries</strong>
+        <div class="table-wrap" style="max-height:300px; margin-top:6px;" id="streamingDictsTable"></div>
+      </div>
+    </div>
   </section>
 </div>
 
@@ -768,6 +840,9 @@ function cmToFeet(cm) {
 function switchTab(name) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === `tab-${name}`));
+  if (name === 'profiler') fetchLiveProfiler();
+  if (name === 'logs') fetchLiveLogs();
+  if (name === 'streaming') fetchLiveStreaming();
 }
 
 function setViewMode(mode) {
@@ -2514,6 +2589,148 @@ async function triggerLiveJump() {
   }
 }
 
+// ---------- Live Profiler, Structured Logs & Streaming Tabs ----------
+let liveLogEntries = [];
+let liveLogSeq = 0;
+
+function activeTabName() {
+  const btn = document.querySelector('.tab-btn.active');
+  return btn ? btn.dataset.tab : 'director';
+}
+
+async function fetchLiveProfiler() {
+  const sumEl = document.getElementById('profilerSummaryBox');
+  const barEl = document.getElementById('profilerBudgetBarFill');
+  const subEl = document.getElementById('profilerSubsystemsTable');
+  const plugEl = document.getElementById('profilerPluginsTable');
+  try {
+    const d = await fetchJson(`/api/live-profiler?port=${liveIpcPort}`);
+    if (!d.connected || !d.summary) {
+      sumEl.textContent = `Profiler offline (${d.error || 'not connected'})`;
+      barEl.style.width = '0%';
+      return;
+    }
+    const s = d.summary;
+    const pct = Math.max(0, Math.min(200, Number(s.budget_percent || 0)));
+    barEl.style.width = `${Math.min(100, pct)}%`;
+    barEl.style.background = pct >= 95 ? 'var(--err)' : (pct >= 70 ? 'var(--warn)' : 'var(--ok)');
+    sumEl.innerHTML =
+      `Tick <strong>${s.tick}</strong> · <strong>${s.estimated_fps.toFixed(1)} FPS</strong> · Budget <strong>${s.budget_percent.toFixed(1)}%</strong>` +
+      ` (EMA ${s.total_ema_us.toFixed(1)}us / Max ${s.total_max_us}us vs ${s.frame_budget_us}us)` +
+      ` · Present=${s.present_count} Draws=${s.gpu_draws_completed} OverlayCmds=${s.overlay_command_count} View=${s.viewport_w}x${s.viewport_h}` +
+      (s.safe_mode_active ? ' · <span class="warn">SAFE MODE</span>' : '');
+    const subs = [
+      ['Bridge', s.bridge_ema_us],
+      ['Stage', s.stage_ema_us],
+      ['Cast', s.cast_ema_us],
+      ['Audio', s.audio_ema_us],
+      ['Hooks', s.hooks_ema_us],
+      ['Overlay', s.overlay_ema_us]
+    ];
+    subEl.innerHTML = `<table><thead><tr><th>Subsystem</th><th>EMA (us)</th></tr></thead><tbody>${
+      subs.map(([k, v]) => `<tr><td>${k}</td><td>${Number(v || 0).toFixed(1)}</td></tr>`).join('')
+    }</tbody></table>`;
+    const plugins = (d.plugins || []).slice().sort((a, b) => b.ema_us - a.ema_us);
+    plugEl.innerHTML = plugins.length ? `<table><thead><tr><th>Plugin</th><th>Calls</th><th>EMA (us)</th><th>Max (us)</th><th>Errs</th><th>Disabled</th><th>Last Error</th></tr></thead><tbody>${
+      plugins.map(p => `<tr><td><code>${escapeHtml(p.plugin_id)}</code></td><td>${p.call_count}</td><td>${p.ema_us.toFixed(1)}</td><td>${p.max_us}</td><td>${p.error_count}</td><td>${p.disabled_hooks}</td><td>${escapeHtml(p.last_error || '')}</td></tr>`).join('')
+    }</tbody></table>` : '<div style="font-size:11px; color:var(--muted);">No profiled plugin hooks recorded yet.</div>';
+  } catch (err) {
+    showError(`Profiler: ${err.message}`);
+  }
+}
+
+function clearLiveLogsView() {
+  liveLogEntries = [];
+  liveLogSeq = 0;
+  renderLiveLogsTable();
+}
+
+function resetAndFetchLiveLogs() {
+  clearLiveLogsView();
+  fetchLiveLogs();
+}
+
+function renderLiveLogsTable() {
+  const tbl = document.getElementById('liveLogsTable');
+  const needle = (document.getElementById('logsTextFilter').value || '').trim().toLowerCase();
+  const rows = liveLogEntries.filter(e => {
+    if (!needle) return true;
+    return (e.msg || '').toLowerCase().includes(needle) || (e.target || '').toLowerCase().includes(needle) || (e.level || '').toLowerCase().includes(needle);
+  });
+  tbl.innerHTML = rows.length ? `<table><thead><tr><th>Seq</th><th>Time</th><th>Level</th><th>Target</th><th>Message</th></tr></thead><tbody>${
+    rows.slice(-250).reverse().map(e => {
+      const cls = e.level === 'ERROR' ? 'err' : (e.level === 'WARN' ? 'warn' : (e.level === 'INFO' ? 'ok' : ''));
+      return `<tr><td>${e.seq}</td><td>${e.ts_ms}</td><td class="${cls}">${escapeHtml(e.level)}</td><td><code>${escapeHtml(e.target)}</code></td><td>${escapeHtml(e.msg)}</td></tr>`;
+    }).join('')
+  }</tbody></table>` : '<div style="font-size:11px; color:var(--muted);">No matching log entries buffered.</div>';
+}
+
+async function fetchLiveLogs() {
+  const statusEl = document.getElementById('liveLogsStatus');
+  const lvl = document.getElementById('logsLevelSelect').value || 'ALL';
+  const qs = new URLSearchParams({ port: String(liveIpcPort), after_seq: String(liveLogSeq), limit: '100' });
+  if (lvl !== 'ALL') qs.set('level', lvl);
+  try {
+    const d = await fetchJson(`/api/live-logs?${qs.toString()}`);
+    if (!d.connected) {
+      statusEl.textContent = `Logs offline (${d.error || 'not connected'})`;
+      return;
+    }
+    for (const e of (d.entries || [])) {
+      if (e.seq > liveLogSeq) liveLogSeq = e.seq;
+      liveLogEntries.push(e);
+    }
+    if (d.latest_seq && d.latest_seq > liveLogSeq) liveLogSeq = d.latest_seq;
+    if (liveLogEntries.length > 500) liveLogEntries = liveLogEntries.slice(-500);
+    statusEl.textContent = `Live Logs · buffered=${liveLogEntries.length} latest_seq=${liveLogSeq}`;
+    renderLiveLogsTable();
+  } catch (err) {
+    showError(`Live Logs: ${err.message}`);
+  }
+}
+
+async function fetchLiveStreaming() {
+  const pills = document.getElementById('streamingSummaryPills');
+  const qBox = document.getElementById('streamingQuarantineBox');
+  const tbl = document.getElementById('streamingDictsTable');
+  try {
+    const d = await fetchJson(`/api/live-streaming?port=${liveIpcPort}`);
+    if (!d.connected || !d.streaming) {
+      qBox.textContent = `Streaming stats offline (${d.error || 'not connected'})`;
+      pills.innerHTML = '';
+      tbl.innerHTML = '';
+      return;
+    }
+    const s = d.streaming;
+    pills.innerHTML = [
+      `Tick: ${s.tick}`,
+      `Tracked Dicts: ${s.tracked_dict_count}`,
+      `Resident Dicts: ${s.resident_dict_count}`,
+      `Loaded .bclip: ${s.loaded_bclip_count}`,
+      `VFS Mounts: ${s.vfs_mount_count}`,
+      `VFS Patched: ${s.vfs_patched_doc_count}`,
+      `Pool Bumps: ${s.pool_bump_count}`
+    ].map(t => `<span class="pill">${escapeHtml(t)}</span>`).join('');
+    const q = s.quarantined_pack_ids || [];
+    qBox.innerHTML = q.length
+      ? `<span class="warn">Quarantined Packs (${q.length}):</span> ${q.map(x => `<code>${escapeHtml(x)}</code>`).join(', ')}`
+      : '<span class="ok">No quarantined packs.</span>';
+    const dicts = s.dicts || [];
+    tbl.innerHTML = dicts.length ? `<table><thead><tr><th>animDict Hash</th><th>Refcount</th><th>Pinned</th><th>Resident</th></tr></thead><tbody>${
+      dicts.map(x => `<tr><td><code>${escapeHtml(x.dict_hash_hex)}</code></td><td>${x.refcount}</td><td>${x.active_scene_pinned ? 'yes' : 'no'}</td><td>${x.resident_in_snapshot ? 'yes' : 'no'}</td></tr>`).join('')
+    }</tbody></table>` : '<div style="font-size:11px; color:var(--muted);">No animDict refs active.</div>';
+  } catch (err) {
+    showError(`Streaming Stats: ${err.message}`);
+  }
+}
+
+function pollActiveLiveTabs() {
+  const tab = activeTabName();
+  if (tab === 'profiler' && document.getElementById('profilerAutoPoll').checked) fetchLiveProfiler();
+  if (tab === 'logs' && document.getElementById('logsAutoTail').checked) fetchLiveLogs();
+  if (tab === 'streaming' && document.getElementById('streamingAutoPoll').checked) fetchLiveStreaming();
+}
+
 // ---------- Boot ----------
 renderWearablesBar();
 updateNudgeLabel();
@@ -2522,7 +2739,7 @@ pollPackStatus(true);
 refreshClipList();
 pollLiveIpc();
 setInterval(() => pollPackStatus(false), 1200);
-setInterval(pollLiveIpc, 2000);
+setInterval(() => { pollLiveIpc(); pollActiveLiveTabs(); }, 2000);
 </script>
 </body>
 </html>

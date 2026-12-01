@@ -338,6 +338,39 @@ mod tests {
     }
 
     #[test]
+    fn rolling_cosave_backups_rotate_and_recover_from_older_generation() {
+        let mut envs = Vec::new();
+        let dir = std::env::temp_dir().join(format!("backlot_rolling_cosave_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slot.simstate");
+
+        for i in 1..=6u64 {
+            let mut reg = ProfileRegistry::new(4);
+            reg.get_or_create_mut(i, i);
+            let env = save_sidecar_atomic(&path, 0x1000 + i, i as f64 * 10.0, &reg).unwrap();
+            envs.push(env);
+        }
+
+        // Generations 1..=5 should hold saves #5, #4, #3, #2, #1 respectively.
+        let bak1 = backlot_bridge::backup_generation_path_for(&path, 1);
+        let bak3 = backlot_bridge::backup_generation_path_for(&path, 3);
+        let bak5 = backlot_bridge::backup_generation_path_for(&path, 5);
+        assert!(bak1.is_file() && bak3.is_file() && bak5.is_file());
+
+        // Corrupt primary, .bak, and .bak.2 so recovery must skip forward to .bak.3 (save #3).
+        std::fs::write(&path, b"bad").unwrap();
+        std::fs::write(&bak1, b"also bad").unwrap();
+        std::fs::write(backlot_bridge::backup_generation_path_for(&path, 2), b"also bad").unwrap();
+
+        let (recovered, used_bak) = load_sidecar_with_backup(&path).unwrap();
+        assert!(used_bak);
+        assert_eq!(recovered, envs[2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_witness_handle_does_not_trigger_alert() {
         let mut sim = ActorSim::new(16);
         let subject = EntityHandle::new(1, 1);

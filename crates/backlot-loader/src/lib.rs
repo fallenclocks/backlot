@@ -8,12 +8,17 @@ pub mod win32_proxy;
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_LOADER_CONFIG_BYTES: usize = 256 * 1024;
+pub const DEFAULT_LOADER_MAX_LOG_BYTES: u64 = 1024 * 1024;
+pub const DEFAULT_LOADER_MAX_LOG_FILES: usize = 3;
+
+static LOADER_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Error)]
 pub enum LoaderError {
@@ -45,6 +50,8 @@ pub struct LoaderConfig {
     pub gate_settle_delay_ms: u64,
     #[serde(default)]
     pub log_file: Option<String>,
+    #[serde(default)]
+    pub safe_mode: bool,
 }
 
 const fn default_gate_settle_delay_ms() -> u64 {
@@ -69,6 +76,7 @@ impl Default for LoaderConfig {
             require_single_player_gate: true,
             gate_settle_delay_ms: default_gate_settle_delay_ms(),
             log_file: Some("BacklotLoader.log".into()),
+            safe_mode: false,
         }
     }
 }
@@ -171,8 +179,41 @@ fn validate_rel_dir(dir: &str) -> Result<&Path, LoaderError> {
     Ok(p)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SafeModeSentinelToml {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    forced_enabled: bool,
+    #[serde(default)]
+    auto_triggered: bool,
+}
+
+/// Returns `true` if a Safe Mode sentinel (`Backlot/BacklotSafeMode.toml`, `BacklotSafeMode.toml`,
+/// or portable `Backlot/user/safe_mode.toml`) requests Safe Mode on this boot.
+pub fn is_safe_mode_sentinel_active(game_root: &Path) -> bool {
+    let candidates = [
+        game_root.join("Backlot").join("BacklotSafeMode.toml"),
+        game_root.join("BacklotSafeMode.toml"),
+        game_root.join("Backlot").join("user").join("safe_mode.toml"),
+    ];
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(parsed) = toml::from_str::<SafeModeSentinelToml>(&raw) {
+            if parsed.enabled || parsed.forced_enabled || parsed.auto_triggered {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Deterministically discover `.asi` modules under `root` across `config.asi_dirs`,
 /// rejecting parent-directory traversal and applying allow/deny filters.
+/// In Safe Mode (`config.safe_mode` or active `BacklotSafeMode.toml`), only core
+/// `backlot*.asi` modules are loaded.
 pub fn discover_asi_modules(
     root: &Path,
     config: &LoaderConfig,
@@ -180,6 +221,8 @@ pub fn discover_asi_modules(
     if !config.enabled {
         return Ok(Vec::new());
     }
+
+    let safe_mode = config.safe_mode || is_safe_mode_sentinel_active(root);
 
     let allow_lower: Vec<String> = config
         .allow_list
@@ -218,6 +261,9 @@ pub fn discover_asi_modules(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
+            if safe_mode && !file_name.starts_with("backlot") {
+                continue;
+            }
             if deny_lower.iter().any(|d| d == &file_name) {
                 continue;
             }
@@ -251,22 +297,72 @@ pub fn resolve_log_path(root: &Path, config: &LoaderConfig) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
-/// Append a single timestamped line to `BacklotLoader.log` (best-effort, never panics).
-pub fn append_loader_log(log_path: Option<&Path>, level: &str, message: &str) {
+fn rotated_loader_log_path(base: &Path, gen: usize) -> PathBuf {
+    let name = base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("BacklotLoader.log");
+    base.with_file_name(format!("{name}.{gen}"))
+}
+
+/// Append a timestamped line to `log_path`, rotating up to `max_files` generations when size
+/// exceeds `max_bytes` (with a 256-byte safety floor).
+pub fn append_loader_log_rotating(
+    log_path: &Path,
+    level: &str,
+    message: &str,
+    max_bytes: u64,
+    max_files: usize,
+) -> std::io::Result<()> {
     use std::io::Write;
-    let Some(path) = log_path else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let _guard = LOADER_LOG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let cap = max_bytes.max(256);
+    if max_files > 0 {
+        if let Ok(meta) = fs::metadata(log_path) {
+            if meta.len() >= cap {
+                let oldest = rotated_loader_log_path(log_path, max_files);
+                let _ = fs::remove_file(&oldest);
+                for gen in (1..max_files).rev() {
+                    let src = rotated_loader_log_path(log_path, gen);
+                    let dst = rotated_loader_log_path(log_path, gen + 1);
+                    if src.exists() {
+                        let _ = fs::rename(&src, &dst);
+                    }
+                }
+                let first = rotated_loader_log_path(log_path, 1);
+                let _ = fs::rename(log_path, &first);
+            }
+        }
     }
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "[{ts_ms}] [{level}] {message}");
-    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    writeln!(file, "[{ts_ms}] [{level}] {message}")?;
+    Ok(())
+}
+
+/// Append a single timestamped line to `BacklotLoader.log` (best-effort, rotating up to 3x 1 MiB, never panics).
+pub fn append_loader_log(log_path: Option<&Path>, level: &str, message: &str) {
+    let Some(path) = log_path else {
+        return;
+    };
+    let _ = append_loader_log_rotating(
+        path,
+        level,
+        message,
+        DEFAULT_LOADER_MAX_LOG_BYTES,
+        DEFAULT_LOADER_MAX_LOG_FILES,
+    );
 }
 
 #[cfg(test)]
@@ -388,6 +484,71 @@ require_single_player_gate = true
             ..LoaderConfig::default()
         };
         assert!(resolve_log_path(&dir, &bad_cfg).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_log_rotates_across_multiple_generations() {
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_loader_rotate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("BacklotLoader.log");
+
+        for i in 0..25 {
+            append_loader_log_rotating(
+                &log_path,
+                "INFO",
+                &format!("rotation entry #{i} padding_payload_for_256_byte_threshold_{i:04}"),
+                256,
+                3,
+            )
+            .unwrap();
+        }
+        assert!(log_path.is_file());
+        assert!(dir.join("BacklotLoader.log.1").is_file());
+        assert!(dir.join("BacklotLoader.log.2").is_file());
+        assert!(dir.join("BacklotLoader.log.3").is_file());
+        assert!(!dir.join("BacklotLoader.log.4").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_mode_sentinel_and_config_filter_non_backlot_asi_modules() {
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_loader_safemode_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Backlot")).unwrap();
+        fs::write(dir.join("Backlot/Backlot.asi"), b"a").unwrap();
+        fs::write(dir.join("BacklotMenu.asi"), b"b").unwrap();
+        fs::write(dir.join("ThirdPartyCombat.asi"), b"c").unwrap();
+
+        let cfg = LoaderConfig::default();
+        assert_eq!(discover_asi_modules(&dir, &cfg).unwrap().len(), 3);
+
+        // Sentinel file filters down to backlot*.asi only
+        fs::write(dir.join("Backlot/BacklotSafeMode.toml"), "enabled = true\n").unwrap();
+        assert!(is_safe_mode_sentinel_active(&dir));
+        let filtered = discover_asi_modules(&dir, &cfg).unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered
+            .iter()
+            .all(|p| p.file_name().unwrap().to_string_lossy().to_ascii_lowercase().starts_with("backlot")));
+
+        // Removing sentinel and using cfg.safe_mode = true does the same
+        fs::remove_file(dir.join("Backlot/BacklotSafeMode.toml")).unwrap();
+        assert!(!is_safe_mode_sentinel_active(&dir));
+        let cfg_safe = LoaderConfig {
+            safe_mode: true,
+            ..LoaderConfig::default()
+        };
+        assert_eq!(discover_asi_modules(&dir, &cfg_safe).unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

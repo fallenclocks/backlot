@@ -12,7 +12,10 @@ use std::{
 
 use backlot_bridge::{
     decode_ipc_line, encode_ipc_line,
-    ipc::{LiveBootSelfTestSummary, LiveTelemetryPayload},
+    ipc::{
+        LiveBootSelfTestSummary, LiveLogEntry, LivePerfSummary, LiveStreamingSnapshot,
+        LiveTelemetryPayload,
+    },
     DumpKind, LivePluginProfileEntry, LiveSessionStatus, LiveStructDiffEntry, LiveWorldSummary,
     StudioIpcRequest, StudioIpcResponse, MAX_IPC_LINE_BYTES,
 };
@@ -26,6 +29,10 @@ pub struct LiveIpcState {
     pub profiler: Vec<LivePluginProfileEntry>,
     pub telemetry: LiveTelemetryPayload,
     pub boot_selftest: LiveBootSelfTestSummary,
+    pub perf_summary: LivePerfSummary,
+    pub recent_logs: Vec<LiveLogEntry>,
+    pub latest_log_seq: u64,
+    pub streaming_stats: LiveStreamingSnapshot,
     pub pending_jumps: Vec<(u64, String, u8)>,
     pub pending_hot_reload: bool,
     pub pending_garments: Vec<(u64, u8, u8)>,
@@ -144,6 +151,17 @@ pub fn dump_filename(kind: DumpKind) -> &'static str {
         DumpKind::Anchors => "anchors_dump.json",
         DumpKind::Databinding => "databinding_dump.json",
         DumpKind::Events => "events_dump.json",
+    }
+}
+
+fn log_level_rank(level: &str) -> u8 {
+    match level.trim().to_ascii_uppercase().as_str() {
+        "TRACE" => 0,
+        "DEBUG" => 1,
+        "INFO" => 2,
+        "WARN" | "WARNING" => 3,
+        "ERROR" | "ERR" => 4,
+        _ => 2,
     }
 }
 
@@ -282,6 +300,34 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 })
                 .collect();
             StudioIpcResponse::StructProbeDiffResult { diffs }
+        }
+        StudioIpcRequest::GetPerfSummary => StudioIpcResponse::PerfSummary(guard.perf_summary.clone()),
+        StudioIpcRequest::GetLiveLogs {
+            after_seq,
+            min_level,
+            limit,
+        } => {
+            let max_entries = if limit == 0 { 64 } else { limit.clamp(1, 128) };
+            let min_rank = min_level.as_deref().map(log_level_rank).unwrap_or(0);
+            let mut entries: Vec<LiveLogEntry> = guard
+                .recent_logs
+                .iter()
+                .filter(|e| e.seq > after_seq && log_level_rank(&e.level) >= min_rank)
+                .cloned()
+                .collect();
+            if entries.len() > max_entries {
+                entries.drain(..(entries.len() - max_entries));
+            }
+            StudioIpcResponse::LiveLogs {
+                entries,
+                latest_seq: guard.latest_log_seq,
+            }
+        }
+        StudioIpcRequest::GetStreamingStats => {
+            let mut snap = guard.streaming_stats.clone();
+            snap.dicts.truncate(64);
+            snap.quarantined_pack_ids.truncate(32);
+            StudioIpcResponse::StreamingStats(snap)
         }
     }
 }
@@ -422,5 +468,84 @@ mod tests {
         assert_eq!(g.pending_jumps, vec![(7, "peak_a".to_string(), 1)]);
         assert!(g.pending_hot_reload);
         assert_eq!(g.pending_garments, vec![(99, 2, 1)]);
+    }
+
+    #[test]
+    fn ipc_perf_logs_and_streaming_stay_bounded_and_roundtrip() {
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        {
+            let mut g = state.lock().unwrap();
+            g.perf_summary = LivePerfSummary {
+                tick: 55,
+                total_ema_us: 900.0,
+                budget_percent: 5.4,
+                estimated_fps: 60.0,
+                ..LivePerfSummary::default()
+            };
+            g.latest_log_seq = 3;
+            g.recent_logs = vec![
+                LiveLogEntry {
+                    seq: 1,
+                    ts_ms: 10,
+                    level: "INFO".into(),
+                    target: "boot".into(),
+                    msg: "init".into(),
+                },
+                LiveLogEntry {
+                    seq: 2,
+                    ts_ms: 20,
+                    level: "WARN".into(),
+                    target: "packs".into(),
+                    msg: "warning line".into(),
+                },
+                LiveLogEntry {
+                    seq: 3,
+                    ts_ms: 30,
+                    level: "ERROR".into(),
+                    target: "lua".into(),
+                    msg: "error line".into(),
+                },
+            ];
+            for i in 0..80 {
+                g.streaming_stats.dicts.push(backlot_bridge::LiveStreamDictEntry {
+                    dict_hash_hex: format!("0x{i:08x}"),
+                    refcount: 1,
+                    active_scene_pinned: true,
+                    resident_in_snapshot: false,
+                });
+            }
+        }
+
+        let perf_req = String::from_utf8(encode_ipc_line(&StudioIpcRequest::GetPerfSummary).unwrap()).unwrap();
+        let perf_resp: StudioIpcResponse = decode_ipc_line(&dispatch_ipc_line(&perf_req, &state)).unwrap();
+        assert!(matches!(perf_resp, StudioIpcResponse::PerfSummary(p) if p.tick == 55));
+
+        let logs_req = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::GetLiveLogs {
+                after_seq: 1,
+                min_level: Some("WARN".into()),
+                limit: 10,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let logs_resp: StudioIpcResponse = decode_ipc_line(&dispatch_ipc_line(&logs_req, &state)).unwrap();
+        match logs_resp {
+            StudioIpcResponse::LiveLogs { entries, latest_seq } => {
+                assert_eq!(latest_seq, 3);
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].seq, 2);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let stream_req = String::from_utf8(encode_ipc_line(&StudioIpcRequest::GetStreamingStats).unwrap()).unwrap();
+        let stream_line = dispatch_ipc_line(&stream_req, &state);
+        assert!(stream_line.len() < MAX_IPC_LINE_BYTES);
+        let stream_resp: StudioIpcResponse = decode_ipc_line(&stream_line).unwrap();
+        match stream_resp {
+            StudioIpcResponse::StreamingStats(s) => assert_eq!(s.dicts.len(), 64),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

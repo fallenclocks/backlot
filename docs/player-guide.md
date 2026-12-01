@@ -135,3 +135,18 @@ Whenever a scene finishes, is aborted by combat/ragdoll/wanted escalation, loses
 - **Animation Dictionaries:** Releases all scene-retained streaming references via `AnimStreamLedger` (`final_leaked_dicts == 0`).
 - **AI & Collisions:** Unlocks ambient ped AI and clears pairwise collision suppression.
 - **Camera & IK:** Clears any active spring-arm `SetCinematicCamera` override, IK pins, and Euphoria stiffness overrides.
+
+---
+
+## 6. In-Game Pause Menu (`F4`), Toasts, Safe Mode & Support Bundles
+
+- **Built-in Pause Menu Tabs (`F4`):** Press `F4` (or use mouse click / scroll wheel / XInput D-Pad & A/B/LB/RB) to browse mod menus alongside three built-in Backlot tabs:
+  - **Mods & Packs:** Toggle installed packs on/off (persisted in `overrides.toml`), view `[QUARANTINED]` or `[DISABLED]` badges, and trigger hot-reloads.
+  - **Keybinds & Conflicts:** Inspect colliding mod keybinds and click **Auto-Resolve Conflicts** or **Reset Keybind Overrides**.
+  - **Health & Diagnostics:** View Safe Mode status, `boot_selftest` checks, `.simstate.bak*` recovery state, toggle **Perf HUD (`F10`)**, reopen the **Welcome Guide**, or arm Safe Mode for the next boot.
+  - Press `/` inside the `[F4]` drawer to live-filter options cleanly.
+- **In-Game Toasts & Rolling Save Recovery:** Self-healing toast alerts notify you on quarantined packs, tripped plugin circuit breakers, hotkey collisions, `AddressLib` build mismatches, and automatic fallback through up to **5 rolling cosave backups** (`.simstate.bak`..`.simstate.bak.5`).
+- **Safe Mode, Uninstalling & Redacted Support Bundles:**
+  - After 3 consecutive unclean boots, Backlot automatically enters **Safe Mode** cleanly skipping third-party packs and plugins, or manage Safe Mode & O(log N) mod bisection anytime via `backlot-cli safe-mode <status|on|off|bisect-start|bisect-good|bisect-bad>`.
+  - Cleanly remove an installed mod with `backlot-cli uninstall <mod_id> --game-root "<GAME_DIR>"`.
+  - Generate a privacy-redacted ZIP bundle for bug reports with `backlot-cli doctor --game-root "<GAME_DIR>" --bundle support.zip`.

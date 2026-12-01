@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -151,6 +151,40 @@ impl LoadedPluginSet {
         self.native_plugins.clear();
         self.lua_sandboxes.clear();
         self.loaded.clear();
+    }
+
+    /// Unload only Lua 5.4 plugins (preserving loaded native C-ABI DLL/SO modules intact) and
+    /// return their owner hashes so the runtime host can release UI, menu, RPC, hotkey, and lease state.
+    pub fn drain_lua_plugins_for_unload(&mut self, dispatcher: &mut HookDispatcher) -> Vec<u64> {
+        let mut removed_hashes = Vec::new();
+        for rec in &self.loaded {
+            if rec.kind == PluginKind::Lua54 {
+                dispatcher.unregister_plugin(rec.plugin_id_hash);
+                removed_hashes.push(rec.plugin_id_hash);
+            }
+        }
+        self.lua_sandboxes.clear();
+        self.loaded.retain(|rec| rec.kind != PluginKind::Lua54);
+        self.failures.retain(|f| f.kind != PluginKind::Lua54);
+        removed_hashes
+    }
+}
+
+/// Filter options controlling which plugin kinds or IDs [`load_plugins_from_dir_filtered`] loads.
+#[derive(Debug, Clone)]
+pub struct PluginLoadFilter {
+    pub include_lua: bool,
+    pub include_native: bool,
+    pub skip_ids: BTreeSet<String>,
+}
+
+impl Default for PluginLoadFilter {
+    fn default() -> Self {
+        Self {
+            include_lua: true,
+            include_native: true,
+            skip_ids: BTreeSet::new(),
+        }
     }
 }
 
@@ -448,6 +482,31 @@ pub fn load_plugins_from_dir_with_storage(
     rpc: Arc<RpcRegistry>,
     mod_storage_root: Option<&Path>,
 ) -> std::io::Result<LoadedPluginSet> {
+    load_plugins_from_dir_filtered(
+        dir,
+        dispatcher,
+        menu,
+        config_overrides,
+        address_table,
+        rpc,
+        mod_storage_root,
+        &PluginLoadFilter::default(),
+    )
+}
+
+/// Filtered variant of [`load_plugins_from_dir_with_storage`] used for Safe Mode, mod bisection,
+/// and hot-reloading Lua scripts without unloading native C-ABI DLLs.
+#[allow(clippy::too_many_arguments)]
+pub fn load_plugins_from_dir_filtered(
+    dir: &Path,
+    dispatcher: &mut HookDispatcher,
+    menu: &mut MenuHost,
+    config_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    address_table: Arc<AddressLookupTable>,
+    rpc: Arc<RpcRegistry>,
+    mod_storage_root: Option<&Path>,
+    filter: &PluginLoadFilter,
+) -> std::io::Result<LoadedPluginSet> {
     let mut set = LoadedPluginSet::default();
     if !dir.exists() {
         return Ok(set);
@@ -517,6 +576,9 @@ pub fn load_plugins_from_dir_with_storage(
 
     // Load dependency-sorted manifested plugins first, then unmanifested plugins.
     for (manifest, (entry_path, kind)) in sorted_manifested {
+        if filter.skip_ids.contains(&manifest.id) {
+            continue;
+        }
         let mut merged_config = manifest.default_config.clone();
         if let Some(ovr) = config_overrides.get(&manifest.id) {
             for (k, v) in ovr {
@@ -524,7 +586,7 @@ pub fn load_plugins_from_dir_with_storage(
             }
         }
         match kind {
-            PluginKind::Lua54 => {
+            PluginKind::Lua54 if filter.include_lua => {
                 let allow_on_frame = manifest.has_capability(CAPABILITY_ON_FRAME);
                 let prev_conflicts = set.hotkeys.conflicts().len();
                 match load_lua_plugin(
@@ -577,7 +639,7 @@ pub fn load_plugins_from_dir_with_storage(
                     }),
                 }
             }
-            PluginKind::NativeCAbi => {
+            PluginKind::NativeCAbi if filter.include_native => {
                 let prev_conflicts = set.hotkeys.conflicts().len();
                 match load_native_plugin_with_env_and_rpc(
                     &entry_path,
@@ -632,13 +694,17 @@ pub fn load_plugins_from_dir_with_storage(
                     }),
                 }
             }
+            PluginKind::Lua54 | PluginKind::NativeCAbi => {}
         }
     }
 
     for (path, kind) in unmanifested {
         match kind {
-            PluginKind::Lua54 => {
+            PluginKind::Lua54 if filter.include_lua => {
                 let name = lua_plugin_name(dir, &path);
+                if filter.skip_ids.contains(&name) {
+                    continue;
+                }
                 let cfg = config_overrides.get(&name).cloned().unwrap_or_default();
                 let prev_conflicts = set.hotkeys.conflicts().len();
                 match load_lua_plugin(
@@ -664,13 +730,15 @@ pub fn load_plugins_from_dir_with_storage(
                     Err(error) => set.failures.push(PluginLoadFailure { path, kind, error }),
                 }
             }
-            PluginKind::NativeCAbi => {
-                let cfg = path
+            PluginKind::NativeCAbi if filter.include_native => {
+                let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .and_then(|stem| config_overrides.get(stem))
-                    .cloned()
                     .unwrap_or_default();
+                if filter.skip_ids.contains(stem) {
+                    continue;
+                }
+                let cfg = config_overrides.get(stem).cloned().unwrap_or_default();
                 let prev_conflicts = set.hotkeys.conflicts().len();
                 match load_native_plugin_with_env_and_rpc(
                     &path,
@@ -701,6 +769,7 @@ pub fn load_plugins_from_dir_with_storage(
                     }),
                 }
             }
+            PluginKind::Lua54 | PluginKind::NativeCAbi => {}
         }
     }
 

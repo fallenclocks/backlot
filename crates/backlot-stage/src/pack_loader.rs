@@ -810,6 +810,12 @@ impl PackDirWatcher {
         &self.dir
     }
 
+    /// Record the current directory fingerprint as the baseline so the first poll does not double-reload.
+    pub fn prime(&mut self) {
+        self.last_fingerprints = collect_fingerprints(&self.dir);
+        self.has_polled = true;
+    }
+
     pub fn poll_reload(&mut self) -> Option<Result<LoadedPackSet, Vec<PackLoadIssue>>> {
         let current = collect_fingerprints(&self.dir);
         if self.has_polled && current == self.last_fingerprints {

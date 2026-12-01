@@ -3897,6 +3897,36 @@ impl LuaPluginSandbox {
     }
 }
 
+/// Fast startup self-test verifying Lua 5.4 sandbox isolation (`os`/`io`/`loadfile` stripped,
+/// script evaluation works, and infinite loops trip the instruction budget guard cleanly).
+pub fn verify_lua_sandbox_selftest() -> Result<String, String> {
+    let sb = LuaPluginSandbox::new("__boot_selftest__", DEFAULT_LUA_MEMORY_BYTES, 1_000)
+        .map_err(|e| format!("failed to init Lua sandbox: {e}"))?;
+    sb.load_script(
+        r#"
+        assert(os == nil and io == nil and loadfile == nil and debug == nil, "sandbox globals leaked")
+        assert((2 + 2) == 4, "lua arithmetic mismatch")
+        host.log("info", "lua_sandbox_ok")
+        "#,
+    )
+    .map_err(|e| format!("sandbox baseline check failed: {e}"))?;
+    let logs = sb.drain_logs();
+    if !logs.iter().any(|l| l.message == "lua_sandbox_ok") {
+        return Err("sandbox host.log probe did not record message".to_string());
+    }
+
+    let loop_sb = LuaPluginSandbox::new("__boot_selftest_budget__", DEFAULT_LUA_MEMORY_BYTES, 500)
+        .map_err(|e| format!("failed to init Lua budget probe: {e}"))?;
+    match loop_sb.load_script("while true do end") {
+        Err(LuaSandboxError::BudgetExceeded { .. }) => {
+            Ok("os/io/loadfile stripped, eval ok, budget trap ok".to_string())
+        }
+        other => Err(format!(
+            "infinite loop did not trip instruction budget: {other:?}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

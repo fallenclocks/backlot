@@ -15,15 +15,28 @@ use std::{
 
 pub mod diagnostics;
 pub mod ipc_server;
+pub mod perf_hud;
+pub mod safe_mode;
 
 pub use diagnostics::{
-    attribute_crash_blame, build_crash_report, build_crash_report_with_frames, now_unix_ms,
-    record_veh_breadcrumb, run_boot_selftest, snapshot_veh_breadcrumbs, try_read_bytes,
-    try_read_pod, write_boot_selftest_atomic, write_crash_report_atomic, BootSelfTestCheck,
-    BootSelfTestReport, CrashReport, StructuredFileLogger, DEFAULT_MAX_LOG_BYTES,
+    attribute_crash_blame, attribute_crash_blame_detailed, build_crash_report,
+    build_crash_report_detailed, build_crash_report_with_frames, format_crash_summary_txt,
+    install_tracing_logger, now_unix_ms, record_veh_breadcrumb, record_veh_plugin_breadcrumb,
+    remediation_hints_for_crash, run_boot_selftest, run_boot_selftest_with_context,
+    snapshot_veh_breadcrumbs, snapshot_veh_breadcrumbs_detailed, try_read_bytes, try_read_pod,
+    write_boot_selftest_atomic, write_crash_report_atomic, write_crash_summary_atomic,
+    BacklotTracingSubscriber, BootSelfTestCheck, BootSelfTestContext, BootSelfTestReport,
+    CrashReport, LogEntryRecord, StructuredFileLogger, VehBreadcrumbEntry, DEFAULT_MAX_LOG_BYTES,
+    DEFAULT_MAX_LOG_FILES, MAX_RECENT_LOG_ENTRIES,
 };
 pub use ipc_server::{
     dispatch_ipc_line, dump_filename, send_ipc_request, LiveIpcState, StudioIpcServer,
+};
+pub use perf_hud::{PerfHudTracker, TickTimingBreakdown, DEFAULT_FRAME_BUDGET_US};
+pub use safe_mode::{
+    load_safe_mode_state, safe_mode_path, save_safe_mode_state_atomic, BisectStepResult,
+    ModBisectSession, SafeModeBootDecision, SafeModeState, DEFAULT_CRASH_LOOP_THRESHOLD,
+    HEALTHY_BOOT_TICK_THRESHOLD,
 };
 
 #[cfg(feature = "menu")]
@@ -36,7 +49,9 @@ use backlot_audio::{
 use backlot_bridge::{
     bone_id_to_name, canonical_bone_children, command_queue_pair, hash_canonical_str,
     ipc::{
-        LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry, LiveTelemetryPayload,
+        LiveBootSelfTestSummary, LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry,
+        LiveLogEntry, LivePerfSummary, LiveStreamDictEntry, LiveStreamingSnapshot,
+        LiveTelemetryPayload,
     },
     joaat, resolve_bone_id, triple_buffered_snapshot, write_file_atomic, ActorStateFlags,
     BacklotPaths, CommandConsumer, CommandProducer, DumpKind, EntityHandle, GameBridge,
@@ -61,26 +76,29 @@ use backlot_native::{
 use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
 #[cfg(feature = "menu")]
 use backlot_menu::{
-    BacklotUiController, DatabindingOp, InputFocusLevel, MenuFrontendBackend,
-    NativeDatabindingMenuBackend,
+    BacklotUiController, CreatorOverlayAction, DatabindingOp, InputFocusLevel,
+    MenuFrontendBackend, MenuItem, MenuTab, MenuValue, NativeDatabindingMenuBackend, ToastQueue,
+    ToastSeverity, CREATOR_OVERLAY_ROW_COUNT,
 };
+#[cfg(feature = "menu")]
+use backlot_stage::save_user_overrides_atomic;
 use backlot_sdk::{
     hooks::CorridorTelemetrySnapshot, pack_delta_us, pack_opaque_handle, unpack_opaque_handle,
     ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, ConsoleCommandResult,
     DeferredPluginAction, DevConsoleState, EntityTagEntry, HookDispatchContext, HookDispatcher,
     HookEvent, HookKind, HookQueryState, HookResult, HookVerdict, HotkeyRegistration,
     HotkeyRegistry, InteractionPrompt, KeyChord, KeyModifiers, LayerTraceSummary, LoadedPluginSet,
-    MutableHookEvent, PoliceBoloQuery, RadialMenuEntry, RpcRegistry, SceneCatalogItem, SdkStatus,
-    TextPromptQueue, TextPromptRequest, TextPromptResult, UiRegistry, VehicleQuerySnapshot,
-    BUILT_IN_COMMANDS,
+    MutableHookEvent, PluginDirWatcher, PluginLoadFilter, PoliceBoloQuery, RadialMenuEntry,
+    RpcRegistry, SceneCatalogItem, SdkStatus, TextPromptQueue, TextPromptRequest,
+    TextPromptResult, UiRegistry, VehicleQuerySnapshot, BUILT_IN_COMMANDS,
 };
 use backlot_stage::{
     apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
     load_user_overrides, AlignmentNudgeStore, BclipLibrary, ConditionalLayerRunner,
     ConsequenceProposal, ConsequenceRegistry, DirectClipOptions, DirectClipPlayer,
     EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode, GarmentSlot, GarmentState,
-    LeaseScope, ManifestManager, NudgeKey, PackManifest, PhaseWarpProfile, QuarantinedPack,
-    SceneRunner, TriggerMode, UserOverrides,
+    LeaseScope, ManifestManager, NudgeKey, PackDirWatcher, PackManifest, PhaseWarpProfile,
+    QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
 };
 use backlot_vfs::{
     AutoPoolAdjuster, MetaDocument, MetaPatchSpec, MloCarveOutSpec, PoolAdjustmentPlan,
@@ -574,7 +592,7 @@ enum WorkerRequest {
     LoadSidecar {
         path: std::path::PathBuf,
         current_tick: TickId,
-        reply: mpsc::SyncSender<Result<SidecarEnvelope, PersistenceError>>,
+        reply: mpsc::SyncSender<Result<(SidecarEnvelope, bool), PersistenceError>>,
     },
 }
 
@@ -783,14 +801,12 @@ fn run_cast_worker(
                         current_tick,
                         reply,
                     } => {
-                        let res = load_sidecar_with_backup(&path)
-                            .map(|(env, _used_bak)| env)
-                            .inspect(|env| {
-                                sim.load_from_sidecar(env, current_tick);
-                                if let Ok(mut rv) = shared.read_view.lock() {
-                                    *rv = (worker_applied_seq, Arc::new(sim.snapshot_read_view()));
-                                }
-                            });
+                        let res = load_sidecar_with_backup(&path).inspect(|(env, _used_bak)| {
+                            sim.load_from_sidecar(env, current_tick);
+                            if let Ok(mut rv) = shared.read_view.lock() {
+                                *rv = (worker_applied_seq, Arc::new(sim.snapshot_read_view()));
+                            }
+                        });
                         let _ = reply.send(res);
                     }
                 }
@@ -828,6 +844,13 @@ fn run_cast_worker(
             shared.done.notify_all();
         }
     }));
+}
+
+/// Summary returned by [`RuntimeHost::reload_lua_plugins_from_dir`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LuaHotReloadReport {
+    pub reloaded_count: usize,
+    pub failure_count: usize,
 }
 
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
@@ -921,6 +944,31 @@ pub struct RuntimeHost<B: GameBridge> {
     last_tick: TickId,
     crash_log_path: Option<std::path::PathBuf>,
     logger: Option<Arc<StructuredFileLogger>>,
+    perf_hud_visible: bool,
+    perf_tracker: PerfHudTracker,
+    safe_mode_active: bool,
+    safe_mode_reason: Option<String>,
+    #[cfg(feature = "menu")]
+    first_person_stabilizer: bool,
+    #[cfg(feature = "menu")]
+    last_nudge_dy_mm: f32,
+    #[cfg(feature = "menu")]
+    last_nudge_dz_mm: f32,
+    #[cfg(feature = "menu")]
+    last_spring_scale: f32,
+    last_backlot_paths: Option<BacklotPaths>,
+    last_overlay_command_count: u64,
+    last_cosave_backup_used: bool,
+    last_selftest_summary: Option<LiveBootSelfTestSummary>,
+    last_addresslib_mismatch: Option<String>,
+    #[cfg(feature = "menu")]
+    pub toasts: ToastQueue,
+    #[cfg(feature = "menu")]
+    builtin_pack_toggle_map: BTreeMap<u64, String>,
+    #[cfg(feature = "menu")]
+    discovered_pack_ids: Vec<String>,
+    #[cfg(feature = "menu")]
+    known_disabled_hooks: BTreeSet<(u64, String)>,
     worker_shared: Arc<CastWorkerShared>,
     worker_handle: Option<JoinHandle<()>>,
     loaded_plugins: Vec<LoadedPluginSet>,
@@ -1060,6 +1108,31 @@ impl<B: GameBridge> RuntimeHost<B> {
             last_tick: 0,
             crash_log_path: None,
             logger: None,
+            perf_hud_visible: false,
+            perf_tracker: PerfHudTracker::default(),
+            safe_mode_active: false,
+            safe_mode_reason: None,
+            #[cfg(feature = "menu")]
+            first_person_stabilizer: false,
+            #[cfg(feature = "menu")]
+            last_nudge_dy_mm: 0.0,
+            #[cfg(feature = "menu")]
+            last_nudge_dz_mm: 0.0,
+            #[cfg(feature = "menu")]
+            last_spring_scale: 1.0,
+            last_backlot_paths: None,
+            last_overlay_command_count: 0,
+            last_cosave_backup_used: false,
+            last_selftest_summary: None,
+            last_addresslib_mismatch: None,
+            #[cfg(feature = "menu")]
+            toasts: ToastQueue::new(),
+            #[cfg(feature = "menu")]
+            builtin_pack_toggle_map: BTreeMap::new(),
+            #[cfg(feature = "menu")]
+            discovered_pack_ids: Vec::new(),
+            #[cfg(feature = "menu")]
+            known_disabled_hooks: BTreeSet::new(),
             worker_shared,
             worker_handle: Some(worker_handle),
             loaded_plugins: Vec::new(),
@@ -1193,11 +1266,23 @@ impl<B: GameBridge> RuntimeHost<B> {
             });
             self.worker_shared.wake.notify_all();
         }
-        let env = rx.recv().unwrap_or_else(|_| {
+        let (env, used_bak) = rx.recv().unwrap_or_else(|_| {
             Err(PersistenceError::InvalidData(
                 "cast worker unavailable".into(),
             ))
         })?;
+        self.last_cosave_backup_used = used_bak;
+        if used_bak {
+            self.log_msg(
+                "WARN",
+                "cosave",
+                "primary .simstate failed validation; recovered rolling .bak save",
+            );
+            self.push_toast_warning(
+                "Cosave Recovered",
+                "Primary save damaged; loaded rolling .simstate.bak backup.",
+            );
+        }
         self.quests.restore_states(env.payload.quests.clone());
         self.schedules
             .restore_active(env.payload.active_schedules.clone());
@@ -1207,6 +1292,72 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         self.last_1hz_sim_time_sec = None;
         Ok(env)
+    }
+
+    pub fn cosave_recovered_from_backup(&self) -> bool {
+        self.last_cosave_backup_used
+    }
+
+    pub fn last_selftest_summary(&self) -> Option<&LiveBootSelfTestSummary> {
+        self.last_selftest_summary.as_ref()
+    }
+
+    pub fn last_addresslib_mismatch(&self) -> Option<&str> {
+        self.last_addresslib_mismatch.as_deref()
+    }
+
+    pub fn record_boot_selftest_report(&mut self, report: &BootSelfTestReport) {
+        self.last_selftest_summary = Some(report.to_ipc_summary());
+        let mismatch = report
+            .checks
+            .iter()
+            .find(|c| c.name == "addresslib_pe_match" && !c.passed)
+            .map(|c| c.detail.clone());
+        self.last_addresslib_mismatch = mismatch.clone();
+        if let Some(detail) = mismatch {
+            self.push_toast_warning("AddressLib Mismatch", detail);
+        }
+    }
+
+    #[cfg(feature = "menu")]
+    pub fn push_toast(
+        &mut self,
+        severity: ToastSeverity,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> u64 {
+        self.toasts
+            .push_dedup(severity, title, body, backlot_menu::DEFAULT_TOAST_TTL_SEC)
+    }
+
+    #[cfg(feature = "menu")]
+    fn push_toast_warning(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        let _ = self.push_toast(ToastSeverity::Warning, title, body);
+    }
+
+    #[cfg(not(feature = "menu"))]
+    fn push_toast_warning(&mut self, _title: &str, _body: impl Into<String>) {
+        let _ = _body;
+    }
+
+    #[cfg(feature = "menu")]
+    fn push_toast_success(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        let _ = self.push_toast(ToastSeverity::Success, title, body);
+    }
+
+    #[cfg(not(feature = "menu"))]
+    fn push_toast_success(&mut self, _title: &str, _body: impl Into<String>) {
+        let _ = _body;
+    }
+
+    #[cfg(feature = "menu")]
+    fn push_toast_error(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        let _ = self.push_toast(ToastSeverity::Error, title, body);
+    }
+
+    #[cfg(not(feature = "menu"))]
+    fn push_toast_error(&mut self, _title: &str, _body: impl Into<String>) {
+        let _ = _body;
     }
 
     pub fn save_nudges(&self, path: &Path) -> std::io::Result<()> {
@@ -1323,8 +1474,18 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// native libraries and Lua sandboxes for the lifetime of the host, and merging
     /// declarative UI and menu entries.
     pub fn load_plugins_from_dir(&mut self, dir: &Path) -> std::io::Result<&LoadedPluginSet> {
+        self.load_plugins_from_dir_with_filter(dir, &PluginLoadFilter::default())
+    }
+
+    /// Filtered variant of [`Self::load_plugins_from_dir`] used for Safe Mode, mod bisection,
+    /// and Lua-only hot-reloading.
+    pub fn load_plugins_from_dir_with_filter(
+        &mut self,
+        dir: &Path,
+        filter: &PluginLoadFilter,
+    ) -> std::io::Result<&LoadedPluginSet> {
         #[cfg(feature = "menu")]
-        let set = backlot_sdk::load_plugins_from_dir_with_storage(
+        let set = backlot_sdk::load_plugins_from_dir_filtered(
             dir,
             &mut self.hooks,
             &mut self.menu_host,
@@ -1332,11 +1493,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             Arc::clone(&self.address_table),
             Arc::clone(&self.rpc),
             self.mod_storage_root.as_deref(),
+            filter,
         )?;
         #[cfg(not(feature = "menu"))]
         let set = {
             let mut scratch_menu = backlot_sdk::MenuHost::new();
-            backlot_sdk::load_plugins_from_dir_with_storage(
+            backlot_sdk::load_plugins_from_dir_filtered(
                 dir,
                 &mut self.hooks,
                 &mut scratch_menu,
@@ -1344,8 +1506,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                 Arc::clone(&self.address_table),
                 Arc::clone(&self.rpc),
                 self.mod_storage_root.as_deref(),
+                filter,
             )?
         };
+        Ok(self.finalize_loaded_plugin_set(set))
+    }
+
+    fn finalize_loaded_plugin_set(&mut self, set: LoadedPluginSet) -> &LoadedPluginSet {
         for entry in &set.load_logs {
             self.log_msg(
                 entry.level,
@@ -1365,6 +1532,12 @@ impl<B: GameBridge> RuntimeHost<B> {
                 ),
             );
         }
+        if !set.failures.is_empty() {
+            self.push_toast_error(
+                "Plugin Load Error",
+                format!("{} plugin(s) failed to load; inspect logs.", set.failures.len()),
+            );
+        }
         for c in &set.hotkey_conflicts {
             self.log_msg(
                 "WARN",
@@ -1380,6 +1553,15 @@ impl<B: GameBridge> RuntimeHost<B> {
                 ),
             );
         }
+        if !set.hotkey_conflicts.is_empty() {
+            self.push_toast_warning(
+                "Hotkey Conflict",
+                format!(
+                    "{} keybind conflict(s) detected; check Keybinds tab.",
+                    set.hotkey_conflicts.len()
+                ),
+            );
+        }
         self.ui_registry.merge_from(set.ui.clone());
         set.drain_lua_console_into(&mut self.dev_console);
         for reg in set.hotkeys.all() {
@@ -1389,10 +1571,59 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.hook_query_cold_dirty = true;
         self.crash_ring
             .push(self.last_tick, "plugins_loaded", "backlot-sdk");
-        Ok(self
-            .loaded_plugins
+        self.loaded_plugins
             .last()
-            .expect("loaded_plugins cannot be empty after push"))
+            .expect("loaded_plugins cannot be empty after push")
+    }
+
+    /// Hot-reload only `.lua` plugins from `plugins_dir` (preserving loaded native DLLs intact)
+    /// with RAII cleanup of prior Lua owners and fault-isolated error logging.
+    pub fn reload_lua_plugins_from_dir(
+        &mut self,
+        plugins_dir: &Path,
+    ) -> std::io::Result<LuaHotReloadReport> {
+        let mut unloaded_owners = Vec::new();
+        for set in &mut self.loaded_plugins {
+            unloaded_owners.extend(set.drain_lua_plugins_for_unload(&mut self.hooks));
+        }
+        self.release_plugin_owners(&unloaded_owners);
+        self.loaded_plugins
+            .retain(|set| !set.loaded.is_empty() || !set.native_plugins.is_empty());
+
+        if plugins_dir.is_dir() {
+            let _ = self.bclip_library.load_loose_clips_dir(&plugins_dir.join("clips"));
+            if let Ok(entries) = std::fs::read_dir(plugins_dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    let p = entry.path();
+                    if p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some("clips") {
+                        let _ = self.bclip_library.load_loose_clips_dir(&p.join("clips"));
+                    }
+                }
+            }
+        }
+
+        if !plugins_dir.exists() {
+            return Ok(LuaHotReloadReport::default());
+        }
+        let filter = PluginLoadFilter {
+            include_lua: true,
+            include_native: false,
+            skip_ids: BTreeSet::new(),
+        };
+        let set = self.load_plugins_from_dir_with_filter(plugins_dir, &filter)?;
+        let report = LuaHotReloadReport {
+            reloaded_count: set.loaded.len(),
+            failure_count: set.failures.len(),
+        };
+        self.log_msg(
+            if report.failure_count > 0 { "WARN" } else { "INFO" },
+            "hot_reload",
+            &format!(
+                "reloaded {} Lua plugin(s) ({} failure(s))",
+                report.reloaded_count, report.failure_count
+            ),
+        );
+        Ok(report)
     }
 
     fn resolve_garment_variant(&self, actor: EntityHandle, slot_u8: u8, state_u8: u8) -> (i32, i32, f32) {
@@ -1501,6 +1732,238 @@ impl<B: GameBridge> RuntimeHost<B> {
         if let Ok(mut guard) = ipc_state.lock() {
             guard.profiler = entries;
         }
+    }
+
+    pub fn set_perf_hud_visible(&mut self, visible: bool) {
+        self.perf_hud_visible = visible;
+    }
+
+    pub fn is_perf_hud_visible(&self) -> bool {
+        self.perf_hud_visible
+    }
+
+    pub fn toggle_perf_hud(&mut self) -> bool {
+        self.perf_hud_visible = !self.perf_hud_visible;
+        self.perf_hud_visible
+    }
+
+    pub fn set_safe_mode(&mut self, active: bool, reason: Option<String>) {
+        self.safe_mode_active = active;
+        self.safe_mode_reason = reason;
+    }
+
+    pub fn is_safe_mode_active(&self) -> bool {
+        self.safe_mode_active
+    }
+
+    pub fn perf_summary(&self) -> LivePerfSummary {
+        let queue = backlot_native::global_overlay_queue();
+        self.perf_tracker.to_live_summary(
+            queue.present_count(),
+            queue.gpu_draws_completed(),
+            self.last_overlay_command_count,
+            queue.viewport_size(),
+            self.safe_mode_active,
+        )
+    }
+
+    pub fn streaming_snapshot(&self) -> LiveStreamingSnapshot {
+        let resident: BTreeSet<u64> = self
+            .main_snapshot
+            .loaded_anim_dicts
+            .iter()
+            .copied()
+            .collect();
+        let raw_entries = self.manifests.ledger.entries_snapshot();
+        let tracked_dict_count = raw_entries.len();
+        let dicts = raw_entries
+            .into_iter()
+            .take(64)
+            .map(|(dict, refcount, pinned)| LiveStreamDictEntry {
+                dict_hash_hex: format!("0x{dict:016x}"),
+                refcount,
+                active_scene_pinned: pinned,
+                resident_in_snapshot: resident.contains(&dict),
+            })
+            .collect();
+        LiveStreamingSnapshot {
+            tick: self.last_tick,
+            tracked_dict_count,
+            resident_dict_count: self.main_snapshot.loaded_anim_dicts.len(),
+            loaded_bclip_count: self.bclip_library.len(),
+            vfs_mount_count: self.vfs_snapshot.len(),
+            vfs_patched_doc_count: self
+                .vfs_snapshot
+                .entries
+                .values()
+                .filter(|e| e.owner_pack == "backlot.vfs.patched")
+                .count(),
+            pool_bump_count: self.pool_plan.capacities.len(),
+            quarantined_pack_ids: self
+                .quarantined_packs
+                .iter()
+                .take(32)
+                .map(|q| {
+                    q.pack_id
+                        .clone()
+                        .unwrap_or_else(|| q.path.display().to_string())
+                })
+                .collect(),
+            dicts,
+        }
+    }
+
+    pub fn sync_ipc_perf(&self, ipc_state: &Mutex<LiveIpcState>) {
+        let summary = self.perf_summary();
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.perf_summary = summary;
+        }
+    }
+
+    pub fn sync_ipc_logs(&self, ipc_state: &Mutex<LiveIpcState>) {
+        let Some(logger) = &self.logger else {
+            return;
+        };
+        let (entries, latest) = logger.recent_entries(0, None, 128);
+        let mapped: Vec<LiveLogEntry> = entries
+            .into_iter()
+            .map(|e| LiveLogEntry {
+                seq: e.seq,
+                ts_ms: e.ts_ms,
+                level: e.level,
+                target: e.target,
+                msg: e.msg,
+            })
+            .collect();
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.recent_logs = mapped;
+            guard.latest_log_seq = latest;
+        }
+    }
+
+    pub fn sync_ipc_streaming(&self, ipc_state: &Mutex<LiveIpcState>) {
+        let snap = self.streaming_snapshot();
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.streaming_stats = snap;
+        }
+    }
+
+    #[cfg(feature = "menu")]
+    pub fn sync_creator_overlay_timeline(&mut self) {
+        self.ui_ctrl.creator.timeline.paused = self.runner.is_paused();
+        self.ui_ctrl.creator.timeline.playback_rate = self.runner.playback_rate();
+        if let Some((sid, node_id, norm_phase)) = self.runner.primary_scene_timeline() {
+            self.ui_ctrl.creator.timeline.active_scene_id = Some(sid);
+            self.ui_ctrl.creator.timeline.active_node_id = node_id;
+            self.ui_ctrl.creator.timeline.normalized_phase = norm_phase;
+        } else {
+            self.ui_ctrl.creator.timeline.active_scene_id = None;
+            self.ui_ctrl.creator.timeline.active_node_id.clear();
+            self.ui_ctrl.creator.timeline.normalized_phase = 0.0;
+        }
+    }
+
+    #[cfg(feature = "menu")]
+    pub fn process_creator_overlay_actions(&mut self) -> usize {
+        let actions = self.ui_ctrl.creator.drain_actions();
+        let mut handled = 0usize;
+        for action in actions {
+            handled += 1;
+            match action {
+                CreatorOverlayAction::TogglePause => {
+                    let next = !self.runner.is_paused();
+                    self.runner.set_paused(next);
+                }
+                CreatorOverlayAction::StepFrame => {
+                    self.runner.request_step_frame();
+                }
+                CreatorOverlayAction::SetPlaybackRate(rate) => {
+                    self.runner.set_playback_rate(rate);
+                }
+                CreatorOverlayAction::SetPhaseWarp(code) => {
+                    let profile = PhaseWarpProfile::from_u8(code).unwrap_or_default();
+                    self.runner.set_scene_phase_warp_all(profile);
+                }
+                CreatorOverlayAction::JumpToNode { scene_id, node_id } => {
+                    let _ = self.runner.jump_to_node(
+                        scene_id,
+                        &node_id,
+                        &self.main_snapshot,
+                        self.cached_cast_view.as_ref(),
+                        Some(&self.nudges),
+                        Some(&self.bclip_library),
+                        &mut self.pending_init_cmds,
+                    );
+                }
+                CreatorOverlayAction::CycleGarmentState { slot, state } => {
+                    let target = self.main_snapshot.player_handle;
+                    if target.is_valid() {
+                        self.garment_states.insert((target, slot), state);
+                        let (drawable, texture, thickness_mm) =
+                            self.resolve_garment_variant(target, slot, state);
+                        self.pending_init_cmds.push(SceneCommand::SetGarmentState {
+                            actor: target,
+                            slot,
+                            state,
+                            drawable,
+                            texture,
+                            thickness_mm,
+                        });
+                    }
+                }
+                CreatorOverlayAction::ToggleFirstPersonStabilizer(on) => {
+                    self.first_person_stabilizer = on;
+                    let player = self.main_snapshot.player_handle;
+                    if player.is_valid() {
+                        self.pending_init_cmds
+                            .push(SceneCommand::SetFirstPersonHeadVisibility {
+                                actor: player,
+                                visible: !on,
+                                near_clip_m: if on { 0.35 } else { 0.05 },
+                            });
+                    }
+                }
+                CreatorOverlayAction::HotReloadPacks => {
+                    if let Some(paths) = self.last_backlot_paths.clone() {
+                        let _ = self.load_from_paths(&paths, self.last_tick);
+                    }
+                }
+                CreatorOverlayAction::SaveNudges => {
+                    if let Some(paths) = &self.last_backlot_paths {
+                        let _ = self.save_nudges(&paths.user_dir.join("nudges.json"));
+                    }
+                }
+            }
+        }
+
+        let dy_mm = self.ui_ctrl.creator.sliders.nudge_dy_mm;
+        let dz_mm = self.ui_ctrl.creator.sliders.nudge_dz_mm;
+        if (dy_mm - self.last_nudge_dy_mm).abs() > 1e-4
+            || (dz_mm - self.last_nudge_dz_mm).abs() > 1e-4
+        {
+            self.last_nudge_dy_mm = dy_mm;
+            self.last_nudge_dz_mm = dz_mm;
+            let key = self.resolve_nudge_key("");
+            let mut nudge = self.nudges.get(key);
+            nudge.dy_m = dy_mm / 1000.0;
+            nudge.dz_m = dz_mm / 1000.0;
+            self.nudges.set(key, nudge);
+            handled += 1;
+        }
+
+        let spring_scale = self.ui_ctrl.creator.sliders.spring_freq_scale;
+        if (spring_scale - self.last_spring_scale).abs() > 1e-4 {
+            self.last_spring_scale = spring_scale;
+            self.runner
+                .active_scene_ids(&mut self.active_scene_ids_scratch);
+            for idx in 0..self.active_scene_ids_scratch.len() {
+                let sid = self.active_scene_ids_scratch[idx];
+                let _ = self.runner.set_spring_bone_scale(sid, spring_scale);
+            }
+            handled += 1;
+        }
+
+        handled
     }
 
     /// Resolve a Studio IPC `scene_id` (canonical `<pack>:<scene>` or short `<scene>`) to a
@@ -2053,35 +2516,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
-    /// Load `UserOverrides`, quarantined packs (applying overrides), and plugins from
-    /// canonical `BacklotPaths`.
-    pub fn load_from_paths(&mut self, paths: &BacklotPaths, tick: TickId) -> Result<(), String> {
-        self.user_overrides = load_user_overrides(&paths.user_overrides_path())
-            .map_err(|e| format!("failed to load user overrides: {e}"))?;
-
-        if paths.packs_dir.exists() {
-            let qset = load_packs_quarantined(&paths.packs_dir)
-                .map_err(|e| format!("failed to scan packs directory: {}", e.message))?;
-            self.quarantined_packs = qset.quarantined;
-            self.log_quarantined_packs(&self.quarantined_packs);
-            let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
-                .loaded
-                .packs
-                .iter()
-                .zip(&qset.loaded.manifest_paths)
-                .filter_map(|(p, mpath)| {
-                    mpath
-                        .parent()
-                        .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
-                })
-                .collect();
-            let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
-            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
-        } else {
-            self.bclip_library.clear();
-            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
-        }
-
+    fn load_loose_clips_from_paths(&mut self, paths: &BacklotPaths) {
         let _ = self
             .bclip_library
             .load_loose_clips_dir(&paths.backlot_root.join("clips"));
@@ -2096,11 +2531,53 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
         }
+    }
+
+    /// Load `UserOverrides`, quarantined packs (applying overrides), and plugins from
+    /// canonical `BacklotPaths`.
+    pub fn load_from_paths(&mut self, paths: &BacklotPaths, tick: TickId) -> Result<(), String> {
+        self.load_from_paths_with_options(paths, tick, &BTreeSet::new(), false)
+    }
+
+    /// Filtered variant of [`Self::load_from_paths`] supporting Safe Mode & mod bisection exclusions.
+    pub fn load_from_paths_with_options(
+        &mut self,
+        paths: &BacklotPaths,
+        tick: TickId,
+        skip_ids: &BTreeSet<String>,
+        skip_third_party_mods: bool,
+    ) -> Result<(), String> {
+        self.last_backlot_paths = Some(paths.clone());
+        self.user_overrides = load_user_overrides(&paths.user_overrides_path())
+            .map_err(|e| format!("failed to load user overrides: {e}"))?;
+
+        if skip_third_party_mods {
+            self.quarantined_packs.clear();
+            #[cfg(feature = "menu")]
+            self.discovered_pack_ids.clear();
+            self.bclip_library.clear();
+            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
+            self.unload_loaded_plugins();
+            self.mod_storage_root = Some(paths.user_dir.join("mods"));
+            self.log_msg(
+                "WARN",
+                "safe_mode",
+                "Safe Mode active: skipped loading packs and plugins",
+            );
+            return Ok(());
+        }
+
+        self.reload_packs_from_paths_with_skip(paths, skip_ids, tick)?;
 
         self.unload_loaded_plugins();
         self.mod_storage_root = Some(paths.user_dir.join("mods"));
         if paths.plugins_dir.exists() {
-            self.load_plugins_from_dir(&paths.plugins_dir)
+            let filter = PluginLoadFilter {
+                include_lua: true,
+                include_native: true,
+                skip_ids: skip_ids.clone(),
+            };
+            self.load_plugins_from_dir_with_filter(&paths.plugins_dir, &filter)
                 .map_err(|e| format!("failed to load plugins: {e}"))?;
         }
 
@@ -2114,6 +2591,554 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         Ok(())
+    }
+
+    fn reload_packs_from_paths_with_skip(
+        &mut self,
+        paths: &BacklotPaths,
+        skip_ids: &BTreeSet<String>,
+        tick: TickId,
+    ) -> Result<(), String> {
+        let mut merged_overrides = self.user_overrides.clone();
+        merged_overrides
+            .disabled_packs
+            .extend(skip_ids.iter().cloned());
+
+        if paths.packs_dir.exists() {
+            let qset = load_packs_quarantined(&paths.packs_dir)
+                .map_err(|e| format!("failed to scan packs directory: {}", e.message))?;
+            self.quarantined_packs = qset.quarantined;
+            self.log_quarantined_packs(&self.quarantined_packs);
+            if !self.quarantined_packs.is_empty() {
+                self.push_toast_warning(
+                    "Pack Quarantined",
+                    format!(
+                        "{} pack(s) quarantined due to errors; check Mods tab.",
+                        self.quarantined_packs.len()
+                    ),
+                );
+            }
+            #[cfg(feature = "menu")]
+            {
+                self.discovered_pack_ids = qset
+                    .loaded
+                    .packs
+                    .iter()
+                    .map(|p| p.pack.id.clone())
+                    .collect();
+            }
+            let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
+                .loaded
+                .packs
+                .iter()
+                .zip(&qset.loaded.manifest_paths)
+                .filter_map(|(p, mpath)| {
+                    mpath
+                        .parent()
+                        .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
+                })
+                .collect();
+            let filtered = apply_user_overrides(qset.loaded.packs, &merged_overrides);
+            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
+        } else {
+            self.quarantined_packs.clear();
+            #[cfg(feature = "menu")]
+            self.discovered_pack_ids.clear();
+            self.bclip_library.clear();
+            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
+        }
+
+        self.load_loose_clips_from_paths(paths);
+        Ok(())
+    }
+
+    /// Populate/refresh the built-in Backlot Pause Menu system tabs (`Mods & Packs`,
+    /// `Keybinds & Conflicts`, and `Health & Diagnostics`) cleanly without clobbering mod tabs.
+    #[cfg(feature = "menu")]
+    pub fn sync_builtin_system_tabs(&mut self) {
+        let owner = hash_canonical_str("backlot.system");
+        self.menu_host.clear_owner(owner);
+        self.builtin_pack_toggle_map.clear();
+
+        let tab_mods = hash_canonical_str("backlot.sys.mods");
+        let tab_keys = hash_canonical_str("backlot.sys.keybinds");
+        let tab_health = hash_canonical_str("backlot.sys.health");
+        for (id_hash, title, priority) in [
+            (tab_mods, "Mods & Packs", -100),
+            (tab_keys, "Keybinds & Conflicts", -110),
+            (tab_health, "Health & Diagnostics", -120),
+        ] {
+            let _ = self.menu_host.register_tab(MenuTab {
+                id_hash,
+                owner_id: owner,
+                title: title.to_string(),
+                priority,
+            });
+        }
+
+        let mut remaining = backlot_menu::MAX_MENU_ITEMS.saturating_sub(self.menu_host.item_count());
+        let mut push_sys_item =
+            |menu: &mut backlot_menu::MenuHost, item: MenuItem| -> bool {
+                if remaining == 0 {
+                    return false;
+                }
+                if menu.register_item(item).is_ok() {
+                    remaining = remaining.saturating_sub(1);
+                    true
+                } else {
+                    false
+                }
+            };
+
+        // 1) Mods & Packs tab
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.action.hot_reload"),
+                tab_id_hash: tab_mods,
+                owner_id: owner,
+                label: "Hot-Reload Packs & Lua".to_string(),
+                value: MenuValue::Action,
+                priority: 1000,
+            },
+        );
+        let mut pack_prio = 900i32;
+        for pid in self.discovered_pack_ids.iter().take(24) {
+            let item_id = hash_canonical_str(&format!("backlot.sys.pack.{pid}"));
+            let enabled = !self.user_overrides.disabled_packs.contains(pid);
+            if push_sys_item(
+                &mut self.menu_host,
+                MenuItem {
+                    id_hash: item_id,
+                    tab_id_hash: tab_mods,
+                    owner_id: owner,
+                    label: format!("Pack: {pid}"),
+                    value: MenuValue::Toggle(enabled),
+                    priority: pack_prio,
+                },
+            ) {
+                self.builtin_pack_toggle_map.insert(item_id, pid.clone());
+            }
+            pack_prio -= 1;
+        }
+        let mut q_prio = 700i32;
+        for (idx, q) in self.quarantined_packs.iter().take(12).enumerate() {
+            let pid = q.pack_id.as_deref().unwrap_or("<invalid-pack>");
+            let _ = push_sys_item(
+                &mut self.menu_host,
+                MenuItem {
+                    id_hash: hash_canonical_str(&format!("backlot.sys.qpack.{idx}.{pid}")),
+                    tab_id_hash: tab_mods,
+                    owner_id: owner,
+                    label: format!("Pack: {pid}"),
+                    value: MenuValue::ReadOnly("[QUARANTINED]".to_string()),
+                    priority: q_prio,
+                },
+            );
+            q_prio -= 1;
+        }
+        let prof_snap = self.hooks.profiler_snapshot();
+        let mut plug_prio = 500i32;
+        for set in &self.loaded_plugins {
+            for rec in &set.loaded {
+                let disabled = prof_snap
+                    .iter()
+                    .any(|p| p.plugin_id_hash == rec.plugin_id_hash && p.disabled_hooks > 0);
+                let _ = push_sys_item(
+                    &mut self.menu_host,
+                    MenuItem {
+                        id_hash: hash_canonical_str(&format!(
+                            "backlot.sys.plugin.{}",
+                            rec.plugin_id_hash
+                        )),
+                        tab_id_hash: tab_mods,
+                        owner_id: owner,
+                        label: format!("Plugin: {}", rec.name),
+                        value: MenuValue::ReadOnly(if disabled {
+                            "[DISABLED]".to_string()
+                        } else {
+                            "[OK]".to_string()
+                        }),
+                        priority: plug_prio,
+                    },
+                );
+                plug_prio -= 1;
+            }
+        }
+
+        // 2) Keybinds & Conflicts tab
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.action.resolve_conflicts"),
+                tab_id_hash: tab_keys,
+                owner_id: owner,
+                label: "Auto-Resolve Conflicts".to_string(),
+                value: MenuValue::Action,
+                priority: 1000,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.action.reset_keybinds"),
+                tab_id_hash: tab_keys,
+                owner_id: owner,
+                label: "Reset Keybind Overrides".to_string(),
+                value: MenuValue::Action,
+                priority: 990,
+            },
+        );
+        let conflicts: Vec<backlot_sdk::HotkeyConflict> =
+            self.hotkey_conflicts().into_iter().cloned().collect();
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.keys.conflict_count"),
+                tab_id_hash: tab_keys,
+                owner_id: owner,
+                label: "Conflicts Detected".to_string(),
+                value: MenuValue::ReadOnly(conflicts.len().to_string()),
+                priority: 980,
+            },
+        );
+        let mut c_prio = 900i32;
+        for (idx, c) in conflicts.iter().take(12).enumerate() {
+            let _ = push_sys_item(
+                &mut self.menu_host,
+                MenuItem {
+                    id_hash: hash_canonical_str(&format!("backlot.sys.keys.conflict.{idx}")),
+                    tab_id_hash: tab_keys,
+                    owner_id: owner,
+                    label: format!("Conflict: {} vs {}", c.existing_owner, c.requested_owner),
+                    value: MenuValue::ReadOnly(format!(
+                        "vk=0x{:02X} m=0x{:X}",
+                        c.chord.vk_code, c.chord.modifiers
+                    )),
+                    priority: c_prio,
+                },
+            );
+            c_prio -= 1;
+        }
+        let mut b_prio = 700i32;
+        for reg in self.hotkeys.all().into_iter().take(16) {
+            let val = if reg.active_chord.is_bound() {
+                format!("vk=0x{:02X} m=0x{:X}", reg.active_chord.vk_code, reg.active_chord.modifiers)
+            } else {
+                "[UNBOUND]".to_string()
+            };
+            let _ = push_sys_item(
+                &mut self.menu_host,
+                MenuItem {
+                    id_hash: hash_canonical_str(&format!(
+                        "backlot.sys.keys.bind.{}",
+                        reg.action_id_hash
+                    )),
+                    tab_id_hash: tab_keys,
+                    owner_id: owner,
+                    label: format!("Bind: {}", reg.label),
+                    value: MenuValue::ReadOnly(val),
+                    priority: b_prio,
+                },
+            );
+            b_prio -= 1;
+        }
+
+        // 3) Health & Diagnostics tab
+        let safe_next = self
+            .last_backlot_paths
+            .as_ref()
+            .map(|p| load_safe_mode_state(&safe_mode_path(&p.data_root)).forced_enabled)
+            .unwrap_or(self.safe_mode_active);
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.action.perf_hud"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Perf HUD [F10]".to_string(),
+                value: MenuValue::Toggle(self.perf_hud_visible),
+                priority: 1000,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.action.safe_mode_next_boot"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Safe Mode (Next Boot)".to_string(),
+                value: MenuValue::Toggle(safe_next),
+                priority: 990,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.action.reopen_welcome"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Reopen Welcome Guide".to_string(),
+                value: MenuValue::Action,
+                priority: 980,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.action.run_selftest"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Run Boot Self-Test Now".to_string(),
+                value: MenuValue::Action,
+                priority: 970,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.health.safe_mode_now"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Safe Mode Active".to_string(),
+                value: MenuValue::ReadOnly(if self.safe_mode_active {
+                    "YES".to_string()
+                } else {
+                    "NO".to_string()
+                }),
+                priority: 950,
+            },
+        );
+        let selftest_text = match &self.last_selftest_summary {
+            Some(s) => format!(
+                "{}/{} {}",
+                s.total_checks.saturating_sub(s.failed_checks),
+                s.total_checks,
+                if s.passed { "PASS" } else { "FAIL" }
+            ),
+            None => "Not Run".to_string(),
+        };
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.health.selftest"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Boot Self-Test".to_string(),
+                value: MenuValue::ReadOnly(selftest_text),
+                priority: 940,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.health.cosave"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Cosave Recovery".to_string(),
+                value: MenuValue::ReadOnly(if self.last_cosave_backup_used {
+                    "Restored .bak".to_string()
+                } else {
+                    "Normal".to_string()
+                }),
+                priority: 930,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.health.addrlib"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "AddressLib Status".to_string(),
+                value: MenuValue::ReadOnly(
+                    self.last_addresslib_mismatch
+                        .clone()
+                        .unwrap_or_else(|| "OK".to_string()),
+                ),
+                priority: 920,
+            },
+        );
+        let counts_text = format!(
+            "{} / {} / {}",
+            self.loaded_pack_count(),
+            self.loaded_plugin_count(),
+            self.quarantined_packs.len()
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.health.counts"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Packs / Plugins / Quarantined".to_string(),
+                value: MenuValue::ReadOnly(counts_text),
+                priority: 910,
+            },
+        );
+        self.ui_ctrl.drawer.clamp_to_host(&self.menu_host);
+    }
+
+    #[cfg(feature = "menu")]
+    fn handle_builtin_system_action(&mut self, item_id_hash: u64) {
+        if item_id_hash == hash_canonical_str("backlot.sys.action.hot_reload") {
+            if let Some(paths) = self.last_backlot_paths.clone() {
+                let pack_res =
+                    self.reload_packs_from_paths_with_skip(&paths, &BTreeSet::new(), self.last_tick);
+                let lua_res = self.reload_lua_plugins_from_dir(&paths.plugins_dir);
+                match (pack_res, lua_res) {
+                    (Ok(()), Ok(rep)) => {
+                        self.push_toast_success(
+                            "Hot-Reload Complete",
+                            format!(
+                                "Loaded {} pack(s), {} Lua plugin(s).",
+                                self.loaded_pack_count(),
+                                rep.reloaded_count
+                            ),
+                        );
+                    }
+                    (Err(e), _) => self.push_toast_error("Hot-Reload Failed", e),
+                    (_, Err(e)) => self.push_toast_error("Lua Reload Failed", e.to_string()),
+                }
+            }
+            self.sync_builtin_system_tabs();
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.action.resolve_conflicts") {
+            let cleared = self.hotkeys.auto_resolve_conflicts();
+            for set in &mut self.loaded_plugins {
+                set.hotkey_conflicts.clear();
+            }
+            if let Some(path) = self.menu_settings_path.clone() {
+                let _ = self.save_menu_settings(&path);
+            }
+            self.push_toast_success(
+                "Conflicts Resolved",
+                format!("Unbound {cleared} colliding secondary keybind(s)."),
+            );
+            self.sync_builtin_system_tabs();
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.action.reset_keybinds") {
+            self.hotkeys.reset_all_to_defaults();
+            for set in &mut self.loaded_plugins {
+                set.hotkey_conflicts.clear();
+            }
+            if let Some(path) = self.menu_settings_path.clone() {
+                let _ = self.save_menu_settings(&path);
+            }
+            self.push_toast_success("Keybinds Reset", "Restored default plugin hotkey chords.");
+            self.sync_builtin_system_tabs();
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.action.perf_hud") {
+            let on = self
+                .menu_host
+                .get_toggle(item_id_hash)
+                .unwrap_or(!self.perf_hud_visible);
+            self.set_perf_hud_visible(on);
+            let _ = self.push_toast(
+                ToastSeverity::Info,
+                "Perf HUD",
+                if on { "Overlay enabled." } else { "Overlay hidden." },
+            );
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.action.safe_mode_next_boot") {
+            let enable = self.menu_host.get_toggle(item_id_hash).unwrap_or(true);
+            if let Some(paths) = &self.last_backlot_paths {
+                let sm_path = safe_mode_path(&paths.data_root);
+                let mut st = load_safe_mode_state(&sm_path);
+                st.forced_enabled = enable;
+                let _ = save_safe_mode_state_atomic(&sm_path, &st);
+            }
+            self.push_toast_warning(
+                "Safe Mode",
+                if enable {
+                    "Safe Mode armed for next startup."
+                } else {
+                    "Safe Mode disarmed for next startup."
+                },
+            );
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.action.reopen_welcome") {
+            self.menu_host.welcome_guide_mut().reopen();
+            let _ = self.push_toast(
+                ToastSeverity::Info,
+                "Welcome Guide",
+                "Quick-start welcome banner reopened.",
+            );
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.action.run_selftest") {
+            let ctx = if let Some(paths) = &self.last_backlot_paths {
+                let addresslib_path = [
+                    paths.backlot_root.join("addresslib.blal"),
+                    paths.backlot_root.join("addresslib.json"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file());
+                BootSelfTestContext {
+                    bridge_name: "RuntimeHost".into(),
+                    bridge_tier: "live".into(),
+                    bridge_has_basic_caps: true,
+                    addresslib_path,
+                    expected_pe_timestamp: None,
+                    saves_dir: Some(paths.saves_dir.clone()),
+                    logs_dir: Some(paths.logs_dir.clone()),
+                }
+            } else {
+                BootSelfTestContext::default()
+            };
+            let report = run_boot_selftest_with_context(&ctx);
+            if let Some(paths) = &self.last_backlot_paths {
+                let _ = write_boot_selftest_atomic(
+                    &paths.logs_dir.join("boot_selftest.json"),
+                    &report,
+                );
+            }
+            self.record_boot_selftest_report(&report);
+            let passed_n = report.checks.iter().filter(|c| c.passed).count();
+            if report.passed {
+                self.push_toast_success(
+                    "Boot Self-Test Passed",
+                    format!("{passed_n}/{} checks healthy.", report.checks.len()),
+                );
+            } else {
+                self.push_toast_warning(
+                    "Boot Self-Test Warnings",
+                    format!("{passed_n}/{} checks passed.", report.checks.len()),
+                );
+            }
+            self.sync_builtin_system_tabs();
+            return;
+        }
+        if let Some(pack_id) = self.builtin_pack_toggle_map.get(&item_id_hash).cloned() {
+            let enabled = self.menu_host.get_toggle(item_id_hash).unwrap_or(true);
+            if enabled {
+                self.user_overrides.disabled_packs.remove(&pack_id);
+            } else {
+                self.user_overrides.disabled_packs.insert(pack_id.clone());
+            }
+            if let Some(paths) = self.last_backlot_paths.clone() {
+                let _ =
+                    save_user_overrides_atomic(&paths.user_overrides_path(), &self.user_overrides);
+                let _ = self.reload_packs_from_paths_with_skip(
+                    &paths,
+                    &BTreeSet::new(),
+                    self.last_tick,
+                );
+            }
+            self.push_toast_success(
+                "Pack Toggled",
+                format!(
+                    "{pack_id}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                ),
+            );
+            self.sync_builtin_system_tabs();
+        }
     }
 
     pub fn bclip_library_mut(&mut self) -> &mut BclipLibrary {
@@ -2144,32 +3169,41 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    fn release_plugin_owners(&mut self, owner_hashes: &[u64]) {
+        for &pid_hash in owner_hashes {
+            self.rpc.clear_owner(pid_hash);
+            self.hotkeys.clear_owner(pid_hash);
+            self.ui_registry.clear_owner(pid_hash);
+            self.dev_console.unregister_owner(pid_hash);
+            self.text_prompts.clear_owner(pid_hash);
+            #[cfg(feature = "menu")]
+            {
+                self.menu_host.clear_owner(pid_hash);
+                if let Some(ext) = self.external_menu_asi {
+                    ext.clear_owner(pid_hash);
+                }
+            }
+            let _ = self
+                .leases
+                .release_owner(pid_hash, &mut self.pending_init_cmds);
+            let _ = self.direct_clips.stop_all_for_owner(
+                pid_hash,
+                Some(&mut self.manifests.ledger),
+                &mut self.pending_init_cmds,
+            );
+        }
+        if !owner_hashes.is_empty() {
+            self.hook_query_cold_dirty = true;
+        }
+    }
+
     /// Unload all currently loaded plugins with RAII cleanup across hooks, hotkeys,
     /// UI surfaces, menu host, external Menu ASI, and entity leases.
     pub fn unload_loaded_plugins(&mut self) {
-        for mut set in self.loaded_plugins.drain(..) {
-            for rec in &set.loaded {
-                self.rpc.clear_owner(rec.plugin_id_hash);
-                self.hotkeys.clear_owner(rec.plugin_id_hash);
-                self.ui_registry.clear_owner(rec.plugin_id_hash);
-                self.dev_console.unregister_owner(rec.plugin_id_hash);
-                self.text_prompts.clear_owner(rec.plugin_id_hash);
-                #[cfg(feature = "menu")]
-                {
-                    self.menu_host.clear_owner(rec.plugin_id_hash);
-                    if let Some(ext) = self.external_menu_asi {
-                        ext.clear_owner(rec.plugin_id_hash);
-                    }
-                }
-                let _ = self
-                    .leases
-                    .release_owner(rec.plugin_id_hash, &mut self.pending_init_cmds);
-                let _ = self.direct_clips.stop_all_for_owner(
-                    rec.plugin_id_hash,
-                    Some(&mut self.manifests.ledger),
-                    &mut self.pending_init_cmds,
-                );
-            }
+        let sets = std::mem::take(&mut self.loaded_plugins);
+        for mut set in sets {
+            let owners: Vec<u64> = set.loaded.iter().map(|r| r.plugin_id_hash).collect();
+            self.release_plugin_owners(&owners);
             set.unload(&mut self.hooks);
         }
         self.hook_query_cold_dirty = true;
@@ -2398,6 +3432,22 @@ impl<B: GameBridge> RuntimeHost<B> {
                         ));
                     }
                 }
+            }
+            "perf" | "resmon" => {
+                let next = match tokens.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("on" | "1" | "true" | "show") => true,
+                    Some("off" | "0" | "false" | "hide") => false,
+                    _ => !self.perf_hud_visible,
+                };
+                self.perf_hud_visible = next;
+                let summary = self.perf_summary();
+                out_lines.push(format!(
+                    "perf HUD: {} (tick_ema={:.0}us, budget={:.1}%, safe_mode={})",
+                    if next { "ON" } else { "OFF" },
+                    summary.total_ema_us,
+                    summary.budget_percent,
+                    self.safe_mode_active
+                ));
             }
             "selftest" => {
                 let rep = run_boot_selftest();
@@ -3080,6 +4130,24 @@ impl<B: GameBridge> RuntimeHost<B> {
         };
         self.quarantined_packs = qset.quarantined;
         self.log_quarantined_packs(&self.quarantined_packs);
+        if !self.quarantined_packs.is_empty() {
+            self.push_toast_warning(
+                "Pack Quarantined",
+                format!(
+                    "{} pack(s) quarantined during reload; inspect logs.",
+                    self.quarantined_packs.len()
+                ),
+            );
+        }
+        #[cfg(feature = "menu")]
+        {
+            self.discovered_pack_ids = qset
+                .loaded
+                .packs
+                .iter()
+                .map(|p| p.pack.id.clone())
+                .collect();
+        }
         let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
             .loaded
             .packs
@@ -3092,9 +4160,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             })
             .collect();
         let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
-        Some(Ok(
-            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick)
-        ))
+        let gen = self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
+        if let Some(paths) = self.last_backlot_paths.clone() {
+            self.load_loose_clips_from_paths(&paths);
+        }
+        Some(Ok(gen))
     }
 
     /// Deterministically abort all active scenes and flush restoration commands before native save/load.
@@ -4576,15 +5646,23 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// Execute one host simulation tick wrapped in `catch_unwind` so a panic inside any
     /// subsystem or plugin never aborts the host game process.
     pub fn guarded_tick(&mut self, tick: TickId) -> bool {
+        let tick_start = std::time::Instant::now();
+        let mut timing = TickTimingBreakdown::default();
+
         let res = catch_unwind(AssertUnwindSafe(|| {
             self.last_tick = tick;
             self.cmd_scratch.clear();
             self.stamped_scratch.clear();
 
+            let t_brg = std::time::Instant::now();
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
+            timing.bridge_us = timing
+                .bridge_us
+                .saturating_add(t_brg.elapsed().as_micros() as u64);
             self.crash_ring.push(tick, "tick_start", "backlot-asi");
             record_veh_breadcrumb(tick, "tick_start", "backlot-asi");
 
+            let t_hooks0 = std::time::Instant::now();
             // Emit entity lifecycle notifications for newly spawned / despawned actors.
             let mut current_handles = BTreeSet::new();
             let mut created_actors = Vec::new();
@@ -4764,15 +5842,23 @@ impl<B: GameBridge> RuntimeHost<B> {
 
             #[cfg(feature = "menu")]
             {
+                let system_owner = hash_canonical_str("backlot.system");
                 let menu_actions = self.menu_host.drain_actions();
                 if !menu_actions.is_empty() {
                     self.hook_query_cold_dirty = true;
-                    if let Some(path) = self.menu_settings_path.clone() {
-                        let _ = self.save_menu_settings(&path);
+                    let has_plugin_action = menu_actions.iter().any(|a| a.owner_id != system_owner);
+                    if has_plugin_action {
+                        if let Some(path) = self.menu_settings_path.clone() {
+                            let _ = self.save_menu_settings(&path);
+                        }
                     }
                     for act in menu_actions {
-                        let ev = HookEvent::new(HookKind::OnMenuAction, tick, 0, 0, act.item_id_hash);
-                        let _ = self.dispatch_hook_into(&ev, true);
+                        if act.owner_id == system_owner {
+                            self.handle_builtin_system_action(act.item_id_hash);
+                        } else {
+                            let ev = HookEvent::new(HookKind::OnMenuAction, tick, 0, 0, act.item_id_hash);
+                            let _ = self.dispatch_hook_into(&ev, true);
+                        }
                     }
                 }
             }
@@ -4875,7 +5961,31 @@ impl<B: GameBridge> RuntimeHost<B> {
                 );
                 let _ = self.dispatch_hook_into_hot(&ev, true, clamped_frame_dt);
             }
+            timing.hooks_us = timing
+                .hooks_us
+                .saturating_add(t_hooks0.elapsed().as_micros() as u64);
 
+            #[cfg(feature = "menu")]
+            {
+                let disabled_alerts: Vec<(u64, String)> = self
+                    .hooks
+                    .profiler_snapshot()
+                    .into_iter()
+                    .filter(|p| p.disabled_hooks > 0)
+                    .map(|p| (p.plugin_id_hash, p.plugin_id))
+                    .collect();
+                for (pid_hash, pid) in disabled_alerts {
+                    if self.known_disabled_hooks.insert((pid_hash, pid.clone())) {
+                        self.push_toast_error(
+                            "Circuit Breaker Tripped",
+                            format!("Disabled crashing hook in `{pid}`."),
+                        );
+                    }
+                }
+                self.toasts.tick(frame_dt_sec as f32);
+            }
+
+            let t_stage0 = std::time::Instant::now();
             // Advance synchronous Stage 2 scenes and emit OnSceneEnd for any completed/aborted scenes.
             self.runner
                 .active_scene_ids(&mut self.active_scene_ids_scratch);
@@ -4934,6 +6044,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 &active_scene_actors,
                 &mut self.cmd_scratch,
             );
+            timing.stage_us = timing
+                .stage_us
+                .saturating_add(t_stage0.elapsed().as_micros() as u64);
+
+            let t_cast0 = std::time::Instant::now();
             let mut quest_events = Vec::new();
             self.diff_player_and_zone_events(tick, &mut quest_events);
             let quest_out = self.quests.tick(
@@ -4989,6 +6104,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 &active_scene_actors,
                 &mut self.cmd_scratch,
             );
+            timing.cast_us = timing
+                .cast_us
+                .saturating_add(t_cast0.elapsed().as_micros() as u64);
+
+            let t_audio0 = std::time::Instant::now();
             self.audio.sync_world(&self.main_snapshot);
             if self.audio.has_active_voices() || self.lipsync.active_entity_count() > 0 {
                 let dt = if frame_dt_sec.is_finite() && frame_dt_sec > 0.0 {
@@ -5038,7 +6158,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                     self.dispatch_scene_end_into(sid, tick, true);
                 }
             }
+            timing.audio_us = timing
+                .audio_us
+                .saturating_add(t_audio0.elapsed().as_micros() as u64);
 
+            let t_overlay0 = std::time::Instant::now();
             self.drain_plugin_ui();
             self.sync_ui_prompts_into();
 
@@ -5110,6 +6234,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
 
+            timing.overlay_us = timing
+                .overlay_us
+                .saturating_add(t_overlay0.elapsed().as_micros() as u64);
+
+            let t_brg_exec = std::time::Instant::now();
             for command in self.pending_init_cmds.drain(..) {
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
@@ -5132,11 +6261,15 @@ impl<B: GameBridge> RuntimeHost<B> {
                 });
             }
             self.bridge.execute_commands(tick, &self.stamped_scratch);
+            timing.bridge_us = timing
+                .bridge_us
+                .saturating_add(t_brg_exec.elapsed().as_micros() as u64);
         }));
 
         if res.is_err() {
             self.cmd_scratch.clear();
             self.stamped_scratch.clear();
+            record_veh_breadcrumb(tick, "panic_caught", "backlot-runtime");
             warn!(tick, "trapped panic at backlot-asi FFI boundary");
             self.log_msg(
                 "ERROR",
@@ -5146,9 +6279,33 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.crash_ring.push(tick, "panic_caught", "backlot-asi");
             if let Some(path) = self.crash_log_path.clone() {
                 let _ = self.flush_crash_ring_to_file(&path);
+                if let Some(logs_dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let active_plugin = backlot_bridge::resolve_veh_plugin_name(
+                        backlot_bridge::active_veh_plugin_hash(),
+                    );
+                    let crumbs = snapshot_veh_breadcrumbs_detailed();
+                    let crash_report = build_crash_report_detailed(
+                        now_unix_ms(),
+                        0,
+                        0,
+                        format!("trapped panic at FFI boundary (tick={tick})"),
+                        &crumbs,
+                        None,
+                        Vec::new(),
+                        active_plugin,
+                    );
+                    let _ = write_crash_report_atomic(logs_dir, &crash_report);
+                    let _ = write_crash_summary_atomic(
+                        logs_dir,
+                        &crash_report,
+                        self.safe_mode_active,
+                    );
+                }
             }
             return false;
         }
+        timing.total_us = tick_start.elapsed().as_micros() as u64;
+        self.perf_tracker.record_tick(tick, timing);
         true
     }
 
@@ -5180,6 +6337,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         dl.clear_for_tick(tick, viewport_w.max(1), viewport_h.max(1));
 
         if let Some(proj) = camera {
+            #[cfg(feature = "menu")]
+            let wf = self.ui_ctrl.creator.wireframes;
             for actor in self.main_snapshot.actors.iter().take(16) {
                 let is_player = actor.handle == self.main_snapshot.player_handle;
                 let color = if is_player {
@@ -5196,11 +6355,32 @@ impl<B: GameBridge> RuntimeHost<B> {
                 if is_player {
                     let _ = push_world_axes_3d(&mut dl, proj, actor.root.position, 0.75, 2.0);
                 }
+                #[cfg(feature = "menu")]
+                {
+                    if wf.show_corridors || wf.show_sockets {
+                        let pelvis = [
+                            actor.root.position[0],
+                            actor.root.position[1],
+                            actor.root.position[2] + 0.95,
+                        ];
+                        let _ = push_world_box_3d(
+                            &mut dl,
+                            proj,
+                            pelvis,
+                            [0.18, 0.18, 0.18],
+                            1.25,
+                            OverlayColor::GREEN,
+                        );
+                    }
+                    if wf.show_ik_pins {
+                        let _ = push_world_axes_3d(&mut dl, proj, actor.root.position, 0.45, 1.5);
+                    }
+                }
             }
         }
 
         // Render visible HUD meters in the top-right corner cleanly.
-        let mut meter_y = 24.0f32;
+        let mut meter_y = if self.perf_hud_visible { 250.0f32 } else { 24.0f32 };
         let meter_x = (viewport_w.max(320) as f32) - 220.0;
         for meter in self
             .ui_registry
@@ -5227,49 +6407,70 @@ impl<B: GameBridge> RuntimeHost<B> {
             meter_y += 24.0;
         }
 
+        #[allow(unused_mut)]
+        let mut drawer_open = false;
+
         #[cfg(feature = "menu")]
         {
             if self.ui_ctrl.creator.visible {
-                let cx = (viewport_w.max(480) as f32) - 360.0;
-                let cy = 180.0f32;
-                dl.push_filled_rect(cx, cy, 336.0, 148.0, OverlayColor::PANEL_BG);
-                dl.push_filled_rect(cx, cy, 336.0, 24.0, OverlayColor::HEADER_BG);
-                dl.push_rect_outline(cx, cy, 336.0, 148.0, 1.5, OverlayColor::CYAN);
-                dl.push_text(cx + 8.0, cy + 5.0, 1.0, OverlayColor::WHITE, "CREATOR OVERLAY [F9]");
+                let cx = (viewport_w.max(480) as f32) - 392.0;
+                let cy = if self.perf_hud_visible { 246.0f32 } else { 180.0f32 };
+                let cw = 368.0f32;
+                let ch = 36.0 + (CREATOR_OVERLAY_ROW_COUNT as f32) * 18.0 + 12.0;
+                dl.push_filled_rect(cx, cy, cw, ch, OverlayColor::PANEL_BG);
+                dl.push_filled_rect(cx, cy, cw, 24.0, OverlayColor::HEADER_BG);
+                dl.push_rect_outline(cx, cy, cw, ch, 1.5, OverlayColor::CYAN);
                 dl.push_text(
                     cx + 8.0,
-                    cy + 34.0,
-                    0.95,
-                    OverlayColor::CYAN,
-                    format!(
-                        "paused={} rate={:.2}x phase={:.2}",
-                        self.ui_ctrl.creator.timeline.paused,
-                        self.ui_ctrl.creator.timeline.playback_rate,
-                        self.ui_ctrl.creator.timeline.normalized_phase,
-                    ),
-                );
-                dl.push_text(
-                    cx + 8.0,
-                    cy + 58.0,
-                    0.95,
-                    OverlayColor::AMBER,
-                    format!(
-                        "nudge_dy={:.1}mm nudge_dz={:.1}mm",
-                        self.ui_ctrl.creator.sliders.nudge_dy_mm,
-                        self.ui_ctrl.creator.sliders.nudge_dz_mm,
-                    ),
-                );
-                dl.push_text(
-                    cx + 8.0,
-                    cy + 82.0,
-                    0.95,
+                    cy + 5.0,
+                    1.0,
                     OverlayColor::WHITE,
-                    format!(
-                        "contact={:.2} fp_stab={}",
-                        self.ui_ctrl.creator.sliders.contact_driver_weight,
-                        self.ui_ctrl.creator.sliders.first_person_stabilizer,
-                    ),
+                    "CREATOR OVERLAY [F9 | Arrows | Enter | Esc]",
                 );
+                let c = &self.ui_ctrl.creator;
+                let rows: [String; CREATOR_OVERLAY_ROW_COUNT] = [
+                    format!("Play / Pause: {}", if c.timeline.paused { "PAUSED" } else { "PLAYING" }),
+                    format!(
+                        "Step Frame: scene={:?} phase={:.2}",
+                        c.timeline.active_scene_id, c.timeline.normalized_phase
+                    ),
+                    format!("Playback Rate: {:.2}x", c.timeline.playback_rate),
+                    format!("Phase Warp: profile={}", c.timeline.phase_warp_profile),
+                    format!("Nudge dY: {:.1} mm", c.sliders.nudge_dy_mm),
+                    format!("Nudge dZ: {:.1} mm", c.sliders.nudge_dz_mm),
+                    format!("Spring Freq Scale: {:.2}x", c.sliders.spring_freq_scale),
+                    format!("Spring Damp Scale: {:.2}x", c.sliders.spring_damping_scale),
+                    format!("Contact Driver Wt: {:.2}", c.sliders.contact_driver_weight),
+                    format!(
+                        "1P Head Stabilizer: {}",
+                        if c.sliders.first_person_stabilizer { "ON" } else { "OFF" }
+                    ),
+                    format!(
+                        "Wireframes: C={} S={} IK={} SDF={}",
+                        c.wireframes.show_corridors as u8,
+                        c.wireframes.show_sockets as u8,
+                        c.wireframes.show_ik_pins as u8,
+                        c.wireframes.show_sdf_slice as u8,
+                    ),
+                    "Action: Save Nudges".to_string(),
+                    "Action: Hot Reload Packs & Scripts".to_string(),
+                ];
+                let sel = c.selected_row.min(CREATOR_OVERLAY_ROW_COUNT - 1);
+                let mut ry = cy + 32.0;
+                for (r_idx, row_label) in rows.iter().enumerate() {
+                    let is_sel = r_idx == sel;
+                    if is_sel {
+                        dl.push_filled_rect(cx + 6.0, ry - 2.0, cw - 12.0, 16.0, OverlayColor::HEADER_BG);
+                    }
+                    dl.push_text(
+                        cx + 10.0,
+                        ry,
+                        0.95,
+                        if is_sel { OverlayColor::CYAN } else { OverlayColor::WHITE },
+                        format!("{}{}", if is_sel { "> " } else { "  " }, row_label),
+                    );
+                    ry += 18.0;
+                }
             }
 
             if self.ui_ctrl.radial.open {
@@ -5294,29 +6495,29 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
 
             if self.menu_host.is_open() {
-                dl.push_filled_rect(24.0, 24.0, 440.0, 320.0, OverlayColor::PANEL_BG);
+                drawer_open = true;
+                dl.push_filled_rect(24.0, 24.0, 440.0, 344.0, OverlayColor::PANEL_BG);
                 dl.push_filled_rect(24.0, 24.0, 440.0, 28.0, OverlayColor::HEADER_BG);
-                dl.push_rect_outline(24.0, 24.0, 440.0, 320.0, 1.5, OverlayColor::ACCENT);
+                dl.push_rect_outline(24.0, 24.0, 440.0, 344.0, 1.5, OverlayColor::ACCENT);
                 dl.push_text(
                     34.0,
                     31.0,
                     1.0,
                     OverlayColor::WHITE,
-                    "BACKLOT LIVE MENU [F4 | Arrows/Enter | [ ] Tab]",
+                    "BACKLOT LIVE MENU [F4 | / Search | Mouse/Pad]",
                 );
                 dl.push_text(
                     34.0,
-                    58.0,
+                    56.0,
                     0.95,
                     OverlayColor::CYAN,
                     format!(
-                        "tick={} actors={} scenes={} packs={} plugins={} nudges={}",
+                        "tick={} actors={} scenes={} packs={} plugins={}",
                         tick,
                         self.main_snapshot.actors.len(),
                         self.runner.active_count(),
                         self.loaded_pack_count(),
                         self.loaded_plugin_count(),
-                        self.nudges.len(),
                     ),
                 );
                 let tabs = self.menu_host.tabs();
@@ -5326,7 +6527,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     self.ui_ctrl.drawer.selected_tab.min(tabs.len() - 1)
                 };
                 let mut tab_x = 34.0f32;
-                for (t_idx, tab) in tabs.iter().take(4).enumerate() {
+                for (t_idx, tab) in tabs.iter().take(6).enumerate() {
                     let is_active = t_idx == active_tab_idx;
                     dl.push_text(
                         tab_x,
@@ -5340,22 +6541,37 @@ impl<B: GameBridge> RuntimeHost<B> {
                         format!("[{}]", tab.title),
                     );
                     tab_x += ((tab.title.len() + 3) as f32) * 7.0;
-                    if tab_x > 420.0 {
+                    if tab_x > 444.0 {
                         break;
                     }
                 }
+
                 if let Some(active_tab) = tabs.get(active_tab_idx) {
-                    let items = self.menu_host.items_for_tab(active_tab.id_hash);
-                    let active_item_idx = if items.is_empty() {
+                    let items = self.ui_ctrl.drawer.filtered_items(&self.menu_host, active_tab.id_hash);
+                    let total_items = items.len();
+                    let vis_rows = self.ui_ctrl.drawer.visible_rows.max(1);
+                    let start = self.ui_ctrl.drawer.scroll_offset.min(total_items);
+                    let end = (start + vis_rows).min(total_items);
+                    let active_item_idx = if total_items == 0 {
                         0
                     } else {
-                        self.ui_ctrl.drawer.selected_item.min(items.len() - 1)
+                        self.ui_ctrl.drawer.selected_item.min(total_items - 1)
                     };
                     let mut row_y = 104.0f32;
-                    for (i_idx, item) in items.into_iter().take(10).enumerate() {
-                        let is_selected = i_idx == active_item_idx;
+                    for (rel_idx, item) in items[start..end].iter().enumerate() {
+                        let abs_idx = start + rel_idx;
+                        let is_selected = abs_idx == active_item_idx;
+                        let is_hovered = self.ui_ctrl.drawer.hovered_item == Some(abs_idx);
                         if is_selected {
                             dl.push_filled_rect(32.0, row_y - 2.0, 424.0, 18.0, OverlayColor::HEADER_BG);
+                        } else if is_hovered {
+                            dl.push_filled_rect(
+                                32.0,
+                                row_y - 2.0,
+                                424.0,
+                                18.0,
+                                OverlayColor::rgba(36, 48, 72, 200),
+                            );
                         }
                         let val_str = match &item.value {
                             backlot_menu::MenuValue::Toggle(v) => {
@@ -5388,28 +6604,131 @@ impl<B: GameBridge> RuntimeHost<B> {
                             ),
                         );
                         row_y += 20.0;
-                        if row_y > 326.0 {
-                            break;
-                        }
                     }
+                    if total_items == 0 {
+                        dl.push_text(
+                            38.0,
+                            112.0,
+                            1.0,
+                            OverlayColor::AMBER,
+                            "No items match filter.",
+                        );
+                    }
+                    dl.push_filled_rect(32.0, 314.0, 424.0, 22.0, OverlayColor::HEADER_BG);
+                    let search_label = if self.ui_ctrl.drawer.search_active {
+                        format!("Search: {}_ [Enter done]", self.ui_ctrl.drawer.search_query)
+                    } else if !self.ui_ctrl.drawer.search_query.is_empty() {
+                        format!(
+                            "Filter: {} [Esc clear]",
+                            self.ui_ctrl.drawer.search_query
+                        )
+                    } else if total_items > vis_rows {
+                        format!(
+                            "[/] Search | Showing {}-{} of {}",
+                            start + 1,
+                            end,
+                            total_items
+                        )
+                    } else {
+                        "[/] Search | Wheel/Arrows Scroll".to_string()
+                    };
+                    dl.push_text(38.0, 319.0, 0.95, OverlayColor::CYAN, search_label);
                 }
-                return dl;
+
+                let guide = self.menu_host.welcome_guide();
+                if !guide.dismissed {
+                    dl.push_filled_rect(24.0, 374.0, 440.0, 76.0, OverlayColor::HEADER_BG);
+                    dl.push_rect_outline(24.0, 374.0, 440.0, 76.0, 1.5, OverlayColor::CYAN);
+                    dl.push_text(
+                        34.0,
+                        382.0,
+                        1.0,
+                        OverlayColor::CYAN,
+                        format!(
+                            "{} ({}/{})",
+                            guide.title,
+                            guide.current_page + 1,
+                            guide.pages.len().max(1)
+                        ),
+                    );
+                    let page_text = guide
+                        .pages
+                        .get(guide.current_page)
+                        .map(String::as_str)
+                        .unwrap_or("Press Enter to continue.");
+                    dl.push_text(34.0, 402.0, 0.95, OverlayColor::WHITE, page_text);
+                    dl.push_text(
+                        34.0,
+                        424.0,
+                        0.9,
+                        OverlayColor::AMBER,
+                        "[Left/Right] Page  |  [Enter/Esc/A/B] Dismiss Guide",
+                    );
+                }
+            }
+
+            if !self.toasts.is_empty() {
+                let tx = (viewport_w.max(480) as f32) - 404.0;
+                let mut bottom_y = (viewport_h.max(320) as f32) - 24.0;
+                for toast in self.toasts.active().iter().rev().take(4) {
+                    let th = 44.0f32;
+                    let ty = bottom_y - th;
+                    let border = match toast.severity {
+                        ToastSeverity::Success => OverlayColor::GREEN,
+                        ToastSeverity::Info => OverlayColor::CYAN,
+                        ToastSeverity::Warning => OverlayColor::AMBER,
+                        ToastSeverity::Error => OverlayColor::RED,
+                    };
+                    dl.push_filled_rect(tx, ty, 380.0, th, OverlayColor::PANEL_BG);
+                    dl.push_rect_outline(tx, ty, 380.0, th, 1.5, border);
+                    dl.push_text(tx + 10.0, ty + 6.0, 0.95, border, &toast.title);
+                    dl.push_text(tx + 10.0, ty + 24.0, 0.9, OverlayColor::WHITE, &toast.body);
+                    bottom_y = ty - 8.0;
+                }
             }
         }
 
-        dl.push_filled_rect(24.0, 24.0, 290.0, 26.0, OverlayColor::PANEL_BG);
-        dl.push_rect_outline(24.0, 24.0, 290.0, 26.0, 1.0, OverlayColor::ACCENT);
-        dl.push_text(
-            32.0,
-            30.0,
-            1.0,
-            OverlayColor::WHITE,
-            format!(
-                "BACKLOT [F4] | actors={} scenes={}",
-                self.main_snapshot.actors.len(),
-                self.runner.active_count(),
-            ),
-        );
+        if !drawer_open {
+            dl.push_filled_rect(24.0, 24.0, 340.0, 26.0, OverlayColor::PANEL_BG);
+            dl.push_rect_outline(24.0, 24.0, 340.0, 26.0, 1.0, OverlayColor::ACCENT);
+            let badge = if self.safe_mode_active {
+                format!(
+                    "BACKLOT [F4/F9/F10] SAFE MODE | a={} s={}",
+                    self.main_snapshot.actors.len(),
+                    self.runner.active_count(),
+                )
+            } else {
+                format!(
+                    "BACKLOT [F4] | actors={} scenes={}",
+                    self.main_snapshot.actors.len(),
+                    self.runner.active_count(),
+                )
+            };
+            dl.push_text(32.0, 30.0, 1.0, OverlayColor::WHITE, badge);
+        }
+
+        if self.perf_hud_visible {
+            let summary = self.perf_summary();
+            let plugins: Vec<LivePluginProfileEntry> = self
+                .hooks
+                .profiler_snapshot()
+                .into_iter()
+                .take(5)
+                .map(|p| LivePluginProfileEntry {
+                    avg_us: p.avg_us(),
+                    ema_us: p.ema_us(),
+                    max_us: p.max_us(),
+                    plugin_id: p.plugin_id,
+                    plugin_id_hash: p.plugin_id_hash,
+                    call_count: p.call_count,
+                    error_count: p.error_count,
+                    disabled_hooks: p.disabled_hooks,
+                    last_error: p.last_error,
+                })
+                .collect();
+            self.perf_tracker
+                .render_overlay(&mut dl, viewport_w, viewport_h, &summary, &plugins);
+        }
         dl
     }
 }
@@ -5506,6 +6825,11 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     processed_dump_count: u64,
     recent_dumps: Vec<(DumpKind, std::path::PathBuf)>,
     halted_by_safety_gate: bool,
+    safe_mode_path: std::path::PathBuf,
+    safe_mode_state: SafeModeState,
+    healthy_boot_marked: bool,
+    pack_watcher: Option<PackDirWatcher>,
+    plugin_watcher: Option<PluginDirWatcher>,
 }
 
 impl<B: GameBridge> LiveBootstrapSession<B> {
@@ -5524,6 +6848,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             .ok()
             .map(Arc::new);
         if let Some(log) = &logger {
+            let _ = install_tracing_logger(Arc::clone(log));
             let _ = log.log(
                 "INFO",
                 "bootstrap",
@@ -5537,14 +6862,37 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             );
         }
 
+        let safe_mode_file = safe_mode_path(&paths.data_root);
+        let mut safe_mode_state = load_safe_mode_state(&safe_mode_file);
+        let boot_decision = safe_mode_state.begin_boot(now_unix_ms());
+        let _ = save_safe_mode_state_atomic(&safe_mode_file, &safe_mode_state);
+
+        let bridge_caps = bridge.capabilities();
+        let bridge_has_basic_caps = bridge_caps.supports_additive_bone_masks
+            || bridge_caps.supports_two_bone_ik
+            || bridge_caps.supports_continuous_euphoria
+            || bridge_caps.supports_scaleform_hud;
+
         let mut host = RuntimeHost::new(bridge, &[]);
         host.target_profile = profile.clone();
         host.set_crash_log_path(paths.logs_dir.join("BacklotCrash.json"));
+        host.set_safe_mode(boot_decision.safe_mode_active, boot_decision.reason.clone());
         if let Some(log) = &logger {
             host.set_logger(Arc::clone(log));
+            if boot_decision.safe_mode_active {
+                let _ = log.log(
+                    "WARN",
+                    "safe_mode",
+                    boot_decision
+                        .reason
+                        .as_deref()
+                        .unwrap_or("Safe Mode active"),
+                );
+            }
         }
 
         let addr_lib = load_optional_address_lib(&paths.backlot_root);
+        let expected_pe_ts = addr_lib.as_ref().map(|lib| lib.header.pe_timestamp);
         let crossmap = load_optional_crossmap(&paths.backlot_root, &profile.game_id);
         let live_image_base = detect_live_module_base();
         if addr_lib.is_some() || crossmap.is_some() {
@@ -5564,17 +6912,28 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         }
 
-        match host.load_from_paths(&paths, 0) {
+        let (skip_ids, skip_all_third_party) = if boot_decision.safe_mode_active {
+            if let Some(bisect) = &safe_mode_state.bisect {
+                (bisect.disabled_subset().into_iter().collect(), false)
+            } else {
+                (BTreeSet::new(), true)
+            }
+        } else {
+            (BTreeSet::new(), false)
+        };
+
+        match host.load_from_paths_with_options(&paths, 0, &skip_ids, skip_all_third_party) {
             Ok(()) => {
                 if let Some(log) = &logger {
                     let _ = log.log(
                         "INFO",
                         "bootstrap",
                         &format!(
-                            "loaded {} pack(s), {} plugin(s), {} quarantined",
+                            "loaded {} pack(s), {} plugin(s), {} quarantined (safe_mode={})",
                             host.loaded_pack_count(),
                             host.loaded_plugin_count(),
-                            host.quarantined_packs.len()
+                            host.quarantined_packs.len(),
+                            boot_decision.safe_mode_active
                         ),
                     );
                 }
@@ -5586,9 +6945,33 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         }
 
-        let boot_report = run_boot_selftest();
+        let addresslib_path = [
+            paths.backlot_root.join("addresslib.blal"),
+            paths.backlot_root.join("addresslib.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let boot_ctx = BootSelfTestContext {
+            bridge_name: profile.module_name.clone(),
+            bridge_tier: profile.engine_gen.clone(),
+            bridge_has_basic_caps,
+            addresslib_path,
+            expected_pe_timestamp: expected_pe_ts,
+            saves_dir: Some(paths.saves_dir.clone()),
+            logs_dir: Some(paths.logs_dir.clone()),
+        };
+        let boot_report = run_boot_selftest_with_context(&boot_ctx);
         let boot_selftest_path = paths.logs_dir.join("boot_selftest.json");
         let _ = write_boot_selftest_atomic(&boot_selftest_path, &boot_report);
+        host.record_boot_selftest_report(&boot_report);
+        if boot_decision.safe_mode_active {
+            host.push_toast_warning(
+                "Safe Mode Active",
+                "Crash recovery mode skipped 3rd-party mods.",
+            );
+        }
+        #[cfg(feature = "menu")]
+        host.sync_builtin_system_tabs();
         if let Some(log) = &logger {
             let level = if boot_report.passed { "INFO" } else { "WARN" };
             let _ = log.log(
@@ -5602,6 +6985,24 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 ),
             );
         }
+
+        let mut pack_watcher = if paths.packs_dir.is_dir() {
+            let mut w = PackDirWatcher::new(&paths.packs_dir);
+            w.prime();
+            Some(w)
+        } else {
+            None
+        };
+        let _ = &mut pack_watcher;
+
+        let mut plugin_watcher = if paths.plugins_dir.is_dir() {
+            let mut w = PluginDirWatcher::new(paths.plugins_dir.clone());
+            w.prime();
+            Some(w)
+        } else {
+            None
+        };
+        let _ = &mut plugin_watcher;
 
         let ipc = match StudioIpcServer::bind(ipc_port) {
             Ok(server) => {
@@ -5620,6 +7021,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 host.sync_ipc_snapshot(server.state());
                 host.sync_ipc_profiler(server.state());
                 host.sync_ipc_telemetry(server.state());
+                host.sync_ipc_perf(server.state());
+                host.sync_ipc_logs(server.state());
+                host.sync_ipc_streaming(server.state());
                 if let Some(log) = &logger {
                     let _ = log.log(
                         "INFO",
@@ -5648,7 +7052,81 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
             halted_by_safety_gate: false,
+            safe_mode_path: safe_mode_file,
+            safe_mode_state,
+            healthy_boot_marked: false,
+            pack_watcher,
+            plugin_watcher,
         }
+    }
+
+    /// Returns `true` when the current session started in crash-loop or forced Safe Mode.
+    pub fn is_safe_mode_active(&self) -> bool {
+        self.host.is_safe_mode_active()
+    }
+
+    fn derive_camera_projection(
+        &self,
+        vw: u32,
+        vh: u32,
+    ) -> Option<backlot_native::CameraProjection> {
+        let should_project = {
+            #[cfg(feature = "menu")]
+            {
+                let wf = self.host.ui_ctrl.creator.wireframes;
+                self.host.ui_ctrl.creator.visible
+                    || wf.show_corridors
+                    || wf.show_sockets
+                    || wf.show_ik_pins
+            }
+            #[cfg(not(feature = "menu"))]
+            {
+                false
+            }
+        };
+        if !should_project {
+            return None;
+        }
+        if let Some(listener) = self.host.main_snapshot.listener_transform {
+            let [qx, qy, qz, qw] = listener.rotation;
+            let fwd = [
+                2.0 * (qx * qy - qw * qz),
+                1.0 - 2.0 * (qx * qx + qz * qz),
+                2.0 * (qy * qz + qw * qx),
+            ];
+            let up = [
+                2.0 * (qx * qz + qw * qy),
+                2.0 * (qy * qz - qw * qx),
+                1.0 - 2.0 * (qx * qx + qy * qy),
+            ];
+            return Some(backlot_native::CameraProjection::from_pose(
+                listener.position,
+                fwd,
+                up,
+                60.0,
+                vw,
+                vh,
+            ));
+        }
+        let player = self
+            .host
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.host.main_snapshot.player_handle)
+            .or_else(|| self.host.main_snapshot.actors.first())?;
+        let pos = player.root.position;
+        let eye = [pos[0], pos[1] - 3.5, pos[2] + 1.6];
+        let target = [pos[0], pos[1], pos[2] + 1.0];
+        let fwd = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+        Some(backlot_native::CameraProjection::from_pose(
+            eye,
+            fwd,
+            [0.0, 0.0, 1.0],
+            60.0,
+            vw,
+            vh,
+        ))
     }
 
     /// Returns `true` when the continuous anti-cheat or Online network session gate tripped.
@@ -5702,7 +7180,50 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             return;
         }
 
-        // Drain keyboard transitions captured by DX12 WndProc wait-free before running hooks.
+        // Poll gamepad transitions + drain keyboard/pointer transitions captured by DX12 WndProc.
+        backlot_native::poll_xinput_gamepad_to_queue();
+        #[cfg(feature = "menu")]
+        {
+            let mut pointers = Vec::new();
+            backlot_native::global_overlay_queue().drain_pointers(32, &mut pointers);
+            if self.host.menu_host.is_open() {
+                for ptr in pointers {
+                    match ptr.kind {
+                        backlot_native::OverlayPointerKind::Move => {
+                            let _ = self.host.ui_ctrl.drawer.update_hover(
+                                &self.host.menu_host,
+                                24.0,
+                                24.0,
+                                ptr.x as f32,
+                                ptr.y as f32,
+                            );
+                        }
+                        backlot_native::OverlayPointerKind::LeftDown => {
+                            let _ = self.host.ui_ctrl.drawer.hit_test_and_click(
+                                &mut self.host.menu_host,
+                                24.0,
+                                24.0,
+                                ptr.x as f32,
+                                ptr.y as f32,
+                            );
+                        }
+                        backlot_native::OverlayPointerKind::Wheel => {
+                            let delta = if ptr.wheel_delta > 0 {
+                                -1
+                            } else if ptr.wheel_delta < 0 {
+                                1
+                            } else {
+                                0
+                            };
+                            if delta != 0 {
+                                self.host.ui_ctrl.drawer.scroll_by(&self.host.menu_host, delta);
+                            }
+                        }
+                        backlot_native::OverlayPointerKind::LeftUp => {}
+                    }
+                }
+            }
+        }
         let mut keys = Vec::new();
         backlot_native::global_overlay_queue().drain_keys(32, &mut keys);
         let _now_ms = (self.host.main_snapshot.sim_time_sec.max(0.0) * 1000.0) as u64;
@@ -5725,6 +7246,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     .set_modifiers(u32::from(ev.modifiers));
             }
             if ev.is_down && !ev.was_down {
+                if ev.vk == 0x79 {
+                    // VK_F10: toggle live resmon Perf HUD
+                    self.host.toggle_perf_hud();
+                    continue;
+                }
                 #[cfg(feature = "menu")]
                 {
                     if ev.vk == 0x73 {
@@ -5742,8 +7268,116 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         self.host.ui_ctrl.creator.toggle_visible();
                         continue;
                     }
+                    let mapped_vk = match ev.vk {
+                        backlot_native::VK_GAMEPAD_DPAD_UP => 0x26,
+                        backlot_native::VK_GAMEPAD_DPAD_DOWN => 0x28,
+                        backlot_native::VK_GAMEPAD_DPAD_LEFT => 0x25,
+                        backlot_native::VK_GAMEPAD_DPAD_RIGHT => 0x27,
+                        backlot_native::VK_GAMEPAD_A => 0x0D,
+                        backlot_native::VK_GAMEPAD_B => 0x1B,
+                        backlot_native::VK_GAMEPAD_LEFT_SHOULDER => 0xDB,
+                        backlot_native::VK_GAMEPAD_RIGHT_SHOULDER => 0xDD,
+                        other => other,
+                    };
+                    if self.host.ui_ctrl.creator.visible {
+                        let consumed = match mapped_vk {
+                            0x26 => {
+                                self.host.ui_ctrl.creator.move_up();
+                                true
+                            }
+                            0x28 => {
+                                self.host.ui_ctrl.creator.move_down();
+                                true
+                            }
+                            0x25 => {
+                                self.host.ui_ctrl.creator.adjust_horizontal(-1);
+                                true
+                            }
+                            0x27 => {
+                                self.host.ui_ctrl.creator.adjust_horizontal(1);
+                                true
+                            }
+                            0x0D | 0x20 => {
+                                self.host.ui_ctrl.creator.activate_selected();
+                                true
+                            }
+                            0x1B => {
+                                self.host.ui_ctrl.creator.visible = false;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if consumed {
+                            continue;
+                        }
+                    }
                     if self.host.menu_host.is_open() {
-                        let consumed = match ev.vk {
+                        if !self.host.menu_host.welcome_guide().dismissed {
+                            let guide_consumed = match mapped_vk {
+                                0x25 => {
+                                    self.host.menu_host.welcome_guide_mut().prev_page();
+                                    true
+                                }
+                                0x27 => {
+                                    self.host.menu_host.welcome_guide_mut().next_page();
+                                    true
+                                }
+                                0x0D | 0x1B => {
+                                    self.host.menu_host.welcome_guide_mut().dismiss();
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if guide_consumed {
+                                continue;
+                            }
+                        }
+                        if mapped_vk == 0xBF {
+                            self.host.ui_ctrl.drawer.search_active =
+                                !self.host.ui_ctrl.drawer.search_active;
+                            continue;
+                        }
+                        if self.host.ui_ctrl.drawer.search_active {
+                            let search_consumed = match mapped_vk {
+                                0x08 => {
+                                    self.host.ui_ctrl.drawer.pop_search_char();
+                                    true
+                                }
+                                0x1B => {
+                                    self.host.ui_ctrl.drawer.clear_search();
+                                    true
+                                }
+                                0x0D => {
+                                    self.host.ui_ctrl.drawer.search_active = false;
+                                    true
+                                }
+                                0x20 => {
+                                    self.host.ui_ctrl.drawer.push_search_char(' ');
+                                    true
+                                }
+                                0x30..=0x39 => {
+                                    let ch = (mapped_vk as u8) as char;
+                                    self.host.ui_ctrl.drawer.push_search_char(ch);
+                                    true
+                                }
+                                0x41..=0x5A => {
+                                    let ch = ((mapped_vk as u8) as char).to_ascii_lowercase();
+                                    self.host.ui_ctrl.drawer.push_search_char(ch);
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if search_consumed {
+                                continue;
+                            }
+                        } else if mapped_vk == 0x1B
+                            && !self.host.ui_ctrl.drawer.search_query.is_empty()
+                        {
+                            self.host.ui_ctrl.drawer.clear_search();
+                            continue;
+                        }
+
+                        let consumed = match mapped_vk {
                             0x26 => {
                                 self.host.ui_ctrl.drawer.move_up(&self.host.menu_host);
                                 true
@@ -5782,7 +7416,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         }
                     } else if self.host.ui_ctrl.radial.open {
                         let radial_len = self.host.ui_registry.radial_entries().len();
-                        let consumed = match ev.vk {
+                        let consumed = match mapped_vk {
                             0x25 | 0x26 => {
                                 self.host.ui_ctrl.radial.cycle_prev(radial_len);
                                 true
@@ -5834,7 +7468,89 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         }
 
+        #[cfg(feature = "menu")]
+        {
+            let _ = self.host.process_creator_overlay_actions();
+        }
+
         let _ = self.host.guarded_tick(self.tick);
+
+        #[cfg(feature = "menu")]
+        {
+            self.host.sync_creator_overlay_timeline();
+        }
+
+        if self.tick.is_multiple_of(30) && !self.host.is_safe_mode_active() {
+            let mut resync_tabs = false;
+            if let Some(watcher) = &mut self.pack_watcher {
+                if let Some(res) = self.host.poll_pack_watcher_quarantined(watcher, self.tick) {
+                    resync_tabs = true;
+                    match res {
+                        Ok(gen) => {
+                            self.host.push_toast_success(
+                                "Packs Reloaded",
+                                format!("Auto-reloaded packs (gen={gen})."),
+                            );
+                            if let Some(log) = &self.logger {
+                                let _ = log.log(
+                                    "INFO",
+                                    "hot_reload",
+                                    &format!("auto-reloaded packs (gen={gen})"),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.host.push_toast_warning(
+                                "Pack Reload Error",
+                                err.message.clone(),
+                            );
+                            if let Some(log) = &self.logger {
+                                let _ = log.log(
+                                    "WARN",
+                                    "hot_reload",
+                                    &format!("pack hot-reload scan error: {}", err.message),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(watcher) = &mut self.plugin_watcher {
+                if watcher.poll_changed().is_some() {
+                    let plugins_dir = watcher.root().to_path_buf();
+                    match self.host.reload_lua_plugins_from_dir(&plugins_dir) {
+                        Ok(rep) => {
+                            resync_tabs = true;
+                            self.host.push_toast_success(
+                                "Lua Reloaded",
+                                format!("Reloaded {} Lua plugin(s).", rep.reloaded_count),
+                            );
+                        }
+                        Err(e) => {
+                            self.host.push_toast_warning("Lua Reload Failed", e.to_string());
+                        }
+                    }
+                }
+            }
+            if resync_tabs {
+                #[cfg(feature = "menu")]
+                self.host.sync_builtin_system_tabs();
+            }
+        }
+
+        if !self.healthy_boot_marked && self.tick >= HEALTHY_BOOT_TICK_THRESHOLD {
+            self.safe_mode_state.mark_boot_healthy(now_unix_ms());
+            let _ = save_safe_mode_state_atomic(&self.safe_mode_path, &self.safe_mode_state);
+            self.healthy_boot_marked = true;
+        }
+
+        let (vw, vh) = backlot_native::global_overlay_queue().viewport_size();
+        let cam_proj = self.derive_camera_projection(vw, vh);
+        let overlay = self
+            .host
+            .build_overlay_draw_list(self.tick, cam_proj.as_ref(), vw, vh);
+        self.host.last_overlay_command_count = overlay.commands.len() as u64;
+        let _ = backlot_native::global_overlay_queue().publish_draw_list(&overlay);
 
         if let Some(server) = &self.ipc {
             // Drain any remaining nudges (including tick-1 nudges now that `main_snapshot` is
@@ -5861,6 +7577,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             self.host.sync_ipc_snapshot(server.state());
             self.host.sync_ipc_profiler(server.state());
             self.host.sync_ipc_telemetry(server.state());
+            self.host.sync_ipc_perf(server.state());
+            self.host.sync_ipc_logs(server.state());
+            self.host.sync_ipc_streaming(server.state());
             let _ = self
                 .host
                 .process_ipc_devtools_actions(server.state(), &self.paths);
@@ -5896,12 +7615,14 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 }
             }
         }
-
-        let overlay = self.host.build_overlay_draw_list(self.tick, None, 1920, 1080);
-        let _ = backlot_native::global_overlay_queue().publish_draw_list(&overlay);
     }
 
     pub fn shutdown(&mut self) {
+        if !self.halted_by_safety_gate {
+            self.safe_mode_state.mark_boot_healthy(now_unix_ms());
+            let _ = save_safe_mode_state_atomic(&self.safe_mode_path, &self.safe_mode_state);
+            self.healthy_boot_marked = true;
+        }
         if let Some(log) = &self.logger {
             let _ = log.log("INFO", "bootstrap", "shutting down Backlot runtime");
         }
@@ -10384,6 +12105,319 @@ end
             "facial lipsync layer should clear back to neutral after speech ends"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase3_5_part1_perf_hud_lua_hot_reload_safe_mode_and_ipc_telemetry_e2e() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_phase3_5_p1_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let plugins_dir = game_root.join("Backlot/plugins/live_mod");
+        let packs_dir = game_root.join("Backlot/packs/acme.test_pack");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&packs_dir).unwrap();
+
+        std::fs::write(
+            packs_dir.join("manifest.toml"),
+            SAMPLE_PACK.replace("sample.floss", "acme.p35-pack"),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("plugin.lua"),
+            r#"
+            function on_tick_1hz(ev)
+                host.set_custom_meter(ev.actor_handle, "reload_ver", 0.25)
+            end
+            "#,
+        )
+        .unwrap();
+
+        let bridge = MockBridge::default();
+        let mut session = LiveBootstrapSession::start(
+            bridge,
+            &game_root,
+            "GTA6.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        assert!(!session.is_safe_mode_active());
+        assert_eq!(session.host.loaded_plugin_count(), 1);
+
+        // Toggle Perf HUD via console command `perf` & verify draw list contains BACKLOT RESMON.
+        let perf_res = session.host.execute_console_command("perf", 1);
+        assert!(perf_res.ok);
+        assert!(session.host.is_perf_hud_visible());
+        session.step_once();
+
+        let dl = session.host.build_overlay_draw_list(2, None, 1920, 1080);
+        assert!(dl.commands.iter().any(|c| matches!(
+            c,
+            backlot_native::OverlayCommand::Text { text, .. } if text.contains("BACKLOT RESMON")
+        )));
+
+        // Creator Overlay [F9] pause / rate / render actions (menu feature enabled).
+        #[cfg(feature = "menu")]
+        {
+            session.host.ui_ctrl.creator.visible = true;
+            session.host.ui_ctrl.creator.activate_selected(); // row 0 -> pause
+            assert_eq!(session.host.process_creator_overlay_actions(), 1);
+            assert!(session.host.runner.is_paused());
+            let creator_dl = session.host.build_overlay_draw_list(3, None, 1920, 1080);
+            let row_texts: Vec<&str> = creator_dl
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    backlot_native::OverlayCommand::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(row_texts.iter().any(|t| t.contains("CREATOR OVERLAY")));
+            assert!(row_texts.iter().any(|t| t.contains("Action: Hot Reload")));
+        }
+
+        // Lua hot-reload picks up edited script without crashing or duplicating hooks.
+        std::fs::write(
+            plugins_dir.join("plugin.lua"),
+            r#"
+            function on_tick_1hz(ev)
+                host.log("info", "hot_reloaded_v2")
+            end
+            "#,
+        )
+        .unwrap();
+        let reload_rep = session
+            .host
+            .reload_lua_plugins_from_dir(&game_root.join("Backlot/plugins"))
+            .unwrap();
+        assert_eq!(reload_rep.reloaded_count, 1);
+        assert_eq!(reload_rep.failure_count, 0);
+        assert_eq!(session.host.loaded_plugin_count(), 1);
+
+        // Verify live IPC endpoints for PerfSummary, LiveLogs, and StreamingStats.
+        let ipc_state = session.ipc.as_ref().unwrap().state();
+        session.host.sync_ipc_perf(ipc_state);
+        session.host.sync_ipc_logs(ipc_state);
+        session.host.sync_ipc_streaming(ipc_state);
+
+        let port = session.ipc_port().unwrap();
+        let timeout = std::time::Duration::from_secs(2);
+        let perf_resp = send_ipc_request(
+            port,
+            &backlot_bridge::StudioIpcRequest::GetPerfSummary,
+            timeout,
+        )
+        .unwrap();
+        assert!(matches!(
+            perf_resp,
+            backlot_bridge::StudioIpcResponse::PerfSummary(p) if p.sample_count >= 1
+        ));
+        let logs_resp = send_ipc_request(
+            port,
+            &backlot_bridge::StudioIpcRequest::GetLiveLogs {
+                after_seq: 0,
+                min_level: None,
+                limit: 32,
+            },
+            timeout,
+        )
+        .unwrap();
+        assert!(matches!(
+            logs_resp,
+            backlot_bridge::StudioIpcResponse::LiveLogs { ref entries, .. } if !entries.is_empty()
+        ));
+        let stream_resp = send_ipc_request(
+            port,
+            &backlot_bridge::StudioIpcRequest::GetStreamingStats,
+            timeout,
+        )
+        .unwrap();
+        assert!(matches!(
+            stream_resp,
+            backlot_bridge::StudioIpcResponse::StreamingStats(_)
+        ));
+        session.shutdown();
+
+        // Simulate 3 consecutive unclean boots (writing boot_in_progress streak without shutdown)
+        // -> next boot enters crash-loop Safe Mode and skips plugins/packs cleanly.
+        let sm_path = safe_mode_path(&data_root);
+        let mut crash_state = load_safe_mode_state(&sm_path);
+        crash_state.boot_in_progress = true;
+        crash_state.unclean_boot_streak = DEFAULT_CRASH_LOOP_THRESHOLD - 1;
+        save_safe_mode_state_atomic(&sm_path, &crash_state).unwrap();
+
+        let safe_session = LiveBootstrapSession::start(
+            MockBridge::default(),
+            &game_root,
+            "GTA6.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        assert!(safe_session.is_safe_mode_active());
+        assert_eq!(safe_session.host.loaded_plugin_count(), 0);
+        assert_eq!(safe_session.host.loaded_pack_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase3_5_part2_rolling_cosave_recovery_sets_host_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_runtime_rolling_cosave_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let save_path = dir.join("slot.simstate");
+
+        let mut bridge = MockBridge::default();
+        let actor = bridge.spawn_actor(
+            999,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut host = RuntimeHost::new(bridge, &[]);
+        assert!(host.guarded_tick(1));
+        host.save_cast_sidecar(&save_path, 0x1111).unwrap();
+        host.save_cast_sidecar(&save_path, 0x2222).unwrap();
+        let _ = actor;
+
+        // Corrupt primary; recovery must load `.bak` (0x1111) and mark `cosave_recovered_from_backup()`.
+        std::fs::write(&save_path, b"corrupt-primary").unwrap();
+        let env = host.recover_after_load(2, &save_path, None).unwrap();
+        assert_eq!(env.save_slot_hash, 0x1111);
+        assert!(host.cosave_recovered_from_backup());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn phase3_5_part2_builtin_menu_toasts_welcome_drawer_scroll_search_and_cosave_e2e() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_p3_5_part2_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("Game");
+        let data_root = tmp.join("Data");
+        let packs_dir = game_root.join("Backlot/packs");
+        let sample_dir = packs_dir.join("sample");
+        let broken_dir = packs_dir.join("broken");
+        let plugins_dir = game_root.join("Backlot/plugins/demo_p2");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(data_root.join("logs")).unwrap();
+        std::fs::write(sample_dir.join("manifest.toml"), SAMPLE_PACK).unwrap();
+        std::fs::write(broken_dir.join("manifest.toml"), "not valid toml = = =").unwrap();
+        std::fs::write(
+            plugins_dir.join("plugin.toml"),
+            "id = \"demo.p2\"\nname = \"Demo P2\"\nversion = \"0.1.0\"\nentry = \"plugin.lua\"\nkind = \"lua\"\nenabled = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("plugin.lua"),
+            r#"
+host.register_menu_tab("demo.tab", "Demo Mod", 10)
+for i = 1, 14 do
+  local label = (i == 12) and "Camera Smooth Target" or ("Option " .. i)
+  host.register_menu_toggle("demo.tab", "demo.opt_" .. i, label, false, 100 - i)
+end
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let _p = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut session = LiveBootstrapSession::start(
+            bridge,
+            &game_root,
+            "GTA6.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        // Step 1 tick so 1Hz / plugin init settles cleanly.
+        session.step_once();
+
+        // Quarantined pack must have queued a Warning toast on bootstrap, plus built-in 3 tabs registered.
+        assert!(!session.host.toasts.is_empty(), "expected quarantine toast");
+        assert!(session.host.menu_host.tab_count() >= 4, "Demo tab + 3 system tabs");
+        let tab_titles: Vec<String> = session
+            .host
+            .menu_host
+            .tabs()
+            .iter()
+            .map(|t| t.title.clone())
+            .collect();
+        assert!(tab_titles.contains(&"Mods & Packs".to_string()));
+        assert!(tab_titles.contains(&"Keybinds & Conflicts".to_string()));
+        assert!(tab_titles.contains(&"Health & Diagnostics".to_string()));
+
+        // Toggle sample pack off via built-in Mods & Packs toggle -> persists overrides.toml & unloads pack!
+        let pack_toggle_id = hash_canonical_str("backlot.sys.pack.acme.grappling-core");
+        assert_eq!(session.host.menu_host.get_toggle(pack_toggle_id), Some(true));
+        session.host.menu_host.set_toggle(pack_toggle_id, false).unwrap();
+        session.step_once();
+        assert_eq!(session.host.loaded_pack_count(), 0);
+        let overrides = load_user_overrides(&session.paths.user_overrides_path()).unwrap();
+        assert!(overrides.disabled_packs.contains("acme.grappling-core"));
+
+        // Re-enable pack via same toggle -> reloads back to 1 pack!
+        session.host.menu_host.set_toggle(pack_toggle_id, true).unwrap();
+        session.step_once();
+        assert_eq!(session.host.loaded_pack_count(), 1);
+
+        // Toggle Safe Mode (Next Boot) from Health tab -> writes safe_mode.toml `forced_enabled = true`.
+        let sm_toggle_id = hash_canonical_str("backlot.sys.action.safe_mode_next_boot");
+        session.host.menu_host.set_toggle(sm_toggle_id, true).unwrap();
+        session.step_once();
+        assert!(load_safe_mode_state(&session.safe_mode_path).forced_enabled);
+
+        // Open menu -> Welcome Guide shows first, overlay contains guide text + active toasts; then dismiss guide.
+        session.host.menu_host.set_open(true);
+        let draw_guide = session.host.build_overlay_draw_list(10, None, 1280, 720);
+        assert!(draw_guide.commands.iter().any(|c| matches!(
+            c,
+            backlot_native::OverlayCommand::Text { text, .. } if text.contains("Welcome to Backlot")
+        )));
+        session.host.menu_host.welcome_guide_mut().next_page();
+        assert_eq!(session.host.menu_host.welcome_guide().current_page, 1);
+        session.host.menu_host.welcome_guide_mut().dismiss();
+
+        // Scroll & filter the 14 items in "Demo Mod" tab and verify overlay renders filter + rows.
+        session.host.ui_ctrl.drawer.selected_tab = 0;
+        session.host.ui_ctrl.drawer.clamp_to_host(&session.host.menu_host);
+        session.host.ui_ctrl.drawer.scroll_by(&session.host.menu_host, 3);
+        assert_eq!(session.host.ui_ctrl.drawer.scroll_offset, 3);
+
+        for ch in "smooth".chars() {
+            session.host.ui_ctrl.drawer.push_search_char(ch);
+        }
+        let draw_filtered = session.host.build_overlay_draw_list(11, None, 1280, 720);
+        assert!(draw_filtered.commands.iter().any(|c| matches!(
+            c,
+            backlot_native::OverlayCommand::Text { text, .. } if text.contains("Camera Smooth Target")
+        )));
+
+        // Reopen Welcome Guide via Health tab action!
+        let reopen_id = hash_canonical_str("backlot.sys.action.reopen_welcome");
+        session.host.menu_host.activate_item(reopen_id).unwrap();
+        session.step_once();
+        assert!(!session.host.menu_host.welcome_guide().dismissed);
+
+        // Advance time enough to expire toasts cleanly!
+        for _ in 0..8 {
+            session.host.toasts.tick(1.0);
+        }
+        assert!(session.host.toasts.is_empty());
+
+        session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

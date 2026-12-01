@@ -21,6 +21,8 @@ pub const BUILT_IN_COMMANDS: &[(&str, &str)] = &[
     ("emit", "Emit a custom event: emit <topic> [payload]"),
     ("call", "Call a sync RPC export: call <plugin_id> <fn_name> [payload]"),
     ("profile", "Show top per-plugin hook latency stats"),
+    ("perf", "Toggle or query the live in-game Perf HUD (alias: resmon)"),
+    ("resmon", "Toggle or query the live in-game Perf HUD"),
     ("selftest", "Run the fast math/solver boot self-test suite"),
     ("audio", "Show active audio voices and sub-mix bus status"),
     ("radio", "Show or tune custom virtual radio station: radio [station_id|off]"),

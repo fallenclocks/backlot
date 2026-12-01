@@ -15,6 +15,7 @@ pub mod snapshot_buffer;
 pub mod streaming;
 pub mod trace;
 pub mod types;
+pub mod veh_context;
 
 pub use bones::{
     bone_id_to_name, bone_name_to_id, bone_parent_id, canonical_bone_children,
@@ -32,14 +33,18 @@ pub use commands::{
     EntityCommand, EventsCommand, MenuUiCommand, NativeCommand, PedCommand, VehicleCommand,
     WorldFxCommand,
 };
-pub use fs_util::{backup_path_for, write_file_atomic, write_file_atomic_with_backup};
+pub use fs_util::{
+    backup_generation_path_for, backup_path_for, write_file_atomic, write_file_atomic_with_backup,
+    write_file_atomic_with_rolling_backups, DEFAULT_ROLLING_BACKUP_GENERATIONS,
+};
 pub use intercept::{
     EventInterceptionDecision, EventInterceptionPipeline, EventInterceptionRule,
     EventInterceptionStats, EventSource, InterceptedGameEvent,
 };
 pub use ipc::{
-    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LivePluginProfileEntry,
-    LiveSessionStatus, LiveStructDiffEntry, LiveWorldSummary, StudioIpcRequest, StudioIpcResponse,
+    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveLogEntry, LivePerfSummary,
+    LivePluginProfileEntry, LiveSessionStatus, LiveStreamDictEntry, LiveStreamingSnapshot,
+    LiveStructDiffEntry, LiveWorldSummary, StudioIpcRequest, StudioIpcResponse,
     DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,
 };
 #[cfg(feature = "mock")]
@@ -56,6 +61,11 @@ pub use types::{
     AnimClipHash, AnimDictHash, BodyBuild, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
     PoliceBoloSnapshot, RegionId, SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance,
     SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldSnapshot,
+};
+pub use veh_context::{
+    active_veh_plugin_hash, enter_plugin_veh_scope, register_veh_plugin_name,
+    resolve_veh_plugin_name, thread_active_veh_plugin_hash, ActivePluginBreadcrumbGuard,
+    MAX_VEH_PLUGIN_NAMES,
 };
 
 #[cfg(test)]

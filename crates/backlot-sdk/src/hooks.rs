@@ -899,9 +899,11 @@ impl HookDispatcher {
         priority: i32,
         callback: HookCallback,
     ) {
+        let plugin_id = plugin_id.into();
+        backlot_bridge::register_veh_plugin_name(plugin_id_hash, &plugin_id);
         let chain = self.chains.entry(kind).or_default();
         chain.push(RegisteredHook {
-            plugin_id: plugin_id.into(),
+            plugin_id,
             plugin_id_hash,
             priority,
             consecutive_errors: 0,
@@ -925,9 +927,11 @@ impl HookDispatcher {
         priority: i32,
         callback: MutableHookCallback,
     ) {
+        let plugin_id = plugin_id.into();
+        backlot_bridge::register_veh_plugin_name(plugin_id_hash, &plugin_id);
         let chain = self.mutable_chains.entry(kind).or_default();
         chain.push(RegisteredMutableHook {
-            plugin_id: plugin_id.into(),
+            plugin_id,
             plugin_id_hash,
             priority,
             consecutive_errors: 0,
@@ -1119,7 +1123,7 @@ impl HookDispatcher {
         let Some(kind) = event.hook_kind() else {
             return Err(SdkStatus::InvalidHandle);
         };
-        self.in_dispatch = true;
+        let mut _dispatch_guard = InDispatchGuard::enter(&mut self.in_dispatch);
 
         let mut final_result = HookResult::PassThrough;
         let mut new_diags = Vec::new();
@@ -1130,7 +1134,10 @@ impl HookDispatcher {
                 }
                 let _ = ctx.take_last_callback_error();
                 let start = std::time::Instant::now();
-                let call_res = catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)));
+                let call_res = {
+                    let _veh_guard = backlot_bridge::enter_plugin_veh_scope(hook.plugin_id_hash);
+                    catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)))
+                };
                 let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
                 let mut failure_msg: Option<(bool, String)> = None;
@@ -1193,11 +1200,11 @@ impl HookDispatcher {
                 }
             }
         }
+        drop(_dispatch_guard);
         for d in new_diags {
             self.push_diagnostic_event(d);
         }
 
-        self.in_dispatch = false;
         Ok(final_result)
     }
 
@@ -1217,7 +1224,7 @@ impl HookDispatcher {
         let Some(kind) = event.hook_kind() else {
             return Err(SdkStatus::InvalidHandle);
         };
-        self.in_dispatch = true;
+        let _dispatch_guard = InDispatchGuard::enter(&mut self.in_dispatch);
 
         let mut final_verdict = HookVerdict::Allow;
         let mut new_diags = Vec::new();
@@ -1229,7 +1236,10 @@ impl HookDispatcher {
                 let _ = ctx.take_last_callback_error();
                 let prev_event = *event;
                 let start = std::time::Instant::now();
-                let call_res = catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)));
+                let call_res = {
+                    let _veh_guard = backlot_bridge::enter_plugin_veh_scope(hook.plugin_id_hash);
+                    catch_unwind(AssertUnwindSafe(|| (hook.callback)(event, ctx)))
+                };
                 let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
                 let mut failure_msg: Option<(bool, String)> = None;
@@ -1300,11 +1310,26 @@ impl HookDispatcher {
                 }
             }
         }
+        drop(_dispatch_guard);
         for d in new_diags {
             self.push_diagnostic_event(d);
         }
 
-        self.in_dispatch = false;
         Ok(final_verdict)
+    }
+}
+
+struct InDispatchGuard<'a>(&'a mut bool);
+
+impl<'a> InDispatchGuard<'a> {
+    fn enter(slot: &'a mut bool) -> Self {
+        *slot = true;
+        Self(slot)
+    }
+}
+
+impl Drop for InDispatchGuard<'_> {
+    fn drop(&mut self) {
+        *self.0 = false;
     }
 }

@@ -2,10 +2,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ui_surface::RadialMenuEntry, CreatorOverlayState, KeyModifiers, MenuHost, MenuValue};
+use crate::{
+    ui_surface::RadialMenuEntry, CreatorOverlayState, KeyModifiers, MenuHost, MenuItem, MenuValue,
+};
 
 pub const DEFAULT_MAX_DOWN_MS: u64 = 5_000;
 pub const DEFAULT_POST_CLOSE_GRACE_MS: u64 = 200;
+pub const DEFAULT_DRAWER_VISIBLE_ROWS: usize = 10;
+pub const MAX_DRAWER_SEARCH_LEN: usize = 48;
 
 /// Priority-ordered input focus layers preventing mod/menu keystrokes from leaking into
 /// gameplay or triggering background hotkeys while typing.
@@ -157,27 +161,204 @@ impl InputArbiter {
     }
 }
 
-/// Interactive keyboard cursor state for the DX12 menu drawer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Interactive keyboard, mouse, and gamepad cursor state for the DX12 menu drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrawerCursorState {
     pub selected_tab: usize,
     pub selected_item: usize,
+    pub scroll_offset: usize,
+    pub visible_rows: usize,
+    pub search_query: String,
+    pub search_active: bool,
+    pub hovered_item: Option<usize>,
+}
+
+impl Default for DrawerCursorState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DrawerCursorState {
+    pub fn new() -> Self {
+        Self {
+            selected_tab: 0,
+            selected_item: 0,
+            scroll_offset: 0,
+            visible_rows: DEFAULT_DRAWER_VISIBLE_ROWS,
+            search_query: String::new(),
+            search_active: false,
+            hovered_item: None,
+        }
+    }
+
+    pub fn filtered_items<'a>(&self, host: &'a MenuHost, tab_id_hash: u64) -> Vec<&'a MenuItem> {
+        let items = host.items_for_tab(tab_id_hash);
+        if self.search_query.is_empty() {
+            return items;
+        }
+        let needle = self.search_query.to_ascii_lowercase();
+        items
+            .into_iter()
+            .filter(|item| item.label.to_ascii_lowercase().contains(&needle))
+            .collect()
+    }
+
+    pub fn ensure_selection_visible(&mut self, item_count: usize) {
+        let rows = self.visible_rows.max(1);
+        if item_count == 0 {
+            self.selected_item = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        self.selected_item = self.selected_item.min(item_count - 1);
+        let max_scroll = item_count.saturating_sub(rows);
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+        if self.selected_item < self.scroll_offset {
+            self.scroll_offset = self.selected_item;
+        } else if self.selected_item >= self.scroll_offset + rows {
+            self.scroll_offset = (self.selected_item + 1).saturating_sub(rows);
+        }
+    }
+
+    pub fn push_search_char(&mut self, ch: char) {
+        if !ch.is_control() && self.search_query.len() < MAX_DRAWER_SEARCH_LEN {
+            self.search_query.push(ch);
+            self.selected_item = 0;
+            self.scroll_offset = 0;
+            self.hovered_item = None;
+        }
+    }
+
+    pub fn pop_search_char(&mut self) {
+        if self.search_query.pop().is_some() {
+            self.selected_item = 0;
+            self.scroll_offset = 0;
+            self.hovered_item = None;
+        }
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_active = false;
+        self.selected_item = 0;
+        self.scroll_offset = 0;
+        self.hovered_item = None;
+    }
+
+    pub fn scroll_by(&mut self, host: &MenuHost, delta: i32) {
+        self.clamp_to_host(host);
+        let tabs = host.tabs();
+        let Some(tab) = tabs.get(self.selected_tab) else {
+            return;
+        };
+        let count = self.filtered_items(host, tab.id_hash).len();
+        let rows = self.visible_rows.max(1);
+        let max_scroll = count.saturating_sub(rows);
+        let next = ((self.scroll_offset as isize) + (delta as isize))
+            .clamp(0, max_scroll as isize) as usize;
+        self.scroll_offset = next;
+        if self.selected_item < self.scroll_offset {
+            self.selected_item = self.scroll_offset;
+        } else if count > 0 && self.selected_item >= self.scroll_offset + rows {
+            self.selected_item = (self.scroll_offset + rows - 1).min(count - 1);
+        }
+    }
+
+    pub fn update_hover(
+        &mut self,
+        host: &MenuHost,
+        panel_x: f32,
+        panel_y: f32,
+        cursor_x: f32,
+        cursor_y: f32,
+    ) -> Option<usize> {
+        self.clamp_to_host(host);
+        let tabs = host.tabs();
+        let Some(tab) = tabs.get(self.selected_tab) else {
+            self.hovered_item = None;
+            return None;
+        };
+        let rows = self.visible_rows.max(1);
+        let row_start_y = panel_y + 80.0;
+        let max_y = row_start_y + (rows as f32) * 20.0;
+        if cursor_x < panel_x
+            || cursor_x > panel_x + 440.0
+            || cursor_y < row_start_y
+            || cursor_y >= max_y
+        {
+            self.hovered_item = None;
+            return None;
+        }
+        let vis_idx = ((cursor_y - row_start_y) / 20.0) as usize;
+        let idx = self.scroll_offset + vis_idx;
+        let count = self.filtered_items(host, tab.id_hash).len();
+        if vis_idx < rows && idx < count {
+            self.hovered_item = Some(idx);
+        } else {
+            self.hovered_item = None;
+        }
+        self.hovered_item
+    }
+
+    pub fn hit_test_and_click(
+        &mut self,
+        host: &mut MenuHost,
+        panel_x: f32,
+        panel_y: f32,
+        click_x: f32,
+        click_y: f32,
+    ) -> bool {
+        self.clamp_to_host(host);
+        let tabs = host.tabs();
+        if tabs.is_empty() {
+            return false;
+        }
+        if click_x >= panel_x
+            && click_x <= panel_x + 440.0
+            && click_y >= panel_y + 52.0
+            && click_y < panel_y + 76.0
+        {
+            let mut tab_x = panel_x + 10.0;
+            for (t_idx, tab) in tabs.iter().take(6).enumerate() {
+                let width = ((tab.title.len() + 3) as f32) * 7.0;
+                if click_x >= tab_x && click_x <= tab_x + width {
+                    self.selected_tab = t_idx;
+                    self.selected_item = 0;
+                    self.scroll_offset = 0;
+                    self.hovered_item = None;
+                    self.clamp_to_host(host);
+                    return true;
+                }
+                tab_x += width;
+                if tab_x > panel_x + 420.0 {
+                    break;
+                }
+            }
+            return false;
+        }
+
+        if let Some(idx) = self.update_hover(host, panel_x, panel_y, click_x, click_y) {
+            self.selected_item = idx;
+            return self.activate(host);
+        }
+        false
+    }
+
     pub fn clamp_to_host(&mut self, host: &MenuHost) {
         let tabs = host.tabs();
         if tabs.is_empty() {
             self.selected_tab = 0;
             self.selected_item = 0;
+            self.scroll_offset = 0;
+            self.hovered_item = None;
             return;
         }
         self.selected_tab = self.selected_tab.min(tabs.len() - 1);
-        let items = host.items_for_tab(tabs[self.selected_tab].id_hash);
-        if items.is_empty() {
-            self.selected_item = 0;
-        } else {
-            self.selected_item = self.selected_item.min(items.len() - 1);
+        let count = self.filtered_items(host, tabs[self.selected_tab].id_hash).len();
+        self.ensure_selection_visible(count);
+        if self.hovered_item.is_some_and(|h| h >= count) {
+            self.hovered_item = None;
         }
     }
 
@@ -187,13 +368,14 @@ impl DrawerCursorState {
         if tabs.is_empty() {
             return;
         }
-        let count = host.items_for_tab(tabs[self.selected_tab].id_hash).len();
+        let count = self.filtered_items(host, tabs[self.selected_tab].id_hash).len();
         if count > 0 {
             self.selected_item = if self.selected_item == 0 {
                 count - 1
             } else {
                 self.selected_item - 1
             };
+            self.ensure_selection_visible(count);
         }
     }
 
@@ -203,9 +385,10 @@ impl DrawerCursorState {
         if tabs.is_empty() {
             return;
         }
-        let count = host.items_for_tab(tabs[self.selected_tab].id_hash).len();
+        let count = self.filtered_items(host, tabs[self.selected_tab].id_hash).len();
         if count > 0 {
             self.selected_item = (self.selected_item + 1) % count;
+            self.ensure_selection_visible(count);
         }
     }
 
@@ -214,6 +397,8 @@ impl DrawerCursorState {
         if count > 0 {
             self.selected_tab = (self.selected_tab + 1) % count;
             self.selected_item = 0;
+            self.scroll_offset = 0;
+            self.hovered_item = None;
             self.clamp_to_host(host);
         }
     }
@@ -227,6 +412,8 @@ impl DrawerCursorState {
                 self.selected_tab - 1
             };
             self.selected_item = 0;
+            self.scroll_offset = 0;
+            self.hovered_item = None;
             self.clamp_to_host(host);
         }
     }
@@ -237,7 +424,7 @@ impl DrawerCursorState {
         let Some(tab) = tabs.get(self.selected_tab) else {
             return false;
         };
-        let items = host.items_for_tab(tab.id_hash);
+        let items = self.filtered_items(host, tab.id_hash);
         let Some(item) = items.get(self.selected_item) else {
             return false;
         };
@@ -287,7 +474,7 @@ impl DrawerCursorState {
         let Some(tab) = tabs.get(self.selected_tab) else {
             return false;
         };
-        let items = host.items_for_tab(tab.id_hash);
+        let items = self.filtered_items(host, tab.id_hash);
         let Some(item) = items.get(self.selected_item).cloned() else {
             return false;
         };
@@ -372,5 +559,82 @@ impl BacklotUiController {
     /// Unified control suppression reducer combining UI overlay/grace state and scene locks.
     pub fn should_suppress_controls(&self, scene_requests_suppression: bool, now_ms: u64) -> bool {
         scene_requests_suppression || self.arbiter.should_suppress_game_controls(now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MenuItem, MenuTab};
+
+    fn host_with_many_items(count: usize) -> MenuHost {
+        let mut host = MenuHost::new();
+        host.register_tab(MenuTab {
+            id_hash: 1,
+            owner_id: 10,
+            title: "Main".into(),
+            priority: 10,
+        })
+        .unwrap();
+        host.register_tab(MenuTab {
+            id_hash: 2,
+            owner_id: 10,
+            title: "Extra".into(),
+            priority: 0,
+        })
+        .unwrap();
+        for i in 0..count {
+            host.register_item(MenuItem {
+                id_hash: 100 + i as u64,
+                tab_id_hash: 1,
+                owner_id: 10,
+                label: if i == 11 {
+                    "Special Target Option".into()
+                } else {
+                    format!("Option {i:02}")
+                },
+                value: MenuValue::Toggle(false),
+                priority: 100 - i as i32,
+            })
+            .unwrap();
+        }
+        host
+    }
+
+    #[test]
+    fn drawer_cursor_scrolls_filters_by_search_and_handles_mouse_clicks() {
+        let mut host = host_with_many_items(15);
+        let mut cursor = DrawerCursorState::new();
+        assert_eq!(cursor.visible_rows, DEFAULT_DRAWER_VISIBLE_ROWS);
+
+        for _ in 0..12 {
+            cursor.move_down(&host);
+        }
+        assert_eq!(cursor.selected_item, 12);
+        assert_eq!(cursor.scroll_offset, 3);
+
+        cursor.scroll_by(&host, -2);
+        assert_eq!(cursor.scroll_offset, 1);
+
+        // Search filter narrows directly to "Special Target Option".
+        cursor.search_active = true;
+        for ch in "target".chars() {
+            cursor.push_search_char(ch);
+        }
+        assert_eq!(cursor.filtered_items(&host, 1).len(), 1);
+        assert!(cursor.activate(&mut host));
+        assert_eq!(host.get_toggle(111), Some(true));
+
+        cursor.clear_search();
+        assert_eq!(cursor.filtered_items(&host, 1).len(), 15);
+
+        // Mouse click on visible row 0 toggles item at scroll_offset (0).
+        cursor.scroll_offset = 0;
+        assert!(cursor.hit_test_and_click(&mut host, 24.0, 24.0, 120.0, 108.0));
+        assert_eq!(host.get_toggle(100), Some(true));
+
+        // Mouse click on tab header 1 ("Extra") switches tab.
+        assert!(cursor.hit_test_and_click(&mut host, 24.0, 24.0, 95.0, 86.0));
+        assert_eq!(cursor.selected_tab, 1);
     }
 }

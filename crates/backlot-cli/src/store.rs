@@ -773,6 +773,59 @@ pub fn cmd_install(args: &[String], format: OutputFormat) -> std::process::ExitC
     }
 }
 
+/// Remove an installed pack or plugin directory cleanly from `<game_root>/Backlot/`.
+pub fn uninstall_mod(game_root: &Path, mod_id: &str) -> Result<Vec<PathBuf>, StoreError> {
+    validate_mod_id(mod_id)?;
+    let mut removed = Vec::new();
+    for subdir in ["Backlot/packs", "Backlot/plugins"] {
+        let candidate = game_root.join(subdir).join(mod_id);
+        if candidate.exists() {
+            fs::remove_dir_all(&candidate)?;
+            removed.push(candidate);
+        }
+    }
+    if removed.is_empty() {
+        return Err(StoreError::ModNotFound(mod_id.to_string()));
+    }
+    Ok(removed)
+}
+
+pub fn cmd_uninstall(
+    mod_id: &str,
+    game_root: &Path,
+    format: OutputFormat,
+) -> std::process::ExitCode {
+    let mut report = DiagnosticReport::new("uninstall");
+    match uninstall_mod(game_root, mod_id) {
+        Ok(paths) => {
+            for p in paths {
+                report.push(Diagnostic {
+                    code: "I0963".into(),
+                    severity: Severity::Info,
+                    path: Some(p.display().to_string()),
+                    field: Some(mod_id.to_string()),
+                    message: format!("uninstalled `{mod_id}` from {}", p.display()),
+                    hint: None,
+                });
+            }
+            println!("{}", report.render(format));
+            std::process::ExitCode::SUCCESS
+        }
+        Err(err) => {
+            report.push(Diagnostic {
+                code: "E0963".into(),
+                severity: Severity::Error,
+                path: Some(game_root.display().to_string()),
+                field: Some(mod_id.to_string()),
+                message: err.to_string(),
+                hint: Some("Check installed IDs under `Backlot/packs/` or `Backlot/plugins/`.".into()),
+            });
+            println!("{}", report.render(format));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,6 +960,19 @@ mod tests {
         assert!(matches!(
             install_mod_from_store(&bad_abi_path, &keys, &game_root, "acme.grappling-core", false),
             Err(StoreError::IncompatibleAbi { .. })
+        ));
+
+        // Clean uninstall removes installed pack, returns NotFound on 2nd attempt, and blocks traversal.
+        let removed = uninstall_mod(&game_root, "acme.grappling-core").expect("uninstall pack");
+        assert_eq!(removed.len(), 1);
+        assert!(!game_root.join("Backlot/packs/acme.grappling-core").exists());
+        assert!(matches!(
+            uninstall_mod(&game_root, "acme.grappling-core"),
+            Err(StoreError::ModNotFound(_))
+        ));
+        assert!(matches!(
+            uninstall_mod(&game_root, "../escape"),
+            Err(StoreError::UnsafePath(_, _))
         ));
 
         let _ = fs::remove_dir_all(&dir);

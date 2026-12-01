@@ -13,7 +13,10 @@ use std::{
 
 use backlot_bridge::{
     bone_id_to_name, default_biped_local_bones, hash_canonical_str,
-    ipc::{LiveBootSelfTestSummary, LiveTelemetryPayload},
+    ipc::{
+        LiveBootSelfTestSummary, LiveLogEntry, LivePerfSummary, LivePluginProfileEntry,
+        LiveStreamingSnapshot, LiveTelemetryPayload,
+    },
     ActorStateFlags, AnchorSnapshot, BodyBuild, BonePoseOverride, DumpKind, EntityHandle,
     GameBridge, LimbSlot, LiveSessionStatus, LiveWorldSummary, MockBridge, SceneCommand,
     SkeletonMetrics, StampedCommand, StudioIpcRequest, StudioIpcResponse, TransformPod,
@@ -459,6 +462,32 @@ pub struct LiveSelfTestApiResponse {
     pub connected: bool,
     pub port: u16,
     pub selftest: Option<LiveBootSelfTestSummary>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveProfilerApiResponse {
+    pub connected: bool,
+    pub port: u16,
+    pub summary: Option<LivePerfSummary>,
+    pub plugins: Vec<LivePluginProfileEntry>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveLogsApiResponse {
+    pub connected: bool,
+    pub port: u16,
+    pub entries: Vec<LiveLogEntry>,
+    pub latest_seq: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveStreamingApiResponse {
+    pub connected: bool,
+    pub port: u16,
+    pub streaming: Option<LiveStreamingSnapshot>,
     pub error: Option<String>,
 }
 
@@ -3218,6 +3247,123 @@ pub fn handle_live_selftest_api(port: u16) -> LiveSelfTestApiResponse {
     }
 }
 
+pub fn handle_live_profiler_api(port: u16) -> LiveProfilerApiResponse {
+    let mut summary = None;
+    let mut plugins = Vec::new();
+    let mut errors = Vec::new();
+
+    match send_studio_ipc(port, &StudioIpcRequest::GetPerfSummary) {
+        Ok(StudioIpcResponse::PerfSummary(s)) => summary = Some(s),
+        Ok(StudioIpcResponse::Error { message }) => errors.push(message),
+        Ok(other) => errors.push(format!("unexpected IPC response: {other:?}")),
+        Err(e) => {
+            return LiveProfilerApiResponse {
+                connected: false,
+                port,
+                summary: None,
+                plugins: Vec::new(),
+                error: Some(e),
+            };
+        }
+    }
+
+    match send_studio_ipc(port, &StudioIpcRequest::GetProfilerStats) {
+        Ok(StudioIpcResponse::ProfilerStats { entries }) => plugins = entries,
+        Ok(StudioIpcResponse::Error { message }) => errors.push(message),
+        Ok(other) => errors.push(format!("unexpected IPC response: {other:?}")),
+        Err(e) => errors.push(e),
+    }
+
+    LiveProfilerApiResponse {
+        connected: true,
+        port,
+        summary,
+        plugins,
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+    }
+}
+
+pub fn handle_live_logs_api(
+    port: u16,
+    after_seq: u64,
+    min_level: Option<String>,
+    limit: usize,
+) -> LiveLogsApiResponse {
+    match send_studio_ipc(
+        port,
+        &StudioIpcRequest::GetLiveLogs {
+            after_seq,
+            min_level,
+            limit,
+        },
+    ) {
+        Ok(StudioIpcResponse::LiveLogs {
+            entries,
+            latest_seq,
+        }) => LiveLogsApiResponse {
+            connected: true,
+            port,
+            entries,
+            latest_seq,
+            error: None,
+        },
+        Ok(StudioIpcResponse::Error { message }) => LiveLogsApiResponse {
+            connected: true,
+            port,
+            entries: Vec::new(),
+            latest_seq: after_seq,
+            error: Some(message),
+        },
+        Ok(other) => LiveLogsApiResponse {
+            connected: true,
+            port,
+            entries: Vec::new(),
+            latest_seq: after_seq,
+            error: Some(format!("unexpected IPC response: {other:?}")),
+        },
+        Err(e) => LiveLogsApiResponse {
+            connected: false,
+            port,
+            entries: Vec::new(),
+            latest_seq: after_seq,
+            error: Some(e),
+        },
+    }
+}
+
+pub fn handle_live_streaming_api(port: u16) -> LiveStreamingApiResponse {
+    match send_studio_ipc(port, &StudioIpcRequest::GetStreamingStats) {
+        Ok(StudioIpcResponse::StreamingStats(streaming)) => LiveStreamingApiResponse {
+            connected: true,
+            port,
+            streaming: Some(streaming),
+            error: None,
+        },
+        Ok(StudioIpcResponse::Error { message }) => LiveStreamingApiResponse {
+            connected: true,
+            port,
+            streaming: None,
+            error: Some(message),
+        },
+        Ok(other) => LiveStreamingApiResponse {
+            connected: true,
+            port,
+            streaming: None,
+            error: Some(format!("unexpected IPC response: {other:?}")),
+        },
+        Err(e) => LiveStreamingApiResponse {
+            connected: false,
+            port,
+            streaming: None,
+            error: Some(e),
+        },
+    }
+}
+
 pub fn handle_live_jump_api(
     default_ipc_port: u16,
     req: LiveJumpRequest,
@@ -3414,6 +3560,34 @@ fn dispatch_http_request(
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(default_ipc_port);
             json_ok_tuple(&handle_live_selftest_api(port))
+        }
+        ("GET", "/api/live-profiler") => {
+            let port = parse_query_param(raw_target, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_ipc_port);
+            json_ok_tuple(&handle_live_profiler_api(port))
+        }
+        ("GET", "/api/live-logs") => {
+            let port = parse_query_param(raw_target, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_ipc_port);
+            let after_seq = parse_query_param(raw_target, "after_seq")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let level = parse_query_param(raw_target, "level")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"));
+            let limit = parse_query_param(raw_target, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 512);
+            json_ok_tuple(&handle_live_logs_api(port, after_seq, level, limit))
+        }
+        ("GET", "/api/live-streaming") => {
+            let port = parse_query_param(raw_target, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_ipc_port);
+            json_ok_tuple(&handle_live_streaming_api(port))
         }
         ("POST", "/api/live-jump") => match serde_json::from_slice::<LiveJumpRequest>(body) {
             Ok(req) => match handle_live_jump_api(default_ipc_port, req) {
@@ -4395,6 +4569,9 @@ mod tests {
             "/api/live-jump",
             "/api/live-reload",
             "/api/live-selftest",
+            "/api/live-profiler",
+            "/api/live-logs",
+            "/api/live-streaming",
         ] {
             assert!(STUDIO_HTML.contains(route), "studio_ui.html missing route {route}");
         }
@@ -5078,6 +5255,145 @@ duration_sec = 0.5
         let garm_json: serde_json::Value = serde_json::from_slice(&body_garm).unwrap();
         assert_eq!(garm_json["ok"], true);
         assert!(garm_json["message"].as_str().unwrap().contains("11:3->1"));
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn live_profiler_logs_and_streaming_http_routes_roundtrip_ipc() {
+        use backlot_bridge::ipc::LiveStreamDictEntry;
+        use backlot_bridge::{decode_ipc_line, encode_ipc_line};
+
+        let pack = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../templates/sample-anim-pack/manifest.toml");
+
+        let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("unexpected bind error: {e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        match TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_millis(100),
+        ) {
+            Ok(probe) => {
+                drop(probe);
+                let (s, _) = listener.accept().unwrap();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("unexpected probe connect error: {e}"),
+        }
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: StudioIpcRequest = decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::GetPerfSummary => {
+                        StudioIpcResponse::PerfSummary(LivePerfSummary {
+                            tick: 240,
+                            sample_count: 240,
+                            estimated_fps: 59.8,
+                            budget_percent: 42.5,
+                            present_count: 100,
+                            gpu_draws_completed: 99,
+                            viewport_w: 2560,
+                            viewport_h: 1440,
+                            ..LivePerfSummary::default()
+                        })
+                    }
+                    StudioIpcRequest::GetProfilerStats => StudioIpcResponse::ProfilerStats {
+                        entries: vec![LivePluginProfileEntry {
+                            plugin_id: "acme.demo".into(),
+                            plugin_id_hash: 99,
+                            call_count: 120,
+                            avg_us: 12.0,
+                            ema_us: 14.5,
+                            max_us: 40,
+                            error_count: 0,
+                            disabled_hooks: 0,
+                            last_error: None,
+                        }],
+                    },
+                    StudioIpcRequest::GetLiveLogs {
+                        after_seq,
+                        min_level,
+                        limit,
+                    } => {
+                        assert_eq!(after_seq, 10);
+                        assert_eq!(min_level.as_deref(), Some("WARN"));
+                        assert_eq!(limit, 25);
+                        StudioIpcResponse::LiveLogs {
+                            entries: vec![LiveLogEntry {
+                                seq: 11,
+                                ts_ms: 5500,
+                                level: "WARN".into(),
+                                target: "runtime".into(),
+                                msg: "hot-reload queued".into(),
+                            }],
+                            latest_seq: 11,
+                        }
+                    }
+                    StudioIpcRequest::GetStreamingStats => {
+                        StudioIpcResponse::StreamingStats(LiveStreamingSnapshot {
+                            tick: 240,
+                            tracked_dict_count: 2,
+                            resident_dict_count: 1,
+                            loaded_bclip_count: 4,
+                            vfs_mount_count: 3,
+                            vfs_patched_doc_count: 1,
+                            pool_bump_count: 2,
+                            quarantined_pack_ids: vec!["bad.pack".into()],
+                            dicts: vec![LiveStreamDictEntry {
+                                dict_hash_hex: "0xdeadbeef".into(),
+                                refcount: 2,
+                                active_scene_pinned: true,
+                                resident_in_snapshot: true,
+                            }],
+                        })
+                    }
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected: {other:?}"),
+                    },
+                };
+                let bytes = encode_ipc_line(&resp).unwrap();
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+
+        let (st_prof, _, body_prof) =
+            dispatch_http_request("GET", "/api/live-profiler", b"", &pack, port);
+        assert_eq!(st_prof, "200 OK");
+        let prof_json: serde_json::Value = serde_json::from_slice(&body_prof).unwrap();
+        assert_eq!(prof_json["connected"], true);
+        assert_eq!(prof_json["summary"]["tick"], 240);
+        assert_eq!(prof_json["plugins"][0]["plugin_id"], "acme.demo");
+
+        let (st_logs, _, body_logs) = dispatch_http_request(
+            "GET",
+            "/api/live-logs?after_seq=10&level=WARN&limit=25",
+            b"",
+            &pack,
+            port,
+        );
+        assert_eq!(st_logs, "200 OK");
+        let logs_json: serde_json::Value = serde_json::from_slice(&body_logs).unwrap();
+        assert_eq!(logs_json["connected"], true);
+        assert_eq!(logs_json["latest_seq"], 11);
+        assert_eq!(logs_json["entries"][0]["level"], "WARN");
+
+        let (st_str, _, body_str) =
+            dispatch_http_request("GET", "/api/live-streaming", b"", &pack, port);
+        assert_eq!(st_str, "200 OK");
+        let str_json: serde_json::Value = serde_json::from_slice(&body_str).unwrap();
+        assert_eq!(str_json["connected"], true);
+        assert_eq!(str_json["streaming"]["vfs_mount_count"], 3);
+        assert_eq!(str_json["streaming"]["dicts"][0]["dict_hash_hex"], "0xdeadbeef");
 
         handle.join().unwrap();
     }

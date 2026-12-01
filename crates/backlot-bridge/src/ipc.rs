@@ -134,6 +134,93 @@ pub struct LiveBootSelfTestSummary {
     pub details: Vec<String>,
 }
 
+/// Real-time host frame/tick budget & subsystem breakdown telemetry for Perf HUD & Studio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LivePerfSummary {
+    pub tick: TickId,
+    pub sample_count: u64,
+    pub frame_budget_us: u64,
+    pub total_ema_us: f64,
+    pub total_max_us: u64,
+    pub budget_percent: f32,
+    pub estimated_fps: f32,
+    pub bridge_ema_us: f64,
+    pub stage_ema_us: f64,
+    pub cast_ema_us: f64,
+    pub audio_ema_us: f64,
+    pub hooks_ema_us: f64,
+    pub overlay_ema_us: f64,
+    pub present_count: u64,
+    pub gpu_draws_completed: u64,
+    pub overlay_command_count: u64,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub safe_mode_active: bool,
+}
+
+impl Default for LivePerfSummary {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            sample_count: 0,
+            frame_budget_us: 16_667,
+            total_ema_us: 0.0,
+            total_max_us: 0,
+            budget_percent: 0.0,
+            estimated_fps: 60.0,
+            bridge_ema_us: 0.0,
+            stage_ema_us: 0.0,
+            cast_ema_us: 0.0,
+            audio_ema_us: 0.0,
+            hooks_ema_us: 0.0,
+            overlay_ema_us: 0.0,
+            present_count: 0,
+            gpu_draws_completed: 0,
+            overlay_command_count: 0,
+            viewport_w: 1920,
+            viewport_h: 1080,
+            safe_mode_active: false,
+        }
+    }
+}
+
+/// Single structured log entry forwarded to Studio Live Logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveLogEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub level: String,
+    pub target: String,
+    pub msg: String,
+}
+
+/// Streaming entry for a single retained RAGE `animDict`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveStreamDictEntry {
+    pub dict_hash_hex: String,
+    pub refcount: u32,
+    pub active_scene_pinned: bool,
+    pub resident_in_snapshot: bool,
+}
+
+/// Snapshot of AnimDict refcounts, VFS mounts/pools, and quarantined packs for Studio Streaming tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveStreamingSnapshot {
+    pub tick: TickId,
+    pub tracked_dict_count: usize,
+    pub resident_dict_count: usize,
+    pub loaded_bclip_count: usize,
+    pub vfs_mount_count: usize,
+    pub vfs_patched_doc_count: usize,
+    pub pool_bump_count: usize,
+    pub quarantined_pack_ids: Vec<String>,
+    pub dicts: Vec<LiveStreamDictEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum StudioIpcRequest {
@@ -171,6 +258,16 @@ pub enum StudioIpcRequest {
         before_label: String,
         after_label: String,
     },
+    GetPerfSummary,
+    GetLiveLogs {
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default)]
+        min_level: Option<String>,
+        #[serde(default)]
+        limit: usize,
+    },
+    GetStreamingStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -205,6 +302,12 @@ pub enum StudioIpcResponse {
     StructProbeDiffResult {
         diffs: Vec<LiveStructDiffEntry>,
     },
+    PerfSummary(LivePerfSummary),
+    LiveLogs {
+        entries: Vec<LiveLogEntry>,
+        latest_seq: u64,
+    },
+    StreamingStats(LiveStreamingSnapshot),
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {
@@ -240,6 +343,13 @@ mod tests {
                 state: 2,
             },
             StudioIpcRequest::GetBootSelfTest,
+            StudioIpcRequest::GetPerfSummary,
+            StudioIpcRequest::GetLiveLogs {
+                after_seq: 5,
+                min_level: Some("WARN".into()),
+                limit: 32,
+            },
+            StudioIpcRequest::GetStreamingStats,
         ];
         for req in reqs {
             let line = String::from_utf8(encode_ipc_line(&req).unwrap()).unwrap();
@@ -290,6 +400,38 @@ mod tests {
                 total_checks: 4,
                 failed_checks: 0,
                 details: vec!["ok".into()],
+            }),
+            StudioIpcResponse::PerfSummary(LivePerfSummary {
+                tick: 99,
+                total_ema_us: 1200.5,
+                estimated_fps: 60.0,
+                ..LivePerfSummary::default()
+            }),
+            StudioIpcResponse::LiveLogs {
+                entries: vec![LiveLogEntry {
+                    seq: 6,
+                    ts_ms: 123456,
+                    level: "WARN".into(),
+                    target: "runtime".into(),
+                    msg: "sample log".into(),
+                }],
+                latest_seq: 6,
+            },
+            StudioIpcResponse::StreamingStats(LiveStreamingSnapshot {
+                tick: 99,
+                tracked_dict_count: 1,
+                resident_dict_count: 1,
+                loaded_bclip_count: 3,
+                vfs_mount_count: 2,
+                vfs_patched_doc_count: 1,
+                pool_bump_count: 0,
+                quarantined_pack_ids: vec![],
+                dicts: vec![LiveStreamDictEntry {
+                    dict_hash_hex: "0xdeadbeef".into(),
+                    refcount: 2,
+                    active_scene_pinned: true,
+                    resident_in_snapshot: true,
+                }],
             }),
         ];
         for resp in resps {

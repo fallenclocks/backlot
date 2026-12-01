@@ -202,6 +202,37 @@ impl HotkeyRegistry {
         }
     }
 
+    /// Unbind duplicate colliding active chords cleanly and clear recorded conflict notices.
+    pub fn auto_resolve_conflicts(&mut self) -> usize {
+        let mut seen: Vec<(u64, KeyChord)> = Vec::new();
+        let mut resolved = self.conflicts.len();
+        self.conflicts.clear();
+        for reg in self.bindings.values_mut() {
+            if !reg.active_chord.is_bound() || reg.allow_conflict {
+                continue;
+            }
+            if seen.iter().any(|(_, c)| *c == reg.active_chord) {
+                reg.active_chord = KeyChord::default();
+                resolved += 1;
+            } else {
+                seen.push((reg.action_id_hash, reg.active_chord));
+            }
+        }
+        resolved
+    }
+
+    /// Restore every hotkey binding back to its plugin-declared default chord.
+    pub fn reset_all_to_defaults(&mut self) {
+        self.conflicts.clear();
+        let ids: Vec<u64> = self.bindings.keys().copied().collect();
+        for id in ids {
+            if let Some(reg) = self.bindings.get_mut(&id) {
+                reg.active_chord = reg.default_chord;
+            }
+        }
+        let _ = self.auto_resolve_conflicts();
+    }
+
     fn find_conflict(
         &self,
         action_id_hash: u64,

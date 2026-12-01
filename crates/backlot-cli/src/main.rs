@@ -1,6 +1,8 @@
 mod audit_cli;
 mod conformance;
+mod devtools_cli;
 mod diagnostics;
+mod scaffold;
 mod store;
 mod studio;
 
@@ -12,17 +14,22 @@ use std::{
     process::ExitCode,
 };
 
+use backlot_bridge::{
+    bone_id_to_name, diff_traces, hash_canonical_str, write_file_atomic_with_backup, GameBridge,
+    MockBridge, SceneCommand, SkeletonMetrics, StampedCommand, TraceRecorder, TransformPod,
+    WorldSnapshot,
+};
 use backlot_cast::{
     load_sidecar, save_sidecar_atomic, ActorSim, CustomMeterState, SimProposal,
-};
-use diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
-use backlot_bridge::{
-    bone_id_to_name, diff_traces, hash_canonical_str, GameBridge, MockBridge, SceneCommand,
-    SkeletonMetrics, StampedCommand, TraceRecorder, TransformPod, WorldSnapshot,
 };
 use backlot_stage::{
     lint_manifest, load_packs_from_dir, parse_manifest_toml, solve_pair_alignment_probe,
     AlignmentProbeReport, Bclip, LintSeverity, ManifestManager, SceneRunner,
+};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use diagnostics::{
+    extract_source_span_from_offset, find_source_span_for_needle, set_no_color, Diagnostic,
+    DiagnosticReport, OutputFormat, Severity,
 };
 
 fn parse_format(args: &[String]) -> OutputFormat {
@@ -47,8 +54,97 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+fn autofix_manifest_toml(raw: &str) -> (String, Vec<String>) {
+    let mut fixes = Vec::new();
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized != raw {
+        fixes.push("normalized CRLF line endings to LF".to_string());
+    }
+    let mut lines: Vec<String> = normalized
+        .lines()
+        .map(|l| l.trim_end_matches([' ', '\t']).to_string())
+        .collect();
+    if normalized.lines().any(|l| l.ends_with([' ', '\t'])) {
+        fixes.push("trimmed trailing whitespace".to_string());
+    }
+
+    let has_schema_version = lines.iter().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#') && t.starts_with("schema_version") && t.contains('=')
+    });
+    if !has_schema_version {
+        let insert_idx = lines
+            .iter()
+            .position(|l| !l.trim_start().starts_with("#:"))
+            .unwrap_or(0);
+        lines.insert(insert_idx, "schema_version = 1".to_string());
+        fixes.push("inserted missing `schema_version = 1`".to_string());
+    }
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 2);
+    let mut in_pack = false;
+    let mut pack_seen = false;
+    let mut has_pack_version = false;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if in_pack && !has_pack_version {
+                out_lines.push("version = \"0.1.0\"".to_string());
+                fixes.push("added missing `[pack].version = \"0.1.0\"`".to_string());
+            }
+            in_pack = trimmed == "[pack]";
+            if in_pack {
+                pack_seen = true;
+            }
+            out_lines.push(line);
+            continue;
+        }
+        if in_pack {
+            if trimmed.starts_with("version") && trimmed.contains('=') {
+                has_pack_version = true;
+            }
+            if let Some(eq_pos) = line.find('=') {
+                if line[..eq_pos].trim() == "id" {
+                    let rhs = line[eq_pos + 1..].trim();
+                    if let Some(stripped) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    {
+                        let clean: String = stripped
+                            .chars()
+                            .map(|c| {
+                                if c == ' ' || c == '_' {
+                                    '-'
+                                } else {
+                                    c.to_ascii_lowercase()
+                                }
+                            })
+                            .collect();
+                        if clean != stripped {
+                            out_lines.push(format!("id = \"{clean}\""));
+                            fixes.push(format!("normalized `pack.id` from `{stripped}` to `{clean}`"));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out_lines.push(line);
+    }
+    if pack_seen && in_pack && !has_pack_version {
+        out_lines.push("version = \"0.1.0\"".to_string());
+        fixes.push("added missing `[pack].version = \"0.1.0\"`".to_string());
+    }
+
+    let mut out = out_lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, fixes)
+}
+
 fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
     let mut report = DiagnosticReport::new("lint");
+    let fix_mode = args.iter().any(|a| a == "--fix");
     let target = args
         .iter()
         .find(|a| !a.starts_with("--") && a.as_str() != "json" && a.as_str() != "human");
@@ -59,7 +155,7 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli lint <manifest.toml | pack_dir> [--format human|json]".into(),
+            message: "usage: backlot-cli lint <manifest.toml | pack_dir> [--fix] [--format human|json]".into(),
             hint: Some("Try `backlot-cli lint templates/sample-anim-pack`.".into()),
         });
         println!("{}", report.render(format));
@@ -114,7 +210,7 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
     }
     let path_str = path.display().to_string();
 
-    let content = match fs::read_to_string(&path) {
+    let mut content = match fs::read_to_string(&path) {
         Ok(c) => c,
         Err(e) => {
             report.push(Diagnostic {
@@ -130,17 +226,57 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
         }
     };
 
+    if fix_mode {
+        let (fixed, fixes) = autofix_manifest_toml(&content);
+        if !fixes.is_empty() && fixed != content {
+            match write_file_atomic_with_backup(&path, fixed.as_bytes()) {
+                Ok(()) => {
+                    report.push(Diagnostic {
+                        code: "I0205".into(),
+                        severity: Severity::Info,
+                        path: Some(path_str.clone()),
+                        field: None,
+                        message: format!("applied {} autofix(es): {}", fixes.len(), fixes.join("; ")),
+                        hint: Some("Original manifest saved cleanly as `.bak` sibling.".into()),
+                    });
+                    content = fixed;
+                }
+                Err(e) => report.push(Diagnostic {
+                    code: "E0205".into(),
+                    severity: Severity::Error,
+                    path: Some(path_str.clone()),
+                    field: None,
+                    message: format!("failed to write autofixed manifest: {e}"),
+                    hint: None,
+                }),
+            }
+        }
+    }
+
     let manifest = match parse_manifest_toml(&content) {
         Ok(m) => m,
         Err(e) => {
-            report.push(Diagnostic {
-                code: "E0200".into(),
-                severity: Severity::Error,
-                path: Some(path_str),
-                field: None,
-                message: e.to_string(),
-                hint: Some("Check TOML syntax and ensure all keys match `schemas/manifest.schema.json`.".into()),
-            });
+            let span = toml::from_str::<toml::Value>(&content)
+                .err()
+                .and_then(|te| te.span())
+                .and_then(|s| {
+                    extract_source_span_from_offset(
+                        &content,
+                        s.start,
+                        s.end.saturating_sub(s.start).max(1),
+                    )
+                });
+            report.push_with_span(
+                Diagnostic {
+                    code: "E0200".into(),
+                    severity: Severity::Error,
+                    path: Some(path_str),
+                    field: None,
+                    message: e.to_string(),
+                    hint: Some("Check TOML syntax or run with `--fix` for safe formatting/schema repairs.".into()),
+                },
+                span,
+            );
             println!("{}", report.render(format));
             return ExitCode::FAILURE;
         }
@@ -164,17 +300,21 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
         });
     } else {
         for issue in issues {
-            report.push(Diagnostic {
-                code: issue.code.into(),
-                severity: match issue.severity {
-                    LintSeverity::Error => Severity::Error,
-                    LintSeverity::Warning => Severity::Warning,
+            let span = find_source_span_for_needle(&content, &issue.field);
+            report.push_with_span(
+                Diagnostic {
+                    code: issue.code.into(),
+                    severity: match issue.severity {
+                        LintSeverity::Error => Severity::Error,
+                        LintSeverity::Warning => Severity::Warning,
+                    },
+                    path: Some(path_str.clone()),
+                    field: Some(issue.field),
+                    message: issue.message,
+                    hint: issue.hint,
                 },
-                path: Some(path_str.clone()),
-                field: Some(issue.field),
-                message: issue.message,
-                hint: issue.hint,
-            });
+                span,
+            );
         }
     }
 
@@ -1381,41 +1521,364 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
     if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let format = parse_format(&args);
+#[derive(Clone, Copy, ValueEnum)]
+enum FormatArg {
+    Human,
+    Json,
+}
 
-    match args.first().map(String::as_str) {
-        Some("lint") => cmd_lint(&args[1..], format),
-        Some("audit") => audit_cli::cmd_audit(&args[1..], format),
-        Some("ik-probe") => cmd_ik_probe(&args[1..], format),
-        Some("sim") => cmd_sim(&args[1..], format),
-        Some("inspect-save") => cmd_inspect_save(&args[1..], format),
-        Some("inspect-clip") => cmd_inspect_clip(&args[1..], format),
-        Some("inject") => cmd_inject(&args[1..], format),
-        Some("package") => cmd_package(&args[1..], format),
-        Some("install") => store::cmd_install(&args[1..], format),
-        Some("diff") => cmd_diff(&args[1..], format),
-        Some("smoke-mock") => cmd_smoke_mock(&args[1..], format),
-        Some("abi-check") => conformance::cmd_abi_check(&args[1..], format),
-        Some("conformance") => conformance::cmd_conformance(&args[1..], format),
-        Some("addresslib") => cmd_addresslib(&args[1..], format),
-        Some("auto-sig") => cmd_auto_sig(&args[1..], format),
-        Some("dump-anchors") => cmd_dump_anchors(&args[1..], format),
-        Some("profile") => cmd_profile(&args[1..], format),
-        Some("doctor") => cmd_doctor(&args[1..], format),
-        Some("studio") => studio::cmd_studio(&args[1..]),
-        _ => {
-            let mut report = DiagnosticReport::new("help");
-            report.push(Diagnostic {
-                code: "I0000".into(),
-                severity: Severity::Info,
-                path: None,
-                field: None,
-                message: "subcommands: studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, dump-anchors, profile".into(),
-                hint: Some("Run `backlot-cli studio` to open the live browser visualizer, or pass `--format json` on any CLI command.".into()),
-            });
-            println!("{}", report.render(format));
+impl From<FormatArg> for OutputFormat {
+    fn from(v: FormatArg) -> Self {
+        match v {
+            FormatArg::Human => OutputFormat::Human,
+            FormatArg::Json => OutputFormat::Json,
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "backlot-cli",
+    version,
+    about = "Backlot creator SDK, validator, live studio, and runtime diagnostics CLI",
+    long_about = None
+)]
+struct Cli {
+    /// Output format across subcommands (`human` or `json`).
+    #[arg(long, global = true, value_enum)]
+    format: Option<FormatArg>,
+
+    /// Disable ANSI color sequences in human diagnostic output.
+    #[arg(long, global = true)]
+    no_color: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Scaffold a new mod, animation pack, or C-ABI/Lua plugin project.
+    New {
+        /// Template: `lua-plugin`, `cpp-plugin`, `rust-plugin`, `anim-pack`, or `override-pack`.
+        template: String,
+        /// Project / mod identifier or slug (e.g. `demo-lua` or `acme.cool-mod`).
+        name: String,
+        /// Parent output directory (defaults to current working directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite files inside an existing non-empty target folder.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Watch a pack or plugin directory, auto-linting edits and pushing hot-reload via IPC.
+    Watch {
+        /// Path to pack directory, `manifest.toml`, plugin directory, or `.lua` script.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Studio IPC port (`127.0.0.1:<port>`).
+        #[arg(long, default_value_t = backlot_bridge::DEFAULT_STUDIO_IPC_PORT)]
+        port: u16,
+        /// Polling interval in milliseconds.
+        #[arg(long, default_value_t = 400)]
+        interval_ms: u64,
+        /// Run a single validation pass and exit cleanly (ideal for CI).
+        #[arg(long)]
+        once: bool,
+    },
+    /// Stream structured runtime logs over live IPC or tail offline `backlot.log` & `BacklotLoader.log`.
+    Logs {
+        #[arg(long, default_value = ".")]
+        game_root: PathBuf,
+        #[arg(long)]
+        data_root: Option<PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+        /// Minimum log level (`DEBUG`, `INFO`, `WARN`, `ERROR`, `ALL`).
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Execute and profile a plugin offline inside an in-memory `RuntimeHost<MockBridge>`.
+    SimPlugin {
+        /// Path to a `.lua` file or plugin folder containing `plugin.toml`.
+        target: PathBuf,
+        #[arg(long, default_value_t = 60)]
+        ticks: u64,
+    },
+    /// Manage crash-loop Safe Mode and O(log N) mod bisection sessions.
+    SafeMode {
+        /// Action: `status`, `on`, `off`, `bisect-start`, `bisect-good`, `bisect-bad`, `bisect-reset`.
+        action: String,
+        #[arg(long, default_value = ".")]
+        game_root: PathBuf,
+        #[arg(long)]
+        data_root: Option<PathBuf>,
+    },
+    /// Uninstall an installed pack or plugin from `<game_root>/Backlot/`.
+    Uninstall {
+        mod_id: String,
+        #[arg(long, default_value = ".")]
+        game_root: PathBuf,
+    },
+    /// Validate and autofix (`--fix`) pack manifests or multi-pack folders.
+    Lint {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Inspect installation health, logs, crash dumps, and emit redacted support ZIP bundles (`--bundle`).
+    Doctor {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Audit pack contact geometry & body-matrix coverage (`14` volumes / `22` bones).
+    Audit {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Launch the offline-first Live Studio web UI.
+    Studio {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Probe two-actor IK reach and ground/socket clearance.
+    IkProbe {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Simulate pack scene timelines offline through `SceneRunner` & `MockBridge`.
+    Sim {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Inspect a `.simstate` cosave envelope and checksum.
+    InspectSave {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Inspect `.bclip` frame/marker/root-motion metadata.
+    InspectClip {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Inject (or dry-run verify) `Backlot.asi` into a running process.
+    Inject {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Stage modular Nexus Mods / FOMOD release archives.
+    Package {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Verify HMAC signatures & SHA-256 checksums and install a mod from `store/mods.toml`.
+    Install {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Verify mock smoke scenario execution.
+    SmokeMock {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Diff deterministic `TraceRecorder` logs.
+    Diff {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Check host/plugin C-ABI v0.9 struct compatibility.
+    AbiCheck {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run strict C-ABI / Lua sandbox conformance checks against a plugin.
+    Conformance {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Inspect or validate a binary AddressLib (`.blal`) database.
+    Addresslib {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Auto-generate signature candidates against a PE image.
+    AutoSig {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Dump structural anchors from a binary PE image.
+    DumpAnchors {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Query live plugin hook profiling metrics over IPC.
+    Profile {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+fn resolve_cli_format(cli_format: Option<FormatArg>, args: &[String]) -> OutputFormat {
+    cli_format.map(Into::into).unwrap_or_else(|| parse_format(args))
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    set_no_color(cli.no_color);
+
+    match cli.command {
+        Some(Commands::New {
+            template,
+            name,
+            dir,
+            force,
+        }) => scaffold::cmd_new(
+            &template,
+            &name,
+            dir.as_deref(),
+            force,
+            resolve_cli_format(cli.format, &[]),
+        ),
+        Some(Commands::Watch {
+            path,
+            port,
+            interval_ms,
+            once,
+        }) => devtools_cli::cmd_watch(
+            &path,
+            port,
+            interval_ms,
+            once,
+            resolve_cli_format(cli.format, &[]),
+        ),
+        Some(Commands::Logs {
+            game_root,
+            data_root,
+            port,
+            level,
+            lines,
+            follow,
+            offline,
+        }) => devtools_cli::cmd_logs(
+            &game_root,
+            data_root.as_deref(),
+            port,
+            level.as_deref(),
+            lines,
+            follow,
+            offline,
+            resolve_cli_format(cli.format, &[]),
+        ),
+        Some(Commands::SimPlugin { target, ticks }) => {
+            devtools_cli::cmd_sim_plugin(&target, ticks, resolve_cli_format(cli.format, &[]))
+        }
+        Some(Commands::SafeMode {
+            action,
+            game_root,
+            data_root,
+        }) => devtools_cli::cmd_safe_mode(
+            &action,
+            &game_root,
+            data_root.as_deref(),
+            resolve_cli_format(cli.format, &[]),
+        ),
+        Some(Commands::Uninstall { mod_id, game_root }) => {
+            store::cmd_uninstall(&mod_id, &game_root, resolve_cli_format(cli.format, &[]))
+        }
+        Some(Commands::Lint { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_lint(&args, fmt)
+        }
+        Some(Commands::Doctor { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_doctor(&args, fmt)
+        }
+        Some(Commands::Audit { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            audit_cli::cmd_audit(&args, fmt)
+        }
+        Some(Commands::Studio { args }) => studio::cmd_studio(&args),
+        Some(Commands::IkProbe { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_ik_probe(&args, fmt)
+        }
+        Some(Commands::Sim { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_sim(&args, fmt)
+        }
+        Some(Commands::InspectSave { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_inspect_save(&args, fmt)
+        }
+        Some(Commands::InspectClip { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_inspect_clip(&args, fmt)
+        }
+        Some(Commands::Inject { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_inject(&args, fmt)
+        }
+        Some(Commands::Package { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_package(&args, fmt)
+        }
+        Some(Commands::Install { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            store::cmd_install(&args, fmt)
+        }
+        Some(Commands::SmokeMock { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_smoke_mock(&args, fmt)
+        }
+        Some(Commands::Diff { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_diff(&args, fmt)
+        }
+        Some(Commands::AbiCheck { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            conformance::cmd_abi_check(&args, fmt)
+        }
+        Some(Commands::Conformance { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            conformance::cmd_conformance(&args, fmt)
+        }
+        Some(Commands::Addresslib { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_addresslib(&args, fmt)
+        }
+        Some(Commands::AutoSig { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_auto_sig(&args, fmt)
+        }
+        Some(Commands::DumpAnchors { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_dump_anchors(&args, fmt)
+        }
+        Some(Commands::Profile { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            cmd_profile(&args, fmt)
+        }
+        None => {
+            if matches!(cli.format, Some(FormatArg::Json)) {
+                let mut report = DiagnosticReport::new("help");
+                report.push(Diagnostic {
+                    code: "I0000".into(),
+                    severity: Severity::Info,
+                    path: None,
+                    field: None,
+                    message: "subcommands: new, watch, logs, sim-plugin, safe-mode, studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, uninstall, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, dump-anchors, profile".into(),
+                    hint: Some("Run `backlot-cli --help` or `backlot-cli new --help` to get started.".into()),
+                });
+                println!("{}", report.render(OutputFormat::Json));
+            } else {
+                let _ = Cli::command().print_help();
+                println!();
+            }
             ExitCode::SUCCESS
         }
     }
@@ -1707,7 +2170,75 @@ fn collect_doctor_snapshot(
     }
 }
 
-fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
+fn build_doctor_bundle(
+    bundle_path: &Path,
+    game_root: &Path,
+    data_root_override: Option<PathBuf>,
+    report: &DiagnosticReport,
+) -> Result<usize, String> {
+    let paths = backlot_bridge::BacklotPaths::resolve(game_root, data_root_override);
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let rep_json = devtools_cli::redact_user_paths(&report.render_with_color(OutputFormat::Json, false));
+    entries.push(("doctor_report.json".to_string(), rep_json.into_bytes()));
+
+    let mut add_redacted_file = |zip_name: &str, disk_path: &Path| {
+        if let Ok(bytes) = fs::read(disk_path) {
+            let max_bytes = bytes.len().min(2 * 1024 * 1024);
+            let slice = &bytes[..max_bytes];
+            if let Ok(text) = std::str::from_utf8(slice) {
+                let clean = devtools_cli::redact_user_paths(text);
+                entries.push((zip_name.to_string(), clean.into_bytes()));
+            } else {
+                entries.push((zip_name.to_string(), slice.to_vec()));
+            }
+        }
+    };
+
+    for (zip_name, p) in [
+        ("BacklotLoader.log", paths.game_root.join("BacklotLoader.log")),
+        ("logs/backlot.log", paths.logs_dir.join("backlot.log")),
+        ("logs/boot_selftest.json", paths.logs_dir.join("boot_selftest.json")),
+        ("logs/crash_summary.txt", paths.logs_dir.join("crash_summary.txt")),
+        ("logs/BacklotCrash.json", paths.logs_dir.join("BacklotCrash.json")),
+        ("user/safe_mode.toml", paths.user_dir.join("safe_mode.toml")),
+        ("user/overrides.toml", paths.user_dir.join("overrides.toml")),
+    ] {
+        if p.is_file() {
+            add_redacted_file(zip_name, &p);
+        }
+    }
+
+    let mut crashes: Vec<PathBuf> = fs::read_dir(&paths.logs_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("crash_") && n.ends_with(".json"))
+        })
+        .collect();
+    crashes.sort();
+    if let Some(latest) = crashes.last() {
+        let name = latest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("crash_latest.json");
+        add_redacted_file(&format!("logs/{name}"), latest);
+    }
+
+    let refs: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    devtools_cli::write_zip_archive(bundle_path, &refs).map_err(|e| e.to_string())?;
+    Ok(entries.len())
+}
+
+fn run_doctor_report(args: &[String]) -> DiagnosticReport {
     let mut report = DiagnosticReport::new("doctor");
     let game_root = PathBuf::from(flag_value(args, "--game-root").unwrap_or("."));
     let data_root_override = flag_value(args, "--data-root").map(PathBuf::from);
@@ -1717,13 +2248,20 @@ fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
     let tail_lines: usize = flag_value(args, "--lines")
         .and_then(|s| s.parse().ok())
         .unwrap_or(40);
+    let strict = args.iter().any(|a| a == "--strict");
+    let bundle_path = flag_value(args, "--bundle").map(PathBuf::from);
 
-    let snap = collect_doctor_snapshot(&game_root, data_root_override, tail_lines);
+    let snap = collect_doctor_snapshot(&game_root, data_root_override.clone(), tail_lines);
     let live_ipc = studio::handle_live_status_api(port);
 
+    let asi_present = snap.present_files.iter().any(|f| f == "Backlot/Backlot.asi");
     report.push(Diagnostic {
-        code: "I0950".into(),
-        severity: Severity::Info,
+        code: if strict && !asi_present { "E0950" } else { "I0950" }.into(),
+        severity: if strict && !asi_present {
+            Severity::Error
+        } else {
+            Severity::Info
+        },
         path: Some(snap.game_root.clone()),
         field: Some("install".into()),
         message: format!(
@@ -1733,7 +2271,7 @@ fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
             snap.plugin_count,
             snap.data_root
         ),
-        hint: if !snap.present_files.iter().any(|f| f == "Backlot/Backlot.asi") {
+        hint: if !asi_present {
             Some("Pass `--game-root <GAME_DIR>` pointing to your GTA6.exe / RDR2.exe folder.".into())
         } else {
             None
@@ -1779,7 +2317,11 @@ fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
     if let (Some(cpath), Some(excerpt)) = (&snap.latest_crash_path, &snap.latest_crash_excerpt) {
         report.push(Diagnostic {
             code: "W0954".into(),
-            severity: Severity::Warning,
+            severity: if strict {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
             path: Some(cpath.clone()),
             field: Some("crash_report".into()),
             message: excerpt.clone(),
@@ -1793,11 +2335,11 @@ fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
             format!(" details=[{}]", st.details.join("; "))
         };
         report.push(Diagnostic {
-            code: if st.passed { "I0955" } else { "W0955" }.into(),
+            code: if st.passed { "I0955" } else { "E0955" }.into(),
             severity: if st.passed {
                 Severity::Info
             } else {
-                Severity::Warning
+                Severity::Error
             },
             path: snap.boot_selftest_path.clone(),
             field: Some("boot_selftest".into()),
@@ -1813,8 +2355,8 @@ fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
         });
     } else if let Some(err) = &snap.boot_selftest_error {
         report.push(Diagnostic {
-            code: "W0955".into(),
-            severity: Severity::Warning,
+            code: "E0955".into(),
+            severity: Severity::Error,
             path: snap.boot_selftest_path.clone(),
             field: Some("boot_selftest".into()),
             message: format!("failed to parse boot_selftest.json: {err}"),
@@ -1822,13 +2364,112 @@ fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
         });
     }
 
+    if let Some(bundle_out) = bundle_path {
+        match build_doctor_bundle(&bundle_out, &game_root, data_root_override, &report) {
+            Ok(entry_count) => report.push(Diagnostic {
+                code: "I0956".into(),
+                severity: Severity::Info,
+                path: Some(bundle_out.display().to_string()),
+                field: Some("bundle".into()),
+                message: format!("wrote redacted diagnostic bundle ({entry_count} files)"),
+                hint: Some("Safe to attach this ZIP archive to bug reports.".into()),
+            }),
+            Err(err) => report.push(Diagnostic {
+                code: "E0956".into(),
+                severity: Severity::Error,
+                path: Some(bundle_out.display().to_string()),
+                field: Some("bundle".into()),
+                message: format!("failed to create diagnostic bundle: {err}"),
+                hint: None,
+            }),
+        }
+    }
+
+    report
+}
+
+fn cmd_doctor(args: &[String], format: OutputFormat) -> ExitCode {
+    let report = run_doctor_report(args);
     println!("{}", report.render(format));
-    ExitCode::SUCCESS
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[cfg(test)]
 mod doctor_tests {
     use super::*;
+
+    #[test]
+    fn lint_autofix_repairs_common_manifest_issues_and_creates_backup() {
+        let dir = std::env::temp_dir().join(format!("backlot_lint_fix_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("manifest.toml");
+        // Missing `schema_version = 1`, missing `[pack].version`, uppercase/spaces in `id`, CRLF endings.
+        fs::write(
+            &manifest_path,
+            "[pack]\r\nid = \"Acme.Cool Pack\"   \r\nname = \"Cool\"\r\nmin_framework_version = \"0.1.0\"\r\n\r\n[[overrides]]\r\nid = \"ovr1\"\r\ntarget_scene = \"acme.grappling-core:cqc_wall_pin\"\r\ntarget_node = \"approach_grab\"\r\npriority = 50\r\n",
+        )
+        .unwrap();
+
+        let code = cmd_lint(
+            &[manifest_path.display().to_string(), "--fix".into()],
+            OutputFormat::Json,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let updated = fs::read_to_string(&manifest_path).unwrap();
+        assert!(updated.contains("schema_version = 1"));
+        assert!(updated.contains("id = \"acme.cool-pack\""));
+        assert!(updated.contains("version = \"0.1.0\""));
+        assert!(dir.join("manifest.toml.bak").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_bundle_creates_redacted_zip_and_returns_failure_on_failed_selftest() {
+        let dir = std::env::temp_dir().join(format!("backlot_doctor_bundle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        let data = dir.join("data");
+        let zip_out = dir.join("support.zip");
+        fs::create_dir_all(game.join("Backlot")).unwrap();
+        fs::create_dir_all(data.join("logs")).unwrap();
+        fs::write(game.join("Backlot/Backlot.asi"), b"asi").unwrap();
+        fs::write(
+            data.join("logs/backlot.log"),
+            "{\"level\":\"ERROR\",\"msg\":\"C:\\\\Users\\\\SecretUser\\\\Backlot failed\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            data.join("logs/boot_selftest.json"),
+            r#"{"passed":false,"total_checks":4,"failed_checks":1,"details":["addresslib_pe_match:FAIL"]}"#,
+        )
+        .unwrap();
+
+        let args = vec![
+            "--game-root".into(),
+            game.display().to_string(),
+            "--data-root".into(),
+            data.display().to_string(),
+            "--bundle".into(),
+            zip_out.display().to_string(),
+        ];
+        let report = run_doctor_report(&args);
+        assert!(!report.ok, "failed boot_selftest must fail doctor");
+        assert_eq!(cmd_doctor(&args, OutputFormat::Json), ExitCode::FAILURE);
+
+        let zip_bytes = fs::read(&zip_out).unwrap();
+        assert_eq!(&zip_bytes[0..4], b"PK\x03\x04");
+        let zip_str = String::from_utf8_lossy(&zip_bytes);
+        assert!(!zip_str.contains("SecretUser"), "username must be redacted");
+        assert!(zip_str.contains("<USER>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn doctor_collects_files_logs_and_crash_summary() {

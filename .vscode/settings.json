@@ -1,0 +1,15 @@
+{
+  "evenBetterToml.schema.associations": {
+    "**/manifest.toml": "./schemas/manifest.schema.json",
+    "**/plugin.toml": "./schemas/plugin.schema.json",
+    "**/menu.toml": "./schemas/menu.schema.json"
+  },
+  "Lua.runtime.version": "Lua 5.4",
+  "Lua.workspace.library": [
+    "types"
+  ],
+  "Lua.workspace.checkThirdParty": false,
+  "Lua.diagnostics.globals": [
+    "host"
+  ]
+}

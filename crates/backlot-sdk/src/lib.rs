@@ -9,6 +9,7 @@ pub mod menu_manifest;
 pub mod mod_storage;
 pub mod plugin_dir;
 pub mod plugin_manifest;
+pub mod plugin_watcher;
 pub mod rpc;
 pub mod ui;
 
@@ -49,20 +50,22 @@ pub use loader::{
     LoadedNativePlugin, LoadedNativePluginSummary, NativeLoadError,
 };
 pub use lua_sandbox::{
-    LuaPluginSandbox, LuaSandboxError, PluginLogEntry, DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET,
-    DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
-    DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET, MAX_IMPORT_BYTES, MAX_INTERN_KEY_LEN,
+    verify_lua_sandbox_selftest, LuaPluginSandbox, LuaSandboxError, PluginLogEntry,
+    DEFAULT_LUA_FRAME_INSTRUCTION_BUDGET, DEFAULT_LUA_INSTRUCTION_BUDGET,
+    DEFAULT_LUA_MEMORY_BYTES, DEFAULT_LUA_SIM_TICK_INSTRUCTION_BUDGET, MAX_IMPORT_BYTES,
+    MAX_INTERN_KEY_LEN,
 };
 pub use plugin_dir::{
-    discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_with_config,
-    load_plugins_from_dir_with_env, load_plugins_from_dir_with_env_and_rpc,
-    load_plugins_from_dir_with_storage, LoadedPluginRecord, LoadedPluginSet, PluginKind,
-    PluginLoadFailure, MAX_LUA_SCRIPT_BYTES,
+    discover_plugin_paths, load_plugins_from_dir, load_plugins_from_dir_filtered,
+    load_plugins_from_dir_with_config, load_plugins_from_dir_with_env,
+    load_plugins_from_dir_with_env_and_rpc, load_plugins_from_dir_with_storage, LoadedPluginRecord,
+    LoadedPluginSet, PluginKind, PluginLoadFailure, PluginLoadFilter, MAX_LUA_SCRIPT_BYTES,
 };
 pub use plugin_manifest::{
     load_plugin_manifest_bounded, parse_plugin_manifest_toml, sort_manifested_plugins,
     PluginManifest, PluginManifestError, CAPABILITY_ON_FRAME, MAX_PLUGIN_MANIFEST_BYTES,
 };
+pub use plugin_watcher::PluginDirWatcher;
 pub use ui::{
     HudMeterEntry, InteractionPrompt, PromptMode, RadialMenuEntry, UiRegistry, MAX_HUD_METERS,
     MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
@@ -1422,5 +1425,37 @@ end
         let err_stats = prof.iter().find(|p| p.plugin_id == "err.mod").unwrap();
         assert_eq!(err_stats.last_error.as_deref(), Some("lua stack: line 42 bad field"));
         assert_eq!(err_stats.disabled_hooks, 1);
+    }
+
+    #[test]
+    fn hook_dispatcher_tracks_active_plugin_veh_context_and_restores_on_exit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let mut dispatcher = HookDispatcher::new(3);
+        let expected_hash = backlot_bridge::hash_canonical_str("acme.veh-scope");
+        let observed = Arc::new(AtomicU64::new(0));
+        let observed_cb = Arc::clone(&observed);
+        dispatcher.register(
+            HookKind::OnTick1Hz,
+            "acme.veh-scope",
+            expected_hash,
+            10,
+            Box::new(move |_ev, _ctx| {
+                observed_cb.store(backlot_bridge::active_veh_plugin_hash(), Ordering::SeqCst);
+                assert_eq!(
+                    backlot_bridge::resolve_veh_plugin_name(expected_hash).as_deref(),
+                    Some("acme.veh-scope")
+                );
+                Ok(HookResult::PassThrough)
+            }),
+        );
+
+        assert_eq!(backlot_bridge::thread_active_veh_plugin_hash(), 0);
+        let mut ctx = HookDispatchContext::new(vec![]);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 1, 0, 0, 0);
+        assert_eq!(dispatcher.dispatch(&ev, &mut ctx), Ok(HookResult::PassThrough));
+        assert_eq!(observed.load(Ordering::SeqCst), expected_hash);
+        assert_eq!(backlot_bridge::thread_active_veh_plugin_hash(), 0);
     }
 }

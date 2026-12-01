@@ -5,7 +5,10 @@ use std::{
     path::Path,
 };
 
-use backlot_bridge::{backup_path_for, write_file_atomic_with_backup};
+use backlot_bridge::{
+    backup_generation_path_for, write_file_atomic_with_rolling_backups,
+    DEFAULT_ROLLING_BACKUP_GENERATIONS,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,6 +19,8 @@ use crate::{
 
 pub const SIDECAR_MAGIC: &str = "GTASIM1";
 pub const SIDECAR_SCHEMA_VERSION: u32 = 1;
+/// Number of rolling `.simstate.bak*` generations retained for sidecar saves.
+pub const DEFAULT_SIDECAR_BACKUP_GENERATIONS: usize = DEFAULT_ROLLING_BACKUP_GENERATIONS;
 pub const MAX_SIDECAR_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SIDECAR_PROFILES: usize = 16_384;
 pub const MAX_PLUGIN_COSAVE_PLUGINS: usize = 64;
@@ -250,7 +255,7 @@ pub fn save_sidecar_atomic_full(
     };
 
     let json = serde_json::to_vec_pretty(&envelope)?;
-    write_file_atomic_with_backup(path, &json)?;
+    write_file_atomic_with_rolling_backups(path, &json, DEFAULT_SIDECAR_BACKUP_GENERATIONS)?;
     Ok(envelope)
 }
 
@@ -411,21 +416,21 @@ fn validate_plugin_data(
     Ok(())
 }
 
-/// Load a sidecar from `path`, falling back to `<file_name>.bak` on failure.
-/// Returns `(envelope, used_backup)`.
+/// Load a sidecar from `path`, falling back through up to `DEFAULT_SIDECAR_BACKUP_GENERATIONS`
+/// rolling `.bak*` files on failure. Returns `(envelope, used_backup)`.
 pub fn load_sidecar_with_backup(path: &Path) -> Result<(SidecarEnvelope, bool), PersistenceError> {
     match load_sidecar(path) {
         Ok(env) => Ok((env, false)),
         Err(primary_err) => {
-            let bak_path = backup_path_for(path);
-            if bak_path.exists() {
-                match load_sidecar(&bak_path) {
-                    Ok(env) => Ok((env, true)),
-                    Err(_) => Err(primary_err),
+            for gen in 1..=DEFAULT_SIDECAR_BACKUP_GENERATIONS {
+                let bak_path = backup_generation_path_for(path, gen);
+                if bak_path.exists() {
+                    if let Ok(env) = load_sidecar(&bak_path) {
+                        return Ok((env, true));
+                    }
                 }
-            } else {
-                Err(primary_err)
             }
+            Err(primary_err)
         }
     }
 }

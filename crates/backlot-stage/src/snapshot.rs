@@ -386,6 +386,14 @@ impl AnimStreamLedger {
     pub fn refcount(&self, dict: AnimDictHash) -> DictRefCount {
         self.entries.get(&dict).copied().unwrap_or_default()
     }
+
+    /// Snapshot all tracked `(dict_hash, total_refcount, pinned_by_scene_or_direct)` entries.
+    pub fn entries_snapshot(&self) -> Vec<(AnimDictHash, u32, bool)> {
+        self.entries
+            .iter()
+            .map(|(&dict, rc)| (dict, rc.total(), rc.active_scene_refs > 0 || rc.direct_clip_refs > 0))
+            .collect()
+    }
 }
 
 /// Maximum number of retired manifest generations retained before older generations are considered expired.

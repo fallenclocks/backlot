@@ -9,6 +9,7 @@ pub mod dumpers;
 pub mod dx12_overlay;
 pub mod intercept;
 pub mod native_invoker;
+pub mod overlay_tessellator;
 pub mod rdr2_natives;
 pub mod scripthook_rdr2;
 pub mod seh;
@@ -43,9 +44,16 @@ pub use intercept::{
     DEFAULT_SNIFFER_RING_CAP,
 };
 pub use dx12_overlay::{
-    global_overlay_queue, project_world_to_screen, push_world_axes_3d, push_world_box_3d,
-    push_world_line_3d, rasterize_draw_list_rgba, CameraProjection, OverlayColor, OverlayCommand,
-    OverlayDrawList, OverlayFrameQueue, OverlayKeyEvent,
+    global_overlay_queue, poll_xinput_gamepad_to_queue, project_world_to_screen,
+    push_world_axes_3d, push_world_box_3d, push_world_line_3d, rasterize_draw_list_rgba,
+    CameraProjection, OverlayColor, OverlayCommand, OverlayDrawList, OverlayFrameQueue,
+    OverlayKeyEvent, OverlayPointerEvent, OverlayPointerKind, VK_GAMEPAD_A, VK_GAMEPAD_B,
+    VK_GAMEPAD_DPAD_DOWN, VK_GAMEPAD_DPAD_LEFT, VK_GAMEPAD_DPAD_RIGHT, VK_GAMEPAD_DPAD_UP,
+    VK_GAMEPAD_LEFT_SHOULDER, VK_GAMEPAD_RIGHT_SHOULDER, VK_GAMEPAD_X, VK_GAMEPAD_Y,
+};
+pub use overlay_tessellator::{
+    build_font_atlas_rgba8, glyph_bitmap_8x8, tessellate_draw_list, OverlayVertex,
+    TessellatedOverlay, FONT_ATLAS_H, FONT_ATLAS_W, MAX_OVERLAY_INDICES, MAX_OVERLAY_VERTICES,
 };
 pub use native_invoker::{
     LiveNativeHandlerTable, NativeHandlerFn, NativeHandlerTable, NativeStringArena,
