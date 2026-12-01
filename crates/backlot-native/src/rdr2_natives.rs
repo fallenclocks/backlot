@@ -57,8 +57,10 @@ pub const GET_PED_BONE_COORDS: u64 = 0x17C0_7FC6_40E8_6B4E;
 pub const REQUEST_ANIM_DICT: u64 = 0xA862_A2AD_321F_94B4;
 pub const HAS_ANIM_DICT_LOADED: u64 = 0x27FF_6FE8_009B_40CA;
 pub const REMOVE_ANIM_DICT: u64 = 0x4763_1450_53A3_3D46;
+pub const DOES_ANIM_DICT_EXIST: u64 = 0x537F_44CB_0D7F_150D;
 pub const TASK_PLAY_ANIM: u64 = 0xEA47_FE37_1916_5B94;
 pub const STOP_ANIM_TASK: u64 = 0x97FF_36A1_D40E_A00A;
+pub const IS_ENTITY_PLAYING_ANIM: u64 = 0xDEE4_9D5C_A6C4_9148;
 
 // --- CAMERA ---
 pub const CREATE_CAM_WITH_PARAMS: u64 = 0x40C2_3491_CE83_708E;
@@ -181,8 +183,10 @@ pub const RDR2_PHASE1_NATIVE_CATALOG: &[(u64, &str)] = &[
     (REQUEST_ANIM_DICT, "REQUEST_ANIM_DICT"),
     (HAS_ANIM_DICT_LOADED, "HAS_ANIM_DICT_LOADED"),
     (REMOVE_ANIM_DICT, "REMOVE_ANIM_DICT"),
+    (DOES_ANIM_DICT_EXIST, "DOES_ANIM_DICT_EXIST"),
     (TASK_PLAY_ANIM, "TASK_PLAY_ANIM"),
     (STOP_ANIM_TASK, "STOP_ANIM_TASK"),
+    (IS_ENTITY_PLAYING_ANIM, "IS_ENTITY_PLAYING_ANIM"),
     (CREATE_CAM_WITH_PARAMS, "CREATE_CAM_WITH_PARAMS"),
     (SET_CAM_COORD, "SET_CAM_COORD"),
     (SET_CAM_ROT, "SET_CAM_ROT"),
@@ -276,6 +280,31 @@ pub const RDR2_PHASE1_NATIVE_CATALOG: &[(u64, &str)] = &[
     (NETWORK_IS_IN_SESSION, "NETWORK_IS_IN_SESSION"),
     (NETWORK_IS_GAME_IN_PROGRESS, "NETWORK_IS_GAME_IN_PROGRESS"),
 ];
+
+/// Resolve a canonical RDR2 native symbol (case-insensitive) or hex hash (`0x...`) into `(hash, name)`.
+pub fn resolve_native_name_or_hash(input: &str) -> Option<(u64, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        let clean: String = hex.chars().filter(|&c| c != '_').collect();
+        let hash = u64::from_str_radix(&clean, 16).ok()?;
+        let label = RDR2_PHASE1_NATIVE_CATALOG
+            .iter()
+            .find(|(h, _)| *h == hash)
+            .map(|(_, name)| (*name).to_string())
+            .unwrap_or_else(|| format!("0x{hash:016X}"));
+        return Some((hash, label));
+    }
+    RDR2_PHASE1_NATIVE_CATALOG
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(trimmed))
+        .map(|(h, name)| (*h, (*name).to_string()))
+}
 
 #[cfg(test)]
 mod tests {

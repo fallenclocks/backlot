@@ -2,6 +2,7 @@ mod audit_cli;
 mod conformance;
 mod devtools_cli;
 mod diagnostics;
+mod live_cli;
 mod scaffold;
 mod store;
 mod studio;
@@ -1721,6 +1722,11 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Probe, trace, hot-reload, or invoke natives on a live running Backlot session over IPC.
+    Live {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 fn resolve_cli_format(cli_format: Option<FormatArg>, args: &[String]) -> OutputFormat {
@@ -1803,6 +1809,10 @@ fn main() -> ExitCode {
             audit_cli::cmd_audit(&args, fmt)
         }
         Some(Commands::Studio { args }) => studio::cmd_studio(&args),
+        Some(Commands::Live { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            live_cli::cmd_live(&args, fmt)
+        }
         Some(Commands::IkProbe { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_ik_probe(&args, fmt)

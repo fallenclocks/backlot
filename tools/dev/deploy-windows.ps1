@@ -1,24 +1,34 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$GameRoot,
+    [ValidateSet("release", "dev-fast", "dev")]
+    [string]$Profile = "release",
     [switch]$Build,
-    [switch]$NoLoader
+    [switch]$NoLoader,
+    [switch]$IncludePocs
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 
 if ($Build) {
-    Write-Host "[backlot-deploy] Building release binaries..." -ForegroundColor Cyan
+    Write-Host "[backlot-deploy] Building binaries (profile=$Profile)..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {
-        cargo build --release -p backlot-asi -p backlot-loader -p backlot-cli
+        if ($Profile -eq "release") {
+            cargo build --release -p backlot-asi -p backlot-loader -p backlot-cli
+        } elseif ($Profile -eq "dev-fast") {
+            cargo build --profile dev-fast -p backlot-asi -p backlot-loader -p backlot-cli
+        } else {
+            cargo build -p backlot-asi -p backlot-loader -p backlot-cli
+        }
     } finally {
         Pop-Location
     }
 }
 
-$ReleaseDir = Join-Path $RepoRoot "target\release"
+$OutSubdir = if ($Profile -eq "dev") { "debug" } else { $Profile }
+$ReleaseDir = Join-Path $RepoRoot "target\$OutSubdir"
 $BacklotDir = Join-Path $GameRoot "Backlot"
 New-Item -ItemType Directory -Force -Path $BacklotDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $BacklotDir "packs") | Out-Null
@@ -47,6 +57,30 @@ log_file = "BacklotLoader.log"
 "@ | Set-Content -Path $LoaderToml -Encoding UTF8
         Write-Host "[backlot-deploy] Created default BacklotLoader.toml" -ForegroundColor Green
     }
+}
+
+if ($IncludePocs) {
+    $PocRoot = Join-Path $RepoRoot "showcase\phase1-pocs"
+    foreach ($packSrc in @(
+        "freecam\packs\backlot.poc.freecam",
+        "floss-emote\packs\backlot.poc.floss"
+    )) {
+        $full = Join-Path $PocRoot $packSrc
+        if (Test-Path $full) {
+            Copy-Item $full (Join-Path $BacklotDir "packs") -Recurse -Force
+        }
+    }
+    foreach ($pluginSrc in @(
+        "freecam\plugins\freecam",
+        "floss-emote\plugins\floss-emote",
+        "gameplay-sandbox\plugins\gameplay-sandbox"
+    )) {
+        $full = Join-Path $PocRoot $pluginSrc
+        if (Test-Path $full) {
+            Copy-Item $full (Join-Path $BacklotDir "plugins") -Recurse -Force
+        }
+    }
+    Write-Host "[backlot-deploy] Synced Phase 1 PoC packs & plugins" -ForegroundColor Green
 }
 
 $CliSrc = Join-Path $ReleaseDir "backlot-cli.exe"

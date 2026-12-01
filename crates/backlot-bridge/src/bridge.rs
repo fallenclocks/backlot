@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     command_queue::StampedCommand,
     intercept::InterceptedGameEvent,
+    ipc::{LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry},
     streaming::{StreamResourceKind, StreamResourceStatus},
     types::{AnimDictHash, EntityHandle, SpatialClearance, SurfaceHit, TickId, WorldSnapshot},
 };
@@ -69,6 +70,30 @@ pub trait GameBridge: Send + 'static {
     /// Returns `true` when an online / multiplayer network session is active (fail-closed safety gate).
     fn is_online_session_active(&mut self) -> bool {
         false
+    }
+
+    /// Short human-readable label for the active execution backend (`mock`, `stub`, `scripthook`, `direct_rage`).
+    fn backend_mode_label(&self) -> &'static str {
+        "mock"
+    }
+
+    /// Invoke a single native by canonical name or hex hash on the live script fiber (dev/diagnostics).
+    fn invoke_live_native(
+        &mut self,
+        name_or_hash: &str,
+        _args: &[LiveNativeArg],
+    ) -> LiveNativeCallResult {
+        LiveNativeCallResult {
+            ok: false,
+            native_name: name_or_hash.to_string(),
+            error: Some("live native invocation is not supported on this bridge".into()),
+            ..LiveNativeCallResult::default()
+        }
+    }
+
+    /// Return up to `limit` most recent live native / anim / camera trace entries.
+    fn recent_native_traces(&self, _limit: usize) -> Vec<LiveNativeTraceEntry> {
+        Vec::new()
     }
 
     /// Synchronous ground-slope & bounding clearance probe before entering Stage 2.

@@ -65,6 +65,18 @@ all = { level = "warn", priority = -1 }
 [profile.dev]
 panic = "unwind"
 
+# Fast incremental profile for live RDR2 dev iteration: dependencies stay optimized (cached once),
+# while workspace crates rebuild incrementally in ~10-25s instead of ~4m full thin-LTO release.
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+incremental = true
+debug = "line-tables-only"
+panic = "unwind"
+
+[profile.dev-fast.package."*"]
+opt-level = 2
+
 [profile.release]
 panic = "unwind"
 lto = "thin"

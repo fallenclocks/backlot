@@ -67,7 +67,7 @@ pub use scripthook_rdr2::ScriptHookRdr2Exports;
 pub use seh::{is_seh_guard_active_on_current_thread, seh_probe_read_u64, try_seh, SehFault};
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, RwLock},
     thread::ThreadId,
 };
@@ -76,10 +76,11 @@ use backlot_bridge::{
     bones::bone_id_to_name, default_biped_bones, ActorSnapshot, ActorStateFlags, AnimClipHash,
     AnimCommand, AnimDictHash, AnimDictStatus, BonePoseOverride, BridgeCapabilities,
     CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand, EntityHandle,
-    EventsCommand, GameBridge, InternedId, LimbSlot, MenuUiCommand, NativeCommand, PedCommand,
-    ResourceStreamLedger, SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance,
-    StampedCommand, StreamResourceKind, StreamResourceStatus, SurfaceHit, TickId, TransformPod,
-    VehicleCommand, VehicleSnapshot, WearableFlags, WorldFxCommand, WorldSnapshot,
+    EventsCommand, GameBridge, InternedId, LimbSlot, LiveNativeArg, LiveNativeCallResult,
+    LiveNativeTraceEntry, MenuUiCommand, NativeCommand, PedCommand, ResourceStreamLedger,
+    SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand,
+    StreamResourceKind, StreamResourceStatus, SurfaceHit, TickId, TransformPod, VehicleCommand,
+    VehicleSnapshot, WearableFlags, WorldFxCommand, WorldSnapshot,
 };
 pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
 
@@ -567,6 +568,27 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
 
     fn is_online_session_active(&mut self) -> bool {
         false
+    }
+
+    fn backend_mode_label(&self) -> &'static str {
+        "stub"
+    }
+
+    fn invoke_live_native(
+        &mut self,
+        name_or_hash: &str,
+        _args: &[LiveNativeArg],
+    ) -> LiveNativeCallResult {
+        LiveNativeCallResult {
+            ok: false,
+            native_name: name_or_hash.to_string(),
+            error: Some("live native invocation unsupported on stub backend".into()),
+            ..LiveNativeCallResult::default()
+        }
+    }
+
+    fn recent_native_traces(&self, _limit: usize) -> Vec<LiveNativeTraceEntry> {
+        Vec::new()
     }
 
     fn configure_runtime_tables(
@@ -2174,6 +2196,10 @@ pub struct Win32Rage9Ops {
     pending_skeleton_actors: Vec<CrActorSkeletonOverride>,
     /// Queued vehicle spawns awaiting async `REQUEST_MODEL` / `HAS_MODEL_LOADED` completion.
     pending_vehicle_spawns: Vec<(u32, [f32; 3], f32, u8)>,
+    /// Ring buffer of recent live native / animation / camera calls for `backlot-cli live trace`.
+    native_trace: VecDeque<LiveNativeTraceEntry>,
+    native_trace_seq: u64,
+    last_trace_tick: TickId,
 }
 
 impl Default for Win32Rage9Ops {
@@ -2232,6 +2258,9 @@ impl Win32Rage9Ops {
             skeleton_tick: 0,
             pending_skeleton_actors: Vec::new(),
             pending_vehicle_spawns: Vec::new(),
+            native_trace: VecDeque::with_capacity(128),
+            native_trace_seq: 0,
+            last_trace_tick: 0,
         }
     }
 
@@ -2283,6 +2312,20 @@ impl Win32Rage9Ops {
 
     pub fn mode(&self) -> LiveBackendMode {
         self.mode
+    }
+
+    fn record_native_trace(&mut self, op: &str, detail: String, ok: bool) {
+        self.native_trace_seq = self.native_trace_seq.saturating_add(1);
+        if self.native_trace.len() >= 128 {
+            self.native_trace.pop_front();
+        }
+        self.native_trace.push_back(LiveNativeTraceEntry {
+            seq: self.native_trace_seq,
+            tick: self.last_trace_tick,
+            op: op.to_string(),
+            detail,
+            ok,
+        });
     }
 
     pub fn stub_inner(&self) -> &StubNativeOps {
@@ -2465,9 +2508,16 @@ impl Win32Rage9Ops {
                 &[arg_i32(amount), 0, 0x2FA7_9502],
             );
         }
-        self.call_native_readonly(rdr2_natives::MONEY_GET_CASH_BALANCE, &[])
+        let balance = self
+            .call_native_readonly(rdr2_natives::MONEY_GET_CASH_BALANCE, &[])
             .map(|r| r[0] as i32)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        self.record_native_trace(
+            "ADJUST_CASH",
+            format!("delta_cents={delta_cents} new_balance_cents={balance}"),
+            true,
+        );
+        balance
     }
 
     /// Grant a weapon (e.g. `joaat("WEAPON_REVOLVER_CATTLEMAN")`) to `ped`.
@@ -2589,6 +2639,113 @@ impl Rage9NativeOps for Win32Rage9Ops {
         false
     }
 
+    fn backend_mode_label(&self) -> &'static str {
+        match self.mode {
+            LiveBackendMode::StubFallback => "stub",
+            LiveBackendMode::ScriptHookRdr2 => "scripthook",
+            LiveBackendMode::DirectRage => "direct_rage",
+        }
+    }
+
+    fn invoke_live_native(
+        &mut self,
+        name_or_hash: &str,
+        args: &[LiveNativeArg],
+    ) -> LiveNativeCallResult {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, decode_vec3};
+
+        if self.mode == LiveBackendMode::StubFallback {
+            return LiveNativeCallResult {
+                ok: false,
+                native_name: name_or_hash.to_string(),
+                error: Some("backend is StubFallback (not attached to live RAGE script fiber)".into()),
+                ..LiveNativeCallResult::default()
+            };
+        }
+        let Some((hash, name)) = rdr2_natives::resolve_native_name_or_hash(name_or_hash) else {
+            return LiveNativeCallResult {
+                ok: false,
+                native_name: name_or_hash.to_string(),
+                error: Some(format!(
+                    "unknown native `{name_or_hash}` (use a canonical RDR2 name or 0x<hex> hash)"
+                )),
+                ..LiveNativeCallResult::default()
+            };
+        };
+        if args.len() > MAX_NATIVE_ARGS {
+            return LiveNativeCallResult {
+                ok: false,
+                native_name: name,
+                native_hash_hex: format!("0x{hash:016X}"),
+                error: Some(format!("too many args ({} > {MAX_NATIVE_ARGS})", args.len())),
+                ..LiveNativeCallResult::default()
+            };
+        }
+
+        let mut raw_args = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                LiveNativeArg::Int(v) => raw_args.push(*v as u64),
+                LiveNativeArg::Float(f) => raw_args.push(arg_f32(*f)),
+                LiveNativeArg::Bool(b) => raw_args.push(arg_bool(*b)),
+                LiveNativeArg::Str(s) => {
+                    if let Some(j) = s.strip_prefix("joaat:") {
+                        raw_args.push(u64::from(rdr2_natives::joaat(j)));
+                    } else {
+                        raw_args.push(self.push_cstr_ptr(s));
+                    }
+                }
+            }
+        }
+
+        let res = self.call_native_readonly(hash, &raw_args);
+        match res {
+            Some(ret) => {
+                let ret_i32 = ret[0] as i32;
+                let ret_f32 = f32::from_bits(ret[0] as u32);
+                let ret_bool = (ret[0] & 1) != 0;
+                let ret_vec3 = decode_vec3(ret);
+                self.record_native_trace(
+                    "CALL_NATIVE",
+                    format!("{name}(argc={}) -> i32={ret_i32} f32={ret_f32:.3} raw=0x{:x}", raw_args.len(), ret[0]),
+                    true,
+                );
+                LiveNativeCallResult {
+                    ok: true,
+                    native_name: name,
+                    native_hash_hex: format!("0x{hash:016X}"),
+                    ret_raw: ret,
+                    ret_i32,
+                    ret_f32,
+                    ret_bool,
+                    ret_vec3,
+                    error: None,
+                }
+            }
+            None => {
+                self.record_native_trace(
+                    "CALL_NATIVE",
+                    format!("{name}(0x{hash:016X}) failed (unresolved handler or SEH fault)"),
+                    false,
+                );
+                LiveNativeCallResult {
+                    ok: false,
+                    native_name: name,
+                    native_hash_hex: format!("0x{hash:016X}"),
+                    error: Some("native handler unresolved or faulted under SEH".into()),
+                    ..LiveNativeCallResult::default()
+                }
+            }
+        }
+    }
+
+    fn recent_native_traces(&self, limit: usize) -> Vec<LiveNativeTraceEntry> {
+        let cap = if limit == 0 { 64 } else { limit.min(128) };
+        let skip = self.native_trace.len().saturating_sub(cap);
+        self.native_trace.iter().skip(skip).cloned().collect()
+    }
+
     fn configure_runtime_tables(
         &mut self,
         address_lib: Option<AddressLib>,
@@ -2625,6 +2782,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
 
         out.clear_in_place();
         out.tick = tick;
+        self.last_trace_tick = tick;
         self.string_arena.reset();
 
         // Drain any queued vehicle spawns once their streamed model finishes loading.
@@ -2914,8 +3072,22 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if prev == 0 {
             if let Some(name) = known_name {
                 if let Some(live_name) = Self::resolve_live_anim_dict(&name) {
-                    let ptr = self.push_cstr_ptr(live_name);
-                    let _ = self.call_native_readonly(crate::rdr2_natives::REQUEST_ANIM_DICT, &[ptr]);
+                    let live_owned = live_name.to_string();
+                    let ptr = self.push_cstr_ptr(&live_owned);
+                    let ok = self
+                        .call_native_readonly(crate::rdr2_natives::REQUEST_ANIM_DICT, &[ptr])
+                        .is_some();
+                    self.record_native_trace(
+                        "REQUEST_ANIM_DICT",
+                        format!("req=`{name}` live=`{live_owned}` ok={ok}"),
+                        ok,
+                    );
+                } else {
+                    self.record_native_trace(
+                        "REQUEST_ANIM_DICT",
+                        format!("virtual=`{name}` -> auto-loaded"),
+                        true,
+                    );
                 }
             } else {
                 self.inner.request_anim_dict(dict);
@@ -3111,23 +3283,32 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     } else {
                         1 // full-body loop
                     };
-                    let _ = self.call_native_readonly(
-                        crate::rdr2_natives::TASK_PLAY_ANIM,
-                        &[
-                            arg_i32(ped),
-                            d_ptr,
-                            c_ptr,
-                            arg_f32(blend_in_speed),
-                            arg_f32(blend_out_speed),
-                            arg_i32(-1),
-                            arg_i32(flags),
-                            arg_f32(params.phase.clamp(0.0, 1.0)),
-                            arg_bool(false),
-                            0,
-                            arg_bool(false),
-                            0,
-                            arg_bool(false),
-                        ],
+                    let ok = self
+                        .call_native_readonly(
+                            crate::rdr2_natives::TASK_PLAY_ANIM,
+                            &[
+                                arg_i32(ped),
+                                d_ptr,
+                                c_ptr,
+                                arg_f32(blend_in_speed),
+                                arg_f32(blend_out_speed),
+                                arg_i32(-1),
+                                arg_i32(flags),
+                                arg_f32(params.phase.clamp(0.0, 1.0)),
+                                arg_bool(false),
+                                0,
+                                arg_bool(false),
+                                0,
+                                arg_bool(false),
+                            ],
+                        )
+                        .is_some();
+                    self.record_native_trace(
+                        "TASK_PLAY_ANIM",
+                        format!(
+                            "ped={ped} dict=`{live_dict}` clip=`{live_clip}` flags={flags} blend={blend_in_speed:.1} ok={ok}"
+                        ),
+                        ok,
                     );
                 }
             }
@@ -5953,6 +6134,30 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return false;
         }
         self.ops.is_online_session_active()
+    }
+
+    fn backend_mode_label(&self) -> &'static str {
+        self.ops.backend_mode_label()
+    }
+
+    fn invoke_live_native(
+        &mut self,
+        name_or_hash: &str,
+        args: &[LiveNativeArg],
+    ) -> LiveNativeCallResult {
+        if !self.check_fiber_affinity() {
+            return LiveNativeCallResult {
+                ok: false,
+                native_name: name_or_hash.to_string(),
+                error: Some("called off bound script fiber".into()),
+                ..LiveNativeCallResult::default()
+            };
+        }
+        self.ops.invoke_live_native(name_or_hash, args)
+    }
+
+    fn recent_native_traces(&self, limit: usize) -> Vec<LiveNativeTraceEntry> {
+        self.ops.recent_native_traces(limit)
     }
 }
 

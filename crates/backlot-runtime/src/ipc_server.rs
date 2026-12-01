@@ -13,12 +13,18 @@ use std::{
 use backlot_bridge::{
     decode_ipc_line, encode_ipc_line,
     ipc::{
-        LiveBootSelfTestSummary, LiveLogEntry, LivePerfSummary, LiveStreamingSnapshot,
-        LiveTelemetryPayload,
+        LiveBootSelfTestSummary, LiveLogEntry, LiveNativeArg, LiveNativeCallResult,
+        LiveNativeTraceEntry, LivePerfSummary, LiveStreamingSnapshot, LiveTelemetryPayload,
     },
     DumpKind, LivePluginProfileEntry, LiveSessionStatus, LiveStructDiffEntry, LiveWorldSummary,
     StudioIpcRequest, StudioIpcResponse, MAX_IPC_LINE_BYTES,
 };
+
+pub type PendingNativeCall = (
+    String,
+    Vec<LiveNativeArg>,
+    std::sync::mpsc::SyncSender<LiveNativeCallResult>,
+);
 
 #[derive(Debug, Default)]
 pub struct LiveIpcState {
@@ -33,9 +39,12 @@ pub struct LiveIpcState {
     pub recent_logs: Vec<LiveLogEntry>,
     pub latest_log_seq: u64,
     pub streaming_stats: LiveStreamingSnapshot,
+    pub native_traces: Vec<LiveNativeTraceEntry>,
     pub pending_jumps: Vec<(u64, String, u8)>,
     pub pending_hot_reload: bool,
     pub pending_garments: Vec<(u64, u8, u8)>,
+    pub pending_native_calls: Vec<PendingNativeCall>,
+    pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
 }
@@ -329,6 +338,34 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             snap.quarantined_pack_ids.truncate(32);
             StudioIpcResponse::StreamingStats(snap)
         }
+        StudioIpcRequest::CallNative { name_or_hash, args } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard
+                .pending_native_calls
+                .push((name_or_hash.clone(), args, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(result) => StudioIpcResponse::NativeCallResult(result),
+                Err(_) => StudioIpcResponse::Error {
+                    message: format!(
+                        "timed out waiting for live script fiber to execute `{name_or_hash}`"
+                    ),
+                },
+            }
+        }
+        StudioIpcRequest::GetNativeTrace { limit } => {
+            let max_entries = if limit == 0 { 64 } else { limit.clamp(1, 128) };
+            let skip = guard.native_traces.len().saturating_sub(max_entries);
+            let entries = guard.native_traces.iter().skip(skip).cloned().collect();
+            StudioIpcResponse::NativeTrace { entries }
+        }
+        StudioIpcRequest::InjectKey { vk } => {
+            guard.pending_injected_keys.push(vk);
+            StudioIpcResponse::ActionAck {
+                ok: true,
+                message: format!("queued virtual key 0x{vk:02X}"),
+            }
+        }
     }
 }
 
@@ -547,5 +584,76 @@ mod tests {
             StudioIpcResponse::StreamingStats(s) => assert_eq!(s.dicts.len(), 64),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ipc_live_native_call_trace_and_inject_key_roundtrip() {
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        {
+            let mut g = state.lock().unwrap();
+            g.native_traces.push(LiveNativeTraceEntry {
+                seq: 1,
+                tick: 10,
+                op: "TASK_PLAY_ANIM".into(),
+                detail: "ped=2 ok=true".into(),
+                ok: true,
+            });
+        }
+
+        let trace_req = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::GetNativeTrace { limit: 8 }).unwrap(),
+        )
+        .unwrap();
+        let trace_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&trace_req, &state)).unwrap();
+        assert!(matches!(
+            trace_resp,
+            StudioIpcResponse::NativeTrace { ref entries } if entries.len() == 1 && entries[0].op == "TASK_PLAY_ANIM"
+        ));
+
+        let key_req =
+            String::from_utf8(encode_ipc_line(&StudioIpcRequest::InjectKey { vk: 0x76 }).unwrap())
+                .unwrap();
+        let key_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&key_req, &state)).unwrap();
+        assert!(matches!(key_resp, StudioIpcResponse::ActionAck { ok: true, .. }));
+        assert_eq!(state.lock().unwrap().pending_injected_keys, vec![0x76]);
+
+        let worker_state = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            for _ in 0..100 {
+                let pending = std::mem::take(&mut worker_state.lock().unwrap().pending_native_calls);
+                if !pending.is_empty() {
+                    for (name, _args, tx) in pending {
+                        let _ = tx.send(LiveNativeCallResult {
+                            ok: true,
+                            native_name: name,
+                            native_hash_hex: "0x096275889B8E0EE0".into(),
+                            ret_i32: 42,
+                            ret_raw: [42, 0, 0],
+                            ..LiveNativeCallResult::default()
+                        });
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let call_req = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::CallNative {
+                name_or_hash: "PLAYER_PED_ID".into(),
+                args: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let call_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&call_req, &state)).unwrap();
+        handle.join().unwrap();
+        assert!(matches!(
+            call_resp,
+            StudioIpcResponse::NativeCallResult(ref r) if r.ok && r.ret_i32 == 42
+        ));
     }
 }

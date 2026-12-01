@@ -61,11 +61,55 @@ pub struct LiveActorSummary {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveWorldSummary {
     pub tick: TickId,
     pub sim_time_sec: f64,
     pub actors: Vec<LiveActorSummary>,
     pub loaded_dict_count: usize,
+    pub player_handle_raw: u32,
+    pub focused_handle_raw: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_pos: Option<[f32; 3]>,
+    pub camera_fov_deg: f32,
+    pub backend_mode: String,
+}
+
+/// Typed argument for live remote native invocation (`StudioIpcRequest::CallNative`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum LiveNativeArg {
+    Int(i64),
+    Float(f32),
+    Bool(bool),
+    Str(String),
+}
+
+/// Decoded return value from a live script-fiber native invocation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveNativeCallResult {
+    pub ok: bool,
+    pub native_name: String,
+    pub native_hash_hex: String,
+    pub ret_raw: [u64; 3],
+    pub ret_i32: i32,
+    pub ret_f32: f32,
+    pub ret_bool: bool,
+    pub ret_vec3: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Single entry in the live native / animation / camera trace ring buffer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveNativeTraceEntry {
+    pub seq: u64,
+    pub tick: TickId,
+    pub op: String,
+    pub detail: String,
+    pub ok: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,6 +312,21 @@ pub enum StudioIpcRequest {
         limit: usize,
     },
     GetStreamingStats,
+    /// Invoke a resolved RAGE native synchronously on the live script fiber.
+    CallNative {
+        name_or_hash: String,
+        #[serde(default)]
+        args: Vec<LiveNativeArg>,
+    },
+    /// Fetch recent native / animation / camera trace entries from the live ring buffer.
+    GetNativeTrace {
+        #[serde(default)]
+        limit: usize,
+    },
+    /// Inject a virtual-key press (`VK_*`) into the live overlay input ring.
+    InjectKey {
+        vk: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,6 +367,10 @@ pub enum StudioIpcResponse {
         latest_seq: u64,
     },
     StreamingStats(LiveStreamingSnapshot),
+    NativeCallResult(LiveNativeCallResult),
+    NativeTrace {
+        entries: Vec<LiveNativeTraceEntry>,
+    },
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {
@@ -350,6 +413,12 @@ mod tests {
                 limit: 32,
             },
             StudioIpcRequest::GetStreamingStats,
+            StudioIpcRequest::CallNative {
+                name_or_hash: "PLAYER_PED_ID".into(),
+                args: vec![LiveNativeArg::Int(1), LiveNativeArg::Float(2.5), LiveNativeArg::Bool(true), LiveNativeArg::Str("hello".into())],
+            },
+            StudioIpcRequest::GetNativeTrace { limit: 16 },
+            StudioIpcRequest::InjectKey { vk: 0x76 },
         ];
         for req in reqs {
             let line = String::from_utf8(encode_ipc_line(&req).unwrap()).unwrap();

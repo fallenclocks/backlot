@@ -2159,14 +2159,25 @@ impl<B: GameBridge> RuntimeHost<B> {
             sim_time_sec: self.main_snapshot.sim_time_sec,
             actors,
             loaded_dict_count: self.main_snapshot.loaded_anim_dicts.len(),
+            player_handle_raw: self.main_snapshot.player_handle.raw,
+            focused_handle_raw: self
+                .main_snapshot
+                .lock_on_target
+                .map(|h| h.raw)
+                .unwrap_or(0),
+            camera_pos: self.main_snapshot.listener_transform.map(|t| t.position),
+            camera_fov_deg: self.main_snapshot.camera_fov_deg,
+            backend_mode: self.bridge.backend_mode_label().to_string(),
         }
     }
 
-    /// Publish the latest `LiveWorldSummary` into `LiveIpcState.snapshot`.
+    /// Publish the latest `LiveWorldSummary` and native trace ring into `LiveIpcState`.
     pub fn sync_ipc_snapshot(&self, ipc_state: &Mutex<LiveIpcState>) {
         let summary = self.live_world_summary();
+        let traces = self.bridge.recent_native_traces(128);
         if let Ok(mut guard) = ipc_state.lock() {
             guard.snapshot = summary;
+            guard.native_traces = traces;
         }
     }
 
@@ -2238,11 +2249,13 @@ impl<B: GameBridge> RuntimeHost<B> {
         ipc_state: &Mutex<LiveIpcState>,
         paths: &BacklotPaths,
     ) -> usize {
-        let (jumps, hot_reload, garments) = match ipc_state.lock() {
+        let (jumps, hot_reload, garments, native_calls, injected_keys) = match ipc_state.lock() {
             Ok(mut guard) => (
                 std::mem::take(&mut guard.pending_jumps),
                 std::mem::take(&mut guard.pending_hot_reload),
                 std::mem::take(&mut guard.pending_garments),
+                std::mem::take(&mut guard.pending_native_calls),
+                std::mem::take(&mut guard.pending_injected_keys),
             ),
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
@@ -2250,12 +2263,36 @@ impl<B: GameBridge> RuntimeHost<B> {
                     std::mem::take(&mut guard.pending_jumps),
                     std::mem::take(&mut guard.pending_hot_reload),
                     std::mem::take(&mut guard.pending_garments),
+                    std::mem::take(&mut guard.pending_native_calls),
+                    std::mem::take(&mut guard.pending_injected_keys),
                 )
             }
         };
 
         let mut applied = 0usize;
         if hot_reload && self.load_from_paths(paths, self.last_tick).is_ok() {
+            #[cfg(feature = "menu")]
+            self.sync_builtin_system_tabs();
+            self.push_toast_success(
+                "IPC Hot Reload",
+                format!(
+                    "Reloaded {} pack(s), {} plugin(s)",
+                    self.loaded_pack_count(),
+                    self.loaded_plugin_count()
+                ),
+            );
+            applied += 1;
+        }
+        for (name_or_hash, args, tx) in native_calls {
+            let result = self.bridge.invoke_live_native(&name_or_hash, &args);
+            let _ = tx.send(result);
+            applied += 1;
+        }
+        for vk in injected_keys {
+            let _ = backlot_native::global_overlay_queue()
+                .push_key(backlot_native::OverlayKeyEvent::key(vk, true, false));
+            let _ = backlot_native::global_overlay_queue()
+                .push_key(backlot_native::OverlayKeyEvent::key(vk, false, true));
             applied += 1;
         }
         for (scene_id, node_id, match_mode) in jumps {
