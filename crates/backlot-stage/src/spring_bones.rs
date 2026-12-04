@@ -43,6 +43,11 @@ const fn default_squash_damping() -> f32 {
 pub struct SpringBoneSpec {
     pub id: String,
     pub bone: String,
+    /// Optional scene role slot (`"initiator"`, `"target"`, `"receiver"`, etc.).
+    /// When set, this spring channel applies strictly to the matching role so actors
+    /// never clobber each other's secondary motion.
+    #[serde(default)]
+    pub target_role: Option<String>,
     #[serde(default = "default_freq_hz")]
     pub freq_hz: f32,
     #[serde(default = "default_damping")]
@@ -87,6 +92,7 @@ impl Default for SpringBoneSpec {
         Self {
             id: String::new(),
             bone: String::new(),
+            target_role: None,
             freq_hz: default_freq_hz(),
             damping: default_damping(),
             response: 0.0,
@@ -100,6 +106,18 @@ impl Default for SpringBoneSpec {
             coupled_with: None,
             coupling_strength: 0.0,
             adaptive_damping: false,
+        }
+    }
+}
+
+impl SpringBoneSpec {
+    /// Returns `true` when this spring channel applies to `role`:
+    /// - Unscoped channels (`target_role == None`) match every role.
+    /// - Scoped channels (`target_role == Some(req)`) match strictly when `role == Some(req)`.
+    pub fn matches_role(&self, role: Option<&str>) -> bool {
+        match self.target_role.as_deref() {
+            Some(required) => role == Some(required),
+            None => true,
         }
     }
 }
@@ -255,10 +273,7 @@ impl ActorSpringBoneRuntime {
 
         for spec in specs {
             let bone_id = resolve_bone_id(&spec.bone);
-            let is_facial_bone = spec.bone.starts_with("@role:face.")
-                || spec.bone.starts_with("FB_")
-                || spec.bone.starts_with("FACIAL_")
-                || spec.bone.starts_with("FACE_");
+            let is_facial_bone = crate::facial::is_facial_bone_name(&spec.bone);
             let parent_pod = pose_map
                 .get(&bone_id)
                 .copied()
@@ -497,7 +512,9 @@ impl ActorSpringBoneRuntime {
             let local_rot = offset_to_clamped_rotation(local_offset, max_offset_m, max_rot_rad);
 
             // Secondary 1-DoF volume-preserving anisotropic squash-and-stretch oscillator.
-            let squash_strength = if spec.squash_strength.is_finite() {
+            // Hard facial unity-scale invariant: `@role:face.*` / facial bones NEVER receive
+            // non-unit `local_scale` even if legacy configs specify `squash_strength > 0`.
+            let squash_strength = if !is_facial_bone && spec.squash_strength.is_finite() {
                 (spec.squash_strength * effective_scale).clamp(0.0, 0.6)
             } else {
                 0.0
@@ -1759,6 +1776,37 @@ mod tests {
         assert!(
             overshoot_fast > overshoot_slow + 0.02,
             "fast impact should rebound more livelily than slow drift: fast={overshoot_fast}, slow={overshoot_slow}"
+        );
+    }
+
+    #[test]
+    fn target_role_matching_and_facial_unity_scale_invariant() {
+        let unscoped = SpringBoneSpec::default();
+        assert!(unscoped.matches_role(None));
+        assert!(unscoped.matches_role(Some("initiator")));
+        assert!(unscoped.matches_role(Some("target")));
+
+        let scoped = SpringBoneSpec {
+            id: "cheek_spring".to_string(),
+            bone: "@role:face.cheek_l".to_string(),
+            target_role: Some("target".to_string()),
+            squash_strength: 0.45, // legacy non-zero squash must be suppressed on @role:face.*
+            ..SpringBoneSpec::default()
+        };
+        assert!(scoped.matches_role(Some("target")));
+        assert!(!scoped.matches_role(Some("initiator")));
+        assert!(!scoped.matches_role(None));
+
+        let mut rt = ActorSpringBoneRuntime::new();
+        let bone_id = resolve_bone_id(&scoped.bone);
+        let poses = [(SKEL_HEAD, TransformPod::IDENTITY)];
+        let impulses = [(bone_id, Vec3::new(1.2, 0.0, 0.0))];
+        let out = rt.step(std::slice::from_ref(&scoped), &poses, &impulses, 1.0 / 60.0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].bone_id, bone_id);
+        assert_eq!(
+            out[0].local_scale, None,
+            "@role:face.* spring bone must NEVER emit non-unit local_scale"
         );
     }
 }

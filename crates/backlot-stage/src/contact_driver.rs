@@ -284,6 +284,7 @@ impl ContactDriverRuntime {
                 }
 
                 let bone_id = resolve_bone_id(&target.bone);
+                let is_facial_bone = crate::facial::is_facial_bone_name(&target.bone);
                 let acc = accumulators.entry(bone_id).or_default();
                 match target.channel {
                     ContactDriverChannel::RotXDeg => {
@@ -311,22 +312,30 @@ impl ContactDriverRuntime {
                         acc.has_pos = true;
                     }
                     ContactDriverChannel::ScaleX => {
-                        acc.scale_delta[0] += value;
-                        acc.has_scale = true;
+                        if !is_facial_bone {
+                            acc.scale_delta[0] += value;
+                            acc.has_scale = true;
+                        }
                     }
                     ContactDriverChannel::ScaleY => {
-                        acc.scale_delta[1] += value;
-                        acc.has_scale = true;
+                        if !is_facial_bone {
+                            acc.scale_delta[1] += value;
+                            acc.has_scale = true;
+                        }
                     }
                     ContactDriverChannel::ScaleZ => {
-                        acc.scale_delta[2] += value;
-                        acc.has_scale = true;
+                        if !is_facial_bone {
+                            acc.scale_delta[2] += value;
+                            acc.has_scale = true;
+                        }
                     }
                     ContactDriverChannel::ScaleUniform => {
-                        acc.scale_delta[0] += value;
-                        acc.scale_delta[1] += value;
-                        acc.scale_delta[2] += value;
-                        acc.has_scale = true;
+                        if !is_facial_bone {
+                            acc.scale_delta[0] += value;
+                            acc.scale_delta[1] += value;
+                            acc.scale_delta[2] += value;
+                            acc.has_scale = true;
+                        }
                     }
                     ContactDriverChannel::ExpressionWeight => unreachable!(),
                 }
@@ -1226,5 +1235,96 @@ mod tests {
             .find(|o| o.bone_id == sp1_id)
             .unwrap();
         assert!(sp1.local_translation.unwrap()[0].abs() < 1e-6);
+    }
+
+    #[test]
+    fn facial_bones_never_receive_non_unit_local_scale_even_from_legacy_scale_channels() {
+        let driver = ContactDriverSpec {
+            id: "legacy_facial_scale".to_string(),
+            target_role: Some("target".to_string()),
+            source_socket: Some("oral_cavity".to_string()),
+            source_part: None,
+            inputs: vec!["radial_strain".to_string()],
+            targets: vec![
+                ContactDriverTargetSpec {
+                    bone: "@role:face.jaw".to_string(),
+                    channel: ContactDriverChannel::RotXDeg,
+                    source: Some("radial_strain".to_string()),
+                    curve: vec![[0.0, 0.0], [1.0, 20.0]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "@role:face.jaw".to_string(),
+                    channel: ContactDriverChannel::ScaleUniform,
+                    source: Some("radial_strain".to_string()),
+                    curve: vec![[0.0, 0.0], [1.0, 0.35]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "@role:face.cheek_l".to_string(),
+                    channel: ContactDriverChannel::ScaleX,
+                    source: Some("radial_strain".to_string()),
+                    curve: vec![[0.0, 0.0], [1.0, 0.50]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "SKEL_Spine1".to_string(),
+                    channel: ContactDriverChannel::ScaleUniform,
+                    source: Some("radial_strain".to_string()),
+                    curve: vec![[0.0, 0.0], [1.0, 0.20]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+            ],
+        };
+
+        let mut corridors = BTreeMap::new();
+        corridors.insert(
+            "oral_cavity".to_string(),
+            CorridorContactTelemetry {
+                radial_strain: 1.0,
+                entry_contact: true,
+                ..CorridorContactTelemetry::default()
+            },
+        );
+
+        let mut rt = ContactDriverRuntime::new();
+        let out = rt.evaluate_for_role(
+            Some("target"),
+            std::slice::from_ref(&driver),
+            &corridors,
+            &BTreeMap::new(),
+            1.0 / 60.0,
+        );
+
+        let jaw_id = resolve_bone_id("@role:face.jaw");
+        let cheek_id = resolve_bone_id("@role:face.cheek_l");
+        let spine_id = resolve_bone_id("SKEL_Spine1");
+
+        let jaw = out.bone_overrides.iter().find(|o| o.bone_id == jaw_id).unwrap();
+        assert!(jaw.local_rotation.is_some());
+        assert_eq!(jaw.local_scale, None, "@role:face.jaw must never receive scale");
+
+        // Scale-only target on @role:face.cheek_l is suppressed completely.
+        assert!(out.bone_overrides.iter().all(|o| o.bone_id != cheek_id));
+
+        // Non-facial bone still receives its scale channel normally.
+        let spine = out.bone_overrides.iter().find(|o| o.bone_id == spine_id).unwrap();
+        assert_eq!(spine.local_scale, Some([1.2, 1.2, 1.2]));
     }
 }
