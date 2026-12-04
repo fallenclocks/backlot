@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 
 use backlot_bridge::{
-    joaat, ActorSnapshot, EntityHandle, TransformPod, VehicleSnapshot, WorldProbeHit,
-    WorldProbeMask, WorldProbeRequest, WorldProbeShape, WorldSnapshot,
+    joaat, ActorSnapshot, EntityHandle, PerceivedAffordance, TransformPod, VehicleSnapshot,
+    WorldObstacle, WorldPerceptionSnapshot, WorldProbeHit, WorldProbeMask, WorldProbeRequest,
+    WorldProbeShape, WorldSnapshot,
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -776,6 +777,393 @@ impl AffordanceScanner {
     }
 }
 
+/// Maximum horizontal search radius (meters) for world-perception affordance auto-staging.
+pub const PERCEIVED_AFFORDANCE_MAX_SEARCH_M: f32 = 4.0;
+/// Minimum horizontal clearance (meters) from unrelated obstacles for staged scene origins.
+pub const PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M: f32 = 0.32;
+/// Minimum free depth (meters) in front of a perceived affordance edge for safe actor staging.
+pub const PERCEIVED_AFFORDANCE_MIN_FREE_DEPTH_M: f32 = 0.35;
+
+/// Resolved world-perception staging snap produced by [`resolve_perceived_affordance_staging`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerceivedAffordanceSnap {
+    /// Stable identifier of the matched [`PerceivedAffordance`].
+    pub affordance_id: u64,
+    /// Canonical requested anchor tag matched from the manifest (e.g. `"wall"`, `"bench"`, `"vehicle"`).
+    pub matched_anchor: String,
+    /// Semantic affordance category derived from the perceived affordance kind.
+    pub kind: AffordanceKind,
+    /// Snapped scene origin in world space (`z_up_rh`), stood off cleanly from the affordance edge
+    /// and clear of nearby obstacles.
+    pub snapped_origin: [f32; 3],
+    /// Snapped scene heading yaw in radians (canonical `-Y` forward aligned to `surface_normal`).
+    pub snapped_yaw_rad: f32,
+    /// Unit outward surface normal of the matched affordance in world space.
+    pub surface_normal: [f32; 3],
+    /// Perceived height of the affordance surface above local ground in meters.
+    pub surface_height_m: f32,
+    /// Horizontal distance moved from `scene_origin` to `snapped_origin` in meters.
+    pub snap_distance_m: f32,
+    /// Minimum horizontal clearance from non-parent perceived obstacles in meters (`10.0` if none).
+    pub obstacle_clearance_m: f32,
+    /// Owning entity handle if the affordance belongs to a prop, furniture, or vehicle.
+    pub parent_entity: Option<EntityHandle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorTokenClass {
+    Wall,
+    Bench,
+    Seat,
+    Chair,
+    Counter,
+    Table,
+    Ledge,
+    Bed,
+    Vehicle,
+}
+
+impl AnchorTokenClass {
+    fn from_token(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wall" | "wall_lean" | "flat_wall" | "pillar" | "column" => Some(Self::Wall),
+            "bench" | "park_bench" => Some(Self::Bench),
+            "seat" | "vehicle_seat" => Some(Self::Seat),
+            "chair" | "stool" | "couch" | "sofa" => Some(Self::Chair),
+            "counter" | "bar" | "bar_counter" => Some(Self::Counter),
+            "table" | "desk" => Some(Self::Table),
+            "ledge" | "wall_ledge" | "rail" | "railing" | "balcony" => Some(Self::Ledge),
+            "bed" | "mattress" | "cot" => Some(Self::Bed),
+            "vehicle" | "car" | "bonnet" | "hood" | "boot" | "trunk" | "vehicle_bonnet"
+            | "vehicle_boot" | "vehicle_chassis" => Some(Self::Vehicle),
+            _ => None,
+        }
+    }
+
+    fn affordance_kind_for_raw(self, raw_perceived: &str) -> AffordanceKind {
+        let lower = raw_perceived.trim().to_ascii_lowercase();
+        match self {
+            Self::Wall => AffordanceKind::WallLean,
+            Self::Bench => AffordanceKind::Bench,
+            Self::Seat | Self::Chair => {
+                if lower.contains("vehicle") {
+                    AffordanceKind::VehicleSeat
+                } else {
+                    AffordanceKind::Seat
+                }
+            }
+            Self::Counter => AffordanceKind::BarCounter,
+            Self::Table => AffordanceKind::Table,
+            Self::Ledge => AffordanceKind::BarCounter,
+            Self::Bed => AffordanceKind::Bed,
+            Self::Vehicle => {
+                if lower.contains("boot") || lower.contains("trunk") {
+                    AffordanceKind::VehicleBoot
+                } else if lower.contains("seat") {
+                    AffordanceKind::VehicleSeat
+                } else if lower.contains("chassis") {
+                    AffordanceKind::VehicleChassis
+                } else {
+                    AffordanceKind::VehicleBonnet
+                }
+            }
+        }
+    }
+
+    const fn standoff_m(self) -> f32 {
+        match self {
+            Self::Wall => 0.38,
+            Self::Bench | Self::Seat | Self::Chair => 0.32,
+            Self::Counter | Self::Table | Self::Ledge => 0.42,
+            Self::Bed => 0.36,
+            Self::Vehicle => 0.44,
+        }
+    }
+
+    const fn min_span_m(self) -> f32 {
+        match self {
+            Self::Chair | Self::Seat => 0.40,
+            _ => AFFORDANCE_MIN_SPAN_M,
+        }
+    }
+}
+
+/// Evaluate semantic compatibility between a manifest `requested` anchor token and a perceived
+/// affordance `kind` string. Returns `Some((canonical_matched_class, exact_match_bonus))`.
+fn match_anchor_to_perceived(
+    requested_raw: &str,
+    perceived_raw: &str,
+) -> Option<(AnchorTokenClass, f32)> {
+    let req_norm = requested_raw.trim().to_ascii_lowercase();
+    let per_norm = perceived_raw.trim().to_ascii_lowercase();
+    let req_cls = AnchorTokenClass::from_token(&req_norm)?;
+    let per_cls = AnchorTokenClass::from_token(&per_norm)?;
+
+    if req_norm == per_norm || req_cls == per_cls {
+        let exact_bonus = if req_norm == per_norm { 0.30 } else { 0.22 };
+        return Some((per_cls, exact_bonus));
+    }
+
+    // Controlled semantic cross-matching within compatible furniture/surface families.
+    let compatible = matches!(
+        (req_cls, per_cls),
+        (AnchorTokenClass::Seat, AnchorTokenClass::Chair | AnchorTokenClass::Bench)
+            | (AnchorTokenClass::Chair, AnchorTokenClass::Seat)
+            | (AnchorTokenClass::Bench, AnchorTokenClass::Seat | AnchorTokenClass::Ledge)
+            | (AnchorTokenClass::Counter, AnchorTokenClass::Table | AnchorTokenClass::Ledge)
+            | (AnchorTokenClass::Table, AnchorTokenClass::Counter)
+            | (AnchorTokenClass::Ledge, AnchorTokenClass::Counter | AnchorTokenClass::Bench)
+            | (AnchorTokenClass::Vehicle, AnchorTokenClass::Seat)
+                if !(req_cls == AnchorTokenClass::Vehicle
+                    && per_cls == AnchorTokenClass::Seat
+                    && !per_norm.contains("vehicle"))
+    );
+    compatible.then_some((per_cls, 0.08))
+}
+
+fn shortest_yaw_diff_rad(a: f32, b: f32) -> f32 {
+    let mut d = (a - b) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    } else if d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
+    }
+    d.abs()
+}
+
+fn horizontal_obb_signed_distance(
+    p_xy: Vec3,
+    z_lo: f32,
+    z_hi: f32,
+    obs: &WorldObstacle,
+) -> Option<f32> {
+    let center = Vec3::from_array(obs.center_world);
+    let half = Vec3::from_array(obs.half_extents);
+    if !center.is_finite()
+        || !half.is_finite()
+        || half.x <= 1e-4
+        || half.y <= 1e-4
+        || half.z <= 1e-4
+    {
+        return None;
+    }
+    let raw_q = Quat::from_xyzw(
+        obs.rotation[0],
+        obs.rotation[1],
+        obs.rotation[2],
+        obs.rotation[3],
+    );
+    let rot = if raw_q.is_finite() && raw_q.length_squared() > 1e-8 {
+        raw_q.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let world_half_z = (rot * Vec3::X).z.abs() * half.x
+        + (rot * Vec3::Y).z.abs() * half.y
+        + (rot * Vec3::Z).z.abs() * half.z;
+    if center.z + world_half_z < z_lo || center.z - world_half_z > z_hi {
+        return None;
+    }
+    let sample_z = center.z.clamp(z_lo, z_hi);
+    let local = rot.inverse() * (Vec3::new(p_xy.x, p_xy.y, sample_z) - center);
+    let dx = local.x.abs() - half.x;
+    let dy = local.y.abs() - half.y;
+    let dist = if dx > 0.0 || dy > 0.0 {
+        dx.max(0.0).hypot(dy.max(0.0))
+    } else {
+        dx.max(dy)
+    };
+    dist.is_finite().then_some(dist)
+}
+
+fn min_obstacle_clearance_at(
+    pos: Vec3,
+    aff: &PerceivedAffordance,
+    obstacles: &[WorldObstacle],
+) -> f32 {
+    let z_lo = pos.z + 0.05;
+    let z_hi = pos.z + 1.85;
+    let mut min_clear = 10.0_f32;
+    for obs in obstacles {
+        // Ignore the matched affordance's own owning entity bounding box so staging cleanly
+        // in front of a chair, bench, counter, or vehicle isn't falsely rejected by its own OBB.
+        if let (Some(oe), Some(pe)) = (obs.entity, aff.parent_entity) {
+            if oe == pe {
+                continue;
+            }
+        }
+        if let Some(d) = horizontal_obb_signed_distance(pos, z_lo, z_hi, obs) {
+            min_clear = min_clear.min(d);
+        }
+    }
+    min_clear
+}
+
+/// Match manifest `anchors` (`wall`, `bench`, `seat`, `chair`, `counter`, `table`, `ledge`, `bed`,
+/// `vehicle`) smoothly against live [`WorldPerceptionSnapshot::affordances`] while respecting
+/// obstacle clearance from [`WorldPerceptionSnapshot::obstacles`].
+///
+/// Slides smoothly along wide affordance spans (walls, benches, counters) to pick the closest
+/// obstacle-free staging origin, aligns canonical `-Y` forward cleanly to the affordance outward
+/// normal, and returns `None` when no unobstructed matching affordance is within range.
+pub fn resolve_perceived_affordance_staging(
+    requested_anchors: &[String],
+    scene_origin: [f32; 3],
+    scene_yaw_rad: f32,
+    perception: &WorldPerceptionSnapshot,
+) -> Option<PerceivedAffordanceSnap> {
+    if requested_anchors.is_empty() || perception.affordances.is_empty() {
+        return None;
+    }
+    let origin = Vec3::from_array(scene_origin);
+    if !origin.is_finite() {
+        return None;
+    }
+    let safe_yaw = if scene_yaw_rad.is_finite() {
+        scene_yaw_rad
+    } else {
+        0.0
+    };
+
+    let mut best: Option<(f32, PerceivedAffordanceSnap)> = None;
+
+    for aff in &perception.affordances {
+        let edge = Vec3::from_array(aff.edge_world);
+        if !edge.is_finite() {
+            continue;
+        }
+        let Some(n_raw) = clean_normal(aff.normal) else {
+            continue;
+        };
+        let n_xy_raw = Vec3::new(n_raw.x, n_raw.y, 0.0);
+        if n_xy_raw.length_squared() <= 1e-6 {
+            continue;
+        }
+        let n_xy = n_xy_raw.normalize();
+
+        // Find highest-affinity matching anchor tag from `requested_anchors`.
+        let mut best_match: Option<(&str, AnchorTokenClass, f32)> = None;
+        for req in requested_anchors {
+            if let Some((cls, bonus)) = match_anchor_to_perceived(req, &aff.kind) {
+                if best_match.is_none_or(|(_, _, prev_b)| bonus > prev_b) {
+                    best_match = Some((req.as_str(), cls, bonus));
+                }
+            }
+        }
+        let Some((matched_req, cls, match_bonus)) = best_match else {
+            continue;
+        };
+
+        let span_m = if aff.span_m.is_finite() {
+            aff.span_m
+        } else {
+            0.0
+        };
+        if span_m < cls.min_span_m() {
+            continue;
+        }
+        let free_depth_m = if aff.free_depth_m.is_finite() {
+            aff.free_depth_m
+        } else {
+            0.0
+        };
+        if free_depth_m < PERCEIVED_AFFORDANCE_MIN_FREE_DEPTH_M {
+            continue;
+        }
+
+        let surf_h = if aff.height_above_ground_m.is_finite() {
+            aff.height_above_ground_m.clamp(0.0, 2.5)
+        } else {
+            0.0
+        };
+        let ground_z = edge.z - surf_h;
+        if (ground_z - origin.z).abs() > 1.60 {
+            continue;
+        }
+
+        let standoff = cls.standoff_m().min((free_depth_m * 0.85).max(0.24));
+        let tangent = Vec3::Z.cross(n_xy).normalize_or(Vec3::X);
+        let half_usable = ((span_m * 0.5) - 0.28).max(0.0);
+
+        // Project `scene_origin` laterally onto the usable span so snapping to a long wall/bench
+        // slides minimally along the edge, then try smooth lateral shifts if blocked by obstacles.
+        let s_proj = (origin - edge).dot(tangent).clamp(-half_usable, half_usable);
+        let mut lateral_samples: Vec<f32> = Vec::with_capacity(13);
+        lateral_samples.push(s_proj);
+        if half_usable > 0.05 {
+            for delta in [0.22_f32, -0.22, 0.45, -0.45, 0.75, -0.75, 1.10, -1.10] {
+                let s = (s_proj + delta).clamp(-half_usable, half_usable);
+                if !lateral_samples.iter().any(|&prev| (prev - s).abs() < 0.02) {
+                    lateral_samples.push(s);
+                }
+            }
+            for endpoint in [0.0_f32, -half_usable, half_usable] {
+                if !lateral_samples
+                    .iter()
+                    .any(|&prev| (prev - endpoint).abs() < 0.02)
+                {
+                    lateral_samples.push(endpoint);
+                }
+            }
+        }
+
+        let snapped_yaw_rad = n_xy.x.atan2(-n_xy.y);
+        let yaw_diff = shortest_yaw_diff_rad(snapped_yaw_rad, safe_yaw);
+
+        let mut best_site: Option<(f32, Vec3, f32, f32)> = None;
+        for s in lateral_samples {
+            let cand_xy = edge + tangent * s + n_xy * standoff;
+            let cand_pos = Vec3::new(cand_xy.x, cand_xy.y, ground_z);
+            let snap_dist = Vec3::new(cand_pos.x - origin.x, cand_pos.y - origin.y, 0.0).length();
+            if !snap_dist.is_finite() || snap_dist > PERCEIVED_AFFORDANCE_MAX_SEARCH_M {
+                continue;
+            }
+            let clearance = min_obstacle_clearance_at(cand_pos, aff, &perception.obstacles);
+            if clearance < PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M {
+                continue;
+            }
+            // Prefer minimal snap distance, with gentle bonus for generous obstacle clearance.
+            let site_cost = snap_dist - clearance.min(1.0) * 0.06;
+            if best_site.is_none_or(|(prev_c, _, _, _)| site_cost < prev_c) {
+                best_site = Some((site_cost, cand_pos, snap_dist, clearance));
+            }
+        }
+
+        let Some((_, snapped_pos, snap_distance_m, obstacle_clearance_m)) = best_site else {
+            continue;
+        };
+
+        let total_score =
+            snap_distance_m + 0.35 * yaw_diff - match_bonus - obstacle_clearance_m.min(1.0) * 0.06;
+        let cand_snap = PerceivedAffordanceSnap {
+            affordance_id: aff.id,
+            matched_anchor: matched_req.trim().to_ascii_lowercase(),
+            kind: cls.affordance_kind_for_raw(&aff.kind),
+            snapped_origin: snapped_pos.to_array(),
+            snapped_yaw_rad,
+            surface_normal: n_xy.to_array(),
+            surface_height_m: surf_h,
+            snap_distance_m,
+            obstacle_clearance_m,
+            parent_entity: aff.parent_entity,
+        };
+
+        let replace = match &best {
+            None => true,
+            Some((prev_score, prev_snap)) => {
+                total_score < *prev_score - 1e-5
+                    || ((total_score - *prev_score).abs() <= 1e-5
+                        && cand_snap.affordance_id < prev_snap.affordance_id)
+            }
+        };
+        if replace {
+            best = Some((total_score, cand_snap));
+        }
+    }
+
+    best.map(|(_, snap)| snap)
+}
+
 #[cfg(test)]
 mod tests {
     use backlot_bridge::{
@@ -1007,5 +1395,142 @@ span_m = 0.65
         assert_eq!(bonnet.kind, AffordanceKind::VehicleBonnet);
         assert_eq!(bonnet.parent_entity, Some(veh.handle));
         assert_eq!(bonnet.parent_bone_hash, joaat("bonnet"));
+    }
+
+    #[test]
+    fn perceived_affordance_staging_matches_all_manifest_anchors_and_respects_obstacles() {
+        use backlot_bridge::ObstacleKind;
+
+        let make_aff = |id: u64, kind: &str, edge: [f32; 3], normal: [f32; 3], h: f32, span: f32| {
+            PerceivedAffordance {
+                id,
+                kind: kind.to_string(),
+                edge_world: edge,
+                normal,
+                height_above_ground_m: h,
+                free_depth_m: 1.2,
+                span_m: span,
+                parent_entity: Some(EntityHandle::new(100 + id as u32, 1)),
+            }
+        };
+
+        // 1. Every requested manifest anchor category resolves cleanly with aligned yaw & standoff.
+        let anchor_cases = [
+            ("wall", "wall", AffordanceKind::WallLean, 1.10, 2.0),
+            ("bench", "bench", AffordanceKind::Bench, 0.45, 1.6),
+            ("seat", "seat", AffordanceKind::Seat, 0.46, 0.55),
+            ("chair", "chair", AffordanceKind::Seat, 0.46, 0.55),
+            ("counter", "counter", AffordanceKind::BarCounter, 0.95, 1.8),
+            ("table", "table", AffordanceKind::Table, 0.78, 1.4),
+            ("ledge", "ledge", AffordanceKind::BarCounter, 0.85, 1.8),
+            ("bed", "bed", AffordanceKind::Bed, 0.55, 2.0),
+            ("vehicle", "vehicle_bonnet", AffordanceKind::VehicleBonnet, 0.88, 1.8),
+        ];
+        for (idx, &(req, per_kind, expected_kind, surf_h, span)) in anchor_cases.iter().enumerate() {
+            let aff = make_aff(idx as u64 + 1, per_kind, [0.0, 1.0, surf_h], [0.0, -1.0, 0.0], surf_h, span);
+            let perception = WorldPerceptionSnapshot {
+                affordances: vec![aff.clone()],
+                // Include owning prop's own OBB right behind edge — must NOT falsely reject!
+                obstacles: vec![WorldObstacle {
+                    entity: aff.parent_entity,
+                    kind: ObstacleKind::Furniture,
+                    center_world: [0.0, 1.35, surf_h * 0.5],
+                    half_extents: [0.6, 0.35, surf_h * 0.5],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    nearest_dist_m: 0.4,
+                    normal_toward_actor: [0.0, -1.0, 0.0],
+                }],
+                ..Default::default()
+            };
+
+            let snap = resolve_perceived_affordance_staging(
+                &[req.to_string()],
+                [0.10, 0.20, 0.0],
+                0.0,
+                &perception,
+            )
+            .unwrap_or_else(|| panic!("expected anchor `{req}` to match `{per_kind}`"));
+            assert_eq!(snap.affordance_id, idx as u64 + 1);
+            assert_eq!(snap.matched_anchor, req);
+            assert_eq!(snap.kind, expected_kind);
+            assert!((snap.snapped_origin[2] - 0.0).abs() < 1e-4);
+            // Normal is (0, -1, 0) => canonical -Y forward yaw = 0 rad.
+            assert!(snap.snapped_yaw_rad.abs() < 1e-4);
+            assert!(snap.snapped_origin[1] < 1.0 - 0.25, "must stand off in front of edge");
+        }
+
+        // 2. Open-ground scenes must NOT hijack onto nearby wall affordances.
+        let wall_perception = WorldPerceptionSnapshot {
+            affordances: vec![make_aff(10, "wall", [0.0, 1.0, 1.2], [0.0, -1.0, 0.0], 1.2, 3.0)],
+            ..Default::default()
+        };
+        assert!(resolve_perceived_affordance_staging(
+            &["open_ground".to_string()],
+            [0.0, 0.0, 0.0],
+            0.0,
+            &wall_perception,
+        )
+        .is_none());
+
+        // 3. Obstacle directly blocking the nearest point on a long wall causes smooth lateral
+        //    slide along the wall span to a clear spot (>= 0.32 m clearance).
+        let blocked_wall = WorldPerceptionSnapshot {
+            affordances: vec![make_aff(20, "wall", [0.0, 1.0, 1.2], [0.0, -1.0, 0.0], 1.2, 3.0)],
+            obstacles: vec![WorldObstacle {
+                entity: Some(EntityHandle::new(555, 1)),
+                kind: ObstacleKind::Prop,
+                center_world: [0.0, 0.62, 0.5],
+                half_extents: [0.22, 0.22, 0.5],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                nearest_dist_m: 0.1,
+                normal_toward_actor: [0.0, -1.0, 0.0],
+            }],
+            ..Default::default()
+        };
+        let slid = resolve_perceived_affordance_staging(
+            &["wall".to_string()],
+            [0.0, 0.20, 0.0],
+            0.0,
+            &blocked_wall,
+        )
+        .expect("must slide laterally around obstacle on wide wall");
+        assert!(
+            slid.snapped_origin[0].abs() > 0.40,
+            "expected lateral slide away from crate at x=0, got {:?}",
+            slid.snapped_origin
+        );
+        assert!(
+            slid.obstacle_clearance_m >= PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M,
+            "clearance {:.3} m < min {:.3} m",
+            slid.obstacle_clearance_m,
+            PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M
+        );
+
+        // 4. Completely obstructed narrow chair is skipped in favor of a clear second chair.
+        let two_chairs = WorldPerceptionSnapshot {
+            affordances: vec![
+                make_aff(31, "chair", [0.0, 0.8, 0.45], [0.0, -1.0, 0.0], 0.45, 0.55),
+                make_aff(32, "chair", [1.5, 0.8, 0.45], [0.0, -1.0, 0.0], 0.45, 0.55),
+            ],
+            obstacles: vec![WorldObstacle {
+                entity: Some(EntityHandle::new(777, 1)),
+                kind: ObstacleKind::Prop,
+                center_world: [0.0, 0.45, 0.5],
+                half_extents: [0.40, 0.40, 0.5],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                nearest_dist_m: 0.05,
+                normal_toward_actor: [0.0, -1.0, 0.0],
+            }],
+            ..Default::default()
+        };
+        let picked = resolve_perceived_affordance_staging(
+            &["seat".to_string()],
+            [0.0, 0.1, 0.0],
+            0.0,
+            &two_chairs,
+        )
+        .expect("must skip blocked chair and snap to clear chair #32");
+        assert_eq!(picked.affordance_id, 32);
+        assert!(picked.obstacle_clearance_m >= PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M);
     }
 }

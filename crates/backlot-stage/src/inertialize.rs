@@ -13,18 +13,27 @@ use crate::rig_profile::RigProfile;
 const DEFAULT_HALF_LIFE_SEC: f32 = 0.15;
 const MIN_HALF_LIFE_SEC: f32 = 1e-6;
 const CONVERGENCE_EPS: f32 = 1e-4;
+/// Default angular-velocity cap (rad/s, `~572.96 deg/s < 600 deg/s`) enforced by the
+/// dead-blend discontinuity guard when a quaternion jump exceeds `90 deg`.
+pub const DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC: f32 = 10.0;
+/// Quaternion discontinuity angle threshold (`90 deg`) engaging dead-blend velocity guarding.
+pub const DEAD_BLEND_JUMP_THRESHOLD_RAD: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Configuration for spring-based pose inertialization.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InertializeConfig {
     /// Time in seconds for the critically damped spring offset to decay by half.
     pub half_life_sec: f32,
+    /// Maximum bone angular velocity (rad/s) enforced by the dead-blend discontinuity guard
+    /// when a quaternion jump exceeds `90 deg` (default `10.0 rad/s`).
+    pub max_angular_vel_rad_per_sec: f32,
 }
 
 impl Default for InertializeConfig {
     fn default() -> Self {
         Self {
             half_life_sec: DEFAULT_HALF_LIFE_SEC,
+            max_angular_vel_rad_per_sec: DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC,
         }
     }
 }
@@ -41,6 +50,10 @@ pub struct InertializeBoneState {
     pub last_pos_vel: Vec3,
     pub last_ang_vel: Vec3,
     pub has_last_pos: bool,
+    /// `true` while the `> 90 deg` dead-blend & angular-velocity discontinuity guard is active.
+    pub dead_blend_active: bool,
+    /// Velocity-safe half-life (seconds) computed for the active dead-blend transition.
+    pub dead_blend_half_life_sec: f32,
 }
 
 impl Default for InertializeBoneState {
@@ -55,6 +68,8 @@ impl Default for InertializeBoneState {
             last_pos_vel: Vec3::ZERO,
             last_ang_vel: Vec3::ZERO,
             has_last_pos: false,
+            dead_blend_active: false,
+            dead_blend_half_life_sec: 0.0,
         }
     }
 }
@@ -149,11 +164,13 @@ pub fn scaled_axis_to_quat(v: Vec3) -> Quat {
     }
 }
 
-/// Stateful per-actor critically damped spring inertializer.
+/// Stateful per-actor critically damped spring inertializer with angular-velocity & dead-blend
+/// discontinuity guard for `> 90 deg` quaternion jumps.
 #[derive(Debug, Clone)]
 pub struct ActorInertializer {
     states: BTreeMap<u16, InertializeBoneState>,
     half_life_sec: f32,
+    max_angular_vel_rad_per_sec: f32,
     active: bool,
 }
 
@@ -162,12 +179,23 @@ impl Default for ActorInertializer {
         Self {
             states: BTreeMap::new(),
             half_life_sec: DEFAULT_HALF_LIFE_SEC,
+            max_angular_vel_rad_per_sec: DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC,
             active: false,
         }
     }
 }
 
 impl ActorInertializer {
+    /// Construct an [`ActorInertializer`] from an explicit [`InertializeConfig`].
+    pub fn with_config(config: InertializeConfig) -> Self {
+        Self {
+            states: BTreeMap::new(),
+            half_life_sec: sanitize_half_life(config.half_life_sec),
+            max_angular_vel_rad_per_sec: sanitize_max_ang_vel(config.max_angular_vel_rad_per_sec),
+            active: false,
+        }
+    }
+
     /// Returns `true` while any bone offset or velocity remains above convergence threshold.
     pub fn is_active(&self) -> bool {
         self.active
@@ -176,6 +204,16 @@ impl ActorInertializer {
     /// Configured spring half-life in seconds.
     pub fn half_life_sec(&self) -> f32 {
         self.half_life_sec
+    }
+
+    /// Configured maximum bone angular velocity cap (rad/s) enforced on `> 90 deg` jumps.
+    pub fn max_angular_vel_rad_per_sec(&self) -> f32 {
+        self.max_angular_vel_rad_per_sec
+    }
+
+    /// Override the angular-velocity cap (rad/s) enforced by the `> 90 deg` dead-blend guard.
+    pub fn set_max_angular_vel_rad_per_sec(&mut self, max_angular_vel_rad_per_sec: f32) {
+        self.max_angular_vel_rad_per_sec = sanitize_max_ang_vel(max_angular_vel_rad_per_sec);
     }
 
     /// Capture the pose and velocity discontinuity between `prev_pose` and `new_pose`
@@ -313,7 +351,23 @@ impl ActorInertializer {
             let prev_rot = prev_rot_opt.unwrap_or(Quat::IDENTITY);
             let new_rot = new_rot_opt.unwrap_or(Quat::IDENTITY);
             let rot_offset = quat_to_scaled_axis(prev_rot * new_rot.inverse());
-            let rot_vel = prev_ang_vel - new_ang_vel;
+            let jump_angle_rad = rot_offset.length();
+            let (rot_vel, dead_blend_active, dead_blend_half_life_sec) =
+                if jump_angle_rad > DEAD_BLEND_JUMP_THRESHOLD_RAD {
+                    // Dead-blend discontinuity guard: drop volatile pre-jump spin and stretch
+                    // spring half-life so peak angular speed stays strictly <= max_angular_vel.
+                    (
+                        Vec3::ZERO,
+                        true,
+                        dead_blend_safe_half_life(
+                            jump_angle_rad,
+                            self.half_life_sec,
+                            self.max_angular_vel_rad_per_sec,
+                        ),
+                    )
+                } else {
+                    (prev_ang_vel - new_ang_vel, false, 0.0)
+                };
 
             self.states.insert(
                 bone_id,
@@ -327,6 +381,8 @@ impl ActorInertializer {
                     last_pos_vel,
                     last_ang_vel: sanitize_vec3(prev_ang_vel),
                     has_last_pos,
+                    dead_blend_active,
+                    dead_blend_half_life_sec,
                 },
             );
         }
@@ -574,6 +630,25 @@ impl ActorInertializer {
             let existed = self.states.contains_key(&ov.bone_id);
             let state = self.states.entry(ov.bone_id).or_default();
 
+            // Runtime loop-seam discontinuity guard: if an already-tracked bone's target jumps
+            // by > 90 deg in a single frame without an explicit `capture_transition`, engage
+            // dead-blend velocity guarding automatically to prevent > 600 deg/s flips.
+            if existed && !self.active && safe_dt > 1e-6 {
+                let jump_rad = state.last_rot.angle_between(target_rot);
+                if jump_rad.is_finite() && jump_rad > DEAD_BLEND_JUMP_THRESHOLD_RAD {
+                    state.rot_offset =
+                        sanitize_vec3(quat_to_scaled_axis(state.last_rot * target_rot.inverse()));
+                    state.rot_vel = Vec3::ZERO;
+                    state.dead_blend_active = true;
+                    state.dead_blend_half_life_sec = dead_blend_safe_half_life(
+                        jump_rad,
+                        self.half_life_sec,
+                        self.max_angular_vel_rad_per_sec,
+                    );
+                    self.active = true;
+                }
+            }
+
             let (out_pos_opt, out_rot) = if self.active {
                 let (new_pos_off, new_pos_vel) = if target_pos_opt.is_some() {
                     damper_exact_vec3(
@@ -585,20 +660,74 @@ impl ActorInertializer {
                 } else {
                     (Vec3::ZERO, Vec3::ZERO)
                 };
-                let (new_rot_off, new_rot_vel) = damper_exact_vec3(
+                let rot_half_life = if state.dead_blend_active {
+                    self.half_life_sec.max(state.dead_blend_half_life_sec)
+                } else {
+                    self.half_life_sec
+                };
+                let (mut new_rot_off, mut new_rot_vel) = damper_exact_vec3(
                     state.rot_offset,
                     state.rot_vel,
-                    self.half_life_sec,
+                    rot_half_life,
                     safe_dt,
                 );
+
+                let blended_pos_opt =
+                    target_pos_opt.map(|tp| sanitize_vec3(tp + new_pos_off));
+                let mut blended_rot =
+                    sanitize_quat(scaled_axis_to_quat(new_rot_off) * target_rot);
+
+                // If a mid-transition target discontinuity would jump > 90 deg in one step,
+                // escalate to dead-blend guard immediately.
+                if existed && safe_dt > 1e-6 && !state.dead_blend_active {
+                    let step_rad = state.last_rot.angle_between(blended_rot);
+                    if step_rad.is_finite() && step_rad > DEAD_BLEND_JUMP_THRESHOLD_RAD {
+                        state.dead_blend_active = true;
+                        state.dead_blend_half_life_sec = dead_blend_safe_half_life(
+                            step_rad,
+                            self.half_life_sec,
+                            self.max_angular_vel_rad_per_sec,
+                        );
+                        new_rot_vel = Vec3::ZERO;
+                    }
+                }
+
+                // Enforce hard angular-velocity cap whenever dead-blend guard is active so no
+                // bone flip can exceed `max_angular_vel_rad_per_sec` even on moving targets.
+                if state.dead_blend_active && safe_dt > 1e-6 {
+                    let max_step_rad = self.max_angular_vel_rad_per_sec * safe_dt;
+                    let step_angle = state.last_rot.angle_between(blended_rot);
+                    if step_angle.is_finite() && step_angle > max_step_rad + 1e-6 {
+                        let frac = (max_step_rad / step_angle).clamp(0.0, 1.0);
+                        let mut dst = blended_rot;
+                        if state.last_rot.dot(dst) < 0.0 {
+                            dst = -dst;
+                        }
+                        blended_rot = sanitize_quat(state.last_rot.slerp(dst, frac));
+                        new_rot_off =
+                            sanitize_vec3(quat_to_scaled_axis(blended_rot * target_rot.inverse()));
+                        new_rot_vel = clamp_dead_blend_vel_monotone(
+                            new_rot_off,
+                            new_rot_vel,
+                            rot_half_life,
+                            self.max_angular_vel_rad_per_sec,
+                        );
+                    }
+                }
+
+                if state.dead_blend_active {
+                    new_rot_vel = clamp_dead_blend_vel_monotone(
+                        new_rot_off,
+                        new_rot_vel,
+                        rot_half_life,
+                        self.max_angular_vel_rad_per_sec,
+                    );
+                }
+
                 state.pos_offset = new_pos_off;
                 state.pos_vel = new_pos_vel;
                 state.rot_offset = new_rot_off;
                 state.rot_vel = new_rot_vel;
-
-                let blended_pos_opt =
-                    target_pos_opt.map(|tp| sanitize_vec3(tp + new_pos_off));
-                let blended_rot = sanitize_quat(scaled_axis_to_quat(new_rot_off) * target_rot);
 
                 let local_translation = blended_pos_opt.map(|p| p.to_array());
                 let local_rotation =
@@ -638,16 +767,40 @@ impl ActorInertializer {
                     // Do not decay dropped bones' translation toward `[0, 0, 0]`.
                     state.pos_offset = Vec3::ZERO;
                     state.pos_vel = Vec3::ZERO;
-                    let (new_rot_off, new_rot_vel) = damper_exact_vec3(
+                    let rot_half_life = if state.dead_blend_active {
+                        self.half_life_sec.max(state.dead_blend_half_life_sec)
+                    } else {
+                        self.half_life_sec
+                    };
+                    let (mut new_rot_off, mut new_rot_vel) = damper_exact_vec3(
                         state.rot_offset,
                         state.rot_vel,
-                        self.half_life_sec,
+                        rot_half_life,
                         safe_dt,
                     );
+                    let mut out_rot = scaled_axis_to_quat(new_rot_off);
+                    if state.dead_blend_active && safe_dt > 1e-6 {
+                        let max_step_rad = self.max_angular_vel_rad_per_sec * safe_dt;
+                        let step_angle = state.last_rot.angle_between(out_rot);
+                        if step_angle.is_finite() && step_angle > max_step_rad + 1e-6 {
+                            let frac = (max_step_rad / step_angle).clamp(0.0, 1.0);
+                            let mut dst = out_rot;
+                            if state.last_rot.dot(dst) < 0.0 {
+                                dst = -dst;
+                            }
+                            out_rot = sanitize_quat(state.last_rot.slerp(dst, frac));
+                            new_rot_off = sanitize_vec3(quat_to_scaled_axis(out_rot));
+                            new_rot_vel = clamp_dead_blend_vel_monotone(
+                                new_rot_off,
+                                new_rot_vel,
+                                rot_half_life,
+                                self.max_angular_vel_rad_per_sec,
+                            );
+                        }
+                    }
                     state.rot_offset = new_rot_off;
                     state.rot_vel = new_rot_vel;
 
-                    let out_rot = scaled_axis_to_quat(new_rot_off);
                     update_bone_velocity(state, None, out_rot, safe_dt, true);
 
                     if !is_state_converged(state) {
@@ -670,6 +823,8 @@ impl ActorInertializer {
                     state.pos_vel = Vec3::ZERO;
                     state.rot_offset = Vec3::ZERO;
                     state.rot_vel = Vec3::ZERO;
+                    state.dead_blend_active = false;
+                    state.dead_blend_half_life_sec = 0.0;
                 }
             }
         }
@@ -699,6 +854,45 @@ fn sanitize_half_life(half_life_sec: f32) -> f32 {
     } else {
         DEFAULT_HALF_LIFE_SEC
     }
+}
+
+fn sanitize_max_ang_vel(max_angular_vel_rad_per_sec: f32) -> f32 {
+    if max_angular_vel_rad_per_sec.is_finite() && max_angular_vel_rad_per_sec > 0.1 {
+        max_angular_vel_rad_per_sec
+    } else {
+        DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC
+    }
+}
+
+/// Compute velocity-safe half-life for a critically damped spring (`v0 = 0`) over `jump_angle_rad`
+/// so peak speed `x0 * (4 * ln(2) / hl) / e` stays comfortably below `max_ang_vel`.
+fn dead_blend_safe_half_life(jump_angle_rad: f32, base_half_life_sec: f32, max_ang_vel: f32) -> f32 {
+    let base = sanitize_half_life(base_half_life_sec);
+    let cap = sanitize_max_ang_vel(max_ang_vel);
+    if !jump_angle_rad.is_finite() || jump_angle_rad <= 1e-4 {
+        return base;
+    }
+    let hl_safe = (4.0 * std::f32::consts::LN_2 * jump_angle_rad) / (std::f32::consts::E * cap * 0.95);
+    base.max(hl_safe)
+}
+
+/// Keep dead-blend spring velocity inside the strictly monotone non-overshooting envelope
+/// (`|v_inward| <= y * |x|` and `|v| <= max_ang_vel`) after angular-velocity clamping.
+fn clamp_dead_blend_vel_monotone(
+    rot_offset: Vec3,
+    rot_vel: Vec3,
+    half_life_sec: f32,
+    max_ang_vel: f32,
+) -> Vec3 {
+    let off_len = rot_offset.length();
+    if !off_len.is_finite() || off_len <= 1e-6 {
+        return Vec3::ZERO;
+    }
+    let y = (4.0 * std::f32::consts::LN_2) / sanitize_half_life(half_life_sec);
+    let max_monotone_speed = (y * off_len * 0.95).min(sanitize_max_ang_vel(max_ang_vel));
+    let u = rot_offset / off_len;
+    let inward_speed = (-rot_vel.dot(u)).clamp(0.0, max_monotone_speed);
+    sanitize_vec3(-u * inward_speed)
 }
 
 fn sanitize_vec3(v: Vec3) -> Vec3 {
@@ -1148,5 +1342,94 @@ mod tests {
             observed_vel < 4.0 && observed_vel > 1.5,
             "expected smooth velocity near ~3.0 m/s (not 6.0 m/s kick), got {observed_vel:.3}"
         );
+    }
+
+    #[test]
+    fn dead_blend_angular_velocity_guard_converges_165_deg_step_within_cap() {
+        let dt = 1.0 / 60.0;
+        let max_w = DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC; // 10.0 rad/s (~573 deg/s < 600 deg/s)
+
+        // 1. Explicit 165 deg clip-transition step via `capture_transition` (with short half-life
+        //    that would normally spike > 1200 deg/s without the guard).
+        let mut init = ActorInertializer::with_config(InertializeConfig {
+            half_life_sec: 0.10,
+            max_angular_vel_rad_per_sec: max_w,
+        });
+        assert!((init.max_angular_vel_rad_per_sec() - 10.0).abs() < 1e-6);
+
+        let start_rot = Quat::IDENTITY;
+        let target_rot = Quat::from_rotation_z(165.0_f32.to_radians());
+        let prev_pose = [make_override(SKEL_L_UPPER_ARM, None, start_rot)];
+        let target_pose = [make_override(SKEL_L_UPPER_ARM, None, target_rot)];
+
+        // Seed state + capture 165 deg discontinuity (> 90 deg threshold).
+        init.apply_and_advance(&prev_pose, dt);
+        init.capture_transition(&prev_pose, &target_pose, 0.10);
+        assert!(init.is_active());
+        assert!(
+            init.states.get(&SKEL_L_UPPER_ARM).unwrap().dead_blend_active,
+            "165 deg step must engage dead-blend guard"
+        );
+
+        let mut prev_out_rot = start_rot;
+        let mut prev_err_rad = quat_to_scaled_axis(start_rot * target_rot.inverse()).length();
+        let mut peak_ang_vel_rad_s = 0.0_f32;
+
+        for frame in 0..180 {
+            let out = init.apply_and_advance(&target_pose, dt);
+            let cur_rot = Quat::from_array(out[0].local_rotation.unwrap()).normalize();
+            let step_ang_vel = quat_to_scaled_axis(cur_rot * prev_out_rot.inverse()).length() / dt;
+            peak_ang_vel_rad_s = peak_ang_vel_rad_s.max(step_ang_vel);
+            assert!(
+                step_ang_vel <= max_w + 1e-2,
+                "frame {frame}: angular velocity {step_ang_vel:.3} rad/s ({:.1} deg/s) exceeded cap {max_w} rad/s",
+                step_ang_vel.to_degrees()
+            );
+            let err_rad = quat_to_scaled_axis(cur_rot * target_rot.inverse()).length();
+            assert!(
+                err_rad <= prev_err_rad + 1e-4,
+                "frame {frame}: 165 deg transition flipped/oscillated: prev_err={prev_err_rad:.5}, err={err_rad:.5}"
+            );
+            prev_out_rot = cur_rot;
+            prev_err_rad = err_rad;
+        }
+
+        assert!(
+            peak_ang_vel_rad_s.to_degrees() < 600.0,
+            "peak angular velocity {:.1} deg/s must stay strictly < 600 deg/s",
+            peak_ang_vel_rad_s.to_degrees()
+        );
+        assert!(
+            prev_err_rad.to_degrees() < 0.25,
+            "165 deg transition must converge cleanly to target, remaining error = {:.3} deg",
+            prev_err_rad.to_degrees()
+        );
+        assert!(!init.is_active(), "inertializer must deactivate once converged");
+
+        // 2. Sudden 165 deg loop-seam discontinuity during `apply_and_advance` without calling
+        //    `capture_transition`: runtime guard must catch it and converge within cap!
+        let mut seam_init = ActorInertializer::default();
+        seam_init.apply_and_advance(&prev_pose, dt);
+        assert!(!seam_init.is_active());
+
+        let mut seam_prev_rot = start_rot;
+        let mut seam_peak_vel = 0.0_f32;
+        for frame in 0..180 {
+            let out = seam_init.apply_and_advance(&target_pose, dt);
+            let cur_rot = Quat::from_array(out[0].local_rotation.unwrap()).normalize();
+            let ang_vel = seam_prev_rot.angle_between(cur_rot) / dt;
+            seam_peak_vel = seam_peak_vel.max(ang_vel);
+            assert!(
+                ang_vel <= max_w + 1e-2,
+                "loop-seam frame {frame}: velocity {ang_vel:.3} rad/s exceeded cap {max_w} rad/s"
+            );
+            seam_prev_rot = cur_rot;
+        }
+        assert!(
+            seam_prev_rot.angle_between(target_rot).to_degrees() < 0.25,
+            "loop-seam 165 deg jump must converge smoothly"
+        );
+        assert!(seam_peak_vel <= max_w + 1e-2);
+        assert!(!seam_init.is_active());
     }
 }
