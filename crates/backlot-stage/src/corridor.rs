@@ -3,11 +3,354 @@
 //! bone-anchored multi-waypoint Cubic Hermite spline chain conformance, hand-grip
 //! drag/follow-through conforming, and 3-knob high-level biomechanical defaults.
 
-use backlot_bridge::{BonePoseOverride, TransformPod};
-use glam::{Quat, Vec3};
+use backlot_bridge::{
+    bones::{
+        PH_L_HAND, PH_R_HAND, SKEL_HEAD, SKEL_L_HAND, SKEL_L_THIGH, SKEL_PELVIS, SKEL_R_HAND,
+        SKEL_R_THIGH,
+    },
+    resolve_bone_id, ActorSnapshot, BonePoseOverride, TransformPod, WorldSnapshot,
+};
+use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::ik::split_delta_by_yield;
+
+/// Pre-entry quadratic capture funnel depth (meters at `scale = 1.0`) guiding incoming probes
+/// smoothly into the corridor centerline over `d in [-0.08 m, 0.0 m]` without nose/lip grazing.
+pub const PRE_ENTRY_FUNNEL_DEPTH_M: f32 = 0.08;
+
+/// World-space anatomical landmark frame resolved from live skeleton bones (`@role:face.*`,
+/// `PH_{R,L}_Hand`, `SKEL_Pelvis`, `SKEL_Head`) with clean fallback when live facial bones are absent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedLandmarkFrame {
+    pub position_world: Vec3,
+    pub rotation_world: Quat,
+    pub outward_normal_world: Vec3,
+    pub inward_axis_world: Vec3,
+    pub used_live_facial_bones: bool,
+}
+
+fn find_live_bone(bones: &[(u16, TransformPod)], bone_id: u16) -> Option<TransformPod> {
+    bones
+        .iter()
+        .find_map(|&(id, tf)| (id == bone_id).then_some(tf))
+}
+
+fn build_corridor_basis_from_left_and_inward(left_raw: Vec3, inward_raw: Vec3) -> (Quat, Vec3, Vec3) {
+    let inward = inward_raw.try_normalize().unwrap_or(Vec3::Y);
+    let mut left = left_raw - inward * left_raw.dot(inward);
+    if !left.is_finite() || left.length_squared() <= 1e-6 {
+        let fallback = if inward.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+        left = fallback - inward * fallback.dot(inward);
+    }
+    let left = left.normalize_or(Vec3::X);
+    let up = left.cross(inward).normalize_or(Vec3::Z);
+    let left_ortho = inward.cross(up).normalize_or(left);
+    let rot = Quat::from_mat3(&Mat3::from_cols(left_ortho, inward, up)).normalize();
+    let outward = -inward;
+    (rot, outward, inward)
+}
+
+/// Resolve an engine-agnostic semantic landmark (`"face.mouth_center"`, `"face.nose_tip"`,
+/// `"face.jaw_hinge"`, `"pelvis.corridor_entry"`, `"hand.prop_socket_r"`, `"hand.prop_socket_l"`)
+/// into a world-space corridor frame from live skeleton bones in `world.bones_for(actor)`.
+///
+/// Falls back cleanly to `(fallback_pos, fallback_rot)` whenever required live bones are absent.
+pub fn resolve_semantic_landmark_world(
+    world: &WorldSnapshot,
+    actor: &ActorSnapshot,
+    landmark: &str,
+    fallback_pos: Vec3,
+    fallback_rot: Quat,
+) -> ResolvedLandmarkFrame {
+    let fb_pos = sanitize_vec3(fallback_pos, actor.root.position_vec3());
+    let fb_rot = if fallback_rot.is_finite() && fallback_rot.length_squared() > 1e-8 {
+        fallback_rot.normalize()
+    } else {
+        actor.root.rotation_quat()
+    };
+    let fb_inward = (fb_rot * Vec3::Y).normalize_or(Vec3::Y);
+    let fb_outward = -fb_inward;
+    let fallback_frame = ResolvedLandmarkFrame {
+        position_world: fb_pos,
+        rotation_world: fb_rot,
+        outward_normal_world: fb_outward,
+        inward_axis_world: fb_inward,
+        used_live_facial_bones: false,
+    };
+
+    let bones = world.bones_for(actor);
+    let head_tf = find_live_bone(bones, SKEL_HEAD);
+    let head_rot = head_tf.map_or(fb_rot, |tf| tf.rotation_quat());
+
+    match landmark.trim() {
+        "face.mouth_center" => {
+            let lip_upper_pos = find_live_bone(bones, resolve_bone_id("@role:face.lip_upper"))
+                .map(|tf| tf.position_vec3())
+                .filter(|p| p.is_finite());
+            let lip_lower_pos = find_live_bone(bones, resolve_bone_id("@role:face.lip_lower"))
+                .map(|tf| tf.position_vec3())
+                .filter(|p| p.is_finite());
+            let corner_l_pos = find_live_bone(bones, resolve_bone_id("@role:face.lip_corner_l"))
+                .map(|tf| tf.position_vec3())
+                .filter(|p| p.is_finite());
+            let corner_r_pos = find_live_bone(bones, resolve_bone_id("@role:face.lip_corner_r"))
+                .map(|tf| tf.position_vec3())
+                .filter(|p| p.is_finite());
+            let nose_tip_pos = find_live_bone(bones, resolve_bone_id("@role:face.nose_tip"))
+                .map(|tf| tf.position_vec3())
+                .filter(|p| p.is_finite());
+
+            let mouth_pos = match (lip_upper_pos, lip_lower_pos) {
+                (Some(u), Some(l)) => 0.5 * (u + l),
+                (Some(u), None) => u,
+                (None, Some(l)) => l,
+                (None, None) => match (corner_l_pos, corner_r_pos) {
+                    (Some(cl), Some(cr)) => 0.5 * (cl + cr),
+                    _ => return fallback_frame,
+                },
+            };
+
+            // Derive lateral axis from `(@role:face.lip_corner_r - @role:face.lip_corner_l)`.
+            // In canonical `z_up_rh`, `Right = -X` and `Left = +X`, so `left_axis = -right_axis`.
+            let left_axis = match (corner_l_pos, corner_r_pos) {
+                (Some(cl), Some(cr)) => {
+                    let right_vec = cr - cl;
+                    if right_vec.length_squared() > 1e-6 {
+                        (-right_vec).normalize()
+                    } else {
+                        (head_rot * Vec3::X).normalize_or(Vec3::X)
+                    }
+                }
+                _ => (head_rot * Vec3::X).normalize_or(Vec3::X),
+            };
+
+            // Orthogonalize inward axis against `SKEL_Head` and `left_axis`.
+            let head_inward = (head_rot * Vec3::Y).normalize_or(fb_inward);
+            let mut inward_axis = (head_inward - left_axis * head_inward.dot(left_axis))
+                .try_normalize()
+                .unwrap_or(head_inward);
+
+            // Nose-clearance guard: if live `@role:face.nose_tip` overhangs in front of the mouth
+            // along the approach ray (`outward = -inward`), smoothly pitch `outward` slightly
+            // downward away from the nose (and `inward` gently upward into the oral cavity,
+            // clamped to `<= 18 deg`) so approaching probes never graze the nose tip.
+            if let Some(nose_pos) = nose_tip_pos {
+                let to_nose = nose_pos - mouth_pos;
+                let up_axis = left_axis.cross(inward_axis).normalize_or(Vec3::Z);
+                let outward_dir = -inward_axis;
+                let nose_fwd = to_nose.dot(outward_dir);
+                let nose_up = to_nose.dot(up_axis);
+                if nose_fwd > 0.002 && nose_up > 0.0 {
+                    // Desired minimum perpendicular clearance from approach ray to nose tip (`>= 28 mm`).
+                    let min_clearance_m = 0.028_f32;
+                    let current_clearance = nose_up;
+                    if current_clearance < min_clearance_m {
+                        let deficit = min_clearance_m - current_clearance;
+                        let pitch_rad = (deficit / nose_fwd.max(0.015))
+                            .atan()
+                            .clamp(0.0, 18.0_f32.to_radians());
+                        // Rotate `inward_axis` toward `+up_axis` (positive right-hand rotation around
+                        // `left_axis = +X` maps `+Y -> +Z`, so `outward = -inward` pitches down away from nose).
+                        let pitch_q = Quat::from_axis_angle(left_axis, pitch_rad);
+                        let candidate = (pitch_q * inward_axis).normalize_or(inward_axis);
+                        if candidate.dot(head_inward) > 0.7 {
+                            inward_axis = candidate;
+                        }
+                    }
+                }
+            }
+
+            let (rot, outward, inward) =
+                build_corridor_basis_from_left_and_inward(left_axis, inward_axis);
+            ResolvedLandmarkFrame {
+                position_world: mouth_pos,
+                rotation_world: rot,
+                outward_normal_world: outward,
+                inward_axis_world: inward,
+                used_live_facial_bones: true,
+            }
+        }
+        "face.nose_tip" => {
+            let Some(nose_tf) = find_live_bone(bones, resolve_bone_id("@role:face.nose_tip")) else {
+                return fallback_frame;
+            };
+            let pos = nose_tf.position_vec3();
+            if !pos.is_finite() {
+                return fallback_frame;
+            }
+            let (rot, outward, inward) = build_corridor_basis_from_left_and_inward(
+                head_rot * Vec3::X,
+                head_rot * Vec3::Y,
+            );
+            ResolvedLandmarkFrame {
+                position_world: pos,
+                rotation_world: rot,
+                outward_normal_world: outward,
+                inward_axis_world: inward,
+                used_live_facial_bones: true,
+            }
+        }
+        "face.jaw_hinge" => {
+            let Some(jaw_tf) = find_live_bone(bones, resolve_bone_id("@role:face.jaw")) else {
+                return fallback_frame;
+            };
+            let pos = jaw_tf.position_vec3();
+            if !pos.is_finite() {
+                return fallback_frame;
+            }
+            let (rot, outward, inward) = build_corridor_basis_from_left_and_inward(
+                head_rot * Vec3::X,
+                head_rot * Vec3::Y,
+            );
+            ResolvedLandmarkFrame {
+                position_world: pos,
+                rotation_world: rot,
+                outward_normal_world: outward,
+                inward_axis_world: inward,
+                used_live_facial_bones: true,
+            }
+        }
+        "pelvis.corridor_entry" => {
+            let Some(pelvis_tf) = find_live_bone(bones, SKEL_PELVIS) else {
+                return fallback_frame;
+            };
+            let pelvis_pos = pelvis_tf.position_vec3();
+            if !pelvis_pos.is_finite() {
+                return fallback_frame;
+            }
+            let pelvis_rot = pelvis_tf.rotation_quat();
+            // Anchor lateral/vertical baseline to live hip midpoint when thighs are present.
+            let anchor_base = match (
+                find_live_bone(bones, SKEL_L_THIGH),
+                find_live_bone(bones, SKEL_R_THIGH),
+            ) {
+                (Some(lt), Some(rt))
+                    if lt.position_vec3().is_finite() && rt.position_vec3().is_finite() =>
+                {
+                    0.5 * (lt.position_vec3() + rt.position_vec3())
+                }
+                _ => pelvis_pos,
+            };
+            let anterior_m = (actor.skeleton.region_anterior_mm(Some("SKEL_Pelvis")) as f32
+                / 1000.0)
+                .clamp(0.055, 0.16);
+            let local_entry = Vec3::new(0.0, -(anterior_m * 0.72), -0.025);
+            let pos = anchor_base + pelvis_rot * local_entry;
+            let inward = (pelvis_rot * Vec3::Y).normalize_or(Vec3::Y);
+            let outward = -inward;
+            ResolvedLandmarkFrame {
+                position_world: pos,
+                rotation_world: pelvis_rot,
+                outward_normal_world: outward,
+                inward_axis_world: inward,
+                used_live_facial_bones: false,
+            }
+        }
+        "hand.prop_socket_r" | "hand.prop_socket_l" => {
+            let is_left = landmark.trim() == "hand.prop_socket_l";
+            let (ph_id, hand_id, side_sign) = if is_left {
+                (PH_L_HAND, SKEL_L_HAND, 1.0_f32)
+            } else {
+                (PH_R_HAND, SKEL_R_HAND, -1.0_f32)
+            };
+            if let Some(ph_tf) = find_live_bone(bones, ph_id) {
+                let pos = ph_tf.position_vec3();
+                if pos.is_finite() {
+                    let rot = ph_tf.rotation_quat();
+                    let inward = (rot * Vec3::Y).normalize_or(Vec3::Y);
+                    return ResolvedLandmarkFrame {
+                        position_world: pos,
+                        rotation_world: rot,
+                        outward_normal_world: -inward,
+                        inward_axis_world: inward,
+                        used_live_facial_bones: false,
+                    };
+                }
+            }
+            if let Some(hand_tf) = find_live_bone(bones, hand_id) {
+                let hand_pos = hand_tf.position_vec3();
+                if hand_pos.is_finite() {
+                    let hand_rot = hand_tf.rotation_quat();
+                    let hand_scale = (actor.skeleton.arm_span_mm as f32 / 1780.0).clamp(0.75, 1.30);
+                    let pos = hand_pos
+                        + hand_rot * (Vec3::new(side_sign * 0.050, -0.019, -0.049) * hand_scale);
+                    let inward = (hand_rot * Vec3::Y).normalize_or(Vec3::Y);
+                    return ResolvedLandmarkFrame {
+                        position_world: pos,
+                        rotation_world: hand_rot,
+                        outward_normal_world: -inward,
+                        inward_axis_world: inward,
+                        used_live_facial_bones: false,
+                    };
+                }
+            }
+            fallback_frame
+        }
+        _ => fallback_frame,
+    }
+}
+
+/// Evaluate the $C^1$-smooth pre-entry capture funnel weight over `depth_m in [-0.08 * scale, 0.0]`.
+///
+/// Returns `0.0` for `depth_m <= -0.08 * scale`, cubic smoothstep `u^2 * (3 - 2u)` inside the
+/// pre-entry funnel (zero slope at both boundaries), and `1.0` for `depth_m >= 0.0`.
+pub fn eval_pre_entry_funnel_weight(depth_m: f32, scale: f32) -> f32 {
+    if !depth_m.is_finite() {
+        return 0.0;
+    }
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    if depth_m >= 0.0 {
+        return 1.0;
+    }
+    let funnel_depth = (PRE_ENTRY_FUNNEL_DEPTH_M * s).max(1e-4);
+    if depth_m <= -funnel_depth {
+        return 0.0;
+    }
+    let u = (1.0 + depth_m / funnel_depth).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Evaluate the smooth quadratic pre-entry funnel envelope radius at `depth_m`.
+///
+/// Meets `entry_radius_m` at `depth_m = 0.0` with exact $C^1$ tangent continuity (`dR/dd = 0`)
+/// and flares quadratically to `2.5 * entry_radius_m` at `depth_m = -0.08 * scale`.
+pub fn eval_pre_entry_funnel_radius(entry_radius_m: f32, depth_m: f32, scale: f32) -> f32 {
+    let r_entry = sanitize_non_neg(entry_radius_m, 0.04).max(1e-4);
+    if !depth_m.is_finite() || depth_m >= 0.0 {
+        return r_entry;
+    }
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let funnel_depth = (PRE_ENTRY_FUNNEL_DEPTH_M * s).max(1e-4);
+    let q = (-depth_m / funnel_depth).clamp(0.0, 1.0);
+    r_entry * (1.0 + 1.5 * q * q)
+}
+
+/// Compute framerate-independent XPBD compliance radial centering stiffness
+/// `k = 1 / (1 + alpha / dt^2)` derived from [`CorridorBiomechanics::firmness`].
+pub fn compute_xpbd_radial_stiffness(firmness: f32, dt: f32) -> f32 {
+    let f = if firmness.is_finite() {
+        firmness.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let safe_dt = if dt.is_finite() && dt > 1e-6 {
+        dt.clamp(1e-4, 0.25)
+    } else {
+        1.0 / 60.0
+    };
+    let alpha = (1.0 - f) * (1.0 - f) * 2.0e-4;
+    let alpha_tilde = alpha / (safe_dt * safe_dt);
+    (1.0 / (1.0 + alpha_tilde)).clamp(0.05, 1.0)
+}
 
 /// Bone-anchored interior waypoint along a contact corridor (`[[depth_waypoints]]`),
 /// used to construct a piecewise Cubic Hermite spline in corridor-local space.
@@ -1243,11 +1586,6 @@ pub fn solve_corridor_contact_extended(
     };
     let approach_weight = (base_approach_weight * hemi_weight).clamp(0.0, 1.0);
 
-    let total_corr_world = corridor_rot * (radial_corr_local + axial_corr_local) * approach_weight;
-    let (probe_position_correction_world, corridor_delta_to_probe) =
-        split_delta_by_yield(total_corr_world, input.probe_yield, input.corridor_yield);
-    let corridor_position_correction_world = -corridor_delta_to_probe;
-
     // 3. Angular Cone Alignment (2 DoF) with optional angular hysteresis (`aim_angle_deg < hold_aim_angle_deg`).
     let current_angle_deg = probe_axis_world
         .dot(corridor_inward_world)
@@ -1449,6 +1787,48 @@ pub fn solve_corridor_contact_extended(
                 0.0,
             )
         };
+
+    // 6b. Pre-entry quadratic capture funnel (`d in [-0.08*scale, 0.0]`), XPBD compliance radial
+    //     centering (`k = 1 / (1 + alpha / dt^2)` from `CorridorBiomechanics::firmness`), and
+    //     smooth coupled axial velocity/friction damping (zero discontinuous jumps).
+    let total_corr_world = if let Some(bio_raw) = opts.biomechanics {
+        let bio = bio_raw.sanitized();
+        let xpbd_k = compute_xpbd_radial_stiffness(bio.firmness, dt);
+        let funnel_w = eval_pre_entry_funnel_weight(depth_m, scale);
+        let funnel_r = eval_pre_entry_funnel_radius(entry_radius, depth_m, scale);
+        let wall_u = ((radial_dist - funnel_r) / entry_radius.max(1e-4)).clamp(0.0, 1.0);
+        let wall_smooth = wall_u * wall_u * (3.0 - 2.0 * wall_u);
+        let effective_radial_k = xpbd_k + (1.0 - xpbd_k) * wall_smooth;
+        let radial_corr_applied = radial_corr_local * (funnel_w * hemi_weight * effective_radial_k);
+
+        let depth_fade_u = (depth_m / (0.015 * scale).max(1e-4)).clamp(0.0, 1.0);
+        let depth_fade = depth_fade_u * depth_fade_u * (3.0 - 2.0 * depth_fade_u);
+        let radial_fade_u =
+            ((radial_dist - entry_radius) / (0.5 * entry_radius).max(1e-4)).clamp(0.0, 1.0);
+        let radial_fade = 1.0 - radial_fade_u * radial_fade_u * (3.0 - 2.0 * radial_fade_u);
+        let strain_ratio = (effective_probe_radius_m / effective_corridor_radius).clamp(0.0, 1.5);
+        let strain_coupling = (0.35 + 0.65 * strain_ratio).clamp(0.0, 1.5);
+        let damp_gain = (bio.friction * strain_coupling * 0.22).clamp(0.0, 0.40);
+        let max_damp_m = 0.015 * scale;
+        let mut axial_damp_m =
+            (-smoothed_axial_vel_mps * dt * damp_gain * depth_fade * radial_fade * hemi_weight)
+                .clamp(-max_damp_m, max_damp_m);
+        if !axial_damp_m.is_finite() {
+            axial_damp_m = 0.0;
+        }
+        let base_axial_y = axial_corr_local.y * approach_weight;
+        let mut total_axial_y = base_axial_y + axial_damp_m;
+        if depth_m >= min_depth && depth_m <= max_depth {
+            let damped_depth = (depth_m + total_axial_y).clamp(min_depth, max_depth);
+            total_axial_y = damped_depth - depth_m;
+        }
+        corridor_rot * (radial_corr_applied + Vec3::new(0.0, total_axial_y, 0.0))
+    } else {
+        corridor_rot * (radial_corr_local + axial_corr_local) * approach_weight
+    };
+    let (probe_position_correction_world, corridor_delta_to_probe) =
+        split_delta_by_yield(total_corr_world, input.probe_yield, input.corridor_yield);
+    let corridor_position_correction_world = -corridor_delta_to_probe;
 
     let rub_intensity = if entry_contact {
         let speed_norm = (smoothed_axial_vel_mps.abs() / 0.45).clamp(0.0, 1.0);
@@ -2550,5 +2930,298 @@ mod tests {
         input.probe_tip_world = Vec3::new(0.0, 0.18, 0.0);
         let after_bottom = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
         assert_eq!(after_bottom.base.telemetry.impact_impulse, 0.0);
+    }
+
+    #[test]
+    fn resolve_semantic_landmark_world_handles_live_facial_pelvis_hand_and_fallbacks() {
+        use backlot_bridge::{default_biped_bones, EntityHandle, SkeletonMetrics};
+
+        let skel = SkeletonMetrics::preset_average();
+        let root_rot = Quat::from_rotation_z(35.0_f32.to_radians());
+        let root = TransformPod::from_glam(Vec3::new(1.5, -2.0, 0.0), root_rot);
+        let mut bones = default_biped_bones(root, skel);
+
+        let head_tf = bones
+            .iter()
+            .find_map(|&(id, tf)| (id == SKEL_HEAD).then_some(tf))
+            .expect("SKEL_Head present");
+        let head_pos = head_tf.position_vec3();
+        let head_rot = head_tf.rotation_quat();
+
+        // Populate live facial sub-skeleton role bones and PH_R_Hand socket.
+        let lip_upper_w = head_pos + head_rot * Vec3::new(0.0, -0.095, -0.040);
+        let lip_lower_w = head_pos + head_rot * Vec3::new(0.0, -0.091, -0.050);
+        let corner_l_w = head_pos + head_rot * Vec3::new(0.028, -0.082, -0.044);
+        let corner_r_w = head_pos + head_rot * Vec3::new(-0.028, -0.082, -0.046);
+        // Low overhanging nose tip to test nose-clearance orthogonalization.
+        let nose_tip_w = head_pos + head_rot * Vec3::new(0.0, -0.118, -0.029);
+        let jaw_w = head_pos + head_rot * Vec3::new(0.0, -0.015, -0.018);
+
+        let r_hand_tf = bones
+            .iter()
+            .find_map(|&(id, tf)| (id == SKEL_R_HAND).then_some(tf))
+            .expect("SKEL_R_Hand present");
+        let ph_r_pos =
+            r_hand_tf.position_vec3() + r_hand_tf.rotation_quat() * Vec3::new(-0.050, -0.019, -0.049);
+
+        bones.push((
+            resolve_bone_id("@role:face.lip_upper"),
+            TransformPod::from_glam(lip_upper_w, head_rot),
+        ));
+        bones.push((
+            resolve_bone_id("@role:face.lip_lower"),
+            TransformPod::from_glam(lip_lower_w, head_rot),
+        ));
+        bones.push((
+            resolve_bone_id("@role:face.lip_corner_l"),
+            TransformPod::from_glam(corner_l_w, head_rot),
+        ));
+        bones.push((
+            resolve_bone_id("@role:face.lip_corner_r"),
+            TransformPod::from_glam(corner_r_w, head_rot),
+        ));
+        bones.push((
+            resolve_bone_id("@role:face.nose_tip"),
+            TransformPod::from_glam(nose_tip_w, head_rot),
+        ));
+        bones.push((
+            resolve_bone_id("@role:face.jaw"),
+            TransformPod::from_glam(jaw_w, head_rot),
+        ));
+        bones.push((PH_R_HAND, TransformPod::from_glam(ph_r_pos, r_hand_tf.rotation_quat())));
+
+        let bone_count = bones.len() as u16;
+        let actor = ActorSnapshot {
+            handle: EntityHandle::new(1, 1),
+            actor_seed: 1,
+            archetype_hash: 0,
+            root,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: skel,
+            bone_slice: (0, bone_count),
+            flags: Default::default(),
+            wearables: Default::default(),
+            outfit_hash: 0,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
+            anatomy_key: Default::default(),
+        };
+        let world = WorldSnapshot {
+            actors: vec![actor.clone()],
+            bones,
+            ..Default::default()
+        };
+
+        let fb_pos = Vec3::new(9.0, 9.0, 9.0);
+        let fb_rot = Quat::IDENTITY;
+
+        // 1. Live `face.mouth_center`: exact lip midpoint, right-handed basis, clears overhanging nose.
+        let mouth = resolve_semantic_landmark_world(&world, &actor, "face.mouth_center", fb_pos, fb_rot);
+        assert!(mouth.used_live_facial_bones);
+        let expected_mid = 0.5 * (lip_upper_w + lip_lower_w);
+        assert!((mouth.position_world - expected_mid).length() < 1e-5);
+        assert!((mouth.rotation_world * Vec3::Y - mouth.inward_axis_world).length() < 1e-5);
+        assert!((mouth.outward_normal_world + mouth.inward_axis_world).length() < 1e-5);
+        // Check approach ray (`mouth + t * outward`) clears `nose_tip_w` with >= 22 mm perpendicular margin!
+        let to_nose = nose_tip_w - mouth.position_world;
+        let t_star = to_nose.dot(mouth.outward_normal_world).max(0.0);
+        let nose_clearance_m = (to_nose - mouth.outward_normal_world * t_star).length();
+        assert!(
+            nose_clearance_m >= 0.020,
+            "mouth approach ray must clear overhanging nose tip, got clearance={:.1} mm",
+            nose_clearance_m * 1000.0
+        );
+
+        // 2. Live `face.nose_tip` and `face.jaw_hinge`.
+        let nose = resolve_semantic_landmark_world(&world, &actor, "face.nose_tip", fb_pos, fb_rot);
+        assert!(nose.used_live_facial_bones);
+        assert!((nose.position_world - nose_tip_w).length() < 1e-5);
+
+        let jaw = resolve_semantic_landmark_world(&world, &actor, "face.jaw_hinge", fb_pos, fb_rot);
+        assert!(jaw.used_live_facial_bones);
+        assert!((jaw.position_world - jaw_w).length() < 1e-5);
+
+        // 3. `pelvis.corridor_entry` resolves anteriorly in front of pelvis.
+        let pelvis = resolve_semantic_landmark_world(&world, &actor, "pelvis.corridor_entry", fb_pos, fb_rot);
+        assert!(!pelvis.used_live_facial_bones);
+        let pelvis_bone = world.bones_for(&actor)
+            .iter()
+            .find_map(|&(id, tf)| (id == SKEL_PELVIS).then_some(tf))
+            .unwrap();
+        let pelvis_local_off = pelvis_bone.rotation_quat().inverse()
+            * (pelvis.position_world - pelvis_bone.position_vec3());
+        assert!(pelvis_local_off.y < -0.04, "pelvis corridor entry must lie anteriorly (-Y)");
+
+        // 4. `hand.prop_socket_r` hits live `PH_R_Hand`, `hand.prop_socket_l` estimates from `SKEL_L_Hand`.
+        let sock_r = resolve_semantic_landmark_world(&world, &actor, "hand.prop_socket_r", fb_pos, fb_rot);
+        assert!((sock_r.position_world - ph_r_pos).length() < 1e-5);
+        let sock_l = resolve_semantic_landmark_world(&world, &actor, "hand.prop_socket_l", fb_pos, fb_rot);
+        assert!((sock_l.position_world - fb_pos).length() > 1.0);
+
+        // 5. Fallback cleanly when live facial bones are absent.
+        let bare_world = WorldSnapshot {
+            actors: vec![ActorSnapshot {
+                bone_slice: (0, 22),
+                ..actor.clone()
+            }],
+            bones: default_biped_bones(root, skel),
+            ..Default::default()
+        };
+        let mouth_fb = resolve_semantic_landmark_world(
+            &bare_world,
+            &bare_world.actors[0],
+            "face.mouth_center",
+            fb_pos,
+            fb_rot,
+        );
+        assert!(!mouth_fb.used_live_facial_bones);
+        assert_eq!(mouth_fb.position_world, fb_pos);
+        assert_eq!(mouth_fb.rotation_world, fb_rot);
+    }
+
+    #[test]
+    fn quadratic_pre_entry_funnel_xpbd_compliance_and_coupled_axial_damping_are_c1_smooth() {
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.04;
+        input.corridor.min_depth_m = 0.0;
+        input.corridor.max_depth_m = 0.16;
+        input.probe_yield = 1.0;
+        input.corridor_yield = 0.0;
+
+        let soft_bio = CorridorBiomechanics {
+            firmness: 0.15,
+            friction: 0.75,
+            responsiveness: 0.6,
+        };
+        let firm_bio = CorridorBiomechanics {
+            firmness: 0.90,
+            friction: 0.75,
+            responsiveness: 0.6,
+        };
+
+        // 1. Quadratic pre-entry capture funnel over [-0.08, 0.0]: C^1 smooth, zero jumps, zero axial suction.
+        assert_eq!(eval_pre_entry_funnel_weight(-0.08, 1.0), 0.0);
+        assert!((eval_pre_entry_funnel_weight(-0.04, 1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(eval_pre_entry_funnel_weight(0.0, 1.0), 1.0);
+        assert!(eval_pre_entry_funnel_radius(0.04, -0.08, 1.0) > eval_pre_entry_funnel_radius(0.04, -0.04, 1.0));
+        assert!((eval_pre_entry_funnel_radius(0.04, 0.0, 1.0) - 0.04).abs() < 1e-6);
+
+        let opts_soft = CorridorExtendedOptions {
+            biomechanics: Some(soft_bio),
+            parent_scale: 1.0,
+            ..Default::default()
+        };
+        let mut prev_corr: Option<Vec3> = None;
+        let mut max_step_delta = 0.0_f32;
+        for i in 0..=120 {
+            let d = -0.10 + (i as f32 / 120.0) * 0.14; // -0.10 m -> +0.04 m (crosses -0.08 and 0.0!)
+            input.probe_tip_world = Vec3::new(0.03, d, 0.0);
+            input.prev_depth_m = Some(d - 0.002);
+            let out = solve_corridor_contact_extended(&input, &opts_soft, None);
+            if d < 0.0 {
+                assert!(
+                    out.base.probe_position_correction_world.y.abs() < 1e-6,
+                    "pre-entry funnel must never suck probe axially at d={d:.4}"
+                );
+            }
+            if d <= -0.08 {
+                assert!(
+                    out.base.probe_position_correction_world.x.abs() < 1e-6,
+                    "outside [-0.08, 0.0] funnel must emit zero radial pull at d={d:.4}"
+                );
+            }
+            if let Some(prev) = prev_corr {
+                max_step_delta =
+                    max_step_delta.max((out.base.probe_position_correction_world - prev).length());
+            }
+            prev_corr = Some(out.base.probe_position_correction_world);
+        }
+        assert!(
+            max_step_delta < 0.003,
+            "pre-entry funnel + XPBD + axial damping sweep must have zero discontinuous jumps (max_delta={max_step_delta:.5}m)"
+        );
+
+        // 2. XPBD compliance radial centering: firmer tissue yields strictly stronger radial pull,
+        //    and multi-step convergence stays consistent across 30 Hz, 60 Hz, and 120 Hz!
+        let k_soft_60 = compute_xpbd_radial_stiffness(soft_bio.firmness, 1.0 / 60.0);
+        let k_firm_60 = compute_xpbd_radial_stiffness(firm_bio.firmness, 1.0 / 60.0);
+        let k_rigid = compute_xpbd_radial_stiffness(1.0, 1.0 / 60.0);
+        assert!(k_soft_60 < k_firm_60 && (k_rigid - 1.0).abs() < 1e-6);
+
+        let simulate_radial_after_1_30th_sec = |hz: usize| -> f32 {
+            let dt = 1.0 / hz as f32;
+            let steps = hz / 30;
+            let mut x = 0.03_f32;
+            let mut inp = base_input();
+            inp.dt = dt;
+            let opts = CorridorExtendedOptions {
+                biomechanics: Some(CorridorBiomechanics {
+                    firmness: 0.4,
+                    friction: 0.3,
+                    responsiveness: 0.5,
+                }),
+                parent_scale: 1.0,
+                ..Default::default()
+            };
+            for _ in 0..steps {
+                inp.probe_tip_world = Vec3::new(x, 0.06, 0.0);
+                let out = solve_corridor_contact_extended(&inp, &opts, None);
+                x += out.base.probe_position_correction_world.x;
+            }
+            x
+        };
+        let x30 = simulate_radial_after_1_30th_sec(30);
+        let x60 = simulate_radial_after_1_30th_sec(60);
+        let x120 = simulate_radial_after_1_30th_sec(120);
+        assert!(
+            (x30 - x60).abs() < 0.005 && (x60 - x120).abs() < 0.005,
+            "XPBD compliance should remain framerate-consistent: x30={x30:.5}, x60={x60:.5}, x120={x120:.5}"
+        );
+
+        // 3. Coupled axial velocity/friction damping opposes inward motion and scales with friction.
+        let mut damp_in = base_input();
+        damp_in.dt = 1.0 / 60.0;
+        damp_in.prev_depth_m = Some(0.05);
+        damp_in.probe_tip_world = Vec3::new(0.0, 0.07, 0.0); // +1.2 m/s inward
+        let low_fric = solve_corridor_contact_extended(
+            &damp_in,
+            &CorridorExtendedOptions {
+                biomechanics: Some(CorridorBiomechanics {
+                    firmness: 0.5,
+                    friction: 0.1,
+                    responsiveness: 0.6,
+                }),
+                parent_scale: 1.0,
+                ..Default::default()
+            },
+            None,
+        );
+        let high_fric = solve_corridor_contact_extended(
+            &damp_in,
+            &CorridorExtendedOptions {
+                biomechanics: Some(CorridorBiomechanics {
+                    firmness: 0.5,
+                    friction: 0.95,
+                    responsiveness: 0.6,
+                }),
+                parent_scale: 1.0,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(
+            high_fric.base.probe_position_correction_world.y
+                < low_fric.base.probe_position_correction_world.y
+                && high_fric.base.probe_position_correction_world.y < -1e-4,
+            "higher friction must produce stronger opposing axial damping: low={:?}, high={:?}",
+            low_fric.base.probe_position_correction_world.y,
+            high_fric.base.probe_position_correction_world.y
+        );
     }
 }

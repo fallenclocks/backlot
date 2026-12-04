@@ -616,6 +616,8 @@ pub fn standard_garment_socket(
         biomechanics: None,
         stroke_drag: None,
         stroke_follow_through: None,
+        anchor_landmark: None,
+        grasp_archetype: None,
     };
 
     match name {

@@ -6,11 +6,21 @@ use serde::{Deserialize, Serialize};
 use crate::{
     body_profile::{BodyProfileSpec, GarmentRefitParams},
     body_proxy::{is_valid_contact_part, CANONICAL_BODY_PROXY_PARTS},
-    contact_driver::VALID_CONTACT_DRIVER_INPUT_CHANNELS,
+    contact_driver::{ContactDriverChannel, VALID_CONTACT_DRIVER_INPUT_CHANNELS},
     manifest::{
         ContactAnchorKind, ContactRuleSpec, IkTargetKind, PackManifest, SocketKind, SocketSpec,
     },
 };
+
+/// Canonical engine-agnostic semantic landmark IDs accepted by `SocketSpec::anchor_landmark`.
+pub const VALID_ANCHOR_LANDMARKS: &[&str] = &[
+    "face.mouth_center",
+    "face.nose_tip",
+    "face.jaw_hinge",
+    "pelvis.corridor_entry",
+    "hand.prop_socket_r",
+    "hand.prop_socket_l",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1809,6 +1819,23 @@ fn lint_socket_spec(
             });
         }
     }
+    if let Some(landmark) = &socket.anchor_landmark {
+        let trimmed = landmark.trim();
+        if !VALID_ANCHOR_LANDMARKS.contains(&trimmed) {
+            issues.push(LintIssue {
+                code: "E0229",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.anchor_landmark"),
+                message: format!(
+                    "socket `{socket_name}` references unknown anchor_landmark `{landmark}`"
+                ),
+                hint: Some(format!(
+                    "Use one of the canonical semantic landmarks: {}.",
+                    VALID_ANCHOR_LANDMARKS.join(", ")
+                )),
+            });
+        }
+    }
 }
 
 fn lint_refit_params(
@@ -2230,13 +2257,37 @@ fn lint_contact_drivers_and_spring_bones(
             });
         }
         for (t_idx, target) in driver.targets.iter().enumerate() {
-            if target.bone.trim().is_empty() {
+            let target_bone = target.bone.trim();
+            if target_bone.is_empty() {
                 issues.push(LintIssue {
                     code: "E0209",
                     severity: LintSeverity::Error,
                     field: format!("contact_drivers[{d_idx}].targets[{t_idx}].bone"),
                     message: "contact_driver target bone must not be empty".into(),
                     hint: None,
+                });
+            }
+            if target_bone.starts_with("@role:face.")
+                && matches!(
+                    target.channel,
+                    ContactDriverChannel::ScaleUniform
+                        | ContactDriverChannel::ScaleX
+                        | ContactDriverChannel::ScaleY
+                        | ContactDriverChannel::ScaleZ
+                )
+            {
+                issues.push(LintIssue {
+                    code: "W0231",
+                    severity: LintSeverity::Warning,
+                    field: format!("contact_drivers[{d_idx}].targets[{t_idx}].channel"),
+                    message: format!(
+                        "contact_driver target `{target_bone}` drives scale channel `{:?}` on a facial role bone; facial bones must preserve unity scale",
+                        target.channel
+                    ),
+                    hint: Some(
+                        "Use `pos_*_mm` / `rot_*_deg` facial bone channels or Tier 2 deform fields instead of scaling `@role:face.*` bones."
+                            .into(),
+                    ),
                 });
             }
             if let Some(src_ch) = target.source.as_deref() {
@@ -3299,5 +3350,114 @@ inputs = ["not_a_real_channel"]
         assert!(typo_issues.iter().any(|i| i.code == "W0207" && i.field.contains("inputs[0]")));
         assert!(typo_issues.iter().any(|i| i.code == "W0207" && i.field.contains(".source")));
         assert!(typo_issues.iter().any(|i| i.code == "W0207" && i.field.contains(".scale_by")));
+    }
+
+    #[test]
+    fn linter_validates_socket_anchor_landmarks_and_warns_w0231_on_facial_scale_channels() {
+        let valid = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.landmarks-ok"
+name = "Landmarks OK"
+version = "1.0.0"
+
+[sockets.s1]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.mouth_center"
+kind = "corridor"
+
+[sockets.s2]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.nose_tip"
+
+[sockets.s3]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.jaw_hinge"
+
+[sockets.s4]
+parent_bone = "SKEL_Pelvis"
+anchor_landmark = "pelvis.corridor_entry"
+kind = "corridor"
+
+[sockets.s5]
+parent_bone = "SKEL_R_Hand"
+anchor_landmark = "hand.prop_socket_r"
+grasp_archetype = "cylinder_wrap"
+
+[sockets.s6]
+parent_bone = "SKEL_L_Hand"
+anchor_landmark = "hand.prop_socket_l"
+grasp_archetype = "palm_cup"
+
+[[contact_drivers]]
+id = "non_face_scale_allowed"
+source_socket = "s4"
+inputs = ["radial_strain"]
+  [[contact_drivers.targets]]
+  bone = "SKEL_Pelvis"
+  channel = "scale_uniform"
+  curve = [[0.0, 0.0], [1.0, 0.1]]
+"#,
+        )
+        .unwrap();
+        let ok_issues = lint_manifest(&valid);
+        assert!(
+            ok_issues.is_empty(),
+            "all 6 canonical anchor_landmarks and non-facial scale channels must lint cleanly: {ok_issues:?}"
+        );
+
+        let flagged = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.landmarks-bad"
+name = "Landmarks Bad"
+version = "1.0.0"
+
+[sockets.bad_lm]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.invalid_spot"
+
+[[contact_drivers]]
+id = "bad_face_scales"
+source_socket = "bad_lm"
+inputs = ["radial_strain"]
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_l"
+  channel = "scale_uniform"
+  curve = [[0.0, 0.0], [1.0, 0.2]]
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_r"
+  channel = "scale_x"
+  curve = [[0.0, 0.0], [1.0, 0.2]]
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_upper"
+  channel = "scale_y"
+  curve = [[0.0, 0.0], [1.0, 0.2]]
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_lower"
+  channel = "scale_z"
+  curve = [[0.0, 0.0], [1.0, 0.2]]
+"#,
+        )
+        .unwrap();
+        let issues = lint_manifest(&flagged);
+        assert!(
+            issues.iter().any(|i| {
+                i.code == "E0229"
+                    && i.severity == LintSeverity::Error
+                    && i.field == "sockets.bad_lm.anchor_landmark"
+            }),
+            "expected E0229 for unknown anchor_landmark: {issues:?}"
+        );
+        let w0231_count = issues
+            .iter()
+            .filter(|i| i.code == "W0231" && i.severity == LintSeverity::Warning)
+            .count();
+        assert_eq!(
+            w0231_count, 4,
+            "expected 4 W0231 warnings for scale channels on @role:face.* bones: {issues:?}"
+        );
     }
 }

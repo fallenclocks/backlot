@@ -17,6 +17,7 @@ pub mod direct_clip;
 pub mod distribution;
 pub mod first_person;
 pub mod garment;
+pub mod grasp;
 pub mod grounding;
 pub mod ik;
 pub mod inertialize;

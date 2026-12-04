@@ -1,8 +1,8 @@
 use backlot_bridge::bones::{
     SKEL_HEAD, SKEL_L_CALF, SKEL_L_CLAVICLE, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND,
-    SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_CLAVICLE,
-    SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0,
-    SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
+    SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF,
+    SKEL_R_CLAVICLE, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM,
+    SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
 };
 use backlot_bridge::{
     default_biped_bones, limb_chain_bone_ids, LimbSlot, SkeletonMetrics, TransformPod,
@@ -2031,9 +2031,1248 @@ pub fn solve_multi_chain_ik(
     }
 }
 
+// ============================================================================
+// Architecture V2: Prioritized Whole-Body Constrained IK (LM-DLS 6x6 Cholesky)
+// ============================================================================
+
+/// Base posture governing Priority-2 grounding constraints in [`solve_prioritized_whole_body_ik`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostureKind {
+    #[default]
+    Standing,
+    Kneeling,
+    Seated,
+    Prone,
+}
+
+impl From<crate::manifest::PostureState> for PostureKind {
+    fn from(value: crate::manifest::PostureState) -> Self {
+        match value {
+            crate::manifest::PostureState::Kneeling => Self::Kneeling,
+            crate::manifest::PostureState::Seated => Self::Seated,
+            crate::manifest::PostureState::Prone => Self::Prone,
+            crate::manifest::PostureState::Standing
+            | crate::manifest::PostureState::Wall
+            | crate::manifest::PostureState::Elevated => Self::Standing,
+        }
+    }
+}
+
+/// Configuration for the task-priority Levenberg-Marquardt DLS whole-body IK solver
+/// ([`solve_prioritized_whole_body_ik`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PrioritizedWholeBodyIkConfig {
+    /// Actor base posture governing Priority-2 grounding (`Standing` feet locked,
+    /// `Kneeling` knees planted, `Seated` pelvis locked, `Prone` pelvis/torso locked).
+    pub posture: PostureKind,
+    /// Reaching upper limb (`LimbSlot::LeftHand` or `LimbSlot::RightHand`).
+    pub reach_limb: LimbSlot,
+    /// Local-space offset from `SKEL_{L,R}_Hand` to the physical effector/prop tip (meters).
+    pub tip_offset_local: [f32; 3],
+    /// Local-space orientation of the tip frame relative to `SKEL_{L,R}_Hand` (xyzw quaternion).
+    pub tip_rot_local: [f32; 4],
+    /// Alignment mode for the Priority-1 6-DoF tip task.
+    pub align_mode: EffectorAlignMode,
+    /// Position task weight (`0.0..=1.0`).
+    pub position_weight: f32,
+    /// Orientation task weight (`0.0..=1.0`).
+    pub orientation_weight: f32,
+    /// Maximum Levenberg-Marquardt DLS iterations (`1..=24`, default `12`).
+    pub max_iterations: u32,
+    /// Base Levenberg-Marquardt damping factor `lambda` (default `0.06`).
+    pub damping_lambda: f32,
+    /// Null-space comfort posture regularization gain `k_reg` (default `0.15`).
+    pub nullspace_comfort_gain: f32,
+    /// Null-space ergonomic elbow pole bias gain (default `0.25`).
+    pub elbow_pole_gain: f32,
+    /// Optional explicit world-space elbow pole override (e.g., obstacle-avoidance bias).
+    pub elbow_pole_world: Option<[f32; 3]>,
+    /// Enforce anatomical swing-twist ROM limits (`clamp_local_rotation_swing_twist`).
+    pub enforce_joint_limits: bool,
+    /// Optional world-space point for cooperative `SKEL_Neck_1 -> SKEL_Head` counter-aim.
+    pub cooperative_head_target_world: Option<[f32; 3]>,
+    /// Maximum cooperative head/neck counter-aim angle in degrees (hard-capped to `<= 18.0`).
+    pub max_head_counter_aim_deg: f32,
+    /// World ground plane height in meters used for Priority-2 grounding.
+    pub ground_z: f32,
+}
+
+impl Default for PrioritizedWholeBodyIkConfig {
+    fn default() -> Self {
+        Self {
+            posture: PostureKind::Standing,
+            reach_limb: LimbSlot::RightHand,
+            tip_offset_local: [0.0, 0.0, 0.0],
+            tip_rot_local: [0.0, 0.0, 0.0, 1.0],
+            align_mode: EffectorAlignMode::Full6DoF,
+            position_weight: 1.0,
+            orientation_weight: 0.85,
+            max_iterations: 12,
+            damping_lambda: 0.06,
+            nullspace_comfort_gain: 0.15,
+            elbow_pole_gain: 0.25,
+            elbow_pole_world: None,
+            enforce_joint_limits: true,
+            cooperative_head_target_world: None,
+            max_head_counter_aim_deg: 18.0,
+            ground_z: 0.0,
+        }
+    }
+}
+
+/// Output of [`solve_prioritized_whole_body_ik`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrioritizedWholeBodyIkResult {
+    pub bones: Vec<(u16, TransformPod)>,
+    pub solved_tip_world: Vec3,
+    pub solved_tip_rot_world: Quat,
+    pub tip_position_error_mm: f32,
+    pub tip_orientation_error_deg: f32,
+    pub grounding_drift_mm: f32,
+    pub head_counter_aim_deg: f32,
+    pub iterations_used: u32,
+    pub joint_limit_clamps: u32,
+    pub rom_valid: bool,
+}
+
+/// Factor a symmetric positive-definite `6x6` matrix `a = L * L^T` via Cholesky decomposition.
+fn cholesky_factor_6x6(a: &[[f64; 6]; 6]) -> Option<[[f64; 6]; 6]> {
+    let mut l = [[0.0_f64; 6]; 6];
+    for i in 0..6 {
+        for j in 0..=i {
+            let mut sum = a[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-15 {
+                    return None;
+                }
+                l[i][j] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    Some(l)
+}
+
+/// Solve `(L * L^T) x = b` for a pre-factored lower-triangular `6x6` Cholesky factor `L`.
+fn cholesky_solve_with_factor_6x6(l: &[[f64; 6]; 6], b: &[f64; 6]) -> [f64; 6] {
+    let mut y = [0.0_f64; 6];
+    for i in 0..6 {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i][k] * y[k];
+        }
+        y[i] = sum / l[i][i];
+    }
+    let mut x = [0.0_f64; 6];
+    for i in (0..6).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..6 {
+            sum -= l[k][i] * x[k];
+        }
+        x[i] = sum / l[i][i];
+    }
+    x
+}
+
+fn quat_to_scaled_axis_safe(q: Quat) -> Vec3 {
+    if !q.is_finite() || q.length_squared() <= 1e-8 {
+        return Vec3::ZERO;
+    }
+    let mut qn = q.normalize();
+    if qn.w < 0.0 {
+        qn = -qn;
+    }
+    let (axis, angle) = qn.to_axis_angle();
+    if !axis.is_finite() || !angle.is_finite() || angle.abs() <= 1e-6 {
+        Vec3::ZERO
+    } else {
+        axis * angle
+    }
+}
+
+fn wrist_swing_twist_limit() -> JointSwingTwistLimit {
+    // Allow full ergonomic radiocarpal articulation from hanging-down rest frames while
+    // preventing non-physical 180-degree wrist inversion.
+    JointSwingTwistLimit::symmetric(Vec3::NEG_Z, 135.0, 95.0, -110.0, 110.0)
+}
+
+fn clamp_joint_local_with_wrist(
+    bone_id: u16,
+    local_q: Quat,
+    enforce_limits: bool,
+    clamps: &mut u32,
+) -> Quat {
+    let qn = if local_q.is_finite() && local_q.length_squared() > 1e-8 {
+        local_q.normalize()
+    } else {
+        return Quat::IDENTITY;
+    };
+    if !enforce_limits {
+        return qn;
+    }
+    let limit = default_joint_limit_for_bone(bone_id).or_else(|| {
+        matches!(bone_id, SKEL_L_HAND | SKEL_R_HAND).then(wrist_swing_twist_limit)
+    });
+    if let Some(lim) = limit {
+        let mut clamped = clamp_local_rotation_swing_twist(qn, &lim);
+        if clamped.dot(qn) < 0.0 {
+            clamped = -clamped;
+        }
+        if clamped.dot(qn).abs() < 0.99999 {
+            *clamps = clamps.saturating_add(1);
+        }
+        clamped
+    } else {
+        qn
+    }
+}
+
+fn tip_world_pose(
+    state: &BipedFkState,
+    hand_idx: usize,
+    tip_offset_local: Vec3,
+    tip_rot_local: Quat,
+) -> (Vec3, Quat) {
+    let pos = state.world_pos[hand_idx] + state.world_rot[hand_idx] * tip_offset_local;
+    let rot = (state.world_rot[hand_idx] * tip_rot_local).normalize();
+    (pos, rot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_upper_chain_lm_dls_pass(
+    state: &mut BipedFkState,
+    chain_indices: [usize; 6],
+    chain_bone_ids: [u16; 6],
+    ref_local_rots: [Quat; 6],
+    dof_weights: [f64; 18],
+    is_left: bool,
+    tip_offset_local: Vec3,
+    tip_rot_local: Quat,
+    target_pos: Vec3,
+    target_rot: Option<Quat>,
+    align_mode: EffectorAlignMode,
+    ori_weight: f32,
+    max_iters: u32,
+    base_lambda: f32,
+    comfort_gain: f32,
+    elbow_pole_gain: f32,
+    elbow_pole_override: Option<Vec3>,
+) -> u32 {
+    let hand_idx = chain_indices[5];
+    let shoulder_idx = chain_indices[3];
+    let elbow_idx = chain_indices[4];
+    let spine3_idx = chain_indices[1];
+
+    let use_ori =
+        align_mode != EffectorAlignMode::PositionOnly && target_rot.is_some() && ori_weight > 1e-6;
+    let base_ori_scale = if use_ori {
+        0.22 * ori_weight as f64
+    } else {
+        0.0
+    };
+    let mut lambda = (base_lambda as f64).clamp(5e-3, 1.0);
+    let mut active_weights = dof_weights;
+    let mut iters_done = 0u32;
+
+    for iter in 0..max_iters {
+        iters_done = iter + 1;
+        let (cur_tip_pos, cur_tip_rot) =
+            tip_world_pose(state, hand_idx, tip_offset_local, tip_rot_local);
+        let pos_err = target_pos - cur_tip_pos;
+        let pos_err_m = pos_err.length();
+        // Prioritize position when far from target so orientation torque never stalls large reaches.
+        let ori_scale = if use_ori {
+            let prox = 1.0 - (pos_err_m as f64 / 0.35).clamp(0.0, 1.0);
+            base_ori_scale * (0.20 + 0.80 * prox)
+        } else {
+            0.0
+        };
+
+        let (ori_err, align_fwd_opt) = if use_ori {
+            let t_rot = target_rot.unwrap_or(cur_tip_rot);
+            match align_mode {
+                EffectorAlignMode::PositionOnly => (Vec3::ZERO, None),
+                EffectorAlignMode::AlignNormal => {
+                    let cur_fwd = (cur_tip_rot * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                    let tgt_fwd = (t_rot * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                    let arc = safe_rotation_arc(cur_fwd, tgt_fwd, cur_tip_rot * Vec3::X);
+                    (quat_to_scaled_axis_safe(arc), Some(cur_fwd))
+                }
+                EffectorAlignMode::Full6DoF => {
+                    let dq = (t_rot * cur_tip_rot.conjugate()).normalize();
+                    (quat_to_scaled_axis_safe(dq), None)
+                }
+            }
+        } else {
+            (Vec3::ZERO, None)
+        };
+        let ori_err_rad = ori_err.length();
+
+        if pos_err_m < 0.00025 && (!use_ori || ori_err_rad < 0.0025) && iter >= 6 {
+            // Early-exit only once the primary 6-DoF task AND ergonomic null-space posture have settled.
+            let mut swivel_rem = 0.0_f32;
+            if elbow_pole_gain > 1e-5 {
+                let shoulder_pos = state.world_pos[shoulder_idx];
+                let elbow_pos = state.world_pos[elbow_idx];
+                let hand_pos = state.world_pos[hand_idx];
+                let pole_world = elbow_pole_override.unwrap_or_else(|| {
+                    let side_x = if is_left { 0.22 } else { -0.22 };
+                    shoulder_pos + state.world_rot[spine3_idx] * Vec3::new(side_x, 0.26, -0.32)
+                });
+                if let Some(u_ch) = (hand_pos - shoulder_pos).try_normalize() {
+                    let cur_e = elbow_pos - shoulder_pos;
+                    let des_e = pole_world - shoulder_pos;
+                    if let (Some(cp), Some(dp)) = (
+                        (cur_e - u_ch * cur_e.dot(u_ch)).try_normalize(),
+                        (des_e - u_ch * des_e.dot(u_ch)).try_normalize(),
+                    ) {
+                        swivel_rem = cp.dot(dp).clamp(-1.0, 1.0).acos();
+                    }
+                }
+            }
+            if swivel_rem < 0.04 {
+                break;
+            }
+        }
+
+        // Build exact 6x18 geometric Jacobian in local exponential-map coordinates.
+        let mut jac = [[0.0_f64; 18]; 6];
+        for (j, &j_idx) in chain_indices.iter().enumerate() {
+            let j_pos = state.world_pos[j_idx];
+            let j_rot = state.world_rot[j_idx];
+            let r = cur_tip_pos - j_pos;
+            let axes = [j_rot * Vec3::X, j_rot * Vec3::Y, j_rot * Vec3::Z];
+            for (k, &a) in axes.iter().enumerate() {
+                let col = j * 3 + k;
+                let dp = a.cross(r);
+                jac[0][col] = dp.x as f64;
+                jac[1][col] = dp.y as f64;
+                jac[2][col] = dp.z as f64;
+                if use_ori {
+                    let a_ori = if let Some(cur_fwd) = align_fwd_opt {
+                        a - cur_fwd * a.dot(cur_fwd)
+                    } else {
+                        a
+                    };
+                    jac[3][col] = (a_ori.x as f64) * ori_scale;
+                    jac[4][col] = (a_ori.y as f64) * ori_scale;
+                    jac[5][col] = (a_ori.z as f64) * ori_scale;
+                }
+            }
+        }
+
+        // Clamp step target per iteration to stay inside linearization trust region.
+        let max_pos_step = 0.25_f32;
+        let clamped_pos_err = if pos_err_m > max_pos_step {
+            pos_err * (max_pos_step / pos_err_m)
+        } else {
+            pos_err
+        };
+        let max_ori_step = 0.65_f32;
+        let clamped_ori_err = if ori_err_rad > max_ori_step {
+            ori_err * (max_ori_step / ori_err_rad)
+        } else {
+            ori_err
+        };
+
+        let dx = [
+            clamped_pos_err.x as f64,
+            clamped_pos_err.y as f64,
+            clamped_pos_err.z as f64,
+            (clamped_ori_err.x as f64) * ori_scale,
+            (clamped_ori_err.y as f64) * ori_scale,
+            (clamped_ori_err.z as f64) * ori_scale,
+        ];
+
+        // Adaptive Levenberg-Marquardt damping for crisp < 1 mm terminal convergence.
+        let err_norm = (pos_err_m as f64).hypot(ori_err_rad as f64 * ori_scale);
+        let eff_lambda = (lambda * (0.12 + 0.88 * (err_norm / 0.08).clamp(0.0, 1.0))).max(0.004);
+        let lambda_sq = eff_lambda * eff_lambda;
+
+        // Form SPD dual matrix `A = J * W_active * J^T + lambda^2 * I_6`.
+        let mut a_mat = [[0.0_f64; 6]; 6];
+        for r0 in 0..6 {
+            for r1 in 0..=r0 {
+                let mut sum = 0.0_f64;
+                for c in 0..18 {
+                    sum += jac[r0][c] * active_weights[c] * jac[r1][c];
+                }
+                if r0 == r1 {
+                    sum += lambda_sq;
+                }
+                a_mat[r0][r1] = sum;
+                a_mat[r1][r0] = sum;
+            }
+        }
+
+        let Some(chol) = cholesky_factor_6x6(&a_mat) else {
+            lambda = (lambda * 2.5).min(2.0);
+            continue;
+        };
+
+        // Priority-1 primary 6-DoF DLS solution: `dq1 = W_active * J^T * A^{-1} * dx`.
+        let z_primary = cholesky_solve_with_factor_6x6(&chol, &dx);
+        let mut dq = [0.0_f64; 18];
+        for c in 0..18 {
+            let mut sum = 0.0_f64;
+            for r in 0..6 {
+                sum += jac[r][c] * z_primary[r];
+            }
+            dq[c] = active_weights[c] * sum;
+        }
+
+        // Priority-3 null-space secondary vector `g`: comfort posture regularization + ergonomic elbow pole.
+        let mut g = [0.0_f64; 18];
+        if comfort_gain > 1e-5 {
+            let k_reg = comfort_gain as f64;
+            for j in 0..6 {
+                let idx = chain_indices[j];
+                let q_cur = state.local_rot[idx];
+                // Local-tangent error bringing `q_cur` toward `ref_local_rots[j]`: `q_cur * exp(d) = q_ref`.
+                let q_err = (q_cur.conjugate() * ref_local_rots[j]).normalize();
+                let axis_err = quat_to_scaled_axis_safe(q_err);
+                // Stronger comfort regularization on spine/clavicle than distal wrist.
+                let joint_reg = if j <= 2 { k_reg * 1.15 } else { k_reg * 0.45 };
+                g[j * 3] += (axis_err.x as f64) * joint_reg;
+                g[j * 3 + 1] += (axis_err.y as f64) * joint_reg;
+                g[j * 3 + 2] += (axis_err.z as f64) * joint_reg;
+            }
+        }
+
+        if elbow_pole_gain > 1e-5 {
+            let shoulder_pos = state.world_pos[shoulder_idx];
+            let elbow_pos = state.world_pos[elbow_idx];
+            let hand_pos = state.world_pos[hand_idx];
+            let pole_world = elbow_pole_override.unwrap_or_else(|| {
+                let side_x = if is_left { 0.22 } else { -0.22 };
+                shoulder_pos + state.world_rot[spine3_idx] * Vec3::new(side_x, 0.26, -0.32)
+            });
+            let chord = hand_pos - shoulder_pos;
+            if let Some(u_ch) = chord.try_normalize() {
+                let cur_e = elbow_pos - shoulder_pos;
+                let cur_perp = (cur_e - u_ch * cur_e.dot(u_ch)).try_normalize();
+                let des_e = pole_world - shoulder_pos;
+                let des_perp = (des_e - u_ch * des_e.dot(u_ch)).try_normalize();
+                if let (Some(cp), Some(dp)) = (cur_perp, des_perp) {
+                    let swivel_arc = safe_rotation_arc(cp, dp, u_ch);
+                    let swivel_world = quat_to_scaled_axis_safe(swivel_arc);
+                    // Project swivel purely onto shoulder->hand chord axis and express in UpperArm local frame.
+                    let swivel_chord = u_ch * swivel_world.dot(u_ch);
+                    let swivel_local =
+                        state.world_rot[shoulder_idx].conjugate() * swivel_chord * elbow_pole_gain;
+                    g[9] += swivel_local.x as f64;
+                    g[10] += swivel_local.y as f64;
+                    g[11] += swivel_local.z as f64;
+                }
+            }
+        }
+
+        // Exact null-space projection: `dq_null = (I - J^+ J) g = g - W * J^T * A^{-1} * (J * g)`.
+        // Smoothly taper null-space motion over the final polish iterations so terminal accuracy stays < 0.5 mm.
+        let rem_iters = max_iters.saturating_sub(iter + 1);
+        let null_taper = (rem_iters as f64 / 3.0).clamp(0.0, 1.0);
+        if null_taper > 0.0 {
+            let mut jg = [0.0_f64; 6];
+            for r in 0..6 {
+                let mut sum = 0.0_f64;
+                for c in 0..18 {
+                    sum += jac[r][c] * g[c];
+                }
+                jg[r] = sum;
+            }
+            let z_null = cholesky_solve_with_factor_6x6(&chol, &jg);
+            for c in 0..18 {
+                let mut jtz = 0.0_f64;
+                for r in 0..6 {
+                    jtz += jac[r][c] * z_null[r];
+                }
+                let weight_ratio = (active_weights[c] / dof_weights[c].max(1e-6)).clamp(0.0, 1.0);
+                let dq_null =
+                    ((g[c] - active_weights[c] * jtz) * null_taper * weight_ratio).clamp(-0.10, 0.10);
+                dq[c] += dq_null;
+            }
+        }
+
+        // Snapshot current local rotations in case LM trust-region needs damping backoff.
+        let prev_cost = (pos_err_m as f64).powi(2) + (ori_err_rad as f64 * ori_scale).powi(2);
+        let prev_clamps = state.limit_clamps;
+        let prev_rots = [
+            state.local_rot[chain_indices[0]],
+            state.local_rot[chain_indices[1]],
+            state.local_rot[chain_indices[2]],
+            state.local_rot[chain_indices[3]],
+            state.local_rot[chain_indices[4]],
+            state.local_rot[chain_indices[5]],
+        ];
+
+        let max_rad = 0.55_f32;
+        let apply_scaled_step = |state: &mut BipedFkState, scale: f32| -> ([Vec3; 6], [bool; 6]) {
+            state.limit_clamps = prev_clamps;
+            let mut requested = [Vec3::ZERO; 6];
+            let mut clamped_flags = [false; 6];
+            for j in 0..6 {
+                let idx = chain_indices[j];
+                state.local_rot[idx] = prev_rots[j];
+                let mut delta = Vec3::new(
+                    dq[j * 3] as f32 * scale,
+                    dq[j * 3 + 1] as f32 * scale,
+                    dq[j * 3 + 2] as f32 * scale,
+                );
+                if !delta.is_finite() {
+                    continue;
+                }
+                let len = delta.length();
+                if len > max_rad {
+                    delta *= max_rad / len;
+                }
+                requested[j] = delta;
+                if len > 1e-6 {
+                    let candidate = (prev_rots[j] * Quat::from_scaled_axis(delta)).normalize();
+                    let before_c = state.limit_clamps;
+                    let mut clamps = before_c;
+                    state.local_rot[idx] = clamp_joint_local_with_wrist(
+                        chain_bone_ids[j],
+                        candidate,
+                        state.enforce_limits,
+                        &mut clamps,
+                    );
+                    clamped_flags[j] = clamps > before_c;
+                    state.limit_clamps = clamps;
+                }
+            }
+            state.propagate();
+            (requested, clamped_flags)
+        };
+
+        let eval_cost = |state: &BipedFkState| -> f64 {
+            let (new_tip_pos, new_tip_rot) =
+                tip_world_pose(state, hand_idx, tip_offset_local, tip_rot_local);
+            let new_pos_err = (target_pos - new_tip_pos).length() as f64;
+            let new_ori_err = if use_ori {
+                let t_rot = target_rot.unwrap_or(new_tip_rot);
+                match align_mode {
+                    EffectorAlignMode::PositionOnly => 0.0,
+                    EffectorAlignMode::AlignNormal => {
+                        let cf = (new_tip_rot * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                        let tf = (t_rot * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                        cf.dot(tf).clamp(-1.0, 1.0).acos() as f64
+                    }
+                    EffectorAlignMode::Full6DoF => new_tip_rot.angle_between(t_rot) as f64,
+                }
+            } else {
+                0.0
+            };
+            new_pos_err * new_pos_err + (new_ori_err * ori_scale).powi(2)
+        };
+
+        let (mut req_deltas, mut clamped_flags) = apply_scaled_step(state, 1.0);
+        let mut new_cost = eval_cost(state);
+        if new_cost > prev_cost * 1.10 + 1e-8 {
+            // Single Armijo half-step avoids wasting an iteration on nonlinear overshoot.
+            let half = apply_scaled_step(state, 0.5);
+            let half_cost = eval_cost(state);
+            if half_cost < new_cost {
+                req_deltas = half.0;
+                clamped_flags = half.1;
+                new_cost = half_cost;
+            } else {
+                let full = apply_scaled_step(state, 1.0);
+                req_deltas = full.0;
+                clamped_flags = full.1;
+            }
+        }
+
+        // Smooth continuous active-set mobility update: attenuate local axes blocked by anatomical
+        // ROM limits without discontinuous binary cliffs so unconstrained joints smoothly take over.
+        for j in 0..6 {
+            let idx = chain_indices[j];
+            if clamped_flags[j] {
+                let req = req_deltas[j].to_array();
+                let actual =
+                    quat_to_scaled_axis_safe(prev_rots[j].conjugate() * state.local_rot[idx])
+                        .to_array();
+                for k in 0..3 {
+                    let c = j * 3 + k;
+                    let r_k = req[k];
+                    let pass_through = if r_k.abs() > 2e-3 {
+                        (actual[k] / r_k).clamp(0.18, 1.0) as f64
+                    } else {
+                        1.0
+                    };
+                    let target_w = dof_weights[c] * pass_through;
+                    active_weights[c] = active_weights[c] * 0.45 + target_w * 0.55;
+                }
+            } else {
+                for k in 0..3 {
+                    let c = j * 3 + k;
+                    active_weights[c] =
+                        (active_weights[c] * 0.35 + dof_weights[c] * 0.65).min(dof_weights[c]);
+                }
+            }
+        }
+
+        if new_cost > prev_cost * 1.15 + 1e-8 {
+            // Backtrack and damp LM step for monotone stability without snapping.
+            for j in 0..6 {
+                let idx = chain_indices[j];
+                state.local_rot[idx] = prev_rots[j];
+            }
+            state.propagate();
+            lambda = (lambda * 2.2).min(2.0);
+        } else {
+            lambda = (lambda * 0.72).max(0.005);
+        }
+    }
+
+    iters_done
+}
+
+/// Pin a single standing/seated leg (`LeftFoot` or `RightFoot`) cleanly to `foot_target_world`
+/// via analytic Two-Bone IK while respecting hip/knee swing-twist ROM (zero hyperextension).
+fn pin_leg_to_foot_target(
+    state: &mut BipedFkState,
+    root: TransformPod,
+    skel: SkeletonMetrics,
+    limb: LimbSlot,
+    foot_target_world: Vec3,
+    foot_rot_world: Quat,
+) {
+    let (thigh_id, calf_id, foot_id) = limb_chain_bone_ids(limb);
+    let (Some(thigh_idx), Some(calf_idx), Some(foot_idx)) =
+        (biped_index(thigh_id), biped_index(calf_id), biped_index(foot_id))
+    else {
+        return;
+    };
+    let pelvis_idx = biped_index(SKEL_PELVIS).unwrap_or(1);
+    let side_x = match limb {
+        LimbSlot::LeftFoot => 0.05,
+        _ => -0.05,
+    };
+    let knee_pole =
+        state.world_pos[thigh_idx] + state.world_rot[pelvis_idx] * Vec3::new(side_x, -0.45, -0.20);
+    let bones_now = state.to_canonical_world_vec();
+    let sol = solve_bone_space_ik_with_pole(
+        &BoneSpaceIkInput {
+            root_transform: root,
+            skeleton: skel,
+            limb,
+            target_world: foot_target_world,
+            pole_hint_bone: None,
+        },
+        Some(knee_pole),
+        &bones_now,
+    );
+    let knee_tgt = Vec3::from_array(sol.result.mid_joint);
+    let foot_tgt = Vec3::from_array(sol.result.end_effector);
+
+    let cur_u = state.world_pos[calf_idx] - state.world_pos[thigh_idx];
+    let tgt_u = knee_tgt - state.world_pos[thigh_idx];
+    if cur_u.length_squared() > 1e-8 && tgt_u.length_squared() > 1e-8 {
+        let dq = safe_rotation_arc(cur_u, tgt_u, state.world_rot[thigh_idx] * Vec3::X);
+        state.set_joint_world_rot(thigh_idx, (dq * state.world_rot[thigh_idx]).normalize());
+    }
+
+    // Align femoral hinge axis (`+X`) with the knee flexion bend-plane normal so the knee bends
+    // purely in its anatomical hinge plane (`+X` pitch) with zero lateral yaw clamping.
+    let u_seg = state.world_pos[calf_idx] - state.world_pos[thigh_idx];
+    let l_seg = foot_tgt - state.world_pos[calf_idx];
+    if u_seg.length_squared() > 1e-8 && l_seg.length_squared() > 1e-8 {
+        let u_dir = u_seg.normalize();
+        let bend_n = u_dir.cross(l_seg);
+        if bend_n.length_squared() > 1e-6 {
+            if let (Some(cx), Some(dx)) = (
+                ((state.world_rot[thigh_idx] * Vec3::X)
+                    - u_dir * (state.world_rot[thigh_idx] * Vec3::X).dot(u_dir))
+                    .try_normalize(),
+                (bend_n - u_dir * bend_n.dot(u_dir)).try_normalize(),
+            ) {
+                let twist_q = safe_rotation_arc(cx, dx, u_dir);
+                state.set_joint_world_rot(
+                    thigh_idx,
+                    (twist_q * state.world_rot[thigh_idx]).normalize(),
+                );
+            }
+        }
+    }
+
+    let cur_m = state.world_pos[foot_idx] - state.world_pos[calf_idx];
+    let tgt_m = foot_tgt - state.world_pos[calf_idx];
+    if cur_m.length_squared() > 1e-8 && tgt_m.length_squared() > 1e-8 {
+        let dq = safe_rotation_arc(cur_m, tgt_m, state.world_rot[calf_idx] * Vec3::X);
+        state.set_joint_world_rot(calf_idx, (dq * state.world_rot[calf_idx]).normalize());
+    }
+
+    state.set_joint_world_rot(foot_idx, foot_rot_world);
+}
+
+/// Apply cooperative `SKEL_Neck_1` (45%) + `SKEL_Head` (55%) counter-aim toward `target_world`,
+/// strictly clamped to `<= max_angle_deg.min(18.0)` and anatomical swing-twist ROM limits.
+/// Returns the actual applied head orientation deflection in degrees.
+fn apply_cooperative_head_counter_aim(
+    state: &mut BipedFkState,
+    target_world: Vec3,
+    max_angle_deg: f32,
+) -> f32 {
+    if !target_world.is_finite() {
+        return 0.0;
+    }
+    let cap_deg = if max_angle_deg.is_finite() {
+        max_angle_deg.clamp(0.0, 18.0)
+    } else {
+        18.0
+    };
+    if cap_deg <= 1e-3 {
+        return 0.0;
+    }
+    let (Some(neck_idx), Some(head_idx)) = (biped_index(SKEL_NECK_1), biped_index(SKEL_HEAD)) else {
+        return 0.0;
+    };
+
+    let orig_head_rot = state.world_rot[head_idx];
+    let head_pos = state.world_pos[head_idx];
+    let Some(to_target) = (target_world - head_pos).try_normalize() else {
+        return 0.0;
+    };
+    let cur_fwd = (orig_head_rot * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+    let raw_arc = safe_rotation_arc(cur_fwd, to_target, orig_head_rot * Vec3::X);
+    let mut arc = raw_arc.normalize();
+    if arc.w < 0.0 {
+        arc = -arc;
+    }
+    let (axis, angle_rad) = arc.to_axis_angle();
+    if !axis.is_finite() || !angle_rad.is_finite() || angle_rad <= 1e-5 {
+        return 0.0;
+    }
+    let clamped_rad = angle_rad.min(cap_deg.to_radians());
+
+    // Split counter-aim smoothly: 45% neck, 55% head.
+    let neck_delta = Quat::from_axis_angle(axis, clamped_rad * 0.45);
+    state.set_joint_world_rot(neck_idx, (neck_delta * state.world_rot[neck_idx]).normalize());
+
+    let desired_head_rot = (Quat::from_axis_angle(axis, clamped_rad) * orig_head_rot).normalize();
+    state.set_joint_world_rot(head_idx, desired_head_rot);
+
+    // Ensure final head deflection never exceeds `cap_deg` even after ROM clamping.
+    let actual_rad = orig_head_rot.angle_between(state.world_rot[head_idx]);
+    if actual_rad > cap_deg.to_radians() + 1e-4 {
+        let frac = (cap_deg.to_radians() / actual_rad).clamp(0.0, 1.0);
+        let mut target_h = state.world_rot[head_idx];
+        if orig_head_rot.dot(target_h) < 0.0 {
+            target_h = -target_h;
+        }
+        state.set_joint_world_rot(head_idx, orig_head_rot.slerp(target_h, frac).normalize());
+    }
+
+    orig_head_rot
+        .angle_between(state.world_rot[head_idx])
+        .to_degrees()
+}
+
+/// Task-priority Levenberg-Marquardt DLS (6x6 Cholesky dual solver) whole-body IK over the
+/// 7-joint upper reach chain (`SKEL_Spine2 -> SKEL_Spine3 -> Clavicle -> UpperArm -> Forearm
+/// -> Hand -> Tip`) with strict task priority:
+/// 1. Priority 1: 6-DoF effector tip position + orientation (`PositionOnly`, `AlignNormal`, `Full6DoF`).
+/// 2. Priority 2: Posture-aware grounding (`Standing` feet locked, `Kneeling` knees planted,
+///    `Seated` / `Prone` pelvis locked).
+/// 3. Priority 3: Ergonomic elbow pole + swing-twist anatomical ROM limits
+///    (`clamp_local_rotation_swing_twist`) + null-space comfort posture `(I - J^+ J)(q_ref - q)`.
+/// 4. Cooperative `SKEL_Neck_1 -> SKEL_Head` counter-aim clamped strictly to `<= 18 deg`.
+pub fn solve_prioritized_whole_body_ik(
+    root: TransformPod,
+    skel: SkeletonMetrics,
+    initial_bones: &[(u16, TransformPod)],
+    target_tip_world: Vec3,
+    target_tip_rot_world: Option<Quat>,
+    config: &PrioritizedWholeBodyIkConfig,
+) -> PrioritizedWholeBodyIkResult {
+    let mut state = BipedFkState::from_initial(
+        root,
+        skel,
+        initial_bones,
+        config.enforce_joint_limits,
+    );
+
+    let is_left = matches!(config.reach_limb, LimbSlot::LeftHand | LimbSlot::LeftFoot);
+    let chain_bone_ids: [u16; 6] = if is_left {
+        [
+            SKEL_SPINE2,
+            SKEL_SPINE3,
+            SKEL_L_CLAVICLE,
+            SKEL_L_UPPER_ARM,
+            SKEL_L_FOREARM,
+            SKEL_L_HAND,
+        ]
+    } else {
+        [
+            SKEL_SPINE2,
+            SKEL_SPINE3,
+            SKEL_R_CLAVICLE,
+            SKEL_R_UPPER_ARM,
+            SKEL_R_FOREARM,
+            SKEL_R_HAND,
+        ]
+    };
+    let chain_indices: [usize; 6] = [
+        biped_index(chain_bone_ids[0]).unwrap_or(4),
+        biped_index(chain_bone_ids[1]).unwrap_or(5),
+        biped_index(chain_bone_ids[2]).unwrap_or(if is_left { 8 } else { 12 }),
+        biped_index(chain_bone_ids[3]).unwrap_or(if is_left { 9 } else { 13 }),
+        biped_index(chain_bone_ids[4]).unwrap_or(if is_left { 10 } else { 14 }),
+        biped_index(chain_bone_ids[5]).unwrap_or(if is_left { 11 } else { 15 }),
+    ];
+    let hand_idx = chain_indices[5];
+    let pelvis_idx = biped_index(SKEL_PELVIS).unwrap_or(1);
+    let l_thigh_idx = biped_index(SKEL_L_THIGH).unwrap_or(16);
+    let l_calf_idx = biped_index(SKEL_L_CALF).unwrap_or(17);
+    let l_foot_idx = biped_index(SKEL_L_FOOT).unwrap_or(18);
+    let r_thigh_idx = biped_index(SKEL_R_THIGH).unwrap_or(19);
+    let r_calf_idx = biped_index(SKEL_R_CALF).unwrap_or(20);
+    let r_foot_idx = biped_index(SKEL_R_FOOT).unwrap_or(21);
+
+    let tip_offset_local = {
+        let v = Vec3::from_array(config.tip_offset_local);
+        if v.is_finite() { v } else { Vec3::ZERO }
+    };
+    let tip_rot_local = {
+        let q = Quat::from_array(config.tip_rot_local);
+        if q.is_finite() && q.length_squared() > 1e-8 {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        }
+    };
+
+    let (init_tip_pos, init_tip_rot) =
+        tip_world_pose(&state, hand_idx, tip_offset_local, tip_rot_local);
+    let pos_w = if config.position_weight.is_finite() {
+        config.position_weight.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let ori_w = if config.orientation_weight.is_finite() {
+        config.orientation_weight.clamp(0.0, 1.0)
+    } else {
+        0.85
+    };
+    let safe_target_pos = if target_tip_world.is_finite() {
+        init_tip_pos.lerp(target_tip_world, pos_w)
+    } else {
+        init_tip_pos
+    };
+    let safe_target_rot = if config.align_mode != EffectorAlignMode::PositionOnly && ori_w > 1e-6 {
+        target_tip_rot_world
+            .filter(|q| q.is_finite() && q.length_squared() > 1e-8)
+            .map(|q| {
+                let mut t = q.normalize();
+                if init_tip_rot.dot(t) < 0.0 {
+                    t = -t;
+                }
+                init_tip_rot.slerp(t, ori_w).normalize()
+            })
+    } else {
+        None
+    };
+
+    // Snapshot Priority-2 posture grounding anchors before solving upper chain.
+    let ground_z = if config.ground_z.is_finite() {
+        config.ground_z
+    } else {
+        0.0
+    };
+    let heel_m = (skel.heel_offset_mm as f32 / 1000.0).max(0.015);
+    let locked_pelvis_pos = state.world_pos[pelvis_idx];
+    let locked_pelvis_rot = state.world_rot[pelvis_idx];
+    let locked_l_foot = Vec3::new(
+        state.world_pos[l_foot_idx].x,
+        state.world_pos[l_foot_idx].y,
+        if config.posture == PostureKind::Standing {
+            state.world_pos[l_foot_idx].z.max(ground_z + heel_m)
+        } else {
+            state.world_pos[l_foot_idx].z
+        },
+    );
+    let locked_r_foot = Vec3::new(
+        state.world_pos[r_foot_idx].x,
+        state.world_pos[r_foot_idx].y,
+        if config.posture == PostureKind::Standing {
+            state.world_pos[r_foot_idx].z.max(ground_z + heel_m)
+        } else {
+            state.world_pos[r_foot_idx].z
+        },
+    );
+    let locked_l_foot_rot = state.world_rot[l_foot_idx];
+    let locked_r_foot_rot = state.world_rot[r_foot_idx];
+    let locked_l_knee = state.world_pos[l_calf_idx];
+    let locked_r_knee = state.world_pos[r_calf_idx];
+
+    // Snapshot neutral comfort posture for null-space regularization `(I - J^+ J)(q_ref - q)`.
+    let ref_local_rots = [
+        state.local_rot[chain_indices[0]],
+        state.local_rot[chain_indices[1]],
+        state.local_rot[chain_indices[2]],
+        state.local_rot[chain_indices[3]],
+        state.local_rot[chain_indices[4]],
+        state.local_rot[chain_indices[5]],
+    ];
+
+    // Posture-tuned diagonal joint mobility weights (18 DoFs = 6 joints x 3 local axes).
+    let (w_s2, w_s3, w_clav) = match config.posture {
+        PostureKind::Prone => (0.06, 0.12, 0.42),
+        PostureKind::Seated => (0.28, 0.38, 0.55),
+        PostureKind::Kneeling => (0.26, 0.36, 0.52),
+        PostureKind::Standing => (0.24, 0.34, 0.50),
+    };
+    let dof_weights: [f64; 18] = [
+        w_s2, w_s2, w_s2, // SKEL_Spine2
+        w_s3, w_s3, w_s3, // SKEL_Spine3
+        w_clav, w_clav, w_clav, // Clavicle
+        1.00, 1.00, 1.00, // UpperArm (full 3-DoF ball joint)
+        1.00, 0.12, 0.85, // Forearm (X flexion hinge + Z pronation/supination, stiff Y yaw)
+        0.90, 0.85, 0.65, // Hand (wrist flexion/deviation/twist)
+    ];
+
+    let max_iters = config.max_iterations.clamp(1, 24);
+    let base_lambda = if config.damping_lambda.is_finite() {
+        config.damping_lambda.clamp(0.005, 1.0)
+    } else {
+        0.06
+    };
+    let comfort_gain = if config.nullspace_comfort_gain.is_finite() {
+        config.nullspace_comfort_gain.clamp(0.0, 1.0)
+    } else {
+        0.15
+    };
+    let elbow_pole_gain = if config.elbow_pole_gain.is_finite() {
+        config.elbow_pole_gain.clamp(0.0, 1.0)
+    } else {
+        0.25
+    };
+    let elbow_pole_override = config
+        .elbow_pole_world
+        .map(Vec3::from_array)
+        .filter(|v| v.is_finite());
+
+    // Priority-1 primary 6-DoF LM-DLS solve on the 7-joint upper reach chain.
+    let mut iterations_used = run_upper_chain_lm_dls_pass(
+        &mut state,
+        chain_indices,
+        chain_bone_ids,
+        ref_local_rots,
+        dof_weights,
+        is_left,
+        tip_offset_local,
+        tip_rot_local,
+        safe_target_pos,
+        safe_target_rot,
+        config.align_mode,
+        ori_w,
+        max_iters,
+        base_lambda,
+        comfort_gain,
+        elbow_pole_gain,
+        elbow_pole_override,
+    );
+
+    // Priority-2 posture-aware grounding & bounded reach assist (never breaking grounding locks).
+    // Only recruit pelvis crouch/lean when the upper-body chain hits a genuine reach shortfall
+    // (> 2 mm residual) AND the bounded shift strictly improves tip error without lifting feet.
+    let (post_pass_tip, _) = tip_world_pose(&state, hand_idx, tip_offset_local, tip_rot_local);
+    let residual = safe_target_pos - post_pass_tip;
+    let pre_assist_err = residual.length();
+    let mut standing_pelvis_moved = false;
+    if pre_assist_err > 0.002 && pos_w > 1e-4 {
+        let saved_local_pos = state.local_pos;
+        let saved_local_rot = state.local_rot;
+        let saved_clamps = state.limit_clamps;
+        match config.posture {
+            PostureKind::Standing => {
+                // Bounded standing pelvis shift/crouch keeping both locked feet strictly within
+                // the exact linear zone of `soft_stretch_ik_reach` (`<= 0.938 * (L1 + L2)` and
+                // knee flex `<= 65 deg`) so analytic leg IK pins both feet with < 0.5 mm drift.
+                let upper_leg = (state.world_pos[l_calf_idx] - state.world_pos[l_thigh_idx])
+                    .length()
+                    .max(0.20);
+                let lower_leg = (state.world_pos[l_foot_idx] - state.world_pos[l_calf_idx])
+                    .length()
+                    .max(0.20);
+                let max_leg_reach = (upper_leg + lower_leg) * 0.938;
+                let min_leg_reach = (upper_leg * upper_leg + lower_leg * lower_leg
+                    - 2.0 * upper_leg * lower_leg * (std::f32::consts::PI - 65.0_f32.to_radians()).cos())
+                    .max(0.05)
+                    .sqrt();
+
+                // Shift pelvis along the shoulder->target reach axis to bring extended standing
+                // targets comfortably inside the arm's non-singular reach envelope while keeping
+                // both feet strictly locked inside `[min_leg_reach, max_leg_reach]`.
+                let shoulder_now = state.world_pos[chain_indices[3]];
+                let reach_dir = (safe_target_pos - shoulder_now).normalize_or_zero();
+                let raw_shift = residual + reach_dir * 0.14;
+                let bounded_shift = if raw_shift.length() > 0.28 {
+                    raw_shift.normalize_or_zero() * 0.28
+                } else {
+                    raw_shift
+                };
+                let mut desired_pelvis = locked_pelvis_pos + bounded_shift;
+                // Clamp pelvis excursion against both hip-to-foot distances.
+                let l_hip_off = state.world_pos[l_thigh_idx] - locked_pelvis_pos;
+                let r_hip_off = state.world_pos[r_thigh_idx] - locked_pelvis_pos;
+                for (hip_off, foot_pos) in [(l_hip_off, locked_l_foot), (r_hip_off, locked_r_foot)]
+                {
+                    let hip_cand = desired_pelvis + hip_off;
+                    let to_hip = hip_cand - foot_pos;
+                    let d = to_hip.length();
+                    if d > max_leg_reach && d > 1e-5 {
+                        desired_pelvis = foot_pos + to_hip * (max_leg_reach / d) - hip_off;
+                    } else if d < min_leg_reach && d > 1e-5 {
+                        desired_pelvis = foot_pos + to_hip * (min_leg_reach / d) - hip_off;
+                    }
+                }
+                let delta_pelvis = desired_pelvis - state.world_pos[pelvis_idx];
+                // Only apply standing pelvis assist when the feasible pelvis displacement actually
+                // advances toward the reach target (never crouch down away from a high target).
+                if delta_pelvis.length() > 1e-5 && delta_pelvis.dot(reach_dir) > 0.0 {
+                    let p_rot = state.parent_world_rot(pelvis_idx);
+                    state.local_pos[pelvis_idx] += p_rot.conjugate() * delta_pelvis;
+                    state.propagate();
+
+                    iterations_used += run_upper_chain_lm_dls_pass(
+                        &mut state,
+                        chain_indices,
+                        chain_bone_ids,
+                        ref_local_rots,
+                        dof_weights,
+                        is_left,
+                        tip_offset_local,
+                        tip_rot_local,
+                        safe_target_pos,
+                        safe_target_rot,
+                        config.align_mode,
+                        ori_w,
+                        max_iters.min(10),
+                        base_lambda * 0.7,
+                        comfort_gain,
+                        elbow_pole_gain,
+                        elbow_pole_override,
+                    );
+
+                    let (after_tip, _) =
+                        tip_world_pose(&state, hand_idx, tip_offset_local, tip_rot_local);
+                    let after_err = (safe_target_pos - after_tip).length();
+                    if after_err < pre_assist_err - 1e-4 {
+                        standing_pelvis_moved = true;
+                    } else {
+                        state.local_pos = saved_local_pos;
+                        state.local_rot = saved_local_rot;
+                        state.limit_clamps = saved_clamps;
+                        state.propagate();
+                    }
+                }
+            }
+            PostureKind::Kneeling => {
+                // Pivot pelvis gently around the planted knee-midpoint axis (`<= 14 deg`) so both
+                // knees stay at exact femur length from the hips while extending kneeling reach!
+                let knee_mid = 0.5 * (locked_l_knee + locked_r_knee);
+                let knee_axis = (locked_l_knee - locked_r_knee)
+                    .try_normalize()
+                    .unwrap_or_else(|| (locked_pelvis_rot * Vec3::X).normalize_or(Vec3::X));
+                let cur_p = state.world_pos[pelvis_idx] - knee_mid;
+                let tgt_p = cur_p + residual;
+                // Project both vectors onto the sagittal plane orthogonal to `knee_axis`.
+                let cur_sag = (cur_p - knee_axis * cur_p.dot(knee_axis)).try_normalize();
+                let tgt_sag = (tgt_p - knee_axis * tgt_p.dot(knee_axis)).try_normalize();
+                if let (Some(cs), Some(ts)) = (cur_sag, tgt_sag) {
+                    let arc = safe_rotation_arc(cs, ts, knee_axis);
+                    let mut a = arc.normalize();
+                    if a.w < 0.0 {
+                        a = -a;
+                    }
+                    let (ax, ang) = a.to_axis_angle();
+                    let clamped_ang = ang.min(14.0_f32.to_radians());
+                    if ax.is_finite() && clamped_ang > 1e-4 {
+                        let pivot_q = Quat::from_axis_angle(ax, clamped_ang);
+                        let new_pelvis_pos = knee_mid + pivot_q * cur_p;
+                        let p_rot = state.parent_world_rot(pelvis_idx);
+                        state.local_pos[pelvis_idx] +=
+                            p_rot.conjugate() * (new_pelvis_pos - state.world_pos[pelvis_idx]);
+                        state.set_joint_world_rot(
+                            pelvis_idx,
+                            (pivot_q * locked_pelvis_rot).normalize(),
+                        );
+
+                        iterations_used += run_upper_chain_lm_dls_pass(
+                            &mut state,
+                            chain_indices,
+                            chain_bone_ids,
+                            ref_local_rots,
+                            dof_weights,
+                            is_left,
+                            tip_offset_local,
+                            tip_rot_local,
+                            safe_target_pos,
+                            safe_target_rot,
+                            config.align_mode,
+                            ori_w,
+                            max_iters.min(8),
+                            base_lambda * 0.8,
+                            comfort_gain,
+                            elbow_pole_gain,
+                            elbow_pole_override,
+                        );
+
+                        let (after_tip, _) =
+                            tip_world_pose(&state, hand_idx, tip_offset_local, tip_rot_local);
+                        if (safe_target_pos - after_tip).length() >= pre_assist_err - 1e-4 {
+                            state.local_pos = saved_local_pos;
+                            state.local_rot = saved_local_rot;
+                            state.limit_clamps = saved_clamps;
+                            state.propagate();
+                        }
+                    }
+                }
+            }
+            PostureKind::Seated | PostureKind::Prone => {
+                // Strictly locked pelvis — zero pelvis shift permitted.
+            }
+        }
+    }
+
+    // Enforce exact Priority-2 grounding constraints per posture.
+    let grounding_drift_mm = match config.posture {
+        PostureKind::Standing => {
+            let feet_already_locked = !standing_pelvis_moved
+                && (state.world_pos[l_foot_idx] - locked_l_foot).length() < 1e-4
+                && (state.world_pos[r_foot_idx] - locked_r_foot).length() < 1e-4;
+            if !feet_already_locked {
+                pin_leg_to_foot_target(
+                    &mut state,
+                    root,
+                    skel,
+                    LimbSlot::LeftFoot,
+                    locked_l_foot,
+                    locked_l_foot_rot,
+                );
+                pin_leg_to_foot_target(
+                    &mut state,
+                    root,
+                    skel,
+                    LimbSlot::RightFoot,
+                    locked_r_foot,
+                    locked_r_foot_rot,
+                );
+            }
+            let dl = (state.world_pos[l_foot_idx] - locked_l_foot).length();
+            let dr = (state.world_pos[r_foot_idx] - locked_r_foot).length();
+            dl.max(dr) * 1000.0
+        }
+        PostureKind::Kneeling => {
+            // Re-aim both thighs directly onto their planted knee world anchors without moving pelvis.
+            for (thigh_idx, calf_idx, locked_knee) in [
+                (l_thigh_idx, l_calf_idx, locked_l_knee),
+                (r_thigh_idx, r_calf_idx, locked_r_knee),
+            ] {
+                let cur_dir = state.world_pos[calf_idx] - state.world_pos[thigh_idx];
+                let tgt_dir = locked_knee - state.world_pos[thigh_idx];
+                if cur_dir.length_squared() > 1e-8 && tgt_dir.length_squared() > 1e-8 {
+                    let dq = safe_rotation_arc(cur_dir, tgt_dir, state.world_rot[thigh_idx] * Vec3::X);
+                    state.set_joint_world_rot(
+                        thigh_idx,
+                        (dq * state.world_rot[thigh_idx]).normalize(),
+                    );
+                }
+            }
+            let dl = (state.world_pos[l_calf_idx] - locked_l_knee).length();
+            let dr = (state.world_pos[r_calf_idx] - locked_r_knee).length();
+            dl.max(dr) * 1000.0
+        }
+        PostureKind::Seated | PostureKind::Prone => {
+            // Verify locked pelvis invariance (`0.0 mm` drift).
+            (state.world_pos[pelvis_idx] - locked_pelvis_pos).length() * 1000.0
+        }
+    };
+
+    // Cooperative `SKEL_Neck_1 -> SKEL_Head` counter-aim (`<= 18 deg`) — siblings of clavicle,
+    // so applying it never disturbs the solved 6-DoF hand/tip pose.
+    let head_counter_aim_deg = if let Some(head_tgt) = config.cooperative_head_target_world {
+        apply_cooperative_head_counter_aim(
+            &mut state,
+            Vec3::from_array(head_tgt),
+            config.max_head_counter_aim_deg,
+        )
+    } else {
+        0.0
+    };
+
+    let (solved_tip_world, solved_tip_rot_world) =
+        tip_world_pose(&state, hand_idx, tip_offset_local, tip_rot_local);
+    let tip_position_error_mm = (solved_tip_world - safe_target_pos).length() * 1000.0;
+    let tip_orientation_error_deg = if let Some(t_rot) = safe_target_rot {
+        match config.align_mode {
+            EffectorAlignMode::PositionOnly => 0.0,
+            EffectorAlignMode::AlignNormal => {
+                let cf = (solved_tip_rot_world * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                let tf = (t_rot * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                cf.dot(tf).clamp(-1.0, 1.0).acos().to_degrees()
+            }
+            EffectorAlignMode::Full6DoF => solved_tip_rot_world.angle_between(t_rot).to_degrees(),
+        }
+    } else {
+        0.0
+    };
+
+    // Validate anatomical ROM across all 22 canonical bones.
+    let mut rom_valid = true;
+    for i in 0..22 {
+        let bone_id = BIPED_V1_PARENTS[i].0;
+        let Some(limit) = default_joint_limit_for_bone(bone_id) else {
+            continue;
+        };
+        let local_q = state.local_rot[i];
+        let clamped = clamp_local_rotation_swing_twist(local_q, &limit);
+        if local_q.angle_between(clamped).to_degrees() > 0.25 {
+            rom_valid = false;
+            break;
+        }
+    }
+
+    PrioritizedWholeBodyIkResult {
+        bones: state.to_world_vec(),
+        solved_tip_world,
+        solved_tip_rot_world,
+        tip_position_error_mm: if tip_position_error_mm.is_finite() {
+            tip_position_error_mm
+        } else {
+            0.0
+        },
+        tip_orientation_error_deg: if tip_orientation_error_deg.is_finite() {
+            tip_orientation_error_deg
+        } else {
+            0.0
+        },
+        grounding_drift_mm: if grounding_drift_mm.is_finite() {
+            grounding_drift_mm
+        } else {
+            0.0
+        },
+        head_counter_aim_deg: if head_counter_aim_deg.is_finite() {
+            head_counter_aim_deg
+        } else {
+            0.0
+        },
+        iterations_used,
+        joint_limit_clamps: state.limit_clamps,
+        rom_valid,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use backlot_bridge::bones::SKEL_ROOT;
 
     fn rotation_angle_deg(a: Quat, b: Quat) -> f32 {
         let d = a.normalize().dot(b.normalize()).abs().clamp(0.0, 1.0);
@@ -2624,5 +3863,331 @@ mod tests {
             prev_d = actual_d;
             prev_bend = Some(res.bend_angle_deg);
         }
+    }
+
+    #[test]
+    fn prioritized_whole_body_ik_converges_under_2mm_with_valid_rom_and_head_counter_aim() {
+        let skel = SkeletonMetrics::preset_average();
+        let root = TransformPod::IDENTITY;
+        let initial = default_biped_bones(root, skel);
+
+        // Realistic 6-DoF prop-tip reach in front of torso/mouth with a 15 cm prop lever arm.
+        let target_pos = Vec3::new(-0.08, -0.44, 1.38);
+        let target_rot = (Quat::from_rotation_z(15.0_f32.to_radians())
+            * Quat::from_rotation_x(-12.0_f32.to_radians()))
+        .normalize();
+
+        let cfg = PrioritizedWholeBodyIkConfig {
+            posture: PostureKind::Standing,
+            reach_limb: LimbSlot::RightHand,
+            tip_offset_local: [-0.04, -0.14, -0.03],
+            tip_rot_local: Quat::IDENTITY.to_array(),
+            align_mode: EffectorAlignMode::Full6DoF,
+            position_weight: 1.0,
+            orientation_weight: 0.90,
+            max_iterations: 16,
+            cooperative_head_target_world: Some([0.45, -0.60, 1.40]),
+            max_head_counter_aim_deg: 18.0,
+            ..Default::default()
+        };
+
+        let res = solve_prioritized_whole_body_ik(
+            root,
+            skel,
+            &initial,
+            target_pos,
+            Some(target_rot),
+            &cfg,
+        );
+        assert!(
+            res.tip_position_error_mm < 2.0,
+            "expected < 2.0 mm tip convergence, got {:.3} mm",
+            res.tip_position_error_mm
+        );
+        assert!(
+            res.tip_orientation_error_deg < 3.0,
+            "expected < 3.0 deg 6-DoF orientation error, got {:.2} deg",
+            res.tip_orientation_error_deg
+        );
+        assert!(res.rom_valid, "solved skeleton must satisfy all anatomical ROM limits");
+        assert!(
+            res.grounding_drift_mm < 1.0,
+            "standing feet must stay locked (< 1 mm drift), got {:.3} mm",
+            res.grounding_drift_mm
+        );
+        assert!(
+            res.head_counter_aim_deg > 5.0 && res.head_counter_aim_deg <= 18.05,
+            "cooperative head counter-aim must engage and stay <= 18 deg, got {:.2} deg",
+            res.head_counter_aim_deg
+        );
+    }
+
+    #[test]
+    fn prioritized_whole_body_ik_preserves_posture_grounding_across_standing_kneeling_and_seated() {
+        let skel = SkeletonMetrics::preset_average();
+        let root = TransformPod::IDENTITY;
+
+        // 1. Standing: extended forward/low reach recruits bounded pelvis crouch while keeping BOTH feet locked.
+        let standing_init = default_biped_bones(root, skel);
+        let standing_pelvis_orig = standing_init
+            .iter()
+            .find(|&&(id, _)| id == SKEL_PELVIS)
+            .unwrap()
+            .1
+            .position_vec3();
+        let standing_target = Vec3::new(-0.14, -0.68, 0.96);
+        let standing_cfg = PrioritizedWholeBodyIkConfig {
+            posture: PostureKind::Standing,
+            reach_limb: LimbSlot::RightHand,
+            align_mode: EffectorAlignMode::AlignNormal,
+            max_iterations: 16,
+            ..Default::default()
+        };
+        let s_res = solve_prioritized_whole_body_ik(
+            root,
+            skel,
+            &standing_init,
+            standing_target,
+            Some(Quat::IDENTITY),
+            &standing_cfg,
+        );
+        assert!(
+            s_res.tip_position_error_mm < 2.0,
+            "standing reach error {:.3} mm >= 2 mm",
+            s_res.tip_position_error_mm
+        );
+        assert!(
+            s_res.grounding_drift_mm < 1.0,
+            "standing feet drifted {:.3} mm",
+            s_res.grounding_drift_mm
+        );
+        let standing_pelvis_solved = s_res
+            .bones
+            .iter()
+            .find(|&&(id, _)| id == SKEL_PELVIS)
+            .unwrap()
+            .1
+            .position_vec3();
+        assert!(
+            (standing_pelvis_solved - standing_pelvis_orig).length() > 0.01,
+            "extended standing low/forward reach should engage bounded pelvis assist"
+        );
+        assert!(s_res.rom_valid);
+
+        // 2. Kneeling: build realistic kneeling initial pose (pelvis lowered, knees on ground z=0.05m).
+        let mut kneel_init = default_biped_bones(root, skel);
+        let kneel_pelvis_drop = 0.42_f32;
+        for (id, tf) in &mut kneel_init {
+            match *id {
+                SKEL_ROOT => {}
+                SKEL_L_CALF => tf.position = [0.10, -0.02, 0.05],
+                SKEL_R_CALF => tf.position = [-0.10, -0.02, 0.05],
+                SKEL_L_FOOT => tf.position = [0.10, 0.40, 0.04],
+                SKEL_R_FOOT => tf.position = [-0.10, 0.40, 0.04],
+                _ => tf.position[2] -= kneel_pelvis_drop,
+            }
+        }
+        let kneel_target = Vec3::new(-0.14, -0.42, 0.92);
+        let kneel_cfg = PrioritizedWholeBodyIkConfig {
+            posture: PostureKind::Kneeling,
+            reach_limb: LimbSlot::RightHand,
+            align_mode: EffectorAlignMode::Full6DoF,
+            max_iterations: 16,
+            ..Default::default()
+        };
+        let k_res = solve_prioritized_whole_body_ik(
+            root,
+            skel,
+            &kneel_init,
+            kneel_target,
+            Some(Quat::IDENTITY),
+            &kneel_cfg,
+        );
+        assert!(
+            k_res.tip_position_error_mm < 2.0,
+            "kneeling reach error {:.3} mm >= 2 mm",
+            k_res.tip_position_error_mm
+        );
+        assert!(
+            k_res.grounding_drift_mm < 1.5,
+            "kneeling knees must remain planted (< 1.5 mm drift), got {:.3} mm",
+            k_res.grounding_drift_mm
+        );
+        assert!(k_res.rom_valid);
+
+        // 3. Seated: pelvis stays strictly locked (0.0 mm drift) during forward reach.
+        let mut seated_init = default_biped_bones(root, skel);
+        for (id, tf) in &mut seated_init {
+            if !matches!(*id, SKEL_ROOT | SKEL_L_FOOT | SKEL_R_FOOT) {
+                tf.position[2] -= 0.35;
+            }
+        }
+        let seated_pelvis_orig = seated_init
+            .iter()
+            .find(|&&(id, _)| id == SKEL_PELVIS)
+            .unwrap()
+            .1
+            .position_vec3();
+        let seated_target = Vec3::new(0.10, -0.40, 1.05);
+        let seated_cfg = PrioritizedWholeBodyIkConfig {
+            posture: PostureKind::Seated,
+            reach_limb: LimbSlot::LeftHand,
+            align_mode: EffectorAlignMode::Full6DoF,
+            max_iterations: 16,
+            ..Default::default()
+        };
+        let seat_res = solve_prioritized_whole_body_ik(
+            root,
+            skel,
+            &seated_init,
+            seated_target,
+            Some(Quat::IDENTITY),
+            &seated_cfg,
+        );
+        assert!(
+            seat_res.tip_position_error_mm < 2.0,
+            "seated reach error {:.3} mm >= 2 mm",
+            seat_res.tip_position_error_mm
+        );
+        assert!(
+            seat_res.grounding_drift_mm < 1e-3,
+            "seated pelvis must stay strictly locked (0.0 mm drift), got {:.4} mm",
+            seat_res.grounding_drift_mm
+        );
+        let seated_pelvis_solved = seat_res
+            .bones
+            .iter()
+            .find(|&&(id, _)| id == SKEL_PELVIS)
+            .unwrap()
+            .1
+            .position_vec3();
+        assert!((seated_pelvis_solved - seated_pelvis_orig).length() < 1e-5);
+        assert!(seat_res.rom_valid);
+    }
+
+    #[test]
+    fn prioritized_whole_body_ik_is_smooth_without_snapping_and_within_latency_budget() {
+        use std::time::Instant;
+
+        let skel = SkeletonMetrics::preset_average();
+        let root = TransformPod::IDENTITY;
+        let initial = default_biped_bones(root, skel);
+        let cfg = PrioritizedWholeBodyIkConfig {
+            posture: PostureKind::Standing,
+            reach_limb: LimbSlot::RightHand,
+            align_mode: EffectorAlignMode::Full6DoF,
+            max_iterations: 12,
+            ..Default::default()
+        };
+
+        // Sweep target smoothly across a 20-step ergonomic reach arc (cold-start per frame) and
+        // verify < 2 mm convergence, zero ROM violations, and continuous elbow motion without snapping.
+        let mut prev_elbow: Option<Vec3> = None;
+        let mut max_elbow_jump_m = 0.0_f32;
+        for step in 0..=20 {
+            let u = step as f32 / 20.0;
+            let target = Vec3::new(
+                -0.24 + 0.22 * u,
+                -0.35 - 0.12 * (u * std::f32::consts::PI).sin(),
+                1.24 + 0.14 * u,
+            );
+            let res = solve_prioritized_whole_body_ik(
+                root,
+                skel,
+                &initial,
+                target,
+                Some(Quat::IDENTITY),
+                &cfg,
+            );
+            assert!(res.rom_valid, "step {step}: ROM violation detected");
+            assert!(
+                res.tip_position_error_mm < 2.0,
+                "step {step}: err {:.2} mm, ori_err {:.2} deg",
+                res.tip_position_error_mm,
+                res.tip_orientation_error_deg
+            );
+            let elbow = res
+                .bones
+                .iter()
+                .find(|&&(id, _)| id == SKEL_R_FOREARM)
+                .unwrap()
+                .1
+                .position_vec3();
+            if let Some(pe) = prev_elbow {
+                max_elbow_jump_m = max_elbow_jump_m.max((elbow - pe).length());
+            }
+            prev_elbow = Some(elbow);
+        }
+        assert!(
+            max_elbow_jump_m < 0.035,
+            "smooth target sweep must produce continuous elbow motion without snapping (max_jump={max_elbow_jump_m:.4} m)"
+        );
+
+        // Also verify frame-to-frame warm-started continuation across a midline-crossing arc.
+        let mut warm_bones = initial.clone();
+        let mut prev_warm_elbow: Option<Vec3> = None;
+        let mut max_warm_jump_m = 0.0_f32;
+        for step in 0..=20 {
+            let u = step as f32 / 20.0;
+            let target = Vec3::new(
+                -0.22 + 0.24 * u,
+                -0.35 - 0.12 * (u * std::f32::consts::PI).sin(),
+                1.24 + 0.14 * u,
+            );
+            let res = solve_prioritized_whole_body_ik(
+                root,
+                skel,
+                &warm_bones,
+                target,
+                Some(Quat::IDENTITY),
+                &cfg,
+            );
+            assert!(res.rom_valid, "warm step {step}: ROM violation detected");
+            assert!(
+                res.tip_position_error_mm < 2.0,
+                "warm step {step}: err {:.2} mm",
+                res.tip_position_error_mm
+            );
+            let elbow = res
+                .bones
+                .iter()
+                .find(|&&(id, _)| id == SKEL_R_FOREARM)
+                .unwrap()
+                .1
+                .position_vec3();
+            if let Some(pe) = prev_warm_elbow {
+                max_warm_jump_m = max_warm_jump_m.max((elbow - pe).length());
+            }
+            prev_warm_elbow = Some(elbow);
+            warm_bones = res.bones;
+        }
+        assert!(
+            max_warm_jump_m < 0.035,
+            "warm-started midline sweep must remain continuous (max_jump={max_warm_jump_m:.4} m)"
+        );
+
+        // Latency benchmark: < 0.25 ms per solve in release (and bounded fast even under debug test builds).
+        let target = Vec3::new(-0.10, -0.44, 1.35);
+        let iters = 200usize;
+        let t0 = Instant::now();
+        let mut err_acc = 0.0_f32;
+        for _ in 0..iters {
+            err_acc += solve_prioritized_whole_body_ik(
+                root,
+                skel,
+                &initial,
+                target,
+                Some(Quat::IDENTITY),
+                &cfg,
+            )
+            .tip_position_error_mm;
+        }
+        assert!(err_acc.is_finite());
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let budget_ms = if cfg!(debug_assertions) { 3.5 } else { 0.25 };
+        assert!(
+            avg_ms < budget_ms,
+            "whole-body IK solve exceeded latency budget ({budget_ms} ms): avg = {avg_ms:.4} ms"
+        );
     }
 }

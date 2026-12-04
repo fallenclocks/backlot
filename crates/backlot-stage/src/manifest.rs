@@ -521,6 +521,10 @@ pub struct SocketSpec {
     pub stroke_drag: Option<f32>,
     #[serde(default)]
     pub stroke_follow_through: Option<f32>,
+    #[serde(default)]
+    pub anchor_landmark: Option<String>,
+    #[serde(default)]
+    pub grasp_archetype: Option<backlot_bridge::GraspArchetype>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1240,5 +1244,43 @@ bend_cone_range_deg = 18.0
         assert_eq!(sock.depth_waypoints.len(), 1);
         assert_eq!(sock.depth_waypoints[0].corner_smoothing, Some(1.35));
         assert!(!sock.depth_waypoints[0].pre_resolved_corridor_local);
+        assert_eq!(sock.anchor_landmark, None);
+        assert_eq!(sock.grasp_archetype, None);
+    }
+
+    #[test]
+    fn parses_socket_anchor_landmark_and_grasp_archetype() {
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.grasp-landmark"
+name = "Grasp & Landmark Fields"
+version = "1.0.0"
+
+[sockets.mouth_corridor]
+parent_bone = "SKEL_Head"
+kind = "corridor"
+anchor_landmark = "face.mouth_center"
+entry_radius_m = 0.036
+max_depth_m = 0.11
+
+[sockets.hand_flask]
+parent_bone = "SKEL_R_Hand"
+kind = "point"
+anchor_landmark = "hand.prop_socket_r"
+grasp_archetype = "cylinder_wrap"
+"#;
+        let parsed = parse_manifest_toml(toml).expect("anchor_landmark & grasp_archetype must parse");
+        let mouth = parsed.sockets.get("mouth_corridor").expect("mouth socket");
+        assert_eq!(mouth.anchor_landmark.as_deref(), Some("face.mouth_center"));
+        assert_eq!(mouth.grasp_archetype, None);
+
+        let hand = parsed.sockets.get("hand_flask").expect("hand socket");
+        assert_eq!(hand.anchor_landmark.as_deref(), Some("hand.prop_socket_r"));
+        assert_eq!(
+            hand.grasp_archetype,
+            Some(backlot_bridge::GraspArchetype::CylinderWrap)
+        );
     }
 }
