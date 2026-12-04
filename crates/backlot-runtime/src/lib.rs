@@ -1230,6 +1230,7 @@ struct DrainedIpcDevtools {
     garments: Vec<(u64, u8, u8)>,
     native_calls: Vec<ipc_server::PendingNativeCall>,
     skeleton_inspects: Vec<ipc_server::PendingSkeletonInspect>,
+    rig_calibrations: Vec<ipc_server::PendingRigCalibration>,
     injected_keys: Vec<u32>,
 }
 
@@ -1241,6 +1242,7 @@ impl DrainedIpcDevtools {
             garments: std::mem::take(&mut guard.pending_garments),
             native_calls: std::mem::take(&mut guard.pending_native_calls),
             skeleton_inspects: std::mem::take(&mut guard.pending_skeleton_inspects),
+            rig_calibrations: std::mem::take(&mut guard.pending_rig_calibrations),
             injected_keys: std::mem::take(&mut guard.pending_injected_keys),
         }
     }
@@ -1251,6 +1253,7 @@ impl DrainedIpcDevtools {
             && self.garments.is_empty()
             && self.native_calls.is_empty()
             && self.skeleton_inspects.is_empty()
+            && self.rig_calibrations.is_empty()
             && self.injected_keys.is_empty()
     }
 }
@@ -3202,6 +3205,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             let result = self
                 .bridge
                 .inspect_live_skeleton(actor_raw, set_write_enabled);
+            let _ = tx.send(result);
+            applied += 1;
+        }
+        for (actor_raw, prop_models, tx) in batch.rig_calibrations {
+            let result = self.bridge.export_rig_calibration(actor_raw, &prop_models);
             let _ = tx.send(result);
             applied += 1;
         }

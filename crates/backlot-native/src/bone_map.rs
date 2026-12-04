@@ -1,9 +1,37 @@
 use std::collections::BTreeMap;
 
-use backlot_bridge::RAGE9_BIPED_V1_BONES;
+use backlot_bridge::{
+    RAGE9_BIPED_V1_EXTENDED_BONES, RAGE9_BIPED_V1_FINGER_BONES, RAGE9_BIPED_V1_PROP_SOCKETS,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{cr_skeleton::CrSkeletonPoseView, dumpers::SkeletonRigDump};
+
+/// Number of non-core extended canonical bones (`PH_{L,R}_Hand` + 38 finger phalanges).
+pub const RDR2_RAGE8_EXTENDED_PAIR_COUNT: usize = 40;
+
+/// Compile-time `(canonical_id, rdr2_rage8_tag)` pairs for both `PH_{L,R}_Hand` prop sockets and
+/// all 38 `SKEL_{L,R}_Finger*` phalanges, hashed via [`rdr2_convert_bone_name_to_id`].
+pub const RDR2_RAGE8_EXTENDED_PAIRS: [(u16, u16); RDR2_RAGE8_EXTENDED_PAIR_COUNT] = {
+    let mut out = [(0u16, 0u16); RDR2_RAGE8_EXTENDED_PAIR_COUNT];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < RAGE9_BIPED_V1_PROP_SOCKETS.len() {
+        let (name, id) = RAGE9_BIPED_V1_PROP_SOCKETS[i];
+        out[n] = (id, rdr2_convert_bone_name_to_id(name));
+        n += 1;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < RAGE9_BIPED_V1_FINGER_BONES.len() {
+        let (name, id) = RAGE9_BIPED_V1_FINGER_BONES[j];
+        out[n] = (id, rdr2_convert_bone_name_to_id(name));
+        n += 1;
+        j += 1;
+    }
+    assert!(n == RDR2_RAGE8_EXTENDED_PAIR_COUNT);
+    out
+};
 
 /// Canonical Backlot `rage9_biped_v1` bone tag ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -31,11 +59,12 @@ impl Default for BoneIdMap {
 }
 
 impl BoneIdMap {
-    /// Identity map where engine IDs match canonical `rage9_biped_v1` (GTA V RAGE 7 baseline).
+    /// Identity map where engine IDs match canonical `rage9_biped_v1` (GTA V RAGE 7 baseline)
+    /// across all 62 extended canonical bones (22 core + 2 `PH_*_Hand` + 38 finger phalanges).
     pub fn gta5_canonical() -> Self {
         let mut canonical_to_engine = BTreeMap::new();
         let mut engine_to_canonical = BTreeMap::new();
-        for &(_, id) in RAGE9_BIPED_V1_BONES {
+        for &(_, id) in RAGE9_BIPED_V1_EXTENDED_BONES {
             canonical_to_engine.insert(id, id);
             engine_to_canonical.insert(id, id);
         }
@@ -45,7 +74,9 @@ impl BoneIdMap {
         }
     }
 
-    /// Exact RDR2 (RAGE 8) bone-ID mapping verified from `ScriptHookRDR2DotNet` `Bone.cs`.
+    /// Exact RDR2 (RAGE 8) bone-ID mapping verified from `ScriptHookRDR2DotNet` `Bone.cs` for
+    /// the 22 core bones, plus all 2 `PH_{L,R}_Hand` prop sockets and 38 `SKEL_{L,R}_Finger*`
+    /// phalanges computed at compile time via [`rdr2_convert_bone_name_to_id`].
     pub fn rdr2_rage8() -> Self {
         const PAIRS: &[(u16, u16)] = &[
             (backlot_bridge::bones::SKEL_ROOT, 0),
@@ -71,7 +102,12 @@ impl BoneIdMap {
             (backlot_bridge::bones::SKEL_R_CALF, 43312),
             (backlot_bridge::bones::SKEL_R_FOOT, 33646),
         ];
-        Self::from_pairs(PAIRS)
+        let mut map = Self::from_pairs(PAIRS);
+        for &(canon, eng) in RDR2_RAGE8_EXTENDED_PAIRS.iter() {
+            map.canonical_to_engine.insert(canon, eng);
+            map.engine_to_canonical.insert(eng, canon);
+        }
+        map
     }
 
     /// Construct a `BoneIdMap` from explicit `(canonical_id, engine_id)` pairs.
@@ -89,10 +125,11 @@ impl BoneIdMap {
     }
 
     /// Auto-build a `BoneIdMap` on Day 1 by matching normalized bone names from a dumped
-    /// `crSkeletonData` rig against `RAGE9_BIPED_V1_BONES`.
+    /// `crSkeletonData` rig against all 62 `RAGE9_BIPED_V1_EXTENDED_BONES` (22 core bones,
+    /// `PH_{L,R}_Hand` prop sockets, and 38 finger phalanges).
     pub fn from_rig_dump(dump: &SkeletonRigDump) -> Self {
         let mut canonical_by_norm = BTreeMap::new();
-        for &(canon_name, canon_id) in RAGE9_BIPED_V1_BONES {
+        for &(canon_name, canon_id) in RAGE9_BIPED_V1_EXTENDED_BONES {
             canonical_by_norm.insert(normalize_bone_name(canon_name), canon_id);
         }
         let mut pairs = Vec::new();
@@ -404,12 +441,83 @@ pub fn classify_facial_semantic_role(bone_name: &str) -> Option<(&'static str, u
         return Some(("@role:face.lip_upper", prio));
     }
 
+    // Nose tip (`FB_NoseTip_000`, `FB_Nose_000`, `FACIAL_C_NoseTip`, `FACIAL_nose`, etc.)
+    if upper.contains("NOSE") && !upper.contains("BRIDGE") && !upper.contains("NOSTRIL") && is_center
+    {
+        let prio = if upper.contains("TIP") {
+            10
+        } else if matches!(
+            upper.as_str(),
+            "FB_NOSE_000" | "FB_NOSE" | "FACIAL_NOSE" | "FACIAL_C_NOSE" | "FACE_NOSE"
+        ) {
+            9
+        } else {
+            6
+        };
+        return Some(("@role:face.nose_tip", prio));
+    }
+
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use backlot_bridge::RAGE9_BIPED_V1_BONES;
+
+    #[test]
+    fn extended_62_bone_maps_cover_core_sockets_and_all_38_fingers() {
+        let gta5 = BoneIdMap::gta5_canonical();
+        let rdr2 = BoneIdMap::rdr2_rage8();
+        assert_eq!(gta5.mapped_count(), 62);
+        assert_eq!(rdr2.mapped_count(), 62);
+        assert_eq!(rdr2.engine_to_canonical.len(), 62, "RDR2 engine tags must be collision-free");
+        for &(name, canon_id) in RAGE9_BIPED_V1_EXTENDED_BONES {
+            assert!(gta5.contains_canonical(canon_id), "gta5 missing `{name}`");
+            assert!(rdr2.contains_canonical(canon_id), "rdr2 missing `{name}`");
+            assert_eq!(gta5.to_engine(CanonicalBoneId(canon_id)).0, canon_id);
+            let eng = rdr2.to_engine(CanonicalBoneId(canon_id));
+            assert_eq!(rdr2.to_canonical(eng).0, canon_id, "rdr2 round-trip `{name}`");
+        }
+        // Every PH socket & finger tag is the exact RAGE 8 `ConvertBoneNameToId` hash.
+        for &(name, canon_id) in RAGE9_BIPED_V1_PROP_SOCKETS
+            .iter()
+            .chain(RAGE9_BIPED_V1_FINGER_BONES.iter())
+        {
+            assert_eq!(
+                rdr2.to_engine(CanonicalBoneId(canon_id)).0,
+                rdr2_convert_bone_name_to_id(name),
+                "rdr2 tag for `{name}`"
+            );
+        }
+        assert_eq!(RDR2_RAGE8_EXTENDED_PAIRS.len(), 40);
+
+        // Name-matched rig dumps (Day-1 RAGE 9) pick up sockets & fingers with arbitrary tags.
+        let dump = SkeletonRigDump {
+            schema_version: 1,
+            rig_name: "gta6_test".into(),
+            bones: RAGE9_BIPED_V1_EXTENDED_BONES
+                .iter()
+                .enumerate()
+                .map(|(i, &(name, _))| crate::dumpers::SkeletonBoneDump {
+                    bone_id: 1000 + i as u16,
+                    index: i as u16,
+                    parent_index: i as i16 - 1,
+                    name: name.to_ascii_uppercase(),
+                })
+                .collect(),
+        };
+        let dumped = BoneIdMap::from_rig_dump(&dump);
+        assert_eq!(dumped.mapped_count(), 62);
+        assert_eq!(
+            dumped.to_engine(CanonicalBoneId(backlot_bridge::SKEL_R_FINGER43)).0,
+            1000 + 61
+        );
+        assert_eq!(
+            dumped.to_canonical(EngineBoneId(1000 + 23)).0,
+            backlot_bridge::PH_R_HAND
+        );
+    }
 
     #[test]
     fn rdr2_convert_bone_name_to_id_matches_verified_retail_hashes() {

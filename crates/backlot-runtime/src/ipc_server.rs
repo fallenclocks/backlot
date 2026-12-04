@@ -33,6 +33,17 @@ pub type PendingSkeletonInspect = (
     std::sync::mpsc::SyncSender<LiveSkeletonInspectResult>,
 );
 
+/// Queued `ExportRigCalibration` request `(actor_raw, prop_models, reply)` drained on the live
+/// script fiber (`GameBridge::export_rig_calibration`).
+pub type PendingRigCalibration = (
+    u32,
+    Vec<String>,
+    std::sync::mpsc::SyncSender<Result<backlot_bridge::RigCalibration, String>>,
+);
+
+/// Per-connection socket read/write timeout (accepted sockets are forced back to blocking mode).
+pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Default)]
 pub struct LiveIpcState {
     pub status: LiveSessionStatus,
@@ -52,6 +63,7 @@ pub struct LiveIpcState {
     pub pending_garments: Vec<(u64, u8, u8)>,
     pub pending_native_calls: Vec<PendingNativeCall>,
     pub pending_skeleton_inspects: Vec<PendingSkeletonInspect>,
+    pub pending_rig_calibrations: Vec<PendingRigCalibration>,
     pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
@@ -122,8 +134,14 @@ impl Drop for StudioIpcServer {
 }
 
 fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<LiveIpcState>>) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    // On Windows, sockets returned by `accept()` on a non-blocking listener inherit
+    // `FIONBIO = 1`. A non-blocking accepted stream makes `read_line` fail immediately with
+    // `WouldBlock` when the client's request bytes have not arrived yet, dropping the socket
+    // and surfacing as `ECONNRESET` (10054) on the client. Force blocking mode first.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(IPC_CLIENT_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_CLIENT_IO_TIMEOUT));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
@@ -417,6 +435,26 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
         StudioIpcRequest::StopFrameCapture => {
             drop(guard);
             StudioIpcResponse::FrameCaptureStatus(backlot_native::frame_capture::stop_frame_capture())
+        }
+        StudioIpcRequest::ExportRigCalibration {
+            actor_raw,
+            prop_models,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard
+                .pending_rig_calibrations
+                .push((actor_raw, prop_models, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(3000)) {
+                Ok(Ok(calibration)) => StudioIpcResponse::RigCalibration(Box::new(calibration)),
+                Ok(Err(message)) => StudioIpcResponse::Error {
+                    message: format!("rig calibration export failed: {message}"),
+                },
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live script fiber to export rig calibration"
+                        .into(),
+                },
+            }
         }
     }
 }
@@ -754,5 +792,135 @@ mod tests {
             StudioIpcResponse::FrameCaptureStatus(ref s) if !s.active && s.done
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_tcp_50_rapid_sequential_requests_have_zero_connection_resets() {
+        let mut server = StudioIpcServer::bind(0).expect("bind ephemeral localhost port");
+        let port = server.port();
+        let timeout = Duration::from_secs(5);
+        let mut resets = 0usize;
+        let mut failures = Vec::new();
+        for i in 0..50u32 {
+            // Every 5th request delays its payload after `connect` so the accepted socket is
+            // serviced before any bytes arrive (the exact Windows inherited-`FIONBIO` failure).
+            let result = if i % 5 == 4 {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                TcpStream::connect_timeout(&addr, timeout)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut stream| {
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        thread::sleep(Duration::from_millis(40));
+                        let bytes = encode_ipc_line(&StudioIpcRequest::Ping).map_err(|e| e.to_string())?;
+                        stream.write_all(&bytes).map_err(|e| e.to_string())?;
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                        decode_ipc_line::<StudioIpcResponse>(&line).map_err(|e| e.to_string())
+                    })
+            } else {
+                send_ipc_request(port, &StudioIpcRequest::Ping, timeout)
+            };
+            match result {
+                Ok(StudioIpcResponse::Pong { version: 1 }) => {}
+                Ok(other) => failures.push(format!("#{i}: unexpected response {other:?}")),
+                Err(e) => {
+                    let lower = e.to_ascii_lowercase();
+                    if lower.contains("reset") || lower.contains("10054") || lower.contains("aborted") {
+                        resets += 1;
+                    }
+                    failures.push(format!("#{i}: {e}"));
+                }
+            }
+        }
+        server.stop();
+        assert_eq!(resets, 0, "connection resets: {failures:?}");
+        assert!(failures.is_empty(), "IPC failures: {failures:?}");
+    }
+
+    #[test]
+    fn ipc_export_rig_calibration_routes_through_script_fiber_queue_over_tcp() {
+        let mut server = StudioIpcServer::bind(0).expect("bind ephemeral localhost port");
+        let port = server.port();
+        let worker_state = Arc::clone(server.state());
+        let worker = thread::spawn(move || {
+            for _ in 0..400 {
+                let pending =
+                    std::mem::take(&mut worker_state.lock().unwrap().pending_rig_calibrations);
+                if !pending.is_empty() {
+                    for (actor_raw, prop_models, tx) in pending {
+                        let calib = backlot_bridge::RigCalibration {
+                            actor_handle: actor_raw,
+                            engine_profile: "unit_test".into(),
+                            prop_geometries: prop_models
+                                .iter()
+                                .map(|m| {
+                                    backlot_bridge::PropGeometry::from_min_max(
+                                        m.clone(),
+                                        0,
+                                        [-0.02, -0.02, -0.1],
+                                        [0.02, 0.02, 0.12],
+                                    )
+                                })
+                                .collect(),
+                            ..backlot_bridge::RigCalibration::default()
+                        };
+                        let _ = tx.send(Ok(calib));
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let resp = send_ipc_request(
+            port,
+            &StudioIpcRequest::ExportRigCalibration {
+                actor_raw: 77,
+                prop_models: vec!["p_bottle01x".into()],
+            },
+            Duration::from_secs(5),
+        )
+        .expect("rig calibration IPC round-trip");
+        worker.join().unwrap();
+        server.stop();
+        match resp {
+            StudioIpcResponse::RigCalibration(c) => {
+                assert_eq!(c.actor_handle, 77);
+                assert_eq!(c.engine_profile, "unit_test");
+                assert_eq!(c.prop_geometries.len(), 1);
+                assert!((c.prop_geometries[0].pivot_offset_local[2] - 0.01).abs() < 1e-5);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Script-fiber errors propagate as typed IPC errors.
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let err_state = Arc::clone(&state);
+        let err_worker = thread::spawn(move || {
+            for _ in 0..400 {
+                let pending = std::mem::take(&mut err_state.lock().unwrap().pending_rig_calibrations);
+                if !pending.is_empty() {
+                    for (_, _, tx) in pending {
+                        let _ = tx.send(Err("no live skeleton".into()));
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let req = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::ExportRigCalibration {
+                actor_raw: 0,
+                prop_models: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let resp: StudioIpcResponse = decode_ipc_line(&dispatch_ipc_line(&req, &state)).unwrap();
+        err_worker.join().unwrap();
+        assert!(matches!(
+            resp,
+            StudioIpcResponse::Error { ref message } if message.contains("no live skeleton")
+        ));
     }
 }
