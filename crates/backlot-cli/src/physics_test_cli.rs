@@ -4194,12 +4194,507 @@ fn check_epic17_slope_kneeling_and_obstacle_free_staging() -> Result<String, Str
     ))
 }
 
+/// 18. Epic #18: Anisotropic elliptical pre-entry funnel, unilateral keep-out deflection,
+///     entry yield gate, and `solve_corridor_contact_with_funnel`.
+fn check_epic18_elliptical_pre_entry_funnel() -> Result<String, String> {
+    use backlot_stage::{
+        eval_elliptical_funnel_radii, eval_entry_yield_gate, eval_keep_out_deflection,
+        solve_corridor_contact_with_funnel, CorridorFunnelConfig,
+    };
+
+    let (rx, rz) = eval_elliptical_funnel_radii(0.025, 0.014, -0.05, 0.05, 2.5);
+    if !(rx > 0.05 && rz > 0.03 && rx > rz) {
+        return Err(format!(
+            "elliptical funnel flare invalid: rx={rx:.4}, rz={rz:.4}"
+        ));
+    }
+
+    let deflect = eval_keep_out_deflection(Vec3::new(0.0, -0.02, 0.005), [0.0, 0.0, -1.0], 0.02);
+    if !(deflect.is_finite() && deflect.z < -0.001) {
+        return Err(format!(
+            "keep-out deflection did not push along safe normal: {deflect:?}"
+        ));
+    }
+
+    let gate_light = eval_entry_yield_gate(0.05, 0.25);
+    let gate_firm = eval_entry_yield_gate(0.55, 0.25);
+    if !(gate_light < 0.1 && gate_firm > 0.9) {
+        return Err(format!(
+            "entry yield gate invalid: light={gate_light:.3}, firm={gate_firm:.3}"
+        ));
+    }
+
+    let input = default_solve_input();
+    let opts = CorridorExtendedOptions::default();
+    let funnel = CorridorFunnelConfig {
+        entry_radius_x_m: 0.025,
+        entry_radius_z_m: 0.014,
+        funnel_depth_m: 0.06,
+        funnel_flare_ratio: 2.5,
+        keep_out_normal_local: Some([0.0, 0.0, -1.0]),
+        keep_out_clearance_m: 0.02,
+        entry_yield_threshold: 0.20,
+    };
+    let mut state = CorridorHysteresisState::default();
+    let out = solve_corridor_contact_with_funnel(&input, &opts, Some(&funnel), Some(&mut state));
+    if !out.base.telemetry.depth_m.is_finite() {
+        return Err("solve_corridor_contact_with_funnel produced non-finite depth".into());
+    }
+
+    Ok(format!(
+        "funnel flare rx={rx:.3}m rz={rz:.3}m, keep-out dz={:.3}m, yield gate {gate_light:.2}->{gate_firm:.2}",
+        deflect.z
+    ))
+}
+
+/// 19. Epic #18: Generalized `AnatomicalSoftTissueSolver` across `PelvicVaginal`, `PelvicAnal`,
+///     and `Oral` with strict `local_scale: None` and elliptical `RadialStretch` CPU displacement.
+fn check_epic18_anatomical_soft_tissue_generalized() -> Result<String, String> {
+    use backlot_stage::{
+        solve_anatomical_soft_tissue, AnatomicalSoftTissueInput, AnatomicalSoftTissueState,
+        SoftTissueRegionPreset,
+    };
+
+    let mut state = AnatomicalSoftTissueState::new();
+    let actor = EntityHandle::new(18_019, 1);
+    let telemetry = CorridorContactTelemetry {
+        depth_m: 0.08,
+        normalized_depth: 0.45,
+        axial_velocity_mps: 0.25,
+        entry_contact: true,
+        effective_probe_radius_m: 0.022,
+        radial_strain: 0.55,
+        ..Default::default()
+    };
+
+    let presets = [
+        ("pelvic_vaginal", SoftTissueRegionPreset::PelvicVaginal),
+        ("pelvic_anal", SoftTissueRegionPreset::PelvicAnal),
+        ("oral", SoftTissueRegionPreset::Oral),
+    ];
+
+    let mut total_radial_pods = 0usize;
+    let mut max_disp_mm = 0.0_f32;
+    for (key, preset) in presets {
+        let input = AnatomicalSoftTissueInput {
+            actor,
+            actor_slot: 0,
+            region_key: key,
+            preset,
+            profile_name: None,
+            body_profile: None,
+            available_bone_ids: None,
+            corridor_world: TransformPod::IDENTITY,
+            telemetry: &telemetry,
+            approach_weight: 1.0,
+            probe_radius_m: 0.022,
+            dt: 1.0 / 60.0,
+        };
+        let out = solve_anatomical_soft_tissue(&mut state, &input);
+        for ov in &out.bone_overrides {
+            if ov.local_scale.is_some() {
+                return Err(format!(
+                    "soft tissue preset {key} emitted non-None local_scale on bone {}",
+                    ov.bone_id
+                ));
+            }
+        }
+        for intent in &out.deform_intents {
+            if intent.pod.primitive_kind() == DeformPrimitiveKind::RadialStretch {
+                total_radial_pods += 1;
+                let sample = Vec3::new(0.018, 0.0, 0.0);
+                let (deformed, _normal) = evaluate_deform_vertex_cpu_filtered(
+                    sample,
+                    Vec3::X,
+                    &[intent.pod],
+                    None,
+                    intent.pod.region_mask,
+                );
+                max_disp_mm = max_disp_mm.max((deformed - sample).length() * 1000.0);
+            }
+        }
+    }
+
+    if total_radial_pods < 3 {
+        return Err(format!(
+            "expected RadialStretch pods across all 3 presets, got {total_radial_pods}"
+        ));
+    }
+    if max_disp_mm <= 0.1 {
+        return Err(format!(
+            "expected non-zero elliptical RadialStretch CPU displacement, got {max_disp_mm:.4} mm"
+        ));
+    }
+
+    Ok(format!(
+        "3 presets verified (strict local_scale: None), {total_radial_pods} RadialStretch pods, max CPU disp {max_disp_mm:.2} mm"
+    ))
+}
+
+/// 20. Epic #18: XPBD coupled chain constraints + body-volume collision projection.
+fn check_epic18_xpbd_chain_and_body_volume_collision() -> Result<String, String> {
+    use backlot_bridge::SkeletonMetrics;
+    use backlot_stage::{
+        project_chain_outside_body_volumes, solve_xpbd_chain_constraints, ActorBodyVolume,
+        ActorRigPose, PostureState, XpbdChainConfig,
+    };
+
+    let rig = ActorRigPose {
+        role: "target".to_string(),
+        actor: EntityHandle::new(18_020, 1),
+        root: TransformPod::IDENTITY,
+        posture: PostureState::Standing,
+        bones: Vec::new(),
+        ik_pins_applied: Vec::new(),
+        pelvis_offset_m: [0.0; 3],
+    };
+    let body = ActorBodyVolume::from_rig_pose(&rig, SkeletonMetrics::preset_average());
+    let volumes = [&body];
+    let mut positions = [
+        Vec3::new(0.0, -0.25, 0.95),
+        Vec3::new(0.0, -0.20, 0.95),
+        Vec3::new(0.0, -0.15, 0.95),
+        Vec3::new(0.0, -0.10, 0.95),
+    ];
+    let rest_lengths = [0.05_f32, 0.05, 0.05];
+    let inv_masses = [0.0_f32, 1.0, 1.0, 1.0];
+    let node_radii = [0.015_f32; 4];
+    let cfg = XpbdChainConfig::default();
+
+    let res = solve_xpbd_chain_constraints(
+        &mut positions,
+        &rest_lengths,
+        &inv_masses,
+        Some(Vec3::Y),
+        &volumes,
+        &cfg,
+        1.0 / 60.0,
+    );
+    let projected = project_chain_outside_body_volumes(
+        &mut positions,
+        &node_radii,
+        &volumes,
+        0.005,
+        true,
+        true,
+    );
+
+    if positions.iter().any(|p| !p.is_finite()) {
+        return Err("XPBD chain produced non-finite positions".into());
+    }
+    let seg0 = (positions[1] - positions[0]).length();
+    if !(0.02..=0.12).contains(&seg0) {
+        return Err(format!("XPBD segment length out of bounds: {seg0:.4} m"));
+    }
+
+    Ok(format!(
+        "XPBD converged (max_err_ratio={:.4}, collisions={}, extra_proj={projected}, seg0={seg0:.3}m)",
+        res.max_length_error_ratio, res.collision_projections
+    ))
+}
+
+/// 21. Epic #18: Multi-part `contact_synth` (`HandBodyWrap` >= 10 finger phalanges +
+///     `LimbCapsuleWrap` + live `SurfaceIndent` emission).
+fn check_epic18_multi_part_contact_synth() -> Result<String, String> {
+    use backlot_bridge::SkeletonMetrics;
+    use backlot_stage::{
+        synthesize_body_contact, ActorBodyVolume, ActorRigPose, ContactArchetype,
+        ContactSynthInput, PostureState, SurfaceWrapTarget,
+    };
+
+    let rig = ActorRigPose {
+        role: "target".to_string(),
+        actor: EntityHandle::new(18_021, 1),
+        root: TransformPod::IDENTITY,
+        posture: PostureState::Standing,
+        bones: Vec::new(),
+        ik_pins_applied: Vec::new(),
+        pelvis_offset_m: [0.0; 3],
+    };
+    let body = ActorBodyVolume::from_rig_pose(&rig, SkeletonMetrics::preset_average());
+
+    let hand_input = ContactSynthInput::new(
+        ContactArchetype::HandBodyWrap,
+        TransformPod::from_glam(Vec3::new(0.0, -0.15, 1.10), Quat::IDENTITY),
+        SurfaceWrapTarget::BodyVolume(&body),
+    );
+    let hand_out = synthesize_body_contact(&hand_input, None);
+    if hand_out.bone_overrides.len() < 10 {
+        return Err(format!(
+            "HandBodyWrap emitted {} bone overrides (expected >= 10 finger phalanges)",
+            hand_out.bone_overrides.len()
+        ));
+    }
+    if hand_out.bone_overrides.iter().any(|ov| ov.local_scale.is_some()) {
+        return Err("HandBodyWrap emitted non-None local_scale".into());
+    }
+
+    let mut deform_buf = ActorDeformBuffer::with_default_capacity();
+    let actor_slot = deform_buf
+        .register_actor(EntityHandle::new(18_021, 1), 0)
+        .unwrap_or(0);
+    let mut emitted = 0usize;
+    for sc in &hand_out.surface_contacts {
+        emitted += sc.emit_deform_fields(&mut deform_buf, actor_slot, DeformTierCoverage::default());
+    }
+    let has_indent = deform_buf
+        .primitives
+        .iter()
+        .any(|p| p.primitive_kind() == DeformPrimitiveKind::Indent);
+    if emitted == 0 || !has_indent {
+        return Err(format!(
+            "HandBodyWrap failed to emit live SurfaceIndent primitive (emitted={emitted})"
+        ));
+    }
+
+    let limb_input = ContactSynthInput::new(
+        ContactArchetype::LimbCapsuleWrap,
+        TransformPod::from_glam(Vec3::new(0.16, -0.10, 1.05), Quat::IDENTITY),
+        SurfaceWrapTarget::BodyVolume(&body),
+    );
+    let limb_out = synthesize_body_contact(&limb_input, None);
+    if !(limb_out.contact_confidence > 0.0 && limb_out.contact_confidence.is_finite()) {
+        return Err(format!(
+            "LimbCapsuleWrap invalid contact confidence: {}",
+            limb_out.contact_confidence
+        ));
+    }
+
+    Ok(format!(
+        "HandBodyWrap {} phalanges + {emitted} SurfaceIndent pods; LimbCapsuleWrap conf={:.2}",
+        hand_out.bone_overrides.len(),
+        limb_out.contact_confidence
+    ))
+}
+
+/// 22. Epic #18: Whole-body IK Priority-2.5 CoM support-polygon balance projection (`<= 0.08 m`)
+///     + continuous null-space self/partner collision repulsion.
+fn check_epic18_whole_body_ik_balance_and_collision() -> Result<String, String> {
+    use backlot_bridge::SkeletonMetrics;
+    use backlot_stage::{
+        solve_prioritized_whole_body_ik_with_balance, ActorBodyVolume, ActorRigPose,
+        BalanceCollisionContext, PostureState, PrioritizedWholeBodyIkConfig,
+    };
+
+    let skel = SkeletonMetrics::preset_average();
+    let root = TransformPod::IDENTITY;
+    let partner_rig = ActorRigPose {
+        role: "partner".to_string(),
+        actor: EntityHandle::new(18_022, 1),
+        root: TransformPod::from_glam(Vec3::new(0.0, -0.50, 0.0), Quat::IDENTITY),
+        posture: PostureState::Standing,
+        bones: Vec::new(),
+        ik_pins_applied: Vec::new(),
+        pelvis_offset_m: [0.0; 3],
+    };
+    let partner_vol = ActorBodyVolume::from_rig_pose(&partner_rig, skel);
+    let partner_vols = [partner_vol];
+    let cfg = PrioritizedWholeBodyIkConfig::default();
+    let balance_ctx = BalanceCollisionContext {
+        enable_com_balance: true,
+        max_pelvis_bias_m: 0.08,
+        prev_pelvis_bias_xy: [0.0, 0.0],
+        max_bias_rate_mps: 0.0,
+        dt: 1.0 / 60.0,
+        support_margin_m: 0.015,
+        enable_self_collision: true,
+        partner_volumes: &partner_vols,
+        collision_clearance_m: 0.045,
+        collision_repulsion_gain: 0.35,
+    };
+
+    let res = solve_prioritized_whole_body_ik_with_balance(
+        root,
+        skel,
+        &[],
+        Vec3::new(0.20, -0.45, 1.15),
+        None,
+        &cfg,
+        Some(&balance_ctx),
+    );
+    let bias_mag = Vec3::new(res.com_pelvis_bias_xy[0], res.com_pelvis_bias_xy[1], 0.0).length();
+    if !(bias_mag.is_finite() && bias_mag <= 0.0805) {
+        return Err(format!(
+            "pelvis CoM balance bias exceeded 0.08 m clamp: {bias_mag:.4} m"
+        ));
+    }
+    if res.bones.is_empty() {
+        return Err("solve_prioritized_whole_body_ik_with_balance returned 0 bones".into());
+    }
+
+    Ok(format!(
+        "balance IK {} bones, pelvis bias {bias_mag:.4} m (<= 0.08 m)",
+        res.bones.len()
+    ))
+}
+
+/// 23. Epic #18: Inertialization `165 deg` step angular-velocity guard (`< 600 deg/s` peak)
+///     + live `micro_life` `FullChainBreathingState` + `GazeArbiter` tick.
+fn check_epic18_inertialize_angular_guard_and_micro_life() -> Result<String, String> {
+    use backlot_stage::{
+        ActorInertializer, AffectState, FullChainBreathingState, GazeArbiter, InertializeConfig,
+        SocialGazeLandmarks,
+    };
+
+    let bone_id = resolve_bone_id("SKEL_Spine2");
+    let prev_pose = [BonePoseOverride {
+        bone_id,
+        local_rotation: Some(Quat::IDENTITY.to_array()),
+        local_translation: None,
+        local_scale: None,
+        weight: 1.0,
+    }];
+    let target_q = Quat::from_rotation_z(165.0_f32.to_radians());
+    let new_pose = [BonePoseOverride {
+        bone_id,
+        local_rotation: Some(target_q.to_array()),
+        local_translation: None,
+        local_scale: None,
+        weight: 1.0,
+    }];
+
+    let mut inert = ActorInertializer::with_config(InertializeConfig::default());
+    inert.capture_transition(&prev_pose, &new_pose, 0.12);
+
+    let dt = 1.0 / 60.0;
+    let mut last_q = Quat::IDENTITY;
+    let mut peak_deg_s = 0.0_f32;
+    for _ in 0..30 {
+        let out = inert.apply_and_advance(&new_pose, dt);
+        let q = out
+            .first()
+            .and_then(|ov| ov.local_rotation)
+            .map(|a| Quat::from_array(a).normalize())
+            .unwrap_or(Quat::IDENTITY);
+        let step_deg = last_q.angle_between(q).to_degrees();
+        peak_deg_s = peak_deg_s.max(step_deg / dt);
+        last_q = q;
+    }
+    if !(peak_deg_s.is_finite() && peak_deg_s < 600.0) {
+        return Err(format!(
+            "165 deg inertialize step exceeded 600 deg/s angular guard: peak={peak_deg_s:.1} deg/s"
+        ));
+    }
+
+    let affect = AffectState::default();
+    let mut breath = FullChainBreathingState::new();
+    let mut breath_ovs = Vec::with_capacity(8);
+    let _foley = breath.step_into(&affect, None, 0.1, 0.0, dt, &mut breath_ovs);
+    if breath_ovs.len() < 6 || breath_ovs.iter().any(|ov| ov.local_scale.is_some()) {
+        return Err(format!(
+            "FullChainBreathingState emitted {} overrides (expected 6 with local_scale: None)",
+            breath_ovs.len()
+        ));
+    }
+
+    let mut gaze = GazeArbiter::new(42);
+    let mut gaze_ovs = Vec::with_capacity(8);
+    let landmarks = SocialGazeLandmarks {
+        left_eye_world: Vec3::new(-0.03, -0.60, 1.65),
+        right_eye_world: Vec3::new(0.03, -0.60, 1.65),
+        mouth_or_contact_world: Vec3::new(0.0, -0.60, 1.58),
+        glance_away_world: Some(Vec3::new(0.60, -0.60, 1.65)),
+    };
+    let gaze_out = gaze.step_into(
+        EntityHandle::new(18_023, 1),
+        TransformPod::from_glam(Vec3::new(0.0, 0.0, 1.65), Quat::IDENTITY),
+        &landmarks,
+        &affect,
+        None,
+        false,
+        dt,
+        &mut gaze_ovs,
+    );
+    if gaze_out.yielded || gaze_ovs.is_empty() {
+        return Err("GazeArbiter unexpectedly yielded or emitted 0 overrides".into());
+    }
+
+    Ok(format!(
+        "165 deg inertialize peak {peak_deg_s:.1} deg/s (< 600), breathing {} bones, gaze {} bones",
+        breath_ovs.len(),
+        gaze_ovs.len()
+    ))
+}
+
+/// 24. Epic #18: `.bclip` `source_pelvis_height_mm` height-normalized pelvis translation scaling
+///     (`1.2x` on tall ped + legacy `reserved == 0` 1.0x) + `resolve_perceived_affordance_staging`.
+fn check_epic18_bclip_pelvis_scaling_and_perceived_affordance() -> Result<String, String> {
+    use backlot_bridge::{PerceivedAffordance, WorldPerceptionSnapshot};
+    use backlot_stage::{
+        resolve_perceived_affordance_staging, scale_pelvis_translation_for_metrics,
+    };
+
+    let base_t = [0.0_f32, 0.10, 0.90];
+    let tall = scale_pelvis_translation_for_metrics(base_t, Some(900), 1080);
+    if (tall[1] - 0.12).abs() > 1e-4 || (tall[2] - 1.08).abs() > 1e-4 {
+        return Err(format!(
+            "tall ped pelvis scaling expected 1.2x ([0, 0.12, 1.08]), got {tall:?}"
+        ));
+    }
+    let legacy = scale_pelvis_translation_for_metrics(base_t, None, 1080);
+    if (legacy[1] - base_t[1]).abs() > 1e-5 || (legacy[2] - base_t[2]).abs() > 1e-5 {
+        return Err(format!(
+            "legacy reserved==0 pelvis scaling must remain 1.0x, got {legacy:?}"
+        ));
+    }
+
+    let perception = WorldPerceptionSnapshot {
+        affordances: vec![
+            PerceivedAffordance {
+                id: 1,
+                kind: "wall_lean".to_string(),
+                edge_world: [0.0, 1.2, 0.0],
+                normal: [0.0, -1.0, 0.0],
+                height_above_ground_m: 1.2,
+                free_depth_m: 1.5,
+                span_m: 3.0,
+                parent_entity: None,
+            },
+            PerceivedAffordance {
+                id: 2,
+                kind: "bench".to_string(),
+                edge_world: [2.0, 0.0, 0.45],
+                normal: [-1.0, 0.0, 0.0],
+                height_above_ground_m: 0.45,
+                free_depth_m: 1.2,
+                span_m: 1.8,
+                parent_entity: None,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let wall_snap = resolve_perceived_affordance_staging(
+        &["wall_lean".to_string()],
+        [0.0, 0.5, 0.0],
+        0.0,
+        &perception,
+    )
+    .ok_or_else(|| "resolve_perceived_affordance_staging failed to snap to wall".to_string())?;
+    let bench_snap = resolve_perceived_affordance_staging(
+        &["bench".to_string()],
+        [1.4, 0.0, 0.0],
+        0.0,
+        &perception,
+    )
+    .ok_or_else(|| "resolve_perceived_affordance_staging failed to snap to bench".to_string())?;
+
+    if !wall_snap.snapped_yaw_rad.is_finite() || !bench_snap.snapped_yaw_rad.is_finite() {
+        return Err("perceived affordance staging produced non-finite yaw".into());
+    }
+
+    Ok(format!(
+        "bclip pelvis scale 1.2x/1.0x verified; wall snap id={} & bench snap id={} aligned",
+        wall_snap.affordance_id, bench_snap.affordance_id
+    ))
+}
+
 pub fn run_physics_test_report() -> DiagnosticReport {
     let suite_start = Instant::now();
     let mut report = DiagnosticReport::new("physics-test");
 
     let mut passed = 0u32;
-    let total = 17u32;
+    let total = 24u32;
 
     if push_check(
         &mut report,
@@ -4337,6 +4832,62 @@ pub fn run_physics_test_report() -> DiagnosticReport {
     ) {
         passed += 1;
     }
+    if push_check(
+        &mut report,
+        18,
+        "epic18_elliptical_pre_entry_funnel",
+        check_epic18_elliptical_pre_entry_funnel(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        19,
+        "epic18_anatomical_soft_tissue_generalized",
+        check_epic18_anatomical_soft_tissue_generalized(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        20,
+        "epic18_xpbd_chain_and_body_volume_collision",
+        check_epic18_xpbd_chain_and_body_volume_collision(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        21,
+        "epic18_multi_part_contact_synth",
+        check_epic18_multi_part_contact_synth(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        22,
+        "epic18_whole_body_ik_balance_and_collision",
+        check_epic18_whole_body_ik_balance_and_collision(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        23,
+        "epic18_inertialize_angular_guard_and_micro_life",
+        check_epic18_inertialize_angular_guard_and_micro_life(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        24,
+        "epic18_bclip_pelvis_scaling_and_perceived_affordance",
+        check_epic18_bclip_pelvis_scaling_and_perceived_affordance(),
+    ) {
+        passed += 1;
+    }
 
     let elapsed_ms = suite_start.elapsed().as_secs_f64() * 1000.0;
     if passed == total {
@@ -4457,7 +5008,7 @@ mod tests {
 
         assert!(r1.ok, "physics-test suite failed: {r1:?}");
         assert_eq!(r1.command, "physics-test");
-        assert_eq!(r1.diagnostics.len(), 18);
+        assert_eq!(r1.diagnostics.len(), 25);
         assert!(
             r1.diagnostics
                 .iter()
@@ -4466,7 +5017,8 @@ mod tests {
         );
         let expected_codes = [
             "I1101", "I1102", "I1103", "I1104", "I1105", "I1106", "I1107", "I1108", "I1109",
-            "I1110", "I1111", "I1112", "I1113", "I1114", "I1115", "I1116", "I1117", "I1100",
+            "I1110", "I1111", "I1112", "I1113", "I1114", "I1115", "I1116", "I1117", "I1118",
+            "I1119", "I1120", "I1121", "I1122", "I1123", "I1124", "I1100",
         ];
         let actual_codes: Vec<&str> = r1.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(actual_codes, expected_codes);
@@ -4477,7 +5029,7 @@ mod tests {
 
         let r2 = run_physics_test_report();
         assert!(r2.ok);
-        for i in 0..17 {
+        for i in 0..24 {
             assert_eq!(
                 r1.diagnostics[i], r2.diagnostics[i],
                 "check {} must be 100% deterministic across runs",
@@ -4499,7 +5051,7 @@ mod tests {
         let parsed: DiagnosticReport =
             serde_json::from_str(&json).expect("physics-test JSON must deserialize");
         assert!(parsed.ok);
-        assert_eq!(parsed.diagnostics.len(), 18);
+        assert_eq!(parsed.diagnostics.len(), 25);
         for expected_field in [
             "waypoint_hermite_spline",
             "progressive_chain_6bone",

@@ -41,7 +41,14 @@ if (-not $CliPath) {
         (Join-Path $repoRoot "target\release\backlot-cli.exe"),
         (Join-Path $repoRoot "target\debug\backlot-cli.exe")
     )
-    $CliPath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $newest = $candidates |
+        Where-Object { Test-Path $_ } |
+        ForEach-Object { Get-Item $_ } |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if ($newest) {
+        $CliPath = $newest.FullName
+    }
 }
 
 function Find-BlenderExe {

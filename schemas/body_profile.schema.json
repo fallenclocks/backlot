@@ -55,6 +55,20 @@
       "additionalProperties": { "$ref": "#/$defs/SocketSpec" },
       "default": {}
     },
+    "custom_landmarks": {
+      "type": "object",
+      "description": "Custom anatomical landmarks anchored to skeleton bones.",
+      "propertyNames": { "type": "string", "minLength": 1 },
+      "additionalProperties": { "$ref": "#/$defs/CustomLandmarkSpec" },
+      "default": {}
+    },
+    "soft_tissue_profiles": {
+      "type": "object",
+      "description": "Declarative soft-tissue compliance & cluster behavior profiles.",
+      "propertyNames": { "type": "string", "minLength": 1 },
+      "additionalProperties": { "$ref": "#/$defs/SoftTissueProfileSpec" },
+      "default": {}
+    },
     "spring_bones": {
       "type": "array",
       "description": "Per-body secondary spring bones (soft-tissue, hair, cloth, or custom helper chains).",
@@ -268,6 +282,13 @@
           "default": "point"
         },
         "entry_radius_m": { "type": "number", "exclusiveMinimum": 0.0 },
+        "entry_radius_x_m": { "type": "number", "exclusiveMinimum": 0.0 },
+        "entry_radius_z_m": { "type": "number", "exclusiveMinimum": 0.0 },
+        "funnel_depth_m": { "type": "number", "minimum": 0.0 },
+        "funnel_flare_ratio": { "type": "number", "exclusiveMinimum": 0.0 },
+        "keep_out_normal_local": { "$ref": "#/$defs/Vec3" },
+        "keep_out_clearance_m": { "type": "number", "minimum": 0.0 },
+        "entry_yield_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "min_depth_m": { "type": "number" },
         "max_depth_m": { "type": "number" },
         "curve_bend_deg": { "$ref": "#/$defs/Vec2" },
@@ -282,7 +303,72 @@
         "hold_aim_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0 },
         "biomechanics": { "$ref": "#/$defs/CorridorBiomechanics" },
         "stroke_drag": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "stroke_follow_through": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        "stroke_follow_through": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "contact_archetype": {
+          "type": "string",
+          "enum": [
+            "hand_body_wrap",
+            "limb_capsule_wrap",
+            "surface_press",
+            "surface_slide",
+            "orifice_seal"
+          ]
+        },
+        "soft_tissue_profile": { "type": "string", "minLength": 1 }
+      }
+    },
+    "CustomLandmarkSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "parent_bone": { "type": "string", "minLength": 1, "default": "SKEL_Pelvis" },
+        "offset_local_m": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
+        "forward_local": { "$ref": "#/$defs/Vec3", "default": [0.0, -1.0, 0.0] },
+        "up_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 1.0] },
+        "default_opening_radii_m": { "$ref": "#/$defs/Vec2" }
+      }
+    },
+    "SoftTissueRegionPreset": {
+      "type": "string",
+      "enum": [
+        "oral",
+        "pelvic_vaginal",
+        "pelvic_anal",
+        "glute_cleft",
+        "chest_cleavage",
+        "custom"
+      ],
+      "default": "oral"
+    },
+    "SoftTissueClusterBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role_token": { "type": "string" },
+        "axis_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 1.0, 0.0] },
+        "max_displacement_m": { "type": "number", "minimum": 0.0, "default": 0.015 },
+        "max_rotation_deg": { "type": "number", "default": 0.0 },
+        "rotation_axis_local": { "$ref": "#/$defs/Vec3", "default": [1.0, 0.0, 0.0] },
+        "gain": { "type": "number", "default": 1.0 },
+        "phase_delay_sec": { "type": "number", "minimum": 0.0, "default": 0.0 }
+      }
+    },
+    "SoftTissueProfileSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": { "$ref": "#/$defs/SoftTissueRegionPreset" },
+        "entry_radii_m": { "$ref": "#/$defs/Vec2" },
+        "yield_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.15 },
+        "compliance": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.55 },
+        "viscoelastic_creep_sec": { "type": "number", "minimum": 0.0, "default": 0.25 },
+        "viscoelastic_rebound_sec": { "type": "number", "minimum": 0.0, "default": 0.35 },
+        "tier2_bulge_gain": { "type": "number", "minimum": 0.0, "default": 1.0 },
+        "clusters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SoftTissueClusterBinding" },
+          "default": []
+        }
       }
     },
     "SpringBoneSpec": {
