@@ -30,8 +30,11 @@ pub const PLAYER_ID: u64 = 0x217E_9DC4_8139_933D;
 pub const GET_PLAYER_INTERACTION_TARGET_ENTITY: u64 = 0x3EE1_F7A8_C32F_24E1;
 pub const GET_PLAYER_TARGET_ENTITY: u64 = 0xA681_7C11_0B83_0EAD;
 pub const IS_ENTITY_A_PED: u64 = 0xCF81_7691_2DDA_4EA5;
+pub const IS_ENTITY_A_VEHICLE: u64 = 0xC3D9_6AF4_5FCC_EC4C;
+pub const IS_ENTITY_AN_OBJECT: u64 = 0x0A27_A546_A375_FDEF;
 pub const DOES_ENTITY_EXIST: u64 = 0xD42B_D6EB_2E0F_1677;
 pub const GET_ENTITY_COORDS: u64 = 0xA86D_5F06_9399_F44D;
+pub const GET_ENTITY_HEIGHT_ABOVE_GROUND: u64 = 0x0D3B_5BAE_A08F_63E9;
 pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x239A_3351_AC1D_A385;
 pub const GET_ENTITY_HEADING: u64 = 0xC230_DD95_6E2F_5507;
 pub const SET_ENTITY_HEADING: u64 = 0xCF2B_9C06_45C4_651B;
@@ -49,7 +52,9 @@ pub const IS_PED_IN_ANY_VEHICLE: u64 = 0x997A_BD67_1D25_CA0B;
 pub const GET_VEHICLE_PED_IS_IN: u64 = 0x9A91_12A0_FE9A_4713;
 pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9F8A_A94D_6D97_DBF4;
 pub const CLEAR_PED_TASKS: u64 = 0xE1EF_3C12_16AF_F2CD;
+pub const TASK_STAND_STILL: u64 = 0x919B_E13E_ED93_1959;
 pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x5BC4_48CB_78FA_3E88;
+pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xD76B_57B4_4F1E_6F8B;
 pub const TASK_LOOK_AT_COORD: u64 = 0x6FA4_6612_594F_7973;
 pub const GET_PED_BONE_COORDS: u64 = 0x17C0_7FC6_40E8_6B4E;
 pub const GET_PED_BONE_INDEX: u64 = 0x3F42_8D08_BE5A_AE31;
@@ -122,7 +127,14 @@ pub const GIVE_DELAYED_WEAPON_TO_PED: u64 = 0xB282_DC6E_BD80_3C75;
 pub const REMOVE_ALL_PED_WEAPONS: u64 = 0xF25D_F915_FA38_C5F3;
 pub const REQUEST_MODEL: u64 = 0xFA28_FE3A_6246_FC30;
 pub const HAS_MODEL_LOADED: u64 = 0x1283_B8B8_9DD5_D1B6;
+pub const IS_MODEL_VALID: u64 = 0x392C_8D8E_07B7_0EFC;
 pub const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0x4AD9_6EF9_28BD_4F9A;
+pub const GET_MODEL_DIMENSIONS: u64 = 0xDCB8_DDD5_D054_A7E7;
+pub const CREATE_OBJECT: u64 = 0x509D_5878_EB39_E842;
+pub const ATTACH_ENTITY_TO_ENTITY: u64 = 0x6B9B_BD38_AB07_96DF;
+pub const DETACH_ENTITY: u64 = 0x64CD_E9D6_BF8E_CAD3;
+pub const SET_ENTITY_COLLISION: u64 = 0xF66F_8209_0945_3B8C;
+pub const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xDC19_C288_082E_586E;
 pub const REQUEST_NAMED_PTFX_ASSET: u64 = 0xF2B2_353B_BC0D_4E8F;
 pub const HAS_NAMED_PTFX_ASSET_LOADED: u64 = 0x65BB_72F2_9138_F5D6;
 pub const REMOVE_NAMED_PTFX_ASSET: u64 = 0xF208_6682_9E1C_81A2;
@@ -144,24 +156,173 @@ pub const SET_CLOCK_TIME: u64 = 0x3A52_C59F_FB2D_EED8;
 pub const ANIMPOSTFX_PLAY: u64 = 0x4102_732D_F6B4_005F;
 pub const ANIMPOSTFX_STOP: u64 = 0xB4FD_7446_BAB2_F394;
 pub const START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE: u64 = 0x3779_06D8_A31E_5586;
+pub const START_SHAPE_TEST_SWEPT_SPHERE: u64 = 0x2857_9D1B_8F8A_AC80;
 pub const GET_SHAPE_TEST_RESULT: u64 = 0xEDE8_AC7C_5108_FB1D;
 pub const GET_FRAME_TIME: u64 = 0x5E72_0229_14CE_3C38;
 pub const GET_FRAME_COUNT: u64 = 0x77DF_A958_FCF1_00C1;
+pub const SET_PED_RESET_FLAG: u64 = 0xC1E8_A365_BF3B_29F2;
+
+// --- NEARBY / CLOSEST ENTITY DISCOVERY (DirectRage zero-ScriptHook enumeration) ---
+pub const GET_PED_NEARBY_PEDS: u64 = 0x23F8_F5FC_7E8C_4A6B;
+pub const GET_PED_NEARBY_VEHICLES: u64 = 0xCFF8_69CB_FA21_0D82;
+pub const GET_CLOSEST_VEHICLE: u64 = 0x52F4_5D03_3645_181B;
+pub const GET_CLOSEST_PED: u64 = 0xC33A_B876_A77F_8164;
 
 // --- PED WARDROBE / META-PED COMPONENTS ---
 pub const GET_NUM_COMPONENTS_IN_PED: u64 = 0x9040_3E81_07B6_0E81;
 pub const GET_SHOP_PED_COMPONENT_AT_INDEX: u64 = 0x77BA_3762_2E22_023B;
+pub const GET_SHOP_PED_COMPONENT_CATEGORY: u64 = 0x5FF9_A878_C3D1_15B8;
+pub const GET_META_PED_ASSET_TINT: u64 = 0xE799_8FEC_53A3_3BBE;
+pub const GET_META_PED_ASSET_GUID: u64 = 0xA9C2_8516_A6DC_9D56;
+pub const SET_META_PED_TAG: u64 = 0xBC6D_F00D_7A4A_6819;
 pub const APPLY_SHOP_ITEM_TO_PED: u64 = 0xD3A7_B003_ED34_3FD9;
+pub const REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY: u64 = 0xDF63_1E4B_CE1B_1FC4;
+pub const UPDATE_SHOP_ITEM_WEARABLE_STATE: u64 = 0x66B9_57AA_C2EA_AEAB;
+pub const EQUIP_META_PED_OUTFIT: u64 = 0x1902_C4CF_CC5B_E57C;
 pub const REMOVE_TAG_FROM_META_PED: u64 = 0xD710_A500_7C2A_C539;
 pub const UPDATE_PED_VARIATION: u64 = 0xCC8C_A3E8_8256_E58F;
 
-// --- META-PED EQUIPMENT CATEGORY HASHES (JOAAT) ---
-pub const PED_CATEGORY_SATCHELS: u32 = 0x9450_4D26;
-pub const PED_CATEGORY_GUNBELTS: u32 = 0x9B2C_8B89;
-pub const PED_CATEGORY_HOLSTERS_LEFT: u32 = 0xB6B6_122D;
+// --- META-PED WARDROBE & EQUIPMENT CATEGORY HASHES (JOAAT) ---
+pub const PED_CATEGORY_HEADS: u32 = joaat("heads");
+pub const PED_CATEGORY_EYES: u32 = joaat("eyes");
+pub const PED_CATEGORY_TEETH: u32 = joaat("teeth");
+pub const PED_CATEGORY_HAIR: u32 = joaat("hair");
+pub const PED_CATEGORY_BEARDS_COMPLETE: u32 = joaat("beards_complete");
+pub const PED_CATEGORY_BODIES_UPPER: u32 = 0x0B39_66C9; // joaat("bodies_upper")
+pub const PED_CATEGORY_BODIES_LOWER: u32 = 0x8236_87F5; // joaat("bodies_lower")
+pub const PED_CATEGORY_SHIRTS_FULL: u32 = 0x2026_C46D; // joaat("shirts_full")
+pub const PED_CATEGORY_PANTS: u32 = 0x1D4C_528A; // joaat("pants")
+pub const PED_CATEGORY_SKIRTS: u32 = joaat("skirts");
+pub const PED_CATEGORY_DRESSES: u32 = joaat("dresses");
+pub const PED_CATEGORY_BOOTS: u32 = joaat("boots");
+pub const PED_CATEGORY_BOOT_ACCESSORIES: u32 = joaat("boot_accessories");
+pub const PED_CATEGORY_SPATS: u32 = joaat("spats");
+pub const PED_CATEGORY_CHAPS: u32 = joaat("chaps");
+pub const PED_CATEGORY_SPURS: u32 = joaat("spurs");
+pub const PED_CATEGORY_SUSPENDERS: u32 = joaat("suspenders");
+pub const PED_CATEGORY_VESTS: u32 = joaat("vests");
+pub const PED_CATEGORY_APRONS: u32 = joaat("aprons");
+pub const PED_CATEGORY_NECKWEAR: u32 = joaat("neckwear");
+pub const PED_CATEGORY_NECKTIES: u32 = joaat("neckties");
+pub const PED_CATEGORY_COATS: u32 = joaat("coats");
+pub const PED_CATEGORY_COATS_CLOSED: u32 = joaat("coats_closed");
+pub const PED_CATEGORY_PONCHOS: u32 = joaat("ponchos");
+pub const PED_CATEGORY_CLOAKS: u32 = joaat("cloaks");
+pub const PED_CATEGORY_ARMOR: u32 = joaat("armor");
+pub const PED_CATEGORY_GLOVES: u32 = joaat("gloves");
+pub const PED_CATEGORY_GAUNTLETS: u32 = joaat("gauntlets");
+pub const PED_CATEGORY_BRACELETS: u32 = joaat("bracelets");
+pub const PED_CATEGORY_RINGS_LH: u32 = joaat("rings_lh");
+pub const PED_CATEGORY_RINGS_RH: u32 = joaat("rings_rh");
 pub const PED_CATEGORY_BELTS: u32 = 0xA6D1_34C6;
-pub const PED_CATEGORY_GUNBELT_ACCS: u32 = 0xF154_2D11;
 pub const PED_CATEGORY_BELT_BUCKLES: u32 = 0xFAE9_107F;
+pub const PED_CATEGORY_GUNBELTS: u32 = 0x9B2C_8B89;
+pub const PED_CATEGORY_GUNBELT_ACCS: u32 = 0xF154_2D11;
+pub const PED_CATEGORY_HOLSTERS_LEFT: u32 = 0xB6B6_122D;
+pub const PED_CATEGORY_HOLSTERS_CROSSDRAW: u32 = joaat("holsters_crossdraw");
+pub const PED_CATEGORY_LOADOUTS: u32 = joaat("loadouts");
+pub const PED_CATEGORY_SATCHELS: u32 = 0x9450_4D26;
+pub const PED_CATEGORY_BANDOLIERS: u32 = joaat("bandoliers");
+pub const PED_CATEGORY_HATS: u32 = joaat("hats");
+pub const PED_CATEGORY_EYEWEAR: u32 = joaat("eyewear");
+pub const PED_CATEGORY_MASKS: u32 = joaat("masks");
+pub const PED_CATEGORY_MASKS_LARGE: u32 = joaat("masks_large");
+pub const PED_CATEGORY_BADGES: u32 = joaat("badges");
+pub const PED_CATEGORY_ACCESSORIES: u32 = joaat("accessories");
+
+/// Canonical inside-out RDR2 meta-ped wardrobe layer order (base skin/bodies first, then inner
+/// garments, footwear, mid-layers, outer coats, gloves, belts/holsters/satchels, headwear last)
+/// so restoring snapshotted components never inverts undershirt/vest/coat layering.
+pub const RDR2_WARDROBE_LAYER_ORDER: &[u32] = &[
+    PED_CATEGORY_HEADS,
+    PED_CATEGORY_EYES,
+    PED_CATEGORY_TEETH,
+    PED_CATEGORY_BODIES_UPPER,
+    PED_CATEGORY_BODIES_LOWER,
+    PED_CATEGORY_HAIR,
+    PED_CATEGORY_BEARDS_COMPLETE,
+    PED_CATEGORY_SHIRTS_FULL,
+    PED_CATEGORY_PANTS,
+    PED_CATEGORY_SKIRTS,
+    PED_CATEGORY_DRESSES,
+    PED_CATEGORY_BOOTS,
+    PED_CATEGORY_BOOT_ACCESSORIES,
+    PED_CATEGORY_SPATS,
+    PED_CATEGORY_CHAPS,
+    PED_CATEGORY_SPURS,
+    PED_CATEGORY_SUSPENDERS,
+    PED_CATEGORY_VESTS,
+    PED_CATEGORY_APRONS,
+    PED_CATEGORY_NECKWEAR,
+    PED_CATEGORY_NECKTIES,
+    PED_CATEGORY_COATS,
+    PED_CATEGORY_COATS_CLOSED,
+    PED_CATEGORY_PONCHOS,
+    PED_CATEGORY_CLOAKS,
+    PED_CATEGORY_ARMOR,
+    PED_CATEGORY_GLOVES,
+    PED_CATEGORY_GAUNTLETS,
+    PED_CATEGORY_BRACELETS,
+    PED_CATEGORY_RINGS_LH,
+    PED_CATEGORY_RINGS_RH,
+    PED_CATEGORY_BELTS,
+    PED_CATEGORY_BELT_BUCKLES,
+    PED_CATEGORY_GUNBELTS,
+    PED_CATEGORY_GUNBELT_ACCS,
+    PED_CATEGORY_HOLSTERS_LEFT,
+    PED_CATEGORY_HOLSTERS_CROSSDRAW,
+    PED_CATEGORY_LOADOUTS,
+    PED_CATEGORY_SATCHELS,
+    PED_CATEGORY_BANDOLIERS,
+    PED_CATEGORY_HATS,
+    PED_CATEGORY_EYEWEAR,
+    PED_CATEGORY_MASKS,
+    PED_CATEGORY_MASKS_LARGE,
+    PED_CATEGORY_BADGES,
+    PED_CATEGORY_ACCESSORIES,
+];
+
+/// Return the canonical inside-out layer rank (`0..`) for an RDR2 wardrobe category hash.
+/// Unknown categories sort after all known garments (`0x7FFF`) so they never precede base bodies.
+pub fn rdr2_wardrobe_category_layer_order(category_hash: u32) -> u16 {
+    RDR2_WARDROBE_LAYER_ORDER
+        .iter()
+        .position(|&h| h == category_hash)
+        .map_or(0x7FFF, |idx| idx as u16)
+}
+
+/// Map a Backlot garment `slot_id` to candidate RDR2 meta-ped category hashes for surgical
+/// `WearableState` updates (`0=head/hat, 1=outerwear/coat, 2=shirt, 3=vest, 4=pants/skirt,
+/// 5=boots, 6=gloves, 7=neckwear, 8=belt/gunbelt, 9=satchel/bag, 10=mask/eyewear`).
+pub const fn rdr2_garment_slot_categories(slot_id: u8) -> &'static [u32] {
+    match slot_id {
+        0 => &[PED_CATEGORY_HATS, PED_CATEGORY_MASKS],
+        1 => &[
+            PED_CATEGORY_COATS_CLOSED,
+            PED_CATEGORY_COATS,
+            PED_CATEGORY_PONCHOS,
+            PED_CATEGORY_CLOAKS,
+        ],
+        2 => &[PED_CATEGORY_SHIRTS_FULL, PED_CATEGORY_DRESSES],
+        3 => &[PED_CATEGORY_VESTS, PED_CATEGORY_SUSPENDERS],
+        4 => &[PED_CATEGORY_PANTS, PED_CATEGORY_SKIRTS, PED_CATEGORY_CHAPS],
+        5 => &[PED_CATEGORY_BOOTS, PED_CATEGORY_SPURS],
+        6 => &[PED_CATEGORY_GLOVES, PED_CATEGORY_GAUNTLETS],
+        7 => &[PED_CATEGORY_NECKWEAR, PED_CATEGORY_NECKTIES],
+        8 => &[
+            PED_CATEGORY_GUNBELTS,
+            PED_CATEGORY_BELTS,
+            PED_CATEGORY_HOLSTERS_LEFT,
+        ],
+        9 => &[PED_CATEGORY_SATCHELS, PED_CATEGORY_BANDOLIERS],
+        10 => &[
+            PED_CATEGORY_MASKS,
+            PED_CATEGORY_MASKS_LARGE,
+            PED_CATEGORY_EYEWEAR,
+        ],
+        _ => &[],
+    }
+}
 
 /// Equipment categories driven by pre-pose `crExpressions` that float when post-pose `.bclip`
 /// overrides run without pre-expression injection. Temporarily hidden during `.bclip` playback
@@ -187,8 +348,11 @@ pub const RDR2_PHASE1_NATIVE_CATALOG: &[(u64, &str)] = &[
     (GET_PLAYER_INTERACTION_TARGET_ENTITY, "GET_PLAYER_INTERACTION_TARGET_ENTITY"),
     (GET_PLAYER_TARGET_ENTITY, "GET_PLAYER_TARGET_ENTITY"),
     (IS_ENTITY_A_PED, "IS_ENTITY_A_PED"),
+    (IS_ENTITY_A_VEHICLE, "IS_ENTITY_A_VEHICLE"),
+    (IS_ENTITY_AN_OBJECT, "IS_ENTITY_AN_OBJECT"),
     (DOES_ENTITY_EXIST, "DOES_ENTITY_EXIST"),
     (GET_ENTITY_COORDS, "GET_ENTITY_COORDS"),
+    (GET_ENTITY_HEIGHT_ABOVE_GROUND, "GET_ENTITY_HEIGHT_ABOVE_GROUND"),
     (SET_ENTITY_COORDS_NO_OFFSET, "SET_ENTITY_COORDS_NO_OFFSET"),
     (GET_ENTITY_HEADING, "GET_ENTITY_HEADING"),
     (SET_ENTITY_HEADING, "SET_ENTITY_HEADING"),
@@ -206,7 +370,9 @@ pub const RDR2_PHASE1_NATIVE_CATALOG: &[(u64, &str)] = &[
     (GET_VEHICLE_PED_IS_IN, "GET_VEHICLE_PED_IS_IN"),
     (SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS"),
     (CLEAR_PED_TASKS, "CLEAR_PED_TASKS"),
+    (TASK_STAND_STILL, "TASK_STAND_STILL"),
     (TASK_GO_TO_COORD_ANY_MEANS, "TASK_GO_TO_COORD_ANY_MEANS"),
+    (TASK_GO_STRAIGHT_TO_COORD, "TASK_GO_STRAIGHT_TO_COORD"),
     (TASK_LOOK_AT_COORD, "TASK_LOOK_AT_COORD"),
     (GET_PED_BONE_COORDS, "GET_PED_BONE_COORDS"),
     (GET_PED_BONE_INDEX, "GET_PED_BONE_INDEX"),
@@ -279,7 +445,14 @@ pub const RDR2_PHASE1_NATIVE_CATALOG: &[(u64, &str)] = &[
     (REMOVE_ALL_PED_WEAPONS, "REMOVE_ALL_PED_WEAPONS"),
     (REQUEST_MODEL, "REQUEST_MODEL"),
     (HAS_MODEL_LOADED, "HAS_MODEL_LOADED"),
+    (IS_MODEL_VALID, "IS_MODEL_VALID"),
     (SET_MODEL_AS_NO_LONGER_NEEDED, "SET_MODEL_AS_NO_LONGER_NEEDED"),
+    (GET_MODEL_DIMENSIONS, "GET_MODEL_DIMENSIONS"),
+    (CREATE_OBJECT, "CREATE_OBJECT"),
+    (ATTACH_ENTITY_TO_ENTITY, "ATTACH_ENTITY_TO_ENTITY"),
+    (DETACH_ENTITY, "DETACH_ENTITY"),
+    (SET_ENTITY_COLLISION, "SET_ENTITY_COLLISION"),
+    (SET_ENTITY_AS_MISSION_ENTITY, "SET_ENTITY_AS_MISSION_ENTITY"),
     (REQUEST_NAMED_PTFX_ASSET, "REQUEST_NAMED_PTFX_ASSET"),
     (HAS_NAMED_PTFX_ASSET_LOADED, "HAS_NAMED_PTFX_ASSET_LOADED"),
     (REMOVE_NAMED_PTFX_ASSET, "REMOVE_NAMED_PTFX_ASSET"),
@@ -304,15 +477,37 @@ pub const RDR2_PHASE1_NATIVE_CATALOG: &[(u64, &str)] = &[
         START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
         "START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE",
     ),
+    (START_SHAPE_TEST_SWEPT_SPHERE, "START_SHAPE_TEST_SWEPT_SPHERE"),
     (GET_SHAPE_TEST_RESULT, "GET_SHAPE_TEST_RESULT"),
     (GET_FRAME_TIME, "GET_FRAME_TIME"),
     (GET_FRAME_COUNT, "GET_FRAME_COUNT"),
+    (SET_PED_RESET_FLAG, "SET_PED_RESET_FLAG"),
+    (GET_PED_NEARBY_PEDS, "GET_PED_NEARBY_PEDS"),
+    (GET_PED_NEARBY_VEHICLES, "GET_PED_NEARBY_VEHICLES"),
+    (GET_CLOSEST_VEHICLE, "GET_CLOSEST_VEHICLE"),
+    (GET_CLOSEST_PED, "GET_CLOSEST_PED"),
     (GET_NUM_COMPONENTS_IN_PED, "GET_NUM_COMPONENTS_IN_PED"),
     (
         GET_SHOP_PED_COMPONENT_AT_INDEX,
         "GET_SHOP_PED_COMPONENT_AT_INDEX",
     ),
+    (
+        GET_SHOP_PED_COMPONENT_CATEGORY,
+        "GET_SHOP_PED_COMPONENT_CATEGORY",
+    ),
+    (GET_META_PED_ASSET_TINT, "GET_META_PED_ASSET_TINT"),
+    (GET_META_PED_ASSET_GUID, "GET_META_PED_ASSET_GUID"),
+    (SET_META_PED_TAG, "SET_META_PED_TAG"),
     (APPLY_SHOP_ITEM_TO_PED, "APPLY_SHOP_ITEM_TO_PED"),
+    (
+        REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+        "REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY",
+    ),
+    (
+        UPDATE_SHOP_ITEM_WEARABLE_STATE,
+        "UPDATE_SHOP_ITEM_WEARABLE_STATE",
+    ),
+    (EQUIP_META_PED_OUTFIT, "EQUIP_META_PED_OUTFIT"),
     (REMOVE_TAG_FROM_META_PED, "REMOVE_TAG_FROM_META_PED"),
     (UPDATE_PED_VARIATION, "UPDATE_PED_VARIATION"),
     (NETWORK_IS_SESSION_STARTED, "NETWORK_IS_SESSION_STARTED"),
@@ -371,5 +566,19 @@ mod tests {
         assert_eq!(joaat("WEAPON_REVOLVER_CATTLEMAN"), joaat("weapon_revolver_cattleman"));
         assert_eq!(joaat(""), 0);
         assert_ne!(joaat("A_C_Horse_Morgan_Bay"), joaat("stagecoach01x"));
+        assert_eq!(joaat("p_bottlemedicine01x"), 0x8D9A_D9F0);
+    }
+
+    #[test]
+    fn get_model_dimensions_is_registered_in_catalog() {
+        assert_eq!(GET_MODEL_DIMENSIONS, 0xDCB8_DDD5_D054_A7E7);
+        assert_eq!(
+            resolve_native_name_or_hash("GET_MODEL_DIMENSIONS"),
+            Some((GET_MODEL_DIMENSIONS, "GET_MODEL_DIMENSIONS".to_string()))
+        );
+        assert_eq!(
+            resolve_native_name_or_hash("0xDCB8DDD5D054A7E7"),
+            Some((GET_MODEL_DIMENSIONS, "GET_MODEL_DIMENSIONS".to_string()))
+        );
     }
 }

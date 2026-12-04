@@ -1,2 +1,4 @@
 templates/** text eol=lf
-store/*.toml text eol=lf
+store/** text eol=lf
+schemas/** text eol=lf
+

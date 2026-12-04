@@ -36,6 +36,9 @@ pub enum NativeCommand {
         dict_names: Vec<(AnimDictHash, String)>,
         clip_names: Vec<(AnimClipHash, String)>,
     },
+    RegisterPropNames {
+        prop_names: Vec<(InternedId, String)>,
+    },
     RequestStreamAsset {
         kind: StreamResourceKind,
         hash: u64,
@@ -482,5 +485,44 @@ mod tests {
         streams.drain_into_vec(&mut flat);
         assert_eq!(flat.len(), 3);
         assert_eq!(streams.total_len(), 0);
+    }
+
+    #[test]
+    fn domain_streams_route_garment_cloth_and_ik_control_commands() {
+        use crate::types::GarmentActionKind;
+
+        let mut streams = DomainCommandStreams::new();
+        let actor = EntityHandle::new(7, 1);
+
+        streams.push(
+            10,
+            SceneCommand::ApplyGarmentAction {
+                actor,
+                slot_id: 2,
+                state_id: 1,
+                action: GarmentActionKind::WearableState {
+                    state_hash: 0xABCD_1234,
+                },
+                thickness_mm: 3.5,
+            },
+        );
+        streams.push(10, SceneCommand::ResetActorCloth { actor });
+        streams.push(
+            10,
+            SceneCommand::SetPedIkControl {
+                actor,
+                disable_leg_ik: true,
+                disable_torso_ik: false,
+                disable_head_ik: true,
+            },
+        );
+
+        let ped_cmds = streams.domain_slice(CommandDomain::Ped);
+        let anim_cmds = streams.domain_slice(CommandDomain::Anim);
+        assert_eq!(ped_cmds.len(), 2);
+        assert_eq!(anim_cmds.len(), 1);
+        assert_eq!(ped_cmds[0].command.channel(), CommandChannel::Lifecycle);
+        assert_eq!(ped_cmds[1].command.channel(), CommandChannel::Lifecycle);
+        assert_eq!(anim_cmds[0].command.channel(), CommandChannel::PerFrame);
     }
 }

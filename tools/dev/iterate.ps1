@@ -35,7 +35,7 @@ if (-not $SkipDeploy) {
         if ($IncludePocs) {
             $PocRoot = Join-Path $RepoRoot "showcase\phase1-pocs"
             $BacklotDir = Join-Path $GameRoot "Backlot"
-            foreach ($p in @("freecam\plugins\freecam", "floss-emote\plugins\floss-emote", "gameplay-sandbox\plugins\gameplay-sandbox")) {
+            foreach ($p in @("freecam\plugins\freecam", "floss-emote\plugins\floss-emote", "gameplay-sandbox\plugins\gameplay-sandbox", "tonic-care\plugins\tonic-care", "corridor-qa\plugins\corridor-qa")) {
                 Copy-Item (Join-Path $PocRoot $p) (Join-Path $BacklotDir "plugins") -Recurse -Force
             }
             Write-Host "[iterate] Updated PoC Lua plugins live; triggering IPC reload..." -ForegroundColor Cyan

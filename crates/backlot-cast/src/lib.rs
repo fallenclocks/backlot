@@ -64,6 +64,7 @@ mod tests {
             vehicle_seat: None,
             interior_id: 0,
             active_weapon_hash: 0,
+            anatomy_key: Default::default(),
         }
     }
 
@@ -693,6 +694,7 @@ mod tests {
             vehicle_seat: None,
             interior_id: 0,
             active_weapon_hash: 0,
+            anatomy_key: Default::default(),
         });
         world.actors.push(ActorSnapshot {
             handle: subject,
@@ -713,6 +715,7 @@ mod tests {
             vehicle_seat: None,
             interior_id: 0,
             active_weapon_hash: 0,
+            anatomy_key: Default::default(),
         });
         world.witnesses.push(WitnessEvent {
             witness,
@@ -789,6 +792,7 @@ mod tests {
             vehicle_seat: None,
             interior_id: 0,
             active_weapon_hash: 0,
+            anatomy_key: Default::default(),
         });
         let mut cmds = Vec::new();
         let _ = sim.tick_1hz_with_actor_tags(&world, &[], &mut cmds);

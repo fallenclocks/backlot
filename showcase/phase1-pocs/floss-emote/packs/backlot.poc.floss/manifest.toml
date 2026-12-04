@@ -39,6 +39,7 @@ tags = ["emote", "dance"]
 visibility_tags = ["public_social"]
 wanted_escalation = "none"
 allowed_anchors = ["open_ground"]
+intensity_rate_range = [1.0, 1.0]
 
 [scenes.trigger]
 mode = "radial"
@@ -61,7 +62,7 @@ max_knee_flex_deg = 48.0
 
 [[scenes.nodes]]
 id = "floss_loop"
-duration_sec = 1.600
+duration_sec = 2.667
 looping = true
 posture_in = "standing"
 posture_out = "standing"
@@ -72,6 +73,6 @@ posture_out = "standing"
   anim_clip = "backlot_floss_initiator"
   bclip_path = "clips/backlot_floss_initiator.bclip"
   bone_mask = "full_body_locomotion"
-  blend_in_sec = 0.15
-  blend_out_sec = 0.15
-  rate = 1.0
+  blend_in_sec = 0.30
+  blend_out_sec = 0.30
+  rate = 0.60

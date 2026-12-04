@@ -1,4 +1,5 @@
 use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::types::{LimbSlot, SkeletonMetrics, TransformPod};
 
@@ -396,4 +397,195 @@ pub fn default_biped_bones(root: TransformPod, skel: SkeletonMetrics) -> Vec<(u1
             (id, TransformPod::from_glam(world_pos, root_rot))
         })
         .collect()
+}
+
+/// Data-driven canonical rest-pose limb alignment rule for one skeleton segment
+/// (`bone_id -> child_bone_id`) in Backlot canonical `z_up_rh` (`+X` left, `-Y` forward, `+Z` up).
+///
+/// Replaces hardcoded humanoid bone pairs so bipeds, quadrupeds, and custom `.yft` rigs all share
+/// the exact same retargeting engine across RDR2 (RAGE 8), GTA VI (RAGE 9), and Blender.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RetargetLimbSpec {
+    /// Canonical bone ID of the limb segment being aligned.
+    pub bone_id: u16,
+    /// Direct child canonical bone ID defining this segment's bone-axis direction.
+    pub child_bone_id: u16,
+    /// Target canonical reference direction in `z_up_rh` (`+X` left, `-Y` forward, `+Z` up).
+    pub canonical_dir: [f32; 3],
+    /// When `true`, `child_bone_id` is a ground-contact end-effector (e.g., foot or hoof) whose
+    /// rest orientation is already world-level and must NOT inherit parent limb rest slant.
+    #[serde(default)]
+    pub child_is_world_level: bool,
+}
+
+/// Data-driven skeleton retargeting profile (UE5 `IKRetargeter` / Unity `Avatar` model).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetargetRigProfile {
+    pub profile_id: String,
+    pub limbs: Vec<RetargetLimbSpec>,
+}
+
+impl RetargetRigProfile {
+    /// Canonical Backlot `rage9_biped_v1` T-pose reference profile (`±X` horizontal arms,
+    /// `-Z` vertical legs, flat-on-floor feet).
+    pub fn rage9_biped_v1() -> Self {
+        Self {
+            profile_id: "rage9_biped_v1".into(),
+            limbs: vec![
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_UPPER_ARM,
+                    child_bone_id: SKEL_L_FOREARM,
+                    canonical_dir: [1.0, 0.0, 0.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_FOREARM,
+                    child_bone_id: SKEL_L_HAND,
+                    canonical_dir: [1.0, 0.0, 0.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_UPPER_ARM,
+                    child_bone_id: SKEL_R_FOREARM,
+                    canonical_dir: [-1.0, 0.0, 0.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_FOREARM,
+                    child_bone_id: SKEL_R_HAND,
+                    canonical_dir: [-1.0, 0.0, 0.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_THIGH,
+                    child_bone_id: SKEL_L_CALF,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_CALF,
+                    child_bone_id: SKEL_L_FOOT,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: true,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_THIGH,
+                    child_bone_id: SKEL_R_CALF,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_CALF,
+                    child_bone_id: SKEL_R_FOOT,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: true,
+                },
+            ],
+        }
+    }
+
+    /// Reference quadruped standing profile (all four limbs vertical `-Z` with world-level hooves/paws).
+    pub fn quadruped_v1() -> Self {
+        Self {
+            profile_id: "quadruped_v1".into(),
+            limbs: vec![
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_UPPER_ARM,
+                    child_bone_id: SKEL_L_FOREARM,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_FOREARM,
+                    child_bone_id: SKEL_L_HAND,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: true,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_UPPER_ARM,
+                    child_bone_id: SKEL_R_FOREARM,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_FOREARM,
+                    child_bone_id: SKEL_R_HAND,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: true,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_THIGH,
+                    child_bone_id: SKEL_L_CALF,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_L_CALF,
+                    child_bone_id: SKEL_L_FOOT,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: true,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_THIGH,
+                    child_bone_id: SKEL_R_CALF,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: false,
+                },
+                RetargetLimbSpec {
+                    bone_id: SKEL_R_CALF,
+                    child_bone_id: SKEL_R_FOOT,
+                    canonical_dir: [0.0, 0.0, -1.0],
+                    child_is_world_level: true,
+                },
+            ],
+        }
+    }
+}
+
+/// Retarget Canonical T-Pose `.bclip` bone overrides (`BclipFlags::TPOSE_REFERENCE`, where arms
+/// extend along `±X`) onto [`default_biped_local_bones`] (whose standing-idle rest arms hang
+/// downward near `-Z`).
+///
+/// Uses the exact telescoping rest-basis transform `q_native = R_parent * q_tpose * R_self^-1`,
+/// where `R_self` is derived directly from `default_biped_local_bones` arm bone offsets (zero
+/// magic constants). Leaf hand bones use `R_self = IDENTITY` so canonical hand sockets (e.g.
+/// handheld props) evaluate at their exact Blender world positions and orientations.
+pub fn retarget_tpose_overrides_to_default_biped(
+    skel: SkeletonMetrics,
+    overrides: &mut [crate::types::BonePoseOverride],
+) {
+    let local_rest = default_biped_local_bones(skel);
+    let find_dir = |bone_id: u16| -> Vec3 {
+        local_rest
+            .iter()
+            .find_map(|&(id, tf)| {
+                (id == bone_id).then(|| tf.position_vec3().normalize_or(Vec3::NEG_Z))
+            })
+            .unwrap_or(Vec3::NEG_Z)
+    };
+
+    let r_l_uarm = Quat::from_rotation_arc(Vec3::X, find_dir(SKEL_L_FOREARM));
+    let r_l_farm = Quat::from_rotation_arc(Vec3::X, find_dir(SKEL_L_HAND));
+    let r_r_uarm = Quat::from_rotation_arc(Vec3::NEG_X, find_dir(SKEL_R_FOREARM));
+    let r_r_farm = Quat::from_rotation_arc(Vec3::NEG_X, find_dir(SKEL_R_HAND));
+
+    for ov in overrides.iter_mut() {
+        let (r_parent, r_self) = match ov.bone_id {
+            SKEL_L_UPPER_ARM => (Quat::IDENTITY, r_l_uarm),
+            SKEL_L_FOREARM => (r_l_uarm, r_l_farm),
+            SKEL_L_HAND => (r_l_farm, Quat::IDENTITY),
+            SKEL_R_UPPER_ARM => (Quat::IDENTITY, r_r_uarm),
+            SKEL_R_FOREARM => (r_r_uarm, r_r_farm),
+            SKEL_R_HAND => (r_r_farm, Quat::IDENTITY),
+            _ => continue,
+        };
+        let q_tpose = ov
+            .local_rotation
+            .map(Quat::from_array)
+            .filter(|q| q.is_finite() && q.length_squared() > 1e-12)
+            .map(Quat::normalize)
+            .unwrap_or(Quat::IDENTITY);
+        let q_native = (r_parent * q_tpose * r_self.inverse()).normalize();
+        ov.local_rotation = Some(q_native.to_array());
+    }
 }

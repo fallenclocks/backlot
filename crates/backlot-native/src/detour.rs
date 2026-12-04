@@ -395,12 +395,32 @@ pub mod win32 {
         ) as *mut u8
     }
 
+    /// Safely read `32` prologue bytes at `addr` under MSVC SEH protection (zero `Drop` guards
+    /// inside `try_seh`).
+    ///
+    /// # Safety
+    /// Caller must supply an address believed to point to executable code; unmapped or non-readable
+    /// pages fail cleanly with `Err(SehFault)`.
+    pub unsafe fn read_code_prologue_32(addr: u64) -> Result<[u8; 32], crate::seh::SehFault> {
+        if addr < 0x10000 {
+            return Err(crate::seh::SehFault {
+                exception_code: 0xC000_0005,
+                exception_address: addr as usize,
+            });
+        }
+        crate::seh::try_seh(|| unsafe {
+            let mut buf = [0u8; 32];
+            core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), 32);
+            buf
+        })
+    }
+
     /// Write `bytes` to `addr` with `PAGE_EXECUTE_READWRITE` and flush the instruction cache.
     ///
     /// # Safety
     /// `addr` must point to valid writable/executable code of at least `bytes.len()` bytes.
     pub unsafe fn write_code_patch(addr: u64, bytes: &[u8]) -> bool {
-        if addr == 0 || bytes.is_empty() {
+        if addr < 0x10000 || bytes.is_empty() {
             return false;
         }
         let mut old_prot = 0u32;
@@ -413,10 +433,17 @@ pub mod win32 {
         {
             return false;
         }
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+        let src_ptr = bytes.as_ptr();
+        let len = bytes.len();
+        let copy_ok = crate::seh::try_seh(|| unsafe {
+            core::ptr::copy_nonoverlapping(src_ptr, addr as *mut u8, len);
+        })
+        .is_ok();
         let mut unused = 0u32;
-        let _ = VirtualProtect(addr as *mut c_void, bytes.len(), old_prot, &mut unused);
-        let _ = FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, bytes.len());
-        true
+        let _ = VirtualProtect(addr as *mut c_void, len, old_prot, &mut unused);
+        if copy_ok {
+            let _ = FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, len);
+        }
+        copy_ok
     }
 }

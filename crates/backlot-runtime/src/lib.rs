@@ -43,22 +43,34 @@ pub use safe_mode::{
 use backlot_bridge::MenuUiCommand;
 use backlot_audio::{
     AudioAttachment, AudioBus, AudioClipBuffer, AudioEngine, AudioOverrideRegistry,
-    AudioPlayRequest, LipsyncAnalyzer, ResolvedAudioOverride, VirtualRadioRegistry,
-    DEFAULT_OUTPUT_SAMPLE_RATE,
+    AudioPlayRequest, FoleyBedKind, LipsyncAnalyzer, LipsyncWindow, OutputBackendKind,
+    ResolvedAudioOverride, VirtualRadioRegistry, VoiceParamUpdate, DEFAULT_OUTPUT_SAMPLE_RATE,
 };
 use backlot_bridge::{
-    bone_id_to_name, canonical_bone_children, command_queue_pair, hash_canonical_str,
+    bone_id_to_name,
+    bones::SKEL_HEAD,
+    canonical_bone_children, command_queue_pair, hash_canonical_str,
     ipc::{
         LiveBootSelfTestSummary, LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry,
         LiveLogEntry, LivePerfSummary, LiveStreamDictEntry, LiveStreamingSnapshot,
         LiveTelemetryPayload,
     },
-    joaat, resolve_bone_id, triple_buffered_snapshot, write_file_atomic, ActorStateFlags,
-    BacklotPaths, CameraInputCommand, CommandConsumer, CommandProducer, DumpKind, EconomyCommand,
-    EntityHandle, GameBridge, InternedId, LiveActorSummary, LivePluginProfileEntry,
-    LiveWorldSummary, NativeCommand, PedCommand, SceneCommand, SceneInstanceId, SnapshotReader,
-    SnapshotWriter, StampedCommand, TickId, VehicleCommand, WearableFlags, WorldSnapshot,
-    RAGE9_BIPED_V1_BONES,
+    joaat, resolve_bone_id, triple_buffered_snapshot, write_file_atomic,
+    ActorStateFlags, AnatomyIdentityKey, BacklotPaths, BonePoseOverride, CameraInputCommand,
+    CommandConsumer, CommandProducer, DumpKind, EconomyCommand, EntityHandle, GameBridge,
+    InternedId, LiveActorSummary, LivePluginProfileEntry, LiveWorldSummary, NativeCommand,
+    PedCommand, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
+    StampedCommand, TickId, TransformPod, VehicleCommand, WearableFlags, WorldProbeHit,
+    WorldProbeRequest, WorldSnapshot, RAGE9_BIPED_V1_BONES,
+};
+#[cfg(feature = "menu")]
+use backlot_bridge::{
+    bones::{
+        SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM,
+        SKEL_NECK_1, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH,
+        SKEL_R_UPPER_ARM,
+    },
+    default_biped_bones, ActorSnapshot, SkeletonMetrics,
 };
 use backlot_cast::{
     load_sidecar_with_backup, save_sidecar_atomic_full, ActorScheduleSpec, ActorSignature,
@@ -77,12 +89,18 @@ use backlot_native::{
 use backlot_sdk::{load_menu_settings, save_menu_settings_atomic};
 #[cfg(feature = "menu")]
 use backlot_menu::{
-    BacklotUiController, CreatorOverlayAction, DatabindingOp, InputFocusLevel,
-    MenuFrontendBackend, MenuItem, MenuTab, MenuValue, NativeDatabindingMenuBackend, ToastQueue,
-    ToastSeverity, CREATOR_OVERLAY_ROW_COUNT,
+    creator_overlay::CreatorOverlayLayout, BacklotUiController, BodyCalibrationRegion,
+    CreatorOverlayAction, CreatorOverlayState, DatabindingOp, InputFocusLevel,
+    MenuFrontendBackend, MenuItem, MenuTab, MenuValue, NativeDatabindingMenuBackend,
+    OverlayWireframeFlags, ToastQueue, ToastSeverity, CREATOR_OVERLAY_ROW_COUNT,
 };
 #[cfg(feature = "menu")]
-use backlot_stage::save_user_overrides_atomic;
+use backlot_stage::{
+    build_actor_torso_ellipsoids_with_directional, parse_body_profile_toml,
+    sample_corridor_hermite_spline, save_user_overrides_atomic, BodyMetricsMmSpec,
+    BodyProfileMatch, BodyProfileMeta, ContactAnchorKind, DepthWaypoint, DirectionalBodyMetricsMm,
+    GarmentRefitParams, OrientedCapsule, OrientedEllipsoid, SocketSpec,
+};
 use backlot_sdk::{
     hooks::CorridorTelemetrySnapshot, pack_delta_us, pack_opaque_handle, unpack_opaque_handle,
     ActorQuerySnapshot, ActorWearableSnapshot, AddressLookupTable, ConsoleCommandResult,
@@ -94,13 +112,17 @@ use backlot_sdk::{
     TextPromptResult, UiRegistry, VehicleQuerySnapshot, BUILT_IN_COMMANDS,
 };
 use backlot_stage::{
-    apply_user_overrides, evaluate_actor_distributions, load_packs_quarantined,
-    load_user_overrides, AlignmentNudgeStore, BclipLibrary, ConditionalLayerRunner,
-    ConsequenceProposal, ConsequenceRegistry, DirectClipOptions, DirectClipPlayer,
-    EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode, GarmentSlot, GarmentState,
-    LeaseScope, ManifestManager, NudgeKey, PackDirWatcher, PackManifest, PhaseWarpProfile,
-    QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
+    apply_user_overrides, build_foot_ground_probes, evaluate_actor_distributions,
+    load_body_profile_from_file, load_packs_quarantined, load_user_overrides, ActorContextView,
+    AffectState, AlignmentNudgeStore, BclipLibrary, BclipMarkerKind, BodyProfileRegistry,
+    BodyProfileSpec, ConditionalLayerRunner, ConsequenceProposal, ConsequenceRegistry, CoreMeter,
+    DirectClipOptions, DirectClipPlayer, EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode,
+    FirstPersonCameraOutput, FirstPersonStabilizer, FirstPersonStabilizerConfig, FoleyParams,
+    FullChainBreathingState, GarmentSlot, GarmentState, LeaseScope, LocalSdfGrid, LocalSdfLibrary,
+    ManifestManager, NudgeKey, PackDirWatcher, PackManifest, PartnerAffectSignals,
+    PhaseWarpProfile, QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
 };
+use backlot_stage::manifest::KeyframeKind;
 use backlot_vfs::{
     AutoPoolAdjuster, MetaDocument, MetaPatchSpec, MloCarveOutSpec, PoolAdjustmentPlan,
     PoolHintSpec, ResolvedWorldSwap, VfsMountBuilder, VfsMountSnapshot, WorldSwapEngine,
@@ -854,6 +876,385 @@ pub struct LuaHotReloadReport {
     pub failure_count: usize,
 }
 
+const MAX_AUDIO_CUE_CACHE_ENTRIES: usize = 64;
+
+#[cfg(feature = "menu")]
+fn actor_anatomy_key(actor: &ActorSnapshot) -> AnatomyIdentityKey {
+    let mut key = actor.anatomy_key;
+    if key.ped_model_hash == 0 && actor.archetype_hash != 0 {
+        key.ped_model_hash = actor.archetype_hash;
+    }
+    key
+}
+
+#[cfg(feature = "menu")]
+fn encode_anatomy_key_tag(key: AnatomyIdentityKey) -> String {
+    format!(
+        "backlot_key={:016x}:{:016x}:{:016x}:{:016x}:{}",
+        key.ped_model_hash,
+        key.base_body_upper_hash,
+        key.base_body_lower_hash,
+        key.skeleton_sig_hash,
+        key.weight_bucket_q
+    )
+}
+
+fn parse_anatomy_key_from_spec_and_path(spec: &BodyProfileSpec, path: &Path) -> AnatomyIdentityKey {
+    if let Some(desc) = spec.body.description.as_deref() {
+        if let Some(idx) = desc.find("backlot_key=") {
+            let tail = &desc[idx + "backlot_key=".len()..];
+            let token = tail
+                .split(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';'))
+                .next()
+                .unwrap_or("");
+            let mut parts = token.split(':');
+            if let (Some(p), Some(u), Some(l), Some(s), Some(w)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) {
+                if let (Ok(ped), Ok(upper), Ok(lower), Ok(skel), Ok(weight)) = (
+                    u64::from_str_radix(p, 16),
+                    u64::from_str_radix(u, 16),
+                    u64::from_str_radix(l, 16),
+                    u64::from_str_radix(s, 16),
+                    w.parse::<i8>(),
+                ) {
+                    return AnatomyIdentityKey {
+                        ped_model_hash: ped,
+                        base_body_upper_hash: upper,
+                        base_body_lower_hash: lower,
+                        skeleton_sig_hash: skel,
+                        weight_bucket_q: weight,
+                    };
+                }
+            }
+        }
+    }
+
+    let mut key = AnatomyIdentityKey {
+        ped_model_hash: spec.matcher.ped_model_hashes.first().copied().unwrap_or(0),
+        base_body_upper_hash: spec
+            .matcher
+            .base_body_upper_hashes
+            .first()
+            .copied()
+            .unwrap_or(0),
+        base_body_lower_hash: spec
+            .matcher
+            .base_body_lower_hashes
+            .first()
+            .copied()
+            .unwrap_or(0),
+        skeleton_sig_hash: spec
+            .matcher
+            .skeleton_sig_hashes
+            .first()
+            .copied()
+            .unwrap_or(0),
+        weight_bucket_q: 0,
+    };
+
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        // Canonical slug format: `ped_<16hex>_w<p|m><3dec>_<16hex>`.
+        let parts: Vec<&str> = stem.split('_').collect();
+        if parts.len() >= 4 && parts[0] == "ped" {
+            if key.ped_model_hash == 0 {
+                if let Ok(ped) = u64::from_str_radix(parts[1], 16) {
+                    key.ped_model_hash = ped;
+                }
+            }
+            if let Some(w_part) = parts[2].strip_prefix('w') {
+                if let Some(mag_s) = w_part.strip_prefix('p') {
+                    if let Ok(mag) = mag_s.parse::<u8>() {
+                        key.weight_bucket_q = mag.min(127) as i8;
+                    }
+                } else if let Some(mag_s) = w_part.strip_prefix('m') {
+                    if let Ok(mag) = mag_s.parse::<u8>() {
+                        key.weight_bucket_q = -(mag.min(127) as i8);
+                    }
+                }
+            }
+        }
+    }
+
+    key
+}
+
+#[cfg(feature = "menu")]
+fn serialize_body_profile_toml_safe(spec: &BodyProfileSpec) -> Result<String, String> {
+    if let Ok(text) = toml::to_string_pretty(spec) {
+        return Ok(text);
+    }
+    // TOML 1.0 integers are signed i64; filter any > i64::MAX hash entries in `[match]` while
+    // retaining the full 64-bit `AnatomyIdentityKey` in `body.description` for exact recovery.
+    let mut safe = spec.clone();
+    let max_i64 = i64::MAX as u64;
+    safe.matcher.ped_model_hashes.retain(|&v| v <= max_i64);
+    safe.matcher
+        .base_body_upper_hashes
+        .retain(|&v| v <= max_i64);
+    safe.matcher
+        .base_body_lower_hashes
+        .retain(|&v| v <= max_i64);
+    safe.matcher.skeleton_sig_hashes.retain(|&v| v <= max_i64);
+    toml::to_string_pretty(&safe).map_err(|e| format!("body_profile TOML serialize error: {e}"))
+}
+
+#[inline]
+fn quat_rotate_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = q;
+    let len_sq = qx * qx + qy * qy + qz * qz + qw * qw;
+    let (qx, qy, qz, qw) = if len_sq.is_finite() && len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        (qx * inv, qy * inv, qz * inv, qw * inv)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+    [
+        v[0] + qw * tx + (qy * tz - qz * ty),
+        v[1] + qw * ty + (qz * tx - qx * tz),
+        v[2] + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+#[inline]
+#[cfg(feature = "menu")]
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    let r = [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ];
+    let len_sq = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        [r[0] * inv, r[1] * inv, r[2] * inv, r[3] * inv]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+#[cfg(feature = "menu")]
+fn euler_deg_to_quat_arr(deg: [f32; 3]) -> [f32; 4] {
+    let (rx, ry, rz) = (
+        deg[0].to_radians() * 0.5,
+        deg[1].to_radians() * 0.5,
+        deg[2].to_radians() * 0.5,
+    );
+    let qx = [rx.sin(), 0.0, 0.0, rx.cos()];
+    let qy = [0.0, ry.sin(), 0.0, ry.cos()];
+    let qz = [0.0, 0.0, rz.sin(), rz.cos()];
+    quat_mul(quat_mul(qx, qy), qz)
+}
+
+#[inline]
+fn vec3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+#[cfg(feature = "menu")]
+fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+#[cfg(feature = "menu")]
+fn vec3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn vec3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn vec3_normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len_sq = vec3_dot(v, v);
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+/// Convert a canonical `z_up_rh` (`-Y` forward, `+Z` up) camera rotation quaternion into
+/// RAGE camera Euler degrees `[pitch_deg, roll_deg, yaw_deg]`.
+fn canonical_quat_to_rage_cam_euler_deg(q: [f32; 4]) -> [f32; 3] {
+    let fwd = vec3_normalize_or(quat_rotate_vec3(q, [0.0, -1.0, 0.0]), [0.0, 1.0, 0.0]);
+    let up = vec3_normalize_or(quat_rotate_vec3(q, [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
+    let pitch_deg = fwd[2].clamp(-1.0, 1.0).asin().to_degrees();
+    let yaw_deg = (-fwd[0]).atan2(fwd[1]).to_degrees();
+    let horiz_right = vec3_normalize_or(vec3_cross(fwd, [0.0, 0.0, 1.0]), [1.0, 0.0, 0.0]);
+    let roll_deg = vec3_dot(up, horiz_right).atan2(up[2]).to_degrees();
+    [
+        if pitch_deg.is_finite() { pitch_deg } else { 0.0 },
+        if roll_deg.is_finite() { roll_deg } else { 0.0 },
+        if yaw_deg.is_finite() { yaw_deg } else { 0.0 },
+    ]
+}
+
+#[cfg(feature = "menu")]
+fn push_world_ellipsoid_wireframe(
+    dl: &mut backlot_native::OverlayDrawList,
+    proj: &backlot_native::CameraProjection,
+    e: &OrientedEllipsoid,
+    segments: usize,
+    thickness: f32,
+    color: backlot_native::OverlayColor,
+) -> usize {
+    let segs = segments.clamp(6, 32);
+    let [rx, ry, rz] = e.radii;
+    let mut drawn = 0usize;
+    for plane in 0..3 {
+        let mut prev: Option<[f32; 3]> = None;
+        for i in 0..=segs {
+            let theta = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let (s, c) = theta.sin_cos();
+            let local = match plane {
+                0 => [rx * c, ry * s, 0.0],
+                1 => [rx * c, 0.0, rz * s],
+                _ => [0.0, ry * c, rz * s],
+            };
+            let world = vec3_add(e.center, quat_rotate_vec3(e.rotation, local));
+            if let Some(p0) = prev {
+                if backlot_native::push_world_line_3d(dl, proj, p0, world, thickness, color) {
+                    drawn += 1;
+                }
+            }
+            prev = Some(world);
+        }
+    }
+    drawn
+}
+
+#[cfg(feature = "menu")]
+fn push_world_capsule_wireframe(
+    dl: &mut backlot_native::OverlayDrawList,
+    proj: &backlot_native::CameraProjection,
+    cap: &OrientedCapsule,
+    segments: usize,
+    thickness: f32,
+    color: backlot_native::OverlayColor,
+) -> usize {
+    let segs = segments.clamp(6, 24);
+    let r = cap.radius.clamp(0.005, 0.5);
+    let axis = vec3_normalize_or(vec3_sub(cap.end, cap.start), [0.0, 0.0, 1.0]);
+    let hint = if axis[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u = vec3_normalize_or(vec3_cross(axis, hint), [1.0, 0.0, 0.0]);
+    let v = vec3_normalize_or(vec3_cross(axis, u), [0.0, 1.0, 0.0]);
+
+    let mut drawn = 0usize;
+    for end_pt in [cap.start, cap.end] {
+        let mut prev: Option<[f32; 3]> = None;
+        for i in 0..=segs {
+            let theta = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let (s, c) = theta.sin_cos();
+            let off = vec3_add(vec3_scale(u, r * c), vec3_scale(v, r * s));
+            let world = vec3_add(end_pt, off);
+            if let Some(p0) = prev {
+                if backlot_native::push_world_line_3d(dl, proj, p0, world, thickness, color) {
+                    drawn += 1;
+                }
+            }
+            prev = Some(world);
+        }
+    }
+    for (cu, cv) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let off = vec3_add(vec3_scale(u, r * cu), vec3_scale(v, r * cv));
+        let p0 = vec3_add(cap.start, off);
+        let p1 = vec3_add(cap.end, off);
+        if backlot_native::push_world_line_3d(dl, proj, p0, p1, thickness, color) {
+            drawn += 1;
+        }
+    }
+    drawn
+}
+
+#[cfg(feature = "menu")]
+fn push_world_ring_xy(
+    dl: &mut backlot_native::OverlayDrawList,
+    proj: &backlot_native::CameraProjection,
+    center: [f32; 3],
+    radius: f32,
+    segments: usize,
+    thickness: f32,
+    color: backlot_native::OverlayColor,
+) -> usize {
+    let segs = segments.clamp(6, 24);
+    let r = radius.max(0.005);
+    let mut drawn = 0usize;
+    let mut prev: Option<[f32; 3]> = None;
+    for i in 0..=segs {
+        let theta = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let (s, c) = theta.sin_cos();
+        let pt = [center[0] + r * c, center[1] + r * s, center[2]];
+        if let Some(p0) = prev {
+            if backlot_native::push_world_line_3d(dl, proj, p0, pt, thickness, color) {
+                drawn += 1;
+            }
+        }
+        prev = Some(pt);
+    }
+    drawn
+}
+
+#[derive(Default)]
+struct DrainedIpcDevtools {
+    jumps: Vec<(u64, String, u8)>,
+    hot_reload: bool,
+    garments: Vec<(u64, u8, u8)>,
+    native_calls: Vec<ipc_server::PendingNativeCall>,
+    skeleton_inspects: Vec<ipc_server::PendingSkeletonInspect>,
+    injected_keys: Vec<u32>,
+}
+
+impl DrainedIpcDevtools {
+    fn take_from(guard: &mut LiveIpcState) -> Self {
+        Self {
+            jumps: std::mem::take(&mut guard.pending_jumps),
+            hot_reload: std::mem::take(&mut guard.pending_hot_reload),
+            garments: std::mem::take(&mut guard.pending_garments),
+            native_calls: std::mem::take(&mut guard.pending_native_calls),
+            skeleton_inspects: std::mem::take(&mut guard.pending_skeleton_inspects),
+            injected_keys: std::mem::take(&mut guard.pending_injected_keys),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jumps.is_empty()
+            && !self.hot_reload
+            && self.garments.is_empty()
+            && self.native_calls.is_empty()
+            && self.skeleton_inspects.is_empty()
+            && self.injected_keys.is_empty()
+    }
+}
+
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
 /// `SceneRunner` (sync main tick), an off-thread `ActorSim` (1Hz over `SnapshotWriter` +
 /// `CommandConsumer`), `HookDispatcher`, `AlignmentNudgeStore`, and zero-alloc `CrashRingBuffer`.
@@ -895,6 +1296,9 @@ pub struct RuntimeHost<B: GameBridge> {
     pub crash_ring: CrashRingBuffer,
     pub nudges: AlignmentNudgeStore,
     pub bclip_library: BclipLibrary,
+    pub local_sdf_library: Arc<LocalSdfLibrary>,
+    loaded_author_body_profiles: Vec<BodyProfileSpec>,
+    saved_user_body_profiles: BTreeMap<AnatomyIdentityKey, BodyProfileSpec>,
     pub direct_clips: DirectClipPlayer,
     pub vfs_snapshot: Arc<VfsMountSnapshot>,
     pub pool_plan: PoolAdjustmentPlan,
@@ -906,6 +1310,24 @@ pub struct RuntimeHost<B: GameBridge> {
     pub radio: VirtualRadioRegistry,
     pub audio_overrides: AudioOverrideRegistry,
     pub lipsync: LipsyncAnalyzer,
+    audio_cue_names: BTreeMap<u64, String>,
+    audio_cue_cache: BTreeMap<String, AudioClipBuffer>,
+    lipsync_window_scratch: Vec<LipsyncWindow>,
+    affect_state: AffectState,
+    breathing_foley_state: FullChainBreathingState,
+    breathing_overrides_scratch: Vec<BonePoseOverride>,
+    last_foley_params: FoleyParams,
+    last_voice_param_update: VoiceParamUpdate,
+    foley_was_active: bool,
+    ground_probe_actors_scratch: Vec<EntityHandle>,
+    ground_probe_reqs_scratch: Vec<WorldProbeRequest>,
+    ground_probes_map: BTreeMap<EntityHandle, [Option<WorldProbeHit>; 4]>,
+    fp_stabilizer: FirstPersonStabilizer,
+    fp_stabilizer_enabled: bool,
+    fp_free_look_yaw_deg: f32,
+    fp_free_look_pitch_deg: f32,
+    last_fp_camera: Option<FirstPersonCameraOutput>,
+    fp_cam_was_enabled: bool,
     pub dev_console: DevConsoleState,
     pub text_prompts: TextPromptQueue,
     text_prompt_results: BTreeMap<u64, String>,
@@ -951,6 +1373,18 @@ pub struct RuntimeHost<B: GameBridge> {
     safe_mode_reason: Option<String>,
     #[cfg(feature = "menu")]
     first_person_stabilizer: bool,
+    #[cfg(feature = "menu")]
+    body_proxy_wireframe_on: bool,
+    #[cfg(feature = "menu")]
+    corridor_debug_wireframe_on: bool,
+    #[cfg(feature = "menu")]
+    body_cal_deltas: [i16; 6],
+    #[cfg(feature = "menu")]
+    body_cal_base: Option<(AnatomyIdentityKey, DirectionalBodyMetricsMm)>,
+    #[cfg(feature = "menu")]
+    last_saved_user_body_profile_path: Option<std::path::PathBuf>,
+    #[cfg(feature = "menu")]
+    last_exported_body_profile_path: Option<std::path::PathBuf>,
     #[cfg(feature = "menu")]
     last_nudge_dy_mm: f32,
     live_freecam_active: bool,
@@ -998,7 +1432,30 @@ impl<B: GameBridge> Drop for RuntimeHost<B> {
 }
 
 impl<B: GameBridge> RuntimeHost<B> {
+    /// Construct a deterministic headless/offline runtime host (uses offline `AudioEngine::new`).
     pub fn new(bridge: B, initial_packs: &[PackManifest]) -> Self {
+        Self::new_with_audio(
+            bridge,
+            initial_packs,
+            AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
+        )
+    }
+
+    /// Construct a live runtime host using non-blocking real-time WASAPI/Null `AudioEngine::new_live`.
+    pub fn new_live(bridge: B, initial_packs: &[PackManifest]) -> Self {
+        Self::new_with_audio(
+            bridge,
+            initial_packs,
+            AudioEngine::new_live(DEFAULT_OUTPUT_SAMPLE_RATE),
+        )
+    }
+
+    /// Construct a runtime host with an explicit [`AudioEngine`] (live, custom sink, or offline).
+    pub fn new_with_audio(
+        bridge: B,
+        initial_packs: &[PackManifest],
+        audio: AudioEngine,
+    ) -> Self {
         let mut init_cmds = Vec::new();
         let manifests = ManifestManager::new(initial_packs, &mut init_cmds);
         let (snapshot_writer, snapshot_reader) = triple_buffered_snapshot(64, 512, 32, 32);
@@ -1028,7 +1485,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             run_cast_worker(worker_ref, snapshot_reader, cmd_producer);
         });
 
-        Self {
+        let mut host = Self {
             bridge,
             manifests,
             runner: SceneRunner::default(),
@@ -1065,6 +1522,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             crash_ring: CrashRingBuffer::default(),
             nudges: AlignmentNudgeStore::default(),
             bclip_library: BclipLibrary::new(),
+            local_sdf_library: Arc::new(LocalSdfLibrary::new()),
+            loaded_author_body_profiles: Vec::new(),
+            saved_user_body_profiles: BTreeMap::new(),
             direct_clips: DirectClipPlayer::new(),
             vfs_snapshot: Arc::new(VfsMountSnapshot::default()),
             pool_plan: PoolAdjustmentPlan::default(),
@@ -1072,10 +1532,35 @@ impl<B: GameBridge> RuntimeHost<B> {
             mlo_carve_outs: Vec::new(),
             quests: QuestGraphRuntime::new(),
             schedules: ScheduleEvaluator::new(),
-            audio: AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
+            audio,
             radio: VirtualRadioRegistry::new(),
             audio_overrides: AudioOverrideRegistry::default(),
             lipsync: LipsyncAnalyzer::new(),
+            audio_cue_names: BTreeMap::new(),
+            audio_cue_cache: BTreeMap::new(),
+            lipsync_window_scratch: Vec::with_capacity(8),
+            affect_state: AffectState::default(),
+            breathing_foley_state: FullChainBreathingState::new(),
+            breathing_overrides_scratch: Vec::with_capacity(8),
+            last_foley_params: FoleyParams::default(),
+            last_voice_param_update: VoiceParamUpdate::default(),
+            foley_was_active: false,
+            ground_probe_actors_scratch: Vec::with_capacity(16),
+            ground_probe_reqs_scratch: Vec::with_capacity(64),
+            ground_probes_map: BTreeMap::new(),
+            fp_stabilizer: FirstPersonStabilizer::new(FirstPersonStabilizerConfig {
+                horizon_cutoff_hz: 1.2,
+                position_cutoff_hz: Some(6.0),
+                max_free_look_yaw_deg: 60.0,
+                max_free_look_pitch_deg: 40.0,
+                hide_local_head: true,
+                near_clip_m: 0.05,
+            }),
+            fp_stabilizer_enabled: false,
+            fp_free_look_yaw_deg: 0.0,
+            fp_free_look_pitch_deg: 0.0,
+            last_fp_camera: None,
+            fp_cam_was_enabled: false,
             dev_console: DevConsoleState::new(),
             text_prompts: TextPromptQueue::new(),
             text_prompt_results: BTreeMap::new(),
@@ -1122,6 +1607,18 @@ impl<B: GameBridge> RuntimeHost<B> {
             #[cfg(feature = "menu")]
             first_person_stabilizer: false,
             #[cfg(feature = "menu")]
+            body_proxy_wireframe_on: false,
+            #[cfg(feature = "menu")]
+            corridor_debug_wireframe_on: false,
+            #[cfg(feature = "menu")]
+            body_cal_deltas: [0; 6],
+            #[cfg(feature = "menu")]
+            body_cal_base: None,
+            #[cfg(feature = "menu")]
+            last_saved_user_body_profile_path: None,
+            #[cfg(feature = "menu")]
+            last_exported_body_profile_path: None,
+            #[cfg(feature = "menu")]
             last_nudge_dy_mm: 0.0,
             live_freecam_active: false,
             live_freecam_pos: [0.0, 0.0, 0.0],
@@ -1149,7 +1646,106 @@ impl<B: GameBridge> RuntimeHost<B> {
             worker_shared,
             worker_handle: Some(worker_handle),
             loaded_plugins: Vec::new(),
+        };
+        if !initial_packs.is_empty() {
+            host.index_pack_audio_cues(initial_packs);
+            for pack in initial_packs {
+                for bp in &pack.body_profiles {
+                    host.loaded_author_body_profiles.push(bp.clone());
+                }
+            }
+            host.rebuild_runner_body_profiles();
         }
+        host
+    }
+
+    /// Return the most recently evaluated [`FoleyParams`] from `AffectState` + breathing.
+    pub fn last_foley_params(&self) -> FoleyParams {
+        self.last_foley_params
+    }
+
+    /// Return the most recent [`VoiceParamUpdate`] dispatched to [`AudioEngine::set_foley_params`].
+    pub fn last_voice_param_update(&self) -> VoiceParamUpdate {
+        self.last_voice_param_update
+    }
+
+    /// Enable or disable live [`FirstPersonStabilizer`] camera horizon/bob filtering and local head culling.
+    pub fn set_first_person_stabilizer(&mut self, enabled: bool) {
+        self.fp_stabilizer_enabled = enabled;
+        #[cfg(feature = "menu")]
+        {
+            self.first_person_stabilizer = enabled;
+            self.ui_ctrl.creator.sliders.first_person_stabilizer = enabled;
+        }
+        let player = self.main_snapshot.player_handle;
+        if enabled {
+            self.fp_stabilizer.reset();
+            let cfg = self.fp_stabilizer.config();
+            if player.is_valid() {
+                self.runner.enable_first_person(player, cfg);
+                self.pending_init_cmds
+                    .push(SceneCommand::SetFirstPersonHeadVisibility {
+                        actor: player,
+                        visible: !cfg.hide_local_head,
+                        near_clip_m: cfg.near_clip_m,
+                    });
+            }
+        } else {
+            self.fp_stabilizer.reset();
+            self.last_fp_camera = None;
+            self.runner.disable_first_person(&mut self.pending_init_cmds);
+            if player.is_valid() {
+                self.pending_init_cmds
+                    .push(SceneCommand::SetFirstPersonHeadVisibility {
+                        actor: player,
+                        visible: true,
+                        near_clip_m: 0.15,
+                    });
+            }
+            if self.fp_cam_was_enabled {
+                self.fp_cam_was_enabled = false;
+                if !self.live_freecam_active {
+                    self.pending_init_cmds.push(SceneCommand::CameraInput(
+                        CameraInputCommand::EnableFreeCam {
+                            enabled: false,
+                            position: [0.0; 3],
+                            rotation_deg: [0.0; 3],
+                            fov_deg: 65.0,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Update clamped free-look `(yaw_deg, pitch_deg)` angles for the active first-person stabilizer.
+    pub fn set_first_person_free_look(&mut self, yaw_deg: f32, pitch_deg: f32) {
+        self.fp_free_look_yaw_deg = yaw_deg;
+        self.fp_free_look_pitch_deg = pitch_deg;
+        self.runner.set_first_person_free_look(yaw_deg, pitch_deg);
+    }
+
+    /// Return the latest horizon-stabilized [`FirstPersonCameraOutput`] if active.
+    pub fn first_person_camera(&self) -> Option<FirstPersonCameraOutput> {
+        self.last_fp_camera.or_else(|| self.runner.first_person_camera())
+    }
+
+    /// Set the active [`BacklotPaths`] for user profile persistence & export (also set automatically
+    /// by [`Self::load_from_paths`]).
+    pub fn set_backlot_paths(&mut self, paths: BacklotPaths) {
+        self.last_backlot_paths = Some(paths);
+    }
+
+    /// Path of the most recently saved Tier-1 user calibration TOML (`SaveUserBodyCalibration`).
+    #[cfg(feature = "menu")]
+    pub fn last_saved_user_body_profile_path(&self) -> Option<&std::path::Path> {
+        self.last_saved_user_body_profile_path.as_deref()
+    }
+
+    /// Path of the most recently exported author `body_profile.toml` (`ExportAuthorBodyProfile`).
+    #[cfg(feature = "menu")]
+    pub fn last_exported_body_profile_path(&self) -> Option<&std::path::Path> {
+        self.last_exported_body_profile_path.as_deref()
     }
 
     /// Configure an optional path where trapped FFI panics automatically flush the crash ring.
@@ -1710,7 +2306,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         Ok(count)
     }
 
-    pub fn sync_ipc_profiler(&self, ipc_state: &Mutex<LiveIpcState>) {
+    fn build_ipc_profiler_entries(&self) -> Vec<LivePluginProfileEntry> {
         let mut entries: Vec<LivePluginProfileEntry> = self
             .hooks
             .profiler_snapshot()
@@ -1752,6 +2348,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .total_cmp(&a.ema_us)
                 .then_with(|| a.plugin_id.cmp(&b.plugin_id))
         });
+        entries
+    }
+
+    pub fn sync_ipc_profiler(&self, ipc_state: &Mutex<LiveIpcState>) {
+        let entries = self.build_ipc_profiler_entries();
         if let Ok(mut guard) = ipc_state.lock() {
             guard.profiler = entries;
         }
@@ -1843,10 +2444,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
-    pub fn sync_ipc_logs(&self, ipc_state: &Mutex<LiveIpcState>) {
-        let Some(logger) = &self.logger else {
-            return;
-        };
+    fn build_ipc_recent_logs(&self) -> Option<(Vec<LiveLogEntry>, u64)> {
+        let logger = self.logger.as_ref()?;
         let (entries, latest) = logger.recent_entries(0, None, 128);
         let mapped: Vec<LiveLogEntry> = entries
             .into_iter()
@@ -1858,6 +2457,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                 msg: e.msg,
             })
             .collect();
+        Some((mapped, latest))
+    }
+
+    pub fn sync_ipc_logs(&self, ipc_state: &Mutex<LiveIpcState>) {
+        let Some((mapped, latest)) = self.build_ipc_recent_logs() else {
+            return;
+        };
         if let Ok(mut guard) = ipc_state.lock() {
             guard.recent_logs = mapped;
             guard.latest_log_seq = latest;
@@ -1887,9 +2493,186 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     #[cfg(feature = "menu")]
+    fn calibration_target_actor_identity(&self) -> (AnatomyIdentityKey, SkeletonMetrics) {
+        let actor = self
+            .main_snapshot
+            .lock_on_target
+            .and_then(|t| self.main_snapshot.actors.iter().find(|a| a.handle == t))
+            .or_else(|| {
+                self.main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == self.main_snapshot.player_handle)
+            })
+            .or_else(|| self.main_snapshot.actors.first());
+        match actor {
+            Some(a) => (actor_anatomy_key(a), a.skeleton),
+            None => (AnatomyIdentityKey::default(), SkeletonMetrics::preset_average()),
+        }
+    }
+
+    #[cfg(feature = "menu")]
+    fn calibration_base_directional(
+        &mut self,
+        key: AnatomyIdentityKey,
+        skel: SkeletonMetrics,
+    ) -> DirectionalBodyMetricsMm {
+        if let Some((cached_key, dir)) = self.body_cal_base {
+            if cached_key == key {
+                return dir;
+            }
+        }
+        let resolved = self
+            .runner
+            .body_profiles()
+            .resolve_readonly(key, skel, &[]);
+        let dir = resolved.directional_mm;
+        self.body_cal_base = Some((key, dir));
+        dir
+    }
+
+    #[cfg(feature = "menu")]
+    fn build_calibrated_body_profile_spec(
+        &mut self,
+        is_author_export: bool,
+    ) -> (AnatomyIdentityKey, BodyProfileSpec) {
+        let (key, skel) = self.calibration_target_actor_identity();
+        let base_dir = self.calibration_base_directional(key, skel);
+        let deltas = self.body_cal_deltas;
+        let add_u16 = |base: u16, delta: i16, lo: u16, hi: u16| -> u16 {
+            (i32::from(base) + i32::from(delta)).clamp(i32::from(lo), i32::from(hi)) as u16
+        };
+        let metrics_mm = BodyMetricsMmSpec {
+            chest_anterior_mm: Some(add_u16(base_dir.chest_anterior_mm, deltas[0], 25, 450)),
+            chest_posterior_mm: Some(add_u16(base_dir.chest_posterior_mm, deltas[1], 25, 350)),
+            chest_width_mm: Some(base_dir.chest_width_mm),
+            belly_anterior_mm: Some(add_u16(base_dir.belly_anterior_mm, deltas[2], 25, 500)),
+            belly_posterior_mm: Some(base_dir.belly_posterior_mm),
+            waist_width_mm: Some(base_dir.waist_width_mm),
+            pelvis_anterior_mm: Some(add_u16(base_dir.pelvis_anterior_mm, deltas[3], 25, 400)),
+            pelvis_posterior_mm: Some(base_dir.pelvis_posterior_mm),
+            hip_width_mm: Some(add_u16(base_dir.hip_width_mm, deltas[4], 120, 750)),
+            shoulder_width_mm: Some(base_dir.shoulder_width_mm),
+            arm_radius_mm: Some(add_u16(base_dir.arm_radius_mm, deltas[5], 18, 160)),
+            thigh_radius_mm: Some(add_u16(base_dir.thigh_radius_mm, deltas[5], 28, 220)),
+            ..BodyMetricsMmSpec::default()
+        };
+
+        let mut matcher = BodyProfileMatch::default();
+        if key.ped_model_hash != 0 {
+            matcher.ped_model_hashes.push(key.ped_model_hash);
+        }
+        if key.base_body_upper_hash != 0 {
+            matcher.base_body_upper_hashes.push(key.base_body_upper_hash);
+        }
+        if key.base_body_lower_hash != 0 {
+            matcher.base_body_lower_hashes.push(key.base_body_lower_hash);
+        }
+        if key.skeleton_sig_hash != 0 {
+            matcher.skeleton_sig_hashes.push(key.skeleton_sig_hash);
+        }
+        if matcher.ped_model_hashes.is_empty()
+            && matcher.base_body_upper_hashes.is_empty()
+            && matcher.base_body_lower_hashes.is_empty()
+            && matcher.skeleton_sig_hashes.is_empty()
+        {
+            matcher.ped_model_hashes.push(key.ped_model_hash);
+        }
+
+        let mut sockets = BTreeMap::new();
+        let sock_name = self.ui_ctrl.creator.selected_socket_name.trim().to_string();
+        let sock_nudge = self.ui_ctrl.creator.socket_offset_nudge_mm;
+        if !sock_name.is_empty() && sock_nudge != [0, 0, 0] {
+            let mut sock = self
+                .manifests
+                .current()
+                .resolve_socket("", &sock_name)
+                .cloned()
+                .unwrap_or_else(|| SocketSpec {
+                    parent_bone: "SKEL_Spine3".to_string(),
+                    proxy_part: Some("chest".to_string()),
+                    ..SocketSpec::default()
+                });
+            sock.offset_local[0] += f32::from(sock_nudge[0]) / 1000.0;
+            sock.offset_local[1] += f32::from(sock_nudge[1]) / 1000.0;
+            sock.offset_local[2] += f32::from(sock_nudge[2]) / 1000.0;
+            sockets.insert(sock_name, sock);
+        }
+
+        let slug = key.file_slug();
+        let body = if is_author_export {
+            BodyProfileMeta {
+                id: format!("author.{slug}"),
+                name: format!("Author Body Profile ({slug})"),
+                version: "1.0.0".to_string(),
+                description: Some(format!(
+                    "Drop-in body_profile.toml exported via Backlot [F9] Live Body Calibrator ({})",
+                    encode_anatomy_key_tag(key)
+                )),
+            }
+        } else {
+            BodyProfileMeta {
+                id: format!("user.{slug}"),
+                name: format!("User Calibration ({slug})"),
+                version: "1.0.0".to_string(),
+                description: Some(format!(
+                    "User Tier-1 calibration saved via Backlot [F9] ({})",
+                    encode_anatomy_key_tag(key)
+                )),
+            }
+        };
+
+        let spec = BodyProfileSpec {
+            schema_version: 1,
+            body,
+            matcher,
+            metrics_mm,
+            weight_morph: Default::default(),
+            aux_bones: BTreeMap::new(),
+            sockets,
+            spring_bones: Vec::new(),
+            sdf_overrides: BTreeMap::new(),
+            garment_refit: Default::default(),
+            body_swap: None,
+        };
+        (key, spec)
+    }
+
+    #[cfg(feature = "menu")]
+    fn sync_creator_body_cal_deltas(&mut self) {
+        for (idx, region) in BodyCalibrationRegion::ALL.iter().enumerate() {
+            self.ui_ctrl
+                .creator
+                .set_body_region_delta_mm(*region, self.body_cal_deltas[idx]);
+        }
+    }
+
+    #[cfg(feature = "menu")]
+    fn resolve_user_dir_for_calibration(&self) -> std::path::PathBuf {
+        if let Some(paths) = &self.last_backlot_paths {
+            paths.user_dir.clone()
+        } else {
+            BacklotPaths::resolve(".", None).user_dir
+        }
+    }
+
+    #[cfg(feature = "menu")]
     pub fn process_creator_overlay_actions(&mut self) -> usize {
         let actions = self.ui_ctrl.creator.drain_actions();
+
+        // Preserve direct field edits on `ui_ctrl.creator` when no corresponding action is queued.
+        let has_adjust_action = actions
+            .iter()
+            .any(|a| matches!(a, CreatorOverlayAction::AdjustBodyRegionMm { .. }));
+        if !has_adjust_action {
+            for (idx, region) in BodyCalibrationRegion::ALL.iter().enumerate() {
+                self.body_cal_deltas[idx] = self.ui_ctrl.creator.body_region_delta_mm(*region);
+            }
+        }
+
         let mut handled = 0usize;
+        let mut live_body_dirty = false;
+
         for action in actions {
             handled += 1;
             match action {
@@ -1940,16 +2723,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     }
                 }
                 CreatorOverlayAction::ToggleFirstPersonStabilizer(on) => {
-                    self.first_person_stabilizer = on;
-                    let player = self.main_snapshot.player_handle;
-                    if player.is_valid() {
-                        self.pending_init_cmds
-                            .push(SceneCommand::SetFirstPersonHeadVisibility {
-                                actor: player,
-                                visible: !on,
-                                near_clip_m: if on { 0.35 } else { 0.05 },
-                            });
-                    }
+                    self.set_first_person_stabilizer(on);
                     self.push_toast_info(
                         "1P Head Stabilizer",
                         if on { "Enabled" } else { "Disabled" },
@@ -1979,7 +2753,144 @@ impl<B: GameBridge> RuntimeHost<B> {
                         self.push_toast_success("Creator Overlay", "Saved alignment nudges");
                     }
                 }
+                CreatorOverlayAction::ToggleBodyProxyWireframe => {
+                    // Single source of truth: `CreatorOverlayState::activate_selected/adjust_horizontal`
+                    // already flipped `show_body_proxy` before pushing this action; if a caller pushed
+                    // the action directly without pre-flipping, flip `show_body_proxy` once here.
+                    if self.ui_ctrl.creator.show_body_proxy == self.body_proxy_wireframe_on {
+                        self.ui_ctrl.creator.show_body_proxy =
+                            !self.ui_ctrl.creator.show_body_proxy;
+                    }
+                    self.body_proxy_wireframe_on = self.ui_ctrl.creator.show_body_proxy;
+                    self.push_toast_info(
+                        "Body Proxy Wireframe",
+                        if self.body_proxy_wireframe_on { "ON" } else { "OFF" },
+                    );
+                }
+                CreatorOverlayAction::ToggleCorridorDebugWireframe => {
+                    if self.ui_ctrl.creator.show_corridor_debug == self.corridor_debug_wireframe_on {
+                        self.ui_ctrl.creator.show_corridor_debug =
+                            !self.ui_ctrl.creator.show_corridor_debug;
+                    }
+                    self.corridor_debug_wireframe_on = self.ui_ctrl.creator.show_corridor_debug;
+                    self.push_toast_info(
+                        "Corridor & Ground Debug",
+                        if self.corridor_debug_wireframe_on {
+                            "ON"
+                        } else {
+                            "OFF"
+                        },
+                    );
+                }
+                CreatorOverlayAction::AdjustBodyRegionMm { region, delta_mm } => {
+                    let idx = match region {
+                        BodyCalibrationRegion::ChestAnterior => 0,
+                        BodyCalibrationRegion::ChestPosterior => 1,
+                        BodyCalibrationRegion::BellyAnterior => 2,
+                        BodyCalibrationRegion::PelvisAnterior => 3,
+                        BodyCalibrationRegion::HipWidth => 4,
+                        BodyCalibrationRegion::LimbRadius => 5,
+                    };
+                    let (lo, hi) = region.clamp_bounds_mm();
+                    self.body_cal_deltas[idx] =
+                        self.body_cal_deltas[idx].saturating_add(delta_mm).clamp(lo, hi);
+                    // Auto-enable 3D Body Proxy wireframe so slider tweaks immediately show live
+                    // green/amber/cyan torso ellipsoids and limb capsules growing/shrinking on Arthur.
+                    self.ui_ctrl.creator.show_body_proxy = true;
+                    self.body_proxy_wireframe_on = true;
+                    live_body_dirty = true;
+                }
+                CreatorOverlayAction::ResetBodyCalibration => {
+                    let key = self.calibration_target_actor_identity().0;
+                    self.saved_user_body_profiles.remove(&key);
+                    let user_dir = self.resolve_user_dir_for_calibration();
+                    let saved_file = user_dir
+                        .join("body_profiles")
+                        .join(format!("{}.toml", key.file_slug()));
+                    if saved_file.is_file() {
+                        let _ = std::fs::remove_file(&saved_file);
+                    }
+                    self.body_cal_deltas = [0; 6];
+                    self.body_cal_base = None;
+                    self.ui_ctrl.creator.reset_body_calibration();
+                    self.rebuild_runner_body_profiles();
+                    live_body_dirty = false;
+                    self.push_toast_info("Body Calibrator", "Reset body calibration to baseline");
+                }
+                CreatorOverlayAction::SaveUserBodyCalibration => {
+                    self.sync_creator_body_cal_deltas();
+                    let (key, spec) = self.build_calibrated_body_profile_spec(false);
+                    let slug = key.file_slug();
+                    let user_dir = self.resolve_user_dir_for_calibration();
+                    let dest_path = user_dir
+                        .join("body_profiles")
+                        .join(format!("{slug}.toml"));
+                    match serialize_body_profile_toml_safe(&spec)
+                        .and_then(|toml_txt| {
+                            parse_body_profile_toml(&toml_txt)
+                                .map_err(|e| format!("body_profile validation error: {e}"))?;
+                            write_file_atomic(&dest_path, toml_txt.as_bytes())
+                                .map_err(|e| format!("failed to write {}: {e}", dest_path.display()))
+                        }) {
+                        Ok(()) => {
+                            self.saved_user_body_profiles.insert(key, spec.clone());
+                            self.runner
+                                .body_profiles_mut()
+                                .register_user_calibration(key, spec);
+                            self.last_saved_user_body_profile_path = Some(dest_path.clone());
+                            self.body_cal_base = None;
+                            self.body_cal_deltas = [0; 6];
+                            self.ui_ctrl.creator.reset_body_calibration();
+                            live_body_dirty = false;
+                            self.push_toast_success(
+                                "User Body Calibration Saved",
+                                dest_path.display().to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast_warning("Body Calibration Save Failed", err);
+                        }
+                    }
+                }
+                CreatorOverlayAction::ExportAuthorBodyProfile => {
+                    self.sync_creator_body_cal_deltas();
+                    let (key, spec) = self.build_calibrated_body_profile_spec(true);
+                    let slug = key.file_slug();
+                    let user_dir = self.resolve_user_dir_for_calibration();
+                    let dest_path = user_dir
+                        .join("exports")
+                        .join(format!("body_profile_{slug}.toml"));
+                    match serialize_body_profile_toml_safe(&spec)
+                        .and_then(|toml_txt| {
+                            parse_body_profile_toml(&toml_txt)
+                                .map_err(|e| format!("exported body_profile lint error: {e}"))?;
+                            write_file_atomic(&dest_path, toml_txt.as_bytes())
+                                .map_err(|e| format!("failed to write {}: {e}", dest_path.display()))
+                        }) {
+                        Ok(()) => {
+                            self.last_exported_body_profile_path = Some(dest_path.clone());
+                            self.push_toast_success(
+                                "Exported Author body_profile.toml",
+                                dest_path.display().to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast_warning("Body Profile Export Failed", err);
+                        }
+                    }
+                }
             }
+        }
+
+        self.body_proxy_wireframe_on = self.ui_ctrl.creator.show_body_proxy;
+        self.corridor_debug_wireframe_on = self.ui_ctrl.creator.show_corridor_debug;
+
+        if live_body_dirty {
+            self.sync_creator_body_cal_deltas();
+            let (key, live_spec) = self.build_calibrated_body_profile_spec(false);
+            self.runner
+                .body_profiles_mut()
+                .register_user_calibration(key, live_spec);
         }
 
         let dy_mm = self.ui_ctrl.creator.sliders.nudge_dy_mm;
@@ -2120,13 +3031,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
-    /// Drain all pending alignment nudges queued over Studio IPC into `self.nudges`.
-    /// Returns the number of nudge updates applied.
-    pub fn sync_ipc_nudges(&mut self, ipc_state: &Mutex<LiveIpcState>) -> usize {
-        let pending = match ipc_state.lock() {
-            Ok(mut guard) => std::mem::take(&mut guard.nudges),
-            Err(poisoned) => std::mem::take(&mut poisoned.into_inner().nudges),
-        };
+    fn apply_ipc_nudges_batch(&mut self, pending: BTreeMap<String, (f32, f32)>) -> usize {
         let count = pending.len();
         for (scene_id, (dy_mm, dz_mm)) in pending {
             let key = self.resolve_nudge_key(&scene_id);
@@ -2140,6 +3045,16 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .push(self.last_tick, "ipc_nudges_applied", "backlot-asi");
         }
         count
+    }
+
+    /// Drain all pending alignment nudges queued over Studio IPC into `self.nudges`.
+    /// Returns the number of nudge updates applied.
+    pub fn sync_ipc_nudges(&mut self, ipc_state: &Mutex<LiveIpcState>) -> usize {
+        let pending = match ipc_state.lock() {
+            Ok(mut guard) => std::mem::take(&mut guard.nudges),
+            Err(poisoned) => std::mem::take(&mut poisoned.into_inner().nudges),
+        };
+        self.apply_ipc_nudges_batch(pending)
     }
 
     /// Build a live Studio world summary from the most recently captured `WorldSnapshot`.
@@ -2183,8 +3098,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
-    /// Publish live corridor, lease, and conditional-layer telemetry into `LiveIpcState.telemetry`.
-    pub fn sync_ipc_telemetry(&mut self, ipc_state: &Mutex<LiveIpcState>) {
+    fn build_ipc_telemetry_payload(&mut self) -> LiveTelemetryPayload {
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
         let mut corridors = Vec::new();
@@ -2233,49 +3147,33 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
-        let payload = LiveTelemetryPayload {
+        LiveTelemetryPayload {
             tick: self.main_snapshot.tick,
             sim_time_sec: self.main_snapshot.sim_time_sec,
             corridors,
             leases,
             layer_traces,
-        };
+        }
+    }
+
+    /// Publish live corridor, lease, and conditional-layer telemetry into `LiveIpcState.telemetry`.
+    pub fn sync_ipc_telemetry(&mut self, ipc_state: &Mutex<LiveIpcState>) {
+        let payload = self.build_ipc_telemetry_payload();
         if let Ok(mut guard) = ipc_state.lock() {
             guard.telemetry = payload;
         }
     }
 
-    /// Drain pending DevTools IPC actions (`JumpToNode`, `HotReloadPacks`, `SetGarmentState`).
-    pub fn process_ipc_devtools_actions(
+    fn apply_ipc_devtools_batch(
         &mut self,
-        ipc_state: &Mutex<LiveIpcState>,
+        batch: DrainedIpcDevtools,
         paths: &BacklotPaths,
     ) -> usize {
-        let (jumps, hot_reload, garments, native_calls, skeleton_inspects, injected_keys) =
-            match ipc_state.lock() {
-                Ok(mut guard) => (
-                    std::mem::take(&mut guard.pending_jumps),
-                    std::mem::take(&mut guard.pending_hot_reload),
-                    std::mem::take(&mut guard.pending_garments),
-                    std::mem::take(&mut guard.pending_native_calls),
-                    std::mem::take(&mut guard.pending_skeleton_inspects),
-                    std::mem::take(&mut guard.pending_injected_keys),
-                ),
-                Err(poisoned) => {
-                    let mut guard = poisoned.into_inner();
-                    (
-                        std::mem::take(&mut guard.pending_jumps),
-                        std::mem::take(&mut guard.pending_hot_reload),
-                        std::mem::take(&mut guard.pending_garments),
-                        std::mem::take(&mut guard.pending_native_calls),
-                        std::mem::take(&mut guard.pending_skeleton_inspects),
-                        std::mem::take(&mut guard.pending_injected_keys),
-                    )
-                }
-            };
-
+        if batch.is_empty() {
+            return 0;
+        }
         let mut applied = 0usize;
-        if hot_reload {
+        if batch.hot_reload {
             self.runner.active_scene_ids(&mut self.active_scene_ids_scratch);
             let active_sids: Vec<_> = self.active_scene_ids_scratch.clone();
             for sid in active_sids {
@@ -2295,26 +3193,26 @@ impl<B: GameBridge> RuntimeHost<B> {
                 applied += 1;
             }
         }
-        for (name_or_hash, args, tx) in native_calls {
+        for (name_or_hash, args, tx) in batch.native_calls {
             let result = self.bridge.invoke_live_native(&name_or_hash, &args);
             let _ = tx.send(result);
             applied += 1;
         }
-        for (actor_raw, set_write_enabled, tx) in skeleton_inspects {
+        for (actor_raw, set_write_enabled, tx) in batch.skeleton_inspects {
             let result = self
                 .bridge
                 .inspect_live_skeleton(actor_raw, set_write_enabled);
             let _ = tx.send(result);
             applied += 1;
         }
-        for vk in injected_keys {
+        for vk in batch.injected_keys {
             let _ = backlot_native::global_overlay_queue()
                 .push_key(backlot_native::OverlayKeyEvent::key(vk, true, false));
             let _ = backlot_native::global_overlay_queue()
                 .push_key(backlot_native::OverlayKeyEvent::key(vk, false, true));
             applied += 1;
         }
-        for (scene_id, node_id, match_mode) in jumps {
+        for (scene_id, node_id, match_mode) in batch.jumps {
             if match_mode != 0 {
                 let mode = EntryMatchMode::from_u8(match_mode).unwrap_or_default();
                 let _ = self.runner.jump_to_node_with_match(
@@ -2337,7 +3235,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             applied += 1;
         }
-        for (actor_raw, slot, state) in garments {
+        for (actor_raw, slot, state) in batch.garments {
             let actor = self
                 .main_snapshot
                 .actors
@@ -2367,17 +3265,24 @@ impl<B: GameBridge> RuntimeHost<B> {
         applied
     }
 
-    /// Drain pending Studio `TriggerDump` requests from `LiveIpcState.dump_requests` and write
-    /// structured JSON diagnostics atomically into `logs_dir`.
-    pub fn process_ipc_dumps(
+    /// Drain pending DevTools IPC actions (`JumpToNode`, `HotReloadPacks`, `SetGarmentState`).
+    pub fn process_ipc_devtools_actions(
         &mut self,
         ipc_state: &Mutex<LiveIpcState>,
+        paths: &BacklotPaths,
+    ) -> usize {
+        let batch = match ipc_state.lock() {
+            Ok(mut guard) => DrainedIpcDevtools::take_from(&mut guard),
+            Err(poisoned) => DrainedIpcDevtools::take_from(&mut poisoned.into_inner()),
+        };
+        self.apply_ipc_devtools_batch(batch, paths)
+    }
+
+    fn apply_ipc_dumps_batch(
+        &mut self,
+        pending: Vec<DumpKind>,
         logs_dir: &Path,
     ) -> Vec<(DumpKind, std::io::Result<std::path::PathBuf>)> {
-        let pending = match ipc_state.lock() {
-            Ok(mut guard) => std::mem::take(&mut guard.dump_requests),
-            Err(poisoned) => std::mem::take(&mut poisoned.into_inner().dump_requests),
-        };
         if pending.is_empty() {
             return Vec::new();
         }
@@ -2456,6 +3361,20 @@ impl<B: GameBridge> RuntimeHost<B> {
             results.push((kind, res.map(|()| out_path)));
         }
         results
+    }
+
+    /// Drain pending Studio `TriggerDump` requests from `LiveIpcState.dump_requests` and write
+    /// structured JSON diagnostics atomically into `logs_dir`.
+    pub fn process_ipc_dumps(
+        &mut self,
+        ipc_state: &Mutex<LiveIpcState>,
+        logs_dir: &Path,
+    ) -> Vec<(DumpKind, std::io::Result<std::path::PathBuf>)> {
+        let pending = match ipc_state.lock() {
+            Ok(mut guard) => std::mem::take(&mut guard.dump_requests),
+            Err(poisoned) => std::mem::take(&mut poisoned.into_inner().dump_requests),
+        };
+        self.apply_ipc_dumps_batch(pending, logs_dir)
     }
 
     fn build_native_table_dump(&self) -> NativeTableDump {
@@ -2656,6 +3575,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             #[cfg(feature = "menu")]
             self.discovered_pack_ids.clear();
             self.bclip_library.clear();
+            self.local_sdf_library = Arc::new(LocalSdfLibrary::new());
+            self.runner.set_local_sdf_library(None);
+            self.loaded_author_body_profiles.clear();
+            self.load_user_body_profiles_from_dir(&paths.user_dir);
+            self.rebuild_runner_body_profiles();
             self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
             self.unload_loaded_plugins();
             self.mod_storage_root = Some(paths.user_dir.join("mods"));
@@ -2747,11 +3671,58 @@ impl<B: GameBridge> RuntimeHost<B> {
             #[cfg(feature = "menu")]
             self.discovered_pack_ids.clear();
             self.bclip_library.clear();
+            self.local_sdf_library = Arc::new(LocalSdfLibrary::new());
+            self.runner.set_local_sdf_library(None);
+            self.loaded_author_body_profiles.clear();
             self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
         }
 
+        self.load_user_body_profiles_from_dir(&paths.user_dir);
+        self.rebuild_runner_body_profiles();
         self.load_loose_clips_from_paths(paths);
         Ok(())
+    }
+
+    fn load_user_body_profiles_from_dir(&mut self, user_dir: &Path) {
+        let dir = user_dir.join("body_profiles");
+        if !dir.is_dir() {
+            return;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut entries: Vec<std::path::PathBuf> = read_dir
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml"))
+            .collect();
+        entries.sort();
+        for path in entries {
+            match load_body_profile_from_file(&path) {
+                Ok(spec) => {
+                    let key = parse_anatomy_key_from_spec_and_path(&spec, &path);
+                    self.saved_user_body_profiles.insert(key, spec);
+                }
+                Err(err) => {
+                    self.log_msg(
+                        "WARN",
+                        "body_profile",
+                        &format!("skipped user body profile `{}`: {err}", path.display()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn rebuild_runner_body_profiles(&mut self) {
+        let mut reg = BodyProfileRegistry::default();
+        for bp in &self.loaded_author_body_profiles {
+            reg.register_author_profile(bp.clone());
+        }
+        for (&key, bp) in &self.saved_user_body_profiles {
+            reg.register_user_calibration(key, bp.clone());
+        }
+        *self.runner.body_profiles_mut() = reg;
     }
 
     /// Populate/refresh the built-in Backlot Pause Menu system tabs (`Mods & Packs`,
@@ -3329,6 +4300,22 @@ impl<B: GameBridge> RuntimeHost<B> {
         clip_ref: &str,
         opts: DirectClipOptions,
     ) -> Result<u64, String> {
+        self.play_clip_owned_into(actor, owner_id, clip_ref, opts, false)
+    }
+
+    fn play_clip_owned_into(
+        &mut self,
+        actor: EntityHandle,
+        owner_id: u64,
+        clip_ref: &str,
+        opts: DirectClipOptions,
+        in_tick: bool,
+    ) -> Result<u64, String> {
+        let out_cmds = if in_tick {
+            &mut self.cmd_scratch
+        } else {
+            &mut self.pending_init_cmds
+        };
         if let Some((dict_s, clip_s)) = clip_ref
             .trim()
             .split_once('|')
@@ -3337,7 +4324,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             let d = dict_s.trim();
             let c = clip_s.trim();
             if !d.is_empty() && !c.is_empty() {
-                self.pending_init_cmds.push(
+                out_cmds.push(
                     NativeCommand::RegisterAnimNames {
                         dict_names: vec![(u64::from(joaat(d)), d.to_string())],
                         clip_names: vec![(u64::from(joaat(c)), c.to_string())],
@@ -3353,16 +4340,30 @@ impl<B: GameBridge> RuntimeHost<B> {
             opts,
             Some(&self.bclip_library),
             Some(&mut self.manifests.ledger),
-            &mut self.pending_init_cmds,
+            out_cmds,
         )
     }
 
     pub fn stop_clip(&mut self, actor: EntityHandle, blend_out_sec: Option<f32>) -> bool {
+        self.stop_clip_into(actor, blend_out_sec, false)
+    }
+
+    fn stop_clip_into(
+        &mut self,
+        actor: EntityHandle,
+        blend_out_sec: Option<f32>,
+        in_tick: bool,
+    ) -> bool {
+        let out_cmds = if in_tick {
+            &mut self.cmd_scratch
+        } else {
+            &mut self.pending_init_cmds
+        };
         self.direct_clips.stop_clip(
             actor,
             blend_out_sec,
             Some(&mut self.manifests.ledger),
-            &mut self.pending_init_cmds,
+            out_cmds,
         )
     }
 
@@ -3900,6 +4901,55 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.swap_packs_with_dirs(next_packs, &BTreeMap::new(), tick)
     }
 
+    fn load_pack_sdfs_into(
+        &mut self,
+        sdf_lib: &mut LocalSdfLibrary,
+        pack_id: &str,
+        base_dir: &Path,
+    ) {
+        let sdfs_dir = base_dir.join("sdfs");
+        if !sdfs_dir.is_dir() {
+            return;
+        }
+        let mut stack = vec![sdfs_dir];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            let mut entries: Vec<std::path::PathBuf> =
+                rd.filter_map(Result::ok).map(|e| e.path()).collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("bsdf") {
+                    match LocalSdfGrid::load_from_file(&path) {
+                        Ok(grid) => {
+                            let rel = path
+                                .strip_prefix(base_dir)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            let grid_arc = Arc::new(grid);
+                            sdf_lib.insert_for_pack(pack_id, &rel, Arc::clone(&grid_arc));
+                            sdf_lib.insert(&rel, grid_arc);
+                        }
+                        Err(err) => {
+                            self.log_msg(
+                                "WARN",
+                                "local_sdf",
+                                &format!(
+                                    "pack `{pack_id}` skipped invalid .bsdf `{}`: {err}",
+                                    path.display()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_loaded_packs_with_dirs(
         &mut self,
         filtered: &[PackManifest],
@@ -3907,15 +4957,99 @@ impl<B: GameBridge> RuntimeHost<B> {
         tick: TickId,
     ) -> u64 {
         self.bclip_library.clear();
+        let mut sdf_lib = LocalSdfLibrary::new();
+        self.loaded_author_body_profiles.clear();
+
         for pack in filtered {
-            if let Some(clips_dir) = &pack.assets.clips_dir {
-                if let Some(base_dir) = pack_dirs.get(&pack.pack.id) {
+            for bp in &pack.body_profiles {
+                self.loaded_author_body_profiles.push(bp.clone());
+            }
+            if let Some(base_dir) = pack_dirs.get(&pack.pack.id).cloned() {
+                if let Some(clips_dir) = &pack.assets.clips_dir {
                     let _ = self
                         .bclip_library
-                        .load_dir_for_pack(&pack.pack.id, base_dir, clips_dir);
+                        .load_dir_for_pack(&pack.pack.id, &base_dir, clips_dir);
+                }
+                for scene in &pack.scenes {
+                    for node in &scene.nodes {
+                        for clip in &node.clips {
+                            if let Some(path) = clip.bclip_path.as_deref() {
+                                if let Some(bclip) =
+                                    self.bclip_library.get_for_pack(Some(&pack.pack.id), path)
+                                {
+                                    if bclip
+                                        .header
+                                        .flags
+                                        .contains(backlot_stage::BclipFlags::TPOSE_REFERENCE)
+                                    {
+                                        let clip_hash = if clip.anim_clip.is_empty() {
+                                            hash_canonical_str(path)
+                                        } else {
+                                            u64::from(backlot_bridge::joaat(&clip.anim_clip))
+                                        };
+                                        self.bridge.register_tpose_clip(clip_hash);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.load_pack_sdfs_into(&mut sdf_lib, &pack.pack.id, &base_dir);
+
+                let root_bp = base_dir.join("body_profile.toml");
+                if root_bp.is_file() {
+                    match load_body_profile_from_file(&root_bp) {
+                        Ok(spec) => self.loaded_author_body_profiles.push(spec),
+                        Err(err) => self.log_msg(
+                            "WARN",
+                            "body_profile",
+                            &format!(
+                                "pack `{}` skipped invalid body_profile.toml: {err}",
+                                pack.pack.id
+                            ),
+                        ),
+                    }
+                }
+                let bp_dir = base_dir.join("body_profiles");
+                if bp_dir.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&bp_dir) {
+                        let mut bp_paths: Vec<std::path::PathBuf> = rd
+                            .filter_map(Result::ok)
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.extension().and_then(|e| e.to_str()) == Some("toml")
+                            })
+                            .collect();
+                        bp_paths.sort();
+                        for p in bp_paths {
+                            match load_body_profile_from_file(&p) {
+                                Ok(spec) => self.loaded_author_body_profiles.push(spec),
+                                Err(err) => self.log_msg(
+                                    "WARN",
+                                    "body_profile",
+                                    &format!(
+                                        "pack `{}` skipped `{}`: {err}",
+                                        pack.pack.id,
+                                        p.display()
+                                    ),
+                                ),
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        let sdf_arc = Arc::new(sdf_lib);
+        self.local_sdf_library = Arc::clone(&sdf_arc);
+        self.runner.set_local_sdf_library(if sdf_arc.is_empty() {
+            None
+        } else {
+            Some(sdf_arc)
+        });
+        self.rebuild_runner_body_profiles();
+
         self.swap_packs_with_dirs(filtered, pack_dirs, tick)
     }
 
@@ -4104,10 +5238,348 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         self.pack_root_dirs.clone_from(pack_dirs);
         self.audio_overrides = AudioOverrideRegistry::from_pack_rules(audio_ovr_sources);
+        self.audio_cue_cache.clear();
+        self.index_pack_audio_cues(packs);
+        self.attach_pack_foley_beds();
         self.world_swaps = WorldSwapEngine::from_pack_rules(swap_sources);
         self.mlo_carve_outs = carve_outs;
         self.pool_plan = plan;
         self.vfs_snapshot = Arc::new(snap);
+    }
+
+    fn index_pack_audio_cues(&mut self, packs: &[PackManifest]) {
+        self.audio_cue_names.clear();
+        for pack in packs {
+            for rule in &pack.audio_overrides {
+                if !rule.target_sound_name.is_empty() {
+                    self.audio_cue_names.insert(
+                        hash_canonical_str(&rule.target_sound_name),
+                        rule.target_sound_name.clone(),
+                    );
+                }
+            }
+            for scene in &pack.scenes {
+                for node in &scene.nodes {
+                    for kf in &node.keyframes {
+                        if kf.kind == KeyframeKind::AudioCue {
+                            if let Some(cue_name) =
+                                kf.params.get("cue").and_then(|v| v.as_str())
+                            {
+                                if !cue_name.is_empty() {
+                                    self.audio_cue_names.insert(
+                                        hash_canonical_str(cue_name),
+                                        cue_name.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for ov in &pack.overrides {
+                for kf in &ov.audio_cues {
+                    if kf.kind == KeyframeKind::AudioCue {
+                        if let Some(cue_name) = kf.params.get("cue").and_then(|v| v.as_str()) {
+                            if !cue_name.is_empty() {
+                                self.audio_cue_names.insert(
+                                    hash_canonical_str(cue_name),
+                                    cue_name.to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn attach_pack_foley_beds(&mut self) {
+        for (cue_id, kind) in [
+            ("foley.breath", FoleyBedKind::Breath),
+            ("foley.whisper", FoleyBedKind::Whisper),
+            ("foley.friction", FoleyBedKind::Friction),
+        ] {
+            if self.audio_overrides.resolve(cue_id, None, self.last_tick).is_some() {
+                if let Ok((clip, _)) = self.resolve_and_decode_audio(cue_id) {
+                    self.audio.attach_foley_bed(kind, clip);
+                    continue;
+                }
+            }
+            self.audio.clear_foley_bed(kind);
+        }
+    }
+
+    fn resolve_and_decode_audio_cached(
+        &mut self,
+        path_or_id: &str,
+    ) -> Result<(AudioClipBuffer, Option<ResolvedAudioOverride>), backlot_audio::AudioError> {
+        let ovr = self.audio_overrides.resolve(path_or_id, None, self.last_tick);
+        let cache_key = ovr
+            .as_ref()
+            .map_or(path_or_id, |o| o.replacement_path.as_str())
+            .to_string();
+        if let Some(cached) = self.audio_cue_cache.get(&cache_key) {
+            return Ok((cached.clone(), ovr));
+        }
+        let (clip, resolved_ovr) = self.resolve_and_decode_audio(path_or_id)?;
+        if self.audio_cue_cache.len() >= MAX_AUDIO_CUE_CACHE_ENTRIES {
+            if let Some(first_key) = self.audio_cue_cache.keys().next().cloned() {
+                self.audio_cue_cache.remove(&first_key);
+            }
+        }
+        self.audio_cue_cache.insert(cache_key, clip.clone());
+        Ok((clip, resolved_ovr))
+    }
+
+    fn dispatch_audio_cue_command(&mut self, actor: EntityHandle, cue_hash: InternedId, volume: f32) {
+        let Some(cue_name) = self.audio_cue_names.get(&cue_hash).cloned() else {
+            return;
+        };
+        if let Ok((clip, ovr)) = self.resolve_and_decode_audio_cached(&cue_name) {
+            let resolved_bus = ovr.as_ref().map_or(AudioBus::Sfx, |o| o.bus);
+            let effective_vol =
+                volume.clamp(0.0, 2.0) * ovr.as_ref().map_or(1.0, |o| o.volume_scale);
+            let effective_pitch = ovr.as_ref().map_or(1.0, |o| o.pitch_scale);
+            let effective_lipsync = ovr.as_ref().is_some_and(|o| o.enable_lipsync);
+            let attachment = if actor.is_valid() {
+                AudioAttachment::Entity {
+                    handle: actor,
+                    bone_id: None,
+                    offset: [0.0; 3],
+                }
+            } else {
+                AudioAttachment::NonSpatial
+            };
+            let _ = self.audio.play(AudioPlayRequest {
+                clip,
+                bus: resolved_bus,
+                attachment,
+                volume: effective_vol,
+                pitch: effective_pitch,
+                looping: false,
+                enable_lipsync: effective_lipsync,
+                ..AudioPlayRequest::default()
+            });
+        }
+    }
+
+    fn step_continuous_foley_audio(&mut self, dt: f32) {
+        if self.post_tick_scene_ids_scratch.is_empty() {
+            if self.foley_was_active {
+                let quiet = VoiceParamUpdate::default();
+                self.last_foley_params = FoleyParams::default();
+                self.last_voice_param_update = quiet;
+                self.audio.set_foley_params(quiet);
+                self.foley_was_active = false;
+            }
+            return;
+        }
+
+        let mut max_corridor_vel = 0.0f32;
+        let mut max_contact_pressure = 0.0f32;
+        let mut primary_intensity = 0.35f32;
+        let mut primary_actor: Option<EntityHandle> = None;
+
+        for idx in 0..self.post_tick_scene_ids_scratch.len() {
+            let sid = self.post_tick_scene_ids_scratch[idx];
+            if idx == 0 {
+                if let Some(info) = self.runner.active_scene_info(sid) {
+                    primary_intensity = info.intensity.clamp(0.0, 1.0);
+                    primary_actor = info
+                        .role_bindings
+                        .get("initiator")
+                        .or_else(|| info.role_bindings.values().next())
+                        .copied();
+                }
+            }
+            for (_cid, tel) in self.runner.all_corridor_telemetry(sid) {
+                let effective_vel = if tel.smoothed_axial_vel_mps.is_finite()
+                    && (tel.is_sliding
+                        || (tel.entry_contact && tel.smoothed_axial_vel_mps.abs() > 1e-4))
+                {
+                    tel.smoothed_axial_vel_mps.abs()
+                } else if tel.axial_velocity_mps.is_finite() {
+                    tel.axial_velocity_mps.abs()
+                } else {
+                    0.0
+                };
+                max_corridor_vel = max_corridor_vel.max(effective_vel);
+                if tel.entry_contact {
+                    let impact_boost = if tel.impact_impulse.is_finite() {
+                        tel.impact_impulse.clamp(0.0, 1.0) * 0.35
+                    } else {
+                        0.0
+                    };
+                    let press = (tel.normalized_depth.clamp(0.0, 1.0).max(0.35) + impact_boost)
+                        .clamp(0.0, 1.0);
+                    max_contact_pressure = max_contact_pressure.max(press);
+                }
+            }
+        }
+
+        // Do NOT activate foley parameters on scenes that have neither real corridor contacts
+        // nor attached pack foley audio beds (keeps SFW emotes like F7 Floss 100% clean/silent).
+        let has_corridor_contact = max_contact_pressure > 0.0 || max_corridor_vel > 1e-4;
+        let has_attached_beds = self.audio.has_any_foley_bed();
+        if !has_corridor_contact && !has_attached_beds {
+            if self.foley_was_active || self.last_voice_param_update != VoiceParamUpdate::default() {
+                let quiet = VoiceParamUpdate::default();
+                self.last_foley_params = FoleyParams::default();
+                self.last_voice_param_update = quiet;
+                self.audio.set_foley_params(quiet);
+                self.foley_was_active = false;
+            }
+            return;
+        }
+
+        let view = self.cached_cast_view.as_ref();
+        let (stamina, stress, engagement) = if let Some(actor) = primary_actor {
+            (
+                view.core_meter(actor, CoreMeter::Stamina).unwrap_or(0.8),
+                view.core_meter(actor, CoreMeter::Stress).unwrap_or(0.15),
+                view.core_meter(actor, CoreMeter::Engagement)
+                    .unwrap_or(primary_intensity),
+            )
+        } else {
+            (0.8, 0.15, primary_intensity)
+        };
+
+        // Estimate garment roughness/coverage from tracked actor garments (default 0.35).
+        let garment_coverage = if let Some(actor) = primary_actor {
+            let mut sum = 0.0f32;
+            let mut cnt = 0u32;
+            for (&(h, _slot), &state) in &self.garment_states {
+                if h == actor {
+                    let cov = match state {
+                        0 => 1.0, // Dressed
+                        1 => 0.65,
+                        2 => 0.35,
+                        _ => 0.08, // Removed
+                    };
+                    sum += cov;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                (sum / cnt as f32).clamp(0.05, 1.0)
+            } else {
+                0.35
+            }
+        } else {
+            0.35
+        };
+
+        // NEVER feed generic limb-swinging velocity into friction_velocity_mps — use ONLY
+        // real corridor/contact velocity so dancing arms cannot synthesize cloth-rub static.
+        let contact_speed = max_corridor_vel;
+        let cadence_hz = (0.4 + 2.0 * primary_intensity + 0.8 * max_corridor_vel).clamp(0.0, 3.0);
+        let partner = Some(PartnerAffectSignals {
+            speed_mps: contact_speed,
+            cadence_hz,
+            is_paused: self.runner.is_paused(),
+            arousal: (0.25 + 0.65 * primary_intensity).clamp(0.0, 1.0),
+            breathing_phase_rad: self.breathing_foley_state.phase_rad,
+            contact_pressure: max_contact_pressure,
+        });
+
+        self.affect_state.step_coupled(
+            contact_speed,
+            cadence_hz,
+            stamina,
+            stress,
+            engagement,
+            partner,
+            dt,
+        );
+        let foley = self.breathing_foley_state.step_into(
+            &self.affect_state,
+            partner,
+            contact_speed,
+            garment_coverage,
+            dt,
+            &mut self.breathing_overrides_scratch,
+        );
+        let update = VoiceParamUpdate {
+            breath_rate_hz: foley.breath_rate_hz,
+            breath_depth: foley.breath_intensity,
+            whisper_gain: (foley.vocal_effort * 0.45 * self.affect_state.arousal).clamp(0.0, 1.0),
+            friction_velocity_mps: max_corridor_vel,
+            garment_roughness: garment_coverage,
+            exertion: self.affect_state.exertion,
+            arousal: self.affect_state.arousal,
+        }
+        .sanitized();
+
+        self.last_foley_params = foley;
+        self.last_voice_param_update = update;
+        self.audio.set_foley_params(update);
+        self.foley_was_active = true;
+    }
+
+    fn step_first_person_stabilizer_tick(&mut self, dt: f32) {
+        if !self.fp_stabilizer_enabled || self.live_freecam_active {
+            return;
+        }
+        let Some(player_snap) = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.main_snapshot.player_handle)
+            .or_else(|| self.main_snapshot.actors.first())
+            .cloned()
+        else {
+            return;
+        };
+        let head_tf = self
+            .main_snapshot
+            .bones_for(&player_snap)
+            .iter()
+            .find_map(|&(bid, tf)| (bid == SKEL_HEAD).then_some(tf))
+            .unwrap_or_else(|| {
+                let head_z = (player_snap.skeleton.shoulder_height_mm as f32 / 1000.0) + 0.18;
+                let off = quat_rotate_vec3(player_snap.root.rotation, [0.0, 0.0, head_z]);
+                TransformPod {
+                    position: vec3_add(player_snap.root.position, off),
+                    rotation: player_snap.root.rotation,
+                }
+            });
+        let out = self.fp_stabilizer.step(
+            head_tf,
+            self.fp_free_look_yaw_deg,
+            self.fp_free_look_pitch_deg,
+            dt,
+        );
+        self.last_fp_camera = Some(out);
+        let rot_deg = canonical_quat_to_rage_cam_euler_deg(out.world_rot);
+        let fov_deg = if self.main_snapshot.camera_fov_deg >= 10.0 {
+            self.main_snapshot.camera_fov_deg.clamp(40.0, 110.0)
+        } else {
+            68.0
+        };
+        self.cmd_scratch
+            .push(SceneCommand::SetFirstPersonHeadVisibility {
+                actor: player_snap.handle,
+                visible: !out.hide_local_head,
+                near_clip_m: out.near_clip_m,
+            });
+        if !self.fp_cam_was_enabled {
+            self.cmd_scratch
+                .push(SceneCommand::CameraInput(CameraInputCommand::EnableFreeCam {
+                    enabled: true,
+                    position: out.world_pos,
+                    rotation_deg: rot_deg,
+                    fov_deg,
+                }));
+            self.fp_cam_was_enabled = true;
+        } else {
+            self.cmd_scratch.push(SceneCommand::CameraInput(
+                CameraInputCommand::UpdateFreeCamPose {
+                    position: out.world_pos,
+                    rotation_deg: rot_deg,
+                    fov_deg,
+                },
+            ));
+        }
     }
 
     /// Resolve a virtual asset mounted by loaded packs or synthesized by load-time `.meta` patching.
@@ -4133,6 +5605,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let snap = self.manifests.current();
         let mut dict_names = BTreeMap::new();
         let mut clip_names = BTreeMap::new();
+        let mut prop_names = BTreeMap::new();
         for spec in snap.scenes.values() {
             for node in &spec.nodes {
                 for clip in &node.clips {
@@ -4141,6 +5614,47 @@ impl<B: GameBridge> RuntimeHost<B> {
                     }
                     if !clip.anim_clip.is_empty() {
                         clip_names.insert(u64::from(joaat(&clip.anim_clip)), clip.anim_clip.clone());
+                    }
+                }
+                for kf in &node.keyframes {
+                    if kf.kind == KeyframeKind::PropAttach {
+                        if let Some(p) = kf.params.get("prop").and_then(|v| v.as_str()) {
+                            let trimmed = p.trim();
+                            if !trimmed.is_empty() {
+                                prop_names.insert(hash_canonical_str(trimmed), trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ovs in snap.overrides.values() {
+            for ov in ovs {
+                for kf in &ov.audio_cues {
+                    if kf.kind == KeyframeKind::PropAttach {
+                        if let Some(p) = kf.params.get("prop").and_then(|v| v.as_str()) {
+                            let trimmed = p.trim();
+                            if !trimmed.is_empty() {
+                                prop_names.insert(hash_canonical_str(trimmed), trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (_, clip) in self.bclip_library.iter() {
+            for marker in &clip.markers {
+                if marker.kind == BclipMarkerKind::PropAttach {
+                    let raw = marker.name.trim();
+                    let prop_str = if let Some(rest) = raw.strip_prefix("detach:") {
+                        rest.trim()
+                    } else if let Some((p, _)) = raw.split_once('@') {
+                        p.trim()
+                    } else {
+                        raw
+                    };
+                    if !prop_str.is_empty() {
+                        prop_names.insert(hash_canonical_str(prop_str), prop_str.to_string());
                     }
                 }
             }
@@ -4158,6 +5672,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 NativeCommand::RegisterAnimNames {
                     dict_names: dict_names.into_iter().collect(),
                     clip_names: clip_names.into_iter().collect(),
+                }
+                .into(),
+            );
+        }
+        if !prop_names.is_empty() {
+            self.cmd_scratch.push(
+                NativeCommand::RegisterPropNames {
+                    prop_names: prop_names.into_iter().collect(),
                 }
                 .into(),
             );
@@ -4265,6 +5787,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
         let gen = self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
         if let Some(paths) = self.last_backlot_paths.clone() {
+            self.load_user_body_profiles_from_dir(&paths.user_dir);
+            self.rebuild_runner_body_profiles();
             self.load_loose_clips_from_paths(&paths);
         }
         Some(Ok(gen))
@@ -5338,9 +6862,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                     } else {
                         &mut self.pending_init_cmds
                     };
-                    if self.runner.abort_scene(&mut self.manifests, scene_id, out_cmds) {
+                    if self.runner.stop_scene_graceful(
+                        &mut self.manifests,
+                        scene_id,
+                        Some(&self.main_snapshot),
+                        out_cmds,
+                    ) {
                         self.crash_ring
-                            .push(tick, "plugin_abort_scene", "backlot-sdk");
+                            .push(tick, "plugin_stop_scene_graceful", "backlot-sdk");
                         self.dispatch_scene_end_into(scene_id, tick, in_tick);
                     }
                 }
@@ -5366,6 +6895,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                     ) {
                         if scene_hash == hash_canonical_str("floss_dance") {
                             self.push_toast_info("Floss Emote", "Playing dance emote (press F7 to stop)");
+                        } else if scene_hash == hash_canonical_str("tonic_care_feed") {
+                            self.push_toast_info(
+                                "Frontier Tonic Care",
+                                "2-actor kneeling + tonic bottle + facial soft tissue (press F11 to stop)",
+                            );
                         }
                         let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, actor_handle, scene_hash);
                         let _ = self.dispatch_hook_into_depth(&ev, in_tick, depth + 1, false, 0.0);
@@ -5420,6 +6954,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                     ) {
                         if scene_hash == hash_canonical_str("floss_dance") {
                             self.push_toast_info("Floss Emote", "Playing dance emote (press F7 to stop)");
+                        } else if scene_hash == hash_canonical_str("tonic_care_feed") {
+                            self.push_toast_info(
+                                "Frontier Tonic Care",
+                                "2-actor kneeling + tonic bottle + facial soft tissue (press F11 to stop)",
+                            );
                         }
                         let primary_actor = actor_handles.first().copied().unwrap_or(0);
                         let ev = HookEvent::new(HookKind::OnSceneStart, tick, sid, primary_actor, scene_hash);
@@ -5852,7 +7391,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } => {
                     let (raw, gen) = unpack_opaque_handle(actor_handle);
                     let actor = EntityHandle::new(raw, gen);
-                    let _ = self.play_clip_owned(
+                    let _ = self.play_clip_owned_into(
                         actor,
                         owner_id,
                         &clip_ref,
@@ -5865,6 +7404,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                             additive,
                             duration_sec,
                         },
+                        in_tick,
                     );
                 }
                 DeferredPluginAction::StopClip {
@@ -5873,7 +7413,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } => {
                     let (raw, gen) = unpack_opaque_handle(actor_handle);
                     let actor = EntityHandle::new(raw, gen);
-                    let _ = self.stop_clip(actor, blend_out_sec);
+                    let _ = self.stop_clip_into(actor, blend_out_sec, in_tick);
                 }
                 DeferredPluginAction::PlayAudio {
                     owner_id: _,
@@ -6027,6 +7567,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let mut timing = TickTimingBreakdown::default();
 
         let res = catch_unwind(AssertUnwindSafe(|| {
+            let pre_tick_pending_len = self.pending_init_cmds.len();
             self.last_tick = tick;
             self.cmd_scratch.clear();
             self.stamped_scratch.clear();
@@ -6367,30 +7908,136 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
 
             let t_stage0 = std::time::Instant::now();
+            let tick_dt = if frame_dt_sec.is_finite() && frame_dt_sec > 0.0 {
+                frame_dt_sec as f32
+            } else {
+                0.016
+            };
             // Advance synchronous Stage 2 scenes and emit OnSceneEnd for any completed/aborted scenes.
             self.runner
                 .active_scene_ids(&mut self.active_scene_ids_scratch);
-            self.runner.tick_with_clips(
+            self.ground_probe_actors_scratch.clear();
+            self.runner
+                .active_scene_actors(&mut self.ground_probe_actors_scratch);
+            self.ground_probes_map.clear();
+            if !self.ground_probe_actors_scratch.is_empty() {
+                self.ground_probe_reqs_scratch.clear();
+                let mut probed_handles: Vec<EntityHandle> =
+                    Vec::with_capacity(self.ground_probe_actors_scratch.len());
+                for &ah in &self.ground_probe_actors_scratch {
+                    if let Some(actor) = self.main_snapshot.actors.iter().find(|a| a.handle == ah) {
+                        let bones = self.main_snapshot.bones_for(actor);
+                        let rays = build_foot_ground_probes(actor, bones, &[ah]);
+                        self.ground_probe_reqs_scratch.extend_from_slice(&rays);
+                        probed_handles.push(ah);
+                    }
+                }
+                if !self.ground_probe_reqs_scratch.is_empty() {
+                    let hits = self
+                        .bridge
+                        .probe_world_batch(&self.ground_probe_reqs_scratch);
+                    for (idx, ah) in probed_handles.into_iter().enumerate() {
+                        let base = idx * 4;
+                        let arr = [
+                            hits.get(base).copied().flatten(),
+                            hits.get(base + 1).copied().flatten(),
+                            hits.get(base + 2).copied().flatten(),
+                            hits.get(base + 3).copied().flatten(),
+                        ];
+                        if arr.iter().any(Option::is_some) {
+                            self.ground_probes_map.insert(ah, arr);
+                        }
+                    }
+                }
+            }
+            self.runner.tick_with_ground_probes(
                 &self.main_snapshot,
                 &mut self.manifests,
                 self.cached_cast_view.as_ref(),
                 Some(&self.nudges),
                 Some(&self.bclip_library),
+                (!self.ground_probes_map.is_empty()).then_some(&self.ground_probes_map),
                 &mut self.cmd_scratch,
             );
-            let approach_failures = self.runner.drain_approach_failures();
-            if !approach_failures.is_empty()
-                && self.hooks.has_active_listeners(HookKind::OnApproachFailed)
             {
+                let deform_buf = self.runner.active_deform_buffer();
+                let active_backend = match backlot_native::active_render_backend() {
+                    backlot_native::ActiveRenderBackend::Dx12 => {
+                        backlot_native::Tier2GraphicsBackend::DirectX12
+                    }
+                    backlot_native::ActiveRenderBackend::Vulkan => {
+                        backlot_native::Tier2GraphicsBackend::Vulkan
+                    }
+                    backlot_native::ActiveRenderBackend::None => {
+                        backlot_native::Tier2GraphicsBackend::CpuReference
+                    }
+                };
+                let deform_queue = backlot_native::global_deform_queue();
+                deform_queue.set_active_backend(active_backend);
+                if !deform_buf.actors.is_empty() || deform_queue.has_published() {
+                    let _ = deform_queue.publish_with(|dst| {
+                        dst.clear_for_tick(deform_buf.tick, active_backend);
+                        let mut actor_prims = [backlot_native::NativeDeformFieldPod::default();
+                            backlot_native::MAX_TIER2_PRIMITIVES_PER_ACTOR];
+                        for entry in &deform_buf.actors {
+                            let mut count = 0usize;
+                            for pod in deform_buf.iter_primitives_for_slot(entry.actor_slot) {
+                                if count >= backlot_native::MAX_TIER2_PRIMITIVES_PER_ACTOR {
+                                    break;
+                                }
+                                actor_prims[count] =
+                                    backlot_native::NativeDeformFieldPod::from_bytes(
+                                        &pod.to_bytes(),
+                                    );
+                                count += 1;
+                            }
+                            let _ = dst.push_actor_primitives(
+                                backlot_native::Tier2ActorBinding {
+                                    actor: entry.actor_id,
+                                    actor_slot: entry.actor_slot,
+                                    actor_entity_ptr: 0,
+                                    vertex_buffer_hash: 0,
+                                    primitive_offset: 0,
+                                    primitive_count: 0,
+                                    tier1_region_mask: entry.tier1_coverage.tier1_region_mask,
+                                },
+                                &actor_prims[..count],
+                            );
+                        }
+                    });
+                }
+            }
+            for marker in self.runner.drain_bclip_markers() {
+                if marker.kind == BclipMarkerKind::AudioCue && !marker.name.is_empty() {
+                    self.audio_cue_names
+                        .insert(hash_canonical_str(&marker.name), marker.name);
+                }
+            }
+            let approach_failures = self.runner.drain_approach_failures();
+            if !approach_failures.is_empty() {
                 for (sid, actor, reason_hash) in approach_failures {
-                    let ev = HookEvent::new(
-                        HookKind::OnApproachFailed,
-                        tick,
-                        sid,
-                        pack_opaque_handle(actor.raw, actor.gen),
-                        reason_hash,
+                    self.log_msg(
+                        "WARN",
+                        "scene_runner",
+                        &format!(
+                            "approach timed out (scene_instance={sid}, mover={}:{}, scene_hash=0x{reason_hash:016X})",
+                            actor.raw, actor.gen
+                        ),
                     );
-                    let _ = self.dispatch_hook_into_hot(&ev, true, 0.0);
+                    self.push_toast_info(
+                        "Scene Approach Timed Out",
+                        "Could not reach target — move closer on clear ground and try again",
+                    );
+                    if self.hooks.has_active_listeners(HookKind::OnApproachFailed) {
+                        let ev = HookEvent::new(
+                            HookKind::OnApproachFailed,
+                            tick,
+                            sid,
+                            pack_opaque_handle(actor.raw, actor.gen),
+                            reason_hash,
+                        );
+                        let _ = self.dispatch_hook_into_hot(&ev, true, 0.0);
+                    }
                 }
             }
             {
@@ -6425,6 +8072,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 &active_scene_actors,
                 &mut self.cmd_scratch,
             );
+            self.step_first_person_stabilizer_tick(tick_dt);
             timing.stage_us = timing
                 .stage_us
                 .saturating_add(t_stage0.elapsed().as_micros() as u64);
@@ -6490,49 +8138,106 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .saturating_add(t_cast0.elapsed().as_micros() as u64);
 
             let t_audio0 = std::time::Instant::now();
-            self.audio.sync_world(&self.main_snapshot);
-            if self.audio.has_active_voices() || self.lipsync.active_entity_count() > 0 {
-                let dt = if frame_dt_sec.is_finite() && frame_dt_sec > 0.0 {
-                    frame_dt_sec as f32
-                } else {
-                    0.016
-                };
-                let frames =
-                    ((dt * DEFAULT_OUTPUT_SAMPLE_RATE as f32).round() as usize).clamp(64, 4096);
-                let (_pcm, mix_stats) = self.audio.render_offline_frames(frames);
-                let mut speaking = BTreeSet::new();
-                let layer_id = hash_canonical_str("backlot.audio.lipsync");
-                for (ent, win, sr) in mix_stats.lipsync_windows {
-                    speaking.insert(ent);
-                    let frame = self.lipsync.analyze_pcm_window(ent, &win, sr);
-                    let overrides = LipsyncAnalyzer::to_bone_pose_overrides(&frame);
-                    self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
-                        actor: ent,
-                        clip_hash: layer_id,
-                        bone_mask: layer_id,
-                        additive: true,
-                        weight: 1.0,
-                        overrides,
-                    });
-                }
-                for (ent, clear_overrides) in self.lipsync.decay_silent_entities(&speaking, dt) {
-                    let weight = if clear_overrides.iter().all(|o| o.weight <= 0.001) {
-                        0.0
-                    } else {
-                        1.0
-                    };
-                    self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
-                        actor: ent,
-                        clip_hash: layer_id,
-                        bone_mask: layer_id,
-                        additive: true,
-                        weight,
-                        overrides: clear_overrides,
-                    });
-                }
-            }
             self.runner
                 .active_scene_ids(&mut self.post_tick_scene_ids_scratch);
+            let mut audio_cues: Vec<(EntityHandle, InternedId, f32)> = Vec::new();
+            for cmd in &self.cmd_scratch {
+                if let SceneCommand::TriggerAudioCue { actor, cue, volume } = *cmd {
+                    audio_cues.push((actor, cue, volume));
+                }
+            }
+            for (actor, cue, volume) in audio_cues {
+                self.dispatch_audio_cue_command(actor, cue, volume);
+            }
+            self.step_continuous_foley_audio(tick_dt);
+            self.audio.sync_world(&self.main_snapshot);
+            if self.audio.has_active_voices() || self.lipsync.active_entity_count() > 0 {
+                let layer_id = hash_canonical_str("backlot.audio.lipsync");
+                if self.audio.output_backend() == OutputBackendKind::Offline {
+                    let frames = ((tick_dt * DEFAULT_OUTPUT_SAMPLE_RATE as f32).round() as usize)
+                        .clamp(64, 4096);
+                    let (_pcm, mix_stats) = self.audio.render_offline_frames(frames);
+                    let mut speaking = BTreeSet::new();
+                    for (ent, win, sr) in mix_stats.lipsync_windows {
+                        speaking.insert(ent);
+                        let frame = self.lipsync.analyze_pcm_window(ent, &win, sr);
+                        let overrides = LipsyncAnalyzer::to_bone_pose_overrides(&frame);
+                        self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
+                            actor: ent,
+                            clip_hash: layer_id,
+                            bone_mask: layer_id,
+                            additive: true,
+                            weight: 1.0,
+                            overrides,
+                        });
+                    }
+                    for (ent, clear_overrides) in
+                        self.lipsync.decay_silent_entities(&speaking, tick_dt)
+                    {
+                        let weight = if clear_overrides.iter().all(|o| o.weight <= 0.001) {
+                            0.0
+                        } else {
+                            1.0
+                        };
+                        self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
+                            actor: ent,
+                            clip_hash: layer_id,
+                            bone_mask: layer_id,
+                            additive: true,
+                            weight,
+                            overrides: clear_overrides,
+                        });
+                    }
+                } else {
+                    // Live WASAPI / non-blocking audio backend: poll latest completed PCM
+                    // windows lock-free without ever invoking offline rendering on the script fiber.
+                    let fresh = self
+                        .audio
+                        .poll_latest_lipsync_windows(&mut self.lipsync_window_scratch);
+                    if fresh
+                        || (!self.audio.has_active_voices()
+                            && self.lipsync.active_entity_count() > 0)
+                    {
+                        let mut speaking = BTreeSet::new();
+                        if fresh {
+                            for win in &self.lipsync_window_scratch {
+                                speaking.insert(win.entity);
+                                let frame = self.lipsync.analyze_pcm_window(
+                                    win.entity,
+                                    &win.samples_mono,
+                                    win.sample_rate,
+                                );
+                                let overrides = LipsyncAnalyzer::to_bone_pose_overrides(&frame);
+                                self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
+                                    actor: win.entity,
+                                    clip_hash: layer_id,
+                                    bone_mask: layer_id,
+                                    additive: true,
+                                    weight: 1.0,
+                                    overrides,
+                                });
+                            }
+                        }
+                        for (ent, clear_overrides) in
+                            self.lipsync.decay_silent_entities(&speaking, tick_dt)
+                        {
+                            let weight = if clear_overrides.iter().all(|o| o.weight <= 0.001) {
+                                0.0
+                            } else {
+                                1.0
+                            };
+                            self.cmd_scratch.push(SceneCommand::ApplyBonePoseOverrides {
+                                actor: ent,
+                                clip_hash: layer_id,
+                                bone_mask: layer_id,
+                                additive: true,
+                                weight,
+                                overrides: clear_overrides,
+                            });
+                        }
+                    }
+                }
+            }
             for i in 0..self.active_scene_ids_scratch.len() {
                 let sid = self.active_scene_ids_scratch[i];
                 if !self.post_tick_scene_ids_scratch.contains(&sid) {
@@ -6620,13 +8325,41 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .saturating_add(t_overlay0.elapsed().as_micros() as u64);
 
             let t_brg_exec = std::time::Instant::now();
-            for command in self.pending_init_cmds.drain(..) {
+            let pre_len = pre_tick_pending_len.min(self.pending_init_cmds.len());
+            for command in self.pending_init_cmds.drain(..pre_len) {
+                if let SceneCommand::SetGarmentState {
+                    actor,
+                    slot,
+                    state,
+                    ..
+                } = &command
+                {
+                    self.garment_states.insert((*actor, *slot), *state);
+                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
                 });
             }
             for command in self.cmd_scratch.drain(..) {
+                if let SceneCommand::SetGarmentState {
+                    actor,
+                    slot,
+                    state,
+                    ..
+                } = &command
+                {
+                    self.garment_states.insert((*actor, *slot), *state);
+                }
+                self.stamped_scratch.push(StampedCommand {
+                    issued_tick: tick,
+                    command,
+                });
+            }
+            // Flush any late commands queued into `pending_init_cmds` during the tick (such as
+            // teardown `stop_clip` commands emitted by `OnSceneEnd` hooks) AFTER `cmd_scratch`
+            // so earlier commands from the same tick can never overwrite them.
+            for command in self.pending_init_cmds.drain(..) {
                 if let SceneCommand::SetGarmentState {
                     actor,
                     slot,
@@ -6719,7 +8452,60 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         if let Some(proj) = camera {
             #[cfg(feature = "menu")]
+            let wire_scale = (viewport_h.max(360) as f32 / 1080.0).clamp(1.0, 2.0);
+            #[cfg(feature = "menu")]
             let wf = self.ui_ctrl.creator.wireframes;
+
+            // Collect focused actors: player first + active scene actors sorted nearest-first (max 4).
+            #[cfg(feature = "menu")]
+            let focused_actors: Vec<&ActorSnapshot> = {
+                let mut active_sids = Vec::new();
+                self.runner.active_scene_ids(&mut active_sids);
+                let mut active_handles: BTreeSet<EntityHandle> = BTreeSet::new();
+                for &sid in &active_sids {
+                    if let Some(info) = self.runner.active_scene_info(sid) {
+                        for &h in info.role_bindings.values() {
+                            active_handles.insert(h);
+                        }
+                    }
+                }
+                let player_pos = self
+                    .main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == self.main_snapshot.player_handle)
+                    .map_or([0.0; 3], |a| a.root.position);
+                let dist_sq_to_player = |a: &ActorSnapshot| -> f32 {
+                    let dx = a.root.position[0] - player_pos[0];
+                    let dy = a.root.position[1] - player_pos[1];
+                    let dz = a.root.position[2] - player_pos[2];
+                    dx * dx + dy * dy + dz * dz
+                };
+                let mut list: Vec<&ActorSnapshot> = self
+                    .main_snapshot
+                    .actors
+                    .iter()
+                    .filter(|a| {
+                        a.handle == self.main_snapshot.player_handle
+                            || active_handles.contains(&a.handle)
+                    })
+                    .collect();
+                if list.is_empty() {
+                    list.extend(self.main_snapshot.actors.iter());
+                }
+                list.sort_by(|a, b| {
+                    let a_is_player = a.handle == self.main_snapshot.player_handle;
+                    let b_is_player = b.handle == self.main_snapshot.player_handle;
+                    b_is_player
+                        .cmp(&a_is_player)
+                        .then_with(|| dist_sq_to_player(a).total_cmp(&dist_sq_to_player(b)))
+                        .then_with(|| a.handle.raw.cmp(&b.handle.raw))
+                });
+                list.truncate(4);
+                list
+            };
+
+            #[cfg(not(feature = "menu"))]
             for actor in self.main_snapshot.actors.iter().take(16) {
                 let is_player = actor.handle == self.main_snapshot.player_handle;
                 let color = if is_player {
@@ -6736,9 +8522,59 @@ impl<B: GameBridge> RuntimeHost<B> {
                 if is_player {
                     let _ = push_world_axes_3d(&mut dl, proj, actor.root.position, 0.75, 2.0);
                 }
-                #[cfg(feature = "menu")]
+            }
+
+            #[cfg(feature = "menu")]
+            {
+                // Draw crisp local origin axes on player only; NEVER spam 16 random background NPC
+                // bounding boxes when [F9] is open unless `wireframes.show_ik_pins` is explicitly ON!
+                if wf.show_ik_pins {
+                    for actor in self.main_snapshot.actors.iter().take(16) {
+                        let is_player = actor.handle == self.main_snapshot.player_handle;
+                        let color = if is_player {
+                            OverlayColor::CYAN
+                        } else {
+                            OverlayColor::AMBER
+                        };
+                        let center = [
+                            actor.root.position[0],
+                            actor.root.position[1],
+                            actor.root.position[2] + 0.9,
+                        ];
+                        let _ = push_world_box_3d(
+                            &mut dl,
+                            proj,
+                            center,
+                            [0.35, 0.35, 0.9],
+                            1.5 * wire_scale,
+                            color,
+                        );
+                        let _ = push_world_axes_3d(
+                            &mut dl,
+                            proj,
+                            actor.root.position,
+                            if is_player { 0.75 } else { 0.45 },
+                            1.6 * wire_scale,
+                        );
+                    }
+                } else if let Some(player) = self
+                    .main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == self.main_snapshot.player_handle)
+                    .or_else(|| self.main_snapshot.actors.first())
                 {
-                    if wf.show_corridors || wf.show_sockets {
+                    let _ = push_world_axes_3d(
+                        &mut dl,
+                        proj,
+                        player.root.position,
+                        0.55,
+                        1.8 * wire_scale,
+                    );
+                }
+
+                if wf.show_corridors || wf.show_sockets {
+                    for &actor in &focused_actors {
                         let pelvis = [
                             actor.root.position[0],
                             actor.root.position[1],
@@ -6749,12 +8585,443 @@ impl<B: GameBridge> RuntimeHost<B> {
                             proj,
                             pelvis,
                             [0.18, 0.18, 0.18],
-                            1.25,
+                            1.35 * wire_scale,
                             OverlayColor::GREEN,
                         );
                     }
-                    if wf.show_ik_pins {
-                        let _ = push_world_axes_3d(&mut dl, proj, actor.root.position, 0.45, 1.5);
+                }
+
+                if self.ui_ctrl.creator.show_body_proxy {
+                    let manifest_snap = self.manifests.current();
+                    let sel_sock = self.ui_ctrl.creator.selected_socket_name.trim();
+                    for &actor in &focused_actors {
+                        let prof = self.runner.body_profiles().resolve_readonly(
+                            actor_anatomy_key(actor),
+                            actor.skeleton,
+                            &[],
+                        );
+                        let live_bones = self.main_snapshot.bones_for(actor);
+                        let fallback_bones;
+                        let bones: &[(u16, TransformPod)] = if live_bones.is_empty() {
+                            fallback_bones =
+                                default_biped_bones(actor.root, prof.effective_metrics);
+                            &fallback_bones
+                        } else {
+                            live_bones
+                        };
+                        let torso = build_actor_torso_ellipsoids_with_directional(
+                            actor.root,
+                            prof.effective_metrics,
+                            bones,
+                            prof.directional_mm,
+                            GarmentRefitParams::default(),
+                            0.0,
+                            0.0,
+                        );
+                        let torso_colors =
+                            [OverlayColor::GREEN, OverlayColor::AMBER, OverlayColor::CYAN];
+                        for (ellipsoid, col) in torso.iter().zip(torso_colors.iter().copied()) {
+                            let _ = push_world_ellipsoid_wireframe(
+                                &mut dl,
+                                proj,
+                                ellipsoid,
+                                12,
+                                1.6 * wire_scale,
+                                col,
+                            );
+                        }
+                        let bone_pos = |bid: u16| -> Option<[f32; 3]> {
+                            bones
+                                .iter()
+                                .find_map(|&(id, tf)| (id == bid).then_some(tf.position))
+                        };
+                        let arm_r =
+                            (prof.directional_mm.arm_radius_mm as f32 / 1000.0).clamp(0.025, 0.16);
+                        let thigh_r = (prof.directional_mm.thigh_radius_mm as f32 / 1000.0)
+                            .clamp(0.04, 0.22);
+                        let calf_r = (thigh_r * 0.72).clamp(0.03, 0.16);
+                        let limb_pairs: [(u16, u16, f32, OverlayColor); 9] = [
+                            (SKEL_L_UPPER_ARM, SKEL_L_FOREARM, arm_r, OverlayColor::ACCENT),
+                            (SKEL_L_FOREARM, SKEL_L_HAND, arm_r * 0.85, OverlayColor::ACCENT),
+                            (SKEL_R_UPPER_ARM, SKEL_R_FOREARM, arm_r, OverlayColor::ACCENT),
+                            (SKEL_R_FOREARM, SKEL_R_HAND, arm_r * 0.85, OverlayColor::ACCENT),
+                            (SKEL_L_THIGH, SKEL_L_CALF, thigh_r, OverlayColor::AMBER),
+                            (SKEL_L_CALF, SKEL_L_FOOT, calf_r, OverlayColor::AMBER),
+                            (SKEL_R_THIGH, SKEL_R_CALF, thigh_r, OverlayColor::AMBER),
+                            (SKEL_R_CALF, SKEL_R_FOOT, calf_r, OverlayColor::AMBER),
+                            (SKEL_NECK_1, SKEL_HEAD, 0.065, OverlayColor::CYAN),
+                        ];
+                        for (b0, b1, radius, col) in limb_pairs {
+                            if let (Some(start), Some(end)) = (bone_pos(b0), bone_pos(b1)) {
+                                let cap = OrientedCapsule { start, end, radius };
+                                let _ = push_world_capsule_wireframe(
+                                    &mut dl,
+                                    proj,
+                                    &cap,
+                                    8,
+                                    1.35 * wire_scale,
+                                    col,
+                                );
+                            }
+                        }
+                        if !sel_sock.is_empty() {
+                            let sock_opt = prof
+                                .resolve_socket(sel_sock)
+                                .or_else(|| manifest_snap.sockets.get(sel_sock));
+                            if let Some(sock) = sock_opt {
+                                let parent_bid = resolve_bone_id(&sock.parent_bone);
+                                let parent_tf = bones
+                                    .iter()
+                                    .find_map(|&(id, tf)| (id == parent_bid).then_some(tf))
+                                    .unwrap_or(actor.root);
+                                let sock_world = vec3_add(
+                                    parent_tf.position,
+                                    quat_rotate_vec3(parent_tf.rotation, sock.offset_local),
+                                );
+                                let _ = push_world_axes_3d(
+                                    &mut dl,
+                                    proj,
+                                    sock_world,
+                                    0.14,
+                                    2.0 * wire_scale,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if self.ui_ctrl.creator.show_corridor_debug || wf.show_corridors {
+                    let manifest_snap = self.manifests.current();
+                    let mut active_sids = Vec::new();
+                    self.runner.active_scene_ids(&mut active_sids);
+                    for sid in active_sids {
+                        let Some(info) = self.runner.active_scene_info(sid) else {
+                            continue;
+                        };
+                        let Some(spec) = manifest_snap.scenes.get(&info.scene_hash) else {
+                            continue;
+                        };
+                        let Some(node) =
+                            spec.nodes.iter().find(|n| n.id == info.current_node_id)
+                        else {
+                            continue;
+                        };
+                        let pack_id = manifest_snap
+                            .scene_packs
+                            .get(&info.scene_hash)
+                            .map(String::as_str);
+                        let telemetry = self.runner.all_corridor_telemetry(sid);
+
+                        for anchor in node.all_contact_anchors() {
+                            if anchor.kind != ContactAnchorKind::CorridorAlign {
+                                continue;
+                            }
+                            let Some(&dst_h) = info.role_bindings.get(&anchor.target_role) else {
+                                continue;
+                            };
+                            let Some(dst_actor) =
+                                self.main_snapshot.actors.iter().find(|a| a.handle == dst_h)
+                            else {
+                                continue;
+                            };
+                            let candidates = anchor.resolved_target_candidates();
+                            let dst_name = candidates
+                                .iter()
+                                .copied()
+                                .find(|c| telemetry.iter().any(|(tid, _)| tid == c))
+                                .or_else(|| candidates.first().copied())
+                                .unwrap_or("SKEL_Pelvis");
+                            let dst_prof = self.runner.body_profiles().resolve_readonly(
+                                actor_anatomy_key(dst_actor),
+                                dst_actor.skeleton,
+                                &[],
+                            );
+                            let live_bones = self.main_snapshot.bones_for(dst_actor);
+                            let fallback_bones;
+                            let bones: &[(u16, TransformPod)] = if live_bones.is_empty() {
+                                fallback_bones =
+                                    default_biped_bones(dst_actor.root, dst_prof.effective_metrics);
+                                &fallback_bones
+                            } else {
+                                live_bones
+                            };
+                            let bone_tf = |name: &str| -> TransformPod {
+                                let bid = resolve_bone_id(name);
+                                bones
+                                    .iter()
+                                    .find_map(|&(id, tf)| (id == bid).then_some(tf))
+                                    .unwrap_or(dst_actor.root)
+                            };
+                            let corridor_socket = manifest_snap.resolve_socket_for_actor(
+                                pack_id.unwrap_or(""),
+                                dst_name,
+                                Some(dst_prof.as_ref()),
+                            );
+                            let (base_tf, socket_local_off) = match corridor_socket {
+                                Some(s) => (bone_tf(&s.parent_bone), s.offset_local),
+                                None => (bone_tf(dst_name), [0.0; 3]),
+                            };
+                            let base_pos = vec3_add(
+                                base_tf.position,
+                                quat_rotate_vec3(base_tf.rotation, socket_local_off),
+                            );
+                            let corridor_pos = vec3_add(
+                                base_pos,
+                                quat_rotate_vec3(dst_actor.root.rotation, anchor.offset_local),
+                            );
+                            let corridor_rot = corridor_socket.map_or(base_tf.rotation, |s| {
+                                quat_mul(base_tf.rotation, euler_deg_to_quat_arr(s.rotation_deg))
+                            });
+                            let inv_corridor_rot = [
+                                -corridor_rot[0],
+                                -corridor_rot[1],
+                                -corridor_rot[2],
+                                corridor_rot[3],
+                            ];
+                            let entry_radius = corridor_socket
+                                .and_then(|s| s.entry_radius_m)
+                                .unwrap_or(0.03);
+                            let max_depth = anchor
+                                .max_depth_m
+                                .or_else(|| corridor_socket.and_then(|s| s.max_depth_m))
+                                .unwrap_or(0.15)
+                                .max(0.05);
+                            let curve_bend = corridor_socket
+                                .and_then(|s| s.curve_bend_deg)
+                                .unwrap_or([0.0, 0.0]);
+                            let raw_waypoints = corridor_socket
+                                .map_or(&[][..], |s| s.depth_waypoints.as_slice());
+                            let resolved_waypoints: Vec<DepthWaypoint> = raw_waypoints
+                                .iter()
+                                .map(|wp| {
+                                    let mut rwp = wp.clone();
+                                    if let Some(bn) =
+                                        wp.bone.as_deref().filter(|b| !b.trim().is_empty())
+                                    {
+                                        let btf = bone_tf(bn);
+                                        let wp_w = vec3_add(
+                                            btf.position,
+                                            quat_rotate_vec3(btf.rotation, wp.offset_local),
+                                        );
+                                        let rel = vec3_sub(wp_w, corridor_pos);
+                                        let local = quat_rotate_vec3(inv_corridor_rot, rel);
+                                        rwp.offset_local = local;
+                                        rwp.depth_m = local[1].max(0.0);
+                                        rwp.pre_resolved_corridor_local = true;
+                                        if let Some(t_arr) = wp.tangent_local {
+                                            let tw = quat_rotate_vec3(btf.rotation, t_arr);
+                                            rwp.tangent_local = Some(vec3_normalize_or(
+                                                quat_rotate_vec3(inv_corridor_rot, tw),
+                                                [0.0, 1.0, 0.0],
+                                            ));
+                                        }
+                                    }
+                                    rwp
+                                })
+                                .collect();
+
+                            // Entry portal ring + cubic Hermite corridor spline + contact normals.
+                            let _ = push_world_ring_xy(
+                                &mut dl,
+                                proj,
+                                corridor_pos,
+                                entry_radius,
+                                10,
+                                1.5,
+                                OverlayColor::GREEN,
+                            );
+                            const SPLINE_STEPS: usize = 12;
+                            let mut prev_world: Option<[f32; 3]> = None;
+                            for step in 0..=SPLINE_STEPS {
+                                let u = step as f32 / SPLINE_STEPS as f32;
+                                let (p_loc, t_loc) = sample_corridor_hermite_spline(
+                                    &resolved_waypoints,
+                                    curve_bend,
+                                    max_depth,
+                                    u,
+                                );
+                                let p_world = vec3_add(
+                                    corridor_pos,
+                                    quat_rotate_vec3(corridor_rot, [p_loc.x, p_loc.y, p_loc.z]),
+                                );
+                                if let Some(p0) = prev_world {
+                                    let _ = backlot_native::push_world_line_3d(
+                                        &mut dl,
+                                        proj,
+                                        p0,
+                                        p_world,
+                                        2.0,
+                                        OverlayColor::CYAN,
+                                    );
+                                }
+                                if step % 4 == 0 {
+                                    let tang_w = vec3_normalize_or(
+                                        quat_rotate_vec3(corridor_rot, [t_loc.x, t_loc.y, t_loc.z]),
+                                        [0.0, 1.0, 0.0],
+                                    );
+                                    let norm_w = vec3_normalize_or(
+                                        vec3_cross(tang_w, [1.0, 0.0, 0.0]),
+                                        [0.0, 0.0, 1.0],
+                                    );
+                                    let n_end = vec3_add(p_world, vec3_scale(norm_w, 0.06));
+                                    let _ = backlot_native::push_world_line_3d(
+                                        &mut dl,
+                                        proj,
+                                        p_world,
+                                        n_end,
+                                        1.4,
+                                        OverlayColor::AMBER,
+                                    );
+                                }
+                                prev_world = Some(p_world);
+                            }
+
+                            // Waypoint rings along the resolved corridor.
+                            for wp in &resolved_waypoints {
+                                let wp_world = vec3_add(
+                                    corridor_pos,
+                                    quat_rotate_vec3(corridor_rot, wp.offset_local),
+                                );
+                                let wp_r = wp.radius_m.unwrap_or(entry_radius).max(0.015);
+                                let _ = push_world_ring_xy(
+                                    &mut dl,
+                                    proj,
+                                    wp_world,
+                                    wp_r,
+                                    8,
+                                    1.25,
+                                    OverlayColor::AMBER,
+                                );
+                            }
+
+                            // Live corridor contact depth marker + surface normal tick.
+                            let bare_name = dst_name.rsplit_once(':').map_or(dst_name, |(_, b)| b);
+                            let tel_opt = telemetry
+                                .iter()
+                                .find(|(cid, _)| cid == dst_name || cid == bare_name)
+                                .map(|(_, t)| t.clone());
+                            if let Some(tel) = tel_opt {
+                                let (p_loc, t_loc) = sample_corridor_hermite_spline(
+                                    &resolved_waypoints,
+                                    curve_bend,
+                                    max_depth,
+                                    tel.normalized_depth.clamp(0.0, 1.0),
+                                );
+                                let contact_w = vec3_add(
+                                    corridor_pos,
+                                    quat_rotate_vec3(corridor_rot, [p_loc.x, p_loc.y, p_loc.z]),
+                                );
+                                let _ = push_world_ring_xy(
+                                    &mut dl,
+                                    proj,
+                                    contact_w,
+                                    (entry_radius * 0.85).max(0.02),
+                                    8,
+                                    2.0,
+                                    if tel.entry_contact {
+                                        OverlayColor::RED
+                                    } else {
+                                        OverlayColor::AMBER
+                                    },
+                                );
+                                let tang_w = vec3_normalize_or(
+                                    quat_rotate_vec3(corridor_rot, [t_loc.x, t_loc.y, t_loc.z]),
+                                    [0.0, 1.0, 0.0],
+                                );
+                                let _ = backlot_native::push_world_line_3d(
+                                    &mut dl,
+                                    proj,
+                                    contact_w,
+                                    vec3_add(contact_w, vec3_scale(tang_w, 0.08)),
+                                    2.0,
+                                    OverlayColor::RED,
+                                );
+                            }
+                        }
+                    }
+
+                    // Grounding & foot-lock debug indicators + world probe contact normals.
+                    if self.ui_ctrl.creator.show_corridor_debug {
+                        for &actor in &focused_actors {
+                            let gn = vec3_normalize_or(actor.ground_normal, [0.0, 0.0, 1.0]);
+                            let g_base = actor.root.position;
+                            let _ = backlot_native::push_world_line_3d(
+                                &mut dl,
+                                proj,
+                                g_base,
+                                vec3_add(g_base, vec3_scale(gn, 0.28)),
+                                1.6,
+                                OverlayColor::GREEN,
+                            );
+
+                            let live_bones = self.main_snapshot.bones_for(actor);
+                            let fallback_bones;
+                            let bones: &[(u16, TransformPod)] = if live_bones.is_empty() {
+                                fallback_bones = default_biped_bones(actor.root, actor.skeleton);
+                                &fallback_bones
+                            } else {
+                                live_bones
+                            };
+                            for (foot_idx, foot_bid) in [SKEL_L_FOOT, SKEL_R_FOOT].into_iter().enumerate() {
+                                let foot_ground_z = self
+                                    .ground_probes_map
+                                    .get(&actor.handle)
+                                    .and_then(|hits| {
+                                        hits[foot_idx * 2..foot_idx * 2 + 2]
+                                            .iter()
+                                            .flatten()
+                                            .map(|h| h.position[2])
+                                            .reduce(f32::max)
+                                    })
+                                    .unwrap_or(actor.root.position[2]);
+                                if let Some(ftf) = bones
+                                    .iter()
+                                    .find_map(|&(id, tf)| (id == foot_bid).then_some(tf))
+                                {
+                                    let locked_like =
+                                        (ftf.position[2] - foot_ground_z).abs() <= 0.16;
+                                    let ring_col = if locked_like {
+                                        OverlayColor::GREEN
+                                    } else {
+                                        OverlayColor::AMBER
+                                    };
+                                    let _ = push_world_ring_xy(
+                                        &mut dl,
+                                        proj,
+                                        ftf.position,
+                                        0.08,
+                                        8,
+                                        1.5,
+                                        ring_col,
+                                    );
+                                }
+                                if let Some(hits) = self.ground_probes_map.get(&actor.handle) {
+                                    for hit in hits[foot_idx * 2..foot_idx * 2 + 2]
+                                        .iter()
+                                        .flatten()
+                                    {
+                                        let hn = vec3_normalize_or(hit.normal, [0.0, 0.0, 1.0]);
+                                        let _ = push_world_ring_xy(
+                                            &mut dl,
+                                            proj,
+                                            hit.position,
+                                            0.045,
+                                            6,
+                                            1.4,
+                                            OverlayColor::CYAN,
+                                        );
+                                        let _ = backlot_native::push_world_line_3d(
+                                            &mut dl,
+                                            proj,
+                                            hit.position,
+                                            vec3_add(hit.position, vec3_scale(hn, 0.22)),
+                                            1.6,
+                                            OverlayColor::CYAN,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6794,63 +9061,112 @@ impl<B: GameBridge> RuntimeHost<B> {
         #[cfg(feature = "menu")]
         {
             if self.ui_ctrl.creator.visible {
-                let cx = (viewport_w.max(480) as f32) - 392.0;
-                let cy = if self.perf_hud_visible { 246.0f32 } else { 180.0f32 };
-                let cw = 368.0f32;
-                let ch = 36.0 + (CREATOR_OVERLAY_ROW_COUNT as f32) * 18.0 + 12.0;
-                dl.push_filled_rect(cx, cy, cw, ch, OverlayColor::PANEL_BG);
-                dl.push_filled_rect(cx, cy, cw, 24.0, OverlayColor::HEADER_BG);
-                dl.push_rect_outline(cx, cy, cw, ch, 1.5, OverlayColor::CYAN);
-                dl.push_text(
-                    cx + 8.0,
-                    cy + 5.0,
-                    1.0,
-                    OverlayColor::WHITE,
-                    "CREATOR OVERLAY [F9 | Arrows | Enter | Esc]",
+                let lay = CreatorOverlayLayout::compute(viewport_w, viewport_h, self.perf_hud_visible);
+                let pad_x = (10.0 * lay.ui_scale).round();
+                dl.push_filled_rect(lay.x, lay.y, lay.width, lay.height, OverlayColor::PANEL_BG);
+                dl.push_filled_rect(
+                    lay.x,
+                    lay.y,
+                    lay.width,
+                    lay.header_h,
+                    OverlayColor::HEADER_BG,
                 );
+                dl.push_rect_outline(
+                    lay.x,
+                    lay.y,
+                    lay.width,
+                    lay.height,
+                    (1.75 * lay.ui_scale).max(1.5),
+                    OverlayColor::CYAN,
+                );
+                let header_text_y =
+                    lay.y + ((lay.header_h - 8.0 * lay.header_text_scale) * 0.5).max(2.0);
+                dl.push_text(
+                    lay.x + pad_x,
+                    header_text_y,
+                    lay.header_text_scale,
+                    OverlayColor::WHITE,
+                    "CREATOR OVERLAY [F9 | Collision Proxy Volumes]",
+                );
+
+                // Bright 1-line live telemetry bar immediately beneath the header.
                 let c = &self.ui_ctrl.creator;
-                let rows: [String; CREATOR_OVERLAY_ROW_COUNT] = [
-                    format!("Play / Pause: {}", if c.timeline.paused { "PAUSED" } else { "PLAYING" }),
-                    format!(
-                        "Step Frame: scene={:?} phase={:.2}",
-                        c.timeline.active_scene_id, c.timeline.normalized_phase
-                    ),
-                    format!("Playback Rate: {:.2}x", c.timeline.playback_rate),
-                    format!("Phase Warp: profile={}", c.timeline.phase_warp_profile),
-                    format!("Nudge dY: {:.1} mm", c.sliders.nudge_dy_mm),
-                    format!("Nudge dZ: {:.1} mm", c.sliders.nudge_dz_mm),
-                    format!("Spring Freq Scale: {:.2}x", c.sliders.spring_freq_scale),
-                    format!("Spring Damp Scale: {:.2}x", c.sliders.spring_damping_scale),
-                    format!("Contact Driver Wt: {:.2}", c.sliders.contact_driver_weight),
-                    format!(
-                        "1P Head Stabilizer: {}",
-                        if c.sliders.first_person_stabilizer { "ON" } else { "OFF" }
-                    ),
-                    format!(
-                        "Wireframes: C={} S={} IK={} SDF={}",
-                        c.wireframes.show_corridors as u8,
-                        c.wireframes.show_sockets as u8,
-                        c.wireframes.show_ik_pins as u8,
-                        c.wireframes.show_sdf_slice as u8,
-                    ),
-                    "Action: Save Nudges".to_string(),
-                    "Action: Hot Reload Packs & Scripts".to_string(),
-                ];
+                let skel_stats = backlot_native::cr_skeleton_hook::cr_skeleton_hook_stats();
+                let cr_state = if skel_stats.pre_expr_installed && skel_stats.write_enabled {
+                    "ARMED"
+                } else if skel_stats.installed && skel_stats.write_enabled {
+                    "SKEL"
+                } else if skel_stats.installed || skel_stats.pre_expr_installed {
+                    "SAFE"
+                } else {
+                    "IDLE"
+                };
+                let telemetry_line = format!(
+                    "crFrame: {cr_state} (pre={}) | BodyProxy: {} | GroundDebug: {} | ActiveScenes: {}",
+                    skel_stats.pre_expr_calls,
+                    if c.show_body_proxy { "ON" } else { "OFF" },
+                    if c.show_corridor_debug { "ON" } else { "OFF" },
+                    self.runner.active_count(),
+                );
+                dl.push_filled_rect(
+                    lay.x + 2.0,
+                    lay.telemetry_y,
+                    lay.width - 4.0,
+                    lay.telemetry_h,
+                    OverlayColor::rgba(14, 34, 46, 235),
+                );
+                let inner_w = (lay.width - 2.0 * pad_x).max(120.0);
+                let est_chars = telemetry_line.len().max(1) as f32;
+                let telemetry_scale = (inner_w / (est_chars * 6.8))
+                    .min(0.95 * lay.ui_scale)
+                    .clamp(0.75, 1.8);
+                let telemetry_text_y =
+                    lay.telemetry_y + ((lay.telemetry_h - 8.0 * telemetry_scale) * 0.5).max(1.0);
+                let telemetry_color = if skel_stats.pre_expr_installed && skel_stats.write_enabled {
+                    OverlayColor::GREEN
+                } else if c.show_body_proxy || c.show_corridor_debug {
+                    OverlayColor::CYAN
+                } else {
+                    OverlayColor::AMBER
+                };
+                dl.push_text(
+                    lay.x + pad_x,
+                    telemetry_text_y,
+                    telemetry_scale,
+                    telemetry_color,
+                    telemetry_line,
+                );
+
+                let rows = c.row_labels();
                 let sel = c.selected_row.min(CREATOR_OVERLAY_ROW_COUNT - 1);
-                let mut ry = cy + 32.0;
+                let row_text_offset = ((lay.row_h - 8.0 * lay.text_scale) * 0.5).max(1.0);
+                let mut ry = lay.row_y0;
                 for (r_idx, row_label) in rows.iter().enumerate() {
                     let is_sel = r_idx == sel;
                     if is_sel {
-                        dl.push_filled_rect(cx + 6.0, ry - 2.0, cw - 12.0, 16.0, OverlayColor::HEADER_BG);
+                        dl.push_filled_rect(
+                            lay.x + 6.0 * lay.ui_scale,
+                            ry + 0.5,
+                            lay.width - 12.0 * lay.ui_scale,
+                            (lay.row_h - 1.0).max(10.0),
+                            OverlayColor::HEADER_BG,
+                        );
                     }
+                    let row_color = if is_sel {
+                        OverlayColor::CYAN
+                    } else if row_label.ends_with(": ON") {
+                        OverlayColor::GREEN
+                    } else {
+                        OverlayColor::WHITE
+                    };
                     dl.push_text(
-                        cx + 10.0,
-                        ry,
-                        0.95,
-                        if is_sel { OverlayColor::CYAN } else { OverlayColor::WHITE },
+                        lay.x + pad_x,
+                        ry + row_text_offset,
+                        lay.text_scale,
+                        row_color,
                         format!("{}{}", if is_sel { "> " } else { "  " }, row_label),
                     );
-                    ry += 18.0;
+                    ry += lay.row_h;
                 }
             }
 
@@ -7211,6 +9527,8 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     healthy_boot_marked: bool,
     pack_watcher: Option<PackDirWatcher>,
     plugin_watcher: Option<PluginDirWatcher>,
+    #[cfg(feature = "menu")]
+    last_creator_pointer_pos: Option<(i16, i16)>,
 }
 
 impl<B: GameBridge> LiveBootstrapSession<B> {
@@ -7220,6 +9538,23 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         exe_name: &str,
         ipc_port: u16,
         data_root_override: Option<std::path::PathBuf>,
+    ) -> Self {
+        let audio = if std::any::type_name::<B>().ends_with("MockBridge") {
+            // Keep headless/mock unit tests deterministic without opening host WASAPI devices.
+            AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE)
+        } else {
+            AudioEngine::new_live(DEFAULT_OUTPUT_SAMPLE_RATE)
+        };
+        Self::start_with_audio(bridge, game_root, exe_name, ipc_port, data_root_override, audio)
+    }
+
+    pub fn start_with_audio(
+        bridge: B,
+        game_root: impl Into<std::path::PathBuf>,
+        exe_name: &str,
+        ipc_port: u16,
+        data_root_override: Option<std::path::PathBuf>,
+        audio: AudioEngine,
     ) -> Self {
         let profile = detect_target_profile(exe_name);
         let paths = BacklotPaths::resolve(game_root, data_root_override);
@@ -7254,8 +9589,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             || bridge_caps.supports_continuous_euphoria
             || bridge_caps.supports_scaleform_hud;
 
-        let mut host = RuntimeHost::new(bridge, &[]);
+        let mut host = RuntimeHost::new_with_audio(bridge, &[], audio);
         host.target_profile = profile.clone();
+        host.set_backlot_paths(paths.clone());
         host.set_crash_log_path(paths.logs_dir.join("BacklotCrash.json"));
         host.set_safe_mode(boot_decision.safe_mode_active, boot_decision.reason.clone());
         if let Some(log) = &logger {
@@ -7387,6 +9723,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
         let ipc = match StudioIpcServer::bind(ipc_port) {
             Ok(server) => {
+                let summary = host.live_world_summary();
+                let traces = host.bridge.recent_native_traces(128);
+                let profiler = host.build_ipc_profiler_entries();
+                let telemetry = host.build_ipc_telemetry_payload();
+                let perf_summary = host.perf_summary();
+                let recent_logs = host.build_ipc_recent_logs();
+                let streaming_stats = host.streaming_snapshot();
                 if let Ok(mut guard) = server.state().lock() {
                     guard.status = backlot_bridge::LiveSessionStatus {
                         attached: true,
@@ -7398,13 +9741,17 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         loaded_plugins: host.loaded_plugin_count(),
                     };
                     guard.boot_selftest = boot_report.to_ipc_summary();
+                    guard.snapshot = summary;
+                    guard.native_traces = traces;
+                    guard.profiler = profiler;
+                    guard.telemetry = telemetry;
+                    guard.perf_summary = perf_summary;
+                    if let Some((mapped, latest)) = recent_logs {
+                        guard.recent_logs = mapped;
+                        guard.latest_log_seq = latest;
+                    }
+                    guard.streaming_stats = streaming_stats;
                 }
-                host.sync_ipc_snapshot(server.state());
-                host.sync_ipc_profiler(server.state());
-                host.sync_ipc_telemetry(server.state());
-                host.sync_ipc_perf(server.state());
-                host.sync_ipc_logs(server.state());
-                host.sync_ipc_streaming(server.state());
                 if let Some(log) = &logger {
                     let _ = log.log(
                         "INFO",
@@ -7438,7 +9785,25 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             healthy_boot_marked: false,
             pack_watcher,
             plugin_watcher,
+            #[cfg(feature = "menu")]
+            last_creator_pointer_pos: None,
         }
+    }
+
+    #[cfg(feature = "menu")]
+    fn close_creator_overlay(&mut self) {
+        if self.host.ui_ctrl.creator.pending_action_count() > 0 {
+            let _ = self.host.process_creator_overlay_actions();
+        }
+        self.host.ui_ctrl.creator.visible = false;
+        self.host.ui_ctrl.creator.show_body_proxy = false;
+        self.host.body_proxy_wireframe_on = false;
+        self.host.ui_ctrl.creator.show_corridor_debug = false;
+        self.host.corridor_debug_wireframe_on = false;
+        self.host.ui_ctrl.creator.wireframes = OverlayWireframeFlags::default();
+        self.last_creator_pointer_pos = None;
+        self.host
+            .push_toast_info("Creator Overlay", "Creator Overlay OFF");
     }
 
     /// Returns `true` when the current session started in crash-loop or forced Safe Mode.
@@ -7456,6 +9821,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             {
                 let wf = self.host.ui_ctrl.creator.wireframes;
                 self.host.ui_ctrl.creator.visible
+                    || self.host.ui_ctrl.creator.show_body_proxy
+                    || self.host.ui_ctrl.creator.show_corridor_debug
                     || wf.show_corridors
                     || wf.show_sockets
                     || wf.show_ik_pins
@@ -7571,32 +9938,38 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         #[cfg(feature = "menu")]
         {
             let mut pointers = Vec::new();
-            backlot_native::global_overlay_queue().drain_pointers(32, &mut pointers);
-            let (vw, _vh) = backlot_native::global_overlay_queue().viewport_size();
-            let creator_x = (vw.max(480) as f32) - 392.0;
-            let creator_y = if self.host.perf_hud_visible { 246.0f32 } else { 180.0f32 };
-            let creator_w = 368.0f32;
-            let creator_row_y0 = creator_y + 30.0;
+            backlot_native::global_overlay_queue().drain_pointers(128, &mut pointers);
+            let (vw, vh) = backlot_native::global_overlay_queue().viewport_size();
+            let creator_lay = CreatorOverlayLayout::compute(vw, vh, self.host.perf_hud_visible);
             for ptr in pointers {
                 let px = ptr.x as f32;
                 let py = ptr.y as f32;
                 let mut handled_by_creator = false;
-                if self.host.ui_ctrl.creator.visible
-                    && px >= creator_x
-                    && px <= creator_x + creator_w
-                    && py >= creator_row_y0
-                {
-                    let row = ((py - creator_row_y0) / 18.0) as usize;
-                    if row < CREATOR_OVERLAY_ROW_COUNT {
+                if self.host.ui_ctrl.creator.visible {
+                    if let Some(row) = creator_lay.hit_test_row(px, py) {
                         handled_by_creator = true;
                         match ptr.kind {
                             backlot_native::OverlayPointerKind::Move => {
-                                self.host.ui_ctrl.creator.selected_row = row;
+                                let moved_enough = match self.last_creator_pointer_pos {
+                                    None => true,
+                                    Some((prev_x, prev_y)) => {
+                                        let dx = (i32::from(ptr.x) - i32::from(prev_x)).abs();
+                                        let dy = (i32::from(ptr.y) - i32::from(prev_y)).abs();
+                                        dx.max(dy) >= 2
+                                    }
+                                };
+                                if moved_enough {
+                                    self.host.ui_ctrl.creator.selected_row = row;
+                                }
                             }
                             backlot_native::OverlayPointerKind::LeftDown => {
                                 self.host.ui_ctrl.creator.selected_row = row;
-                                if (2..=8).contains(&row) {
-                                    let dir = if px < creator_x + creator_w * 0.5 { -1 } else { 1 };
+                                if CreatorOverlayState::row_is_horizontal_slider(row) {
+                                    let dir = if px < creator_lay.x + creator_lay.width * 0.5 {
+                                        -1
+                                    } else {
+                                        1
+                                    };
                                     self.host.ui_ctrl.creator.adjust_horizontal(dir);
                                 } else {
                                     self.host.ui_ctrl.creator.activate_selected();
@@ -7606,6 +9979,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                             | backlot_native::OverlayPointerKind::LeftUp => {}
                         }
                     }
+                }
+                if ptr.kind == backlot_native::OverlayPointerKind::Move {
+                    self.last_creator_pointer_pos = Some((ptr.x, ptr.y));
                 }
                 if !handled_by_creator && self.host.menu_host.is_open() {
                     match ptr.kind {
@@ -7645,13 +10021,16 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         }
         let mut keys = Vec::new();
-        backlot_native::global_overlay_queue().drain_keys(32, &mut keys);
+        backlot_native::global_overlay_queue().drain_keys(128, &mut keys);
         let _now_ms = (self.host.main_snapshot.sim_time_sec.max(0.0) * 1000.0) as u64;
         for ev in keys {
             if ev.focus_lost {
                 self.host.live_freecam_held_keys.clear();
                 #[cfg(feature = "menu")]
-                self.host.ui_ctrl.arbiter.on_focus_lost();
+                {
+                    self.host.ui_ctrl.arbiter.on_focus_lost();
+                    self.last_creator_pointer_pos = None;
+                }
                 continue;
             }
             if ev.is_down {
@@ -7671,15 +10050,33 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     .arbiter
                     .set_modifiers(u32::from(ev.modifiers));
             }
-            if ev.is_down && !ev.was_down {
-                if ev.vk == 0x79 {
+            let is_fresh_press = ev.is_down && !ev.was_down;
+            #[cfg(feature = "menu")]
+            let is_menu_dir_repeat = ev.is_down
+                && ev.was_down
+                && (self.host.ui_ctrl.creator.visible || self.host.menu_host.is_open())
+                && matches!(
+                    ev.vk,
+                    0x25 | 0x26
+                        | 0x27
+                        | 0x28
+                        | backlot_native::VK_GAMEPAD_DPAD_UP
+                        | backlot_native::VK_GAMEPAD_DPAD_DOWN
+                        | backlot_native::VK_GAMEPAD_DPAD_LEFT
+                        | backlot_native::VK_GAMEPAD_DPAD_RIGHT
+                );
+            #[cfg(not(feature = "menu"))]
+            let is_menu_dir_repeat = false;
+
+            if is_fresh_press || is_menu_dir_repeat {
+                if is_fresh_press && ev.vk == 0x79 {
                     // VK_F10: toggle live resmon Perf HUD
                     self.host.toggle_perf_hud();
                     continue;
                 }
                 #[cfg(feature = "menu")]
                 {
-                    if ev.vk == 0x73 {
+                    if is_fresh_press && ev.vk == 0x73 {
                         // VK_F4: toggle interactive menu drawer
                         let next_open = !self.host.menu_host.is_open();
                         self.host.menu_host.set_open(next_open);
@@ -7689,9 +10086,36 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         }
                         continue;
                     }
-                    if ev.vk == 0x78 {
-                        // VK_F9: toggle creator overlay
-                        self.host.ui_ctrl.creator.toggle_visible();
+                    if is_fresh_press && ev.vk == 0x78 {
+                        // VK_F9: toggle creator overlay + auto-enable Body Proxy wireframe & Toast
+                        if self.host.ui_ctrl.creator.visible {
+                            self.close_creator_overlay();
+                        } else {
+                            self.host.ui_ctrl.creator.visible = true;
+                            self.last_creator_pointer_pos = None;
+                            let wf = self.host.ui_ctrl.creator.wireframes;
+                            let any_wireframe = self.host.ui_ctrl.creator.show_body_proxy
+                                || self.host.ui_ctrl.creator.show_corridor_debug
+                                || wf.show_corridors
+                                || wf.show_sockets
+                                || wf.show_ik_pins
+                                || wf.show_sdf_slice;
+                            if !any_wireframe {
+                                self.host.ui_ctrl.creator.show_body_proxy = true;
+                                self.host.body_proxy_wireframe_on = true;
+                            }
+                            let body_state = if self.host.ui_ctrl.creator.show_body_proxy {
+                                "ON"
+                            } else {
+                                "OFF"
+                            };
+                            self.host.push_toast_info(
+                                "Creator Overlay",
+                                format!(
+                                    "Creator Overlay ON — Arrows/Enter | Body Proxy Wireframe {body_state}"
+                                ),
+                            );
+                        }
                         continue;
                     }
                     let mapped_vk = match ev.vk {
@@ -7716,19 +10140,31 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 true
                             }
                             0x25 => {
-                                self.host.ui_ctrl.creator.adjust_horizontal(-1);
+                                if is_fresh_press
+                                    || CreatorOverlayState::row_is_horizontal_slider(
+                                        self.host.ui_ctrl.creator.selected_row,
+                                    )
+                                {
+                                    self.host.ui_ctrl.creator.adjust_horizontal(-1);
+                                }
                                 true
                             }
                             0x27 => {
-                                self.host.ui_ctrl.creator.adjust_horizontal(1);
+                                if is_fresh_press
+                                    || CreatorOverlayState::row_is_horizontal_slider(
+                                        self.host.ui_ctrl.creator.selected_row,
+                                    )
+                                {
+                                    self.host.ui_ctrl.creator.adjust_horizontal(1);
+                                }
                                 true
                             }
-                            0x0D | 0x20 => {
+                            0x0D | 0x20 if is_fresh_press => {
                                 self.host.ui_ctrl.creator.activate_selected();
                                 true
                             }
-                            0x1B => {
-                                self.host.ui_ctrl.creator.visible = false;
+                            0x1B if is_fresh_press => {
+                                self.close_creator_overlay();
                                 true
                             }
                             _ => false,
@@ -7739,64 +10175,71 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     }
                     if self.host.menu_host.is_open() {
                         if !self.host.menu_host.welcome_guide().dismissed {
-                            let guide_consumed = match mapped_vk {
-                                0x25 => {
-                                    self.host.menu_host.welcome_guide_mut().prev_page();
-                                    true
+                            let guide_consumed = if is_fresh_press {
+                                match mapped_vk {
+                                    0x25 => {
+                                        self.host.menu_host.welcome_guide_mut().prev_page();
+                                        true
+                                    }
+                                    0x27 => {
+                                        self.host.menu_host.welcome_guide_mut().next_page();
+                                        true
+                                    }
+                                    0x0D | 0x1B => {
+                                        self.host.menu_host.welcome_guide_mut().dismiss();
+                                        true
+                                    }
+                                    _ => false,
                                 }
-                                0x27 => {
-                                    self.host.menu_host.welcome_guide_mut().next_page();
-                                    true
-                                }
-                                0x0D | 0x1B => {
-                                    self.host.menu_host.welcome_guide_mut().dismiss();
-                                    true
-                                }
-                                _ => false,
+                            } else {
+                                matches!(mapped_vk, 0x25 | 0x27)
                             };
                             if guide_consumed {
                                 continue;
                             }
                         }
-                        if mapped_vk == 0xBF {
+                        if is_fresh_press && mapped_vk == 0xBF {
                             self.host.ui_ctrl.drawer.search_active =
                                 !self.host.ui_ctrl.drawer.search_active;
                             continue;
                         }
                         if self.host.ui_ctrl.drawer.search_active {
-                            let search_consumed = match mapped_vk {
-                                0x08 => {
-                                    self.host.ui_ctrl.drawer.pop_search_char();
-                                    true
+                            if is_fresh_press {
+                                let search_consumed = match mapped_vk {
+                                    0x08 => {
+                                        self.host.ui_ctrl.drawer.pop_search_char();
+                                        true
+                                    }
+                                    0x1B => {
+                                        self.host.ui_ctrl.drawer.clear_search();
+                                        true
+                                    }
+                                    0x0D => {
+                                        self.host.ui_ctrl.drawer.search_active = false;
+                                        true
+                                    }
+                                    0x20 => {
+                                        self.host.ui_ctrl.drawer.push_search_char(' ');
+                                        true
+                                    }
+                                    0x30..=0x39 => {
+                                        let ch = (mapped_vk as u8) as char;
+                                        self.host.ui_ctrl.drawer.push_search_char(ch);
+                                        true
+                                    }
+                                    0x41..=0x5A => {
+                                        let ch = ((mapped_vk as u8) as char).to_ascii_lowercase();
+                                        self.host.ui_ctrl.drawer.push_search_char(ch);
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if search_consumed {
+                                    continue;
                                 }
-                                0x1B => {
-                                    self.host.ui_ctrl.drawer.clear_search();
-                                    true
-                                }
-                                0x0D => {
-                                    self.host.ui_ctrl.drawer.search_active = false;
-                                    true
-                                }
-                                0x20 => {
-                                    self.host.ui_ctrl.drawer.push_search_char(' ');
-                                    true
-                                }
-                                0x30..=0x39 => {
-                                    let ch = (mapped_vk as u8) as char;
-                                    self.host.ui_ctrl.drawer.push_search_char(ch);
-                                    true
-                                }
-                                0x41..=0x5A => {
-                                    let ch = ((mapped_vk as u8) as char).to_ascii_lowercase();
-                                    self.host.ui_ctrl.drawer.push_search_char(ch);
-                                    true
-                                }
-                                _ => false,
-                            };
-                            if search_consumed {
-                                continue;
                             }
-                        } else if mapped_vk == 0x1B
+                        } else if is_fresh_press
+                            && mapped_vk == 0x1B
                             && !self.host.ui_ctrl.drawer.search_query.is_empty()
                         {
                             self.host.ui_ctrl.drawer.clear_search();
@@ -7822,16 +10265,18 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 .ui_ctrl
                                 .drawer
                                 .adjust_horizontal(&mut self.host.menu_host, 1),
-                            0x0D => self.host.ui_ctrl.drawer.activate(&mut self.host.menu_host),
-                            0xDB => {
+                            0x0D if is_fresh_press => {
+                                self.host.ui_ctrl.drawer.activate(&mut self.host.menu_host)
+                            }
+                            0xDB if is_fresh_press => {
                                 self.host.ui_ctrl.drawer.prev_tab(&self.host.menu_host);
                                 true
                             }
-                            0xDD => {
+                            0xDD if is_fresh_press => {
                                 self.host.ui_ctrl.drawer.next_tab(&self.host.menu_host);
                                 true
                             }
-                            0x1B => {
+                            0x1B if is_fresh_press => {
                                 self.host.menu_host.set_open(false);
                                 true
                             }
@@ -7840,7 +10285,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         if consumed {
                             continue;
                         }
-                    } else if self.host.ui_ctrl.radial.open {
+                    } else if is_fresh_press && self.host.ui_ctrl.radial.open {
                         let radial_len = self.host.ui_registry.radial_entries().len();
                         let consumed = match mapped_vk {
                             0x25 | 0x26 => {
@@ -7868,18 +10313,27 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         continue;
                     }
                 }
-                let _ = self.host.dispatch_key_press(
-                    KeyChord::new(ev.vk, u32::from(ev.modifiers)),
-                    self.tick,
-                );
+                if is_fresh_press {
+                    let _ = self.host.dispatch_key_press(
+                        KeyChord::new(ev.vk, u32::from(ev.modifiers)),
+                        self.tick,
+                    );
+                }
             }
         }
 
-        // When a world snapshot is already available (tick 2+), apply pending Studio nudges
-        // before ticking so IK retargeting reflects them on this tick immediately.
+        // Snapshot #1 (pre-tick, non-blocking): when a world snapshot is already available
+        // (tick 2+), drain pending Studio alignment nudges via a single `try_lock()` so IK
+        // retargeting reflects them immediately without ever blocking the 60 Hz script fiber.
         if let Some(server) = &self.ipc {
             if !self.host.main_snapshot.actors.is_empty() {
-                let applied = self.host.sync_ipc_nudges(server.state());
+                let pending_nudges = server
+                    .state()
+                    .try_lock()
+                    .ok()
+                    .map(|mut guard| std::mem::take(&mut guard.nudges))
+                    .unwrap_or_default();
+                let applied = self.host.apply_ipc_nudges_batch(pending_nudges);
                 if applied > 0 {
                     self.applied_nudges_count =
                         self.applied_nudges_count.saturating_add(applied as u64);
@@ -7979,64 +10433,88 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         self.host.last_overlay_command_count = overlay.commands.len() as u64;
         let _ = backlot_native::global_overlay_queue().publish_draw_list(&overlay);
 
+        // Snapshot #2 (post-tick, non-blocking): prepare all telemetry outside the lock and
+        // execute ONE brief `try_lock()` to publish state and drain pending nudges/devtools/dumps
+        // so the 60 Hz script fiber never stalls behind `StudioIpcServer` probes.
         if let Some(server) = &self.ipc {
-            // Drain any remaining nudges (including tick-1 nudges now that `main_snapshot` is
-            // populated, or nudges that arrived during `guarded_tick`).
-            let applied = self.host.sync_ipc_nudges(server.state());
-            if applied > 0 {
-                self.applied_nudges_count =
-                    self.applied_nudges_count.saturating_add(applied as u64);
-                if let Some(log) = &self.logger {
-                    let _ = log.log(
-                        "INFO",
-                        "ipc",
-                        &format!("applied {applied} Studio alignment nudge(s)"),
-                    );
-                }
-            }
+            let summary = self.host.live_world_summary();
+            let traces = self.host.bridge.recent_native_traces(128);
+            let profiler = self.host.build_ipc_profiler_entries();
+            let telemetry = self.host.build_ipc_telemetry_payload();
+            let perf_summary = self.host.perf_summary();
+            let recent_logs = self.host.build_ipc_recent_logs();
+            let streaming_stats = self.host.streaming_snapshot();
+            let active_scenes = self.host.runner.active_count();
+            let loaded_packs = self.host.loaded_pack_count();
+            let loaded_plugins = self.host.loaded_plugin_count();
 
-            if let Ok(mut guard) = server.state().lock() {
+            let drained = if let Ok(mut guard) = server.state().try_lock() {
                 guard.status.tick = self.tick;
-                guard.status.active_scenes = self.host.runner.active_count();
-                guard.status.loaded_packs = self.host.loaded_pack_count();
-                guard.status.loaded_plugins = self.host.loaded_plugin_count();
-            }
-            self.host.sync_ipc_snapshot(server.state());
-            self.host.sync_ipc_profiler(server.state());
-            self.host.sync_ipc_telemetry(server.state());
-            self.host.sync_ipc_perf(server.state());
-            self.host.sync_ipc_logs(server.state());
-            self.host.sync_ipc_streaming(server.state());
-            let _ = self
-                .host
-                .process_ipc_devtools_actions(server.state(), &self.paths);
+                guard.status.active_scenes = active_scenes;
+                guard.status.loaded_packs = loaded_packs;
+                guard.status.loaded_plugins = loaded_plugins;
+                guard.snapshot = summary;
+                guard.native_traces = traces;
+                guard.profiler = profiler;
+                guard.telemetry = telemetry;
+                guard.perf_summary = perf_summary;
+                if let Some((mapped, latest)) = recent_logs {
+                    guard.recent_logs = mapped;
+                    guard.latest_log_seq = latest;
+                }
+                guard.streaming_stats = streaming_stats;
+                let nudges = std::mem::take(&mut guard.nudges);
+                let devtools = DrainedIpcDevtools::take_from(&mut guard);
+                let dumps = std::mem::take(&mut guard.dump_requests);
+                Some((nudges, devtools, dumps))
+            } else {
+                None
+            };
 
-            let completed_dumps = self
-                .host
-                .process_ipc_dumps(server.state(), &self.paths.logs_dir);
-            for (kind, res) in completed_dumps {
-                match res {
-                    Ok(path) => {
-                        self.processed_dump_count = self.processed_dump_count.saturating_add(1);
-                        if self.recent_dumps.len() >= 64 {
-                            self.recent_dumps.remove(0);
-                        }
-                        self.recent_dumps.push((kind, path.clone()));
-                        if let Some(log) = &self.logger {
-                            let _ = log.log(
-                                "INFO",
-                                "ipc",
-                                &format!("wrote {kind:?} dump to {}", path.display()),
-                            );
-                        }
+            if let Some((pending_nudges, pending_devtools, pending_dumps)) = drained {
+                let applied = self.host.apply_ipc_nudges_batch(pending_nudges);
+                if applied > 0 {
+                    self.applied_nudges_count =
+                        self.applied_nudges_count.saturating_add(applied as u64);
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "INFO",
+                            "ipc",
+                            &format!("applied {applied} Studio alignment nudge(s)"),
+                        );
                     }
-                    Err(err) => {
-                        if let Some(log) = &self.logger {
-                            let _ = log.log(
-                                "WARN",
-                                "ipc",
-                                &format!("failed to write {kind:?} dump: {err}"),
-                            );
+                }
+                let _ = self
+                    .host
+                    .apply_ipc_devtools_batch(pending_devtools, &self.paths);
+
+                let completed_dumps = self
+                    .host
+                    .apply_ipc_dumps_batch(pending_dumps, &self.paths.logs_dir);
+                for (kind, res) in completed_dumps {
+                    match res {
+                        Ok(path) => {
+                            self.processed_dump_count = self.processed_dump_count.saturating_add(1);
+                            if self.recent_dumps.len() >= 64 {
+                                self.recent_dumps.remove(0);
+                            }
+                            self.recent_dumps.push((kind, path.clone()));
+                            if let Some(log) = &self.logger {
+                                let _ = log.log(
+                                    "INFO",
+                                    "ipc",
+                                    &format!("wrote {kind:?} dump to {}", path.display()),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(log) = &self.logger {
+                                let _ = log.log(
+                                    "WARN",
+                                    "ipc",
+                                    &format!("failed to write {kind:?} dump: {err}"),
+                                );
+                            }
                         }
                     }
                 }
@@ -8076,6 +10554,7 @@ mod tests {
     const SAMPLE_PACK: &str = include_str!("../../../templates/sample-anim-pack/manifest.toml");
     const SAMPLE_OVERRIDE_PACK: &str =
         include_str!("../../../templates/sample-override-pack/manifest.toml");
+    static OVERLAY_QUEUE_TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[test]
     fn crash_ring_wraps_at_capacity_and_serializes_json() {
@@ -10120,6 +12599,9 @@ end
             .join("../../showcase/living-world/packs/backlot.living-world/manifest.toml");
         std::fs::copy(&src_manifest, pack_dir.join("manifest.toml")).unwrap();
 
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut session = LiveBootstrapSession::start(
             backlot_native::Rage9Bridge::default(),
             &game_root,
@@ -10448,6 +12930,9 @@ end
             false,
         );
 
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut session = LiveBootstrapSession::start(
             bridge,
             &game_root,
@@ -11119,6 +13604,9 @@ exposes_flags = ["exposed_torso"]
         assert!(!session.host.bclip_library.is_empty());
 
         // Drain any stale key events before stepping.
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut stale_keys = Vec::new();
         backlot_native::global_overlay_queue().drain_keys(128, &mut stale_keys);
 
@@ -11200,6 +13688,248 @@ exposes_flags = ["exposed_torso"]
         let log_contents = std::fs::read_to_string(data_root.join("logs/backlot.log")).unwrap();
         assert!(log_contents.contains("safety gate tripped"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tonic_care_poc_end_to_end_aligns_spawns_prop_deforms_soft_tissue_and_cleans_up() {
+        use backlot_bridge::{resolve_bone_id, StreamResourceKind};
+
+        let quat_rot_neg_y = |q: [f32; 4]| -> [f32; 3] {
+            let [x, y, z, w] = q;
+            [
+                2.0 * (w * z - x * y),
+                -1.0 + 2.0 * (x * x + z * z),
+                -2.0 * (w * x + y * z),
+            ]
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_tonic_care_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let poc_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs");
+
+        copy_dir_recursive(
+            &poc_root.join("tonic-care/packs/backlot.poc.tonic-care"),
+            &game_root.join("Backlot/packs/backlot.poc.tonic-care"),
+        );
+        copy_dir_recursive(
+            &poc_root.join("tonic-care/plugins/tonic-care"),
+            &game_root.join("Backlot/plugins/tonic-care"),
+        );
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let player = bridge.spawn_actor(
+            101,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        // Place NPC ~1.7 m away and turned 90 deg sideways to exercise Stage-1 approach
+        // + smooth C^2 Stage-2 face-to-face alignment.
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        let target = bridge.spawn_actor(
+            202,
+            TransformPod {
+                position: [1.1, -1.3, 0.0],
+                rotation: [0.0, 0.0, s45, s45],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut session = LiveBootstrapSession::start(
+            bridge,
+            &game_root,
+            "RDR2.exe",
+            0,
+            Some(data_root.clone()),
+        );
+        assert_eq!(session.profile.game_id, "rdr2_testbed");
+        assert_eq!(session.host.loaded_pack_count(), 1);
+        assert_eq!(session.host.loaded_plugin_count(), 1);
+        assert_eq!(session.host.bclip_library.len(), 2);
+
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut stale_keys = Vec::new();
+        backlot_native::global_overlay_queue().drain_keys(128, &mut stale_keys);
+
+        // Warmup tick flushes RegisterPropNames and populates snapshot state.
+        session.step_once();
+        assert_eq!(
+            session.host.bridge.stream_ledger().name(
+                StreamResourceKind::Model,
+                hash_canonical_str("p_bottlemedicine01x"),
+            ),
+            Some("p_bottlemedicine01x"),
+            "pack prop `p_bottlemedicine01x` must be registered with bridge on startup"
+        );
+
+        // Press F11 (0x7A) to trigger Frontier Tonic Care.
+        assert!(backlot_native::global_overlay_queue().push_key(
+            backlot_native::OverlayKeyEvent::key(0x7A, true, false)
+        ));
+
+        let l_calf_id = resolve_bone_id("SKEL_L_Calf");
+        let r_calf_id = resolve_bone_id("SKEL_R_Calf");
+        let jaw_id = resolve_bone_id("@role:face.jaw");
+        let cheek_l_id = resolve_bone_id("@role:face.cheek_l");
+        let cheek_r_id = resolve_bone_id("@role:face.cheek_r");
+        let lip_lo_id = resolve_bone_id("@role:face.lip_lower");
+        let lip_hi_id = resolve_bone_id("@role:face.lip_upper");
+
+        let mut scene_started = false;
+        let mut saw_prop_attached = false;
+        let mut saw_face_to_face = false;
+        let mut min_target_knee_z = f32::INFINITY;
+        let mut min_player_knee_z = f32::INFINITY;
+        let mut max_jaw_angle_deg = 0.0_f32;
+        let mut max_cheek_disp_mm = 0.0_f32;
+        let mut saw_lip_lower = false;
+        let mut saw_lip_upper = false;
+        let mut saw_six_dof_effector = false;
+
+        // Run through Stage-1 approach + Stage-2 alignment + full 4 s feeding cycle (360 ticks = 6 s).
+        for _ in 0..360 {
+            session.step_once();
+            if session.host.runner.active_count() == 1 {
+                scene_started = true;
+            }
+            if session.host.bridge.active_prop_count() >= 1 {
+                saw_prop_attached = true;
+            }
+            if let (Some(p_root), Some(t_root)) = (
+                session.host.bridge.actor_root(player),
+                session.host.bridge.actor_root(target),
+            ) {
+                let dx = t_root.position[0] - p_root.position[0];
+                let dy = t_root.position[1] - p_root.position[1];
+                let horiz = (dx * dx + dy * dy).sqrt();
+                let p_fwd = quat_rot_neg_y(p_root.rotation);
+                let t_fwd = quat_rot_neg_y(t_root.rotation);
+                let dot = p_fwd[0] * t_fwd[0] + p_fwd[1] * t_fwd[1] + p_fwd[2] * t_fwd[2];
+                if (0.50..=0.75).contains(&horiz) && dot < -0.95 {
+                    saw_face_to_face = true;
+                }
+            }
+            if let Some(bones) = session.host.bridge.actor_bones(target) {
+                for &(bid, tf) in bones {
+                    if bid == l_calf_id || bid == r_calf_id {
+                        min_target_knee_z = min_target_knee_z.min(tf.position[2]);
+                    }
+                }
+            }
+            if let Some(bones) = session.host.bridge.actor_bones(player) {
+                for &(bid, tf) in bones {
+                    if bid == l_calf_id || bid == r_calf_id {
+                        min_player_knee_z = min_player_knee_z.min(tf.position[2]);
+                    }
+                }
+            }
+            if let Some(effs) = session.host.bridge.actor_six_dof_effectors(player) {
+                if !effs.is_empty() {
+                    saw_six_dof_effector = true;
+                }
+            }
+            if let Some(layers) = session.host.bridge.actor_pose_override_layers(target) {
+                for (_, w, overrides) in layers.values() {
+                    if *w <= 1e-4 {
+                        continue;
+                    }
+                    for ov in overrides {
+                        let ew = ov.weight * *w;
+                        if ew <= 1e-4 {
+                            continue;
+                        }
+                        if ov.bone_id == jaw_id {
+                            if let Some(q) = ov.local_rotation {
+                                let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+                                    .sqrt()
+                                    .max(1e-8);
+                                let deg = 2.0 * (q[3] / n).abs().clamp(0.0, 1.0).acos().to_degrees()
+                                    * ew;
+                                max_jaw_angle_deg = max_jaw_angle_deg.max(deg);
+                            }
+                        } else if ov.bone_id == cheek_l_id || ov.bone_id == cheek_r_id {
+                            if let Some(t) = ov.local_translation {
+                                let mm = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt()
+                                    * 1000.0
+                                    * ew;
+                                max_cheek_disp_mm = max_cheek_disp_mm.max(mm);
+                            }
+                        } else if ov.bone_id == lip_lo_id {
+                            if ov.local_translation.is_some() || ov.local_rotation.is_some() {
+                                saw_lip_lower = true;
+                            }
+                        } else if ov.bone_id == lip_hi_id
+                            && (ov.local_translation.is_some() || ov.local_rotation.is_some())
+                        {
+                            saw_lip_upper = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(scene_started, "F11 must trigger tonic_care_feed");
+        assert!(
+            saw_prop_attached,
+            "tonic_care_feed must attach spawned prop `p_bottlemedicine01x` to Arthur's right hand"
+        );
+        assert!(
+            saw_face_to_face,
+            "Stage-2 PairAlignBlend must smoothly orient both actors face-to-face at ~0.62 m"
+        );
+        assert!(
+            min_target_knee_z < 0.22,
+            "target NPC must kneel onto both knees (observed min_target_knee_z={min_target_knee_z:.3}m)"
+        );
+        assert!(
+            min_player_knee_z > 0.38,
+            "standing Arthur must remain upright on both feet (observed min_player_knee_z={min_player_knee_z:.3}m)"
+        );
+        assert!(
+            saw_six_dof_effector,
+            "bottle-to-mouth corridor must emit active 6-DoF effector telemetry"
+        );
+        assert!(
+            max_jaw_angle_deg > 10.0,
+            "corridor mouth insertion must drive @role:face.jaw opening (observed {max_jaw_angle_deg:.2} deg)"
+        );
+        assert!(
+            max_cheek_disp_mm > 2.0,
+            "corridor mouth insertion + spring bones must deform @role:face.cheek_l/r soft tissue (observed {max_cheek_disp_mm:.2} mm)"
+        );
+        assert!(saw_lip_lower && saw_lip_upper, "lips must deform during insertion");
+
+        // Press F11 (0x7A) again -> graceful blend-out + zero-leak prop/AI/collision cleanup.
+        assert!(backlot_native::global_overlay_queue().push_key(
+            backlot_native::OverlayKeyEvent::key(0x7A, true, false)
+        ));
+        for _ in 0..60 {
+            session.step_once();
+        }
+        assert_eq!(
+            session.host.runner.active_count(),
+            0,
+            "second F11 must stop tonic_care_feed cleanly"
+        );
+        assert_eq!(
+            session.host.bridge.active_prop_count(),
+            0,
+            "stopping scene must detach & delete spawned tonic bottle with zero leaks"
+        );
+        assert_eq!(session.host.bridge.active_collision_suppressions(), 0);
+        assert_eq!(session.host.bridge.ai_locked_count(), 0);
+
+        session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -11754,6 +14484,9 @@ host.register_hotkey("acme.beta.hk", "Colliding Key", 0x4C, {}, false)
             backlot_bridge::SkeletonMetrics::preset_average(),
             true,
         );
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut session =
             LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         assert_eq!(session.host.quarantined_packs.len(), 1);
@@ -11954,6 +14687,9 @@ end
         );
         bridge.set_time_of_day_sec(43_200);
 
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut session =
             LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         assert!(
@@ -12434,6 +15170,9 @@ end
         )
         .unwrap();
 
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut session =
             LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root.clone()));
         assert!(
@@ -12565,6 +15304,9 @@ end
         .unwrap();
 
         let bridge = MockBridge::default();
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut session = LiveBootstrapSession::start(
             bridge,
             &game_root,
@@ -12762,6 +15504,9 @@ end
 
         let mut bridge = MockBridge::default();
         let _p = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut session = LiveBootstrapSession::start(
             bridge,
             &game_root,
@@ -12844,6 +15589,1591 @@ end
         }
         assert!(session.host.toasts.is_empty());
 
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn wave3a_user_body_profile_save_reload_cascade_and_author_export() {
+        use backlot_stage::BodyProfileTier;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_wave3a_body_cal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root.clone()));
+        paths.ensure_dirs().expect("ensure_dirs");
+
+        let pack_dir = paths.packs_dir.join("acme.body_pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            SAMPLE_PACK.replace("sample.floss", "acme.body-pack"),
+        )
+        .unwrap();
+
+        let key = AnatomyIdentityKey {
+            ped_model_hash: 0x00CA_FE12_3400_5678,
+            base_body_upper_hash: 0x0011_2233_4455_6677,
+            base_body_lower_hash: 0x0022_3344_5566_7788,
+            skeleton_sig_hash: 0x9123_4567_89AB_CDEF, // Bit 63 set: verifies TOML u64 safety!
+            weight_bucket_q: 2,
+        };
+        std::fs::write(
+            pack_dir.join("body_profile.toml"),
+            format!(
+                r#"
+schema_version = 1
+
+[body]
+id = "acme.author_custom_body"
+name = "Author Custom Body"
+version = "1.0.0"
+
+[match]
+ped_model_hashes = [{:#x}]
+
+[metrics_mm]
+chest_anterior_mm = 115
+chest_posterior_mm = 95
+belly_anterior_mm = 105
+pelvis_anterior_mm = 92
+hip_width_mm = 340
+arm_radius_mm = 46
+thigh_radius_mm = 84
+"#,
+                key.ped_model_hash
+            ),
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let actor = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        assert!(bridge.set_actor_anatomy_key(actor, key));
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_from_paths(&paths, 0).expect("load_from_paths");
+        assert!(host.guarded_tick(1));
+
+        // Initial resolution picks Tier-2 AuthorBodyProfile from pack `body_profile.toml`.
+        let before = host.runner.body_profiles().resolve_readonly(
+            key,
+            SkeletonMetrics::preset_average(),
+            &[],
+        );
+        assert_eq!(before.tier, BodyProfileTier::AuthorBodyProfile);
+        assert_eq!(before.directional_mm.chest_anterior_mm, 115);
+
+        // Adjust chest anterior (+20 mm) & hip width (+15 mm) via [F9] CreatorOverlayActions, then Save.
+        host.ui_ctrl.creator.push_action(CreatorOverlayAction::AdjustBodyRegionMm {
+            region: BodyCalibrationRegion::ChestAnterior,
+            delta_mm: 20,
+        });
+        host.ui_ctrl.creator.push_action(CreatorOverlayAction::AdjustBodyRegionMm {
+            region: BodyCalibrationRegion::HipWidth,
+            delta_mm: 15,
+        });
+        host.ui_ctrl.creator.push_action(CreatorOverlayAction::SaveUserBodyCalibration);
+        assert_eq!(host.process_creator_overlay_actions(), 3);
+
+        let saved_path = host
+            .last_saved_user_body_profile_path()
+            .expect("saved user body calibration path")
+            .to_path_buf();
+        assert!(saved_path.is_file(), "saved TOML must exist at {}", saved_path.display());
+        let parsed_saved = load_body_profile_from_file(&saved_path).expect("saved TOML valid");
+        assert_eq!(parsed_saved.metrics_mm.chest_anterior_mm, Some(135));
+        assert_eq!(parsed_saved.metrics_mm.hip_width_mm, Some(355));
+
+        // Immediately active in Tier-1 (`UserCalibration`) without restarting!
+        let after_save = host.runner.body_profiles().resolve_readonly(
+            key,
+            SkeletonMetrics::preset_average(),
+            &[],
+        );
+        assert_eq!(after_save.tier, BodyProfileTier::UserCalibration);
+        assert_eq!(after_save.directional_mm.chest_anterior_mm, 135);
+        assert_eq!(after_save.directional_mm.hip_width_mm, 355);
+
+        // Export lint-clean author `body_profile.toml` + Toast containing exact saved path.
+        host.ui_ctrl
+            .creator
+            .push_action(CreatorOverlayAction::ExportAuthorBodyProfile);
+        assert_eq!(host.process_creator_overlay_actions(), 1);
+        let export_path = host
+            .last_exported_body_profile_path()
+            .expect("exported author body profile path")
+            .to_path_buf();
+        assert!(export_path.is_file());
+        let raw_export = std::fs::read_to_string(&export_path).unwrap();
+        let parsed_export = parse_body_profile_toml(&raw_export).expect("lint-clean author export");
+        assert_eq!(parsed_export.metrics_mm.chest_anterior_mm, Some(135));
+        assert!(host.toasts.active().iter().any(|t| t
+            .body
+            .contains(&export_path.display().to_string())));
+
+        // Reload into a brand-new RuntimeHost -> Tier-1 user profile automatically beats Tier-2!
+        let mut bridge2 = MockBridge::default();
+        let actor2 =
+            bridge2.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        assert!(bridge2.set_actor_anatomy_key(actor2, key));
+        let mut host2 = RuntimeHost::new(bridge2, &[]);
+        host2.load_from_paths(&paths, 0).expect("reload host2");
+        let reloaded = host2.runner.body_profiles().resolve_readonly(
+            key,
+            SkeletonMetrics::preset_average(),
+            &[],
+        );
+        assert_eq!(reloaded.tier, BodyProfileTier::UserCalibration);
+        assert_eq!(reloaded.directional_mm.chest_anterior_mm, 135);
+        assert_eq!(reloaded.directional_mm.hip_width_mm, 355);
+
+        // ResetBodyCalibration restores Tier-2 baseline cleanly.
+        assert!(host.guarded_tick(2));
+        host.ui_ctrl
+            .creator
+            .push_action(CreatorOverlayAction::ResetBodyCalibration);
+        assert_eq!(host.process_creator_overlay_actions(), 1);
+        let after_reset = host.runner.body_profiles().resolve_readonly(
+            key,
+            SkeletonMetrics::preset_average(),
+            &[],
+        );
+        assert_eq!(after_reset.tier, BodyProfileTier::AuthorBodyProfile);
+        assert_eq!(after_reset.directional_mm.chest_anterior_mm, 115);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave3a_bsdf_pack_loading_and_body_profile_into_scene_runner() {
+        use backlot_stage::BodyProfileTier;
+
+        let tmp = std::env::temp_dir().join(format!("backlot_wave3a_bsdf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root));
+        paths.ensure_dirs().expect("ensure_dirs");
+
+        let pack_dir = paths.packs_dir.join("acme.sdf_pack");
+        std::fs::create_dir_all(pack_dir.join("sdfs")).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            SAMPLE_PACK.replace("sample.floss", "acme.sdf-pack"),
+        )
+        .unwrap();
+
+        let grid = LocalSdfGrid::bake_from_fn(
+            [8, 8, 8],
+            25.0,
+            [-0.1, -0.1, -0.1],
+            SKEL_HEAD,
+            |p| p.length() - 0.08,
+        )
+        .expect("bake_from_fn");
+        std::fs::write(pack_dir.join("sdfs/chest.bsdf"), grid.to_bytes()).unwrap();
+        std::fs::write(
+            pack_dir.join("body_profile.toml"),
+            r#"
+schema_version = 1
+
+[body]
+id = "acme.sdf_body"
+name = "SDF Body"
+version = "1.0.0"
+
+[match]
+ped_model_hashes = [0xBEEF0001]
+
+[sdf_overrides]
+chest = "sdfs/chest.bsdf"
+"#,
+        )
+        .unwrap();
+
+        let mut host = RuntimeHost::new(MockBridge::default(), &[]);
+        host.load_from_paths(&paths, 0).expect("load_from_paths");
+
+        assert!(
+            !host.local_sdf_library.is_empty(),
+            "LocalSdfLibrary should load sdfs/*.bsdf from packs"
+        );
+        let runner_sdfs = host
+            .runner
+            .local_sdf_library()
+            .expect("SceneRunner should receive LocalSdfLibrary");
+        assert!(runner_sdfs
+            .get_for_pack(Some("acme.sdf-pack"), "sdfs/chest.bsdf")
+            .is_some());
+
+        let key = AnatomyIdentityKey {
+            ped_model_hash: 0xBEEF0001,
+            ..AnatomyIdentityKey::default()
+        };
+        let resolved = host.runner.body_profiles_mut().resolve(
+            key,
+            SkeletonMetrics::preset_average(),
+            &[],
+        );
+        assert_eq!(resolved.tier, BodyProfileTier::AuthorBodyProfile);
+        assert_eq!(resolved.resolve_sdf_path("chest"), Some("sdfs/chest.bsdf"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave3a_non_blocking_live_audio_foley_params_and_audio_cue_override() {
+        use backlot_audio::NullAudioSink;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_wave3a_live_audio_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root));
+        paths.ensure_dirs().expect("ensure_dirs");
+
+        let pack_dir = paths.packs_dir.join("acme.live_audio");
+        std::fs::create_dir_all(pack_dir.join("audio")).unwrap();
+        let samples: Vec<f32> = (0..14_400)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.7
+            })
+            .collect();
+        let wav_bytes = AudioClipBuffer::encode_wav_pcm16_mono(&samples, 48_000);
+        std::fs::write(pack_dir.join("audio/cue.wav"), &wav_bytes).unwrap();
+        std::fs::write(pack_dir.join("audio/breath.wav"), &wav_bytes).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+
+[pack]
+id = "acme.live-audio"
+name = "Live Audio Cue & Foley Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+
+[[audio_overrides]]
+id = "cue_ping_ovr"
+target_sound_name = "sfx.ping"
+replacement_paths = ["audio/cue.wav"]
+chance = 1.0
+bus = "voice"
+enable_lipsync = true
+
+[[audio_overrides]]
+id = "foley_breath_ovr"
+target_sound_name = "foley.breath"
+replacement_paths = ["audio/breath.wav"]
+chance = 1.0
+bus = "sfx"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "cue_scene"
+display_name = "Cue Scene"
+entry_node = "loop_node"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "loop_node"
+duration_sec = 2.0
+looping = true
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "amb@world_human"
+anim_clip = "idle_a"
+bone_mask = "full"
+
+[[scenes.nodes.keyframes]]
+time_sec = 0.02
+kind = "audio_cue"
+role = "initiator"
+[scenes.nodes.keyframes.params]
+cue = "sfx.ping"
+volume = 0.9
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        let actor = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+
+        let live_audio = AudioEngine::with_sink(Box::new(NullAudioSink::new(
+            DEFAULT_OUTPUT_SAMPLE_RATE,
+        )));
+        assert_ne!(live_audio.output_backend(), OutputBackendKind::Offline);
+
+        let mut host = RuntimeHost::new_with_audio(bridge, &[], live_audio);
+        host.load_from_paths(&paths, 0).expect("load_from_paths");
+
+        let mut bindings = BTreeMap::new();
+        bindings.insert("initiator".to_string(), actor);
+        let sid = host
+            .start_scene(hash_canonical_str("acme.live-audio:cue_scene"), bindings, None)
+            .expect("start cue_scene");
+        assert!(sid > 0);
+
+        // Tick across keyframe (t = 0.02s -> tick 2..4); live sink thread mixes asynchronously
+        // while guarded_tick polls lipsync windows lock-free without ever blocking on offline mix.
+        let mut saw_lipsync_override = false;
+        let jaw_id = resolve_bone_id("FACIAL_jaw");
+        for tick in 1..=60u64 {
+            assert!(host.guarded_tick(tick));
+            if let Some(ovs) = host.bridge.last_pose_overrides(actor) {
+                if ovs.iter().any(|o| o.bone_id == jaw_id && o.weight > 0.0) {
+                    saw_lipsync_override = true;
+                }
+            }
+            if saw_lipsync_override && tick >= 25 {
+                break;
+            }
+            if !saw_lipsync_override {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            host.last_voice_param_update().breath_depth > 0.0,
+            "continuous foley bus should receive live VoiceParamUpdate while scene runs"
+        );
+        assert!(
+            host.last_foley_params().breath_rate_hz > 0.0,
+            "FoleyParams breath rate must be positive during active scene"
+        );
+        assert!(
+            saw_lipsync_override,
+            "non-blocking live poll_latest_lipsync_windows should emit jaw overrides for audio_cue"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave3a_late_hook_stop_clip_is_not_overwritten_by_same_tick_direct_clip() {
+        #[derive(Debug, Default)]
+        struct RecordingBridge {
+            inner: MockBridge,
+            executed_by_tick: Vec<(TickId, Vec<SceneCommand>)>,
+        }
+
+        impl GameBridge for RecordingBridge {
+            fn capabilities(&self) -> BridgeCapabilities {
+                self.inner.capabilities()
+            }
+            fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
+                self.inner.capture_snapshot(tick, out);
+            }
+            fn execute_commands(&mut self, tick: TickId, cmds: &[StampedCommand]) -> u32 {
+                self.executed_by_tick
+                    .push((tick, cmds.iter().map(|s| s.command.clone()).collect()));
+                self.inner.execute_commands(tick, cmds)
+            }
+            fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
+                self.inner.anim_dict_status(dict)
+            }
+            fn raycast_surface(
+                &self,
+                origin: [f32; 3],
+                dir: [f32; 3],
+                max_dist: f32,
+                ignore: &[EntityHandle],
+            ) -> Option<SurfaceHit> {
+                self.inner.raycast_surface(origin, dir, max_dist, ignore)
+            }
+        }
+
+        let pack_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.order-test"
+name = "Order Test Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "short_scene"
+display_name = "Short Scene"
+entry_node = "only"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "only"
+duration_sec = 0.04
+looping = false
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "amb@world_human"
+anim_clip = "short_a"
+bone_mask = "full"
+"#;
+
+        let mut bridge = RecordingBridge::default();
+        let actor = bridge.inner.spawn_actor(
+            1,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let actor_opaque = pack_opaque_handle(actor.raw, actor.gen);
+        let pack = parse_manifest_toml(pack_toml).expect("parse order pack");
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+
+        // Start short scene AND a looping direct clip on the same actor.
+        let mut bindings = BTreeMap::new();
+        bindings.insert("initiator".to_string(), actor);
+        let _sid = host
+            .start_scene(hash_canonical_str("acme.order-test:short_scene"), bindings, None)
+            .expect("start short_scene");
+        host.play_clip(
+            actor,
+            "amb@direct:loop_idle",
+            DirectClipOptions {
+                looping: Some(true),
+                ..DirectClipOptions::default()
+            },
+        )
+        .expect("play direct clip");
+
+        // Register a late OnSceneEnd hook that tears down the direct clip on that exact tick!
+        host.hooks.register(
+            HookKind::OnSceneEnd,
+            "teardown_plugin",
+            77,
+            50,
+            Box::new(move |_ev, ctx: &mut HookDispatchContext| {
+                let _ = ctx.queue_deferred_action(DeferredPluginAction::StopClip {
+                    actor_handle: actor_opaque,
+                    blend_out_sec: Some(0.1),
+                });
+                Ok(HookResult::PassThrough)
+            }),
+        );
+
+        let mut end_tick = None;
+        for tick in 1..=10u64 {
+            assert!(host.guarded_tick(tick));
+            if host.runner.active_count() == 0 {
+                end_tick = Some(tick);
+                break;
+            }
+        }
+        let end_tick = end_tick.expect("short_scene should finish within 10 ticks");
+        assert!(
+            !host.is_playing_clip(actor, None),
+            "direct clip must remain stopped after OnSceneEnd hook teardown"
+        );
+
+        let (_t, cmds) = host
+            .bridge
+            .executed_by_tick
+            .iter()
+            .find(|(t, _)| *t == end_tick)
+            .expect("recorded end tick commands");
+        let last_stop_idx = cmds
+            .iter()
+            .rposition(|c| matches!(c, SceneCommand::StopLayeredClip { actor: a, .. } if *a == actor))
+            .expect("OnSceneEnd hook must emit StopLayeredClip");
+        let last_play_idx = cmds
+            .iter()
+            .rposition(|c| matches!(c, SceneCommand::PlayLayeredClip { actor: a, .. } if *a == actor));
+        if let Some(play_idx) = last_play_idx {
+            assert!(
+                last_stop_idx > play_idx,
+                "late-hook StopLayeredClip (idx={last_stop_idx}) must execute AFTER same-tick PlayLayeredClip (idx={play_idx})"
+            );
+        }
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn wave3a_wireframe_projection_body_proxy_and_corridor_debug_draw_list() {
+        let pack_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.wire-test"
+name = "Wireframe Debug Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[sockets.corridor_portal]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.05, 0.0]
+kind = "corridor"
+entry_radius_m = 0.035
+max_depth_m = 0.16
+curve_bend_deg = [12.0, 0.0]
+[[sockets.corridor_portal.depth_waypoints]]
+depth_m = 0.08
+offset_local = [0.0, 0.08, 0.01]
+radius_m = 0.03
+
+[[scenes]]
+id = "wire_scene"
+display_name = "Wire Scene"
+entry_node = "main"
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "main"
+duration_sec = 5.0
+looping = true
+
+[scenes.nodes.contact_anchor]
+source_role = "initiator"
+target_role = "target"
+kind = "corridor_align"
+source_bone = "SKEL_Pelvis"
+target_bone = "acme.wire-test:corridor_portal"
+max_depth_m = 0.16
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "amb@world_human"
+anim_clip = "idle_a"
+bone_mask = "full"
+"#;
+
+        let mut bridge = MockBridge::default();
+        bridge.set_ground_z(0.0);
+        let a = bridge.spawn_actor(
+            1,
+            TransformPod {
+                position: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let b = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, 0.65, 0.0],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let pack = parse_manifest_toml(pack_toml).expect("parse wire pack");
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        let mut bindings = BTreeMap::new();
+        bindings.insert("initiator".to_string(), a);
+        bindings.insert("target".to_string(), b);
+        let _sid = host
+            .start_scene(hash_canonical_str("acme.wire-test:wire_scene"), bindings, None)
+            .expect("start wire_scene");
+        assert!(host.guarded_tick(1));
+        assert!(host.guarded_tick(2));
+
+        let cam = backlot_native::CameraProjection::from_pose(
+            [0.0, -3.2, 1.25],
+            [0.0, 1.0, -0.08],
+            [0.0, 0.0, 1.0],
+            60.0,
+            1280,
+            720,
+        );
+
+        let count_lines = |dl: &backlot_native::OverlayDrawList| -> usize {
+            dl.commands
+                .iter()
+                .filter(|c| matches!(c, backlot_native::OverlayCommand::Line2D { .. }))
+                .count()
+        };
+
+        let base_lines = count_lines(&host.build_overlay_draw_list(2, Some(&cam), 1280, 720));
+
+        host.ui_ctrl
+            .creator
+            .push_action(CreatorOverlayAction::ToggleBodyProxyWireframe);
+        assert_eq!(host.process_creator_overlay_actions(), 1);
+        assert!(host.ui_ctrl.creator.show_body_proxy);
+        let body_lines = count_lines(&host.build_overlay_draw_list(3, Some(&cam), 1280, 720));
+        assert!(
+            body_lines > base_lines + 80,
+            "show_body_proxy must emit torso ellipsoid & limb capsule wireframes (base={base_lines}, body={body_lines})"
+        );
+
+        // Toggle body proxy OFF, toggle corridor debug ON.
+        host.ui_ctrl
+            .creator
+            .push_action(CreatorOverlayAction::ToggleBodyProxyWireframe);
+        host.ui_ctrl
+            .creator
+            .push_action(CreatorOverlayAction::ToggleCorridorDebugWireframe);
+        assert_eq!(host.process_creator_overlay_actions(), 2);
+        assert!(!host.ui_ctrl.creator.show_body_proxy);
+        assert!(host.ui_ctrl.creator.show_corridor_debug);
+        let corridor_lines = count_lines(&host.build_overlay_draw_list(4, Some(&cam), 1280, 720));
+        assert!(
+            corridor_lines > base_lines + 20,
+            "show_corridor_debug must emit Hermite splines, waypoints, contact normals & foot-lock markers (base={base_lines}, corridor={corridor_lines})"
+        );
+    }
+
+    #[test]
+    fn wave3a_first_person_stabilizer_ground_probes_and_non_blocking_ipc_step() {
+        let mut bridge = MockBridge::default();
+        bridge.set_ground_z(0.25);
+        let player = bridge.spawn_actor(
+            1,
+            TransformPod {
+                position: [0.0, 0.0, 0.25],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let partner = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, 0.5, 0.25],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let pack = parse_manifest_toml(SAMPLE_PACK).expect("parse SAMPLE_PACK");
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+
+        let mut bindings = BTreeMap::new();
+        bindings.insert("initiator".to_string(), player);
+        bindings.insert("target".to_string(), partner);
+        let _sid = host
+            .start_scene(
+                hash_canonical_str("acme.grappling-core:cqc_wall_pin"),
+                bindings,
+                None,
+            )
+            .expect("start scene");
+
+        // Enable FirstPersonStabilizer and feed 4 Hz vertical head bob + roll jitter.
+        host.set_first_person_stabilizer(true);
+        let mut raw_z_samples = Vec::new();
+        let mut filtered_z_samples = Vec::new();
+        for tick in 1..=45u64 {
+            let t = tick as f32 * (1.0 / 60.0);
+            let bob_z = 0.06 * (std::f32::consts::TAU * 4.0 * t).sin();
+            let roll_rad = 0.18 * (std::f32::consts::TAU * 4.0 * t).sin();
+            let head_z = 1.65 + bob_z;
+            let head_q = [0.0, (roll_rad * 0.5).sin(), 0.0, (roll_rad * 0.5).cos()];
+            let mut bones = backlot_bridge::default_biped_bones(
+                TransformPod {
+                    position: [0.0, 0.0, 0.25],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                SkeletonMetrics::preset_average(),
+            );
+            for (bid, tf) in &mut bones {
+                if *bid == SKEL_HEAD {
+                    tf.position = [0.0, 0.0, head_z];
+                    tf.rotation = head_q;
+                }
+            }
+            host.bridge.set_actor_bones(player, bones);
+            assert!(host.guarded_tick(tick));
+            if tick >= 10 {
+                raw_z_samples.push(head_z);
+                let cam = host
+                    .first_person_camera()
+                    .expect("FirstPersonStabilizer output populated");
+                filtered_z_samples.push(cam.world_pos[2]);
+            }
+        }
+
+        // Grounding probes were queried and populated for the active scene actor!
+        assert!(
+            host.ground_probes_map.contains_key(&player),
+            "guarded_tick should query dual heel+ball ground probes for active scene actors"
+        );
+        // Local head hidden and freecam stabilized pose driven.
+        assert_eq!(host.bridge.actor_head_visibility(player).map(|(v, _)| v), Some(false));
+        assert!(host.bridge.freecam_state().is_some_and(|(en, _, _, _)| en));
+
+        let range = |xs: &[f32]| -> f32 {
+            let lo = xs.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            hi - lo
+        };
+        assert!(
+            range(&filtered_z_samples) < range(&raw_z_samples) * 0.85,
+            "FirstPersonStabilizer must attenuate 4Hz vertical head bob (raw={:.4}, filtered={:.4})",
+            range(&raw_z_samples),
+            range(&filtered_z_samples),
+        );
+
+        // Non-blocking IPC proof: hold the StudioIpcServer mutex on THIS thread and invoke
+        // `LiveBootstrapSession::step_once()`. If `step_once()` used any blocking `.lock()`,
+        // this would deadlock immediately!
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_wave3a_nonblock_ipc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        std::fs::create_dir_all(&game_root).unwrap();
+        let mut b2 = MockBridge::default();
+        let _ = b2.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut session = LiveBootstrapSession::start(b2, &game_root, "GTA6.exe", 0, Some(data_root));
+        session.step_once(); // populate tick 1 snapshot so Snapshot #1 + #2 both execute
+        let ipc_arc = Arc::clone(session.ipc.as_ref().expect("ipc bound").state());
+        {
+            let _held_ipc_lock = ipc_arc.lock().expect("acquire ipc_state lock");
+            session.step_once();
+        }
+        assert_eq!(session.host.last_tick, 2);
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sfw_scene_without_foley_beds_or_corridor_contacts_stays_100pct_silent() {
+        let pack_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.sfw-dance"
+name = "SFW Dance Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "solo_dance"
+display_name = "Solo Dance"
+entry_node = "loop_node"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "loop_node"
+duration_sec = 2.0
+looping = true
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "amb@world_human"
+anim_clip = "dance_a"
+bone_mask = "full"
+"#;
+        let pack = parse_manifest_toml(pack_toml).expect("parse sfw pack");
+        let mut bridge = MockBridge::default();
+        let player =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        let mut bindings = BTreeMap::new();
+        bindings.insert("initiator".to_string(), player);
+        let sid = host
+            .start_scene(hash_canonical_str("acme.sfw-dance:solo_dance"), bindings, None)
+            .expect("start solo_dance");
+        assert!(sid > 0);
+
+        // Swing actor hands rapidly (~4 m/s) across 10 ticks to mimic Floss arm swings.
+        for tick in 1..=10u64 {
+            let mut bones = backlot_bridge::default_biped_bones(
+                TransformPod::IDENTITY,
+                SkeletonMetrics::preset_average(),
+            );
+            let swing = (tick as f32 * 0.7).sin() * 0.35;
+            for (bid, tf) in &mut bones {
+                if *bid == backlot_bridge::bones::SKEL_L_HAND
+                    || *bid == backlot_bridge::bones::SKEL_R_HAND
+                {
+                    tf.position[0] += swing;
+                }
+            }
+            host.bridge.set_actor_bones(player, bones);
+            assert!(host.guarded_tick(tick));
+        }
+
+        // Neither corridor contacts nor attached foley audio beds -> VoiceParamUpdate stays quiet!
+        assert_eq!(host.last_voice_param_update(), VoiceParamUpdate::default());
+        assert_eq!(host.last_voice_param_update().friction_velocity_mps, 0.0);
+        assert_eq!(host.last_voice_param_update().breath_depth, 0.0);
+
+        let (pcm, stats) = host.audio.render_offline_frames(960);
+        assert_eq!(stats.peak_abs, 0.0, "SFW emote without foley beds must render exact silence");
+        assert!(pcm.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn corridor_sliding_hysteresis_and_impact_modulate_foley_audio_smoothly() {
+        let pack_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.corridor-foley"
+name = "Corridor Foley Test Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[sockets.corridor_entry]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, 0.0, 0.0]
+kind = "corridor"
+entry_radius_m = 0.06
+max_depth_m = 0.20
+compliance = 0.0
+
+[sockets.probe_tip]
+parent_bone = "SKEL_R_Hand"
+offset_local = [0.0, 0.22, 0.0]
+kind = "point"
+entry_radius_m = 0.025
+compliance = 0.0
+
+[[scenes]]
+id = "corridor_slide"
+display_name = "Corridor Slide"
+entry_node = "slide_loop"
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "slide_loop"
+duration_sec = 5.0
+looping = true
+
+[scenes.nodes.contact_anchor]
+source_role = "initiator"
+target_role = "target"
+kind = "corridor_align"
+source_bone = "acme.corridor-foley:probe_tip"
+target_bone = "acme.corridor-foley:corridor_entry"
+max_depth_m = 0.20
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "amb@world_human"
+anim_clip = "idle_a"
+bone_mask = "full"
+"#;
+
+        let pack = parse_manifest_toml(pack_toml).expect("parse corridor foley pack");
+        let avg = SkeletonMetrics::preset_average();
+        let init_root = TransformPod::IDENTITY;
+        let target_root = TransformPod {
+            position: [0.0, 0.40, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        let mut bridge = MockBridge::default();
+        let initiator = bridge.spawn_actor(1, init_root, avg, true);
+        let target = bridge.spawn_actor(2, target_root, avg, false);
+        let target_bones = backlot_bridge::default_biped_bones(target_root, avg);
+        let target_pelvis = target_bones
+            .iter()
+            .find_map(|&(bid, tf)| {
+                (bid == backlot_bridge::bones::SKEL_PELVIS).then_some(tf.position)
+            })
+            .expect("target SKEL_Pelvis");
+
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        let mut bindings = BTreeMap::new();
+        bindings.insert("initiator".to_string(), initiator);
+        bindings.insert("target".to_string(), target);
+        let sid = host
+            .start_scene(
+                hash_canonical_str("acme.corridor-foley:corridor_slide"),
+                bindings,
+                None,
+            )
+            .expect("start corridor_slide");
+        assert!(sid > 0);
+
+        let set_probe_depth = |host: &mut RuntimeHost<MockBridge>, depth_m: f32| {
+            host.bridge.set_actor_bones(target, target_bones.clone());
+            let mut init_bones = backlot_bridge::default_biped_bones(init_root, avg);
+            for (bid, tf) in &mut init_bones {
+                if *bid == backlot_bridge::bones::SKEL_R_HAND {
+                    tf.position = [
+                        target_pelvis[0],
+                        target_pelvis[1] + depth_m - 0.22,
+                        target_pelvis[2],
+                    ];
+                    tf.rotation = [0.0, 0.0, 0.0, 1.0];
+                }
+            }
+            host.bridge.set_actor_bones(initiator, init_bones);
+        };
+
+        let mut tick = 0u64;
+
+        // 1. Disengaged outside corridor (`depth = -0.35 m`): foley stays completely quiet.
+        for _ in 0..4 {
+            tick += 1;
+            set_probe_depth(&mut host, -0.35);
+            assert!(host.guarded_tick(tick));
+        }
+        assert_eq!(
+            host.last_voice_param_update(),
+            VoiceParamUpdate::default(),
+            "disengaged corridor must keep VoiceParamUpdate quiet"
+        );
+        assert_eq!(host.last_voice_param_update().friction_velocity_mps, 0.0);
+
+        // 2. Active inward thrust (`0.02 -> 0.16 m`) followed by peak-depth reversal impact,
+        //    brief 2-tick turnaround pause (< 0.12 s grace window), and smooth withdrawal.
+        let stroke_depths = [
+            0.02_f32, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14, 0.16, // inward thrust (+1.2 m/s)
+            0.145, 0.145, 0.145, // peak-depth reversal + brief apex dwell
+            0.125, 0.105, 0.085, // smooth withdrawal
+        ];
+        let mut saw_sliding = false;
+        let mut saw_peak_impact = false;
+        let mut max_friction_vel = 0.0_f32;
+        let mut sliding_dropped_mid_stroke = false;
+        let mut friction_dropped_to_zero_while_sliding = false;
+
+        for &d in &stroke_depths {
+            tick += 1;
+            set_probe_depth(&mut host, d);
+            assert!(host.guarded_tick(tick));
+
+            let tel = host
+                .runner
+                .all_corridor_telemetry(sid)
+                .into_iter()
+                .next()
+                .map(|(_, t)| t.clone())
+                .expect("expected active corridor telemetry");
+            let vpu = host.last_voice_param_update();
+
+            if tel.is_sliding {
+                saw_sliding = true;
+                if vpu.friction_velocity_mps <= 1e-3 {
+                    friction_dropped_to_zero_while_sliding = true;
+                }
+            } else if saw_sliding {
+                sliding_dropped_mid_stroke = true;
+            }
+            if tel.impact_impulse > 0.2 {
+                saw_peak_impact = true;
+                assert!(
+                    vpu.friction_velocity_mps > 0.2,
+                    "peak impact tick must drive positive friction_velocity_mps, got {}",
+                    vpu.friction_velocity_mps
+                );
+                assert!(
+                    vpu.breath_depth > 0.0,
+                    "active corridor contact + impact must engage breath_depth"
+                );
+            }
+            max_friction_vel = max_friction_vel.max(vpu.friction_velocity_mps);
+        }
+
+        assert!(saw_sliding, "active corridor thrust must engage is_sliding");
+        assert!(
+            saw_peak_impact,
+            "peak-depth stroke reversal must fire corridor impact_impulse"
+        );
+        assert!(
+            max_friction_vel > 0.4,
+            "corridor sliding must raise last_voice_param_update().friction_velocity_mps (got {max_friction_vel:.3})"
+        );
+        assert!(
+            !sliding_dropped_mid_stroke,
+            "is_sliding hysteresis must not flicker off during a brief turnaround pause"
+        );
+        assert!(
+            !friction_dropped_to_zero_while_sliding,
+            "friction_velocity_mps must not flicker to zero while is_sliding is active"
+        );
+
+        // 3. Full disengagement outside corridor: returns cleanly to quiet default VoiceParamUpdate.
+        for _ in 0..4 {
+            tick += 1;
+            set_probe_depth(&mut host, -0.35);
+            assert!(host.guarded_tick(tick));
+        }
+        assert_eq!(
+            host.last_voice_param_update(),
+            VoiceParamUpdate::default(),
+            "disengaged corridor must reset VoiceParamUpdate back to quiet"
+        );
+        assert_eq!(host.last_voice_param_update().friction_velocity_mps, 0.0);
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn f9_creator_overlay_1440p_auto_enables_body_proxy_telemetry_toast_and_focused_actors() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_f9_hidpi_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        std::fs::create_dir_all(&game_root).unwrap();
+
+        let mut bridge = MockBridge::default();
+        let _player =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        // Spawn 12 nearby background NPCs to prove generic bounding boxes do NOT spam them.
+        for i in 2..=13u64 {
+            let _ = bridge.spawn_actor(
+                i,
+                TransformPod {
+                    position: [(i as f32) * 0.4 - 2.0, 1.5, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                SkeletonMetrics::preset_average(),
+                false,
+            );
+        }
+
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        session.step_once();
+
+        // Press VK_F9 (0x78) -> opens Creator Overlay, auto-enables Body Proxy wireframe & pushes Toast.
+        assert!(backlot_native::global_overlay_queue().push_key(
+            backlot_native::OverlayKeyEvent::key(0x78, true, false)
+        ));
+        session.step_once();
+
+        assert!(session.host.ui_ctrl.creator.visible);
+        assert!(session.host.ui_ctrl.creator.show_body_proxy);
+        assert!(
+            session
+                .host
+                .toasts
+                .active()
+                .iter()
+                .any(|t| t.body.contains("Creator Overlay ON") && t.body.contains("Body Proxy Wireframe ON")),
+            "VK_F9 must emit immediate confirmation toast"
+        );
+
+        let cam = backlot_native::CameraProjection::from_pose(
+            [0.0, -3.5, 1.4],
+            [0.0, 1.0, -0.1],
+            [0.0, 0.0, 1.0],
+            60.0,
+            2560,
+            1440,
+        );
+        let dl_1440 = session.host.build_overlay_draw_list(2, Some(&cam), 2560, 1440);
+        let texts: Vec<(f32, &str)> = dl_1440
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                backlot_native::OverlayCommand::Text { scale, text, .. } => {
+                    Some((*scale, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|(_, t)| t.contains("crFrame:")
+                && t.contains("BodyProxy: ON")
+                && t.contains("GroundDebug: OFF")
+                && t.contains("ActiveScenes:")),
+            "1440p Creator Overlay must include live telemetry bar"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(sc, t)| t.contains("Play / Pause") && *sc > 1.4),
+            "1440p row text must scale up cleanly for HiDPI readability"
+        );
+
+        // Focused-actor check: compare line count with 12 background NPCs vs only the player.
+        let count_lines = |dl: &backlot_native::OverlayDrawList| -> usize {
+            dl.commands
+                .iter()
+                .filter(|c| matches!(c, backlot_native::OverlayCommand::Line2D { .. }))
+                .count()
+        };
+        let lines_with_12_npcs = count_lines(&dl_1440);
+        // Strip non-player actors from snapshot and compare: line count must be identical!
+        let saved_actors = session.host.main_snapshot.actors.clone();
+        session
+            .host
+            .main_snapshot
+            .actors
+            .retain(|a| a.handle == session.host.main_snapshot.player_handle);
+        let lines_player_only = count_lines(
+            &session.host.build_overlay_draw_list(3, Some(&cam), 2560, 1440),
+        );
+        session.host.main_snapshot.actors = saved_actors;
+        assert_eq!(
+            lines_with_12_npcs, lines_player_only,
+            "12 background NPCs must NOT receive noisy generic bounding boxes or body proxies"
+        );
+
+        // Single-source-of-truth toggle via row 11 (zero double-toggle desync!).
+        session.host.ui_ctrl.creator.selected_row = 11;
+        session.host.ui_ctrl.creator.activate_selected();
+        assert_eq!(session.host.process_creator_overlay_actions(), 1);
+        assert!(
+            !session.host.ui_ctrl.creator.show_body_proxy,
+            "activating row 11 must cleanly toggle Body Proxy OFF without double-toggle desync"
+        );
+
+        // Adjusting a Body Calibration slider (row 13) must auto-re-enable show_body_proxy!
+        session.host.ui_ctrl.creator.selected_row = 13;
+        session.host.ui_ctrl.creator.adjust_horizontal(1);
+        assert_eq!(session.host.process_creator_overlay_actions(), 1);
+        assert!(
+            session.host.ui_ctrl.creator.show_body_proxy,
+            "adjusting Body Calibration slider must immediately auto-enable Body Proxy wireframe"
+        );
+
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn f9_creator_overlay_close_via_f9_or_esc_clears_all_wireframes_and_emits_zero_3d_lines() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_f9_close_clears_wireframes_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        std::fs::create_dir_all(&game_root).unwrap();
+
+        let mut bridge = MockBridge::default();
+        let _player =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let q = backlot_native::global_overlay_queue();
+        let mut stale_k = Vec::new();
+        let mut stale_p = Vec::new();
+        q.drain_keys(128, &mut stale_k);
+        q.drain_pointers(128, &mut stale_p);
+        q.set_viewport_size(2560, 1440);
+
+        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        session.step_once();
+
+        let count_lines = |dl: &backlot_native::OverlayDrawList| -> usize {
+            dl.commands
+                .iter()
+                .filter(|c| matches!(c, backlot_native::OverlayCommand::Line2D { .. }))
+                .count()
+        };
+
+        // 1. Press F9 -> opens overlay + enables show_body_proxy + emits Collision Proxy header & 3D wireframes.
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x78, true, false)));
+        session.step_once();
+        assert!(session.host.ui_ctrl.creator.visible);
+        assert!(session.host.ui_ctrl.creator.show_body_proxy);
+        assert!(session.host.body_proxy_wireframe_on);
+        assert!(
+            session.derive_camera_projection(2560, 1440).is_some(),
+            "opening F9 must activate 3D camera projection"
+        );
+        // Clear MockBridge's player-root listener override so derive_camera_projection uses its
+        // third-person camera behind the player and projects the full body proxy wireframe.
+        session.host.main_snapshot.listener_transform = None;
+        let open_dl = session.host.build_overlay_draw_list(
+            session.tick,
+            session.derive_camera_projection(2560, 1440).as_ref(),
+            2560,
+            1440,
+        );
+        assert!(
+            count_lines(&open_dl) > 80,
+            "opening F9 must emit 3D body proxy wireframe Line2D commands"
+        );
+        assert!(open_dl.commands.iter().any(|c| matches!(
+            c,
+            backlot_native::OverlayCommand::Text { text, .. }
+                if text.contains("CREATOR OVERLAY") && text.contains("Collision Proxy Volumes")
+        )));
+
+        // Enable ALL wireframe/debug flags before closing via F9.
+        session.host.ui_ctrl.creator.show_corridor_debug = true;
+        session.host.corridor_debug_wireframe_on = true;
+        session.host.ui_ctrl.creator.wireframes = OverlayWireframeFlags {
+            show_sockets: true,
+            show_corridors: true,
+            show_ik_pins: true,
+            show_sdf_slice: true,
+        };
+
+        // 2. Press F9 again -> clears visibility, body proxy, corridor debug, and all wireframes -> 0 Line2D!
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x78, true, false)));
+        session.step_once();
+        assert!(!session.host.ui_ctrl.creator.visible);
+        assert!(!session.host.ui_ctrl.creator.show_body_proxy);
+        assert!(!session.host.body_proxy_wireframe_on);
+        assert!(!session.host.ui_ctrl.creator.show_corridor_debug);
+        assert!(!session.host.corridor_debug_wireframe_on);
+        assert_eq!(
+            session.host.ui_ctrl.creator.wireframes,
+            OverlayWireframeFlags::default()
+        );
+        assert!(session.derive_camera_projection(2560, 1440).is_none());
+        let closed_f9_dl = session.host.build_overlay_draw_list(
+            session.tick,
+            session.derive_camera_projection(2560, 1440).as_ref(),
+            2560,
+            1440,
+        );
+        assert_eq!(
+            count_lines(&closed_f9_dl),
+            0,
+            "closing via F9 must leave 0 3D wireframe Line2D commands"
+        );
+        let published_f9_lines = q
+            .consume_draw_list(|dl, _| count_lines(dl))
+            .expect("published draw list");
+        assert_eq!(published_f9_lines, 0);
+        assert!(session
+            .host
+            .toasts
+            .active()
+            .iter()
+            .any(|t| t.body == "Creator Overlay OFF"));
+
+        // 3. Re-open with F9, turn all wireframes back ON, then close via ESC (0x1B) -> 0 Line2D!
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x78, true, false)));
+        session.step_once();
+        assert!(session.host.ui_ctrl.creator.visible);
+        assert!(session.host.ui_ctrl.creator.show_body_proxy);
+        session.host.ui_ctrl.creator.show_corridor_debug = true;
+        session.host.corridor_debug_wireframe_on = true;
+        session.host.ui_ctrl.creator.wireframes = OverlayWireframeFlags {
+            show_sockets: true,
+            show_corridors: true,
+            show_ik_pins: true,
+            show_sdf_slice: true,
+        };
+
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x1B, true, false)));
+        session.step_once();
+        assert!(!session.host.ui_ctrl.creator.visible);
+        assert!(!session.host.ui_ctrl.creator.show_body_proxy);
+        assert!(!session.host.body_proxy_wireframe_on);
+        assert!(!session.host.ui_ctrl.creator.show_corridor_debug);
+        assert!(!session.host.corridor_debug_wireframe_on);
+        assert_eq!(
+            session.host.ui_ctrl.creator.wireframes,
+            OverlayWireframeFlags::default()
+        );
+        assert!(session.derive_camera_projection(2560, 1440).is_none());
+        let closed_esc_dl = session.host.build_overlay_draw_list(
+            session.tick,
+            session.derive_camera_projection(2560, 1440).as_ref(),
+            2560,
+            1440,
+        );
+        assert_eq!(
+            count_lines(&closed_esc_dl),
+            0,
+            "closing via ESC must leave 0 3D wireframe Line2D commands"
+        );
+        let published_esc_lines = q
+            .consume_draw_list(|dl, _| count_lines(dl))
+            .expect("published draw list");
+        assert_eq!(published_esc_lines, 0);
+
+        q.set_viewport_size(1920, 1080);
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn f9_creator_overlay_key_repeat_and_pointer_jitter_guard_preserve_navigation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_f9_repeat_jitter_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        std::fs::create_dir_all(&game_root).unwrap();
+
+        let mut bridge = MockBridge::default();
+        let _player =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let q = backlot_native::global_overlay_queue();
+        let mut stale_k = Vec::new();
+        let mut stale_p = Vec::new();
+        q.drain_keys(128, &mut stale_k);
+        q.drain_pointers(128, &mut stale_p);
+        q.set_viewport_size(2560, 1440);
+
+        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        session.step_once();
+
+        // Open F9 with fresh press + repeated F9 (was_down = true) in the same batch:
+        // repeated F9 must NEVER toggle the overlay back OFF!
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x78, true, false)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x78, true, true)));
+        session.step_once();
+        assert!(
+            session.host.ui_ctrl.creator.visible,
+            "key-repeat on F9 must NEVER double-toggle Creator Overlay OFF"
+        );
+        assert_eq!(session.host.ui_ctrl.creator.selected_row, 0);
+
+        // Fresh Enter toggles pause ON, but repeated Enter (was_down = true) must NOT double-toggle!
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x0D, true, false)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x0D, true, true)));
+        session.step_once();
+        assert!(
+            session.host.ui_ctrl.creator.timeline.paused,
+            "fresh Enter toggles Play/Pause once and repeated Enter must NOT double-toggle"
+        );
+
+        // Down arrow fresh press + 16 OS key-repeats (was_down = true) smoothly reach row 17 (Body Hip Width).
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x28, true, false)));
+        for _ in 0..16 {
+            assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x28, true, true)));
+        }
+        session.step_once();
+        assert_eq!(session.host.ui_ctrl.creator.selected_row, 17);
+
+        // Up arrow key-repeat moves up smoothly, then Down repeat returns to row 17.
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x26, true, true)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x26, true, true)));
+        session.step_once();
+        assert_eq!(session.host.ui_ctrl.creator.selected_row, 15);
+
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x28, true, true)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x28, true, true)));
+        session.step_once();
+        assert_eq!(session.host.ui_ctrl.creator.selected_row, 17);
+
+        // Right/Left key-repeat adjusts Body Hip Width slider smoothly (+4 steps = +20mm, -1 step = +15mm).
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x27, true, false)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x27, true, true)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x27, true, true)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x27, true, true)));
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x25, true, true)));
+        session.step_once();
+        assert_eq!(session.host.ui_ctrl.creator.body_hip_width_delta_mm, 15);
+
+        // Hover row 3 with a real pointer move -> selects row 3 and anchors last_creator_pointer_pos.
+        let lay = CreatorOverlayLayout::compute(2560, 1440, session.host.perf_hud_visible);
+        let row3_x = (lay.x + lay.width * 0.5).round() as i16;
+        let row3_y = (lay.row_y0 + 3.5 * lay.row_h).round() as i16;
+        assert!(q.push_pointer(backlot_native::OverlayPointerEvent::new(
+            backlot_native::OverlayPointerKind::Move,
+            row3_x,
+            row3_y,
+            0
+        )));
+        session.step_once();
+        assert_eq!(session.host.ui_ctrl.creator.selected_row, 3);
+
+        // Navigate down via arrow keys to row 6.
+        for _ in 0..3 {
+            assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x28, true, false)));
+        }
+        session.step_once();
+        assert_eq!(session.host.ui_ctrl.creator.selected_row, 6);
+
+        // Stationary (0px) and 1px jittering WM_MOUSEMOVE events over row 3 must NOT snap selected_row back!
+        for (dx, dy) in [(0i16, 0i16), (1, 0), (0, 1), (0, 0), (-1, 0), (0, 0)] {
+            assert!(q.push_pointer(backlot_native::OverlayPointerEvent::new(
+                backlot_native::OverlayPointerKind::Move,
+                row3_x + dx,
+                row3_y + dy,
+                0
+            )));
+            session.step_once();
+            assert_eq!(
+                session.host.ui_ctrl.creator.selected_row, 6,
+                "stationary/jitter Move (dx={dx}, dy={dy}) must not snap selected_row back to hovered row 3"
+            );
+        }
+
+        // Intentional pointer motion (>= 2px) onto row 10 DOES move selection to row 10.
+        let row10_y = (lay.row_y0 + 10.5 * lay.row_h).round() as i16;
+        assert!(q.push_pointer(backlot_native::OverlayPointerEvent::new(
+            backlot_native::OverlayPointerKind::Move,
+            row3_x,
+            row10_y,
+            0
+        )));
+        session.step_once();
+        assert_eq!(session.host.ui_ctrl.creator.selected_row, 10);
+
+        q.set_viewport_size(1920, 1080);
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "menu")]
+    #[test]
+    fn f9_creator_overlay_hip_width_slider_updates_resolved_profile_and_pelvis_wireframe_immediately() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_f9_hip_width_wireframe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        std::fs::create_dir_all(&game_root).unwrap();
+
+        let mut bridge = MockBridge::default();
+        let player =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let anatomy_key = AnatomyIdentityKey {
+            ped_model_hash: 0x00A1_B2C3_D4E5_F601,
+            base_body_upper_hash: 0,
+            base_body_lower_hash: 0,
+            skeleton_sig_hash: 0,
+            weight_bucket_q: 0,
+        };
+        assert!(bridge.set_actor_anatomy_key(player, anatomy_key));
+
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let q = backlot_native::global_overlay_queue();
+        let mut stale_k = Vec::new();
+        let mut stale_p = Vec::new();
+        q.drain_keys(128, &mut stale_k);
+        q.drain_pointers(128, &mut stale_p);
+        q.set_viewport_size(2560, 1440);
+
+        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        session.step_once();
+
+        // Open Creator Overlay with F9 so Body Proxy wireframe is active.
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x78, true, false)));
+        session.step_once();
+        assert!(session.host.ui_ctrl.creator.visible);
+        assert!(session.host.ui_ctrl.creator.show_body_proxy);
+
+        let cam = backlot_native::CameraProjection::from_pose(
+            [0.0, -3.5, 1.4],
+            [0.0, 1.0, -0.1],
+            [0.0, 0.0, 1.0],
+            60.0,
+            2560,
+            1440,
+        );
+
+        let green_pelvis_x_span = |dl: &backlot_native::OverlayDrawList| -> f32 {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for cmd in &dl.commands {
+                if let backlot_native::OverlayCommand::Line2D {
+                    x0, x1, color, ..
+                } = cmd
+                {
+                    if *color == backlot_native::OverlayColor::GREEN {
+                        min_x = min_x.min(*x0).min(*x1);
+                        max_x = max_x.max(*x0).max(*x1);
+                    }
+                }
+            }
+            max_x - min_x
+        };
+
+        let before_hip_mm = session
+            .host
+            .runner
+            .body_profiles()
+            .resolve_readonly(anatomy_key, SkeletonMetrics::preset_average(), &[])
+            .directional_mm
+            .hip_width_mm;
+        let dl_before = session
+            .host
+            .build_overlay_draw_list(session.tick, Some(&cam), 2560, 1440);
+        let span_before = green_pelvis_x_span(&dl_before);
+        assert!(span_before > 10.0, "pelvis wireframe must project visibly");
+
+        // Select row 17 (Body Hip Width) and press Right 10 times (+50 mm) via key events + repeat.
+        session.host.ui_ctrl.creator.selected_row = 17;
+        assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x27, true, false)));
+        for _ in 0..9 {
+            assert!(q.push_key(backlot_native::OverlayKeyEvent::key(0x27, true, true)));
+        }
+        session.step_once();
+
+        let after_hip_mm = session
+            .host
+            .runner
+            .body_profiles()
+            .resolve_readonly(anatomy_key, SkeletonMetrics::preset_average(), &[])
+            .directional_mm
+            .hip_width_mm;
+        assert_eq!(
+            after_hip_mm,
+            before_hip_mm + 50,
+            "adjusting Body Hip Width (row 17) must immediately update resolved hip_width_mm"
+        );
+
+        let dl_after = session
+            .host
+            .build_overlay_draw_list(session.tick, Some(&cam), 2560, 1440);
+        let span_after = green_pelvis_x_span(&dl_after);
+        assert!(
+            span_after > span_before + 10.0,
+            "pelvis ellipsoid wireframe width must grow immediately (before={span_before:.2}px, after={span_after:.2}px)"
+        );
+
+        q.set_viewport_size(1920, 1080);
         session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }

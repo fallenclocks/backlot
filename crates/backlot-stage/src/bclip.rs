@@ -4,8 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use backlot_bridge::{
-    bone_name_to_id, canonical_bone_children, is_canonical_biped_bone, resolve_bone_id,
-    BonePoseOverride,
+    bone_name_to_id,
+    bones::{SKEL_PELVIS, SKEL_ROOT},
+    canonical_bone_children, is_canonical_biped_bone, resolve_bone_id, BonePoseOverride,
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -44,13 +45,21 @@ impl BclipFlags {
     pub const LOOPING: Self = Self(1 << 0);
     pub const HAS_ROOT_MOTION: Self = Self(1 << 1);
     pub const ADDITIVE: Self = Self(1 << 2);
+    /// Rotations in this `.bclip` are normalized to Backlot's Canonical T-Pose Reference
+    /// (`L arm = +X`, `R arm = -X`, `legs = -Z`), matching Blender exporter & live RAGE retargeting.
+    pub const TPOSE_REFERENCE: Self = Self(1 << 3);
 
     pub const fn empty() -> Self {
         Self(0)
     }
 
     pub const fn from_bits_truncate(bits: u16) -> Self {
-        Self(bits & (Self::LOOPING.0 | Self::HAS_ROOT_MOTION.0 | Self::ADDITIVE.0))
+        Self(
+            bits & (Self::LOOPING.0
+                | Self::HAS_ROOT_MOTION.0
+                | Self::ADDITIVE.0
+                | Self::TPOSE_REFERENCE.0),
+        )
     }
 
     pub const fn from_bits_raw(bits: u16) -> Self {
@@ -449,14 +458,70 @@ impl Bclip {
         })
     }
 
-    /// Encode this clip into canonical `BCLP` v1 binary bytes with FNV-1a 64-bit trailer.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Validate track & root-motion sample counts and encode this clip into canonical `BCLP` v1
+    /// binary bytes with FNV-1a 64-bit trailer.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, BclipError> {
+        let frame_count = self.header.frame_count;
+        if !(1..=MAX_BCLIP_FRAMES).contains(&frame_count) {
+            return Err(BclipError::InvalidHeader(format!(
+                "frame_count {frame_count} out of range 1..={MAX_BCLIP_FRAMES}"
+            )));
+        }
+        if !(1..=240).contains(&self.header.fps) {
+            return Err(BclipError::InvalidHeader(format!(
+                "fps {} out of range 1..=240",
+                self.header.fps
+            )));
+        }
+        if self.tracks.len() > MAX_BCLIP_BONES as usize {
+            return Err(BclipError::InvalidHeader(format!(
+                "bone_count {} exceeds {MAX_BCLIP_BONES}",
+                self.tracks.len()
+            )));
+        }
+        if self.markers.len() > MAX_BCLIP_MARKERS as usize {
+            return Err(BclipError::InvalidHeader(format!(
+                "marker_count {} exceeds {MAX_BCLIP_MARKERS}",
+                self.markers.len()
+            )));
+        }
+        let expected_frames = frame_count as usize;
+        for track in &self.tracks {
+            if let Some(translations) = &track.translations {
+                if translations.len() != expected_frames {
+                    return Err(BclipError::InvalidHeader(format!(
+                        "track bone {} translations len {} != frame_count {expected_frames}",
+                        track.bone_id,
+                        translations.len()
+                    )));
+                }
+            }
+            if let Some(rotations) = &track.rotations {
+                if rotations.len() != expected_frames {
+                    return Err(BclipError::InvalidHeader(format!(
+                        "track bone {} rotations len {} != frame_count {expected_frames}",
+                        track.bone_id,
+                        rotations.len()
+                    )));
+                }
+            }
+        }
+        if let Some(rm) = &self.root_motion {
+            if rm.len() != expected_frames {
+                return Err(BclipError::InvalidHeader(format!(
+                    "root_motion len {} != frame_count {expected_frames}",
+                    rm.len()
+                )));
+            }
+        }
+
         let mut flags = self.header.flags;
         if self.root_motion.is_some() {
             flags |= BclipFlags::HAS_ROOT_MOTION;
+        } else {
+            flags = BclipFlags::from_bits_raw(flags.bits() & !BclipFlags::HAS_ROOT_MOTION.bits());
         }
         let bone_count = self.tracks.len() as u16;
-        let frame_count = self.header.frame_count;
         let marker_count = self.markers.len() as u16;
 
         let mut buf = Vec::with_capacity(BCLIP_HEADER_BYTES + self.tracks.len() * 64);
@@ -522,7 +587,16 @@ impl Bclip {
 
         let checksum = fnv1a_64(&buf);
         buf.extend_from_slice(&checksum.to_le_bytes());
-        buf
+        Ok(buf)
+    }
+
+    /// Encode this clip into canonical `BCLP` v1 binary bytes with FNV-1a 64-bit trailer.
+    ///
+    /// Panics if track/root-motion sample counts do not match `header.frame_count` or header
+    /// bounds are violated; use [`Self::try_to_bytes`] for fallible encoding.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes()
+            .expect("Bclip::to_bytes: invalid track/root_motion lengths or header metadata")
     }
 
     /// Total playback duration in seconds inferred from header metadata or frame count.
@@ -583,18 +657,34 @@ impl Bclip {
             0.0
         };
 
-        let (f0, f1, alpha) = if frames <= 1 {
+        let (f0, f1, alpha) = if frames <= 1 || dur_sec <= 0.0 {
             (0usize, 0usize, 0.0f32)
         } else if looping {
-            // Allow `frame_pos` to advance across `[frames - 1, frames)` so the wrap interval
-            // smoothly slerps from frame `N - 1` back to frame `0` instead of clamping flat.
-            let frame_pos = (wrapped_time * fps).clamp(0.0, frames as f32);
+            // Distinguish duplicate-end-frame loops (`dur_sec ≈ (frames - 1) / fps`) from
+            // wrap-segment loops (`dur_sec ≈ frames / fps`) and scale by `normalized_phase`
+            // so slight `duration_ms` rounding never causes a flat-hold or premature wrap.
+            let wrap_last_to_first = dur_sec * fps > (frames - 1) as f32 + 0.5;
+            let span = if wrap_last_to_first {
+                frames as f32
+            } else {
+                (frames - 1) as f32
+            };
+            let frame_pos = (normalized_phase * span).clamp(0.0, span);
             let idx0 = (frame_pos.floor() as usize).min(frames - 1);
-            let idx1 = if idx0 + 1 < frames { idx0 + 1 } else { 0 };
+            let idx1 = if wrap_last_to_first {
+                if idx0 + 1 < frames {
+                    idx0 + 1
+                } else {
+                    0
+                }
+            } else {
+                (idx0 + 1).min(frames - 1)
+            };
             let a = (frame_pos - idx0 as f32).clamp(0.0, 1.0);
             (idx0, idx1, a)
         } else {
-            let frame_pos = (wrapped_time * fps).clamp(0.0, (frames - 1) as f32);
+            let span = (frames - 1) as f32;
+            let frame_pos = (normalized_phase * span).clamp(0.0, span);
             let idx0 = (frame_pos.floor() as usize).min(frames - 1);
             let idx1 = (idx0 + 1).min(frames - 1);
             let a = (frame_pos - idx0 as f32).clamp(0.0, 1.0);
@@ -630,6 +720,7 @@ impl Bclip {
                 bone_id: track.bone_id,
                 local_translation,
                 local_rotation,
+                local_scale: None,
                 weight: 1.0,
             });
         }
@@ -890,9 +981,15 @@ pub fn filter_pose_overrides_by_mask(
         }
     }
 
+    // Only allow implicit non-canonical secondary/physics bones when the mask spans the full
+    // body (`SKEL_ROOT` or `SKEL_Pelvis`) with `include_children = true` and
+    // `preserve_cloth_hair = false`. Specific limb masks (e.g. `SKEL_R_UpperArm`) must NOT
+    // leak unrelated non-canonical facial/cloth/hair bones unless explicitly listed.
+    let is_full_body_mask =
+        allowed_canonical.contains(&SKEL_ROOT) || allowed_canonical.contains(&SKEL_PELVIS);
     let allow_secondary_children = !spec.preserve_cloth_hair
         && spec.include_children
-        && !spec.bones.is_empty();
+        && is_full_body_mask;
 
     poses
         .into_iter()
@@ -911,7 +1008,20 @@ pub fn filter_pose_overrides_by_mask(
         .collect()
 }
 
-/// Compute smooth `blend_in_sec` / `blend_out_sec` weight ramp in `[0.0, 1.0]`.
+pub use backlot_bridge::retarget_tpose_overrides_to_default_biped;
+
+/// $C^2$-continuous quintic smootherstep on `[0.0, 1.0]` (`6t^5 - 15t^4 + 10t^3`)
+/// with zero velocity AND zero acceleration discontinuities at both endpoints (`t = 0` and `t = 1`).
+#[inline]
+pub fn smootherstep01(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let t = x.clamp(0.0, 1.0);
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
+/// Compute $C^2$-smooth `blend_in_sec` / `blend_out_sec` weight ramp in `[0.0, 1.0]`.
 pub fn compute_clip_blend_weight(
     elapsed_in_node: f32,
     elapsed_in_cycle: f32,
@@ -920,10 +1030,6 @@ pub fn compute_clip_blend_weight(
     blend_out_sec: f32,
     looping: bool,
 ) -> f32 {
-    let smoothstep = |x: f32| -> f32 {
-        let t = x.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
     let mut in_dur = if blend_in_sec.is_finite() {
         blend_in_sec.max(0.0)
     } else {
@@ -943,13 +1049,13 @@ pub fn compute_clip_blend_weight(
     }
 
     let w_in = if in_dur > 1e-4 {
-        smoothstep(elapsed_in_node.max(0.0) / in_dur)
+        smootherstep01(elapsed_in_node.max(0.0) / in_dur)
     } else {
         1.0
     };
     let w_out = match duration_sec {
         Some(dur) if dur.is_finite() && dur > 0.0 && out_dur > 1e-4 && !looping => {
-            smoothstep((dur - elapsed_in_cycle).max(0.0) / out_dur)
+            smootherstep01((dur - elapsed_in_cycle).max(0.0) / out_dur)
         }
         _ => 1.0,
     };
@@ -1206,5 +1312,198 @@ mod tests {
         assert!(lib.get("clips/entry_initiator.bclip").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limb_mask_does_not_leak_unrelated_non_canonical_bones() {
+        use crate::manifest::BoneMaskMode;
+        use backlot_bridge::bones::{SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_UPPER_ARM};
+
+        let limb_mask = BoneMaskSpec {
+            mode: BoneMaskMode::Override,
+            bones: vec!["SKEL_R_UpperArm".into()],
+            include_children: true,
+            preserve_cloth_hair: false,
+        };
+        let jaw_id = resolve_bone_id("FACIAL_jaw");
+        let cloth_id = 9999u16;
+        let poses = vec![
+            BonePoseOverride {
+                bone_id: SKEL_R_UPPER_ARM,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: SKEL_R_FOREARM,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: SKEL_R_HAND,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: jaw_id,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: cloth_id,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+        ];
+
+        let filtered = filter_pose_overrides_by_mask(poses.clone(), Some(&limb_mask));
+        let ids: Vec<u16> = filtered.iter().map(|p| p.bone_id).collect();
+        assert_eq!(ids, vec![SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND]);
+
+        // Explicitly listing a non-canonical bone in a limb mask still permits it.
+        let explicit_mask = BoneMaskSpec {
+            bones: vec!["SKEL_R_UpperArm".into(), "FACIAL_jaw".into()],
+            ..limb_mask
+        };
+        let filtered_explicit = filter_pose_overrides_by_mask(poses, Some(&explicit_mask));
+        let explicit_ids: Vec<u16> = filtered_explicit.iter().map(|p| p.bone_id).collect();
+        assert!(explicit_ids.contains(&jaw_id));
+        assert!(!explicit_ids.contains(&cloth_id));
+    }
+
+    #[test]
+    fn sample_with_looping_duration_ms_consistency_and_to_bytes_validation() {
+        // 11 frames at 30fps -> nominal (frames - 1)/fps = 10/30 = 333.33ms, stored as 333ms.
+        let frames = 11usize;
+        let translations: Vec<[f32; 3]> = (0..frames).map(|i| [i as f32 * 0.1, 0.0, 0.0]).collect();
+        let clip = Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: frames as u32,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 333,
+                clip_id_hash: fnv1a_64(b"dur_rounding"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 57005,
+                translations: Some(translations),
+                rotations: None,
+            }],
+            root_motion: None,
+            markers: Vec::new(),
+        };
+        // At exact duration_ms = 0.333s, non-looping clip must reach final frame (x = 1.0).
+        let end_pose = clip.sample_with_looping(0.333, false);
+        let end_x = end_pose.bone_poses[0].local_translation.unwrap()[0];
+        assert!((end_x - 1.0).abs() < 1e-4, "expected final frame x=1.0, got {end_x}");
+
+        // to_bytes / try_to_bytes rejects mismatched track or root_motion lengths.
+        let mut bad_track = sample_clip(false);
+        bad_track.tracks[0].translations = Some(vec![[0.0; 3]; 1]); // header says 2 frames
+        assert!(matches!(bad_track.try_to_bytes(), Err(BclipError::InvalidHeader(_))));
+        assert!(std::panic::catch_unwind(|| bad_track.to_bytes()).is_err());
+
+        let mut bad_rm = sample_clip(false);
+        bad_rm.root_motion = Some(vec![RootMotionSample {
+            delta_m: [0.0; 3],
+            delta_yaw_deg: 0.0,
+        }]); // header says 2 frames
+        assert!(matches!(bad_rm.try_to_bytes(), Err(BclipError::InvalidHeader(_))));
+        assert!(std::panic::catch_unwind(|| bad_rm.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn tpose_retargeting_to_default_biped_preserves_exact_canonical_arm_and_socket_pose() {
+        use backlot_bridge::{
+            bones::{
+                default_biped_local_bones, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_UPPER_ARM,
+                SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_UPPER_ARM,
+            },
+            solve_fk_world_bones, SkeletonMetrics, TransformPod,
+        };
+
+        let skel = SkeletonMetrics::preset_average();
+        let local_rest = default_biped_local_bones(skel);
+        let len_of = |id: u16| -> f32 {
+            local_rest
+                .iter()
+                .find_map(|&(b, tf)| (b == id).then(|| tf.position_vec3().length()))
+                .unwrap()
+        };
+        let l1 = len_of(SKEL_L_FOREARM);
+        let l2 = len_of(SKEL_L_HAND);
+
+        // In Canonical T-Pose (`L arm = +X`, `R arm = -X`):
+        // - `L_UpperArm = R_y(+90 deg)` swings `+X` straight down `-Z`.
+        // - `L_Forearm = R_z(-90 deg)` swings `+X` forward `-Y` (so after upper arm R_y(+90), elbow bends forward `-Y`).
+        // - `L_Hand = IDENTITY` keeps canonical orientation `R_y(+90) * R_z(-90)`.
+        let q_l_ua = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let q_l_fa = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        let q_r_ua = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        let q_r_fa = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mk = |bone_id: u16, q: Quat| BonePoseOverride {
+            bone_id,
+            local_translation: None,
+            local_rotation: Some(q.to_array()),
+            local_scale: None,
+            weight: 1.0,
+        };
+        let mut overrides = vec![
+            mk(SKEL_L_UPPER_ARM, q_l_ua),
+            mk(SKEL_L_FOREARM, q_l_fa),
+            mk(SKEL_L_HAND, Quat::IDENTITY),
+            mk(SKEL_R_UPPER_ARM, q_r_ua),
+            mk(SKEL_R_FOREARM, q_r_fa),
+            mk(SKEL_R_HAND, Quat::IDENTITY),
+        ];
+        retarget_tpose_overrides_to_default_biped(skel, &mut overrides);
+        let bones = solve_fk_world_bones(TransformPod::IDENTITY, skel, &overrides);
+        let pos_rot = |id: u16| -> (Vec3, Quat) {
+            bones
+                .iter()
+                .find_map(|&(b, tf)| (b == id).then(|| (tf.position_vec3(), tf.rotation_quat())))
+                .unwrap()
+        };
+
+        let (p_lsh, _) = pos_rot(SKEL_L_UPPER_ARM);
+        let (p_lel, _) = pos_rot(SKEL_L_FOREARM);
+        let (p_lwr, r_lwr) = pos_rot(SKEL_L_HAND);
+        let expected_lel = p_lsh + Vec3::new(0.0, 0.0, -l1);
+        let expected_lwr = expected_lel + Vec3::new(0.0, -l2, 0.0);
+        assert!((p_lel - expected_lel).length() < 1e-4, "left elbow mismatch: {p_lel:?} vs {expected_lel:?}");
+        assert!((p_lwr - expected_lwr).length() < 1e-4, "left wrist mismatch: {p_lwr:?} vs {expected_lwr:?}");
+        let expected_r_lwr = (q_l_ua * q_l_fa).normalize();
+        assert!(
+            r_lwr.angle_between(expected_r_lwr) < 1e-4,
+            "left hand canonical orientation mismatch: {:.4} rad",
+            r_lwr.angle_between(expected_r_lwr)
+        );
+
+        let (p_rsh, _) = pos_rot(SKEL_R_UPPER_ARM);
+        let (p_rel, _) = pos_rot(SKEL_R_FOREARM);
+        let (p_rwr, r_rwr) = pos_rot(SKEL_R_HAND);
+        let expected_rel = p_rsh + Vec3::new(0.0, 0.0, -l1);
+        let expected_rwr = expected_rel + Vec3::new(0.0, -l2, 0.0);
+        assert!((p_rel - expected_rel).length() < 1e-4, "right elbow mismatch: {p_rel:?} vs {expected_rel:?}");
+        assert!((p_rwr - expected_rwr).length() < 1e-4, "right wrist mismatch: {p_rwr:?} vs {expected_rwr:?}");
+        let expected_r_rwr = (q_r_ua * q_r_fa).normalize();
+        assert!(
+            r_rwr.angle_between(expected_r_rwr) < 1e-4,
+            "right hand canonical orientation mismatch: {:.4} rad",
+            r_rwr.angle_between(expected_r_rwr)
+        );
     }
 }

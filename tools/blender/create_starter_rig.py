@@ -28,9 +28,10 @@ from typing import Dict, List, Optional, Tuple
 
 try:
     import bpy  # type: ignore
-    from mathutils import Vector  # type: ignore
+    from mathutils import Matrix, Vector  # type: ignore
 except ImportError:
     bpy = None  # type: ignore
+    Matrix = None  # type: ignore
     Vector = None  # type: ignore
 
 HAS_BPY = bpy is not None
@@ -85,10 +86,11 @@ def _create_socket_empty(
     empty_obj.parent = arm_obj
     empty_obj.parent_type = "BONE"
     empty_obj.parent_bone = parent_bone
-    empty_obj.location = (0.0, 0.0, 0.0)
-    # Position in world space after parenting so Backlot's canonical local offset matches.
+    empty_obj.matrix_parent_inverse = Matrix.Identity(4)
+    # Position in world space with clean canonical identity rotation (matching BACKLOT_OT_add_socket)
+    # so the socket does not inherit Edit-Mode bone roll.
     bpy.context.view_layer.update()
-    empty_obj.matrix_world.translation = Vector(world_pos)
+    empty_obj.matrix_world = Matrix.Translation(Vector(world_pos))
 
     empty_obj["backlot_parent_bone"] = parent_bone
     empty_obj["backlot_target_role"] = "initiator"

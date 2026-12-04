@@ -245,7 +245,7 @@
   }
   canvas#timelineCanvas {
     width: 100%;
-    height: 60px;
+    height: 94px;
     display: block;
     cursor: pointer;
   }
@@ -389,6 +389,24 @@
         </select>
       </label>
       <label class="ctrl">
+        <div>Actor A Garment Refit</div>
+        <select id="refitA" onchange="onSliderChange()">
+          <option value="natural" selected>Natural</option>
+          <option value="compressed">Compressed</option>
+          <option value="squished">Squished</option>
+          <option value="rigid_armor">RigidArmor</option>
+        </select>
+      </label>
+      <label class="ctrl">
+        <div>Actor B Garment Refit</div>
+        <select id="refitB" onchange="onSliderChange()">
+          <option value="natural" selected>Natural</option>
+          <option value="compressed">Compressed</option>
+          <option value="squished">Squished</option>
+          <option value="rigid_armor">RigidArmor</option>
+        </select>
+      </label>
+      <label class="ctrl">
         <div>Target Separation <span class="val" id="valSep">0.55 m</span></div>
         <input type="range" id="sep" min="0.30" max="1.80" step="0.01" value="0.55" oninput="updateIkPreview()" onchange="runSim(true)" />
       </label>
@@ -397,6 +415,49 @@
         <input type="range" id="maxKnee" min="5" max="85" value="48" oninput="updateIkPreview()" onchange="runSim(true)" />
       </label>
     </div>
+
+    <details class="sub-box" id="bodyProfilePanel">
+      <summary style="cursor:pointer; font-size:11px; color:var(--cyan); font-weight:600; display:flex; justify-content:space-between; align-items:center;">
+        <span>Directional Body Volumes (Ant / Post mm) &amp; body_profile.toml</span>
+      </summary>
+      <div class="row" style="justify-content:space-between; margin-top:4px;">
+        <label class="check">
+          <input type="checkbox" id="dirOverrideA" onchange="onDirectionalToggle()" />
+          Override Actor A Anterior/Posterior mm
+        </label>
+        <div class="row">
+          <button onclick="resetDirectionalOverrides()">Sync Build</button>
+          <button class="primary" id="exportBodyProfileBtn" onclick="exportBodyProfile('a')">Export body_profile.toml</button>
+        </div>
+      </div>
+      <div class="controls" id="dirControlsGrid">
+        <label class="ctrl">
+          <div>Chest Anterior <span class="val" id="valChestAnt">130 mm</span></div>
+          <input type="range" id="dirChestAnt" min="40" max="320" step="5" value="130" oninput="onDirectionalSlider()" onchange="runSim(true)" />
+        </label>
+        <label class="ctrl">
+          <div>Chest Posterior <span class="val" id="valChestPost">100 mm</span></div>
+          <input type="range" id="dirChestPost" min="40" max="260" step="5" value="100" oninput="onDirectionalSlider()" onchange="runSim(true)" />
+        </label>
+        <label class="ctrl">
+          <div>Belly Anterior <span class="val" id="valBellyAnt">125 mm</span></div>
+          <input type="range" id="dirBellyAnt" min="40" max="340" step="5" value="125" oninput="onDirectionalSlider()" onchange="runSim(true)" />
+        </label>
+        <label class="ctrl">
+          <div>Belly Posterior <span class="val" id="valBellyPost">95 mm</span></div>
+          <input type="range" id="dirBellyPost" min="40" max="260" step="5" value="95" oninput="onDirectionalSlider()" onchange="runSim(true)" />
+        </label>
+        <label class="ctrl">
+          <div>Pelvis Anterior <span class="val" id="valPelvisAnt">110 mm</span></div>
+          <input type="range" id="dirPelvisAnt" min="40" max="280" step="5" value="110" oninput="onDirectionalSlider()" onchange="runSim(true)" />
+        </label>
+        <label class="ctrl">
+          <div>Pelvis Posterior <span class="val" id="valPelvisPost">125 mm</span></div>
+          <input type="range" id="dirPelvisPost" min="40" max="320" step="5" value="125" oninput="onDirectionalSlider()" onchange="runSim(true)" />
+        </label>
+      </div>
+      <div id="exportBodyProfileStatus" style="font-size:11px; color:var(--muted);"></div>
+    </details>
 
     <div class="metrics" id="ikMetrics"></div>
   </section>
@@ -885,11 +946,111 @@ function updateContextLabels() {
   document.getElementById('valStamB').textContent = `${sb}%`;
 }
 
+function readDirectionalOverrideA() {
+  const cb = document.getElementById('dirOverrideA');
+  if (!cb || !cb.checked) return null;
+  return {
+    chest_anterior_mm: +document.getElementById('dirChestAnt').value,
+    chest_posterior_mm: +document.getElementById('dirChestPost').value,
+    belly_anterior_mm: +document.getElementById('dirBellyAnt').value,
+    belly_posterior_mm: +document.getElementById('dirBellyPost').value,
+    pelvis_anterior_mm: +document.getElementById('dirPelvisAnt').value,
+    pelvis_posterior_mm: +document.getElementById('dirPelvisPost').value
+  };
+}
+
+function updateDirectionalLabels() {
+  const pairs = [
+    ['dirChestAnt', 'valChestAnt'],
+    ['dirChestPost', 'valChestPost'],
+    ['dirBellyAnt', 'valBellyAnt'],
+    ['dirBellyPost', 'valBellyPost'],
+    ['dirPelvisAnt', 'valPelvisAnt'],
+    ['dirPelvisPost', 'valPelvisPost']
+  ];
+  for (const [inp, lbl] of pairs) {
+    const el = document.getElementById(inp);
+    const out = document.getElementById(lbl);
+    if (el && out) out.textContent = `${el.value} mm`;
+  }
+}
+
+function syncDirectionalSlidersFromResponse(dirA) {
+  if (!dirA) return;
+  const cb = document.getElementById('dirOverrideA');
+  if (cb && cb.checked) return;
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el && v) el.value = v; };
+  setVal('dirChestAnt', dirA.chest_anterior_mm);
+  setVal('dirChestPost', dirA.chest_posterior_mm);
+  setVal('dirBellyAnt', dirA.belly_anterior_mm);
+  setVal('dirBellyPost', dirA.belly_posterior_mm);
+  setVal('dirPelvisAnt', dirA.pelvis_anterior_mm);
+  setVal('dirPelvisPost', dirA.pelvis_posterior_mm);
+  updateDirectionalLabels();
+}
+
+function onDirectionalSlider() {
+  const cb = document.getElementById('dirOverrideA');
+  if (cb) cb.checked = true;
+  updateDirectionalLabels();
+  updateIkPreview();
+}
+
+function onDirectionalToggle() {
+  updateDirectionalLabels();
+  updateIkPreview();
+  runSim(true);
+}
+
+function resetDirectionalOverrides() {
+  const cb = document.getElementById('dirOverrideA');
+  if (cb) cb.checked = false;
+  updateIkPreview();
+  runSim(true);
+}
+
+async function exportBodyProfile(which) {
+  const statusEl = document.getElementById('exportBodyProfileStatus');
+  const params = readSliderParams();
+  const isA = which !== 'b';
+  const payload = {
+    height_cm: isA ? params.actor_a_cm : params.actor_b_cm,
+    build: isA ? params.actor_a_build : params.actor_b_build,
+    refit_mode: isA ? params.actor_a_refit_mode : params.actor_b_refit_mode,
+    directional_mm: isA ? params.actor_a_directional_mm : null
+  };
+  try {
+    const resp = await fetchJson('/api/export-body-profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const blob = new Blob([resp.toml], { type: 'application/toml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = resp.filename || 'body_profile.toml';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (statusEl) {
+      statusEl.innerHTML = `<span class="ok">Exported <code>${escapeHtml(resp.filename)}</code> (${resp.ok ? 'lint OK' : 'check warnings'})</span>`;
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.innerHTML = `<span class="err">Export failed: ${escapeHtml(err.message)}</span>`;
+    }
+  }
+}
+
 function readSliderParams() {
   const heightA = +document.getElementById('heightA').value;
   const heightB = +document.getElementById('heightB').value;
   const buildA = document.getElementById('buildA').value;
   const buildB = document.getElementById('buildB').value;
+  const refitA = document.getElementById('refitA') ? document.getElementById('refitA').value : 'natural';
+  const refitB = document.getElementById('refitB') ? document.getElementById('refitB').value : 'natural';
   const sep = +document.getElementById('sep').value;
   const maxKnee = +document.getElementById('maxKnee').value;
   const pelvisComp = document.getElementById('pelvisComp').checked;
@@ -904,6 +1065,9 @@ function readSliderParams() {
     actor_b_cm: heightB,
     actor_a_build: buildA,
     actor_b_build: buildB,
+    actor_a_refit_mode: refitA,
+    actor_b_refit_mode: refitB,
+    actor_a_directional_mm: readDirectionalOverrideA(),
     separation_m: sep,
     max_knee_flex_deg: maxKnee,
     allow_pelvis_compensation: pelvisComp
@@ -995,10 +1159,12 @@ async function updateIkPreview() {
     });
     showError(null);
     ikPreviewData = data;
+    syncDirectionalSlidersFromResponse(data.directional_a);
     draw3DViewport({
       poses: data.poses || [],
       volumes: data.volumes || [],
       penetrations: data.penetrations || [],
+      corridorOverlays: [],
       anchor: null,
       node: 'live slider preview',
       posture: 'standing',
@@ -1039,6 +1205,7 @@ async function runSim(keepTick) {
     });
     showError(null);
     simData = data;
+    syncDirectionalSlidersFromResponse(data.directional_a);
     const slider = document.getElementById('tickSlider');
     slider.max = Math.max(0, simData.frames.length - 1);
     const idx = keepTick ? Math.min(prevIdx, simData.frames.length - 1) : 0;
@@ -1080,6 +1247,7 @@ function frameToViewportState(f, sim) {
     poses: f.poses || [],
     volumes: f.volumes || [],
     penetrations: f.penetrations || [],
+    corridorOverlays: f.corridor_overlays || [],
     anchor: sim.anchor || null,
     anchorKind: f.anchor_kind,
     node: f.active_node,
@@ -1474,6 +1642,94 @@ function drawViewportPane(ctx, rect, projKind, state) {
     }
   }
 
+  // 6.5 Corridor Spline, Entry Cone, Contact Normal & Depth-Waypoint 3D Overlay
+  for (const cov of (state.corridorOverlays || [])) {
+    const entry = cov.entry_world;
+    const rot = cov.rotation || [0, 0, 0, 1];
+    const r = cov.entry_radius_m || 0.035;
+    const eP = proj(entry);
+    // Entry ring in local X-Z plane
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i <= 24; i++) {
+      const a = (i / 24) * Math.PI * 2;
+      const wp = vecAdd(entry, quatRotate(rot, [Math.cos(a) * r, 0, Math.sin(a) * r]));
+      const sp = proj(wp);
+      if (!sp.visible) continue;
+      if (!started) { ctx.moveTo(sp.x, sp.y); started = true; } else { ctx.lineTo(sp.x, sp.y); }
+    }
+    ctx.stroke();
+
+    // Entry cone rays (aim_angle_deg solid amber, hold_aim_angle_deg dashed purple)
+    const coneLen = Math.min(0.22, Math.max(0.09, (cov.max_depth_m || 0.18) * 0.75));
+    const drawCone = (deg, strokeStyle, dash) => {
+      const rad = (deg || 20) * Math.PI / 180;
+      const s = Math.sin(rad) * coneLen;
+      const c = Math.cos(rad) * coneLen;
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash(dash);
+      for (const [dx, dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+        const tip = vecAdd(entry, quatRotate(rot, [dx * s, -c, dz * s]));
+        const tp = proj(tip);
+        if (eP.visible && tp.visible) {
+          ctx.beginPath(); ctx.moveTo(eP.x, eP.y); ctx.lineTo(tp.x, tp.y); ctx.stroke();
+        }
+      }
+      ctx.setLineDash([]);
+    };
+    drawCone(cov.aim_angle_deg, 'rgba(251,191,36,0.75)', []);
+    drawCone(cov.hold_aim_angle_deg, 'rgba(168,85,247,0.55)', [3, 3]);
+
+    // Inward contact normal arrow
+    const nVec = cov.inward_normal || [0, 1, 0];
+    const nEnd = vecAdd(entry, [nVec[0] * 0.12, nVec[1] * 0.12, nVec[2] * 0.12]);
+    const nP = proj(nEnd);
+    if (eP.visible && nP.visible) {
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(eP.x, eP.y); ctx.lineTo(nP.x, nP.y); ctx.stroke();
+      ctx.fillStyle = '#34d399';
+      ctx.beginPath(); ctx.arc(nP.x, nP.y, 3, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Hermite corridor spline
+    const sPts = cov.spline_points || [];
+    if (sPts.length >= 2) {
+      ctx.strokeStyle = '#e879f9';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      let sStarted = false;
+      for (const pt of sPts) {
+        const sp = proj(pt);
+        if (!sp.visible) continue;
+        if (!sStarted) { ctx.moveTo(sp.x, sp.y); sStarted = true; } else { ctx.lineTo(sp.x, sp.y); }
+      }
+      ctx.stroke();
+    }
+
+    // Depth waypoints
+    for (const wp of (cov.waypoints || [])) {
+      const sp = proj(wp.position);
+      if (!sp.visible) continue;
+      ctx.fillStyle = '#f0abfc';
+      ctx.strokeStyle = '#701a75';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(sp.x, sp.y, 4.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#f5d0fe';
+      ctx.font = '9px monospace';
+      ctx.fillText(`${(wp.depth_m * 1000).toFixed(0)}mm`, sp.x + 6, sp.y - 3);
+    }
+
+    if (eP.visible) {
+      ctx.fillStyle = '#fde68a';
+      ctx.font = 'bold 9.5px monospace';
+      ctx.fillText(`CORRIDOR ${cov.socket} (cone ${cov.aim_angle_deg.toFixed(0)}°/${cov.hold_aim_angle_deg.toFixed(0)}°)`, eP.x + 8, eP.y + 12);
+    }
+  }
+
   // Pane label
   ctx.fillStyle = '#94a3b8';
   ctx.font = 'bold 10px monospace';
@@ -1850,12 +2106,53 @@ function drawTimelineBar(curIdx) {
     }
   }
 
-  // Track 3: Unexpected Penetration Flags (y=39..54)
+  // Track 3: Unexpected Penetration Flags (y=39..52)
   for (let i = 0; i < n; i++) {
     const hasBadPen = (frames[i].penetrations || []).some(p => !p.expected);
     ctx.fillStyle = hasBadPen ? '#ef4444' : '#0f172a';
     ctx.fillRect(i * stepW, 39, Math.ceil(stepW), 13);
   }
+
+  // Track 4: Auto foot_lock (alpha_L cyan / alpha_R pink) (y=56..90)
+  const flTop = 56;
+  const flH = Math.max(24, h - flTop - 3);
+  ctx.fillStyle = '#0b1220';
+  ctx.fillRect(0, flTop, w, flH);
+  ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(0, flTop + flH * 0.5);
+  ctx.lineTo(w, flTop + flH * 0.5);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const drawFootCurve = (field, strokeCol, fillCol) => {
+    if (fillCol) {
+      ctx.fillStyle = fillCol;
+      ctx.beginPath();
+      ctx.moveTo(0, flTop + flH);
+      for (let i = 0; i < n; i++) {
+        const v = Math.max(0, Math.min(1, frames[i][field] || 0));
+        ctx.lineTo((i + 0.5) * stepW, flTop + flH * (1 - v));
+      }
+      ctx.lineTo(w, flTop + flH);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const v = Math.max(0, Math.min(1, frames[i][field] || 0));
+      const x = (i + 0.5) * stepW;
+      const y = flTop + flH * (1 - v);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  };
+  drawFootCurve('foot_lock_l', '#22d3ee', 'rgba(34,211,238,0.16)');
+  drawFootCurve('foot_lock_r', '#ff4d94', 'rgba(255,77,148,0.12)');
 
   // Labels
   ctx.fillStyle = 'rgba(226,232,240,0.75)';
@@ -1863,6 +2160,11 @@ function drawTimelineBar(curIdx) {
   ctx.fillText('NODES', 4, 13);
   ctx.fillText('WINDOWS', 4, 32);
   ctx.fillText('PEN FLAGS', 4, 49);
+  const curFr = frames[Math.min(curIdx, n - 1)] || {};
+  const flL = Math.round((curFr.foot_lock_l || 0) * 100);
+  const flR = Math.round((curFr.foot_lock_r || 0) * 100);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText(`FOOT LOCK αL:${flL}% αR:${flR}%`, 4, flTop + 10);
 
   // Playhead
   const px = (curIdx + 0.5) * stepW;
@@ -2426,8 +2728,20 @@ async function sampleSelectedClip() {
       ? `RM: [${d.root_motion_delta.delta_m.map(v => v.toFixed(3)).join(',')}]m, yaw=${d.root_motion_delta.delta_yaw_deg.toFixed(1)}°`
       : 'RM: none';
 
+    const fl = d.foot_lock;
+    let flStr = '';
+    if (fl) {
+      if (!fl.posture_eligible) {
+        flStr = ' · foot_lock: posture-exempt';
+      } else {
+        const al = (fl.alpha_l && fl.alpha_l[d.sampled_frame] !== undefined) ? Math.round(fl.alpha_l[d.sampled_frame] * 100) : 0;
+        const ar = (fl.alpha_r && fl.alpha_r[d.sampled_frame] !== undefined) ? Math.round(fl.alpha_r[d.sampled_frame] * 100) : 0;
+        flStr = ` · foot_lock(αL:${al}%, αR:${ar}%)`;
+      }
+    }
+
     document.getElementById('clipSummary').innerHTML =
-      `<strong>${d.fps} fps</strong> · ${d.duration_ms} ms · phase=${d.pose.normalized_phase.toFixed(3)} · flags=[${activeFlags.join(', ') || 'none'}] · ${rmStr}`;
+      `<strong>${d.fps} fps</strong> · ${d.duration_ms} ms · phase=${d.pose.normalized_phase.toFixed(3)} · flags=[${activeFlags.join(', ') || 'none'}] · ${rmStr}${flStr}`;
 
     document.getElementById('clipMarkersBar').innerHTML = (d.markers || []).map(m =>
       `<button onclick="jumpClipToMs(${m.time_ms}, ${d.fps})">${escapeHtml(m.kind)}: ${escapeHtml(m.name)} @ ${m.time_ms}ms</button>`

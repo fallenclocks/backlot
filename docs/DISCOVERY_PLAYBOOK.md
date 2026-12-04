@@ -40,6 +40,9 @@ cargo run -p backlot-cli -- auto-sig path/to/RDR2_dump.bin 0x123450 \
 
 # 3. Inspect or validate AddressLib / NativeCrossmap binaries
 cargo run -p backlot-cli -- addresslib /tmp/rdr2_sigs.blal --format json
+
+# 4. Verify crSkeleton (Stage-2) and crFrame (Stage-1) hook symbols directly on an offline PE dump
+cargo run -p backlot-cli -- disasm-pe path/to/RDR2_dump.bin --verify-cr-skeleton --verify-cr-frame
 ```
 
 > **ASLR Rule:** Always pass `--base <runtime_image_base>` when running `dump-anchors` against a memory-mapped process dump, because MSVC `RTTICompleteObjectLocator` back-pointers and vtable method slots store relocated virtual addresses (`runtime_base + rva`), not the PE header's link-time `ImageBase`.
@@ -52,7 +55,7 @@ cargo run -p backlot-cli -- addresslib /tmp/rdr2_sigs.blal --format json
 | :--- | :--- | :--- | :--- |
 | **`script_vm`** | `"main"`, `"startup"`, `scrThread`, `GtaThread`, `scrProgram` | `scrThread::Run`, `scrNativeRegistrationTable` | Run `RuntimeHost` on the host script fiber (`ScriptFiberToken`), detect VM reset via `GetCurrentFiber()` change, dump `(hash, handler_rva)` native table. |
 | **`ui`** | `"pause_menu"`, `"settings_menu"`, `"DATABINDING"`, `"UI_PROMPT"`, `"UIFEED"`, `"LITERAL_STRING"`, `CFrontendMenuManager`, `fwUi` | `DATABINDING` container/list mutators, `UIAPPS::LAUNCH_UIAPP`, `UIEVENTS`, `HUD::_UI_PROMPT_*` | Capture live Pause Menu `DATABINDING` paths/template aliases; inject native MCM rows (`NativeDatabindingMenuBackend`) and attach custom L2 NPC prompts (`SyncNativePrompt`). |
-| **`animation`** | `"SKEL_ROOT"`, `"SKEL_Pelvis"`, `"FACIAL_"`, `"FB_Jaw"`, `crSkeleton`, `crSkeletonData`, `fwAnimDirector`, `CFragInstNM` | `crSkeleton::Update` (post-IK / pre-skinning), `CFragInstNM` / Euphoria dispatcher | Write `.bclip` + Multi-Chain IK directly into `rage::Mat34V` (64 B/bone) buffers; preserve `PH_*`/`CLOTH_*`/`HAIR_*`/`SH_*`/`GC_*`/`CP_*`; route `FACIAL_*`/`FB_*`/`MH_*`/`RB_*` to `PostFacialAndHelper`. |
+| **`animation`** | `"SKEL_ROOT"`, `"SKEL_Pelvis"`, `"FACIAL_"`, `"FB_Jaw"`, `crSkeleton`, `crSkeletonData`, `crmtNodeExpressions`, `fwAnimDirector`, `CFragInstNM` | Stage-1 `crmtNodeExpressions::Task` / `crmtNodeExpression::Task` / `crmtMotionTree::PoseTask` (`CrFrameLayoutSpec`) + Stage-2 `crSkeleton::Update` / `crFrame::FastPoseAndUpdate` | Write `.bclip` + Multi-Chain IK directly into verified **48-byte `RageTransformV` SQT** (`rotation`/`translation`/`scale` `[f32; 4]`) local pose buffers (never 64-byte `Mat34V`!); preserve `PH_*`/`CLOTH_*`/`HAIR_*`/`SH_*`/`GC_*`/`CP_*`; route `FACIAL_*`/`FB_*`/`MH_*`/`RB_*` to `PostFacialAndHelper`. |
 | **`events`** | `"CEventShocking"`, `"CEventDamage"`, `"CEventGroupScript"`, `CPedIntelligence`, `CShockingEventsManager` | `CPedIntelligence::AddEvent`, `CShockingEventsManager::AddEvent`, `CEventGroupScriptAI` | Intercept, rewrite, or drop AI/damage/shocking events *before* AI reacts (`EventInterceptionPipeline`); drain script event queues into `WorldSnapshot`; inject custom events (`InjectGameEvent`). |
 | **`entities`** | `"CPed"`, `"CVehicle"`, `"CObject"`, `"fwBasePool"` | Ped / Vehicle / Object `fwBasePool` + handle-to-address resolver | Zero-alloc `WorldSnapshot` capture (`SKEL_ROOT` ground Z, never raw waist Z without capsule offset), entity metadata, safe handle-generation checks. |
 | **`camera`** | `"camGameplayDirector"`, `"camCinematicDirector"`, `camBaseCamera` | `camGameplayDirector` / scripted cam update | Spring-arm cinematic cameras, `FirstPersonStabilizer`, FOV/near-clip stabilization. |
@@ -93,10 +96,22 @@ Once `Backlot.asi` is attached, **Backlot Live Studio** (`127.0.0.1:7879`, NDJSO
 
 ---
 
-## 4. RAGE 8 → RAGE 9 Invariant Checklist
+## 4. RAGE 8 → RAGE 9 Invariant & Verified Layout Checklist
 
 Keep every game-specific detail isolated behind `GameTargetProfile` and the `backlot-native` FFI boundary:
 - **Coordinate basis:** Blender/Backlot is `z_up_rh` with `-Y` forward (`XYZ` Euler, `SKEL_ROOT` ground Z); RAGE is `z_up_rh` with `+Y` forward (`YXZ = 2` Euler, `GET_ENTITY_COORDS` capsule-center Z). Convert strictly via `backlot_native::basis`.
-- **Skeleton stride:** RAGE `crSkeleton` stores `rage::Mat34V` (64 bytes, 16-byte aligned 4×`Vec4V` column-major basis vectors), not 48-byte `CrBoneMatrix3x4`. Always convert via `RageMat34V::{to_bone_matrix_3x4, from_bone_matrix_3x4}`.
+- **Verified 48-byte `RageTransformV` SQT Skeleton Stride (NOT 64-byte `Mat34V`!):** RAGE 8/9 `crSkeleton::m_LocalMatrices` stores **48-byte `RageTransformV` SQT** records (`rotation: [f32; 4]` at `+0x00`, `translation: [f32; 4]` at `+0x10`, `scale: [f32; 4]` at `+0x20`, 16-byte aligned; `m_ObjectMatrices` uses 64-byte `Mat34V` derived by `crSkeleton::Update`). Always write local pose overrides via `RageTransformV` (`crates/backlot-native/src/cr_skeleton.rs`).
+- **Verified `SkeletonLayoutSpec` (`crSkeleton` / `crBoneData`):**
+  - `CPed` → `fragInst` (`+0xB8` vtable lookup) → `fragCache` (`+0x128`) → `crSkeleton` (`+0x160`)
+  - `crBoneData::m_Name` at **`+0x30`** (null-terminated ASCII pointer), `crBoneData::m_Id` (`u16`) at **`+0x4A`**
+- **Verified `CrFrameLayoutSpec` (Stage-1 Pre-IK DOF Hooks):**
+  - Discoverable and verifiable offline via `backlot-cli disasm-pe <pe_dump> --verify-cr-frame`:
+    - `crmtNodeExpressions::Task`
+    - `crmtNodeExpression::Task`
+    - `crmtMotionTree::PoseTask`
+- **Verified `RagdollBoundsLayoutSpec` (Live Auto-Capsule Calibration):**
+  - `fragCache` → `phBoundComposite` at **`+0x158`**, `phBound::m_Type` at **`+0x10`** (`composite = 6`, `capsule = 1`)
+  - `phBoundComposite::m_Bounds` at **`+0x70`**, `m_CurrentMatrices` at **`+0x78`**, `m_NumBounds` (`u16`) at **`+0x9A`**
+  - `phBoundCapsule::m_CapsuleRadius` (`f32`) at **`+0x2C`**, `m_CentroidOffset` at **`+0x40`**
 - **Native call context:** RAGE `scrNativeCallContext` places `m_OutVectors[4]` at `+0x20` and `m_VectorResults[4]` at `+0x40`; native `ScrVector3` is **24 bytes** (`ALIGN8 x, y, z`), `i32` arguments zero-extend to `u64`, and strings are UTF-8 (`VAR_STRING(10, "LITERAL_STRING", ...)` for unlocalized HUD/prompt text).
 - **Script fiber affinity:** Natives and pool walkers must only run on the game script fiber (`ScriptFiberToken`).

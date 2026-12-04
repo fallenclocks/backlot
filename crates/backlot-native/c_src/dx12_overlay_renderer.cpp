@@ -93,6 +93,16 @@ static const char* BACKLOT_OVERLAY_HLSL =
     "}\n";
 
 static const uint32_t MAX_CACHED_BUFFERS = 8;
+static const uint32_t kOverlayFrameCount = 3;
+
+struct OverlayFrameSlot {
+    ID3D12CommandAllocator* cmd_alloc;
+    ID3D12Resource* vb;
+    uint32_t vb_bytes;
+    ID3D12Resource* ib;
+    uint32_t ib_bytes;
+    uint64_t fence_value;
+};
 
 struct OverlayDx12State {
     ID3D12Device* device;
@@ -104,20 +114,22 @@ struct OverlayDx12State {
     ID3D12DescriptorHeap* rtv_heap;
     uint32_t rtv_stride;
     ID3D12DescriptorHeap* srv_heap;
-    ID3D12CommandAllocator* cmd_alloc;
+    OverlayFrameSlot frames[kOverlayFrameCount];
+    uint32_t frame_cursor;
     ID3D12GraphicsCommandList* cmd_list;
     ID3D12Fence* fence;
     HANDLE fence_event;
-    uint64_t fence_value;
+    uint64_t next_fence_value;
     ID3D12Resource* back_buffers[MAX_CACHED_BUFFERS];
     uint32_t buffer_count;
-    ID3D12Resource* vb;
-    uint32_t vb_bytes;
-    ID3D12Resource* ib;
-    uint32_t ib_bytes;
     ID3D12Resource* font_tex;
     ID3D12Resource* font_upload;
     bool font_uploaded;
+    ID3D12CommandAllocator* capture_cmd_alloc;
+    ID3D12GraphicsCommandList* capture_cmd_list;
+    ID3D12Resource* capture_readback;
+    uint64_t capture_readback_bytes;
+    uint64_t capture_fence_value;
 };
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -131,19 +143,38 @@ void safe_release(T*& p) {
     }
 }
 
-void wait_for_gpu_locked(ID3D12CommandQueue* queue) {
-    if (g_state.fence == nullptr || queue == nullptr || g_state.fence_event == nullptr) {
+void wait_for_fence_value_locked(uint64_t target) {
+    if (target == 0 || g_state.fence == nullptr || g_state.fence_event == nullptr) {
         return;
     }
-    g_state.fence_value += 1;
-    uint64_t target = g_state.fence_value;
-    if (SUCCEEDED(queue->Signal(g_state.fence, target))) {
-        if (g_state.fence->GetCompletedValue() < target) {
-            if (SUCCEEDED(g_state.fence->SetEventOnCompletion(target, g_state.fence_event))) {
-                WaitForSingleObject(g_state.fence_event, 2000);
-            }
+    uint64_t completed = g_state.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        // Device removed / hung: fail gracefully instead of deadlocking Present.
+        return;
+    }
+    if (completed < target) {
+        if (SUCCEEDED(g_state.fence->SetEventOnCompletion(target, g_state.fence_event))) {
+            WaitForSingleObject(g_state.fence_event, 2000);
         }
     }
+}
+
+void wait_for_all_frames_locked() {
+    uint64_t max_val = g_state.capture_fence_value;
+    for (uint32_t i = 0; i < kOverlayFrameCount; ++i) {
+        if (g_state.frames[i].fence_value > max_val) {
+            max_val = g_state.frames[i].fence_value;
+        }
+    }
+    wait_for_fence_value_locked(max_val);
+}
+
+void release_capture_resources_locked() {
+    safe_release(g_state.capture_readback);
+    g_state.capture_readback_bytes = 0;
+    safe_release(g_state.capture_cmd_list);
+    safe_release(g_state.capture_cmd_alloc);
+    g_state.capture_fence_value = 0;
 }
 
 void release_back_buffers_locked() {
@@ -154,16 +185,22 @@ void release_back_buffers_locked() {
 }
 
 void shutdown_locked() {
+    wait_for_all_frames_locked();
+    release_capture_resources_locked();
     release_back_buffers_locked();
-    safe_release(g_state.vb);
-    g_state.vb_bytes = 0;
-    safe_release(g_state.ib);
-    g_state.ib_bytes = 0;
+    for (uint32_t i = 0; i < kOverlayFrameCount; ++i) {
+        safe_release(g_state.frames[i].vb);
+        g_state.frames[i].vb_bytes = 0;
+        safe_release(g_state.frames[i].ib);
+        g_state.frames[i].ib_bytes = 0;
+        safe_release(g_state.frames[i].cmd_alloc);
+        g_state.frames[i].fence_value = 0;
+    }
+    g_state.frame_cursor = 0;
     safe_release(g_state.font_tex);
     safe_release(g_state.font_upload);
     g_state.font_uploaded = false;
     safe_release(g_state.cmd_list);
-    safe_release(g_state.cmd_alloc);
     safe_release(g_state.srv_heap);
     safe_release(g_state.rtv_heap);
     safe_release(g_state.pso);
@@ -177,7 +214,7 @@ void shutdown_locked() {
     }
     safe_release(g_state.device);
     g_state.rtv_format = DXGI_FORMAT_UNKNOWN;
-    g_state.fence_value = 0;
+    g_state.next_fence_value = 0;
 }
 
 ID3D12Resource* create_upload_buffer_locked(uint32_t bytes) {
@@ -213,7 +250,10 @@ bool ensure_pso_locked(DXGI_FORMAT rtv_format) {
     if (g_state.pso != nullptr && g_state.rtv_format == rtv_format) {
         return true;
     }
-    safe_release(g_state.pso);
+    if (g_state.pso != nullptr) {
+        wait_for_all_frames_locked();
+        safe_release(g_state.pso);
+    }
     if (g_state.vs_blob == nullptr || g_state.ps_blob == nullptr) {
         HMODULE compiler = GetModuleHandleA("d3dcompiler_47.dll");
         if (compiler == nullptr) {
@@ -417,17 +457,27 @@ bool ensure_device_objects_locked(ID3D12Device* dev) {
         return false;
     }
 
-    if (FAILED(g_state.device->CreateCommandAllocator(
-            D3D12_COMMAND_LIST_TYPE_DIRECT,
-            BACKLOT_IID_ID3D12CommandAllocator,
-            reinterpret_cast<void**>(&g_state.cmd_alloc)))) {
-        shutdown_locked();
-        return false;
+    for (uint32_t i = 0; i < kOverlayFrameCount; ++i) {
+        g_state.frames[i].vb = nullptr;
+        g_state.frames[i].vb_bytes = 0;
+        g_state.frames[i].ib = nullptr;
+        g_state.frames[i].ib_bytes = 0;
+        g_state.frames[i].fence_value = 0;
+        if (FAILED(g_state.device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                BACKLOT_IID_ID3D12CommandAllocator,
+                reinterpret_cast<void**>(&g_state.frames[i].cmd_alloc)))) {
+            shutdown_locked();
+            return false;
+        }
     }
+    g_state.frame_cursor = 0;
+    g_state.next_fence_value = 0;
+
     if (FAILED(g_state.device->CreateCommandList(
             0,
             D3D12_COMMAND_LIST_TYPE_DIRECT,
-            g_state.cmd_alloc,
+            g_state.frames[0].cmd_alloc,
             nullptr,
             BACKLOT_IID_ID3D12GraphicsCommandList,
             reinterpret_cast<void**>(&g_state.cmd_list)))) {
@@ -559,6 +609,7 @@ bool ensure_back_buffers_locked(IDXGISwapChain3* sc3, uint32_t buf_count) {
     if (g_state.buffer_count == clamped && g_state.back_buffers[0] != nullptr) {
         return true;
     }
+    wait_for_all_frames_locked();
     release_back_buffers_locked();
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_state.rtv_heap->GetCPUDescriptorHandleForHeapStart();
     for (uint32_t i = 0; i < clamped; ++i) {
@@ -589,6 +640,10 @@ extern "C" int backlot_dx12_is_direct_queue(void* command_queue) {
 
 extern "C" void backlot_dx12_on_resize_buffers(void) {
     AcquireSRWLockExclusive(&g_lock);
+    // Drain all in-flight overlay & capture frames BEFORE releasing RTV backbuffers for ResizeBuffers.
+    wait_for_all_frames_locked();
+    safe_release(g_state.capture_readback);
+    g_state.capture_readback_bytes = 0;
     release_back_buffers_locked();
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -656,36 +711,47 @@ extern "C" int backlot_dx12_render_overlay(
     if (ensure_device_objects_locked(sc_dev) &&
         ensure_pso_locked(sc_desc.BufferDesc.Format) &&
         ensure_back_buffers_locked(sc3, sc_desc.BufferCount)) {
+        uint32_t slot_idx = g_state.frame_cursor % kOverlayFrameCount;
+        OverlayFrameSlot& slot = g_state.frames[slot_idx];
+
+        // Only wait when this ring slot's prior GPU submission has not yet completed.
+        wait_for_fence_value_locked(slot.fence_value);
+
         uint32_t vb_req = vertex_count * static_cast<uint32_t>(sizeof(OverlayGpuVertex));
         uint32_t ib_req = index_count * static_cast<uint32_t>(sizeof(uint32_t));
-        if (vb_req > g_state.vb_bytes) {
-            safe_release(g_state.vb);
+        if (vb_req > slot.vb_bytes) {
+            safe_release(slot.vb);
             uint32_t alloc_vb = vb_req < 65536 ? 65536 : vb_req;
-            g_state.vb = create_upload_buffer_locked(alloc_vb);
-            g_state.vb_bytes = g_state.vb != nullptr ? alloc_vb : 0;
+            slot.vb = create_upload_buffer_locked(alloc_vb);
+            slot.vb_bytes = slot.vb != nullptr ? alloc_vb : 0;
         }
-        if (ib_req > g_state.ib_bytes) {
-            safe_release(g_state.ib);
+        if (ib_req > slot.ib_bytes) {
+            safe_release(slot.ib);
             uint32_t alloc_ib = ib_req < 65536 ? 65536 : ib_req;
-            g_state.ib = create_upload_buffer_locked(alloc_ib);
-            g_state.ib_bytes = g_state.ib != nullptr ? alloc_ib : 0;
+            slot.ib = create_upload_buffer_locked(alloc_ib);
+            slot.ib_bytes = slot.ib != nullptr ? alloc_ib : 0;
         }
 
-        if (g_state.vb != nullptr && g_state.ib != nullptr) {
+        if (slot.vb != nullptr && slot.ib != nullptr && slot.cmd_alloc != nullptr) {
             void* vb_map = nullptr;
             void* ib_map = nullptr;
             D3D12_RANGE empty_range = {0, 0};
-            if (SUCCEEDED(g_state.vb->Map(0, &empty_range, &vb_map)) && vb_map != nullptr &&
-                SUCCEEDED(g_state.ib->Map(0, &empty_range, &ib_map)) && ib_map != nullptr) {
-                memcpy(vb_map, vertices, vb_req);
-                memcpy(ib_map, indices, ib_req);
-                g_state.vb->Unmap(0, nullptr);
-                g_state.ib->Unmap(0, nullptr);
+            bool mapped = false;
+            if (SUCCEEDED(slot.vb->Map(0, &empty_range, &vb_map)) && vb_map != nullptr) {
+                if (SUCCEEDED(slot.ib->Map(0, &empty_range, &ib_map)) && ib_map != nullptr) {
+                    memcpy(vb_map, vertices, vb_req);
+                    memcpy(ib_map, indices, ib_req);
+                    slot.ib->Unmap(0, nullptr);
+                    mapped = true;
+                }
+                slot.vb->Unmap(0, nullptr);
+            }
 
+            if (mapped) {
                 uint32_t bb_idx = sc3->GetCurrentBackBufferIndex();
                 if (bb_idx < g_state.buffer_count &&
-                    SUCCEEDED(g_state.cmd_alloc->Reset()) &&
-                    SUCCEEDED(g_state.cmd_list->Reset(g_state.cmd_alloc, g_state.pso))) {
+                    SUCCEEDED(slot.cmd_alloc->Reset()) &&
+                    SUCCEEDED(g_state.cmd_list->Reset(slot.cmd_alloc, g_state.pso))) {
                     bool atlas_ready = ensure_font_texture_locked(
                         font_atlas_rgba,
                         atlas_w,
@@ -735,12 +801,12 @@ extern "C" int backlot_dx12_render_overlay(
                         g_state.cmd_list->RSSetScissorRects(1, &scissor);
 
                         D3D12_VERTEX_BUFFER_VIEW vbv = {
-                            g_state.vb->GetGPUVirtualAddress(),
+                            slot.vb->GetGPUVirtualAddress(),
                             vb_req,
                             static_cast<uint32_t>(sizeof(OverlayGpuVertex)),
                         };
                         D3D12_INDEX_BUFFER_VIEW ibv = {
-                            g_state.ib->GetGPUVirtualAddress(),
+                            slot.ib->GetGPUVirtualAddress(),
                             ib_req,
                             DXGI_FORMAT_R32_UINT,
                         };
@@ -765,11 +831,409 @@ extern "C" int backlot_dx12_render_overlay(
                             auto exec_fn =
                                 reinterpret_cast<FnExecuteCommandLists>(orig_exec_fn_raw);
                             exec_fn(queue, 1, lists);
-                            wait_for_gpu_locked(queue);
+                            g_state.next_fence_value += 1;
+                            uint64_t sig_val = g_state.next_fence_value;
+                            if (SUCCEEDED(queue->Signal(g_state.fence, sig_val))) {
+                                slot.fence_value = sig_val;
+                            } else {
+                                slot.fence_value = 0;
+                            }
+                            g_state.frame_cursor = (slot_idx + 1) % kOverlayFrameCount;
                             result = 1;
                         }
                     } else {
                         g_state.cmd_list->Close();
+                    }
+                }
+            }
+        }
+    }
+
+    ReleaseSRWLockExclusive(&g_lock);
+    sc_dev->Release();
+    sc3->Release();
+    return result;
+}
+
+namespace {
+
+inline float half_bits_to_float(uint16_t h) {
+    uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                exp -= 1;
+            }
+            mant &= 0x3FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline uint8_t linear_hdr_to_u8(float v) {
+    if (!(v > 0.0f)) {
+        return 0;
+    }
+    // Simple Reinhard roll-off + gamma 2.2 approx for scRGB HDR swapchains.
+    float mapped = v / (1.0f + v);
+    // Approximate pow(mapped, 1/2.2) via sqrt(mapped) blend for fast zero-libm conversion.
+    float s = mapped;
+    // Newton-Raphson sqrt
+    float x = s > 0.0f ? s : 0.0f;
+    if (x > 0.0f) {
+        float g = x;
+        for (int i = 0; i < 6; ++i) {
+            g = 0.5f * (g + x / g);
+        }
+        s = g;
+    }
+    int iv = static_cast<int>(s * 255.0f + 0.5f);
+    if (iv < 0) return 0;
+    if (iv > 255) return 255;
+    return static_cast<uint8_t>(iv);
+}
+
+inline bool read_pixel_rgb24(
+    const uint8_t* row_ptr,
+    uint32_t x,
+    DXGI_FORMAT fmt,
+    uint8_t& out_r,
+    uint8_t& out_g,
+    uint8_t& out_b) {
+    switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: {
+            const uint8_t* p = row_ptr + static_cast<size_t>(x) * 4u;
+            out_r = p[0];
+            out_g = p[1];
+            out_b = p[2];
+            return true;
+        }
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS: {
+            const uint8_t* p = row_ptr + static_cast<size_t>(x) * 4u;
+            out_r = p[2];
+            out_g = p[1];
+            out_b = p[0];
+            return true;
+        }
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: {
+            uint32_t packed = 0;
+            memcpy(&packed, row_ptr + static_cast<size_t>(x) * 4u, 4);
+            out_r = static_cast<uint8_t>((packed & 0x3FFu) >> 2);
+            out_g = static_cast<uint8_t>(((packed >> 10) & 0x3FFu) >> 2);
+            out_b = static_cast<uint8_t>(((packed >> 20) & 0x3FFu) >> 2);
+            return true;
+        }
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: {
+            uint16_t h[4] = {};
+            memcpy(h, row_ptr + static_cast<size_t>(x) * 8u, 8);
+            out_r = linear_hdr_to_u8(half_bits_to_float(h[0]));
+            out_g = linear_hdr_to_u8(half_bits_to_float(h[1]));
+            out_b = linear_hdr_to_u8(half_bits_to_float(h[2]));
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool is_supported_capture_format(DXGI_FORMAT fmt) {
+    uint8_t r = 0, g = 0, b = 0;
+    uint8_t dummy[8] = {};
+    return read_pixel_rgb24(dummy, 0, fmt, r, g, b);
+}
+
+ID3D12Resource* create_readback_buffer_locked(uint64_t bytes) {
+    D3D12_HEAP_PROPERTIES hp;
+    memset(&hp, 0, sizeof(hp));
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+
+    D3D12_RESOURCE_DESC rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ID3D12Resource* res = nullptr;
+    if (FAILED(g_state.device->CreateCommittedResource(
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            &rd,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,
+            BACKLOT_IID_ID3D12Resource,
+            reinterpret_cast<void**>(&res)))) {
+        return nullptr;
+    }
+    return res;
+}
+
+bool ensure_capture_objects_locked(uint64_t required_bytes) {
+    if (g_state.capture_cmd_alloc == nullptr) {
+        if (FAILED(g_state.device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                BACKLOT_IID_ID3D12CommandAllocator,
+                reinterpret_cast<void**>(&g_state.capture_cmd_alloc)))) {
+            return false;
+        }
+    }
+    if (g_state.capture_cmd_list == nullptr) {
+        if (FAILED(g_state.device->CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                g_state.capture_cmd_alloc,
+                nullptr,
+                BACKLOT_IID_ID3D12GraphicsCommandList,
+                reinterpret_cast<void**>(&g_state.capture_cmd_list)))) {
+            return false;
+        }
+        g_state.capture_cmd_list->Close();
+    }
+    if (g_state.capture_readback == nullptr || g_state.capture_readback_bytes < required_bytes) {
+        wait_for_fence_value_locked(g_state.capture_fence_value);
+        safe_release(g_state.capture_readback);
+        g_state.capture_readback_bytes = 0;
+        g_state.capture_readback = create_readback_buffer_locked(required_bytes);
+        if (g_state.capture_readback == nullptr) {
+            return false;
+        }
+        g_state.capture_readback_bytes = required_bytes;
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" int backlot_dx12_capture_frame(
+    void* swap_chain_raw,
+    void* command_queue_raw,
+    void* orig_exec_fn_raw,
+    uint32_t max_width,
+    uint8_t* out_rgb_buf,
+    uint32_t out_rgb_capacity,
+    uint32_t* out_width,
+    uint32_t* out_height) {
+    if (swap_chain_raw == nullptr || command_queue_raw == nullptr || orig_exec_fn_raw == nullptr ||
+        out_rgb_buf == nullptr || out_width == nullptr || out_height == nullptr) {
+        return 0;
+    }
+
+    auto* sc = reinterpret_cast<IDXGISwapChain*>(swap_chain_raw);
+    IDXGISwapChain3* sc3 = nullptr;
+    if (FAILED(sc->QueryInterface(BACKLOT_IID_IDXGISwapChain3, reinterpret_cast<void**>(&sc3))) ||
+        sc3 == nullptr) {
+        return 0;
+    }
+
+    ID3D12Device* sc_dev = nullptr;
+    if (FAILED(sc3->GetDevice(BACKLOT_IID_ID3D12Device, reinterpret_cast<void**>(&sc_dev))) ||
+        sc_dev == nullptr) {
+        sc3->Release();
+        return 0;
+    }
+
+    auto* queue = reinterpret_cast<ID3D12CommandQueue*>(command_queue_raw);
+    ID3D12Device* q_dev = nullptr;
+    if (FAILED(queue->GetDevice(BACKLOT_IID_ID3D12Device, reinterpret_cast<void**>(&q_dev))) ||
+        q_dev != sc_dev) {
+        safe_release(q_dev);
+        sc_dev->Release();
+        sc3->Release();
+        return 0;
+    }
+    q_dev->Release();
+
+    DXGI_SWAP_CHAIN_DESC sc_desc;
+    memset(&sc_desc, 0, sizeof(sc_desc));
+    if (FAILED(sc3->GetDesc(&sc_desc)) || sc_desc.BufferCount == 0) {
+        sc_dev->Release();
+        sc3->Release();
+        return 0;
+    }
+
+    AcquireSRWLockExclusive(&g_lock);
+    int result = 0;
+
+    if (ensure_device_objects_locked(sc_dev) &&
+        ensure_back_buffers_locked(sc3, sc_desc.BufferCount)) {
+        uint32_t bb_idx = sc3->GetCurrentBackBufferIndex();
+        if (bb_idx < g_state.buffer_count && g_state.back_buffers[bb_idx] != nullptr) {
+            ID3D12Resource* target = g_state.back_buffers[bb_idx];
+            D3D12_RESOURCE_DESC src_desc = target->GetDesc();
+            uint32_t src_w = static_cast<uint32_t>(src_desc.Width);
+            uint32_t src_h = src_desc.Height;
+            if (src_w >= 2 && src_h >= 2 && src_desc.SampleDesc.Count == 1 &&
+                is_supported_capture_format(src_desc.Format)) {
+                uint32_t cap_w = max_width >= 64 ? max_width : src_w;
+                uint32_t dst_w = src_w;
+                uint32_t dst_h = src_h;
+                if (src_w > cap_w) {
+                    dst_w = cap_w;
+                    dst_h = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(src_h) * static_cast<uint64_t>(dst_w)) /
+                        static_cast<uint64_t>(src_w));
+                }
+                // H.264 requires even dimensions >= 2.
+                dst_w = (dst_w >= 2) ? (dst_w & ~1u) : 2u;
+                dst_h = (dst_h >= 2) ? (dst_h & ~1u) : 2u;
+                uint64_t needed_rgb =
+                    static_cast<uint64_t>(dst_w) * static_cast<uint64_t>(dst_h) * 3u;
+
+                if (needed_rgb <= static_cast<uint64_t>(out_rgb_capacity)) {
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+                    memset(&footprint, 0, sizeof(footprint));
+                    UINT num_rows = 0;
+                    UINT64 row_size_bytes = 0;
+                    UINT64 total_bytes = 0;
+                    g_state.device->GetCopyableFootprints(
+                        &src_desc, 0, 1, 0, &footprint, &num_rows, &row_size_bytes, &total_bytes);
+
+                    if (total_bytes > 0 && ensure_capture_objects_locked(total_bytes)) {
+                        wait_for_fence_value_locked(g_state.capture_fence_value);
+                        if (SUCCEEDED(g_state.capture_cmd_alloc->Reset()) &&
+                            SUCCEEDED(g_state.capture_cmd_list->Reset(
+                                g_state.capture_cmd_alloc, nullptr))) {
+                            D3D12_RESOURCE_BARRIER to_copy;
+                            memset(&to_copy, 0, sizeof(to_copy));
+                            to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            to_copy.Transition.pResource = target;
+                            to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                            to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            to_copy.Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            g_state.capture_cmd_list->ResourceBarrier(1, &to_copy);
+
+                            D3D12_TEXTURE_COPY_LOCATION dst_loc;
+                            memset(&dst_loc, 0, sizeof(dst_loc));
+                            dst_loc.pResource = g_state.capture_readback;
+                            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                            dst_loc.PlacedFootprint = footprint;
+
+                            D3D12_TEXTURE_COPY_LOCATION src_loc;
+                            memset(&src_loc, 0, sizeof(src_loc));
+                            src_loc.pResource = target;
+                            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            src_loc.SubresourceIndex = 0;
+
+                            g_state.capture_cmd_list->CopyTextureRegion(
+                                &dst_loc, 0, 0, 0, &src_loc, nullptr);
+
+                            D3D12_RESOURCE_BARRIER to_present;
+                            memset(&to_present, 0, sizeof(to_present));
+                            to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            to_present.Transition.pResource = target;
+                            to_present.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            to_present.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                            to_present.Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            g_state.capture_cmd_list->ResourceBarrier(1, &to_present);
+
+                            if (SUCCEEDED(g_state.capture_cmd_list->Close())) {
+                                ID3D12CommandList* lists[1] = {g_state.capture_cmd_list};
+                                auto exec_fn =
+                                    reinterpret_cast<FnExecuteCommandLists>(orig_exec_fn_raw);
+                                exec_fn(queue, 1, lists);
+
+                                g_state.next_fence_value += 1;
+                                uint64_t sig_val = g_state.next_fence_value;
+                                if (SUCCEEDED(queue->Signal(g_state.fence, sig_val))) {
+                                    g_state.capture_fence_value = sig_val;
+                                    wait_for_fence_value_locked(sig_val);
+
+                                    if (g_state.fence->GetCompletedValue() >= sig_val &&
+                                        g_state.fence->GetCompletedValue() != UINT64_MAX) {
+                                        void* mapped = nullptr;
+                                        D3D12_RANGE read_range = {
+                                            0, static_cast<SIZE_T>(total_bytes)};
+                                        if (SUCCEEDED(g_state.capture_readback->Map(
+                                                0, &read_range, &mapped)) &&
+                                            mapped != nullptr) {
+                                            const uint8_t* src_base =
+                                                reinterpret_cast<const uint8_t*>(mapped) +
+                                                footprint.Offset;
+                                            const size_t pitch =
+                                                static_cast<size_t>(footprint.Footprint.RowPitch);
+                                            const DXGI_FORMAT fmt = src_desc.Format;
+                                            const bool box2x2 =
+                                                (src_w >= dst_w * 2u) && (src_h >= dst_h * 2u);
+
+                                            for (uint32_t dy = 0; dy < dst_h; ++dy) {
+                                                uint32_t sy0 = static_cast<uint32_t>(
+                                                    (static_cast<uint64_t>(dy) * src_h) / dst_h);
+                                                if (sy0 >= src_h) sy0 = src_h - 1;
+                                                const uint8_t* row0 = src_base + sy0 * pitch;
+                                                const uint8_t* row1 =
+                                                    box2x2 && (sy0 + 1u < src_h)
+                                                        ? (src_base + (sy0 + 1u) * pitch)
+                                                        : row0;
+                                                uint8_t* dst_row =
+                                                    out_rgb_buf +
+                                                    static_cast<size_t>(dy) * dst_w * 3u;
+
+                                                for (uint32_t dx = 0; dx < dst_w; ++dx) {
+                                                    uint32_t sx0 = static_cast<uint32_t>(
+                                                        (static_cast<uint64_t>(dx) * src_w) /
+                                                        dst_w);
+                                                    if (sx0 >= src_w) sx0 = src_w - 1;
+                                                    if (box2x2 && (sx0 + 1u < src_w)) {
+                                                        uint8_t r0, g0, b0, r1, g1, b1;
+                                                        uint8_t r2, g2, b2, r3, g3, b3;
+                                                        read_pixel_rgb24(row0, sx0, fmt, r0, g0, b0);
+                                                        read_pixel_rgb24(row0, sx0 + 1u, fmt, r1, g1, b1);
+                                                        read_pixel_rgb24(row1, sx0, fmt, r2, g2, b2);
+                                                        read_pixel_rgb24(row1, sx0 + 1u, fmt, r3, g3, b3);
+                                                        dst_row[dx * 3u + 0u] = static_cast<uint8_t>(
+                                                            (static_cast<uint32_t>(r0) + r1 + r2 + r3 + 2u) >> 2);
+                                                        dst_row[dx * 3u + 1u] = static_cast<uint8_t>(
+                                                            (static_cast<uint32_t>(g0) + g1 + g2 + g3 + 2u) >> 2);
+                                                        dst_row[dx * 3u + 2u] = static_cast<uint8_t>(
+                                                            (static_cast<uint32_t>(b0) + b1 + b2 + b3 + 2u) >> 2);
+                                                    } else {
+                                                        uint8_t r = 0, g = 0, b = 0;
+                                                        read_pixel_rgb24(row0, sx0, fmt, r, g, b);
+                                                        dst_row[dx * 3u + 0u] = r;
+                                                        dst_row[dx * 3u + 1u] = g;
+                                                        dst_row[dx * 3u + 2u] = b;
+                                                    }
+                                                }
+                                            }
+
+                                            D3D12_RANGE empty_written = {0, 0};
+                                            g_state.capture_readback->Unmap(0, &empty_written);
+                                            *out_width = dst_w;
+                                            *out_height = dst_h;
+                                            result = 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

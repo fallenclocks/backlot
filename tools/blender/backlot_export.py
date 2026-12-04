@@ -31,15 +31,15 @@ import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 bl_info = {
     "name": "Backlot Scene Pack Exporter",
     "author": "Backlot Framework",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Backlot & File > Export",
-    "description": "1-click Backlot authoring tools, IK weight curve export, Studio nudge import, and manifest.toml pack exporter",
+    "description": "1-click Mixamo/FBX/BVH Quick-Pack, body_profile.toml export, preflight validator, IK weight curves, and manifest.toml pack exporter",
     "category": "Import-Export",
 }
 
@@ -149,7 +149,7 @@ MIXAMO_TO_RAGE9_BONE_MAP: Dict[str, str] = {
     "mixamorig:Hips": "SKEL_Pelvis",
     "mixamorig:Spine": "SKEL_Spine0",
     "mixamorig:Spine1": "SKEL_Spine1",
-    "mixamorig:Spine2": "SKEL_Spine2",
+    "mixamorig:Spine2": "SKEL_Spine3",
     "mixamorig:Spine3": "SKEL_Spine3",
     "mixamorig:Neck": "SKEL_Neck_1",
     "mixamorig:Head": "SKEL_Head",
@@ -265,20 +265,86 @@ BVH_STANDARD_TO_RAGE9_BONE_MAP: Dict[str, str] = {
     "R_Foot": "SKEL_R_Foot",
     "foot_r": "SKEL_R_Foot",
     "foot.R": "SKEL_R_Foot",
+    # 3ds Max Character Studio Biped & glTF/Sketchfab (`Bip001 ...`, `bip ...`, `_rootJoint`)
+    "_rootJoint": "SKEL_ROOT",
+    "bip": "SKEL_ROOT",
+    "Bip": "SKEL_ROOT",
+    "Bip001": "SKEL_ROOT",
+    "Bip01": "SKEL_ROOT",
+    "L Clavicle": "SKEL_L_Clavicle",
+    "L UpperArm": "SKEL_L_UpperArm",
+    "L Forearm": "SKEL_L_Forearm",
+    "L Hand": "SKEL_L_Hand",
+    "R Clavicle": "SKEL_R_Clavicle",
+    "R UpperArm": "SKEL_R_UpperArm",
+    "R Forearm": "SKEL_R_Forearm",
+    "R Hand": "SKEL_R_Hand",
+    "L Thigh": "SKEL_L_Thigh",
+    "L Calf": "SKEL_L_Calf",
+    "L Foot": "SKEL_L_Foot",
+    "R Thigh": "SKEL_R_Thigh",
+    "R Calf": "SKEL_R_Calf",
+    "R Foot": "SKEL_R_Foot",
 }
 
 
-def _remap_bone_name(raw_name: str) -> str:
-    """Map Mixamo, standard BVH, or prefixed bone names to canonical `rage9_biped_v1` names."""
+_SPINE3_CANDIDATE_NAMES = frozenset({"SKEL_Spine3", "Spine3", "spine3", "UpperChest", "upper_chest"})
+_SPINE2_CANDIDATE_NAMES = frozenset({"SKEL_Spine2", "Spine2", "spine2", "Chest", "chest"})
+_SPINE1_CANDIDATE_NAMES = frozenset({"Spine1", "spine1", "Spine_01"})
+
+
+def _strip_bone_namespace(raw_name: str) -> str:
+    s = re.sub(r"^(?:mixamorig\d*[:_]|Armature\|)", "", raw_name)
+    # Strip trailing glTF/Sketchfab numeric joint suffixes (`_00`, `_01`, `_02`, `_010`, `_029`),
+    # preserving single-digit canonical suffixes like `SKEL_Neck_1`.
+    s = re.sub(r"_\d{2,}$", "", s)
+    # Strip case-insensitive 3ds Max Biped prefix (`Bip001 `, `Bip01 `, `bip `, `bip_`) when followed by a bone name.
+    s = re.sub(r"^(?:[Bb]ip0*\d*)[\s_-]+", "", s)
+    return s
+
+
+def _has_explicit_spine2(all_bone_names: Optional[Iterable[str]]) -> bool:
+    if all_bone_names is None:
+        return False
+    for name in all_bone_names:
+        if name in _SPINE2_CANDIDATE_NAMES or _strip_bone_namespace(name) in _SPINE2_CANDIDATE_NAMES:
+            return True
+    return False
+
+
+def _has_explicit_spine3(all_bone_names: Optional[Iterable[str]]) -> bool:
+    if all_bone_names is None:
+        return False
+    for name in all_bone_names:
+        if name in _SPINE3_CANDIDATE_NAMES or _strip_bone_namespace(name) in _SPINE3_CANDIDATE_NAMES:
+            return True
+    return False
+
+
+def _remap_bone_name(raw_name: str, all_bone_names: Optional[Iterable[str]] = None) -> str:
+    """Map Mixamo, standard BVH, 3ds Max Biped, or Sketchfab glTF bone names to canonical `rage9_biped_v1` names.
+
+    When `all_bone_names` is supplied:
+    - 4-spine rigs (`Spine`/`Spine1`/`Spine2`/`Spine3`): `Spine2` -> `SKEL_Spine2`, `Spine3` -> `SKEL_Spine3`.
+    - 3-spine rigs (`Spine`/`Spine1`/`Spine2` with no `Spine3`/`UpperChest`): `Spine2`/`Chest` -> `SKEL_Spine3`.
+    - 2-spine rigs (`Spine`/`Spine1` with no `Spine2`/`Chest` or `Spine3`/`UpperChest`): `Spine1` -> `SKEL_Spine3`.
+    """
     if raw_name in RAGE9_BIPED_V1_BONE_IDS:
         return raw_name
+
+    stripped = _strip_bone_namespace(raw_name)
+    if all_bone_names is not None:
+        if raw_name in _SPINE2_CANDIDATE_NAMES or stripped in _SPINE2_CANDIDATE_NAMES:
+            return "SKEL_Spine2" if _has_explicit_spine3(all_bone_names) else "SKEL_Spine3"
+        if raw_name in _SPINE1_CANDIDATE_NAMES or stripped in _SPINE1_CANDIDATE_NAMES:
+            if not _has_explicit_spine2(all_bone_names) and not _has_explicit_spine3(all_bone_names):
+                return "SKEL_Spine3"
+
     if raw_name in MIXAMO_TO_RAGE9_BONE_MAP:
         return MIXAMO_TO_RAGE9_BONE_MAP[raw_name]
     if raw_name in BVH_STANDARD_TO_RAGE9_BONE_MAP:
         return BVH_STANDARD_TO_RAGE9_BONE_MAP[raw_name]
 
-    # Strip common namespace prefixes like `mixamorig1:`, `mixamorig_`, `Armature|`
-    stripped = re.sub(r"^(?:mixamorig\d*[:_]|Armature\|)", "", raw_name)
     if stripped in RAGE9_BIPED_V1_BONE_IDS:
         return stripped
     mixamo_key = f"mixamorig:{stripped}"
@@ -287,6 +353,26 @@ def _remap_bone_name(raw_name: str) -> str:
     if stripped in BVH_STANDARD_TO_RAGE9_BONE_MAP:
         return BVH_STANDARD_TO_RAGE9_BONE_MAP[stripped]
     return raw_name
+
+
+def _canonical_bone_set(bone_names: Iterable[str]) -> Set[str]:
+    """Resolve a rig's bone names into canonical `rage9_biped_v1` names with 2/3-spine & root tolerance."""
+    names_list = list(bone_names)
+    mapped = {_remap_bone_name(b, names_list) for b in names_list}
+    # Standard Mixamo / BVH rigs often omit SKEL_ROOT (using Hips/SKEL_Pelvis as top bone);
+    # the exporter synthesizes identity root / object-root motion cleanly.
+    if "SKEL_Pelvis" in mapped and "SKEL_ROOT" not in mapped:
+        mapped.add("SKEL_ROOT")
+    # Also tolerate already-renamed 3-spine rigs that have SKEL_Spine2 as upper chest without SKEL_Spine3.
+    if "SKEL_Spine2" in mapped and "SKEL_Spine3" not in mapped:
+        mapped.add("SKEL_Spine3")
+    return mapped
+
+
+def _missing_required_biped_bones(bone_names: Iterable[str]) -> List[str]:
+    """Return any required canonical biped bones missing after Mixamo/BVH remapping & 3-spine tolerance."""
+    effective = _canonical_bone_set(bone_names)
+    return [b for b in REQUIRED_BIPED_BONES if b not in effective]
 
 MAX_BCLIP_BONES = 256
 TRANSLATION_ENABLED_BONES = frozenset({"SKEL_ROOT", "SKEL_Pelvis"})
@@ -335,6 +421,7 @@ class BclipData:
     duration_ms: int
     looping: bool = False
     additive: bool = False
+    tpose_reference: bool = False
     tracks: List[BclipBoneTrack] = field(default_factory=list)
     root_motion: Optional[List[Tuple[float, float, float, float]]] = None
     markers: List[BclipMarker] = field(default_factory=list)
@@ -555,6 +642,7 @@ def serialize_bclip(clip: BclipData) -> bytes:
         (1 if clip.looping else 0)
         | (2 if has_root_motion else 0)
         | (4 if clip.additive else 0)
+        | (8 if clip.tpose_reference else 0)
     )
     clip_id_hash = _fnv1a_64(clip.clip_name.encode("utf-8"))
 
@@ -718,6 +806,13 @@ def verify_bclip_bytes(raw: bytes) -> Dict[str, Any]:
     }
 
 
+def _round_half_away_from_zero(val: float) -> int:
+    """Round to nearest integer with halves rounded away from zero (matching Rust `f32::round`)."""
+    if val >= 0.0:
+        return int(math.floor(val + 0.5))
+    return int(math.ceil(val - 0.5))
+
+
 def _quat_mul(
     a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]
 ) -> Tuple[float, float, float, float]:
@@ -731,6 +826,590 @@ def _quat_mul(
     )
 
 
+def _quat_normalize(q: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
+    norm = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if norm > 1e-12:
+        inv = 1.0 / norm
+        return (q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv)
+    return (0.0, 0.0, 0.0, 1.0)
+
+
+def _quat_conj(q: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def _quat_dot(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+
+
+def _quat_rotate_vec(
+    q: Tuple[float, float, float, float], v: Tuple[float, float, float]
+) -> Tuple[float, float, float]:
+    qx, qy, qz, qw = _quat_normalize(q)
+    vx, vy, vz = v
+    # v' = v + 2 * q_xyz x (q_xyz x v + qw * v)
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+
+
+def _quat_yaw_rad(q: Tuple[float, float, float, float]) -> float:
+    """Extract world-Z heading yaw in radians cleanly without XYZ Euler gimbal lock."""
+    qx, qy, qz, qw = _quat_normalize(q)
+    return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+
+def _quat_decompose_z_twist_swing(
+    q: Tuple[float, float, float, float],
+) -> Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float]]:
+    """Decompose unit quaternion `q = q_twist_z * q_swing` around world `+Z`.
+
+    `q_twist_z` is a pure world-Z heading yaw `(0, 0, tz, tw)` and `q_swing` is the
+    non-yaw basis rotation (e.g. `RotX(+90°)` on unapplied Mixamo FBX imports).
+    """
+    qn = _quat_normalize(q)
+    z_norm = math.hypot(qn[2], qn[3])
+    if z_norm > 1e-8:
+        q_twist_z = (0.0, 0.0, qn[2] / z_norm, qn[3] / z_norm)
+    else:
+        q_twist_z = (0.0, 0.0, 0.0, 1.0)
+    q_swing = _quat_normalize(_quat_mul(_quat_conj(q_twist_z), qn))
+    return q_twist_z, q_swing
+
+
+def _quat_to_euler_xyz_deg(q: Tuple[float, float, float, float]) -> Tuple[float, float, float]:
+    """Convert unit quaternion (x, y, z, w) into extrinsic XYZ Euler angles in degrees."""
+    qx, qy, qz, qw = _quat_normalize(q)
+    r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    r10 = 2.0 * (qx * qy + qw * qz)
+    r20 = 2.0 * (qx * qz - qw * qy)
+    r21 = 2.0 * (qy * qz + qw * qx)
+    r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+
+    sin_y = _clamp(-r20, -1.0, 1.0)
+    ry = math.asin(sin_y)
+    if abs(sin_y) < 1.0 - 1e-6:
+        rx = math.atan2(r21, r22)
+        rz = math.atan2(r10, r00)
+    else:
+        r01 = 2.0 * (qx * qy - qw * qz)
+        r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+        rz = 0.0
+        rx = math.atan2(r01, r11) if sin_y > 0.0 else math.atan2(-r01, r11)
+    return (math.degrees(rx), math.degrees(ry), math.degrees(rz))
+
+
+def extract_armature_basis_transform(
+    arm_quat_xyzw: Tuple[float, float, float, float],
+    arm_scale_xyz: Tuple[float, float, float],
+) -> Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float], Tuple[float, float, float]]:
+    """Decompose an armature's world rotation & scale into `(q_twist_z, q_basis, scale_xyz)`.
+
+    Strips world-Z staging yaw (`q_twist_z`) so character-local `.bclip` tracks stay aligned
+    to Backlot's canonical `-Y` forward / `+Z` up frame while folding unapplied object basis
+    rotations (such as Mixamo FBX `rot_x = +90°`) and scales (`0.01`) into Z-up meters.
+    """
+    q_twist_z, q_basis = _quat_decompose_z_twist_swing(arm_quat_xyzw)
+    scale = (float(arm_scale_xyz[0]), float(arm_scale_xyz[1]), float(arm_scale_xyz[2]))
+    return q_twist_z, q_basis, scale
+
+
+def armature_bone_delta_to_canonical(
+    loc_delta_arm: Tuple[float, float, float],
+    rot_delta_arm_xyzw: Tuple[float, float, float, float],
+    arm_quat_xyzw: Tuple[float, float, float, float],
+    arm_scale_xyz: Tuple[float, float, float],
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]:
+    """Convert armature-local rest-pose translation/rotation deltas into canonical Z-up meters."""
+    _q_twist_z, q_basis, (sx, sy, sz) = extract_armature_basis_transform(arm_quat_xyzw, arm_scale_xyz)
+    loc_scaled = (loc_delta_arm[0] * sx, loc_delta_arm[1] * sy, loc_delta_arm[2] * sz)
+    loc_canon = _quat_rotate_vec(q_basis, loc_scaled)
+    rot_norm = _quat_normalize(rot_delta_arm_xyzw)
+    rot_canon = _quat_normalize(_quat_mul(_quat_mul(q_basis, rot_norm), _quat_conj(q_basis)))
+    return loc_canon, rot_canon
+
+
+def _as_xyz(v: Any) -> Tuple[float, float, float]:
+    if hasattr(v, "x") and hasattr(v, "y") and hasattr(v, "z"):
+        return (float(v.x), float(v.y), float(v.z))
+    return (float(v[0]), float(v[1]), float(v[2]))
+
+
+def _vec3_sub(
+    a: Tuple[float, float, float], b: Tuple[float, float, float]
+) -> Tuple[float, float, float]:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _vec3_cross(
+    a: Tuple[float, float, float], b: Tuple[float, float, float]
+) -> Tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _vec3_dot(
+    a: Tuple[float, float, float], b: Tuple[float, float, float]
+) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _vec3_len(v: Tuple[float, float, float]) -> float:
+    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+
+def _vec3_is_finite(v: Tuple[float, float, float]) -> bool:
+    return math.isfinite(v[0]) and math.isfinite(v[1]) and math.isfinite(v[2])
+
+
+def _vec3_normalize(v: Tuple[float, float, float]) -> Optional[Tuple[float, float, float]]:
+    n = _vec3_len(v)
+    if not math.isfinite(n) or n <= 1e-8:
+        return None
+    inv = 1.0 / n
+    return (v[0] * inv, v[1] * inv, v[2] * inv)
+
+
+def _quat_from_rotation_arc(
+    from_vec: Tuple[float, float, float],
+    to_vec: Tuple[float, float, float],
+) -> Tuple[float, float, float, float]:
+    """Compute the minimal shortest-arc unit quaternion `(qx, qy, qz, qw)` rotating `from_vec` onto `to_vec`."""
+    u = _vec3_normalize(from_vec)
+    v = _vec3_normalize(to_vec)
+    if u is None or v is None:
+        return (0.0, 0.0, 0.0, 1.0)
+    d = _clamp(_vec3_dot(u, v), -1.0, 1.0)
+    if d >= 1.0 - 1e-12:
+        return (0.0, 0.0, 0.0, 1.0)
+    if d <= -1.0 + 1e-7:
+        ref = (1.0, 0.0, 0.0) if abs(u[0]) < 0.9 else (0.0, 1.0, 0.0)
+        axis = _vec3_normalize(_vec3_cross(u, ref))
+        if axis is None:
+            return (0.0, 0.0, 0.0, 1.0)
+        return (axis[0], axis[1], axis[2], 0.0)
+    c = _vec3_cross(u, v)
+    qx, qy, qz, qw = _quat_normalize((c[0], c[1], c[2], 1.0 + d))
+    if qw < 0.0:
+        qx, qy, qz, qw = (-qx, -qy, -qz, -qw)
+    return (qx, qy, qz, qw)
+
+
+def _mat3_to_quat_xyzw(
+    row0: Tuple[float, float, float],
+    row1: Tuple[float, float, float],
+    row2: Tuple[float, float, float],
+) -> Tuple[float, float, float, float]:
+    """Convert a right-handed 3x3 rotation matrix (specified by rows) into unit `(qx, qy, qz, qw)`."""
+    m00, m01, m02 = row0
+    m10, m11, m12 = row1
+    m20, m21, m22 = row2
+    tr = m00 + m11 + m22
+    if tr > 0.0:
+        s = 2.0 * math.sqrt(tr + 1.0)
+        qw = 0.25 * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        s = 2.0 * math.sqrt(max(1e-16, 1.0 + m00 - m11 - m22))
+        qw = (m21 - m12) / s
+        qx = 0.25 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    elif m11 > m22:
+        s = 2.0 * math.sqrt(max(1e-16, 1.0 + m11 - m00 - m22))
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = 0.25 * s
+        qz = (m12 + m21) / s
+    else:
+        s = 2.0 * math.sqrt(max(1e-16, 1.0 + m22 - m00 - m11))
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25 * s
+    qx, qy, qz, qw = _quat_normalize((qx, qy, qz, qw))
+    if qw < 0.0:
+        qx, qy, qz, qw = (-qx, -qy, -qz, -qw)
+    return (qx, qy, qz, qw)
+
+
+def compute_rest_to_upright_quat(
+    pelvis_pos: Any,
+    head_pos: Any,
+    l_shoulder_pos: Any,
+    r_shoulder_pos: Any,
+) -> Tuple[float, float, float, float]:
+    """Compute the alignment quaternion `(qx, qy, qz, qw)` mapping a rest skeleton to canonical Z-up `-Y`-forward.
+
+    Detects Y-up lying rest skeletons (such as Sketchfab glTF imports whose parent Empty
+    `Sketchfab_model` rotates `-90°` X while the animation stands upright in `+Z`) and returns
+    the exact rotation mapping `(left, back = up x left, up) -> (+X, +Y, +Z)`.
+    Returns exact identity `(0.0, 0.0, 0.0, 1.0)` when the rest skeleton is already upright Z-up
+    with `-Y` forward (or when landmark positions are degenerate).
+    """
+    pelvis = _as_xyz(pelvis_pos)
+    head = _as_xyz(head_pos)
+    l_sh = _as_xyz(l_shoulder_pos)
+    r_sh = _as_xyz(r_shoulder_pos)
+
+    up = _vec3_normalize(_vec3_sub(head, pelvis))
+    left_raw = _vec3_normalize(_vec3_sub(l_sh, r_sh))
+    if up is None or left_raw is None:
+        return (0.0, 0.0, 0.0, 1.0)
+
+    back = _vec3_normalize(_vec3_cross(up, left_raw))
+    if back is None:
+        return (0.0, 0.0, 0.0, 1.0)
+    left = _vec3_normalize(_vec3_cross(back, up))
+    if left is None:
+        return (0.0, 0.0, 0.0, 1.0)
+
+    # Already upright canonical Z-up (`+X = Left`, `+Y = Back` / `-Y = Forward`, `+Z = Up`).
+    if up[2] > 0.95 and left[0] > 0.95 and back[1] > 0.95:
+        return (0.0, 0.0, 0.0, 1.0)
+
+    return _mat3_to_quat_xyzw(left, back, up)
+
+
+# Data-driven Retarget Rig Profiles in canonical `z_up_rh` (`+X = Left`, `-Y = Forward`, `+Z = Up`),
+# mirroring `backlot_bridge::RetargetRigProfile`.
+# Each `"limbs"` entry maps `bone_name -> (child_bone_name, canonical_target_dir, child_is_world_level)`.
+# When `child_is_world_level` is True, the terminal ground-contact child bone keeps `R_tpose = identity`
+# so paws/hooves/feet stay flat on the floor regardless of parent rest slant.
+DEFAULT_RETARGET_RIG_PROFILES: Dict[str, Dict[str, Any]] = {
+    "rage9_biped_v1": {
+        "limbs": {
+            "SKEL_L_UpperArm": ("SKEL_L_Forearm", (1.0, 0.0, 0.0), False),
+            "SKEL_L_Forearm":  ("SKEL_L_Hand",    (1.0, 0.0, 0.0), False),
+            "SKEL_R_UpperArm": ("SKEL_R_Forearm", (-1.0, 0.0, 0.0), False),
+            "SKEL_R_Forearm":  ("SKEL_R_Hand",    (-1.0, 0.0, 0.0), False),
+            "SKEL_L_Thigh":    ("SKEL_L_Calf",    (0.0, 0.0, -1.0), False),
+            "SKEL_L_Calf":     ("SKEL_L_Foot",    (0.0, 0.0, -1.0), True),
+            "SKEL_R_Thigh":    ("SKEL_R_Calf",    (0.0, 0.0, -1.0), False),
+            "SKEL_R_Calf":     ("SKEL_R_Foot",    (0.0, 0.0, -1.0), True),
+        },
+        "upright_landmarks": ("SKEL_Pelvis", "SKEL_Head", "SKEL_L_UpperArm", "SKEL_R_UpperArm"),
+    },
+    "quadruped_v1": {
+        "limbs": {
+            "SKEL_L_UpperArm": ("SKEL_L_Forearm", (0.0, 0.0, -1.0), False),
+            "SKEL_L_Forearm":  ("SKEL_L_Hand",    (0.0, 0.0, -1.0), True),
+            "SKEL_R_UpperArm": ("SKEL_R_Forearm", (0.0, 0.0, -1.0), False),
+            "SKEL_R_Forearm":  ("SKEL_R_Hand",    (0.0, 0.0, -1.0), True),
+            "SKEL_L_Thigh":    ("SKEL_L_Calf",    (0.0, 0.0, -1.0), False),
+            "SKEL_L_Calf":     ("SKEL_L_Foot",    (0.0, 0.0, -1.0), True),
+            "SKEL_R_Thigh":    ("SKEL_R_Calf",    (0.0, 0.0, -1.0), False),
+            "SKEL_R_Calf":     ("SKEL_R_Foot",    (0.0, 0.0, -1.0), True),
+        },
+    },
+}
+
+# Backward-compatible alias derived from the default `rage9_biped_v1` profile.
+CANONICAL_TPOSE_LIMB_DIRECTIONS: Dict[str, Tuple[str, Tuple[float, float, float]]] = {
+    bone: (child, target_dir)
+    for bone, (child, target_dir, _child_is_world_level) in DEFAULT_RETARGET_RIG_PROFILES[
+        "rage9_biped_v1"
+    ]["limbs"].items()
+}
+
+_TPOSE_MAX_SWING_DEG = 85.0
+
+
+def resolve_retarget_rig_profile(
+    rig_profile: Optional[Union[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Resolve a retarget rig profile by preset name or inline dict (defaults to `rage9_biped_v1`)."""
+    if rig_profile is None:
+        return DEFAULT_RETARGET_RIG_PROFILES["rage9_biped_v1"]
+    if isinstance(rig_profile, str):
+        profile = DEFAULT_RETARGET_RIG_PROFILES.get(rig_profile)
+        if profile is None:
+            raise ValueError(
+                f"Unknown rig_profile '{rig_profile}'; expected one of {sorted(DEFAULT_RETARGET_RIG_PROFILES)}"
+            )
+        return profile
+    if isinstance(rig_profile, dict):
+        return rig_profile
+    raise TypeError(
+        f"rig_profile must be a profile name (str), profile dict, or None; got {type(rig_profile).__name__}"
+    )
+
+
+def compute_source_tpose_rest_corrections(
+    rest_positions_upright: Dict[str, Any],
+    parent_map: Optional[Dict[str, Optional[str]]] = None,
+    canonical_name_map: Optional[Dict[str, str]] = None,
+    min_bone_length: Optional[float] = None,
+    max_swing_deg: float = _TPOSE_MAX_SWING_DEG,
+    rig_profile: Optional[Union[str, Dict[str, Any]]] = None,
+) -> Dict[str, Tuple[float, float, float, float]]:
+    """Compute cumulative source-rest-to-Canonical-T-Pose rotations `R_tpose(b)` in canonical upright `z_up_rh` space.
+
+    Driven 100% by `rig_profile` (preset name in `DEFAULT_RETARGET_RIG_PROFILES` such as `"rage9_biped_v1"`
+    or `"quadruped_v1"`, or an inline `{"limbs": {bone: (child, target_dir, child_is_world_level)}}` dict).
+    Walks top-down (parent before child) across all bones in the source skeleton:
+    - Non-limb bones inherit their parent's cumulative correction: `R_tpose(b) = R_tpose(par)`.
+    - Ground-contact bones flagged `child_is_world_level=True` by their parent limb reset to `identity`.
+    - Profile limb bones whose mapped child exists with rest segment length > `eff_min_len`
+      (when `min_bone_length is None`, derived height-proportionally from the skeleton's vertical Z-span:
+      `max(1e-3, 0.02 * z_span)` when `z_span > 1e-3` else `1e-3`) compute the minimal swing
+      `Q_swing(b) = arc(normalize(R_base * v_rest(b -> c)), d_canon(b))` (applied only when
+      `1e-6 < angle <= max_swing_deg`) and set `R_tpose(b) = Q_swing(b) * R_base`.
+    - For a virtual Canonical T-Pose orientation `Q_tpose(b) = R_tpose(b) * Q_rest(b)`, a bone's
+      T-pose-normalized object-space delta is `Q_obj_delta(b) = Q_pose(b) * Q_rest(b)^-1 * R_tpose(b)^-1`,
+      and its parent-relative local `.bclip` delta is
+      `Q_local_delta(b) = R_tpose(par) * Q_local_raw(b) * R_tpose(b)^-1`.
+    - Gracefully returns identity `(0.0, 0.0, 0.0, 1.0)` for T-pose rigs, missing limbs, custom
+      unprofiled rigs, and degenerate zero-length or >85° limb segments.
+    """
+    profile = resolve_retarget_rig_profile(rig_profile)
+    raw_limbs = profile.get("limbs", {})
+    profile_limbs: Dict[str, Tuple[str, Tuple[float, float, float], bool]] = {}
+    world_level_bones: Set[str] = set(profile.get("world_level_bones") or ())
+    default_parents: Dict[str, str] = {}
+    for limb_bone, spec in raw_limbs.items():
+        if len(spec) == 3:
+            child_canon, raw_dir, child_is_world_level = spec
+        elif len(spec) == 2:
+            child_canon, raw_dir = spec
+            child_is_world_level = False
+        else:
+            raise ValueError(
+                f"Invalid rig_profile limb entry for '{limb_bone}': expected (child, direction[, child_is_world_level])"
+            )
+        d_norm = _vec3_normalize(_as_xyz(raw_dir))
+        if d_norm is None:
+            continue
+        is_wl = bool(child_is_world_level)
+        profile_limbs[limb_bone] = (child_canon, d_norm, is_wl)
+        default_parents[child_canon] = limb_bone
+        if is_wl:
+            world_level_bones.add(child_canon)
+
+    identity = (0.0, 0.0, 0.0, 1.0)
+    all_bones: List[str] = list(rest_positions_upright.keys())
+    seen: Set[str] = set(all_bones)
+    if parent_map is not None:
+        for bname, pname in parent_map.items():
+            if bname not in seen:
+                all_bones.append(bname)
+                seen.add(bname)
+            if pname is not None and pname not in seen:
+                all_bones.append(pname)
+                seen.add(pname)
+    if not all_bones:
+        return {}
+
+    profile_bone_names: Set[str] = set(profile_limbs.keys()) | world_level_bones | {
+        child for child, _dir, _wl in profile_limbs.values()
+    }
+    if canonical_name_map is not None:
+        canon_by_raw = {b: canonical_name_map.get(b, b) for b in all_bones}
+    else:
+        canon_by_raw = {
+            b: (b if b in profile_bone_names else _remap_bone_name(b, all_bones))
+            for b in all_bones
+        }
+
+    pos_by_bone: Dict[str, Tuple[float, float, float]] = {}
+    for bname, raw_pos in rest_positions_upright.items():
+        if raw_pos is None:
+            continue
+        xyz = _as_xyz(raw_pos)
+        if _vec3_is_finite(xyz):
+            pos_by_bone[bname] = xyz
+
+    if min_bone_length is None:
+        if pos_by_bone:
+            zs = [p[2] for p in pos_by_bone.values()]
+            z_span = max(zs) - min(zs)
+            eff_min_len = max(1e-3, 0.02 * z_span) if z_span > 1e-3 else 1e-3
+        else:
+            eff_min_len = 1e-3
+    else:
+        eff_min_len = float(min_bone_length)
+
+    raw_by_canon: Dict[str, str] = {}
+    for raw_b in all_bones:
+        cname = canon_by_raw[raw_b]
+        if cname not in raw_by_canon:
+            raw_by_canon[cname] = raw_b
+        else:
+            prev = raw_by_canon[cname]
+            if (raw_b in pos_by_bone and prev not in pos_by_bone) or (
+                raw_b == cname and raw_b in pos_by_bone
+            ):
+                raw_by_canon[cname] = raw_b
+
+    if parent_map is not None:
+        eff_parent_map: Dict[str, Optional[str]] = parent_map
+    else:
+        eff_parent_map = {}
+        for raw_b in all_bones:
+            par_canon = default_parents.get(canon_by_raw[raw_b])
+            eff_parent_map[raw_b] = raw_by_canon.get(par_canon) if par_canon is not None else None
+
+    max_swing_rad = math.radians(max_swing_deg)
+    r_tpose: Dict[str, Tuple[float, float, float, float]] = {}
+    visiting: Set[str] = set()
+
+    def _resolve(bone_name: str) -> Tuple[float, float, float, float]:
+        if bone_name in r_tpose:
+            return r_tpose[bone_name]
+        if bone_name in visiting:
+            return identity
+        visiting.add(bone_name)
+
+        parent_name = eff_parent_map.get(bone_name)
+        if parent_name is not None and parent_name != bone_name and parent_name in seen:
+            r_par = _resolve(parent_name)
+        else:
+            r_par = identity
+
+        canon_name = canon_by_raw.get(bone_name, bone_name)
+        r_base = identity if canon_name in world_level_bones else r_par
+        r_curr = r_base
+        limb_spec = profile_limbs.get(canon_name)
+        if limb_spec is not None and bone_name in pos_by_bone:
+            child_canon, d_canon, _child_is_world_level = limb_spec
+            child_raw = raw_by_canon.get(child_canon)
+            if child_raw is not None and child_raw in pos_by_bone:
+                v_rest = _vec3_sub(pos_by_bone[child_raw], pos_by_bone[bone_name])
+                v_len = _vec3_len(v_rest)
+                if math.isfinite(v_len) and v_len > eff_min_len:
+                    v_shifted = _quat_rotate_vec(r_base, v_rest)
+                    d_curr = _vec3_normalize(v_shifted)
+                    if d_curr is not None:
+                        dot = _clamp(_vec3_dot(d_curr, d_canon), -1.0, 1.0)
+                        angle_rad = math.acos(dot)
+                        if 1e-6 < angle_rad <= max_swing_rad + 1e-9:
+                            q_swing = _quat_from_rotation_arc(d_curr, d_canon)
+                            r_curr = _quat_normalize(_quat_mul(q_swing, r_base))
+                            if r_curr[3] < 0.0:
+                                r_curr = (-r_curr[0], -r_curr[1], -r_curr[2], -r_curr[3])
+
+        visiting.discard(bone_name)
+        r_tpose[bone_name] = r_curr
+        return r_curr
+
+    for bone_name in all_bones:
+        _resolve(bone_name)
+    return r_tpose
+
+
+def apply_tpose_rest_correction_to_local_delta(
+    local_delta_canon_xyzw: Tuple[float, float, float, float],
+    bone_r_tpose_xyzw: Tuple[float, float, float, float],
+    parent_r_tpose_xyzw: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
+) -> Tuple[float, float, float, float]:
+    """Convert a source-rest-relative local canonical delta into a Canonical T-Pose-relative local delta.
+
+    Given `Q_local_raw = Q_obj_raw(par)^-1 * Q_obj_raw(b)` and cumulative source-rest-to-T-pose
+    rotations `R_tpose(par)` and `R_tpose(b)`, returns:
+        Q_local_tpose = R_tpose(par) * Q_local_raw * R_tpose(b)^-1
+    Reduces identically to `local_delta_canon_xyzw` when both `R_tpose` quaternions are identity.
+    """
+    identity = (0.0, 0.0, 0.0, 1.0)
+    if bone_r_tpose_xyzw == identity and parent_r_tpose_xyzw == identity:
+        return _quat_normalize(local_delta_canon_xyzw)
+    q = _quat_mul(parent_r_tpose_xyzw, _quat_normalize(local_delta_canon_xyzw))
+    q = _quat_normalize(_quat_mul(q, _quat_conj(bone_r_tpose_xyzw)))
+    if q[3] < 0.0:
+        q = (-q[0], -q[1], -q[2], -q[3])
+    return q
+
+
+def canonical_bone_world_rotation(
+    arm_quat_xyzw: Tuple[float, float, float, float],
+    pose_quat_arm_xyzw: Optional[Tuple[float, float, float, float]] = None,
+    rest_quat_arm_xyzw: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[float, float, float, float]:
+    """Compute a bone's posed canonical Z-up world orientation (`IDENTITY` at rest when yaw=0).
+
+    Multiplies by `rest_quat.inverted()` so vertical `+Z` root/spine bones (Rigify/Mixamo)
+    never suffer 90° X gimbal lock, and conjugates by `q_basis` so unapplied Mixamo
+    `rot_x = +90°` transforms resolve cleanly into world Z-up space.
+    """
+    q_twist_z, q_basis, _ = extract_armature_basis_transform(arm_quat_xyzw, (1.0, 1.0, 1.0))
+    if pose_quat_arm_xyzw is not None and rest_quat_arm_xyzw is not None:
+        q_delta_arm = _quat_normalize(
+            _quat_mul(_quat_normalize(pose_quat_arm_xyzw), _quat_conj(_quat_normalize(rest_quat_arm_xyzw)))
+        )
+        q_delta_canon = _quat_normalize(_quat_mul(_quat_mul(q_basis, q_delta_arm), _quat_conj(q_basis)))
+        return _quat_normalize(_quat_mul(q_twist_z, q_delta_canon))
+    return q_twist_z
+
+
+def extract_root_yaw_rad(
+    arm_quat_xyzw: Tuple[float, float, float, float],
+    root_pose_quat_arm_xyzw: Optional[Tuple[float, float, float, float]] = None,
+    root_rest_quat_arm_xyzw: Optional[Tuple[float, float, float, float]] = None,
+) -> float:
+    """Extract gimbal-lock-free world-Z yaw in radians for `SKEL_ROOT` / armature root."""
+    q_world_canon = canonical_bone_world_rotation(
+        arm_quat_xyzw, root_pose_quat_arm_xyzw, root_rest_quat_arm_xyzw
+    )
+    return _quat_yaw_rad(q_world_canon)
+
+
+def retarget_canonical_delta_to_bone_basis(
+    loc_delta_canon: Tuple[float, float, float],
+    rot_delta_canon_xyzw: Tuple[float, float, float, float],
+    dst_rest_quat_arm_xyzw: Tuple[float, float, float, float],
+    dst_arm_quat_xyzw: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
+    dst_arm_scale_xyz: Tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]:
+    """Map canonical Z-up rest-pose deltas into a target Blender pose bone's `matrix_basis`."""
+    _q_dst_twist, q_dst_basis, (dsx, dsy, dsz) = extract_armature_basis_transform(
+        dst_arm_quat_xyzw, dst_arm_scale_xyz
+    )
+    q_dst_rest = _quat_normalize(dst_rest_quat_arm_xyzw)
+    q_delta_dst_arm = _quat_normalize(
+        _quat_mul(_quat_mul(_quat_conj(q_dst_basis), _quat_normalize(rot_delta_canon_xyzw)), q_dst_basis)
+    )
+    rot_basis = _quat_normalize(
+        _quat_mul(_quat_mul(_quat_conj(q_dst_rest), q_delta_dst_arm), q_dst_rest)
+    )
+
+    loc_dst_scaled = _quat_rotate_vec(_quat_conj(q_dst_basis), loc_delta_canon)
+    loc_dst_arm = (
+        loc_dst_scaled[0] / (dsx if abs(dsx) > 1e-8 else 1.0),
+        loc_dst_scaled[1] / (dsy if abs(dsy) > 1e-8 else 1.0),
+        loc_dst_scaled[2] / (dsz if abs(dsz) > 1e-8 else 1.0),
+    )
+    loc_basis = _quat_rotate_vec(_quat_conj(q_dst_rest), loc_dst_arm)
+    return loc_basis, rot_basis
+
+
+def compute_socket_local_transform_pure(
+    sock_world_pos: Tuple[float, float, float],
+    sock_world_quat_xyzw: Tuple[float, float, float, float],
+    bone_world_pos: Tuple[float, float, float],
+    bone_canon_world_quat_xyzw: Tuple[float, float, float, float],
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Express socket `(offset_local, rotation_deg)` relative to `parent_bone`'s posed canonical frame."""
+    inv_bone_rot = _quat_conj(_quat_normalize(bone_canon_world_quat_xyzw))
+    delta_world = (
+        sock_world_pos[0] - bone_world_pos[0],
+        sock_world_pos[1] - bone_world_pos[1],
+        sock_world_pos[2] - bone_world_pos[2],
+    )
+    offset_local = _quat_rotate_vec(inv_bone_rot, delta_world)
+    local_rot = _quat_normalize(_quat_mul(inv_bone_rot, _quat_normalize(sock_world_quat_xyzw)))
+    rot_deg = _quat_to_euler_xyz_deg(local_rot)
+    return offset_local, rot_deg
+
+
 def _axis_angle_quat(axis: str, deg: float) -> Tuple[float, float, float, float]:
     half = math.radians(deg) * 0.5
     s = math.sin(half)
@@ -740,6 +1419,15 @@ def _axis_angle_quat(axis: str, deg: float) -> Tuple[float, float, float, float]
     if axis == "Y":
         return (0.0, s, 0.0, c)
     return (0.0, 0.0, s, c)
+
+
+@dataclass
+class BvhJoint:
+    name: str
+    parent_idx: Optional[int]
+    offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    channels: List[str] = field(default_factory=list)
+    end_site_offset: Optional[Tuple[float, float, float]] = None
 
 
 def _bvh_channels_to_transform(
@@ -761,23 +1449,19 @@ def _bvh_channels_to_transform(
             quat = _quat_mul(quat, _axis_angle_quat("Y", val))
         elif ch == "Zrotation":
             quat = _quat_mul(quat, _axis_angle_quat("Z", val))
-    norm = math.sqrt(sum(c * c for c in quat))
-    if norm > 1e-8:
-        quat = (quat[0] / norm, quat[1] / norm, quat[2] / norm, quat[3] / norm)
-    else:
-        quat = (0.0, 0.0, 0.0, 1.0)
-    return (tx, ty, tz), quat
+    return (tx, ty, tz), _quat_normalize(quat)
 
 
-def _parse_bvh(bvh_text: str) -> Tuple[List[Tuple[str, List[str]]], float, List[List[float]]]:
-    """Parse BVH HIERARCHY and MOTION sections into (joints, frame_time, frames)."""
+def _parse_bvh_hierarchy(bvh_text: str) -> Tuple[List[BvhJoint], float, List[List[float]]]:
+    """Parse BVH HIERARCHY (including OFFSET and parent tree) and MOTION sections."""
     lines = [ln.strip() for ln in bvh_text.splitlines() if ln.strip()]
     if not lines or lines[0] != "HIERARCHY":
         raise ValueError("Invalid BVH: missing HIERARCHY header")
 
-    joints: List[Tuple[str, List[str]]] = []
-    joint_stack: List[Optional[str]] = []
-    current_joint: Optional[str] = None
+    joints: List[BvhJoint] = []
+    joint_stack: List[Optional[int]] = []
+    pending_kind: Optional[str] = None
+    pending_name: Optional[str] = None
     motion_idx: Optional[int] = None
 
     for idx, line in enumerate(lines):
@@ -787,27 +1471,44 @@ def _parse_bvh(bvh_text: str) -> Tuple[List[Tuple[str, List[str]]], float, List[
         tokens = line.split()
         kw = tokens[0]
         if kw in ("ROOT", "JOINT") and len(tokens) >= 2:
-            current_joint = " ".join(tokens[1:])
+            pending_kind = "JOINT"
+            pending_name = " ".join(tokens[1:])
         elif kw == "End" and len(tokens) >= 2 and tokens[1] == "Site":
-            current_joint = None
+            pending_kind = "END_SITE"
+            pending_name = None
         elif kw == "{":
-            joint_stack.append(current_joint)
+            if pending_kind == "JOINT" and pending_name is not None:
+                parent_idx = joint_stack[-1] if joint_stack else None
+                j_idx = len(joints)
+                joints.append(BvhJoint(name=pending_name, parent_idx=parent_idx))
+                joint_stack.append(j_idx)
+            else:
+                joint_stack.append(None)
+            pending_kind = None
+            pending_name = None
         elif kw == "}":
             if joint_stack:
                 joint_stack.pop()
-            current_joint = joint_stack[-1] if joint_stack else None
+        elif kw == "OFFSET" and len(tokens) >= 4:
+            off = (float(tokens[1]), float(tokens[2]), float(tokens[3]))
+            if joint_stack:
+                top = joint_stack[-1]
+                if top is not None:
+                    joints[top].offset = off
+                elif len(joint_stack) >= 2 and joint_stack[-2] is not None:
+                    joints[joint_stack[-2]].end_site_offset = off
         elif kw == "CHANNELS" and len(tokens) >= 3:
             count = int(tokens[1])
             ch_names = tokens[2 : 2 + count]
             if len(ch_names) != count:
                 raise ValueError(f"BVH CHANNELS count mismatch on line: {line}")
-            if current_joint is not None:
-                joints.append((current_joint, ch_names))
+            if joint_stack and joint_stack[-1] is not None:
+                joints[joint_stack[-1]].channels = ch_names
 
     if motion_idx is None:
         raise ValueError("Invalid BVH: missing MOTION section")
 
-    expected_channels = sum(len(chs) for _, chs in joints)
+    expected_channels = sum(len(j.channels) for j in joints)
     if expected_channels == 0:
         raise ValueError("Invalid BVH: no animated channels found in HIERARCHY")
 
@@ -836,27 +1537,202 @@ def _parse_bvh(bvh_text: str) -> Tuple[List[Tuple[str, List[str]]], float, List[
     return joints, frame_time, frames
 
 
-def _bvh_to_bclip_data(bvh_text: str, clip_id: str) -> BclipData:
-    """Convert BVH text into a `BclipData` structure mapped to `rage9_biped_v1`."""
-    joints, frame_time, frames = _parse_bvh(bvh_text)
+def _parse_bvh(bvh_text: str) -> Tuple[List[Tuple[str, List[str]]], float, List[List[float]]]:
+    """Parse BVH HIERARCHY and MOTION sections into `(animated_joints, frame_time, frames)`."""
+    bvh_joints, frame_time, frames = _parse_bvh_hierarchy(bvh_text)
+    animated = [(j.name, j.channels) for j in bvh_joints if j.channels]
+    return animated, frame_time, frames
+
+
+def _compute_bvh_rest_positions(bvh_joints: List[BvhJoint]) -> List[Tuple[float, float, float]]:
+    positions: List[Tuple[float, float, float]] = []
+    for joint in bvh_joints:
+        ox, oy, oz = joint.offset
+        if joint.parent_idx is not None and 0 <= joint.parent_idx < len(positions):
+            px, py, pz = positions[joint.parent_idx]
+            positions.append((px + ox, py + oy, pz + oz))
+        else:
+            positions.append((ox, oy, oz))
+    return positions
+
+
+def _detect_bvh_up_axis_and_scale(
+    bvh_joints: List[BvhJoint],
+    rest_positions: List[Tuple[float, float, float]],
+    mapped_names: List[str],
+    up_axis: str = "auto",
+    unit_scale: Optional[float] = None,
+) -> Tuple[str, Tuple[float, float, float, float], float]:
+    """Auto-detect BVH up-axis (`y` vs `z`) and unit scale (cm/inch/mm -> meters) from rest pose."""
+    mode = str(up_axis or "auto").strip().lower()
+    if mode not in ("auto", "y", "z"):
+        raise ValueError(f"Invalid BVH up_axis '{up_axis}'; expected 'auto', 'y', or 'z'")
+
+    by_canonical: Dict[str, int] = {}
+    for idx, cname in enumerate(mapped_names):
+        if cname not in by_canonical:
+            by_canonical[cname] = idx
+
+    pelvis_idx = by_canonical.get("SKEL_Pelvis")
+    if pelvis_idx is None:
+        pelvis_idx = by_canonical.get("SKEL_ROOT", 0 if bvh_joints else None)
+
+    head_idx: Optional[int] = None
+    for cand in ("SKEL_Head", "SKEL_Neck_1", "SKEL_Spine3", "SKEL_Spine2", "SKEL_Spine1"):
+        if cand in by_canonical and by_canonical[cand] != pelvis_idx:
+            head_idx = by_canonical[cand]
+            break
+
+    up_vec = (0.0, 0.0, 0.0)
+    pelvis_to_head_dist = 0.0
+    if pelvis_idx is not None and head_idx is not None:
+        p0 = rest_positions[pelvis_idx]
+        p1 = rest_positions[head_idx]
+        up_vec = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+        pelvis_to_head_dist = math.sqrt(up_vec[0] ** 2 + up_vec[1] ** 2 + up_vec[2] ** 2)
+    elif rest_positions:
+        pts = list(rest_positions)
+        for idx, j in enumerate(bvh_joints):
+            if j.end_site_offset is not None:
+                p = rest_positions[idx]
+                e = j.end_site_offset
+                pts.append((p[0] + e[0], p[1] + e[1], p[2] + e[2]))
+        span_x = max(p[0] for p in pts) - min(p[0] for p in pts)
+        span_y = max(p[1] for p in pts) - min(p[1] for p in pts)
+        span_z = max(p[2] for p in pts) - min(p[2] for p in pts)
+        up_vec = (span_x, span_y, span_z)
+        # Approximate pelvis_to_head (~38% of full vertical span) when Head/Pelvis are unnamed.
+        pelvis_to_head_dist = max(span_y, span_z) * 0.38
+
+    if mode == "auto":
+        if abs(up_vec[1]) > abs(up_vec[2]) and abs(up_vec[1]) > 1e-5:
+            resolved_up = "y"
+        else:
+            resolved_up = "z"
+    else:
+        resolved_up = mode
+
+    if resolved_up == "y":
+        q_basis = _axis_angle_quat("X", -90.0 if (mode == "auto" and up_vec[1] < -1e-5) else 90.0)
+    else:
+        q_basis = (0.0, 0.0, 0.0, 1.0)
+
+    # In auto mode, check if Left/Right landmarks indicate a reversed facing (+Y instead of -Y in Z-up).
+    if mode == "auto":
+        l_idx = by_canonical.get("SKEL_L_UpperArm", by_canonical.get("SKEL_L_Thigh"))
+        r_idx = by_canonical.get("SKEL_R_UpperArm", by_canonical.get("SKEL_R_Thigh"))
+        if l_idx is not None and r_idx is not None:
+            l_rot = _quat_rotate_vec(q_basis, rest_positions[l_idx])
+            r_rot = _quat_rotate_vec(q_basis, rest_positions[r_idx])
+            if l_rot[0] < r_rot[0] - 1e-3:
+                q_basis = _quat_normalize(_quat_mul(_axis_angle_quat("Z", 180.0), q_basis))
+
+    if unit_scale is not None:
+        resolved_scale = float(unit_scale)
+        if not math.isfinite(resolved_scale) or resolved_scale <= 0.0:
+            raise ValueError(f"BVH unit_scale must be finite and > 0, got {unit_scale}")
+    else:
+        # Canonical rage9_biped_v1 pelvis-to-head distance is ~0.66m (66cm, 26in, 660mm).
+        h = pelvis_to_head_dist
+        if h <= 1e-5:
+            resolved_scale = 1.0
+        elif h > 300.0:
+            resolved_scale = 0.001  # millimeters -> meters
+        elif h > 35.0:
+            resolved_scale = 0.01  # centimeters -> meters (Mixamo / MotionBuilder / Rokoko)
+        elif h > 15.0:
+            resolved_scale = 0.0254  # inches -> meters
+        elif h > 3.0:
+            resolved_scale = 0.66 / h  # CMU / decimeter custom mocap units -> canonical meters
+        else:
+            resolved_scale = 1.0  # already meters
+
+    return resolved_up, q_basis, resolved_scale
+
+
+def _bvh_to_bclip_data(
+    bvh_text: str,
+    clip_id: str,
+    up_axis: str = "auto",
+    unit_scale: Optional[float] = None,
+) -> BclipData:
+    """Convert BVH text into a canonical Z-up meter `BclipData` structure mapped to `rage9_biped_v1`.
+
+    Automatically detects Y-up vs Z-up basis and cm/inch/mm vs meter units from the rest-pose
+    hierarchy (with optional `up_axis` / `unit_scale` overrides), transforms joint rotations into
+    canonical armature-space rest-pose deltas, and extracts per-frame `root_motion` deltas.
+    """
+    bvh_joints, frame_time, frames = _parse_bvh_hierarchy(bvh_text)
     fps = max(1, min(240, int(round(1.0 / frame_time)))) if frame_time > 1e-6 else 30
     frame_count = len(frames)
     duration_ms = max(1, int(round(frame_count * (1.0 / fps) * 1000.0)))
 
+    all_raw_names = [j.name for j in bvh_joints]
+    mapped_names = [_remap_bone_name(j.name, all_raw_names) for j in bvh_joints]
+    rest_positions = _compute_bvh_rest_positions(bvh_joints)
+    _resolved_up, q_basis, resolved_scale = _detect_bvh_up_axis_and_scale(
+        bvh_joints, rest_positions, mapped_names, up_axis=up_axis, unit_scale=unit_scale
+    )
+    q_basis_inv = _quat_conj(q_basis)
+
+    # Precompute channel slice offset for every BVH joint.
+    joint_channel_offsets: List[int] = []
+    running_off = 0
+    for joint in bvh_joints:
+        joint_channel_offsets.append(running_off)
+        running_off += len(joint.channels)
+
+    # Choose root-motion source joint: prefer SKEL_ROOT, fallback to SKEL_Pelvis, then first animated joint.
+    root_joint_idx: Optional[int] = None
+    for target_name in ("SKEL_ROOT", "SKEL_Pelvis"):
+        for idx, (joint, cname) in enumerate(zip(bvh_joints, mapped_names)):
+            if joint.channels and cname == target_name:
+                root_joint_idx = idx
+                break
+        if root_joint_idx is not None:
+            break
+    if root_joint_idx is None:
+        for idx, joint in enumerate(bvh_joints):
+            if joint.channels:
+                root_joint_idx = idx
+                break
+
+    root_motion: List[Tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * frame_count
+    if root_joint_idx is not None:
+        rjoint = bvh_joints[root_joint_idx]
+        roff = joint_channel_offsets[root_joint_idx]
+        rcount = len(rjoint.channels)
+        root_samples: List[Tuple[Tuple[float, float, float], float]] = []
+        for frame_vals in frames:
+            slice_vals = frame_vals[roff : roff + rcount]
+            pos_bvh, quat_bvh = _bvh_channels_to_transform(rjoint.channels, slice_vals)
+            pos_canon = _quat_rotate_vec(
+                q_basis,
+                (pos_bvh[0] * resolved_scale, pos_bvh[1] * resolved_scale, pos_bvh[2] * resolved_scale),
+            )
+            quat_canon = _quat_normalize(_quat_mul(_quat_mul(q_basis, quat_bvh), q_basis_inv))
+            root_samples.append((pos_canon, _quat_yaw_rad(quat_canon)))
+
+        root_motion = [(0.0, 0.0, 0.0, 0.0)]
+        for (p0, y0), (p1, y1) in zip(root_samples, root_samples[1:]):
+            dyaw = math.degrees(math.atan2(math.sin(y1 - y0), math.cos(y1 - y0)))
+            root_motion.append((p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2], dyaw))
+
     used_ids: Set[int] = set()
     tracks: List[BclipBoneTrack] = []
-    channel_offset = 0
 
-    for raw_name, ch_names in joints:
+    for idx, (joint, mapped_name) in enumerate(zip(bvh_joints, mapped_names)):
+        ch_names = joint.channels
         ch_count = len(ch_names)
-        mapped_name = _remap_bone_name(raw_name)
+        if ch_count == 0:
+            continue
+        channel_offset = joint_channel_offsets[idx]
+
         if _is_secondary_physics_bone(mapped_name):
-            channel_offset += ch_count
             continue
 
         canonical_id = RAGE9_BIPED_V1_BONE_IDS.get(mapped_name)
         if canonical_id is not None and canonical_id in used_ids:
-            channel_offset += ch_count
             continue
         if len(tracks) >= MAX_BCLIP_BONES:
             break
@@ -868,12 +1744,41 @@ def _bvh_to_bclip_data(bvh_text: str, clip_id: str) -> BclipData:
         translations: Optional[List[Tuple[float, float, float]]] = [] if emit_translation else None
         rotations: List[Tuple[float, float, float, float]] = []
 
+        # Determine rest reference position for rest-relative root/pelvis translations.
+        ref_pos_bvh = (0.0, 0.0, 0.0)
+        if emit_translation:
+            f0_pos, _ = _bvh_channels_to_transform(
+                ch_names, frames[0][channel_offset : channel_offset + ch_count]
+            )
+            off = joint.offset
+            off_len = math.sqrt(off[0] ** 2 + off[1] ** 2 + off[2] ** 2)
+            f0_len = math.sqrt(f0_pos[0] ** 2 + f0_pos[1] ** 2 + f0_pos[2] ** 2)
+            if off_len > 1e-4 and f0_len < 0.25 * off_len:
+                ref_pos_bvh = (0.0, 0.0, 0.0)
+            elif off_len > 1e-4:
+                ref_pos_bvh = off
+            else:
+                ref_pos_bvh = f0_pos
+
+        prev_quat: Optional[Tuple[float, float, float, float]] = None
         for frame_vals in frames:
             slice_vals = frame_vals[channel_offset : channel_offset + ch_count]
-            pos, quat = _bvh_channels_to_transform(ch_names, slice_vals)
+            pos_bvh, quat_bvh = _bvh_channels_to_transform(ch_names, slice_vals)
             if translations is not None:
-                translations.append(pos)
-            rotations.append(quat)
+                delta_bvh = (
+                    (pos_bvh[0] - ref_pos_bvh[0]) * resolved_scale,
+                    (pos_bvh[1] - ref_pos_bvh[1]) * resolved_scale,
+                    (pos_bvh[2] - ref_pos_bvh[2]) * resolved_scale,
+                )
+                translations.append(_quat_rotate_vec(q_basis, delta_bvh))
+
+            # In BVH, zero-channel rest pose has identity orientation per joint in BVH global axes;
+            # conjugating by `q_basis` yields exact Backlot canonical armature-space rest-pose deltas.
+            quat_canon = _quat_normalize(_quat_mul(_quat_mul(q_basis, quat_bvh), q_basis_inv))
+            if prev_quat is not None and _quat_dot(prev_quat, quat_canon) < 0.0:
+                quat_canon = (-quat_canon[0], -quat_canon[1], -quat_canon[2], -quat_canon[3])
+            prev_quat = quat_canon
+            rotations.append(quat_canon)
 
         tracks.append(
             BclipBoneTrack(
@@ -882,7 +1787,6 @@ def _bvh_to_bclip_data(bvh_text: str, clip_id: str) -> BclipData:
                 rotations=rotations,
             )
         )
-        channel_offset += ch_count
 
     return BclipData(
         clip_name=clip_id,
@@ -890,22 +1794,32 @@ def _bvh_to_bclip_data(bvh_text: str, clip_id: str) -> BclipData:
         frame_count=frame_count,
         duration_ms=duration_ms,
         tracks=tracks,
+        root_motion=root_motion,
     )
 
 
-def convert_bvh_to_bclip(bvh_text: str, clip_id: str) -> bytes:
+def convert_bvh_to_bclip(
+    bvh_text: str,
+    clip_id: str,
+    up_axis: str = "auto",
+    unit_scale: Optional[float] = None,
+) -> bytes:
     """Parse a BVH clip and serialize it into verified `.bclip` v1 binary bytes."""
-    clip = _bvh_to_bclip_data(bvh_text, clip_id)
+    clip = _bvh_to_bclip_data(bvh_text, clip_id, up_axis=up_axis, unit_scale=unit_scale)
     return serialize_bclip(clip)
 
 
 def convert_bvh_file_to_pack(
-    bvh_path: Path, out_dir: Path, clip_id: Optional[str] = None
+    bvh_path: Path,
+    out_dir: Path,
+    clip_id: Optional[str] = None,
+    up_axis: str = "auto",
+    unit_scale: Optional[float] = None,
 ) -> Tuple[Path, Path, Dict[str, Any]]:
     """Convert a `.bvh` file into a verified `.bclip` v1 and starter `manifest.toml` pack."""
     bvh_text = bvh_path.read_text(encoding="utf-8")
     resolved_id = clip_id or re.sub(r"[^a-zA-Z0-9_]+", "_", bvh_path.stem).strip("_") or "bvh_clip"
-    clip = _bvh_to_bclip_data(bvh_text, resolved_id)
+    clip = _bvh_to_bclip_data(bvh_text, resolved_id, up_axis=up_axis, unit_scale=unit_scale)
     raw_bytes = serialize_bclip(clip)
     info = verify_bclip_bytes(raw_bytes)
 
@@ -949,6 +1863,10 @@ def convert_bvh_file_to_pack(
 
 _BSDF_MAGIC = b"BSDF"
 _BSDF_VERSION = 1
+_BSDF_MIN_DIM = 4
+_BSDF_MAX_DIM = 32
+_BSDF_MIN_VOXEL_SIZE_MM = 0.25
+_BSDF_MAX_VOXEL_SIZE_MM = 50.0
 _BSDF_HEADER_STRUCT = struct.Struct("<4sHHBBBBHHf3f")
 _BSDF_TRAILER_STRUCT = struct.Struct("<Q")
 
@@ -964,11 +1882,19 @@ def serialize_bsdf(
     if len(dims) != 3:
         raise ValueError(f"BSDF dims must have 3 elements, got {len(dims)}")
     dim_x, dim_y, dim_z = (int(d) for d in dims)
-    if not (1 <= dim_x <= 255 and 1 <= dim_y <= 255 and 1 <= dim_z <= 255):
-        raise ValueError(f"BSDF dims must be in [1, 255], got {(dim_x, dim_y, dim_z)}")
+    if not (
+        _BSDF_MIN_DIM <= dim_x <= _BSDF_MAX_DIM
+        and _BSDF_MIN_DIM <= dim_y <= _BSDF_MAX_DIM
+        and _BSDF_MIN_DIM <= dim_z <= _BSDF_MAX_DIM
+    ):
+        raise ValueError(
+            f"BSDF dims must be in [{_BSDF_MIN_DIM}, {_BSDF_MAX_DIM}], got {(dim_x, dim_y, dim_z)}"
+        )
     v_mm = float(voxel_size_mm)
-    if not math.isfinite(v_mm) or v_mm <= 0.0:
-        raise ValueError(f"BSDF voxel_size_mm must be finite and > 0, got {voxel_size_mm}")
+    if not math.isfinite(v_mm) or not (_BSDF_MIN_VOXEL_SIZE_MM <= v_mm <= _BSDF_MAX_VOXEL_SIZE_MM):
+        raise ValueError(
+            f"BSDF voxel_size_mm must be finite and in [{_BSDF_MIN_VOXEL_SIZE_MM}, {_BSDF_MAX_VOXEL_SIZE_MM}], got {voxel_size_mm}"
+        )
     if len(origin_local) != 3 or not all(math.isfinite(float(v)) for v in origin_local):
         raise ValueError(f"BSDF origin_local must have 3 finite floats, got {origin_local}")
     ox, oy, oz = (float(v) for v in origin_local)
@@ -1003,7 +1929,7 @@ def serialize_bsdf(
 
 
 def verify_bsdf_bytes(data: bytes) -> Dict[str, Any]:
-    """Verify magic, version, byte length, and FNV-1a-64 trailer of a `.bsdf` v1 buffer."""
+    """Verify magic, version, bounds, byte length, and FNV-1a-64 trailer of a `.bsdf` v1 buffer."""
     min_len = _BSDF_HEADER_STRUCT.size + _BSDF_TRAILER_STRUCT.size
     if len(data) < min_len:
         raise ValueError(f"bsdf buffer too short: {len(data)} < {min_len}")
@@ -1027,8 +1953,22 @@ def verify_bsdf_bytes(data: bytes) -> Dict[str, Any]:
         raise ValueError(f"Invalid bsdf magic: {magic!r}")
     if version != _BSDF_VERSION:
         raise ValueError(f"Unsupported bsdf version: {version}")
-    if dim_x < 1 or dim_y < 1 or dim_z < 1:
-        raise ValueError(f"Invalid bsdf dims: {(dim_x, dim_y, dim_z)}")
+    if not (
+        _BSDF_MIN_DIM <= dim_x <= _BSDF_MAX_DIM
+        and _BSDF_MIN_DIM <= dim_y <= _BSDF_MAX_DIM
+        and _BSDF_MIN_DIM <= dim_z <= _BSDF_MAX_DIM
+    ):
+        raise ValueError(
+            f"Invalid bsdf dims (expected [{_BSDF_MIN_DIM}, {_BSDF_MAX_DIM}]): {(dim_x, dim_y, dim_z)}"
+        )
+    if not math.isfinite(voxel_size_mm) or not (
+        _BSDF_MIN_VOXEL_SIZE_MM <= voxel_size_mm <= _BSDF_MAX_VOXEL_SIZE_MM
+    ):
+        raise ValueError(
+            f"Invalid bsdf voxel_size_mm (expected [{_BSDF_MIN_VOXEL_SIZE_MM}, {_BSDF_MAX_VOXEL_SIZE_MM}]): {voxel_size_mm}"
+        )
+    if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(oz)):
+        raise ValueError(f"Non-finite bsdf origin_local: {(ox, oy, oz)}")
 
     voxel_count = dim_x * dim_y * dim_z
     expected_len = _BSDF_HEADER_STRUCT.size + voxel_count + _BSDF_TRAILER_STRUCT.size
@@ -1066,21 +2006,950 @@ def bake_sdf_from_sampler(
     parent_bone_id: int,
     sampler_fn: Any,
 ) -> bytes:
-    """Sample `sampler_fn((x, y, z))` in meters at X-fastest voxel centers and serialize `.bsdf` v1."""
+    """Sample `sampler_fn((x, y, z))` in meters at X-fastest grid vertices `origin + (x, y, z) * voxel_m`,
+    quantize signed distances in voxel units (`round(dist_m / voxel_m)` clamped to `[-127, 127]`),
+    and serialize `.bsdf` v1 matching `crates/backlot-stage/src/local_sdf.rs::LocalSdfGrid::bake_from_fn`.
+    """
     dim_x, dim_y, dim_z = (int(d) for d in dims)
-    voxel_size_m = float(voxel_size_mm) * 0.001
+    v_mm = float(voxel_size_mm)
+    voxel_size_m = v_mm * 0.001
     ox, oy, oz = (float(origin_local[0]), float(origin_local[1]), float(origin_local[2]))
     voxels_i8: List[int] = []
     for z in range(dim_z):
-        pz = oz + (z + 0.5) * voxel_size_m
+        pz = oz + z * voxel_size_m
         for y in range(dim_y):
-            py = oy + (y + 0.5) * voxel_size_m
+            py = oy + y * voxel_size_m
             for x in range(dim_x):
-                px = ox + (x + 0.5) * voxel_size_m
+                px = ox + x * voxel_size_m
                 dist_m = float(sampler_fn((px, py, pz)))
-                quant_mm = max(-127, min(127, int(round(dist_m * 1000.0))))
-                voxels_i8.append(quant_mm)
-    return serialize_bsdf((dim_x, dim_y, dim_z), voxel_size_mm, (ox, oy, oz), parent_bone_id, voxels_i8)
+                if math.isnan(dist_m):
+                    q = 0
+                elif math.isinf(dist_m):
+                    q = 127 if dist_m > 0.0 else -127
+                else:
+                    q = max(-127, min(127, _round_half_away_from_zero(dist_m / voxel_size_m)))
+                voxels_i8.append(q)
+    return serialize_bsdf((dim_x, dim_y, dim_z), v_mm, (ox, oy, oz), parent_bone_id, voxels_i8)
+
+
+VALID_GARMENT_REFIT_MODES = ("natural", "compressed", "squished", "rigid_armor")
+
+
+def _quantize_mm_5(mm: float) -> int:
+    """Round millimeters to nearest 5 mm increment (matching Rust `backlot_bridge::quantize_mm_5`)."""
+    if not math.isfinite(mm):
+        return 0
+    return max(0, int(round(mm / 5.0)) * 5)
+
+
+def _percentile_sorted(vals: List[float], q: float) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = _clamp(q, 0.0, 1.0) * (len(s) - 1)
+    lo = int(math.floor(idx))
+    hi = min(len(s) - 1, lo + 1)
+    frac = idx - lo
+    return s[lo] + (s[hi] - s[lo]) * frac
+
+
+def _sanitize_body_id(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9.-]+", "-", str(raw or "").strip().lower())
+    slug = re.sub(r"-{2,}", "-", slug).strip(".-")
+    if not slug:
+        return "custom.blender-body"
+    if "." not in slug:
+        return f"custom.{slug}"
+    return slug
+
+
+def _detect_aux_side(lower_name: str) -> Optional[str]:
+    tokens = [t for t in re.split(r"[^a-z0-9]+", lower_name) if t]
+    if any(t in ("l", "left", "lt") for t in tokens):
+        return "l"
+    if any(t in ("r", "right", "rt") for t in tokens):
+        return "r"
+    if any(t.startswith("left") or t.endswith("left") for t in tokens):
+        return "l"
+    if any(t.startswith("right") or t.endswith("right") for t in tokens):
+        return "r"
+    if lower_name.endswith(("_l", ".l", "l01", "l1")):
+        return "l"
+    if lower_name.endswith(("_r", ".r", "r01", "r1")):
+        return "r"
+    return None
+
+
+def classify_aux_bone_role_pure(bone_name: str) -> Optional[str]:
+    """Pure-Python mirror of Rust `backlot_stage::classify_aux_bone_role`."""
+    trimmed = str(bone_name or "").strip()
+    if not trimmed or trimmed in RAGE9_BIPED_V1_BONE_IDS:
+        return None
+    lower = trimmed.lower()
+    if lower.startswith("facial_"):
+        return None
+
+    side = _detect_aux_side(lower)
+    if (
+        "breast" in lower
+        or "pec" in lower
+        or "boob" in lower
+        or "bust" in lower
+        or "mamm" in lower
+        or ("chest" in lower and side is not None)
+    ):
+        if side == "l":
+            return "@role:aux.chest_l"
+        if side == "r":
+            return "@role:aux.chest_r"
+        return None
+
+    if (
+        "glute" in lower
+        or "butt" in lower
+        or "rear" in lower
+        or "hip_pad" in lower
+        or "hippad" in lower
+        or ("cheek" in lower and "face" not in lower and "facial" not in lower)
+    ):
+        if side == "l":
+            return "@role:aux.glute_l"
+        if side == "r":
+            return "@role:aux.glute_r"
+        return None
+
+    if "wing" in lower or "pinion" in lower:
+        if side == "l":
+            return "@role:aux.wing_l"
+        if side == "r":
+            return "@role:aux.wing_r"
+        return None
+
+    if "tail" in lower or "caudal" in lower:
+        if "pony" in lower or "pig" in lower or "hair" in lower:
+            return "@role:aux.cloth_hair"
+        return "@role:aux.tail_chain"
+
+    if any(k in lower for k in ("belly", "abdomen", "stomach", "tummy", "gut", "paunch")):
+        return "@role:aux.belly"
+
+    if any(
+        k in lower
+        for k in (
+            "genital",
+            "groin",
+            "crotch",
+            "pelvis_aux",
+            "phall",
+            "penis",
+            "shaft",
+            "scrot",
+            "vulva",
+            "labia",
+        )
+    ):
+        return "@role:aux.genital_chain"
+
+    if any(
+        k in lower
+        for k in (
+            "hair",
+            "braid",
+            "bang",
+            "ponytail",
+            "cloak",
+            "cape",
+            "coat",
+            "skirt",
+            "dress",
+            "ribbon",
+            "scarf",
+            "tassel",
+            "cloth",
+            "pouch",
+            "holster",
+            "earring",
+            "pendant",
+            "dangler",
+        )
+    ):
+        return "@role:aux.cloth_hair"
+
+    return None
+
+
+def measure_mesh_body_profile_pure(
+    vertices: Iterable[Tuple[float, float, float]],
+    bone_positions: Optional[Dict[str, Tuple[float, float, float]]] = None,
+    bone_names: Optional[Iterable[str]] = None,
+    body_id: str = "custom.blender-body",
+    name: str = "Blender Body",
+    version: str = "1.0.0",
+    default_refit_mode: str = "natural",
+) -> Dict[str, Any]:
+    """Measure canonical Z-up meter mesh vertices (`-Y` forward, `+Y` back, `+X` left) along
+    `SKEL_*` bones using 95th-percentile anterior/posterior/lateral/limb slices and auto-classify
+    `@role:aux.*` bones into a dict matching Rust `backlot_stage::BodyProfileSpec`.
+    """
+    pts = [
+        (float(v[0]), float(v[1]), float(v[2]))
+        for v in vertices
+        if len(v) >= 3 and all(math.isfinite(float(c)) for c in v[:3])
+    ]
+    if len(pts) < 8:
+        raise ValueError(f"mesh requires at least 8 finite vertices for body calibration (got {len(pts)})")
+
+    z_min = min(p[2] for p in pts)
+    z_max = max(p[2] for p in pts)
+    height_m = z_max - z_min
+    if height_m < 0.40:
+        raise ValueError(f"mesh vertical height {height_m:.3f}m is too small (< 0.40m); apply scale first")
+
+    # Normalize floor to z=0 and recenter torso centerline X/Y from spine/pelvis bones or core vertices.
+    norm_pts = [(p[0], p[1], p[2] - z_min) for p in pts]
+    raw_bones = bone_positions or {}
+    all_bone_keys = list(raw_bones.keys())
+    canon_bones: Dict[str, Tuple[float, float, float]] = {}
+    for bname, bpos in raw_bones.items():
+        cname = _remap_bone_name(bname, all_bone_keys)
+        if cname not in canon_bones or bname == cname:
+            canon_bones[cname] = (float(bpos[0]), float(bpos[1]), float(bpos[2]) - z_min)
+
+    if "SKEL_Pelvis" in canon_bones:
+        cx, cy = canon_bones["SKEL_Pelvis"][0], canon_bones["SKEL_Pelvis"][1]
+    else:
+        xs = sorted(p[0] for p in norm_pts)
+        ys = sorted(p[1] for p in norm_pts)
+        cx, cy = xs[len(xs) // 2], ys[len(ys) // 2]
+
+    centered = [(p[0] - cx, p[1] - cy, p[2]) for p in norm_pts]
+
+    def _bone_z(cname: str, frac_fallback: float) -> float:
+        if cname in canon_bones:
+            return _clamp(canon_bones[cname][2], 0.05 * height_m, 0.98 * height_m)
+        return frac_fallback * height_m
+
+    pelvis_z = _bone_z("SKEL_Pelvis", 0.52)
+    belly_z = _bone_z("SKEL_Spine1", 0.62)
+    chest_z = _bone_z("SKEL_Spine3", 0.74)
+    shoulder_z = (
+        0.5 * (canon_bones["SKEL_L_UpperArm"][2] + canon_bones["SKEL_R_UpperArm"][2])
+        if ("SKEL_L_UpperArm" in canon_bones and "SKEL_R_UpperArm" in canon_bones)
+        else _bone_z("SKEL_Spine3", 0.82)
+    )
+    if shoulder_z <= pelvis_z + 0.15:
+        shoulder_z = max(pelvis_z + 0.25, 0.82 * height_m)
+
+    def _band_slice(z_center: float, half_band: float, max_abs_x: float) -> Tuple[List[float], List[float], List[float]]:
+        ant: List[float] = []
+        post: List[float] = []
+        lat: List[float] = []
+        for x, y, z in centered:
+            if abs(z - z_center) <= half_band and abs(x) <= max_abs_x:
+                lat.append(abs(x))
+                if y <= 0.0:
+                    ant.append(-y)
+                else:
+                    post.append(y)
+        return ant, post, lat
+
+    # Restrict torso X band to exclude outstretched T-pose arms.
+    torso_max_x = max(0.28, 0.19 * height_m)
+    pel_ant_v, pel_post_v, pel_lat_v = _band_slice(pelvis_z, 0.055 * height_m, torso_max_x)
+    bel_ant_v, bel_post_v, bel_lat_v = _band_slice(belly_z, 0.055 * height_m, torso_max_x)
+    ch_ant_v, ch_post_v, ch_lat_v = _band_slice(chest_z, 0.060 * height_m, torso_max_x)
+
+    def _mm_or(val_m: Optional[float], fallback_mm: float, lo: int, hi: int) -> int:
+        raw = (val_m * 1000.0) if (val_m is not None and math.isfinite(val_m)) else fallback_mm
+        return max(lo, min(hi, _quantize_mm_5(raw)))
+
+    chest_anterior_mm = _mm_or(_percentile_sorted(ch_ant_v, 0.95), 130.0, 25, 450)
+    chest_posterior_mm = _mm_or(_percentile_sorted(ch_post_v, 0.95), 100.0, 25, 350)
+    chest_width_mm = _mm_or(
+        (2.0 * _percentile_sorted(ch_lat_v, 0.95)) if ch_lat_v else None, 330.0, 140, 720
+    )
+
+    belly_anterior_mm = _mm_or(_percentile_sorted(bel_ant_v, 0.95), 120.0, 25, 480)
+    belly_posterior_mm = _mm_or(_percentile_sorted(bel_post_v, 0.95), 95.0, 25, 350)
+    waist_width_mm = _mm_or(
+        (2.0 * _percentile_sorted(bel_lat_v, 0.95)) if bel_lat_v else None, 290.0, 130, 720
+    )
+
+    pelvis_anterior_mm = _mm_or(_percentile_sorted(pel_ant_v, 0.95), 110.0, 25, 420)
+    pelvis_posterior_mm = _mm_or(_percentile_sorted(pel_post_v, 0.95), 130.0, 25, 420)
+    hip_width_mm = _mm_or(
+        (2.0 * _percentile_sorted(pel_lat_v, 0.95)) if pel_lat_v else None, 350.0, 140, 720
+    )
+
+    # Shoulder width from L/R UpperArm bones or 95th-percentile shoulder slice.
+    if "SKEL_L_UpperArm" in canon_bones and "SKEL_R_UpperArm" in canon_bones:
+        sh_dist_m = abs(canon_bones["SKEL_L_UpperArm"][0] - canon_bones["SKEL_R_UpperArm"][0])
+        shoulder_width_mm = _mm_or(sh_dist_m, 410.0, 220, 760)
+    else:
+        _, _, sh_lat_v = _band_slice(shoulder_z, 0.045 * height_m, 0.30 * height_m)
+        shoulder_width_mm = _mm_or(
+            (2.0 * _percentile_sorted(sh_lat_v, 0.95)) if sh_lat_v else None,
+            max(float(chest_width_mm), 380.0),
+            220,
+            760,
+        )
+
+    # Arm radius from arm vertices or bone-proportional estimate.
+    arm_r_samples: List[float] = []
+    for x, y, z in centered:
+        if abs(z - shoulder_z) <= 0.10 * height_m and abs(x) > (shoulder_width_mm / 2000.0) + 0.03:
+            arm_r_samples.append(math.hypot(y, z - shoulder_z))
+    arm_radius_mm = _mm_or(_percentile_sorted(arm_r_samples, 0.95), 45.0, 22, 140)
+
+    # Thigh radius from single-leg cross section around 36% height.
+    thigh_z = (
+        0.5 * (canon_bones["SKEL_L_Thigh"][2] + canon_bones["SKEL_L_Calf"][2])
+        if ("SKEL_L_Thigh" in canon_bones and "SKEL_L_Calf" in canon_bones)
+        else 0.36 * height_m
+    )
+    thigh_pts = [(x, y) for x, y, z in centered if abs(z - thigh_z) <= 0.045 * height_m and x > 0.015]
+    if len(thigh_pts) >= 6:
+        tx_c = sum(p[0] for p in thigh_pts) / len(thigh_pts)
+        ty_c = sum(p[1] for p in thigh_pts) / len(thigh_pts)
+        thigh_r_vals = [math.hypot(p[0] - tx_c, p[1] - ty_c) for p in thigh_pts]
+        thigh_radius_mm = _mm_or(_percentile_sorted(thigh_r_vals, 0.95), 85.0, 35, 200)
+    else:
+        thigh_radius_mm = _mm_or(None, max(65.0, hip_width_mm * 0.24), 35, 200)
+
+    # Limb & height lengths from bones when available, else anatomical proportions.
+    def _dist3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
+        return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+    upper_leg_m = (
+        _dist3(canon_bones["SKEL_L_Thigh"], canon_bones["SKEL_L_Calf"])
+        if ("SKEL_L_Thigh" in canon_bones and "SKEL_L_Calf" in canon_bones)
+        else 0.268 * height_m
+    )
+    lower_leg_m = (
+        _dist3(canon_bones["SKEL_L_Calf"], canon_bones["SKEL_L_Foot"])
+        if ("SKEL_L_Calf" in canon_bones and "SKEL_L_Foot" in canon_bones)
+        else 0.262 * height_m
+    )
+    heel_m = canon_bones["SKEL_L_Foot"][2] if "SKEL_L_Foot" in canon_bones else 0.025
+    if "SKEL_L_Hand" in canon_bones and "SKEL_R_Hand" in canon_bones:
+        arm_span_m = max(
+            abs(canon_bones["SKEL_L_Hand"][0] - canon_bones["SKEL_R_Hand"][0]),
+            0.70 * height_m,
+        )
+    else:
+        arm_span_m = 1.005 * height_m
+
+    pelvis_height_mm = _mm_or(pelvis_z, 920.0, 450, 1350)
+    shoulder_height_mm = _mm_or(shoulder_z, 1440.0, max(pelvis_height_mm + 150, 750), 2050)
+
+    metrics_mm: Dict[str, int] = {
+        "pelvis_height_mm": pelvis_height_mm,
+        "shoulder_height_mm": shoulder_height_mm,
+        "shoulder_width_mm": shoulder_width_mm,
+        "arm_span_mm": _mm_or(arm_span_m, 1750.0, 800, 2400),
+        "upper_leg_mm": _mm_or(upper_leg_m, 470.0, 200, 700),
+        "lower_leg_mm": _mm_or(lower_leg_m, 460.0, 200, 700),
+        "heel_offset_mm": _mm_or(heel_m, 25.0, 0, 180),
+        "chest_anterior_mm": chest_anterior_mm,
+        "chest_posterior_mm": chest_posterior_mm,
+        "chest_width_mm": chest_width_mm,
+        "belly_anterior_mm": belly_anterior_mm,
+        "belly_posterior_mm": belly_posterior_mm,
+        "waist_width_mm": waist_width_mm,
+        "pelvis_anterior_mm": pelvis_anterior_mm,
+        "pelvis_posterior_mm": pelvis_posterior_mm,
+        "hip_width_mm": hip_width_mm,
+        "arm_radius_mm": arm_radius_mm,
+        "thigh_radius_mm": thigh_radius_mm,
+    }
+
+    # Auto-classify auxiliary bones (`@role:aux.*`).
+    grouped_aux: Dict[str, List[str]] = {}
+    all_candidate_bones: List[str] = []
+    if bone_names is not None:
+        all_candidate_bones.extend(str(b) for b in bone_names)
+    all_candidate_bones.extend(str(b) for b in raw_bones.keys())
+    for raw_b in all_candidate_bones:
+        role = classify_aux_bone_role_pure(raw_b)
+        if role is not None:
+            lst = grouped_aux.setdefault(role, [])
+            if raw_b not in lst:
+                lst.append(raw_b)
+    aux_bones: Dict[str, Any] = {}
+    for role in sorted(grouped_aux.keys()):
+        names = sorted(grouped_aux[role])
+        aux_bones[role] = names[0] if len(names) == 1 else names
+
+    refit_mode = str(default_refit_mode or "natural").strip().lower()
+    if refit_mode not in VALID_GARMENT_REFIT_MODES:
+        refit_mode = "natural"
+
+    clean_version = str(version or "1.0.0").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", clean_version):
+        clean_version = "1.0.0"
+
+    return {
+        "schema_version": 1,
+        "body": {
+            "id": _sanitize_body_id(body_id),
+            "name": str(name or "Blender Body").strip() or "Blender Body",
+            "version": clean_version,
+            "description": f"Measured in Blender from {len(pts)} mesh vertices ({len(aux_bones)} aux role(s))",
+        },
+        "metrics_mm": metrics_mm,
+        "aux_bones": aux_bones,
+        "garment_refit": {"default_mode": refit_mode},
+    }
+
+
+def format_body_profile_toml(profile: Dict[str, Any]) -> str:
+    """Serialize a body profile dictionary into lint-clean `body_profile.toml` matching Rust
+    `backlot_stage::BodyProfileSpec` (`#[serde(deny_unknown_fields)]`).
+    """
+    schema_version = int(profile.get("schema_version", 1))
+    body = profile.get("body", {})
+    metrics = profile.get("metrics_mm", {})
+    aux_bones = profile.get("aux_bones", {})
+    garment_refit = profile.get("garment_refit", {})
+    match_block = profile.get("match", {})
+
+    lines: List[str] = [
+        "#:schema ../../schemas/body_profile.schema.json",
+        f"schema_version = {schema_version}",
+        "",
+        "[body]",
+        f"id = {_toml_str(str(body.get('id', 'custom.blender-body')))}",
+        f"name = {_toml_str(str(body.get('name', 'Blender Body')))}",
+        f"version = {_toml_str(str(body.get('version', '1.0.0')))}",
+    ]
+    if body.get("description"):
+        lines.append(f"description = {_toml_str(str(body['description']))}")
+
+    if any(match_block.get(k) for k in ("ped_model_hashes", "base_body_upper_hashes", "base_body_lower_hashes", "skeleton_sig_hashes")):
+        lines.extend(["", "[match]"])
+        for k in ("ped_model_hashes", "base_body_upper_hashes", "base_body_lower_hashes", "skeleton_sig_hashes"):
+            vals = match_block.get(k)
+            if vals:
+                lines.append(f"{k} = [{', '.join(str(int(v)) for v in vals)}]")
+
+    lines.extend(["", "[metrics_mm]"])
+    metric_order = (
+        "pelvis_height_mm",
+        "shoulder_height_mm",
+        "shoulder_width_mm",
+        "arm_span_mm",
+        "upper_leg_mm",
+        "lower_leg_mm",
+        "heel_offset_mm",
+        "chest_anterior_mm",
+        "chest_posterior_mm",
+        "chest_width_mm",
+        "chest_depth_mm",
+        "belly_anterior_mm",
+        "belly_posterior_mm",
+        "waist_width_mm",
+        "belly_depth_mm",
+        "pelvis_anterior_mm",
+        "pelvis_posterior_mm",
+        "hip_width_mm",
+        "pelvis_depth_mm",
+        "arm_radius_mm",
+        "thigh_radius_mm",
+        "limb_radius_mm",
+    )
+    for k in metric_order:
+        if k in metrics and metrics[k] is not None:
+            lines.append(f"{k} = {int(metrics[k])}")
+
+    if aux_bones:
+        lines.extend(["", "[aux_bones]"])
+        for role in sorted(aux_bones.keys()):
+            val = aux_bones[role]
+            if isinstance(val, list):
+                rendered = "[" + ", ".join(_toml_str(str(item)) for item in val) + "]"
+            else:
+                rendered = _toml_str(str(val))
+            lines.append(f"{_toml_str(str(role))} = {rendered}")
+
+    default_mode = str(garment_refit.get("default_mode", "natural")).strip().lower()
+    if default_mode not in VALID_GARMENT_REFIT_MODES:
+        default_mode = "natural"
+    lines.extend(["", "[garment_refit]", f"default_mode = {_toml_str(default_mode)}", ""])
+    return "\n".join(lines)
+
+
+def detect_bclip_loop_continuity(
+    clip: BclipData,
+    pos_tol_m: float = 0.04,
+    rot_tol_deg: float = 12.0,
+    max_root_travel_m: float = 0.10,
+) -> Tuple[bool, float, float]:
+    """Check whether frame 0 and frame N-1 of `clip` form a clean in-place loop.
+
+    Returns `(is_looping, max_rot_delta_deg, max_pos_delta_m)`.
+    """
+    if clip.frame_count < 4 or not clip.tracks:
+        return (False, 180.0, 0.0)
+
+    max_rot_deg = 0.0
+    max_pos_m = 0.0
+    for tr in clip.tracks:
+        if tr.rotations and len(tr.rotations) >= 2:
+            q0 = _quat_normalize(tr.rotations[0])
+            q1 = _quat_normalize(tr.rotations[-1])
+            dot = _clamp(abs(_quat_dot(q0, q1)), 0.0, 1.0)
+            ang_deg = math.degrees(2.0 * math.acos(dot))
+            max_rot_deg = max(max_rot_deg, ang_deg)
+        if tr.translations and len(tr.translations) >= 2:
+            p0 = tr.translations[0]
+            p1 = tr.translations[-1]
+            dp = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+            max_pos_m = max(max_pos_m, dp)
+
+    root_travel_m = 0.0
+    if clip.root_motion:
+        rx = sum(s[0] for s in clip.root_motion)
+        ry = sum(s[1] for s in clip.root_motion)
+        root_travel_m = math.hypot(rx, ry)
+
+    is_looping = (
+        max_rot_deg <= rot_tol_deg
+        and max_pos_m <= pos_tol_m
+        and root_travel_m <= max_root_travel_m
+    )
+    return (is_looping, round(max_rot_deg, 3), round(max_pos_m, 4))
+
+
+def detect_bclip_foot_contacts_pure(
+    clip: BclipData,
+    ang_vel_thresh_deg_s: float = 45.0,
+) -> Dict[str, Any]:
+    """Detect planted vs swing frames for left/right legs directly from `.bclip` tracks and
+    synthesize rising-edge `foot_plant_l` / `foot_plant_r` audio/contact markers.
+    """
+    n = clip.frame_count
+    fps = max(1, clip.fps)
+    dt = 1.0 / float(fps)
+    tracks_by_id = {t.bone_id: t for t in clip.tracks}
+
+    def _side_ang_speed(bone_ids: Tuple[int, ...]) -> List[float]:
+        speeds = [0.0] * n
+        active = [tracks_by_id[b] for b in bone_ids if b in tracks_by_id and tracks_by_id[b].rotations]
+        if not active or n < 2:
+            return speeds
+        for f in range(n):
+            f_prev = max(0, f - 1)
+            f_next = min(n - 1, f + 1)
+            span = max(1, f_next - f_prev) * dt
+            total_deg_s = 0.0
+            for tr in active:
+                q0 = _quat_normalize(tr.rotations[f_prev])  # type: ignore[index]
+                q1 = _quat_normalize(tr.rotations[f_next])  # type: ignore[index]
+                dot = _clamp(abs(_quat_dot(q0, q1)), 0.0, 1.0)
+                total_deg_s += math.degrees(2.0 * math.acos(dot)) / span
+            speeds[f] = total_deg_s
+        return speeds
+
+    left_ids = (
+        RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Thigh"],
+        RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Calf"],
+        RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Foot"],
+    )
+    right_ids = (
+        RAGE9_BIPED_V1_BONE_IDS["SKEL_R_Thigh"],
+        RAGE9_BIPED_V1_BONE_IDS["SKEL_R_Calf"],
+        RAGE9_BIPED_V1_BONE_IDS["SKEL_R_Foot"],
+    )
+    left_spd = _side_ang_speed(left_ids)
+    right_spd = _side_ang_speed(right_ids)
+    left_planted = [f for f, s in enumerate(left_spd) if s <= ang_vel_thresh_deg_s]
+    right_planted = [f for f, s in enumerate(right_spd) if s <= ang_vel_thresh_deg_s]
+
+    markers: List[BclipMarker] = []
+    for side_name, planted_set in (("foot_plant_l", set(left_planted)), ("foot_plant_r", set(right_planted))):
+        for f in range(n):
+            if f in planted_set and (f == 0 or (f - 1) not in planted_set):
+                time_ms = int(round((f / float(fps)) * 1000.0))
+                markers.append(BclipMarker(time_ms=time_ms, kind=2, name=side_name))
+    markers.sort(key=lambda m: (m.time_ms, m.name))
+
+    return {
+        "left_lock_ratio": round(len(left_planted) / max(1, n), 3),
+        "right_lock_ratio": round(len(right_planted) / max(1, n), 3),
+        "left_planted_frames": left_planted,
+        "right_planted_frames": right_planted,
+        "foot_contact_markers": markers,
+    }
+
+
+def build_quick_pack_scene_data(
+    clip: BclipData,
+    pack_id: str,
+    pack_name: str,
+    scene_id: str,
+    display_name: str,
+    bones: Iterable[str],
+    role_slot: str = "initiator",
+    auto_loop: bool = True,
+    auto_foot_markers: bool = True,
+) -> Tuple[SceneExportData, Dict[str, Any]]:
+    """Build a complete, lint-clean drop-in `SceneExportData` from a single converted `.bclip`
+    with automatic loop continuity detection and foot-contact marker generation.
+    """
+    is_looping, max_rot_deg, max_pos_m = detect_bclip_loop_continuity(clip)
+    if auto_loop:
+        clip.looping = is_looping
+
+    foot_info = detect_bclip_foot_contacts_pure(clip)
+    if auto_foot_markers and foot_info["foot_contact_markers"]:
+        existing_keys = {(m.time_ms, m.name) for m in clip.markers}
+        for mk in foot_info["foot_contact_markers"]:
+            if (mk.time_ms, mk.name) not in existing_keys and len(clip.markers) < 512:
+                clip.markers.append(mk)
+                existing_keys.add((mk.time_ms, mk.name))
+        clip.markers.sort(key=lambda m: (m.time_ms, m.name))
+
+    clean_pack_id = _sanitize_body_id(pack_id)
+    clean_scene_id = re.sub(r"[^a-z0-9_]+", "_", str(scene_id or "quick_clip").lower()).strip("_") or "quick_clip"
+    clean_node_id = re.sub(r"[^a-z0-9_]+", "_", str(clip.clip_name or clean_scene_id).lower()).strip("_") or "main_clip"
+    duration_sec = max(0.05, clip.duration_ms / 1000.0)
+    bclip_rel = f"clips/{clean_node_id}_{role_slot}.bclip"
+
+    # Compute root-motion summary metrics from per-frame deltas.
+    rm_metrics = RootMotionMetrics(bone="SKEL_ROOT")
+    if clip.root_motion:
+        dx = sum(s[0] for s in clip.root_motion)
+        dy = sum(s[1] for s in clip.root_motion)
+        dz = sum(s[2] for s in clip.root_motion)
+        dyaw = sum(s[3] for s in clip.root_motion)
+        dt = 1.0 / max(1.0, float(clip.fps))
+        total_h = sum(math.hypot(s[0], s[1]) for s in clip.root_motion)
+        peak_s = max((math.hypot(s[0], s[1]) / dt for s in clip.root_motion), default=0.0)
+        rm_metrics = RootMotionMetrics(
+            bone="SKEL_ROOT",
+            displacement_m=[dx, dy, dz],
+            horizontal_distance_m=total_h,
+            avg_speed_mps=total_h / duration_sec,
+            peak_speed_mps=peak_s,
+            yaw_delta_deg=dyaw,
+        )
+
+    scene_data = SceneExportData(
+        pack_id=clean_pack_id,
+        pack_name=str(pack_name or clean_scene_id).strip() or clean_scene_id,
+        pack_version="0.1.0",
+        scene_id=clean_scene_id,
+        display_name=str(display_name or clean_scene_id).strip() or clean_scene_id,
+        fps=clip.fps,
+        unit_scale=1.0,
+        roles=[
+            RoleData(
+                slot=role_slot,
+                anim_dict=f"backlot@quickpack@{clean_scene_id}",
+                bones=list(bones) if bones else list(RAGE9_BIPED_V1_BONE_IDS.keys()),
+                bclip_path=bclip_rel,
+            )
+        ],
+        nodes=[
+            NodeData(
+                id=clean_node_id,
+                start_frame=1,
+                end_frame=max(1, clip.frame_count),
+                duration_sec=duration_sec,
+                looping=clip.looping,
+                root_motion={role_slot: rm_metrics},
+                bclips={role_slot: clip},
+            )
+        ],
+    )
+    meta = {
+        "looping": clip.looping,
+        "loop_max_rot_deg": max_rot_deg,
+        "loop_max_pos_m": max_pos_m,
+        "left_lock_ratio": foot_info["left_lock_ratio"],
+        "right_lock_ratio": foot_info["right_lock_ratio"],
+        "foot_markers_added": len(foot_info["foot_contact_markers"]),
+        "bclip_rel_path": bclip_rel,
+    }
+    return scene_data, meta
+
+
+def quick_pack_from_bvh_file(
+    bvh_path: Path,
+    out_dir: Path,
+    pack_id: Optional[str] = None,
+    clip_name: Optional[str] = None,
+    up_axis: str = "auto",
+    unit_scale: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Pure-Python 1-click drop-in Quick-Pack from any Mixamo/Rokoko/Cascadeur `.bvh` file."""
+    bvh_text = bvh_path.read_text(encoding="utf-8")
+    resolved_id = (
+        re.sub(r"[^a-zA-Z0-9_]+", "_", str(clip_name or bvh_path.stem)).strip("_").lower()
+        or "quick_clip"
+    )
+    clip = _bvh_to_bclip_data(bvh_text, resolved_id, up_axis=up_axis, unit_scale=unit_scale)
+    slug = re.sub(r"[^a-z0-9-]+", "-", resolved_id).strip("-") or "clip"
+    resolved_pack_id = pack_id or f"quickpack.{slug}"
+    scene_data, meta = build_quick_pack_scene_data(
+        clip=clip,
+        pack_id=resolved_pack_id,
+        pack_name=f"Quick Pack ({resolved_id})",
+        scene_id=resolved_id,
+        display_name=resolved_id.replace("_", " ").title(),
+        bones=list(RAGE9_BIPED_V1_BONE_IDS.keys()),
+    )
+    manifest_path, report_path = write_export_bundle(scene_data, out_dir)
+    bclip_path = out_dir / meta["bclip_rel_path"]
+    bclip_info = verify_bclip_bytes(bclip_path.read_bytes())
+    return {
+        "manifest_path": manifest_path,
+        "report_path": report_path,
+        "bclip_path": bclip_path,
+        "bclip_info": bclip_info,
+        **meta,
+    }
+
+
+def run_preflight_checks_pure(scene_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Run actionable pre-export preflight checks without requiring `bpy`.
+
+    `scene_info` schema:
+      - `unit_scale`: float (meters per Blender unit, expected 1.0)
+      - `fps`: int (expected 24, 30, or 60)
+      - `armatures`: List[{`name`, `role`, `scale`: (sx, sy, sz), `rotation_deg`: (rx, ry, rz),
+                           `bones`: List[str], `foot_min_z`: Optional[float]}]
+      - `sockets`: List[{`name`, `parent_bone`, `kind`, `rotation_deg`, `entry_radius_m`,
+                         `min_depth_m`, `max_depth_m`, `sdf_path`}]
+      - `bsdf_files`: Optional[Dict[str, bytes]] (path -> raw `.bsdf` bytes for headless checks)
+      - `base_dir`: Optional[str|Path] (resolve on-disk `sdf_path` files when `bsdf_files` not supplied)
+    """
+    issues: List[Dict[str, str]] = []
+
+    def _add(code: str, severity: str, target: str, message: str, hint: str) -> None:
+        issues.append(
+            {
+                "code": code,
+                "severity": severity,
+                "target": target,
+                "message": message,
+                "hint": hint,
+            }
+        )
+
+    unit_scale = float(scene_info.get("unit_scale", 1.0))
+    if not math.isfinite(unit_scale) or abs(unit_scale - 1.0) > 1e-4:
+        _add(
+            "PF001",
+            "error",
+            "scene.unit_settings",
+            f"Scene unit scale is {unit_scale:.4f}m (expected 1.0m)",
+            "Set Scene Properties -> Units -> Unit Scale to 1.0 (Metric / Meters).",
+        )
+
+    fps = int(scene_info.get("fps", 30))
+    if fps not in (24, 30, 60):
+        _add(
+            "PF002",
+            "warning",
+            "scene.render.fps",
+            f"Non-standard render FPS ({fps}); recommended 30 or 60 FPS",
+            "Set Output Properties -> Frame Rate to 30 or 60 fps for crisp `.bclip` timing.",
+        )
+
+    armatures = list(scene_info.get("armatures", []))
+    if not armatures:
+        _add(
+            "PF003",
+            "error",
+            "scene.armatures",
+            "No armature tagged with `backlot_role` found in scene",
+            "Select your character armature and click 'Setup Actor Role' (or Quick-Pack).",
+        )
+
+    all_arm_canonical_bones: Set[str] = set()
+    for arm in armatures:
+        arm_name = str(arm.get("name", "Armature"))
+        role = str(arm.get("role", "initiator"))
+        scale = tuple(float(v) for v in arm.get("scale", (1.0, 1.0, 1.0)))
+        rot_deg = tuple(float(v) for v in arm.get("rotation_deg", (0.0, 0.0, 0.0)))
+        bones = list(arm.get("bones", []))
+
+        if any(s <= 0.0 for s in scale):
+            _add(
+                "PF010",
+                "error",
+                f"armature:{arm_name}",
+                f"Armature `{arm_name}` has negative or zero scale {scale}",
+                "Press Ctrl+A -> Apply Scale and flip inverted bone rolls before exporting.",
+            )
+        elif any(abs(s - 1.0) > 1e-3 for s in scale):
+            _add(
+                "PF011",
+                "warning",
+                f"armature:{arm_name}",
+                f"Armature `{arm_name}` has unapplied scale ({scale[0]:.3f}, {scale[1]:.3f}, {scale[2]:.3f})",
+                "Exporter folds scale automatically, or run Ctrl+A -> Apply Scale (cleanest for viewport & sockets).",
+            )
+
+        if abs(rot_deg[0]) > 1.0 or abs(rot_deg[1]) > 1.0:
+            _add(
+                "PF012",
+                "warning",
+                f"armature:{arm_name}",
+                f"Armature `{arm_name}` has non-zero X/Y rotation ({rot_deg[0]:.1f}°, {rot_deg[1]:.1f}°)",
+                "Apply Rotation (Ctrl+A) or keep Z-up (-Y forward); Mixamo +90°X is folded automatically on export.",
+            )
+
+        mapped_set = _canonical_bone_set(bones)
+        all_arm_canonical_bones.update(mapped_set)
+        missing = _missing_required_biped_bones(bones)
+        if missing:
+            _add(
+                "PF013",
+                "error",
+                f"armature:{arm_name}",
+                f"Missing required rage9_biped_v1 bone(s): {', '.join(missing[:6])}",
+                "Rename bones to `SKEL_*` (or Mixamo/BVH standard names) so IK and `.bclip` tracks bind cleanly.",
+            )
+
+        raw_mapped = {_remap_bone_name(b, bones) for b in bones}
+        if "SKEL_ROOT" not in raw_mapped and "SKEL_Pelvis" in raw_mapped:
+            _add(
+                "PF014",
+                "warning",
+                f"armature:{arm_name}",
+                f"Armature `{arm_name}` omits `SKEL_ROOT` (only Pelvis/Hips found)",
+                "Exporter synthesizes identity root motion; add `SKEL_ROOT` at ground origin for explicit locomotion.",
+            )
+
+        foot_z = arm.get("foot_min_z")
+        if foot_z is not None and math.isfinite(float(foot_z)):
+            fz = float(foot_z)
+            if fz > 0.08:
+                _add(
+                    "PF015",
+                    "warning",
+                    f"armature:{arm_name}",
+                    f"Role `{role}` feet sit {fz * 1000.0:.0f} mm above floor (Z=0)",
+                    "Lower character so foot soles rest at Z = 0.0 m so Level-0 auto `foot_lock` engages cleanly.",
+                )
+            elif fz < -0.04:
+                _add(
+                    "PF016",
+                    "error",
+                    f"armature:{arm_name}",
+                    f"Role `{role}` feet sink {abs(fz) * 1000.0:.0f} mm below floor (Z=0)",
+                    "Raise character root so feet are >= 0.0 m (ground plane) to prevent foot penetration.",
+                )
+
+    bsdf_files = scene_info.get("bsdf_files") or {}
+    base_dir = Path(scene_info["base_dir"]) if scene_info.get("base_dir") else None
+
+    for sock in scene_info.get("sockets", []):
+        sname = str(sock.get("name", "socket"))
+        pbone = str(sock.get("parent_bone", "")).strip()
+        kind = str(sock.get("kind", "point")).strip().lower()
+        if not pbone:
+            _add(
+                "PF020",
+                "error",
+                f"socket:{sname}",
+                f"Socket `{sname}` has no parent bone assigned",
+                "Parent `SOCKET_*` Empty to a bone or set custom property `backlot_parent_bone`.",
+            )
+        elif all_arm_canonical_bones and _remap_bone_name(pbone) not in all_arm_canonical_bones:
+            _add(
+                "PF021",
+                "error",
+                f"socket:{sname}",
+                f"Socket `{sname}` parent bone `{pbone}` not found on any role armature",
+                "Parent socket to a valid `SKEL_*` bone (e.g., `SKEL_Pelvis`, `SKEL_Spine3`, `SKEL_Head`).",
+            )
+
+        srot = sock.get("rotation_deg", (0.0, 0.0, 0.0))
+        if any(not math.isfinite(float(v)) for v in srot):
+            _add(
+                "PF022",
+                "error",
+                f"socket:{sname}",
+                f"Socket `{sname}` has non-finite rotation {srot}",
+                "Reset socket Empty rotation (Alt+R) and orient +Y inward along contact normal.",
+            )
+
+        if kind == "corridor":
+            er = sock.get("entry_radius_m")
+            min_d = sock.get("min_depth_m")
+            max_d = sock.get("max_depth_m")
+            if er is not None and float(er) <= 0.0:
+                _add(
+                    "PF023",
+                    "error",
+                    f"socket:{sname}",
+                    f"Corridor socket `{sname}` has entry_radius_m={er} <= 0",
+                    "Set `entry_radius_m` to a positive radius in meters (e.g., 0.035).",
+                )
+            if min_d is not None and max_d is not None and float(max_d) <= float(min_d):
+                _add(
+                    "PF024",
+                    "error",
+                    f"socket:{sname}",
+                    f"Corridor socket `{sname}` has max_depth_m ({max_d}) <= min_depth_m ({min_d})",
+                    "Ensure `max_depth_m > min_depth_m` (e.g., 0.0 .. 0.18 m).",
+                )
+
+        sdf_path = sock.get("sdf_path")
+        if sdf_path:
+            sdf_key = str(sdf_path).strip()
+            raw_bsdf: Optional[bytes] = bsdf_files.get(sdf_key)
+            if raw_bsdf is None and base_dir is not None:
+                cand = base_dir / sdf_key
+                if cand.is_file():
+                    raw_bsdf = cand.read_bytes()
+            if raw_bsdf is None:
+                _add(
+                    "PF030",
+                    "error",
+                    f"socket:{sname}",
+                    f"Referenced `.bsdf` file `{sdf_key}` not found",
+                    "Run 'Bake Local SDF' or place the `.bsdf` file inside the pack's `sdfs/` folder.",
+                )
+            else:
+                try:
+                    verify_bsdf_bytes(raw_bsdf)
+                except Exception as exc:
+                    _add(
+                        "PF031",
+                        "error",
+                        f"socket:{sname}",
+                        f"Invalid `.bsdf` `{sdf_key}`: {exc}",
+                        "Re-bake the socket SDF (`Bake Local SDF`) with dims 4..32 and voxel size 0.25..50 mm.",
+                    )
+
+    # Also validate any standalone `.bsdf` entries provided in `bsdf_files`.
+    checked_sdfs = {str(s.get("sdf_path", "")).strip() for s in scene_info.get("sockets", []) if s.get("sdf_path")}
+    for sdf_key, raw_bsdf in bsdf_files.items():
+        if sdf_key in checked_sdfs:
+            continue
+        try:
+            verify_bsdf_bytes(raw_bsdf)
+        except Exception as exc:
+            _add(
+                "PF031",
+                "error",
+                f"bsdf:{sdf_key}",
+                f"Invalid `.bsdf` `{sdf_key}`: {exc}",
+                "Re-bake `.bsdf` using `Bake Local SDF` (dims 4..32, voxel_size_mm 0.25..50).",
+            )
+
+    error_count = sum(1 for i in issues if i["severity"] == "error")
+    warning_count = sum(1 for i in issues if i["severity"] == "warning")
+    return {
+        "ok": error_count == 0,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "issues": issues,
+    }
 
 
 def _parse_kv_params(raw: str) -> Dict[str, Any]:
@@ -1642,7 +3511,7 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
     role_slots = {r.slot for r in data.roles}
     for role in data.roles:
         if role.bones:
-            missing = [b for b in REQUIRED_BIPED_BONES if b not in role.bones]
+            missing = _missing_required_biped_bones(role.bones)
             if missing:
                 errors.append(
                     f"Role '{role.slot}' missing canonical rage9_biped_v1 bones: {', '.join(missing[:5])}"
@@ -2440,6 +4309,87 @@ def _sample_ik_weight_curve(obj: Any, start_frame: int, end_frame: int, fps: int
     return cleaned
 
 
+def _mat_decompose_quat_scale_xyzw(
+    mat: Any,
+) -> Tuple[Tuple[float, float, float, float], Tuple[float, float, float]]:
+    """Extract unit rotation quaternion `(qx, qy, qz, qw)` and 3D scale `(sx, sy, sz)` from a Blender Matrix."""
+    if hasattr(mat, "decompose"):
+        _loc, rot_q, scale_v = mat.decompose()
+        qn = rot_q.normalized()
+        return (
+            (float(qn.x), float(qn.y), float(qn.z), float(qn.w)),
+            (float(scale_v.x), float(scale_v.y), float(scale_v.z)),
+        )
+    qn = mat.to_quaternion().normalized()
+    return (float(qn.x), float(qn.y), float(qn.z), float(qn.w)), (1.0, 1.0, 1.0)
+
+
+def _quat_obj_to_xyzw(q: Any) -> Tuple[float, float, float, float]:
+    qn = q.normalized()
+    return (float(qn.x), float(qn.y), float(qn.z), float(qn.w))
+
+
+def _make_blender_quat(q_xyzw: Tuple[float, float, float, float]) -> Any:
+    if HAS_BPY:
+        from mathutils import Quaternion  # type: ignore
+
+        return Quaternion((q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]))
+    return q_xyzw
+
+
+def _find_pose_bone_canonical(arm_eval: Any, bone_name: str) -> Optional[Any]:
+    """Look up a pose bone by exact name, or fall back to Mixamo/BVH canonical remapping."""
+    pose_bones = getattr(arm_eval, "pose", None)
+    if pose_bones is None:
+        return None
+    direct = pose_bones.bones.get(bone_name)
+    if direct is not None:
+        return direct
+    data_bones = getattr(getattr(arm_eval, "data", None), "bones", None)
+    all_names = [b.name for b in data_bones] if data_bones is not None else [b.name for b in pose_bones.bones]
+    target_canon = _remap_bone_name(bone_name, all_names)
+    for pb in pose_bones.bones:
+        if _remap_bone_name(pb.name, all_names) == target_canon:
+            return pb
+    return None
+
+
+def _assign_action_with_slot(obj: Any, action: Any) -> None:
+    """Assign `action` to `obj` and safely bind a Blender 5.x/4.4+ `action_slot` when supported."""
+    if obj.animation_data is None:
+        obj.animation_data_create()
+    anim = obj.animation_data
+    anim.action = action
+    if action is None or not hasattr(anim, "action_slot"):
+        return
+
+    chosen_slot = None
+    suitable = getattr(anim, "action_suitable_slots", None)
+    if suitable:
+        chosen_slot = suitable[0]
+    if chosen_slot is None:
+        slots = getattr(action, "slots", None)
+        if slots is not None:
+            for slot in slots:
+                if getattr(slot, "target_id_type", "OBJECT") == "OBJECT":
+                    chosen_slot = slot
+                    break
+            if chosen_slot is None and hasattr(slots, "new"):
+                slot_name = str(getattr(obj, "name", "Object") or "Object")
+                try:
+                    chosen_slot = slots.new(id_type="OBJECT", name=slot_name)
+                except TypeError:
+                    try:
+                        chosen_slot = slots.new("OBJECT", slot_name)
+                    except Exception:
+                        chosen_slot = None
+    if chosen_slot is not None:
+        try:
+            anim.action_slot = chosen_slot
+        except Exception:
+            pass
+
+
 def _extract_root_motion_for_node(
     scene: Any,
     armatures_by_role: Dict[str, Any],
@@ -2447,7 +4397,7 @@ def _extract_root_motion_for_node(
     fps: int,
     root_bone_name: str = "SKEL_ROOT",
 ) -> Dict[str, RootMotionMetrics]:
-    """Sample SKEL_ROOT world-space translation & yaw across [start_frame, end_frame]."""
+    """Sample SKEL_ROOT world-space translation & gimbal-lock-free canonical yaw across [start_frame, end_frame]."""
     if not armatures_by_role or node.end_frame <= node.start_frame:
         return {}
 
@@ -2465,15 +4415,27 @@ def _extract_root_motion_for_node(
                 depsgraph.update()
             for slot, arm_obj in armatures_by_role.items():
                 arm_eval = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
-                pose_bones = getattr(arm_eval, "pose", None)
-                pbone = pose_bones.bones.get(root_bone_name) if pose_bones is not None else None
+                pbone = _find_pose_bone_canonical(arm_eval, root_bone_name)
                 if pbone is not None:
                     mat = arm_eval.matrix_world @ pbone.matrix
                 else:
                     mat = arm_eval.matrix_world
                 pos = mat.to_translation()
-                euler = mat.to_euler("XYZ")
-                samples[slot].append(((float(pos.x), float(pos.y), float(pos.z)), float(euler.z)))
+                arm_q, _arm_scale = _mat_decompose_quat_scale_xyzw(arm_eval.matrix_world)
+                root_rest_mat = (
+                    getattr(getattr(pbone, "bone", None), "matrix_local", None)
+                    if pbone is not None
+                    else None
+                )
+                if pbone is not None and root_rest_mat is not None:
+                    yaw_rad = extract_root_yaw_rad(
+                        arm_q,
+                        _quat_obj_to_xyzw(pbone.matrix.to_quaternion()),
+                        _quat_obj_to_xyzw(root_rest_mat.to_quaternion()),
+                    )
+                else:
+                    yaw_rad = extract_root_yaw_rad(arm_q)
+                samples[slot].append(((float(pos.x), float(pos.y), float(pos.z)), float(yaw_rad)))
     finally:
         scene.frame_set(orig_frame)
 
@@ -2524,29 +4486,41 @@ def _collect_keyed_pose_bones(arm_obj: Any) -> Set[str]:
 
 
 def _select_bclip_bones_for_armature(arm_obj: Any) -> List[Tuple[str, int]]:
-    """Select canonical rage9_biped_v1 bones plus explicitly keyed non-canonical bones (capped at MAX_BCLIP_BONES)."""
+    """Select canonical rage9_biped_v1 bones (including Mixamo/BVH remapped names) plus explicitly keyed
+    non-canonical bones (capped at MAX_BCLIP_BONES). Returns `(actual_blender_bone_name, bone_id)`.
+    """
     data_bones = arm_obj.data.bones
     pose_bones = getattr(getattr(arm_obj, "pose", None), "bones", None)
     include_physics = bool(arm_obj.get("backlot_export_physics_bones", False))
     keyed_bones = _collect_keyed_pose_bones(arm_obj)
 
+    all_raw_names = [db.name for db in data_bones]
+    canon_to_raw: Dict[str, str] = {}
+    for raw_name in all_raw_names:
+        mapped = _remap_bone_name(raw_name, all_raw_names)
+        if mapped in RAGE9_BIPED_V1_BONE_IDS:
+            # Prefer exact canonical name if both exact and aliased exist.
+            if mapped not in canon_to_raw or raw_name == mapped:
+                canon_to_raw[mapped] = raw_name
+
     selected: List[Tuple[str, int]] = []
     used_ids: Set[int] = set()
-    seen_names: Set[str] = set()
+    seen_raw_names: Set[str] = set()
 
     # 1. Keep all present canonical rage9_biped_v1 bones with their exact u16 IDs.
-    for bone_name in RAGE9_BIPED_V1_BONE_IDS:
-        if bone_name in data_bones:
-            bone_id = resolve_bclip_bone_id(bone_name, used_ids)
-            selected.append((bone_name, bone_id))
-            seen_names.add(bone_name)
+    for canon_name in RAGE9_BIPED_V1_BONE_IDS:
+        raw_name = canon_to_raw.get(canon_name)
+        if raw_name is not None:
+            bone_id = resolve_bclip_bone_id(canon_name, used_ids)
+            selected.append((raw_name, bone_id))
+            seen_raw_names.add(raw_name)
 
     # 2. Include additional explicitly keyed pose bones (fingers, toes, face, props, etc.),
     #    skipping unkeyed bones and PH_/MH_/CLOTH_/HAIR_ physics bones unless explicitly opted in.
     extra_candidates: List[str] = []
     for dbone in data_bones:
         bname = dbone.name
-        if bname in seen_names:
+        if bname in seen_raw_names:
             continue
         pbone = pose_bones.get(bname) if pose_bones is not None else None
         explicit_opt_in = bool(
@@ -2563,9 +4537,194 @@ def _select_bclip_bones_for_armature(arm_obj: Any) -> List[Tuple[str, int]]:
             break
         bone_id = resolve_bclip_bone_id(bname, used_ids)
         selected.append((bname, bone_id))
-        seen_names.add(bname)
+        seen_raw_names.add(bname)
 
     return selected
+
+
+def _compute_armature_upright_and_tpose_corrections(
+    arm_eval: Any,
+    arm_q: Tuple[float, float, float, float],
+    arm_scale: Tuple[float, float, float],
+    rig_profile: Optional[Union[str, Dict[str, Any]]] = None,
+) -> Tuple[Tuple[float, float, float, float], Dict[str, Tuple[float, float, float, float]]]:
+    """Compute `(rest_to_upright_q, r_tpose_by_bone)` for an armature's rest skeleton.
+
+    Transforms rest bone head positions by `arm_scale` and `q_basis`, aligns lying Y-up or
+    reversed `+Y`-forward rest poses into canonical `z_up_rh` via `compute_rest_to_upright_quat`
+    (when the resolved `rig_profile` declares `upright_landmarks`), and computes cumulative
+    source-rest-to-Canonical-T-Pose rotations `R_tpose(b)` via
+    `compute_source_tpose_rest_corrections`.
+    """
+    identity = (0.0, 0.0, 0.0, 1.0)
+    eff_profile_spec = rig_profile
+    if eff_profile_spec is None and hasattr(arm_eval, "get"):
+        prop_val = arm_eval.get("backlot_rig_profile", None)
+        if isinstance(prop_val, str):
+            prop_val = prop_val.strip() or None
+        if prop_val is not None:
+            eff_profile_spec = prop_val
+    profile = resolve_retarget_rig_profile(eff_profile_spec)
+
+    arm_data = getattr(arm_eval, "data", None)
+    data_bones = getattr(arm_data, "bones", None) if arm_data is not None else None
+    if not data_bones:
+        return identity, {}
+
+    _q_twist_z, q_basis, (sx, sy, sz) = extract_armature_basis_transform(arm_q, arm_scale)
+    all_raw_names = [db.name for db in data_bones]
+    raw_limbs = profile.get("limbs", {})
+    profile_bone_names: Set[str] = set(raw_limbs.keys()) | set(profile.get("world_level_bones") or ())
+    for spec in raw_limbs.values():
+        if len(spec) >= 2:
+            profile_bone_names.add(spec[0])
+    upright_landmarks = profile.get("upright_landmarks")
+    if upright_landmarks:
+        profile_bone_names.update(upright_landmarks)
+
+    canon_map: Dict[str, str] = {}
+    raw_by_canon: Dict[str, str] = {}
+    parent_map: Dict[str, Optional[str]] = {}
+    pos_basis: Dict[str, Tuple[float, float, float]] = {}
+
+    pose_bones = getattr(getattr(arm_eval, "pose", None), "bones", None)
+
+    for db in data_bones:
+        bname = db.name
+        cname = bname if bname in profile_bone_names else _remap_bone_name(bname, all_raw_names)
+        canon_map[bname] = cname
+        if cname not in raw_by_canon or bname == cname:
+            raw_by_canon[cname] = bname
+
+        db_parent = getattr(db, "parent", None)
+        if db_parent is not None:
+            parent_map[bname] = db_parent.name
+        elif pose_bones is not None:
+            pb = pose_bones.get(bname)
+            pb_parent = getattr(pb, "parent", None) if pb is not None else None
+            parent_map[bname] = pb_parent.name if pb_parent is not None else None
+        else:
+            parent_map[bname] = None
+
+        mat_local = getattr(db, "matrix_local", None)
+        if mat_local is not None:
+            loc = mat_local.to_translation()
+            scaled = (float(loc.x) * sx, float(loc.y) * sy, float(loc.z) * sz)
+            pos_basis[bname] = _quat_rotate_vec(q_basis, scaled)
+
+    rest_to_upright_q = identity
+    if upright_landmarks is not None and len(upright_landmarks) == 4:
+        pelvis_raw = raw_by_canon.get(upright_landmarks[0])
+        head_raw = raw_by_canon.get(upright_landmarks[1])
+        l_sh_raw = raw_by_canon.get(upright_landmarks[2])
+        r_sh_raw = raw_by_canon.get(upright_landmarks[3])
+        if (
+            pelvis_raw in pos_basis
+            and head_raw in pos_basis
+            and l_sh_raw in pos_basis
+            and r_sh_raw in pos_basis
+        ):
+            rest_to_upright_q = compute_rest_to_upright_quat(
+                pos_basis[pelvis_raw],
+                pos_basis[head_raw],
+                pos_basis[l_sh_raw],
+                pos_basis[r_sh_raw],
+            )
+
+    if rest_to_upright_q != identity:
+        pos_upright = {
+            bname: _quat_rotate_vec(rest_to_upright_q, pos)
+            for bname, pos in pos_basis.items()
+        }
+    else:
+        pos_upright = pos_basis
+
+    r_tpose = compute_source_tpose_rest_corrections(
+        rest_positions_upright=pos_upright,
+        parent_map=parent_map,
+        canonical_name_map=canon_map,
+        rig_profile=profile,
+    )
+    return rest_to_upright_q, r_tpose
+
+
+def _sample_pose_bone_canonical_delta(
+    pbone: Any,
+    wants_trans: bool,
+    arm_q: Tuple[float, float, float, float],
+    arm_scale: Tuple[float, float, float],
+    rest_to_upright_q: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
+    r_tpose_by_bone: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]:
+    """Sample a Blender pose bone's canonical `z_up_rh` translation and T-pose-normalized local delta quaternion."""
+    identity = (0.0, 0.0, 0.0, 1.0)
+    local_mat = (
+        pbone.parent.matrix.inverted() @ pbone.matrix
+        if pbone.parent is not None
+        else pbone.matrix
+    )
+    rest_bone = getattr(pbone, "bone", None)
+    rest_mat = getattr(rest_bone, "matrix_local", None) if rest_bone is not None else None
+    parent_rest = (
+        getattr(getattr(pbone.parent, "bone", None), "matrix_local", None)
+        if pbone.parent is not None
+        else None
+    )
+    if rest_mat is not None:
+        rest_local_mat = (
+            parent_rest.inverted() @ rest_mat
+            if parent_rest is not None
+            else rest_mat
+        )
+        p_rest_q = (
+            _quat_obj_to_xyzw(parent_rest.to_quaternion())
+            if parent_rest is not None
+            else identity
+        )
+        if wants_trans:
+            loc_delta_local = local_mat.to_translation() - rest_local_mat.to_translation()
+            loc_arm = _quat_rotate_vec(
+                p_rest_q,
+                (float(loc_delta_local.x), float(loc_delta_local.y), float(loc_delta_local.z)),
+            )
+        else:
+            loc_arm = (0.0, 0.0, 0.0)
+        # Compute armature-space rest-pose delta quaternion (`IDENTITY` at rest),
+        # then fold unapplied armature world basis/scale into canonical Z-up meters.
+        local_q = _quat_obj_to_xyzw(local_mat.to_quaternion())
+        rest_local_q = _quat_obj_to_xyzw(rest_local_mat.to_quaternion())
+        delta_local_q = _quat_normalize(_quat_mul(local_q, _quat_conj(rest_local_q)))
+        quat_arm = _quat_normalize(
+            _quat_mul(_quat_mul(p_rest_q, delta_local_q), _quat_conj(p_rest_q))
+        )
+    else:
+        if wants_trans:
+            loc = local_mat.to_translation()
+            loc_arm = (float(loc.x), float(loc.y), float(loc.z))
+        else:
+            loc_arm = (0.0, 0.0, 0.0)
+        quat_arm = _quat_obj_to_xyzw(local_mat.to_quaternion())
+
+    loc_canon, quat_canon = armature_bone_delta_to_canonical(
+        loc_arm, quat_arm, arm_q, arm_scale
+    )
+    if rest_to_upright_q != identity:
+        if wants_trans:
+            loc_canon = _quat_rotate_vec(rest_to_upright_q, loc_canon)
+        quat_canon = _quat_normalize(
+            _quat_mul(_quat_mul(rest_to_upright_q, quat_canon), _quat_conj(rest_to_upright_q))
+        )
+    if rest_mat is not None and r_tpose_by_bone:
+        bone_r_tpose = r_tpose_by_bone.get(pbone.name, identity)
+        parent_r_tpose = (
+            r_tpose_by_bone.get(pbone.parent.name, identity)
+            if pbone.parent is not None
+            else identity
+        )
+        quat_canon = apply_tpose_rest_correction_to_local_delta(
+            quat_canon, bone_r_tpose, parent_r_tpose
+        )
+    return loc_canon, quat_canon
 
 
 def _extract_bclips_for_node(
@@ -2574,12 +4733,16 @@ def _extract_bclips_for_node(
     node: NodeData,
     fps: int,
     root_bone_name: str = "SKEL_ROOT",
+    rig_profile: Optional[Union[str, Dict[str, Any]]] = None,
 ) -> Dict[str, BclipData]:
     """Sample local canonical + keyed extra bone transforms, SKEL_ROOT deltas, and markers into BclipData.
 
-    Only root/pelvis bones (`SKEL_ROOT`, `SKEL_Pelvis`) emit local translation tracks; all rotational
-    chain bones emit rotations only so height-delta retargeting preserves each RAGE ped's native
-    rest bone lengths.
+    Factors `arm_eval.matrix_world` rotation and scale cleanly into both rotations and root/pelvis
+    translations so unapplied Mixamo FBX imports (`scale = 0.01`, `rot_x = +90°`) export exact
+    Z-up meters, and normalizes A-pose / bent-elbow / splayed-leg source rest skeletons to
+    Backlot's Canonical T-Pose Reference. Only root/pelvis bones (`SKEL_ROOT`, `SKEL_Pelvis`) emit
+    local translation tracks; all rotational chain bones emit rotations only so height-delta
+    retargeting preserves each RAGE ped's native rest bone lengths.
     """
     if not armatures_by_role:
         return {}
@@ -2591,15 +4754,28 @@ def _extract_bclips_for_node(
     translation_bones.add(root_bone_name)
 
     selected_bones: Dict[str, List[Tuple[str, int]]] = {}
+    bone_canonical_names: Dict[str, Dict[str, str]] = {}
     trans_samples: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {}
     rot_samples: Dict[str, Dict[str, List[Tuple[float, float, float, float]]]] = {}
+    prev_rots: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {}
     root_world: Dict[str, List[Tuple[Tuple[float, float, float], float]]] = {}
+    arm_tpose_cache: Dict[
+        str, Tuple[Tuple[float, float, float, float], Dict[str, Tuple[float, float, float, float]]]
+    ] = {}
 
     for slot, arm_obj in armatures_by_role.items():
+        all_raw_names = [db.name for db in arm_obj.data.bones]
         bones_with_ids = _select_bclip_bones_for_armature(arm_obj)
         selected_bones[slot] = bones_with_ids
-        trans_samples[slot] = {b: [] for b, _ in bones_with_ids if b in translation_bones}
-        rot_samples[slot] = {b: [] for b, _ in bones_with_ids}
+        cmap = {raw_b: _remap_bone_name(raw_b, all_raw_names) for raw_b, _ in bones_with_ids}
+        bone_canonical_names[slot] = cmap
+        trans_samples[slot] = {
+            raw_b: []
+            for raw_b, _ in bones_with_ids
+            if raw_b in translation_bones or cmap[raw_b] in translation_bones
+        }
+        rot_samples[slot] = {raw_b: [] for raw_b, _ in bones_with_ids}
+        prev_rots[slot] = {}
         root_world[slot] = []
 
     orig_frame = scene.frame_current
@@ -2616,59 +4792,50 @@ def _extract_bclips_for_node(
             for slot, arm_obj in armatures_by_role.items():
                 arm_eval = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
                 pose_bones = getattr(arm_eval, "pose", None)
+                arm_q, arm_scale = _mat_decompose_quat_scale_xyzw(arm_eval.matrix_world)
+                if slot not in arm_tpose_cache:
+                    arm_tpose_cache[slot] = _compute_armature_upright_and_tpose_corrections(
+                        arm_eval, arm_q, arm_scale, rig_profile=rig_profile
+                    )
+                rest_to_upright_q, r_tpose_by_bone = arm_tpose_cache[slot]
 
-                root_pbone = pose_bones.bones.get(root_bone_name) if pose_bones is not None else None
+                root_pbone = _find_pose_bone_canonical(arm_eval, root_bone_name)
                 root_mat = (arm_eval.matrix_world @ root_pbone.matrix) if root_pbone is not None else arm_eval.matrix_world
                 rpos = root_mat.to_translation()
-                reuler = root_mat.to_euler("XYZ")
-                root_world[slot].append(((float(rpos.x), float(rpos.y), float(rpos.z)), float(reuler.z)))
+                root_rest_mat = (
+                    getattr(getattr(root_pbone, "bone", None), "matrix_local", None)
+                    if root_pbone is not None
+                    else None
+                )
+                if root_pbone is not None and root_rest_mat is not None:
+                    ryaw = extract_root_yaw_rad(
+                        arm_q,
+                        _quat_obj_to_xyzw(root_pbone.matrix.to_quaternion()),
+                        _quat_obj_to_xyzw(root_rest_mat.to_quaternion()),
+                    )
+                else:
+                    ryaw = extract_root_yaw_rad(arm_q)
+                root_world[slot].append(((float(rpos.x), float(rpos.y), float(rpos.z)), float(ryaw)))
 
                 for bone_name, _bone_id in selected_bones[slot]:
                     pbone = pose_bones.bones.get(bone_name) if pose_bones is not None else None
-                    wants_trans = bone_name in translation_bones
+                    wants_trans = bone_name in trans_samples[slot]
                     if pbone is not None:
-                        local_mat = (
-                            pbone.parent.matrix.inverted() @ pbone.matrix
-                            if pbone.parent is not None
-                            else pbone.matrix
+                        loc_canon, quat_canon = _sample_pose_bone_canonical_delta(
+                            pbone=pbone,
+                            wants_trans=wants_trans,
+                            arm_q=arm_q,
+                            arm_scale=arm_scale,
+                            rest_to_upright_q=rest_to_upright_q,
+                            r_tpose_by_bone=r_tpose_by_bone,
                         )
-                        rest_bone = getattr(pbone, "bone", None)
-                        rest_mat = getattr(rest_bone, "matrix_local", None) if rest_bone is not None else None
-                        parent_rest = (
-                            getattr(getattr(pbone.parent, "bone", None), "matrix_local", None)
-                            if pbone.parent is not None
-                            else None
-                        )
-                        if rest_mat is not None:
-                            rest_local_mat = (
-                                parent_rest.inverted() @ rest_mat
-                                if parent_rest is not None
-                                else rest_mat
-                            )
-                            p_rest_q = (
-                                parent_rest.to_quaternion().normalized()
-                                if parent_rest is not None
-                                else local_mat.to_quaternion().identity()
-                            )
-                            if wants_trans:
-                                loc_delta_local = local_mat.to_translation() - rest_local_mat.to_translation()
-                                loc_obj = p_rest_q @ loc_delta_local
-                                trans_samples[slot][bone_name].append(
-                                    (float(loc_obj.x), float(loc_obj.y), float(loc_obj.z))
-                                )
-                            # Export canonical armature-space rest-pose delta quaternion (`IDENTITY` at rest),
-                            # matching `retarget_local_rotation`'s `CanonicalDelta` contract across RAGE 8 & 9.
-                            delta_local_q = (
-                                local_mat.to_quaternion().normalized()
-                                @ rest_local_mat.to_quaternion().normalized().inverted()
-                            ).normalized()
-                            quat = (p_rest_q @ delta_local_q @ p_rest_q.inverted()).normalized()
-                        else:
-                            if wants_trans:
-                                loc = local_mat.to_translation()
-                                trans_samples[slot][bone_name].append((float(loc.x), float(loc.y), float(loc.z)))
-                            quat = local_mat.to_quaternion().normalized()
-                        rot_samples[slot][bone_name].append((float(quat.x), float(quat.y), float(quat.z), float(quat.w)))
+                        prev_q = prev_rots[slot].get(bone_name)
+                        if prev_q is not None and _quat_dot(prev_q, quat_canon) < 0.0:
+                            quat_canon = (-quat_canon[0], -quat_canon[1], -quat_canon[2], -quat_canon[3])
+                        prev_rots[slot][bone_name] = quat_canon
+                        if wants_trans:
+                            trans_samples[slot][bone_name].append(loc_canon)
+                        rot_samples[slot][bone_name].append(quat_canon)
                     else:
                         if wants_trans:
                             trans_samples[slot][bone_name].append((0.0, 0.0, 0.0))
@@ -2700,6 +4867,7 @@ def _extract_bclips_for_node(
             duration_ms=duration_ms,
             looping=node.looping,
             additive=False,
+            tpose_reference=True,
             tracks=tracks,
             root_motion=root_deltas,
             markers=_collect_bclip_markers(node, slot),
@@ -2749,20 +4917,40 @@ def _extract_windows_from_markers(markers: List[Any], nodes: List[NodeData], fps
                     break
 
 
+def _canonical_bone_world_rotation_xyzw(
+    arm_eval: Any,
+    bone_name: str,
+    fallback_root_bone: str = "SKEL_ROOT",
+) -> Tuple[float, float, float, float]:
+    """Return `bone_name`'s posed canonical Z-up world orientation as `(qx, qy, qz, qw)`."""
+    arm_q, _arm_scale = _mat_decompose_quat_scale_xyzw(arm_eval.matrix_world)
+    pbone = _find_pose_bone_canonical(arm_eval, bone_name)
+    if pbone is None and fallback_root_bone and fallback_root_bone != bone_name:
+        pbone = _find_pose_bone_canonical(arm_eval, fallback_root_bone)
+    rest_mat = getattr(getattr(pbone, "bone", None), "matrix_local", None) if pbone is not None else None
+    if pbone is not None and rest_mat is not None:
+        return canonical_bone_world_rotation(
+            arm_q,
+            _quat_obj_to_xyzw(pbone.matrix.to_quaternion()),
+            _quat_obj_to_xyzw(rest_mat.to_quaternion()),
+        )
+    return canonical_bone_world_rotation(arm_q)
+
+
+def _canonical_bone_world_rotation(
+    arm_eval: Any,
+    bone_name: str,
+    fallback_root_bone: str = "SKEL_ROOT",
+) -> Any:
+    """Return `bone_name`'s posed canonical (z_up_rh, -Y forward) world rotation Quaternion."""
+    return _make_blender_quat(
+        _canonical_bone_world_rotation_xyzw(arm_eval, bone_name, fallback_root_bone=fallback_root_bone)
+    )
+
+
 def _canonical_root_rotation(arm_eval: Any, root_bone_name: str = "SKEL_ROOT") -> Any:
     """Return the target armature's canonical (z_up_rh, -Y forward) root-aligned rotation quaternion."""
-    pose_bones = getattr(arm_eval, "pose", None)
-    root_pbone = pose_bones.bones.get(root_bone_name) if pose_bones is not None else None
-    root_rest_mat = (
-        getattr(getattr(root_pbone, "bone", None), "matrix_local", None)
-        if root_pbone is not None
-        else None
-    )
-    if root_pbone is not None and root_rest_mat is not None:
-        canonical_world_mat = arm_eval.matrix_world @ (root_pbone.matrix @ root_rest_mat.inverted())
-    else:
-        canonical_world_mat = arm_eval.matrix_world
-    return canonical_world_mat.to_quaternion().normalized()
+    return _canonical_bone_world_rotation(arm_eval, root_bone_name, fallback_root_bone=root_bone_name)
 
 
 def _compute_ik_pin_offset_local(
@@ -2792,17 +4980,22 @@ def _compute_ik_pin_offset_local(
         arm_eval = dst_arm.evaluated_get(depsgraph) if depsgraph is not None else dst_arm
 
         pin_world_pos = pin_eval.matrix_world.to_translation()
-        pose_bones = getattr(arm_eval, "pose", None)
-        dst_pbone = pose_bones.bones.get(dst_bone) if pose_bones is not None else None
+        dst_pbone = _find_pose_bone_canonical(arm_eval, dst_bone)
         if dst_pbone is not None:
             bone_world_pos = (arm_eval.matrix_world @ dst_pbone.matrix).to_translation()
         else:
             bone_world_pos = arm_eval.matrix_world.to_translation()
 
-        canonical_rot = _canonical_root_rotation(arm_eval, root_bone_name=root_bone_name)
-        delta_world = pin_world_pos - bone_world_pos
-        offset_local = canonical_rot.inverted() @ delta_world
-        return [float(offset_local.x), float(offset_local.y), float(offset_local.z)]
+        canonical_rot_xyzw = _canonical_bone_world_rotation_xyzw(
+            arm_eval, root_bone_name, fallback_root_bone=root_bone_name
+        )
+        delta_world = (
+            float(pin_world_pos.x - bone_world_pos.x),
+            float(pin_world_pos.y - bone_world_pos.y),
+            float(pin_world_pos.z - bone_world_pos.z),
+        )
+        offset_local = _quat_rotate_vec(_quat_conj(canonical_rot_xyzw), delta_world)
+        return [float(offset_local[0]), float(offset_local[1]), float(offset_local[2])]
     finally:
         scene.frame_set(orig_frame)
 
@@ -2815,8 +5008,8 @@ def _compute_socket_transform_local(
     sample_frame: int,
     root_bone_name: str = "SKEL_ROOT",
 ) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    """Compute a `SOCKET_*` Empty's `(offset_local, rotation_deg)` in the armature's canonical
-    character-root-aligned frame relative to `parent_bone`.
+    """Compute a `SOCKET_*` Empty's `(offset_local, rotation_deg)` relative to `parent_bone`'s
+    posed canonical orientation so tilted heads/chests on frame 1 never skew exported socket offsets.
     """
     if parent_arm is None:
         loc = sock_obj.location
@@ -2843,28 +5036,22 @@ def _compute_socket_transform_local(
         arm_eval = parent_arm.evaluated_get(depsgraph) if depsgraph is not None else parent_arm
 
         sock_world_pos = sock_eval.matrix_world.to_translation()
-        pose_bones = getattr(arm_eval, "pose", None)
-        parent_pbone = pose_bones.bones.get(parent_bone) if pose_bones is not None else None
+        sock_world_q, _sock_scale = _mat_decompose_quat_scale_xyzw(sock_eval.matrix_world)
+
+        parent_pbone = _find_pose_bone_canonical(arm_eval, parent_bone)
         if parent_pbone is not None:
             bone_world_pos = (arm_eval.matrix_world @ parent_pbone.matrix).to_translation()
         else:
             bone_world_pos = arm_eval.matrix_world.to_translation()
 
-        canonical_rot = _canonical_root_rotation(arm_eval, root_bone_name=root_bone_name)
-        delta_world = sock_world_pos - bone_world_pos
-        offset_local = canonical_rot.inverted() @ delta_world
-
-        sock_world_rot = sock_eval.matrix_world.to_quaternion().normalized()
-        local_rot = canonical_rot.inverted() @ sock_world_rot
-        euler = local_rot.to_euler("XYZ")
-        rot_deg = (
-            math.degrees(float(euler.x)),
-            math.degrees(float(euler.y)),
-            math.degrees(float(euler.z)),
+        bone_canon_rot_xyzw = _canonical_bone_world_rotation_xyzw(
+            arm_eval, parent_bone, fallback_root_bone=root_bone_name
         )
-        return (
-            (float(offset_local.x), float(offset_local.y), float(offset_local.z)),
-            rot_deg,
+        return compute_socket_local_transform_pure(
+            (float(sock_world_pos.x), float(sock_world_pos.y), float(sock_world_pos.z)),
+            sock_world_q,
+            (float(bone_world_pos.x), float(bone_world_pos.y), float(bone_world_pos.z)),
+            bone_canon_rot_xyzw,
         )
     finally:
         scene.frame_set(orig_frame)
@@ -2900,7 +5087,7 @@ def _sample_contact_anchor_bones_for_node(
                 if pose_bones is None:
                     continue
                 for bone_name in CONTACT_ANCHOR_CANDIDATE_BONES:
-                    pbone = pose_bones.bones.get(bone_name)
+                    pbone = _find_pose_bone_canonical(arm_eval, bone_name)
                     if pbone is None:
                         continue
                     pos = (arm_eval.matrix_world @ pbone.matrix).to_translation()
@@ -2912,13 +5099,301 @@ def _sample_contact_anchor_bones_for_node(
     return samples
 
 
+def _eval_ik_pin_offset_from_evaluated(
+    pin_eval: Any,
+    arm_eval: Optional[Any],
+    dst_bone: str,
+    root_bone_name: str = "SKEL_ROOT",
+) -> List[float]:
+    if arm_eval is None:
+        return [float(pin_eval.location.x), float(pin_eval.location.y), float(pin_eval.location.z)]
+    pin_world_pos = pin_eval.matrix_world.to_translation()
+    dst_pbone = _find_pose_bone_canonical(arm_eval, dst_bone)
+    if dst_pbone is not None:
+        bone_world_pos = (arm_eval.matrix_world @ dst_pbone.matrix).to_translation()
+    else:
+        bone_world_pos = arm_eval.matrix_world.to_translation()
+    canonical_rot_xyzw = _canonical_bone_world_rotation_xyzw(
+        arm_eval, root_bone_name, fallback_root_bone=root_bone_name
+    )
+    delta_world = (
+        float(pin_world_pos.x - bone_world_pos.x),
+        float(pin_world_pos.y - bone_world_pos.y),
+        float(pin_world_pos.z - bone_world_pos.z),
+    )
+    offset_local = _quat_rotate_vec(_quat_conj(canonical_rot_xyzw), delta_world)
+    return [float(offset_local[0]), float(offset_local[1]), float(offset_local[2])]
+
+
+def _eval_socket_transform_from_evaluated(
+    sock_eval: Any,
+    arm_eval: Optional[Any],
+    parent_bone: str,
+    root_bone_name: str = "SKEL_ROOT",
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    if arm_eval is None:
+        loc = sock_eval.location
+        rot_e = getattr(sock_eval, "rotation_euler", None)
+        rot_deg = (
+            (math.degrees(float(rot_e.x)), math.degrees(float(rot_e.y)), math.degrees(float(rot_e.z)))
+            if rot_e is not None
+            else (0.0, 0.0, 0.0)
+        )
+        return ((float(loc.x), float(loc.y), float(loc.z)), rot_deg)
+    sock_world_pos = sock_eval.matrix_world.to_translation()
+    sock_world_q, _sock_scale = _mat_decompose_quat_scale_xyzw(sock_eval.matrix_world)
+    parent_pbone = _find_pose_bone_canonical(arm_eval, parent_bone)
+    if parent_pbone is not None:
+        bone_world_pos = (arm_eval.matrix_world @ parent_pbone.matrix).to_translation()
+    else:
+        bone_world_pos = arm_eval.matrix_world.to_translation()
+    bone_canon_rot_xyzw = _canonical_bone_world_rotation_xyzw(
+        arm_eval, parent_bone, fallback_root_bone=root_bone_name
+    )
+    return compute_socket_local_transform_pure(
+        (float(sock_world_pos.x), float(sock_world_pos.y), float(sock_world_pos.z)),
+        sock_world_q,
+        (float(bone_world_pos.x), float(bone_world_pos.y), float(bone_world_pos.z)),
+        bone_canon_rot_xyzw,
+    )
+
+
+def _extract_node_frame_data_single_pass(
+    scene: Any,
+    armatures_by_role: Dict[str, Any],
+    node: NodeData,
+    fps: int,
+    root_bone_name: str = "SKEL_ROOT",
+    collect_contact_anchors: bool = False,
+    ik_pin_requests: Optional[List[Tuple[int, Any, Optional[str], Optional[Any], str, Any]]] = None,
+    socket_requests: Optional[List[Tuple[int, Any, Optional[str], Optional[Any], str]]] = None,
+    rig_profile: Optional[Union[str, Dict[str, Any]]] = None,
+) -> Tuple[
+    Dict[str, RootMotionMetrics],
+    Dict[str, BclipData],
+    Dict[str, Dict[str, List[Tuple[float, float, float]]]],
+    Dict[int, List[float]],
+    Dict[int, Tuple[Tuple[float, float, float], Tuple[float, float, float]]],
+]:
+    """Evaluate a node's frame range in a SINGLE `scene.frame_set` + `depsgraph.update()` pass,
+    extracting root-motion metrics, `.bclip` tracks, optional auto contact-anchor samples,
+    IK pin offsets, and socket local transforms without redundant depsgraph re-evaluations.
+    """
+    frames = list(range(node.start_frame, max(node.start_frame, node.end_frame) + 1))
+    frame_count = len(frames)
+    duration_ms = max(1, int(round(node.duration_sec * 1000.0)))
+    dt = 1.0 / float(max(1, fps))
+    translation_bones = set(TRANSLATION_ENABLED_BONES)
+    translation_bones.add(root_bone_name)
+
+    selected_bones: Dict[str, List[Tuple[str, int]]] = {}
+    trans_samples: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {}
+    rot_samples: Dict[str, Dict[str, List[Tuple[float, float, float, float]]]] = {}
+    prev_rots: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {}
+    root_world: Dict[str, List[Tuple[Tuple[float, float, float], float]]] = {}
+    arm_tpose_cache: Dict[
+        str, Tuple[Tuple[float, float, float, float], Dict[str, Tuple[float, float, float, float]]]
+    ] = {}
+    contact_samples: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {
+        slot: {} for slot in armatures_by_role
+    }
+
+    for slot, arm_obj in armatures_by_role.items():
+        all_raw_names = [db.name for db in arm_obj.data.bones]
+        bones_with_ids = _select_bclip_bones_for_armature(arm_obj)
+        selected_bones[slot] = bones_with_ids
+        cmap = {raw_b: _remap_bone_name(raw_b, all_raw_names) for raw_b, _ in bones_with_ids}
+        trans_samples[slot] = {
+            raw_b: []
+            for raw_b, _ in bones_with_ids
+            if raw_b in translation_bones or cmap[raw_b] in translation_bones
+        }
+        rot_samples[slot] = {raw_b: [] for raw_b, _ in bones_with_ids}
+        prev_rots[slot] = {}
+        root_world[slot] = []
+
+    pin_by_frame: Dict[int, List[Tuple[int, Any, Optional[str], Optional[Any], str]]] = {}
+    if ik_pin_requests:
+        for req_idx, (sf, pin_obj, dst_role, dst_arm, dst_bone, _meta) in enumerate(ik_pin_requests):
+            pin_by_frame.setdefault(sf, []).append((req_idx, pin_obj, dst_role, dst_arm, dst_bone))
+
+    sock_by_frame: Dict[int, List[Tuple[int, Any, Optional[str], Optional[Any], str]]] = {}
+    if socket_requests:
+        for req_idx, (sf, sock_obj, role_hint, parent_arm, parent_bone) in enumerate(socket_requests):
+            sock_by_frame.setdefault(sf, []).append((req_idx, sock_obj, role_hint, parent_arm, parent_bone))
+
+    pin_results: Dict[int, List[float]] = {}
+    sock_results: Dict[int, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {}
+
+    if armatures_by_role or pin_by_frame or sock_by_frame:
+        orig_frame = scene.frame_current
+        try:
+            for frame in frames:
+                scene.frame_set(frame)
+                depsgraph = (
+                    bpy.context.evaluated_depsgraph_get()
+                    if bpy is not None and getattr(bpy, "context", None)
+                    else None
+                )
+                if depsgraph is not None:
+                    depsgraph.update()
+
+                eval_arms: Dict[str, Any] = {}
+                for slot, arm_obj in armatures_by_role.items():
+                    arm_eval = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
+                    eval_arms[slot] = arm_eval
+                    pose_bones = getattr(arm_eval, "pose", None)
+                    arm_q, arm_scale = _mat_decompose_quat_scale_xyzw(arm_eval.matrix_world)
+                    if slot not in arm_tpose_cache:
+                        arm_tpose_cache[slot] = _compute_armature_upright_and_tpose_corrections(
+                            arm_eval, arm_q, arm_scale, rig_profile=rig_profile
+                        )
+                    rest_to_upright_q, r_tpose_by_bone = arm_tpose_cache[slot]
+
+                    root_pbone = _find_pose_bone_canonical(arm_eval, root_bone_name)
+                    root_mat = (
+                        (arm_eval.matrix_world @ root_pbone.matrix)
+                        if root_pbone is not None
+                        else arm_eval.matrix_world
+                    )
+                    rpos = root_mat.to_translation()
+                    root_rest_mat = (
+                        getattr(getattr(root_pbone, "bone", None), "matrix_local", None)
+                        if root_pbone is not None
+                        else None
+                    )
+                    if root_pbone is not None and root_rest_mat is not None:
+                        ryaw = extract_root_yaw_rad(
+                            arm_q,
+                            _quat_obj_to_xyzw(root_pbone.matrix.to_quaternion()),
+                            _quat_obj_to_xyzw(root_rest_mat.to_quaternion()),
+                        )
+                    else:
+                        ryaw = extract_root_yaw_rad(arm_q)
+                    root_world[slot].append(((float(rpos.x), float(rpos.y), float(rpos.z)), float(ryaw)))
+
+                    if collect_contact_anchors and pose_bones is not None:
+                        for cbone in CONTACT_ANCHOR_CANDIDATE_BONES:
+                            cpb = _find_pose_bone_canonical(arm_eval, cbone)
+                            if cpb is not None:
+                                cpos = (arm_eval.matrix_world @ cpb.matrix).to_translation()
+                                contact_samples[slot].setdefault(cbone, []).append(
+                                    (float(cpos.x), float(cpos.y), float(cpos.z))
+                                )
+
+                    for bone_name, _bone_id in selected_bones[slot]:
+                        pbone = pose_bones.bones.get(bone_name) if pose_bones is not None else None
+                        wants_trans = bone_name in trans_samples[slot]
+                        if pbone is not None:
+                            loc_canon, quat_canon = _sample_pose_bone_canonical_delta(
+                                pbone=pbone,
+                                wants_trans=wants_trans,
+                                arm_q=arm_q,
+                                arm_scale=arm_scale,
+                                rest_to_upright_q=rest_to_upright_q,
+                                r_tpose_by_bone=r_tpose_by_bone,
+                            )
+                            prev_q = prev_rots[slot].get(bone_name)
+                            if prev_q is not None and _quat_dot(prev_q, quat_canon) < 0.0:
+                                quat_canon = (-quat_canon[0], -quat_canon[1], -quat_canon[2], -quat_canon[3])
+                            prev_rots[slot][bone_name] = quat_canon
+                            if wants_trans:
+                                trans_samples[slot][bone_name].append(loc_canon)
+                            rot_samples[slot][bone_name].append(quat_canon)
+                        else:
+                            if wants_trans:
+                                trans_samples[slot][bone_name].append((0.0, 0.0, 0.0))
+                            rot_samples[slot][bone_name].append((0.0, 0.0, 0.0, 1.0))
+
+                for req_idx, pin_obj, dst_role, dst_arm, dst_bone in pin_by_frame.get(frame, ()):
+                    pin_eval = pin_obj.evaluated_get(depsgraph) if depsgraph is not None else pin_obj
+                    arm_eval = (
+                        eval_arms.get(dst_role)
+                        if (dst_role is not None and dst_role in eval_arms)
+                        else (dst_arm.evaluated_get(depsgraph) if (dst_arm is not None and depsgraph is not None) else dst_arm)
+                    )
+                    pin_results[req_idx] = _eval_ik_pin_offset_from_evaluated(
+                        pin_eval, arm_eval, dst_bone, root_bone_name=root_bone_name
+                    )
+
+                for req_idx, sock_obj, role_hint, parent_arm, parent_bone in sock_by_frame.get(frame, ()):
+                    sock_eval = sock_obj.evaluated_get(depsgraph) if depsgraph is not None else sock_obj
+                    arm_eval = (
+                        eval_arms.get(role_hint)
+                        if (role_hint is not None and role_hint in eval_arms)
+                        else (parent_arm.evaluated_get(depsgraph) if (parent_arm is not None and depsgraph is not None) else parent_arm)
+                    )
+                    sock_results[req_idx] = _eval_socket_transform_from_evaluated(
+                        sock_eval, arm_eval, parent_bone, root_bone_name=root_bone_name
+                    )
+        finally:
+            scene.frame_set(orig_frame)
+
+    root_metrics: Dict[str, RootMotionMetrics] = {}
+    clips: Dict[str, BclipData] = {}
+    for slot in armatures_by_role:
+        pts = root_world[slot]
+        if len(pts) < 2 or node.end_frame <= node.start_frame:
+            root_metrics[slot] = RootMotionMetrics(bone=root_bone_name)
+        else:
+            p0, yaw0 = pts[0]
+            p1, yaw1 = pts[-1]
+            disp = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+            total_horiz = 0.0
+            peak_speed = 0.0
+            for (a, _), (b, _) in zip(pts, pts[1:]):
+                step_horiz = math.hypot(b[0] - a[0], b[1] - a[1])
+                total_horiz += step_horiz
+                peak_speed = max(peak_speed, step_horiz / dt)
+            avg_speed = total_horiz / max(node.duration_sec, 1e-6)
+            yaw_delta = math.degrees(math.atan2(math.sin(yaw1 - yaw0), math.cos(yaw1 - yaw0)))
+            root_metrics[slot] = RootMotionMetrics(
+                bone=root_bone_name,
+                displacement_m=disp,
+                horizontal_distance_m=total_horiz,
+                avg_speed_mps=avg_speed,
+                peak_speed_mps=peak_speed,
+                yaw_delta_deg=yaw_delta,
+            )
+
+        tracks = [
+            BclipBoneTrack(
+                bone_id=bone_id,
+                translations=trans_samples[slot].get(bone_name),
+                rotations=rot_samples[slot][bone_name],
+            )
+            for bone_name, bone_id in selected_bones[slot]
+        ]
+        root_deltas: List[Tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)]
+        for (p0, y0), (p1, y1) in zip(pts, pts[1:]):
+            dyaw = math.degrees(math.atan2(math.sin(y1 - y0), math.cos(y1 - y0)))
+            root_deltas.append((p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2], dyaw))
+        clips[slot] = BclipData(
+            clip_name=f"{node.id}_{slot}",
+            fps=fps,
+            frame_count=frame_count,
+            duration_ms=duration_ms,
+            looping=node.looping,
+            additive=False,
+            tpose_reference=True,
+            tracks=tracks,
+            root_motion=root_deltas,
+            markers=_collect_bclip_markers(node, slot),
+        )
+
+    return root_metrics, clips, contact_samples, pin_results, sock_results
+
+
 def extract_from_blender_scene(scene: Any) -> SceneExportData:
-    """Extract Backlot roles, sockets, timeline markers, IKPIN_* curves, and SKEL_ROOT motion from Blender."""
+    """Extract Backlot roles, sockets, timeline markers, IKPIN_* curves, and SKEL_ROOT motion from Blender
+    using a unified single-pass frame evaluator per node.
+    """
     fps = int(scene.render.fps)
     unit_scale = float(scene.unit_settings.scale_length)
 
     roles: List[RoleData] = []
     armatures_by_role: Dict[str, Any] = {}
+    role_by_arm_id: Dict[int, str] = {}
     for obj in scene.objects:
         if obj.type == "ARMATURE" and "backlot_role" in obj:
             slot = str(obj["backlot_role"])
@@ -2933,6 +5408,7 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 )
             )
             armatures_by_role[slot] = obj
+            role_by_arm_id[id(obj)] = slot
 
     # Parse `node:<id>:<posture_in>-><posture_out>[:loop]` timeline markers.
     markers = sorted(scene.timeline_markers, key=lambda m: m.frame)
@@ -3021,20 +5497,8 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                     target_bone=fallback_anchor.target_bone,
                 )
 
-    # Optional auto-detection of close torso/head/pelvis contact anchors when enabled on the scene.
-    if bool(scene.get("backlot_auto_contact_anchor", False)) and len(armatures_by_role) >= 2:
-        auto_threshold = float(scene.get("backlot_auto_contact_anchor_threshold_m", 0.22))
-        for node in nodes:
-            if node.contact_anchor is not None:
-                continue
-            bone_samples = _sample_contact_anchor_bones_for_node(scene, armatures_by_role, node)
-            suggested = detect_closest_contact_anchor_bones(bone_samples, threshold_m=auto_threshold)
-            if suggested is not None:
-                node.contact_anchor = suggested
-
-    # Extract named mesh sockets from `SOCKET_*` Empties parented to an armature bone
-    # or tagged with a `backlot_parent_bone` custom property.
-    sockets: List[SocketData] = []
+    # Prepare socket extraction specs (evaluated on node[0].start_frame inside the single pass).
+    socket_specs: List[Tuple[Any, Optional[str], Optional[Any], str, str]] = []
     seen_sockets: Set[str] = set()
     socket_sample_frame = nodes[0].start_frame if nodes else int(scene.frame_current)
     for obj in scene.objects:
@@ -3061,13 +5525,98 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 parent_arm = armatures_by_role[role_hint]
             else:
                 for arm_obj in armatures_by_role.values():
-                    if parent_bone in arm_obj.data.bones:
+                    if parent_bone in arm_obj.data.bones or _find_pose_bone_canonical(arm_obj, parent_bone) is not None:
                         parent_arm = arm_obj
                         break
 
-        off_local, rot_deg = _compute_socket_transform_local(
-            scene, obj, parent_arm, parent_bone, socket_sample_frame
+        role_key = role_by_arm_id.get(id(parent_arm)) if parent_arm is not None else None
+        socket_specs.append((obj, role_key, parent_arm, parent_bone, sock_name))
+        seen_sockets.add(sock_name)
+
+    # Prepare per-node IKPIN_* sample requests (evaluated at each pin's peak frame inside the single pass).
+    node_pin_requests: List[List[Tuple[int, Any, Optional[str], Optional[Any], str, Tuple[str, str, str, str, List[List[float]]]]]] = [
+        [] for _ in nodes
+    ]
+    for obj in scene.objects:
+        if obj.type != "EMPTY":
+            continue
+        match = _IK_PIN_NAME_RE.match(obj.name)
+        if not match:
+            continue
+        src_role, limb, dst_role, dst_bone = match.groups()
+        dst_arm = armatures_by_role.get(dst_role)
+        for n_idx, node in enumerate(nodes):
+            curve = _sample_ik_weight_curve(obj, node.start_frame, node.end_frame, fps, node.duration_sec)
+            max_w = max((w for _, w in curve), default=0.0)
+            if max_w <= 1e-4:
+                continue
+            best_t, _ = max(curve, key=lambda pt: pt[1])
+            sample_frame = max(
+                node.start_frame,
+                min(node.end_frame, int(round(node.start_frame + best_t * fps))),
+            )
+            node_pin_requests[n_idx].append(
+                (sample_frame, obj, dst_role, dst_arm, dst_bone, (src_role, limb, dst_role, dst_bone, curve))
+            )
+
+    auto_contact_enabled = bool(scene.get("backlot_auto_contact_anchor", False)) and len(armatures_by_role) >= 2
+    auto_threshold = float(scene.get("backlot_auto_contact_anchor_threshold_m", 0.22))
+
+    # Unified single-pass frame evaluation per node (1x scene.frame_set + depsgraph.update per frame).
+    socket_transforms: Dict[int, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {}
+    for n_idx, node in enumerate(nodes):
+        sock_reqs = (
+            [(socket_sample_frame, obj, role_key, p_arm, p_bone) for obj, role_key, p_arm, p_bone, _ in socket_specs]
+            if n_idx == 0 and socket_specs
+            else None
         )
+        collect_anchors = auto_contact_enabled and node.contact_anchor is None
+        rm, bclips, contact_samples, pin_res, sock_res = _extract_node_frame_data_single_pass(
+            scene=scene,
+            armatures_by_role=armatures_by_role,
+            node=node,
+            fps=fps,
+            collect_contact_anchors=collect_anchors,
+            ik_pin_requests=node_pin_requests[n_idx] or None,
+            socket_requests=sock_reqs,
+        )
+        node.root_motion = rm
+        node.bclips = bclips
+        if collect_anchors:
+            suggested = detect_closest_contact_anchor_bones(contact_samples, threshold_m=auto_threshold)
+            if suggested is not None:
+                node.contact_anchor = suggested
+        for req_idx, (_sf, _obj, _dr, _da, _db, (src_role, limb, dst_role, dst_bone, curve)) in enumerate(
+            node_pin_requests[n_idx]
+        ):
+            off = pin_res.get(req_idx, [0.0, 0.0, 0.0])
+            node.ik_pins.append(
+                IkPinData(
+                    source_role=src_role,
+                    limb=limb,
+                    target_role=dst_role,
+                    target_bone=dst_bone,
+                    offset_local=off,
+                    weight_curve=curve,
+                )
+            )
+        if n_idx == 0:
+            socket_transforms = sock_res
+
+    sockets: List[SocketData] = []
+    for s_idx, (obj, _role_key, parent_arm, parent_bone, sock_name) in enumerate(socket_specs):
+        if s_idx in socket_transforms:
+            off_local, rot_deg = socket_transforms[s_idx]
+        else:
+            off_local, rot_deg = _compute_socket_transform_local(
+                scene, obj, parent_arm, parent_bone, socket_sample_frame
+            )
+        arm_bone_names = (
+            [b.name for b in parent_arm.data.bones]
+            if parent_arm is not None and getattr(parent_arm, "data", None) is not None
+            else None
+        )
+        exported_parent_bone = _remap_bone_name(parent_bone, arm_bone_names)
         raw_proxy = str(obj.get("backlot_proxy_part", "")).strip().lower()
         proxy_part = raw_proxy if (raw_proxy and raw_proxy != "auto" and raw_proxy in VALID_PROXY_PARTS) else None
 
@@ -3136,7 +5685,7 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
         sockets.append(
             SocketData(
                 name=sock_name,
-                parent_bone=parent_bone,
+                parent_bone=exported_parent_bone,
                 offset_local=off_local,
                 rotation_deg=rot_deg,
                 proxy_part=proxy_part,
@@ -3154,43 +5703,6 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 sdf_path=sdf_path,
             )
         )
-        seen_sockets.add(sock_name)
-
-    # Extract `IKPIN_<src>_<limb>_to_<dst>_<bone>` empties with animated `backlot_weight` curves.
-    for obj in scene.objects:
-        if obj.type != "EMPTY":
-            continue
-        match = _IK_PIN_NAME_RE.match(obj.name)
-        if not match:
-            continue
-        src_role, limb, dst_role, dst_bone = match.groups()
-        dst_arm = armatures_by_role.get(dst_role)
-        for node in nodes:
-            curve = _sample_ik_weight_curve(obj, node.start_frame, node.end_frame, fps, node.duration_sec)
-            max_w = max((w for _, w in curve), default=0.0)
-            if max_w <= 1e-4:
-                continue
-            best_t, _ = max(curve, key=lambda pt: pt[1])
-            sample_frame = max(
-                node.start_frame,
-                min(node.end_frame, int(round(node.start_frame + best_t * fps))),
-            )
-            off = _compute_ik_pin_offset_local(scene, obj, dst_arm, dst_bone, sample_frame)
-            node.ik_pins.append(
-                IkPinData(
-                    source_role=src_role,
-                    limb=limb,
-                    target_role=dst_role,
-                    target_bone=dst_bone,
-                    offset_local=off,
-                    weight_curve=curve,
-                )
-            )
-
-    # Extract SKEL_ROOT root-motion velocity telemetry and binary .bclip tracks per node.
-    for node in nodes:
-        node.root_motion = _extract_root_motion_for_node(scene, armatures_by_role, node, fps)
-        node.bclips = _extract_bclips_for_node(scene, armatures_by_role, node, fps)
 
     capture_raw = scene.get("backlot_capture_radius_m", None)
     capture_radius = float(capture_raw) if capture_raw is not None else None
@@ -3241,7 +5753,7 @@ def _stop_studio_process() -> bool:
 
 
 if HAS_BPY:
-    from mathutils import Matrix, Vector  # type: ignore
+    from mathutils import Matrix, Quaternion, Vector  # type: ignore
 
     _ROLE_ENUM_CACHE: List[Tuple[str, str, str]] = []
 
@@ -3503,8 +6015,8 @@ if HAS_BPY:
             arm_obj["backlot_allow_pelvis_comp"] = bool(self.allow_pelvis_comp)
             arm_obj["backlot_max_knee_flex_deg"] = float(self.max_knee_flex_deg)
 
-            bone_names = {b.name for b in arm_obj.data.bones}
-            missing = [b for b in REQUIRED_BIPED_BONES if b not in bone_names]
+            bone_names = [b.name for b in arm_obj.data.bones]
+            missing = _missing_required_biped_bones(bone_names)
             if missing:
                 self.report(
                     {"WARNING"},
@@ -4021,19 +6533,19 @@ if HAS_BPY:
                 depsgraph = context.evaluated_depsgraph_get()
                 depsgraph.update()
                 arm_eval = target_arm.evaluated_get(depsgraph)
-                pose_bones = getattr(arm_eval, "pose", None)
-                parent_pbone = pose_bones.bones.get(bone_name) if pose_bones is not None else None
+                parent_pbone = _find_pose_bone_canonical(arm_eval, bone_name)
                 if parent_pbone is not None:
                     bone_world_pos = (arm_eval.matrix_world @ parent_pbone.matrix).to_translation()
                 else:
                     bone_world_pos = arm_eval.matrix_world.to_translation()
-                canonical_rot = _canonical_root_rotation(arm_eval)
+                canonical_rot = _canonical_bone_world_rotation(arm_eval, bone_name)
                 world_pos = bone_world_pos + (canonical_rot @ Vector((0.0, float(self.offset_y), 0.0)))
 
                 sock_obj.parent = target_arm
-                if bone_name in target_arm.data.bones:
+                actual_bone_name = parent_pbone.name if parent_pbone is not None else bone_name
+                if actual_bone_name in target_arm.data.bones:
                     sock_obj.parent_type = "BONE"
-                    sock_obj.parent_bone = bone_name
+                    sock_obj.parent_bone = actual_bone_name
                 else:
                     sock_obj.parent_type = "OBJECT"
                 sock_obj.matrix_parent_inverse = Matrix.Identity(4)
@@ -4191,17 +6703,17 @@ if HAS_BPY:
 
         grid_dim: bpy.props.IntProperty(  # type: ignore
             name="Grid Dimension",
-            description="Cubic voxel grid resolution (default 16 -> 16x16x16)",
+            description="Cubic voxel grid resolution (4..32, default 16 -> 16x16x16)",
             default=16,
-            min=4,
-            max=64,
+            min=_BSDF_MIN_DIM,
+            max=_BSDF_MAX_DIM,
         )
         voxel_size_mm: bpy.props.FloatProperty(  # type: ignore
             name="Voxel Size (mm)",
-            description="Voxel spacing in millimeters",
+            description="Voxel spacing in millimeters (0.25..50.0 mm)",
             default=12.0,
-            min=1.0,
-            max=100.0,
+            min=_BSDF_MIN_VOXEL_SIZE_MM,
+            max=_BSDF_MAX_VOXEL_SIZE_MM,
             precision=2,
         )
         target_mesh: bpy.props.StringProperty(  # type: ignore
@@ -4222,17 +6734,35 @@ if HAS_BPY:
             return None
 
         @staticmethod
-        def _find_target_mesh(context: Any, sock_obj: Any, mesh_name: str) -> Optional[Any]:
+        def _find_parent_armature(context: Any, sock_obj: Any, parent_bone: str) -> Optional[Any]:
+            parent = getattr(sock_obj, "parent", None)
+            if parent is not None and getattr(parent, "type", None) == "ARMATURE":
+                return parent
+            scene = context.scene
+            role_hint = str(sock_obj.get("backlot_target_role", "")).strip()
+            if role_hint:
+                for obj in scene.objects:
+                    if getattr(obj, "type", None) == "ARMATURE" and str(obj.get("backlot_role", "")).strip() == role_hint:
+                        return obj
+            if parent_bone:
+                for obj in scene.objects:
+                    if getattr(obj, "type", None) == "ARMATURE":
+                        if _find_pose_bone_canonical(obj, parent_bone) is not None:
+                            return obj
+            return None
+
+        @staticmethod
+        def _find_target_mesh(context: Any, sock_obj: Any, mesh_name: str, parent_arm: Optional[Any] = None) -> Optional[Any]:
             scene = context.scene
             if mesh_name.strip():
                 cand = scene.objects.get(mesh_name.strip())
                 if cand is not None and getattr(cand, "type", None) == "MESH":
                     return cand
                 return None
-            parent_arm = getattr(sock_obj, "parent", None)
-            if parent_arm is not None:
+            arm = parent_arm or getattr(sock_obj, "parent", None)
+            if arm is not None:
                 for obj in scene.objects:
-                    if getattr(obj, "type", None) == "MESH" and getattr(obj, "parent", None) == parent_arm:
+                    if getattr(obj, "type", None) == "MESH" and getattr(obj, "parent", None) == arm:
                         return obj
             for obj in getattr(context, "selected_objects", []):
                 if getattr(obj, "type", None) == "MESH":
@@ -4275,7 +6805,9 @@ if HAS_BPY:
                 self.report({"ERROR"}, f"Invalid socket name '{sock_obj.name}'")
                 return {"CANCELLED"}
 
-            mesh_obj = self._find_target_mesh(context, sock_obj, self.target_mesh)
+            parent_bone = str(sock_obj.get("backlot_parent_bone", "") or getattr(sock_obj, "parent_bone", "")).strip()
+            parent_arm = self._find_parent_armature(context, sock_obj, parent_bone)
+            mesh_obj = self._find_target_mesh(context, sock_obj, self.target_mesh, parent_arm=parent_arm)
             if mesh_obj is None:
                 self.report({"ERROR"}, "No target MESH object found to bake SDF from")
                 return {"CANCELLED"}
@@ -4284,29 +6816,57 @@ if HAS_BPY:
             depsgraph.update()
             bvh = BVHTree.FromObject(mesh_obj, depsgraph)
 
-            sock_world = sock_obj.matrix_world.copy()
-            mesh_inv = mesh_obj.matrix_world.inverted()
+            sock_eval = sock_obj.evaluated_get(depsgraph)
+            mesh_eval = mesh_obj.evaluated_get(depsgraph)
+            mesh_world = mesh_eval.matrix_world.copy()
+            mesh_inv = mesh_world.inverted()
 
-            dim = int(self.grid_dim)
-            voxel_mm = float(self.voxel_size_mm)
-            half_extent_m = 0.5 * dim * (voxel_mm * 0.001)
-            origin_local = (-half_extent_m, -half_extent_m, -half_extent_m)
+            dim = max(_BSDF_MIN_DIM, min(_BSDF_MAX_DIM, int(self.grid_dim)))
+            voxel_mm = _clamp(float(self.voxel_size_mm), _BSDF_MIN_VOXEL_SIZE_MM, _BSDF_MAX_VOXEL_SIZE_MM)
+            half_extent_m = 0.5 * (dim - 1) * (voxel_mm * 0.001)
 
-            parent_bone = str(sock_obj.get("backlot_parent_bone", "") or getattr(sock_obj, "parent_bone", "")).strip()
-            if parent_bone in REQUIRED_BIPED_BONES:
-                parent_bone_id = REQUIRED_BIPED_BONES.index(parent_bone)
-            elif parent_bone:
-                parent_bone_id = _fnv1a_64(parent_bone.encode("utf-8")) & 0xFFFF
+            # Resolve canonical u16 parent_bone_id (exact parity with Rust `resolve_bone_id`).
+            arm_bone_names = (
+                [b.name for b in parent_arm.data.bones]
+                if parent_arm is not None and getattr(parent_arm, "data", None) is not None
+                else None
+            )
+            mapped_parent_bone = _remap_bone_name(parent_bone, arm_bone_names) if parent_bone else ""
+            parent_bone_id = resolve_bclip_bone_id(mapped_parent_bone) if mapped_parent_bone else 0
+
+            # Bake in `parent_bone` canonical space (origin = bone head, rotation = bone canonical orientation,
+            # scale stripped to unit meters) centered around the socket's local offset, matching
+            # `LocalSdfGrid::sample_world(bone_world, pos_world)` in `crates/backlot-stage/src/local_sdf.rs`.
+            sock_world_pos = sock_eval.matrix_world.to_translation()
+            arm_eval = parent_arm.evaluated_get(depsgraph) if parent_arm is not None else None
+            parent_pbone = (
+                _find_pose_bone_canonical(arm_eval, parent_bone)
+                if arm_eval is not None and parent_bone
+                else None
+            )
+            if arm_eval is not None and parent_pbone is not None:
+                bone_world_pos = (arm_eval.matrix_world @ parent_pbone.matrix).to_translation()
+                bone_canon_rot = _canonical_bone_world_rotation(arm_eval, parent_bone)
+                frame_world = Matrix.Translation(bone_world_pos) @ bone_canon_rot.to_matrix().to_4x4()
+                sock_center_local = frame_world.inverted() @ sock_world_pos
+                origin_local = (
+                    float(sock_center_local.x) - half_extent_m,
+                    float(sock_center_local.y) - half_extent_m,
+                    float(sock_center_local.z) - half_extent_m,
+                )
             else:
-                parent_bone_id = 0
+                sock_loc, sock_rot, _sock_scale = sock_eval.matrix_world.decompose()
+                frame_world = Matrix.Translation(sock_loc) @ sock_rot.normalized().to_matrix().to_4x4()
+                origin_local = (-half_extent_m, -half_extent_m, -half_extent_m)
 
             def _sample_local(local_pt: Tuple[float, float, float]) -> float:
-                world_pt = sock_world @ Vector(local_pt)
+                world_pt = frame_world @ Vector(local_pt)
                 mesh_pt = mesh_inv @ world_pt
-                loc, _norm, _idx, dist = bvh.find_nearest(mesh_pt)
+                loc, _norm, _idx, _dist = bvh.find_nearest(mesh_pt)
                 if loc is None:
                     return 1.0
-                d = float(dist)
+                nearest_world = mesh_world @ loc
+                d = float((nearest_world - world_pt).length)
                 return -d if self._parity_is_inside(bvh, mesh_pt) else d
 
             bsdf_bytes = bake_sdf_from_sampler(
@@ -4327,7 +6887,7 @@ if HAS_BPY:
             sock_obj["sdf_path"] = rel_path
             self.report(
                 {"INFO"},
-                f"Baked {out_path} ({info['byte_size']} bytes, {dim}x{dim}x{dim}) and set sdf_path='{rel_path}'",
+                f"Baked {out_path} ({info['byte_size']} bytes, {dim}x{dim}x{dim}, bone_id={parent_bone_id}) and set sdf_path='{rel_path}'",
             )
             return {"FINISHED"}
 
@@ -4588,17 +7148,17 @@ if HAS_BPY:
 
     class BACKLOT_OT_import_animation(bpy.types.Operator):
         bl_idname = "backlot.import_animation"
-        bl_label = "Import Anim (FBX/BVH)"
-        bl_description = "Import FBX or BVH animation and auto-remap Mixamo/BVH bones to rage9_biped_v1"
+        bl_label = "Import Anim (FBX/BVH/GLB)"
+        bl_description = "Import FBX, BVH, or GLB/glTF animation and auto-remap Mixamo/BVH/Biped bones to rage9_biped_v1"
         bl_options = {"REGISTER", "UNDO"}
 
         filepath: bpy.props.StringProperty(  # type: ignore
             name="Animation File",
-            description="Path to an FBX or BVH animation file",
+            description="Path to an FBX, BVH, GLB, or glTF animation file",
             subtype="FILE_PATH",
         )
         filter_glob: bpy.props.StringProperty(  # type: ignore
-            default="*.fbx;*.bvh",
+            default="*.fbx;*.bvh;*.glb;*.gltf",
             options={"HIDDEN"},
         )
 
@@ -4609,8 +7169,8 @@ if HAS_BPY:
         def execute(self, context: Any) -> set:
             path = Path(self.filepath)
             ext = path.suffix.lower()
-            if ext not in (".fbx", ".bvh"):
-                self.report({"ERROR"}, f"Unsupported animation format '{ext}'. Expected .fbx or .bvh")
+            if ext not in (".fbx", ".bvh", ".glb", ".gltf"):
+                self.report({"ERROR"}, f"Unsupported animation format '{ext}'. Expected .fbx, .bvh, .glb, or .gltf")
                 return {"CANCELLED"}
 
             target_arm = context.active_object if (
@@ -4625,6 +7185,8 @@ if HAS_BPY:
             before_objs = set(bpy.data.objects)
             if ext == ".bvh":
                 bpy.ops.import_anim.bvh(filepath=str(path))
+            elif ext in (".glb", ".gltf"):
+                bpy.ops.import_scene.gltf(filepath=str(path))
             else:
                 bpy.ops.import_scene.fbx(filepath=str(path))
 
@@ -4637,10 +7199,11 @@ if HAS_BPY:
                 return {"FINISHED"}
 
             imported_arm = new_armatures[0]
+            all_src_names = [b.name for b in imported_arm.data.bones]
             remapped_count = 0
-            existing_names = {b.name for b in imported_arm.data.bones}
+            existing_names = set(all_src_names)
             for bone in list(imported_arm.data.bones):
-                mapped = _remap_bone_name(bone.name)
+                mapped = _remap_bone_name(bone.name, all_src_names)
                 if mapped != bone.name and mapped not in existing_names:
                     existing_names.discard(bone.name)
                     bone.name = mapped
@@ -4648,19 +7211,512 @@ if HAS_BPY:
                     remapped_count += 1
 
             action = imported_arm.animation_data.action if imported_arm.animation_data else None
+            if action is not None:
+                _assign_action_with_slot(imported_arm, action)
+
             if target_arm is not None and target_arm is not imported_arm and action is not None:
-                if target_arm.animation_data is None:
-                    target_arm.animation_data_create()
-                target_arm.animation_data.action = action
+                scene = context.scene
+                fr = getattr(action, "frame_range", None)
+                if fr is not None and len(fr) >= 2 and float(fr[1]) >= float(fr[0]):
+                    start_f = int(math.floor(float(fr[0])))
+                    end_f = int(math.ceil(float(fr[1])))
+                else:
+                    start_f = int(scene.frame_start)
+                    end_f = int(scene.frame_end)
+                end_f = max(start_f, end_f)
+                frame_indices = list(range(start_f, end_f + 1))
+
+                # Build matched (src_bone_name, dst_bone_name, canonical_name) pairs across armatures.
+                src_names_now = [b.name for b in imported_arm.data.bones]
+                dst_names_now = [b.name for b in target_arm.data.bones]
+                dst_by_canon: Dict[str, str] = {}
+                for dname in dst_names_now:
+                    dcanon = _remap_bone_name(dname, dst_names_now)
+                    if dcanon not in dst_by_canon or dname == dcanon:
+                        dst_by_canon[dcanon] = dname
+                matched_bones: List[Tuple[str, str, str]] = []
+                seen_dst: Set[str] = set()
+                for sname in src_names_now:
+                    scanon = _remap_bone_name(sname, src_names_now)
+                    dname = sname if sname in target_arm.data.bones else dst_by_canon.get(scanon)
+                    if dname is not None and dname not in seen_dst:
+                        matched_bones.append((sname, dname, scanon))
+                        seen_dst.add(dname)
+
+                # Sample canonical rest-pose deltas from `imported_arm` and retarget into `target_arm`'s
+                # bone-local `matrix_basis` so differing Edit-Mode bone rolls and Mixamo 0.01/+90°X
+                # transforms transfer accurately without mangling limb rotations.
+                sampled_rot: Dict[str, List[Tuple[float, float, float, float]]] = {
+                    dname: [] for _s, dname, _c in matched_bones
+                }
+                sampled_loc: Dict[str, List[Tuple[float, float, float]]] = {
+                    dname: []
+                    for _s, dname, canon in matched_bones
+                    if canon in TRANSLATION_ENABLED_BONES or dname in TRANSLATION_ENABLED_BONES
+                }
+                prev_basis_q: Dict[str, Tuple[float, float, float, float]] = {}
+
+                orig_frame = scene.frame_current
+                try:
+                    for frame in frame_indices:
+                        scene.frame_set(frame)
+                        depsgraph = context.evaluated_depsgraph_get()
+                        depsgraph.update()
+                        src_eval = imported_arm.evaluated_get(depsgraph)
+                        dst_eval = target_arm.evaluated_get(depsgraph)
+                        src_arm_q, src_arm_scale = _mat_decompose_quat_scale_xyzw(src_eval.matrix_world)
+                        dst_arm_q, dst_arm_scale = _mat_decompose_quat_scale_xyzw(dst_eval.matrix_world)
+
+                        for sname, dname, _canon in matched_bones:
+                            spbone = src_eval.pose.bones.get(sname)
+                            dbone = target_arm.data.bones.get(dname)
+                            if spbone is None or dbone is None:
+                                continue
+
+                            src_local = (
+                                spbone.parent.matrix.inverted() @ spbone.matrix
+                                if spbone.parent is not None
+                                else spbone.matrix
+                            )
+                            src_rest = getattr(getattr(spbone, "bone", None), "matrix_local", None)
+                            src_parent_rest = (
+                                getattr(getattr(spbone.parent, "bone", None), "matrix_local", None)
+                                if spbone.parent is not None
+                                else None
+                            )
+                            if src_rest is not None:
+                                src_rest_local = (
+                                    src_parent_rest.inverted() @ src_rest
+                                    if src_parent_rest is not None
+                                    else src_rest
+                                )
+                                p_rest_q = (
+                                    _quat_obj_to_xyzw(src_parent_rest.to_quaternion())
+                                    if src_parent_rest is not None
+                                    else (0.0, 0.0, 0.0, 1.0)
+                                )
+                                if dname in sampled_loc:
+                                    loc_delta_local = src_local.to_translation() - src_rest_local.to_translation()
+                                    loc_arm = _quat_rotate_vec(
+                                        p_rest_q,
+                                        (float(loc_delta_local.x), float(loc_delta_local.y), float(loc_delta_local.z)),
+                                    )
+                                else:
+                                    loc_arm = (0.0, 0.0, 0.0)
+                                delta_local_q = _quat_normalize(
+                                    _quat_mul(
+                                        _quat_obj_to_xyzw(src_local.to_quaternion()),
+                                        _quat_conj(_quat_obj_to_xyzw(src_rest_local.to_quaternion())),
+                                    )
+                                )
+                                rot_arm = _quat_normalize(
+                                    _quat_mul(_quat_mul(p_rest_q, delta_local_q), _quat_conj(p_rest_q))
+                                )
+                            else:
+                                loc_arm = (0.0, 0.0, 0.0)
+                                rot_arm = _quat_obj_to_xyzw(src_local.to_quaternion())
+
+                            loc_canon, rot_canon = armature_bone_delta_to_canonical(
+                                loc_arm, rot_arm, src_arm_q, src_arm_scale
+                            )
+                            dst_rest_q = _quat_obj_to_xyzw(dbone.matrix_local.to_quaternion())
+                            dst_loc_basis, dst_rot_basis = retarget_canonical_delta_to_bone_basis(
+                                loc_canon, rot_canon, dst_rest_q, dst_arm_q, dst_arm_scale
+                            )
+                            prev_q = prev_basis_q.get(dname)
+                            if prev_q is not None and _quat_dot(prev_q, dst_rot_basis) < 0.0:
+                                dst_rot_basis = (
+                                    -dst_rot_basis[0],
+                                    -dst_rot_basis[1],
+                                    -dst_rot_basis[2],
+                                    -dst_rot_basis[3],
+                                )
+                            prev_basis_q[dname] = dst_rot_basis
+                            sampled_rot[dname].append(dst_rot_basis)
+                            if dname in sampled_loc:
+                                sampled_loc[dname].append(dst_loc_basis)
+
+                    retargeted_action = bpy.data.actions.new(name=f"{action.name}_retargeted")
+                    _assign_action_with_slot(target_arm, retargeted_action)
+
+                    for _sname, dname, _canon in matched_bones:
+                        dpbone = target_arm.pose.bones.get(dname)
+                        if dpbone is not None:
+                            dpbone.rotation_mode = "QUATERNION"
+
+                    for idx_f, frame in enumerate(frame_indices):
+                        for _sname, dname, _canon in matched_bones:
+                            dpbone = target_arm.pose.bones.get(dname)
+                            if dpbone is None or idx_f >= len(sampled_rot[dname]):
+                                continue
+                            qx, qy, qz, qw = sampled_rot[dname][idx_f]
+                            dpbone.rotation_quaternion = Quaternion((qw, qx, qy, qz))
+                            dpbone.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+                            if dname in sampled_loc and idx_f < len(sampled_loc[dname]):
+                                dpbone.location = sampled_loc[dname][idx_f]
+                                dpbone.keyframe_insert(data_path="location", frame=frame)
+                finally:
+                    scene.frame_set(orig_frame)
+
                 bpy.data.objects.remove(imported_arm, do_unlink=True)
                 self.report(
                     {"INFO"},
-                    f"Imported '{action.name}' onto '{target_arm.name}' ({remapped_count} bones remapped to rage9_biped_v1)",
+                    f"Retargeted '{retargeted_action.name}' onto '{target_arm.name}' "
+                    f"({len(matched_bones)} bones, {len(frame_indices)} frames, {remapped_count} remapped)",
                 )
             else:
                 self.report(
                     {"INFO"},
                     f"Imported '{imported_arm.name}' ({remapped_count} bones remapped to rage9_biped_v1)",
+                )
+            return {"FINISHED"}
+
+    class BACKLOT_OT_quick_pack_from_fbx(bpy.types.Operator):
+        bl_idname = "backlot.quick_pack_from_fbx"
+        bl_label = "Quick-Pack FBX/BVH/GLB (1-Click)"
+        bl_description = (
+            "Convert any Mixamo/Cascadeur/Rokoko/Sketchfab .fbx/.bvh/.glb/.gltf (or active armature) "
+            "into a complete lint-clean drop-in pack folder (manifest.toml + clips/*.bclip) with auto loop & foot-lock detection"
+        )
+        bl_options = {"REGISTER", "UNDO"}
+
+        filepath: bpy.props.StringProperty(  # type: ignore
+            name="Source FBX/BVH/GLB",
+            description="Optional .fbx, .bvh, .glb, or .gltf file (leave empty when using Active Armature)",
+            subtype="FILE_PATH",
+            default="",
+        )
+        filter_glob: bpy.props.StringProperty(  # type: ignore
+            default="*.fbx;*.bvh;*.glb;*.gltf",
+            options={"HIDDEN"},
+        )
+        use_active_armature: bpy.props.BoolProperty(  # type: ignore
+            name="Use Active Armature",
+            description="Pack the currently selected armature without importing a file",
+            default=False,
+        )
+        pack_id: bpy.props.StringProperty(  # type: ignore
+            name="Pack ID",
+            description="Dot-namespaced pack ID (auto-derived if empty)",
+            default="",
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            if self.use_active_armature:
+                return self.execute(context)
+            context.window_manager.fileselect_add(self)
+            return {"RUNNING_MODAL"}
+
+        def execute(self, context: Any) -> set:
+            scene = context.scene
+            fps = int(scene.render.fps) or 30
+            prefs = _get_addon_prefs(context)
+            cli_override = getattr(prefs, "backlot_cli_path", None) or None
+
+            if not self.use_active_armature and self.filepath:
+                src_path = Path(self.filepath)
+                ext = src_path.suffix.lower()
+                if ext == ".bvh":
+                    out_dir = _resolve_export_dir(context, default_leaf=f"quickpack-{src_path.stem}")
+                    res = quick_pack_from_bvh_file(
+                        src_path,
+                        out_dir,
+                        pack_id=self.pack_id.strip() or None,
+                    )
+                    ok, msg = run_backlot_lint(res["manifest_path"], cli_override)
+                    self.report(
+                        {"INFO" if ok else "WARNING"},
+                        f"Quick-Pack BVH -> {out_dir} (loop={res['looping']}, foot_markers={res['foot_markers_added']}, lint={'OK' if ok else msg[:80]})",
+                    )
+                    return {"FINISHED"}
+                if ext not in (".fbx", ".glb", ".gltf"):
+                    self.report({"ERROR"}, f"Expected .fbx, .bvh, .glb, or .gltf file, got '{ext}'")
+                    return {"CANCELLED"}
+
+                before_objs = set(bpy.data.objects)
+                if ext in (".glb", ".gltf"):
+                    bpy.ops.import_scene.gltf(filepath=str(src_path))
+                else:
+                    bpy.ops.import_scene.fbx(filepath=str(src_path))
+                new_arms = [o for o in bpy.data.objects if o not in before_objs and o.type == "ARMATURE"]
+                if not new_arms:
+                    self.report({"ERROR"}, f"Imported {src_path.name} but found no armature")
+                    return {"CANCELLED"}
+                work_arm = new_arms[0]
+                cleanup_objs = [o for o in bpy.data.objects if o not in before_objs]
+                clip_stem = src_path.stem
+            else:
+                work_arm = context.active_object if (
+                    context.active_object is not None and context.active_object.type == "ARMATURE"
+                ) else next((o for o in scene.objects if o.type == "ARMATURE"), None)
+                if work_arm is None:
+                    self.report({"ERROR"}, "Select an Armature or choose an FBX/BVH file")
+                    return {"CANCELLED"}
+                cleanup_objs = []
+                clip_stem = work_arm.name
+
+            try:
+                all_names = [b.name for b in work_arm.data.bones]
+                existing = set(all_names)
+                for bone in list(work_arm.data.bones):
+                    mapped = _remap_bone_name(bone.name, all_names)
+                    if mapped != bone.name and mapped not in existing:
+                        existing.discard(bone.name)
+                        bone.name = mapped
+                        existing.add(mapped)
+
+                action = work_arm.animation_data.action if work_arm.animation_data else None
+                if action is not None:
+                    _assign_action_with_slot(work_arm, action)
+                    fr = getattr(action, "frame_range", None)
+                    if fr is not None and len(fr) >= 2 and float(fr[1]) >= float(fr[0]):
+                        start_f = int(math.floor(float(fr[0])))
+                        end_f = int(math.ceil(float(fr[1])))
+                    else:
+                        start_f, end_f = int(scene.frame_start), int(scene.frame_end)
+                else:
+                    start_f, end_f = int(scene.frame_start), int(scene.frame_end)
+
+                end_f = max(start_f, end_f)
+                clip_slug = re.sub(r"[^a-z0-9_]+", "_", clip_stem.lower()).strip("_") or "quick_clip"
+                dur_sec = max(1, end_f - start_f) / float(fps)
+                tmp_node = NodeData(
+                    id=clip_slug,
+                    start_frame=start_f,
+                    end_frame=end_f,
+                    duration_sec=dur_sec,
+                    looping=False,
+                )
+                _rm, bclips, _cs, _pr, _sr = _extract_node_frame_data_single_pass(
+                    scene=scene,
+                    armatures_by_role={"initiator": work_arm},
+                    node=tmp_node,
+                    fps=fps,
+                )
+                clip = bclips["initiator"]
+                resolved_pack_id = self.pack_id.strip() or f"quickpack.{clip_slug.replace('_', '-')}"
+                scene_data, meta = build_quick_pack_scene_data(
+                    clip=clip,
+                    pack_id=resolved_pack_id,
+                    pack_name=f"Quick Pack ({clip_stem})",
+                    scene_id=clip_slug,
+                    display_name=clip_stem.replace("_", " ").title(),
+                    bones=[b.name for b in work_arm.data.bones],
+                )
+                out_dir = _resolve_export_dir(context, default_leaf=f"quickpack-{clip_slug}")
+                manifest_path, _report_path = write_export_bundle(scene_data, out_dir)
+                _sync_export_dir(context, out_dir)
+                ok, msg = run_backlot_lint(manifest_path, cli_override)
+                self.report(
+                    {"INFO" if ok else "WARNING"},
+                    f"Quick-Pack -> {manifest_path} (loop={meta['looping']}, foot_markers={meta['foot_markers_added']}, lint={'OK' if ok else msg[:80]})",
+                )
+                return {"FINISHED"}
+            finally:
+                for obj in cleanup_objs:
+                    try:
+                        bpy.data.objects.remove(obj, do_unlink=True)
+                    except Exception:
+                        pass
+
+    class BACKLOT_OT_export_body_profile(bpy.types.Operator):
+        bl_idname = "backlot.export_body_profile"
+        bl_label = "Export body_profile.toml"
+        bl_description = (
+            "Measure the selected character mesh along canonical SKEL_* bones (95th-percentile "
+            "anterior/posterior/lateral thicknesses in mm), auto-classify @role:aux.* bones, "
+            "and write a lint-clean body_profile.toml"
+        )
+
+        body_id: bpy.props.StringProperty(  # type: ignore
+            name="Body ID",
+            description="Dot-namespaced body profile ID (e.g. acme.athletic-v1)",
+            default="",
+        )
+        refit_mode: bpy.props.EnumProperty(  # type: ignore
+            name="Default Garment Refit",
+            items=[
+                ("natural", "Natural", "Natural unrestrained silhouette"),
+                ("compressed", "Compressed", "Tight supportive / compression fit"),
+                ("squished", "Squished", "Snug form-fitting wrap"),
+                ("rigid_armor", "RigidArmor", "Hard armor shell"),
+            ],
+            default="natural",
+        )
+
+        def execute(self, context: Any) -> set:
+            scene = context.scene
+            mesh_obj = None
+            arm_obj = None
+            active = context.active_object
+            if active is not None and active.type == "MESH":
+                mesh_obj = active
+                if active.parent is not None and active.parent.type == "ARMATURE":
+                    arm_obj = active.parent
+            elif active is not None and active.type == "ARMATURE":
+                arm_obj = active
+                mesh_obj = next(
+                    (o for o in scene.objects if o.type == "MESH" and o.parent == arm_obj),
+                    None,
+                )
+            if mesh_obj is None:
+                mesh_obj = next((o for o in context.selected_objects if o.type == "MESH"), None)
+            if mesh_obj is None:
+                self.report({"ERROR"}, "Select a character Mesh (or its parent Armature) to calibrate")
+                return {"CANCELLED"}
+            if arm_obj is None:
+                for mod in getattr(mesh_obj, "modifiers", ()):
+                    if getattr(mod, "type", "") == "ARMATURE" and getattr(mod, "object", None) is not None:
+                        arm_obj = mod.object
+                        break
+            if arm_obj is None:
+                arm_obj = next((o for o in scene.objects if o.type == "ARMATURE"), None)
+
+            depsgraph = context.evaluated_depsgraph_get()
+            depsgraph.update()
+            mesh_eval = mesh_obj.evaluated_get(depsgraph)
+            eval_data = mesh_eval.to_mesh()
+            try:
+                mw = mesh_eval.matrix_world
+                verts = [
+                    (float((mw @ v.co).x), float((mw @ v.co).y), float((mw @ v.co).z))
+                    for v in eval_data.vertices
+                ]
+            finally:
+                mesh_eval.to_mesh_clear()
+
+            bone_positions: Dict[str, Tuple[float, float, float]] = {}
+            bone_names: List[str] = []
+            if arm_obj is not None:
+                arm_eval = arm_obj.evaluated_get(depsgraph)
+                bone_names = [b.name for b in arm_obj.data.bones]
+                for pbone in arm_eval.pose.bones:
+                    pos = (arm_eval.matrix_world @ pbone.matrix).to_translation()
+                    bone_positions[pbone.name] = (float(pos.x), float(pos.y), float(pos.z))
+
+            resolved_id = self.body_id.strip() or f"custom.{mesh_obj.name.lower()}"
+            profile = measure_mesh_body_profile_pure(
+                vertices=verts,
+                bone_positions=bone_positions,
+                bone_names=bone_names,
+                body_id=resolved_id,
+                name=mesh_obj.name,
+                default_refit_mode=self.refit_mode,
+            )
+            toml_text = format_body_profile_toml(profile)
+            out_dir = _resolve_export_dir(context, default_leaf="backlot-body-profiles")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            slug = profile["body"]["id"].replace(".", "_")
+            out_path = out_dir / f"{slug}_body_profile.toml"
+            out_path.write_text(toml_text, encoding="utf-8")
+
+            prefs = _get_addon_prefs(context)
+            cli_override = getattr(prefs, "backlot_cli_path", None) or None
+            ok, msg = run_backlot_lint(out_path, cli_override)
+            m = profile["metrics_mm"]
+            self.report(
+                {"INFO" if ok else "WARNING"},
+                f"Wrote {out_path} (chest={m['chest_anterior_mm']}/{m['chest_posterior_mm']}mm, "
+                f"pelvis={m['pelvis_anterior_mm']}/{m['pelvis_posterior_mm']}mm, "
+                f"aux={len(profile['aux_bones'])}, lint={'OK' if ok else msg[:80]})",
+            )
+            return {"FINISHED"}
+
+    class BACKLOT_OT_preflight_check(bpy.types.Operator):
+        bl_idname = "backlot.preflight_check"
+        bl_label = "Preflight Check (1-Click)"
+        bl_description = (
+            "Validate armature scale/rot, spine/root completeness, socket parent-bone orientation, "
+            ".bsdf bounds, and foot-floor height before exporting"
+        )
+
+        def execute(self, context: Any) -> set:
+            scene = context.scene
+            depsgraph = context.evaluated_depsgraph_get()
+            depsgraph.update()
+
+            armatures_info: List[Dict[str, Any]] = []
+            for obj in scene.objects:
+                if obj.type != "ARMATURE" or "backlot_role" not in obj:
+                    continue
+                arm_eval = obj.evaluated_get(depsgraph)
+                rot_q, scale = _mat_decompose_quat_scale_xyzw(arm_eval.matrix_world)
+                rot_deg = _quat_to_euler_xyz_deg(rot_q)
+                foot_zs: List[float] = []
+                for fb_name in ("SKEL_L_Foot", "SKEL_R_Foot"):
+                    pb = _find_pose_bone_canonical(arm_eval, fb_name)
+                    if pb is not None:
+                        foot_zs.append(float((arm_eval.matrix_world @ pb.matrix).to_translation().z))
+                armatures_info.append(
+                    {
+                        "name": obj.name,
+                        "role": str(obj["backlot_role"]),
+                        "scale": scale,
+                        "rotation_deg": rot_deg,
+                        "bones": [b.name for b in obj.data.bones],
+                        "foot_min_z": min(foot_zs) if foot_zs else None,
+                    }
+                )
+
+            sockets_info: List[Dict[str, Any]] = []
+            for obj in scene.objects:
+                if obj.type != "EMPTY":
+                    continue
+                sname = parse_socket_empty_name(obj.name)
+                if sname is None:
+                    continue
+                pbone = (
+                    str(obj.parent_bone).strip()
+                    if getattr(obj, "parent_type", None) == "BONE" and getattr(obj, "parent_bone", "")
+                    else str(obj.get("backlot_parent_bone", "")).strip()
+                )
+                rot_e = getattr(obj, "rotation_euler", None)
+                srot = (
+                    (math.degrees(float(rot_e.x)), math.degrees(float(rot_e.y)), math.degrees(float(rot_e.z)))
+                    if rot_e is not None
+                    else (0.0, 0.0, 0.0)
+                )
+                sockets_info.append(
+                    {
+                        "name": sname,
+                        "parent_bone": pbone,
+                        "kind": str(obj.get("backlot_socket_kind", "point")),
+                        "rotation_deg": srot,
+                        "entry_radius_m": obj.get("entry_radius_m", obj.get("backlot_entry_radius_m")),
+                        "min_depth_m": obj.get("min_depth_m", obj.get("backlot_min_depth_m")),
+                        "max_depth_m": obj.get("max_depth_m", obj.get("backlot_max_depth_m")),
+                        "sdf_path": obj.get("sdf_path", obj.get("backlot_sdf_path")),
+                    }
+                )
+
+            base_dir = str(getattr(scene, "backlot_export_dir", "") or "").strip() or None
+            result = run_preflight_checks_pure(
+                {
+                    "unit_scale": float(scene.unit_settings.scale_length),
+                    "fps": int(scene.render.fps),
+                    "armatures": armatures_info,
+                    "sockets": sockets_info,
+                    "base_dir": base_dir,
+                }
+            )
+            for issue in result["issues"]:
+                print(
+                    f"[Backlot Preflight] {issue['severity'].upper()} {issue['code']} "
+                    f"({issue['target']}): {issue['message']} -> Fix: {issue['hint']}"
+                )
+            if result["ok"] and result["warning_count"] == 0:
+                self.report({"INFO"}, "Backlot Preflight OK: 0 errors, 0 warnings — ready to export!")
+            elif result["ok"]:
+                top = result["issues"][0]
+                self.report(
+                    {"WARNING"},
+                    f"Preflight passed with {result['warning_count']} warning(s): {top['message']} ({top['hint']})",
+                )
+            else:
+                first_err = next(i for i in result["issues"] if i["severity"] == "error")
+                self.report(
+                    {"ERROR"},
+                    f"Preflight failed ({result['error_count']} error(s)): {first_err['message']} -> {first_err['hint']}",
                 )
             return {"FINISHED"}
 
@@ -4681,6 +7737,8 @@ if HAS_BPY:
             author_col = author_box.column(align=True)
             author_col.operator("backlot.setup_role", text="Setup Actor Role", icon="ARMATURE_DATA")
             author_col.operator("backlot.import_animation", text="Import Anim (FBX/BVH)", icon="IMPORT")
+            author_col.operator("backlot.quick_pack_from_fbx", text="Quick-Pack FBX/BVH (1-Click)", icon="PACKAGE")
+            author_col.operator("backlot.export_body_profile", text="Export body_profile.toml", icon="MESH_DATA")
             author_col.operator("backlot.add_contact_pin", text="Add Contact Pin", icon="EMPTY_AXIS")
             author_col.operator("backlot.add_socket", text="Add Mesh Socket", icon="EMPTY_ARROWS")
             author_col.operator("backlot.bake_local_sdf", text="Bake Local SDF", icon="MOD_SOLIDIFY")
@@ -4694,6 +7752,7 @@ if HAS_BPY:
             export_box.label(text="2. Export & Live Studio", icon="EXPORT")
             export_box.prop(scene, "backlot_export_dir", text="Dir")
             export_col = export_box.column(align=True)
+            export_col.operator("backlot.preflight_check", text="Preflight Check (1-Click)", icon="CHECKMARK")
             export_op = export_col.operator("export_scene.backlot_pack", text="Export & Lint Pack", icon="EXPORT")
             export_op.use_scene_dir = True
             export_col.operator("backlot.preview_studio", text="Preview in Backlot Studio", icon="PLAY")
@@ -4740,6 +7799,9 @@ if HAS_BPY:
         BacklotAddonPreferences,
         BACKLOT_OT_setup_role,
         BACKLOT_OT_import_animation,
+        BACKLOT_OT_quick_pack_from_fbx,
+        BACKLOT_OT_export_body_profile,
+        BACKLOT_OT_preflight_check,
         BACKLOT_OT_add_contact_pin,
         BACKLOT_OT_add_socket,
         BACKLOT_OT_bake_local_sdf,
@@ -4783,7 +7845,7 @@ def _build_demo_bsdf_bytes() -> bytes:
     return bake_sdf_from_sampler(
         dims=(16, 16, 16),
         voxel_size_mm=10.0,
-        origin_local=(-0.08, -0.08, -0.08),
+        origin_local=(-0.075, -0.075, -0.075),
         parent_bone_id=0,
         sampler_fn=lambda p: math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) - 0.05,
     )
@@ -4794,6 +7856,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--demo-export", type=Path, help="Write a validated demo pack to OUT_DIR")
     parser.add_argument("--convert-bvh", type=Path, help="Convert a BVH file into a verified .bclip + starter manifest.toml")
     parser.add_argument("--out", type=Path, default=None, help="Output directory for --convert-bvh")
+    parser.add_argument(
+        "--up-axis",
+        type=str,
+        choices=("auto", "y", "z"),
+        default="auto",
+        help="Override BVH up-axis conversion for --convert-bvh (default: auto)",
+    )
+    parser.add_argument(
+        "--unit-scale",
+        type=float,
+        default=None,
+        help="Override BVH unit scale to meters for --convert-bvh (e.g. 0.01 for cm, default: auto)",
+    )
     parser.add_argument("--test-bsdf", action="store_true", help="Run standalone .bsdf v1 serialization & verification checks")
     parser.add_argument("--lint", action="store_true", help="Run backlot-cli lint automatically after export")
     parser.add_argument("--lint-bin", type=str, default=None, help="Optional path to backlot-cli binary")
@@ -4801,7 +7876,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.convert_bvh:
         out_dir = args.out if args.out is not None else args.convert_bvh.parent / f"{args.convert_bvh.stem}_pack"
-        bclip_path, manifest_path, info = convert_bvh_file_to_pack(args.convert_bvh, out_dir)
+        bclip_path, manifest_path, info = convert_bvh_file_to_pack(
+            args.convert_bvh, out_dir, up_axis=args.up_axis, unit_scale=args.unit_scale
+        )
         print(
             f"[backlot-export] converted {args.convert_bvh} -> {bclip_path} "
             f"({info['bone_count']} bones, {info['frame_count']} frames @ {info['fps']} fps, "

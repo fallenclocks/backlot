@@ -840,10 +840,11 @@ pub fn run_boot_selftest() -> BootSelfTestReport {
         bones::SKEL_R_HAND, default_biped_bones, SkeletonMetrics, TransformPod,
     };
     use backlot_stage::{
-        damper_exact, solve_corridor_contact, solve_multi_chain_ik, ActorSpringBoneRuntime,
-        CorridorGeometry, CorridorSolveInput, EffectorAlignMode, EffectorTarget, GarmentRegistry,
-        GarmentSlot, GarmentState, LocalSdfGrid, LocalSdfHeader, MultiChainIkConfig,
-        SpringBoneSpec,
+        damper_exact, sample_corridor_hermite_spline_at_depth, select_best_corridor,
+        solve_corridor_contact, solve_multi_chain_ik, ActorSpringBoneRuntime, CorridorCandidate,
+        CorridorGeometry, CorridorSelectionConfig, CorridorSolveInput, DepthWaypoint,
+        EffectorAlignMode, EffectorTarget, GarmentRegistry, GarmentSlot, GarmentState,
+        LocalSdfGrid, LocalSdfHeader, MultiChainIkConfig, SpringBoneSpec,
     };
 
     let suite_start = Instant::now();
@@ -933,12 +934,82 @@ pub fn run_boot_selftest() -> BootSelfTestReport {
             probe_yield: 0.5,
             corridor_yield: 0.5,
         });
-        let ok = out.telemetry.depth_m.is_finite() && out.telemetry.normalized_depth.is_finite();
+        let vec3 = |x: f32, y: f32, z: f32| {
+            TransformPod {
+                position: [x, y, z],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            }
+            .position_vec3()
+        };
+        let front_cand = CorridorCandidate {
+            id: "front",
+            corridor_world,
+            corridor: CorridorGeometry {
+                entry_radius_m: 0.14,
+                min_depth_m: 0.0,
+                max_depth_m: 0.4,
+                curve_bend_deg: [0.0, 0.0],
+                max_cone_deg: 35.0,
+            },
+            approach_angle_deg: 100.0,
+            aim_angle_deg: 25.0,
+            hold_aim_angle_deg: 40.0,
+        };
+        let rear_cand = CorridorCandidate {
+            id: "rear",
+            corridor_world: TransformPod {
+                position: [0.0, 0.0, 0.9],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            ..front_cand.clone()
+        };
+        let sel_cfg = CorridorSelectionConfig::default();
+        let rear_rejected = select_best_corridor(
+            probe_base,
+            probe_tip.position_vec3(),
+            Some(vec3(0.0, 1.0, 0.0)),
+            std::slice::from_ref(&rear_cand),
+            None,
+            &sel_cfg,
+        )
+        .selected_id
+        .is_none();
+        let front_locked = select_best_corridor(
+            probe_base,
+            probe_tip.position_vec3(),
+            Some(vec3(0.0, 1.0, 0.0)),
+            &[rear_cand, front_cand],
+            None,
+            &sel_cfg,
+        )
+        .selected_id
+        .as_deref()
+            == Some("front");
+        let wp = DepthWaypoint {
+            depth_m: 0.12,
+            offset_local: [0.01, 0.12, 0.03],
+            pre_resolved_corridor_local: true,
+            ..Default::default()
+        };
+        let (sp_pos, sp_tan) =
+            sample_corridor_hermite_spline_at_depth(&[wp], [0.0, 0.0], 0.4, 0.12);
+        let spline_ok = sp_pos.is_finite()
+            && sp_tan.is_finite()
+            && (sp_pos - vec3(0.01, 0.12, 0.03)).length() < 1e-4;
+
+        let ok = out.telemetry.depth_m.is_finite()
+            && out.telemetry.normalized_depth.is_finite()
+            && rear_rejected
+            && front_locked
+            && spline_ok;
         checks.push(BootSelfTestCheck {
             name: "corridor_solver".into(),
             passed: ok,
             elapsed_us: t0.elapsed().as_micros() as u64,
-            detail: format!("depth_m={:.4}", out.telemetry.depth_m),
+            detail: format!(
+                "depth_m={:.4}, front_lock={front_locked}, rear_rej={rear_rejected}, spline_y={:.3}",
+                out.telemetry.depth_m, sp_pos.y
+            ),
         });
     }
 
@@ -977,19 +1048,49 @@ pub fn run_boot_selftest() -> BootSelfTestReport {
             max_offset_mm: 40.0,
             max_rot_deg: 20.0,
             gravity_bias: [0.0, 0.0, -1.0],
+            soft_clamp: true,
+            squash_strength: 0.2,
+            ..SpringBoneSpec::default()
         }];
-        let poses = [(800u16, TransformPod::IDENTITY)];
+        let bone_id = backlot_bridge::resolve_bone_id(&specs[0].bone);
+        let poses = [(bone_id, TransformPod::IDENTITY)];
+        let imp = TransformPod {
+            position: [0.0, 2.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+        .position_vec3();
+        rt.push_delayed_impulse(bone_id, 0.0, imp);
         let out = rt.step(&specs, &poses, &[], 1.0 / 60.0);
-        let ok = out.len() == 1
-            && out[0]
-                .local_translation
-                .map(|t| t.iter().all(|c| c.is_finite()))
-                .unwrap_or(false);
+        let trans_ok = out
+            .first()
+            .and_then(|o| o.local_translation)
+            .map(|t| {
+                t.iter().all(|c| c.is_finite())
+                    && (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt() < 0.04
+            })
+            .unwrap_or(false);
+        let scale_ok = out
+            .first()
+            .and_then(|o| o.local_scale)
+            .map(|[sx, sy, sz]| {
+                sx.is_finite()
+                    && sy.is_finite()
+                    && sz.is_finite()
+                    && sy < 1.0
+                    && sx > 1.0
+                    && sz > 1.0
+                    && (sx * sy * sz - 1.0).abs() < 0.06
+            })
+            .unwrap_or(false);
+        let ok = out.len() == 1 && trans_ok && scale_ok;
         checks.push(BootSelfTestCheck {
             name: "spring_bones".into(),
             passed: ok,
             elapsed_us: t0.elapsed().as_micros() as u64,
-            detail: format!("channels={}", out.len()),
+            detail: format!(
+                "channels={}, soft_clamp_ok={trans_ok}, squash_ok={scale_ok}",
+                out.len()
+            ),
         });
     }
 

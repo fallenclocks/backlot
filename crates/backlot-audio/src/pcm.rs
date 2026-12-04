@@ -1,8 +1,13 @@
+use std::io::Cursor;
+
+use lewton::inside_ogg::OggStreamReader;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Maximum permitted raw audio file size decoded from disk or VFS (`32 MiB`).
 pub const MAX_AUDIO_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum decoded mono sample count permitted from compressed Ogg Vorbis streams (`~5.8 min @ 48 kHz`).
+pub const MAX_DECODED_AUDIO_SAMPLES: usize = 16 * 1024 * 1024;
 
 /// Supported audio container/stream formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,8 +274,69 @@ impl AudioClipBuffer {
         ))
     }
 
-    /// Decode WAV directly, or validate Ogg (`BLPCM1` embedded PCM fallback succeeds; compressed
-    /// Vorbis/Opus returns a clean `UnsupportedFormat` without invoking external libraries).
+    /// Decode a standard Ogg Vorbis bitstream into normalized mono `f32` samples using pure-Rust `lewton`.
+    pub fn from_ogg_vorbis_bytes(bytes: &[u8]) -> Result<Self, AudioError> {
+        if bytes.len() > MAX_AUDIO_FILE_BYTES {
+            return Err(AudioError::TooLarge {
+                size: bytes.len(),
+                max: MAX_AUDIO_FILE_BYTES,
+            });
+        }
+        let mut reader = OggStreamReader::new(Cursor::new(bytes))
+            .map_err(|err| AudioError::InvalidOgg(format!("vorbis header decode failed: {err}")))?;
+        let sample_rate = reader.ident_hdr.audio_sample_rate;
+        let channels = usize::from(reader.ident_hdr.audio_channels);
+        if sample_rate == 0 || channels == 0 {
+            return Err(AudioError::InvalidOgg(
+                "vorbis stream declared zero sample_rate or channels".into(),
+            ));
+        }
+
+        let mut samples_mono = Vec::new();
+        while let Some(planar) = reader
+            .read_dec_packet_generic::<Vec<Vec<f32>>>()
+            .map_err(|err| AudioError::InvalidOgg(format!("vorbis packet decode failed: {err}")))?
+        {
+            if planar.is_empty() {
+                continue;
+            }
+            let packet_frames = planar[0].len();
+            if packet_frames == 0 {
+                continue;
+            }
+            if samples_mono.len().saturating_add(packet_frames) > MAX_DECODED_AUDIO_SAMPLES {
+                return Err(AudioError::TooLarge {
+                    size: samples_mono
+                        .len()
+                        .saturating_add(packet_frames)
+                        .saturating_mul(4),
+                    max: MAX_DECODED_AUDIO_SAMPLES.saturating_mul(4),
+                });
+            }
+            let ch_count = planar.len();
+            let inv_ch = (ch_count as f32).recip();
+            samples_mono.reserve(packet_frames);
+            for frame_idx in 0..packet_frames {
+                let mut sum = 0.0f32;
+                for ch in &planar {
+                    if let Some(&s) = ch.get(frame_idx) {
+                        if s.is_finite() {
+                            sum += s;
+                        }
+                    }
+                }
+                samples_mono.push((sum * inv_ch).clamp(-1.0, 1.0));
+            }
+        }
+
+        Ok(Self {
+            sample_rate,
+            samples_mono,
+        })
+    }
+
+    /// Decode WAV (`u8`/`i16`/`f32`), Ogg Vorbis (pure-Rust `lewton`), or Backlot `BLPCM1`
+    /// PCM-in-Ogg fallback. Ogg Opus returns a clean `UnsupportedFormat`.
     pub fn from_ogg_or_pcm_fallback(bytes: &[u8]) -> Result<Self, AudioError> {
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
             return Self::from_wav_bytes(bytes);
@@ -285,8 +351,9 @@ impl AudioClipBuffer {
                 }
                 Self::from_pcm16_le(&payload[12..], info.sample_rate, u16::from(info.channels))
             }
-            OggCodec::Vorbis | OggCodec::Opus => Err(AudioError::UnsupportedFormat(format!(
-                "valid {:?} Ogg stream ({} ch @ {} Hz) requires runtime codec decoder",
+            OggCodec::Vorbis => Self::from_ogg_vorbis_bytes(bytes),
+            OggCodec::Opus => Err(AudioError::UnsupportedFormat(format!(
+                "valid {:?} Ogg stream ({} ch @ {} Hz) requires Opus codec decoder",
                 info.codec, info.channels, info.sample_rate
             ))),
         }

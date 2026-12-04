@@ -22,8 +22,32 @@ pub struct TwoBoneIkResult {
     pub pole_flip_detected: bool,
 }
 
-/// Analytic Law-of-Cosines Two-Bone IK solver with 0.995 soft-stretch clamping
-/// to prevent knee/elbow hyperextension popping and explicit pole-vector validation.
+/// $C^1$-smooth `tanh` soft-stretch distance mapping across `0.94..0.992 * (upper_len + lower_len)`
+/// eliminating knee/elbow lock-out snap kinks while preserving exact reach continuity at `0.94 * L`.
+pub fn soft_stretch_ik_reach(raw_dist: f32, upper_len: f32, lower_len: f32) -> (f32, bool) {
+    let total_len = (upper_len + lower_len).max(1e-4);
+    let soft_start = (total_len * 0.94).max(1e-4);
+    let max_reach = (total_len * 0.992).max(soft_start + 1e-5);
+    let soft_span = (max_reach - soft_start).max(1e-5);
+    let diff_reach = (upper_len - lower_len).abs();
+    let min_reach = diff_reach
+        .max(0.02_f32.min(max_reach * 0.99))
+        .min(max_reach);
+
+    if raw_dist <= min_reach {
+        (min_reach, false)
+    } else if raw_dist <= soft_start {
+        (raw_dist, false)
+    } else {
+        let u = ((raw_dist - soft_start) / soft_span).max(0.0);
+        let damped = (soft_start + soft_span * u.tanh()).clamp(min_reach, max_reach);
+        (damped, true)
+    }
+}
+
+/// Analytic Law-of-Cosines Two-Bone IK solver with $C^1$ `tanh` soft-stretch clamping
+/// across `0.94..0.992 * (L1 + L2)` to prevent knee/elbow hyperextension popping and
+/// explicit pole-vector validation.
 pub fn solve_two_bone_ik(
     root: Vec3,
     target: Vec3,
@@ -73,14 +97,8 @@ pub fn solve_two_bone_ik(
         };
     }
 
-    let max_reach = ((upper_len + lower_len) * 0.995).max(1e-4);
-    let diff_reach = (upper_len - lower_len).abs();
-    let min_reach = diff_reach
-        .max(0.02_f32.min(max_reach * 0.99))
-        .min(max_reach);
-
-    let hyperextension_clamped = raw_dist > max_reach;
-    let clamped_dist = raw_dist.clamp(min_reach, max_reach);
+    let (clamped_dist, hyperextension_clamped) =
+        soft_stretch_ik_reach(raw_dist, upper_len, lower_len);
 
     let dir = if raw_dist > 1e-5 {
         to_target / raw_dist
@@ -447,15 +465,16 @@ pub fn solve_pair_alignment_probe(
     let lower_leg = actor_a.lower_leg_mm as f32 / 1000.0;
     let heel_m = actor_a.heel_offset_mm as f32 / 1000.0;
 
-    // Standing pelvis height uses 0.99 * (upper_leg + lower_leg) so feet rest at heel height, never floating.
-    let standing_pelvis_z = a_pelvis_z.min(ground_z + heel_m + (upper_leg + lower_leg) * 0.99);
+    // Standing pelvis height uses 0.975 * (upper_leg + lower_leg) so feet rest naturally at heel height
+    // with slight anatomical knee compliance inside the C1 tanh soft-stretch envelope.
+    let standing_pelvis_z = a_pelvis_z.min(ground_z + heel_m + (upper_leg + lower_leg) * 0.975);
     let standing_drop = (a_pelvis_z - standing_pelvis_z).max(0.0);
 
     let b_upper_leg = (actor_b.upper_leg_mm as f32 / 1000.0).max(0.05);
     let b_lower_leg = (actor_b.lower_leg_mm as f32 / 1000.0).max(0.05);
     let b_heel_m = actor_b.heel_offset_mm as f32 / 1000.0;
     let b_standing_pelvis_z =
-        b_pelvis_z.min(ground_z + b_heel_m + (b_upper_leg + b_lower_leg) * 0.99);
+        b_pelvis_z.min(ground_z + b_heel_m + (b_upper_leg + b_lower_leg) * 0.975);
     let b_standing_drop = (b_pelvis_z - b_standing_pelvis_z).max(0.0);
     let b_adjusted_shoulder_z = b_shoulder_z - b_standing_drop;
 
@@ -721,13 +740,63 @@ pub fn solve_bone_space_ik_with_pole(
 // ============================================================================
 
 /// Anatomical swing-twist cone and axial twist limits for a skeletal joint in local space.
+///
+/// Supports asymmetric pitch (`[min_pitch_deg, max_pitch_deg]`) and yaw
+/// (`[min_yaw_deg, max_yaw_deg]`) bounds so anatomical hinge joints (knees, elbows, hips)
+/// prevent hyperextension while preserving full flexion range.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JointSwingTwistLimit {
     pub twist_axis: Vec3,
+    pub min_pitch_deg: f32,
     pub max_pitch_deg: f32,
+    pub min_yaw_deg: f32,
     pub max_yaw_deg: f32,
     pub min_twist_deg: f32,
     pub max_twist_deg: f32,
+}
+
+impl JointSwingTwistLimit {
+    /// Construct a symmetric swing cone `[-max_pitch_deg, +max_pitch_deg]` ×
+    /// `[-max_yaw_deg, +max_yaw_deg]` with signed axial twist limits.
+    pub const fn symmetric(
+        twist_axis: Vec3,
+        max_pitch_deg: f32,
+        max_yaw_deg: f32,
+        min_twist_deg: f32,
+        max_twist_deg: f32,
+    ) -> Self {
+        Self {
+            twist_axis,
+            min_pitch_deg: -max_pitch_deg,
+            max_pitch_deg,
+            min_yaw_deg: -max_yaw_deg,
+            max_yaw_deg,
+            min_twist_deg,
+            max_twist_deg,
+        }
+    }
+
+    /// Construct an asymmetric swing cone `[min_pitch_deg, max_pitch_deg]` ×
+    /// `[min_yaw_deg, max_yaw_deg]` with signed axial twist limits.
+    pub const fn asymmetric(
+        twist_axis: Vec3,
+        min_pitch_deg: f32,
+        max_pitch_deg: f32,
+        min_yaw_deg: f32,
+        max_yaw_deg: f32,
+        min_twist_deg: f32,
+        max_twist_deg: f32,
+    ) -> Self {
+        Self {
+            twist_axis,
+            min_pitch_deg,
+            max_pitch_deg,
+            min_yaw_deg,
+            max_yaw_deg,
+            min_twist_deg,
+            max_twist_deg,
+        }
+    }
 }
 
 /// Decompose a local quaternion `q` into `(swing, twist)` around `twist_axis` such that
@@ -799,57 +868,116 @@ pub fn clamp_local_rotation_swing_twist(q: Quat, limit: &JointSwingTwistLimit) -
     };
     let clamped_twist = Quat::from_axis_angle(axis, twist_rad.clamp(lo, hi));
 
-    // 2. Clamp swing onto elliptical cone (pitch_axis, yaw_axis) perpendicular to `axis`.
+    // 2. Clamp swing onto asymmetric elliptical cone
+    //    `[min_pitch_deg, max_pitch_deg]` × `[min_yaw_deg, max_yaw_deg]` perpendicular to `axis`.
     let s = if swing.w < 0.0 { -swing } else { swing };
     let s_vec = Vec3::new(s.x, s.y, s.z);
     let s_perp = s_vec - axis * s_vec.dot(axis);
     let s_len = s_perp.length();
 
-    let clamped_swing = if s_len <= 1e-7 {
-        Quat::IDENTITY
+    let raw_min_p = if limit.min_pitch_deg.is_finite() {
+        limit.min_pitch_deg.to_radians()
     } else {
-        let ref_vec = if axis.x.abs() < 0.9 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
-        let pitch_axis = (ref_vec - axis * ref_vec.dot(axis)).normalize();
-        let yaw_axis = axis.cross(pitch_axis).normalize();
+        -std::f32::consts::PI
+    };
+    let raw_max_p = if limit.max_pitch_deg.is_finite() {
+        limit.max_pitch_deg.to_radians()
+    } else {
+        std::f32::consts::PI
+    };
+    let (min_p, max_p) = if raw_min_p <= raw_max_p {
+        (raw_min_p, raw_max_p)
+    } else {
+        (raw_max_p, raw_min_p)
+    };
 
+    let raw_min_y = if limit.min_yaw_deg.is_finite() {
+        limit.min_yaw_deg.to_radians()
+    } else {
+        -std::f32::consts::PI
+    };
+    let raw_max_y = if limit.max_yaw_deg.is_finite() {
+        limit.max_yaw_deg.to_radians()
+    } else {
+        std::f32::consts::PI
+    };
+    let (min_y, max_y) = if raw_min_y <= raw_max_y {
+        (raw_min_y, raw_max_y)
+    } else {
+        (raw_max_y, raw_min_y)
+    };
+
+    let ref_vec = if axis.x.abs() < 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let pitch_axis = (ref_vec - axis * ref_vec.dot(axis)).normalize();
+    let yaw_axis = axis.cross(pitch_axis).normalize();
+
+    let (theta_pitch, theta_yaw) = if s_len <= 1e-7 {
+        (0.0_f32, 0.0_f32)
+    } else {
         let theta = 2.0 * s_len.atan2(s.w);
         let u = s_perp / s_len;
-        let theta_pitch = theta * u.dot(pitch_axis);
-        let theta_yaw = theta * u.dot(yaw_axis);
+        (theta * u.dot(pitch_axis), theta * u.dot(yaw_axis))
+    };
 
-        let max_p = if limit.max_pitch_deg.is_finite() {
-            limit.max_pitch_deg.max(0.0).to_radians()
+    let origin_inside = min_p <= 0.0 && max_p >= 0.0 && min_y <= 0.0 && max_y >= 0.0;
+    let (cp, cy, was_clamped) = if origin_inside {
+        let lim_p = if theta_pitch >= 0.0 { max_p } else { -min_p };
+        let lim_y = if theta_yaw >= 0.0 { max_y } else { -min_y };
+        if lim_p <= 1e-6 && lim_y <= 1e-6 {
+            (0.0, 0.0, s_len > 1e-7)
+        } else if lim_p <= 1e-6 {
+            let cy = theta_yaw.clamp(min_y, max_y);
+            (0.0, cy, theta_pitch.abs() > 1e-7 || (cy - theta_yaw).abs() > 1e-7)
+        } else if lim_y <= 1e-6 {
+            let cp = theta_pitch.clamp(min_p, max_p);
+            (cp, 0.0, theta_yaw.abs() > 1e-7 || (cp - theta_pitch).abs() > 1e-7)
         } else {
-            std::f32::consts::PI
-        };
-        let max_y = if limit.max_yaw_deg.is_finite() {
-            limit.max_yaw_deg.max(0.0).to_radians()
-        } else {
-            std::f32::consts::PI
-        };
-
-        if max_p <= 1e-6 && max_y <= 1e-6 {
-            Quat::IDENTITY
-        } else if max_p <= 1e-6 {
-            Quat::from_axis_angle(yaw_axis, theta_yaw.clamp(-max_y, max_y))
-        } else if max_y <= 1e-6 {
-            Quat::from_axis_angle(pitch_axis, theta_pitch.clamp(-max_p, max_p))
-        } else {
-            let norm_sq = (theta_pitch / max_p).powi(2) + (theta_yaw / max_y).powi(2);
+            let norm_sq = (theta_pitch / lim_p).powi(2) + (theta_yaw / lim_y).powi(2);
             if norm_sq > 1.0 {
                 let scale = 1.0 / norm_sq.sqrt();
-                let cp = theta_pitch * scale;
-                let cy = theta_yaw * scale;
-                let new_theta = (cp * cp + cy * cy).sqrt();
-                let new_axis = (pitch_axis * cp + yaw_axis * cy).normalize();
-                Quat::from_axis_angle(new_axis, new_theta)
+                (theta_pitch * scale, theta_yaw * scale, true)
             } else {
-                s
+                (theta_pitch, theta_yaw, false)
             }
+        }
+    } else {
+        // Shifted elliptical cone where origin lies outside `[min_p, max_p] × [min_y, max_y]`.
+        let center_p = 0.5 * (min_p + max_p);
+        let center_y = 0.5 * (min_y + max_y);
+        let rx = 0.5 * (max_p - min_p);
+        let ry = 0.5 * (max_y - min_y);
+        let dp = theta_pitch - center_p;
+        let dy = theta_yaw - center_y;
+        if rx <= 1e-6 && ry <= 1e-6 {
+            (center_p, center_y, true)
+        } else if rx <= 1e-6 {
+            (center_p, theta_yaw.clamp(min_y, max_y), true)
+        } else if ry <= 1e-6 {
+            (theta_pitch.clamp(min_p, max_p), center_y, true)
+        } else {
+            let norm_sq = (dp / rx).powi(2) + (dy / ry).powi(2);
+            if norm_sq > 1.0 {
+                let scale = 1.0 / norm_sq.sqrt();
+                (center_p + dp * scale, center_y + dy * scale, true)
+            } else {
+                (theta_pitch, theta_yaw, false)
+            }
+        }
+    };
+
+    let clamped_swing = if !was_clamped {
+        if s_len <= 1e-7 { Quat::IDENTITY } else { s }
+    } else {
+        let new_theta = (cp * cp + cy * cy).sqrt();
+        if new_theta <= 1e-7 {
+            Quat::IDENTITY
+        } else {
+            let new_axis = (pitch_axis * cp + yaw_axis * cy).normalize();
+            Quat::from_axis_angle(new_axis, new_theta)
         }
     };
 
@@ -862,92 +990,64 @@ pub fn clamp_local_rotation_swing_twist(q: Quat, limit: &JointSwingTwistLimit) -
 }
 
 /// Anatomically calibrated default swing-twist limits for canonical `rage9_biped_v1` joints.
+///
+/// Sign convention in `z_up_rh` (`-Y` forward, `+X` left, `+Z` up) for limbs with
+/// `twist_axis = Vec3::NEG_Z` (`pitch_axis = Vec3::X`):
+/// - Positive pitch (`+theta`) rotates downward `-Z` toward backward `+Y` (knee flexion,
+///   hip extension, elbow hyperextension).
+/// - Negative pitch (`-theta`) rotates downward `-Z` toward forward `-Y` (elbow flexion,
+///   hip flexion, knee hyperextension).
 pub fn default_joint_limit_for_bone(bone_id: u16) -> Option<JointSwingTwistLimit> {
     match bone_id {
-        SKEL_SPINE0 => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::Z,
-            max_pitch_deg: 20.0,
-            max_yaw_deg: 15.0,
-            min_twist_deg: -18.0,
-            max_twist_deg: 18.0,
-        }),
-        SKEL_SPINE1 => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::Z,
-            max_pitch_deg: 22.0,
-            max_yaw_deg: 15.0,
-            min_twist_deg: -20.0,
-            max_twist_deg: 20.0,
-        }),
-        SKEL_SPINE2 => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::Z,
-            max_pitch_deg: 22.0,
-            max_yaw_deg: 15.0,
-            min_twist_deg: -22.0,
-            max_twist_deg: 22.0,
-        }),
-        SKEL_SPINE3 => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::Z,
-            max_pitch_deg: 20.0,
-            max_yaw_deg: 15.0,
-            min_twist_deg: -20.0,
-            max_twist_deg: 20.0,
-        }),
-        SKEL_NECK_1 => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::Z,
-            max_pitch_deg: 35.0,
-            max_yaw_deg: 30.0,
-            min_twist_deg: -45.0,
-            max_twist_deg: 45.0,
-        }),
-        SKEL_HEAD => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::Z,
-            max_pitch_deg: 40.0,
-            max_yaw_deg: 30.0,
-            min_twist_deg: -55.0,
-            max_twist_deg: 55.0,
-        }),
-        SKEL_L_CLAVICLE => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::X,
-            max_pitch_deg: 25.0,
-            max_yaw_deg: 25.0,
-            min_twist_deg: -15.0,
-            max_twist_deg: 15.0,
-        }),
-        SKEL_R_CLAVICLE => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::NEG_X,
-            max_pitch_deg: 25.0,
-            max_yaw_deg: 25.0,
-            min_twist_deg: -15.0,
-            max_twist_deg: 15.0,
-        }),
-        SKEL_L_UPPER_ARM | SKEL_R_UPPER_ARM => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::NEG_Z,
-            max_pitch_deg: 110.0,
-            max_yaw_deg: 95.0,
-            min_twist_deg: -75.0,
-            max_twist_deg: 85.0,
-        }),
-        SKEL_L_FOREARM | SKEL_R_FOREARM => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::NEG_Z,
-            max_pitch_deg: 145.0,
-            max_yaw_deg: 10.0,
-            min_twist_deg: -15.0,
-            max_twist_deg: 80.0,
-        }),
-        SKEL_L_THIGH | SKEL_R_THIGH => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::NEG_Z,
-            max_pitch_deg: 115.0,
-            max_yaw_deg: 55.0,
-            min_twist_deg: -40.0,
-            max_twist_deg: 45.0,
-        }),
-        SKEL_L_CALF | SKEL_R_CALF => Some(JointSwingTwistLimit {
-            twist_axis: Vec3::NEG_Z,
-            max_pitch_deg: 140.0,
-            max_yaw_deg: 8.0,
-            min_twist_deg: -10.0,
-            max_twist_deg: 10.0,
-        }),
+        SKEL_SPINE0 => Some(JointSwingTwistLimit::symmetric(Vec3::Z, 20.0, 15.0, -18.0, 18.0)),
+        SKEL_SPINE1 => Some(JointSwingTwistLimit::symmetric(Vec3::Z, 22.0, 15.0, -20.0, 20.0)),
+        SKEL_SPINE2 => Some(JointSwingTwistLimit::symmetric(Vec3::Z, 22.0, 15.0, -22.0, 22.0)),
+        SKEL_SPINE3 => Some(JointSwingTwistLimit::symmetric(Vec3::Z, 20.0, 15.0, -20.0, 20.0)),
+        SKEL_NECK_1 => Some(JointSwingTwistLimit::symmetric(Vec3::Z, 35.0, 30.0, -45.0, 45.0)),
+        SKEL_HEAD => Some(JointSwingTwistLimit::symmetric(Vec3::Z, 40.0, 30.0, -55.0, 55.0)),
+        SKEL_L_CLAVICLE => {
+            Some(JointSwingTwistLimit::symmetric(Vec3::X, 25.0, 25.0, -15.0, 15.0))
+        }
+        SKEL_R_CLAVICLE => {
+            Some(JointSwingTwistLimit::symmetric(Vec3::NEG_X, 25.0, 25.0, -15.0, 15.0))
+        }
+        SKEL_L_UPPER_ARM | SKEL_R_UPPER_ARM => Some(JointSwingTwistLimit::symmetric(
+            Vec3::NEG_Z,
+            110.0,
+            95.0,
+            -75.0,
+            85.0,
+        )),
+        // Elbow: bends forward (-145 deg flexion), max +5 deg backward hyperextension.
+        SKEL_L_FOREARM | SKEL_R_FOREARM => Some(JointSwingTwistLimit::asymmetric(
+            Vec3::NEG_Z,
+            -145.0,
+            5.0,
+            -10.0,
+            10.0,
+            -15.0,
+            80.0,
+        )),
+        // Hip: flexes forward up to -115 deg, extends backward up to +30 deg.
+        SKEL_L_THIGH | SKEL_R_THIGH => Some(JointSwingTwistLimit::asymmetric(
+            Vec3::NEG_Z,
+            -115.0,
+            30.0,
+            -55.0,
+            55.0,
+            -40.0,
+            45.0,
+        )),
+        // Knee: flexes backward up to +140 deg, max -5 deg forward hyperextension.
+        SKEL_L_CALF | SKEL_R_CALF => Some(JointSwingTwistLimit::asymmetric(
+            Vec3::NEG_Z,
+            -5.0,
+            140.0,
+            -8.0,
+            8.0,
+            -10.0,
+            10.0,
+        )),
         _ => None,
     }
 }
@@ -1063,6 +1163,13 @@ fn biped_index(bone_id: u16) -> Option<usize> {
     BIPED_V1_PARENTS.iter().position(|&(id, _)| id == bone_id)
 }
 
+struct ExtraBoneAttachment {
+    bone_id: u16,
+    parent_idx: usize,
+    rel_pos: Vec3,
+    rel_rot: Quat,
+}
+
 struct BipedFkState {
     root_pos: Vec3,
     root_rot: Quat,
@@ -1070,6 +1177,7 @@ struct BipedFkState {
     local_rot: [Quat; 22],
     world_pos: [Vec3; 22],
     world_rot: [Quat; 22],
+    extra_bones: Vec<ExtraBoneAttachment>,
     enforce_limits: bool,
     limit_clamps: u32,
 }
@@ -1114,6 +1222,48 @@ impl BipedFkState {
             local_rot[i] = (inv_p * world_rot[i]).normalize();
         }
 
+        // Preserve all non-22 bones (`FACIAL_*`, fingers, aux bones) by anchoring each to its
+        // nearest canonical biped bone in the initial pose so they propagate rigidly with IK.
+        let mut extra_bones = Vec::new();
+        for &(bone_id, tf) in initial_bones {
+            if biped_index(bone_id).is_some()
+                || extra_bones
+                    .iter()
+                    .any(|e: &ExtraBoneAttachment| e.bone_id == bone_id)
+            {
+                continue;
+            }
+            let raw_p = tf.position_vec3();
+            let bone_rot = tf.rotation_quat();
+            let parent_idx = if raw_p.is_finite() {
+                let mut best_idx = 0usize;
+                let mut best_d2 = f32::INFINITY;
+                for (i, &wp) in world_pos.iter().enumerate() {
+                    let d2 = (raw_p - wp).length_squared();
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = i;
+                    }
+                }
+                best_idx
+            } else {
+                0
+            };
+            let inv_p = world_rot[parent_idx].conjugate();
+            let rel_pos = if raw_p.is_finite() {
+                inv_p * (raw_p - world_pos[parent_idx])
+            } else {
+                Vec3::ZERO
+            };
+            let rel_rot = (inv_p * bone_rot).normalize();
+            extra_bones.push(ExtraBoneAttachment {
+                bone_id,
+                parent_idx,
+                rel_pos,
+                rel_rot,
+            });
+        }
+
         let mut state = Self {
             root_pos,
             root_rot,
@@ -1121,6 +1271,7 @@ impl BipedFkState {
             local_rot,
             world_pos,
             world_rot,
+            extra_bones,
             enforce_limits,
             limit_clamps: 0,
         };
@@ -1147,18 +1298,34 @@ impl BipedFkState {
     }
 
     fn set_joint_world_rot(&mut self, idx: usize, new_world_rot: Quat) {
+        self.set_joint_world_rot_weighted(idx, new_world_rot, 1.0);
+    }
+
+    fn set_joint_world_rot_weighted(&mut self, idx: usize, new_world_rot: Quat, limit_weight: f32) {
         if !new_world_rot.is_finite() || new_world_rot.length_squared() <= 1e-8 {
             return;
         }
+        let lw = if limit_weight.is_finite() {
+            limit_weight.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let p_rot = self.parent_world_rot(idx);
         let mut local_q = (p_rot.conjugate() * new_world_rot.normalize()).normalize();
-        if self.enforce_limits {
+        if self.enforce_limits && lw > 1e-4 {
             if let Some(limit) = default_joint_limit_for_bone(BIPED_V1_PARENTS[idx].0) {
-                let clamped = clamp_local_rotation_swing_twist(local_q, &limit);
+                let mut clamped = clamp_local_rotation_swing_twist(local_q, &limit);
+                if clamped.dot(local_q) < 0.0 {
+                    clamped = -clamped;
+                }
                 if clamped.dot(local_q).abs() < 0.99999 {
                     self.limit_clamps = self.limit_clamps.saturating_add(1);
                 }
-                local_q = clamped;
+                local_q = if lw < 0.999 {
+                    local_q.slerp(clamped, lw).normalize()
+                } else {
+                    clamped
+                };
             }
         }
         self.local_rot[idx] = local_q;
@@ -1191,11 +1358,10 @@ impl BipedFkState {
         self.set_joint_world_rot(idx, (damped * self.world_rot[idx]).normalize());
     }
 
-    fn resolve_effector_anchor(
-        &self,
-        eff: &EffectorTarget,
-        initial_bones: &[(u16, TransformPod)],
-    ) -> EffectorAnchor {
+    /// Resolve an effector onto a canonical biped bone or onto the real nearest canonical parent
+    /// of a non-22 bone present in `initial_bones`. Returns `None` for unknown `source_bone_id`
+    /// so unrecognized effectors are skipped rather than dragging `SKEL_HEAD`.
+    fn resolve_effector_anchor(&self, eff: &EffectorTarget) -> Option<EffectorAnchor> {
         let off = if eff.source_offset_local.is_finite() {
             eff.source_offset_local
         } else {
@@ -1208,40 +1374,24 @@ impl BipedFkState {
             Quat::IDENTITY
         };
         if let Some(idx) = biped_index(eff.source_bone_id) {
-            return EffectorAnchor {
+            return Some(EffectorAnchor {
                 bone_idx: idx,
                 offset_local: off,
                 rot_local: rot,
-            };
+            });
         }
-        // Facial or custom extra bone: attach relative to SKEL_HEAD if available.
-        let head_idx = biped_index(SKEL_HEAD).unwrap_or(7);
-        if let Some((_, tf)) = initial_bones
+        if let Some(extra) = self
+            .extra_bones
             .iter()
-            .find(|&&(id, _)| id == eff.source_bone_id)
+            .find(|e| e.bone_id == eff.source_bone_id)
         {
-            let head_pos = self.world_pos[head_idx];
-            let head_rot = self.world_rot[head_idx];
-            let inv_h = head_rot.conjugate();
-            let bone_pos = tf.position_vec3();
-            let bone_rot = tf.rotation_quat();
-            let rel_rot = (inv_h * bone_rot).normalize();
-            let rel_pos = if bone_pos.is_finite() {
-                inv_h * (bone_pos - head_pos) + rel_rot * off
-            } else {
-                off
-            };
-            return EffectorAnchor {
-                bone_idx: head_idx,
-                offset_local: rel_pos,
-                rot_local: (rel_rot * rot).normalize(),
-            };
+            return Some(EffectorAnchor {
+                bone_idx: extra.parent_idx,
+                offset_local: extra.rel_pos + extra.rel_rot * off,
+                rot_local: (extra.rel_rot * rot).normalize(),
+            });
         }
-        EffectorAnchor {
-            bone_idx: head_idx,
-            offset_local: off,
-            rot_local: rot,
-        }
+        None
     }
 
     fn effector_world_pose(&self, anchor: EffectorAnchor) -> (Vec3, Quat) {
@@ -1250,7 +1400,7 @@ impl BipedFkState {
         (pos, rot)
     }
 
-    fn to_world_vec(&self) -> Vec<(u16, TransformPod)> {
+    fn to_canonical_world_vec(&self) -> Vec<(u16, TransformPod)> {
         (0..22)
             .map(|i| {
                 (
@@ -1260,6 +1410,24 @@ impl BipedFkState {
             })
             .collect()
     }
+
+    fn to_world_vec(&self) -> Vec<(u16, TransformPod)> {
+        let mut out = Vec::with_capacity(22 + self.extra_bones.len());
+        for i in 0..22 {
+            out.push((
+                BIPED_V1_PARENTS[i].0,
+                TransformPod::from_glam(self.world_pos[i], self.world_rot[i]),
+            ));
+        }
+        for extra in &self.extra_bones {
+            let p_pos = self.world_pos[extra.parent_idx];
+            let p_rot = self.world_rot[extra.parent_idx];
+            let w_pos = p_pos + p_rot * extra.rel_pos;
+            let w_rot = (p_rot * extra.rel_rot).normalize();
+            out.push((extra.bone_id, TransformPod::from_glam(w_pos, w_rot)));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1267,6 +1435,36 @@ struct EffectorAnchor {
     bone_idx: usize,
     offset_local: Vec3,
     rot_local: Quat,
+}
+
+fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
+    if !from.is_finite()
+        || !to.is_finite()
+        || from.length_squared() <= 1e-10
+        || to.length_squared() <= 1e-10
+    {
+        return Quat::IDENTITY;
+    }
+    let a = from.normalize();
+    let b = to.normalize();
+    let dot = a.dot(b).clamp(-1.0, 1.0);
+    if dot > 0.999999 {
+        return Quat::IDENTITY;
+    }
+    if dot < -0.9999 {
+        let mut axis = fallback_axis - a * fallback_axis.dot(a);
+        if !axis.is_finite() || axis.length_squared() <= 1e-8 {
+            let ortho = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+            axis = a.cross(ortho);
+        }
+        return Quat::from_axis_angle(axis.normalize_or(Vec3::X), std::f32::consts::PI);
+    }
+    let q = Quat::from_rotation_arc(a, b);
+    if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 fn ccd_position_step(
@@ -1284,7 +1482,7 @@ fn ccd_position_step(
     if to_eff.length_squared() <= 1e-8 || to_tgt.length_squared() <= 1e-8 {
         return;
     }
-    let delta = Quat::from_rotation_arc(to_eff.normalize(), to_tgt.normalize());
+    let delta = safe_rotation_arc(to_eff, to_tgt, state.world_rot[joint_idx] * Vec3::X);
     state.apply_damped_world_delta(joint_idx, delta, weight, damping_rad);
 }
 
@@ -1310,11 +1508,20 @@ fn ccd_orientation_step(
         EffectorAlignMode::AlignNormal => {
             let cur_fwd = eff_rot * Vec3::NEG_Y;
             let tgt_fwd = t_rot * Vec3::NEG_Y;
-            Quat::from_rotation_arc(cur_fwd.normalize(), tgt_fwd.normalize())
+            safe_rotation_arc(cur_fwd, tgt_fwd, eff_rot * Vec3::X)
         }
         EffectorAlignMode::Full6DoF => (t_rot * eff_rot.conjugate()).normalize(),
     };
     state.apply_damped_world_delta(joint_idx, delta, weight, damping_rad);
+}
+
+struct ResolvedEffector {
+    anchor: EffectorAnchor,
+    anchor_bone_id: u16,
+    align_mode: EffectorAlignMode,
+    pos_weight: f32,
+    weighted_target_pos: Option<Vec3>,
+    weighted_target_rot: Option<Quat>,
 }
 
 /// Multi-chain full-body IK solver supporting 6-DoF socket effectors and anatomical swing-twist
@@ -1360,24 +1567,90 @@ pub fn solve_multi_chain_ik(
         0.35
     };
 
+    // Precompute initial-pose weighted targets ONCE before iterating so partial weights
+    // (`0 < w < 1`) converge to the exact weighted target instead of compounding as `1-(1-w)^N`.
+    let mut resolved_effectors: Vec<Option<ResolvedEffector>> = Vec::with_capacity(effectors.len());
+    for eff in effectors {
+        let Some(anchor) = state.resolve_effector_anchor(eff) else {
+            resolved_effectors.push(None);
+            continue;
+        };
+        let anchor_bone_id = BIPED_V1_PARENTS[anchor.bone_idx].0;
+        let (init_pos, init_rot) = state.effector_world_pose(anchor);
+        let pos_w = if eff.position_weight.is_finite() {
+            eff.position_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ori_w = if eff.orientation_weight.is_finite() {
+            eff.orientation_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let weighted_target_pos = if eff.target_world.is_finite() && pos_w > 0.0 {
+            Some(init_pos.lerp(eff.target_world, pos_w))
+        } else {
+            None
+        };
+        let weighted_target_rot = if eff.align_mode != EffectorAlignMode::PositionOnly
+            && ori_w > 0.0
+        {
+            eff.target_rot
+                .filter(|q| q.is_finite() && q.length_squared() > 1e-8)
+                .map(|q| {
+                    let t_rot = q.normalize();
+                    match eff.align_mode {
+                        EffectorAlignMode::PositionOnly => init_rot,
+                        EffectorAlignMode::AlignNormal => {
+                            let arc = safe_rotation_arc(
+                                init_rot * Vec3::NEG_Y,
+                                t_rot * Vec3::NEG_Y,
+                                init_rot * Vec3::X,
+                            );
+                            let arc_pos = if arc.w < 0.0 { -arc } else { arc };
+                            (Quat::IDENTITY.slerp(arc_pos, ori_w) * init_rot).normalize()
+                        }
+                        EffectorAlignMode::Full6DoF => {
+                            let mut aligned = t_rot;
+                            if init_rot.dot(aligned) < 0.0 {
+                                aligned = -aligned;
+                            }
+                            init_rot.slerp(aligned, ori_w).normalize()
+                        }
+                    }
+                })
+        } else {
+            None
+        };
+        resolved_effectors.push(Some(ResolvedEffector {
+            anchor,
+            anchor_bone_id,
+            align_mode: eff.align_mode,
+            pos_weight: pos_w,
+            weighted_target_pos,
+            weighted_target_rot,
+        }));
+    }
+
     let pelvis_idx = biped_index(SKEL_PELVIS).unwrap_or(1);
     let initial_pelvis_local_pos = state.local_pos[pelvis_idx];
-    let has_pelvis_pin = effectors
-        .iter()
-        .any(|e| e.source_bone_id == SKEL_PELVIS && e.position_weight > 0.0);
-    let has_foot_pin = effectors.iter().any(|e| {
-        matches!(e.source_bone_id, SKEL_L_FOOT | SKEL_R_FOOT) && e.position_weight > 0.0
+    let has_pelvis_pin = resolved_effectors.iter().flatten().any(|re| {
+        re.anchor_bone_id == SKEL_PELVIS && re.weighted_target_pos.is_some()
     });
+    let has_foot_pin = resolved_effectors.iter().flatten().any(|re| {
+        matches!(re.anchor_bone_id, SKEL_L_FOOT | SKEL_R_FOOT) && re.weighted_target_pos.is_some()
+    });
+    const MAX_EXPLICIT_PELVIS_SHIFT_M: f32 = 0.85;
 
     for _iter in 0..iterations {
         // ----------------------------------------------------------------
         // Pass 1: Upper Reach Spine + Clavicle CCD Pass
         // ----------------------------------------------------------------
-        for eff in effectors {
-            if !eff.target_world.is_finite() || eff.position_weight <= 0.0 {
+        for re in resolved_effectors.iter().flatten() {
+            let Some(target_pos) = re.weighted_target_pos else {
                 continue;
-            }
-            let (is_left, is_arm) = match eff.source_bone_id {
+            };
+            let (is_left, is_arm) = match re.anchor_bone_id {
                 SKEL_L_HAND | SKEL_L_FOREARM | SKEL_L_UPPER_ARM => (true, true),
                 SKEL_R_HAND | SKEL_R_FOREARM | SKEL_R_UPPER_ARM => (false, true),
                 _ => (false, false),
@@ -1397,22 +1670,25 @@ pub fn solve_multi_chain_ik(
             let arm_reach = ((state.world_pos[mid_idx] - state.world_pos[upper_idx]).length()
                 + (state.world_pos[end_idx] - state.world_pos[mid_idx]).length())
             .max(0.10);
-            let dist = (eff.target_world - state.world_pos[upper_idx]).length();
+            let dist = (target_pos - state.world_pos[upper_idx]).length();
 
-            if dist > 0.90 * arm_reach && spine_share > 0.0 {
-                let anchor = state.resolve_effector_anchor(eff, initial_bones);
-                let (cur_pos, _) = state.effector_world_pose(anchor);
-                let blend_target = cur_pos.lerp(eff.target_world, spine_share);
-                let pos_w = eff.position_weight.clamp(0.0, 1.0);
+            let reach_ratio = dist / arm_reach;
+            if reach_ratio > 0.82 && spine_share > 0.0 {
+                // Smooth C1 ramp over [0.82, 0.98] of arm reach so clavicle/spine follow-through
+                // engages organically without a single-frame step discontinuity at 90% extension.
+                let t = ((reach_ratio - 0.82) / 0.16).clamp(0.0, 1.0);
+                let reach_blend = t * t * (3.0 - 2.0 * t);
+                let (cur_pos, _) = state.effector_world_pose(re.anchor);
+                let blend_target = cur_pos.lerp(target_pos, spine_share * reach_blend);
                 let chain = [clav_id, SKEL_SPINE3, SKEL_SPINE2, SKEL_SPINE1, SKEL_SPINE0];
                 for &bone_id in &chain {
                     if let Some(j_idx) = biped_index(bone_id) {
                         ccd_position_step(
                             &mut state,
                             j_idx,
-                            anchor,
+                            re.anchor,
                             blend_target,
-                            pos_w * 0.55,
+                            0.55 * reach_blend,
                             damping_rad,
                         );
                     }
@@ -1423,50 +1699,43 @@ pub fn solve_multi_chain_ik(
         // ----------------------------------------------------------------
         // Pass 2: Head / Oral / Gaze Chain CCD Pass
         // ----------------------------------------------------------------
-        for eff in effectors {
-            let is_head_or_facial = matches!(eff.source_bone_id, SKEL_HEAD | SKEL_NECK_1)
-                || biped_index(eff.source_bone_id).is_none();
-            if !is_head_or_facial {
+        for re in resolved_effectors.iter().flatten() {
+            if !matches!(re.anchor_bone_id, SKEL_HEAD | SKEL_NECK_1) {
                 continue;
             }
-            let anchor = state.resolve_effector_anchor(eff, initial_bones);
 
-            if eff.target_world.is_finite() && eff.position_weight > 0.0 {
-                let pos_w = eff.position_weight.clamp(0.0, 1.0);
+            if let Some(target_pos) = re.weighted_target_pos {
                 let pos_chain = [SKEL_HEAD, SKEL_NECK_1, SKEL_SPINE3, SKEL_SPINE2, SKEL_SPINE1];
                 for &bone_id in &pos_chain {
-                    if bone_id == SKEL_HEAD && anchor.offset_local.length_squared() <= 1e-6 {
+                    if bone_id == SKEL_HEAD && re.anchor.offset_local.length_squared() <= 1e-6 {
                         continue;
                     }
                     if let Some(j_idx) = biped_index(bone_id) {
                         ccd_position_step(
                             &mut state,
                             j_idx,
-                            anchor,
-                            eff.target_world,
-                            pos_w * 0.75,
+                            re.anchor,
+                            target_pos,
+                            0.75,
                             damping_rad,
                         );
                     }
                 }
             }
 
-            if eff.align_mode != EffectorAlignMode::PositionOnly && eff.orientation_weight > 0.0 {
-                if let Some(t_rot) = eff.target_rot {
-                    let ori_w = eff.orientation_weight.clamp(0.0, 1.0);
-                    let ori_chain = [SKEL_HEAD, SKEL_NECK_1, SKEL_SPINE3];
-                    for &bone_id in &ori_chain {
-                        if let Some(j_idx) = biped_index(bone_id) {
-                            ccd_orientation_step(
-                                &mut state,
-                                j_idx,
-                                anchor,
-                                t_rot,
-                                eff.align_mode,
-                                ori_w * 0.75,
-                                damping_rad,
-                            );
-                        }
+            if let Some(t_rot) = re.weighted_target_rot {
+                let ori_chain = [SKEL_HEAD, SKEL_NECK_1, SKEL_SPINE3];
+                for &bone_id in &ori_chain {
+                    if let Some(j_idx) = biped_index(bone_id) {
+                        ccd_orientation_step(
+                            &mut state,
+                            j_idx,
+                            re.anchor,
+                            t_rot,
+                            re.align_mode,
+                            0.75,
+                            damping_rad,
+                        );
                     }
                 }
             }
@@ -1475,68 +1744,70 @@ pub fn solve_multi_chain_ik(
         // ----------------------------------------------------------------
         // Pass 3: Pelvis / Arbitrary Bone Chain Pass
         // ----------------------------------------------------------------
-        for eff in effectors {
-            let is_torso_or_pelvis = matches!(
-                eff.source_bone_id,
+        for re in resolved_effectors.iter().flatten() {
+            if !matches!(
+                re.anchor_bone_id,
                 SKEL_PELVIS | SKEL_SPINE0 | SKEL_SPINE1 | SKEL_SPINE2 | SKEL_SPINE3
-            );
-            if !is_torso_or_pelvis {
+            ) {
                 continue;
             }
-            let anchor = state.resolve_effector_anchor(eff, initial_bones);
-            if eff.source_bone_id == SKEL_PELVIS {
-                if eff.target_world.is_finite() && eff.position_weight > 0.0 {
-                    let (cur_pos, _) = state.effector_world_pose(anchor);
-                    let delta_w = (eff.target_world - cur_pos) * eff.position_weight.clamp(0.0, 1.0);
+            if re.anchor_bone_id == SKEL_PELVIS {
+                if let Some(target_pos) = re.weighted_target_pos {
+                    let (cur_pos, _) = state.effector_world_pose(re.anchor);
+                    let delta_w = target_pos - cur_pos;
                     let p_rot = state.parent_world_rot(pelvis_idx);
-                    state.local_pos[pelvis_idx] += p_rot.conjugate() * (delta_w * 0.85);
+                    let mut candidate =
+                        state.local_pos[pelvis_idx] + p_rot.conjugate() * (delta_w * 0.85);
+                    let shift = candidate - initial_pelvis_local_pos;
+                    if shift.length_squared()
+                        > MAX_EXPLICIT_PELVIS_SHIFT_M * MAX_EXPLICIT_PELVIS_SHIFT_M
+                    {
+                        candidate = initial_pelvis_local_pos
+                            + shift.normalize() * MAX_EXPLICIT_PELVIS_SHIFT_M;
+                    }
+                    state.local_pos[pelvis_idx] = candidate;
                     state.propagate();
                 }
-                if eff.align_mode != EffectorAlignMode::PositionOnly && eff.orientation_weight > 0.0 {
-                    if let Some(t_rot) = eff.target_rot {
-                        ccd_orientation_step(
-                            &mut state,
-                            pelvis_idx,
-                            anchor,
-                            t_rot,
-                            eff.align_mode,
-                            eff.orientation_weight.clamp(0.0, 1.0),
-                            damping_rad,
-                        );
-                    }
+                if let Some(t_rot) = re.weighted_target_rot {
+                    ccd_orientation_step(
+                        &mut state,
+                        pelvis_idx,
+                        re.anchor,
+                        t_rot,
+                        re.align_mode,
+                        1.0,
+                        damping_rad,
+                    );
                 }
             } else {
                 // Spine0..3 effector
-                if eff.target_world.is_finite() && eff.position_weight > 0.0 {
-                    let pos_w = eff.position_weight.clamp(0.0, 1.0);
+                if let Some(target_pos) = re.weighted_target_pos {
                     let spine_ids = [SKEL_SPINE3, SKEL_SPINE2, SKEL_SPINE1, SKEL_SPINE0, SKEL_PELVIS];
                     for &bone_id in &spine_ids {
                         if let Some(j_idx) = biped_index(bone_id) {
-                            if j_idx <= anchor.bone_idx {
+                            if j_idx <= re.anchor.bone_idx {
                                 ccd_position_step(
                                     &mut state,
                                     j_idx,
-                                    anchor,
-                                    eff.target_world,
-                                    pos_w * 0.65,
+                                    re.anchor,
+                                    target_pos,
+                                    0.65,
                                     damping_rad,
                                 );
                             }
                         }
                     }
                 }
-                if eff.align_mode != EffectorAlignMode::PositionOnly && eff.orientation_weight > 0.0 {
-                    if let Some(t_rot) = eff.target_rot {
-                        ccd_orientation_step(
-                            &mut state,
-                            anchor.bone_idx,
-                            anchor,
-                            t_rot,
-                            eff.align_mode,
-                            eff.orientation_weight.clamp(0.0, 1.0),
-                            damping_rad,
-                        );
-                    }
+                if let Some(t_rot) = re.weighted_target_rot {
+                    ccd_orientation_step(
+                        &mut state,
+                        re.anchor.bone_idx,
+                        re.anchor,
+                        t_rot,
+                        re.align_mode,
+                        1.0,
+                        damping_rad,
+                    );
                 }
             }
         }
@@ -1546,17 +1817,17 @@ pub fn solve_multi_chain_ik(
         if !has_pelvis_pin {
             let mut sum_res = Vec3::ZERO;
             let mut count = 0.0_f32;
-            for eff in effectors {
-                let is_upper = matches!(eff.source_bone_id, SKEL_HEAD | SKEL_NECK_1)
-                    || biped_index(eff.source_bone_id).is_none();
-                if !is_upper || !eff.target_world.is_finite() || eff.position_weight <= 0.0 {
+            for re in resolved_effectors.iter().flatten() {
+                if !matches!(re.anchor_bone_id, SKEL_HEAD | SKEL_NECK_1) {
                     continue;
                 }
-                let anchor = state.resolve_effector_anchor(eff, initial_bones);
-                let (cur_pos, _) = state.effector_world_pose(anchor);
-                let res = eff.target_world - cur_pos;
+                let Some(target_pos) = re.weighted_target_pos else {
+                    continue;
+                };
+                let (cur_pos, _) = state.effector_world_pose(re.anchor);
+                let res = target_pos - cur_pos;
                 if res.length() > 0.002 {
-                    sum_res += res * eff.position_weight.clamp(0.0, 1.0);
+                    sum_res += res;
                     count += 1.0;
                 }
             }
@@ -1565,9 +1836,12 @@ pub fn solve_multi_chain_ik(
                 let p_rot = state.parent_world_rot(pelvis_idx);
                 let step_local = p_rot.conjugate() * (avg_res * 0.80);
                 let mut candidate = state.local_pos[pelvis_idx] + step_local;
-                // Clamp pelvis excursion to physically plausible crouch/lean bounds.
-                let min_z = if has_foot_pin { 0.45 } else { 0.30 };
-                candidate.z = candidate.z.clamp(min_z, initial_pelvis_local_pos.z + 0.25);
+                // Clamp pelvis excursion to physically plausible crouch/lean bounds without
+                // yanking prone/kneeling actors upward when initial pelvis z < upright_min_z.
+                let upright_min_z: f32 = if has_foot_pin { 0.45 } else { 0.30 };
+                let min_z = upright_min_z.min((initial_pelvis_local_pos.z - 0.10).max(0.05));
+                let max_z = (initial_pelvis_local_pos.z + 0.25).max(min_z);
+                candidate.z = candidate.z.clamp(min_z, max_z);
                 candidate.x = candidate
                     .x
                     .clamp(initial_pelvis_local_pos.x - 0.65, initial_pelvis_local_pos.x + 0.65);
@@ -1582,8 +1856,8 @@ pub fn solve_multi_chain_ik(
         // ----------------------------------------------------------------
         // Pass 4: Limb Two-Bone IK Refinement
         // ----------------------------------------------------------------
-        for eff in effectors {
-            let limb = match eff.source_bone_id {
+        for re in resolved_effectors.iter().flatten() {
+            let limb = match re.anchor_bone_id {
                 SKEL_L_HAND => LimbSlot::LeftHand,
                 SKEL_R_HAND => LimbSlot::RightHand,
                 SKEL_L_FOOT => LimbSlot::LeftFoot,
@@ -1601,23 +1875,12 @@ pub fn solve_multi_chain_ik(
                 continue;
             };
 
-            let anchor = state.resolve_effector_anchor(eff, initial_bones);
-
-            if eff.target_world.is_finite() && eff.position_weight > 0.0 {
-                let pos_w = eff.position_weight.clamp(0.0, 1.0);
-                let (cur_eff_pos, _) = state.effector_world_pose(anchor);
-                let blended_target = cur_eff_pos.lerp(eff.target_world, pos_w);
-                let end_rot_for_offset = if eff.align_mode != EffectorAlignMode::PositionOnly
-                    && eff.orientation_weight > 0.0
-                {
-                    eff.target_rot
-                        .filter(|q| q.is_finite() && q.length_squared() > 1e-8)
-                        .map(|q| (q.normalize() * anchor.rot_local.conjugate()).normalize())
-                        .unwrap_or(state.world_rot[end_idx])
-                } else {
-                    state.world_rot[end_idx]
-                };
-                let end_target_world = blended_target - end_rot_for_offset * anchor.offset_local;
+            if let Some(target_pos) = re.weighted_target_pos {
+                let end_rot_for_offset = re
+                    .weighted_target_rot
+                    .map(|q| (q * re.anchor.rot_local.conjugate()).normalize())
+                    .unwrap_or(state.world_rot[end_idx]);
+                let end_target_world = target_pos - end_rot_for_offset * re.anchor.offset_local;
 
                 let (ref_rot, local_pole) = match limb {
                     LimbSlot::LeftHand => (
@@ -1637,9 +1900,25 @@ pub fn solve_multi_chain_ik(
                         Vec3::new(-0.05, -0.40, -0.25),
                     ),
                 };
-                let pole_world = state.world_pos[upper_idx] + ref_rot * local_pole;
+                let default_pole_world = state.world_pos[upper_idx] + ref_rot * local_pole;
+                // Preserve the animation's own natural limb bend plane during partial-weight
+                // effector ramp-in so enabling a 6-DoF corridor never snaps an elbow/knee pole.
+                let cur_chord = state.world_pos[end_idx] - state.world_pos[upper_idx];
+                let cur_to_mid = state.world_pos[mid_idx] - state.world_pos[upper_idx];
+                let cur_perp = if cur_chord.length_squared() > 1e-6 {
+                    let u = cur_chord.normalize();
+                    cur_to_mid - u * cur_to_mid.dot(u)
+                } else {
+                    Vec3::ZERO
+                };
+                let pole_world = if cur_perp.length_squared() > 1e-4 && re.pos_weight < 0.999 {
+                    let natural_pole = state.world_pos[upper_idx] + cur_perp.normalize() * 0.35;
+                    natural_pole.lerp(default_pole_world, re.pos_weight)
+                } else {
+                    default_pole_world
+                };
 
-                let current_bones = state.to_world_vec();
+                let current_bones = state.to_canonical_world_vec();
                 let ik_input = BoneSpaceIkInput {
                     root_transform: root,
                     skeleton: skel,
@@ -1655,48 +1934,86 @@ pub fn solve_multi_chain_ik(
                 let cur_u = state.world_pos[mid_idx] - state.world_pos[upper_idx];
                 let tgt_u = mid_target - state.world_pos[upper_idx];
                 if cur_u.length_squared() > 1e-8 && tgt_u.length_squared() > 1e-8 {
-                    let delta_u = Quat::from_rotation_arc(cur_u.normalize(), tgt_u.normalize());
-                    state.set_joint_world_rot(
+                    let delta_u = safe_rotation_arc(cur_u, tgt_u, state.world_rot[upper_idx] * Vec3::X);
+                    state.set_joint_world_rot_weighted(
                         upper_idx,
                         (delta_u * state.world_rot[upper_idx]).normalize(),
+                        re.pos_weight,
                     );
+                }
+
+                // Align the upper limb's anatomical hinge axis (`+X`) with the IK bend-plane
+                // normal via humeral/femoral axial twist so the elbow/knee bends purely along
+                // its anatomical pitch hinge without hitting lateral yaw limits.
+                let tgt_m_pre = end_solved - state.world_pos[mid_idx];
+                let u_seg = state.world_pos[mid_idx] - state.world_pos[upper_idx];
+                if u_seg.length_squared() > 1e-8 && tgt_m_pre.length_squared() > 1e-8 {
+                    let u_dir = u_seg.normalize();
+                    let is_arm_limb = matches!(limb, LimbSlot::LeftHand | LimbSlot::RightHand);
+                    let bend_normal = if is_arm_limb {
+                        tgt_m_pre.cross(u_dir)
+                    } else {
+                        u_dir.cross(tgt_m_pre)
+                    };
+                    if bend_normal.length_squared() > 1e-6 {
+                        let desired_x = (bend_normal - u_dir * bend_normal.dot(u_dir))
+                            .try_normalize();
+                        let cur_x_raw = state.world_rot[upper_idx] * Vec3::X;
+                        let cur_x = (cur_x_raw - u_dir * cur_x_raw.dot(u_dir)).try_normalize();
+                        if let (Some(cx), Some(dx)) = (cur_x, desired_x) {
+                            let twist_q = safe_rotation_arc(cx, dx, u_dir);
+                            let twist_pos = if twist_q.w < 0.0 { -twist_q } else { twist_q };
+                            let scaled_twist = if re.pos_weight < 0.999 {
+                                Quat::IDENTITY.slerp(twist_pos, re.pos_weight).normalize()
+                            } else {
+                                twist_pos
+                            };
+                            state.set_joint_world_rot_weighted(
+                                upper_idx,
+                                (scaled_twist * state.world_rot[upper_idx]).normalize(),
+                                re.pos_weight,
+                            );
+                        }
+                    }
                 }
 
                 let cur_m = state.world_pos[end_idx] - state.world_pos[mid_idx];
                 let tgt_m = end_solved - state.world_pos[mid_idx];
                 if cur_m.length_squared() > 1e-8 && tgt_m.length_squared() > 1e-8 {
-                    let delta_m = Quat::from_rotation_arc(cur_m.normalize(), tgt_m.normalize());
-                    state.set_joint_world_rot(
+                    let delta_m = safe_rotation_arc(cur_m, tgt_m, state.world_rot[mid_idx] * Vec3::X);
+                    state.set_joint_world_rot_weighted(
                         mid_idx,
                         (delta_m * state.world_rot[mid_idx]).normalize(),
+                        re.pos_weight,
                     );
                 }
             }
 
-            if eff.align_mode != EffectorAlignMode::PositionOnly && eff.orientation_weight > 0.0 {
-                if let Some(t_rot) = eff.target_rot {
-                    ccd_orientation_step(
-                        &mut state,
-                        end_idx,
-                        anchor,
-                        t_rot,
-                        eff.align_mode,
-                        eff.orientation_weight.clamp(0.0, 1.0),
-                        std::f32::consts::PI,
-                    );
-                }
+            if let Some(t_rot) = re.weighted_target_rot {
+                ccd_orientation_step(
+                    &mut state,
+                    end_idx,
+                    re.anchor,
+                    t_rot,
+                    re.align_mode,
+                    1.0,
+                    std::f32::consts::PI,
+                );
             }
         }
     }
 
     let mut effector_errors_mm = Vec::with_capacity(effectors.len());
     let mut max_effector_error_mm = 0.0_f32;
-    for eff in effectors {
-        let err_mm = if eff.target_world.is_finite() && eff.position_weight > 0.0 {
-            let anchor = state.resolve_effector_anchor(eff, initial_bones);
-            let (pos, _) = state.effector_world_pose(anchor);
-            let d = (pos - eff.target_world).length() * 1000.0;
-            if d.is_finite() { d } else { 0.0 }
+    for (eff, resolved) in effectors.iter().zip(resolved_effectors.iter()) {
+        let err_mm = if let Some(re) = resolved {
+            if let Some(target_pos) = re.weighted_target_pos {
+                let (pos, _) = state.effector_world_pose(re.anchor);
+                let d = (pos - target_pos).length() * 1000.0;
+                if d.is_finite() { d } else { 0.0 }
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -2009,5 +2326,303 @@ mod tests {
             EffectorAlignMode::from_name("full_6_dof"),
             Some(EffectorAlignMode::Full6DoF)
         );
+    }
+
+    #[test]
+    fn asymmetric_hinge_limits_prevent_knee_elbow_hyperextension_and_hip_overextension() {
+        // Knee (SKEL_L_CALF): backward flexion (+110 deg around +X) is allowed,
+        // forward hyperextension (-60 deg around +X) is clamped strictly to <= 5 deg.
+        let knee = default_joint_limit_for_bone(SKEL_L_CALF).expect("knee limit");
+        let knee_flex = Quat::from_axis_angle(Vec3::X, 110.0_f32.to_radians());
+        assert!(
+            rotation_angle_deg(clamp_local_rotation_swing_twist(knee_flex, &knee), knee_flex) < 0.1,
+            "normal +110 deg knee flexion must not be clamped"
+        );
+        let knee_hyper = Quat::from_axis_angle(Vec3::X, -60.0_f32.to_radians());
+        let knee_clamped = clamp_local_rotation_swing_twist(knee_hyper, &knee);
+        let knee_hyper_deg = rotation_angle_deg(knee_clamped, Quat::IDENTITY);
+        assert!(
+            knee_hyper_deg <= 5.0 + 1e-2,
+            "knee hyperextension must be clamped to <= 5 deg, got {knee_hyper_deg:.2} deg"
+        );
+
+        // Elbow (SKEL_R_FOREARM): forward flexion (-115 deg around +X) is allowed,
+        // backward hyperextension (+60 deg around +X) is clamped strictly to <= 5 deg.
+        let elbow = default_joint_limit_for_bone(SKEL_R_FOREARM).expect("elbow limit");
+        let elbow_flex = Quat::from_axis_angle(Vec3::X, -115.0_f32.to_radians());
+        assert!(
+            rotation_angle_deg(clamp_local_rotation_swing_twist(elbow_flex, &elbow), elbow_flex) < 0.1,
+            "normal -115 deg elbow flexion must not be clamped"
+        );
+        let elbow_hyper = Quat::from_axis_angle(Vec3::X, 60.0_f32.to_radians());
+        let elbow_clamped = clamp_local_rotation_swing_twist(elbow_hyper, &elbow);
+        let elbow_hyper_deg = rotation_angle_deg(elbow_clamped, Quat::IDENTITY);
+        assert!(
+            elbow_hyper_deg <= 5.0 + 1e-2,
+            "elbow hyperextension must be clamped to <= 5 deg, got {elbow_hyper_deg:.2} deg"
+        );
+
+        // Hip (SKEL_L_THIGH): forward flexion (-95 deg) allowed, backward extension (+90 deg) clamped to <= 30 deg.
+        let hip = default_joint_limit_for_bone(SKEL_L_THIGH).expect("hip limit");
+        let hip_flex = Quat::from_axis_angle(Vec3::X, -95.0_f32.to_radians());
+        assert!(
+            rotation_angle_deg(clamp_local_rotation_swing_twist(hip_flex, &hip), hip_flex) < 0.1
+        );
+        let hip_ext = Quat::from_axis_angle(Vec3::X, 90.0_f32.to_radians());
+        let hip_ext_clamped = clamp_local_rotation_swing_twist(hip_ext, &hip);
+        let hip_ext_deg = rotation_angle_deg(hip_ext_clamped, Quat::IDENTITY);
+        assert!(
+            hip_ext_deg <= 30.0 + 1e-2,
+            "hip extension must be clamped to <= 30 deg, got {hip_ext_deg:.2} deg"
+        );
+    }
+
+    #[test]
+    fn multi_chain_ik_preserves_extra_bones_skips_unknown_effectors_and_avoids_weight_inflation() {
+        let skel = SkeletonMetrics::preset_average();
+        let root = TransformPod::IDENTITY;
+        let mut initial = default_biped_bones(root, skel);
+        let head_pos = initial
+            .iter()
+            .find(|&&(id, _)| id == SKEL_HEAD)
+            .unwrap()
+            .1
+            .position_vec3();
+        let l_hand_pos = initial
+            .iter()
+            .find(|&&(id, _)| id == SKEL_L_HAND)
+            .unwrap()
+            .1
+            .position_vec3();
+
+        // Add non-22 bones: FACIAL_jaw (near head) and a finger bone (near left hand).
+        let jaw_id = backlot_bridge::resolve_bone_id("FACIAL_jaw");
+        let finger_id = backlot_bridge::resolve_bone_id("SKEL_L_Finger11");
+        initial.push((
+            jaw_id,
+            TransformPod::from_glam(head_pos + Vec3::new(0.0, -0.06, -0.05), Quat::IDENTITY),
+        ));
+        initial.push((
+            finger_id,
+            TransformPod::from_glam(l_hand_pos + Vec3::new(0.0, -0.04, -0.02), Quat::IDENTITY),
+        ));
+
+        // 1. Unknown source_bone_id not in initial_bones must NOT drag SKEL_HEAD.
+        let unknown_eff = EffectorTarget {
+            source_bone_id: 42424,
+            source_offset_local: Vec3::ZERO,
+            source_rot_local: Quat::IDENTITY,
+            target_world: Vec3::new(2.0, -2.0, 0.2),
+            target_rot: None,
+            position_weight: 1.0,
+            orientation_weight: 0.0,
+            align_mode: EffectorAlignMode::PositionOnly,
+        };
+        let res_unknown = solve_multi_chain_ik(
+            root,
+            skel,
+            &initial,
+            &[unknown_eff],
+            &MultiChainIkConfig::default(),
+        );
+        let solved_head = res_unknown
+            .bones
+            .iter()
+            .find(|&&(id, _)| id == SKEL_HEAD)
+            .unwrap()
+            .1
+            .position_vec3();
+        assert!(
+            (solved_head - head_pos).length() < 1e-4,
+            "unknown effector bone must be skipped, not drag SKEL_HEAD"
+        );
+        assert!(res_unknown.bones.iter().any(|&(id, _)| id == jaw_id));
+        assert!(res_unknown.bones.iter().any(|&(id, _)| id == finger_id));
+
+        // 2. Partial weight (w = 0.5) must NOT inflate across iterations (iter=1 vs iter=8 match).
+        let r_hand_init = initial
+            .iter()
+            .find(|&&(id, _)| id == SKEL_R_HAND)
+            .unwrap()
+            .1
+            .position_vec3();
+        let r_hand_target = r_hand_init + Vec3::new(0.0, -0.24, 0.20);
+        let half_eff = EffectorTarget {
+            source_bone_id: SKEL_R_HAND,
+            source_offset_local: Vec3::ZERO,
+            source_rot_local: Quat::IDENTITY,
+            target_world: r_hand_target,
+            target_rot: None,
+            position_weight: 0.5,
+            orientation_weight: 0.0,
+            align_mode: EffectorAlignMode::PositionOnly,
+        };
+        let res_1 = solve_multi_chain_ik(
+            root,
+            skel,
+            &initial,
+            &[half_eff],
+            &MultiChainIkConfig {
+                iterations: 1,
+                ..Default::default()
+            },
+        );
+        let res_8 = solve_multi_chain_ik(
+            root,
+            skel,
+            &initial,
+            &[half_eff],
+            &MultiChainIkConfig {
+                iterations: 8,
+                ..Default::default()
+            },
+        );
+        let pos_1 = res_1.bones.iter().find(|&&(id, _)| id == SKEL_R_HAND).unwrap().1.position_vec3();
+        let pos_8 = res_8.bones.iter().find(|&&(id, _)| id == SKEL_R_HAND).unwrap().1.position_vec3();
+        let expected_mid = r_hand_init.lerp(r_hand_target, 0.5);
+        assert!(
+            (pos_8 - expected_mid).length() < 0.015,
+            "w=0.5 over 8 iters inflated away from midpoint: got {pos_8:?}, expected {expected_mid:?}"
+        );
+        assert!(
+            (pos_8 - pos_1).length() < 0.015,
+            "w=0.5 should be iteration-invariant: iter1={pos_1:?}, iter8={pos_8:?}"
+        );
+
+        // 3. Explicit pelvis effector must clamp to <= 0.85m shift; prone initial pelvis (<0.45m)
+        // must never panic or be forced upward to 0.45m.
+        let extreme_pelvis = EffectorTarget {
+            source_bone_id: SKEL_PELVIS,
+            source_offset_local: Vec3::ZERO,
+            source_rot_local: Quat::IDENTITY,
+            target_world: Vec3::new(10.0, 0.0, 1.0),
+            target_rot: None,
+            position_weight: 1.0,
+            orientation_weight: 0.0,
+            align_mode: EffectorAlignMode::PositionOnly,
+        };
+        let res_pelvis = solve_multi_chain_ik(
+            root,
+            skel,
+            &initial,
+            &[extreme_pelvis],
+            &MultiChainIkConfig::default(),
+        );
+        let init_pelvis = initial.iter().find(|&&(id, _)| id == SKEL_PELVIS).unwrap().1.position_vec3();
+        let solved_pelvis = res_pelvis.bones.iter().find(|&&(id, _)| id == SKEL_PELVIS).unwrap().1.position_vec3();
+        assert!(
+            (solved_pelvis - init_pelvis).length() <= 0.85 + 1e-3,
+            "explicit pelvis effector must clamp to 0.85m, moved {:.3}m",
+            (solved_pelvis - init_pelvis).length()
+        );
+
+        // Prone pose with pelvis at z = 0.16m + foot pin + head target must not panic or yank pelvis to 0.45m.
+        let mut prone_bones = initial.clone();
+        for (_, tf) in &mut prone_bones {
+            tf.position[2] = (tf.position[2] * 0.18).max(0.05);
+        }
+        let prone_pelvis_z = prone_bones
+            .iter()
+            .find(|&&(id, _)| id == SKEL_PELVIS)
+            .unwrap()
+            .1
+            .position[2];
+        assert!(prone_pelvis_z < 0.30);
+        let prone_effs = [
+            EffectorTarget {
+                source_bone_id: SKEL_HEAD,
+                source_offset_local: Vec3::ZERO,
+                source_rot_local: Quat::IDENTITY,
+                target_world: Vec3::new(0.0, -0.5, 0.12),
+                target_rot: None,
+                position_weight: 1.0,
+                orientation_weight: 0.0,
+                align_mode: EffectorAlignMode::PositionOnly,
+            },
+            EffectorTarget {
+                source_bone_id: SKEL_L_FOOT,
+                source_offset_local: Vec3::ZERO,
+                source_rot_local: Quat::IDENTITY,
+                target_world: Vec3::new(0.1, 0.4, 0.05),
+                target_rot: None,
+                position_weight: 1.0,
+                orientation_weight: 0.0,
+                align_mode: EffectorAlignMode::PositionOnly,
+            },
+        ];
+        let res_prone = solve_multi_chain_ik(
+            root,
+            skel,
+            &prone_bones,
+            &prone_effs,
+            &MultiChainIkConfig::default(),
+        );
+        let solved_prone_pelvis_z = res_prone
+            .bones
+            .iter()
+            .find(|&&(id, _)| id == SKEL_PELVIS)
+            .unwrap()
+            .1
+            .position[2];
+        assert!(
+            solved_prone_pelvis_z < 0.45,
+            "prone pelvis must not be yanked up to upright min_z=0.45m, got {solved_prone_pelvis_z}"
+        );
+
+        // 4. Antiparallel safe_rotation_arc produces a valid finite 180-deg unit quaternion.
+        let q180 = safe_rotation_arc(Vec3::NEG_Z, Vec3::Z, Vec3::X);
+        assert!(q180.is_finite());
+        assert!((q180.length() - 1.0).abs() < 1e-5);
+        assert!(((q180 * Vec3::NEG_Z) - Vec3::Z).length() < 1e-4);
+    }
+
+    #[test]
+    fn c1_tanh_soft_stretch_damper_continuity_and_bounds() {
+        let l1 = 0.45f32;
+        let l2 = 0.45f32;
+        let total = l1 + l2;
+        let soft_start = 0.94 * total;
+        let max_reach = 0.992 * total;
+
+        // Exact C0 and C1 continuity across soft_start = 0.94 * (L1 + L2).
+        let eps = 1e-4;
+        let (d_minus, c_minus) = soft_stretch_ik_reach(soft_start - eps, l1, l2);
+        let (d_zero, _) = soft_stretch_ik_reach(soft_start, l1, l2);
+        let (d_plus, c_plus) = soft_stretch_ik_reach(soft_start + eps, l1, l2);
+        assert!(!c_minus);
+        assert!(c_plus);
+        assert!((d_zero - soft_start).abs() < 1e-6);
+        let deriv_left = (d_zero - d_minus) / eps;
+        let deriv_right = (d_plus - d_zero) / eps;
+        assert!(
+            (deriv_left - 1.0).abs() < 1e-3 && (deriv_right - 1.0).abs() < 1e-3,
+            "expected C1 derivative = 1.0 at soft_start, got left={deriv_left}, right={deriv_right}"
+        );
+
+        // Strictly monotonically increasing and strictly bounded by 0.992 * (L1 + L2) with smooth bend angle.
+        let mut prev_d = 0.0f32;
+        let mut prev_bend: Option<f32> = None;
+        for step in 80..=140 {
+            let frac = step as f32 * 0.01;
+            let raw = total * frac;
+            let res = solve_two_bone_ik(Vec3::ZERO, Vec3::new(0.0, 0.0, -raw), Vec3::NEG_Y, l1, l2);
+            let actual_d = Vec3::from_array(res.end_effector).length();
+            assert!(actual_d >= prev_d - 1e-6, "reach must be monotonic");
+            assert!(
+                actual_d <= max_reach + 1e-5,
+                "reach {actual_d} must stay <= 0.992*(L1+L2)={max_reach}"
+            );
+            // Smooth bend angle: no sudden knee snap kink across 0.94..1.05.
+            if let Some(pb) = prev_bend {
+                assert!(
+                    (res.bend_angle_deg - pb).abs() < 5.0,
+                    "knee bend discontinuity at frac={frac}: prev={pb}, now={}",
+                    res.bend_angle_deg
+                );
+            }
+            assert!(res.bend_angle_deg > 5.0, "knee must never snap fully locked at 0 deg");
+            prev_d = actual_d;
+            prev_bend = Some(res.bend_angle_deg);
+        }
     }
 }

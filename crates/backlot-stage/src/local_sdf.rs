@@ -167,8 +167,24 @@ impl LocalSdfGrid {
         })
     }
 
-    /// Encode this grid into a `.bsdf` v1 binary buffer with FNV-1a-64 trailer.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Validate and encode this grid into a `.bsdf` v1 binary buffer with FNV-1a-64 trailer.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, LocalSdfError> {
+        if !dims_valid(self.header.dims) {
+            return Err(LocalSdfError::InvalidDimensions);
+        }
+        if !voxel_size_valid(self.header.voxel_size_mm) {
+            return Err(LocalSdfError::InvalidVoxelSize);
+        }
+        if !origin_valid(self.header.origin_local) {
+            return Err(LocalSdfError::NonFiniteOrigin);
+        }
+        let expected_voxels = (self.header.dims[0] as usize)
+            * (self.header.dims[1] as usize)
+            * (self.header.dims[2] as usize);
+        if self.voxels.len() != expected_voxels {
+            return Err(LocalSdfError::SizeMismatch);
+        }
+
         let mut buf = Vec::with_capacity(
             BSDF_HEADER_BYTES + self.voxels.len() + BSDF_TRAILER_BYTES,
         );
@@ -188,7 +204,27 @@ impl LocalSdfGrid {
         }
         let checksum = fnv1a_64(&buf);
         buf.extend_from_slice(&checksum.to_le_bytes());
-        buf
+        Ok(buf)
+    }
+
+    /// Encode this grid into a `.bsdf` v1 binary buffer with FNV-1a-64 trailer.
+    ///
+    /// Panics if `self.voxels.len() != dx * dy * dz` or header metadata is invalid;
+    /// use [`Self::try_to_bytes`] for fallible encoding.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let expected_voxels = (self.header.dims[0] as usize)
+            * (self.header.dims[1] as usize)
+            * (self.header.dims[2] as usize);
+        assert_eq!(
+            self.voxels.len(),
+            expected_voxels,
+            "LocalSdfGrid::to_bytes: voxels.len() ({}) != dims {:?} product ({})",
+            self.voxels.len(),
+            self.header.dims,
+            expected_voxels
+        );
+        self.try_to_bytes()
+            .expect("LocalSdfGrid::to_bytes: invalid header metadata")
     }
 
     /// Load and validate a `.bsdf` v1 file from disk.
@@ -758,5 +794,22 @@ mod tests {
         assert!(grid
             .sample_world_scaled(prop_world, s, Vec3::splat(f32::NAN))
             .is_none());
+    }
+
+    #[test]
+    fn to_bytes_validates_voxel_count_matches_dims() {
+        let malformed = LocalSdfGrid {
+            header: LocalSdfHeader {
+                dims: [8, 8, 8],
+                ..LocalSdfHeader::default()
+            },
+            voxels: vec![0i8; 10],
+        };
+        assert!(matches!(
+            malformed.try_to_bytes(),
+            Err(LocalSdfError::SizeMismatch)
+        ));
+        let panicked = std::panic::catch_unwind(|| malformed.to_bytes()).is_err();
+        assert!(panicked, "to_bytes must reject mismatched voxels.len()");
     }
 }

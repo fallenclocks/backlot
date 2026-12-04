@@ -128,10 +128,19 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--port" | "--limit" | "--format" | "--actor" | "--write-enable" => {
+            "--port"
+            | "--limit"
+            | "--format"
+            | "--actor"
+            | "--write-enable"
+            | "--out-dir"
+            | "--frames"
+            | "--fps"
+            | "--max-width"
+            | "--timeout-sec" => {
                 i += 2;
             }
-            "--no-color" | "--all" => {
+            "--no-color" | "--all" | "--no-wait" => {
                 i += 1;
             }
             token => {
@@ -155,8 +164,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|reload|key|skeleton> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live skeleton`, `backlot-cli live call-native PLAYER_PED_ID`.".into()),
+            message: "usage: backlot-cli live <status|trace|call-native|reload|key|skeleton|capture|capture-status|capture-stop> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live skeleton`, `backlot-cli live capture --out-dir ./frames --frames 60 --fps 15`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -169,6 +178,9 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
         "reload" => cmd_live_reload(port, timeout, format),
         "key" | "trigger-key" => cmd_live_key(port, &positional[1..], timeout, format),
         "skeleton" | "skel" => cmd_live_skeleton(port, args, timeout, format),
+        "capture" => cmd_live_capture(port, args, timeout, format),
+        "capture-status" => cmd_live_capture_status(port, timeout, format),
+        "capture-stop" => cmd_live_capture_stop(port, timeout, format),
         other => {
             let mut report = DiagnosticReport::new("live");
             report.push(Diagnostic {
@@ -177,7 +189,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton.".into()),
+                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -532,7 +544,7 @@ fn cmd_live_skeleton(
             },
             timeout,
         ) {
-            Ok(StudioIpcResponse::SkeletonInspect(res)) => results.push(res),
+            Ok(StudioIpcResponse::SkeletonInspect(res)) => results.push(*res),
             Ok(StudioIpcResponse::Error { message }) => {
                 eprintln!("IPC error: {message}");
                 return ExitCode::FAILURE;
@@ -577,10 +589,15 @@ fn cmd_live_skeleton(
                 res.hook_handle_to_entity_va_hex
             );
             println!(
-                "  calls: total={} matched={} bones_written={} self_col_pushouts={} seh_faults={}",
+                "  calls: total={} matched={} bones_written={} post_facial_written={} pre_expr_calls={} pre_expr_dofs={} ik_pins_solved={} six_dof_solved={} self_col_pushouts={} seh_faults={}",
                 res.hook_total_calls,
                 res.hook_matched_calls,
                 res.hook_bones_written,
+                res.hook_post_facial_written,
+                res.hook_pre_expr_calls,
+                res.hook_pre_expr_dofs_written,
+                res.hook_ik_pins_solved,
+                res.hook_six_dof_solved,
                 res.hook_self_collision_pushouts,
                 res.hook_seh_faults
             );
@@ -609,6 +626,12 @@ fn cmd_live_skeleton(
                     "  cache: foot_floor_z={:?} active_layer_bones={:?}",
                     res.cached_foot_floor_z, res.active_layer_bone_indices
                 );
+            }
+            if !res.facial_roles.is_empty() {
+                println!("  facial_roles ({}):", res.facial_roles.len());
+                for f in &res.facial_roles {
+                    println!("    {f}");
+                }
             }
             for b in &res.bones {
                 let w_str = b
@@ -657,6 +680,187 @@ fn cmd_live_skeleton(
     }
 }
 
+fn parse_str_flag(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return Some(args[i + 1].clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_u32_flag(args: &[String], flag: &str, default: u32) -> u32 {
+    parse_str_flag(args, flag)
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+fn render_capture_status(
+    st: &backlot_bridge::LiveFrameCaptureStatus,
+    format: OutputFormat,
+) -> ExitCode {
+    if matches!(format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(st).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!(
+            "FrameCapture #{} | backend={} | active={} done={} | frames={}/{} (written={}, dropped={}) | {}x{} -> {}",
+            st.session_id,
+            if st.backend.is_empty() { "pending" } else { &st.backend },
+            st.active,
+            st.done,
+            st.captured_frames,
+            st.target_frames,
+            st.written_frames,
+            st.dropped_frames,
+            st.width,
+            st.height,
+            st.out_dir
+        );
+        if let Some(ref err) = st.error {
+            eprintln!("  error: {err}");
+        }
+    }
+    if st.error.is_none() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_live_capture(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(out_dir_raw) = parse_str_flag(args, "--out-dir") else {
+        eprintln!("usage: backlot-cli live capture --out-dir <DIR> [--frames 60] [--fps 15] [--max-width 960] [--timeout-sec 20] [--no-wait] [--port 7879] [--format human|json]");
+        return ExitCode::FAILURE;
+    };
+    let out_dir = std::path::PathBuf::from(&out_dir_raw);
+    let abs_out_dir = if out_dir.is_absolute() {
+        out_dir
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(out_dir)
+    };
+    let frame_count = parse_u32_flag(args, "--frames", 60);
+    let fps = parse_u32_flag(args, "--fps", 15);
+    let max_width = parse_u32_flag(args, "--max-width", 960);
+    let timeout_sec = parse_u32_flag(args, "--timeout-sec", 20).max(2);
+    let no_wait = args.iter().any(|a| a == "--no-wait");
+
+    let start_resp = send_ipc_request(
+        port,
+        &StudioIpcRequest::StartFrameCapture {
+            out_dir: abs_out_dir.to_string_lossy().into_owned(),
+            frame_count,
+            fps,
+            max_width,
+        },
+        timeout,
+    );
+    let mut status = match start_resp {
+        Ok(StudioIpcResponse::FrameCaptureStatus(st)) => st,
+        Ok(StudioIpcResponse::Error { message }) => {
+            eprintln!("live capture failed: {message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("unexpected IPC response: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("failed to connect to live Backlot IPC on 127.0.0.1:{port}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if status.error.is_some() || no_wait {
+        return render_capture_status(&status, format);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(timeout_sec));
+    while !status.done && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        match send_ipc_request(port, &StudioIpcRequest::GetFrameCaptureStatus, timeout) {
+            Ok(StudioIpcResponse::FrameCaptureStatus(st)) => status = st,
+            Ok(StudioIpcResponse::Error { message }) => {
+                eprintln!("live capture status error: {message}");
+                return ExitCode::FAILURE;
+            }
+            Ok(other) => {
+                eprintln!("unexpected IPC status response: {other:?}");
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("lost connection to live Backlot IPC: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if !status.done {
+        if let Ok(StudioIpcResponse::FrameCaptureStatus(stopped)) =
+            send_ipc_request(port, &StudioIpcRequest::StopFrameCapture, timeout)
+        {
+            status = stopped;
+        }
+        if status.written_frames == 0 {
+            status.error = Some(format!(
+                "timed out after {timeout_sec}s with 0 captured frames (is Present hook active?)"
+            ));
+        }
+    }
+    let code = render_capture_status(&status, format);
+    if status.written_frames > 0 && status.error.is_none() {
+        code
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_live_capture_status(port: u16, timeout: Duration, format: OutputFormat) -> ExitCode {
+    match send_ipc_request(port, &StudioIpcRequest::GetFrameCaptureStatus, timeout) {
+        Ok(StudioIpcResponse::FrameCaptureStatus(st)) => render_capture_status(&st, format),
+        Ok(StudioIpcResponse::Error { message }) => {
+            eprintln!("capture-status error: {message}");
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("unexpected IPC response: {other:?}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("failed to connect to live Backlot IPC on 127.0.0.1:{port}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_live_capture_stop(port: u16, timeout: Duration, format: OutputFormat) -> ExitCode {
+    match send_ipc_request(port, &StudioIpcRequest::StopFrameCapture, timeout) {
+        Ok(StudioIpcResponse::FrameCaptureStatus(st)) => render_capture_status(&st, format),
+        Ok(StudioIpcResponse::Error { message }) => {
+            eprintln!("capture-stop error: {message}");
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("unexpected IPC response: {other:?}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("failed to connect to live Backlot IPC on 127.0.0.1:{port}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
     let t = raw.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -675,10 +879,17 @@ pub fn cmd_disasm_pe(args: &[String]) -> ExitCode {
     let mut max_insns: usize = 60;
     let mut follow_calls = false;
     let mut verify_cr_skeleton = false;
+    let mut verify_cr_frame = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "usage: backlot-cli disasm-pe <pe_image.bin> [--native <NAME|0xHASH> | --rva <0xRVA> | --verify-cr-skeleton | --verify-cr-frame] [--insns 60] [--follow-calls]"
+                );
+                return ExitCode::SUCCESS;
+            }
             "--native" if i + 1 < args.len() => {
                 native_query = Some(args[i + 1].clone());
                 i += 2;
@@ -705,6 +916,10 @@ pub fn cmd_disasm_pe(args: &[String]) -> ExitCode {
                 verify_cr_skeleton = true;
                 i += 1;
             }
+            "--verify-cr-frame" => {
+                verify_cr_frame = true;
+                i += 1;
+            }
             other if !other.starts_with("--") && pe_path.is_none() => {
                 pe_path = Some(other.to_string());
                 i += 1;
@@ -714,7 +929,7 @@ pub fn cmd_disasm_pe(args: &[String]) -> ExitCode {
     }
 
     let Some(path) = pe_path else {
-        eprintln!("usage: backlot-cli disasm-pe <pe_image.bin> [--native <NAME|0xHASH> | --rva <0xRVA>] [--insns 60] [--follow-calls]");
+        eprintln!("usage: backlot-cli disasm-pe <pe_image.bin> [--native <NAME|0xHASH> | --rva <0xRVA>] [--insns 60] [--follow-calls] [--verify-cr-skeleton] [--verify-cr-frame]");
         return ExitCode::FAILURE;
     };
     let bytes = match std::fs::read(&path) {
@@ -734,21 +949,44 @@ pub fn cmd_disasm_pe(args: &[String]) -> ExitCode {
         }
     };
 
-    if verify_cr_skeleton {
-        return match backlot_native::discover_cr_skeleton_symbols_from_pe(&pe) {
-            Ok(syms) => {
-                println!(
-                    "OK crSkeleton symbols discovered uniquely:\n  crSkeleton::Update        RVA = 0x{:08x}\n  crFrame::FastPoseAndUpdate RVA = 0x{:08x}\n  handle_to_entity          RVA = 0x{:08x}",
-                    syms.cr_skeleton_update_rva,
-                    syms.cr_frame_fast_pose_rva,
-                    syms.handle_to_entity_rva
-                );
-                ExitCode::SUCCESS
+    if verify_cr_skeleton || verify_cr_frame {
+        let mut all_ok = true;
+        if verify_cr_skeleton {
+            match backlot_native::discover_cr_skeleton_symbols_from_pe(&pe) {
+                Ok(syms) => {
+                    println!(
+                        "OK crSkeleton symbols discovered uniquely:\n  crSkeleton::Update        RVA = 0x{:08x}\n  crFrame::FastPoseAndUpdate RVA = 0x{:08x}\n  handle_to_entity          RVA = 0x{:08x}",
+                        syms.cr_skeleton_update_rva,
+                        syms.cr_frame_fast_pose_rva,
+                        syms.handle_to_entity_rva
+                    );
+                }
+                Err(e) => {
+                    eprintln!("crSkeleton symbol discovery FAILED: {e}");
+                    all_ok = false;
+                }
             }
-            Err(e) => {
-                eprintln!("crSkeleton symbol discovery FAILED: {e}");
-                ExitCode::FAILURE
+        }
+        if verify_cr_frame {
+            match backlot_native::discover_cr_frame_symbols_from_pe(&pe) {
+                Ok(syms) => {
+                    println!(
+                        "OK crFrame Stage-1 symbols discovered uniquely:\n  crmtNodeExpressions::Task RVA = 0x{:08x}\n  crmtNodeExpression::Task  RVA = 0x{:08x}\n  crmtMotionTree::PoseTask  RVA = 0x{:08x}",
+                        syms.exprs_task_rva,
+                        syms.expr_task_rva,
+                        syms.pose_task_rva
+                    );
+                }
+                Err(e) => {
+                    eprintln!("crFrame symbol discovery FAILED: {e}");
+                    all_ok = false;
+                }
             }
+        }
+        return if all_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         };
     }
 
@@ -775,7 +1013,9 @@ pub fn cmd_disasm_pe(args: &[String]) -> ExitCode {
         );
         entry.handler_rva
     } else {
-        eprintln!("specify either --native <NAME|0xHASH> or --rva <0xRVA>");
+        eprintln!(
+            "specify one of --native <NAME|0xHASH>, --rva <0xRVA>, --verify-cr-skeleton, or --verify-cr-frame"
+        );
         return ExitCode::FAILURE;
     };
 
@@ -873,5 +1113,36 @@ mod tests {
         assert_eq!(parse_vk_name("F8").unwrap(), 0x77);
         assert_eq!(parse_vk_name("ESC").unwrap(), 0x1B);
         assert_eq!(parse_vk_name("0x78").unwrap(), 0x78);
+    }
+
+    #[test]
+    fn strip_flags_preserves_capture_subcommand_and_strips_capture_options() {
+        let args: Vec<String> = [
+            "capture",
+            "--out-dir",
+            "C:/tmp/frames",
+            "--frames",
+            "45",
+            "--fps",
+            "15",
+            "--max-width",
+            "960",
+            "--timeout-sec",
+            "25",
+            "--no-wait",
+            "--port",
+            "7879",
+            "--format",
+            "json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(strip_flags(&args), vec!["capture"]);
+        assert_eq!(parse_str_flag(&args, "--out-dir").as_deref(), Some("C:/tmp/frames"));
+        assert_eq!(parse_u32_flag(&args, "--frames", 60), 45);
+        assert_eq!(parse_u32_flag(&args, "--fps", 15), 15);
+        assert_eq!(parse_u32_flag(&args, "--max-width", 960), 960);
+        assert_eq!(parse_u32_flag(&args, "--timeout-sec", 20), 25);
     }
 }

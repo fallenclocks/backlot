@@ -7,6 +7,8 @@ use backlot_bridge::{hash_canonical_str, joaat, AnimDictHash, InternedId, SceneC
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    affordance::AnchorModelCatalog,
+    body_profile::{BodyProfileRegistry, BodyProfileSpec, ResolvedBodyProfile},
     contact_driver::ContactDriverSpec,
     garment::GarmentRegistry,
     manifest::{
@@ -76,6 +78,10 @@ pub struct ManifestSnapshot {
     pub spring_bones: Vec<SpringBoneSpec>,
     /// Compiled semantic garment state transition registry aggregated in topological pack order.
     pub garments: GarmentRegistry,
+    /// Actor-scoped anatomical body profiles aggregated in topological pack order (later packs override `body.id`).
+    pub body_profiles: Vec<BodyProfileSpec>,
+    /// Semantic prop/furniture anchor model catalog aggregated in topological pack order.
+    pub anchor_models: AnchorModelCatalog,
 }
 
 impl ManifestSnapshot {
@@ -93,6 +99,8 @@ impl ManifestSnapshot {
         let mut contact_drivers: Vec<ContactDriverSpec> = Vec::new();
         let mut spring_bones: Vec<SpringBoneSpec> = Vec::new();
         let mut garments = GarmentRegistry::new();
+        let mut body_profiles: Vec<BodyProfileSpec> = Vec::new();
+        let mut anchor_models = AnchorModelCatalog::new();
 
         for pack in packs {
             for (mask_name, mask_spec) in &pack.bone_masks {
@@ -169,6 +177,16 @@ impl ManifestSnapshot {
             for rule in pack.garment_states.values() {
                 garments.insert(rule.clone());
             }
+            for bp in &pack.body_profiles {
+                if let Some(pos) = body_profiles.iter().position(|p| p.body.id == bp.body.id) {
+                    body_profiles[pos] = bp.clone();
+                } else {
+                    body_profiles.push(bp.clone());
+                }
+            }
+            for am in &pack.anchor_models {
+                anchor_models.insert(am.clone());
+            }
         }
 
         for list in overrides.values_mut() {
@@ -196,6 +214,8 @@ impl ManifestSnapshot {
             contact_drivers,
             spring_bones,
             garments,
+            body_profiles,
+            anchor_models,
         })
     }
 
@@ -290,6 +310,40 @@ impl ManifestSnapshot {
             return self.sockets.get(&scoped);
         }
         None
+    }
+
+    /// Resolve a `SocketSpec` scoped to a specific actor's [`ResolvedBodyProfile`] first,
+    /// falling back to the global pack-level socket table [`Self::resolve_socket`].
+    ///
+    /// Guarantees two actors with different `body_profile.toml` profiles in the same paired scene
+    /// resolve independent socket transforms with zero global clobbering.
+    pub fn resolve_socket_for_actor<'a>(
+        &'a self,
+        pack_id: &str,
+        name: &str,
+        actor_profile: Option<&'a ResolvedBodyProfile>,
+    ) -> Option<&'a SocketSpec> {
+        if let Some(profile) = actor_profile {
+            if let Some(spec) = profile.resolve_socket(name) {
+                return Some(spec);
+            }
+            if !name.contains(':') && !pack_id.is_empty() {
+                let scoped = format!("{pack_id}:{name}");
+                if let Some(spec) = profile.resolve_socket(&scoped) {
+                    return Some(spec);
+                }
+            }
+        }
+        self.resolve_socket(pack_id, name)
+    }
+
+    /// Build a [`BodyProfileRegistry`] pre-populated with every author profile compiled in this snapshot.
+    pub fn build_body_profile_registry(&self) -> BodyProfileRegistry {
+        let mut reg = BodyProfileRegistry::default();
+        for bp in &self.body_profiles {
+            reg.register_author_profile(bp.clone());
+        }
+        reg
     }
 }
 

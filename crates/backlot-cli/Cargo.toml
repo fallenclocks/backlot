@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+backlot-audio.workspace = true
 backlot-bridge = { workspace = true, features = ["mock"] }
 backlot-stage = { workspace = true, features = ["mock"] }
 backlot-cast.workspace = true
@@ -15,6 +16,7 @@ backlot-sdk.workspace = true
 backlot-scan.workspace = true
 backlot-native.workspace = true
 backlot-runtime = { workspace = true, features = ["menu"] }
+glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

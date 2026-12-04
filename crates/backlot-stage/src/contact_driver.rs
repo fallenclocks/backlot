@@ -21,7 +21,7 @@ fn sanitize_finite(v: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Output channel driven on a target bone by a [`ContactDriverTargetSpec`].
+/// Output channel driven on a target bone or facial expression by a [`ContactDriverTargetSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactDriverChannel {
@@ -31,6 +31,10 @@ pub enum ContactDriverChannel {
     PosXMm,
     PosYMm,
     PosZMm,
+    ScaleX,
+    ScaleY,
+    ScaleZ,
+    ScaleUniform,
     ExpressionWeight,
 }
 
@@ -56,11 +60,16 @@ pub struct ContactDriverTargetSpec {
     pub damping: Option<f32>,
 }
 
-/// Declarative contact driver mapping socket/part telemetry to bone pose overrides.
+/// Declarative contact driver mapping socket/part telemetry to bone pose overrides
+/// and facial expression weights, optionally scoped to a specific scene role.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContactDriverSpec {
     pub id: String,
+    /// Optional scene role slot (`"initiator"`, `"target"`, `"receiver"`, etc.).
+    /// When set, this driver evaluates strictly for the matching role so actors never clobber each other.
+    #[serde(default)]
+    pub target_role: Option<String>,
     #[serde(default)]
     pub source_socket: Option<String>,
     #[serde(default)]
@@ -68,6 +77,15 @@ pub struct ContactDriverSpec {
     #[serde(default)]
     pub inputs: Vec<String>,
     pub targets: Vec<ContactDriverTargetSpec>,
+}
+
+/// Complete output of evaluating contact drivers for an actor: bone pose overrides
+/// (`local_translation`, `local_rotation`, `local_scale`) separated cleanly from facial
+/// `expression_weights` so `ExpressionWeight` never corrupts `BonePoseOverride::weight`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContactDriverEvalOutput {
+    pub bone_overrides: Vec<BonePoseOverride>,
+    pub expression_weights: Vec<(String, f32)>,
 }
 
 /// Evaluate a piecewise-linear driver curve `[x, y]` with endpoint clamping.
@@ -125,15 +143,15 @@ struct BoneAccumulator {
     has_rot: bool,
     pos_mm: [f32; 3],
     has_pos: bool,
-    expr_weight: f32,
-    has_expr: bool,
+    scale_delta: [f32; 3],
+    has_scale: bool,
 }
 
-/// Stateful runtime for evaluating [`ContactDriverSpec`]s with per-target
+/// Stateful runtime for evaluating [`ContactDriverSpec`]s with per-role, per-target
 /// second-order spring smoothing.
 #[derive(Debug, Clone, Default)]
 pub struct ContactDriverRuntime {
-    springs: BTreeMap<(String, usize), SpringState>,
+    springs: BTreeMap<(String, String, usize), SpringState>,
 }
 
 impl ContactDriverRuntime {
@@ -142,7 +160,7 @@ impl ContactDriverRuntime {
         Self::default()
     }
 
-    /// Evaluate all `drivers` against current `corridors` and `part_contacts`
+    /// Evaluate all unscoped/matching `drivers` against current `corridors` and `part_contacts`
     /// telemetry over timestep `dt`, returning merged per-bone [`BonePoseOverride`]s.
     pub fn evaluate(
         &mut self,
@@ -151,10 +169,33 @@ impl ContactDriverRuntime {
         part_contacts: &BTreeMap<String, (f32, f32)>,
         dt: f32,
     ) -> Vec<BonePoseOverride> {
+        self.evaluate_for_role(None, drivers, corridors, part_contacts, dt)
+            .bone_overrides
+    }
+
+    /// Evaluate all `drivers` matching `role` (or unscoped drivers with `target_role == None`)
+    /// returning bone pose overrides separately from facial `expression_weights` and skipping
+    /// idle drivers when no source contact is active and springs are settled.
+    pub fn evaluate_for_role(
+        &mut self,
+        role: Option<&str>,
+        drivers: &[ContactDriverSpec],
+        corridors: &BTreeMap<String, CorridorContactTelemetry>,
+        part_contacts: &BTreeMap<String, (f32, f32)>,
+        dt: f32,
+    ) -> ContactDriverEvalOutput {
         let mut accumulators: BTreeMap<u16, BoneAccumulator> = BTreeMap::new();
+        let mut expr_map: BTreeMap<String, f32> = BTreeMap::new();
         let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let role_key = role.unwrap_or("");
 
         for driver in drivers {
+            if let Some(required_role) = driver.target_role.as_deref() {
+                if role != Some(required_role) {
+                    continue;
+                }
+            }
+
             let corridor = driver
                 .source_socket
                 .as_deref()
@@ -162,7 +203,30 @@ impl ContactDriverRuntime {
             let part_contact = driver
                 .source_part
                 .as_deref()
-                .and_then(|s| lookup_by_exact_or_suffix(part_contacts, s).copied());
+                .and_then(|s| lookup_part_contact(part_contacts, s).copied());
+
+            let has_source_contact = corridor.is_some()
+                || part_contact.is_some_and(|(pen, vel)| pen > 1e-4 || vel.abs() > 1e-4);
+
+            // Check whether any spring target on this driver still holds residual energy or has
+            // a deliberate non-zero resting curve baseline at input `0.0`.
+            let has_active_spring = !has_source_contact
+                && driver.targets.iter().enumerate().any(|(idx, _)| {
+                    self.springs
+                        .get(&(role_key.to_string(), driver.id.clone(), idx))
+                        .is_some_and(|st| st.y.abs() > 1e-4 || st.yd.abs() > 1e-4)
+                });
+            let has_nonzero_baseline = !has_source_contact
+                && driver.targets.iter().any(|t| {
+                    !t.curve.is_empty()
+                        && t.scale_by.is_none()
+                        && (eval_driver_curve(&t.curve, 0.0) * sanitize_finite(t.gain, 1.0)).abs()
+                            > 1e-4
+                });
+
+            if !has_source_contact && !has_active_spring && !has_nonzero_baseline {
+                continue;
+            }
 
             let default_input = driver.inputs.first().map(String::as_str);
 
@@ -201,9 +265,22 @@ impl ContactDriverRuntime {
                             .damping
                             .map(|d| sanitize_finite(d, 1.0).max(0.0))
                             .unwrap_or(1.0);
-                        value = self
-                            .step_spring(&driver.id, target_idx, value, freq_hz, damping, safe_dt);
+                        value = self.step_spring(
+                            role_key,
+                            &driver.id,
+                            target_idx,
+                            value,
+                            freq_hz,
+                            damping,
+                            safe_dt,
+                        );
                     }
+                }
+
+                if target.channel == ContactDriverChannel::ExpressionWeight {
+                    let entry = expr_map.entry(target.bone.clone()).or_insert(0.0);
+                    *entry = (*entry + value).clamp(0.0, 1.0);
+                    continue;
                 }
 
                 let bone_id = resolve_bone_id(&target.bone);
@@ -233,17 +310,35 @@ impl ContactDriverRuntime {
                         acc.pos_mm[2] += value;
                         acc.has_pos = true;
                     }
-                    ContactDriverChannel::ExpressionWeight => {
-                        acc.expr_weight += value;
-                        acc.has_expr = true;
+                    ContactDriverChannel::ScaleX => {
+                        acc.scale_delta[0] += value;
+                        acc.has_scale = true;
                     }
+                    ContactDriverChannel::ScaleY => {
+                        acc.scale_delta[1] += value;
+                        acc.has_scale = true;
+                    }
+                    ContactDriverChannel::ScaleZ => {
+                        acc.scale_delta[2] += value;
+                        acc.has_scale = true;
+                    }
+                    ContactDriverChannel::ScaleUniform => {
+                        acc.scale_delta[0] += value;
+                        acc.scale_delta[1] += value;
+                        acc.scale_delta[2] += value;
+                        acc.has_scale = true;
+                    }
+                    ContactDriverChannel::ExpressionWeight => unreachable!(),
                 }
             }
         }
 
-        accumulators
+        let bone_overrides = accumulators
             .into_iter()
-            .map(|(bone_id, acc)| {
+            .filter_map(|(bone_id, acc)| {
+                if !acc.has_pos && !acc.has_rot && !acc.has_scale {
+                    return None;
+                }
                 let local_translation = acc.has_pos.then_some([
                     sanitize_finite(acc.pos_mm[0] * 0.001, 0.0),
                     sanitize_finite(acc.pos_mm[1] * 0.001, 0.0),
@@ -262,23 +357,36 @@ impl ContactDriverRuntime {
                         Quat::IDENTITY.to_array()
                     }
                 });
-                let weight = if acc.has_expr {
-                    sanitize_finite(acc.expr_weight, 0.0).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                BonePoseOverride {
+                let local_scale = acc.has_scale.then_some([
+                    (1.0 + sanitize_finite(acc.scale_delta[0], 0.0)).clamp(0.25, 3.0),
+                    (1.0 + sanitize_finite(acc.scale_delta[1], 0.0)).clamp(0.25, 3.0),
+                    (1.0 + sanitize_finite(acc.scale_delta[2], 0.0)).clamp(0.25, 3.0),
+                ]);
+                Some(BonePoseOverride {
                     bone_id,
                     local_translation,
                     local_rotation,
-                    weight,
-                }
+                    local_scale,
+                    weight: 1.0,
+                })
             })
-            .collect()
+            .collect();
+
+        let expression_weights = expr_map
+            .into_iter()
+            .filter(|(_, w)| w.is_finite() && *w > 1e-4)
+            .collect();
+
+        ContactDriverEvalOutput {
+            bone_overrides,
+            expression_weights,
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_spring(
         &mut self,
+        role_key: &str,
         driver_id: &str,
         target_idx: usize,
         target_val: f32,
@@ -286,7 +394,7 @@ impl ContactDriverRuntime {
         damping: f32,
         dt: f32,
     ) -> f32 {
-        let key = (driver_id.to_string(), target_idx);
+        let key = (role_key.to_string(), driver_id.to_string(), target_idx);
         let state = self.springs.entry(key).or_default();
         if dt <= 0.0 {
             return sanitize_finite(state.y, 0.0);
@@ -312,6 +420,38 @@ impl ContactDriverRuntime {
     }
 }
 
+fn lookup_part_contact<'a, V>(map: &'a BTreeMap<String, V>, query: &str) -> Option<&'a V> {
+    if let Some(exact) = map.get(query) {
+        return Some(exact);
+    }
+    if let Some((a, b)) = query.split_once(':') {
+        let a_is_part = crate::body_proxy::CANONICAL_BODY_PROXY_PARTS.contains(&a);
+        let b_is_part = crate::body_proxy::CANONICAL_BODY_PROXY_PARTS.contains(&b);
+        if a_is_part && b_is_part {
+            // Explicit `part_a:part_b` pair: match only the exact or swapped pair,
+            // never stripping `part_a:` into a bare suffix that would collide with unrelated pairs.
+            for (key, val) in map {
+                if let Some((ka, kb)) = key.split_once(':') {
+                    if (ka == a && kb == b) || (ka == b && kb == a) {
+                        return Some(val);
+                    }
+                }
+            }
+            return None;
+        }
+        // Role-prefixed query such as `"actor_b:belly"` -> look up the part name `b`.
+        return lookup_part_contact(map, b);
+    }
+    for (key, val) in map {
+        if let Some((ka, kb)) = key.split_once(':') {
+            if ka == query || kb == query {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 fn lookup_by_exact_or_suffix<'a, V>(map: &'a BTreeMap<String, V>, query: &str) -> Option<&'a V> {
     if let Some(exact) = map.get(query) {
         return Some(exact);
@@ -326,6 +466,33 @@ fn lookup_by_exact_or_suffix<'a, V>(map: &'a BTreeMap<String, V>, query: &str) -
     None
 }
 
+/// Canonical telemetry input channel names supported by [`ContactDriverRuntime`].
+pub const VALID_CONTACT_DRIVER_INPUT_CHANNELS: &[&str] = &[
+    "depth_m",
+    "normalized_depth",
+    "radial_strain",
+    "anticipated_radial_strain",
+    "effective_probe_radius_m",
+    "effective_probe_radius_mm",
+    "radial_offset_x",
+    "radial_offset_x_pos",
+    "radial_offset_x_neg",
+    "radial_offset_z",
+    "radial_offset_z_pos",
+    "radial_offset_z_neg",
+    "axial_velocity_mps",
+    "smoothed_axial_vel_mps",
+    "sliding_speed_mps",
+    "stroke_drag_mm",
+    "follow_through_mm",
+    "grip_offset_mm",
+    "rub_intensity",
+    "impact_impulse",
+    "deep_bulge_factor",
+    "penetration_mm",
+    "impact_velocity_mps",
+];
+
 fn resolve_input_channel(
     channel: &str,
     corridor: Option<&CorridorContactTelemetry>,
@@ -335,6 +502,15 @@ fn resolve_input_channel(
         "depth_m" => corridor.map(|c| c.depth_m).unwrap_or(0.0),
         "normalized_depth" => corridor.map(|c| c.normalized_depth).unwrap_or(0.0),
         "radial_strain" => corridor.map(|c| c.radial_strain).unwrap_or(0.0),
+        "anticipated_radial_strain" => corridor
+            .map(|c| c.anticipated_radial_strain)
+            .unwrap_or(0.0),
+        "effective_probe_radius_m" => corridor
+            .map(|c| c.effective_probe_radius_m)
+            .unwrap_or(0.0),
+        "effective_probe_radius_mm" => corridor
+            .map(|c| c.effective_probe_radius_m * 1000.0)
+            .unwrap_or(0.0),
         "radial_offset_x" => corridor.map(|c| c.radial_offset_m[0]).unwrap_or(0.0),
         "radial_offset_x_pos" => corridor
             .map(|c| c.radial_offset_m[0].max(0.0))
@@ -350,6 +526,24 @@ fn resolve_input_channel(
             .map(|c| (-c.radial_offset_m[1]).max(0.0))
             .unwrap_or(0.0),
         "axial_velocity_mps" => corridor.map(|c| c.axial_velocity_mps).unwrap_or(0.0),
+        "smoothed_axial_vel_mps" => corridor.map(|c| c.smoothed_axial_vel_mps).unwrap_or(0.0),
+        "sliding_speed_mps" => corridor
+            .map(|c| {
+                if c.is_sliding {
+                    c.smoothed_axial_vel_mps.abs()
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0),
+        "stroke_drag_mm" => corridor.map(|c| c.stroke_drag_m * 1000.0).unwrap_or(0.0),
+        "follow_through_mm" => corridor.map(|c| c.follow_through_m * 1000.0).unwrap_or(0.0),
+        "grip_offset_mm" => corridor
+            .map(|c| (c.stroke_drag_m + c.follow_through_m) * 1000.0)
+            .unwrap_or(0.0),
+        "rub_intensity" => corridor.map(|c| c.rub_intensity).unwrap_or(0.0),
+        "impact_impulse" => corridor.map(|c| c.impact_impulse).unwrap_or(0.0),
+        "deep_bulge_factor" => corridor.map(|c| c.deep_bulge_factor).unwrap_or(0.0),
         "penetration_mm" => part_contact.map(|p| p.0).unwrap_or(0.0),
         "impact_velocity_mps" => part_contact.map(|p| p.1).unwrap_or(0.0),
         _ => 0.0,
@@ -455,6 +649,7 @@ mod tests {
     fn oral_jaw_opening_and_asymmetric_cheek_bulge() {
         let driver = ContactDriverSpec {
             id: "oral_contact".to_string(),
+            target_role: None,
             source_socket: Some("framework:oral_cavity".to_string()),
             source_part: None,
             inputs: vec!["normalized_depth".to_string()],
@@ -506,6 +701,9 @@ mod tests {
                 radial_strain: 1.25,
                 axial_velocity_mps: 0.3,
                 entry_contact: true,
+                effective_probe_radius_m: 0.045,
+                anticipated_radial_strain: 1.25,
+                ..CorridorContactTelemetry::default()
             },
         );
 
@@ -533,6 +731,7 @@ mod tests {
     fn belly_impact_recoil_with_spring_smoothing() {
         let driver = ContactDriverSpec {
             id: "belly_recoil".to_string(),
+            target_role: None,
             source_socket: None,
             source_part: Some("actor_b:belly".to_string()),
             inputs: vec!["penetration_mm".to_string()],
@@ -641,5 +840,391 @@ mod tests {
         );
         assert_eq!(PhaseWarpProfile::from_name("unknown"), None);
         assert_eq!(PhaseWarpProfile::from_u8(99), None);
+    }
+
+    #[test]
+    fn scale_channels_role_scoping_expression_separation_and_idle_skip() {
+        let receiver_driver = ContactDriverSpec {
+            id: "receiver_squash".into(),
+            target_role: Some("receiver".into()),
+            source_socket: None,
+            source_part: Some("chest".into()),
+            inputs: vec!["penetration_mm".into()],
+            targets: vec![
+                ContactDriverTargetSpec {
+                    bone: "SKEL_Spine3".into(),
+                    channel: ContactDriverChannel::ScaleX,
+                    source: Some("penetration_mm".into()),
+                    curve: vec![[0.0, 0.0], [20.0, 0.12]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "SKEL_Spine3".into(),
+                    channel: ContactDriverChannel::ScaleY,
+                    source: Some("penetration_mm".into()),
+                    curve: vec![[0.0, 0.0], [20.0, -0.15]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "SKEL_Spine3".into(),
+                    channel: ContactDriverChannel::PosYMm,
+                    source: Some("penetration_mm".into()),
+                    curve: vec![[0.0, 0.0], [20.0, 10.0]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "mood_wince".into(),
+                    channel: ContactDriverChannel::ExpressionWeight,
+                    source: Some("penetration_mm".into()),
+                    curve: vec![[0.0, 0.0], [20.0, 0.45]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: Some([0.0, 1.0]),
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+            ],
+        };
+        let actor_driver = ContactDriverSpec {
+            id: "actor_flex".into(),
+            target_role: Some("initiator".into()),
+            source_socket: None,
+            source_part: Some("chest".into()),
+            inputs: vec!["penetration_mm".into()],
+            targets: vec![ContactDriverTargetSpec {
+                bone: "SKEL_R_UpperArm".into(),
+                channel: ContactDriverChannel::ScaleUniform,
+                source: Some("penetration_mm".into()),
+                curve: vec![[0.0, 0.0], [20.0, 0.08]],
+                scale_by: None,
+                gain: 1.0,
+                clamp: None,
+                spring_freq_hz: None,
+                damping: None,
+            }],
+        };
+
+        let drivers = [receiver_driver, actor_driver];
+        let mut rt = ContactDriverRuntime::new();
+
+        // 1. Inactive contact -> skips emitting zero overrides completely!
+        let idle = rt.evaluate_for_role(
+            Some("receiver"),
+            &drivers,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            1.0 / 60.0,
+        );
+        assert!(idle.bone_overrides.is_empty());
+        assert!(idle.expression_weights.is_empty());
+
+        // 2. Active contact -> receiver gets ScaleX/ScaleY/PosYMm & separate ExpressionWeight,
+        //    with BonePoseOverride::weight == 1.0 (NEVER corrupted by 0.45 expression weight!)
+        let mut contacts = BTreeMap::new();
+        contacts.insert("chest".into(), (20.0, 0.5));
+
+        let recv_out = rt.evaluate_for_role(
+            Some("receiver"),
+            &drivers,
+            &BTreeMap::new(),
+            &contacts,
+            1.0 / 60.0,
+        );
+        assert_eq!(recv_out.bone_overrides.len(), 1);
+        let sp3 = &recv_out.bone_overrides[0];
+        assert_eq!(sp3.bone_id, resolve_bone_id("SKEL_Spine3"));
+        assert!((sp3.weight - 1.0).abs() < 1e-6, "weight must stay 1.0, not 0.45");
+        let sc = sp3.local_scale.expect("local_scale populated");
+        assert!((sc[0] - 1.12).abs() < 1e-5);
+        assert!((sc[1] - 0.85).abs() < 1e-5);
+        assert!((sc[2] - 1.00).abs() < 1e-5);
+        assert_eq!(recv_out.expression_weights.len(), 1);
+        assert_eq!(recv_out.expression_weights[0].0, "mood_wince");
+        assert!((recv_out.expression_weights[0].1 - 0.45).abs() < 1e-5);
+
+        // 3. Initiator gets only its role-scoped ScaleUniform override (zero clobbering!)
+        let init_out = rt.evaluate_for_role(
+            Some("initiator"),
+            &drivers,
+            &BTreeMap::new(),
+            &contacts,
+            1.0 / 60.0,
+        );
+        assert_eq!(init_out.bone_overrides.len(), 1);
+        assert_eq!(
+            init_out.bone_overrides[0].bone_id,
+            resolve_bone_id("SKEL_R_UpperArm")
+        );
+        let usc = init_out.bone_overrides[0].local_scale.unwrap();
+        assert!((usc[0] - 1.08).abs() < 1e-5);
+        assert!((usc[1] - 1.08).abs() < 1e-5);
+        assert!((usc[2] - 1.08).abs() < 1e-5);
+        assert!(init_out.expression_weights.is_empty());
+    }
+
+    #[test]
+    fn anticipated_radial_strain_and_effective_probe_radius_channels_scale_facial_opening() {
+        let driver = ContactDriverSpec {
+            id: "size_responsive_mouth".into(),
+            target_role: Some("target".into()),
+            source_socket: Some("mouth_entry".into()),
+            source_part: None,
+            inputs: vec![
+                "anticipated_radial_strain".into(),
+                "effective_probe_radius_m".into(),
+                "effective_probe_radius_mm".into(),
+            ],
+            targets: vec![
+                ContactDriverTargetSpec {
+                    bone: "FACIAL_jaw".into(),
+                    channel: ContactDriverChannel::RotXDeg,
+                    source: Some("anticipated_radial_strain".into()),
+                    curve: vec![[0.0, 0.0], [1.0, 30.0], [1.5, 42.0]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: Some([0.0, 45.0]),
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "FACIAL_L_LipCorner".into(),
+                    channel: ContactDriverChannel::PosXMm,
+                    source: Some("effective_probe_radius_mm".into()),
+                    curve: vec![[0.0, 0.0], [40.0, 12.0]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+                ContactDriverTargetSpec {
+                    bone: "FACIAL_R_LipCorner".into(),
+                    channel: ContactDriverChannel::PosXMm,
+                    source: Some("effective_probe_radius_m".into()),
+                    curve: vec![[0.0, 0.0], [0.040, -12.0]],
+                    scale_by: None,
+                    gain: 1.0,
+                    clamp: None,
+                    spring_freq_hz: None,
+                    damping: None,
+                },
+            ],
+        };
+
+        let mut rt = ContactDriverRuntime::new();
+        let jaw_id = resolve_bone_id("FACIAL_jaw");
+        let l_corner_id = resolve_bone_id("FACIAL_L_LipCorner");
+        let r_corner_id = resolve_bone_id("FACIAL_R_LipCorner");
+
+        // Pre-entry approach (`entry_contact == false`, `radial_strain == 0.0`), but
+        // `anticipated_radial_strain == 0.50` and `effective_probe_radius_m == 0.020` (20 mm).
+        let mut corridors = BTreeMap::new();
+        corridors.insert(
+            "mouth_entry".into(),
+            CorridorContactTelemetry {
+                depth_m: -0.04,
+                normalized_depth: 0.0,
+                radial_offset_m: [0.0, 0.0],
+                radial_strain: 0.0,
+                axial_velocity_mps: 0.1,
+                entry_contact: false,
+                effective_probe_radius_m: 0.020,
+                anticipated_radial_strain: 0.50,
+                ..CorridorContactTelemetry::default()
+            },
+        );
+        let out_small = rt.evaluate_for_role(
+            Some("target"),
+            std::slice::from_ref(&driver),
+            &corridors,
+            &BTreeMap::new(),
+            1.0 / 60.0,
+        );
+        let jaw_small = out_small
+            .bone_overrides
+            .iter()
+            .find(|o| o.bone_id == jaw_id)
+            .expect("jaw override present during anticipatory approach");
+        let jaw_small_deg = Quat::from_array(jaw_small.local_rotation.unwrap())
+            .angle_between(Quat::IDENTITY)
+            .to_degrees();
+        assert!((jaw_small_deg - 15.0).abs() < 1e-3);
+
+        let l_small = out_small
+            .bone_overrides
+            .iter()
+            .find(|o| o.bone_id == l_corner_id)
+            .unwrap();
+        let r_small = out_small
+            .bone_overrides
+            .iter()
+            .find(|o| o.bone_id == r_corner_id)
+            .unwrap();
+        // 20 mm / 40 mm * 12 mm = 6 mm = 0.006 m.
+        assert!((l_small.local_translation.unwrap()[0] - 0.006).abs() < 1e-5);
+        assert!((r_small.local_translation.unwrap()[0] + 0.006).abs() < 1e-5);
+
+        // Larger prop (`effective_probe_radius_m == 0.040`, `anticipated_radial_strain == 1.25`)
+        // drives proportionally wider jaw opening (36 deg) and lip stretch (12 mm).
+        corridors.get_mut("mouth_entry").unwrap().effective_probe_radius_m = 0.040;
+        corridors
+            .get_mut("mouth_entry")
+            .unwrap()
+            .anticipated_radial_strain = 1.25;
+        let out_large = rt.evaluate_for_role(
+            Some("target"),
+            std::slice::from_ref(&driver),
+            &corridors,
+            &BTreeMap::new(),
+            1.0 / 60.0,
+        );
+        let jaw_large = out_large
+            .bone_overrides
+            .iter()
+            .find(|o| o.bone_id == jaw_id)
+            .unwrap();
+        let jaw_large_deg = Quat::from_array(jaw_large.local_rotation.unwrap())
+            .angle_between(Quat::IDENTITY)
+            .to_degrees();
+        assert!((jaw_large_deg - 36.0).abs() < 1e-3);
+        let l_large = out_large
+            .bone_overrides
+            .iter()
+            .find(|o| o.bone_id == l_corner_id)
+            .unwrap();
+        assert!((l_large.local_translation.unwrap()[0] - 0.012).abs() < 1e-5);
+    }
+
+    #[test]
+    fn grip_drag_sliding_impact_and_deep_bulge_channels_drive_pose_and_expression() {
+        for expected in [
+            "smoothed_axial_vel_mps",
+            "sliding_speed_mps",
+            "stroke_drag_mm",
+            "follow_through_mm",
+            "grip_offset_mm",
+            "rub_intensity",
+            "impact_impulse",
+            "deep_bulge_factor",
+        ] {
+            assert!(
+                VALID_CONTACT_DRIVER_INPUT_CHANNELS.contains(&expected),
+                "missing canonical channel `{expected}` in VALID_CONTACT_DRIVER_INPUT_CHANNELS"
+            );
+        }
+
+        let target = |bone: &str, channel: ContactDriverChannel, source: &str, curve: Vec<[f32; 2]>, gain: f32| {
+            ContactDriverTargetSpec {
+                bone: bone.into(),
+                channel,
+                source: Some(source.into()),
+                curve,
+                scale_by: None,
+                gain,
+                clamp: None,
+                spring_freq_hz: None,
+                damping: None,
+            }
+        };
+
+        let driver = ContactDriverSpec {
+            id: "corridor_rich_telemetry".into(),
+            target_role: Some("target".into()),
+            source_socket: Some("corridor_main".into()),
+            source_part: None,
+            inputs: vec!["grip_offset_mm".into()],
+            targets: vec![
+                target("SKEL_Spine0", ContactDriverChannel::PosYMm, "smoothed_axial_vel_mps", vec![], 10.0),
+                target("SKEL_Spine1", ContactDriverChannel::PosXMm, "sliding_speed_mps", vec![], 20.0),
+                target("FACIAL_L_LipCorner", ContactDriverChannel::PosYMm, "stroke_drag_mm", vec![], 1.0),
+                target("FACIAL_R_LipCorner", ContactDriverChannel::PosYMm, "follow_through_mm", vec![], 1.0),
+                target("SKEL_Pelvis", ContactDriverChannel::PosYMm, "grip_offset_mm", vec![], 1.0),
+                target("fx_rub", ContactDriverChannel::ExpressionWeight, "rub_intensity", vec![], 1.0),
+                target("SKEL_Spine2", ContactDriverChannel::RotXDeg, "impact_impulse", vec![[0.0, 0.0], [1.0, 12.0]], 1.0),
+                target("SKEL_Neck_1", ContactDriverChannel::PosZMm, "deep_bulge_factor", vec![[0.0, 0.0], [1.0, 14.0]], 1.0),
+            ],
+        };
+
+        let mut corridors = BTreeMap::new();
+        corridors.insert(
+            "corridor_main".into(),
+            CorridorContactTelemetry {
+                entry_contact: true,
+                smoothed_axial_vel_mps: -0.5,
+                is_sliding: true,
+                stroke_drag_m: 0.008,
+                follow_through_m: -0.003,
+                rub_intensity: 0.65,
+                impact_impulse: 0.5,
+                deep_bulge_factor: 0.75,
+                ..CorridorContactTelemetry::default()
+            },
+        );
+
+        let mut rt = ContactDriverRuntime::new();
+        let out = rt.evaluate_for_role(
+            Some("target"),
+            std::slice::from_ref(&driver),
+            &corridors,
+            &BTreeMap::new(),
+            1.0 / 60.0,
+        );
+
+        let find_bone = |name: &str| {
+            let id = resolve_bone_id(name);
+            out.bone_overrides
+                .iter()
+                .find(|o| o.bone_id == id)
+                .unwrap_or_else(|| panic!("missing override for {name}"))
+        };
+
+        // smoothed_axial_vel_mps = -0.5 * 10mm = -5mm (-0.005m)
+        assert!((find_bone("SKEL_Spine0").local_translation.unwrap()[1] + 0.005).abs() < 1e-6);
+        // sliding_speed_mps (is_sliding = true) = |-0.5| * 20mm = +10mm (+0.010m)
+        assert!((find_bone("SKEL_Spine1").local_translation.unwrap()[0] - 0.010).abs() < 1e-6);
+        // stroke_drag_mm = +8mm, follow_through_mm = -3mm, grip_offset_mm = +5mm
+        assert!((find_bone("FACIAL_L_LipCorner").local_translation.unwrap()[1] - 0.008).abs() < 1e-6);
+        assert!((find_bone("FACIAL_R_LipCorner").local_translation.unwrap()[1] + 0.003).abs() < 1e-6);
+        assert!((find_bone("SKEL_Pelvis").local_translation.unwrap()[1] - 0.005).abs() < 1e-6);
+        // impact_impulse = 0.5 -> 6 deg around X
+        let impact_deg = Quat::from_array(find_bone("SKEL_Spine2").local_rotation.unwrap())
+            .angle_between(Quat::IDENTITY)
+            .to_degrees();
+        assert!((impact_deg - 6.0).abs() < 1e-3);
+        // deep_bulge_factor = 0.75 -> 10.5mm (+0.0105m) on Z
+        assert!((find_bone("SKEL_Neck_1").local_translation.unwrap()[2] - 0.0105).abs() < 1e-6);
+        // rub_intensity = 0.65 expression weight
+        assert_eq!(out.expression_weights.len(), 1);
+        assert_eq!(out.expression_weights[0].0, "fx_rub");
+        assert!((out.expression_weights[0].1 - 0.65).abs() < 1e-6);
+
+        // When `is_sliding == false`, `sliding_speed_mps` must gate to 0.0.
+        corridors.get_mut("corridor_main").unwrap().is_sliding = false;
+        let out_stopped = rt.evaluate_for_role(
+            Some("target"),
+            std::slice::from_ref(&driver),
+            &corridors,
+            &BTreeMap::new(),
+            1.0 / 60.0,
+        );
+        let sp1_id = resolve_bone_id("SKEL_Spine1");
+        let sp1 = out_stopped
+            .bone_overrides
+            .iter()
+            .find(|o| o.bone_id == sp1_id)
+            .unwrap();
+        assert!(sp1.local_translation.unwrap()[0].abs() < 1e-6);
     }
 }

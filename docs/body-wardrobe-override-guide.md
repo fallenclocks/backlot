@@ -67,18 +67,104 @@ max_offset_mm = 18.0
 max_rot_deg = 12.0
 
 # 4. Semantic Garment State Table (Worn -> Open -> Displaced -> Removed)
+# Supports engine-agnostic `GarmentActionKind` (`wearable_state`, `expression_squash`,
+# `sub_mesh_mask`, `component_swap`, `remove_category`) and `GarmentRefitMode`
+# (`natural`, `compressed`, `squished`, `rigid_armor`).
 [garment_states.heavy_coat]
 slot = "outerwear"
 worn_drawable_id = 12
 worn_thickness_mm = 14.0
-open = { drawable_id = 13, texture_id = 0, thickness_mm = 10.0, exposes_flags = [] }
-displaced = { drawable_id = 14, texture_id = 0, thickness_mm = 6.0, exposes_flags = ["EXPOSED_TORSO"] }
-removed = { drawable_id = 0, texture_id = 0, thickness_mm = 0.0, exposes_flags = ["EXPOSED_TORSO"] }
+worn_refit_mode = "compressed"
+open = { drawable_id = 13, texture_id = 0, thickness_mm = 10.0, refit_mode = "squished", action = { kind = "wearable_state", state_hash = 305419896 }, exposes_flags = [] }
+displaced = { drawable_id = 14, texture_id = 0, thickness_mm = 6.0, refit_mode = "natural", action = { kind = "sub_mesh_mask", hide_chunk_bits = 12 }, exposes_flags = ["EXPOSED_TORSO"] }
+removed = { drawable_id = 0, texture_id = 0, thickness_mm = 0.0, refit_mode = "natural", action = { kind = "component_swap", item_hash = 0, drawable_id = 0, texture_id = 0, drop_as_prop = true }, exposes_flags = ["EXPOSED_TORSO"] }
 ```
+
+### Engine-Agnostic `GarmentActionKind` & `GarmentRefitMode`
+
+| `GarmentActionKind` (`kind = ...`) | Fields | When to Use |
+| :--- | :--- | :--- |
+| `wearable_state` | `state_hash: u32` | RAGE 8/9 native wearable state toggles (collar open, coat unbuttoned, sleeves rolled). |
+| `expression_squash` | `expression_id: u32`, `value: f32` | Body-expression squash/shrink morphs under tight garments without swapping meshes. |
+| `sub_mesh_mask` | `hide_chunk_bits: u32` | Mask specific drawable sub-mesh chunks cleanly when partially displaced. |
+| `component_swap` | `item_hash`, `drawable_id`, `texture_id`, `drop_as_prop` | Classic component/drawable swap with optional ground prop drop on removal. |
+| `remove_category` | `category_hash: u32`, `drop_as_prop: bool` | Remove an entire RAGE wardrobe category cleanly. |
+
+| `GarmentRefitMode` | Radial / Anterior / Spring Behavior |
+| :--- | :--- |
+| `natural` *(default)* | Unrestrained base silhouette (`1.0x` radii, `1.0x` spring amplitude). |
+| `compressed` | Tight corset / vest compression (`0.88x` radial, `0.84x` anterior, `0.42x` spring amplitude, `1.45x` damping). |
+| `squished` | Snug form-fitting wrap (`0.93x` radial, `0.90x` anterior, `0.65x` spring amplitude). |
+| `rigid_armor` | Hard shell plate (`1.04x` radial, `0.05x` spring amplitude, `2.50x` damping). |
 
 ---
 
-## 2. Baking `.bsdf` Local SDFs from Blender
+## 2. Standalone Drop-In `body_profile.toml` & Offline Mesh Calibration
+
+Body mod authors can ship a standalone `body_profile.toml` (schema: [`schemas/body_profile.schema.json`](../schemas/body_profile.schema.json)) — or embed `[[body_profiles]]` inside `manifest.toml` — to declare asymmetric directional anterior/posterior chest, belly, and pelvis thicknesses, CBPC-style `[weight_morph]` deltas, `[aux_bones]` (`@role:aux.*`), per-body sockets, `.bsdf` overrides, and `[garment_refit]` profiles:
+
+```toml
+#:schema ../../schemas/body_profile.schema.json
+schema_version = 1
+
+[body]
+id = "acme.athletic-v1"
+name = "Acme Athletic Body"
+version = "1.0.0"
+
+[metrics_mm]
+pelvis_height_mm = 930
+shoulder_height_mm = 1445
+shoulder_width_mm = 410
+chest_anterior_mm = 185
+chest_posterior_mm = 95
+chest_width_mm = 355
+belly_anterior_mm = 130
+belly_posterior_mm = 90
+waist_width_mm = 285
+pelvis_anterior_mm = 110
+pelvis_posterior_mm = 165
+hip_width_mm = 375
+arm_radius_mm = 45
+thigh_radius_mm = 85
+
+[aux_bones]
+"@role:aux.chest_l" = "JIG_Breast_L"
+"@role:aux.chest_r" = "JIG_Breast_R"
+"@role:aux.glute_l" = "Glute_L"
+"@role:aux.glute_r" = "Glute_R"
+
+[garment_refit]
+default_mode = "natural"
+```
+
+### Generate `body_profile.toml` Automatically (Zero Manual Measurement!)
+
+1. **Offline CLI Auto-Calibrator (`backlot-cli calibrate-mesh`):**
+   ```bash
+   # From any Wavefront .obj mesh (auto-detects Y-up vs Z-up and cm vs meters) or JSON skeleton/bounds dump:
+   cargo run -p backlot-cli -- calibrate-mesh path/to/custom_body.obj \
+     --body-id acme.athletic-v1 --name "Acme Athletic Body" \
+     --out packs/acme.athletic/body_profile.toml
+
+   # Lint standalone body_profile.toml files directly:
+   cargo run -p backlot-cli -- lint packs/acme.athletic/body_profile.toml --format json
+   ```
+2. **Blender 1-Click Export (`N-Panel -> Backlot -> Export body_profile.toml`):** Measures the selected character mesh along canonical `SKEL_*` bones (95th-percentile anterior/posterior/lateral/limb slices), auto-classifies `@role:aux.*` bones, and writes a lint-clean `body_profile.toml`.
+3. **Offline 3D Live Studio (`backlot-cli studio`):** Preview asymmetric directional volumes & live `GarmentRefitMode` (`Natural / Compressed / Squished / RigidArmor`), then click **Export `body_profile.toml`** in the left sidebar.
+
+---
+
+## 3. Live In-Game `[F9]` Body Calibrator
+
+Press **`[F9]`** in-game to open Backlot's **27-row Creator Overlay & Live Body Calibrator** (`crates/backlot-menu/src/creator_overlay.rs`):
+* Toggle **Body Proxy Wireframe** and **Corridor Debug Wireframe** directly over live RAGE actors.
+* Adjust 6 anatomical regions live in **5 mm increments**: `Chest Ant`, `Chest Post`, `Belly Ant`, `Pelvis Ant`, `Hip Width`, and `Limb Radius`.
+* Click **Save User Calibration** to persist per-anatomy overrides cleanly to `%LOCALAPPDATA%\Backlot\user\overrides.toml` (Tier 1 highest precedence), or **Export Author `body_profile.toml`** to emit a redistributable profile file for your body mod!
+
+---
+
+## 4. Baking `.bsdf` Local SDFs from Blender
 
 For complex face/jaw, torso, or prop surfaces where coarse ellipsoids/capsules are not accurate enough:
 
@@ -88,11 +174,14 @@ For complex face/jaw, torso, or prop surfaces where coarse ellipsoids/capsules a
 
 ---
 
-## 3. Validate & Hot-Reload
+## 5. Validate & Hot-Reload
 
 ```bash
-# Validate manifest syntax, socket bounds, garment flags, and relative .bsdf paths
+# Validate pack manifest syntax, socket bounds, garment flags, and relative .bsdf paths
 cargo run -p backlot-cli -- lint packs/<your.pack>/manifest.toml --format json
+
+# Validate a standalone body_profile.toml
+cargo run -p backlot-cli -- lint packs/<your.pack>/body_profile.toml --format json
 ```
 
 During live testing, click **Hot-Reload Packs** in Backlot Live Studio (or send `HotReloadPacks` over Studio IPC) to reload your pack in-place.

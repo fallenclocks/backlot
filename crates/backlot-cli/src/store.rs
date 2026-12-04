@@ -847,6 +847,26 @@ mod tests {
         );
     }
 
+    fn copy_tree_lf_normalized(src: &Path, dst: &Path) -> io::Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let p = entry.path();
+            let target = dst.join(entry.file_name());
+            if p.is_dir() {
+                copy_tree_lf_normalized(&p, &target)?;
+            } else if p.is_file() {
+                let bytes = fs::read(&p)?;
+                let out = match std::str::from_utf8(&bytes) {
+                    Ok(text) if text.contains("\r\n") => text.replace("\r\n", "\n").into_bytes(),
+                    _ => bytes,
+                };
+                fs::write(&target, out)?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn signed_store_install_validates_signature_sha_size_abi_and_repo_index() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -867,10 +887,34 @@ mod tests {
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&repo_tmp);
+            let game_tmp = repo_tmp.join("game");
+
+            // Keep production SHA-256 & byte-size verification 100% strict: if a Windows working
+            // tree checked out `templates/sample-anim-pack` with CRLF before `.gitattributes`
+            // renormalization, stage an LF-canonical mirror in temp while validating against the
+            // exact unmodified signed `store/mods.toml` digests.
+            let sample_manifest = repo_root.join("templates/sample-anim-pack/manifest.toml");
+            let has_crlf_checkout = fs::read(&sample_manifest)
+                .map(|b| b.windows(2).any(|w| w == b"\r\n"))
+                .unwrap_or(false);
+            let install_index = if has_crlf_checkout {
+                let stage_root = repo_tmp.join("lf_stage");
+                fs::create_dir_all(stage_root.join("store")).unwrap();
+                fs::copy(&repo_index, stage_root.join("store/mods.toml")).unwrap();
+                copy_tree_lf_normalized(
+                    &repo_root.join("templates/sample-anim-pack"),
+                    &stage_root.join("templates/sample-anim-pack"),
+                )
+                .unwrap();
+                stage_root.join("store/mods.toml")
+            } else {
+                repo_index.clone()
+            };
+
             let out = install_mod_from_store(
-                &repo_index,
+                &install_index,
                 &keys,
-                &repo_tmp,
+                &game_tmp,
                 "acme.grappling-core",
                 false,
             )

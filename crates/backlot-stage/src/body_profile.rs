@@ -1,0 +1,1444 @@
+//! Actor-scoped anatomical body profiles (`body_profile.toml`), CBPC-style weight morphing,
+//! ArchiveXL-inspired garment refit compression, canonical `@role:aux.*` helper-bone
+//! auto-classification, and 4-tier LRU-cached [`BodyProfileRegistry`].
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::Path,
+    sync::Arc,
+};
+
+use backlot_bridge::{
+    bones::bone_name_to_id, quantize_mm_5, AnatomyIdentityKey, SkeletonMetrics,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{manifest::SocketSpec, spring_bones::SpringBoneSpec};
+
+/// Maximum permitted size of a `body_profile.toml` file (512 KiB).
+pub const MAX_BODY_PROFILE_BYTES: u64 = 512 * 1024;
+
+/// Default bounded capacity of [`BodyProfileRegistry`]'s LRU resolution cache.
+pub const DEFAULT_PROFILE_CACHE_CAPACITY: usize = 128;
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Error)]
+pub enum BodyProfileError {
+    #[error("I/O error reading body_profile.toml: {0}")]
+    Io(#[from] io::Error),
+    #[error("failed to parse body_profile.toml: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("unsupported body_profile schema_version {0} (expected 1)")]
+    UnsupportedSchemaVersion(u32),
+    #[error("body_profile.toml exceeds maximum size of {max} bytes (got {size} bytes)")]
+    TooLarge { size: u64, max: u64 },
+}
+
+/// ArchiveXL-inspired garment refit deformation mode controlling body-proxy radial scaling
+/// and soft-tissue spring damping/amplitude attenuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GarmentRefitMode {
+    /// Natural unrestrained silhouette (bare / loose-fitting).
+    #[default]
+    Natural,
+    /// Tight supportive / compression fit (corset, fitted vest, compression top).
+    Compressed,
+    /// Snug form-fitting wrap with moderate soft-tissue flattening.
+    Squished,
+    /// Rigid armor / hard plate shell suppressing soft-tissue oscillation.
+    RigidArmor,
+}
+
+impl GarmentRefitMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Natural => "natural",
+            Self::Compressed => "compressed",
+            Self::Squished => "squished",
+            Self::RigidArmor => "rigid_armor",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "natural" | "none" | "unrestrained" => Some(Self::Natural),
+            "compressed" | "tight" | "corset" => Some(Self::Compressed),
+            "squished" | "snug" | "fitted" => Some(Self::Squished),
+            "rigid_armor" | "armor" | "rigid" => Some(Self::RigidArmor),
+            _ => None,
+        }
+    }
+
+    /// Biomechanical default proxy radial scaling and spring attenuation for this mode.
+    pub const fn default_params(self) -> GarmentRefitParams {
+        match self {
+            Self::Natural => GarmentRefitParams {
+                radial_scale: 1.0,
+                anterior_scale: 1.0,
+                posterior_scale: 1.0,
+                width_scale: 1.0,
+                spring_amplitude_scale: 1.0,
+                spring_damping_mult: 1.0,
+            },
+            Self::Compressed => GarmentRefitParams {
+                radial_scale: 0.88,
+                anterior_scale: 0.84,
+                posterior_scale: 0.94,
+                width_scale: 0.92,
+                spring_amplitude_scale: 0.42,
+                spring_damping_mult: 1.45,
+            },
+            Self::Squished => GarmentRefitParams {
+                radial_scale: 0.93,
+                anterior_scale: 0.90,
+                posterior_scale: 0.96,
+                width_scale: 0.95,
+                spring_amplitude_scale: 0.65,
+                spring_damping_mult: 1.25,
+            },
+            Self::RigidArmor => GarmentRefitParams {
+                radial_scale: 1.04,
+                anterior_scale: 1.04,
+                posterior_scale: 1.04,
+                width_scale: 1.04,
+                spring_amplitude_scale: 0.05,
+                spring_damping_mult: 2.50,
+            },
+        }
+    }
+}
+
+/// Radial scaling multipliers and spring attenuation for a single [`GarmentRefitMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GarmentRefitParams {
+    /// Uniform radial multiplier applied on top of directional scales.
+    #[serde(default = "default_one")]
+    pub radial_scale: f32,
+    /// Directional anterior (`-Y`) radius scale multiplier.
+    #[serde(default = "default_one")]
+    pub anterior_scale: f32,
+    /// Directional posterior (`+Y`) radius scale multiplier.
+    #[serde(default = "default_one")]
+    pub posterior_scale: f32,
+    /// Directional side-to-side (`±X`) width scale multiplier.
+    #[serde(default = "default_one")]
+    pub width_scale: f32,
+    /// Spring-bone amplitude (`max_offset_mm` & `max_rot_deg`) multiplier (`0.0..=2.0`).
+    #[serde(default = "default_one")]
+    pub spring_amplitude_scale: f32,
+    /// Spring-bone damping ratio multiplier (`>= 0.25`).
+    #[serde(default = "default_one")]
+    pub spring_damping_mult: f32,
+}
+
+impl Default for GarmentRefitParams {
+    fn default() -> Self {
+        GarmentRefitMode::Natural.default_params()
+    }
+}
+
+impl GarmentRefitParams {
+    pub fn sanitized(self) -> Self {
+        let clamp_scale = |v: f32| if v.is_finite() { v.clamp(0.50, 1.50) } else { 1.0 };
+        Self {
+            radial_scale: clamp_scale(self.radial_scale),
+            anterior_scale: clamp_scale(self.anterior_scale),
+            posterior_scale: clamp_scale(self.posterior_scale),
+            width_scale: clamp_scale(self.width_scale),
+            spring_amplitude_scale: if self.spring_amplitude_scale.is_finite() {
+                self.spring_amplitude_scale.clamp(0.0, 2.0)
+            } else {
+                1.0
+            },
+            spring_damping_mult: if self.spring_damping_mult.is_finite() {
+                self.spring_damping_mult.clamp(0.25, 4.0)
+            } else {
+                1.0
+            },
+        }
+    }
+
+    pub fn effective_anterior_mult(self) -> f32 {
+        let s = self.sanitized();
+        (s.radial_scale * s.anterior_scale).clamp(0.50, 1.60)
+    }
+
+    pub fn effective_posterior_mult(self) -> f32 {
+        let s = self.sanitized();
+        (s.radial_scale * s.posterior_scale).clamp(0.50, 1.60)
+    }
+
+    pub fn effective_width_mult(self) -> f32 {
+        let s = self.sanitized();
+        (s.radial_scale * s.width_scale).clamp(0.50, 1.60)
+    }
+}
+
+/// Per-profile `[garment_refit]` table allowing body-mod authors to customize how
+/// `compressed`, `squished`, and `rigid_armor` refit modes reshape proxy volumes and springs.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GarmentRefitConfig {
+    pub default_mode: GarmentRefitMode,
+    pub natural: Option<GarmentRefitParams>,
+    pub compressed: Option<GarmentRefitParams>,
+    pub squished: Option<GarmentRefitParams>,
+    pub rigid_armor: Option<GarmentRefitParams>,
+}
+
+impl GarmentRefitConfig {
+    pub fn params_for(&self, mode: GarmentRefitMode) -> GarmentRefitParams {
+        let raw = match mode {
+            GarmentRefitMode::Natural => self.natural,
+            GarmentRefitMode::Compressed => self.compressed,
+            GarmentRefitMode::Squished => self.squished,
+            GarmentRefitMode::RigidArmor => self.rigid_armor,
+        };
+        raw.unwrap_or_else(|| mode.default_params()).sanitized()
+    }
+}
+
+/// `[body]` metadata block in `body_profile.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyProfileMeta {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// `[match]` selector binding a [`BodyProfileSpec`] to actor anatomy keys.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BodyProfileMatch {
+    pub ped_model_hashes: Vec<u64>,
+    pub base_body_upper_hashes: Vec<u64>,
+    pub base_body_lower_hashes: Vec<u64>,
+    pub skeleton_sig_hashes: Vec<u64>,
+}
+
+impl BodyProfileMatch {
+    /// Compute deterministic specificity score against `key`.
+    /// Returns `None` if any non-empty matcher list fails to match `key`, or if all lists are empty.
+    pub fn match_specificity(&self, key: AnatomyIdentityKey) -> Option<u32> {
+        let mut score = 0u32;
+        if !self.ped_model_hashes.is_empty() {
+            if !self.ped_model_hashes.contains(&key.ped_model_hash) {
+                return None;
+            }
+            score += 8;
+        }
+        if !self.base_body_upper_hashes.is_empty() {
+            if !self.base_body_upper_hashes.contains(&key.base_body_upper_hash) {
+                return None;
+            }
+            score += 4;
+        }
+        if !self.base_body_lower_hashes.is_empty() {
+            if !self.base_body_lower_hashes.contains(&key.base_body_lower_hash) {
+                return None;
+            }
+            score += 4;
+        }
+        if !self.skeleton_sig_hashes.is_empty() {
+            if !self.skeleton_sig_hashes.contains(&key.skeleton_sig_hash) {
+                return None;
+            }
+            score += 2;
+        }
+        (score > 0).then_some(score)
+    }
+}
+
+/// `[metrics_mm]` directional anatomical measurements in millimeters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BodyMetricsMmSpec {
+    pub pelvis_height_mm: Option<u16>,
+    pub shoulder_height_mm: Option<u16>,
+    pub shoulder_width_mm: Option<u16>,
+    pub arm_span_mm: Option<u16>,
+    pub upper_leg_mm: Option<u16>,
+    pub lower_leg_mm: Option<u16>,
+    pub heel_offset_mm: Option<u16>,
+    pub chest_anterior_mm: Option<u16>,
+    pub chest_posterior_mm: Option<u16>,
+    pub chest_width_mm: Option<u16>,
+    pub chest_depth_mm: Option<u16>,
+    pub belly_anterior_mm: Option<u16>,
+    pub belly_posterior_mm: Option<u16>,
+    pub waist_width_mm: Option<u16>,
+    pub belly_depth_mm: Option<u16>,
+    pub pelvis_anterior_mm: Option<u16>,
+    pub pelvis_posterior_mm: Option<u16>,
+    pub hip_width_mm: Option<u16>,
+    pub pelvis_depth_mm: Option<u16>,
+    pub arm_radius_mm: Option<u16>,
+    pub thigh_radius_mm: Option<u16>,
+    pub limb_radius_mm: Option<u16>,
+}
+
+/// Signed millimeter deltas applied during CBPC-style linear weight morphing (`-1.0..=+1.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BodyMetricsDeltaMm {
+    pub chest_anterior_mm: f32,
+    pub chest_posterior_mm: f32,
+    pub chest_width_mm: f32,
+    pub belly_anterior_mm: f32,
+    pub belly_posterior_mm: f32,
+    pub waist_width_mm: f32,
+    pub pelvis_anterior_mm: f32,
+    pub pelvis_posterior_mm: f32,
+    pub hip_width_mm: f32,
+    pub shoulder_width_mm: f32,
+    pub arm_radius_mm: f32,
+    pub thigh_radius_mm: f32,
+}
+
+impl BodyMetricsDeltaMm {
+    pub fn all_finite(&self) -> bool {
+        [
+            self.chest_anterior_mm,
+            self.chest_posterior_mm,
+            self.chest_width_mm,
+            self.belly_anterior_mm,
+            self.belly_posterior_mm,
+            self.waist_width_mm,
+            self.pelvis_anterior_mm,
+            self.pelvis_posterior_mm,
+            self.hip_width_mm,
+            self.shoulder_width_mm,
+            self.arm_radius_mm,
+            self.thigh_radius_mm,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+    }
+}
+
+/// `[weight_morph]` CBPC-style linear interpolation specification across `-1.0` (skinny),
+/// `0.0` (base), `+1.0` (heavy), plus optional muscular delta.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeightMorphSpec {
+    pub skinny: BodyMetricsDeltaMm,
+    pub heavy: BodyMetricsDeltaMm,
+    pub muscular: BodyMetricsDeltaMm,
+    /// Optional default muscularity factor (`0.0..=1.0`) applied when profile is resolved.
+    pub muscular_factor: f32,
+}
+
+impl WeightMorphSpec {
+    /// Compute linearly interpolated delta for `weight_norm` in `-1.0..=+1.0` and `muscular_norm` in `0.0..=1.0`.
+    pub fn sample_delta(&self, weight_norm: f32, muscular_norm: f32) -> BodyMetricsDeltaMm {
+        let w = if weight_norm.is_finite() {
+            weight_norm.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let m = if muscular_norm.is_finite() {
+            muscular_norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (base_d, t) = if w < 0.0 {
+            (&self.skinny, -w)
+        } else {
+            (&self.heavy, w)
+        };
+        let combine = |a: f32, b: f32| -> f32 {
+            let va = if a.is_finite() { a } else { 0.0 };
+            let vb = if b.is_finite() { b } else { 0.0 };
+            va * t + vb * m
+        };
+        BodyMetricsDeltaMm {
+            chest_anterior_mm: combine(base_d.chest_anterior_mm, self.muscular.chest_anterior_mm),
+            chest_posterior_mm: combine(base_d.chest_posterior_mm, self.muscular.chest_posterior_mm),
+            chest_width_mm: combine(base_d.chest_width_mm, self.muscular.chest_width_mm),
+            belly_anterior_mm: combine(base_d.belly_anterior_mm, self.muscular.belly_anterior_mm),
+            belly_posterior_mm: combine(base_d.belly_posterior_mm, self.muscular.belly_posterior_mm),
+            waist_width_mm: combine(base_d.waist_width_mm, self.muscular.waist_width_mm),
+            pelvis_anterior_mm: combine(base_d.pelvis_anterior_mm, self.muscular.pelvis_anterior_mm),
+            pelvis_posterior_mm: combine(
+                base_d.pelvis_posterior_mm,
+                self.muscular.pelvis_posterior_mm,
+            ),
+            hip_width_mm: combine(base_d.hip_width_mm, self.muscular.hip_width_mm),
+            shoulder_width_mm: combine(base_d.shoulder_width_mm, self.muscular.shoulder_width_mm),
+            arm_radius_mm: combine(base_d.arm_radius_mm, self.muscular.arm_radius_mm),
+            thigh_radius_mm: combine(base_d.thigh_radius_mm, self.muscular.thigh_radius_mm),
+        }
+    }
+}
+
+/// Accepts either a single bone name (`"L_Breast"`) or an ordered chain (`["Tail_01", "Tail_02"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BoneNameOrList {
+    Single(String),
+    List(Vec<String>),
+}
+
+impl BoneNameOrList {
+    pub fn to_vec(&self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s.clone()],
+            Self::List(v) => v.clone(),
+        }
+    }
+}
+
+/// Complete declarative `body_profile.toml` specification (~40-line body-mod authoring standard).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyProfileSpec {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub body: BodyProfileMeta,
+    #[serde(rename = "match", default)]
+    pub matcher: BodyProfileMatch,
+    #[serde(default)]
+    pub metrics_mm: BodyMetricsMmSpec,
+    #[serde(default)]
+    pub weight_morph: WeightMorphSpec,
+    #[serde(default)]
+    pub aux_bones: BTreeMap<String, BoneNameOrList>,
+    #[serde(default)]
+    pub sockets: BTreeMap<String, SocketSpec>,
+    #[serde(default)]
+    pub spring_bones: Vec<SpringBoneSpec>,
+    #[serde(default)]
+    pub sdf_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub garment_refit: GarmentRefitConfig,
+    #[serde(default)]
+    pub body_swap: Option<crate::body_swap::BodySwapTemplateSpec>,
+}
+
+/// Parse a `body_profile.toml` document with schema version validation.
+pub fn parse_body_profile_toml(input: &str) -> Result<BodyProfileSpec, BodyProfileError> {
+    let spec: BodyProfileSpec = toml::from_str(input)?;
+    if spec.schema_version != 1 {
+        return Err(BodyProfileError::UnsupportedSchemaVersion(
+            spec.schema_version,
+        ));
+    }
+    Ok(spec)
+}
+
+/// Load and validate a `body_profile.toml` file from disk with bounded reads.
+pub fn load_body_profile_from_file(path: &Path) -> Result<BodyProfileSpec, BodyProfileError> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_BODY_PROFILE_BYTES {
+        return Err(BodyProfileError::TooLarge {
+            size: meta.len(),
+            max: MAX_BODY_PROFILE_BYTES,
+        });
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_BODY_PROFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_BODY_PROFILE_BYTES {
+        return Err(BodyProfileError::TooLarge {
+            size: buf.len() as u64,
+            max: MAX_BODY_PROFILE_BYTES,
+        });
+    }
+    let content =
+        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    parse_body_profile_toml(&content)
+}
+
+/// Canonical directional body-region radii (millimeters) resolved for a specific actor.
+///
+/// Always preserves exact anterior (`-Y`) and posterior (`+Y`) separation independently of
+/// legacy symmetric depth heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DirectionalBodyMetricsMm {
+    pub chest_anterior_mm: u16,
+    pub chest_posterior_mm: u16,
+    pub chest_width_mm: u16,
+    pub belly_anterior_mm: u16,
+    pub belly_posterior_mm: u16,
+    pub waist_width_mm: u16,
+    pub pelvis_anterior_mm: u16,
+    pub pelvis_posterior_mm: u16,
+    pub hip_width_mm: u16,
+    pub shoulder_width_mm: u16,
+    pub arm_radius_mm: u16,
+    pub thigh_radius_mm: u16,
+}
+
+impl DirectionalBodyMetricsMm {
+    /// Derive baseline directional measurements from `SkeletonMetrics`, preserving exact
+    /// anatomical anterior/posterior spine placement (`region_anterior_mm` / `region_posterior_mm`)
+    /// so `RestPoseFallback` matches legacy `Heavy`/`Muscular`/`Skinny` torso volumes identically.
+    pub fn from_skeleton_metrics(skel: SkeletonMetrics) -> Self {
+        let chest_ant = skel.region_anterior_mm(Some("SKEL_Spine3"));
+        let chest_post = skel.region_posterior_mm(Some("SKEL_Spine3"));
+        let belly_ant = skel.region_anterior_mm(Some("SKEL_Spine1"));
+        let belly_post = skel.region_posterior_mm(Some("SKEL_Spine1"));
+        let pelvis_ant = skel.region_anterior_mm(Some("SKEL_Pelvis"));
+        let pelvis_post = skel.region_posterior_mm(Some("SKEL_Pelvis"));
+        Self {
+            chest_anterior_mm: chest_ant.max(25),
+            chest_posterior_mm: chest_post.max(25),
+            chest_width_mm: skel.region_width_mm(Some("SKEL_Spine3")).max(120),
+            belly_anterior_mm: belly_ant.max(25),
+            belly_posterior_mm: belly_post.max(25),
+            waist_width_mm: skel.region_width_mm(Some("SKEL_Spine1")).max(120),
+            pelvis_anterior_mm: pelvis_ant.max(25),
+            pelvis_posterior_mm: pelvis_post.max(25),
+            hip_width_mm: skel.region_width_mm(Some("SKEL_Pelvis")).max(120),
+            shoulder_width_mm: if skel.shoulder_width_mm > 0 {
+                skel.shoulder_width_mm
+            } else {
+                skel.region_width_mm(Some("SKEL_Spine3"))
+            },
+            arm_radius_mm: skel.effective_arm_radius_mm(),
+            thigh_radius_mm: skel.effective_thigh_radius_mm(),
+        }
+    }
+
+    /// Apply explicit [`BodyMetricsMmSpec`] overrides on top of baseline directional metrics.
+    pub fn with_overrides(mut self, spec: &BodyMetricsMmSpec) -> Self {
+        if let Some(d) = spec.chest_depth_mm {
+            if spec.chest_anterior_mm.is_none() && spec.chest_posterior_mm.is_none() {
+                let ant = ((d as f32) * 0.58).round() as u16;
+                self.chest_anterior_mm = ant.max(20);
+                self.chest_posterior_mm = d.saturating_sub(ant).max(20);
+            }
+        }
+        if let Some(v) = spec.chest_anterior_mm {
+            self.chest_anterior_mm = v.max(20);
+        }
+        if let Some(v) = spec.chest_posterior_mm {
+            self.chest_posterior_mm = v.max(20);
+        }
+        if let Some(v) = spec.chest_width_mm {
+            self.chest_width_mm = v.max(100);
+        }
+
+        if let Some(d) = spec.belly_depth_mm {
+            if spec.belly_anterior_mm.is_none() && spec.belly_posterior_mm.is_none() {
+                let ant = ((d as f32) * 0.58).round() as u16;
+                self.belly_anterior_mm = ant.max(20);
+                self.belly_posterior_mm = d.saturating_sub(ant).max(20);
+            }
+        }
+        if let Some(v) = spec.belly_anterior_mm {
+            self.belly_anterior_mm = v.max(20);
+        }
+        if let Some(v) = spec.belly_posterior_mm {
+            self.belly_posterior_mm = v.max(20);
+        }
+        if let Some(v) = spec.waist_width_mm {
+            self.waist_width_mm = v.max(100);
+        }
+
+        if let Some(d) = spec.pelvis_depth_mm {
+            if spec.pelvis_anterior_mm.is_none() && spec.pelvis_posterior_mm.is_none() {
+                let ant = ((d as f32) * 0.45).round() as u16;
+                self.pelvis_anterior_mm = ant.max(20);
+                self.pelvis_posterior_mm = d.saturating_sub(ant).max(20);
+            }
+        }
+        if let Some(v) = spec.pelvis_anterior_mm {
+            self.pelvis_anterior_mm = v.max(20);
+        }
+        if let Some(v) = spec.pelvis_posterior_mm {
+            self.pelvis_posterior_mm = v.max(20);
+        }
+        if let Some(v) = spec.hip_width_mm {
+            self.hip_width_mm = v.max(100);
+        }
+        if let Some(v) = spec.shoulder_width_mm {
+            self.shoulder_width_mm = v.max(100);
+        }
+        if let Some(v) = spec.limb_radius_mm {
+            if spec.arm_radius_mm.is_none() {
+                self.arm_radius_mm = ((v as f32) * 0.72).round().max(18.0) as u16;
+            }
+            if spec.thigh_radius_mm.is_none() {
+                self.thigh_radius_mm = ((v as f32) * 1.28).round().max(28.0) as u16;
+            }
+        }
+        if let Some(v) = spec.arm_radius_mm {
+            self.arm_radius_mm = v.max(18);
+        }
+        if let Some(v) = spec.thigh_radius_mm {
+            self.thigh_radius_mm = v.max(28);
+        }
+        self
+    }
+
+    /// Apply a signed CBPC-style weight-morph delta while keeping all radii anatomically positive.
+    pub fn apply_delta(self, d: BodyMetricsDeltaMm) -> Self {
+        let add_clamped = |base: u16, delta: f32, lo: u16, hi: u16| -> u16 {
+            let v = if delta.is_finite() {
+                (base as f32 + delta).round()
+            } else {
+                base as f32
+            };
+            v.clamp(lo as f32, hi as f32) as u16
+        };
+        Self {
+            chest_anterior_mm: add_clamped(self.chest_anterior_mm, d.chest_anterior_mm, 25, 450),
+            chest_posterior_mm: add_clamped(self.chest_posterior_mm, d.chest_posterior_mm, 25, 350),
+            chest_width_mm: add_clamped(self.chest_width_mm, d.chest_width_mm, 120, 750),
+            belly_anterior_mm: add_clamped(self.belly_anterior_mm, d.belly_anterior_mm, 25, 500),
+            belly_posterior_mm: add_clamped(self.belly_posterior_mm, d.belly_posterior_mm, 25, 350),
+            waist_width_mm: add_clamped(self.waist_width_mm, d.waist_width_mm, 120, 750),
+            pelvis_anterior_mm: add_clamped(self.pelvis_anterior_mm, d.pelvis_anterior_mm, 25, 400),
+            pelvis_posterior_mm: add_clamped(
+                self.pelvis_posterior_mm,
+                d.pelvis_posterior_mm,
+                25,
+                450,
+            ),
+            hip_width_mm: add_clamped(self.hip_width_mm, d.hip_width_mm, 120, 750),
+            shoulder_width_mm: add_clamped(self.shoulder_width_mm, d.shoulder_width_mm, 120, 800),
+            arm_radius_mm: add_clamped(self.arm_radius_mm, d.arm_radius_mm, 18, 160),
+            thigh_radius_mm: add_clamped(self.thigh_radius_mm, d.thigh_radius_mm, 28, 220),
+        }
+    }
+
+    /// Synchronize directional radii into a [`SkeletonMetrics`] struct with refreshed hash.
+    pub fn apply_to_skeleton_metrics(
+        &self,
+        mut base: SkeletonMetrics,
+        spec: Option<&BodyMetricsMmSpec>,
+    ) -> SkeletonMetrics {
+        if let Some(s) = spec {
+            if let Some(v) = s.pelvis_height_mm {
+                base.pelvis_height_mm = quantize_mm_5(v);
+            }
+            if let Some(v) = s.shoulder_height_mm {
+                base.shoulder_height_mm = quantize_mm_5(v);
+            }
+            if let Some(v) = s.arm_span_mm {
+                base.arm_span_mm = quantize_mm_5(v);
+            }
+            if let Some(v) = s.upper_leg_mm {
+                base.upper_leg_mm = quantize_mm_5(v);
+            }
+            if let Some(v) = s.lower_leg_mm {
+                base.lower_leg_mm = quantize_mm_5(v);
+            }
+            if let Some(v) = s.heel_offset_mm {
+                base.heel_offset_mm = quantize_mm_5(v);
+            }
+        }
+        base.chest_anterior_mm = quantize_mm_5(self.chest_anterior_mm);
+        base.chest_posterior_mm = quantize_mm_5(self.chest_posterior_mm);
+        base.chest_depth_mm = base.chest_anterior_mm.saturating_add(base.chest_posterior_mm);
+        base.chest_width_mm = quantize_mm_5(self.chest_width_mm);
+
+        base.belly_anterior_mm = quantize_mm_5(self.belly_anterior_mm);
+        base.belly_posterior_mm = quantize_mm_5(self.belly_posterior_mm);
+        base.belly_depth_mm = base.belly_anterior_mm.saturating_add(base.belly_posterior_mm);
+        base.waist_width_mm = quantize_mm_5(self.waist_width_mm);
+
+        base.pelvis_anterior_mm = quantize_mm_5(self.pelvis_anterior_mm);
+        base.pelvis_posterior_mm = quantize_mm_5(self.pelvis_posterior_mm);
+        base.pelvis_depth_mm = base
+            .pelvis_anterior_mm
+            .saturating_add(base.pelvis_posterior_mm);
+        base.hip_width_mm = quantize_mm_5(self.hip_width_mm);
+        base.shoulder_width_mm = quantize_mm_5(self.shoulder_width_mm);
+
+        base.arm_radius_mm = quantize_mm_5(self.arm_radius_mm);
+        base.thigh_radius_mm = quantize_mm_5(self.thigh_radius_mm);
+        base.limb_radius_mm = quantize_mm_5(
+            ((base.arm_radius_mm as u32 + base.thigh_radius_mm as u32) / 2) as u16,
+        );
+        base.torso_depth_mm = base.chest_depth_mm.max(base.belly_depth_mm);
+        base.recompute_hash();
+        base
+    }
+}
+
+/// Canonical `@role:aux.*` bone role constants.
+pub const AUX_ROLE_CHEST_L: &str = "@role:aux.chest_l";
+pub const AUX_ROLE_CHEST_R: &str = "@role:aux.chest_r";
+pub const AUX_ROLE_GLUTE_L: &str = "@role:aux.glute_l";
+pub const AUX_ROLE_GLUTE_R: &str = "@role:aux.glute_r";
+pub const AUX_ROLE_BELLY: &str = "@role:aux.belly";
+pub const AUX_ROLE_GENITAL_CHAIN: &str = "@role:aux.genital_chain";
+pub const AUX_ROLE_TAIL_CHAIN: &str = "@role:aux.tail_chain";
+pub const AUX_ROLE_WING_L: &str = "@role:aux.wing_l";
+pub const AUX_ROLE_WING_R: &str = "@role:aux.wing_r";
+pub const AUX_ROLE_CLOTH_HAIR: &str = "@role:aux.cloth_hair";
+
+/// Detect left/right laterality from a normalized lowercase bone name token stream.
+fn detect_side(lower: &str) -> Option<char> {
+    // Split on common bone separators (`_`, `-`, `.`, ` `) and also inspect suffix/prefix patterns.
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for &tok in &tokens {
+        match tok {
+            "l" | "left" | "lt" => return Some('l'),
+            "r" | "right" | "rt" => return Some('r'),
+            _ => {}
+        }
+    }
+    if tokens.iter().any(|t| t.starts_with("left") || t.ends_with("left")) {
+        return Some('l');
+    }
+    if tokens.iter().any(|t| t.starts_with("right") || t.ends_with("right")) {
+        return Some('r');
+    }
+    // Check camel/joined suffixes like `breastl` / `breastr` / `glute01l`
+    if lower.ends_with("_l") || lower.ends_with(".l") || lower.ends_with("l01") || lower.ends_with("l1") {
+        return Some('l');
+    }
+    if lower.ends_with("_r") || lower.ends_with(".r") || lower.ends_with("r01") || lower.ends_with("r1") {
+        return Some('r');
+    }
+    None
+}
+
+/// Auto-classify a custom `.yft` / helper bone name into a canonical `@role:aux.*` token.
+///
+/// Canonical `rage9_biped_v1` core bones (`SKEL_Pelvis`, `SKEL_Spine3`, `SKEL_Head`, etc.)
+/// always return `None` so standard locomotion/IK bones are never misclassified as auxiliary
+/// soft-tissue or secondary bones.
+pub fn classify_aux_bone_role(bone_name: &str) -> Option<&'static str> {
+    let trimmed = bone_name.trim();
+    if trimmed.is_empty() || bone_name_to_id(trimmed).is_some() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("facial_") {
+        return None;
+    }
+
+    let side = detect_side(&lower);
+
+    // Chest / breast / pectoral helper bones.
+    if lower.contains("breast")
+        || lower.contains("pec")
+        || lower.contains("boob")
+        || lower.contains("bust")
+        || lower.contains("mamm")
+        || (lower.contains("chest") && side.is_some())
+    {
+        return match side {
+            Some('l') => Some(AUX_ROLE_CHEST_L),
+            Some('r') => Some(AUX_ROLE_CHEST_R),
+            _ => None,
+        };
+    }
+
+    // Glute / buttock / hip-pad helper bones.
+    if lower.contains("glute")
+        || lower.contains("butt")
+        || lower.contains("rear")
+        || lower.contains("hip_pad")
+        || lower.contains("hippad")
+        || (lower.contains("cheek") && !lower.contains("face") && !lower.contains("facial"))
+    {
+        return match side {
+            Some('l') => Some(AUX_ROLE_GLUTE_L),
+            Some('r') => Some(AUX_ROLE_GLUTE_R),
+            _ => None,
+        };
+    }
+
+    // Wings (custom creature / fantasy rigs).
+    if lower.contains("wing") || lower.contains("pinion") {
+        return match side {
+            Some('l') => Some(AUX_ROLE_WING_L),
+            Some('r') => Some(AUX_ROLE_WING_R),
+            _ => None,
+        };
+    }
+
+    // Tail chain.
+    if lower.contains("tail") || lower.contains("caudal") {
+        // Distinguish ponytail (hair) from anatomical tail.
+        if lower.contains("pony") || lower.contains("pig") || lower.contains("hair") {
+            return Some(AUX_ROLE_CLOTH_HAIR);
+        }
+        return Some(AUX_ROLE_TAIL_CHAIN);
+    }
+
+    // Belly / abdomen helper bones.
+    if lower.contains("belly")
+        || lower.contains("abdomen")
+        || lower.contains("stomach")
+        || lower.contains("tummy")
+        || lower.contains("gut")
+        || lower.contains("paunch")
+    {
+        return Some(AUX_ROLE_BELLY);
+    }
+
+    // Genital / groin anatomical chain helper bones.
+    if lower.contains("genital")
+        || lower.contains("groin")
+        || lower.contains("crotch")
+        || lower.contains("pelvis_aux")
+        || lower.contains("phall")
+        || lower.contains("penis")
+        || lower.contains("shaft")
+        || lower.contains("scrot")
+        || lower.contains("vulva")
+        || lower.contains("labia")
+    {
+        return Some(AUX_ROLE_GENITAL_CHAIN);
+    }
+
+    // Cloth / hair / physics dangle helper bones.
+    if lower.contains("hair")
+        || lower.contains("braid")
+        || lower.contains("bang")
+        || lower.contains("ponytail")
+        || lower.contains("cloak")
+        || lower.contains("cape")
+        || lower.contains("coat")
+        || lower.contains("skirt")
+        || lower.contains("dress")
+        || lower.contains("ribbon")
+        || lower.contains("scarf")
+        || lower.contains("tassel")
+        || lower.contains("cloth")
+        || lower.contains("pouch")
+        || lower.contains("holster")
+        || lower.contains("earring")
+        || lower.contains("pendant")
+        || lower.contains("dangler")
+    {
+        return Some(AUX_ROLE_CLOTH_HAIR);
+    }
+
+    None
+}
+
+/// Resolution tier that produced a [`ResolvedBodyProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyProfileTier {
+    /// Tier 1 (highest precedence): user's per-anatomy calibration override.
+    UserCalibration,
+    /// Tier 2: author-provided `body_profile.toml` matched against [`AnatomyIdentityKey`].
+    AuthorBodyProfile,
+    /// Tier 3: live automatic capsule / mesh scan calibration cached per anatomy key.
+    AutoCapsuleCalibration,
+    /// Tier 4 (lowest precedence): rest-pose `SkeletonMetrics` fallback.
+    RestPoseFallback,
+}
+
+/// Immutable resolved anatomical profile for a specific actor instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedBodyProfile {
+    pub profile_id: String,
+    pub tier: BodyProfileTier,
+    pub identity_key: AnatomyIdentityKey,
+    pub effective_metrics: SkeletonMetrics,
+    pub directional_mm: DirectionalBodyMetricsMm,
+    pub sockets: BTreeMap<String, SocketSpec>,
+    pub aux_bones: BTreeMap<String, Vec<String>>,
+    pub spring_bones: Vec<SpringBoneSpec>,
+    pub sdf_overrides: BTreeMap<String, String>,
+    pub garment_refit: GarmentRefitConfig,
+}
+
+impl ResolvedBodyProfile {
+    /// Look up an actor-scoped socket override by bare or namespaced name.
+    pub fn resolve_socket(&self, name: &str) -> Option<&SocketSpec> {
+        if let Some(sock) = self.sockets.get(name) {
+            return Some(sock);
+        }
+        if let Some((_, bare)) = name.rsplit_once(':') {
+            return self.sockets.get(bare);
+        }
+        None
+    }
+
+    /// Look up an actor-scoped `.bsdf` grid path override for a socket or body-proxy part.
+    pub fn resolve_sdf_path(&self, socket_or_part: &str) -> Option<&str> {
+        if let Some(p) = self.sdf_overrides.get(socket_or_part) {
+            return Some(p.as_str());
+        }
+        if let Some(sock) = self.resolve_socket(socket_or_part) {
+            if let Some(p) = sock.sdf_path.as_deref() {
+                return Some(p);
+            }
+        }
+        if let Some((_, bare)) = socket_or_part.rsplit_once(':') {
+            return self.sdf_overrides.get(bare).map(String::as_str);
+        }
+        None
+    }
+
+    /// Return concrete bone names mapped to an `@role:aux.*` token for this actor.
+    pub fn resolve_aux_bones(&self, role: &str) -> &[String] {
+        self.aux_bones.get(role).map_or(&[], Vec::as_slice)
+    }
+
+    /// Compute effective [`GarmentRefitParams`] for `mode` using this profile's `[garment_refit]`.
+    pub fn effective_refit(&self, mode: GarmentRefitMode) -> GarmentRefitParams {
+        self.garment_refit.params_for(mode)
+    }
+
+    /// Expand `@role:aux.*` tokens in `base_springs` + actor-scoped `self.spring_bones`,
+    /// applying [`GarmentRefitMode`] amplitude and damping attenuation cleanly.
+    pub fn resolve_spring_bones(
+        &self,
+        base_springs: &[SpringBoneSpec],
+        refit_mode: GarmentRefitMode,
+    ) -> Vec<SpringBoneSpec> {
+        let refit = self.effective_refit(refit_mode);
+        let mut merged: Vec<SpringBoneSpec> = base_springs.to_vec();
+        for actor_spec in &self.spring_bones {
+            if let Some(pos) = merged.iter().position(|s| s.id == actor_spec.id) {
+                merged[pos] = actor_spec.clone();
+            } else {
+                merged.push(actor_spec.clone());
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(merged.len());
+        for spec in merged {
+            if spec.bone.starts_with("@role:aux.") {
+                let mapped = self.resolve_aux_bones(&spec.bone);
+                for (idx, concrete_bone) in mapped.iter().enumerate() {
+                    let mut expanded = spec.clone();
+                    if mapped.len() > 1 {
+                        expanded.id = format!("{}_{idx}", spec.id);
+                    }
+                    expanded.bone = concrete_bone.clone();
+                    Self::apply_refit_to_spring(&mut expanded, refit);
+                    resolved.push(expanded);
+                }
+            } else {
+                let mut adj = spec;
+                // Only attenuate torso/pelvis/aux soft-tissue springs under compression/armor.
+                if classify_aux_bone_role(&adj.bone).is_some()
+                    || matches!(
+                        adj.bone.as_str(),
+                        "SKEL_Spine1" | "SKEL_Spine2" | "SKEL_Spine3" | "SKEL_Pelvis"
+                    )
+                {
+                    Self::apply_refit_to_spring(&mut adj, refit);
+                }
+                resolved.push(adj);
+            }
+        }
+        resolved
+    }
+
+    fn apply_refit_to_spring(spec: &mut SpringBoneSpec, refit: GarmentRefitParams) {
+        spec.max_offset_mm = (spec.max_offset_mm * refit.spring_amplitude_scale).max(0.0);
+        spec.max_rot_deg = (spec.max_rot_deg * refit.spring_amplitude_scale).max(0.0);
+        spec.damping = (spec.damping * refit.spring_damping_mult).clamp(0.05, 4.0);
+    }
+}
+
+/// 4-tier actor-scoped body profile registry with bounded LRU cache keyed by [`AnatomyIdentityKey`].
+///
+/// Precedence cascade:
+/// 1. `UserCalibration` (explicit per-anatomy user override)
+/// 2. `AuthorBodyProfile` (`body_profile.toml` matched by specificity score)
+/// 3. `AutoCapsuleCalibration` (cached live mesh/capsule scan)
+/// 4. `RestPoseFallback` (default rest-pose `SkeletonMetrics`)
+#[derive(Debug, Clone)]
+pub struct BodyProfileRegistry {
+    user_calibrations: BTreeMap<AnatomyIdentityKey, BodyProfileSpec>,
+    author_profiles: Vec<BodyProfileSpec>,
+    auto_calibrations: BTreeMap<AnatomyIdentityKey, BodyMetricsMmSpec>,
+    cache: BTreeMap<(AnatomyIdentityKey, u64), (u64, Arc<ResolvedBodyProfile>)>,
+    lru_clock: u64,
+    max_cache_entries: usize,
+}
+
+impl Default for BodyProfileRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_PROFILE_CACHE_CAPACITY)
+    }
+}
+
+impl BodyProfileRegistry {
+    pub fn new(max_cache_entries: usize) -> Self {
+        Self {
+            user_calibrations: BTreeMap::new(),
+            author_profiles: Vec::new(),
+            auto_calibrations: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            lru_clock: 0,
+            max_cache_entries: max_cache_entries.max(1),
+        }
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn max_cache_entries(&self) -> usize {
+        self.max_cache_entries
+    }
+
+    /// Tier 1: register a user calibration profile for an exact [`AnatomyIdentityKey`].
+    pub fn register_user_calibration(
+        &mut self,
+        key: AnatomyIdentityKey,
+        spec: BodyProfileSpec,
+    ) {
+        self.user_calibrations.insert(key, spec);
+        self.invalidate_key(key);
+    }
+
+    /// Tier 2: register an author-provided `body_profile.toml` (later profiles override matching `body.id`).
+    pub fn register_author_profile(&mut self, spec: BodyProfileSpec) {
+        if let Some(pos) = self
+            .author_profiles
+            .iter()
+            .position(|p| p.body.id == spec.body.id)
+        {
+            self.author_profiles[pos] = spec;
+        } else {
+            self.author_profiles.push(spec);
+        }
+        self.cache.clear();
+    }
+
+    /// Tier 3: register an automatic capsule/bounds calibration for an exact [`AnatomyIdentityKey`].
+    pub fn register_auto_calibration(
+        &mut self,
+        key: AnatomyIdentityKey,
+        metrics: BodyMetricsMmSpec,
+    ) {
+        self.auto_calibrations.insert(key, metrics);
+        self.invalidate_key(key);
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    fn invalidate_key(&mut self, key: AnatomyIdentityKey) {
+        self.cache.retain(|&(k, _), _| k != key);
+    }
+
+    fn extra_bones_hash(extra_bone_names: &[&str]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for name in extra_bone_names {
+            for &b in name.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x00000100000001b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x00000100000001b3);
+        }
+        h
+    }
+
+    fn cache_subkey(fallback_skel: SkeletonMetrics, extra_bone_names: &[&str]) -> u64 {
+        fallback_skel.hash ^ Self::extra_bones_hash(extra_bone_names).rotate_left(17)
+    }
+
+    /// Resolve the effective [`ResolvedBodyProfile`] for `(key, fallback_skel, extra_bone_names)`,
+    /// hitting the bounded LRU cache on steady-state ticks (zero allocations on cache hit!).
+    pub fn resolve(
+        &mut self,
+        key: AnatomyIdentityKey,
+        fallback_skel: SkeletonMetrics,
+        extra_bone_names: &[&str],
+    ) -> Arc<ResolvedBodyProfile> {
+        let subkey = Self::cache_subkey(fallback_skel, extra_bone_names);
+        let full_key = (key, subkey);
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let stamp = self.lru_clock;
+
+        if let Some((last_used, arc)) = self.cache.get_mut(&full_key) {
+            *last_used = stamp;
+            return Arc::clone(arc);
+        }
+
+        let resolved = Arc::new(self.compute_resolved(key, fallback_skel, extra_bone_names));
+
+        if self.cache.len() >= self.max_cache_entries {
+            if let Some(evict_key) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(&k, _)| k)
+            {
+                self.cache.remove(&evict_key);
+            }
+        }
+        self.cache.insert(full_key, (stamp, Arc::clone(&resolved)));
+        resolved
+    }
+
+    /// Read-only resolution (checks cache first, otherwise computes without mutating cache).
+    pub fn resolve_readonly(
+        &self,
+        key: AnatomyIdentityKey,
+        fallback_skel: SkeletonMetrics,
+        extra_bone_names: &[&str],
+    ) -> Arc<ResolvedBodyProfile> {
+        let subkey = Self::cache_subkey(fallback_skel, extra_bone_names);
+        if let Some((_, arc)) = self.cache.get(&(key, subkey)) {
+            return Arc::clone(arc);
+        }
+        Arc::new(self.compute_resolved(key, fallback_skel, extra_bone_names))
+    }
+
+    fn compute_resolved(
+        &self,
+        key: AnatomyIdentityKey,
+        fallback_skel: SkeletonMetrics,
+        extra_bone_names: &[&str],
+    ) -> ResolvedBodyProfile {
+        // Auto-classify any live extra bone names first so explicit profile `[aux_bones]` can override them.
+        let mut auto_aux: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for &bone_name in extra_bone_names {
+            if let Some(role) = classify_aux_bone_role(bone_name) {
+                let list = auto_aux.entry(role.to_string()).or_default();
+                if !list.iter().any(|b| b == bone_name) {
+                    list.push(bone_name.to_string());
+                }
+            }
+        }
+
+        let weight_norm = (key.weight_bucket_q as f32 / 100.0).clamp(-1.0, 1.0);
+
+        // Tier 1: UserCalibration
+        if let Some(user_spec) = self.user_calibrations.get(&key) {
+            return Self::build_from_spec(
+                user_spec,
+                BodyProfileTier::UserCalibration,
+                key,
+                fallback_skel,
+                weight_norm,
+                auto_aux,
+            );
+        }
+
+        // Tier 2: AuthorBodyProfile (highest specificity; later registration breaks ties)
+        let mut best_author: Option<(u32, &BodyProfileSpec)> = None;
+        for spec in &self.author_profiles {
+            if let Some(score) = spec.matcher.match_specificity(key) {
+                if best_author.is_none_or(|(best_score, _)| score >= best_score) {
+                    best_author = Some((score, spec));
+                }
+            }
+        }
+        if let Some((_, author_spec)) = best_author {
+            return Self::build_from_spec(
+                author_spec,
+                BodyProfileTier::AuthorBodyProfile,
+                key,
+                fallback_skel,
+                weight_norm,
+                auto_aux,
+            );
+        }
+
+        // Tier 3: AutoCapsuleCalibration
+        if let Some(auto_metrics) = self.auto_calibrations.get(&key) {
+            let directional_mm = DirectionalBodyMetricsMm::from_skeleton_metrics(fallback_skel)
+                .with_overrides(auto_metrics);
+            let effective_metrics =
+                directional_mm.apply_to_skeleton_metrics(fallback_skel, Some(auto_metrics));
+            return ResolvedBodyProfile {
+                profile_id: format!("auto_capsule:{}", key.file_slug()),
+                tier: BodyProfileTier::AutoCapsuleCalibration,
+                identity_key: key,
+                effective_metrics,
+                directional_mm,
+                sockets: BTreeMap::new(),
+                aux_bones: auto_aux,
+                spring_bones: Vec::new(),
+                sdf_overrides: BTreeMap::new(),
+                garment_refit: GarmentRefitConfig::default(),
+            };
+        }
+
+        // Tier 4: RestPoseFallback
+        let directional_mm = DirectionalBodyMetricsMm::from_skeleton_metrics(fallback_skel);
+        ResolvedBodyProfile {
+            profile_id: "rest_pose_fallback".into(),
+            tier: BodyProfileTier::RestPoseFallback,
+            identity_key: key,
+            effective_metrics: fallback_skel,
+            directional_mm,
+            sockets: BTreeMap::new(),
+            aux_bones: auto_aux,
+            spring_bones: Vec::new(),
+            sdf_overrides: BTreeMap::new(),
+            garment_refit: GarmentRefitConfig::default(),
+        }
+    }
+
+    fn build_from_spec(
+        spec: &BodyProfileSpec,
+        tier: BodyProfileTier,
+        key: AnatomyIdentityKey,
+        fallback_skel: SkeletonMetrics,
+        weight_norm: f32,
+        mut aux_bones: BTreeMap<String, Vec<String>>,
+    ) -> ResolvedBodyProfile {
+        let base_dir = DirectionalBodyMetricsMm::from_skeleton_metrics(fallback_skel)
+            .with_overrides(&spec.metrics_mm);
+        let morph_delta = spec
+            .weight_morph
+            .sample_delta(weight_norm, spec.weight_morph.muscular_factor);
+        let directional_mm = base_dir.apply_delta(morph_delta);
+        let effective_metrics =
+            directional_mm.apply_to_skeleton_metrics(fallback_skel, Some(&spec.metrics_mm));
+
+        // Explicit `[aux_bones]` overrides win over auto-classified bone lists.
+        for (role, mapping) in &spec.aux_bones {
+            aux_bones.insert(role.clone(), mapping.to_vec());
+        }
+
+        ResolvedBodyProfile {
+            profile_id: spec.body.id.clone(),
+            tier,
+            identity_key: key,
+            effective_metrics,
+            directional_mm,
+            sockets: spec.sockets.clone(),
+            aux_bones,
+            spring_bones: spec.spring_bones.clone(),
+            sdf_overrides: spec.sdf_overrides.clone(),
+            garment_refit: spec.garment_refit.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_CURVY_PROFILE: &str = r#"
+[body]
+id = "acme.body-curvy"
+name = "Curvy Custom Body"
+version = "1.0.0"
+
+[match]
+ped_model_hashes = [1001]
+skeleton_sig_hashes = [777]
+
+[metrics_mm]
+chest_anterior_mm = 175
+chest_posterior_mm = 95
+chest_width_mm = 370
+belly_anterior_mm = 120
+belly_posterior_mm = 90
+waist_width_mm = 285
+pelvis_anterior_mm = 115
+pelvis_posterior_mm = 165
+hip_width_mm = 420
+arm_radius_mm = 44
+thigh_radius_mm = 92
+
+[weight_morph.skinny]
+chest_anterior_mm = -20.0
+belly_anterior_mm = -25.0
+pelvis_posterior_mm = -20.0
+hip_width_mm = -40.0
+
+[weight_morph.heavy]
+chest_anterior_mm = 30.0
+belly_anterior_mm = 55.0
+pelvis_posterior_mm = 35.0
+hip_width_mm = 60.0
+
+[aux_bones]
+"@role:aux.chest_l" = "CUSTOM_L_Chest"
+"@role:aux.chest_r" = "CUSTOM_R_Chest"
+"@role:aux.tail_chain" = ["TAIL_01", "TAIL_02"]
+
+[sockets.chest_center]
+parent_bone = "SKEL_Spine3"
+offset_local = [0.0, -0.18, 0.02]
+proxy_part = "chest"
+sdf_path = "sdfs/curvy_chest.bsdf"
+
+[garment_refit]
+default_mode = "natural"
+
+[garment_refit.compressed]
+radial_scale = 0.85
+anterior_scale = 0.88
+spring_amplitude_scale = 0.35
+spring_damping_mult = 1.60
+"#;
+
+    #[test]
+    fn parses_body_profile_applies_weight_morph_and_4tier_cascade() {
+        let spec = parse_body_profile_toml(SAMPLE_CURVY_PROFILE).expect("parse profile");
+        assert_eq!(spec.body.id, "acme.body-curvy");
+
+        let mut reg = BodyProfileRegistry::new(2);
+        let base_key = AnatomyIdentityKey {
+            ped_model_hash: 1001,
+            base_body_upper_hash: 10,
+            base_body_lower_hash: 20,
+            skeleton_sig_hash: 777,
+            weight_bucket_q: 0,
+        };
+        let skel = SkeletonMetrics::preset_average();
+
+        // Tier 4 fallback when registry has no matching profile
+        let t4 = reg.resolve(base_key, skel, &["RB_Glute_L", "RB_Glute_R"]);
+        assert_eq!(t4.tier, BodyProfileTier::RestPoseFallback);
+        assert_eq!(t4.resolve_aux_bones(AUX_ROLE_GLUTE_L), &["RB_Glute_L"]);
+        assert_eq!(t4.resolve_aux_bones(AUX_ROLE_GLUTE_R), &["RB_Glute_R"]);
+
+        // Tier 3 AutoCapsuleCalibration beats Tier 4
+        reg.register_auto_calibration(
+            base_key,
+            BodyMetricsMmSpec {
+                chest_anterior_mm: Some(150),
+                chest_posterior_mm: Some(90),
+                ..Default::default()
+            },
+        );
+        let t3 = reg.resolve(base_key, skel, &[]);
+        assert_eq!(t3.tier, BodyProfileTier::AutoCapsuleCalibration);
+        assert_eq!(t3.directional_mm.chest_anterior_mm, 150);
+
+        // Tier 2 AuthorBodyProfile beats Tier 3
+        reg.register_author_profile(spec.clone());
+        let t2 = reg.resolve(base_key, skel, &["RB_Glute_L"]);
+        assert_eq!(t2.tier, BodyProfileTier::AuthorBodyProfile);
+        assert_eq!(t2.directional_mm.chest_anterior_mm, 175);
+        assert_eq!(t2.directional_mm.pelvis_posterior_mm, 165);
+        assert_eq!(t2.resolve_aux_bones(AUX_ROLE_CHEST_L), &["CUSTOM_L_Chest"]);
+        assert_eq!(t2.resolve_aux_bones(AUX_ROLE_GLUTE_L), &["RB_Glute_L"]);
+        assert_eq!(t2.resolve_sdf_path("chest_center"), Some("sdfs/curvy_chest.bsdf"));
+
+        // Weight morphing: +1.0 heavy vs -1.0 skinny linearly shifts radii
+        let heavy_key = AnatomyIdentityKey {
+            weight_bucket_q: 100,
+            ..base_key
+        };
+        let skinny_key = AnatomyIdentityKey {
+            weight_bucket_q: -100,
+            ..base_key
+        };
+        let heavy = reg.resolve(heavy_key, skel, &[]);
+        let skinny = reg.resolve(skinny_key, skel, &[]);
+        assert_eq!(heavy.directional_mm.belly_anterior_mm, 175); // 120 + 55
+        assert_eq!(skinny.directional_mm.belly_anterior_mm, 95); // 120 - 25
+        assert_eq!(heavy.directional_mm.hip_width_mm, 480); // 420 + 60
+        assert_eq!(skinny.directional_mm.hip_width_mm, 380); // 420 - 40
+
+        // Bounded LRU cache respects max_cache_entries = 2
+        assert!(reg.cache_len() <= 2);
+
+        // Tier 1 UserCalibration beats Tier 2
+        let mut user_spec = spec;
+        user_spec.body.id = "user.custom".into();
+        user_spec.metrics_mm.chest_anterior_mm = Some(190);
+        reg.register_user_calibration(base_key, user_spec);
+        let t1 = reg.resolve(base_key, skel, &[]);
+        assert_eq!(t1.tier, BodyProfileTier::UserCalibration);
+        assert_eq!(t1.directional_mm.chest_anterior_mm, 190);
+    }
+
+    #[test]
+    fn classify_aux_bone_role_covers_all_canonical_roles_and_rejects_core_bones() {
+        assert_eq!(classify_aux_bone_role("SKEL_Spine3"), None);
+        assert_eq!(classify_aux_bone_role("SKEL_Pelvis"), None);
+        assert_eq!(classify_aux_bone_role("FACIAL_L_Cheek"), None);
+
+        assert_eq!(classify_aux_bone_role("RB_L_Breast"), Some(AUX_ROLE_CHEST_L));
+        assert_eq!(classify_aux_bone_role("MH_Pec_Right"), Some(AUX_ROLE_CHEST_R));
+        assert_eq!(classify_aux_bone_role("DEF_Glute_L"), Some(AUX_ROLE_GLUTE_L));
+        assert_eq!(classify_aux_bone_role("JNT_Butt_R"), Some(AUX_ROLE_GLUTE_R));
+        assert_eq!(classify_aux_bone_role("AUX_Belly_01"), Some(AUX_ROLE_BELLY));
+        assert_eq!(
+            classify_aux_bone_role("PH_Genital_02"),
+            Some(AUX_ROLE_GENITAL_CHAIN)
+        );
+        assert_eq!(
+            classify_aux_bone_role("JNT_Tail_03"),
+            Some(AUX_ROLE_TAIL_CHAIN)
+        );
+        assert_eq!(classify_aux_bone_role("DEF_Wing_L_01"), Some(AUX_ROLE_WING_L));
+        assert_eq!(classify_aux_bone_role("Wing_Right_Tip"), Some(AUX_ROLE_WING_R));
+        assert_eq!(
+            classify_aux_bone_role("PH_Ponytail_02"),
+            Some(AUX_ROLE_CLOTH_HAIR)
+        );
+        assert_eq!(
+            classify_aux_bone_role("RB_Coat_Hem_01"),
+            Some(AUX_ROLE_CLOTH_HAIR)
+        );
+    }
+
+    #[test]
+    fn garment_refit_mode_scales_springs_and_expands_aux_roles() {
+        let spec = parse_body_profile_toml(SAMPLE_CURVY_PROFILE).unwrap();
+        let mut reg = BodyProfileRegistry::default();
+        reg.register_author_profile(spec);
+        let key = AnatomyIdentityKey {
+            ped_model_hash: 1001,
+            skeleton_sig_hash: 777,
+            ..Default::default()
+        };
+        let profile = reg.resolve(key, SkeletonMetrics::preset_average(), &[]);
+
+        let base_springs = vec![
+            SpringBoneSpec {
+                id: "chest_l".into(),
+                bone: AUX_ROLE_CHEST_L.into(),
+                freq_hz: 4.0,
+                damping: 0.50,
+                max_offset_mm: 20.0,
+                max_rot_deg: 16.0,
+                ..SpringBoneSpec::default()
+            },
+            SpringBoneSpec {
+                id: "tail".into(),
+                bone: AUX_ROLE_TAIL_CHAIN.into(),
+                freq_hz: 3.0,
+                damping: 0.50,
+                max_offset_mm: 30.0,
+                max_rot_deg: 20.0,
+                ..SpringBoneSpec::default()
+            },
+        ];
+
+        let nat = profile.resolve_spring_bones(&base_springs, GarmentRefitMode::Natural);
+        assert_eq!(nat.len(), 3);
+        assert_eq!(nat[0].bone, "CUSTOM_L_Chest");
+        assert_eq!(nat[1].bone, "TAIL_01");
+        assert_eq!(nat[2].bone, "TAIL_02");
+        assert!((nat[0].max_offset_mm - 20.0).abs() < 1e-4);
+
+        let comp = profile.resolve_spring_bones(&base_springs, GarmentRefitMode::Compressed);
+        // Custom profile compressed: amplitude_scale = 0.35, damping_mult = 1.60
+        assert!((comp[0].max_offset_mm - 7.0).abs() < 1e-4);
+        assert!((comp[0].damping - 0.80).abs() < 1e-4);
+
+        let armor = profile.resolve_spring_bones(&base_springs, GarmentRefitMode::RigidArmor);
+        assert!(armor[0].max_offset_mm <= 1.1);
+        assert!(armor[0].damping >= 1.2);
+    }
+}

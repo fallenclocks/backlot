@@ -113,7 +113,7 @@ mod win32 {
     #![allow(unsafe_code)]
 
     use std::sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Mutex, OnceLock,
     };
 
@@ -123,6 +123,7 @@ mod win32 {
 
     static ORIG_TRAMPOLINE_VA: AtomicU64 = AtomicU64::new(0);
     static IN_FIBER_HOOK: AtomicBool = AtomicBool::new(false);
+    static IN_FLIGHT_FIBER_CALLS: AtomicU32 = AtomicU32::new(0);
     static FIBER_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FIBER_CALLBACK: OnceLock<Mutex<Option<FiberTickCb>>> = OnceLock::new();
 
@@ -131,6 +132,8 @@ mod win32 {
     }
 
     unsafe extern "C" fn direct_fiber_detour_entry(ctx: *mut ScrNativeCallContext) {
+        IN_FLIGHT_FIBER_CALLS.fetch_add(1, Ordering::AcqRel);
+
         let orig_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
         if orig_va != 0 {
             let orig: unsafe extern "C" fn(*mut ScrNativeCallContext) =
@@ -140,37 +143,41 @@ mod win32 {
             orig(ctx);
         }
 
-        if !FIBER_ACTIVE.load(Ordering::Acquire) {
-            return;
-        }
-        if IN_FIBER_HOOK
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        if FIBER_ACTIVE.load(Ordering::Acquire)
+            && IN_FIBER_HOOK
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
-            return;
-        }
-
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = seh::try_seh(|| {
-                let player_ped = if !ctx.is_null() && !(*ctx).return_value.is_null() {
+            // Read the return slot inside `try_seh` (zero `Drop` guards inside `try_seh`).
+            let player_ped = seh::try_seh(|| {
+                if !ctx.is_null() && !(*ctx).return_value.is_null() {
                     (*(*ctx).return_value) as u32
                 } else {
                     0
-                };
-                if player_ped == 0 {
-                    return;
                 }
+            })
+            .unwrap_or(0);
+
+            // Lock `FIBER_CALLBACK` strictly OUTSIDE `seh::try_seh` so an SEH fault inside `cb`
+            // never skips `MutexGuard::drop` and never deadlocks the script fiber.
+            if player_ped != 0 {
                 if let Some(cell) = FIBER_CALLBACK.get() {
                     if let Ok(mut guard) = cell.try_lock() {
                         if let Some(cb) = guard.as_mut() {
-                            cb(player_ped);
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = seh::try_seh(|| {
+                                    cb(player_ped);
+                                });
+                            }));
                         }
                     }
                 }
-            });
-        }));
+            }
 
-        IN_FIBER_HOOK.store(false, Ordering::Release);
+            IN_FIBER_HOOK.store(false, Ordering::Release);
+        }
+
+        IN_FLIGHT_FIBER_CALLS.fetch_sub(1, Ordering::Release);
     }
 
     #[derive(Debug)]
@@ -186,10 +193,9 @@ mod win32 {
                 return Err("target_va is 0".into());
             }
 
-            let mut prologue = [0u8; 32];
-            unsafe {
-                core::ptr::copy_nonoverlapping(target_va as *const u8, prologue.as_mut_ptr(), 32);
-            }
+            let prologue = unsafe { detour::win32::read_code_prologue_32(target_va) }.map_err(
+                |fault| format!("SEH fault reading direct-fiber prologue at 0x{target_va:x}: {fault}"),
+            )?;
 
             let trampoline_ptr = unsafe { detour::win32::alloc_trampoline_near(target_va, 128) };
             if trampoline_ptr.is_null() {
@@ -257,6 +263,20 @@ mod win32 {
                 let _ =
                     unsafe { detour::win32::write_code_patch(self.target_va, &self.original_bytes) };
                 self.target_va = 0;
+            }
+            // Wait up to 50 ms for any in-flight detour call to exit before zeroing trampoline VA.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            let mut spins = 0u32;
+            while IN_FLIGHT_FIBER_CALLS.load(Ordering::Acquire) != 0 {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                if spins < 64 {
+                    core::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             if let Some(cell) = FIBER_CALLBACK.get() {
                 if let Ok(mut guard) = cell.lock() {

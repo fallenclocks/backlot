@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::triple_buffer::TripleBuffer;
+use crate::triple_buffer::{SpmcReadGuard, SpmcSnapshotRing};
 
 /// RGBA8 color used across overlay primitives and software rasterization tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,7 +444,7 @@ impl OverlayKeyEvent {
 
 const KEY_RING_CAP: usize = 128;
 
-/// Wait-free SPSC keyboard transition ring buffer (safe to call from `WndProc`).
+/// Lock-free MPSC keyboard transition ring buffer (safe for concurrent `WndProc`, XInput, and IPC callers).
 #[derive(Debug)]
 pub struct OverlayKeyRing {
     head: AtomicUsize,
@@ -470,15 +470,30 @@ impl OverlayKeyRing {
     }
 
     pub fn push(&self, ev: OverlayKeyEvent) -> bool {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= KEY_RING_CAP {
-            return false;
+        let packed = ev.pack();
+        let mut head = self.head.load(Ordering::Relaxed);
+        loop {
+            let tail = self.tail.load(Ordering::Acquire);
+            if head.wrapping_sub(tail) >= KEY_RING_CAP {
+                return false;
+            }
+            match self.head.compare_exchange_weak(
+                head,
+                head.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let idx = head % KEY_RING_CAP;
+                    self.slots[idx].store(packed, Ordering::Release);
+                    return true;
+                }
+                Err(actual) => {
+                    head = actual;
+                    core::hint::spin_loop();
+                }
+            }
         }
-        let idx = head % KEY_RING_CAP;
-        self.slots[idx].store(ev.pack(), Ordering::Relaxed);
-        self.head.store(head.wrapping_add(1), Ordering::Release);
-        true
     }
 
     pub fn pop(&self) -> Option<OverlayKeyEvent> {
@@ -488,7 +503,19 @@ impl OverlayKeyRing {
             return None;
         }
         let idx = tail % KEY_RING_CAP;
-        let raw = self.slots[idx].swap(0, Ordering::Relaxed);
+        // Wait briefly if an MPSC producer just reserved `idx` via CAS and is storing `packed`.
+        // If preempted, leave `tail` untouched and return `None` so no event is ever skipped.
+        let mut raw = self.slots[idx].load(Ordering::Acquire);
+        let mut spins = 0u32;
+        while raw == 0 {
+            if spins >= 64 {
+                return None;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+            raw = self.slots[idx].load(Ordering::Acquire);
+        }
+        self.slots[idx].store(0, Ordering::Relaxed);
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         OverlayKeyEvent::unpack(raw)
     }
@@ -561,7 +588,7 @@ impl OverlayPointerEvent {
 
 const POINTER_RING_CAP: usize = 128;
 
-/// Wait-free SPSC mouse pointer & wheel ring buffer (safe to call from `WndProc`).
+/// Lock-free MPSC mouse pointer & wheel ring buffer (safe to call from `WndProc` or IPC).
 #[derive(Debug)]
 pub struct OverlayPointerRing {
     head: AtomicUsize,
@@ -587,15 +614,30 @@ impl OverlayPointerRing {
     }
 
     pub fn push(&self, ev: OverlayPointerEvent) -> bool {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= POINTER_RING_CAP {
-            return false;
+        let packed = ev.pack();
+        let mut head = self.head.load(Ordering::Relaxed);
+        loop {
+            let tail = self.tail.load(Ordering::Acquire);
+            if head.wrapping_sub(tail) >= POINTER_RING_CAP {
+                return false;
+            }
+            match self.head.compare_exchange_weak(
+                head,
+                head.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let idx = head % POINTER_RING_CAP;
+                    self.slots[idx].store(packed, Ordering::Release);
+                    return true;
+                }
+                Err(actual) => {
+                    head = actual;
+                    core::hint::spin_loop();
+                }
+            }
         }
-        let idx = head % POINTER_RING_CAP;
-        self.slots[idx].store(ev.pack(), Ordering::Relaxed);
-        self.head.store(head.wrapping_add(1), Ordering::Release);
-        true
     }
 
     pub fn pop(&self) -> Option<OverlayPointerEvent> {
@@ -605,18 +647,73 @@ impl OverlayPointerRing {
             return None;
         }
         let idx = tail % POINTER_RING_CAP;
-        let raw = self.slots[idx].swap(0, Ordering::Relaxed);
+        let mut raw = self.slots[idx].load(Ordering::Acquire);
+        let mut spins = 0u32;
+        while raw == 0 {
+            if spins >= 64 {
+                return None;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+            raw = self.slots[idx].load(Ordering::Acquire);
+        }
+        self.slots[idx].store(0, Ordering::Relaxed);
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         OverlayPointerEvent::unpack(raw)
     }
 }
 
-/// Wait-free render-to-sim / sim-to-render overlay mailbox + live telemetry counters.
+#[inline]
+const fn pack_latest_move(x: i16, y: i16, seq: u32) -> u64 {
+    ((x as u16) as u64) | (((y as u16) as u64) << 16) | ((seq as u64) << 32)
+}
+
+#[inline]
+const fn unpack_latest_move(raw: u64) -> (i16, i16, u32) {
+    let x = (raw & 0xFFFF) as u16 as i16;
+    let y = ((raw >> 16) & 0xFFFF) as u16 as i16;
+    let seq = (raw >> 32) as u32;
+    (x, y, seq)
+}
+
+/// Scale client-area pointer coordinates `(x, y)` into swapchain viewport space `(viewport_w, viewport_h)`
+/// when DPI scaling or windowed stretch causes `client != viewport`.
+#[inline]
+#[allow(dead_code)]
+fn scale_client_to_viewport(
+    x: i32,
+    y: i32,
+    client_w: i32,
+    client_h: i32,
+    viewport_w: u32,
+    viewport_h: u32,
+) -> (i16, i16) {
+    let (sx, sy) = if client_w > 0
+        && client_h > 0
+        && viewport_w > 0
+        && viewport_h > 0
+        && (client_w as u32 != viewport_w || client_h as u32 != viewport_h)
+    {
+        let vx = ((x as f64) * (viewport_w as f64) / (client_w as f64)).round() as i64;
+        let vy = ((y as f64) * (viewport_h as f64) / (client_h as f64)).round() as i64;
+        (vx, vy)
+    } else {
+        (x as i64, y as i64)
+    };
+    (
+        sx.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16,
+        sy.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16,
+    )
+}
+
+/// Wait-free SEH-safe SPMC render-to-sim / sim-to-render overlay mailbox + live telemetry counters.
 #[derive(Debug)]
 pub struct OverlayFrameQueue {
-    draw_lists: TripleBuffer<OverlayDrawList>,
+    draw_lists: SpmcSnapshotRing<OverlayDrawList, 4>,
     keys: OverlayKeyRing,
     pointers: OverlayPointerRing,
+    latest_pointer_move: AtomicU64,
+    last_drained_move_seq: AtomicU32,
     present_count: AtomicU64,
     resize_count: AtomicU64,
     last_consumed_tick: AtomicU64,
@@ -639,9 +736,11 @@ impl Default for OverlayFrameQueue {
 impl OverlayFrameQueue {
     pub fn new() -> Self {
         Self {
-            draw_lists: TripleBuffer::default(),
+            draw_lists: SpmcSnapshotRing::default(),
             keys: OverlayKeyRing::new(),
             pointers: OverlayPointerRing::new(),
+            latest_pointer_move: AtomicU64::new(0),
+            last_drained_move_seq: AtomicU32::new(0),
             present_count: AtomicU64::new(0),
             resize_count: AtomicU64::new(0),
             last_consumed_tick: AtomicU64::new(0),
@@ -685,7 +784,7 @@ impl OverlayFrameQueue {
         )
     }
 
-    /// Copy `src` into the producer triple-buffer slot without allocating when capacity suffices.
+    /// Copy `src` into a free SPMC ring slot without allocating when capacity suffices.
     pub fn publish_draw_list(&self, src: &OverlayDrawList) -> bool {
         self.draw_lists.publish_with(|dst| {
             dst.clear_for_tick(src.tick, src.viewport_w, src.viewport_h);
@@ -693,13 +792,31 @@ impl OverlayFrameQueue {
         })
     }
 
+    /// Acquire a wait-free SPMC draw-list guard **strictly outside** any `seh::try_seh` block so
+    /// an SEH fault in DX12 rendering can never skip `Drop` or wedge the overlay queue.
+    #[inline]
+    pub fn acquire_draw_list(&self) -> SpmcReadGuard<'_, OverlayDrawList, 4> {
+        self.draw_lists.acquire_slot()
+    }
+
+    /// Active reader count across all SPMC draw-list slots (diagnostic/test helper).
+    #[inline]
+    pub fn active_readers_total(&self) -> u32 {
+        self.draw_lists.active_readers_total()
+    }
+
+    /// Record telemetry for a `Present` frame consuming `dl`.
+    pub fn record_present_consumed(&self, dl: &OverlayDrawList) {
+        self.present_count.fetch_add(1, Ordering::Relaxed);
+        self.last_consumed_tick.store(dl.tick, Ordering::Release);
+        self.last_command_count
+            .store(dl.commands.len() as u64, Ordering::Release);
+    }
+
     /// Consume the latest published `OverlayDrawList` on the DX12 render thread without blocking.
     pub fn consume_draw_list<R>(&self, f: impl FnOnce(&OverlayDrawList, bool) -> R) -> Option<R> {
         self.draw_lists.consume_latest(|dl, fresh| {
-            self.present_count.fetch_add(1, Ordering::Relaxed);
-            self.last_consumed_tick.store(dl.tick, Ordering::Release);
-            self.last_command_count
-                .store(dl.commands.len() as u64, Ordering::Release);
+            self.record_present_consumed(dl);
             f(dl, fresh)
         })
     }
@@ -723,16 +840,49 @@ impl OverlayFrameQueue {
     }
 
     pub fn push_pointer(&self, ev: OverlayPointerEvent) -> bool {
+        if ev.kind == OverlayPointerKind::Move {
+            let mut cur = self.latest_pointer_move.load(Ordering::Relaxed);
+            loop {
+                let (_, _, seq) = unpack_latest_move(cur);
+                let next = pack_latest_move(ev.x, ev.y, seq.wrapping_add(1));
+                match self.latest_pointer_move.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => {
+                        cur = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        }
         self.pointers.push(ev)
     }
 
     pub fn drain_pointers(&self, max: usize, out: &mut Vec<OverlayPointerEvent>) {
         out.clear();
-        for _ in 0..max {
+        if max == 0 {
+            return;
+        }
+        let latest_seq = unpack_latest_move(self.latest_pointer_move.load(Ordering::Acquire)).2;
+        let last_seq = self.last_drained_move_seq.load(Ordering::Relaxed);
+        let ring_budget = if latest_seq != last_seq { max - 1 } else { max };
+        for _ in 0..ring_budget {
             let Some(ev) = self.pointers.pop() else {
                 break;
             };
             out.push(ev);
+        }
+        if out.len() < max {
+            let (mx, my, mseq) =
+                unpack_latest_move(self.latest_pointer_move.load(Ordering::Acquire));
+            if mseq != self.last_drained_move_seq.load(Ordering::Relaxed) {
+                self.last_drained_move_seq.store(mseq, Ordering::Release);
+                out.push(OverlayPointerEvent::new(OverlayPointerKind::Move, mx, my, 0));
+            }
         }
     }
 
@@ -1015,6 +1165,50 @@ pub mod win32_dx12 {
             l_param: isize,
         ) -> isize;
         fn GetKeyState(n_virt_key: i32) -> i16;
+        fn GetClientRect(h_wnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
+        fn ScreenToClient(h_wnd: *mut c_void, lp_point: *mut WinPoint) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+
+    unsafe fn pointer_viewport_coords(
+        hwnd: *mut c_void,
+        lparam: isize,
+        is_screen_coords: bool,
+    ) -> (i16, i16) {
+        let mut pt = WinPoint {
+            x: ((lparam as usize) & 0xFFFF) as u16 as i16 as i32,
+            y: (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16 as i32,
+        };
+        if is_screen_coords && !hwnd.is_null() {
+            let _ = ScreenToClient(hwnd, &mut pt);
+        }
+        let (vw, vh) = global_overlay_queue().viewport_size();
+        let mut rect = WinRect::default();
+        if !hwnd.is_null() && GetClientRect(hwnd, &mut rect) != 0 {
+            let client_w = rect.right.saturating_sub(rect.left);
+            let client_h = rect.bottom.saturating_sub(rect.top);
+            super::scale_client_to_viewport(pt.x, pt.y, client_w, client_h, vw, vh)
+        } else {
+            (
+                pt.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                pt.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            )
+        }
     }
 
     const GWLP_WNDPROC: i32 = -4;
@@ -1308,13 +1502,11 @@ pub mod win32_dx12 {
                 return 0;
             }
             WM_MOUSEMOVE => {
-                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
-                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
                 q.push_pointer(OverlayPointerEvent::new(OverlayPointerKind::Move, x, y, 0));
             }
             WM_LBUTTONDOWN => {
-                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
-                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
                 q.push_pointer(OverlayPointerEvent::new(
                     OverlayPointerKind::LeftDown,
                     x,
@@ -1326,16 +1518,14 @@ pub mod win32_dx12 {
                 }
             }
             WM_LBUTTONUP => {
-                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
-                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
                 q.push_pointer(OverlayPointerEvent::new(OverlayPointerKind::LeftUp, x, y, 0));
                 if q.is_modal_input_swallow() {
                     return 0;
                 }
             }
             WM_MOUSEWHEEL => {
-                let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
-                let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, true);
                 let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
                 q.push_pointer(OverlayPointerEvent::new(
                     OverlayPointerKind::Wheel,
@@ -1415,44 +1605,73 @@ pub mod win32_dx12 {
         sync_interval: u32,
         flags: u32,
     ) -> i32 {
+        crate::graphics_hook::set_active_render_backend(
+            crate::graphics_hook::ActiveRenderBackend::Dx12,
+        );
         let _ = try_seh(|| unsafe {
             maybe_subclass_swapchain_window(swap_chain);
             refresh_swapchain_viewport(swap_chain);
-            let _ = global_overlay_queue().consume_draw_list(|dl, _fresh| {
-                let queue = CAPTURED_DIRECT_QUEUE.load(Ordering::Acquire) as *mut c_void;
-                let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
-                if !swap_chain.is_null()
-                    && !queue.is_null()
-                    && !orig_exec.is_null()
-                    && !dl.commands.is_empty()
-                {
-                    let tess = crate::overlay_tessellator::tessellate_draw_list(dl);
-                    if !tess.vertices.is_empty() && !tess.indices.is_empty() {
-                        let (atlas_w, atlas_h, atlas_rgba) = cached_font_atlas();
-                        let ok = backlot_dx12_render_overlay(
-                            swap_chain,
-                            queue,
-                            orig_exec,
-                            tess.vertices.as_ptr().cast::<c_void>(),
-                            tess.vertices.len() as u32,
-                            tess.indices.as_ptr(),
-                            tess.indices.len() as u32,
-                            atlas_rgba.as_ptr(),
-                            *atlas_w,
-                            *atlas_h,
-                            tess.viewport_w,
-                            tess.viewport_h,
-                        );
-                        if ok != 0 {
-                            global_overlay_queue().record_gpu_draw(
-                                tess.vertices.len() as u32,
-                                tess.indices.len() as u32,
-                            );
-                        }
+        });
+
+        let q = global_overlay_queue();
+        // Acquire SPMC draw-list snapshot and tessellate STRICTLY OUTSIDE `try_seh` so an SEH
+        // fault inside DX12 / driver code NEVER skips Rust `Drop` on the reader guard or `Vec`s!
+        let guard = q.acquire_draw_list();
+        q.record_present_consumed(&guard);
+
+        let queue = CAPTURED_DIRECT_QUEUE.load(Ordering::Acquire) as *mut c_void;
+        let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
+        if !swap_chain.is_null()
+            && !queue.is_null()
+            && !orig_exec.is_null()
+            && !guard.commands.is_empty()
+        {
+            let tess = crate::overlay_tessellator::tessellate_draw_list(&guard);
+            if !tess.vertices.is_empty() && !tess.indices.is_empty() {
+                let (atlas_w, atlas_h, atlas_rgba) = cached_font_atlas();
+                let v_ptr = tess.vertices.as_ptr().cast::<c_void>();
+                let v_len = tess.vertices.len() as u32;
+                let i_ptr = tess.indices.as_ptr();
+                let i_len = tess.indices.len() as u32;
+                let a_ptr = atlas_rgba.as_ptr();
+                let a_w = *atlas_w;
+                let a_h = *atlas_h;
+                let vp_w = tess.viewport_w;
+                let vp_h = tess.viewport_h;
+
+                let render_res = try_seh(|| unsafe {
+                    backlot_dx12_render_overlay(
+                        swap_chain,
+                        queue,
+                        orig_exec,
+                        v_ptr,
+                        v_len,
+                        i_ptr,
+                        i_len,
+                        a_ptr,
+                        a_w,
+                        a_h,
+                        vp_w,
+                        vp_h,
+                    )
+                });
+                if let Ok(ok) = render_res {
+                    if ok != 0 {
+                        q.record_gpu_draw(v_len, i_len);
                     }
                 }
-            });
-        });
+            }
+        }
+        drop(guard);
+
+        if crate::frame_capture::is_frame_capture_active() {
+            crate::frame_capture::on_dx12_present(
+                swap_chain,
+                queue,
+                orig_exec,
+                SUBCLASSED_HWND.load(Ordering::Acquire),
+            );
+        }
 
         let tramp = ORIG_PRESENT_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
@@ -1495,7 +1714,9 @@ pub mod win32_dx12 {
         trampoline_slot: &AtomicUsize,
     ) -> Option<DetourPatch> {
         let code_slice = try_seh(|| unsafe {
-            core::slice::from_raw_parts(target_addr as *const u8, 64).to_vec()
+            let mut buf = [0u8; 64];
+            core::ptr::copy_nonoverlapping(target_addr as *const u8, buf.as_mut_ptr(), 64);
+            buf
         })
         .ok()?;
         let tramp_ptr = detour::win32::alloc_trampoline_near(target_addr as u64, 128);
@@ -1724,6 +1945,7 @@ pub mod win32_dx12 {
                     }
                 }
             }
+            let _ = crate::frame_capture::stop_frame_capture();
             backlot_dx12_shutdown();
             CAPTURED_DIRECT_QUEUE.store(0, Ordering::Release);
             ORIG_EXECUTE_LISTS_ADDR.store(0, Ordering::Release);
@@ -1915,6 +2137,41 @@ mod tests {
 
     #[test]
     fn pointer_ring_roundtrips_events_and_wheel_deltas() {
+        // Direct OverlayPointerRing preserves raw FIFO order for all pointer kinds.
+        let ring = OverlayPointerRing::new();
+        assert!(ring.push(OverlayPointerEvent::new(
+            OverlayPointerKind::Move,
+            120,
+            240,
+            0
+        )));
+        assert!(ring.push(OverlayPointerEvent::new(
+            OverlayPointerKind::LeftDown,
+            -12,
+            88,
+            0
+        )));
+        assert!(ring.push(OverlayPointerEvent::new(
+            OverlayPointerKind::Wheel,
+            120,
+            240,
+            -120
+        )));
+        assert_eq!(
+            ring.pop(),
+            Some(OverlayPointerEvent::new(OverlayPointerKind::Move, 120, 240, 0))
+        );
+        assert_eq!(
+            ring.pop(),
+            Some(OverlayPointerEvent::new(OverlayPointerKind::LeftDown, -12, 88, 0))
+        );
+        assert_eq!(
+            ring.pop(),
+            Some(OverlayPointerEvent::new(OverlayPointerKind::Wheel, 120, 240, -120))
+        );
+        assert_eq!(ring.pop(), None);
+
+        // OverlayFrameQueue drains discrete ring events FIFO and appends the latest coalesced Move.
         let queue = OverlayFrameQueue::new();
         assert!(queue.push_pointer(OverlayPointerEvent::new(
             OverlayPointerKind::Move,
@@ -1939,13 +2196,108 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                OverlayPointerEvent::new(OverlayPointerKind::Move, 120, 240, 0),
                 OverlayPointerEvent::new(OverlayPointerKind::LeftDown, -12, 88, 0),
                 OverlayPointerEvent::new(OverlayPointerKind::Wheel, 120, 240, -120),
+                OverlayPointerEvent::new(OverlayPointerKind::Move, 120, 240, 0),
             ]
         );
         queue.drain_pointers(16, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn pointer_move_coalescing_handles_500_moves_without_dropping_clicks_or_backlog() {
+        let queue = OverlayFrameQueue::new();
+
+        // Simulate 500 high-polling-rate WM_MOUSEMOVE events interspersed with clicks and wheel.
+        for i in 0..500i16 {
+            assert!(queue.push_pointer(OverlayPointerEvent::new(
+                OverlayPointerKind::Move,
+                100 + i,
+                200 + (i % 50),
+                0
+            )));
+            if i == 100 {
+                assert!(queue.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::LeftDown,
+                    200,
+                    200,
+                    0
+                )));
+            } else if i == 250 {
+                assert!(queue.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::LeftUp,
+                    350,
+                    200,
+                    0
+                )));
+            } else if i == 400 {
+                assert!(queue.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::Wheel,
+                    500,
+                    200,
+                    120
+                )));
+            }
+        }
+
+        let mut out = Vec::new();
+        queue.drain_pointers(128, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                OverlayPointerEvent::new(OverlayPointerKind::LeftDown, 200, 200, 0),
+                OverlayPointerEvent::new(OverlayPointerKind::LeftUp, 350, 200, 0),
+                OverlayPointerEvent::new(OverlayPointerKind::Wheel, 500, 200, 120),
+                OverlayPointerEvent::new(OverlayPointerKind::Move, 599, 249, 0),
+            ],
+            "all discrete clicks/wheel must stay FIFO and 500 moves must coalesce into the single latest Move"
+        );
+
+        // Zero backlog on the next drain!
+        queue.drain_pointers(128, &mut out);
+        assert!(out.is_empty(), "coalesced moves must leave zero backlog");
+
+        // Tight max budget reserves 1 slot for pending move without dropping discrete events.
+        assert!(queue.push_pointer(OverlayPointerEvent::new(
+            OverlayPointerKind::LeftDown,
+            10,
+            20,
+            0
+        )));
+        assert!(queue.push_pointer(OverlayPointerEvent::new(
+            OverlayPointerKind::LeftUp,
+            10,
+            20,
+            0
+        )));
+        assert!(queue.push_pointer(OverlayPointerEvent::new(
+            OverlayPointerKind::Move,
+            -40,
+            999,
+            0
+        )));
+        queue.drain_pointers(2, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                OverlayPointerEvent::new(OverlayPointerKind::LeftDown, 10, 20, 0),
+                OverlayPointerEvent::new(OverlayPointerKind::Move, -40, 999, 0),
+            ]
+        );
+        queue.drain_pointers(2, &mut out);
+        assert_eq!(
+            out,
+            vec![OverlayPointerEvent::new(OverlayPointerKind::LeftUp, 10, 20, 0)]
+        );
+        queue.drain_pointers(2, &mut out);
+        assert!(out.is_empty());
+
+        // Client-to-viewport scaling handles DPI/stretch mismatches, identical sizes, and 0x0 minimized windows.
+        assert_eq!(scale_client_to_viewport(960, 540, 1920, 1080, 1920, 1080), (960, 540));
+        assert_eq!(scale_client_to_viewport(960, 540, 1920, 1080, 2560, 1440), (1280, 720));
+        assert_eq!(scale_client_to_viewport(1280, 720, 2560, 1440, 1920, 1080), (960, 540));
+        assert_eq!(scale_client_to_viewport(-12, 88, 0, 0, 2560, 1440), (-12, 88));
     }
 
     #[cfg(target_os = "windows")]
@@ -1956,5 +2308,115 @@ mod tests {
         assert!(avail.dxgi_loaded_or_found);
         assert!(avail.has_d3d12_create_device);
         assert!(avail.has_create_dxgi_factory1);
+    }
+
+    #[test]
+    fn key_ring_mpsc_4_producers_1_consumer_zero_lost_or_corrupted_events() {
+        use std::sync::Arc;
+
+        let ring = Arc::new(OverlayKeyRing::new());
+        let producers_done = Arc::new(AtomicU32::new(0));
+        const NUM_PRODUCERS: u32 = 4;
+        const EVENTS_PER_PRODUCER: u32 = 2_000;
+
+        let mut threads = Vec::new();
+        for tid in 0..NUM_PRODUCERS {
+            let r = Arc::clone(&ring);
+            let done = Arc::clone(&producers_done);
+            threads.push(std::thread::spawn(move || {
+                for seq in 0..EVENTS_PER_PRODUCER {
+                    // Encode (tid, seq) uniquely into vk + modifiers so any corruption is detected.
+                    let vk = (tid << 16) | seq;
+                    let ev = OverlayKeyEvent::with_modifiers(
+                        vk,
+                        (seq & 1) == 0,
+                        (seq & 2) != 0,
+                        (tid as u8) & 0x07,
+                    );
+                    while !r.push(ev) {
+                        std::thread::yield_now();
+                    }
+                }
+                done.fetch_add(1, Ordering::Release);
+            }));
+        }
+
+        let mut seen = vec![vec![false; EVENTS_PER_PRODUCER as usize]; NUM_PRODUCERS as usize];
+        let mut received = 0usize;
+        let expected_total = (NUM_PRODUCERS * EVENTS_PER_PRODUCER) as usize;
+
+        while received < expected_total {
+            if let Some(ev) = ring.pop() {
+                assert!(!ev.focus_lost);
+                let tid = (ev.vk >> 16) as usize;
+                let seq = (ev.vk & 0xFFFF) as usize;
+                assert!(tid < NUM_PRODUCERS as usize, "corrupted tid {tid}");
+                assert!(seq < EVENTS_PER_PRODUCER as usize, "corrupted seq {seq}");
+                assert_eq!(ev.is_down, (seq & 1) == 0);
+                assert_eq!(ev.was_down, (seq & 2) != 0);
+                assert_eq!(ev.modifiers, (tid as u8) & 0x07);
+                assert!(
+                    !seen[tid][seq],
+                    "duplicate event delivered for tid={tid} seq={seq}"
+                );
+                seen[tid][seq] = true;
+                received += 1;
+            } else if producers_done.load(Ordering::Acquire) == NUM_PRODUCERS {
+                // One final drain attempt after all producers finished.
+                if ring.pop().is_none() {
+                    break;
+                }
+            } else {
+                std::thread::yield_now();
+            }
+        }
+
+        for h in threads {
+            h.join().expect("producer thread completes");
+        }
+        assert_eq!(received, expected_total, "zero key events may be lost");
+        assert!(ring.pop().is_none());
+    }
+
+    #[test]
+    fn overlay_frame_queue_spmc_survives_seh_fault_without_lockout() {
+        let queue = OverlayFrameQueue::new();
+        let mut draw = OverlayDrawList::default();
+        draw.clear_for_tick(11, 640, 360);
+        draw.push_filled_rect(0.0, 0.0, 20.0, 20.0, OverlayColor::ACCENT);
+        assert!(queue.publish_draw_list(&draw));
+
+        let guard = queue.acquire_draw_list();
+        queue.record_present_consumed(&guard);
+        assert_eq!(queue.active_readers_total(), 1);
+        let cmd_count = guard.commands.len();
+
+        #[allow(unsafe_code)]
+        let seh_res = crate::seh::try_seh(|| {
+            #[cfg(target_os = "windows")]
+            {
+                let bad = 0x10usize as *const u64;
+                let _ = unsafe { core::ptr::read_volatile(bad) };
+            }
+            cmd_count
+        });
+        drop(guard);
+
+        #[cfg(target_os = "windows")]
+        assert!(seh_res.is_err());
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(seh_res, Ok(1));
+
+        // Reader count returns to 0 and subsequent publishes & consumes continue without lockout!
+        assert_eq!(queue.active_readers_total(), 0);
+        draw.clear_for_tick(12, 640, 360);
+        draw.push_filled_rect(10.0, 10.0, 40.0, 40.0, OverlayColor::GREEN);
+        assert!(queue.publish_draw_list(&draw));
+        let tick = queue.consume_draw_list(|dl, fresh| {
+            assert!(fresh);
+            dl.tick
+        });
+        assert_eq!(tick, Some(12));
+        assert_eq!(queue.active_readers_total(), 0);
     }
 }

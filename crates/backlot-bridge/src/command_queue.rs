@@ -15,8 +15,8 @@ use crate::commands::{
     MenuUiCommand, NativeCommand, PedCommand, VehicleCommand, WorldFxCommand,
 };
 use crate::types::{
-    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, InternedId, LimbSlot,
-    SceneInstanceId, TickId, WearableFlags,
+    AnimClipHash, AnimDictHash, BonePoseOverride, EntityHandle, GarmentActionKind, InternedId,
+    LimbSlot, SceneInstanceId, TickId, WearableFlags,
 };
 
 /// Separates guaranteed lifecycle commands from droppable per-frame procedural updates.
@@ -186,6 +186,27 @@ pub enum SceneCommand {
         texture: i32,
         thickness_mm: f32,
     },
+    /// Engine-agnostic wardrobe action (wearable state, expression squash, sub-mesh mask,
+    /// component swap, or category removal) for a ped garment slot.
+    ApplyGarmentAction {
+        actor: EntityHandle,
+        slot_id: u8,
+        state_id: u8,
+        action: GarmentActionKind,
+        thickness_mm: f32,
+    },
+    /// Reset an actor's cloth simulation after teleports, posture jumps, or wardrobe swaps.
+    ResetActorCloth {
+        actor: EntityHandle,
+    },
+    /// Per-frame native ped IK arbitration disabling leg/torso/head native solvers during
+    /// procedural Backlot grounding or contact IK.
+    SetPedIkControl {
+        actor: EntityHandle,
+        disable_leg_ik: bool,
+        disable_torso_ik: bool,
+        disable_head_ik: bool,
+    },
     /// Per-frame capsule colliders injected from `source_actor` into `target_actor`'s cloth solver.
     InjectClothColliders {
         target_actor: EntityHandle,
@@ -309,6 +330,8 @@ impl SceneCommand {
             | Self::CancelNavigation { .. }
             | Self::SwapVariation { .. }
             | Self::SetGarmentState { .. }
+            | Self::ApplyGarmentAction { .. }
+            | Self::ResetActorCloth { .. }
             | Self::InjectClothColliders { .. }
             | Self::SetWearableProp { .. }
             | Self::SetLethalInterception { .. }
@@ -332,6 +355,7 @@ impl SceneCommand {
             | Self::SetTwoBoneIkPin { .. }
             | Self::SetSixDofEffector { .. }
             | Self::SetPelvisOffset { .. }
+            | Self::SetPedIkControl { .. }
             | Self::SetEuphoriaStiffness { .. }
             | Self::SetGazeTarget { .. }
             | Self::SetFacialExpression { .. }
@@ -360,6 +384,7 @@ impl SceneCommand {
             Self::SetTwoBoneIkPin { .. }
             | Self::SetSixDofEffector { .. }
             | Self::SetPelvisOffset { .. }
+            | Self::SetPedIkControl { .. }
             | Self::SetEuphoriaStiffness { .. }
             | Self::SetGazeTarget { .. }
             | Self::SetFacialExpression { .. }

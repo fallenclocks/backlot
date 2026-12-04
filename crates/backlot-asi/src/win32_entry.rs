@@ -153,7 +153,7 @@ fn run_bound_session_loop(
         frame_yield();
     }
     session.shutdown();
-    backlot_native::dx12_overlay::win32_dx12::uninstall_dx12_present_hook();
+    backlot_native::graphics_hook::uninstall_graphics_hooks();
     controller.mark_stopped();
 }
 
@@ -279,6 +279,7 @@ fn try_run_direct_rage_session(
 
     let mut cr_skeleton_detour: Option<backlot_native::CrSkeletonUpdateDetour> = None;
     let mut cr_skeleton_log_msg = String::from("crSkeleton=unconfigured");
+    let mut cr_frame_log_msg = String::from("crFrame=unverified_skip");
     if profile.skeleton_layout.is_verified() {
         match backlot_native::discover_live_cr_skeleton_symbols(image_base) {
             Ok(syms) => {
@@ -290,18 +291,84 @@ fn try_run_direct_rage_session(
                     profile.skeleton_layout,
                     profile.bone_map.clone(),
                 );
+                ops.configure_physics_bone_prefixes(profile.physics_bone_prefixes.clone());
+                ops.configure_retarget_profile(profile.retarget_profile.clone());
+                if profile.ragdoll_bounds_layout.is_verified() {
+                    ops.configure_ragdoll_bounds_layout(profile.ragdoll_bounds_layout);
+                }
                 let queue_arc = ops.skeleton_queue_arc();
-                match backlot_native::CrSkeletonUpdateDetour::install(
-                    update_va,
-                    fast_pose_va,
-                    handle_to_entity_va,
-                    profile.skeleton_layout,
-                    queue_arc,
-                    true,
-                ) {
+
+                // Stage 1 pre-expression crFrame detour: only attempted when
+                // `target_profile.cr_frame_layout.is_verified()`, preserving Day-1 GTA VI
+                // fail-closed safety and falling back cleanly to Stage-2-only if unavailable.
+                let cr_frame_cfg = if profile.cr_frame_layout.is_verified() {
+                    match backlot_native::discover_live_cr_frame_symbols(image_base) {
+                        Ok(f_syms) => {
+                            let exprs_va = image_base.wrapping_add(f_syms.exprs_task_rva);
+                            let expr_va = image_base.wrapping_add(f_syms.expr_task_rva);
+                            cr_frame_log_msg = format!(
+                                "crFrame=armed (exprs=0x{exprs_va:x} rva=0x{:x}, expr=0x{expr_va:x} rva=0x{:x}, pose_rva=0x{:x})",
+                                f_syms.exprs_task_rva,
+                                f_syms.expr_task_rva,
+                                f_syms.pose_task_rva
+                            );
+                            Some((exprs_va, expr_va, profile.cr_frame_layout))
+                        }
+                        Err(e) => {
+                            cr_frame_log_msg = format!(
+                                "crFrame=fallback_stage2_only (symbol discovery failed: {e})"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    cr_frame_log_msg = format!(
+                        "crFrame=fallback_stage2_only (cr_frame_layout unverified for target={})",
+                        profile.game_id
+                    );
+                    None
+                };
+
+                let install_res = if let Some(cf) = cr_frame_cfg {
+                    match backlot_native::CrSkeletonUpdateDetour::install_with_cr_frame(
+                        update_va,
+                        fast_pose_va,
+                        handle_to_entity_va,
+                        profile.skeleton_layout,
+                        Some(cf),
+                        Arc::clone(&queue_arc),
+                        true,
+                    ) {
+                        Ok(det) => Ok(det),
+                        Err(cf_err) => {
+                            cr_frame_log_msg = format!(
+                                "crFrame=fallback_stage2_only (install_with_cr_frame failed: {cf_err})"
+                            );
+                            backlot_native::CrSkeletonUpdateDetour::install(
+                                update_va,
+                                fast_pose_va,
+                                handle_to_entity_va,
+                                profile.skeleton_layout,
+                                queue_arc,
+                                true,
+                            )
+                        }
+                    }
+                } else {
+                    backlot_native::CrSkeletonUpdateDetour::install(
+                        update_va,
+                        fast_pose_va,
+                        handle_to_entity_va,
+                        profile.skeleton_layout,
+                        queue_arc,
+                        true,
+                    )
+                };
+
+                match install_res {
                     Ok(sk_det) => {
                         cr_skeleton_log_msg = format!(
-                            "crSkeleton::Update=0x{update_va:x} (rva=0x{:x}), crFrame::FastPoseAndUpdate=0x{fast_pose_va:x} (rva=0x{:x}), handle_to_entity=0x{handle_to_entity_va:x} (rva=0x{:x}), hook=armed",
+                            "crSkeleton::Update=0x{update_va:x} (rva=0x{:x}), crFrame::FastPoseAndUpdate=0x{fast_pose_va:x} (rva=0x{:x}), handle_to_entity=0x{handle_to_entity_va:x} (rva=0x{:x}), hook=armed, {cr_frame_log_msg}",
                             syms.cr_skeleton_update_rva,
                             syms.cr_frame_fast_pose_rva,
                             syms.handle_to_entity_rva
@@ -310,7 +377,7 @@ fn try_run_direct_rage_session(
                     }
                     Err(e) => {
                         cr_skeleton_log_msg = format!(
-                            "crSkeleton::Update hook install failed (read-only still active): {e}"
+                            "crSkeleton::Update hook install failed (read-only still active): {e} ({cr_frame_log_msg})"
                         );
                     }
                 }
@@ -340,6 +407,12 @@ fn try_run_direct_rage_session(
                 "DirectRage self-reliant script-fiber armed (natives={native_count}, target=PLAYER_PED_ID, trampoline=0x{trampoline_va:x}, ScriptHookRDR2=not_required, {cr_skeleton_log_msg})"
             ),
         );
+        let cf_level = if cr_frame_log_msg.starts_with("crFrame=armed") {
+            "INFO"
+        } else {
+            "WARN"
+        };
+        let _ = log.log(cf_level, "cr_frame", &cr_frame_log_msg);
     }
 
     if let Ok(mut guard) = shared_state.lock() {
@@ -364,7 +437,7 @@ fn try_run_direct_rage_session(
             st.session.shutdown();
         }
     }
-    backlot_native::dx12_overlay::win32_dx12::uninstall_dx12_present_hook();
+    backlot_native::graphics_hook::uninstall_graphics_hooks();
     controller.mark_stopped();
     Ok(())
 }
@@ -433,7 +506,9 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
 
         let _ = crate::diagnostics::win32::install_veh_crash_handler(paths.logs_dir.clone());
 
-        let _ = backlot_native::dx12_overlay::win32_dx12::try_install_dx12_present_hook();
+        let _ = backlot_native::graphics_hook::try_install_graphics_hooks(
+            backlot_native::RenderBackendPreference::Auto,
+        );
         if let Some(sh) = backlot_native::ScriptHookRdr2Exports::try_connect_loaded() {
             SH_UNREGISTER_FN.store(sh.script_unregister as usize, Ordering::Release);
             let slot = FIBER_BOOTSTRAP_CTX.get_or_init(|| Mutex::new(None));

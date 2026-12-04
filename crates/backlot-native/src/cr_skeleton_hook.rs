@@ -22,9 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cr_skeleton::{
-        compute_live_rest_object_rotations, resolve_arm_torso_self_collision, CrSkeletonPassOrder,
-        CrSkeletonWriteQueue, LiveRestBone, RageMat34V, RageTransformV, SelfCollisionArmIndices,
-        SkeletonLayoutSpec, SkeletonTransformFormat,
+        apply_live_pelvis_offset, apply_live_six_dof_effectors, apply_live_two_bone_ik_pins,
+        compute_live_rest_object_rotations,
+        resolve_arm_torso_self_collision, CrFrameLayoutSpec, CrSkeletonWriteQueue, LiveRestBone,
+        RageMat34V, RageTransformV, SelfCollisionArmIndices, SkeletonLayoutSpec,
+        SkeletonTransformFormat, Stage2SkeletonApplyResult, CR_FRAME_SENTINEL_RESERVE_BYTES,
     },
     detour::disassemble_x64_slice,
     native_invoker::extract_canonical_native_handlers_from_pe,
@@ -40,17 +42,31 @@ pub struct DiscoveredCrSkeletonSymbols {
     pub handle_to_entity_rva: u64,
 }
 
-/// Live telemetry counters for the installed `crSkeleton::Update` detour.
+/// Discovered live RVAs for Stage 1 pre-expression `crFrame` worker tasks (never hardcoded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscoveredCrFrameSymbols {
+    pub exprs_task_rva: u64,
+    pub expr_task_rva: u64,
+    pub pose_task_rva: u64,
+}
+
+/// Live telemetry counters for the installed `crSkeleton::Update` + Stage 1 `crFrame` detours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CrSkeletonHookStats {
     pub installed: bool,
+    pub pre_expr_installed: bool,
     pub write_enabled: bool,
     pub update_va: u64,
     pub handle_to_entity_va: u64,
     pub total_update_calls: u64,
     pub matched_update_calls: u64,
     pub bones_written_total: u64,
+    pub post_facial_bones_written: u64,
+    pub pre_expr_calls: u64,
+    pub pre_expr_dofs_written: u64,
     pub self_collision_pushouts: u64,
+    pub ik_pins_solved_total: u64,
+    pub six_dof_effectors_solved: u64,
     pub seh_faults: u64,
 }
 
@@ -99,6 +115,40 @@ impl LiveEntitySkeletonSnapshot {
             .iter()
             .find(|b| b.engine_bone_id == engine_bone_id)
     }
+
+    /// Convert a bone's sub-skeleton-local `parent_index` into its composite bone index within
+    /// `m_Transforms[0..total_bones]` (or `-1` for root bones).
+    pub fn composite_parent_index(&self, composite_bone_index: u16) -> i16 {
+        let target = composite_bone_index as usize;
+        let Some(bone) = self.rest_bones.get(target) else {
+            return -1;
+        };
+        let mut base = 0usize;
+        for &(sub_i, sub_count, attach_bone) in &self.sub_skeleton_attachments {
+            let count = sub_count as usize;
+            if target >= base && target < base + count {
+                let p_local = bone.parent_index;
+                let resolved = if p_local >= 0 {
+                    base + p_local as usize
+                } else if sub_i > 0 {
+                    attach_bone as usize
+                } else {
+                    return -1;
+                };
+                if resolved < self.rest_bones.len() && resolved != target {
+                    return i16::try_from(resolved).unwrap_or(-1);
+                }
+                return -1;
+            }
+            base += count;
+        }
+        let p = bone.parent_index;
+        if p >= 0 && (p as usize) < self.rest_bones.len() && (p as usize) != target {
+            p
+        } else {
+            -1
+        }
+    }
 }
 
 /// RDR2 (RAGE 8) unique AoB signature chain for `rage::crSkeleton::Update(crSkeleton*)`
@@ -124,6 +174,30 @@ pub const RDR2_CR_FRAME_FAST_POSE_SIG: SignatureChain = SignatureChain {
         // Patch-resilient fallback wildcarding stack frame size & struct offsets.
         "48 8B C4 48 89 58 10 48 89 48 08 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ?? ?? ?? ?? 44 8B B1 ?? ?? ?? ?? 48 8D 71 10 4C 8B 11 48 8B EA",
     ],
+};
+
+/// RDR2 (RAGE 8) unique AoB signature chain for `rage::crmtNodeExpressions::Task(sysTaskParameters&)`,
+/// executed on `sysTaskManager` worker threads immediately before RAGE evaluates multi-expression
+/// rigs (gunbelts, holsters, coat skirts, muscle/helper bones).
+pub const RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG: SignatureChain = SignatureChain {
+    symbol: "rdr2_crmt_node_expressions_task",
+    patterns: &[
+        "40 55 53 56 57 41 54 41 55 41 56 41 57 48 81 EC ?? ?? ?? ?? 48 8D 6C 24 20 48 8B 51 38",
+    ],
+};
+
+/// RDR2 (RAGE 8) unique AoB signature chain for `rage::crmtNodeExpression::Task(sysTaskParameters&)`,
+/// the single-expression variant evaluated on `sysTaskManager` worker threads.
+pub const RDR2_CRMT_NODE_EXPRESSION_TASK_SIG: SignatureChain = SignatureChain {
+    symbol: "rdr2_crmt_node_expression_task",
+    patterns: &["40 55 48 81 EC ?? ?? ?? ?? 48 8D 6C 24 20 48 8B 41 50 0F 10 41 28"],
+};
+
+/// RDR2 (RAGE 8) unique AoB signature chain for `rage::crmtMotionTree::PoseTask(sysTaskParameters&)`,
+/// the worker-thread task wrapper that invokes `crFrame::FastPoseAndUpdate`.
+pub const RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG: SignatureChain = SignatureChain {
+    symbol: "rdr2_crmt_motion_tree_pose_task",
+    patterns: &["48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 20 48 8B 71 28"],
 };
 
 fn scan_unique_sig_in_pe(pe: &PeImageView<'_>, sig: &SignatureChain) -> Result<u64, String> {
@@ -245,6 +319,44 @@ pub fn discover_live_cr_skeleton_symbols(
     }
 }
 
+/// Discover Stage 1 pre-expression `crFrame` worker task RVAs (`crmtNodeExpressions::Task`,
+/// `crmtNodeExpression::Task`, `crmtMotionTree::PoseTask`) directly from a parsed host PE image
+/// with zero hardcoded RVAs.
+pub fn discover_cr_frame_symbols_from_pe(
+    pe: &PeImageView<'_>,
+) -> Result<DiscoveredCrFrameSymbols, String> {
+    let exprs_task_rva = scan_unique_sig_in_pe(pe, &RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG)?;
+    let expr_task_rva = scan_unique_sig_in_pe(pe, &RDR2_CRMT_NODE_EXPRESSION_TASK_SIG)?;
+    let pose_task_rva = scan_unique_sig_in_pe(pe, &RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG)?;
+    Ok(DiscoveredCrFrameSymbols {
+        exprs_task_rva,
+        expr_task_rva,
+        pose_task_rva,
+    })
+}
+
+/// Discover Stage 1 pre-expression `crFrame` task RVAs directly from the live host PE image at
+/// `image_base`.
+pub fn discover_live_cr_frame_symbols(image_base: u64) -> Result<DiscoveredCrFrameSymbols, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if image_base == 0 {
+            return Err("live image_base is 0".into());
+        }
+        let reader = backlot_scan::memory::win32::Win32ProcessMemoryReader;
+        let image = backlot_scan::dump_pe_module(&reader, image_base)
+            .map_err(|e| format!("failed to read live PE at 0x{image_base:x}: {e}"))?;
+        let pe = backlot_scan::PeImageView::parse(&image, true)
+            .map_err(|e| format!("live PE parse failed: {e}"))?;
+        discover_cr_frame_symbols_from_pe(&pe)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = image_base;
+        Err("live crFrame symbol discovery is only supported on Windows".into())
+    }
+}
+
 /// Read-only inspection of a live entity's `crSkeleton` on the host RAGE script fiber.
 /// Wrapped completely in MSVC SEH + `catch_unwind`.
 pub fn read_live_entity_skeleton(
@@ -263,8 +375,39 @@ pub fn read_live_entity_skeleton(
     }
 }
 
-/// Fast per-tick sampler reading ONLY the requested `(canonical_bone_id, live_bone_index)` pairs
-/// from a live entity's `crSkeleton` `m_ObjectTransforms` + `m_ParentMatrix` (< 2 us per ped)
+/// Convert a live RAGE `m_ObjectTransforms` bone rotation into Backlot canonical world space.
+///
+/// Strips the pre-aligned `live_rest_obj_rot` (`rest_root_to_live_root * rest_obj_rot`) and
+/// conjugates by `R_z(pi)` uniformly for every bone (`SKEL_ROOT`, `Pelvis`, `Head`, limbs, etc.)
+/// so stage IK and inertializers see exact upright canonical world orientations.
+#[inline]
+pub(crate) fn live_object_rot_to_canonical_world_rot(
+    live_obj_rot: glam::Quat,
+    live_rest_obj_arr: [f32; 4],
+    canon_root_q: glam::Quat,
+) -> glam::Quat {
+    let live_rest_obj_q = glam::Quat::from_xyzw(
+        live_rest_obj_arr[0],
+        live_rest_obj_arr[1],
+        live_rest_obj_arr[2],
+        live_rest_obj_arr[3],
+    );
+    let delta_rage = if live_rest_obj_q.is_finite() && live_rest_obj_q.length_squared() > 1e-8 {
+        (live_obj_rot * live_rest_obj_q.normalize().conjugate()).normalize()
+    } else {
+        live_obj_rot
+    };
+    let delta_canon = glam::Quat::from_xyzw(
+        -delta_rage.x,
+        -delta_rage.y,
+        delta_rage.z,
+        delta_rage.w,
+    );
+    (canon_root_q * delta_canon).normalize()
+}
+
+/// Fast per-tick sampler reading ONLY the requested `(canonical_bone_id, live_bone_index, live_rest_obj_rot)`
+/// tuples from a live entity's `crSkeleton` `m_ObjectTransforms` + `m_ParentMatrix` (< 2 us per ped)
 /// so `WorldSnapshot` reflects real live RAGE skeletons for IK, alignment, and anti-clipping.
 pub fn sample_live_world_bones_fast(
     handle_to_entity_va: u64,
@@ -324,12 +467,15 @@ pub fn set_cr_skeleton_has_active_overrides(active: bool) {
     HAS_ACTIVE_OVERRIDES.store(active, Ordering::Release);
 }
 
-/// Active W^X `iced-x86` detour on `rage::crSkeleton::Update` + `rage::crFrame::FastPoseAndUpdate`.
+/// Active W^X `iced-x86` detours on `rage::crSkeleton::Update`, `rage::crFrame::FastPoseAndUpdate`,
+/// and optionally Stage 1 `crmtNodeExpressions::Task` + `crmtNodeExpression::Task`.
 #[derive(Debug)]
 pub struct CrSkeletonUpdateDetour {
     update_va: u64,
     fast_pose_va: u64,
     handle_to_entity_va: u64,
+    exprs_task_va: u64,
+    expr_task_va: u64,
     #[cfg(target_os = "windows")]
     installed: Option<win32::InstalledCrSkeletonDetour>,
 }
@@ -345,6 +491,31 @@ impl CrSkeletonUpdateDetour {
         queue: Arc<CrSkeletonWriteQueue>,
         write_enabled: bool,
     ) -> Result<Self, String> {
+        Self::install_with_cr_frame(
+            update_va,
+            fast_pose_va,
+            handle_to_entity_va,
+            layout,
+            None,
+            queue,
+            write_enabled,
+        )
+    }
+
+    /// Install detours on `crSkeleton::Update` + `crFrame::FastPoseAndUpdate` AND optionally
+    /// attach Stage 1 pre-expression `crFrame` detours `(exprs_task_va, expr_task_va, layout)`.
+    ///
+    /// If `cr_frame` is `Some` with an unverified [`CrFrameLayoutSpec`], Stage 1 detours fail
+    /// closed (skipped cleanly while Stage 2 remains active).
+    pub fn install_with_cr_frame(
+        update_va: u64,
+        fast_pose_va: u64,
+        handle_to_entity_va: u64,
+        layout: SkeletonLayoutSpec,
+        cr_frame: Option<(u64, u64, CrFrameLayoutSpec)>,
+        queue: Arc<CrSkeletonWriteQueue>,
+        write_enabled: bool,
+    ) -> Result<Self, String> {
         if !layout.is_verified() {
             return Err("refusing to install crSkeleton::Update hook with unverified layout".into());
         }
@@ -354,6 +525,9 @@ impl CrSkeletonUpdateDetour {
                 layout.transform_format
             ));
         }
+        let verified_cr_frame = cr_frame.filter(|(e1, e2, spec)| {
+            spec.is_verified() && (*e1 != 0 || *e2 != 0)
+        });
         #[cfg(target_os = "windows")]
         {
             let installed = win32::InstalledCrSkeletonDetour::install(
@@ -361,13 +535,19 @@ impl CrSkeletonUpdateDetour {
                 fast_pose_va,
                 handle_to_entity_va,
                 layout,
+                verified_cr_frame,
                 queue,
                 write_enabled,
             )?;
+            let (exprs_task_va, expr_task_va) = verified_cr_frame
+                .map(|(e1, e2, _)| (e1, e2))
+                .unwrap_or((0, 0));
             Ok(Self {
                 update_va,
                 fast_pose_va,
                 handle_to_entity_va,
+                exprs_task_va,
+                expr_task_va,
                 installed: Some(installed),
             })
         }
@@ -378,9 +558,41 @@ impl CrSkeletonUpdateDetour {
                 fast_pose_va,
                 handle_to_entity_va,
                 layout,
+                verified_cr_frame,
                 queue,
                 write_enabled,
             );
+            Err("CrSkeletonUpdateDetour is only supported on Windows".into())
+        }
+    }
+
+    /// Attach optional Stage 1 pre-expression `crFrame` detours onto an already-installed
+    /// [`CrSkeletonUpdateDetour`]. Fails closed if `cr_frame_layout` is unverified.
+    pub fn attach_cr_frame_detours(
+        &mut self,
+        exprs_task_va: u64,
+        expr_task_va: u64,
+        cr_frame_layout: CrFrameLayoutSpec,
+    ) -> Result<(), String> {
+        if !cr_frame_layout.is_verified() {
+            return Err("refusing to install crFrame detours with unverified CrFrameLayoutSpec".into());
+        }
+        if exprs_task_va == 0 && expr_task_va == 0 {
+            return Err("both exprs_task_va and expr_task_va are 0".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let Some(inst) = self.installed.as_mut() else {
+                return Err("CrSkeletonUpdateDetour is not installed".into());
+            };
+            inst.attach_cr_frame_detours(exprs_task_va, expr_task_va, cr_frame_layout)?;
+            self.exprs_task_va = exprs_task_va;
+            self.expr_task_va = expr_task_va;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (exprs_task_va, expr_task_va, cr_frame_layout);
             Err("CrSkeletonUpdateDetour is only supported on Windows".into())
         }
     }
@@ -397,11 +609,21 @@ impl CrSkeletonUpdateDetour {
         self.handle_to_entity_va
     }
 
+    pub fn exprs_task_va(&self) -> u64 {
+        self.exprs_task_va
+    }
+
+    pub fn expr_task_va(&self) -> u64 {
+        self.expr_task_va
+    }
+
     pub fn uninstall(&mut self) {
         #[cfg(target_os = "windows")]
         if let Some(mut det) = self.installed.take() {
             det.uninstall();
         }
+        self.exprs_task_va = 0;
+        self.expr_task_va = 0;
     }
 }
 
@@ -414,7 +636,12 @@ impl Drop for CrSkeletonUpdateDetour {
 static TOTAL_UPDATE_CALLS: AtomicU64 = AtomicU64::new(0);
 static MATCHED_UPDATE_CALLS: AtomicU64 = AtomicU64::new(0);
 static BONES_WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static POST_FACIAL_BONES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static PRE_EXPR_CALLS: AtomicU64 = AtomicU64::new(0);
+static PRE_EXPR_DOFS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static SELF_COLLISION_PUSHOUTS: AtomicU64 = AtomicU64::new(0);
+static IK_PINS_SOLVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SIX_DOF_EFFECTORS_SOLVED: AtomicU64 = AtomicU64::new(0);
 static SEH_FAULTS: AtomicU64 = AtomicU64::new(0);
 static WRITE_ENABLED: AtomicBool = AtomicBool::new(false);
 static HAS_ACTIVE_OVERRIDES: AtomicBool = AtomicBool::new(false);
@@ -425,31 +652,154 @@ mod win32 {
 
     use core::ffi::c_void;
     use std::sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, RwLock,
     };
 
     use super::{
-        compute_live_rest_object_rotations, resolve_arm_torso_self_collision, CrSkeletonHookStats,
-        CrSkeletonPassOrder, CrSkeletonWriteQueue, LiveEntitySkeletonSnapshot, LiveRestBone,
-        RageMat34V, RageTransformV, SelfCollisionArmIndices, SkeletonLayoutSpec, TransformPod,
-        BONES_WRITTEN_TOTAL, HAS_ACTIVE_OVERRIDES, MATCHED_UPDATE_CALLS, SEH_FAULTS,
-        SELF_COLLISION_PUSHOUTS, TOTAL_UPDATE_CALLS, WRITE_ENABLED,
+        apply_live_pelvis_offset, apply_live_six_dof_effectors, apply_live_two_bone_ik_pins,
+        compute_live_rest_object_rotations, resolve_arm_torso_self_collision, CrFrameLayoutSpec,
+        CrSkeletonHookStats, CrSkeletonWriteQueue, LiveEntitySkeletonSnapshot, LiveRestBone,
+        RageMat34V, RageTransformV, SelfCollisionArmIndices, SkeletonLayoutSpec,
+        Stage2SkeletonApplyResult, TransformPod, BONES_WRITTEN_TOTAL,
+        CR_FRAME_SENTINEL_RESERVE_BYTES, HAS_ACTIVE_OVERRIDES, IK_PINS_SOLVED_TOTAL,
+        MATCHED_UPDATE_CALLS, POST_FACIAL_BONES_WRITTEN, PRE_EXPR_CALLS, PRE_EXPR_DOFS_WRITTEN,
+        SEH_FAULTS, SELF_COLLISION_PUSHOUTS, SIX_DOF_EFFECTORS_SOLVED, TOTAL_UPDATE_CALLS,
+        WRITE_ENABLED,
     };
     use crate::{build_abs_jmp_detour, detour, seh};
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static PRE_EXPR_INSTALLED: AtomicBool = AtomicBool::new(false);
     static UPDATE_VA: AtomicU64 = AtomicU64::new(0);
     static HANDLE_TO_ENTITY_VA: AtomicU64 = AtomicU64::new(0);
     static ORIG_TRAMPOLINE_VA: AtomicU64 = AtomicU64::new(0);
     static ORIG_FAST_POSE_TRAMPOLINE_VA: AtomicU64 = AtomicU64::new(0);
+    static ORIG_EXPRS_TASK_TRAMPOLINE_VA: AtomicU64 = AtomicU64::new(0);
+    static ORIG_EXPR_TASK_TRAMPOLINE_VA: AtomicU64 = AtomicU64::new(0);
+    static IN_FLIGHT_DETOUR_CALLS: AtomicU32 = AtomicU32::new(0);
     static SKEL_TRANSFORMS_OFF: AtomicUsize = AtomicUsize::new(0);
+    static SKEL_PARENT_MATRIX_OFF: AtomicUsize = AtomicUsize::new(0x08);
     static SKEL_TOTAL_BONES_OFF: AtomicUsize = AtomicUsize::new(0x108);
     static ACTIVE_QUEUE: OnceLock<RwLock<Option<Arc<CrSkeletonWriteQueue>>>> = OnceLock::new();
+
+    // Wait-free atomic snapshot of the active verified `CrFrameLayoutSpec` for worker threads.
+    static CF_VERIFIED: AtomicBool = AtomicBool::new(false);
+    static CF_EXPRS_BUF_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_EXPRS_CREATURE_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_EXPRS_FRAMEDATA_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_EXPRS_POSE_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_EXPR_BUF_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_EXPR_CREATURE_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_EXPR_FRAMEDATA_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_EXPR_POSE_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_CREATURE_SKEL_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_FD_DOFS_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_FD_NUM_DOFS_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_FD_FRAME_SIZE_OFF: AtomicUsize = AtomicUsize::new(0);
+    static CF_DOF_STRIDE: AtomicUsize = AtomicUsize::new(0);
+    static CF_POSE_STRIDE: AtomicUsize = AtomicUsize::new(0);
+    static CF_TRACK_BONE_TRANS: AtomicU8 = AtomicU8::new(0);
+    static CF_TRACK_BONE_ROT: AtomicU8 = AtomicU8::new(1);
+    static CF_TRACK_BONE_SCALE: AtomicU8 = AtomicU8::new(2);
+    static CF_TRACK_MOVER_TRANS: AtomicU8 = AtomicU8::new(5);
+    static CF_TRACK_MOVER_ROT: AtomicU8 = AtomicU8::new(6);
+
+    fn store_cr_frame_layout(spec: &CrFrameLayoutSpec) {
+        CF_EXPRS_BUF_OFF.store(spec.exprs_task_buffer_offset, Ordering::Relaxed);
+        CF_EXPRS_CREATURE_OFF.store(spec.exprs_task_creature_offset, Ordering::Relaxed);
+        CF_EXPRS_FRAMEDATA_OFF.store(spec.exprs_task_framedata_offset, Ordering::Relaxed);
+        CF_EXPRS_POSE_OFF.store(spec.exprs_task_pose_entries_offset, Ordering::Relaxed);
+        CF_EXPR_BUF_OFF.store(spec.expr_task_buffer_offset, Ordering::Relaxed);
+        CF_EXPR_CREATURE_OFF.store(spec.expr_task_creature_offset, Ordering::Relaxed);
+        CF_EXPR_FRAMEDATA_OFF.store(spec.expr_task_framedata_offset, Ordering::Relaxed);
+        CF_EXPR_POSE_OFF.store(spec.expr_task_pose_entries_offset, Ordering::Relaxed);
+        CF_CREATURE_SKEL_OFF.store(spec.creature_skeleton_offset, Ordering::Relaxed);
+        CF_FD_DOFS_OFF.store(spec.framedata_dofs_offset, Ordering::Relaxed);
+        CF_FD_NUM_DOFS_OFF.store(spec.framedata_num_dofs_offset, Ordering::Relaxed);
+        CF_FD_FRAME_SIZE_OFF.store(spec.framedata_frame_size_offset, Ordering::Relaxed);
+        CF_DOF_STRIDE.store(spec.dof_stride, Ordering::Relaxed);
+        CF_POSE_STRIDE.store(spec.pose_entry_stride, Ordering::Relaxed);
+        CF_TRACK_BONE_TRANS.store(spec.track_bone_translation, Ordering::Relaxed);
+        CF_TRACK_BONE_ROT.store(spec.track_bone_rotation, Ordering::Relaxed);
+        CF_TRACK_BONE_SCALE.store(spec.track_bone_scale, Ordering::Relaxed);
+        CF_TRACK_MOVER_TRANS.store(spec.track_mover_translation, Ordering::Relaxed);
+        CF_TRACK_MOVER_ROT.store(spec.track_mover_rotation, Ordering::Relaxed);
+        CF_VERIFIED.store(spec.is_verified(), Ordering::Release);
+    }
+
+    #[inline]
+    fn load_cr_frame_layout() -> CrFrameLayoutSpec {
+        if !CF_VERIFIED.load(Ordering::Acquire) {
+            return CrFrameLayoutSpec::gta6_rage9_unverified();
+        }
+        CrFrameLayoutSpec {
+            exprs_task_buffer_offset: CF_EXPRS_BUF_OFF.load(Ordering::Relaxed),
+            exprs_task_creature_offset: CF_EXPRS_CREATURE_OFF.load(Ordering::Relaxed),
+            exprs_task_framedata_offset: CF_EXPRS_FRAMEDATA_OFF.load(Ordering::Relaxed),
+            exprs_task_pose_entries_offset: CF_EXPRS_POSE_OFF.load(Ordering::Relaxed),
+            expr_task_buffer_offset: CF_EXPR_BUF_OFF.load(Ordering::Relaxed),
+            expr_task_creature_offset: CF_EXPR_CREATURE_OFF.load(Ordering::Relaxed),
+            expr_task_framedata_offset: CF_EXPR_FRAMEDATA_OFF.load(Ordering::Relaxed),
+            expr_task_pose_entries_offset: CF_EXPR_POSE_OFF.load(Ordering::Relaxed),
+            creature_skeleton_offset: CF_CREATURE_SKEL_OFF.load(Ordering::Relaxed),
+            framedata_dofs_offset: CF_FD_DOFS_OFF.load(Ordering::Relaxed),
+            framedata_num_dofs_offset: CF_FD_NUM_DOFS_OFF.load(Ordering::Relaxed),
+            framedata_frame_size_offset: CF_FD_FRAME_SIZE_OFF.load(Ordering::Relaxed),
+            dof_stride: CF_DOF_STRIDE.load(Ordering::Relaxed),
+            dof_offset_field: 0x00,
+            dof_id_field: 0x02,
+            dof_track_field: 0x04,
+            dof_type_field: 0x05,
+            pose_entry_stride: CF_POSE_STRIDE.load(Ordering::Relaxed),
+            pose_entry_trans_read_offset: 0x00,
+            pose_entry_rot_read_offset: 0x02,
+            pose_entry_scale_read_offset: 0x04,
+            pose_entry_trans_write_offset: 0x06,
+            pose_entry_rot_write_offset: 0x08,
+            pose_entry_scale_write_offset: 0x0A,
+            track_bone_translation: CF_TRACK_BONE_TRANS.load(Ordering::Relaxed),
+            track_bone_rotation: CF_TRACK_BONE_ROT.load(Ordering::Relaxed),
+            track_bone_scale: CF_TRACK_BONE_SCALE.load(Ordering::Relaxed),
+            track_mover_translation: CF_TRACK_MOVER_TRANS.load(Ordering::Relaxed),
+            track_mover_rotation: CF_TRACK_MOVER_ROT.load(Ordering::Relaxed),
+        }
+    }
 
     #[inline]
     fn is_plausible_user_ptr(p: usize) -> bool {
         (0x0001_0000..=0x0000_7FFF_FFFF_FFFF).contains(&p)
+    }
+
+    /// Read a bounded NUL-terminated ASCII `crBoneData::m_Name` string (`<= 96` bytes) inside a
+    /// zero-`Drop` inner SEH guard so a malformed or unmapped name pointer on one sub-skeleton
+    /// safely degrades to an empty string without faulting the skeleton capture.
+    unsafe fn read_bone_name_bounded_seh(name_ptr: usize) -> String {
+        if !is_plausible_user_ptr(name_ptr) {
+            return String::new();
+        }
+        let raw = seh::try_seh(|| {
+            let mut buf = [0u8; 96];
+            let mut len = 0usize;
+            while len < buf.len() {
+                let b = *((name_ptr + len) as *const u8);
+                if b == 0 {
+                    break;
+                }
+                if !(0x20..=0x7E).contains(&b) {
+                    return ([0u8; 96], 0usize);
+                }
+                buf[len] = b;
+                len += 1;
+            }
+            (buf, len)
+        });
+        match raw {
+            Ok((buf, len)) if len > 0 => {
+                String::from_utf8_lossy(&buf[..len]).into_owned()
+            }
+            _ => String::new(),
+        }
     }
 
     pub fn set_write_enabled(enabled: bool) {
@@ -459,13 +809,19 @@ mod win32 {
     pub fn stats() -> CrSkeletonHookStats {
         CrSkeletonHookStats {
             installed: INSTALLED.load(Ordering::Acquire),
+            pre_expr_installed: PRE_EXPR_INSTALLED.load(Ordering::Acquire),
             write_enabled: WRITE_ENABLED.load(Ordering::Acquire),
             update_va: UPDATE_VA.load(Ordering::Acquire),
             handle_to_entity_va: HANDLE_TO_ENTITY_VA.load(Ordering::Acquire),
             total_update_calls: TOTAL_UPDATE_CALLS.load(Ordering::Relaxed),
             matched_update_calls: MATCHED_UPDATE_CALLS.load(Ordering::Relaxed),
             bones_written_total: BONES_WRITTEN_TOTAL.load(Ordering::Relaxed),
+            post_facial_bones_written: POST_FACIAL_BONES_WRITTEN.load(Ordering::Relaxed),
+            pre_expr_calls: PRE_EXPR_CALLS.load(Ordering::Relaxed),
+            pre_expr_dofs_written: PRE_EXPR_DOFS_WRITTEN.load(Ordering::Relaxed),
             self_collision_pushouts: SELF_COLLISION_PUSHOUTS.load(Ordering::Relaxed),
+            ik_pins_solved_total: IK_PINS_SOLVED_TOTAL.load(Ordering::Relaxed),
+            six_dof_effectors_solved: SIX_DOF_EFFECTORS_SOLVED.load(Ordering::Relaxed),
             seh_faults: SEH_FAULTS.load(Ordering::Relaxed),
         }
     }
@@ -645,6 +1001,14 @@ mod win32 {
                         let engine_bone_id = core::ptr::read_unaligned(
                             (bone_ptr + layout.bone_data_id_offset) as *const u16,
                         );
+                        let name = if layout.bone_data_name_offset != 0 {
+                            let name_ptr = core::ptr::read_unaligned(
+                                (bone_ptr + layout.bone_data_name_offset) as *const usize,
+                            );
+                            read_bone_name_bounded_seh(name_ptr)
+                        } else {
+                            String::new()
+                        };
                         let parent_index = if is_plausible_user_ptr(parents_arr) {
                             *((parents_arr + local_i * 2) as *const i16)
                         } else {
@@ -654,10 +1018,13 @@ mod win32 {
                             bone_index: (base_idx + local_i) as u16,
                             engine_bone_id,
                             parent_index,
+                            name,
                             default_rot: def_rot,
                             default_pos: [def_pos4[0], def_pos4[1], def_pos4[2]],
                             rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
                             parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                            retarget_rest_local_rot: def_rot,
+                            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
                         });
                     }
                 }
@@ -792,7 +1159,7 @@ mod win32 {
                     + (total_bones as usize) * core::mem::size_of::<RageTransformV>();
 
                 let mut out = Vec::with_capacity(canonical_to_live_idx.len());
-                for &(canon_id, live_idx, rest_obj_arr) in canonical_to_live_idx {
+                for &(canon_id, live_idx, live_rest_obj_arr) in canonical_to_live_idx {
                     if u32::from(live_idx) >= total_bones {
                         continue;
                     }
@@ -807,26 +1174,11 @@ mod win32 {
                     let wy = pm.right[1] * ox + pm.forward[1] * oy + pm.up[1] * oz + pm.pos[1];
                     let wz = pm.right[2] * ox + pm.forward[2] * oy + pm.up[2] * oz + pm.pos[2];
                     if wx.is_finite() && wy.is_finite() && wz.is_finite() {
-                        // Strip RAGE rest-pose bone-axis roll and conjugate R_z(pi) into Backlot
-                        // canonical world space so stage IK & inertializers see true upright deltas.
-                        let rest_obj_q = glam::Quat::from_xyzw(
-                            rest_obj_arr[0],
-                            rest_obj_arr[1],
-                            rest_obj_arr[2],
-                            rest_obj_arr[3],
+                        let wq = super::live_object_rot_to_canonical_world_rot(
+                            tf.rotation_quat(),
+                            live_rest_obj_arr,
+                            canon_root_q,
                         );
-                        let delta_rage = if rest_obj_q.is_finite() && rest_obj_q.length_squared() > 1e-8 {
-                            (tf.rotation_quat() * rest_obj_q.normalize().conjugate()).normalize()
-                        } else {
-                            tf.rotation_quat()
-                        };
-                        let delta_canon = glam::Quat::from_xyzw(
-                            -delta_rage.x,
-                            -delta_rage.y,
-                            delta_rage.z,
-                            delta_rage.w,
-                        );
-                        let wq = (canon_root_q * delta_canon).normalize();
                         out.push((
                             canon_id,
                             TransformPod::from_glam(glam::Vec3::new(wx, wy, wz), wq),
@@ -844,20 +1196,164 @@ mod win32 {
     }
 
     #[inline]
-    unsafe fn apply_overrides_to_live_skeleton(
-        skel: *mut c_void,
-        is_fresh_pose: bool,
-    ) -> (usize, Option<SelfCollisionArmIndices>) {
-        let mut total_written = 0usize;
-        let mut self_col = None;
+    unsafe fn apply_pre_expression_for_task(task: *mut c_void, is_plural_expressions: bool) {
+        if task.is_null() {
+            return;
+        }
+        let layout = load_cr_frame_layout();
+        if !layout.is_verified() {
+            return;
+        }
+        let task_addr = task as usize;
+        let (buf_off, creature_off, fd_off, pose_off) = if is_plural_expressions {
+            (
+                layout.exprs_task_buffer_offset,
+                layout.exprs_task_creature_offset,
+                layout.exprs_task_framedata_offset,
+                layout.exprs_task_pose_entries_offset,
+            )
+        } else {
+            (
+                layout.expr_task_buffer_offset,
+                layout.expr_task_creature_offset,
+                layout.expr_task_framedata_offset,
+                layout.expr_task_pose_entries_offset,
+            )
+        };
+
+        // Resolve `crSkeleton*` via a zero-`Drop` SEH probe before pinning an SPMC slot so
+        // non-target NPCs/horses exit in ~2 ns via `might_match_skeleton_ptr`.
+        let skel_probe = seh::try_seh(|| {
+            let creature_ptr = *((task_addr + creature_off) as *const usize);
+            if !is_plausible_user_ptr(creature_ptr) {
+                return 0usize;
+            }
+            let skel_ptr = *((creature_ptr + layout.creature_skeleton_offset) as *const usize);
+            if is_plausible_user_ptr(skel_ptr) {
+                skel_ptr
+            } else {
+                0usize
+            }
+        });
+        let skel_addr = match skel_probe {
+            Ok(p) if p != 0 => p,
+            Ok(_) => return,
+            Err(_) => {
+                SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+
         if let Some(cell) = ACTIVE_QUEUE.get() {
             if let Ok(guard) = cell.try_read() {
                 if let Some(queue) = guard.as_ref() {
-                    if queue.has_active_overrides() {
-                        let skel_addr = skel as usize;
+                    if queue.might_match_skeleton_ptr(skel_addr) {
+                        // Pin SPMC reader strictly OUTSIDE `seh::try_seh` (zero `Drop` inside SEH).
+                        let snapshot = queue.acquire_snapshot();
                         let run_res =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 seh::try_seh(|| {
+                                    let total_bones = *((skel_addr
+                                        + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed))
+                                        as *const u32);
+                                    let buf_ptr = *((task_addr + buf_off) as *const usize);
+                                    let fd_ptr = *((task_addr + fd_off) as *const usize);
+                                    let pose_ptr = *((task_addr + pose_off) as *const usize);
+                                    if total_bones == 0
+                                        || total_bones > 2048
+                                        || !is_plausible_user_ptr(buf_ptr)
+                                        || !is_plausible_user_ptr(fd_ptr)
+                                    {
+                                        return (false, 0usize);
+                                    }
+                                    let frame_size =
+                                        *((fd_ptr + layout.framedata_frame_size_offset)
+                                            as *const u16) as usize;
+                                    if frame_size <= CR_FRAME_SENTINEL_RESERVE_BYTES {
+                                        return (false, 0usize);
+                                    }
+                                    let num_dofs = *((fd_ptr + layout.framedata_num_dofs_offset)
+                                        as *const u32)
+                                        as usize;
+                                    let dofs_ptr =
+                                        *((fd_ptr + layout.framedata_dofs_offset) as *const usize);
+
+                                    let frame_buf =
+                                        core::slice::from_raw_parts_mut(buf_ptr as *mut u8, frame_size);
+                                    let pose_entries = if is_plausible_user_ptr(pose_ptr) {
+                                        Some(core::slice::from_raw_parts(
+                                            pose_ptr as *const u8,
+                                            (total_bones as usize) * layout.pose_entry_stride,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    let dofs_bytes = if num_dofs > 0
+                                        && num_dofs <= 4096
+                                        && is_plausible_user_ptr(dofs_ptr)
+                                    {
+                                        Some(core::slice::from_raw_parts(
+                                            dofs_ptr as *const u8,
+                                            num_dofs * layout.dof_stride,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+
+                                    let (matched, res) = snapshot.apply_pre_expression_cr_frame(
+                                        skel_addr,
+                                        total_bones,
+                                        &layout,
+                                        frame_buf,
+                                        pose_entries,
+                                        dofs_bytes,
+                                        num_dofs,
+                                    );
+                                    (matched, res.dofs_written + res.mover_tracks_zeroed)
+                                })
+                            }));
+                        drop(snapshot);
+
+                        match run_res {
+                            Ok(Ok((matched, dofs))) => {
+                                if matched {
+                                    PRE_EXPR_CALLS.fetch_add(1, Ordering::Relaxed);
+                                    if dofs > 0 {
+                                        PRE_EXPR_DOFS_WRITTEN
+                                            .fetch_add(dofs as u64, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn apply_overrides_to_live_skeleton(
+        skel: *mut c_void,
+        is_fresh_pose: bool,
+    ) -> Stage2SkeletonApplyResult {
+        let mut out = Stage2SkeletonApplyResult::default();
+        if let Some(cell) = ACTIVE_QUEUE.get() {
+            if let Ok(guard) = cell.try_read() {
+                if let Some(queue) = guard.as_ref() {
+                    let skel_addr = skel as usize;
+                    // ~2 ns single-atomic / bloom fast exit for non-target NPCs & horses before
+                    // touching the SPMC ring or dereferencing `crSkeleton*`.
+                    if queue.might_match_skeleton_ptr(skel_addr) {
+                        // Acquire SPMC reader pin STRICTLY OUTSIDE `seh::try_seh` so an access
+                        // violation inside `try_seh` can never skip Rust `Drop` or leak a reader!
+                        let snapshot = queue.acquire_snapshot();
+                        let run_res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                seh::try_seh(|| {
+                                    // ZERO `Drop` guards inside `try_seh`.
                                     let total_bones = *((skel_addr
                                         + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed))
                                         as *const u32);
@@ -872,31 +1368,37 @@ mod win32 {
                                             transforms_ptr as *mut RageTransformV,
                                             total_bones as usize,
                                         );
-                                        let (matched, written, sc) = queue
-                                            .try_apply_for_transform_v_skeleton(
-                                                skel_addr,
-                                                total_bones,
-                                                CrSkeletonPassOrder::PostAnimPreSkinning,
-                                                is_fresh_pose,
-                                                locals,
-                                            );
-                                        if matched {
-                                            MATCHED_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
-                                            if written > 0 {
-                                                BONES_WRITTEN_TOTAL
-                                                    .fetch_add(written as u64, Ordering::Relaxed);
-                                            }
-                                        }
-                                        (written, sc)
+                                        snapshot.apply_stage2_for_transform_v_skeleton(
+                                            skel_addr,
+                                            total_bones,
+                                            is_fresh_pose,
+                                            locals,
+                                        )
                                     } else {
-                                        (0, None)
+                                        Stage2SkeletonApplyResult::default()
                                     }
                                 })
                             }));
+                        // Release SPMC reader pin unconditionally AFTER `try_seh` returns.
+                        drop(snapshot);
+
                         match run_res {
-                            Ok(Ok((w, sc))) => {
-                                total_written = w;
-                                self_col = sc;
+                            Ok(Ok(res)) => {
+                                if res.matched {
+                                    MATCHED_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+                                    let tot = res.total_written();
+                                    if tot > 0 {
+                                        BONES_WRITTEN_TOTAL
+                                            .fetch_add(tot as u64, Ordering::Relaxed);
+                                    }
+                                    if res.post_facial_written > 0 {
+                                        POST_FACIAL_BONES_WRITTEN.fetch_add(
+                                            res.post_facial_written as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                out = res;
                             }
                             Ok(Err(_)) | Err(_) => {
                                 SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -906,7 +1408,7 @@ mod win32 {
                 }
             }
         }
-        (total_written, self_col)
+        out
     }
 
     #[inline]
@@ -951,26 +1453,230 @@ mod win32 {
         }
     }
 
-    unsafe extern "C" fn cr_skeleton_update_detour_entry(skel: *mut c_void) {
-        TOTAL_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[inline]
+    unsafe fn run_live_pelvis_offset_and_ik(
+        skel: *mut c_void,
+        is_fresh_pose: bool,
+        orig_upd: unsafe extern "C" fn(*mut c_void),
+    ) {
+        let skel_addr = skel as usize;
+        // Acquire `ACTIVE_QUEUE` & wait-free SPMC snapshot STRICTLY OUTSIDE `seh::try_seh`
+        // (zero `Drop` guards inside SEH!) and drop both before invoking `orig_upd(skel)`.
+        let payload = {
+            let Some(cell) = ACTIVE_QUEUE.get() else {
+                return;
+            };
+            let Ok(guard) = cell.try_read() else {
+                return;
+            };
+            let Some(queue) = guard.as_ref() else {
+                return;
+            };
+            if !queue.might_match_skeleton_ptr(skel_addr) {
+                return;
+            }
+            let total_bones_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                seh::try_seh(|| {
+                    *((skel_addr + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed)) as *const u32)
+                })
+            }));
+            let total_bones = match total_bones_res {
+                Ok(Ok(tb)) if tb > 0 && tb <= 2048 => tb,
+                Ok(Ok(_)) => return,
+                Ok(Err(_)) | Err(_) => {
+                    SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            };
+            let snapshot = queue.acquire_snapshot();
+            let extracted =
+                snapshot.live_ik_and_pelvis_for_skeleton(skel_addr, total_bones, is_fresh_pose);
+            drop(snapshot);
+            extracted
+        };
 
-        // `crFrame::FastPoseAndUpdate` owns the single authoritative pose + self-collision pass
-        // for animated peds (preventing double-application on secondary `crSkeleton::Update`
-        // passes). Only apply here if `ORIG_FAST_POSE_TRAMPOLINE_VA` is not installed.
-        if !skel.is_null()
-            && ORIG_FAST_POSE_TRAMPOLINE_VA.load(Ordering::Relaxed) == 0
+        let Some((pins, effectors, pelvis_offset_world, pelvis_idx, pelvis_parent_idx)) = payload
+        else {
+            return;
+        };
+
+        // Pass 1: Live pelvis offset (followed by `orig_upd(skel)` so hip origins in
+        // `m_ObjectTransforms` reflect the shifted pelvis before solving 2-bone leg IK).
+        if pelvis_offset_world.is_some_and(|(_, w)| w.is_finite() && w > 1e-4) {
+            let pel_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                seh::try_seh(|| {
+                    let total_bones = *((skel_addr
+                        + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed))
+                        as *const u32);
+                    let transforms_ptr = *((skel_addr
+                        + SKEL_TRANSFORMS_OFF.load(Ordering::Relaxed))
+                        as *const usize);
+                    let pm_ptr = *((skel_addr
+                        + SKEL_PARENT_MATRIX_OFF.load(Ordering::Relaxed))
+                        as *const usize);
+                    if total_bones == 0
+                        || total_bones > 2048
+                        || !is_plausible_user_ptr(transforms_ptr)
+                    {
+                        return false;
+                    }
+                    let Some(pm) = read_parent_matrix(pm_ptr) else {
+                        return false;
+                    };
+                    let n = total_bones as usize;
+                    let all = core::slice::from_raw_parts_mut(
+                        transforms_ptr as *mut RageTransformV,
+                        n * 2,
+                    );
+                    let (locals, objects) = all.split_at_mut(n);
+                    apply_live_pelvis_offset(
+                        locals,
+                        objects,
+                        &pm,
+                        pelvis_idx,
+                        pelvis_parent_idx,
+                        pelvis_offset_world,
+                    )
+                })
+            }));
+            match pel_res {
+                Ok(Ok(true)) => {
+                    orig_upd(skel);
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+
+        // Pass 2: Live analytic 2-bone IK pins + 6-DoF limb effectors (followed by a single
+        // `orig_upd(skel)` when any limb solved to propagate hands/feet/props).
+        if pins.iter().any(|p| p.is_some()) || effectors.iter().any(|e| e.is_some()) {
+            let ik_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                seh::try_seh(|| {
+                    let total_bones = *((skel_addr
+                        + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed))
+                        as *const u32);
+                    let transforms_ptr = *((skel_addr
+                        + SKEL_TRANSFORMS_OFF.load(Ordering::Relaxed))
+                        as *const usize);
+                    let pm_ptr = *((skel_addr
+                        + SKEL_PARENT_MATRIX_OFF.load(Ordering::Relaxed))
+                        as *const usize);
+                    if total_bones == 0
+                        || total_bones > 2048
+                        || !is_plausible_user_ptr(transforms_ptr)
+                    {
+                        return (0usize, 0usize);
+                    }
+                    let Some(pm) = read_parent_matrix(pm_ptr) else {
+                        return (0usize, 0usize);
+                    };
+                    let n = total_bones as usize;
+                    let all = core::slice::from_raw_parts_mut(
+                        transforms_ptr as *mut RageTransformV,
+                        n * 2,
+                    );
+                    let (locals, objects) = all.split_at_mut(n);
+                    let s_pins = apply_live_two_bone_ik_pins(locals, objects, &pm, &pins);
+                    let s_effs = apply_live_six_dof_effectors(locals, objects, &pm, &effectors);
+                    (s_pins, s_effs)
+                })
+            }));
+            match ik_res {
+                Ok(Ok((s_pins, s_effs))) => {
+                    if s_pins > 0 {
+                        IK_PINS_SOLVED_TOTAL.fetch_add(s_pins as u64, Ordering::Relaxed);
+                    }
+                    if s_effs > 0 {
+                        SIX_DOF_EFFECTORS_SOLVED.fetch_add(s_effs as u64, Ordering::Relaxed);
+                    }
+                    if s_pins > 0 || s_effs > 0 {
+                        orig_upd(skel);
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn crmt_node_expressions_task_detour_entry(task: *mut c_void) -> u8 {
+        IN_FLIGHT_DETOUR_CALLS.fetch_add(1, Ordering::AcqRel);
+        if !task.is_null()
             && WRITE_ENABLED.load(Ordering::Relaxed)
             && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
         {
-            let _ = apply_overrides_to_live_skeleton(skel, false);
+            apply_pre_expression_for_task(task, true);
         }
+        let orig_va = ORIG_EXPRS_TASK_TRAMPOLINE_VA.load(Ordering::Acquire);
+        let ret = if orig_va != 0 {
+            let orig: unsafe extern "C" fn(*mut c_void) -> u8 =
+                core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void) -> u8>(
+                    orig_va as usize,
+                );
+            orig(task)
+        } else {
+            1
+        };
+        IN_FLIGHT_DETOUR_CALLS.fetch_sub(1, Ordering::Release);
+        ret
+    }
+
+    unsafe extern "C" fn crmt_node_expression_task_detour_entry(task: *mut c_void) -> u8 {
+        IN_FLIGHT_DETOUR_CALLS.fetch_add(1, Ordering::AcqRel);
+        if !task.is_null()
+            && WRITE_ENABLED.load(Ordering::Relaxed)
+            && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
+        {
+            apply_pre_expression_for_task(task, false);
+        }
+        let orig_va = ORIG_EXPR_TASK_TRAMPOLINE_VA.load(Ordering::Acquire);
+        let ret = if orig_va != 0 {
+            let orig: unsafe extern "C" fn(*mut c_void) -> u8 =
+                core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void) -> u8>(
+                    orig_va as usize,
+                );
+            orig(task)
+        } else {
+            1
+        };
+        IN_FLIGHT_DETOUR_CALLS.fetch_sub(1, Ordering::Release);
+        ret
+    }
+
+    unsafe extern "C" fn cr_skeleton_update_detour_entry(skel: *mut c_void) {
+        IN_FLIGHT_DETOUR_CALLS.fetch_add(1, Ordering::AcqRel);
+        TOTAL_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+
+        // `crFrame::FastPoseAndUpdate` owns the single authoritative Stage 2 pose + PostFacial +
+        // self-collision + live IK pass for animated peds (preventing double-application on
+        // secondary `crSkeleton::Update` passes). Only apply here if `ORIG_FAST_POSE_TRAMPOLINE_VA`
+        // is not installed.
+        let fallback_active = !skel.is_null()
+            && ORIG_FAST_POSE_TRAMPOLINE_VA.load(Ordering::Relaxed) == 0
+            && WRITE_ENABLED.load(Ordering::Relaxed)
+            && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire);
+        let st2 = if fallback_active {
+            apply_overrides_to_live_skeleton(skel, false)
+        } else {
+            Stage2SkeletonApplyResult::default()
+        };
 
         let orig_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
         if orig_va != 0 {
             let orig: unsafe extern "C" fn(*mut c_void) =
                 core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(orig_va as usize);
             orig(skel);
+            if fallback_active && st2.matched {
+                run_live_pelvis_offset_and_ik(skel, false, orig);
+            }
         }
+
+        IN_FLIGHT_DETOUR_CALLS.fetch_sub(1, Ordering::Release);
     }
 
     unsafe extern "C" fn cr_frame_fast_pose_detour_entry(
@@ -978,6 +1684,7 @@ mod win32 {
         frame_data: *const c_void,
         accel: *const c_void,
     ) {
+        IN_FLIGHT_DETOUR_CALLS.fetch_add(1, Ordering::AcqRel);
         TOTAL_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
 
         let orig_fp_va = ORIG_FAST_POSE_TRAMPOLINE_VA.load(Ordering::Acquire);
@@ -994,29 +1701,36 @@ mod win32 {
             && WRITE_ENABLED.load(Ordering::Relaxed)
             && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
         {
-            let (written, self_col) = apply_overrides_to_live_skeleton(skel, true);
-            if written > 0 {
-                // Recompute `m_ObjectTransforms` across all composite sub-skeletons via RAGE's
-                // own SIMD `crSkeleton::Update` trampoline (zero re-entry into our Update detour).
-                let orig_upd_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
-                if orig_upd_va != 0 {
-                    let orig_upd: unsafe extern "C" fn(*mut c_void) = core::mem::transmute::<
-                        usize,
-                        unsafe extern "C" fn(*mut c_void),
-                    >(
-                        orig_upd_va as usize
+            let st2 = apply_overrides_to_live_skeleton(skel, true);
+            let orig_upd_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
+            if orig_upd_va != 0 {
+                let orig_upd: unsafe extern "C" fn(*mut c_void) =
+                    core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(
+                        orig_upd_va as usize,
                     );
+                // Only rebuild `m_ObjectTransforms` if Stage 2 actually wrote bones (skipping the
+                // redundant FK rebuild when Stage 1 already covered 100% of bones!).
+                if st2.total_written() > 0 {
                     orig_upd(skel);
-                    // Run real-time arm-vs-torso/coat/gunbelt self-collision capsule pushout on
-                    // freshly computed object transforms; if an arm was pushed clear, rebuild once.
-                    if let Some(ref sc) = self_col {
+                }
+                // Run arm-vs-torso/coat/gunbelt self-collision pushout whenever Stage 1 or Stage 2
+                // drove the actor; rebuild object transforms once only if an arm was pushed clear.
+                if st2.pre_expr_ran || st2.total_written() > 0 {
+                    if let Some(ref sc) = st2.self_collision {
                         if run_live_self_collision(skel, sc) > 0 {
                             orig_upd(skel);
                         }
                     }
                 }
+                // Run live Stage-2 pelvis offset + analytic 2-bone IK pins (including Level-0
+                // foot-lock grounding pins with flat-boot leveling) on up-to-date `object_transforms`.
+                if st2.matched {
+                    run_live_pelvis_offset_and_ik(skel, true, orig_upd);
+                }
             }
         }
+
+        IN_FLIGHT_DETOUR_CALLS.fetch_sub(1, Ordering::Release);
     }
 
     #[derive(Debug)]
@@ -1025,6 +1739,10 @@ mod win32 {
         update_original_bytes: Vec<u8>,
         fast_pose_target_va: u64,
         fast_pose_original_bytes: Vec<u8>,
+        exprs_task_target_va: u64,
+        exprs_task_original_bytes: Vec<u8>,
+        expr_task_target_va: u64,
+        expr_task_original_bytes: Vec<u8>,
     }
 
     impl InstalledCrSkeletonDetour {
@@ -1032,10 +1750,8 @@ mod win32 {
             if target_va == 0 {
                 return Err(format!("{label}: target_va is 0"));
             }
-            let mut prologue = [0u8; 32];
-            unsafe {
-                core::ptr::copy_nonoverlapping(target_va as *const u8, prologue.as_mut_ptr(), 32);
-            }
+            let prologue = unsafe { detour::win32::read_code_prologue_32(target_va) }
+                .map_err(|fault| format!("{label}: SEH fault reading prologue at 0x{target_va:x}: {fault}"))?;
             let trampoline_ptr = unsafe { detour::win32::alloc_trampoline_near(target_va, 128) };
             if trampoline_ptr.is_null() {
                 return Err(format!("VirtualAlloc failed for {label} trampoline"));
@@ -1067,6 +1783,7 @@ mod win32 {
             fast_pose_va: u64,
             handle_to_entity_va: u64,
             layout: SkeletonLayoutSpec,
+            cr_frame: Option<(u64, u64, CrFrameLayoutSpec)>,
             queue: Arc<CrSkeletonWriteQueue>,
             write_enabled: bool,
         ) -> Result<Self, String> {
@@ -1082,10 +1799,11 @@ mod win32 {
             )?;
 
             SKEL_TRANSFORMS_OFF.store(layout.skel_transforms_offset, Ordering::Release);
+            SKEL_PARENT_MATRIX_OFF.store(layout.skel_parent_matrix_offset, Ordering::Release);
             SKEL_TOTAL_BONES_OFF.store(layout.skel_total_bones_offset, Ordering::Release);
             ORIG_TRAMPOLINE_VA.store(upd_tramp, Ordering::Release);
             ORIG_FAST_POSE_TRAMPOLINE_VA.store(fp_tramp, Ordering::Release);
-            UPDATE_VA.store(fast_pose_va, Ordering::Release);
+            UPDATE_VA.store(update_va, Ordering::Release);
             HANDLE_TO_ENTITY_VA.store(handle_to_entity_va, Ordering::Release);
             WRITE_ENABLED.store(write_enabled, Ordering::Release);
 
@@ -1109,29 +1827,122 @@ mod win32 {
             if !unsafe { detour::win32::write_code_patch(update_va, &upd_patch) } {
                 ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
                 ORIG_FAST_POSE_TRAMPOLINE_VA.store(0, Ordering::Release);
+                UPDATE_VA.store(0, Ordering::Release);
                 return Err(format!("write_code_patch failed for Update at 0x{update_va:x}"));
             }
             if !unsafe { detour::win32::write_code_patch(fast_pose_va, &fp_patch) } {
                 let _ = unsafe { detour::win32::write_code_patch(update_va, &upd_orig) };
                 ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
                 ORIG_FAST_POSE_TRAMPOLINE_VA.store(0, Ordering::Release);
+                UPDATE_VA.store(0, Ordering::Release);
                 return Err(format!(
                     "write_code_patch failed for FastPose at 0x{fast_pose_va:x}"
                 ));
             }
 
             INSTALLED.store(true, Ordering::Release);
-            Ok(Self {
+            let mut inst = Self {
                 update_target_va: update_va,
                 update_original_bytes: upd_orig,
                 fast_pose_target_va: fast_pose_va,
                 fast_pose_original_bytes: fp_orig,
-            })
+                exprs_task_target_va: 0,
+                exprs_task_original_bytes: Vec::new(),
+                expr_task_target_va: 0,
+                expr_task_original_bytes: Vec::new(),
+            };
+
+            if let Some((exprs_va, expr_va, cf_layout)) = cr_frame {
+                // Stage 1 pre-expression hooks are optional accelerators; if installation fails,
+                // keep Stage 2 active and fail closed on Stage 1.
+                let _ = inst.attach_cr_frame_detours(exprs_va, expr_va, cf_layout);
+            }
+
+            Ok(inst)
+        }
+
+        pub fn attach_cr_frame_detours(
+            &mut self,
+            exprs_task_va: u64,
+            expr_task_va: u64,
+            cr_frame_layout: CrFrameLayoutSpec,
+        ) -> Result<(), String> {
+            if !cr_frame_layout.is_verified() {
+                return Err("unverified CrFrameLayoutSpec".into());
+            }
+            store_cr_frame_layout(&cr_frame_layout);
+
+            let mut installed_any = false;
+            if exprs_task_va != 0 && self.exprs_task_target_va == 0 {
+                let detour_va =
+                    crmt_node_expressions_task_detour_entry as *const () as usize as u64;
+                let (tramp, orig) =
+                    Self::install_one(exprs_task_va, detour_va, "crmtNodeExpressions::Task")?;
+                ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(tramp, Ordering::Release);
+                let jmp = crate::encode_abs_jmp(detour_va);
+                let mut patch = jmp.to_vec();
+                patch.resize(orig.len(), 0x90);
+                if !unsafe { detour::win32::write_code_patch(exprs_task_va, &patch) } {
+                    ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
+                    return Err(format!(
+                        "write_code_patch failed for crmtNodeExpressions::Task at 0x{exprs_task_va:x}"
+                    ));
+                }
+                self.exprs_task_target_va = exprs_task_va;
+                self.exprs_task_original_bytes = orig;
+                installed_any = true;
+            }
+
+            if expr_task_va != 0 && self.expr_task_target_va == 0 {
+                let detour_va =
+                    crmt_node_expression_task_detour_entry as *const () as usize as u64;
+                let (tramp, orig) =
+                    Self::install_one(expr_task_va, detour_va, "crmtNodeExpression::Task")?;
+                ORIG_EXPR_TASK_TRAMPOLINE_VA.store(tramp, Ordering::Release);
+                let jmp = crate::encode_abs_jmp(detour_va);
+                let mut patch = jmp.to_vec();
+                patch.resize(orig.len(), 0x90);
+                if !unsafe { detour::win32::write_code_patch(expr_task_va, &patch) } {
+                    ORIG_EXPR_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
+                    return Err(format!(
+                        "write_code_patch failed for crmtNodeExpression::Task at 0x{expr_task_va:x}"
+                    ));
+                }
+                self.expr_task_target_va = expr_task_va;
+                self.expr_task_original_bytes = orig;
+                installed_any = true;
+            }
+
+            if installed_any {
+                PRE_EXPR_INSTALLED.store(true, Ordering::Release);
+            }
+            Ok(())
         }
 
         pub fn uninstall(&mut self) {
             WRITE_ENABLED.store(false, Ordering::Release);
+            HAS_ACTIVE_OVERRIDES.store(false, Ordering::Release);
+            PRE_EXPR_INSTALLED.store(false, Ordering::Release);
             INSTALLED.store(false, Ordering::Release);
+
+            if self.exprs_task_target_va != 0 && !self.exprs_task_original_bytes.is_empty() {
+                let _ = unsafe {
+                    detour::win32::write_code_patch(
+                        self.exprs_task_target_va,
+                        &self.exprs_task_original_bytes,
+                    )
+                };
+                self.exprs_task_target_va = 0;
+            }
+            if self.expr_task_target_va != 0 && !self.expr_task_original_bytes.is_empty() {
+                let _ = unsafe {
+                    detour::win32::write_code_patch(
+                        self.expr_task_target_va,
+                        &self.expr_task_original_bytes,
+                    )
+                };
+                self.expr_task_target_va = 0;
+            }
             if self.fast_pose_target_va != 0 && !self.fast_pose_original_bytes.is_empty() {
                 let _ = unsafe {
                     detour::win32::write_code_patch(
@@ -1150,14 +1961,176 @@ mod win32 {
                 };
                 self.update_target_va = 0;
             }
+
+            // Wait up to 50 ms for any in-flight worker detour invocations to exit cleanly before
+            // clearing `ACTIVE_QUEUE` and zeroing `ORIG_*_TRAMPOLINE_VA`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            let mut spins = 0u32;
+            while IN_FLIGHT_DETOUR_CALLS.load(Ordering::Acquire) != 0 {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                if spins < 64 {
+                    core::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+
             if let Some(cell) = ACTIVE_QUEUE.get() {
                 if let Ok(mut guard) = cell.write() {
                     *guard = None;
                 }
             }
+            CF_VERIFIED.store(false, Ordering::Release);
+            ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
+            ORIG_EXPR_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
             ORIG_FAST_POSE_TRAMPOLINE_VA.store(0, Ordering::Release);
             ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
             UPDATE_VA.store(0, Ordering::Release);
+            HANDLE_TO_ENTITY_VA.store(0, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_parent_index_resolves_multi_sub_skeleton_offsets_and_attachments() {
+        let make_bone = |bone_index: u16, parent_index: i16| LiveRestBone {
+            bone_index,
+            engine_bone_id: bone_index,
+            parent_index,
+            name: format!("SKEL_Test_{bone_index}"),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: [0.0; 3],
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let snap = LiveEntitySkeletonSnapshot {
+            entity_id: 1,
+            entity_ptr: 0x10000,
+            cr_skeleton_ptr: 0x20000,
+            transforms_ptr: 0x30000,
+            parent_matrix_ptr: 0x40000,
+            num_sub_skeletons: 2,
+            total_bones: 6,
+            skel_scale: 1.0,
+            parent_matrix: None,
+            // Sub-skeleton 0: 3 bones (0..3), root
+            // Sub-skeleton 1: 3 bones (3..6), attached to composite bone 1
+            sub_skeleton_attachments: vec![(0, 3, 0), (1, 3, 1)],
+            rest_bones: vec![
+                make_bone(0, -1), // sub0 root
+                make_bone(1, 0),  // sub0 child
+                make_bone(2, 1),  // sub0 grandchild
+                make_bone(3, -1), // sub1 root -> attaches to composite 1
+                make_bone(4, 0),  // sub1 local parent 0 -> composite 3
+                make_bone(5, 1),  // sub1 local parent 1 -> composite 4
+            ],
+            local_rotations: Vec::new(),
+            local_positions: Vec::new(),
+            object_positions: Vec::new(),
+        };
+
+        assert_eq!(snap.composite_parent_index(0), -1);
+        assert_eq!(snap.composite_parent_index(1), 0);
+        assert_eq!(snap.composite_parent_index(2), 1);
+        assert_eq!(snap.composite_parent_index(3), 1);
+        assert_eq!(snap.composite_parent_index(4), 3);
+        assert_eq!(snap.composite_parent_index(5), 4);
+        assert_eq!(snap.composite_parent_index(99), -1);
+    }
+
+    #[test]
+    fn skel_root_world_rot_sampling_preserves_actor_facing_despite_rz_pi_rest_rot() {
+        let pm_q = glam::Quat::from_rotation_z(0.65);
+        let canon_root_q = (pm_q * glam::Quat::from_rotation_z(core::f32::consts::PI)).normalize();
+        let rz_pi = glam::Quat::from_array(crate::cr_skeleton::DEFAULT_CANON_TO_REST_OBJ_ROT);
+
+        // 1) RDR2 rig (`SKEL_ROOT.default_rot = R_z(pi)`, `canon_to_rest_q = I`):
+        //    `rest_root_to_live_root = R_z(pi) * I^-1 = R_z(pi)`.
+        let rdr2_rest_to_live = (rz_pi * glam::Quat::IDENTITY.conjugate()).normalize();
+
+        // SKEL_ROOT: `live_rest_obj = R_z(pi) * R_z(pi) = I`; live object_rot = I -> exact canon_root_q!
+        let rdr2_root_live_rest = (rdr2_rest_to_live * rz_pi).normalize().to_array();
+        let root_wq = live_object_rot_to_canonical_world_rot(
+            glam::Quat::IDENTITY,
+            rdr2_root_live_rest,
+            canon_root_q,
+        );
+        assert!(
+            root_wq.angle_between(canon_root_q) < 1e-4,
+            "SKEL_ROOT sampled world rot must match actor canon_root_q uniformly"
+        );
+
+        // SKEL_Pelvis on RDR2: `rest_obj = R_z(pi) * R_y(90 deg)` ->
+        // `live_rest_obj = R_z(pi) * (R_z(pi) * R_y(90 deg)) = R_y(90 deg)`.
+        // At live rest pose (`live_obj_rot = R_y(90 deg)`), uniform formula yields exact `canon_root_q`!
+        let ry_90 = glam::Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
+        let rdr2_pelvis_rest_obj = (rz_pi * ry_90).normalize();
+        let rdr2_pelvis_live_rest = (rdr2_rest_to_live * rdr2_pelvis_rest_obj).normalize().to_array();
+        let pelvis_wq = live_object_rot_to_canonical_world_rot(
+            ry_90,
+            rdr2_pelvis_live_rest,
+            canon_root_q,
+        );
+        assert!(
+            pelvis_wq.angle_between(canon_root_q) < 1e-4,
+            "RDR2 SKEL_Pelvis at live rest pose must yield upright canon_root_q"
+        );
+
+        // Non-trivial canonical delta on RDR2 SKEL_Pelvis (e.g. 25 deg pitch + 15 deg yaw):
+        // in live RAGE space (`+Y` forward), delta is `R_z(pi) * delta_canon * R_z(pi)^-1`.
+        let delta_canon = (glam::Quat::from_rotation_z(0.26) * glam::Quat::from_rotation_x(0.44)).normalize();
+        let delta_rage = (rz_pi * delta_canon * rz_pi.conjugate()).normalize();
+        let live_pelvis_rotated = (delta_rage * ry_90).normalize();
+        let pelvis_rot_wq = live_object_rot_to_canonical_world_rot(
+            live_pelvis_rotated,
+            rdr2_pelvis_live_rest,
+            canon_root_q,
+        );
+        let expected_pelvis_wq = (canon_root_q * delta_canon).normalize();
+        let rot_err = pelvis_rot_wq.angle_between(expected_pelvis_wq);
+        assert!(
+            rot_err < 1e-3 && pelvis_rot_wq.dot(expected_pelvis_wq).abs() > 0.999_999,
+            "RDR2 SKEL_Pelvis with live delta must yield exact canon_root_q * delta_canon (err={rot_err:.6} rad)"
+        );
+
+        // 2) Standard `+Y`-forward rig (`SKEL_ROOT.default_rot = I`, `canon_to_rest_q = R_z(pi)`):
+        //    `rest_root_to_live_root = R_z(pi) * R_z(pi)^-1 = I` -> `live_rest_obj = rest_obj`.
+        let std_rest_to_live = (rz_pi * rz_pi.conjugate()).normalize();
+        let std_root_live_rest = (std_rest_to_live * glam::Quat::IDENTITY).normalize().to_array();
+        let std_pelvis_live_rest = (std_rest_to_live * ry_90).normalize().to_array();
+        assert!(
+            live_object_rot_to_canonical_world_rot(glam::Quat::IDENTITY, std_root_live_rest, canon_root_q)
+                .angle_between(canon_root_q)
+                < 1e-4
+        );
+        assert!(
+            live_object_rot_to_canonical_world_rot(ry_90, std_pelvis_live_rest, canon_root_q)
+                .angle_between(canon_root_q)
+                < 1e-4
+        );
+    }
+
+    #[test]
+    fn cr_frame_aob_patterns_parse_cleanly() {
+        for sig in [
+            &RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG,
+            &RDR2_CRMT_NODE_EXPRESSION_TASK_SIG,
+            &RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG,
+        ] {
+            assert!(!sig.patterns.is_empty(), "{} has no patterns", sig.symbol);
+            for pat in sig.patterns {
+                AobPattern::parse(pat)
+                    .unwrap_or_else(|e| panic!("{} pattern failed to parse: {e}", sig.symbol));
+            }
         }
     }
 }

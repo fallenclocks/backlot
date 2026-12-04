@@ -40,6 +40,7 @@ pub struct InertializeBoneState {
     pub last_rot: Quat,
     pub last_pos_vel: Vec3,
     pub last_ang_vel: Vec3,
+    pub has_last_pos: bool,
 }
 
 impl Default for InertializeBoneState {
@@ -53,6 +54,7 @@ impl Default for InertializeBoneState {
             last_rot: Quat::IDENTITY,
             last_pos_vel: Vec3::ZERO,
             last_ang_vel: Vec3::ZERO,
+            has_last_pos: false,
         }
     }
 }
@@ -176,23 +178,93 @@ impl ActorInertializer {
         self.half_life_sec
     }
 
-    /// Capture the pose and velocity discontinuity between `prev_pose` and `new_pose`.
+    /// Capture the pose and velocity discontinuity between `prev_pose` and `new_pose`
+    /// (assuming zero initial target velocity on `new_pose`).
     pub fn capture_transition(
         &mut self,
         prev_pose: &[BonePoseOverride],
         new_pose: &[BonePoseOverride],
         half_life_sec: f32,
     ) {
+        self.capture_transition_with_target_velocities(prev_pose, new_pose, &[], half_life_sec);
+    }
+
+    /// Capture a $C^1$-continuous transition by estimating `new_pose`'s initial linear & angular
+    /// velocities from a lookahead sample `new_pose_next` taken `sample_dt` seconds later.
+    pub fn capture_transition_with_next_sample(
+        &mut self,
+        prev_pose: &[BonePoseOverride],
+        new_pose: &[BonePoseOverride],
+        new_pose_next: &[BonePoseOverride],
+        sample_dt: f32,
+        half_life_sec: f32,
+    ) {
+        let mut target_vels = Vec::new();
+        if sample_dt.is_finite() && sample_dt > 1e-6 {
+            let mut next_map = BTreeMap::new();
+            for ov in new_pose_next {
+                next_map.insert(ov.bone_id, extract_override_opt(ov));
+            }
+            for ov in new_pose {
+                let (p0_opt, r0_opt) = extract_override_opt(ov);
+                if let Some(&(p1_opt, r1_opt)) = next_map.get(&ov.bone_id) {
+                    let lin_vel = match (p0_opt, p1_opt) {
+                        (Some(p0), Some(p1)) => sanitize_vec3((p1 - p0) / sample_dt),
+                        _ => Vec3::ZERO,
+                    };
+                    let ang_vel = match (r0_opt, r1_opt) {
+                        (Some(r0), Some(r1)) => {
+                            let dq = sanitize_quat(r1 * r0.inverse());
+                            sanitize_vec3(quat_to_scaled_axis(dq) / sample_dt)
+                        }
+                        _ => Vec3::ZERO,
+                    };
+                    target_vels.push((ov.bone_id, lin_vel.to_array(), ang_vel.to_array()));
+                }
+            }
+        }
+        self.capture_transition_with_target_velocities(
+            prev_pose,
+            new_pose,
+            &target_vels,
+            half_life_sec,
+        );
+    }
+
+    /// Capture the pose and $C^1$ velocity discontinuity between `prev_pose` and `new_pose`,
+    /// subtracting `new_velocities` `(bone_id, linear_vel_mps, angular_vel_rad_s)` so the
+    /// combined output velocity `v_new + pos_vel` matches `v_prev` exactly at `t = 0`.
+    ///
+    /// When `prev_pose` or `new_pose` omits `local_translation` (`None`), translation is released
+    /// cleanly instead of decaying toward `[0, 0, 0]` (preventing pelvis floor-collapse).
+    pub fn capture_transition_with_target_velocities(
+        &mut self,
+        prev_pose: &[BonePoseOverride],
+        new_pose: &[BonePoseOverride],
+        new_velocities: &[(u16, [f32; 3], [f32; 3])],
+        half_life_sec: f32,
+    ) {
         self.half_life_sec = sanitize_half_life(half_life_sec);
 
         let mut prev_map = BTreeMap::new();
         for ov in prev_pose {
-            prev_map.insert(ov.bone_id, extract_override_local(ov));
+            prev_map.insert(ov.bone_id, extract_override_opt(ov));
         }
 
         let mut new_map = BTreeMap::new();
         for ov in new_pose {
-            new_map.insert(ov.bone_id, extract_override_local(ov));
+            new_map.insert(ov.bone_id, extract_override_opt(ov));
+        }
+
+        let mut new_vel_map = BTreeMap::new();
+        for &(bone_id, lin, ang) in new_velocities {
+            new_vel_map.insert(
+                bone_id,
+                (
+                    sanitize_vec3(Vec3::from_array(lin)),
+                    sanitize_vec3(Vec3::from_array(ang)),
+                ),
+            );
         }
 
         let mut all_bones = BTreeSet::new();
@@ -200,25 +272,48 @@ impl ActorInertializer {
         all_bones.extend(new_map.keys().copied());
 
         for bone_id in all_bones {
-            let (prev_pos, prev_rot) = prev_map
+            let (prev_pos_opt, prev_rot_opt) = prev_map
                 .get(&bone_id)
                 .copied()
-                .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
-            let (new_pos, new_rot) = new_map
+                .unwrap_or((None, None));
+            let (new_pos_opt, new_rot_opt) = new_map
                 .get(&bone_id)
                 .copied()
-                .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
+                .unwrap_or((None, None));
 
-            let (prev_pos_vel, prev_ang_vel) = self
+            let (prev_pos_vel, prev_ang_vel, prev_had_pos) = self
                 .states
                 .get(&bone_id)
-                .map(|s| (s.last_pos_vel, s.last_ang_vel))
+                .map(|s| (s.last_pos_vel, s.last_ang_vel, s.has_last_pos))
+                .unwrap_or((Vec3::ZERO, Vec3::ZERO, false));
+            let (new_pos_vel, new_ang_vel) = new_vel_map
+                .get(&bone_id)
+                .copied()
                 .unwrap_or((Vec3::ZERO, Vec3::ZERO));
 
-            let pos_offset = prev_pos - new_pos;
-            let pos_vel = prev_pos_vel;
+            // Only inertialize translation when BOTH outgoing and incoming poses specify an
+            // explicit `local_translation`. If incoming omits translation (`None`), decaying
+            // toward `[0, 0, 0]` would collapse bones (e.g. `SKEL_Pelvis`) into the floor.
+            let (pos_offset, pos_vel, last_pos, last_pos_vel, has_last_pos) =
+                match (prev_pos_opt, new_pos_opt) {
+                    (Some(p_prev), Some(p_new)) => {
+                        let v_prev = if prev_had_pos { prev_pos_vel } else { Vec3::ZERO };
+                        (
+                            sanitize_vec3(p_prev - p_new),
+                            sanitize_vec3(v_prev - new_pos_vel),
+                            p_prev,
+                            sanitize_vec3(v_prev),
+                            true,
+                        )
+                    }
+                    (None, Some(p_new)) => (Vec3::ZERO, Vec3::ZERO, p_new, Vec3::ZERO, true),
+                    _ => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, false),
+                };
+
+            let prev_rot = prev_rot_opt.unwrap_or(Quat::IDENTITY);
+            let new_rot = new_rot_opt.unwrap_or(Quat::IDENTITY);
             let rot_offset = quat_to_scaled_axis(prev_rot * new_rot.inverse());
-            let rot_vel = prev_ang_vel;
+            let rot_vel = prev_ang_vel - new_ang_vel;
 
             self.states.insert(
                 bone_id,
@@ -227,10 +322,11 @@ impl ActorInertializer {
                     pos_vel: sanitize_vec3(pos_vel),
                     rot_offset: sanitize_vec3(rot_offset),
                     rot_vel: sanitize_vec3(rot_vel),
-                    last_pos: prev_pos,
+                    last_pos,
                     last_rot: prev_rot,
-                    last_pos_vel: sanitize_vec3(prev_pos_vel),
+                    last_pos_vel,
                     last_ang_vel: sanitize_vec3(prev_ang_vel),
+                    has_last_pos,
                 },
             );
         }
@@ -282,8 +378,16 @@ impl ActorInertializer {
         }
 
         let mut new_has_translation = BTreeMap::new();
+        let mut new_pelvis_is_rest_relative = false;
         for ov in new_pose {
             new_has_translation.insert(ov.bone_id, ov.local_translation.is_some());
+            if ov.bone_id == backlot_bridge::bones::SKEL_PELVIS {
+                if let Some(t) = ov.local_translation {
+                    if t[2].is_finite() && t[2] < 0.45 && t[2] > -1.20 {
+                        new_pelvis_is_rest_relative = true;
+                    }
+                }
+            }
         }
 
         let mut rest_map = BTreeMap::new();
@@ -406,10 +510,14 @@ impl ActorInertializer {
                 .copied()
                 .unwrap_or(false);
             let local_translation = if target_uses_translation {
-                Some(local_pos.to_array())
-            } else if (local_pos - default_local_pos).length() > CONVERGENCE_EPS {
-                // Only preserve translation override if the live bone visibly deviated from rest.
-                Some((local_pos - default_local_pos).to_array())
+                let adj_pos = if bone_id == backlot_bridge::bones::SKEL_PELVIS
+                    && new_pelvis_is_rest_relative
+                {
+                    sanitize_vec3(local_pos - default_local_pos)
+                } else {
+                    local_pos
+                };
+                Some(adj_pos.to_array())
             } else {
                 None
             };
@@ -418,6 +526,7 @@ impl ActorInertializer {
                 bone_id,
                 local_translation,
                 local_rotation: Some(local_rot.to_array()),
+                local_scale: None,
                 weight: 1.0,
             });
         }
@@ -434,12 +543,13 @@ impl ActorInertializer {
                 .unwrap_or(false);
             prev_overrides.push(BonePoseOverride {
                 bone_id,
-                local_translation: if target_uses_translation || local_pos.length() > CONVERGENCE_EPS {
+                local_translation: if target_uses_translation {
                     Some(local_pos.to_array())
                 } else {
                     None
                 },
                 local_rotation: Some(local_rot.to_array()),
+                local_scale: None,
                 weight: 1.0,
             });
         }
@@ -459,17 +569,22 @@ impl ActorInertializer {
 
         for ov in target_pose {
             seen_bones.insert(ov.bone_id);
-            let (target_pos, target_rot) = extract_override_local(ov);
+            let (target_pos_opt, target_rot_opt) = extract_override_opt(ov);
+            let target_rot = target_rot_opt.unwrap_or(Quat::IDENTITY);
             let existed = self.states.contains_key(&ov.bone_id);
             let state = self.states.entry(ov.bone_id).or_default();
 
-            let (out_pos, out_rot) = if self.active {
-                let (new_pos_off, new_pos_vel) = damper_exact_vec3(
-                    state.pos_offset,
-                    state.pos_vel,
-                    self.half_life_sec,
-                    safe_dt,
-                );
+            let (out_pos_opt, out_rot) = if self.active {
+                let (new_pos_off, new_pos_vel) = if target_pos_opt.is_some() {
+                    damper_exact_vec3(
+                        state.pos_offset,
+                        state.pos_vel,
+                        self.half_life_sec,
+                        safe_dt,
+                    )
+                } else {
+                    (Vec3::ZERO, Vec3::ZERO)
+                };
                 let (new_rot_off, new_rot_vel) = damper_exact_vec3(
                     state.rot_offset,
                     state.rot_vel,
@@ -481,15 +596,11 @@ impl ActorInertializer {
                 state.rot_offset = new_rot_off;
                 state.rot_vel = new_rot_vel;
 
-                let blended_pos = sanitize_vec3(target_pos + new_pos_off);
+                let blended_pos_opt =
+                    target_pos_opt.map(|tp| sanitize_vec3(tp + new_pos_off));
                 let blended_rot = sanitize_quat(scaled_axis_to_quat(new_rot_off) * target_rot);
 
-                let local_translation =
-                    if ov.local_translation.is_some() || new_pos_off.length_squared() > 1e-12 {
-                        Some(blended_pos.to_array())
-                    } else {
-                        None
-                    };
+                let local_translation = blended_pos_opt.map(|p| p.to_array());
                 let local_rotation =
                     if ov.local_rotation.is_some() || new_rot_off.length_squared() > 1e-12 {
                         Some(blended_rot.to_array())
@@ -501,16 +612,17 @@ impl ActorInertializer {
                     bone_id: ov.bone_id,
                     local_translation,
                     local_rotation,
+                    local_scale: ov.local_scale,
                     weight: ov.weight,
                 });
 
-                (blended_pos, blended_rot)
+                (blended_pos_opt, blended_rot)
             } else {
                 out.push(*ov);
-                (target_pos, target_rot)
+                (target_pos_opt, target_rot)
             };
 
-            update_bone_velocity(state, out_pos, out_rot, safe_dt, existed);
+            update_bone_velocity(state, out_pos_opt, out_rot, safe_dt, existed);
         }
 
         if self.active {
@@ -523,36 +635,27 @@ impl ActorInertializer {
 
             for bone_id in extra_ids {
                 if let Some(state) = self.states.get_mut(&bone_id) {
-                    let (new_pos_off, new_pos_vel) = damper_exact_vec3(
-                        state.pos_offset,
-                        state.pos_vel,
-                        self.half_life_sec,
-                        safe_dt,
-                    );
+                    // Do not decay dropped bones' translation toward `[0, 0, 0]`.
+                    state.pos_offset = Vec3::ZERO;
+                    state.pos_vel = Vec3::ZERO;
                     let (new_rot_off, new_rot_vel) = damper_exact_vec3(
                         state.rot_offset,
                         state.rot_vel,
                         self.half_life_sec,
                         safe_dt,
                     );
-                    state.pos_offset = new_pos_off;
-                    state.pos_vel = new_pos_vel;
                     state.rot_offset = new_rot_off;
                     state.rot_vel = new_rot_vel;
 
-                    let out_pos = sanitize_vec3(new_pos_off);
                     let out_rot = scaled_axis_to_quat(new_rot_off);
-                    update_bone_velocity(state, out_pos, out_rot, safe_dt, true);
+                    update_bone_velocity(state, None, out_rot, safe_dt, true);
 
                     if !is_state_converged(state) {
                         out.push(BonePoseOverride {
                             bone_id,
-                            local_translation: if out_pos.length_squared() > 1e-12 {
-                                Some(out_pos.to_array())
-                            } else {
-                                None
-                            },
+                            local_translation: None,
                             local_rotation: Some(out_rot.to_array()),
+                            local_scale: None,
                             weight: 1.0,
                         });
                     }
@@ -614,38 +717,50 @@ fn sanitize_quat(q: Quat) -> Quat {
     }
 }
 
-fn extract_override_local(ov: &BonePoseOverride) -> (Vec3, Quat) {
+fn extract_override_opt(ov: &BonePoseOverride) -> (Option<Vec3>, Option<Quat>) {
     let pos = ov
         .local_translation
         .map(Vec3::from_array)
-        .map(sanitize_vec3)
-        .unwrap_or(Vec3::ZERO);
+        .map(sanitize_vec3);
     let rot = ov
         .local_rotation
         .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]))
-        .map(sanitize_quat)
-        .unwrap_or(Quat::IDENTITY);
+        .map(sanitize_quat);
     (pos, rot)
 }
 
 fn update_bone_velocity(
     state: &mut InertializeBoneState,
-    out_pos: Vec3,
+    out_pos_opt: Option<Vec3>,
     out_rot: Quat,
     dt: f32,
     had_prior_sample: bool,
 ) {
     if had_prior_sample && dt > 1e-6 {
-        let lin_vel = (out_pos - state.last_pos) / dt;
+        if let Some(out_pos) = out_pos_opt {
+            if state.has_last_pos {
+                let lin_vel = (out_pos - state.last_pos) / dt;
+                state.last_pos_vel = sanitize_vec3(lin_vel);
+            } else {
+                state.last_pos_vel = Vec3::ZERO;
+            }
+        } else {
+            state.last_pos_vel = Vec3::ZERO;
+        }
         let delta_rot = sanitize_quat(out_rot * state.last_rot.inverse());
         let ang_vel = quat_to_scaled_axis(delta_rot) / dt;
-        state.last_pos_vel = sanitize_vec3(lin_vel);
         state.last_ang_vel = sanitize_vec3(ang_vel);
     } else if !had_prior_sample {
         state.last_pos_vel = Vec3::ZERO;
         state.last_ang_vel = Vec3::ZERO;
     }
-    state.last_pos = out_pos;
+    if let Some(out_pos) = out_pos_opt {
+        state.last_pos = out_pos;
+        state.has_last_pos = true;
+    } else {
+        state.last_pos = Vec3::ZERO;
+        state.has_last_pos = false;
+    }
     state.last_rot = out_rot;
 }
 
@@ -668,6 +783,7 @@ mod tests {
             bone_id,
             local_translation: pos,
             local_rotation: Some(rot.to_array()),
+            local_scale: None,
             weight: 1.0,
         }
     }
@@ -959,5 +1075,78 @@ mod tests {
             init.apply_and_advance(&target, 1.0 / 60.0);
         }
         assert!(!init.is_active());
+    }
+
+    #[test]
+    fn transition_from_translated_pelvis_to_rotation_only_clip_never_collapses_into_floor() {
+        let mut init = ActorInertializer::default();
+        let prev_pose = [make_override(
+            SKEL_PELVIS,
+            Some([0.0, 0.0, 0.95]),
+            Quat::from_rotation_x(0.4),
+        )];
+        let rot_only_target = [make_override(SKEL_PELVIS, None, Quat::IDENTITY)];
+
+        init.apply_and_advance(&prev_pose, 1.0 / 60.0);
+        init.capture_transition(&prev_pose, &rot_only_target, 0.15);
+
+        for _ in 0..30 {
+            let out = init.apply_and_advance(&rot_only_target, 1.0 / 60.0);
+            let pelvis = out.iter().find(|o| o.bone_id == SKEL_PELVIS).unwrap();
+            assert_eq!(
+                pelvis.local_translation, None,
+                "rotation-only target must never emit a translation decaying toward [0,0,0]"
+            );
+            assert!(pelvis.local_rotation.is_some());
+        }
+        // Rotation still started continuously near 0.4 rad and decays cleanly.
+        let mut init2 = ActorInertializer::default();
+        init2.capture_transition(&prev_pose, &rot_only_target, 0.15);
+        let t0 = init2.apply_and_advance(&rot_only_target, 0.0);
+        let q0 = Quat::from_array(t0[0].local_rotation.unwrap());
+        assert!(q0.angle_between(Quat::from_rotation_x(0.4)) < 1e-4);
+        assert_eq!(t0[0].local_translation, None);
+    }
+
+    #[test]
+    fn c1_subtracts_incoming_target_velocity_to_avoid_double_velocity_kick() {
+        let dt = 1.0 / 60.0;
+        let mut init = ActorInertializer::default();
+
+        // Outgoing clip moves at +3.0 m/s along X.
+        let p0 = [make_override(SKEL_PELVIS, Some([0.0, 0.0, 0.9]), Quat::IDENTITY)];
+        let p1 = [make_override(
+            SKEL_PELVIS,
+            Some([3.0 * dt, 0.0, 0.9]),
+            Quat::IDENTITY,
+        )];
+        init.apply_and_advance(&p0, dt);
+        init.apply_and_advance(&p1, dt);
+
+        // Incoming clip ALSO moves at +3.0 m/s along X (starting at x = 0.0).
+        let new_t0 = [make_override(SKEL_PELVIS, Some([0.0, 0.0, 0.9]), Quat::IDENTITY)];
+        let new_t1 = [make_override(
+            SKEL_PELVIS,
+            Some([3.0 * dt, 0.0, 0.9]),
+            Quat::IDENTITY,
+        )];
+        init.capture_transition_with_next_sample(&p1, &new_t0, &new_t1, dt, 0.15);
+
+        // `pos_vel` must be `v_prev - v_new == 0.0` (NOT `3.0` which would double velocity to `6.0`).
+        let state = init.states.get(&SKEL_PELVIS).unwrap();
+        assert!(
+            state.pos_vel.length() < 1e-3,
+            "expected zero relative velocity offset when v_prev == v_new, got {:?}",
+            state.pos_vel
+        );
+
+        let out_t1 = init.apply_and_advance(&new_t1, dt);
+        let x0 = p1[0].local_translation.unwrap()[0];
+        let x1 = out_t1[0].local_translation.unwrap()[0];
+        let observed_vel = (x1 - x0) / dt;
+        assert!(
+            observed_vel < 4.0 && observed_vel > 1.5,
+            "expected smooth velocity near ~3.0 m/s (not 6.0 m/s kick), got {observed_vel:.3}"
+        );
     }
 }

@@ -63,7 +63,9 @@ if ($IncludePocs) {
     $PocRoot = Join-Path $RepoRoot "showcase\phase1-pocs"
     foreach ($packSrc in @(
         "freecam\packs\backlot.poc.freecam",
-        "floss-emote\packs\backlot.poc.floss"
+        "floss-emote\packs\backlot.poc.floss",
+        "tonic-care\packs\backlot.poc.tonic-care",
+        "corridor-qa\packs\backlot.poc.corridor-qa"
     )) {
         $full = Join-Path $PocRoot $packSrc
         if (Test-Path $full) {
@@ -73,7 +75,9 @@ if ($IncludePocs) {
     foreach ($pluginSrc in @(
         "freecam\plugins\freecam",
         "floss-emote\plugins\floss-emote",
-        "gameplay-sandbox\plugins\gameplay-sandbox"
+        "gameplay-sandbox\plugins\gameplay-sandbox",
+        "tonic-care\plugins\tonic-care",
+        "corridor-qa\plugins\corridor-qa"
     )) {
         $full = Join-Path $PocRoot $pluginSrc
         if (Test-Path $full) {

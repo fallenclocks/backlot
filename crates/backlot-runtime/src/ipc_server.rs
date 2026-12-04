@@ -258,9 +258,15 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                         .into(),
                 };
             }
-            let captured = if let Some(mock_bytes) = guard.mock_probe_memory.get(&base_addr) {
+            let mock_captured = guard.mock_probe_memory.get(&base_addr).map(|mock_bytes| {
                 let take = mock_bytes.len().min(clamped_len);
-                Some(mock_bytes[..take].to_vec())
+                mock_bytes[..take].to_vec()
+            });
+            // Release mutex BEFORE any 64 KiB process memory read so the 60 Hz script fiber never
+            // contends with OS memory probes.
+            drop(guard);
+            let captured = if let Some(bytes) = mock_captured {
+                Some(bytes)
             } else {
                 #[cfg(target_os = "windows")]
                 {
@@ -276,7 +282,10 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             match captured {
                 Some(bytes) => {
                     let byte_len = bytes.len();
-                    guard.struct_probe_snapshots.insert(label.clone(), (base_addr, bytes));
+                    let mut reacquired = state.lock().unwrap_or_else(|p| p.into_inner());
+                    reacquired
+                        .struct_probe_snapshots
+                        .insert(label.clone(), (base_addr, bytes));
                     StudioIpcResponse::ActionAck {
                         ok: true,
                         message: format!(
@@ -384,11 +393,30 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 .push((actor_raw, set_write_enabled, tx));
             drop(guard);
             match rx.recv_timeout(Duration::from_millis(1500)) {
-                Ok(result) => StudioIpcResponse::SkeletonInspect(result),
+                Ok(result) => StudioIpcResponse::SkeletonInspect(Box::new(result)),
                 Err(_) => StudioIpcResponse::Error {
                     message: "timed out waiting for live script fiber to inspect skeleton".into(),
                 },
             }
+        }
+        StudioIpcRequest::StartFrameCapture {
+            out_dir,
+            frame_count,
+            fps,
+            max_width,
+        } => {
+            drop(guard);
+            let status =
+                backlot_native::frame_capture::start_frame_capture(&out_dir, frame_count, fps, max_width);
+            StudioIpcResponse::FrameCaptureStatus(status)
+        }
+        StudioIpcRequest::GetFrameCaptureStatus => {
+            drop(guard);
+            StudioIpcResponse::FrameCaptureStatus(backlot_native::frame_capture::frame_capture_status())
+        }
+        StudioIpcRequest::StopFrameCapture => {
+            drop(guard);
+            StudioIpcResponse::FrameCaptureStatus(backlot_native::frame_capture::stop_frame_capture())
         }
     }
 }
@@ -679,5 +707,52 @@ mod tests {
             call_resp,
             StudioIpcResponse::NativeCallResult(ref r) if r.ok && r.ret_i32 == 42
         ));
+    }
+
+    #[test]
+    fn ipc_frame_capture_start_status_stop_roundtrip() {
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_ipc_cap_test_{}",
+            std::process::id()
+        ));
+        let start_req = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::StartFrameCapture {
+                out_dir: dir.to_string_lossy().into_owned(),
+                frame_count: 2,
+                fps: 30,
+                max_width: 640,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let start_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&start_req, &state)).unwrap();
+        assert!(matches!(
+            start_resp,
+            StudioIpcResponse::FrameCaptureStatus(ref s) if s.active && !s.done && s.target_frames == 2
+        ));
+
+        let status_req = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::GetFrameCaptureStatus).unwrap(),
+        )
+        .unwrap();
+        let status_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&status_req, &state)).unwrap();
+        assert!(matches!(
+            status_resp,
+            StudioIpcResponse::FrameCaptureStatus(ref s) if s.active && s.target_frames == 2
+        ));
+
+        let stop_req =
+            String::from_utf8(encode_ipc_line(&StudioIpcRequest::StopFrameCapture).unwrap())
+                .unwrap();
+        let stop_resp: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&stop_req, &state)).unwrap();
+        assert!(matches!(
+            stop_resp,
+            StudioIpcResponse::FrameCaptureStatus(ref s) if !s.active && s.done
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

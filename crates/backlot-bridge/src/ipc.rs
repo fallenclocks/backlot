@@ -155,7 +155,18 @@ pub struct LiveSkeletonInspectResult {
     pub hook_handle_to_entity_va_hex: String,
     pub hook_total_calls: u64,
     pub hook_matched_calls: u64,
+    #[serde(default)]
     pub hook_bones_written: u64,
+    #[serde(default)]
+    pub hook_post_facial_written: u64,
+    #[serde(default)]
+    pub hook_pre_expr_calls: u64,
+    #[serde(default)]
+    pub hook_pre_expr_dofs_written: u64,
+    #[serde(default)]
+    pub hook_ik_pins_solved: u64,
+    #[serde(default)]
+    pub hook_six_dof_solved: u64,
     pub hook_self_collision_pushouts: u64,
     pub hook_seh_faults: u64,
     /// Per composite sub-skeleton `[sub_index, bone_count, attach_bone_index]`.
@@ -166,6 +177,9 @@ pub struct LiveSkeletonInspectResult {
     /// Bone indices currently queued in `ResolvedPoseLayer`s for this actor (X-ray visibility).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_layer_bone_indices: Vec<u16>,
+    /// Resolved `@role:face.*` live facial bone bindings (plus sample `sub1` names if unresolved).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facial_roles: Vec<String>,
     pub bones: Vec<LiveSkeletonBoneSample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -324,6 +338,27 @@ pub struct LiveStreamingSnapshot {
     pub dicts: Vec<LiveStreamDictEntry>,
 }
 
+/// Live status of an in-process backbuffer/window frame capture session inside `Backlot.asi`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveFrameCaptureStatus {
+    pub active: bool,
+    pub done: bool,
+    pub session_id: u64,
+    pub out_dir: String,
+    pub target_frames: u32,
+    pub target_fps: u32,
+    pub max_width: u32,
+    pub captured_frames: u32,
+    pub written_frames: u32,
+    pub dropped_frames: u32,
+    pub width: u32,
+    pub height: u32,
+    pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum StudioIpcRequest {
@@ -394,6 +429,20 @@ pub enum StudioIpcRequest {
         #[serde(default)]
         set_write_enabled: Option<bool>,
     },
+    /// Start an in-process backbuffer/window PNG sequence capture inside `Backlot.asi`.
+    StartFrameCapture {
+        out_dir: String,
+        #[serde(default)]
+        frame_count: u32,
+        #[serde(default)]
+        fps: u32,
+        #[serde(default)]
+        max_width: u32,
+    },
+    /// Poll status of the active or most recent in-process frame capture session.
+    GetFrameCaptureStatus,
+    /// Stop any active in-process frame capture session and flush queued frames.
+    StopFrameCapture,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -438,7 +487,8 @@ pub enum StudioIpcResponse {
     NativeTrace {
         entries: Vec<LiveNativeTraceEntry>,
     },
-    SkeletonInspect(LiveSkeletonInspectResult),
+    SkeletonInspect(Box<LiveSkeletonInspectResult>),
+    FrameCaptureStatus(LiveFrameCaptureStatus),
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {
@@ -487,6 +537,14 @@ mod tests {
             },
             StudioIpcRequest::GetNativeTrace { limit: 16 },
             StudioIpcRequest::InjectKey { vk: 0x76 },
+            StudioIpcRequest::StartFrameCapture {
+                out_dir: "C:/temp/frames".into(),
+                frame_count: 45,
+                fps: 15,
+                max_width: 960,
+            },
+            StudioIpcRequest::GetFrameCaptureStatus,
+            StudioIpcRequest::StopFrameCapture,
         ];
         for req in reqs {
             let line = String::from_utf8(encode_ipc_line(&req).unwrap()).unwrap();
@@ -569,6 +627,22 @@ mod tests {
                     active_scene_pinned: true,
                     resident_in_snapshot: true,
                 }],
+            }),
+            StudioIpcResponse::FrameCaptureStatus(LiveFrameCaptureStatus {
+                active: true,
+                done: false,
+                session_id: 3,
+                out_dir: "C:/temp/frames".into(),
+                target_frames: 45,
+                target_fps: 15,
+                max_width: 960,
+                captured_frames: 12,
+                written_frames: 10,
+                dropped_frames: 0,
+                width: 960,
+                height: 540,
+                backend: "dx12_readback".into(),
+                error: None,
             }),
         ];
         for resp in resps {

@@ -14,4 +14,6 @@ __pycache__/
 *.pdb
 *.exp
 *.lib
+*.blend1
+*.blend2
 /local-archive

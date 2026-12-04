@@ -54,12 +54,17 @@ Instead of hand-editing `manifest.toml` or memorizing marker strings, use the **
 | 1-Click Button | Operator ID | What It Authors |
 | :--- | :--- | :--- |
 | **Setup Actor Role** | `backlot.setup_role` | Tags the active `ARMATURE` with `backlot_role`, `backlot_anim_dict`, `backlot_bone_mask`, `backlot_allow_pelvis_comp`, and `backlot_max_knee_flex_deg` (and warns if required `rage9_biped_v1` bones are missing). |
+| **Import Anim (FBX/BVH)** | `backlot.import_animation` | Imports any Mixamo, Cascadeur, Rokoko, or standard `.fbx`/`.bvh`, auto-remaps 3-spine or 4-spine rigs to `rage9_biped_v1`, and retargets cleanly into Blender 4.x and Blender 5.x (`action_slot`). |
+| **Quick-Pack FBX/BVH (1-Click)** | `backlot.quick_pack_from_fbx` | Takes ANY raw `.fbx`/`.bvh` or the active armature, normalizes Y-up/cm scale & rotation, remaps 3-spine/4-spine rigs, auto-detects loop continuity and foot-lock contacts (`foot_plant_l`/`foot_plant_r` markers), and writes a complete lint-clean drop-in pack folder (`manifest.toml` + `clips/<name>.bclip`). |
+| **Export `body_profile.toml`** | `backlot.export_body_profile` | Measures the selected clean base character mesh along canonical `SKEL_*` bones (95th-percentile anterior/posterior/lateral/limb thicknesses in mm), auto-classifies `@role:aux.*` bones, and writes a lint-clean `body_profile.toml`. |
 | **Add Contact Pin** | `backlot.add_contact_pin` | Dropdowns for `source_role`, `limb`, `target_role`, all 22 canonical `rage9_biped_v1` `target_bone`s, `ramp_frames` (default `6`), `hold_frames` (default `18`), and `surface_offset_y` (default `-0.17` m along `-Y` forward). Creates and parents the `IKPIN_*` Empty at the target bone + canonical front offset and keys a `0.0 → 1.0 → 1.0 → 0.0` `backlot_weight` F-Curve around `scene.frame_current` (Blender 4.x & 5.x compatible). |
-| **Add Mesh Socket** | `backlot.add_socket` | Dialog for `socket_name`, `target_role`, free-text `parent_bone` (defaults to active pose bone or `SKEL_Head`; accepts any canonical or custom bone name), `offset_y` (default `-0.10` m along `-Y` forward), and optional `proxy_part` (`auto`, `head`, `chest`, `belly`, `pelvis`, etc.). Creates and parents a `SOCKET_<name>` Empty with `backlot_parent_bone` and optional `backlot_proxy_part`, exported as `[sockets.<name>]`. |
-| **Set Contact Anchor** | `backlot.set_contact_anchor` | Dialog for `kind` (`bone_to_bone`, `chest_to_chest`, `pelvis_to_pelvis`, `pelvis_to_thigh`), `source_role`, `target_role`, and—for `bone_to_bone`—free-text `source_bone` and `target_bone` (accepting any bone name OR local/namespaced socket name like `my_framework:mouth_center`). Drops the canonical `anchor:...` marker at `scene.frame_current`. |
+| **Add Mesh Socket** | `backlot.add_socket` | Dialog for `socket_name`, `target_role`, typed `kind` (`point`, `corridor`, `chain`, `surface_patch`), free-text `parent_bone` (defaults to active pose bone or `SKEL_Head`), `offset_y` (default `-0.10` m along `-Y` forward), and optional `proxy_part`. Creates a `SOCKET_<name>` Empty exported as `[sockets.<name>]`. |
+| **Bake Local SDF** | `backlot.bake_local_sdf` | Samples signed distances from the active character/prop mesh around a `SOCKET_*` Empty into a quantized `.bsdf` v1 grid (`dims` `4..32`, `voxel_size_mm` `0.25..50.0`, default `16×16×16` = `4,136` bytes with FNV-1a-64 checksum) and populates `sdf_path` on the socket. |
+| **Set Contact Anchor** | `backlot.set_contact_anchor` | Dialog for `kind` (`bone_to_bone`, `corridor_align`, `chest_to_chest`, `pelvis_to_pelvis`, `pelvis_to_thigh`), `source_role`, `target_role`, and free-text `source_bone` / `target_bone` (accepting any bone name OR local/namespaced socket name like `my_framework:mouth_center`). Drops the canonical `anchor:...` marker at `scene.frame_current`. |
 | **Mark Node** | `backlot.mark_node` | Inserts `node:<id>:<posture_in>-><posture_out>[:loop]` at `scene.frame_current`. |
 | **Add Action Window** | `backlot.add_window` | Inserts matching `win:<kind>:<role>:start[:input_action]` and `win:<kind>:<role>:end` markers spanning `duration_frames`. |
-| **Add Event Keyframe** | `backlot.add_keyframe` | Inserts `kf:<kind>:<role>:<params>` at `scene.frame_current`. |
+| **Add Event Keyframe** | `backlot.add_keyframe` | Inserts `kf:<kind>:<role>:<params>` or `kf:garment_state:<role>:<slot>:<state>` at `scene.frame_current`. |
+| **Preflight Check (1-Click)** | `backlot.preflight_check` | Validates unit scale, FPS, armature scale/rotation, spine/root completeness, socket parent-bone/corridor bounds, `.bsdf` checksums & bounds, and foot-floor height (`Z ≈ 0`) BEFORE export with actionable one-line fix hints. |
 
 ### Underlying Conventions (Generated Automatically by the 1-Click Tools)
 
@@ -81,16 +86,18 @@ Placed at Blender timeline frames by **Mark Node**, **Add Action Window**, **Add
 * **Action windows (Hit / Parry / Branch Input):**
   `win:<hit|parry|branch_input>:<role>:<start|end>[:input_action]`
   *Example:* `win:parry:target:start:melee_counter` and `win:parry:target:end`.
-* **Event keyframes (Audio / Outfit Swap / Prop / Euphoria):**
-  `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`
-  *Example:* `kf:audio_cue:target:cue=impact_wall_heavy,volume=0.9`
-* **Contact anchors (Optional body-to-body or bone/socket-to-bone/socket alignment):**
+* **Event keyframes (Audio / Outfit Swap / Prop / Euphoria / Garment State):**
+  * Generic: `kf:<audio_cue|variation_swap|prop_attach|euphoria_pulse>:<role>:<k=v,...>`
+    *Example:* `kf:audio_cue:target:cue=impact_wall_heavy,volume=0.9`
+  * Semantic garment transitions: `kf:garment_state:<role>:<slot>:<worn|open|displaced|removed>`
+    *Example:* `kf:garment_state:target:outerwear:open` (exports `kind = "garment_state"`, `garment_slot = "outerwear"`, `garment_state = "open"`).
+* **Contact anchors (Optional body-to-body, bone/socket, or sliding corridor alignment):**
   * **Preset anchors:** `anchor:<chest_to_chest|pelvis_to_pelvis|pelvis_to_thigh>:<source_role>-><target_role>[:ox,oy,oz]`
     *Example:* `anchor:chest_to_chest:initiator->target`
-  * **Generic `bone_to_bone` anchors:** `anchor:bone_to_bone:<source_role>:<source_bone>-><target_role>:<target_bone>[:ox,oy,oz]`
+  * **Generic `bone_to_bone` & `corridor_align` anchors:** `anchor:<bone_to_bone|corridor_align>:<source_role>:<source_bone>-><target_role>:<target_bone>[:ox,oy,oz]`
     Placed by **Set Contact Anchor** (`backlot.set_contact_anchor`) or manually. `<source_bone>` and `<target_bone>` accept any canonical/custom bone name (e.g. `SKEL_Head`, `SKEL_Pelvis`) **or** local/namespaced named mesh socket (e.g. `mouth_center`, `my_framework:mouth_center`).
-    *Examples:* `anchor:bone_to_bone:initiator:SKEL_Head->target:SKEL_Pelvis`, `anchor:bone_to_bone:initiator:my_framework:mouth_center->target:SKEL_Pelvis:0.0,-0.02,0.01`.
-  * Exports `[scenes.nodes.contact_anchor]` in `manifest.toml` (including `source_bone` and `target_bone` when present). A scene or source-armature custom property `backlot_contact_anchor` acts as a fallback for nodes without an explicit `anchor:` marker.
+    *Examples:* `anchor:bone_to_bone:initiator:SKEL_Head->target:SKEL_Pelvis`, `anchor:corridor_align:initiator:pelvic_probe->target:oral_cavity`.
+  * Exports `[scenes.nodes.contact_anchor]` in `manifest.toml` (including `source_bone`, `target_bone`, and optional `max_cone_deg`/`min_depth_m`/`max_depth_m`). A scene or source-armature custom property `backlot_contact_anchor` acts as a fallback for nodes without an explicit `anchor:` marker.
 
 #### C. Contact-Pin Empties (Two-Bone IK Pins)
 Created by **Add Contact Pin** (or manually as an `EMPTY` object parented to the target bone/armature) named:
@@ -99,21 +106,42 @@ Created by **Add Contact Pin** (or manually as an `EMPTY` object parented to the
 
 Animate the Empty's custom property `backlot_weight` (`0.0` to `1.0`) over the node's frame range; the exporter samples its F-Curve keyframes (supporting both Blender 4.x `Action.fcurves` and Blender 5.x slotted/layered Action channelbags) directly into `weight_curve = [[t_sec, weight], ...]`. `offset_local` is computed in the target armature's canonical (character-root-aligned) frame relative to `target_bone`'s world position at peak contact weight, so pins work identically whether parented to a bone, parented to the armature, or unparented in world space. On multi-node timelines, pins are emitted only on nodes where their sampled weight curve reaches `> 1e-4` (falling back to all nodes when given a constant non-zero weight).
 
-#### D. Named Mesh Sockets (`SOCKET_*` Empties → `[sockets.<name>]`)
-Created by **Add Mesh Socket** (`backlot.add_socket`) or manually as an `EMPTY` object named:
-`SOCKET_<socket_name>`
-*Example:* `SOCKET_mouth_center`
-
-Parent the Empty directly to an armature bone (`parent_type = "BONE"`) or set the `backlot_parent_bone` custom property (plus optional `backlot_proxy_part` such as `head`, `chest`, `belly`, or `pelvis`). During export, `backlot_export.py` computes `offset_local` (and optional `rotation_deg`, omitted when zero) in the parent armature's canonical root-aligned frame relative to `parent_bone` and emits a top-level `[sockets.<name>]` table in `manifest.toml`:
+#### D. Typed Named Mesh Sockets (`SOCKET_*` Empties → `[sockets.<name>]`)
+Created by **Add Mesh Socket** (`backlot.add_socket`) or manually as an `EMPTY` object named `SOCKET_<socket_name>` (e.g. `SOCKET_oral_cavity`). Supports four typed socket kinds via `backlot_socket_kind`:
+* **`point`** *(default)* — single anatomical/prop contact frame (`offset_local`, `rotation_deg`, optional `proxy_part`).
+* **`corridor`** — 5-DoF constrained sliding contact (`entry_radius_m`, `min_depth_m`, `max_depth_m`, `curve_bend_deg`, `hold_aim_angle_deg`, optional `[[sockets.<name>.depth_waypoints]]` Cubic Hermite spline waypoints, `stroke_drag`, `stroke_follow_through`, and **3-knob biomechanics** `[sockets.<name>.biomechanics]` with `firmness`, `friction`, and `responsiveness` in `0.0..=1.0`, auto-deriving compliance, spring frequency/damping, and angular hysteresis cones).
+* **`chain`** — multi-bone conforming probe (`chain_bones`, `segment_radii_m`, `max_bend_per_joint_deg`).
+* **`surface_patch`** — compliant soft-tissue ellipsoid patch (`patch_radii_m`, `compliance`, `max_squish_mm`, optional `sdf_path` baked via **Bake Local SDF**).
 
 ```toml
-[sockets.mouth_center]
+[sockets.oral_cavity]
 parent_bone = "SKEL_Head"
 offset_local = [0.0000, -0.1000, -0.0400]
 proxy_part = "head"
+kind = "corridor"
+entry_radius_m = 0.028
+min_depth_m = 0.0
+max_depth_m = 0.14
+hold_aim_angle_deg = 32.0
+sdf_path = "sdfs/oral_cavity.bsdf"
+
+[sockets.oral_cavity.biomechanics]
+firmness = 0.45
+friction = 0.35
+responsiveness = 0.65
+
+[[sockets.oral_cavity.depth_waypoints]]
+depth_m = 0.0
+offset_local = [0.0, 0.0, 0.0]
+radius_m = 0.028
+
+[[sockets.oral_cavity.depth_waypoints]]
+depth_m = 0.12
+offset_local = [0.0, 0.0, 0.02]
+radius_m = 0.024
 ```
 
-Named sockets can then be referenced directly as `source_bone` or `target_bone` in generic `bone_to_bone` contact anchors (either bare within the same pack, e.g. `mouth_center`, or cross-pack namespaced, e.g. `my_framework:mouth_center`).
+Named sockets can be referenced directly as `source_bone` or `target_bone` in `bone_to_bone` and `corridor_align` contact anchors (either bare within the same pack, e.g. `oral_cavity`, or cross-pack namespaced, e.g. `my_framework:oral_cavity`). During export, `extract_from_blender_scene` evaluates each node's frame range in a **unified single-pass loop** (calling `scene.frame_set` + `depsgraph.update` once per frame across root motion, `.bclip` tracks, auto contact anchors, IK pins, and socket transforms).
 
 #### E. Scene Custom Properties & Root Motion Telemetry
 Optional scene-level custom properties override exported pack/approach defaults:
@@ -131,8 +159,8 @@ During export, `backlot_export.py` also samples each role's `SKEL_ROOT` bone acr
    * `Edit → Preferences → Add-ons → Install…` → select `tools/blender/backlot_export.py` and enable **Backlot Scene Pack Exporter**.
    * *(Optional)* Set a custom `backlot-cli` path or Studio port in the Add-on Preferences; otherwise the add-on auto-discovers `backlot-cli` from `PATH`, `BACKLOT_CLI`, or the repo's `target/{release,debug}/` directory.
    * Open the 3D Viewport `N-Panel → Backlot` tab (`VIEW3D_PT_backlot_export`), organized into three compact sections:
-     1. **1. Authoring Tools (1-Click):** **Setup Actor Role**, **Add Contact Pin**, **Add Mesh Socket**, **Set Contact Anchor**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
-     2. **2. Export & Live Studio:** Set the scene **Dir** (`scene.backlot_export_dir`), then click **Export & Lint Pack** (or `File → Export → Backlot Scene Pack (manifest.toml)`) to generate `manifest.toml` + `rig_export_report.json` + `.bclip` files and run `backlot-cli lint`, or click **Preview in Backlot Studio** to launch/hot-reload Backlot Live Studio (`http://127.0.0.1:7878`). If Studio is already running on the configured port, the exporter writes in place so Studio's hot-reload picks up updates without respawning or opening duplicate browser tabs; lint errors are surfaced in Studio's live lint banner rather than blocking launch.
+     1. **1. Authoring Tools (1-Click):** **Setup Actor Role**, **Import Anim (FBX/BVH)**, **Quick-Pack FBX/BVH (1-Click)**, **Export `body_profile.toml`**, **Add Contact Pin**, **Add Mesh Socket**, **Bake Local SDF**, **Set Contact Anchor**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
+     2. **2. Export & Live Studio:** Set the scene **Dir** (`scene.backlot_export_dir`), run **Preflight Check (1-Click)** to validate scale, rig completeness, sockets, `.bsdf` bounds, and foot-floor height before exporting, then click **Export & Lint Pack** (or `File → Export → Backlot Scene Pack (manifest.toml)`) to generate `manifest.toml` + `rig_export_report.json` + `.bclip` files and run `backlot-cli lint`, or click **Preview in Backlot Studio** to launch/hot-reload Backlot Live Studio (`http://127.0.0.1:7878`). If Studio is already running on the configured port, the exporter writes in place so Studio's hot-reload picks up updates without respawning or opening duplicate browser tabs; lint errors are surfaced in Studio's live lint banner rather than blocking launch.
      3. **Import Studio Nudges (`backlot.import_studio_nudges`):** Reads `<export_dir>/.backlot_studio_nudges.json` saved by Backlot Studio (`AlignmentNudgeStore::save_atomic`), displays a summary of saved pair nudges in Blender's Info bar and dialog, and optionally applies the chosen `(dx_m, dy_m, dz_m)` delta (in the target armature's canonical root frame) directly onto the active `IKPIN_*` Empty so Studio alignment fixes round-trip straight back into your `.blend` scene.
      4. **3. Scene Summary:** Live pre-export checklist showing detected Backlot armatures/roles, node markers, `IKPIN_*` / `SOCKET_*` / window / keyframe counts, FPS, and unit scale validation status.
 2. **Headless CLI / CI Mode (no Blender required):**

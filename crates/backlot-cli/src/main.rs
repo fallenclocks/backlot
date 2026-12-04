@@ -1,8 +1,10 @@
 mod audit_cli;
+mod calibrate_cli;
 mod conformance;
 mod devtools_cli;
 mod diagnostics;
 mod live_cli;
+mod physics_test_cli;
 mod scaffold;
 mod store;
 mod studio;
@@ -146,6 +148,7 @@ fn autofix_manifest_toml(raw: &str) -> (String, Vec<String>) {
 fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
     let mut report = DiagnosticReport::new("lint");
     let fix_mode = args.iter().any(|a| a == "--fix");
+    let body_profile_flag = args.iter().any(|a| a == "--body-profile");
     let target = args
         .iter()
         .find(|a| !a.starts_with("--") && a.as_str() != "json" && a.as_str() != "human");
@@ -156,14 +159,33 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli lint <manifest.toml | pack_dir> [--fix] [--format human|json]".into(),
-            hint: Some("Try `backlot-cli lint templates/sample-anim-pack`.".into()),
+            message: "usage: backlot-cli lint <manifest.toml | body_profile.toml | pack_dir> [--body-profile] [--fix] [--format human|json]".into(),
+            hint: Some("Try `backlot-cli lint templates/sample-anim-pack` or `backlot-cli lint custom_body_profile.toml`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
     };
 
     let mut path = PathBuf::from(target);
+    if !path.is_dir() && (body_profile_flag || calibrate_cli::is_body_profile_filename(&path)) {
+        let path_str = path.display().to_string();
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                report.push(Diagnostic {
+                    code: "E0003".into(),
+                    severity: Severity::Error,
+                    path: Some(path_str),
+                    field: None,
+                    message: format!("failed to read body profile: {e}"),
+                    hint: Some("Pass a path to a `body_profile.toml` file.".into()),
+                });
+                println!("{}", report.render(format));
+                return ExitCode::FAILURE;
+            }
+        };
+        return calibrate_cli::cmd_lint_body_profile(&path, &content, format);
+    }
     if path.is_dir() && !path.join("manifest.toml").is_file() {
         match load_packs_from_dir(&path) {
             Ok(loaded) => {
@@ -1366,6 +1388,7 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
             "include/backlot_menu.h",
             "include/README.md",
             "schemas/manifest.schema.json",
+            "schemas/body_profile.schema.json",
             "schemas/plugin.schema.json",
             "schemas/menu.schema.json",
             "types/backlot.lua",
@@ -1627,7 +1650,7 @@ enum Commands {
         #[arg(long, default_value = ".")]
         game_root: PathBuf,
     },
-    /// Validate and autofix (`--fix`) pack manifests or multi-pack folders.
+    /// Validate and autofix (`--fix`) pack manifests, standalone `body_profile.toml` files, or multi-pack folders.
     Lint {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -1702,6 +1725,14 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run the corridor & soft-tissue penetration physics verification suite.
+    #[command(
+        after_help = "Usage:\n  backlot-cli physics-test [--export-blender-traces <DIR>] [--validate-body-profile <PATH>] [--format human|json]\n\nFlags:\n  --export-blender-traces <DIR>    Export deterministic 90-frame @ 30 fps mouth & pelvis corridor traces for Blender QA\n  --validate-body-profile <PATH>   Validate a generated body_profile.toml and all referenced .bsdf local SDF files"
+    )]
+    PhysicsTest {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Inspect or validate a binary AddressLib (`.blal`) database.
     Addresslib {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1728,9 +1759,35 @@ enum Commands {
         args: Vec<String>,
     },
     /// Disassemble a native handler or RVA from an offline PE dump (RDR2 / GTA VI).
+    #[command(
+        after_help = "Usage:\n  backlot-cli disasm-pe <pe_image.bin> [--native <NAME|0xHASH> | --rva <0xRVA> | --verify-cr-skeleton | --verify-cr-frame] [--insns 60] [--follow-calls]\n\nFlags:\n  --native <NAME|0xHASH>   Disassemble a native handler by name or hash\n  --rva <0xRVA>            Disassemble starting at an arbitrary PE RVA\n  --insns <N>              Maximum instructions to decode (default: 60)\n  --follow-calls           Also disassemble direct CALL targets\n  --verify-cr-skeleton     Verify crSkeleton Stage-2 hook symbols uniquely\n  --verify-cr-frame        Verify crFrame Stage-1 DOF hook symbols uniquely"
+    )]
     DisasmPe {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Calibrate a `.obj` character mesh or JSON skeleton/bounds dump into a lint-clean `body_profile.toml`.
+    CalibrateMesh {
+        /// Input Wavefront `.obj` mesh or JSON skeleton/bounds file.
+        input: PathBuf,
+        /// Dot-namespaced body profile ID (e.g. `acme.athletic-v1`).
+        #[arg(long)]
+        body_id: Option<String>,
+        /// Human-readable display name for the body profile.
+        #[arg(long)]
+        name: Option<String>,
+        /// SemVer 2.0.0 version string for `[body].version`.
+        #[arg(long, default_value = "1.0.0")]
+        version: String,
+        /// Override up-axis detection (`auto`, `y`, or `z`).
+        #[arg(long, default_value = "auto")]
+        up_axis: String,
+        /// Explicit unit-to-meter multiplier (e.g. `0.01` for cm, `1.0` for meters).
+        #[arg(long)]
+        scale: Option<f32>,
+        /// Output path for generated `body_profile.toml` (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -1819,6 +1876,24 @@ fn main() -> ExitCode {
             live_cli::cmd_live(&args, fmt)
         }
         Some(Commands::DisasmPe { args }) => live_cli::cmd_disasm_pe(&args),
+        Some(Commands::CalibrateMesh {
+            input,
+            body_id,
+            name,
+            version,
+            up_axis,
+            scale,
+            out,
+        }) => calibrate_cli::cmd_calibrate_mesh(
+            &input,
+            body_id.as_deref(),
+            name.as_deref(),
+            &version,
+            &up_axis,
+            scale,
+            out.as_deref(),
+            resolve_cli_format(cli.format, &[]),
+        ),
         Some(Commands::IkProbe { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_ik_probe(&args, fmt)
@@ -1863,6 +1938,10 @@ fn main() -> ExitCode {
             let fmt = resolve_cli_format(cli.format, &args);
             conformance::cmd_conformance(&args, fmt)
         }
+        Some(Commands::PhysicsTest { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            physics_test_cli::cmd_physics_test(&args, fmt)
+        }
         Some(Commands::Addresslib { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_addresslib(&args, fmt)
@@ -1887,7 +1966,7 @@ fn main() -> ExitCode {
                     severity: Severity::Info,
                     path: None,
                     field: None,
-                    message: "subcommands: new, watch, logs, sim-plugin, safe-mode, studio, audit, doctor, lint, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, uninstall, smoke-mock, diff, abi-check, conformance, addresslib, auto-sig, dump-anchors, profile".into(),
+                    message: "subcommands: new, watch, logs, sim-plugin, safe-mode, studio, audit, doctor, lint, calibrate-mesh, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, uninstall, smoke-mock, diff, abi-check, conformance, physics-test, addresslib, auto-sig, dump-anchors, profile, live, disasm-pe".into(),
                     hint: Some("Run `backlot-cli --help` or `backlot-cli new --help` to get started.".into()),
                 });
                 println!("{}", report.render(OutputFormat::Json));

@@ -16,7 +16,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bclip::{BclipFlags, BclipLibrary},
+    bclip::{retarget_tpose_overrides_to_default_biped, BclipFlags, BclipLibrary},
     body_proxy::{
         apply_contact_rules_to_expected, capsule_vs_capsule, capsule_vs_ellipsoid,
         check_actor_pair_penetrations, ground_penetration_mm, limb_part_names,
@@ -366,7 +366,11 @@ pub fn resolve_scene_profile(
     if has_posture(PostureState::Seated) {
         return AuditSceneProfile::Seated;
     }
-    if let Some(anchor) = scene.nodes.iter().find_map(|n| n.contact_anchor.as_ref()) {
+    if let Some(anchor) = scene
+        .nodes
+        .iter()
+        .find_map(|n| n.all_contact_anchors().next())
+    {
         return match anchor.kind {
             ContactAnchorKind::ChestToChest => AuditSceneProfile::Hug,
             _ => AuditSceneProfile::Grapple,
@@ -512,7 +516,7 @@ fn build_expected_contacts(
             }
         }
 
-        if let Some(anchor) = &n.contact_anchor {
+        for anchor in n.all_contact_anchors() {
             match anchor.kind {
                 ContactAnchorKind::ChestToChest => {
                     push(
@@ -563,20 +567,28 @@ fn build_expected_contacts(
                         pack_id,
                         Some(snapshot),
                     );
-                    let dst_parts = target_bone_or_socket_to_proxy_parts(
-                        anchor.target_bone.as_deref(),
-                        pack_id,
-                        Some(snapshot),
-                    );
-                    for &sp in src_parts {
-                        for &dp in dst_parts {
-                            push(
-                                &anchor.source_role,
-                                sp,
-                                &anchor.target_role,
-                                dp,
-                                "contact_anchor_bone_to_bone",
-                            );
+                    let candidates = anchor.resolved_target_candidates();
+                    let target_refs: Vec<Option<&str>> = if candidates.is_empty() {
+                        vec![anchor.target_bone.as_deref()]
+                    } else {
+                        candidates.into_iter().map(Some).collect()
+                    };
+                    for target_ref in target_refs {
+                        let dst_parts = target_bone_or_socket_to_proxy_parts(
+                            target_ref,
+                            pack_id,
+                            Some(snapshot),
+                        );
+                        for &sp in src_parts {
+                            for &dp in dst_parts {
+                                push(
+                                    &anchor.source_role,
+                                    sp,
+                                    &anchor.target_role,
+                                    dp,
+                                    "contact_anchor_bone_to_bone",
+                                );
+                            }
                         }
                     }
                 }
@@ -984,6 +996,35 @@ fn audit_single_pair(
 
     let mut prev_poses: BTreeMap<EntityHandle, (String, PostureState, f32, ActorRigPose)> =
         BTreeMap::new();
+    let mut prev_root_warped: BTreeSet<EntityHandle> = BTreeSet::new();
+    let mut role_node_is_kneeling: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let mut tpose_clip_hashes: BTreeSet<u64> = BTreeSet::new();
+    if let Some(clip_lib) = clips {
+        for n in &scene.nodes {
+            for c in &n.clips {
+                if let Some(path) = c.bclip_path.as_deref() {
+                    if let Some(bclip) = clip_lib.get_for_pack(Some(pack_id), path) {
+                        if bclip.header.flags.contains(BclipFlags::TPOSE_REFERENCE) {
+                            let clip_hash = if c.anim_clip.is_empty() {
+                                backlot_bridge::hash_canonical_str(path)
+                            } else {
+                                backlot_bridge::joaat(&c.anim_clip) as u64
+                            };
+                            tpose_clip_hashes.insert(clip_hash);
+                        }
+                        let skel = role_handles
+                            .get(&c.role)
+                            .and_then(|h| role_skels.get(h))
+                            .copied()
+                            .unwrap_or_else(SkeletonMetrics::preset_average);
+                        if crate::grounding::is_bclip_kneeling(bclip, skel) {
+                            role_node_is_kneeling.insert((n.id.clone(), c.role.clone()), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut ticks_simulated = 0u64;
     let mut entered_playing = false;
 
@@ -995,8 +1036,12 @@ fn audit_single_pair(
         runner.tick_with_clips(&snap, &mut manager, &ctx, None, clips, &mut tick_cmds);
 
         // Update tracked procedural state from commands emitted for this tick.
-        for cmd in &tick_cmds {
+        let mut root_warped_this_tick: BTreeSet<EntityHandle> = BTreeSet::new();
+        for cmd in &mut tick_cmds {
             match cmd {
+                SceneCommand::SetActorRootTransform { actor, .. } => {
+                    root_warped_this_tick.insert(*actor);
+                }
                 SceneCommand::SetPelvisOffset {
                     actor,
                     delta_world,
@@ -1073,6 +1118,13 @@ fn audit_single_pair(
                     overrides,
                     ..
                 } => {
+                    if !*additive && tpose_clip_hashes.contains(clip_hash) && !overrides.is_empty() {
+                        let skel = role_skels
+                            .get(actor)
+                            .copied()
+                            .unwrap_or_else(SkeletonMetrics::preset_average);
+                        retarget_tpose_overrides_to_default_biped(skel, overrides);
+                    }
                     let entry = active_layers.entry(*actor).or_default();
                     if *weight > 1e-4 && weight.is_finite() && !overrides.is_empty() {
                         entry.insert(
@@ -1250,10 +1302,20 @@ fn audit_single_pair(
                             }
                         }
 
-                        if matches!(
-                            posture,
-                            PostureState::Standing | PostureState::Wall | PostureState::Seated
-                        ) {
+                        let role_is_kneeling = role_node_is_kneeling
+                            .get(&(node_id.clone(), role_name.clone()))
+                            .copied()
+                            .unwrap_or(false);
+                        let root_was_warped = prev_root_warped.contains(&actor_h)
+                            || root_warped_this_tick.contains(&actor_h);
+                        if !wrapped
+                            && !role_is_kneeling
+                            && !root_was_warped
+                            && matches!(
+                                posture,
+                                PostureState::Standing | PostureState::Wall | PostureState::Seated
+                            )
+                        {
                             let heel_m = skel.heel_offset_mm as f32 / 1000.0;
                             for foot_id in [SKEL_L_FOOT, SKEL_R_FOOT] {
                                 if let (Some(p_now), Some(p_prev)) = (
@@ -1279,6 +1341,7 @@ fn audit_single_pair(
             poses.push(pose);
             volumes.push(vol);
         }
+        prev_root_warped = root_warped_this_tick;
 
         // Pairwise body-volume penetrations and hovering pinned hands.
         let expected_contacts = build_expected_contacts(
@@ -2529,6 +2592,7 @@ contact_rules = [
                 bone_id: SKEL_PELVIS,
                 local_translation: Some([0.0, 0.0, -0.15]),
                 local_rotation: None,
+                local_scale: None,
                 weight: 1.0,
             }],
         };

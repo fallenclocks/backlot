@@ -2,13 +2,13 @@
 //! generic multi-layer pose stacks (`Override` / `Additive`), rest-pose delta retargeting,
 //! physics/cloth bone preservation, cloth collider injection, and Euphoria handoff.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use backlot_bridge::{EntityHandle, SkeletonMetrics, TransformPod};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::triple_buffer::TripleBuffer;
+use crate::triple_buffer::{SpmcReadGuard, SpmcSnapshotRing};
 
 /// Maximum per-bone translation delta (meters) allowed when applying procedural/bclip translations
 /// directly to a live skeleton buffer, preventing malformed/unscaled exports from exploding meshes.
@@ -170,6 +170,8 @@ pub struct SkeletonLayoutSpec {
     pub bone_data_default_pos_offset: usize,
     /// Offset inside `crBoneData` to `Vec4V m_DefaultScale` (RDR2: `0x20`).
     pub bone_data_default_scale_offset: usize,
+    /// Offset inside `crBoneData` to `const char* m_Name` (RDR2: `0x30`).
+    pub bone_data_name_offset: usize,
     /// Offset inside `crBoneData` to `u16 m_Id` bone tag (RDR2: `0x4A`).
     pub bone_data_id_offset: usize,
 }
@@ -199,6 +201,7 @@ impl SkeletonLayoutSpec {
             bone_data_default_rot_offset: 0x00,
             bone_data_default_pos_offset: 0x10,
             bone_data_default_scale_offset: 0x20,
+            bone_data_name_offset: 0x30,
             bone_data_id_offset: 0x4A,
         }
     }
@@ -228,6 +231,7 @@ impl SkeletonLayoutSpec {
             bone_data_default_rot_offset: 0,
             bone_data_default_pos_offset: 0,
             bone_data_default_scale_offset: 0,
+            bone_data_name_offset: 0,
             bone_data_id_offset: 0,
         }
     }
@@ -236,8 +240,154 @@ impl SkeletonLayoutSpec {
     pub const fn is_verified(&self) -> bool {
         self.skel_total_bones_offset != 0
             && self.bone_data_stride >= 0x4C
+            && self.bone_data_name_offset != 0
+            && self.bone_data_name_offset < self.bone_data_stride
             && self.skel_data_num_bones_offset != 0
     }
+}
+
+/// RAGE `crFrame` track IDs verified from retail RDR2 (`crFrameData::Dof::m_Track`).
+pub const CR_FRAME_TRACK_BONE_TRANSLATION: u8 = 0;
+pub const CR_FRAME_TRACK_BONE_ROTATION: u8 = 1;
+pub const CR_FRAME_TRACK_BONE_SCALE: u8 = 2;
+pub const CR_FRAME_TRACK_MOVER_TRANSLATION: u8 = 5;
+pub const CR_FRAME_TRACK_MOVER_ROTATION: u8 = 6;
+/// Trailing 32 bytes of `crFrame::m_Buffer` reserved for the shared read-only `0xFF` sentinel
+/// (`m_FrameSize - 0x20`) and shared discard/scratch slot (`m_FrameSize - 0x10`).
+pub const CR_FRAME_SENTINEL_RESERVE_BYTES: usize = 0x20;
+
+/// Data-driven struct layout specification for pre-expression `crFrame` injection inside
+/// `crmtNodeExpressions::Task` and `crmtNodeExpression::Task`.
+///
+/// `gta6_rage9_unverified()` stays zeroed and fail-closed (`is_verified() == false`) until
+/// Day-1 AddressLib verification populates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrFrameLayoutSpec {
+    pub exprs_task_buffer_offset: usize,
+    pub exprs_task_creature_offset: usize,
+    pub exprs_task_framedata_offset: usize,
+    pub exprs_task_pose_entries_offset: usize,
+    pub expr_task_buffer_offset: usize,
+    pub expr_task_creature_offset: usize,
+    pub expr_task_framedata_offset: usize,
+    pub expr_task_pose_entries_offset: usize,
+    pub creature_skeleton_offset: usize,
+    pub framedata_dofs_offset: usize,
+    pub framedata_num_dofs_offset: usize,
+    pub framedata_frame_size_offset: usize,
+    pub dof_stride: usize,
+    pub dof_offset_field: usize,
+    pub dof_id_field: usize,
+    pub dof_track_field: usize,
+    pub dof_type_field: usize,
+    pub pose_entry_stride: usize,
+    pub pose_entry_trans_read_offset: usize,
+    pub pose_entry_rot_read_offset: usize,
+    pub pose_entry_scale_read_offset: usize,
+    pub pose_entry_trans_write_offset: usize,
+    pub pose_entry_rot_write_offset: usize,
+    pub pose_entry_scale_write_offset: usize,
+    pub track_bone_translation: u8,
+    pub track_bone_rotation: u8,
+    pub track_bone_scale: u8,
+    pub track_mover_translation: u8,
+    pub track_mover_rotation: u8,
+}
+
+impl CrFrameLayoutSpec {
+    /// Instruction-verified retail RDR2 (`RAGE 8`) `crFrame` & expression task layout.
+    pub const fn rdr2_rage8() -> Self {
+        Self {
+            exprs_task_buffer_offset: 0x28,
+            exprs_task_creature_offset: 0x30,
+            exprs_task_framedata_offset: 0x38,
+            exprs_task_pose_entries_offset: 0x40,
+            expr_task_buffer_offset: 0x28,
+            expr_task_creature_offset: 0x38,
+            expr_task_framedata_offset: 0x40,
+            expr_task_pose_entries_offset: 0x58,
+            creature_skeleton_offset: 0x50,
+            framedata_dofs_offset: 0x00,
+            framedata_num_dofs_offset: 0x2C,
+            framedata_frame_size_offset: 0x3A,
+            dof_stride: 0x06,
+            dof_offset_field: 0x00,
+            dof_id_field: 0x02,
+            dof_track_field: 0x04,
+            dof_type_field: 0x05,
+            pose_entry_stride: 0x10,
+            pose_entry_trans_read_offset: 0x00,
+            pose_entry_rot_read_offset: 0x02,
+            pose_entry_scale_read_offset: 0x04,
+            pose_entry_trans_write_offset: 0x06,
+            pose_entry_rot_write_offset: 0x08,
+            pose_entry_scale_write_offset: 0x0A,
+            track_bone_translation: CR_FRAME_TRACK_BONE_TRANSLATION,
+            track_bone_rotation: CR_FRAME_TRACK_BONE_ROTATION,
+            track_bone_scale: CR_FRAME_TRACK_BONE_SCALE,
+            track_mover_translation: CR_FRAME_TRACK_MOVER_TRANSLATION,
+            track_mover_rotation: CR_FRAME_TRACK_MOVER_ROTATION,
+        }
+    }
+
+    /// Fail-closed unverified GTA VI (`RAGE 9`) placeholder layout (zeroed offsets).
+    pub const fn gta6_rage9_unverified() -> Self {
+        Self {
+            exprs_task_buffer_offset: 0,
+            exprs_task_creature_offset: 0,
+            exprs_task_framedata_offset: 0,
+            exprs_task_pose_entries_offset: 0,
+            expr_task_buffer_offset: 0,
+            expr_task_creature_offset: 0,
+            expr_task_framedata_offset: 0,
+            expr_task_pose_entries_offset: 0,
+            creature_skeleton_offset: 0,
+            framedata_dofs_offset: 0,
+            framedata_num_dofs_offset: 0,
+            framedata_frame_size_offset: 0,
+            dof_stride: 0,
+            dof_offset_field: 0,
+            dof_id_field: 0,
+            dof_track_field: 0,
+            dof_type_field: 0,
+            pose_entry_stride: 0,
+            pose_entry_trans_read_offset: 0,
+            pose_entry_rot_read_offset: 0,
+            pose_entry_scale_read_offset: 0,
+            pose_entry_trans_write_offset: 0,
+            pose_entry_rot_write_offset: 0,
+            pose_entry_scale_write_offset: 0,
+            track_bone_translation: 0,
+            track_bone_rotation: 0,
+            track_bone_scale: 0,
+            track_mover_translation: 0,
+            track_mover_rotation: 0,
+        }
+    }
+
+    /// Returns `true` only when all critical `crFrame` offsets are non-zero and structurally sound.
+    pub const fn is_verified(&self) -> bool {
+        self.exprs_task_buffer_offset != 0
+            && self.exprs_task_creature_offset != 0
+            && self.exprs_task_framedata_offset != 0
+            && self.expr_task_framedata_offset != 0
+            && self.creature_skeleton_offset != 0
+            && self.framedata_frame_size_offset != 0
+            && self.dof_stride >= 6
+            && self.pose_entry_stride >= 0x0C
+    }
+}
+
+/// Summary returned by pre-expression Stage 1 `crFrame::m_Buffer` injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CrFrameInjectionResult {
+    pub dofs_written: usize,
+    pub bone_writes_complete: usize,
+    pub bone_writes_fallback: usize,
+    pub mover_tracks_zeroed: usize,
+    /// `true` when every `PostAnimPreSkinning` bone write was satisfied in `m_Buffer` (no missing
+    /// DOFs and no uninjected `local_scale`), allowing Stage 2 to skip `PostAnimPreSkinning`.
+    pub all_pre_skin_covered: bool,
 }
 
 /// Composition mode for a [`PoseLayer`].
@@ -253,25 +403,40 @@ pub enum PoseLayerMode {
 /// Retargeting coordinate convention for a [`PoseLayer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PoseRetargetMode {
-    /// Backlot canonical `z_up_rh` (`-Y` forward) rest-pose delta (used by `.bclip` & Blender exports).
-    /// Converted to RAGE character object space (`R_z(π)`) and conjugated by live `Q_rest_obj[parent]`.
+    /// Backlot canonical `z_up_rh` (`+X` left, `-Y` forward, `+Z` up) rest-pose delta (used by
+    /// `.bclip` & Blender exports). Conjugated by the auto-detected `canon_to_rest_obj_rot`
+    /// cardinal alignment into `crSkeletonData` rest object space and by live `Q_rest_obj[parent]`.
     CanonicalDelta,
     /// Direct engine-native local bone SQT (for engine-space IK/physics/custom rigs).
     EngineLocalRaw,
 }
 
+/// Default canonical-to-rest-object alignment quaternion (`R_z(π)`) matching `+Y`-forward
+/// rest poses (`L_UpperArm = -X`), used as the backward-compatible fallback when a live
+/// skeleton's rest-pose facing cannot be detected or a synthetic layer leaves
+/// `canon_to_rest_obj_rot` zero/uninitialized.
+pub const DEFAULT_CANON_TO_REST_OBJ_ROT: [f32; 4] = [0.0, 0.0, 1.0, 0.0];
+
 /// Live rest-pose metadata for one bone discovered dynamically from `crSkeletonData`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LiveRestBone {
     pub bone_index: u16,
     pub engine_bone_id: u16,
     pub parent_index: i16,
+    /// Dynamic `crBoneData::m_Name` string (`<= 96` ASCII bytes read safely under SEH).
+    pub name: String,
     pub default_rot: [f32; 4],
     pub default_pos: [f32; 3],
     /// Cumulative rest-pose object-space orientation of THIS bone (`Q_rest_obj[i]`).
     pub rest_obj_rot: [f32; 4],
     /// Cumulative rest-pose object-space orientation of THIS bone's PARENT (`Q_rest_obj[parent]`).
     pub parent_rest_obj_rot: [f32; 4],
+    /// Virtual T-pose retargeting local rest rotation (defaults to `default_rot`; straightened
+    /// for A-pose / bent-limb rigs by [`compute_live_tpose_retarget_frames`]).
+    pub retarget_rest_local_rot: [f32; 4],
+    /// Virtual T-pose cumulative object-space orientation of THIS bone's PARENT (defaults to
+    /// `parent_rest_obj_rot`; updated top-down by [`compute_live_tpose_retarget_frames`]).
+    pub retarget_parent_rest_obj_rot: [f32; 4],
 }
 
 /// Pre-resolved single-bone pose write queued into the lock-free triple buffer so
@@ -300,7 +465,88 @@ pub struct ResolvedPoseLayer {
     pub retarget: PoseRetargetMode,
     pub pass: CrSkeletonPassOrder,
     pub weight: f32,
+    /// Cardinal Z-yaw alignment quaternion (`[x, y, z, w]`) mapping Backlot canonical
+    /// `z_up_rh` (`+X = Left`, `-Y = Forward`, `+Z = Up`) into this skeleton's `crSkeletonData`
+    /// rest object space. Zero/uninitialized falls back safely to `R_z(π)` (`[0, 0, 1, 0]`).
+    pub canon_to_rest_obj_rot: [f32; 4],
     pub writes: Vec<ResolvedBoneWrite>,
+}
+
+/// Auto-detect the exact cardinal Z-yaw alignment quaternion mapping Backlot canonical
+/// `z_up_rh` (`+X = Left`, `-Y = Forward`, `+Z = Up`) into a live skeleton's `crSkeletonData`
+/// rest object space from live rest-pose shoulder positions `(L_UpperArm, R_UpperArm)`.
+///
+/// - If `L_UpperArm.x > R_UpperArm.x` (e.g. RDR2 `-Y`-forward rest pose): returns `Quat::IDENTITY` (`0°`).
+/// - If `L_UpperArm.x < R_UpperArm.x` (e.g. `+Y`-forward rest pose): returns `R_z(π)` (`180°`).
+/// - Also handles `±90°` custom rigs cleanly by snapping `atan2(dy, dx)` to nearest 90° cardinal.
+/// - If inputs are non-finite or `XY` separation `< 0.05 m`, returns `R_z(π)` as a safe fallback.
+#[inline]
+pub fn detect_canon_to_rest_obj_rot(l_shoulder_rest: Vec3, r_shoulder_rest: Vec3) -> Quat {
+    let fallback = Quat::from_array(DEFAULT_CANON_TO_REST_OBJ_ROT);
+    if !l_shoulder_rest.is_finite() || !r_shoulder_rest.is_finite() {
+        return fallback;
+    }
+    let dx = l_shoulder_rest.x - r_shoulder_rest.x;
+    let dy = l_shoulder_rest.y - r_shoulder_rest.y;
+    let sep_xy_sq = dx * dx + dy * dy;
+    if !sep_xy_sq.is_finite() || sep_xy_sq < 0.05 * 0.05 {
+        return fallback;
+    }
+    let yaw = dy.atan2(dx);
+    let quadrant = (yaw / core::f32::consts::FRAC_PI_2).round() as i32;
+    match quadrant.rem_euclid(4) {
+        0 => Quat::IDENTITY,
+        1 => Quat::from_rotation_z(core::f32::consts::FRAC_PI_2),
+        2 => fallback,
+        _ => Quat::from_rotation_z(-core::f32::consts::FRAC_PI_2),
+    }
+}
+
+#[inline]
+fn sanitize_canon_to_rest_obj_rot(canon_to_rest_obj: Quat) -> Quat {
+    if canon_to_rest_obj.is_finite() && canon_to_rest_obj.length_squared() > 1e-10 {
+        canon_to_rest_obj.normalize()
+    } else {
+        Quat::from_array(DEFAULT_CANON_TO_REST_OBJ_ROT)
+    }
+}
+
+/// Convert a canonical Backlot `z_up_rh` (`+X` left, `-Y` forward, `+Z` up) delta quaternion into
+/// a live skeleton's `crSkeletonData` rest object space via conjugation by `canon_to_rest_obj`:
+/// `(q_align * q_canon_norm * q_align.conjugate()).normalize()`.
+///
+/// If `canon_to_rest_obj` is non-finite or zero/uninitialized (`len_sq <= 1e-10`), falls back
+/// safely to `R_z(π)`.
+#[inline]
+pub fn canonical_quat_to_rest_obj_delta(
+    q_canon: [f32; 4],
+    canon_to_rest_obj: Quat,
+) -> Option<Quat> {
+    let q = Quat::from_xyzw(q_canon[0], q_canon[1], q_canon[2], q_canon[3]);
+    if !q.is_finite() || q.length_squared() <= 1e-10 {
+        return None;
+    }
+    let q_canon_norm = q.normalize();
+    let q_align = sanitize_canon_to_rest_obj_rot(canon_to_rest_obj);
+    Some((q_align * q_canon_norm * q_align.conjugate()).normalize())
+}
+
+/// Convert a canonical Backlot `z_up_rh` (`+X` left, `-Y` forward, `+Z` up) displacement vector
+/// into a live skeleton's `crSkeletonData` rest object space via `q_align.mul_vec3(v_canon)`.
+///
+/// If `canon_to_rest_obj` is non-finite or zero/uninitialized (`len_sq <= 1e-10`), falls back
+/// safely to `R_z(π)`.
+#[inline]
+pub fn canonical_vec_to_rest_obj_delta(
+    v_canon: [f32; 3],
+    canon_to_rest_obj: Quat,
+) -> Option<Vec3> {
+    let v = Vec3::from_array(v_canon);
+    if !v.is_finite() {
+        return None;
+    }
+    let q_align = sanitize_canon_to_rest_obj_rot(canon_to_rest_obj);
+    Some(q_align.mul_vec3(v))
 }
 
 /// Convert a canonical Backlot `z_up_rh` (`-Y` forward) delta quaternion into RAGE character
@@ -327,7 +573,9 @@ pub fn canonical_vec_to_rage_obj_delta(v_canon: [f32; 3]) -> Option<Vec3> {
     Some(Vec3::new(-v.x, -v.y, v.z))
 }
 
-/// Compute the retargeted local bone quaternion for a single bone write.
+/// Compute the retargeted local bone quaternion for a single bone write using an explicit
+/// `canon_to_rest_obj` alignment quaternion mapping Backlot canonical `z_up_rh` into the live
+/// skeleton's `crSkeletonData` rest object space.
 ///
 /// Works identically for arbitrary bone axis conventions across RDR2 (RAGE 8), GTA VI (RAGE 9),
 /// humanoid bipeds, quadrupeds, and custom `.yft` extra limbs:
@@ -338,7 +586,8 @@ pub fn canonical_vec_to_rage_obj_delta(v_canon: [f32; 3]) -> Option<Vec3> {
 ///   `Q_local_delta = Q_parent_rest_obj^-1 * slerp(I, Q_delta_obj, w) * Q_parent_rest_obj`,
 ///   then `Q_local_delta * Q_anim_local`.
 #[inline]
-pub fn retarget_local_rotation(
+#[allow(clippy::too_many_arguments)]
+pub fn retarget_local_rotation_with_align(
     anim_local: Quat,
     rest_local: Quat,
     parent_rest_obj: Quat,
@@ -346,6 +595,7 @@ pub fn retarget_local_rotation(
     mode: PoseLayerMode,
     retarget: PoseRetargetMode,
     weight: f32,
+    canon_to_rest_obj: Quat,
 ) -> Option<Quat> {
     if !weight.is_finite() || weight <= 0.0 {
         return None;
@@ -359,7 +609,7 @@ pub fn retarget_local_rotation(
 
     match retarget {
         PoseRetargetMode::CanonicalDelta => {
-            let mut delta_obj = canonical_quat_to_rage_obj_delta(raw_input_quat)?;
+            let mut delta_obj = canonical_quat_to_rest_obj_delta(raw_input_quat, canon_to_rest_obj)?;
             if delta_obj.w < 0.0 {
                 delta_obj = -delta_obj;
             }
@@ -419,10 +669,37 @@ pub fn retarget_local_rotation(
     }
 }
 
-/// Compute a safely clamped retargeted local translation for a single bone write.
+/// Compute the retargeted local bone quaternion for a single bone write assuming legacy `+Y`-forward
+/// (`R_z(π)`) rest object space. Prefer [`retarget_local_rotation_with_align`] with an auto-detected
+/// `canon_to_rest_obj` quaternion for live skeletons.
+#[inline]
+pub fn retarget_local_rotation(
+    anim_local: Quat,
+    rest_local: Quat,
+    parent_rest_obj: Quat,
+    raw_input_quat: [f32; 4],
+    mode: PoseLayerMode,
+    retarget: PoseRetargetMode,
+    weight: f32,
+) -> Option<Quat> {
+    retarget_local_rotation_with_align(
+        anim_local,
+        rest_local,
+        parent_rest_obj,
+        raw_input_quat,
+        mode,
+        retarget,
+        weight,
+        Quat::from_array(DEFAULT_CANON_TO_REST_OBJ_ROT),
+    )
+}
+
+/// Compute a safely clamped retargeted local translation for a single bone write using an explicit
+/// `canon_to_rest_obj` alignment quaternion mapping Backlot canonical `z_up_rh` into the live
+/// skeleton's `crSkeletonData` rest object space.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn retarget_local_translation(
+pub fn retarget_local_translation_with_align(
     anim_local_pos: Vec3,
     rest_local_pos: Vec3,
     parent_rest_obj: Quat,
@@ -431,6 +708,7 @@ pub fn retarget_local_translation(
     mode: PoseLayerMode,
     retarget: PoseRetargetMode,
     weight: f32,
+    canon_to_rest_obj: Quat,
 ) -> Option<Vec3> {
     if !weight.is_finite() || weight <= 0.0 || !anim_local_pos.is_finite() {
         return None;
@@ -444,7 +722,7 @@ pub fn retarget_local_translation(
 
     match retarget {
         PoseRetargetMode::CanonicalDelta => {
-            let mut delta_obj = canonical_vec_to_rage_obj_delta(raw_input_delta)?;
+            let mut delta_obj = canonical_vec_to_rest_obj_delta(raw_input_delta, canon_to_rest_obj)?;
             let len = delta_obj.length();
             if len > MAX_SAFE_BONE_TRANSLATION_DELTA_M {
                 // Reject grossly unscaled/malformed translations (e.g. raw cm BVH > 5m) rather
@@ -497,6 +775,415 @@ pub fn retarget_local_translation(
     }
 }
 
+/// Compute a safely clamped retargeted local translation for a single bone write assuming legacy
+/// `+Y`-forward (`R_z(π)`) rest object space. Prefer [`retarget_local_translation_with_align`] with
+/// an auto-detected `canon_to_rest_obj` quaternion for live skeletons.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn retarget_local_translation(
+    anim_local_pos: Vec3,
+    rest_local_pos: Vec3,
+    parent_rest_obj: Quat,
+    raw_input_delta: [f32; 3],
+    skel_scale: f32,
+    mode: PoseLayerMode,
+    retarget: PoseRetargetMode,
+    weight: f32,
+) -> Option<Vec3> {
+    retarget_local_translation_with_align(
+        anim_local_pos,
+        rest_local_pos,
+        parent_rest_obj,
+        raw_input_delta,
+        skel_scale,
+        mode,
+        retarget,
+        weight,
+        Quat::from_array(DEFAULT_CANON_TO_REST_OBJ_ROT),
+    )
+}
+
+#[inline]
+fn bone_mask_contains(mask: &[u64; 4], bone_idx: usize) -> bool {
+    if bone_idx >= 256 {
+        return false;
+    }
+    (mask[bone_idx / 64] & (1u64 << (bone_idx % 64))) != 0
+}
+
+#[inline]
+fn bone_mask_set(mask: &mut [u64; 4], bone_idx: usize) {
+    if bone_idx < 256 {
+        mask[bone_idx / 64] |= 1u64 << (bone_idx % 64);
+    }
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    if end > bytes.len() {
+        return None;
+    }
+    Some(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+}
+
+#[inline]
+fn is_safe_cr_frame_slot(off: usize, safe_write_limit: usize) -> bool {
+    off < safe_write_limit && off.saturating_add(16) <= safe_write_limit
+}
+
+#[inline]
+fn read_cr_frame_vec4_if_valid(buf: &[u8], off: usize, safe_limit: usize) -> Option<[f32; 4]> {
+    if !is_safe_cr_frame_slot(off, safe_limit) {
+        return None;
+    }
+    let w0 = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+    let w1 = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+    let w2 = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
+    let w3 = u32::from_le_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
+    // RAGE marks unset/invalid `crFrame` DOFs with all-`0xFF` sentinel words (`0xFFFF_FFFF`).
+    if w0 == u32::MAX && w1 == u32::MAX && w2 == u32::MAX && w3 == u32::MAX {
+        return None;
+    }
+    let v = [
+        f32::from_bits(w0),
+        f32::from_bits(w1),
+        f32::from_bits(w2),
+        f32::from_bits(w3),
+    ];
+    v[..3].iter().all(|x| x.is_finite()).then_some(v)
+}
+
+#[inline]
+fn write_cr_frame_vec4_safe(
+    buf: &mut [u8],
+    off: usize,
+    safe_write_limit: usize,
+    val: [f32; 4],
+) -> bool {
+    if !is_safe_cr_frame_slot(off, safe_write_limit) {
+        return false;
+    }
+    buf[off..off + 4].copy_from_slice(&val[0].to_bits().to_le_bytes());
+    buf[off + 4..off + 8].copy_from_slice(&val[1].to_bits().to_le_bytes());
+    buf[off + 8..off + 12].copy_from_slice(&val[2].to_bits().to_le_bytes());
+    buf[off + 12..off + 16].copy_from_slice(&val[3].to_bits().to_le_bytes());
+    true
+}
+
+#[inline]
+fn find_dof_offset_in_framedata(
+    dofs_bytes: &[u8],
+    num_dofs: usize,
+    layout: &CrFrameLayoutSpec,
+    target_track: u8,
+    target_bone_id: u16,
+) -> Option<usize> {
+    let max_dofs = num_dofs.min(dofs_bytes.len() / layout.dof_stride).min(4096);
+    for i in 0..max_dofs {
+        let base = i * layout.dof_stride;
+        if dofs_bytes[base + layout.dof_track_field] == target_track {
+            if let Some(id) = read_u16_le(dofs_bytes, base + layout.dof_id_field) {
+                if id == target_bone_id {
+                    return read_u16_le(dofs_bytes, base + layout.dof_offset_field).map(usize::from);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn bone_mask_clear(mask: &mut [u64; 4], bone_idx: usize) {
+    if bone_idx < 256 {
+        mask[bone_idx / 64] &= !(1u64 << (bone_idx % 64));
+    }
+}
+
+/// Stage 1 pre-expression `crFrame::m_Buffer` injector (zero heap allocations, zero `Drop` locals;
+/// safe inside `seh::try_seh` on `sysTaskManager` worker threads).
+///
+/// Writes `CrSkeletonPassOrder::PostAnimPreSkinning` layers into `frame_buffer` **before** RAGE
+/// evaluates `crExpressions` (gunbelts, holsters, satchels, coat physics, muscle/helper bones).
+///
+/// **Write safety invariants**:
+/// - Never writes to `read_off` (`pose_entry + 0x00..+0x04`).
+/// - Never writes to `write_off >= m_FrameSize - 0x20` (`m_FrameSize - 0x20` is the shared
+///   read-only `0xFF` sentinel; `m_FrameSize - 0x10` is the shared scratch/discard slot).
+/// - Any bone whose DOF is absent from `crFrame`, or any `local_scale` write, or any
+///   `PostFacialAndHelper` layer falls through cleanly to Stage 2.
+/// - When `zero_mover_tracks` is `true`, zeroes `kTrackMoverTranslation` (track 5) and
+///   `kTrackMoverRotation` (track 6) if safely present in `dofs_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_resolved_pose_layers_to_cr_frame_buffer(
+    layers: &[ResolvedPoseLayer],
+    skel_scale: f32,
+    already_applied_additive_this_frame: bool,
+    zero_mover_tracks: bool,
+    layout: &CrFrameLayoutSpec,
+    frame_buffer: &mut [u8],
+    pose_entries: Option<&[u8]>,
+    dofs_bytes: Option<&[u8]>,
+    num_dofs: usize,
+    written_rot_mask: &mut [u64; 4],
+    written_trans_mask: &mut [u64; 4],
+) -> CrFrameInjectionResult {
+    let mut res = CrFrameInjectionResult::default();
+    if !layout.is_verified() || frame_buffer.len() <= CR_FRAME_SENTINEL_RESERVE_BYTES {
+        return res;
+    }
+    let safe_write_limit = frame_buffer.len() - CR_FRAME_SENTINEL_RESERVE_BYTES;
+    let mut saw_pre_skin_write = false;
+    let mut failed_rot_mask = [0u64; 4];
+    let mut failed_trans_mask = [0u64; 4];
+
+    for layer in layers {
+        if layer.pass != CrSkeletonPassOrder::PostAnimPreSkinning {
+            continue;
+        }
+        if already_applied_additive_this_frame && layer.mode == PoseLayerMode::Additive {
+            continue;
+        }
+        let layer_w = if layer.weight.is_finite() {
+            layer.weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if layer_w <= 0.0 || layer.writes.is_empty() {
+            continue;
+        }
+        let canon_to_rest_obj =
+            sanitize_canon_to_rest_obj_rot(Quat::from_array(layer.canon_to_rest_obj_rot));
+
+        for w_entry in &layer.writes {
+            let effective_w = if w_entry.weight.is_finite() {
+                (w_entry.weight * layer_w).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if effective_w <= 0.0 {
+                continue;
+            }
+            saw_pre_skin_write = true;
+
+            let bone_idx = w_entry.bone_index as usize;
+            let parent_obj = Quat::from_xyzw(
+                w_entry.parent_rest_obj_rot[0],
+                w_entry.parent_rest_obj_rot[1],
+                w_entry.parent_rest_obj_rot[2],
+                w_entry.parent_rest_obj_rot[3],
+            );
+
+            // Resolve `(read_off, write_off)` for trans and rot via `pose_entries` (O(1))
+            // or fallback scan of `crFrameData::m_Dofs` when `pose_entries` is absent.
+            let (trans_offs, rot_offs) = if let Some(pe) = pose_entries {
+                if let Some(base) = bone_idx.checked_mul(layout.pose_entry_stride) {
+                    if base + layout.pose_entry_stride <= pe.len() {
+                        let tr = read_u16_le(pe, base + layout.pose_entry_trans_read_offset)
+                            .map(usize::from);
+                        let rr = read_u16_le(pe, base + layout.pose_entry_rot_read_offset)
+                            .map(usize::from);
+                        let tw = read_u16_le(pe, base + layout.pose_entry_trans_write_offset)
+                            .map(usize::from);
+                        let rw = read_u16_le(pe, base + layout.pose_entry_rot_write_offset)
+                            .map(usize::from);
+                        ((tr, tw), (rr, rw))
+                    } else {
+                        ((None, None), (None, None))
+                    }
+                } else {
+                    ((None, None), (None, None))
+                }
+            } else if let Some(dofs) = dofs_bytes {
+                let to = find_dof_offset_in_framedata(
+                    dofs,
+                    num_dofs,
+                    layout,
+                    layout.track_bone_translation,
+                    w_entry.engine_bone_id,
+                );
+                let ro = find_dof_offset_in_framedata(
+                    dofs,
+                    num_dofs,
+                    layout,
+                    layout.track_bone_rotation,
+                    w_entry.engine_bone_id,
+                );
+                ((to, to), (ro, ro))
+            } else {
+                ((None, None), (None, None))
+            };
+
+            let mut entry_complete = true;
+
+            if let Some(rot_in) = w_entry.local_rotation {
+                let rest_loc = Quat::from_xyzw(
+                    w_entry.rest_local_rot[0],
+                    w_entry.rest_local_rot[1],
+                    w_entry.rest_local_rot[2],
+                    w_entry.rest_local_rot[3],
+                );
+                let cur_q = rot_offs
+                    .0
+                    .and_then(|ro| read_cr_frame_vec4_if_valid(frame_buffer, ro, safe_write_limit))
+                    .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]))
+                    .filter(|q| q.is_finite() && q.length_squared() > 1e-10)
+                    .unwrap_or(rest_loc);
+                let writable_rot = rot_offs
+                    .1
+                    .filter(|&wo| is_safe_cr_frame_slot(wo, safe_write_limit));
+                if let Some(wo) = writable_rot {
+                    if let Some(new_q) = retarget_local_rotation_with_align(
+                        cur_q,
+                        rest_loc,
+                        parent_obj,
+                        rot_in,
+                        layer.mode,
+                        layer.retarget,
+                        effective_w,
+                        canon_to_rest_obj,
+                    ) {
+                        if write_cr_frame_vec4_safe(
+                            frame_buffer,
+                            wo,
+                            safe_write_limit,
+                            [new_q.x, new_q.y, new_q.z, new_q.w],
+                        ) {
+                            res.dofs_written += 1;
+                            if !bone_mask_contains(&failed_rot_mask, bone_idx) {
+                                bone_mask_set(written_rot_mask, bone_idx);
+                            }
+                        } else {
+                            entry_complete = false;
+                            bone_mask_set(&mut failed_rot_mask, bone_idx);
+                            bone_mask_clear(written_rot_mask, bone_idx);
+                        }
+                    }
+                } else {
+                    entry_complete = false;
+                    bone_mask_set(&mut failed_rot_mask, bone_idx);
+                    bone_mask_clear(written_rot_mask, bone_idx);
+                }
+            }
+
+            if w_entry.apply_translation {
+                if let Some(pos_in) = w_entry.local_translation {
+                    let rest_pos = Vec3::from_array(w_entry.rest_local_pos);
+                    let cur_p = trans_offs
+                        .0
+                        .and_then(|to| {
+                            read_cr_frame_vec4_if_valid(frame_buffer, to, safe_write_limit)
+                        })
+                        .map(|v| Vec3::new(v[0], v[1], v[2]))
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(rest_pos);
+                    let writable_trans = trans_offs
+                        .1
+                        .filter(|&wo| is_safe_cr_frame_slot(wo, safe_write_limit));
+                    if let Some(wo) = writable_trans {
+                        if let Some(new_p) = retarget_local_translation_with_align(
+                            cur_p,
+                            rest_pos,
+                            parent_obj,
+                            pos_in,
+                            skel_scale,
+                            layer.mode,
+                            layer.retarget,
+                            effective_w,
+                            canon_to_rest_obj,
+                        ) {
+                            if write_cr_frame_vec4_safe(
+                                frame_buffer,
+                                wo,
+                                safe_write_limit,
+                                [new_p.x, new_p.y, new_p.z, 0.0],
+                            ) {
+                                res.dofs_written += 1;
+                                if !bone_mask_contains(&failed_trans_mask, bone_idx) {
+                                    bone_mask_set(written_trans_mask, bone_idx);
+                                }
+                            } else {
+                                entry_complete = false;
+                                bone_mask_set(&mut failed_trans_mask, bone_idx);
+                                bone_mask_clear(written_trans_mask, bone_idx);
+                            }
+                        }
+                    } else {
+                        entry_complete = false;
+                        bone_mask_set(&mut failed_trans_mask, bone_idx);
+                        bone_mask_clear(written_trans_mask, bone_idx);
+                    }
+                }
+            }
+
+            // Any `local_scale` write falls through cleanly to Stage 2 (`RageTransformV::scale`)
+            // so `crFrame` never needs bone-scale DOFs and additive scales are never double-applied.
+            if let Some(scale_in) = w_entry.local_scale {
+                let sv = Vec3::from_array(scale_in);
+                if sv.is_finite()
+                    && sv.x > 0.1
+                    && sv.x < 4.0
+                    && sv.y > 0.1
+                    && sv.y < 4.0
+                    && sv.z > 0.1
+                    && sv.z < 4.0
+                {
+                    entry_complete = false;
+                }
+            }
+
+            if entry_complete {
+                res.bone_writes_complete += 1;
+            } else {
+                res.bone_writes_fallback += 1;
+            }
+        }
+    }
+
+    // When a full-body Backlot layer owns the actor's root/pelvis, zero mover translation (track 5)
+    // and mover rotation (track 6) inside `crFrame` so vanilla locomotion mover deltas never fight
+    // Backlot scene alignment.
+    if zero_mover_tracks {
+        if let Some(dofs) = dofs_bytes {
+            let max_dofs = num_dofs.min(dofs.len() / layout.dof_stride).min(4096);
+            for i in 0..max_dofs {
+                let base = i * layout.dof_stride;
+                let track = dofs[base + layout.dof_track_field];
+                if track == layout.track_mover_translation {
+                    if let Some(off) =
+                        read_u16_le(dofs, base + layout.dof_offset_field).map(usize::from)
+                    {
+                        if write_cr_frame_vec4_safe(
+                            frame_buffer,
+                            off,
+                            safe_write_limit,
+                            [0.0, 0.0, 0.0, 0.0],
+                        ) {
+                            res.mover_tracks_zeroed += 1;
+                        }
+                    }
+                } else if track == layout.track_mover_rotation {
+                    if let Some(off) =
+                        read_u16_le(dofs, base + layout.dof_offset_field).map(usize::from)
+                    {
+                        if write_cr_frame_vec4_safe(
+                            frame_buffer,
+                            off,
+                            safe_write_limit,
+                            [0.0, 0.0, 0.0, 1.0],
+                        ) {
+                            res.mover_tracks_zeroed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    res.all_pre_skin_covered = saw_pre_skin_write && res.bone_writes_fallback == 0;
+    res
+}
+
 /// Apply an ordered slice of [`ResolvedPoseLayer`]s onto a live `RageTransformV` local-space
 /// bone array (zero heap allocations, safe bounds & finiteness checks on every bone).
 ///
@@ -508,6 +1195,30 @@ pub fn apply_resolved_pose_layers_to_transform_v(
     pass: CrSkeletonPassOrder,
     skel_scale: f32,
     already_applied_additive_this_frame: bool,
+    local_transforms: &mut [RageTransformV],
+) -> usize {
+    apply_resolved_pose_layers_to_transform_v_with_skip_mask(
+        layers,
+        pass,
+        skel_scale,
+        already_applied_additive_this_frame,
+        None,
+        None,
+        local_transforms,
+    )
+}
+
+/// Apply [`ResolvedPoseLayer`]s onto `local_transforms`, selectively skipping rotation and/or
+/// translation for any bone already injected in Stage 1 (`pre_expr_rot_mask` /
+/// `pre_expr_trans_mask`) so missing DOFs and `local_scale` fall through cleanly in Stage 2
+/// without double-applying already-written DOFs.
+pub fn apply_resolved_pose_layers_to_transform_v_with_skip_mask(
+    layers: &[ResolvedPoseLayer],
+    pass: CrSkeletonPassOrder,
+    skel_scale: f32,
+    already_applied_additive_this_frame: bool,
+    pre_expr_rot_mask: Option<&[u64; 4]>,
+    pre_expr_trans_mask: Option<&[u64; 4]>,
     local_transforms: &mut [RageTransformV],
 ) -> usize {
     let mut written = 0usize;
@@ -526,6 +1237,8 @@ pub fn apply_resolved_pose_layers_to_transform_v(
         if layer_w <= 0.0 || layer.writes.is_empty() {
             continue;
         }
+        let canon_to_rest_obj =
+            sanitize_canon_to_rest_obj_rot(Quat::from_array(layer.canon_to_rest_obj_rot));
         for w_entry in &layer.writes {
             let idx = w_entry.bone_index as usize;
             if idx >= local_transforms.len() {
@@ -540,6 +1253,8 @@ pub fn apply_resolved_pose_layers_to_transform_v(
                 continue;
             }
 
+            let skip_rot = pre_expr_rot_mask.is_some_and(|mask| bone_mask_contains(mask, idx));
+            let skip_trans = pre_expr_trans_mask.is_some_and(|mask| bone_mask_contains(mask, idx));
             let cur = &mut local_transforms[idx];
             let mut touched = false;
             let parent_obj = Quat::from_xyzw(
@@ -549,30 +1264,33 @@ pub fn apply_resolved_pose_layers_to_transform_v(
                 w_entry.parent_rest_obj_rot[3],
             );
 
-            if let Some(rot_in) = w_entry.local_rotation {
-                let rest_loc = Quat::from_xyzw(
-                    w_entry.rest_local_rot[0],
-                    w_entry.rest_local_rot[1],
-                    w_entry.rest_local_rot[2],
-                    w_entry.rest_local_rot[3],
-                );
-                if let Some(new_q) = retarget_local_rotation(
-                    cur.rotation_quat(),
-                    rest_loc,
-                    parent_obj,
-                    rot_in,
-                    layer.mode,
-                    layer.retarget,
-                    effective_w,
-                ) {
-                    cur.rotation = [new_q.x, new_q.y, new_q.z, new_q.w];
-                    touched = true;
+            if !skip_rot {
+                if let Some(rot_in) = w_entry.local_rotation {
+                    let rest_loc = Quat::from_xyzw(
+                        w_entry.rest_local_rot[0],
+                        w_entry.rest_local_rot[1],
+                        w_entry.rest_local_rot[2],
+                        w_entry.rest_local_rot[3],
+                    );
+                    if let Some(new_q) = retarget_local_rotation_with_align(
+                        cur.rotation_quat(),
+                        rest_loc,
+                        parent_obj,
+                        rot_in,
+                        layer.mode,
+                        layer.retarget,
+                        effective_w,
+                        canon_to_rest_obj,
+                    ) {
+                        cur.rotation = [new_q.x, new_q.y, new_q.z, new_q.w];
+                        touched = true;
+                    }
                 }
             }
 
-            if w_entry.apply_translation {
+            if !skip_trans && w_entry.apply_translation {
                 if let Some(pos_in) = w_entry.local_translation {
-                    if let Some(new_p) = retarget_local_translation(
+                    if let Some(new_p) = retarget_local_translation_with_align(
                         cur.translation_vec3(),
                         Vec3::from_array(w_entry.rest_local_pos),
                         parent_obj,
@@ -581,6 +1299,7 @@ pub fn apply_resolved_pose_layers_to_transform_v(
                         layer.mode,
                         layer.retarget,
                         effective_w,
+                        canon_to_rest_obj,
                     ) {
                         cur.translation[0] = new_p.x;
                         cur.translation[1] = new_p.y;
@@ -717,11 +1436,322 @@ pub fn compute_live_rest_object_rotations(
         };
         bones[i].rest_obj_rot = [obj.x, obj.y, obj.z, obj.w];
         bones[i].parent_rest_obj_rot = [parent_obj.x, parent_obj.y, parent_obj.z, parent_obj.w];
+        bones[i].retarget_rest_local_rot = bones[i].default_rot;
+        bones[i].retarget_parent_rest_obj_rot = bones[i].parent_rest_obj_rot;
     }
 }
 
-/// Pre-resolved bone indices for zero-allocation real-time arm-vs-torso/coat/gunbelt
-/// self-collision pushout and foot-floor anti-sinking clamp inside `crFrame::FastPoseAndUpdate`.
+/// Pre-resolved bone-index target for [`compute_live_tpose_retarget_frames`], derived from a
+/// data-driven [`backlot_bridge::RetargetRigProfile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedRetargetLimbTarget {
+    pub bone_index: u16,
+    pub child_index: u16,
+    pub canonical_dir: [f32; 3],
+    pub child_is_world_level: bool,
+}
+
+/// Compute hierarchical virtual T-pose retargeting frames (`retarget_rest_local_rot`,
+/// `retarget_parent_rest_obj_rot`) across all composite sub-skeletons so canonical `0°` T-pose
+/// `.bclip` deltas retarget cleanly onto A-pose / bent-limb rigs (RDR2, GTA VI, quadrupeds,
+/// and custom humanoids).
+///
+/// Each [`ResolvedRetargetLimbTarget`] aligns `bone_index` via a minimal swing rotation
+/// (guarded to `<= 85°`) so `child_index.default_pos` (when longer than `min_bone_len_m`)
+/// points along `canon_to_rest_obj * canonical_dir`, propagating the straightened virtual
+/// parent orientation top-down to all descendants (`Forearm`, `Hand`, `Foot`, fingers, attachments).
+/// Terminal ground-contact bones marked `child_is_world_level: true` preserve their world-level
+/// rest orientation instead of inheriting parent limb slant.
+pub fn compute_live_tpose_retarget_frames(
+    bones: &mut [LiveRestBone],
+    attach_bone_per_sub_skel: &[(usize, usize, Option<u16>)],
+    canon_to_rest_obj: Quat,
+    limb_child_targets: &[ResolvedRetargetLimbTarget],
+    min_bone_len_m: f32,
+) {
+    const MAX_SWING_ANGLE_RAD: f32 = 1.4835; // 85 deg safety guard against malformed/non-humanoid flips
+
+    let min_len = if min_bone_len_m.is_finite() && min_bone_len_m > 0.0 {
+        min_bone_len_m.max(1e-3)
+    } else {
+        1e-3
+    };
+
+    let n = bones.len();
+    let mut composite_parent = vec![-1i32; n];
+    for &(base, count, attach_bone) in attach_bone_per_sub_skel {
+        for local_i in 0..count {
+            let idx = base + local_i;
+            if idx >= n {
+                break;
+            }
+            let p_local = bones[idx].parent_index;
+            if p_local >= 0 {
+                let p_comp = base + p_local as usize;
+                if p_comp < n && p_comp != idx {
+                    composite_parent[idx] = p_comp as i32;
+                }
+            } else if let Some(attach) = attach_bone {
+                let p_comp = attach as usize;
+                if p_comp < n && p_comp != idx {
+                    composite_parent[idx] = p_comp as i32;
+                }
+            }
+        }
+    }
+
+    let mut targets: Vec<Option<(usize, Vec3)>> = vec![None; n];
+    let mut level_end_bones = vec![false; n];
+    for &target in limb_child_targets {
+        let b = target.bone_index as usize;
+        let c = target.child_index as usize;
+        if b >= n || c >= n || composite_parent[c] != b as i32 {
+            continue;
+        }
+        let child_pos = Vec3::from_array(bones[c].default_pos);
+        let canon_dir = Vec3::from_array(target.canonical_dir);
+        if !child_pos.is_finite()
+            || child_pos.length() <= min_len
+            || !canon_dir.is_finite()
+            || canon_dir.length_squared() <= 1e-10
+        {
+            continue;
+        }
+        targets[b] = Some((c, canon_dir));
+        if target.child_is_world_level {
+            level_end_bones[c] = true;
+        }
+    }
+
+    let q_align = sanitize_canon_to_rest_obj_rot(canon_to_rest_obj);
+    let mut resolved = vec![false; n];
+    let mut visiting = vec![false; n];
+    let mut virt_obj_rot = vec![Quat::IDENTITY; n];
+    let mut retarget_local = vec![[0.0f32, 0.0, 0.0, 1.0]; n];
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_virt(
+        idx: usize,
+        bones: &[LiveRestBone],
+        composite_parent: &[i32],
+        targets: &[Option<(usize, Vec3)>],
+        level_end_bones: &[bool],
+        q_align: Quat,
+        resolved: &mut [bool],
+        visiting: &mut [bool],
+        virt_obj_rot: &mut [Quat],
+        retarget_local: &mut [[f32; 4]],
+    ) -> Quat {
+        if resolved[idx] {
+            return virt_obj_rot[idx];
+        }
+        let raw_def = bones[idx].default_rot;
+        let local_q = Quat::from_xyzw(raw_def[0], raw_def[1], raw_def[2], raw_def[3]);
+        let local_q = if local_q.is_finite() && local_q.length_squared() > 1e-10 {
+            local_q.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        if visiting[idx] {
+            virt_obj_rot[idx] = local_q;
+            retarget_local[idx] = raw_def;
+            resolved[idx] = true;
+            return local_q;
+        }
+        visiting[idx] = true;
+        let parent_virt = if composite_parent[idx] >= 0 {
+            resolve_virt(
+                composite_parent[idx] as usize,
+                bones,
+                composite_parent,
+                targets,
+                level_end_bones,
+                q_align,
+                resolved,
+                visiting,
+                virt_obj_rot,
+                retarget_local,
+            )
+        } else {
+            Quat::IDENTITY
+        };
+        let curr_obj = (parent_virt * local_q).normalize();
+        let mut out_local = raw_def;
+        let mut out_virt = curr_obj;
+
+        if level_end_bones[idx] {
+            let rest_obj = Quat::from_array(bones[idx].rest_obj_rot);
+            if rest_obj.is_finite() && rest_obj.length_squared() > 1e-10 {
+                let rest_obj_n = rest_obj.normalize();
+                let level_local = (parent_virt.conjugate() * rest_obj_n).normalize();
+                if level_local.is_finite() {
+                    out_local = level_local.to_array();
+                    out_virt = rest_obj_n;
+                }
+            }
+        } else if let Some((child_idx, canon_dir)) = targets[idx] {
+            let child_pos = Vec3::from_array(bones[child_idx].default_pos);
+            let d_curr = curr_obj.mul_vec3(child_pos).normalize_or_zero();
+            let d_ref = q_align.mul_vec3(canon_dir).normalize_or_zero();
+            if let Some(q_swing) = safe_from_rotation_arc(d_curr, d_ref) {
+                let swing_angle = 2.0 * q_swing.w.clamp(-1.0, 1.0).acos();
+                if swing_angle.is_finite() && swing_angle <= MAX_SWING_ANGLE_RAD {
+                    let swung_obj = (q_swing * curr_obj).normalize();
+                    let swung_local = (parent_virt.conjugate() * q_swing * curr_obj).normalize();
+                    if swung_obj.is_finite() && swung_local.is_finite() {
+                        out_local = swung_local.to_array();
+                        out_virt = swung_obj;
+                    }
+                }
+            }
+        }
+
+        virt_obj_rot[idx] = out_virt;
+        retarget_local[idx] = out_local;
+        resolved[idx] = true;
+        visiting[idx] = false;
+        out_virt
+    }
+
+    for i in 0..n {
+        let _ = resolve_virt(
+            i,
+            bones,
+            &composite_parent,
+            &targets,
+            &level_end_bones,
+            q_align,
+            &mut resolved,
+            &mut visiting,
+            &mut virt_obj_rot,
+            &mut retarget_local,
+        );
+    }
+
+    for i in 0..n {
+        let parent_virt = if composite_parent[i] >= 0 {
+            virt_obj_rot[composite_parent[i] as usize]
+        } else {
+            Quat::IDENTITY
+        };
+        bones[i].retarget_rest_local_rot = retarget_local[i];
+        bones[i].retarget_parent_rest_obj_rot = parent_virt.to_array();
+    }
+}
+
+/// Compute pose-invariant rest-pose object-space bone positions `[x, y, z]` across all composite
+/// sub-skeletons directly from `crSkeletonData` (`default_rot` + `default_pos`) so
+/// `SkeletonMetrics::from_rest_pose_positions` is completely immune to crouch/sit/emote poses.
+pub fn compute_live_rest_object_positions(
+    bones: &[LiveRestBone],
+    attach_bone_per_sub_skel: &[(usize, usize, Option<u16>)],
+) -> Vec<[f32; 3]> {
+    let n = bones.len();
+    let mut composite_parent = vec![-1i32; n];
+    for &(base, count, attach_bone) in attach_bone_per_sub_skel {
+        for local_i in 0..count {
+            let idx = base + local_i;
+            if idx >= n {
+                break;
+            }
+            let p_local = bones[idx].parent_index;
+            if p_local >= 0 {
+                let p_comp = base + p_local as usize;
+                if p_comp < n && p_comp != idx {
+                    composite_parent[idx] = p_comp as i32;
+                }
+            } else if let Some(attach) = attach_bone {
+                let p_comp = attach as usize;
+                if p_comp < n && p_comp != idx {
+                    composite_parent[idx] = p_comp as i32;
+                }
+            }
+        }
+    }
+
+    let mut resolved = vec![false; n];
+    let mut visiting = vec![false; n];
+    let mut obj_pos = vec![Vec3::ZERO; n];
+    let mut obj_rot = vec![Quat::IDENTITY; n];
+
+    fn resolve_pos(
+        idx: usize,
+        bones: &[LiveRestBone],
+        composite_parent: &[i32],
+        resolved: &mut [bool],
+        visiting: &mut [bool],
+        obj_pos: &mut [Vec3],
+        obj_rot: &mut [Quat],
+    ) -> (Vec3, Quat) {
+        if resolved[idx] {
+            return (obj_pos[idx], obj_rot[idx]);
+        }
+        let local_q = Quat::from_xyzw(
+            bones[idx].default_rot[0],
+            bones[idx].default_rot[1],
+            bones[idx].default_rot[2],
+            bones[idx].default_rot[3],
+        );
+        let local_q = if local_q.is_finite() && local_q.length_squared() > 1e-10 {
+            local_q.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let local_p = Vec3::from_array(bones[idx].default_pos);
+        let local_p = if local_p.is_finite() {
+            local_p
+        } else {
+            Vec3::ZERO
+        };
+
+        if visiting[idx] {
+            obj_pos[idx] = local_p;
+            obj_rot[idx] = local_q;
+            resolved[idx] = true;
+            return (local_p, local_q);
+        }
+        visiting[idx] = true;
+        let (p_pos, p_rot) = if composite_parent[idx] >= 0 {
+            resolve_pos(
+                composite_parent[idx] as usize,
+                bones,
+                composite_parent,
+                resolved,
+                visiting,
+                obj_pos,
+                obj_rot,
+            )
+        } else {
+            (Vec3::ZERO, Quat::IDENTITY)
+        };
+        let out_p = p_pos + p_rot.mul_vec3(local_p);
+        let out_q = (p_rot * local_q).normalize();
+        obj_pos[idx] = out_p;
+        obj_rot[idx] = out_q;
+        resolved[idx] = true;
+        visiting[idx] = false;
+        (out_p, out_q)
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (p, _) = resolve_pos(
+            i,
+            bones,
+            &composite_parent,
+            &mut resolved,
+            &mut visiting,
+            &mut obj_pos,
+            &mut obj_rot,
+        );
+        out.push(p.to_array());
+    }
+    out
+}
+
+/// Pre-resolved bone indices and physics-calibrated anisotropic elliptical torso parameters
+/// for zero-allocation real-time arm-vs-torso/coat/gunbelt self-collision pushout inside
+/// `crFrame::FastPoseAndUpdate`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SelfCollisionArmIndices {
     pub enabled: bool,
@@ -736,19 +1766,81 @@ pub struct SelfCollisionArmIndices {
     pub r_upper_arm_idx: u16,
     pub r_forearm_idx: u16,
     pub r_hand_idx: u16,
-    pub l_foot_idx: u16,
-    pub r_foot_idx: u16,
-    /// Object-space Z of planted feet in neutral standing rest pose (e.g. `-0.90m` on RDR2 peds).
-    /// When `foot_floor_clamp_enabled` is true, if either foot drops below this Z, `root_idx` is
-    /// shifted upward so feet never clip into the ground.
-    pub foot_floor_z: f32,
-    pub foot_floor_clamp_enabled: bool,
-    /// Capsule radius around pelvis-to-chest axis (derived dynamically from actor shoulder width).
-    pub torso_radius_m: f32,
-    /// Forearm/hand capsule radius (derived dynamically from actor shoulder width).
+    /// Lateral torso half-width at the chest (`0.5 * max(chest_width_mm, waist_width_mm) / 1000.0`).
+    pub torso_half_width_m: f32,
+    /// Lateral torso half-width at the waist/pelvis (`0.5 * waist_width_mm / 1000.0`); when `> 0`,
+    /// the torso ellipsoid tapers anatomically from waist at `torso_bot` to chest at `chest_pos`.
+    pub waist_half_width_m: f32,
+    /// Anterior (front) torso depth from spine centerline (`max(chest_anterior_mm, belly_anterior_mm) / 1000.0`).
+    pub torso_depth_front_m: f32,
+    /// Posterior (back) torso depth from spine centerline (`max(chest_posterior_mm, belly_posterior_mm) / 1000.0`).
+    pub torso_depth_back_m: f32,
+    /// Lower pelvis/hip extension below `pelvis_idx` along `-up_axis` (`max(pelvis_anterior_mm, pelvis_posterior_mm) / 1000.0`).
+    pub torso_pelvis_ext_m: f32,
+    /// Forearm/hand cross-sectional radius (`effective_arm_radius_mm() / 1000.0`).
     pub arm_radius_m: f32,
+    /// Smooth outer $C^1$ cushion margin (`0.5 * arm_radius_m`).
+    pub soft_margin_m: f32,
     /// Smooth blend weight (`0.0..=1.0`) matching the active pose layer so blend-in never snaps.
     pub blend_weight: f32,
+    /// Bitmask of arms currently owned by active IK/6-DoF effectors (`bit 0 = left`, `bit 1 = right`)
+    /// so self-collision pushout never fights intentional handheld/corridor reaches.
+    pub skip_arms_mask: u8,
+}
+
+impl SelfCollisionArmIndices {
+    /// Construct an enabled anisotropic elliptical self-collision spec directly from
+    /// pose-invariant / ragdoll-calibrated [`SkeletonMetrics`] with zero magic multipliers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_skeleton_metrics(
+        root_idx: u16,
+        pelvis_idx: u16,
+        chest_idx: u16,
+        l_shoulder_parent_idx: i16,
+        l_upper_arm_idx: u16,
+        l_forearm_idx: u16,
+        l_hand_idx: u16,
+        r_shoulder_parent_idx: i16,
+        r_upper_arm_idx: u16,
+        r_forearm_idx: u16,
+        r_hand_idx: u16,
+        metrics: &SkeletonMetrics,
+    ) -> Self {
+        let torso_half_width_m =
+            0.5 * (f32::from(metrics.chest_width_mm.max(metrics.waist_width_mm)) / 1000.0);
+        let waist_half_width_m = 0.5 * (f32::from(metrics.waist_width_mm) / 1000.0);
+        let torso_depth_front_m =
+            f32::from(metrics.chest_anterior_mm.max(metrics.belly_anterior_mm)) / 1000.0;
+        let torso_depth_back_m =
+            f32::from(metrics.chest_posterior_mm.max(metrics.belly_posterior_mm)) / 1000.0;
+        let torso_pelvis_ext_m =
+            f32::from(metrics.pelvis_anterior_mm.max(metrics.pelvis_posterior_mm)) / 1000.0;
+        let arm_radius_m = f32::from(metrics.effective_arm_radius_mm()) / 1000.0;
+        let soft_margin_m = 0.5 * arm_radius_m;
+        Self {
+            enabled: true,
+            root_idx,
+            pelvis_idx,
+            chest_idx,
+            l_shoulder_parent_idx,
+            l_upper_arm_idx,
+            l_forearm_idx,
+            l_hand_idx,
+            r_shoulder_parent_idx,
+            r_upper_arm_idx,
+            r_forearm_idx,
+            r_hand_idx,
+            torso_half_width_m,
+            waist_half_width_m,
+            torso_depth_front_m,
+            torso_depth_back_m,
+            torso_pelvis_ext_m,
+            arm_radius_m,
+            soft_margin_m,
+            blend_weight: 0.0,
+            skip_arms_mask: 0,
+        }
+    }
 }
 
 /// Closest points `(p_on_a, p_on_b)` between finite 3D line segments `a0..a1` and `b0..b1`.
@@ -791,19 +1883,23 @@ fn closest_points_segments(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> (Vec3, Vec
     (a0 + d1 * s, b0 + d2 * t)
 }
 
-/// Push a single arm (`shoulder -> elbow -> hand`) cleanly outside the actor's torso/coat/gunbelt
-/// capsule (`pelvis -> chest`) by applying a minimal swing rotation to `local_transforms[upper_idx]`.
+/// Push a single arm (`shoulder -> elbow -> hand`) cleanly outside the actor's anisotropic
+/// elliptical torso/coat/gunbelt capsule (`torso_bot -> chest_pos`) by applying a minimal swing
+/// rotation to `local_transforms[upper_idx]`.
 #[allow(clippy::too_many_arguments)]
 fn push_arm_outside_torso_capsule(
     local_transforms: &mut [RageTransformV],
     object_transforms: &[RageTransformV],
-    pelvis_pos: Vec3,
+    torso_bot: Vec3,
     chest_pos: Vec3,
+    right_axis: Vec3,
+    forward_axis: Vec3,
+    up_axis: Vec3,
+    spec: &SelfCollisionArmIndices,
     shoulder_parent_idx: i16,
     upper_idx: usize,
     forearm_idx: usize,
     hand_idx: usize,
-    min_dist: f32,
     outward_fallback_dir: Vec3,
     blend_weight: f32,
 ) -> bool {
@@ -822,10 +1918,34 @@ fn push_arm_outside_torso_capsule(
         return false;
     }
 
-    // Up to 3 lightweight spherical-arc iterations (~60 ns) with a C1-smooth soft cushion
-    // (`SOFT_MARGIN = 0.035m`) so arms glide cleanly around the torso with zero boundary jitter.
-    const SOFT_MARGIN: f32 = 0.035;
-    let trigger_dist = min_dist + SOFT_MARGIN;
+    let arm_r = if spec.arm_radius_m.is_finite() && spec.arm_radius_m > 0.0 {
+        spec.arm_radius_m
+    } else {
+        0.0
+    };
+    let half_width = if spec.torso_half_width_m.is_finite() && spec.torso_half_width_m > 0.0 {
+        spec.torso_half_width_m
+    } else {
+        0.0
+    };
+    let depth_front = if spec.torso_depth_front_m.is_finite() && spec.torso_depth_front_m > 0.0 {
+        spec.torso_depth_front_m
+    } else {
+        0.0
+    };
+    let depth_back = if spec.torso_depth_back_m.is_finite() && spec.torso_depth_back_m > 0.0 {
+        spec.torso_depth_back_m
+    } else {
+        0.0
+    };
+    let soft_margin = if spec.soft_margin_m.is_finite() && spec.soft_margin_m > 0.0 {
+        spec.soft_margin_m
+    } else {
+        0.0
+    };
+
+    // Up to 3 lightweight spherical-arc iterations (~60 ns) against the anisotropic elliptical
+    // torso cross-section with a C1-smooth soft cushion so arms glide cleanly around the torso.
     let mut total_delta_obj = Quat::IDENTITY;
     let mut any_push = false;
     let mut el_pos = el_orig;
@@ -833,37 +1953,61 @@ fn push_arm_outside_torso_capsule(
 
     for _ in 0..3 {
         // Test only the forearm-to-hand segment against the torso capsule: the upper arm attaches
-        // directly to the shoulder socket (~0.18m from spine), so testing mid-upper-arm against a
-        // >0.20m torso capsule causes false shoulder pushouts and jitter on clear hanging arms.
-        let (p_torso, p_arm) = closest_points_segments(pelvis_pos, chest_pos, el_pos, hn_pos);
-        let dist = (p_arm - p_torso).length();
+        // directly to the shoulder socket, so testing mid-upper-arm against the torso capsule
+        // causes false shoulder pushouts and jitter on clear hanging arms.
+        let (p_torso, p_arm) = closest_points_segments(torso_bot, chest_pos, el_pos, hn_pos);
+        let diff = p_arm - p_torso;
+        let dx = diff.dot(right_axis);
+        let dy = diff.dot(forward_axis);
+        let dz = diff.dot(up_axis);
 
-        if dist >= trigger_dist {
-            break;
-        }
-
-        // Compute horizontal-biased outward escape normal so arms swing cleanly around torso/belt
-        // rather than popping upward into the armpit.
-        let mut diff = p_arm - p_torso;
-        diff.z *= 0.2;
-        let escape_dir = if diff.length_squared() > 1e-6 {
-            diff.normalize()
+        let torso_len = (chest_pos - torso_bot).length();
+        let s_torso = if torso_len > 1e-4 {
+            ((p_torso - torso_bot).dot(up_axis) / torso_len).clamp(0.0, 1.0)
         } else {
-            outward_fallback_dir.normalize_or_zero()
+            1.0
         };
-        if escape_dir.length_squared() <= 1e-6 {
-            break;
-        }
-
-        // C1-smooth pushout: zero at `min_dist + SOFT_MARGIN`, smoothly increasing to full
-        // clearance below `min_dist` (eliminates the 1.5 cm step-discontinuity jitter!).
-        let pen = if dist >= min_dist {
-            let t = (trigger_dist - dist) / SOFT_MARGIN;
-            0.5 * SOFT_MARGIN * t * t
+        let waist_hw = if spec.waist_half_width_m.is_finite() && spec.waist_half_width_m > 0.0 {
+            spec.waist_half_width_m.min(half_width)
         } else {
-            (min_dist - dist) + 0.5 * SOFT_MARGIN
+            half_width
         };
-        if pen <= 1e-4 {
+        let tapered_hw = waist_hw + (half_width - waist_hw) * s_torso;
+
+        let rx = (tapered_hw + arm_r).max(0.05);
+        let ry = ((if dy >= 0.0 { depth_front } else { depth_back }) + arm_r).max(0.05);
+        let rz = rx.min(ry);
+
+        let radial = dx.hypot(dy).hypot(dz);
+        let u = (dx / rx).hypot(dy / ry).hypot(dz / rz);
+
+        let (escape_dir, pen) = if u <= 1e-6 {
+            let dir = outward_fallback_dir.normalize_or_zero();
+            (dir, rz + 0.5 * soft_margin)
+        } else {
+            let r_surf = radial / u;
+            let signed_clearance = radial - r_surf;
+            if signed_clearance >= soft_margin {
+                break;
+            }
+            let pen = if signed_clearance >= 0.0 {
+                let t = (soft_margin - signed_clearance) / soft_margin;
+                0.5 * soft_margin * t * t
+            } else {
+                (-signed_clearance) + 0.5 * soft_margin
+            };
+            let grad_x = dx / (rx * rx);
+            let grad_y = dy / (ry * ry);
+            let grad = right_axis * grad_x + forward_axis * grad_y;
+            let dir = if grad.length_squared() > 1e-10 {
+                grad.normalize()
+            } else {
+                outward_fallback_dir.normalize_or_zero()
+            };
+            (dir, pen)
+        };
+
+        if escape_dir.length_squared() <= 1e-6 || !pen.is_finite() || pen <= 1e-4 {
             break;
         }
         let pushed_pt = p_arm + escape_dir * pen;
@@ -912,8 +2056,12 @@ fn push_arm_outside_torso_capsule(
     true
 }
 
-/// Real-time arm-vs-torso/coat/gunbelt self-collision solver running directly on live
-/// `RageTransformV` local/object buffers with zero allocations.
+/// Real-time anisotropic elliptical arm-vs-torso/coat/gunbelt self-collision solver running directly
+/// on live `RageTransformV` local/object buffers with zero allocations.
+///
+/// Derives the torso's live orthonormal `(right_axis, forward_axis, up_axis)` frame directly from
+/// `object_transforms` (`pelvis`, `chest`, `L_UpperArm`, `R_UpperArm`) so it works identically in
+/// both RAGE (`+Y` forward) and Backlot canonical (`-Y` forward) spaces as well as leaning/prone poses.
 ///
 /// Returns the number of arms pushed outside the torso capsule (`0`, `1`, or `2`).
 pub fn resolve_arm_torso_self_collision(
@@ -934,73 +2082,88 @@ pub fn resolve_arm_torso_self_collision(
     if !pelvis_pos.is_finite() || !chest_pos.is_finite() {
         return 0;
     }
-    // Extend capsule slightly below pelvis (-0.12m) to protect hip/gunbelt/holster volume.
-    let torso_bot = pelvis_pos - Vec3::new(0.0, 0.0, 0.12);
-    let min_dist = (spec.torso_radius_m + spec.arm_radius_m).clamp(0.14, 0.45);
-    let blend_weight = if spec.blend_weight.is_finite() && spec.blend_weight > 0.0 {
-        spec.blend_weight.clamp(0.0, 1.0)
+    if !spec.blend_weight.is_finite() || spec.blend_weight <= 0.0 {
+        return 0;
+    }
+    let blend_weight = spec.blend_weight.clamp(0.0, 1.0);
+
+    // Derive the torso's live orthonormal `(right_axis, forward_axis, up_axis)` frame directly
+    // from live object-space spine and shoulder positions (exact in both RAGE and Canonical spaces).
+    let up_axis = (chest_pos - pelvis_pos).normalize_or(Vec3::Z);
+    let sh_span = if (spec.l_upper_arm_idx as usize) < object_transforms.len()
+        && (spec.r_upper_arm_idx as usize) < object_transforms.len()
+    {
+        let l_sh = object_transforms[spec.l_upper_arm_idx as usize].translation_vec3();
+        let r_sh = object_transforms[spec.r_upper_arm_idx as usize].translation_vec3();
+        if l_sh.is_finite() && r_sh.is_finite() {
+            r_sh - l_sh
+        } else {
+            Vec3::X
+        }
     } else {
-        1.0
+        Vec3::X
     };
+    let right_proj = sh_span - up_axis * sh_span.dot(up_axis);
+    let right_axis = if right_proj.is_finite() && right_proj.length_squared() > 1e-6 {
+        right_proj.normalize()
+    } else {
+        let ref_axis = if up_axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        (ref_axis - up_axis * ref_axis.dot(up_axis)).normalize_or(Vec3::X)
+    };
+    let forward_axis = up_axis.cross(right_axis).normalize_or(Vec3::Y);
+
+    let pelvis_ext = if spec.torso_pelvis_ext_m.is_finite() && spec.torso_pelvis_ext_m > 0.0 {
+        spec.torso_pelvis_ext_m
+    } else {
+        0.0
+    };
+    let torso_bot = pelvis_pos - up_axis * pelvis_ext;
+
+    let left_fallback = (-right_axis + forward_axis * 0.25).normalize_or(-right_axis);
+    let right_fallback = (right_axis + forward_axis * 0.25).normalize_or(right_axis);
 
     let mut pushed = 0usize;
-    if push_arm_outside_torso_capsule(
-        local_transforms,
-        object_transforms,
-        torso_bot,
-        chest_pos,
-        spec.l_shoulder_parent_idx,
-        spec.l_upper_arm_idx as usize,
-        spec.l_forearm_idx as usize,
-        spec.l_hand_idx as usize,
-        min_dist,
-        Vec3::new(-1.0, 0.25, 0.0),
-        blend_weight,
-    ) {
+    if (spec.skip_arms_mask & 1) == 0
+        && push_arm_outside_torso_capsule(
+            local_transforms,
+            object_transforms,
+            torso_bot,
+            chest_pos,
+            right_axis,
+            forward_axis,
+            up_axis,
+            spec,
+            spec.l_shoulder_parent_idx,
+            spec.l_upper_arm_idx as usize,
+            spec.l_forearm_idx as usize,
+            spec.l_hand_idx as usize,
+            left_fallback,
+            blend_weight,
+        )
+    {
         pushed += 1;
     }
-    if push_arm_outside_torso_capsule(
-        local_transforms,
-        object_transforms,
-        torso_bot,
-        chest_pos,
-        spec.r_shoulder_parent_idx,
-        spec.r_upper_arm_idx as usize,
-        spec.r_forearm_idx as usize,
-        spec.r_hand_idx as usize,
-        min_dist,
-        Vec3::new(1.0, 0.25, 0.0),
-        blend_weight,
-    ) {
+    if (spec.skip_arms_mask & 2) == 0
+        && push_arm_outside_torso_capsule(
+            local_transforms,
+            object_transforms,
+            torso_bot,
+            chest_pos,
+            right_axis,
+            forward_axis,
+            up_axis,
+            spec,
+            spec.r_shoulder_parent_idx,
+            spec.r_upper_arm_idx as usize,
+            spec.r_forearm_idx as usize,
+            spec.r_hand_idx as usize,
+            right_fallback,
+            blend_weight,
+        )
+    {
         pushed += 1;
     }
 
-    // Bidirectional foot-floor ground lock: keeps the lowest planted foot flush on the standing
-    // ground plane (`foot_floor_z`, with a 4 mm deadband) so straight legs never sink into the
-    // ground AND bent knees never float above it.
-    if spec.foot_floor_clamp_enabled && spec.foot_floor_z.is_finite() {
-        let lf_idx = spec.l_foot_idx as usize;
-        let rf_idx = spec.r_foot_idx as usize;
-        let root_idx = spec.root_idx as usize;
-        if lf_idx < object_transforms.len()
-            && rf_idx < object_transforms.len()
-            && root_idx < local_transforms.len()
-        {
-            let lf_z = object_transforms[lf_idx].translation[2];
-            let rf_z = object_transforms[rf_idx].translation[2];
-            if lf_z.is_finite() && rf_z.is_finite() {
-                let min_foot_z = lf_z.min(rf_z);
-                let foot_err = spec.foot_floor_z - min_foot_z;
-                if foot_err.abs() > 0.004 {
-                    let delta_z = foot_err.clamp(-0.18, 0.35) * blend_weight;
-                    if delta_z.abs() > 0.002 {
-                        local_transforms[root_idx].translation[2] += delta_z;
-                        pushed += 1;
-                    }
-                }
-            }
-        }
-    }
     pushed
 }
 
@@ -1051,6 +2214,793 @@ impl RageMat34V {
             pos: [m.rows[0][3], m.rows[1][3], m.rows[2][3], 1.0],
         }
     }
+}
+
+/// Pre-resolved live Stage-2 analytic 2-bone IK pin queued into the lock-free SPMC snapshot ring
+/// so worker-thread `crFrame::FastPoseAndUpdate` / `crSkeleton::Update` performs zero allocations,
+/// zero locks, and zero `crSkeletonData` pointer chasing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveTwoBoneIkPin {
+    pub upper_parent_idx: i16,
+    pub upper_idx: u16,
+    pub mid_idx: u16,
+    pub end_idx: u16,
+    pub target_world: [f32; 3],
+    pub pole_world: [f32; 3],
+    pub weight: f32,
+    pub keep_end_level: bool,
+}
+
+/// Pre-resolved live Stage-2 6-DoF limb effector queued into the lock-free SPMC snapshot ring
+/// so worker-thread `crFrame::FastPoseAndUpdate` / `crSkeleton::Update` tracks world-space
+/// socket targets (including non-zero tool/bottle `source_offset_local` and canonical world
+/// orientation) with zero allocations, zero locks, and zero `crSkeletonData` pointer chasing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveSixDofEffector {
+    pub upper_parent_idx: i16,
+    pub upper_idx: u16,
+    pub mid_idx: u16,
+    pub end_idx: u16,
+    /// Socket offset in canonical `end_idx` local space (e.g. `[-0.14, 0, 0]` for held bottle tip).
+    pub source_offset_local: [f32; 3],
+    /// Socket rotation in canonical `end_idx` local space.
+    pub source_rot_local: [f32; 4],
+    /// Desired world-space position of the socket tip.
+    pub target_world: [f32; 3],
+    /// Optional desired world-space canonical orientation of the socket.
+    pub target_rot_canon_world: Option<[f32; 4]>,
+    /// Pre-aligned live `end_idx` rest object orientation (`rest_root_to_live_root * rest_obj_rot`).
+    pub end_live_rest_obj_rot: [f32; 4],
+    pub position_weight: f32,
+    pub orientation_weight: f32,
+    pub is_leg: bool,
+}
+
+/// Zero-allocation `Copy` snapshot payload for Stage-2 live 2-bone IK pins, 6-DoF effectors, and
+/// pelvis offset:
+/// `(live_ik_pins, live_six_dof_effectors, live_pelvis_offset_world, pelvis_bone_idx, pelvis_parent_idx)`.
+pub type LiveIkPelvisSnapshot = (
+    [Option<LiveTwoBoneIkPin>; 4],
+    [Option<LiveSixDofEffector>; 4],
+    Option<([f32; 3], f32)>,
+    u16,
+    i16,
+);
+
+#[inline]
+fn rage_mat34v_is_valid(pm: &RageMat34V) -> bool {
+    let r = Vec3::new(pm.right[0], pm.right[1], pm.right[2]);
+    let f = Vec3::new(pm.forward[0], pm.forward[1], pm.forward[2]);
+    let u = Vec3::new(pm.up[0], pm.up[1], pm.up[2]);
+    let pos = Vec3::new(pm.pos[0], pm.pos[1], pm.pos[2]);
+    r.is_finite()
+        && f.is_finite()
+        && u.is_finite()
+        && pos.is_finite()
+        && r.length_squared() > 1e-8
+        && f.length_squared() > 1e-8
+        && u.length_squared() > 1e-8
+}
+
+/// Transform a world-space point `p_world` into entity object space using the orthogonal inverse
+/// of `[pm.right, pm.forward, pm.up]` and origin `pm.pos` (safely handling non-unit scale via
+/// squared axis length).
+#[inline]
+pub fn world_to_entity_object(pm: &RageMat34V, p_world: Vec3) -> Vec3 {
+    let r = Vec3::new(pm.right[0], pm.right[1], pm.right[2]);
+    let f = Vec3::new(pm.forward[0], pm.forward[1], pm.forward[2]);
+    let u = Vec3::new(pm.up[0], pm.up[1], pm.up[2]);
+    let pos = Vec3::new(pm.pos[0], pm.pos[1], pm.pos[2]);
+    let d = p_world - pos;
+    let r_sq = r.length_squared();
+    let f_sq = f.length_squared();
+    let u_sq = u.length_squared();
+    let rx = if r_sq > 1e-8 { d.dot(r) / r_sq } else { 0.0 };
+    let fy = if f_sq > 1e-8 { d.dot(f) / f_sq } else { 0.0 };
+    let uz = if u_sq > 1e-8 { d.dot(u) / u_sq } else { 0.0 };
+    Vec3::new(rx, fy, uz)
+}
+
+#[inline]
+fn world_delta_to_entity_object(pm: &RageMat34V, delta_world: Vec3) -> Vec3 {
+    let r = Vec3::new(pm.right[0], pm.right[1], pm.right[2]);
+    let f = Vec3::new(pm.forward[0], pm.forward[1], pm.forward[2]);
+    let u = Vec3::new(pm.up[0], pm.up[1], pm.up[2]);
+    let r_sq = r.length_squared();
+    let f_sq = f.length_squared();
+    let u_sq = u.length_squared();
+    let rx = if r_sq > 1e-8 {
+        delta_world.dot(r) / r_sq
+    } else {
+        0.0
+    };
+    let fy = if f_sq > 1e-8 {
+        delta_world.dot(f) / f_sq
+    } else {
+        0.0
+    };
+    let uz = if u_sq > 1e-8 {
+        delta_world.dot(u) / u_sq
+    } else {
+        0.0
+    };
+    Vec3::new(rx, fy, uz)
+}
+
+/// $C^1$-smooth `tanh` soft-stretch distance mapping across `0.94..0.992 * (L1 + L2)` matching
+/// `backlot_stage::ik::soft_stretch_ik_reach` so knees/elbows never snap on full extension.
+#[inline]
+fn soft_stretch_ik_reach(raw_dist: f32, upper_len: f32, lower_len: f32) -> f32 {
+    let total_len = (upper_len + lower_len).max(1e-4);
+    let soft_start = (total_len * 0.94).max(1e-4);
+    let max_reach = (total_len * 0.992).max(soft_start + 1e-5);
+    let soft_span = (max_reach - soft_start).max(1e-5);
+    let diff_reach = (upper_len - lower_len).abs();
+    let min_reach = diff_reach
+        .max(0.02_f32.min(max_reach * 0.99))
+        .min(max_reach);
+
+    if raw_dist <= min_reach {
+        min_reach
+    } else if raw_dist <= soft_start {
+        raw_dist
+    } else {
+        let u = ((raw_dist - soft_start) / soft_span).max(0.0);
+        (soft_start + soft_span * u.tanh()).clamp(min_reach, max_reach)
+    }
+}
+
+/// Shortest-arc quaternion mapping `from` to `to` with full finiteness, zero-length, and
+/// anti-parallel guards (`w >= 0` guaranteed for smooth `Quat::IDENTITY.slerp`).
+#[inline]
+fn safe_from_rotation_arc(from: Vec3, to: Vec3) -> Option<Quat> {
+    if !from.is_finite() || !to.is_finite() {
+        return None;
+    }
+    let f_sq = from.length_squared();
+    let t_sq = to.length_squared();
+    if f_sq <= 1e-10 || t_sq <= 1e-10 {
+        return None;
+    }
+    let fn_v = from / f_sq.sqrt();
+    let tn_v = to / t_sq.sqrt();
+    let dot = fn_v.dot(tn_v);
+    let q = if dot >= 0.999_999 {
+        Quat::IDENTITY
+    } else if dot <= -0.999_999 {
+        let fallback = if fn_v.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let axis = fn_v.cross(fallback);
+        let axis_len = axis.length();
+        if !axis_len.is_finite() || axis_len <= 1e-6 {
+            return None;
+        }
+        Quat::from_axis_angle(axis / axis_len, core::f32::consts::PI)
+    } else {
+        Quat::from_rotation_arc(fn_v, tn_v)
+    };
+    if q.is_finite() && q.length_squared() > 1e-10 {
+        let mut qn = q.normalize();
+        if qn.w < 0.0 {
+            qn = -qn;
+        }
+        Some(qn)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation Stage-2 pelvis offset pass directly on a live `RageTransformV` skeleton.
+///
+/// Converts `delta_world * weight` into entity object space, clamps to
+/// [`MAX_SAFE_BONE_TRANSLATION_DELTA_M`], transforms into `pelvis_idx`'s parent-local space, and
+/// adds the delta onto `local_transforms[pelvis_idx].translation`.
+///
+/// Callers with an FK rebuilder (`crSkeleton::Update`) should rebuild `object_transforms` before
+/// running [`apply_live_two_bone_ik_pins`] so hip origins reflect the shifted pelvis.
+pub fn apply_live_pelvis_offset(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    pelvis_idx: u16,
+    pelvis_parent_idx: i16,
+    pelvis_offset_world: Option<([f32; 3], f32)>,
+) -> bool {
+    let Some((delta_arr, weight)) = pelvis_offset_world else {
+        return false;
+    };
+    if !weight.is_finite() || weight <= 1e-4 || !rage_mat34v_is_valid(parent_matrix) {
+        return false;
+    }
+    let idx = pelvis_idx as usize;
+    if idx >= local_transforms.len() {
+        return false;
+    }
+    let delta_world = Vec3::from_array(delta_arr);
+    if !delta_world.is_finite() {
+        return false;
+    }
+    let w = weight.clamp(0.0, 1.0);
+    let scaled_world = delta_world * w;
+    if !scaled_world.is_finite() || scaled_world.length_squared() <= 1e-10 {
+        return false;
+    }
+
+    let mut obj_delta = world_delta_to_entity_object(parent_matrix, scaled_world);
+    let len = obj_delta.length();
+    if !obj_delta.is_finite() || !len.is_finite() || len <= 1e-6 {
+        return false;
+    }
+    if len > MAX_SAFE_BONE_TRANSLATION_DELTA_M {
+        obj_delta *= MAX_SAFE_BONE_TRANSLATION_DELTA_M / len;
+    }
+
+    let local_delta = if pelvis_parent_idx >= 0
+        && (pelvis_parent_idx as usize) < object_transforms.len()
+    {
+        let p_tf = &object_transforms[pelvis_parent_idx as usize];
+        let unscaled = p_tf.rotation_quat().conjugate().mul_vec3(obj_delta);
+        let ps = p_tf.scale_vec3();
+        let inv_s = Vec3::new(
+            if ps.x.is_finite() && ps.x.abs() > 0.1 && ps.x.abs() < 10.0 {
+                1.0 / ps.x
+            } else {
+                1.0
+            },
+            if ps.y.is_finite() && ps.y.abs() > 0.1 && ps.y.abs() < 10.0 {
+                1.0 / ps.y
+            } else {
+                1.0
+            },
+            if ps.z.is_finite() && ps.z.abs() > 0.1 && ps.z.abs() < 10.0 {
+                1.0 / ps.z
+            } else {
+                1.0
+            },
+        );
+        unscaled * inv_s
+    } else {
+        obj_delta
+    };
+
+    let cur_t = local_transforms[idx].translation_vec3();
+    if !local_delta.is_finite() || !cur_t.is_finite() {
+        return false;
+    }
+    let next_t = cur_t + local_delta;
+    if !next_t.is_finite() {
+        return false;
+    }
+    local_transforms[idx].translation[0] = next_t.x;
+    local_transforms[idx].translation[1] = next_t.y;
+    local_transforms[idx].translation[2] = next_t.z;
+    true
+}
+
+/// Zero-allocation Stage-2 analytic 2-bone IK solver directly on a live `RageTransformV` skeleton.
+///
+/// For each active pin (`weight > 1e-4`), transforms `target_world` and `pole_world` into entity
+/// object space, applies the $C^1$ `tanh` soft-stretch damper across `0.94..0.992 * (L1 + L2)`,
+/// solves the exact law-of-cosines triangle in the `(upper -> target, pole)` plane, writes
+/// minimal parent-conjugated swing deltas to `upper_idx` and `mid_idx`, and when
+/// `pin.keep_end_level` is `true`, counter-rotates `end_idx` so boots stay flat on the ground.
+///
+/// Returns the number of pins solved (`0..=4`).
+pub fn apply_live_two_bone_ik_pins(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    pins: &[Option<LiveTwoBoneIkPin>; 4],
+) -> usize {
+    if !rage_mat34v_is_valid(parent_matrix) {
+        return 0;
+    }
+    let mut solved = 0usize;
+    for pin_opt in pins {
+        let Some(pin) = pin_opt else {
+            continue;
+        };
+        if !pin.weight.is_finite() || pin.weight <= 1e-4 {
+            continue;
+        }
+        let upper_idx = pin.upper_idx as usize;
+        let mid_idx = pin.mid_idx as usize;
+        let end_idx = pin.end_idx as usize;
+        if upper_idx >= local_transforms.len()
+            || mid_idx >= local_transforms.len()
+            || end_idx >= local_transforms.len()
+            || upper_idx >= object_transforms.len()
+            || mid_idx >= object_transforms.len()
+            || end_idx >= object_transforms.len()
+            || upper_idx == mid_idx
+            || mid_idx == end_idx
+            || upper_idx == end_idx
+        {
+            continue;
+        }
+
+        let target_world = Vec3::from_array(pin.target_world);
+        let pole_world = Vec3::from_array(pin.pole_world);
+        if !target_world.is_finite() || !pole_world.is_finite() {
+            continue;
+        }
+
+        let target_obj = world_to_entity_object(parent_matrix, target_world);
+        let pole_obj = world_to_entity_object(parent_matrix, pole_world);
+        let upper_pos = object_transforms[upper_idx].translation_vec3();
+        let mid_pos = object_transforms[mid_idx].translation_vec3();
+        let end_pos = object_transforms[end_idx].translation_vec3();
+        if !target_obj.is_finite()
+            || !pole_obj.is_finite()
+            || !upper_pos.is_finite()
+            || !mid_pos.is_finite()
+            || !end_pos.is_finite()
+        {
+            continue;
+        }
+
+        let v_upper_orig = mid_pos - upper_pos;
+        let v_lower_orig = end_pos - mid_pos;
+        let l1 = v_upper_orig.length();
+        let l2 = v_lower_orig.length();
+        if !l1.is_finite() || !l2.is_finite() || l1 <= 0.05 || l2 <= 0.05 {
+            continue;
+        }
+
+        let to_target = target_obj - upper_pos;
+        let raw_dist = to_target.length();
+        if !to_target.is_finite() || !raw_dist.is_finite() {
+            continue;
+        }
+
+        let clamped_dist = soft_stretch_ik_reach(raw_dist, l1, l2);
+        let dir = if raw_dist > 1e-5 {
+            to_target / raw_dist
+        } else {
+            Vec3::NEG_Z
+        };
+
+        // Orthonormal bend axis in the `(upper -> target, pole)` plane with safe fallback if
+        // `pole_obj` is collinear with `upper -> target`.
+        let to_pole = pole_obj - upper_pos;
+        let proj = if to_pole.is_finite() {
+            to_pole - dir * to_pole.dot(dir)
+        } else {
+            Vec3::ZERO
+        };
+        let proj_sq = proj.length_squared();
+        let bend_axis = if proj_sq.is_finite() && proj_sq > 1e-6 {
+            proj / proj_sq.sqrt()
+        } else {
+            let cur_bend = v_upper_orig - dir * v_upper_orig.dot(dir);
+            let cur_sq = cur_bend.length_squared();
+            if cur_sq.is_finite() && cur_sq > 1e-6 {
+                cur_bend / cur_sq.sqrt()
+            } else {
+                let fallback = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                let cross = dir.cross(fallback);
+                let cross_len = cross.length();
+                if cross_len.is_finite() && cross_len > 1e-6 {
+                    cross / cross_len
+                } else {
+                    Vec3::X
+                }
+            }
+        };
+
+        let denom_alpha = 2.0 * l1 * clamped_dist;
+        if !denom_alpha.is_finite() || denom_alpha <= 1e-6 {
+            continue;
+        }
+        let cos_alpha_raw = (l1 * l1 + clamped_dist * clamped_dist - l2 * l2) / denom_alpha;
+        if !cos_alpha_raw.is_finite() {
+            continue;
+        }
+        let cos_alpha = cos_alpha_raw.clamp(-1.0, 1.0);
+        let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+
+        let new_mid_pos = upper_pos + dir * (l1 * cos_alpha) + bend_axis * (l1 * sin_alpha);
+        let new_end_pos = upper_pos + dir * clamped_dist;
+        if !new_mid_pos.is_finite() || !new_end_pos.is_finite() {
+            continue;
+        }
+
+        let Some(q_upper_obj) = safe_from_rotation_arc(v_upper_orig, new_mid_pos - upper_pos)
+        else {
+            continue;
+        };
+        let w = pin.weight.clamp(0.0, 1.0);
+        let q_upper_obj_w = Quat::IDENTITY.slerp(q_upper_obj, w).normalize();
+        if !q_upper_obj_w.is_finite() {
+            continue;
+        }
+
+        let upper_parent_obj = if pin.upper_parent_idx >= 0
+            && (pin.upper_parent_idx as usize) < object_transforms.len()
+        {
+            object_transforms[pin.upper_parent_idx as usize].rotation_quat()
+        } else {
+            Quat::IDENTITY
+        };
+        let upper_local_delta =
+            (upper_parent_obj.conjugate() * q_upper_obj_w * upper_parent_obj).normalize();
+        let next_upper_local =
+            (upper_local_delta * local_transforms[upper_idx].rotation_quat()).normalize();
+        if !next_upper_local.is_finite() {
+            continue;
+        }
+
+        let v_lower_after_upper = q_upper_obj_w.mul_vec3(v_lower_orig);
+        let v_lower_target = new_end_pos - new_mid_pos;
+        let Some(q_mid_obj) = safe_from_rotation_arc(v_lower_after_upper, v_lower_target) else {
+            continue;
+        };
+        let q_mid_obj_w = Quat::IDENTITY.slerp(q_mid_obj, w).normalize();
+        if !q_mid_obj_w.is_finite() {
+            continue;
+        }
+
+        let upper_obj_updated =
+            (q_upper_obj_w * object_transforms[upper_idx].rotation_quat()).normalize();
+        let mid_local_delta =
+            (upper_obj_updated.conjugate() * q_mid_obj_w * upper_obj_updated).normalize();
+        let next_mid_local =
+            (mid_local_delta * local_transforms[mid_idx].rotation_quat()).normalize();
+        if !next_mid_local.is_finite() {
+            continue;
+        }
+
+        let next_end_local_opt = if pin.keep_end_level {
+            let q_total = (q_mid_obj_w * q_upper_obj_w).normalize();
+            let mid_obj_updated =
+                (q_total * object_transforms[mid_idx].rotation_quat()).normalize();
+            let end_local_delta =
+                (mid_obj_updated.conjugate() * q_total.conjugate() * mid_obj_updated).normalize();
+            let next_end =
+                (end_local_delta * local_transforms[end_idx].rotation_quat()).normalize();
+            if next_end.is_finite() {
+                Some(next_end)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        local_transforms[upper_idx].rotation = [
+            next_upper_local.x,
+            next_upper_local.y,
+            next_upper_local.z,
+            next_upper_local.w,
+        ];
+        local_transforms[mid_idx].rotation = [
+            next_mid_local.x,
+            next_mid_local.y,
+            next_mid_local.z,
+            next_mid_local.w,
+        ];
+        if let Some(next_end_local) = next_end_local_opt {
+            local_transforms[end_idx].rotation = [
+                next_end_local.x,
+                next_end_local.y,
+                next_end_local.z,
+                next_end_local.w,
+            ];
+        }
+        solved += 1;
+    }
+    solved
+}
+
+/// Zero-allocation Stage-2 6-DoF limb effector solver running directly on a live `RageTransformV`
+/// skeleton (`crFrame::FastPoseAndUpdate` / `crSkeleton::Update`).
+///
+/// Compensates for any non-zero canonical socket `source_offset_local` (e.g. a held bottle tip
+/// extending from `SKEL_R_Hand`), solves analytic 2-bone IK along the live limb's natural bend
+/// plane using `soft_stretch_ik_reach`, and blends the end bone's orientation to the exact
+/// inverse of `live_object_rot_to_canonical_world_rot` when `target_rot_canon_world` is set.
+pub fn apply_live_six_dof_effectors(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    effectors: &[Option<LiveSixDofEffector>; 4],
+) -> usize {
+    if !rage_mat34v_is_valid(parent_matrix) {
+        return 0;
+    }
+    let pm_q = parent_matrix
+        .to_bone_matrix_3x4()
+        .to_transform_pod()
+        .rotation_quat();
+    let canon_root_q = (pm_q * Quat::from_rotation_z(core::f32::consts::PI)).normalize();
+    let mut solved = 0usize;
+
+    for eff_opt in effectors {
+        let Some(eff) = eff_opt else {
+            continue;
+        };
+        let pos_w = if eff.position_weight.is_finite() {
+            eff.position_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ori_w = if eff.orientation_weight.is_finite() {
+            eff.orientation_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if pos_w <= 1e-4 && ori_w <= 1e-4 {
+            continue;
+        }
+        let upper_idx = eff.upper_idx as usize;
+        let mid_idx = eff.mid_idx as usize;
+        let end_idx = eff.end_idx as usize;
+        if upper_idx >= local_transforms.len()
+            || mid_idx >= local_transforms.len()
+            || end_idx >= local_transforms.len()
+            || upper_idx >= object_transforms.len()
+            || mid_idx >= object_transforms.len()
+            || end_idx >= object_transforms.len()
+            || upper_idx == mid_idx
+            || mid_idx == end_idx
+            || upper_idx == end_idx
+        {
+            continue;
+        }
+        let target_world = Vec3::from_array(eff.target_world);
+        if !target_world.is_finite() {
+            continue;
+        }
+
+        let live_rest_q = {
+            let q = Quat::from_xyzw(
+                eff.end_live_rest_obj_rot[0],
+                eff.end_live_rest_obj_rot[1],
+                eff.end_live_rest_obj_rot[2],
+                eff.end_live_rest_obj_rot[3],
+            );
+            if q.is_finite() && q.length_squared() > 1e-8 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        };
+        let cur_end_obj_q = object_transforms[end_idx].rotation_quat();
+        let cur_delta_rage = (cur_end_obj_q * live_rest_q.conjugate()).normalize();
+        let cur_delta_canon = Quat::from_xyzw(
+            -cur_delta_rage.x,
+            -cur_delta_rage.y,
+            cur_delta_rage.z,
+            cur_delta_rage.w,
+        );
+        let cur_end_canon_world = (canon_root_q * cur_delta_canon).normalize();
+
+        let src_rot_loc = {
+            let q = Quat::from_xyzw(
+                eff.source_rot_local[0],
+                eff.source_rot_local[1],
+                eff.source_rot_local[2],
+                eff.source_rot_local[3],
+            );
+            if q.is_finite() && q.length_squared() > 1e-8 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        };
+        let desired_end_canon_world = eff
+            .target_rot_canon_world
+            .and_then(|arr| {
+                let q = Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]);
+                (q.is_finite() && q.length_squared() > 1e-8)
+                    .then(|| (q.normalize() * src_rot_loc.conjugate()).normalize())
+            });
+        let eff_end_orient_canon = match desired_end_canon_world {
+            Some(mut target_q) if ori_w > 1e-4 => {
+                if cur_end_canon_world.dot(target_q) < 0.0 {
+                    target_q = -target_q;
+                }
+                cur_end_canon_world.slerp(target_q, ori_w).normalize()
+            }
+            _ => cur_end_canon_world,
+        };
+
+        let src_off = Vec3::from_array(eff.source_offset_local);
+        let end_target_world = if src_off.is_finite() && src_off.length_squared() > 1e-10 {
+            target_world - eff_end_orient_canon.mul_vec3(src_off)
+        } else {
+            target_world
+        };
+
+        let mut mid_obj_updated = object_transforms[mid_idx].rotation_quat();
+        let mut touched = false;
+
+        if pos_w > 1e-4 {
+            let target_obj = world_to_entity_object(parent_matrix, end_target_world);
+            let upper_pos = object_transforms[upper_idx].translation_vec3();
+            let mid_pos = object_transforms[mid_idx].translation_vec3();
+            let end_pos = object_transforms[end_idx].translation_vec3();
+            if target_obj.is_finite()
+                && upper_pos.is_finite()
+                && mid_pos.is_finite()
+                && end_pos.is_finite()
+            {
+                let v_upper_orig = mid_pos - upper_pos;
+                let v_lower_orig = end_pos - mid_pos;
+                let l1 = v_upper_orig.length();
+                let l2 = v_lower_orig.length();
+                let to_target = target_obj - upper_pos;
+                let raw_dist = to_target.length();
+                if l1.is_finite()
+                    && l2.is_finite()
+                    && l1 > 0.05
+                    && l2 > 0.05
+                    && to_target.is_finite()
+                    && raw_dist.is_finite()
+                {
+                    let clamped_dist = soft_stretch_ik_reach(raw_dist, l1, l2);
+                    let dir = if raw_dist > 1e-5 {
+                        to_target / raw_dist
+                    } else {
+                        Vec3::NEG_Z
+                    };
+                    // Preserve the limb's current animated bend plane so elbows/knees never flip;
+                    // fall back smoothly to a natural outward/downward hint when nearly straight.
+                    let cur_bend = v_upper_orig - dir * v_upper_orig.dot(dir);
+                    let bend_axis = if cur_bend.is_finite() && cur_bend.length_squared() > 1e-5 {
+                        cur_bend.normalize()
+                    } else {
+                        let fallback_hint = if eff.is_leg {
+                            Vec3::Y
+                        } else {
+                            let side = if upper_pos.x >= 0.0 { 1.0 } else { -1.0 };
+                            Vec3::new(side, -0.35, -0.65).normalize()
+                        };
+                        let proj = fallback_hint - dir * fallback_hint.dot(dir);
+                        if proj.is_finite() && proj.length_squared() > 1e-6 {
+                            proj.normalize()
+                        } else {
+                            let alt = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                            dir.cross(alt).normalize_or(Vec3::X)
+                        }
+                    };
+                    let denom_alpha = 2.0 * l1 * clamped_dist;
+                    if denom_alpha.is_finite() && denom_alpha > 1e-6 {
+                        let cos_alpha = ((l1 * l1 + clamped_dist * clamped_dist - l2 * l2)
+                            / denom_alpha)
+                            .clamp(-1.0, 1.0);
+                        let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+                        let new_mid_pos =
+                            upper_pos + dir * (l1 * cos_alpha) + bend_axis * (l1 * sin_alpha);
+                        let new_end_pos = upper_pos + dir * clamped_dist;
+                        if let Some(q_upper_obj) =
+                            safe_from_rotation_arc(v_upper_orig, new_mid_pos - upper_pos)
+                        {
+                            let q_upper_obj_w =
+                                Quat::IDENTITY.slerp(q_upper_obj, pos_w).normalize();
+                            let upper_parent_obj = if eff.upper_parent_idx >= 0
+                                && (eff.upper_parent_idx as usize) < object_transforms.len()
+                            {
+                                object_transforms[eff.upper_parent_idx as usize].rotation_quat()
+                            } else {
+                                Quat::IDENTITY
+                            };
+                            let upper_local_delta = (upper_parent_obj.conjugate()
+                                * q_upper_obj_w
+                                * upper_parent_obj)
+                                .normalize();
+                            let next_upper_local = (upper_local_delta
+                                * local_transforms[upper_idx].rotation_quat())
+                            .normalize();
+                            let v_lower_after_upper = q_upper_obj_w.mul_vec3(v_lower_orig);
+                            if let Some(q_mid_obj) = safe_from_rotation_arc(
+                                v_lower_after_upper,
+                                new_end_pos - new_mid_pos,
+                            ) {
+                                let q_mid_obj_w =
+                                    Quat::IDENTITY.slerp(q_mid_obj, pos_w).normalize();
+                                let upper_obj_updated = (q_upper_obj_w
+                                    * object_transforms[upper_idx].rotation_quat())
+                                .normalize();
+                                let mid_local_delta = (upper_obj_updated.conjugate()
+                                    * q_mid_obj_w
+                                    * upper_obj_updated)
+                                    .normalize();
+                                let next_mid_local = (mid_local_delta
+                                    * local_transforms[mid_idx].rotation_quat())
+                                .normalize();
+                                if next_upper_local.is_finite() && next_mid_local.is_finite() {
+                                    local_transforms[upper_idx].rotation = [
+                                        next_upper_local.x,
+                                        next_upper_local.y,
+                                        next_upper_local.z,
+                                        next_upper_local.w,
+                                    ];
+                                    local_transforms[mid_idx].rotation = [
+                                        next_mid_local.x,
+                                        next_mid_local.y,
+                                        next_mid_local.z,
+                                        next_mid_local.w,
+                                    ];
+                                    let q_total = (q_mid_obj_w * q_upper_obj_w).normalize();
+                                    mid_obj_updated =
+                                        (q_total * object_transforms[mid_idx].rotation_quat())
+                                            .normalize();
+                                    touched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if ori_w > 1e-4 {
+            if let Some(target_end_canon) = desired_end_canon_world {
+                // Exact inverse of `live_object_rot_to_canonical_world_rot`.
+                let delta_canon = (canon_root_q.conjugate() * target_end_canon).normalize();
+                let delta_rage = Quat::from_xyzw(
+                    -delta_canon.x,
+                    -delta_canon.y,
+                    delta_canon.z,
+                    delta_canon.w,
+                );
+                let target_live_obj = (delta_rage * live_rest_q).normalize();
+                let mut target_end_local =
+                    (mid_obj_updated.conjugate() * target_live_obj).normalize();
+                let cur_end_local = local_transforms[end_idx].rotation_quat();
+                if cur_end_local.dot(target_end_local) < 0.0 {
+                    target_end_local = -target_end_local;
+                }
+                let next_end_local = cur_end_local.slerp(target_end_local, ori_w).normalize();
+                if next_end_local.is_finite() {
+                    local_transforms[end_idx].rotation = [
+                        next_end_local.x,
+                        next_end_local.y,
+                        next_end_local.z,
+                        next_end_local.w,
+                    ];
+                    touched = true;
+                }
+            }
+        }
+
+        if touched {
+            solved += 1;
+        }
+    }
+
+    solved
+}
+
+/// Zero-allocation combined Stage-2 pelvis offset + analytic 2-bone IK pass on a live
+/// `RageTransformV` skeleton.
+///
+/// Note: Callers with an FK hierarchy rebuilder (`crSkeleton::Update`) should invoke
+/// [`apply_live_pelvis_offset`], rebuild `object_transforms`, and then invoke
+/// [`apply_live_two_bone_ik_pins`] so hip origins reflect the shifted pelvis before leg IK solves.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_live_pelvis_offset_and_ik(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    pelvis_idx: u16,
+    pelvis_parent_idx: i16,
+    pelvis_offset_world: Option<([f32; 3], f32)>,
+    pins: &[Option<LiveTwoBoneIkPin>; 4],
+) -> usize {
+    let mut ops = 0usize;
+    if apply_live_pelvis_offset(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        pelvis_idx,
+        pelvis_parent_idx,
+        pelvis_offset_world,
+    ) {
+        ops += 1;
+    }
+    ops += apply_live_two_bone_ik_pins(local_transforms, object_transforms, parent_matrix, pins);
+    ops
 }
 
 impl Default for CrBoneMatrix3x4 {
@@ -1266,6 +3216,29 @@ pub fn rebuild_object_matrices(
     object
 }
 
+/// Default RAGE secondary/physics/helper bone name prefixes preserved for native cloth/muscle/rig
+/// solvers unless explicitly driven by an active Backlot layer.
+pub const DEFAULT_PHYSICS_BONE_PREFIXES: &[&str] = &[
+    "PH_", "MH_", "CLOTH_", "HAIR_", "RB_", "SH_", "OH_", "GC_", "CP_",
+];
+
+/// Returns `true` when a secondary/physics/helper bone matching any prefix in `prefixes` should
+/// be preserved by the native solver rather than overwritten by procedural animation, unless its
+/// `bone_id` is present in `explicitly_driven_bones`.
+pub fn should_preserve_physics_bone_with_prefixes(
+    bone_name: &str,
+    prefixes: &[String],
+    explicitly_driven_bones: &[u16],
+    bone_id: u16,
+) -> bool {
+    if explicitly_driven_bones.contains(&bone_id) {
+        return false;
+    }
+    prefixes
+        .iter()
+        .any(|p| !p.is_empty() && bone_name.starts_with(p.as_str()))
+}
+
 /// Returns `true` when a secondary/physics/helper bone (`PH_*`, `MH_*`, `CLOTH_*`, `HAIR_*`,
 /// `RB_*`, `SH_*`, `OH_*`, `GC_*`, `CP_*`) should be preserved by the native solver rather than
 /// overwritten by procedural animation, unless its `bone_id` is present in `explicitly_driven_bones`.
@@ -1277,15 +3250,9 @@ pub fn should_preserve_physics_bone(
     if explicitly_driven_bones.contains(&bone_id) {
         return false;
     }
-    bone_name.starts_with("PH_")
-        || bone_name.starts_with("MH_")
-        || bone_name.starts_with("CLOTH_")
-        || bone_name.starts_with("HAIR_")
-        || bone_name.starts_with("RB_")
-        || bone_name.starts_with("SH_")
-        || bone_name.starts_with("OH_")
-        || bone_name.starts_with("GC_")
-        || bone_name.starts_with("CP_")
+    DEFAULT_PHYSICS_BONE_PREFIXES
+        .iter()
+        .any(|p| bone_name.starts_with(p))
 }
 
 /// Two-pass `crSkeleton::Update` hook execution order matching RAGE 8/9 animation pipeline.
@@ -1293,17 +3260,20 @@ pub fn should_preserve_physics_bone(
 pub enum CrSkeletonPassOrder {
     /// Runs after clip evaluation, before matrix skinning and cloth simulation.
     PostAnimPreSkinning,
-    /// Runs after RAGE's facial rig (`FACIAL_*`/`FB_*`) and `MH_*`/`RB_*` helper solver passes.
+    /// Runs after RAGE's facial rig (`FACIAL_*`/`FB_*`) and `MH_*`/`RB_*`/`AUX_*` helper solver passes.
     PostFacialAndHelper,
 }
 
 /// Returns `true` if `bone_name` belongs to the post-facial / helper pass (`FACIAL_*`, `FB_*`,
-/// `MH_*`, or `RB_*`).
+/// `MH_*`, `RB_*`, or `AUX_*`).
 pub fn is_post_facial_or_helper_bone(bone_name: &str) -> bool {
     bone_name.starts_with("FACIAL_")
         || bone_name.starts_with("FB_")
+        || bone_name.starts_with("FACE_")
+        || bone_name.starts_with("@role:face.")
         || bone_name.starts_with("MH_")
         || bone_name.starts_with("RB_")
+        || bone_name.starts_with("AUX_")
 }
 
 /// Splits procedural bone matrix writes into two passes so `FACIAL_*` and `MH_*` helper
@@ -1437,9 +3407,23 @@ pub struct CrActorSkeletonOverride {
     pub cr_skeleton_ptr: usize,
     pub expected_bone_count: u16,
     pub skel_scale: f32,
+    /// `true` when an `Override` Backlot layer drives the actor's root/pelvis, allowing Stage 1
+    /// pre-expression injection to zero RAGE mover tracks (`5`/`6`) so vanilla locomotion deltas
+    /// do not fight Backlot alignment.
+    pub owns_full_body_root: bool,
     pub batch: CrSkeletonWriteBatch,
     pub resolved_layers: Vec<ResolvedPoseLayer>,
     pub self_collision: SelfCollisionArmIndices,
+    /// Live Stage-2 2-bone IK pins indexed by `LimbSlot as usize`.
+    pub live_ik_pins: [Option<LiveTwoBoneIkPin>; 4],
+    /// Live Stage-2 6-DoF limb effectors indexed by `LimbSlot as usize`.
+    pub live_six_dof_effectors: [Option<LiveSixDofEffector>; 4],
+    /// Live Stage-2 world-space pelvis offset `(delta_world, weight)`.
+    pub live_pelvis_offset_world: Option<([f32; 3], f32)>,
+    /// Composite bone index receiving `live_pelvis_offset_world`.
+    pub pelvis_bone_idx: u16,
+    /// Composite parent bone index of `pelvis_bone_idx` (`-1` for `SKEL_ROOT`).
+    pub pelvis_parent_idx: i16,
 }
 
 /// Snapshot of all procedural skeleton bone overrides published for one simulation tick.
@@ -1449,13 +3433,450 @@ pub struct CrSkeletonFrame {
     pub actors: Vec<CrActorSkeletonOverride>,
 }
 
-/// Lock-free / wait-free triple-buffered queue delivering [`CrSkeletonFrame`] batches from the
-/// RAGE script fiber to the `crSkeleton::Update` worker thread(s).
+/// Summary returned by [`CrSkeletonSnapshotGuard::apply_stage2_for_transform_v_skeleton`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Stage2SkeletonApplyResult {
+    pub matched: bool,
+    pub pre_expr_ran: bool,
+    pub pre_skin_written: usize,
+    pub post_facial_written: usize,
+    pub self_collision: Option<SelfCollisionArmIndices>,
+}
+
+impl Stage2SkeletonApplyResult {
+    #[inline]
+    pub fn total_written(&self) -> usize {
+        self.pre_skin_written + self.post_facial_written
+    }
+}
+
+/// Compute a 2-bit bloom filter mask for a `crSkeleton*` pointer (`16`-byte aligned heap pointer).
+#[inline]
+fn skeleton_ptr_bloom_mask(ptr: usize) -> u64 {
+    if ptr == 0 {
+        return 0;
+    }
+    let mixed = (ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let b1 = ((mixed >> 58) & 63) as u32;
+    let b2 = ((mixed >> 26) & 63) as u32;
+    (1u64 << b1) | (1u64 << b2)
+}
+
+/// Per-actor lock-free atomic execution state coordinating Stage 1 pre-expression `crFrame`
+/// injection and Stage 2 post-pose `crSkeleton` fallback + `PostFacialAndHelper` writes.
+#[derive(Debug, Default)]
+struct ActorSlotExecState {
+    additive_applied_tick: AtomicU64,
+    post_facial_additive_tick: AtomicU64,
+    pelvis_offset_applied_tick: AtomicU64,
+    pre_expr_additive_applied_tick: AtomicU64,
+    pre_expr_gen: AtomicU64,
+    pre_expr_all_covered: AtomicBool,
+    pre_expr_rot_mask: [AtomicU64; 4],
+    pre_expr_trans_mask: [AtomicU64; 4],
+}
+
+impl ActorSlotExecState {
+    fn reset_mut(&mut self) {
+        *self.additive_applied_tick.get_mut() = 0;
+        *self.post_facial_additive_tick.get_mut() = 0;
+        *self.pelvis_offset_applied_tick.get_mut() = 0;
+        *self.pre_expr_additive_applied_tick.get_mut() = 0;
+        *self.pre_expr_gen.get_mut() = 0;
+        *self.pre_expr_all_covered.get_mut() = false;
+        for w in 0..4 {
+            *self.pre_expr_rot_mask[w].get_mut() = 0;
+            *self.pre_expr_trans_mask[w].get_mut() = 0;
+        }
+    }
+}
+
+/// Internal per-slot storage inside [`CrSkeletonWriteQueue`]'s SPMC snapshot ring.
+///
+/// Pairing each actor entry with its own [`ActorSlotExecState`] eliminates cross-actor additive
+/// skipping and coordinates Stage 1 (`crFrame`) -> Stage 2 (`crSkeleton`) handoff with zero locks.
+#[derive(Debug, Default)]
+struct CrSkeletonFrameSlot {
+    frame: CrSkeletonFrame,
+    actor_exec_states: Vec<ActorSlotExecState>,
+}
+
+/// Number of wait-free SPMC snapshot ring slots for [`CrSkeletonWriteQueue`] (`> 8` concurrent
+/// `sysTaskManager` animation workers + active slot, guaranteeing O(1) wait-free publication).
+const CR_SKELETON_SPMC_SLOTS: usize = 12;
+
+/// RAII snapshot guard pinning one slot of [`CrSkeletonWriteQueue`]'s wait-free SPMC ring.
+///
+/// Always acquire and drop this guard **outside** `seh::try_seh`; then invoke
+/// [`Self::apply_pre_expression_cr_frame`], [`Self::apply_stage2_for_transform_v_skeleton`], or
+/// [`Self::apply_for_transform_v_skeleton`] inside `seh::try_seh` with zero `Drop` locals inside
+/// the SEH block.
+#[derive(Debug)]
+pub struct CrSkeletonSnapshotGuard<'a> {
+    guard: SpmcReadGuard<'a, CrSkeletonFrameSlot, CR_SKELETON_SPMC_SLOTS>,
+}
+
+impl CrSkeletonSnapshotGuard<'_> {
+    #[inline]
+    pub fn frame(&self) -> &CrSkeletonFrame {
+        &self.guard.frame
+    }
+
+    /// Stage 1 pre-expression `crFrame::m_Buffer` injection for `cr_skeleton_ptr` (zero
+    /// allocations, zero locks, zero `Drop` locals; safe inside `seh::try_seh`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_pre_expression_cr_frame(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        layout: &CrFrameLayoutSpec,
+        frame_buffer: &mut [u8],
+        pose_entries: Option<&[u8]>,
+        dofs_bytes: Option<&[u8]>,
+        num_dofs: usize,
+    ) -> (bool, CrFrameInjectionResult) {
+        let slot = &*self.guard;
+        let frame = &slot.frame;
+        let pre_expr_gen = frame.tick.max(1);
+        let mut matched = false;
+        let mut agg = CrFrameInjectionResult::default();
+
+        for (idx, entry) in frame.actors.iter().enumerate() {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+                continue;
+            }
+            if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
+            {
+                continue;
+            }
+            matched = true;
+
+            if let Some(state) = slot.actor_exec_states.get(idx) {
+                if state.pre_expr_gen.load(Ordering::Acquire) == pre_expr_gen {
+                    continue;
+                }
+            }
+
+            let already_applied_pre_expr_additive = if entry.resolved_layers.iter().any(|l| {
+                l.pass == CrSkeletonPassOrder::PostAnimPreSkinning
+                    && l.mode == PoseLayerMode::Additive
+            }) {
+                slot.actor_exec_states.get(idx).is_some_and(|st| {
+                    st.pre_expr_additive_applied_tick
+                        .swap(pre_expr_gen, Ordering::AcqRel)
+                        == pre_expr_gen
+                })
+            } else {
+                false
+            };
+
+            let mut rot_mask = [0u64; 4];
+            let mut trans_mask = [0u64; 4];
+            let res = apply_resolved_pose_layers_to_cr_frame_buffer(
+                &entry.resolved_layers,
+                entry.skel_scale,
+                already_applied_pre_expr_additive,
+                entry.owns_full_body_root,
+                layout,
+                frame_buffer,
+                pose_entries,
+                dofs_bytes,
+                num_dofs,
+                &mut rot_mask,
+                &mut trans_mask,
+            );
+
+            if let Some(state) = slot.actor_exec_states.get(idx) {
+                if already_applied_pre_expr_additive {
+                    for w in 0..4 {
+                        state.pre_expr_rot_mask[w].fetch_or(rot_mask[w], Ordering::Relaxed);
+                        state.pre_expr_trans_mask[w].fetch_or(trans_mask[w], Ordering::Relaxed);
+                    }
+                    if res.bone_writes_fallback > 0 {
+                        state.pre_expr_all_covered.store(false, Ordering::Relaxed);
+                    }
+                } else {
+                    for w in 0..4 {
+                        state.pre_expr_rot_mask[w].store(rot_mask[w], Ordering::Relaxed);
+                        state.pre_expr_trans_mask[w].store(trans_mask[w], Ordering::Relaxed);
+                    }
+                    state
+                        .pre_expr_all_covered
+                        .store(res.all_pre_skin_covered, Ordering::Relaxed);
+                }
+                state.pre_expr_gen.store(pre_expr_gen, Ordering::Release);
+            }
+
+            agg.dofs_written += res.dofs_written;
+            agg.bone_writes_complete += res.bone_writes_complete;
+            agg.bone_writes_fallback += res.bone_writes_fallback;
+            agg.mover_tracks_zeroed += res.mover_tracks_zeroed;
+            agg.all_pre_skin_covered = res.all_pre_skin_covered;
+        }
+
+        (matched, agg)
+    }
+
+    /// Stage 2 post-pose/post-expression `crSkeleton` application for `cr_skeleton_ptr` (zero
+    /// allocations, zero locks, zero `Drop` locals; safe inside `seh::try_seh`).
+    ///
+    /// - Skips redundant `PostAnimPreSkinning` writes already covered in Stage 1 (avoiding double
+    ///   application and unnecessary FK rebuilds), while seamlessly falling through missing DOFs
+    ///   and `local_scale`.
+    /// - Always executes `CrSkeletonPassOrder::PostFacialAndHelper` layers (`FACIAL_*`, `FB_*`,
+    ///   `MH_*`, `RB_*`, `AUX_*`) after RAGE's facial and helper expression solvers.
+    pub fn apply_stage2_for_transform_v_skeleton(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        is_fresh_pose: bool,
+        local_transforms: &mut [RageTransformV],
+    ) -> Stage2SkeletonApplyResult {
+        let slot = &*self.guard;
+        let frame = &slot.frame;
+        let pre_expr_gen = frame.tick.max(1);
+        let mut out = Stage2SkeletonApplyResult::default();
+
+        for (idx, entry) in frame.actors.iter().enumerate() {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+                continue;
+            }
+            if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
+            {
+                continue;
+            }
+            out.matched = true;
+            if entry.self_collision.enabled {
+                out.self_collision = Some(entry.self_collision);
+            }
+
+            let (pre_expr_ran, all_covered, rot_mask, trans_mask) =
+                if let Some(state) = slot.actor_exec_states.get(idx) {
+                    let prev_gen = state.pre_expr_gen.swap(0, Ordering::AcqRel);
+                    if prev_gen == pre_expr_gen {
+                        let all_cov = state.pre_expr_all_covered.load(Ordering::Acquire);
+                        let rm = [
+                            state.pre_expr_rot_mask[0].load(Ordering::Relaxed),
+                            state.pre_expr_rot_mask[1].load(Ordering::Relaxed),
+                            state.pre_expr_rot_mask[2].load(Ordering::Relaxed),
+                            state.pre_expr_rot_mask[3].load(Ordering::Relaxed),
+                        ];
+                        let tm = [
+                            state.pre_expr_trans_mask[0].load(Ordering::Relaxed),
+                            state.pre_expr_trans_mask[1].load(Ordering::Relaxed),
+                            state.pre_expr_trans_mask[2].load(Ordering::Relaxed),
+                            state.pre_expr_trans_mask[3].load(Ordering::Relaxed),
+                        ];
+                        (true, all_cov, rm, tm)
+                    } else {
+                        (false, false, [0u64; 4], [0u64; 4])
+                    }
+                } else {
+                    (false, false, [0u64; 4], [0u64; 4])
+                };
+
+            if pre_expr_ran {
+                out.pre_expr_ran = true;
+            }
+
+            if !(pre_expr_ran && all_covered) {
+                let already_applied_pre_additive = if is_fresh_pose || frame.tick == 0 {
+                    false
+                } else if entry.resolved_layers.iter().any(|l| {
+                    l.pass == CrSkeletonPassOrder::PostAnimPreSkinning
+                        && l.mode == PoseLayerMode::Additive
+                }) {
+                    slot.actor_exec_states.get(idx).is_some_and(|st| {
+                        st.additive_applied_tick.swap(frame.tick, Ordering::AcqRel) == frame.tick
+                    })
+                } else {
+                    false
+                };
+
+                out.pre_skin_written += apply_resolved_pose_layers_to_transform_v_with_skip_mask(
+                    &entry.resolved_layers,
+                    CrSkeletonPassOrder::PostAnimPreSkinning,
+                    entry.skel_scale,
+                    already_applied_pre_additive,
+                    if pre_expr_ran { Some(&rot_mask) } else { None },
+                    if pre_expr_ran { Some(&trans_mask) } else { None },
+                    local_transforms,
+                );
+            }
+
+            let has_post_facial = entry
+                .resolved_layers
+                .iter()
+                .any(|l| l.pass == CrSkeletonPassOrder::PostFacialAndHelper);
+            if has_post_facial {
+                let already_applied_facial_additive = if is_fresh_pose || frame.tick == 0 {
+                    false
+                } else if entry.resolved_layers.iter().any(|l| {
+                    l.pass == CrSkeletonPassOrder::PostFacialAndHelper
+                        && l.mode == PoseLayerMode::Additive
+                }) {
+                    slot.actor_exec_states.get(idx).is_some_and(|st| {
+                        st.post_facial_additive_tick
+                            .swap(frame.tick, Ordering::AcqRel)
+                            == frame.tick
+                    })
+                } else {
+                    false
+                };
+
+                out.post_facial_written += apply_resolved_pose_layers_to_transform_v(
+                    &entry.resolved_layers,
+                    CrSkeletonPassOrder::PostFacialAndHelper,
+                    entry.skel_scale,
+                    already_applied_facial_additive,
+                    local_transforms,
+                );
+            }
+        }
+
+        out
+    }
+
+    /// Apply pre-resolved [`ResolvedPoseLayer`]s for `cr_skeleton_ptr` directly into
+    /// `local_transforms` with zero allocations, zero locks, and zero `Drop` locals.
+    ///
+    /// Safe to execute inside `seh::try_seh` as long as `self` was acquired outside `seh::try_seh`.
+    pub fn apply_for_transform_v_skeleton(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        pass: CrSkeletonPassOrder,
+        is_fresh_pose: bool,
+        local_transforms: &mut [RageTransformV],
+    ) -> (bool, usize, Option<SelfCollisionArmIndices>) {
+        let slot = &*self.guard;
+        let frame = &slot.frame;
+        let mut matched = false;
+        let mut written = 0usize;
+        let mut self_col: Option<SelfCollisionArmIndices> = None;
+
+        for (idx, entry) in frame.actors.iter().enumerate() {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+                continue;
+            }
+            if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
+            {
+                continue;
+            }
+            matched = true;
+            if entry.self_collision.enabled {
+                self_col = Some(entry.self_collision);
+            }
+
+            // Only touch per-actor atomic tick tracking when `!is_fresh_pose` and the actor has
+            // additive layers — avoids cache-line ping-pong on every `FastPoseAndUpdate` call and
+            // prevents Actor A from skipping Actor B's additive pose on the same tick.
+            let already_applied_additive = if is_fresh_pose || frame.tick == 0 {
+                false
+            } else if entry
+                .resolved_layers
+                .iter()
+                .any(|l| l.pass == pass && l.mode == PoseLayerMode::Additive)
+            {
+                if let Some(state) = slot.actor_exec_states.get(idx) {
+                    let atom = match pass {
+                        CrSkeletonPassOrder::PostAnimPreSkinning => &state.additive_applied_tick,
+                        CrSkeletonPassOrder::PostFacialAndHelper => {
+                            &state.post_facial_additive_tick
+                        }
+                    };
+                    let prev_tick = atom.swap(frame.tick, Ordering::AcqRel);
+                    prev_tick == frame.tick
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            written += apply_resolved_pose_layers_to_transform_v(
+                &entry.resolved_layers,
+                pass,
+                entry.skel_scale,
+                already_applied_additive,
+                local_transforms,
+            );
+        }
+
+        (matched, written, self_col)
+    }
+
+    /// Zero-allocation lookup of live Stage-2 2-bone IK pins and pelvis offset for
+    /// `cr_skeleton_ptr` (zero heap allocations, zero `Drop` locals; safe to invoke while
+    /// `self` is pinned outside `seh::try_seh`).
+    ///
+    /// Returns `Some((live_ik_pins, live_pelvis_offset_world, pelvis_bone_idx, pelvis_parent_idx))`
+    /// when the matched actor has at least one active IK pin or pelvis offset. When
+    /// `!is_fresh_pose` (fallback `crSkeleton::Update`), per-actor atomic tick tracking prevents
+    /// double-adding `live_pelvis_offset_world` across secondary updates within the same tick.
+    pub fn live_ik_and_pelvis_for_skeleton(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        is_fresh_pose: bool,
+    ) -> Option<LiveIkPelvisSnapshot> {
+        let slot = &*self.guard;
+        let frame = &slot.frame;
+        for (idx, entry) in frame.actors.iter().enumerate() {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+                continue;
+            }
+            if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
+            {
+                continue;
+            }
+            let has_pins = entry
+                .live_ik_pins
+                .iter()
+                .any(|p| p.is_some_and(|pin| pin.weight.is_finite() && pin.weight > 1e-4));
+            let has_effectors = entry.live_six_dof_effectors.iter().any(|e| {
+                e.is_some_and(|eff| {
+                    (eff.position_weight.is_finite() && eff.position_weight > 1e-4)
+                        || (eff.orientation_weight.is_finite() && eff.orientation_weight > 1e-4)
+                })
+            });
+            let mut pelvis_opt = entry
+                .live_pelvis_offset_world
+                .filter(|(_, w)| w.is_finite() && *w > 1e-4);
+            if pelvis_opt.is_some() && !is_fresh_pose && frame.tick != 0 {
+                if let Some(state) = slot.actor_exec_states.get(idx) {
+                    if state
+                        .pelvis_offset_applied_tick
+                        .swap(frame.tick, Ordering::AcqRel)
+                        == frame.tick
+                    {
+                        pelvis_opt = None;
+                    }
+                }
+            }
+            if has_pins || has_effectors || pelvis_opt.is_some() {
+                return Some((
+                    entry.live_ik_pins,
+                    entry.live_six_dof_effectors,
+                    pelvis_opt,
+                    entry.pelvis_bone_idx,
+                    entry.pelvis_parent_idx,
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// Wait-free SPMC 4-slot snapshot queue delivering [`CrSkeletonFrame`] batches from the RAGE
+/// script fiber to any number of concurrent `sysTaskManager` `crSkeleton::Update` worker threads
+/// with zero frame drops and a ~2 ns non-target pointer filter.
 #[derive(Debug, Default)]
 pub struct CrSkeletonWriteQueue {
-    inner: TripleBuffer<CrSkeletonFrame>,
+    inner: SpmcSnapshotRing<CrSkeletonFrameSlot, CR_SKELETON_SPMC_SLOTS>,
     active_actor_count: AtomicUsize,
-    last_additive_frame_tick: AtomicU64,
+    single_actor_skel_ptr: AtomicUsize,
+    actor_ptr_bloom: AtomicU64,
 }
 
 impl CrSkeletonWriteQueue {
@@ -1467,48 +3888,187 @@ impl CrSkeletonWriteQueue {
         self.inner.has_published()
     }
 
-    /// ~3 ns single-atomic fast path consulted at the top of `crSkeleton::Update`.
+    /// Total active reader pins across all SPMC slots (diagnostic/test helper).
+    pub fn active_readers_total(&self) -> u32 {
+        self.inner.active_readers_total()
+    }
+
+    /// ~2 ns single-atomic fast path consulted at the top of `crSkeleton::Update`.
     #[inline]
     pub fn has_active_overrides(&self) -> bool {
         self.active_actor_count.load(Ordering::Acquire) > 0
     }
 
+    /// ~2 ns fast non-target pointer filter rejecting NPCs/horses before touching the SPMC ring.
+    ///
+    /// Uses an exact single-pointer check when `active_actor_count == 1`, and a 64-bit pointer
+    /// hash bloom filter when multiple actors have active overrides.
+    #[inline]
+    pub fn might_match_skeleton_ptr(&self, cr_skeleton_ptr: usize) -> bool {
+        if cr_skeleton_ptr == 0 {
+            return false;
+        }
+        let count = self.active_actor_count.load(Ordering::Acquire);
+        if count == 0 {
+            return false;
+        }
+        if count == 1 {
+            let single = self.single_actor_skel_ptr.load(Ordering::Acquire);
+            if single != 0 {
+                return single == cr_skeleton_ptr;
+            }
+        }
+        let bloom = self.actor_ptr_bloom.load(Ordering::Acquire);
+        let mask = skeleton_ptr_bloom_mask(cr_skeleton_ptr);
+        (bloom & mask) == mask
+    }
+
+    /// Acquire a wait-free SPMC snapshot guard **strictly outside** any `seh::try_seh` block.
+    #[inline]
+    pub fn acquire_snapshot(&self) -> CrSkeletonSnapshotGuard<'_> {
+        CrSkeletonSnapshotGuard {
+            guard: self.inner.acquire_slot(),
+        }
+    }
+
+    /// Zero-allocation helper acquiring a wait-free SPMC snapshot and copying out any active
+    /// Stage-2 live 2-bone IK pins and pelvis offset for `cr_skeleton_ptr`.
+    ///
+    /// Always call **outside** `seh::try_seh` (the returned tuple is `Copy` and contains zero
+    /// `Drop` types, so it can safely be passed into a subsequent `seh::try_seh` block).
+    #[inline]
+    pub fn acquire_live_ik_snapshot(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        is_fresh_pose: bool,
+    ) -> Option<LiveIkPelvisSnapshot> {
+        if !self.might_match_skeleton_ptr(cr_skeleton_ptr) {
+            return None;
+        }
+        let snapshot = self.acquire_snapshot();
+        snapshot.live_ik_and_pelvis_for_skeleton(cr_skeleton_ptr, total_bones, is_fresh_pose)
+    }
+
     /// Clear all active overrides (e.g., when no animation or pose layer is active).
     pub fn clear(&self, tick: u64) {
         self.active_actor_count.store(0, Ordering::Release);
-        let _ = self.inner.publish_with(|frame| {
-            frame.tick = tick;
-            frame.actors.clear();
+        self.single_actor_skel_ptr.store(0, Ordering::Release);
+        self.actor_ptr_bloom.store(0, Ordering::Release);
+        let _ = self.inner.publish_with(|slot| {
+            slot.frame.tick = tick;
+            slot.frame.actors.clear();
+            slot.actor_exec_states.clear();
         });
     }
 
-    /// Clear and populate the producer back-buffer for `tick`, then swap it into `shared`.
+    /// Clear and populate a free SPMC ring slot for `tick`, then publish it atomically along with
+    /// the fast pointer filter (`single_actor_skel_ptr` + `actor_ptr_bloom`).
     pub fn publish_tick(
         &self,
         tick: u64,
         fill: impl FnOnce(&mut Vec<CrActorSkeletonOverride>),
     ) -> bool {
         let mut published_count = 0usize;
-        let ok = self.inner.publish_with(|frame| {
-            frame.tick = tick;
-            frame.actors.clear();
-            fill(&mut frame.actors);
-            published_count = frame.actors.len();
+        let mut new_single = 0usize;
+        let mut new_bloom = 0u64;
+
+        let ok = self.inner.publish_with(|slot| {
+            slot.frame.tick = tick;
+            slot.frame.actors.clear();
+            fill(&mut slot.frame.actors);
+            published_count = slot.frame.actors.len();
+
+            if slot.actor_exec_states.len() < published_count {
+                slot.actor_exec_states
+                    .resize_with(published_count, ActorSlotExecState::default);
+            } else {
+                slot.actor_exec_states.truncate(published_count);
+            }
+            for st in &mut slot.actor_exec_states {
+                st.reset_mut();
+            }
+
+            if published_count == 1 {
+                new_single = slot.frame.actors[0].cr_skeleton_ptr;
+            }
+            for entry in &slot.frame.actors {
+                new_bloom |= skeleton_ptr_bloom_mask(entry.cr_skeleton_ptr);
+            }
         });
+
         if ok {
+            // Publish order: snapshot (done above) -> bloom -> single -> active_actor_count.
+            // Ensures a consumer passing `might_match_skeleton_ptr` always observes the new slot.
+            self.actor_ptr_bloom.store(new_bloom, Ordering::Release);
+            self.single_actor_skel_ptr
+                .store(new_single, Ordering::Release);
             self.active_actor_count
                 .store(published_count, Ordering::Release);
         }
         ok
     }
 
-    /// Consume and inspect the latest published skeleton frame without blocking.
+    /// Consume and inspect the latest published skeleton frame without blocking or dropping.
     pub fn consume_latest<R>(&self, f: impl FnOnce(&CrSkeletonFrame, bool) -> R) -> Option<R> {
-        self.inner.consume_latest(f)
+        self.inner.consume_latest(|slot, fresh| f(&slot.frame, fresh))
+    }
+
+    /// Convenience wrapper for Stage 1 pre-expression `crFrame` injection (not for use inside
+    /// `seh::try_seh`; SEH callers should pin [`Self::acquire_snapshot`] outside `try_seh`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_apply_pre_expression_cr_frame(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        layout: &CrFrameLayoutSpec,
+        frame_buffer: &mut [u8],
+        pose_entries: Option<&[u8]>,
+        dofs_bytes: Option<&[u8]>,
+        num_dofs: usize,
+    ) -> (bool, CrFrameInjectionResult) {
+        if !self.might_match_skeleton_ptr(cr_skeleton_ptr) {
+            return (false, CrFrameInjectionResult::default());
+        }
+        let snapshot = self.acquire_snapshot();
+        snapshot.apply_pre_expression_cr_frame(
+            cr_skeleton_ptr,
+            total_bones,
+            layout,
+            frame_buffer,
+            pose_entries,
+            dofs_bytes,
+            num_dofs,
+        )
+    }
+
+    /// Convenience wrapper for Stage 2 post-pose `crSkeleton` application (fallback
+    /// `PostAnimPreSkinning` + always-on `PostFacialAndHelper`).
+    pub fn try_apply_stage2_for_transform_v_skeleton(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        is_fresh_pose: bool,
+        local_transforms: &mut [RageTransformV],
+    ) -> Stage2SkeletonApplyResult {
+        if !self.might_match_skeleton_ptr(cr_skeleton_ptr) {
+            return Stage2SkeletonApplyResult::default();
+        }
+        let snapshot = self.acquire_snapshot();
+        snapshot.apply_stage2_for_transform_v_skeleton(
+            cr_skeleton_ptr,
+            total_bones,
+            is_fresh_pose,
+            local_transforms,
+        )
     }
 
     /// Apply pre-resolved [`ResolvedPoseLayer`]s for a live `crSkeleton*` pointer (`TransformV48`
-    /// format) inside `crSkeleton::Update`. Zero allocations, zero locks.
+    /// format) without blocking or dropping.
+    ///
+    /// Note: Callers running under `seh::try_seh` should acquire [`Self::acquire_snapshot`]
+    /// **outside** `seh::try_seh` and call [`CrSkeletonSnapshotGuard::apply_for_transform_v_skeleton`]
+    /// inside `seh::try_seh` so no `Drop` guard exists inside the SEH block.
     ///
     /// Returns `(matched_actor, bones_written, self_collision_spec)`.
     pub fn try_apply_for_transform_v_skeleton(
@@ -1519,43 +4079,17 @@ impl CrSkeletonWriteQueue {
         is_fresh_pose: bool,
         local_transforms: &mut [RageTransformV],
     ) -> (bool, usize, Option<SelfCollisionArmIndices>) {
-        if cr_skeleton_ptr == 0 || !self.has_active_overrides() {
+        if !self.might_match_skeleton_ptr(cr_skeleton_ptr) {
             return (false, 0, None);
         }
-        self.inner
-            .consume_latest(|frame, _fresh| {
-                let mut matched = false;
-                let mut written = 0usize;
-                let mut self_col: Option<SelfCollisionArmIndices> = None;
-                for entry in &frame.actors {
-                    if entry.cr_skeleton_ptr != cr_skeleton_ptr {
-                        continue;
-                    }
-                    if entry.expected_bone_count != 0
-                        && u32::from(entry.expected_bone_count) != total_bones
-                    {
-                        continue;
-                    }
-                    matched = true;
-                    if entry.self_collision.enabled {
-                        self_col = Some(entry.self_collision);
-                    }
-                    let prev_tick = self
-                        .last_additive_frame_tick
-                        .swap(frame.tick, Ordering::AcqRel);
-                    let already_applied_additive =
-                        !is_fresh_pose && prev_tick == frame.tick && frame.tick != 0;
-                    written += apply_resolved_pose_layers_to_transform_v(
-                        &entry.resolved_layers,
-                        pass,
-                        entry.skel_scale,
-                        already_applied_additive,
-                        local_transforms,
-                    );
-                }
-                (matched, written, self_col)
-            })
-            .unwrap_or((false, 0, None))
+        let snapshot = self.acquire_snapshot();
+        snapshot.apply_for_transform_v_skeleton(
+            cr_skeleton_ptr,
+            total_bones,
+            pass,
+            is_fresh_pose,
+            local_transforms,
+        )
     }
 
     /// Apply queued procedural matrices for `actor` in `pass` directly into a live `RageMat34V`
@@ -1569,24 +4103,21 @@ impl CrSkeletonWriteQueue {
         if !self.inner.has_published() {
             return 0;
         }
-        self.inner
-            .consume_latest(|frame, _fresh| {
-                let mut written = 0usize;
-                for entry in &frame.actors {
-                    if entry.actor != actor {
-                        continue;
-                    }
-                    for &(bone_idx, ref mat3x4) in entry.batch.writes_for_pass(pass) {
-                        let idx = bone_idx as usize;
-                        if idx < skeleton_matrices.len() {
-                            skeleton_matrices[idx] = RageMat34V::from_bone_matrix_3x4(mat3x4);
-                            written += 1;
-                        }
-                    }
+        let snapshot = self.acquire_snapshot();
+        let mut written = 0usize;
+        for entry in &snapshot.frame().actors {
+            if entry.actor != actor {
+                continue;
+            }
+            for &(bone_idx, ref mat3x4) in entry.batch.writes_for_pass(pass) {
+                let idx = bone_idx as usize;
+                if idx < skeleton_matrices.len() {
+                    skeleton_matrices[idx] = RageMat34V::from_bone_matrix_3x4(mat3x4);
+                    written += 1;
                 }
-                written
-            })
-            .unwrap_or(0)
+            }
+        }
+        written
     }
 }
 
@@ -1716,6 +4247,7 @@ mod tests {
             retarget: PoseRetargetMode::CanonicalDelta,
             pass: CrSkeletonPassOrder::PostAnimPreSkinning,
             weight: 1.0,
+            canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
             writes: vec![ResolvedBoneWrite {
                 bone_index: 2,
                 engine_bone_id: 21030,
@@ -1736,9 +4268,11 @@ mod tests {
                 cr_skeleton_ptr: skel_ptr,
                 expected_bone_count: 4,
                 skel_scale: 1.0,
+                owns_full_body_root: false,
                 batch: CrSkeletonWriteBatch::new(),
                 resolved_layers: vec![layer],
                 self_collision: SelfCollisionArmIndices::default(),
+                ..Default::default()
             });
         }));
         assert!(queue.has_active_overrides());
@@ -1823,17 +4357,22 @@ mod tests {
             r_upper_arm_idx: 5,
             r_forearm_idx: 5,
             r_hand_idx: 5,
-            l_foot_idx: 0,
-            r_foot_idx: 0,
-            foot_floor_z: -0.90,
-            foot_floor_clamp_enabled: false,
-            torso_radius_m: 0.21,
+            torso_half_width_m: 0.21,
+            torso_depth_front_m: 0.21,
+            torso_depth_back_m: 0.21,
+            torso_pelvis_ext_m: 0.12,
             arm_radius_m: 0.055,
+            soft_margin_m: 0.0275,
             blend_weight: 1.0,
+            ..Default::default()
         };
 
         let pushed = resolve_arm_torso_self_collision(&mut locals, &objects, &spec);
         assert_eq!(pushed, 1, "only penetrating left arm should be pushed out");
+        assert_eq!(
+            locals[0].translation, [0.0, 0.0, 0.0, 0.0],
+            "arm self-collision must never shift root Z (Phase D terrain grounding owns root Z)"
+        );
         let q_push = locals[2].rotation_quat();
         assert!(
             q_push.angle_between(Quat::IDENTITY) > 0.2,
@@ -1865,19 +4404,25 @@ mod tests {
                 bone_index: 0,
                 engine_bone_id: 0,
                 parent_index: -1,
+                name: "SKEL_ROOT".into(),
                 default_rot: [q0.x, q0.y, q0.z, q0.w],
-                default_pos: [0.0; 3],
+                default_pos: [0.0, 0.0, 0.1],
                 rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
                 parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_rest_local_rot: [q0.x, q0.y, q0.z, q0.w],
+                retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
             },
             LiveRestBone {
                 bone_index: 1,
                 engine_bone_id: 100,
                 parent_index: -1, // root of sub-skeleton 1, attached to bone 0!
+                name: "SKEL_Pelvis".into(),
                 default_rot: [q1.x, q1.y, q1.z, q1.w],
-                default_pos: [0.0; 3],
+                default_pos: [1.0, 0.0, 0.0],
                 rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
                 parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_rest_local_rot: [q1.x, q1.y, q1.z, q1.w],
+                retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
             },
         ];
         compute_live_rest_object_rotations(&mut bones, &[(0, 1, None), (1, 1, Some(0))]);
@@ -1895,5 +4440,2359 @@ mod tests {
         );
         assert!(p_obj.angle_between(q0) < 1e-4);
         assert!(b_obj.angle_between((q0 * q1).normalize()) < 1e-4);
+
+        let positions =
+            compute_live_rest_object_positions(&bones, &[(0, 1, None), (1, 1, Some(0))]);
+        assert!((positions[0][2] - 0.1).abs() < 1e-5);
+        // Bone 0 rotated +90 deg around Z maps local +X (1,0,0) -> (0, 1, 0) + (0, 0, 0.1).
+        assert!(positions[1][0].abs() < 1e-4);
+        assert!((positions[1][1] - 1.0).abs() < 1e-4);
+        assert!((positions[1][2] - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn self_collision_blend_weight_zero_performs_zero_pushout() {
+        let locals = [RageTransformV::IDENTITY; 6];
+        let mut objects = [RageTransformV::IDENTITY; 6];
+        objects[0].translation = [0.0, 0.0, 0.0, 0.0];
+        objects[1].translation = [0.0, 0.0, 0.45, 0.0];
+        objects[2].translation = [-0.18, 0.0, 0.42, 0.0];
+        objects[3].translation = [-0.08, 0.05, 0.20, 0.0];
+        objects[4].translation = [-0.04, 0.05, 0.02, 0.0];
+        objects[5].translation = [0.0, 0.0, -1.20, 0.0];
+
+        for invalid_w in [0.0f32, -0.5, f32::NAN, f32::NEG_INFINITY] {
+            let mut locals_copy = locals;
+            let spec = SelfCollisionArmIndices {
+                enabled: true,
+                root_idx: 0,
+                pelvis_idx: 0,
+                chest_idx: 1,
+                l_shoulder_parent_idx: -1,
+                l_upper_arm_idx: 2,
+                l_forearm_idx: 3,
+                l_hand_idx: 4,
+                r_shoulder_parent_idx: -1,
+                r_upper_arm_idx: 2,
+                r_forearm_idx: 3,
+                r_hand_idx: 4,
+                torso_half_width_m: 0.21,
+                torso_depth_front_m: 0.21,
+                torso_depth_back_m: 0.21,
+                torso_pelvis_ext_m: 0.12,
+                arm_radius_m: 0.055,
+                soft_margin_m: 0.0275,
+                blend_weight: invalid_w,
+                ..Default::default()
+            };
+            let pushed = resolve_arm_torso_self_collision(&mut locals_copy, &objects, &spec);
+            assert_eq!(pushed, 0, "blend_weight={invalid_w} must do 0 pushout");
+            assert_eq!(locals_copy, locals, "locals must remain untouched");
+        }
+    }
+
+    #[test]
+    fn self_collision_anisotropic_ellipse_respects_slim_front_wide_ribcage_and_live_frame() {
+        // Slim torso in RAGE object space (-X=L, +X=R, +Y=Forward, +Z=Up):
+        // half_width=0.17, depth_front=0.10, depth_back=0.09, arm_r=0.04, soft_margin=0.02
+        // => rx = 0.21 m, ry_front = 0.14 m (clear >= 0.16 m), ry_back = 0.13 m.
+        let make_base_objects = || {
+            let mut objects = [RageTransformV::IDENTITY; 8];
+            objects[0].translation = [0.0, 0.0, 0.95, 0.0]; // Pelvis
+            objects[1].translation = [0.0, 0.0, 1.40, 0.0]; // Chest
+            objects[2].translation = [-0.18, 0.0, 1.38, 0.0]; // L_UpperArm
+            objects[5].translation = [0.18, 0.0, 1.38, 0.0]; // R_UpperArm
+            objects[6].translation = [0.38, 0.0, 1.18, 0.0]; // clear R_Forearm
+            objects[7].translation = [0.42, 0.0, 0.95, 0.0]; // clear R_Hand
+            objects
+        };
+        let spec = SelfCollisionArmIndices {
+            enabled: true,
+            root_idx: 0,
+            pelvis_idx: 0,
+            chest_idx: 1,
+            l_shoulder_parent_idx: -1,
+            l_upper_arm_idx: 2,
+            l_forearm_idx: 3,
+            l_hand_idx: 4,
+            r_shoulder_parent_idx: -1,
+            r_upper_arm_idx: 5,
+            r_forearm_idx: 6,
+            r_hand_idx: 7,
+            torso_half_width_m: 0.17,
+            torso_depth_front_m: 0.10,
+            torso_depth_back_m: 0.09,
+            torso_pelvis_ext_m: 0.11,
+            arm_radius_m: 0.04,
+            soft_margin_m: 0.02,
+            blend_weight: 1.0,
+            ..Default::default()
+        };
+
+        // 1) Hand & forearm crossing 0.17 m strictly in front of the slim chest (`+Y`):
+        //    `ry_front = 0.14 m`, `signed_clearance = 0.17 - 0.14 = 0.03 m >= soft_margin (0.02 m)`
+        //    -> MUST NOT be falsely pushed out!
+        let mut locals_front = [RageTransformV::IDENTITY; 8];
+        let mut objs_front = make_base_objects();
+        objs_front[3].translation = [-0.02, 0.17, 1.18, 0.0];
+        objs_front[4].translation = [0.0, 0.17, 1.10, 0.0];
+        let pushed_front = resolve_arm_torso_self_collision(&mut locals_front, &objs_front, &spec);
+        assert_eq!(
+            pushed_front, 0,
+            "hand 0.17m in front of slim chest (ry=0.14, margin=0.02) must NOT be falsely pushed"
+        );
+        assert_eq!(locals_front[2].rotation, RageTransformV::IDENTITY.rotation);
+
+        // 2) Hand & forearm 0.15 m laterally into the wider ribcage (`-X`, `y = 0`):
+        //    `rx = 0.21 m`, `signed_clearance = 0.15 - 0.21 = -0.06 m < 0`
+        //    -> MUST be pushed cleanly outward past `rx = 0.21 m`!
+        let mut locals_side = [RageTransformV::IDENTITY; 8];
+        let mut objs_side = make_base_objects();
+        objs_side[3].translation = [-0.15, 0.0, 1.18, 0.0];
+        objs_side[4].translation = [-0.15, 0.0, 1.00, 0.0];
+        let pushed_side = resolve_arm_torso_self_collision(&mut locals_side, &objs_side, &spec);
+        assert_eq!(
+            pushed_side, 1,
+            "hand 0.15m laterally inside wide ribcage (rx=0.21) MUST be pushed outward"
+        );
+        let q_push = locals_side[2].rotation_quat();
+        let sh = objs_side[2].translation_vec3();
+        let new_el = sh + q_push.mul_vec3(objs_side[3].translation_vec3() - sh);
+        let new_hn = sh + q_push.mul_vec3(objs_side[4].translation_vec3() - sh);
+        assert!(
+            new_el.x <= -0.205 && new_hn.x <= -0.205,
+            "pushed lateral arm must clear rx=0.21m ribcage outward, got el={new_el:?} hn={new_hn:?}"
+        );
+
+        // 3) Asymmetric front vs back depth in Canonical space (`+X=L, -X=R, -Y=Forward, +Z=Up`):
+        //    `depth_front = 0.16, depth_back = 0.08, arm_r = 0.04, margin = 0.02`
+        //    => `ry_front = 0.20` (on `-Y`), `ry_back = 0.12` (on `+Y`).
+        let asym_spec = SelfCollisionArmIndices {
+            torso_depth_front_m: 0.16,
+            torso_depth_back_m: 0.08,
+            ..spec
+        };
+        let mut canon_objs = [RageTransformV::IDENTITY; 8];
+        canon_objs[0].translation = [0.0, 0.0, 0.95, 0.0];
+        canon_objs[1].translation = [0.0, 0.0, 1.40, 0.0];
+        canon_objs[2].translation = [0.18, 0.0, 1.38, 0.0]; // L_UpperArm = +X in Canonical
+        canon_objs[5].translation = [-0.18, 0.0, 1.38, 0.0]; // R_UpperArm = -X in Canonical
+        canon_objs[6].translation = [-0.40, 0.0, 1.18, 0.0];
+        canon_objs[7].translation = [-0.42, 0.0, 0.95, 0.0];
+
+        // 0.15 m behind spine (`+Y` in Canonical -> `dy = -0.15 < 0`, `ry_back = 0.12`): clear!
+        canon_objs[3].translation = [0.0, 0.15, 1.18, 0.0];
+        canon_objs[4].translation = [0.0, 0.15, 1.08, 0.0];
+        let mut canon_locals_back = [RageTransformV::IDENTITY; 8];
+        assert_eq!(
+            resolve_arm_torso_self_collision(&mut canon_locals_back, &canon_objs, &asym_spec),
+            0,
+            "0.15m behind shallow back (ry_back=0.12, margin=0.02) in Canonical space must be clear"
+        );
+
+        // 0.15 m in front of deep chest (`-Y` in Canonical -> `dy = +0.15 > 0`, `ry_front = 0.20`): pushed!
+        canon_objs[3].translation = [0.0, -0.15, 1.18, 0.0];
+        canon_objs[4].translation = [0.0, -0.15, 1.08, 0.0];
+        let mut canon_locals_front = [RageTransformV::IDENTITY; 8];
+        assert_eq!(
+            resolve_arm_torso_self_collision(&mut canon_locals_front, &canon_objs, &asym_spec),
+            1,
+            "0.15m inside deep anterior chest (ry_front=0.20) in Canonical space must push outward"
+        );
+
+        // 4) Hand raised overhead well above chest (`z = 1.70..1.90` vs `chest z = 1.40`) must NOT false-trigger!
+        let mut locals_overhead = [RageTransformV::IDENTITY; 8];
+        let mut objs_overhead = make_base_objects();
+        objs_overhead[3].translation = [-0.08, 0.0, 1.65, 0.0];
+        objs_overhead[4].translation = [-0.02, 0.0, 1.90, 0.0];
+        assert_eq!(
+            resolve_arm_torso_self_collision(&mut locals_overhead, &objs_overhead, &spec),
+            0,
+            "arm raised overhead above chest cap must NOT false-trigger torso self-collision"
+        );
+    }
+
+    #[test]
+    fn per_actor_additive_tracking_and_fast_pointer_filter_work_for_multiple_actors() {
+        let queue = CrSkeletonWriteQueue::new();
+        let ptr_a = 0x0000_01A0_0000_1000usize;
+        let ptr_b = 0x0000_01A0_0000_2040usize;
+        let ptr_npc = 0x0000_01A0_0000_9990usize;
+        let delta_a = Quat::from_rotation_z(0.4);
+        let delta_b = Quat::from_rotation_z(-0.3);
+
+        let mk_layer = |id: u64, q: Quat| ResolvedPoseLayer {
+            layer_id: id,
+            priority: 20,
+            mode: PoseLayerMode::Additive,
+            retarget: PoseRetargetMode::CanonicalDelta,
+            pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+            weight: 1.0,
+            canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+            writes: vec![ResolvedBoneWrite {
+                bone_index: 1,
+                engine_bone_id: 21030,
+                local_rotation: Some([q.x, q.y, q.z, q.w]),
+                local_translation: None,
+                local_scale: None,
+                rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                rest_local_pos: [0.0; 3],
+                parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                weight: 1.0,
+                apply_translation: false,
+            }],
+        };
+
+        // Single-actor fast exact filter check.
+        assert!(queue.publish_tick(10, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(1, 1),
+                cr_skeleton_ptr: ptr_a,
+                expected_bone_count: 4,
+                skel_scale: 1.0,
+                resolved_layers: vec![mk_layer(1, delta_a)],
+                ..Default::default()
+            });
+        }));
+        assert!(queue.might_match_skeleton_ptr(ptr_a));
+        assert!(!queue.might_match_skeleton_ptr(ptr_b));
+        assert!(!queue.might_match_skeleton_ptr(ptr_npc));
+
+        // Multi-actor bloom filter + independent per-actor additive tick tracking.
+        assert!(queue.publish_tick(11, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(1, 1),
+                cr_skeleton_ptr: ptr_a,
+                expected_bone_count: 4,
+                skel_scale: 1.0,
+                resolved_layers: vec![mk_layer(1, delta_a)],
+                ..Default::default()
+            });
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(2, 1),
+                cr_skeleton_ptr: ptr_b,
+                expected_bone_count: 4,
+                skel_scale: 1.0,
+                resolved_layers: vec![mk_layer(2, delta_b)],
+                ..Default::default()
+            });
+        }));
+        assert!(queue.might_match_skeleton_ptr(ptr_a));
+        assert!(queue.might_match_skeleton_ptr(ptr_b));
+
+        // Non-fresh apply on Actor A must NOT skip non-fresh apply on Actor B on the same tick!
+        let mut locals_a = [RageTransformV::IDENTITY; 4];
+        let mut locals_b = [RageTransformV::IDENTITY; 4];
+        let (ma1, wa1, _) = queue.try_apply_for_transform_v_skeleton(
+            ptr_a,
+            4,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            false,
+            &mut locals_a,
+        );
+        let (mb1, wb1, _) = queue.try_apply_for_transform_v_skeleton(
+            ptr_b,
+            4,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            false,
+            &mut locals_b,
+        );
+        assert!(ma1 && wa1 == 1, "Actor A must apply additive on tick 11");
+        assert!(
+            mb1 && wb1 == 1,
+            "Actor B must ALSO apply additive on tick 11 without cross-actor skip"
+        );
+        assert!(locals_a[1].rotation_quat().angle_between(delta_a) < 1e-4);
+        assert!(locals_b[1].rotation_quat().angle_between(delta_b) < 1e-4);
+
+        // Second non-fresh call on same tick 11 skips BOTH A and B independently.
+        let (ma2, wa2, _) = queue.try_apply_for_transform_v_skeleton(
+            ptr_a,
+            4,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            false,
+            &mut locals_a,
+        );
+        let (mb2, wb2, _) = queue.try_apply_for_transform_v_skeleton(
+            ptr_b,
+            4,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            false,
+            &mut locals_b,
+        );
+        assert!(ma2 && wa2 == 0);
+        assert!(mb2 && wb2 == 0);
+        assert_eq!(queue.active_readers_total(), 0);
+    }
+
+    #[test]
+    fn cr_skeleton_write_queue_8_worker_spmc_stress_has_zero_dropped_frames() {
+        let queue = Arc::new(CrSkeletonWriteQueue::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        let drops = Arc::new(AtomicU64::new(0));
+        let total_applies = Arc::new(AtomicU64::new(0));
+        let skel_ptr = 0x0000_0200_1234_0000usize;
+
+        assert!(queue.publish_tick(1, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(7, 1),
+                cr_skeleton_ptr: skel_ptr,
+                expected_bone_count: 4,
+                skel_scale: 1.0,
+                resolved_layers: vec![ResolvedPoseLayer {
+                    layer_id: 1,
+                    priority: 10,
+                    mode: PoseLayerMode::Override,
+                    retarget: PoseRetargetMode::EngineLocalRaw,
+                    pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                    weight: 1.0,
+                    canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                    writes: vec![ResolvedBoneWrite {
+                        bone_index: 1,
+                        engine_bone_id: 100,
+                        local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                        local_translation: Some([0.01, 0.01, 0.01]),
+                        local_scale: None,
+                        rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                        rest_local_pos: [0.0; 3],
+                        parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                        weight: 1.0,
+                        apply_translation: true,
+                    }],
+                }],
+                ..Default::default()
+            });
+        }));
+
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let q = Arc::clone(&queue);
+            let d = Arc::clone(&done);
+            let b = Arc::clone(&barrier);
+            let dr = Arc::clone(&drops);
+            let ta = Arc::clone(&total_applies);
+            workers.push(std::thread::spawn(move || {
+                b.wait();
+                let mut locals = [RageTransformV::IDENTITY; 4];
+                let mut last_tick = 0u64;
+                let mut local_applies = 0u64;
+                while !d.load(Ordering::Acquire) || local_applies < 200 {
+                    match q.consume_latest(|frame, _| frame.tick) {
+                        Some(t) => {
+                            assert!(t >= last_tick, "tick went backwards: {t} < {last_tick}");
+                            last_tick = t;
+                        }
+                        None => {
+                            dr.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let (matched, written, _) = q.try_apply_for_transform_v_skeleton(
+                        skel_ptr,
+                        4,
+                        CrSkeletonPassOrder::PostAnimPreSkinning,
+                        true,
+                        &mut locals,
+                    );
+                    if !matched || written != 1 {
+                        dr.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // All 3 translation axes were written atomically from the same tick.
+                        assert_eq!(locals[1].translation[0], locals[1].translation[1]);
+                        assert_eq!(locals[1].translation[1], locals[1].translation[2]);
+                        local_applies += 1;
+                    }
+                }
+                ta.fetch_add(local_applies, Ordering::Relaxed);
+            }));
+        }
+
+        barrier.wait();
+        for tick in 2..=4_000u64 {
+            let v = ((tick % 500) as f32) * 0.001;
+            let ok = queue.publish_tick(tick, |actors| {
+                actors.push(CrActorSkeletonOverride {
+                    actor: EntityHandle::new(7, 1),
+                    cr_skeleton_ptr: skel_ptr,
+                    expected_bone_count: 4,
+                    skel_scale: 1.0,
+                    resolved_layers: vec![ResolvedPoseLayer {
+                        layer_id: 1,
+                        priority: 10,
+                        mode: PoseLayerMode::Override,
+                        retarget: PoseRetargetMode::EngineLocalRaw,
+                        pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                        weight: 1.0,
+                        canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                        writes: vec![ResolvedBoneWrite {
+                            bone_index: 1,
+                            engine_bone_id: 100,
+                            local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                            local_translation: Some([v, v, v]),
+                            local_scale: None,
+                            rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                            rest_local_pos: [0.0; 3],
+                            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                            weight: 1.0,
+                            apply_translation: true,
+                        }],
+                    }],
+                    ..Default::default()
+                });
+            });
+            assert!(ok, "publish_tick failed at tick {tick}");
+        }
+        done.store(true, Ordering::Release);
+
+        for w in workers {
+            w.join().expect("worker thread completes");
+        }
+
+        assert_eq!(drops.load(Ordering::Acquire), 0, "SPMC ring must drop 0 frames");
+        assert!(total_applies.load(Ordering::Acquire) >= 1_600);
+        assert_eq!(queue.active_readers_total(), 0);
+    }
+
+    fn write_u16_le(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn read_vec4_le(buf: &[u8], off: usize) -> [f32; 4] {
+        [
+            f32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+            f32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()),
+            f32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()),
+            f32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()),
+        ]
+    }
+
+    fn write_vec4_le(buf: &mut [u8], off: usize, v: [f32; 4]) {
+        for (i, f) in v.iter().enumerate() {
+            buf[off + i * 4..off + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn cr_frame_layout_spec_rdr2_verified_and_gta6_fail_closed() {
+        let rdr2 = CrFrameLayoutSpec::rdr2_rage8();
+        assert!(rdr2.is_verified());
+        assert_eq!(rdr2.exprs_task_buffer_offset, 0x28);
+        assert_eq!(rdr2.exprs_task_creature_offset, 0x30);
+        assert_eq!(rdr2.exprs_task_framedata_offset, 0x38);
+        assert_eq!(rdr2.exprs_task_pose_entries_offset, 0x40);
+        assert_eq!(rdr2.expr_task_buffer_offset, 0x28);
+        assert_eq!(rdr2.expr_task_creature_offset, 0x38);
+        assert_eq!(rdr2.expr_task_framedata_offset, 0x40);
+        assert_eq!(rdr2.expr_task_pose_entries_offset, 0x58);
+        assert_eq!(rdr2.creature_skeleton_offset, 0x50);
+        assert_eq!(rdr2.framedata_dofs_offset, 0x00);
+        assert_eq!(rdr2.framedata_num_dofs_offset, 0x2C);
+        assert_eq!(rdr2.framedata_frame_size_offset, 0x3A);
+        assert_eq!(rdr2.dof_stride, 0x06);
+        assert_eq!(rdr2.pose_entry_stride, 0x10);
+
+        let gta6 = CrFrameLayoutSpec::gta6_rage9_unverified();
+        assert!(!gta6.is_verified(), "GTA VI CrFrameLayoutSpec must fail closed");
+
+        // Unverified layout must write 0 bytes into frame buffer.
+        let mut buf = [0xAAu8; 0x80];
+        let mut rot_m = [0u64; 4];
+        let mut trans_m = [0u64; 4];
+        let res = apply_resolved_pose_layers_to_cr_frame_buffer(
+            &[],
+            1.0,
+            false,
+            true,
+            &gta6,
+            &mut buf,
+            None,
+            None,
+            0,
+            &mut rot_m,
+            &mut trans_m,
+        );
+        assert_eq!(res.dofs_written, 0);
+        assert_eq!(buf, [0xAAu8; 0x80]);
+    }
+
+    #[test]
+    fn cr_frame_injection_guards_sentinel_read_off_and_zeroes_mover_tracks() {
+        let layout = CrFrameLayoutSpec::rdr2_rage8();
+        // m_FrameSize = 0x90 -> safe_write_limit = 0x70;
+        // [0x70..0x80) = 0xFF read-only sentinel, [0x80..0x90) = shared scratch/discard slot.
+        let frame_size = 0x90usize;
+        let sentinel_off = frame_size - 0x20;
+        let scratch_off = frame_size - 0x10;
+        let mut buf = vec![0u8; frame_size];
+        // Fill sentinel with 0xFF and scratch with 0xCC so any write is immediately caught.
+        buf[sentinel_off..scratch_off].fill(0xFF);
+        buf[scratch_off..frame_size].fill(0xCC);
+        // Bone 0 read_off = 0x00 (distinct from write_off = 0x10) to prove read_off is NEVER written!
+        write_vec4_le(&mut buf, 0x00, [0.0, 0.0, 0.0, 1.0]);
+        write_vec4_le(&mut buf, 0x10, [0.0, 0.0, 0.0, 1.0]);
+        // Bone 0 trans write_off = 0x20
+        write_vec4_le(&mut buf, 0x20, [0.0, 0.0, 0.0, 0.0]);
+        // Mover tracks in buffer: track 5 @ 0x40, track 6 @ 0x50
+        write_vec4_le(&mut buf, 0x40, [1.5, -2.0, 0.25, 0.0]);
+        write_vec4_le(
+            &mut buf,
+            0x50,
+            [
+                0.0,
+                0.0,
+                core::f32::consts::FRAC_1_SQRT_2,
+                core::f32::consts::FRAC_1_SQRT_2,
+            ],
+        );
+
+        // Pose entries for 3 bones (stride 0x10):
+        // Bone 0: rot_read=0x00, rot_write=0x10, trans_read=0x20, trans_write=0x20 (safe!)
+        // Bone 1: rot_read=sentinel_off, rot_write=sentinel_off (MUST BE REJECTED!)
+        // Bone 2: rot_read=scratch_off, rot_write=scratch_off (MUST BE REJECTED!)
+        let mut pose_entries = vec![0u8; 3 * layout.pose_entry_stride];
+        // Bone 0
+        write_u16_le(&mut pose_entries, 0x00, 0x20); // trans_read
+        write_u16_le(&mut pose_entries, 0x02, 0x00); // rot_read
+        write_u16_le(&mut pose_entries, 0x04, sentinel_off as u16); // scale_read
+        write_u16_le(&mut pose_entries, 0x06, 0x20); // trans_write
+        write_u16_le(&mut pose_entries, 0x08, 0x10); // rot_write
+        write_u16_le(&mut pose_entries, 0x0A, scratch_off as u16); // scale_write
+        // Bone 1 (points at sentinel)
+        write_u16_le(&mut pose_entries, 0x10, sentinel_off as u16);
+        write_u16_le(&mut pose_entries, 0x12, sentinel_off as u16);
+        write_u16_le(&mut pose_entries, 0x14, sentinel_off as u16);
+        write_u16_le(&mut pose_entries, 0x16, sentinel_off as u16);
+        write_u16_le(&mut pose_entries, 0x18, sentinel_off as u16);
+        write_u16_le(&mut pose_entries, 0x1A, sentinel_off as u16);
+        // Bone 2 (points at scratch)
+        write_u16_le(&mut pose_entries, 0x20, scratch_off as u16);
+        write_u16_le(&mut pose_entries, 0x22, scratch_off as u16);
+        write_u16_le(&mut pose_entries, 0x24, scratch_off as u16);
+        write_u16_le(&mut pose_entries, 0x26, scratch_off as u16);
+        write_u16_le(&mut pose_entries, 0x28, scratch_off as u16);
+        write_u16_le(&mut pose_entries, 0x2A, scratch_off as u16);
+
+        // crFrameData::m_Dofs (3 DOFs: track 5 @ 0x40, track 6 @ 0x50, and a sentinel track 5 @ sentinel_off)
+        let mut dofs = vec![0u8; 3 * layout.dof_stride];
+        write_u16_le(&mut dofs, 0, 0x40);
+        dofs[4] = CR_FRAME_TRACK_MOVER_TRANSLATION;
+        write_u16_le(&mut dofs, 6, 0x50);
+        dofs[10] = CR_FRAME_TRACK_MOVER_ROTATION;
+        write_u16_le(&mut dofs, 12, sentinel_off as u16);
+        dofs[16] = CR_FRAME_TRACK_MOVER_TRANSLATION;
+
+        let target_q = Quat::from_rotation_z(FRAC_PI_4);
+        let layers = vec![ResolvedPoseLayer {
+            layer_id: 1,
+            priority: 10,
+            mode: PoseLayerMode::Override,
+            retarget: PoseRetargetMode::EngineLocalRaw,
+            pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+            weight: 1.0,
+            canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+            writes: vec![
+                ResolvedBoneWrite {
+                    bone_index: 0,
+                    engine_bone_id: 56200,
+                    local_rotation: Some([target_q.x, target_q.y, target_q.z, target_q.w]),
+                    local_translation: Some([0.1, 0.2, 0.3]),
+                    local_scale: None,
+                    rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                    rest_local_pos: [0.0; 3],
+                    parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    weight: 1.0,
+                    apply_translation: true,
+                },
+                ResolvedBoneWrite {
+                    bone_index: 1,
+                    engine_bone_id: 21030,
+                    local_rotation: Some([target_q.x, target_q.y, target_q.z, target_q.w]),
+                    local_translation: None,
+                    local_scale: None,
+                    rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                    rest_local_pos: [0.0; 3],
+                    parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    weight: 1.0,
+                    apply_translation: false,
+                },
+                ResolvedBoneWrite {
+                    bone_index: 2,
+                    engine_bone_id: 14410,
+                    local_rotation: Some([target_q.x, target_q.y, target_q.z, target_q.w]),
+                    local_translation: None,
+                    local_scale: None,
+                    rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                    rest_local_pos: [0.0; 3],
+                    parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    weight: 1.0,
+                    apply_translation: false,
+                },
+            ],
+        }];
+
+        let mut rot_mask = [0u64; 4];
+        let mut trans_mask = [0u64; 4];
+        let res = apply_resolved_pose_layers_to_cr_frame_buffer(
+            &layers,
+            1.0,
+            false,
+            true,
+            &layout,
+            &mut buf,
+            Some(&pose_entries),
+            Some(&dofs),
+            3,
+            &mut rot_mask,
+            &mut trans_mask,
+        );
+
+        assert_eq!(res.dofs_written, 2, "only bone 0 rot+trans should be written");
+        assert_eq!(res.bone_writes_complete, 1);
+        assert_eq!(res.bone_writes_fallback, 2);
+        assert!(!res.all_pre_skin_covered);
+        assert_eq!(res.mover_tracks_zeroed, 2, "safe track 5 & 6 zeroed, sentinel track 5 skipped");
+
+        // `read_off` (0x00) MUST remain untouched identity!
+        assert_eq!(read_vec4_le(&buf, 0x00), [0.0, 0.0, 0.0, 1.0]);
+        // `write_off` (0x10) received target_q!
+        let wrote_q = Quat::from_array(read_vec4_le(&buf, 0x10));
+        assert!(wrote_q.angle_between(target_q) < 1e-5);
+        // `trans_write` (0x20) received [0.1, 0.2, 0.3, 0.0]!
+        assert_eq!(read_vec4_le(&buf, 0x20), [0.1, 0.2, 0.3, 0.0]);
+        // Mover tracks zeroed!
+        assert_eq!(read_vec4_le(&buf, 0x40), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(read_vec4_le(&buf, 0x50), [0.0, 0.0, 0.0, 1.0]);
+        // Sentinel (0x70..0x80) and scratch (0x80..0x90) MUST be completely untouched!
+        assert!(buf[sentinel_off..scratch_off].iter().all(|&b| b == 0xFF));
+        assert!(buf[scratch_off..frame_size].iter().all(|&b| b == 0xCC));
+        // Masks record only bone 0.
+        assert_eq!(rot_mask[0], 1);
+        assert_eq!(trans_mask[0], 1);
+    }
+
+    #[test]
+    fn stage1_to_stage2_handoff_skips_covered_dofs_falls_through_scale_and_executes_post_facial() {
+        let queue = CrSkeletonWriteQueue::new();
+        let layout = CrFrameLayoutSpec::rdr2_rage8();
+        let skel_ptr = 0x0000_0200_CAFE_0000usize;
+        let q_spine = Quat::from_rotation_z(0.35);
+        let q_jaw = Quat::from_rotation_x(-0.25);
+
+        assert!(queue.publish_tick(42, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(5, 1),
+                cr_skeleton_ptr: skel_ptr,
+                expected_bone_count: 4,
+                skel_scale: 1.0,
+                owns_full_body_root: true,
+                resolved_layers: vec![
+                    // Bone 0 has rotation DOF + local_scale (scale must fall through to Stage 2!)
+                    // Bone 1 has NO DOF in crFrame (must fall through completely to Stage 2!)
+                    ResolvedPoseLayer {
+                        layer_id: 1,
+                        priority: 10,
+                        mode: PoseLayerMode::Additive,
+                        retarget: PoseRetargetMode::EngineLocalRaw,
+                        pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                        weight: 1.0,
+                        canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                        writes: vec![
+                            ResolvedBoneWrite {
+                                bone_index: 0,
+                                engine_bone_id: 14410,
+                                local_rotation: Some([q_spine.x, q_spine.y, q_spine.z, q_spine.w]),
+                                local_translation: None,
+                                local_scale: Some([1.15, 1.15, 1.15]),
+                                rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                                rest_local_pos: [0.0; 3],
+                                parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                                weight: 1.0,
+                                apply_translation: false,
+                            },
+                            ResolvedBoneWrite {
+                                bone_index: 1,
+                                engine_bone_id: 14411,
+                                local_rotation: Some([q_spine.x, q_spine.y, q_spine.z, q_spine.w]),
+                                local_translation: None,
+                                local_scale: None,
+                                rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                                rest_local_pos: [0.0; 3],
+                                parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                                weight: 1.0,
+                                apply_translation: false,
+                            },
+                        ],
+                    },
+                    // PostFacialAndHelper layer on Bone 2 (FACIAL_jaw) MUST ALWAYS execute in Stage 2!
+                    ResolvedPoseLayer {
+                        layer_id: 2,
+                        priority: 20,
+                        mode: PoseLayerMode::Override,
+                        retarget: PoseRetargetMode::EngineLocalRaw,
+                        pass: CrSkeletonPassOrder::PostFacialAndHelper,
+                        weight: 1.0,
+                        canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                        writes: vec![ResolvedBoneWrite {
+                            bone_index: 2,
+                            engine_bone_id: 46240,
+                            local_rotation: Some([q_jaw.x, q_jaw.y, q_jaw.z, q_jaw.w]),
+                            local_translation: None,
+                            local_scale: None,
+                            rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                            rest_local_pos: [0.0; 3],
+                            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                            weight: 1.0,
+                            apply_translation: false,
+                        }],
+                    },
+                ],
+                ..Default::default()
+            });
+        }));
+
+        // Build crFrame buffer where ONLY bone 0 has a valid rot slot (0x00); bone 1 points to sentinel.
+        let frame_size = 0x60usize;
+        let sentinel_off = frame_size - 0x20;
+        let mut frame_buf = vec![0u8; frame_size];
+        write_vec4_le(&mut frame_buf, 0x00, [0.0, 0.0, 0.0, 1.0]);
+        frame_buf[sentinel_off..sentinel_off + 0x10].fill(0xFF);
+        let mut pose_entries = vec![0u8; 4 * layout.pose_entry_stride];
+        for b in 0..4 {
+            let base = b * layout.pose_entry_stride;
+            for f in (0..12).step_by(2) {
+                write_u16_le(&mut pose_entries, base + f, sentinel_off as u16);
+            }
+        }
+        // Give bone 0 valid rot_read=0x00, rot_write=0x00.
+        write_u16_le(&mut pose_entries, 0x02, 0x00);
+        write_u16_le(&mut pose_entries, 0x08, 0x00);
+
+        // Stage 1 injection (called twice on same render frame -> second call must be a no-op!).
+        let (m1, r1) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            4,
+            &layout,
+            &mut frame_buf,
+            Some(&pose_entries),
+            None,
+            0,
+        );
+        assert!(m1);
+        assert_eq!(r1.dofs_written, 1);
+        assert!(!r1.all_pre_skin_covered);
+
+        let (m1_dup, r1_dup) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            4,
+            &layout,
+            &mut frame_buf,
+            Some(&pose_entries),
+            None,
+            0,
+        );
+        assert!(m1_dup);
+        assert_eq!(r1_dup.dofs_written, 0, "second expression task on same frame must not double-apply additive");
+
+        // Simulate RAGE FastPoseAndUpdate copying bone 0 rotation from crFrame into locals[0].
+        let mut locals = [RageTransformV::IDENTITY; 4];
+        locals[0].rotation = read_vec4_le(&frame_buf, 0x00);
+
+        // Stage 2 runs:
+        // - Bone 0 rotation MUST NOT be double-applied (already in locals[0] from Stage 1)!
+        // - Bone 0 local_scale ([1.15; 3]) MUST be applied!
+        // - Bone 1 rotation (absent in crFrame) MUST fall through and be applied!
+        // - Bone 2 PostFacialAndHelper (FACIAL_jaw) MUST be applied!
+        let st2 = queue.try_apply_stage2_for_transform_v_skeleton(skel_ptr, 4, true, &mut locals);
+        assert!(st2.matched);
+        assert!(st2.pre_expr_ran);
+        assert_eq!(st2.pre_skin_written, 2, "bone 0 scale + bone 1 fallback rot");
+        assert_eq!(st2.post_facial_written, 1, "bone 2 FACIAL_jaw");
+        assert!(
+            locals[0].rotation_quat().angle_between(q_spine) < 1e-4,
+            "bone 0 additive rotation must NOT be double-applied in Stage 2"
+        );
+        assert!((locals[0].scale[0] - 1.15).abs() < 1e-4);
+        assert!(locals[1].rotation_quat().angle_between(q_spine) < 1e-4);
+        assert!(locals[2].rotation_quat().angle_between(q_jaw) < 1e-4);
+
+        // Second Stage 1 call on the SAME script tick 42 AFTER Stage 2 cleared pre_expr_gen:
+        // `pre_expr_additive_applied_tick` must block re-applying the Additive layer so it can
+        // NEVER double-apply onto a persistent `crFrame::m_Buffer`!
+        let (m2, r2) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            4,
+            &layout,
+            &mut frame_buf,
+            Some(&pose_entries),
+            None,
+            0,
+        );
+        assert!(m2);
+        assert_eq!(
+            r2.dofs_written, 0,
+            "same-tick Stage 1 re-invocation after Stage 2 must not double-apply additive layer"
+        );
+        let after_second_q = Quat::from_array(read_vec4_le(&frame_buf, 0x00));
+        assert!(
+            after_second_q.angle_between(q_spine) < 1e-4,
+            "crFrame buffer must still hold single 1x additive delta"
+        );
+    }
+
+    #[test]
+    fn physics_prefix_helper_and_aux_post_facial_routing_work() {
+        let prefixes: Vec<String> = DEFAULT_PHYSICS_BONE_PREFIXES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(should_preserve_physics_bone_with_prefixes(
+            "PH_CoatTail_L",
+            &prefixes,
+            &[],
+            100
+        ));
+        assert!(!should_preserve_physics_bone_with_prefixes(
+            "PH_CoatTail_L",
+            &prefixes,
+            &[100],
+            100
+        ));
+        assert!(!should_preserve_physics_bone_with_prefixes(
+            "SKEL_Spine3",
+            &prefixes,
+            &[],
+            14413
+        ));
+        let custom = vec!["CUSTOM_PHYS_".to_string()];
+        assert!(should_preserve_physics_bone_with_prefixes(
+            "CUSTOM_PHYS_Cape01",
+            &custom,
+            &[],
+            500
+        ));
+        assert!(!should_preserve_physics_bone_with_prefixes(
+            "PH_CoatTail_L",
+            &custom,
+            &[],
+            100
+        ));
+
+        assert!(is_post_facial_or_helper_bone("FACIAL_jaw"));
+        assert!(is_post_facial_or_helper_bone("FB_L_Eye_000"));
+        assert!(is_post_facial_or_helper_bone("MH_L_Elbow"));
+        assert!(is_post_facial_or_helper_bone("RB_Neck_1"));
+        assert!(is_post_facial_or_helper_bone("AUX_Chest_L"));
+        assert!(!is_post_facial_or_helper_bone("SKEL_Spine3"));
+    }
+
+    /// Helper rebuilding SQT `object_transforms` from `local_transforms` and `parents`
+    /// (exact mirror of retail RAGE `crSkeleton::Update`).
+    fn rebuild_sqt_objects(
+        parents: &[i16],
+        locals: &[RageTransformV],
+    ) -> Vec<RageTransformV> {
+        let mut objs = vec![RageTransformV::IDENTITY; locals.len()];
+        for i in 0..locals.len() {
+            let p = parents[i];
+            objs[i] = if p >= 0 && (p as usize) < i {
+                objs[p as usize].mul(&locals[i])
+            } else {
+                locals[i]
+            };
+        }
+        objs
+    }
+
+    fn object_to_world_pos(pm: &RageMat34V, obj: Vec3) -> Vec3 {
+        let r = Vec3::new(pm.right[0], pm.right[1], pm.right[2]);
+        let f = Vec3::new(pm.forward[0], pm.forward[1], pm.forward[2]);
+        let u = Vec3::new(pm.up[0], pm.up[1], pm.up[2]);
+        let pos = Vec3::new(pm.pos[0], pm.pos[1], pm.pos[2]);
+        pos + r * obj.x + f * obj.y + u * obj.z
+    }
+
+    fn build_standing_biped_locals_with_rolled_bones() -> ([i16; 8], [RageTransformV; 8]) {
+        // Hierarchy:
+        // 0: SKEL_ROOT (-1)
+        // 1: SKEL_Pelvis (0)
+        // 2: SKEL_L_Thigh (1)   -- rolled bone axes mimicking retail RDR2!
+        // 3: SKEL_L_Calf (2)
+        // 4: SKEL_L_Foot (3)
+        // 5: SKEL_R_Thigh (1)
+        // 6: SKEL_R_Calf (5)
+        // 7: SKEL_R_Foot (6)
+        let parents: [i16; 8] = [-1, 0, 1, 2, 3, 1, 5, 6];
+
+        // Natural standing adult biped stance (L1 ≈ 0.45m thigh, L2 ≈ 0.44m calf, L1+L2 ≈ 0.89m;
+        // hip-to-foot vertical span = 0.80m -> even at ±0.11m Floss lateral swing, reach is
+        // 0.808m < 0.94 * 0.89m = 0.837m, staying inside the exact-reach zone of soft-stretch IK).
+        let obj_pos = [
+            Vec3::new(0.0, 0.0, 0.0),      // 0: ROOT
+            Vec3::new(0.0, 0.0, 0.90),     // 1: Pelvis
+            Vec3::new(-0.10, 0.0, 0.88),   // 2: L_Thigh
+            Vec3::new(-0.10, 0.20, 0.475), // 3: L_Calf (L1 ≈ 0.452m, knee forward +Y in RAGE)
+            Vec3::new(-0.10, 0.0, 0.08),   // 4: L_Foot (L2 ≈ 0.443m)
+            Vec3::new(0.10, 0.0, 0.88),    // 5: R_Thigh
+            Vec3::new(0.10, 0.20, 0.475),  // 6: R_Calf
+            Vec3::new(0.10, 0.0, 0.08),    // 7: R_Foot
+        ];
+        // Give thigh/calf/foot arbitrary non-identity RAGE rest bone-axis rolls to prove
+        // parent-conjugated IK math is 100% immune to bone-axis conventions.
+        let obj_rot = [
+            Quat::IDENTITY,
+            Quat::from_rotation_x(0.05),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.4, -0.7, 1.1),
+            Quat::from_euler(glam::EulerRot::XYZ, -0.3, 0.9, -0.5),
+            Quat::from_rotation_z(0.12), // flat level foot (horizontal yaw only, zero tilt)
+            Quat::from_euler(glam::EulerRot::XYZ, -0.5, 0.6, -1.2),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.25, -0.8, 0.4),
+            Quat::from_rotation_z(-0.12),
+        ];
+
+        let mut locals = [RageTransformV::IDENTITY; 8];
+        for i in 0..8 {
+            let p = parents[i];
+            let (lq, lt) = if p >= 0 {
+                let pq = obj_rot[p as usize];
+                let pt = obj_pos[p as usize];
+                (
+                    (pq.conjugate() * obj_rot[i]).normalize(),
+                    pq.conjugate().mul_vec3(obj_pos[i] - pt),
+                )
+            } else {
+                (obj_rot[i], obj_pos[i])
+            };
+            locals[i] = RageTransformV {
+                rotation: [lq.x, lq.y, lq.z, lq.w],
+                translation: [lt.x, lt.y, lt.z, 0.0],
+                scale: [1.0, 1.0, 1.0, 1.0],
+            };
+        }
+        (parents, locals)
+    }
+
+    #[test]
+    fn live_two_bone_ik_locks_both_feet_and_keeps_boots_flat_across_floss_pelvis_swing() {
+        let (parents, base_locals) = build_standing_biped_locals_with_rolled_bones();
+        let base_objs = rebuild_sqt_objects(&parents, &base_locals);
+
+        // Non-identity world transform (rotated heading + 32m+ world coordinates like Valentine).
+        let heading = Quat::from_rotation_z(1.17);
+        let pm = RageMat34V::from_bone_matrix_3x4(&CrBoneMatrix3x4::from_transform_pod(
+            TransformPod::from_glam(Vec3::new(-245.5, 761.25, 118.4), heading),
+        ));
+
+        // Latch BOTH standing foot world positions & flat object orientations at rest.
+        let left_latched_world = object_to_world_pos(&pm, base_objs[4].translation_vec3());
+        let right_latched_world = object_to_world_pos(&pm, base_objs[7].translation_vec3());
+        let left_flat_obj_rot = base_objs[4].rotation_quat();
+        let right_flat_obj_rot = base_objs[7].rotation_quat();
+
+        // Knee poles placed +0.30m forward (+Y in RAGE entity space) of each knee.
+        let left_pole_world =
+            object_to_world_pos(&pm, base_objs[3].translation_vec3() + Vec3::new(0.0, 0.30, 0.0));
+        let right_pole_world =
+            object_to_world_pos(&pm, base_objs[6].translation_vec3() + Vec3::new(0.0, 0.30, 0.0));
+
+        let pins: [Option<LiveTwoBoneIkPin>; 4] = [
+            None,
+            None,
+            Some(LiveTwoBoneIkPin {
+                upper_parent_idx: 1,
+                upper_idx: 2,
+                mid_idx: 3,
+                end_idx: 4,
+                target_world: left_latched_world.to_array(),
+                pole_world: left_pole_world.to_array(),
+                weight: 1.0,
+                keep_end_level: true,
+            }),
+            Some(LiveTwoBoneIkPin {
+                upper_parent_idx: 1,
+                upper_idx: 5,
+                mid_idx: 6,
+                end_idx: 7,
+                target_world: right_latched_world.to_array(),
+                pole_world: right_pole_world.to_array(),
+                weight: 1.0,
+                keep_end_level: true,
+            }),
+        ];
+
+        // Sweep full Floss lateral pelvis swing: -0.11m .. +0.11m across 9 phases.
+        for step in -4..=4 {
+            let sway_x = (step as f32 / 4.0) * 0.11;
+            let mut locals = base_locals;
+            // Shift SKEL_ROOT laterally (exact Floss hip sway without IK would slide both feet by 11 cm!).
+            locals[0].translation[0] += sway_x;
+            let pre_ik_objs = rebuild_sqt_objects(&parents, &locals);
+
+            if step != 0 {
+                let unpinned_err_l = (object_to_world_pos(&pm, pre_ik_objs[4].translation_vec3())
+                    - left_latched_world)
+                    .length();
+                assert!(
+                    unpinned_err_l > 0.02,
+                    "sanity: without IK foot should slide with pelvis sway"
+                );
+            }
+
+            let solved = apply_live_two_bone_ik_pins(&mut locals, &pre_ik_objs, &pm, &pins);
+            assert_eq!(solved, 2);
+
+            let post_ik_objs = rebuild_sqt_objects(&parents, &locals);
+            let left_after_world = object_to_world_pos(&pm, post_ik_objs[4].translation_vec3());
+            let right_after_world = object_to_world_pos(&pm, post_ik_objs[7].translation_vec3());
+
+            let err_l_mm = (left_after_world - left_latched_world).length() * 1000.0;
+            let err_r_mm = (right_after_world - right_latched_world).length() * 1000.0;
+            assert!(
+                err_l_mm < 1.5,
+                "sway_x={sway_x:.3}m: left foot slid {err_l_mm:.3}mm (>= 1.5mm)"
+            );
+            assert!(
+                err_r_mm < 1.5,
+                "sway_x={sway_x:.3}m: right foot slid {err_r_mm:.3}mm (>= 1.5mm)"
+            );
+
+            // Verify keep_end_level keeps BOTH boots flat (world/object orientation unchanged).
+            let rot_err_l = post_ik_objs[4]
+                .rotation_quat()
+                .angle_between(left_flat_obj_rot);
+            let rot_err_r = post_ik_objs[7]
+                .rotation_quat()
+                .angle_between(right_flat_obj_rot);
+            assert!(
+                rot_err_l < 1e-3,
+                "sway_x={sway_x:.3}m: left boot tilted by {rot_err_l:.5} rad"
+            );
+            assert!(
+                rot_err_r < 1e-3,
+                "sway_x={sway_x:.3}m: right boot tilted by {rot_err_r:.5} rad"
+            );
+
+            // Knees must stay bent forward (+Y in RAGE object space) toward pole hint.
+            assert!(post_ik_objs[3].translation[1] > post_ik_objs[2].translation[1]);
+            assert!(post_ik_objs[6].translation[1] > post_ik_objs[5].translation[1]);
+        }
+    }
+
+    #[test]
+    fn live_pelvis_offset_and_ik_handles_stairs_clamping_soft_stretch_and_snapshot_idempotency() {
+        let (parents, base_locals) = build_standing_biped_locals_with_rolled_bones();
+        let mut locals = base_locals;
+        let pre_objs = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::from_bone_matrix_3x4(&CrBoneMatrix3x4::from_transform_pod(
+            TransformPod::from_glam(Vec3::new(12.0, -34.0, 5.0), Quat::from_rotation_z(-0.75)),
+        ));
+
+        // 1. Pelvis drops -0.10m on stairs; left foot stays on upper step (+0.02m), right on lower (-0.10m).
+        let applied = apply_live_pelvis_offset(
+            &mut locals,
+            &pre_objs,
+            &pm,
+            0,
+            -1,
+            Some(([0.0, 0.0, -0.10], 1.0)),
+        );
+        assert!(applied);
+        let after_pelvis_objs = rebuild_sqt_objects(&parents, &locals);
+        let pelvis_drop = after_pelvis_objs[1].translation[2] - pre_objs[1].translation[2];
+        assert!((pelvis_drop + 0.10).abs() < 1e-4, "pelvis drop={pelvis_drop}");
+
+        let target_l = object_to_world_pos(&pm, pre_objs[4].translation_vec3() + Vec3::new(0.0, 0.0, 0.02));
+        let target_r = object_to_world_pos(&pm, pre_objs[7].translation_vec3() + Vec3::new(0.0, 0.0, -0.10));
+        let pole_l = object_to_world_pos(&pm, after_pelvis_objs[3].translation_vec3() + Vec3::new(0.0, 0.30, 0.0));
+        let pole_r = object_to_world_pos(&pm, after_pelvis_objs[6].translation_vec3() + Vec3::new(0.0, 0.30, 0.0));
+        let pins = [
+            None,
+            None,
+            Some(LiveTwoBoneIkPin {
+                upper_parent_idx: 1,
+                upper_idx: 2,
+                mid_idx: 3,
+                end_idx: 4,
+                target_world: target_l.to_array(),
+                pole_world: pole_l.to_array(),
+                weight: 1.0,
+                keep_end_level: true,
+            }),
+            Some(LiveTwoBoneIkPin {
+                upper_parent_idx: 1,
+                upper_idx: 5,
+                mid_idx: 6,
+                end_idx: 7,
+                target_world: target_r.to_array(),
+                pole_world: pole_r.to_array(),
+                weight: 1.0,
+                keep_end_level: true,
+            }),
+        ];
+        assert_eq!(apply_live_two_bone_ik_pins(&mut locals, &after_pelvis_objs, &pm, &pins), 2);
+        let final_objs = rebuild_sqt_objects(&parents, &locals);
+        let err_l_mm = (object_to_world_pos(&pm, final_objs[4].translation_vec3()) - target_l).length() * 1000.0;
+        let err_r_mm = (object_to_world_pos(&pm, final_objs[7].translation_vec3()) - target_r).length() * 1000.0;
+        assert!(err_l_mm < 1.5, "stair left foot err={err_l_mm:.3}mm");
+        assert!(err_r_mm < 1.5, "stair right foot err={err_r_mm:.3}mm");
+
+        // 2. Oversized pelvis offset clamps cleanly to MAX_SAFE_BONE_TRANSLATION_DELTA_M.
+        let mut clamp_locals = base_locals;
+        assert!(apply_live_pelvis_offset(
+            &mut clamp_locals,
+            &pre_objs,
+            &pm,
+            0,
+            -1,
+            Some(([0.0, 0.0, -5.0], 1.0)),
+        ));
+        let clamped_dz = (clamp_locals[0].translation[2] - base_locals[0].translation[2]).abs();
+        assert!((clamped_dz - MAX_SAFE_BONE_TRANSLATION_DELTA_M).abs() < 1e-4);
+
+        // 3. Soft-stretch reach damper prevents hyperextension snap when target is far beyond leg length.
+        let mut far_locals = base_locals;
+        let far_target = object_to_world_pos(&pm, pre_objs[2].translation_vec3() + Vec3::new(0.0, 0.0, -2.5));
+        let far_pins = [
+            None,
+            None,
+            Some(LiveTwoBoneIkPin {
+                upper_parent_idx: 1,
+                upper_idx: 2,
+                mid_idx: 3,
+                end_idx: 4,
+                target_world: far_target.to_array(),
+                pole_world: far_target.to_array(), // deliberately collinear pole!
+                weight: 1.0,
+                keep_end_level: true,
+            }),
+            None,
+        ];
+        assert_eq!(apply_live_two_bone_ik_pins(&mut far_locals, &pre_objs, &pm, &far_pins), 1);
+        let far_objs = rebuild_sqt_objects(&parents, &far_locals);
+        let l1 = (pre_objs[3].translation_vec3() - pre_objs[2].translation_vec3()).length();
+        let l2 = (pre_objs[4].translation_vec3() - pre_objs[3].translation_vec3()).length();
+        let actual_reach = (far_objs[4].translation_vec3() - far_objs[2].translation_vec3()).length();
+        assert!(actual_reach <= (l1 + l2) * 0.993 && actual_reach >= (l1 + l2) * 0.98);
+        assert!(far_locals.iter().all(RageTransformV::is_finite_valid));
+
+        // 4. NaN targets are safely rejected without modifying local transforms.
+        let mut nan_locals = base_locals;
+        let nan_pins = [
+            None,
+            None,
+            Some(LiveTwoBoneIkPin {
+                upper_parent_idx: 1,
+                upper_idx: 2,
+                mid_idx: 3,
+                end_idx: 4,
+                target_world: [f32::NAN, 0.0, 0.0],
+                pole_world: [0.0, 1.0, 0.0],
+                weight: 1.0,
+                keep_end_level: true,
+            }),
+            None,
+        ];
+        assert_eq!(apply_live_two_bone_ik_pins(&mut nan_locals, &pre_objs, &pm, &nan_pins), 0);
+        assert_eq!(nan_locals, base_locals);
+
+        // 5. Queue acquire_live_ik_snapshot & !is_fresh_pose pelvis-offset idempotency.
+        let queue = CrSkeletonWriteQueue::new();
+        let skel_ptr = 0x0000_0222_3333_4400usize;
+        assert!(queue.publish_tick(55, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(9, 1),
+                cr_skeleton_ptr: skel_ptr,
+                expected_bone_count: 8,
+                skel_scale: 1.0,
+                live_ik_pins: pins,
+                live_pelvis_offset_world: Some(([0.0, 0.0, -0.08], 1.0)),
+                pelvis_bone_idx: 0,
+                pelvis_parent_idx: -1,
+                ..Default::default()
+            });
+        }));
+        let snap1 = queue
+            .acquire_live_ik_snapshot(skel_ptr, 8, false)
+            .expect("first non-fresh lookup returns pins + pelvis");
+        assert!(snap1.2.is_some());
+        assert!(snap1.0[2].is_some() && snap1.0[3].is_some());
+
+        // Second non-fresh lookup on SAME tick 55 must suppress duplicate pelvis offset while keeping IK pins!
+        let snap2 = queue
+            .acquire_live_ik_snapshot(skel_ptr, 8, false)
+            .expect("second non-fresh lookup still returns IK pins");
+        assert!(snap2.2.is_none(), "non-fresh pelvis offset must not double-apply on same tick");
+        assert!(snap2.0[2].is_some() && snap2.0[3].is_some());
+
+        // Fresh lookup (FastPoseAndUpdate) ALWAYS returns pelvis offset!
+        let snap_fresh = queue
+            .acquire_live_ik_snapshot(skel_ptr, 8, true)
+            .expect("fresh lookup returns pins + pelvis");
+        assert!(snap_fresh.2.is_some());
+        assert_eq!(queue.active_readers_total(), 0);
+    }
+
+    #[test]
+    fn world_to_entity_object_handles_uniform_scale_and_rotation() {
+        let q = Quat::from_rotation_z(FRAC_PI_4);
+        let scale = 1.25f32;
+        let r = q.mul_vec3(Vec3::X) * scale;
+        let f = q.mul_vec3(Vec3::Y) * scale;
+        let u = q.mul_vec3(Vec3::Z) * scale;
+        let pos = Vec3::new(100.0, -50.0, 22.5);
+        let pm = RageMat34V {
+            right: [r.x, r.y, r.z, 0.0],
+            forward: [f.x, f.y, f.z, 0.0],
+            up: [u.x, u.y, u.z, 0.0],
+            pos: [pos.x, pos.y, pos.z, 1.0],
+        };
+        let expected_obj = Vec3::new(-0.35, 0.42, 0.91);
+        let world_p = pos + r * expected_obj.x + f * expected_obj.y + u * expected_obj.z;
+        let got_obj = world_to_entity_object(&pm, world_p);
+        assert!((got_obj - expected_obj).length() < 1e-5);
+    }
+
+    #[test]
+    fn live_ik_snapshot_spmc_4_worker_stress_is_tear_free_and_zero_leak() {
+        let queue = Arc::new(CrSkeletonWriteQueue::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let skel_ptr = 0x0000_0200_5555_6600usize;
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+
+        let make_override = |v: f32| CrActorSkeletonOverride {
+            actor: EntityHandle::new(11, 1),
+            cr_skeleton_ptr: skel_ptr,
+            expected_bone_count: 8,
+            skel_scale: 1.0,
+            live_ik_pins: [
+                None,
+                None,
+                Some(LiveTwoBoneIkPin {
+                    upper_parent_idx: 1,
+                    upper_idx: 2,
+                    mid_idx: 3,
+                    end_idx: 4,
+                    target_world: [v, v + 1.0, 0.08],
+                    pole_world: [v, v + 1.3, 0.45],
+                    weight: 1.0,
+                    keep_end_level: true,
+                }),
+                Some(LiveTwoBoneIkPin {
+                    upper_parent_idx: 1,
+                    upper_idx: 5,
+                    mid_idx: 6,
+                    end_idx: 7,
+                    target_world: [-v, v + 1.0, 0.08],
+                    pole_world: [-v, v + 1.3, 0.45],
+                    weight: 1.0,
+                    keep_end_level: true,
+                }),
+            ],
+            live_pelvis_offset_world: Some(([0.0, 0.0, -v], 1.0)),
+            pelvis_bone_idx: 0,
+            pelvis_parent_idx: -1,
+            ..Default::default()
+        };
+
+        assert!(queue.publish_tick(1, |actors| actors.push(make_override(0.01))));
+
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let q = Arc::clone(&queue);
+            let d = Arc::clone(&done);
+            let b = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                b.wait();
+                let mut reads = 0u64;
+                while !d.load(Ordering::Acquire) || reads < 200 {
+                    if let Some((pins, _effs, pel, pel_idx, pel_parent)) =
+                        q.acquire_live_ik_snapshot(skel_ptr, 8, true)
+                    {
+                        let lf = pins[2].expect("left foot pin present");
+                        let rf = pins[3].expect("right foot pin present");
+                        let (pel_delta, pel_w) = pel.expect("pelvis offset present");
+                        assert_eq!(pel_idx, 0);
+                        assert_eq!(pel_parent, -1);
+                        assert_eq!(pel_w, 1.0);
+                        // All fields must come atomically from the same tick (zero tearing!).
+                        assert_eq!(lf.target_world[0], -rf.target_world[0]);
+                        assert_eq!(lf.target_world[1], rf.target_world[1]);
+                        assert_eq!(pel_delta[2], -lf.target_world[0]);
+                        reads += 1;
+                    }
+                }
+                assert!(reads >= 200);
+            }));
+        }
+
+        barrier.wait();
+        for tick in 2..=4_000u64 {
+            let v = ((tick % 200) as f32 + 1.0) * 0.001;
+            assert!(queue.publish_tick(tick, |actors| actors.push(make_override(v))));
+        }
+        done.store(true, Ordering::Release);
+        for w in workers {
+            w.join().expect("worker completed cleanly");
+        }
+        assert_eq!(queue.active_readers_total(), 0);
+    }
+
+    #[test]
+    fn detect_canon_to_rest_obj_rot_handles_cardinals_custom_rigs_and_fallbacks() {
+        let r_z_pi = Quat::from_rotation_z(core::f32::consts::PI);
+
+        // 1) Retail RDR2 `-Y`-forward rest pose: L_UpperArm = +X, R_UpperArm = -X -> Identity (0 deg).
+        let q_rdr2 = detect_canon_to_rest_obj_rot(
+            Vec3::new(0.20, 0.0, 1.46),
+            Vec3::new(-0.20, 0.0, 1.46),
+        );
+        assert!(
+            q_rdr2.angle_between(Quat::IDENTITY) < 1e-5,
+            "RDR2 -Y forward rest shoulders must detect 0 deg, got {q_rdr2:?}"
+        );
+
+        // Slight shoulder asymmetry (~10 deg) still snaps cleanly to 0 deg cardinal.
+        let q_rdr2_asym = detect_canon_to_rest_obj_rot(
+            Vec3::new(0.20, 0.03, 1.46),
+            Vec3::new(-0.20, -0.02, 1.46),
+        );
+        assert!(q_rdr2_asym.angle_between(Quat::IDENTITY) < 1e-5);
+
+        // 2) `+Y`-forward rest pose: L_UpperArm = -X, R_UpperArm = +X -> R_z(PI) (180 deg).
+        let q_plus_y = detect_canon_to_rest_obj_rot(
+            Vec3::new(-0.20, 0.0, 1.46),
+            Vec3::new(0.20, 0.0, 1.46),
+        );
+        assert!(
+            q_plus_y.angle_between(r_z_pi) < 1e-5,
+            "+Y forward rest shoulders must detect 180 deg, got {q_plus_y:?}"
+        );
+
+        // 3) `+X`-forward custom rig: L_UpperArm = +Y, R_UpperArm = -Y -> R_z(+90 deg).
+        let q_plus_90 = detect_canon_to_rest_obj_rot(
+            Vec3::new(0.0, 0.20, 1.46),
+            Vec3::new(0.0, -0.20, 1.46),
+        );
+        let exp_plus_90 = Quat::from_rotation_z(FRAC_PI_2);
+        assert!(
+            q_plus_90.dot(exp_plus_90).abs() > 1.0 - 1e-5
+                && q_plus_90.angle_between(exp_plus_90) < 1e-3,
+            "+X forward rig must detect +90 deg, got {q_plus_90:?}"
+        );
+
+        // 4) `-X`-forward custom rig: L_UpperArm = -Y, R_UpperArm = +Y -> R_z(-90 deg).
+        let q_minus_90 = detect_canon_to_rest_obj_rot(
+            Vec3::new(0.0, -0.20, 1.46),
+            Vec3::new(0.0, 0.20, 1.46),
+        );
+        let exp_minus_90 = Quat::from_rotation_z(-FRAC_PI_2);
+        assert!(
+            q_minus_90.dot(exp_minus_90).abs() > 1.0 - 1e-5
+                && q_minus_90.angle_between(exp_minus_90) < 1e-3,
+            "-X forward rig must detect -90 deg, got {q_minus_90:?}"
+        );
+
+        // 5) Safe fallbacks: non-finite inputs or XY separation < 0.05m -> R_z(PI).
+        for (l, r) in [
+            (Vec3::new(f32::NAN, 0.0, 1.46), Vec3::new(-0.20, 0.0, 1.46)),
+            (Vec3::new(0.20, 0.0, 1.46), Vec3::new(f32::INFINITY, 0.0, 1.46)),
+            (Vec3::new(0.02, 0.0, 1.46), Vec3::new(-0.02, 0.0, 1.46)),
+            (Vec3::ZERO, Vec3::ZERO),
+        ] {
+            let q = detect_canon_to_rest_obj_rot(l, r);
+            assert!(
+                q.angle_between(r_z_pi) < 1e-5,
+                "degenerate ({l:?}, {r:?}) must fall back to R_z(PI), got {q:?}"
+            );
+        }
+
+        // 6) Verify canonical_*_to_rest_obj_delta backward compatibility with R_z(PI) & zero/NaN fallback.
+        let sample_q = Quat::from_euler(glam::EulerRot::XYZ, 0.35, -0.6, 0.25);
+        let sample_v = [0.12, -0.08, 0.05];
+        let legacy_q = canonical_quat_to_rage_obj_delta(sample_q.to_array()).unwrap();
+        let legacy_v = canonical_vec_to_rage_obj_delta(sample_v).unwrap();
+        for align in [
+            Quat::from_array(DEFAULT_CANON_TO_REST_OBJ_ROT),
+            Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0),
+        ] {
+            let got_q = canonical_quat_to_rest_obj_delta(sample_q.to_array(), align).unwrap();
+            let got_v = canonical_vec_to_rest_obj_delta(sample_v, align).unwrap();
+            assert!(got_q.angle_between(legacy_q) < 1e-5);
+            assert!((got_v - legacy_v).length() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn canonical_limb_retargeting_matches_anatomy_on_both_minus_y_and_plus_y_rest_skeletons() {
+        // Test `-Y`-forward (RDR2: 0 deg), `+Y`-forward (180 deg), and `+X`-forward (+90 deg)
+        // rest skeletons with non-identity rolled RAGE bone axes!
+        let cases = [
+            ("rdr2_minus_y_forward_0deg", 0.0_f32),
+            ("plus_y_forward_180deg", core::f32::consts::PI),
+            ("custom_plus_x_forward_90deg", FRAC_PI_2),
+        ];
+
+        // Hierarchy:
+        // 0: SKEL_ROOT (-1)
+        // 1: SKEL_Pelvis (0)
+        // 2: SKEL_Spine2 (1)
+        // 3: SKEL_L_UpperArm (2) -> 4: SKEL_L_Forearm (3)
+        // 5: SKEL_R_UpperArm (2) -> 6: SKEL_R_Forearm (5)
+        // 7: SKEL_L_Thigh (1)    -> 8: SKEL_L_Calf (7) -> 9: SKEL_L_Foot (8)
+        let parents: [i16; 10] = [-1, 0, 1, 2, 3, 2, 5, 1, 7, 8];
+        let canon_positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.95),
+            Vec3::new(0.0, 0.0, 1.41),
+            Vec3::new(0.20, 0.0, 1.46),
+            Vec3::new(0.50, 0.0, 1.46),
+            Vec3::new(-0.20, 0.0, 1.46),
+            Vec3::new(-0.50, 0.0, 1.46),
+            Vec3::new(0.10, 0.0, 0.90),
+            Vec3::new(0.10, 0.0, 0.45),
+            Vec3::new(0.10, 0.0, 0.05),
+        ];
+        // Arbitrary non-identity rest bone-axis rolls mirroring retail RAGE crSkeletonData.
+        let rolled_obj_rots = [
+            Quat::IDENTITY,
+            Quat::from_euler(glam::EulerRot::XYZ, 0.25, -0.4, 0.7),
+            Quat::from_euler(glam::EulerRot::XYZ, -0.5, 0.6, -0.3),
+            Quat::from_euler(glam::EulerRot::XYZ, 1.2, -0.8, 0.45),
+            Quat::from_euler(glam::EulerRot::XYZ, -0.7, 0.9, -1.1),
+            Quat::from_euler(glam::EulerRot::XYZ, -1.1, 0.7, -0.5),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.8, -0.6, 1.3),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.4, -0.7, 1.1),
+            Quat::from_euler(glam::EulerRot::XYZ, -0.3, 0.9, -0.5),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.1, -0.2, 0.3),
+        ];
+
+        for (label, rest_yaw) in cases {
+            let q_facing = Quat::from_rotation_z(rest_yaw);
+            let rest_left = q_facing.mul_vec3(Vec3::X).normalize();
+            let rest_forward = q_facing.mul_vec3(-Vec3::Y).normalize();
+
+            let rest_pos_obj: Vec<Vec3> = canon_positions
+                .iter()
+                .map(|&p| q_facing.mul_vec3(p))
+                .collect();
+
+            let mut rest_bones: Vec<LiveRestBone> = (0..10)
+                .map(|i| {
+                    let p = parents[i];
+                    let (def_rot, def_pos) = if p >= 0 {
+                        let pq = rolled_obj_rots[p as usize];
+                        let pt = rest_pos_obj[p as usize];
+                        (
+                            (pq.conjugate() * rolled_obj_rots[i]).normalize(),
+                            pq.conjugate().mul_vec3(rest_pos_obj[i] - pt),
+                        )
+                    } else {
+                        (rolled_obj_rots[i], rest_pos_obj[i])
+                    };
+                    LiveRestBone {
+                        bone_index: i as u16,
+                        engine_bone_id: 1000 + i as u16,
+                        parent_index: p,
+                        name: format!("BONE_{i}"),
+                        default_rot: def_rot.to_array(),
+                        default_pos: def_pos.to_array(),
+                        rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                        parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                        retarget_rest_local_rot: def_rot.to_array(),
+                        retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    }
+                })
+                .collect();
+
+            compute_live_rest_object_rotations(&mut rest_bones, &[(0, 10, None)]);
+            let computed_rest_positions =
+                compute_live_rest_object_positions(&rest_bones, &[(0, 10, None)]);
+            let detected_align = detect_canon_to_rest_obj_rot(
+                Vec3::from_array(computed_rest_positions[3]),
+                Vec3::from_array(computed_rest_positions[5]),
+            );
+            assert!(
+                detected_align.dot(q_facing).abs() > 1.0 - 1e-5
+                    && detected_align.angle_between(q_facing) < 1e-3,
+                "{label}: detected align {detected_align:?} != expected {q_facing:?}"
+            );
+
+            let base_locals: Vec<RageTransformV> = rest_bones
+                .iter()
+                .map(|b| RageTransformV {
+                    rotation: b.default_rot,
+                    translation: [b.default_pos[0], b.default_pos[1], b.default_pos[2], 0.0],
+                    scale: [1.0, 1.0, 1.0, 1.0],
+                })
+                .collect();
+
+            let mk_write = |idx: usize, rot: Option<Quat>, trans: Option<[f32; 3]>| ResolvedBoneWrite {
+                bone_index: idx as u16,
+                engine_bone_id: rest_bones[idx].engine_bone_id,
+                local_rotation: rot.map(|q| q.to_array()),
+                local_translation: trans,
+                local_scale: None,
+                rest_local_rot: rest_bones[idx].default_rot,
+                rest_local_pos: rest_bones[idx].default_pos,
+                parent_rest_obj_rot: rest_bones[idx].parent_rest_obj_rot,
+                weight: 1.0,
+                apply_translation: trans.is_some(),
+            };
+
+            for mode in [PoseLayerMode::Override, PoseLayerMode::Additive] {
+                // (a) Arms lowered + Thigh forward + Pelvis shifted +0.12m Left.
+                let mut locals = base_locals.clone();
+                let layers = [ResolvedPoseLayer {
+                    layer_id: 1,
+                    priority: 10,
+                    mode,
+                    retarget: PoseRetargetMode::CanonicalDelta,
+                    pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                    weight: 1.0,
+                    canon_to_rest_obj_rot: detected_align.to_array(),
+                    writes: vec![
+                        mk_write(1, None, Some([0.12, 0.0, 0.0])),
+                        mk_write(3, Some(Quat::from_rotation_y(FRAC_PI_2)), None),
+                        mk_write(5, Some(Quat::from_rotation_y(-FRAC_PI_2)), None),
+                        mk_write(7, Some(Quat::from_rotation_x(-30.0_f32.to_radians())), None),
+                    ],
+                }];
+                let written = apply_resolved_pose_layers_to_transform_v(
+                    &layers,
+                    CrSkeletonPassOrder::PostAnimPreSkinning,
+                    1.0,
+                    false,
+                    &mut locals,
+                );
+                assert_eq!(written, 4);
+                let objs = rebuild_sqt_objects(&parents, &locals);
+
+                // Left Arm lowered straight DOWN `(0, 0, -1)`.
+                let l_arm_dir =
+                    (objs[4].translation_vec3() - objs[3].translation_vec3()).normalize();
+                assert!(
+                    (l_arm_dir - Vec3::NEG_Z).length() < 1e-4,
+                    "{label}/{mode:?}: L_UpperArm R_y(+90) must point (0,0,-1), got {l_arm_dir:?}"
+                );
+
+                // Right Arm lowered straight DOWN `(0, 0, -1)`.
+                let r_arm_dir =
+                    (objs[6].translation_vec3() - objs[5].translation_vec3()).normalize();
+                assert!(
+                    (r_arm_dir - Vec3::NEG_Z).length() < 1e-4,
+                    "{label}/{mode:?}: R_UpperArm R_y(-90) must point (0,0,-1), got {r_arm_dir:?}"
+                );
+
+                // Left Thigh swings FORWARD (`+sin(30 deg) = +0.5` along rest_forward).
+                let thigh_dir =
+                    (objs[8].translation_vec3() - objs[7].translation_vec3()).normalize();
+                let thigh_fwd = thigh_dir.dot(rest_forward);
+                assert!(
+                    (thigh_fwd - 0.5).abs() < 1e-4 && thigh_dir.z < -0.85,
+                    "{label}/{mode:?}: L_Thigh R_x(-30) must swing FORWARD (+0.5), got fwd={thigh_fwd:.4} dir={thigh_dir:?}"
+                );
+
+                // Pelvis shifts +0.12m toward character's LEFT (`L_UpperArm` side).
+                let pelvis_disp = objs[1].translation_vec3() - rest_pos_obj[1];
+                assert!(
+                    (pelvis_disp - rest_left * 0.12).length() < 1e-4,
+                    "{label}/{mode:?}: Pelvis +0.12m X must shift toward L_UpperArm ({:?}), got {pelvis_disp:?}",
+                    rest_left * 0.12
+                );
+
+                // (b) Knee bend: `R_x(+30 deg)` on `SKEL_L_Calf` bends calf BACKWARD (`-0.5` along rest_forward).
+                let mut knee_locals = base_locals.clone();
+                let knee_layers = [ResolvedPoseLayer {
+                    layer_id: 2,
+                    priority: 10,
+                    mode,
+                    retarget: PoseRetargetMode::CanonicalDelta,
+                    pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                    weight: 1.0,
+                    canon_to_rest_obj_rot: detected_align.to_array(),
+                    writes: vec![mk_write(
+                        8,
+                        Some(Quat::from_rotation_x(30.0_f32.to_radians())),
+                        None,
+                    )],
+                }];
+                apply_resolved_pose_layers_to_transform_v(
+                    &knee_layers,
+                    CrSkeletonPassOrder::PostAnimPreSkinning,
+                    1.0,
+                    false,
+                    &mut knee_locals,
+                );
+                let knee_objs = rebuild_sqt_objects(&parents, &knee_locals);
+                let calf_dir =
+                    (knee_objs[9].translation_vec3() - knee_objs[8].translation_vec3()).normalize();
+                let calf_fwd = calf_dir.dot(rest_forward);
+                assert!(
+                    (calf_fwd + 0.5).abs() < 1e-4 && calf_dir.z < -0.85,
+                    "{label}/{mode:?}: L_Calf R_x(+30) must bend BACKWARD (-0.5), got fwd={calf_fwd:.4} dir={calf_dir:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stage1_cr_frame_and_stage2_transform_v_honor_canon_to_rest_obj_rot_identically() {
+        let layout = CrFrameLayoutSpec::rdr2_rage8();
+        let parent_rest_obj = Quat::from_euler(glam::EulerRot::XYZ, 0.35, -0.55, 0.8);
+        let rest_local_rot = Quat::from_euler(glam::EulerRot::XYZ, -0.25, 0.4, -0.6);
+        let rest_local_pos = [0.05, -0.02, 0.95];
+        let initial_rot = Quat::from_euler(glam::EulerRot::XYZ, 0.1, -0.15, 0.2);
+        let initial_pos = [0.04, -0.01, 0.94];
+        let canon_rot = Quat::from_rotation_y(FRAC_PI_2);
+        let canon_trans = [0.12, -0.05, 0.03];
+
+        let run_both = |align: [f32; 4], mode: PoseLayerMode| -> (Quat, Vec3) {
+            let layers = [ResolvedPoseLayer {
+                layer_id: 7,
+                priority: 10,
+                mode,
+                retarget: PoseRetargetMode::CanonicalDelta,
+                pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                weight: 0.85,
+                canon_to_rest_obj_rot: align,
+                writes: vec![ResolvedBoneWrite {
+                    bone_index: 0,
+                    engine_bone_id: 37873,
+                    local_rotation: Some(canon_rot.to_array()),
+                    local_translation: Some(canon_trans),
+                    local_scale: None,
+                    rest_local_rot: rest_local_rot.to_array(),
+                    rest_local_pos,
+                    parent_rest_obj_rot: parent_rest_obj.to_array(),
+                    weight: 1.0,
+                    apply_translation: true,
+                }],
+            }];
+
+            // Stage 1: pre-expression `crFrame::m_Buffer`
+            let frame_size = 0x60usize;
+            let sentinel_off = frame_size - 0x20;
+            let mut buf = vec![0u8; frame_size];
+            buf[sentinel_off..sentinel_off + 0x10].fill(0xFF);
+            write_vec4_le(&mut buf, 0x00, [initial_pos[0], initial_pos[1], initial_pos[2], 0.0]);
+            write_vec4_le(&mut buf, 0x10, initial_rot.to_array());
+            let mut pose_entries = vec![0u8; layout.pose_entry_stride];
+            write_u16_le(&mut pose_entries, 0x00, 0x00); // trans_read
+            write_u16_le(&mut pose_entries, 0x02, 0x10); // rot_read
+            write_u16_le(&mut pose_entries, 0x04, sentinel_off as u16);
+            write_u16_le(&mut pose_entries, 0x06, 0x00); // trans_write
+            write_u16_le(&mut pose_entries, 0x08, 0x10); // rot_write
+            write_u16_le(&mut pose_entries, 0x0A, sentinel_off as u16);
+
+            let mut rot_mask = [0u64; 4];
+            let mut trans_mask = [0u64; 4];
+            let res = apply_resolved_pose_layers_to_cr_frame_buffer(
+                &layers,
+                1.0,
+                false,
+                false,
+                &layout,
+                &mut buf,
+                Some(&pose_entries),
+                None,
+                0,
+                &mut rot_mask,
+                &mut trans_mask,
+            );
+            assert_eq!(res.dofs_written, 2);
+            let s1_pos = Vec3::from_slice(&read_vec4_le(&buf, 0x00)[..3]);
+            let s1_rot = Quat::from_array(read_vec4_le(&buf, 0x10));
+
+            // Stage 2: `RageTransformV` local buffer
+            let mut locals = [RageTransformV {
+                rotation: initial_rot.to_array(),
+                translation: [initial_pos[0], initial_pos[1], initial_pos[2], 0.0],
+                scale: [1.0, 1.0, 1.0, 1.0],
+            }];
+            let written = apply_resolved_pose_layers_to_transform_v(
+                &layers,
+                CrSkeletonPassOrder::PostAnimPreSkinning,
+                1.0,
+                false,
+                &mut locals,
+            );
+            assert_eq!(written, 1);
+            let s2_pos = locals[0].translation_vec3();
+            let s2_rot = locals[0].rotation_quat();
+
+            assert!(
+                s1_rot.angle_between(s2_rot) < 1e-5,
+                "Stage 1 & Stage 2 rotations diverged for align={align:?} mode={mode:?}"
+            );
+            assert!(
+                (s1_pos - s2_pos).length() < 1e-5,
+                "Stage 1 & Stage 2 translations diverged for align={align:?} mode={mode:?}"
+            );
+            (s2_rot, s2_pos)
+        };
+
+        for mode in [PoseLayerMode::Override, PoseLayerMode::Additive] {
+            let (rot_0, pos_0) = run_both([0.0, 0.0, 0.0, 1.0], mode);
+            let (rot_180, pos_180) = run_both(DEFAULT_CANON_TO_REST_OBJ_ROT, mode);
+            let (rot_zero_fallback, pos_zero_fallback) = run_both([0.0, 0.0, 0.0, 0.0], mode);
+            let (rot_90, pos_90) = run_both(Quat::from_rotation_z(FRAC_PI_2).to_array(), mode);
+
+            // Zero/uninitialized must safely fall back to R_z(PI).
+            assert!(rot_zero_fallback.angle_between(rot_180) < 1e-5);
+            assert!((pos_zero_fallback - pos_180).length() < 1e-5);
+
+            // 0 deg, 180 deg, and +90 deg alignments must produce distinct bone poses!
+            assert!(rot_0.angle_between(rot_180) > 0.5);
+            assert!((pos_0 - pos_180).length() > 0.10);
+            assert!(rot_90.angle_between(rot_0) > 0.5);
+            assert!((pos_90 - pos_0).length() > 0.05);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn arthur_rdr2_real_captured_skeleton_tpose_retarget_floss_and_stage1_idempotency() {
+        // Construct Arthur's exact retail RDR2 (`ped=64514`) arm + leg skeleton using the real
+        // captured `crSkeletonData` `default_rot` & `default_pos` values:
+        // - `SKEL_ROOT`: rest `R_z(180 deg)`, live `IDENTITY`
+        // - `SKEL_Pelvis`: `[0, 0.707107, 0, 0.707107]`
+        // - `L/R_UpperArm`: ~39.3 deg down + ~20 deg forward A-pose
+        // - `L/R_Forearm`: ~28.5 deg bent rest elbows
+        // - `L/R_Thigh`, `L/R_Calf`, `L/R_Foot`: real captured rest poses & bone lengths
+        const IDX_ROOT: usize = 0;
+        const IDX_PELVIS: usize = 1;
+        const IDX_L_THIGH: usize = 2;
+        const IDX_L_CALF: usize = 3;
+        const IDX_L_FOOT: usize = 4;
+        const IDX_R_THIGH: usize = 5;
+        const IDX_R_CALF: usize = 6;
+        const IDX_R_FOOT: usize = 7;
+        const IDX_SPINE2: usize = 8;
+        const IDX_L_CLAVICLE: usize = 9;
+        const IDX_L_UPPER_ARM: usize = 10;
+        const IDX_L_FOREARM: usize = 11;
+        const IDX_L_HAND: usize = 12;
+        const IDX_R_CLAVICLE: usize = 13;
+        const IDX_R_UPPER_ARM: usize = 14;
+        const IDX_R_FOREARM: usize = 15;
+        const IDX_R_HAND: usize = 16;
+
+        let mk = |idx: usize, parent: i16, name: &str, rot: [f32; 4], pos: [f32; 3]| LiveRestBone {
+            bone_index: idx as u16,
+            engine_bone_id: 1000 + idx as u16,
+            parent_index: parent,
+            name: name.to_string(),
+            default_rot: rot,
+            default_pos: pos,
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: rot,
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        let mut bones = vec![
+            mk(IDX_ROOT, -1, "SKEL_ROOT", [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
+            mk(IDX_PELVIS, 0, "SKEL_Pelvis", [0.0, 0.707107, 0.0, 0.707107], [0.0, 0.0, 0.95]),
+            mk(IDX_L_THIGH, 1, "SKEL_L_Thigh", [-0.023463, 0.038811, -0.035914, 0.998325], [0.093760, 0.020451, -0.092932]),
+            mk(IDX_L_CALF, 2, "SKEL_L_Calf", [-0.000004, 0.000001, -0.008382, 0.999965], [0.44557348, 0.0, 0.0]),
+            mk(IDX_L_FOOT, 3, "SKEL_L_Foot", [-0.018394, -0.035174, 0.588076, 0.807831], [0.42430368, 0.0, 0.0]),
+            mk(IDX_R_THIGH, 1, "SKEL_R_Thigh", [0.023465, -0.038811, -0.035914, 0.998325], [0.093760, 0.020451, 0.092933]),
+            mk(IDX_R_CALF, 5, "SKEL_R_Calf", [0.000001, -0.000001, -0.008382, 0.999965], [0.4455622, 0.0, 0.0]),
+            mk(IDX_R_FOOT, 6, "SKEL_R_Foot", [0.018394, 0.035174, 0.588076, 0.807831], [0.4243164, 0.0, 0.0]),
+            // Spine2 cancels SKEL_ROOT's R_z(180 deg) so clavicles sit in -Y-forward rest object space.
+            mk(IDX_SPINE2, 0, "SKEL_Spine2", [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.40]),
+            // L_Clavicle: local +X = +X (Left), +Y = -Y (Forward), +Z = -Z (Down) -> R_x(180 deg).
+            mk(IDX_L_CLAVICLE, 8, "SKEL_L_Clavicle", [1.0, 0.0, 0.0, 0.0], [0.05, 0.0, 0.05]),
+            mk(IDX_L_UPPER_ARM, 9, "SKEL_L_UpperArm", [0.002053, -0.325861, 0.148025, 0.933755], [0.15, 0.0, 0.0]),
+            mk(IDX_L_FOREARM, 10, "SKEL_L_Forearm", [-0.009861, -0.026928, 0.244864, 0.969133], [0.2995225, 0.0, 0.0]),
+            mk(IDX_L_HAND, 11, "SKEL_L_Hand", [0.0, 0.0, 0.0, 1.0], [0.25878483, 0.0, 0.0]),
+            // R_Clavicle: local +X = -X (Right), +Y = -Y (Forward), +Z = +Z (Up) -> R_z(180 deg).
+            mk(IDX_R_CLAVICLE, 8, "SKEL_R_Clavicle", [0.0, 0.0, 1.0, 0.0], [-0.05, 0.0, 0.05]),
+            mk(IDX_R_UPPER_ARM, 13, "SKEL_R_UpperArm", [-0.002051, 0.325869, 0.148016, 0.933754], [0.15, 0.0, 0.0]),
+            mk(IDX_R_FOREARM, 14, "SKEL_R_Forearm", [0.009859, 0.026925, 0.244865, 0.969133], [0.29952362, 0.0, 0.0]),
+            mk(IDX_R_HAND, 15, "SKEL_R_Hand", [0.0, 0.0, 0.0, 1.0], [0.25878355, 0.0, 0.0]),
+        ];
+        let parents: Vec<i16> = bones.iter().map(|b| b.parent_index).collect();
+        let sub_spans = [(0usize, bones.len(), None)];
+
+        compute_live_rest_object_rotations(&mut bones, &sub_spans);
+        let rest_positions = compute_live_rest_object_positions(&bones, &sub_spans);
+        let q_align = detect_canon_to_rest_obj_rot(
+            Vec3::from_array(rest_positions[IDX_L_UPPER_ARM]),
+            Vec3::from_array(rest_positions[IDX_R_UPPER_ARM]),
+        );
+        assert!(
+            q_align.angle_between(Quat::IDENTITY) < 1e-4,
+            "Arthur -Y-forward crSkeletonData rest pose must detect 0 deg Identity alignment"
+        );
+
+        let limb_targets = [
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_L_UPPER_ARM as u16,
+                child_index: IDX_L_FOREARM as u16,
+                canonical_dir: [1.0, 0.0, 0.0],
+                child_is_world_level: false,
+            },
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_L_FOREARM as u16,
+                child_index: IDX_L_HAND as u16,
+                canonical_dir: [1.0, 0.0, 0.0],
+                child_is_world_level: false,
+            },
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_R_UPPER_ARM as u16,
+                child_index: IDX_R_FOREARM as u16,
+                canonical_dir: [-1.0, 0.0, 0.0],
+                child_is_world_level: false,
+            },
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_R_FOREARM as u16,
+                child_index: IDX_R_HAND as u16,
+                canonical_dir: [-1.0, 0.0, 0.0],
+                child_is_world_level: false,
+            },
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_L_THIGH as u16,
+                child_index: IDX_L_CALF as u16,
+                canonical_dir: [0.0, 0.0, -1.0],
+                child_is_world_level: false,
+            },
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_L_CALF as u16,
+                child_index: IDX_L_FOOT as u16,
+                canonical_dir: [0.0, 0.0, -1.0],
+                child_is_world_level: true,
+            },
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_R_THIGH as u16,
+                child_index: IDX_R_CALF as u16,
+                canonical_dir: [0.0, 0.0, -1.0],
+                child_is_world_level: false,
+            },
+            ResolvedRetargetLimbTarget {
+                bone_index: IDX_R_CALF as u16,
+                child_index: IDX_R_FOOT as u16,
+                canonical_dir: [0.0, 0.0, -1.0],
+                child_is_world_level: true,
+            },
+        ];
+        compute_live_tpose_retarget_frames(
+            &mut bones,
+            &sub_spans,
+            q_align,
+            &limb_targets,
+            (0.02 * 0.95_f32).max(1e-3),
+        );
+
+        // Build live RDR2 local transforms where `SKEL_ROOT` live rotation is `IDENTITY`
+        // (while `crSkeletonData` rest `default_rot` was `R_z(180 deg)`), so live entity space
+        // faces `+Y` forward, `-X` left, `+X` right, `+Z` up!
+        let make_live_locals = |bones: &[LiveRestBone]| -> Vec<RageTransformV> {
+            bones
+                .iter()
+                .enumerate()
+                .map(|(i, b)| RageTransformV {
+                    rotation: if i == IDX_ROOT {
+                        [0.0, 0.0, 0.0, 1.0]
+                    } else {
+                        b.default_rot
+                    },
+                    translation: [b.default_pos[0], b.default_pos[1], b.default_pos[2], 0.0],
+                    scale: [1.0, 1.0, 1.0, 1.0],
+                })
+                .collect()
+        };
+
+        let mk_retarget_write = |idx: usize, q_canon: Quat, use_tpose: bool| ResolvedBoneWrite {
+            bone_index: idx as u16,
+            engine_bone_id: bones[idx].engine_bone_id,
+            local_rotation: Some(q_canon.to_array()),
+            local_translation: None,
+            local_scale: None,
+            rest_local_rot: if use_tpose {
+                bones[idx].retarget_rest_local_rot
+            } else {
+                bones[idx].default_rot
+            },
+            rest_local_pos: bones[idx].default_pos,
+            parent_rest_obj_rot: if use_tpose {
+                bones[idx].retarget_parent_rest_obj_rot
+            } else {
+                bones[idx].parent_rest_obj_rot
+            },
+            weight: 1.0,
+            apply_translation: false,
+        };
+
+        let deg_err = |a: Vec3, b: Vec3| -> f32 {
+            a.normalize().dot(b.normalize()).clamp(-1.0, 1.0).acos().to_degrees()
+        };
+
+        // (a) Feeding `Q_delta_canon = IDENTITY` must produce exact horizontal ±X arms
+        // (0 deg drop, 0 deg elbow bend) and exact vertical -Z legs in live entity space (< 1 deg)!
+        let mut id_locals = make_live_locals(&bones);
+        let id_layer = [ResolvedPoseLayer {
+            layer_id: 10,
+            priority: 10,
+            mode: PoseLayerMode::Override,
+            retarget: PoseRetargetMode::CanonicalDelta,
+            pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+            weight: 1.0,
+            canon_to_rest_obj_rot: q_align.to_array(),
+            writes: [
+                IDX_L_UPPER_ARM,
+                IDX_L_FOREARM,
+                IDX_L_HAND,
+                IDX_R_UPPER_ARM,
+                IDX_R_FOREARM,
+                IDX_R_HAND,
+                IDX_L_THIGH,
+                IDX_L_CALF,
+                IDX_L_FOOT,
+                IDX_R_THIGH,
+                IDX_R_CALF,
+                IDX_R_FOOT,
+            ]
+            .into_iter()
+            .map(|idx| mk_retarget_write(idx, Quat::IDENTITY, true))
+            .collect(),
+        }];
+        apply_resolved_pose_layers_to_transform_v(
+            &id_layer,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            1.0,
+            false,
+            &mut id_locals,
+        );
+        let id_objs = rebuild_sqt_objects(&parents, &id_locals);
+
+        let l_ua_dir = (id_objs[IDX_L_FOREARM].translation_vec3() - id_objs[IDX_L_UPPER_ARM].translation_vec3()).normalize();
+        let l_fa_dir = (id_objs[IDX_L_HAND].translation_vec3() - id_objs[IDX_L_FOREARM].translation_vec3()).normalize();
+        let r_ua_dir = (id_objs[IDX_R_FOREARM].translation_vec3() - id_objs[IDX_R_UPPER_ARM].translation_vec3()).normalize();
+        let r_fa_dir = (id_objs[IDX_R_HAND].translation_vec3() - id_objs[IDX_R_FOREARM].translation_vec3()).normalize();
+        let l_th_dir = (id_objs[IDX_L_CALF].translation_vec3() - id_objs[IDX_L_THIGH].translation_vec3()).normalize();
+        let l_ca_dir = (id_objs[IDX_L_FOOT].translation_vec3() - id_objs[IDX_L_CALF].translation_vec3()).normalize();
+        let r_th_dir = (id_objs[IDX_R_CALF].translation_vec3() - id_objs[IDX_R_THIGH].translation_vec3()).normalize();
+        let r_ca_dir = (id_objs[IDX_R_FOOT].translation_vec3() - id_objs[IDX_R_CALF].translation_vec3()).normalize();
+
+        assert!(deg_err(l_ua_dir, Vec3::NEG_X) < 1.0, "L_UpperArm T-pose error: {l_ua_dir:?}");
+        assert!(deg_err(l_fa_dir, Vec3::NEG_X) < 1.0, "L_Forearm T-pose error: {l_fa_dir:?}");
+        assert!(deg_err(r_ua_dir, Vec3::X) < 1.0, "R_UpperArm T-pose error: {r_ua_dir:?}");
+        assert!(deg_err(r_fa_dir, Vec3::X) < 1.0, "R_Forearm T-pose error: {r_fa_dir:?}");
+        assert!(deg_err(l_th_dir, Vec3::NEG_Z) < 1.0, "L_Thigh T-pose error: {l_th_dir:?}");
+        assert!(deg_err(l_ca_dir, Vec3::NEG_Z) < 1.0, "L_Calf T-pose error: {l_ca_dir:?}");
+        assert!(deg_err(r_th_dir, Vec3::NEG_Z) < 1.0, "R_Thigh T-pose error: {r_th_dir:?}");
+        assert!(deg_err(r_ca_dir, Vec3::NEG_Z) < 1.0, "R_Calf T-pose error: {r_ca_dir:?}");
+
+        // (b) Canonical Floss arm deltas:
+        // - `f24`: L_UpperArm straight down `-Z` (`R_y(+90 deg)` in canonical space) + straight elbow (`I`).
+        //   Verify WITHOUT T-pose retargeting, Arthur's 39.3 deg A-pose over-rotates into his chest (+X),
+        //   while WITH T-pose retargeting, BOTH upper arm and forearm hang cleanly along `(0, 0, -1)`!
+        let q_f24_u = Quat::from_rotation_y(FRAC_PI_2);
+        let q_f24_f = Quat::IDENTITY;
+
+        let mut buggy_f24 = make_live_locals(&bones);
+        let buggy_layer = [ResolvedPoseLayer {
+            layer_id: 11,
+            priority: 10,
+            mode: PoseLayerMode::Override,
+            retarget: PoseRetargetMode::CanonicalDelta,
+            pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+            weight: 1.0,
+            canon_to_rest_obj_rot: q_align.to_array(),
+            writes: vec![
+                mk_retarget_write(IDX_L_UPPER_ARM, q_f24_u, false),
+                mk_retarget_write(IDX_L_FOREARM, q_f24_f, false),
+            ],
+        }];
+        apply_resolved_pose_layers_to_transform_v(
+            &buggy_layer,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            1.0,
+            false,
+            &mut buggy_f24,
+        );
+        let buggy_objs = rebuild_sqt_objects(&parents, &buggy_f24);
+        let buggy_ua = (buggy_objs[IDX_L_FOREARM].translation_vec3() - buggy_objs[IDX_L_UPPER_ARM].translation_vec3()).normalize();
+        assert!(
+            buggy_ua.x > 0.55,
+            "without T-pose retargeting, Arthur's A-pose arm stabs horizontally into chest (+X), got {buggy_ua:?}"
+        );
+
+        let mut fixed_f24 = make_live_locals(&bones);
+        let fixed_f24_layer = [ResolvedPoseLayer {
+            layer_id: 12,
+            priority: 10,
+            mode: PoseLayerMode::Override,
+            retarget: PoseRetargetMode::CanonicalDelta,
+            pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+            weight: 1.0,
+            canon_to_rest_obj_rot: q_align.to_array(),
+            writes: vec![
+                mk_retarget_write(IDX_L_UPPER_ARM, q_f24_u, true),
+                mk_retarget_write(IDX_L_FOREARM, q_f24_f, true),
+            ],
+        }];
+        apply_resolved_pose_layers_to_transform_v(
+            &fixed_f24_layer,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            1.0,
+            false,
+            &mut fixed_f24,
+        );
+        let fixed_f24_objs = rebuild_sqt_objects(&parents, &fixed_f24);
+        let f24_ua = (fixed_f24_objs[IDX_L_FOREARM].translation_vec3() - fixed_f24_objs[IDX_L_UPPER_ARM].translation_vec3()).normalize();
+        let f24_fa = (fixed_f24_objs[IDX_L_HAND].translation_vec3() - fixed_f24_objs[IDX_L_FOREARM].translation_vec3()).normalize();
+        assert!(deg_err(f24_ua, Vec3::NEG_Z) < 1.0, "Floss f24 L_UpperArm must hang straight down, got {f24_ua:?}");
+        assert!(deg_err(f24_fa, Vec3::NEG_Z) < 1.0, "Floss f24 L_Forearm must hang straight down, got {f24_fa:?}");
+
+        // - `f0`: L_UpperArm downward + inward cross (70 deg down + 25 deg forward swing in canonical space)
+        //   plus 15 deg forward forearm swing — must match exact Blender canonical direction mapped via R_z(pi)
+        //   into live `+Y`-forward entity space!
+        let q_f0_u = (Quat::from_rotation_z(-25.0_f32.to_radians())
+            * Quat::from_rotation_y(70.0_f32.to_radians()))
+        .normalize();
+        let q_f0_f = Quat::from_rotation_z(-15.0_f32.to_radians());
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+        let expected_f0_ua = rz_pi.mul_vec3(q_f0_u.mul_vec3(Vec3::X)).normalize();
+        let expected_f0_fa = rz_pi.mul_vec3((q_f0_u * q_f0_f).mul_vec3(Vec3::X)).normalize();
+
+        let mut fixed_f0 = make_live_locals(&bones);
+        let fixed_f0_layer = [ResolvedPoseLayer {
+            layer_id: 13,
+            priority: 10,
+            mode: PoseLayerMode::Override,
+            retarget: PoseRetargetMode::CanonicalDelta,
+            pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+            weight: 1.0,
+            canon_to_rest_obj_rot: q_align.to_array(),
+            writes: vec![
+                mk_retarget_write(IDX_L_UPPER_ARM, q_f0_u, true),
+                mk_retarget_write(IDX_L_FOREARM, q_f0_f, true),
+            ],
+        }];
+        apply_resolved_pose_layers_to_transform_v(
+            &fixed_f0_layer,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            1.0,
+            false,
+            &mut fixed_f0,
+        );
+        let fixed_f0_objs = rebuild_sqt_objects(&parents, &fixed_f0);
+        let f0_ua = (fixed_f0_objs[IDX_L_FOREARM].translation_vec3() - fixed_f0_objs[IDX_L_UPPER_ARM].translation_vec3()).normalize();
+        let f0_fa = (fixed_f0_objs[IDX_L_HAND].translation_vec3() - fixed_f0_objs[IDX_L_FOREARM].translation_vec3()).normalize();
+        assert!(
+            deg_err(f0_ua, expected_f0_ua) < 1.0,
+            "Floss f0 L_UpperArm mismatch: got {f0_ua:?}, expected {expected_f0_ua:?}"
+        );
+        assert!(
+            deg_err(f0_fa, expected_f0_fa) < 1.0,
+            "Floss f0 L_Forearm mismatch: got {f0_fa:?}, expected {expected_f0_fa:?}"
+        );
+        assert!(
+            fixed_f0_objs[IDX_L_HAND].translation_vec3().y > 0.05,
+            "Floss f0 hand must swing forward of torso (+Y in live entity space), got {:?}",
+            fixed_f0_objs[IDX_L_HAND].translation_vec3()
+        );
+
+        // (c) Stage 1 `pre_expr_additive_applied_tick` prevents 2x additive double-application
+        // even after Stage 2 clears `pre_expr_gen`, AND full-body `Override` `SKEL_ROOT`
+        // translation is 100% idempotent across repeated Stage 1 + Stage 2 passes!
+        let layout = CrFrameLayoutSpec::rdr2_rage8();
+        let queue = CrSkeletonWriteQueue::new();
+        let skel_ptr = 0x0000_0200_A270_0000usize;
+        let frame_size = 0x60usize;
+        let sentinel_off = frame_size - 0x20;
+        let mut pose_entries = vec![0u8; 4 * layout.pose_entry_stride];
+        for b in 0..4 {
+            let base = b * layout.pose_entry_stride;
+            for f in (0..12).step_by(2) {
+                write_u16_le(&mut pose_entries, base + f, sentinel_off as u16);
+            }
+        }
+        // Bone 0 (`SKEL_ROOT`): trans_read=0x00, trans_write=0x00.
+        write_u16_le(&mut pose_entries, 0x00, 0x00);
+        write_u16_le(&mut pose_entries, 0x06, 0x00);
+
+        // c.1) True Stage-1 `Additive` layer: never double-applies after Stage 2 resets `pre_expr_gen`!
+        let root_delta = [0.144_f32, 0.0, -0.047];
+        assert!(queue.publish_tick(100, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(64514, 1),
+                cr_skeleton_ptr: skel_ptr,
+                expected_bone_count: 4,
+                skel_scale: 1.0,
+                owns_full_body_root: true,
+                resolved_layers: vec![ResolvedPoseLayer {
+                    layer_id: 99,
+                    priority: 5,
+                    mode: PoseLayerMode::Additive,
+                    retarget: PoseRetargetMode::CanonicalDelta,
+                    pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                    weight: 1.0,
+                    canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                    writes: vec![ResolvedBoneWrite {
+                        bone_index: 0,
+                        engine_bone_id: 0,
+                        local_rotation: None,
+                        local_translation: Some(root_delta),
+                        local_scale: None,
+                        rest_local_rot: [0.0, 0.0, 1.0, 0.0],
+                        rest_local_pos: [0.0, 0.0, 0.0],
+                        parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                        weight: 1.0,
+                        apply_translation: true,
+                    }],
+                }],
+                ..Default::default()
+            });
+        }));
+        let mut add_buf = vec![0u8; frame_size];
+        add_buf[sentinel_off..sentinel_off + 0x10].fill(0xFF);
+        write_vec4_le(&mut add_buf, 0x00, [0.0, 0.0, 0.0, 0.0]);
+
+        let (m_a1, r_a1) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            4,
+            &layout,
+            &mut add_buf,
+            Some(&pose_entries),
+            None,
+            0,
+        );
+        assert!(m_a1 && r_a1.dofs_written == 1 && r_a1.all_pre_skin_covered);
+        let pos_a1 = Vec3::from_slice(&read_vec4_le(&add_buf, 0x00)[..3]);
+        assert!((pos_a1 - Vec3::new(-0.144, 0.0, -0.047)).length() < 1e-5);
+
+        // Stage 2 runs and clears `pre_expr_gen`, keeping `pre_expr_additive_applied_tick` intact.
+        let mut locals4 = [RageTransformV::IDENTITY; 4];
+        locals4[0].translation = read_vec4_le(&add_buf, 0x00);
+        let st2_a1 = queue.try_apply_stage2_for_transform_v_skeleton(skel_ptr, 4, true, &mut locals4);
+        assert!(st2_a1.matched && st2_a1.pre_expr_ran && st2_a1.pre_skin_written == 0);
+
+        // Second Stage 1 call on the SAME tick 100 and persistent `add_buf` must NOT add 2x!
+        let (m_a2, r_a2) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            4,
+            &layout,
+            &mut add_buf,
+            Some(&pose_entries),
+            None,
+            0,
+        );
+        assert!(m_a2 && r_a2.dofs_written == 0);
+        let pos_a2 = Vec3::from_slice(&read_vec4_le(&add_buf, 0x00)[..3]);
+        assert!(
+            (pos_a2 - Vec3::new(-0.144, 0.0, -0.047)).length() < 1e-5,
+            "additive SKEL_ROOT translation must stay 1.0x (-0.144, 0, -0.047), got {pos_a2:?}"
+        );
+        // Following Stage 2 must ALSO see preserved all_covered and not double-apply!
+        locals4[0].translation = read_vec4_le(&add_buf, 0x00);
+        let st2_a2 = queue.try_apply_stage2_for_transform_v_skeleton(skel_ptr, 4, true, &mut locals4);
+        assert!(st2_a2.matched && st2_a2.pre_skin_written == 0);
+        assert!((locals4[0].translation_vec3() - Vec3::new(-0.144, 0.0, -0.047)).length() < 1e-5);
+
+        // c.2) Full-body `Override` `SKEL_ROOT` translation: eliminates vanilla idle offset and
+        // stays exact 1.0x across repeated Stage 1 + Stage 2 cycles!
+        assert!(queue.publish_tick(200, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(64514, 1),
+                cr_skeleton_ptr: skel_ptr,
+                expected_bone_count: 4,
+                skel_scale: 1.0,
+                owns_full_body_root: true,
+                resolved_layers: vec![ResolvedPoseLayer {
+                    layer_id: 100,
+                    priority: 5,
+                    mode: PoseLayerMode::Override,
+                    retarget: PoseRetargetMode::CanonicalDelta,
+                    pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+                    weight: 1.0,
+                    canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                    writes: vec![ResolvedBoneWrite {
+                        bone_index: 0,
+                        engine_bone_id: 0,
+                        local_rotation: None,
+                        local_translation: Some(root_delta),
+                        local_scale: None,
+                        rest_local_rot: [0.0, 0.0, 1.0, 0.0],
+                        rest_local_pos: [0.0, 0.0, 0.0],
+                        parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                        weight: 1.0,
+                        apply_translation: true,
+                    }],
+                }],
+                ..Default::default()
+            });
+        }));
+        let mut ov_buf = vec![0u8; frame_size];
+        ov_buf[sentinel_off..sentinel_off + 0x10].fill(0xFF);
+        // Seed vanilla idle hip sway offset before Stage 1 runs.
+        write_vec4_le(&mut ov_buf, 0x00, [0.035, -0.020, 0.012, 0.0]);
+        for pass_i in 0..3 {
+            let (m_ov, r_ov) = queue.try_apply_pre_expression_cr_frame(
+                skel_ptr,
+                4,
+                &layout,
+                &mut ov_buf,
+                Some(&pose_entries),
+                None,
+                0,
+            );
+            assert!(m_ov && r_ov.dofs_written == 1, "pass {pass_i}: override must write cleanly");
+            let pos_ov = Vec3::from_slice(&read_vec4_le(&ov_buf, 0x00)[..3]);
+            assert!(
+                (pos_ov - Vec3::new(-0.144, 0.0, -0.047)).length() < 1e-5,
+                "pass {pass_i}: override SKEL_ROOT must be exact 1.0x idempotent, got {pos_ov:?}"
+            );
+            let mut ov_locals = [RageTransformV::IDENTITY; 4];
+            ov_locals[0].translation = read_vec4_le(&ov_buf, 0x00);
+            let st2_ov = queue.try_apply_stage2_for_transform_v_skeleton(skel_ptr, 4, true, &mut ov_locals);
+            assert!(st2_ov.matched && st2_ov.pre_expr_ran && st2_ov.pre_skin_written == 0);
+        }
+    }
+
+    #[test]
+    fn tpose_retarget_uses_explicit_world_level_flag_and_proportional_min_bone_len() {
+        // Small rig with 0.035m limb segment (< legacy hardcoded 0.05m!), tilted 30 deg from +X,
+        // and a terminal end-effector explicitly flagged `child_is_world_level: true` despite
+        // a horizontal `+X` parent direction (proving no `canon_dir.z < -0.9` heuristic remains!).
+        let q_tilt = Quat::from_rotation_y(30.0_f32.to_radians());
+        let mk = |idx: u16, parent: i16, name: &str, rot: Quat, pos: [f32; 3]| LiveRestBone {
+            bone_index: idx,
+            engine_bone_id: 2000 + idx,
+            parent_index: parent,
+            name: name.to_string(),
+            default_rot: rot.to_array(),
+            default_pos: pos,
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: rot.to_array(),
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut bones = vec![
+            mk(0, -1, "SKEL_ROOT", Quat::IDENTITY, [0.0, 0.0, 0.0]),
+            mk(1, 0, "LIMB_SEG", q_tilt, [0.0, 0.0, 0.10]),
+            // End-effector counter-rotated so its rest object rot is IDENTITY (world-level).
+            mk(2, 1, "END_EFFECTOR", q_tilt.conjugate(), [0.035, 0.0, 0.0]),
+        ];
+        let sub_spans = [(0usize, bones.len(), None)];
+        compute_live_rest_object_rotations(&mut bones, &sub_spans);
+        assert!(
+            Quat::from_array(bones[2].rest_obj_rot).angle_between(Quat::IDENTITY) < 1e-4,
+            "end-effector starts world-level"
+        );
+
+        let targets = [ResolvedRetargetLimbTarget {
+            bone_index: 1,
+            child_index: 2,
+            canonical_dir: [1.0, 0.0, 0.0],
+            child_is_world_level: true,
+        }];
+        // Proportional min_bone_len_m = 0.006m (small rig): 0.035m bone MUST be straightened!
+        compute_live_tpose_retarget_frames(&mut bones, &sub_spans, Quat::IDENTITY, &targets, 0.006);
+
+        let seg_retarget = Quat::from_array(bones[1].retarget_rest_local_rot);
+        assert!(
+            seg_retarget.angle_between(Quat::IDENTITY) < 1e-4,
+            "0.035m tilted segment must straighten under proportional min_bone_len_m=0.006, got {seg_retarget:?}"
+        );
+        // End-effector virtual object orientation must remain world-level (IDENTITY), NOT tilted!
+        let end_parent_virt = Quat::from_array(bones[2].retarget_parent_rest_obj_rot);
+        let end_local_virt = Quat::from_array(bones[2].retarget_rest_local_rot);
+        let end_obj_virt = (end_parent_virt * end_local_virt).normalize();
+        assert!(
+            end_obj_virt.angle_between(Quat::IDENTITY) < 1e-4,
+            "child_is_world_level=true must keep end-effector world-level regardless of canonical_dir.z"
+        );
+    }
+
+    #[test]
+    fn live_six_dof_effector_places_offset_socket_and_matches_canonical_orientation() {
+        // 3-bone right arm chain in entity object space:
+        //   0: shoulder_parent (clavicle) at [0.18, 0.0, 1.38]
+        //   1: upper_arm at [0.18, 0.0, 1.38], length 0.30 m
+        //   2: forearm   at [0.44, 0.05, 1.24], length 0.26 m
+        //   3: hand      at [0.58, 0.22, 1.12]
+        let mut locals = [RageTransformV::IDENTITY; 4];
+        locals[0].translation = [0.18, 0.0, 1.38, 0.0];
+        locals[1].translation = [0.0, 0.0, 0.0, 0.0];
+        locals[2].translation = [0.26, 0.05, -0.14, 0.0];
+        locals[3].translation = [0.14, 0.17, -0.12, 0.0];
+
+        let rebuild_objects = |locs: &[RageTransformV; 4]| -> [RageTransformV; 4] {
+            let mut objs = [RageTransformV::IDENTITY; 4];
+            objs[0] = locs[0];
+            for i in 1..4 {
+                let p_rot = objs[i - 1].rotation_quat();
+                let p_pos = objs[i - 1].translation_vec3();
+                let o_rot = (p_rot * locs[i].rotation_quat()).normalize();
+                let o_pos = p_pos + p_rot.mul_vec3(locs[i].translation_vec3());
+                objs[i].rotation = [o_rot.x, o_rot.y, o_rot.z, o_rot.w];
+                objs[i].translation = [o_pos.x, o_pos.y, o_pos.z, 0.0];
+            }
+            objs
+        };
+
+        let objects_before = rebuild_objects(&locals);
+        // Entity rotated 35 deg around Z in world space.
+        let ent_q = Quat::from_rotation_z(35.0_f32.to_radians());
+        let ent_pos = Vec3::new(10.0, -4.0, 2.0);
+        let r_col = ent_q.mul_vec3(Vec3::X);
+        let f_col = ent_q.mul_vec3(Vec3::Y);
+        let u_col = ent_q.mul_vec3(Vec3::Z);
+        let pm = RageMat34V {
+            right: [r_col.x, r_col.y, r_col.z, 0.0],
+            forward: [f_col.x, f_col.y, f_col.z, 0.0],
+            up: [u_col.x, u_col.y, u_col.z, 0.0],
+            pos: [ent_pos.x, ent_pos.y, ent_pos.z, 1.0],
+        };
+        let end_live_rest = Quat::from_rotation_y(40.0_f32.to_radians()).to_array();
+        let target_rot_canon = Quat::from_euler(glam::EulerRot::XYZ, 0.25, -0.30, 0.80).normalize();
+        // Bottle tip 14 cm out of SKEL_R_Hand (-X canonical) aimed at a reachable world point in front.
+        let src_off = [-0.14_f32, 0.0, 0.0];
+        let target_tip_world = ent_pos + ent_q.mul_vec3(Vec3::new(0.16, 0.44, 1.26));
+
+        let eff = LiveSixDofEffector {
+            upper_parent_idx: 0,
+            upper_idx: 1,
+            mid_idx: 2,
+            end_idx: 3,
+            source_offset_local: src_off,
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: target_tip_world.to_array(),
+            target_rot_canon_world: Some(target_rot_canon.to_array()),
+            end_live_rest_obj_rot: end_live_rest,
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            is_leg: false,
+        };
+        let solved = apply_live_six_dof_effectors(
+            &mut locals,
+            &objects_before,
+            &pm,
+            &[None, Some(eff), None, None],
+        );
+        assert_eq!(solved, 1);
+
+        let objects_after = rebuild_objects(&locals);
+        let hand_world_pos = ent_pos + ent_q.mul_vec3(objects_after[3].translation_vec3());
+        let canon_root_q = (ent_q * Quat::from_rotation_z(core::f32::consts::PI)).normalize();
+        let hand_world_rot_canon = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            objects_after[3].rotation_quat(),
+            end_live_rest,
+            canon_root_q,
+        );
+        let tip_world_after = hand_world_pos + hand_world_rot_canon.mul_vec3(Vec3::from_array(src_off));
+        let pos_err_mm = (tip_world_after - target_tip_world).length() * 1000.0;
+        let ori_err_deg = hand_world_rot_canon.angle_between(target_rot_canon).to_degrees();
+        assert!(
+            pos_err_mm < 2.0,
+            "6-DoF effector must place offset bottle tip within 2 mm, got {pos_err_mm:.3} mm"
+        );
+        assert!(
+            ori_err_deg < 0.5,
+            "6-DoF effector must match canonical hand orientation within 0.5 deg, got {ori_err_deg:.3} deg"
+        );
     }
 }

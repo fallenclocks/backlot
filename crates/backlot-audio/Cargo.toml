@@ -9,5 +9,6 @@ workspace = true
 
 [dependencies]
 backlot-bridge.workspace = true
+lewton = "0.10"
 serde.workspace = true
 thiserror.workspace = true

@@ -3,6 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use backlot_bridge::{resolve_bone_id, BonePoseOverride, EntityHandle};
 use serde::{Deserialize, Serialize};
 
+/// Default exponential smoothing time constant (`28 ms`) for `dt`-invariant viseme tracking
+/// (equivalent to `alpha ≈ 0.45` at 60 Hz, invariant across 30/60/120+ Hz).
+pub const DEFAULT_LIPSYNC_SMOOTH_TAU_SEC: f32 = 0.028;
+/// Default exponential release time constant (`60 ms`) when decaying silent entities back to neutral.
+pub const DEFAULT_LIPSYNC_DECAY_TAU_SEC: f32 = 0.060;
+
 /// Coarse procedural speech viseme bucket inferred from audio envelope & zero-crossing rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,18 +55,47 @@ impl LipsyncAnalyzer {
         self.states.len()
     }
 
-    /// Analyze a mono PCM slice for `entity`, updating smoothed jaw/lip weights.
+    /// Analyze a mono PCM slice for `entity`, updating `dt`-invariant smoothed jaw/lip weights
+    /// using the slice's exact duration `samples_mono.len() / sample_rate`.
     pub fn analyze_pcm_window(
         &mut self,
         entity: EntityHandle,
         samples_mono: &[f32],
         sample_rate: u32,
     ) -> LipsyncFrame {
+        let dt_sec = if !samples_mono.is_empty() && sample_rate > 0 {
+            samples_mono.len() as f32 / sample_rate as f32
+        } else {
+            1.0 / 60.0
+        };
+        self.analyze_pcm_window_with_dt(entity, samples_mono, sample_rate, dt_sec)
+    }
+
+    /// Analyze a mono PCM slice for `entity` using an explicit `dt_sec` elapsed step for
+    /// frame-rate-invariant exponential smoothing (`alpha = 1 - exp(-dt / tau)`).
+    pub fn analyze_pcm_window_with_dt(
+        &mut self,
+        entity: EntityHandle,
+        samples_mono: &[f32],
+        sample_rate: u32,
+        dt_sec: f32,
+    ) -> LipsyncFrame {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         if samples_mono.is_empty() || sample_rate == 0 {
+            let decay = if dt > 0.0 {
+                (-dt / DEFAULT_LIPSYNC_DECAY_TAU_SEC).exp()
+            } else {
+                1.0
+            };
             let st = self.states.entry(entity).or_default();
-            st.jaw_open *= 0.5;
-            st.lip_round *= 0.5;
-            st.lip_wide *= 0.5;
+            st.jaw_open *= decay;
+            st.lip_round *= decay;
+            st.lip_wide *= decay;
             st.prev_rms = 0.0;
             return LipsyncFrame {
                 dominant: VisemeKind::Silence,
@@ -131,7 +166,11 @@ impl LipsyncAnalyzer {
             )
         };
 
-        let alpha = 0.45f32;
+        let alpha = if dt > 0.0 {
+            (1.0 - (-dt / DEFAULT_LIPSYNC_SMOOTH_TAU_SEC).exp()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         st.jaw_open += alpha * (target_jaw - st.jaw_open);
         st.lip_round += alpha * (target_round - st.lip_round);
         st.lip_wide += alpha * (target_wide - st.lip_wide);
@@ -152,7 +191,16 @@ impl LipsyncAnalyzer {
         speaking: &BTreeSet<EntityHandle>,
         dt_sec: f32,
     ) -> Vec<(EntityHandle, Vec<BonePoseOverride>)> {
-        let decay = (1.0 - (dt_sec.clamp(0.0, 0.25) * 14.0)).clamp(0.0, 0.85);
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let decay = if dt > 0.0 {
+            (-dt / DEFAULT_LIPSYNC_DECAY_TAU_SEC).exp().clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let mut updates = Vec::new();
         let mut remove = Vec::new();
 
@@ -185,7 +233,15 @@ impl LipsyncAnalyzer {
         updates
     }
 
-    /// Convert a [`LipsyncFrame`] into canonical RAGE `FACIAL_*` [`BonePoseOverride`] commands.
+    /// Convert a [`LipsyncFrame`] into canonical Backlot `z_up_rh` (`-Y` forward, `+X` character
+    /// left / `-X` character right, `+Z` up) `FACIAL_*` [`BonePoseOverride`] deltas.
+    ///
+    /// Under `PoseRetargetMode::CanonicalDelta` (`R_z(π)` into RAGE `+Y` forward, `+X` character
+    /// right, `+Z` up):
+    /// - Positive canonical `+X` jaw pitch opens the chin **downward** (`-Z`).
+    /// - Positive `corner_x` moves `FACIAL_L_lipCorner` (`+X` canonical -> `-X` RAGE) and
+    ///   `FACIAL_R_lipCorner` (`-X` canonical -> `+X` RAGE) **outward**.
+    /// - Negative canonical `-Y` lip translations protrude the lips **forward** (`+Y` RAGE).
     pub fn to_bone_pose_overrides(frame: &LipsyncFrame) -> Vec<BonePoseOverride> {
         let weight = if frame.jaw_open <= 0.001 && frame.lip_round <= 0.001 && frame.lip_wide <= 0.001
         {
@@ -193,40 +249,49 @@ impl LipsyncAnalyzer {
         } else {
             1.0
         };
-        let half_jaw_angle = -frame.jaw_open * 0.22;
+        // In canonical z_up_rh (-Y forward, +Z up), rotating the chin vector (0, -L, 0) by
+        // +theta around +X yields (0, -L cos(theta), -L sin(theta)), dropping the jaw downward.
+        // After R_z(π) conjugation into RAGE (+Y forward), this becomes -theta around +X, which
+        // likewise drops the RAGE chin (0, +L, 0) downward (-Z).
+        let half_jaw_angle = frame.jaw_open * 0.22;
         let jaw_rot = [half_jaw_angle.sin(), 0.0, 0.0, half_jaw_angle.cos()];
         let corner_x = frame.lip_wide * 0.012 - frame.lip_round * 0.009;
-        let corner_y = frame.lip_round * 0.008;
+        let corner_y_fwd = -frame.lip_round * 0.008;
 
         vec![
             BonePoseOverride {
                 bone_id: resolve_bone_id("FACIAL_jaw"),
                 local_translation: Some([0.0, 0.0, -frame.jaw_open * 0.018]),
                 local_rotation: Some(jaw_rot),
+                local_scale: None,
                 weight,
             },
             BonePoseOverride {
                 bone_id: resolve_bone_id("FACIAL_L_lipCorner"),
-                local_translation: Some([-corner_x, corner_y, 0.0]),
+                local_translation: Some([corner_x, corner_y_fwd, 0.0]),
                 local_rotation: None,
+                local_scale: None,
                 weight,
             },
             BonePoseOverride {
                 bone_id: resolve_bone_id("FACIAL_R_lipCorner"),
-                local_translation: Some([corner_x, corner_y, 0.0]),
+                local_translation: Some([-corner_x, corner_y_fwd, 0.0]),
                 local_rotation: None,
+                local_scale: None,
                 weight,
             },
             BonePoseOverride {
                 bone_id: resolve_bone_id("FACIAL_upperLipCenter"),
-                local_translation: Some([0.0, frame.lip_round * 0.006, frame.jaw_open * 0.004]),
+                local_translation: Some([0.0, -frame.lip_round * 0.006, frame.jaw_open * 0.004]),
                 local_rotation: None,
+                local_scale: None,
                 weight,
             },
             BonePoseOverride {
                 bone_id: resolve_bone_id("FACIAL_lowerLipCenter"),
-                local_translation: Some([0.0, frame.lip_round * 0.005, -frame.jaw_open * 0.010]),
+                local_translation: Some([0.0, -frame.lip_round * 0.005, -frame.jaw_open * 0.010]),
                 local_rotation: None,
+                local_scale: None,
                 weight,
             },
         ]

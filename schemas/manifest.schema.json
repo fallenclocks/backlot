@@ -15,6 +15,8 @@
     { "required": ["contact_drivers"] },
     { "required": ["spring_bones"] },
     { "required": ["garment_states"] },
+    { "required": ["body_profiles"] },
+    { "required": ["anchor_models"] },
     { "required": ["vfs_mounts"] },
     { "required": ["meta_patches"] },
     { "required": ["mlo_carve_outs"] },
@@ -224,6 +226,18 @@
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/GarmentRuleSpec" },
       "default": {}
+    },
+    "body_profiles": {
+      "type": "array",
+      "description": "Inline per-body anatomical profiles (matching `schemas/body_profile.schema.json`).",
+      "items": { "$ref": "#/$defs/BodyProfileSpec" },
+      "default": []
+    },
+    "anchor_models": {
+      "type": "array",
+      "description": "Tier 1A exact semantic prop/furniture affordance catalog entries.",
+      "items": { "$ref": "#/$defs/AnchorModelEntry" },
+      "default": []
     },
     "vfs_mounts": {
       "type": "array",
@@ -501,7 +515,37 @@
         "patch_radii_m": { "$ref": "#/$defs/Vec3" },
         "compliance": { "type": "number", "minimum": 0, "maximum": 1 },
         "max_squish_mm": { "type": "number", "minimum": 0 },
-        "sdf_path": { "type": "string", "minLength": 1 }
+        "sdf_path": { "type": "string", "minLength": 1 },
+        "depth_waypoints": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DepthWaypoint" },
+          "default": []
+        },
+        "hold_aim_angle_deg": { "type": "number", "minimum": 0, "maximum": 180 },
+        "biomechanics": { "$ref": "#/$defs/CorridorBiomechanics" },
+        "stroke_drag": { "type": "number", "minimum": 0, "maximum": 1 },
+        "stroke_follow_through": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "DepthWaypoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["depth_m"],
+      "properties": {
+        "depth_m": { "type": "number", "minimum": 0.0 },
+        "bone": { "type": "string", "minLength": 1 },
+        "offset_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
+        "tangent_local": { "$ref": "#/$defs/Vec3" },
+        "radius_m": { "type": "number", "exclusiveMinimum": 0.0 }
+      }
+    },
+    "CorridorBiomechanics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "firmness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+        "friction": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.35 },
+        "responsiveness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.6 }
       }
     },
     "ContactAnchorKind": {
@@ -710,17 +754,6 @@
         "tags": {
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9_:-]+$" },
-          "uniqueItems": true,
-          "default": []
-        },
-        "content_rating": {
-          "type": "string",
-          "enum": ["sfw", "mature"],
-          "default": "sfw"
-        },
-        "categories": {
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true,
           "default": []
         },
@@ -968,6 +1001,10 @@
         "pos_x_mm",
         "pos_y_mm",
         "pos_z_mm",
+        "scale_x",
+        "scale_y",
+        "scale_z",
+        "scale_uniform",
         "expression_weight"
       ]
     },
@@ -997,6 +1034,11 @@
       "required": ["id", "targets"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
+        "target_role": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Optional scene role slot scoping this driver to a specific actor."
+        },
         "source_socket": { "type": "string", "minLength": 1 },
         "source_part": { "type": "string", "minLength": 1 },
         "inputs": {
@@ -1046,12 +1088,71 @@
       "type": "string",
       "enum": ["worn", "open", "displaced", "removed"]
     },
+    "GarmentRefitMode": {
+      "type": "string",
+      "enum": ["natural", "compressed", "squished", "rigid_armor"],
+      "default": "natural"
+    },
+    "GarmentActionKind": {
+      "description": "Engine-agnostic wardrobe mutation action (RAGE 8/9 wearable states, body-expression squash, sub-mesh mask, component swap, or category removal).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "state_hash"],
+          "properties": {
+            "kind": { "const": "wearable_state" },
+            "state_hash": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "expression_id", "value"],
+          "properties": {
+            "kind": { "const": "expression_squash" },
+            "expression_id": { "type": "integer", "minimum": 0 },
+            "value": { "type": "number" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "hide_chunk_bits"],
+          "properties": {
+            "kind": { "const": "sub_mesh_mask" },
+            "hide_chunk_bits": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "item_hash", "drawable_id", "texture_id", "drop_as_prop"],
+          "properties": {
+            "kind": { "const": "component_swap" },
+            "item_hash": { "type": "integer", "minimum": 0 },
+            "drawable_id": { "type": "integer" },
+            "texture_id": { "type": "integer" },
+            "drop_as_prop": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "category_hash", "drop_as_prop"],
+          "properties": {
+            "kind": { "const": "remove_category" },
+            "category_hash": { "type": "integer", "minimum": 0 },
+            "drop_as_prop": { "type": "boolean" }
+          }
+        }
+      ]
+    },
     "GarmentVariantSpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["drawable_id"],
       "properties": {
-        "drawable_id": { "type": "integer" },
+        "drawable_id": { "type": "integer", "default": 0 },
         "texture_id": { "type": "integer", "default": 0 },
         "thickness_mm": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "exposes_flags": {
@@ -1071,7 +1172,9 @@
             ]
           },
           "default": []
-        }
+        },
+        "action": { "$ref": "#/$defs/GarmentActionKind" },
+        "refit_mode": { "$ref": "#/$defs/GarmentRefitMode" }
       }
     },
     "GarmentRuleSpec": {
@@ -1083,9 +1186,183 @@
         "slot": { "$ref": "#/$defs/GarmentSlot" },
         "worn_drawable_id": { "type": "integer" },
         "worn_thickness_mm": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "worn_action": { "$ref": "#/$defs/GarmentActionKind" },
+        "worn_refit_mode": { "$ref": "#/$defs/GarmentRefitMode" },
         "open": { "$ref": "#/$defs/GarmentVariantSpec" },
         "displaced": { "$ref": "#/$defs/GarmentVariantSpec" },
         "removed": { "$ref": "#/$defs/GarmentVariantSpec" }
+      }
+    },
+    "AffordanceKind": {
+      "type": "string",
+      "enum": [
+        "seat",
+        "bed",
+        "table",
+        "bar_counter",
+        "bench",
+        "wall_lean",
+        "tree_lean",
+        "vehicle_bonnet",
+        "vehicle_boot",
+        "vehicle_seat",
+        "vehicle_chassis"
+      ]
+    },
+    "AnchorModelEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "model_hash": { "type": "integer", "minimum": 0, "default": 0 },
+        "model_name": { "type": "string", "minLength": 1 },
+        "kind": { "$ref": "#/$defs/AffordanceKind" },
+        "local_offset": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
+        "local_yaw_deg": { "type": "number", "default": 0.0 },
+        "surface_height_m": { "type": "number", "default": 0.0 },
+        "span_m": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        }
+      }
+    },
+    "BodyMetricsMmSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pelvis_height_mm": { "type": "integer", "minimum": 400, "maximum": 1400 },
+        "shoulder_height_mm": { "type": "integer", "minimum": 700, "maximum": 2100 },
+        "shoulder_width_mm": { "type": "integer", "minimum": 200, "maximum": 800 },
+        "arm_span_mm": { "type": "integer", "minimum": 700, "maximum": 2500 },
+        "upper_leg_mm": { "type": "integer", "minimum": 150, "maximum": 750 },
+        "lower_leg_mm": { "type": "integer", "minimum": 150, "maximum": 750 },
+        "heel_offset_mm": { "type": "integer", "minimum": 0, "maximum": 200 },
+        "chest_anterior_mm": { "type": "integer", "minimum": 20, "maximum": 500 },
+        "chest_posterior_mm": { "type": "integer", "minimum": 20, "maximum": 400 },
+        "chest_width_mm": { "type": "integer", "minimum": 120, "maximum": 750 },
+        "chest_depth_mm": { "type": "integer", "minimum": 50, "maximum": 800 },
+        "belly_anterior_mm": { "type": "integer", "minimum": 20, "maximum": 500 },
+        "belly_posterior_mm": { "type": "integer", "minimum": 20, "maximum": 400 },
+        "waist_width_mm": { "type": "integer", "minimum": 120, "maximum": 750 },
+        "belly_depth_mm": { "type": "integer", "minimum": 50, "maximum": 800 },
+        "pelvis_anterior_mm": { "type": "integer", "minimum": 20, "maximum": 450 },
+        "pelvis_posterior_mm": { "type": "integer", "minimum": 20, "maximum": 450 },
+        "hip_width_mm": { "type": "integer", "minimum": 120, "maximum": 750 },
+        "pelvis_depth_mm": { "type": "integer", "minimum": 50, "maximum": 800 },
+        "arm_radius_mm": { "type": "integer", "minimum": 18, "maximum": 160 },
+        "thigh_radius_mm": { "type": "integer", "minimum": 28, "maximum": 220 },
+        "limb_radius_mm": { "type": "integer", "minimum": 18, "maximum": 200 }
+      }
+    },
+    "BodyMetricsDeltaMm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "chest_anterior_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "chest_posterior_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "chest_width_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "belly_anterior_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "belly_posterior_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "waist_width_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "pelvis_anterior_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "pelvis_posterior_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "hip_width_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "shoulder_width_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "arm_radius_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 },
+        "thigh_radius_mm": { "type": "number", "minimum": -250, "maximum": 300, "default": 0 }
+      }
+    },
+    "GarmentRefitParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "radial_scale": { "type": "number", "minimum": 0.5, "maximum": 1.5, "default": 1.0 },
+        "anterior_scale": { "type": "number", "minimum": 0.5, "maximum": 1.5, "default": 1.0 },
+        "posterior_scale": { "type": "number", "minimum": 0.5, "maximum": 1.5, "default": 1.0 },
+        "width_scale": { "type": "number", "minimum": 0.5, "maximum": 1.5, "default": 1.0 },
+        "spring_amplitude_scale": { "type": "number", "minimum": 0.0, "maximum": 1.5, "default": 1.0 },
+        "spring_damping_mult": { "type": "number", "minimum": 0.25, "maximum": 4.0, "default": 1.0 }
+      }
+    },
+    "BodyProfileSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "body"],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "version"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "version": { "type": "string", "minLength": 1 },
+            "description": { "type": "string" }
+          }
+        },
+        "match": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ped_model_hashes": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "default": [] },
+            "base_body_upper_hashes": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "default": [] },
+            "base_body_lower_hashes": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "default": [] },
+            "skeleton_sig_hashes": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "default": [] }
+          },
+          "default": {}
+        },
+        "metrics_mm": { "$ref": "#/$defs/BodyMetricsMmSpec", "default": {} },
+        "weight_morph": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "skinny": { "$ref": "#/$defs/BodyMetricsDeltaMm", "default": {} },
+            "heavy": { "$ref": "#/$defs/BodyMetricsDeltaMm", "default": {} },
+            "muscular": { "$ref": "#/$defs/BodyMetricsDeltaMm", "default": {} },
+            "muscular_factor": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 }
+          },
+          "default": {}
+        },
+        "aux_bones": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+            ]
+          },
+          "default": {}
+        },
+        "sockets": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/SocketSpec" },
+          "default": {}
+        },
+        "spring_bones": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SpringBoneSpec" },
+          "default": []
+        },
+        "sdf_overrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 },
+          "default": {}
+        },
+        "garment_refit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "default_mode": { "$ref": "#/$defs/GarmentRefitMode", "default": "natural" },
+            "natural": { "$ref": "#/$defs/GarmentRefitParams" },
+            "compressed": { "$ref": "#/$defs/GarmentRefitParams" },
+            "squished": { "$ref": "#/$defs/GarmentRefitParams" },
+            "rigid_armor": { "$ref": "#/$defs/GarmentRefitParams" }
+          },
+          "default": {}
+        }
       }
     }
   }

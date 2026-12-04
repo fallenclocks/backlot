@@ -1,0 +1,10 @@
+id = "backlot.poc.tonic-care-plugin"
+name = "Phase 1 PoC: Frontier Tonic Care"
+version = "0.1.0"
+entry = "plugin.lua"
+kind = "lua"
+enabled = true
+
+[default_config]
+search_radius_m = "8.0"
+intensity = "0.5"

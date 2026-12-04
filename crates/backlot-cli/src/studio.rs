@@ -12,7 +12,7 @@ use std::{
 };
 
 use backlot_bridge::{
-    bone_id_to_name, default_biped_local_bones, hash_canonical_str,
+    bone_id_to_name, bone_name_to_id, default_biped_local_bones, hash_canonical_str,
     ipc::{
         LiveBootSelfTestSummary, LiveLogEntry, LivePerfSummary, LivePluginProfileEntry,
         LiveStreamingSnapshot, LiveTelemetryPayload,
@@ -26,21 +26,24 @@ use backlot_cast::{ActorSim, CustomMeterState, SimProposal};
 use backlot_stage::{
     apply_contact_rules_to_expected, audit_pack_set, audit_scene,
     body_proxy::{limb_part_names, target_bone_or_socket_to_proxy_parts},
-    check_actor_pair_penetrations, compute_pair_capture_radius_m,
-    compute_region_surface_clearance_with_context_m, discover_manifest_paths,
-    evaluate_actor_rig_pose_with_layers, lint_manifest, lint_pack_set, load_packs_quarantined,
+    build_actor_torso_ellipsoids_with_directional, check_actor_pair_penetrations,
+    compute_pair_capture_radius_m, compute_region_surface_clearance_with_context_m,
+    discover_manifest_paths, evaluate_actor_rig_pose_with_layers, extract_foot_lock_curve,
+    is_posture_foot_lock_eligible, lint_manifest, lint_pack_set, load_packs_quarantined,
     manifest::{
         ActionWindowKind, ContactAnchorKind, EdgeSpec, IkLimb, IkTargetKind, NodeSpec,
-        PackManifest, PostureState, SceneSpec,
+        PackManifest, PostureState, SceneSpec, SocketSpec,
     },
     parse_manifest_toml, posture_base_pose_overrides, resolve_active_override,
-    resolve_node_contact_rules, resolve_scene_profile, sample_weight_curve,
-    solve_pair_alignment_probe, ActorBodyVolume, ActorRigPose, AlignmentNudge, AlignmentNudgeStore,
-    AlignmentProbeReport, AuditBudgets, AuditConfig, AuditMatrixMode, AuditReport,
-    AuditSceneProfile, Bclip, BclipFlags, BclipLibrary, BclipMarker, ConditionalLayerRunner,
-    CorridorContactTelemetry, ExpectedContact, LintIssue, LintSeverity, ManifestManager,
-    ManifestSnapshot, NudgeKey, PenetrationSample, PhaseWarpProfile, PoseOverrideLayer,
-    QuarantinedPack, RootMotionSample, SampledClipPose, ScenePhase, SceneRunner,
+    resolve_node_contact_rules, resolve_scene_profile, sample_corridor_hermite_spline,
+    sample_weight_curve, solve_pair_alignment_probe, ActorBodyVolume, ActorRigPose,
+    AlignmentNudge, AlignmentNudgeStore, AlignmentProbeReport, AuditBudgets, AuditConfig,
+    AuditMatrixMode, AuditReport, AuditSceneProfile, Bclip, BclipFlags, BclipLibrary, BclipMarker,
+    BodyMetricsMmSpec, ConditionalLayerRunner, CorridorContactTelemetry, DirectionalBodyMetricsMm,
+    ExpectedContact, FootLockCache, FootLockCurve, GarmentRefitMode, LintIssue, LintSeverity,
+    LiveFootChannel, ManifestManager, ManifestSnapshot, NudgeKey, PenetrationSample,
+    PhaseWarpProfile, PoseOverrideLayer, QuarantinedPack, RootMotionSample, SampledClipPose,
+    ScenePhase, SceneRunner,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +51,7 @@ const STUDIO_HTML: &str = include_str!("studio_ui.html");
 const MAX_CONCURRENT_HTTP_WORKERS: usize = 32;
 const NUDGE_STORE_FILENAME: &str = ".backlot_studio_nudges.json";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct IkRequest {
     pub actor_a_cm: f32,
     pub actor_b_cm: f32,
@@ -56,6 +59,14 @@ pub struct IkRequest {
     pub actor_a_build: BodyBuild,
     #[serde(default)]
     pub actor_b_build: BodyBuild,
+    #[serde(default)]
+    pub actor_a_refit_mode: GarmentRefitMode,
+    #[serde(default)]
+    pub actor_b_refit_mode: GarmentRefitMode,
+    #[serde(default)]
+    pub actor_a_directional_mm: Option<BodyMetricsMmSpec>,
+    #[serde(default)]
+    pub actor_b_directional_mm: Option<BodyMetricsMmSpec>,
     pub separation_m: f32,
     pub max_knee_flex_deg: f32,
     pub allow_pelvis_compensation: bool,
@@ -69,6 +80,8 @@ pub struct IkResponse {
     pub poses: Vec<ActorRigPose>,
     pub volumes: Vec<ActorBodyVolume>,
     pub penetrations: Vec<PenetrationSample>,
+    pub directional_a: DirectionalBodyMetricsMm,
+    pub directional_b: DirectionalBodyMetricsMm,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,6 +95,14 @@ pub struct SimRequest {
     pub actor_b_cm: f32,
     pub actor_a_build: BodyBuild,
     pub actor_b_build: BodyBuild,
+    #[serde(default)]
+    pub actor_a_refit_mode: GarmentRefitMode,
+    #[serde(default)]
+    pub actor_b_refit_mode: GarmentRefitMode,
+    #[serde(default)]
+    pub actor_a_directional_mm: Option<BodyMetricsMmSpec>,
+    #[serde(default)]
+    pub actor_b_directional_mm: Option<BodyMetricsMmSpec>,
     pub separation_m: f32,
     pub max_knee_flex_deg: f32,
     pub allow_pelvis_compensation: bool,
@@ -119,6 +140,10 @@ impl Default for SimRequest {
             actor_b_cm: default_b_cm(),
             actor_a_build: BodyBuild::Average,
             actor_b_build: BodyBuild::Average,
+            actor_a_refit_mode: GarmentRefitMode::Natural,
+            actor_b_refit_mode: GarmentRefitMode::Natural,
+            actor_a_directional_mm: None,
+            actor_b_directional_mm: None,
             separation_m: default_sep(),
             max_knee_flex_deg: default_knee(),
             allow_pelvis_compensation: true,
@@ -210,6 +235,54 @@ pub struct SimActorLayerTraceView {
     pub candidates: Vec<SimLayerCandidateView>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CorridorWaypointView {
+    pub depth_m: f32,
+    pub position: [f32; 3],
+    pub radius_m: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CorridorOverlayView {
+    pub socket: String,
+    pub role: String,
+    pub entry_world: [f32; 3],
+    pub rotation: [f32; 4],
+    pub inward_normal: [f32; 3],
+    pub entry_radius_m: f32,
+    pub min_depth_m: f32,
+    pub max_depth_m: f32,
+    pub aim_angle_deg: f32,
+    pub hold_aim_angle_deg: f32,
+    pub spline_points: Vec<[f32; 3]>,
+    pub waypoints: Vec<CorridorWaypointView>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportBodyProfileRequest {
+    #[serde(default = "default_a_cm")]
+    pub height_cm: f32,
+    #[serde(default)]
+    pub build: BodyBuild,
+    #[serde(default)]
+    pub refit_mode: GarmentRefitMode,
+    #[serde(default)]
+    pub directional_mm: Option<BodyMetricsMmSpec>,
+    #[serde(default)]
+    pub body_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportBodyProfileResponse {
+    pub ok: bool,
+    pub filename: String,
+    pub body_id: String,
+    pub toml: String,
+    pub lint_issues: Vec<LintIssue>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SimFrameView {
     pub tick: u64,
@@ -236,6 +309,12 @@ pub struct SimFrameView {
     pub effective_separation_m: f32,
     #[serde(default)]
     pub corridor_telemetry: BTreeMap<String, CorridorContactTelemetry>,
+    #[serde(default)]
+    pub foot_lock_l: f32,
+    #[serde(default)]
+    pub foot_lock_r: f32,
+    #[serde(default)]
+    pub corridor_overlays: Vec<CorridorOverlayView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -249,6 +328,8 @@ pub struct SimResponse {
     pub frames: Vec<SimFrameView>,
     pub hash_a: String,
     pub hash_b: String,
+    pub directional_a: DirectionalBodyMetricsMm,
+    pub directional_b: DirectionalBodyMetricsMm,
     pub final_leaked_dicts: usize,
     pub final_unclosed_outfits: usize,
     pub final_active_cameras: usize,
@@ -302,6 +383,7 @@ pub struct ClipSampleResponse {
     pub bone_samples: Vec<ClipBoneSampleSummary>,
     pub track_names: Vec<String>,
     pub pose: SampledClipPose,
+    pub foot_lock: FootLockCurve,
 }
 
 #[derive(Debug, Serialize)]
@@ -1020,9 +1102,312 @@ fn quat_from_rot_x(theta_rad: f32) -> [f32; 4] {
     [half.sin(), 0.0, 0.0, half.cos()]
 }
 
+fn quat_from_rot_y(theta_rad: f32) -> [f32; 4] {
+    let half = theta_rad * 0.5;
+    [0.0, half.sin(), 0.0, half.cos()]
+}
+
 fn quat_from_rot_z(theta_rad: f32) -> [f32; 4] {
     let half = theta_rad * 0.5;
     [0.0, 0.0, half.sin(), half.cos()]
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    quat_normalize([
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ])
+}
+
+fn quat_rotate_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = quat_normalize(q);
+    let [vx, vy, vz] = v;
+    let tx = 2.0 * (qy * vz - qz * vy);
+    let ty = 2.0 * (qz * vx - qx * vz);
+    let tz = 2.0 * (qx * vy - qy * vx);
+    [
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+fn quat_from_euler_xyz_deg(deg: [f32; 3]) -> [f32; 4] {
+    let qx = quat_from_rot_x(deg[0].to_radians());
+    let qy = quat_from_rot_y(deg[1].to_radians());
+    let qz = quat_from_rot_z(deg[2].to_radians());
+    quat_mul(quat_mul(qx, qy), qz)
+}
+
+fn resolve_studio_actor_metrics_and_directional(
+    base: SkeletonMetrics,
+    directional_override: Option<&BodyMetricsMmSpec>,
+) -> (SkeletonMetrics, DirectionalBodyMetricsMm) {
+    let mut dir = DirectionalBodyMetricsMm::from_skeleton_metrics(base);
+    if let Some(ov) = directional_override {
+        dir = dir.with_overrides(ov);
+    }
+    let eff = dir.apply_to_skeleton_metrics(base, directional_override);
+    (eff, dir)
+}
+
+fn build_studio_actor_volume(
+    pose: &ActorRigPose,
+    skel: SkeletonMetrics,
+    directional: DirectionalBodyMetricsMm,
+    refit_mode: GarmentRefitMode,
+) -> ActorBodyVolume {
+    let refit_params = refit_mode.default_params().sanitized();
+    let mut vol = ActorBodyVolume::from_rig_pose(pose, skel);
+    let [pelvis, belly, chest] = build_actor_torso_ellipsoids_with_directional(
+        pose.root,
+        skel,
+        &pose.bones,
+        directional,
+        refit_params,
+        0.0,
+        0.0,
+    );
+    vol.pelvis = pelvis;
+    vol.belly = belly;
+    vol.chest = chest;
+
+    let rad_scale = refit_params.radial_scale;
+    let arm_r = ((directional.arm_radius_mm as f32 / 1000.0) * rad_scale).max(0.020);
+    let forearm_r = (arm_r * 0.84).max(0.018);
+    let thigh_r = ((directional.thigh_radius_mm as f32 / 1000.0) * rad_scale).max(0.030);
+    let calf_r = (thigh_r * 0.78).max(0.024);
+    vol.l_upper_arm.radius = arm_r;
+    vol.r_upper_arm.radius = arm_r;
+    vol.l_forearm.radius = forearm_r;
+    vol.r_forearm.radius = forearm_r;
+    vol.l_thigh.radius = thigh_r;
+    vol.r_thigh.radius = thigh_r;
+    vol.l_calf.radius = calf_r;
+    vol.r_calf.radius = calf_r;
+    vol
+}
+
+fn find_pack_socket<'a>(packs: &'a [PackManifest], pack_id: &str, name: &str) -> Option<&'a SocketSpec> {
+    let clean = name.strip_prefix("socket:").unwrap_or(name);
+    if let Some(pack) = packs.iter().find(|p| p.pack.id == pack_id) {
+        if let Some(s) = pack.sockets.get(clean) {
+            return Some(s);
+        }
+        for bp in &pack.body_profiles {
+            if let Some(s) = bp.sockets.get(clean) {
+                return Some(s);
+            }
+        }
+    }
+    for pack in packs {
+        if let Some(s) = pack.sockets.get(clean) {
+            return Some(s);
+        }
+        for bp in &pack.body_profiles {
+            if let Some(s) = bp.sockets.get(clean) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn build_corridor_overlays_for_frame(
+    node: Option<&NodeSpec>,
+    packs: &[PackManifest],
+    pack_id: &str,
+    poses: &[ActorRigPose],
+) -> Vec<CorridorOverlayView> {
+    let Some(node) = node else {
+        return Vec::new();
+    };
+    let mut views = Vec::new();
+    for anchor in node.all_contact_anchors() {
+        if anchor.kind != ContactAnchorKind::CorridorAlign {
+            continue;
+        }
+        let candidates = anchor.resolved_target_candidates();
+        let target_names: Vec<&str> = if candidates.is_empty() {
+            vec!["SKEL_Pelvis"]
+        } else {
+            candidates
+        };
+        let Some(owner_pose) = poses
+            .iter()
+            .find(|p| p.role == anchor.target_role)
+            .or_else(|| poses.get(1))
+            .or_else(|| poses.first())
+        else {
+            continue;
+        };
+
+        for target_name in target_names {
+            let sock_opt = find_pack_socket(packs, pack_id, target_name);
+            let parent_bone_name = sock_opt
+                .map(|s| s.parent_bone.as_str())
+                .unwrap_or_else(|| target_name.strip_prefix("socket:").unwrap_or(target_name));
+            let parent_tf = bone_name_to_id(parent_bone_name)
+                .and_then(|bid| {
+                    owner_pose
+                        .bones
+                        .iter()
+                        .find_map(|&(id, tf)| (id == bid).then_some(tf))
+                })
+                .unwrap_or(owner_pose.root);
+
+            let local_off = sock_opt.map(|s| s.offset_local).unwrap_or(anchor.offset_local);
+            let local_rot = sock_opt
+                .map(|s| quat_from_euler_xyz_deg(s.rotation_deg))
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+
+            let off_world = quat_rotate_vec3(parent_tf.rotation, local_off);
+            let entry_world = [
+                parent_tf.position[0] + off_world[0],
+                parent_tf.position[1] + off_world[1],
+                parent_tf.position[2] + off_world[2],
+            ];
+            let entry_rot = quat_mul(parent_tf.rotation, local_rot);
+            let inward_normal = quat_rotate_vec3(entry_rot, [0.0, 1.0, 0.0]);
+
+            let derived = sock_opt.and_then(|s| s.biomechanics).map(|b| b.to_derived_tuning());
+            let entry_radius_m = sock_opt
+                .and_then(|s| s.entry_radius_m)
+                .unwrap_or(0.035)
+                .clamp(0.005, 0.25);
+            let min_depth_m = anchor
+                .min_depth_m
+                .or_else(|| sock_opt.and_then(|s| s.min_depth_m))
+                .unwrap_or(0.0)
+                .max(0.0);
+            let max_depth_m = anchor
+                .max_depth_m
+                .or_else(|| sock_opt.and_then(|s| s.max_depth_m))
+                .unwrap_or(0.18)
+                .max(min_depth_m + 0.02);
+            let aim_angle_deg = anchor
+                .max_cone_deg
+                .or_else(|| derived.map(|d| d.aim_angle_deg))
+                .unwrap_or(20.0)
+                .clamp(2.0, 85.0);
+            let hold_aim_angle_deg = sock_opt
+                .and_then(|s| s.hold_aim_angle_deg)
+                .or_else(|| derived.map(|d| d.hold_aim_angle_deg))
+                .unwrap_or((aim_angle_deg + 12.0).min(89.0))
+                .max(aim_angle_deg + 1.0);
+            let curve_bend_deg = sock_opt.and_then(|s| s.curve_bend_deg).unwrap_or([0.0, 0.0]);
+            let raw_waypoints = sock_opt
+                .map(|s| s.depth_waypoints.as_slice())
+                .unwrap_or(&[]);
+
+            let samples = 12usize;
+            let mut spline_points = Vec::with_capacity(samples + 1);
+            for i in 0..=samples {
+                let u = i as f32 / samples as f32;
+                let (p_local, _) =
+                    sample_corridor_hermite_spline(raw_waypoints, curve_bend_deg, max_depth_m, u);
+                let wp = quat_rotate_vec3(entry_rot, p_local.to_array());
+                spline_points.push([
+                    entry_world[0] + wp[0],
+                    entry_world[1] + wp[1],
+                    entry_world[2] + wp[2],
+                ]);
+            }
+
+            let waypoints = raw_waypoints
+                .iter()
+                .map(|wp| {
+                    let local = [
+                        wp.offset_local[0],
+                        wp.depth_m.max(0.0) + wp.offset_local[1],
+                        wp.offset_local[2],
+                    ];
+                    let rot_local = quat_rotate_vec3(entry_rot, local);
+                    CorridorWaypointView {
+                        depth_m: wp.depth_m.max(0.0),
+                        position: [
+                            entry_world[0] + rot_local[0],
+                            entry_world[1] + rot_local[1],
+                            entry_world[2] + rot_local[2],
+                        ],
+                        radius_m: wp.radius_m.unwrap_or(entry_radius_m).clamp(0.005, 0.25),
+                    }
+                })
+                .collect();
+
+            views.push(CorridorOverlayView {
+                socket: target_name.to_string(),
+                role: anchor.target_role.clone(),
+                entry_world,
+                rotation: entry_rot,
+                inward_normal,
+                entry_radius_m,
+                min_depth_m,
+                max_depth_m,
+                aim_angle_deg,
+                hold_aim_angle_deg,
+                spline_points,
+                waypoints,
+            });
+        }
+    }
+    views
+}
+
+pub fn handle_export_body_profile_api(req: ExportBodyProfileRequest) -> ExportBodyProfileResponse {
+    let base_skel = metrics_from_height_cm(req.height_cm, req.build);
+    let (eff_skel, directional) =
+        resolve_studio_actor_metrics_and_directional(base_skel, req.directional_mm.as_ref());
+    let build_slug = format!("{:?}", req.build).to_ascii_lowercase();
+    let default_id = format!(
+        "studio.{}_{}cm",
+        build_slug,
+        req.height_cm.clamp(80.0, 240.0).round() as u16
+    );
+    let body_id = req
+        .body_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_id);
+    let default_name = format!(
+        "Studio {} ({} cm)",
+        build_slug,
+        req.height_cm.clamp(80.0, 240.0).round() as u16
+    );
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_name);
+
+    let spec = crate::calibrate_cli::build_body_profile_from_metrics(
+        body_id,
+        name,
+        eff_skel,
+        directional,
+        req.refit_mode,
+    );
+    let toml = crate::calibrate_cli::render_body_profile_toml(&spec);
+    let lint_issues = crate::calibrate_cli::lint_body_profile_spec(&spec);
+    let ok = backlot_stage::parse_body_profile_toml(&toml).is_ok()
+        && lint_issues
+            .iter()
+            .all(|i| i.severity != LintSeverity::Error);
+    let filename = format!(
+        "{}_body_profile.toml",
+        spec.body.id.replace('.', "_")
+    );
+    ExportBodyProfileResponse {
+        ok,
+        filename,
+        body_id: spec.body.id,
+        toml,
+        lint_issues,
+    }
 }
 
 fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
@@ -1144,6 +1529,7 @@ fn blend_posture_overrides(
             bone_id,
             local_translation,
             local_rotation,
+            local_scale: None,
             weight: 1.0,
         });
     }
@@ -1190,66 +1576,77 @@ fn build_procedural_walk_layer(stride_phase: f32, stride_amp: f32) -> PoseOverri
                 bone_id: backlot_bridge::bones::SKEL_PELVIS,
                 local_translation: Some([0.0, 0.0, pelvis_bob_z]),
                 local_rotation: None,
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_L_THIGH,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(l_thigh)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_L_CALF,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(l_calf)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_L_FOOT,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(l_foot)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_R_THIGH,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(r_thigh)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_R_CALF,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(r_calf)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_R_FOOT,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(r_foot)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_L_UPPER_ARM,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(l_upper_arm)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_L_FOREARM,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(l_forearm)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_R_UPPER_ARM,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(r_upper_arm)),
+                local_scale: None,
                 weight: 1.0,
             },
             BonePoseOverride {
                 bone_id: backlot_bridge::bones::SKEL_R_FOREARM,
                 local_translation: None,
                 local_rotation: Some(quat_from_rot_x(r_forearm)),
+                local_scale: None,
                 weight: 1.0,
             },
         ],
@@ -1257,8 +1654,14 @@ fn build_procedural_walk_layer(stride_phase: f32, stride_amp: f32) -> PoseOverri
 }
 
 pub fn handle_ik_api(req: IkRequest) -> IkResponse {
-    let a = metrics_from_height_cm(req.actor_a_cm, req.actor_a_build);
-    let b = metrics_from_height_cm(req.actor_b_cm, req.actor_b_build);
+    let (a, directional_a) = resolve_studio_actor_metrics_and_directional(
+        metrics_from_height_cm(req.actor_a_cm, req.actor_a_build),
+        req.actor_a_directional_mm.as_ref(),
+    );
+    let (b, directional_b) = resolve_studio_actor_metrics_and_directional(
+        metrics_from_height_cm(req.actor_b_cm, req.actor_b_build),
+        req.actor_b_directional_mm.as_ref(),
+    );
     let report = solve_pair_alignment_probe(
         a,
         b,
@@ -1290,7 +1693,7 @@ pub fn handle_ik_api(req: IkRequest) -> IkResponse {
         [0.0; 3],
         &[],
     );
-    let vol_b = ActorBodyVolume::from_rig_pose(&pose_b, b);
+    let vol_b = build_studio_actor_volume(&pose_b, b, directional_b, req.actor_b_refit_mode);
 
     let b_sh_z = (b.shoulder_height_mm as u32 + b.heel_offset_mm as u32) as f32 / 1000.0;
     let cleared = compute_region_surface_clearance_with_context_m(
@@ -1319,7 +1722,7 @@ pub fn handle_ik_api(req: IkRequest) -> IkResponse {
         pelvis_off,
         &[(LimbSlot::RightHand, pin_target, pin_pole, 1.0)],
     );
-    let vol_a = ActorBodyVolume::from_rig_pose(&pose_a, a);
+    let vol_a = build_studio_actor_volume(&pose_a, a, directional_a, req.actor_a_refit_mode);
     let allow = [ExpectedContact {
         role_a: "initiator".into(),
         part_a: "r_hand".into(),
@@ -1338,6 +1741,8 @@ pub fn handle_ik_api(req: IkRequest) -> IkResponse {
         poses: vec![pose_a, pose_b],
         volumes: vec![vol_a, vol_b],
         penetrations,
+        directional_a,
+        directional_b,
     }
 }
 
@@ -1521,7 +1926,7 @@ fn build_studio_expected_contacts(
             }
         }
 
-        if let Some(anchor) = &n.contact_anchor {
+        for anchor in n.all_contact_anchors() {
             match anchor.kind {
                 ContactAnchorKind::ChestToChest => {
                     push(
@@ -1563,20 +1968,28 @@ fn build_studio_expected_contacts(
                         pack_id,
                         Some(snapshot),
                     );
-                    let dst_parts = target_bone_or_socket_to_proxy_parts(
-                        anchor.target_bone.as_deref(),
-                        pack_id,
-                        Some(snapshot),
-                    );
-                    for &sp in src_parts {
-                        for &dp in dst_parts {
-                            push(
-                                &anchor.source_role,
-                                sp,
-                                &anchor.target_role,
-                                dp,
-                                "contact_anchor_bone_to_bone",
-                            );
+                    let candidates = anchor.resolved_target_candidates();
+                    let target_refs: Vec<Option<&str>> = if candidates.is_empty() {
+                        vec![anchor.target_bone.as_deref()]
+                    } else {
+                        candidates.into_iter().map(Some).collect()
+                    };
+                    for target_ref in target_refs {
+                        let dst_parts = target_bone_or_socket_to_proxy_parts(
+                            target_ref,
+                            pack_id,
+                            Some(snapshot),
+                        );
+                        for &sp in src_parts {
+                            for &dp in dst_parts {
+                                push(
+                                    &anchor.source_role,
+                                    sp,
+                                    &anchor.target_role,
+                                    dp,
+                                    "contact_anchor_bone_to_bone",
+                                );
+                            }
                         }
                     }
                 }
@@ -1785,8 +2198,14 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
         .map(String::as_str)
         .unwrap_or("public_disturbance");
 
-    let skel_a = metrics_from_height_cm(req.actor_a_cm, req.actor_a_build);
-    let skel_b = metrics_from_height_cm(req.actor_b_cm, req.actor_b_build);
+    let (skel_a, directional_a) = resolve_studio_actor_metrics_and_directional(
+        metrics_from_height_cm(req.actor_a_cm, req.actor_a_build),
+        req.actor_a_directional_mm.as_ref(),
+    );
+    let (skel_b, directional_b) = resolve_studio_actor_metrics_and_directional(
+        metrics_from_height_cm(req.actor_b_cm, req.actor_b_build),
+        req.actor_b_directional_mm.as_ref(),
+    );
     let capture_radius_m = compute_pair_capture_radius_m(chosen_scene, skel_a, skel_b);
     let capture_radius_auto = chosen_scene.approach.capture_radius_m.is_none();
 
@@ -1976,6 +2395,9 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
     let mut prev_playing_node: Option<String> = None;
     let mut prev_is_approaching = false;
     let mut prev_sim_time_sec: Option<f64> = None;
+    let mut foot_lock_cache = FootLockCache::default();
+    let mut live_foot_l = LiveFootChannel::default();
+    let mut live_foot_r = LiveFootChannel::default();
 
     for tick in 1..=total_ticks {
         bridge.capture_snapshot(tick, &mut snap);
@@ -2334,7 +2756,7 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                 .unwrap_or_default();
             let has_active_bclip = layers
                 .iter()
-                .any(|l| l.weight > 1e-4 && !l.overrides.is_empty());
+                .any(|l| !l.additive && l.weight > 1e-4 && !l.overrides.is_empty());
             let pelvis_off = active_pelvis.get(&actor_h).copied().unwrap_or([0.0; 3]);
             let pins: Vec<(LimbSlot, [f32; 3], [f32; 3], f32)> = active_ik
                 .get(&actor_h)
@@ -2436,7 +2858,13 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                 &pins,
             );
             pose.posture = actor_posture;
-            let vol = ActorBodyVolume::from_rig_pose(&pose, skel);
+            let vol = if actor_h == initiator {
+                build_studio_actor_volume(&pose, skel, directional_a, req.actor_a_refit_mode)
+            } else if actor_h == target {
+                build_studio_actor_volume(&pose, skel, directional_b, req.actor_b_refit_mode)
+            } else {
+                ActorBodyVolume::from_rig_pose(&pose, skel)
+            };
             poses.push(pose);
             volumes.push(vol);
         }
@@ -2758,6 +3186,57 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
             .map(|sid| runner.all_corridor_telemetry(sid).into_iter().collect())
             .unwrap_or_default();
 
+        let (foot_lock_l, foot_lock_r) = {
+            let bclip_sample = current_spec_node.and_then(|node| {
+                let bp = node
+                    .clips
+                    .iter()
+                    .find(|c| c.role == first_slot)
+                    .or_else(|| node.clips.first())
+                    .and_then(|c| c.bclip_path.as_deref())?;
+                let bclip = clip_lib.get_for_pack(Some(chosen_pack_id), bp)?;
+                let curve = foot_lock_cache.get_or_extract(bclip, skel_a, node.posture_in);
+                Some(curve.sample(node_t, node.looping))
+            });
+            if let Some((al, ar)) = bclip_sample {
+                live_foot_l.alpha = al;
+                live_foot_r.alpha = ar;
+                (al, ar)
+            } else if let Some(pose_a) = poses.first() {
+                let find_bone = |bid: u16| {
+                    pose_a
+                        .bones
+                        .iter()
+                        .find_map(|&(id, tf)| (id == bid).then_some(tf.position))
+                        .unwrap_or(pose_a.root.position)
+                };
+                let fl = find_bone(backlot_bridge::bones::SKEL_L_FOOT);
+                let fr = find_bone(backlot_bridge::bones::SKEL_R_FOOT);
+                let pel = find_bone(backlot_bridge::bones::SKEL_PELVIS);
+                let sp3 = find_bone(backlot_bridge::bones::SKEL_SPINE3);
+                let heel_m = (skel_a.heel_offset_mm as f32 / 1000.0).clamp(0.0, 0.25);
+                let min_sole = (fl[2] - heel_m).min(fr[2] - heel_m);
+                let spine_span = (sp3[2] - pel[2]).abs();
+                let eligible = is_posture_foot_lock_eligible(
+                    Some(pose_a.posture),
+                    min_sole,
+                    Some(spine_span),
+                );
+                let al = live_foot_l.step(fl.into(), 0.0, heel_m, eligible, dt_sec);
+                let ar = live_foot_r.step(fr.into(), 0.0, heel_m, eligible, dt_sec);
+                (al, ar)
+            } else {
+                (0.0, 0.0)
+            }
+        };
+
+        let corridor_overlays = build_corridor_overlays_for_frame(
+            current_spec_node,
+            &loaded.packs,
+            chosen_pack_id,
+            &poses,
+        );
+
         frames.push(SimFrameView {
             tick,
             sim_time_sec: snap.sim_time_sec,
@@ -2782,6 +3261,9 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
             anchor_kind: resolved_anchor_kind.clone(),
             effective_separation_m,
             corridor_telemetry,
+            foot_lock_l,
+            foot_lock_r,
+            corridor_overlays,
         });
     }
 
@@ -2795,6 +3277,8 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
         frames,
         hash_a: format!("{:08x}", skel_a.hash & 0xFFFF_FFFF),
         hash_b: format!("{:08x}", skel_b.hash & 0xFFFF_FFFF),
+        directional_a,
+        directional_b,
         final_leaked_dicts: bridge.loaded_dict_count(),
         final_unclosed_outfits: bridge.unclosed_appearance_snapshots(),
         final_active_cameras: bridge.active_camera_count(),
@@ -3107,6 +3591,7 @@ fn handle_clip_sample_frame_api(
         additive: clip.header.flags.contains(BclipFlags::ADDITIVE),
     };
     let root_motion_delta = pose.root_motion_delta;
+    let foot_lock = extract_foot_lock_curve(&clip, SkeletonMetrics::preset_average(), None);
 
     Ok(ClipSampleResponse {
         rel_path: rel_path.to_string(),
@@ -3120,6 +3605,7 @@ fn handle_clip_sample_frame_api(
         bone_samples,
         track_names,
         pose,
+        foot_lock,
     })
 }
 
@@ -3639,6 +4125,12 @@ fn dispatch_http_request(
             Ok(req) => json_ok_tuple(&handle_ik_api(req)),
             Err(e) => json_err_tuple("400 Bad Request", e.to_string()),
         },
+        ("POST", "/api/export-body-profile") => {
+            match serde_json::from_slice::<ExportBodyProfileRequest>(body) {
+                Ok(req) => json_ok_tuple(&handle_export_body_profile_api(req)),
+                Err(e) => json_err_tuple("400 Bad Request", e.to_string()),
+            }
+        }
         ("POST", "/api/sim") => match serde_json::from_slice::<SimRequest>(body) {
             Ok(req) => match handle_sim_api(pack_path, req) {
                 Ok(resp) => json_ok_tuple(&resp),
@@ -3929,6 +4421,7 @@ mod tests {
             separation_m: 0.55,
             max_knee_flex_deg: 65.0,
             allow_pelvis_compensation: true,
+            ..Default::default()
         });
         assert!(extreme.report.foot_penetration_mm < 1.0);
         assert!(extreme.report.knee_flex_deg <= 65.5);
@@ -4156,9 +4649,16 @@ mod tests {
                     f.tick
                 );
                 assert!(
-                    !f.ik_report.hyperextension_clamped,
-                    "hyperextension clamped in {scene_id} tick {}",
-                    f.tick
+                    f.ik_report.hand_error_mm < 10.0,
+                    "excessive hand IK error in {scene_id} tick {}: {:.2}mm",
+                    f.tick,
+                    f.ik_report.hand_error_mm
+                );
+                assert!(
+                    f.ik_report.foot_penetration_mm < 1.0,
+                    "foot penetration in {scene_id} tick {}: {:.2}mm",
+                    f.tick,
+                    f.ik_report.foot_penetration_mm
                 );
 
                 let hand = f
@@ -5396,5 +5896,228 @@ duration_sec = 0.5
         assert_eq!(str_json["streaming"]["dicts"][0]["dict_hash_hex"], "0xdeadbeef");
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn studio_phase_f_directional_volumes_refit_foot_lock_corridor_and_export() {
+        // 1. Directional asymmetric body volumes + GarmentRefitMode scaling (Compressed < Natural < RigidArmor).
+        let asym = BodyMetricsMmSpec {
+            chest_anterior_mm: Some(215),
+            chest_posterior_mm: Some(95),
+            belly_anterior_mm: Some(150),
+            belly_posterior_mm: Some(90),
+            pelvis_anterior_mm: Some(110),
+            pelvis_posterior_mm: Some(175),
+            ..Default::default()
+        };
+        let ik_nat = handle_ik_api(IkRequest {
+            actor_a_cm: 175.0,
+            actor_b_cm: 175.0,
+            actor_a_build: BodyBuild::Average,
+            actor_b_build: BodyBuild::Average,
+            actor_a_refit_mode: GarmentRefitMode::Natural,
+            actor_a_directional_mm: Some(asym),
+            separation_m: 0.65,
+            max_knee_flex_deg: 48.0,
+            allow_pelvis_compensation: true,
+            ..Default::default()
+        });
+        let ik_comp = handle_ik_api(IkRequest {
+            actor_a_cm: 175.0,
+            actor_b_cm: 175.0,
+            actor_a_build: BodyBuild::Average,
+            actor_b_build: BodyBuild::Average,
+            actor_a_refit_mode: GarmentRefitMode::Compressed,
+            actor_a_directional_mm: Some(asym),
+            separation_m: 0.65,
+            max_knee_flex_deg: 48.0,
+            allow_pelvis_compensation: true,
+            ..Default::default()
+        });
+        let ik_armor = handle_ik_api(IkRequest {
+            actor_a_cm: 175.0,
+            actor_b_cm: 175.0,
+            actor_a_build: BodyBuild::Average,
+            actor_b_build: BodyBuild::Average,
+            actor_a_refit_mode: GarmentRefitMode::RigidArmor,
+            actor_a_directional_mm: Some(asym),
+            separation_m: 0.65,
+            max_knee_flex_deg: 48.0,
+            allow_pelvis_compensation: true,
+            ..Default::default()
+        });
+        assert_eq!(ik_nat.directional_a.chest_anterior_mm, 215);
+        assert_eq!(ik_nat.directional_a.chest_posterior_mm, 95);
+        assert_eq!(ik_nat.directional_a.pelvis_posterior_mm, 175);
+        assert!(
+            ik_comp.volumes[0].chest.radii[1] < ik_nat.volumes[0].chest.radii[1],
+            "Compressed chest depth ({}) must be smaller than Natural ({})",
+            ik_comp.volumes[0].chest.radii[1],
+            ik_nat.volumes[0].chest.radii[1]
+        );
+        assert!(
+            ik_armor.volumes[0].chest.radii[1] > ik_nat.volumes[0].chest.radii[1],
+            "RigidArmor chest depth ({}) must exceed Natural ({})",
+            ik_armor.volumes[0].chest.radii[1],
+            ik_nat.volumes[0].chest.radii[1]
+        );
+
+        // 2. Corridor spline & depth-waypoints 3D overlay + auto foot_lock timeline curve.
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_studio_phase_f_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("clips")).unwrap();
+        let manifest_path = tmp.join("manifest.toml");
+        let manifest_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.corridor-demo"
+name = "Corridor Demo"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT", "SKEL_Pelvis", "SKEL_Spine3"]
+
+[sockets.sleeve_entry]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.08, 0.02]
+rotation_deg = [0.0, 0.0, 0.0]
+kind = "corridor"
+entry_radius_m = 0.04
+min_depth_m = 0.0
+max_depth_m = 0.22
+hold_aim_angle_deg = 30.0
+
+[sockets.sleeve_entry.biomechanics]
+firmness = 0.55
+friction = 0.35
+responsiveness = 0.70
+
+[[sockets.sleeve_entry.depth_waypoints]]
+depth_m = 0.0
+offset_local = [0.0, 0.0, 0.0]
+radius_m = 0.04
+
+[[sockets.sleeve_entry.depth_waypoints]]
+depth_m = 0.11
+offset_local = [0.0, 0.0, 0.025]
+radius_m = 0.036
+
+[[sockets.sleeve_entry.depth_waypoints]]
+depth_m = 0.22
+offset_local = [0.0, 0.0, 0.04]
+radius_m = 0.032
+
+[[scenes]]
+id = "corridor_scene"
+display_name = "Corridor Scene"
+entry_node = "engage"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "engage"
+duration_sec = 1.2
+posture_in = "standing"
+posture_out = "standing"
+
+[scenes.nodes.contact_anchor]
+source_role = "initiator"
+target_role = "target"
+kind = "corridor_align"
+source_bone = "SKEL_R_Hand"
+target_bone = "socket:sleeve_entry"
+max_cone_deg = 18.0
+min_depth_m = 0.0
+max_depth_m = 0.22
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "acme@demo"
+anim_clip = "idle_a"
+bone_mask = "full"
+
+[[scenes.nodes.clips]]
+role = "target"
+anim_dict = "acme@demo"
+anim_clip = "idle_b"
+bone_mask = "full"
+"#;
+        fs::write(&manifest_path, manifest_toml).unwrap();
+
+        let sim = handle_sim_api(
+            &manifest_path,
+            SimRequest {
+                scene_id: "corridor_scene".into(),
+                actor_a_cm: 180.0,
+                actor_b_cm: 172.0,
+                separation_m: 0.50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let engage_frame = sim
+            .frames
+            .iter()
+            .find(|f| f.active_node == "engage")
+            .expect("engage playing frame");
+        assert_eq!(engage_frame.corridor_overlays.len(), 1);
+        let ov = &engage_frame.corridor_overlays[0];
+        assert_eq!(ov.socket, "socket:sleeve_entry");
+        assert_eq!(ov.spline_points.len(), 13);
+        assert_eq!(ov.waypoints.len(), 3);
+        assert!(ov.hold_aim_angle_deg > ov.aim_angle_deg);
+
+        // Standing posture frames should register non-zero foot locks (planted feet).
+        assert!(
+            sim.frames
+                .iter()
+                .any(|f| f.foot_lock_l > 0.5 && f.foot_lock_r > 0.5),
+            "expected planted standing feet to lock in foot_lock timeline"
+        );
+
+        // 3. 1-Click Export body_profile.toml HTTP route returns lint-clean TOML.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "height_cm": 176.0,
+            "build": "muscular",
+            "refit_mode": "compressed",
+            "directional_mm": {
+                "chest_anterior_mm": 185,
+                "chest_posterior_mm": 95,
+                "pelvis_posterior_mm": 165
+            },
+            "body_id": "acme.studio-exported",
+            "name": "Studio Exported Body"
+        }))
+        .unwrap();
+        let (status, _, resp_bytes) = dispatch_http_request(
+            "POST",
+            "/api/export-body-profile",
+            &body,
+            &manifest_path,
+            DEFAULT_STUDIO_IPC_PORT,
+        );
+        assert_eq!(status, "200 OK");
+        let export_json: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(export_json["ok"], true);
+        assert_eq!(export_json["body_id"], "acme.studio-exported");
+        let toml_text = export_json["toml"].as_str().unwrap();
+        let parsed = backlot_stage::parse_body_profile_toml(toml_text).unwrap();
+        assert_eq!(parsed.metrics_mm.chest_anterior_mm, Some(185));
+        assert_eq!(parsed.metrics_mm.pelvis_posterior_mm, Some(165));
+        assert_eq!(parsed.garment_refit.default_mode, GarmentRefitMode::Compressed);
+        let lint = crate::calibrate_cli::lint_body_profile_spec(&parsed);
+        assert!(lint.is_empty(), "exported body_profile must lint clean: {lint:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

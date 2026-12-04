@@ -64,7 +64,7 @@ impl EntityHandle {
     }
 
     pub const fn is_valid(self) -> bool {
-        self.raw != 0 || self.gen != 0
+        self.raw != 0
     }
 }
 
@@ -144,6 +144,9 @@ impl BodyBuild {
 pub struct SkeletonMetrics {
     pub pelvis_height_mm: u16,
     pub shoulder_height_mm: u16,
+    /// Acromion-to-acromion shoulder breadth (5 mm quantized).
+    #[serde(default)]
+    pub shoulder_width_mm: u16,
     pub arm_span_mm: u16,
     pub upper_leg_mm: u16,
     pub lower_leg_mm: u16,
@@ -157,18 +160,36 @@ pub struct SkeletonMetrics {
     /// Side-to-side chest/torso breadth (5 mm quantized).
     #[serde(default)]
     pub chest_width_mm: u16,
+    /// Front (`-Y`) chest directional radius from spine centerline (5 mm quantized).
+    #[serde(default)]
+    pub chest_anterior_mm: u16,
+    /// Rear (`+Y`) chest directional radius from spine centerline (5 mm quantized).
+    #[serde(default)]
+    pub chest_posterior_mm: u16,
     /// Front-to-back abdomen depth at `SKEL_Spine0`/`SKEL_Spine1` (5 mm quantized).
     #[serde(default)]
     pub belly_depth_mm: u16,
     /// Side-to-side waist breadth (5 mm quantized).
     #[serde(default)]
     pub waist_width_mm: u16,
+    /// Front (`-Y`) abdomen directional radius from spine centerline (5 mm quantized).
+    #[serde(default)]
+    pub belly_anterior_mm: u16,
+    /// Rear (`+Y`) abdomen directional radius from spine centerline (5 mm quantized).
+    #[serde(default)]
+    pub belly_posterior_mm: u16,
     /// Front-to-back pelvis/glute depth at `SKEL_Pelvis` (5 mm quantized).
     #[serde(default)]
     pub pelvis_depth_mm: u16,
     /// Side-to-side hip breadth (5 mm quantized).
     #[serde(default)]
     pub hip_width_mm: u16,
+    /// Front (`-Y`) pelvis directional radius from spine centerline (5 mm quantized).
+    #[serde(default)]
+    pub pelvis_anterior_mm: u16,
+    /// Rear (`+Y`) pelvis/glute directional radius from spine centerline (5 mm quantized).
+    #[serde(default)]
+    pub pelvis_posterior_mm: u16,
     /// Average arm/thigh cross-sectional radius (5 mm quantized).
     #[serde(default)]
     pub limb_radius_mm: u16,
@@ -198,12 +219,19 @@ impl SkeletonMetrics {
         let q_heel = quantize_mm_5(heel_offset_mm);
 
         let sh = q_shoulder as f32;
+        let q_shoulder_width = quantize_mm_5((sh * 0.275) as u16);
         let q_chest_depth = quantize_mm_5((sh * 0.145) as u16);
         let q_chest_width = quantize_mm_5((sh * 0.245) as u16);
+        let q_chest_anterior = quantize_mm_5(((q_chest_depth as f32) * 0.55) as u16);
+        let q_chest_posterior = q_chest_depth.saturating_sub(q_chest_anterior);
         let q_belly_depth = quantize_mm_5((sh * 0.140) as u16);
         let q_waist_width = quantize_mm_5((sh * 0.215) as u16);
+        let q_belly_anterior = quantize_mm_5(((q_belly_depth as f32) * 0.55) as u16);
+        let q_belly_posterior = q_belly_depth.saturating_sub(q_belly_anterior);
         let q_pelvis_depth = quantize_mm_5((sh * 0.145) as u16);
         let q_hip_width = quantize_mm_5((sh * 0.235) as u16);
+        let q_pelvis_anterior = quantize_mm_5(((q_pelvis_depth as f32) * 0.45) as u16);
+        let q_pelvis_posterior = q_pelvis_depth.saturating_sub(q_pelvis_anterior);
         let q_arm_radius = quantize_mm_5((sh * 0.030) as u16);
         let q_thigh_radius = quantize_mm_5((sh * 0.054) as u16);
         let q_limb_radius = quantize_mm_5(((q_arm_radius as u32 + q_thigh_radius as u32) / 2) as u16);
@@ -212,6 +240,7 @@ impl SkeletonMetrics {
         let mut metrics = Self {
             pelvis_height_mm: q_pelvis,
             shoulder_height_mm: q_shoulder,
+            shoulder_width_mm: q_shoulder_width,
             arm_span_mm: q_arm,
             upper_leg_mm: q_upper_leg,
             lower_leg_mm: q_lower_leg,
@@ -219,10 +248,16 @@ impl SkeletonMetrics {
             torso_depth_mm: q_torso,
             chest_depth_mm: q_chest_depth,
             chest_width_mm: q_chest_width,
+            chest_anterior_mm: q_chest_anterior,
+            chest_posterior_mm: q_chest_posterior,
             belly_depth_mm: q_belly_depth,
             waist_width_mm: q_waist_width,
+            belly_anterior_mm: q_belly_anterior,
+            belly_posterior_mm: q_belly_posterior,
             pelvis_depth_mm: q_pelvis_depth,
             hip_width_mm: q_hip_width,
+            pelvis_anterior_mm: q_pelvis_anterior,
+            pelvis_posterior_mm: q_pelvis_posterior,
             limb_radius_mm: q_limb_radius,
             arm_radius_mm: q_arm_radius,
             thigh_radius_mm: q_thigh_radius,
@@ -244,6 +279,10 @@ impl SkeletonMetrics {
         if q == 0 {
             self.chest_depth_mm = 0;
             self.belly_depth_mm = 0;
+            self.chest_anterior_mm = 0;
+            self.chest_posterior_mm = 0;
+            self.belly_anterior_mm = 0;
+            self.belly_posterior_mm = 0;
         } else if prev_max > 0 {
             let scale = q as f32 / prev_max as f32;
             self.chest_depth_mm = if self.chest_depth_mm > 0 {
@@ -256,9 +295,30 @@ impl SkeletonMetrics {
             } else {
                 q
             };
+            let chest_ratio = if self.chest_anterior_mm + self.chest_posterior_mm > 0 {
+                self.chest_anterior_mm as f32 / (self.chest_anterior_mm + self.chest_posterior_mm) as f32
+            } else {
+                0.55
+            };
+            self.chest_anterior_mm = quantize_mm_5(((self.chest_depth_mm as f32) * chest_ratio) as u16)
+                .min(self.chest_depth_mm);
+            self.chest_posterior_mm = self.chest_depth_mm.saturating_sub(self.chest_anterior_mm);
+
+            let belly_ratio = if self.belly_anterior_mm + self.belly_posterior_mm > 0 {
+                self.belly_anterior_mm as f32 / (self.belly_anterior_mm + self.belly_posterior_mm) as f32
+            } else {
+                0.55
+            };
+            self.belly_anterior_mm = quantize_mm_5(((self.belly_depth_mm as f32) * belly_ratio) as u16)
+                .min(self.belly_depth_mm);
+            self.belly_posterior_mm = self.belly_depth_mm.saturating_sub(self.belly_anterior_mm);
         } else {
             self.chest_depth_mm = q;
             self.belly_depth_mm = q;
+            self.chest_anterior_mm = quantize_mm_5(((q as f32) * 0.55) as u16).min(q);
+            self.chest_posterior_mm = q.saturating_sub(self.chest_anterior_mm);
+            self.belly_anterior_mm = quantize_mm_5(((q as f32) * 0.55) as u16).min(q);
+            self.belly_posterior_mm = q.saturating_sub(self.belly_anterior_mm);
         }
         self.torso_depth_mm = q;
         self.recompute_hash();
@@ -279,10 +339,19 @@ impl SkeletonMetrics {
     ) -> Self {
         self.chest_depth_mm = quantize_mm_5(chest_depth_mm);
         self.chest_width_mm = quantize_mm_5(chest_width_mm);
+        self.chest_anterior_mm = quantize_mm_5(((self.chest_depth_mm as f32) * 0.55) as u16)
+            .min(self.chest_depth_mm);
+        self.chest_posterior_mm = self.chest_depth_mm.saturating_sub(self.chest_anterior_mm);
         self.belly_depth_mm = quantize_mm_5(belly_depth_mm);
         self.waist_width_mm = quantize_mm_5(waist_width_mm);
+        self.belly_anterior_mm = quantize_mm_5(((self.belly_depth_mm as f32) * 0.55) as u16)
+            .min(self.belly_depth_mm);
+        self.belly_posterior_mm = self.belly_depth_mm.saturating_sub(self.belly_anterior_mm);
         self.pelvis_depth_mm = quantize_mm_5(pelvis_depth_mm);
         self.hip_width_mm = quantize_mm_5(hip_width_mm);
+        self.pelvis_anterior_mm = quantize_mm_5(((self.pelvis_depth_mm as f32) * 0.45) as u16)
+            .min(self.pelvis_depth_mm);
+        self.pelvis_posterior_mm = self.pelvis_depth_mm.saturating_sub(self.pelvis_anterior_mm);
         self.limb_radius_mm = quantize_mm_5(limb_radius_mm);
         self.arm_radius_mm = quantize_mm_5(((limb_radius_mm as f32) * 0.72) as u16);
         self.thigh_radius_mm = quantize_mm_5(((limb_radius_mm as f32) * 1.28) as u16);
@@ -484,10 +553,11 @@ impl SkeletonMetrics {
         }
     }
 
-    fn recompute_hash(&mut self) {
+    pub fn recompute_hash(&mut self) {
         self.hash = Self::compute_hash([
             self.pelvis_height_mm,
             self.shoulder_height_mm,
+            self.shoulder_width_mm,
             self.arm_span_mm,
             self.upper_leg_mm,
             self.lower_leg_mm,
@@ -495,17 +565,23 @@ impl SkeletonMetrics {
             self.torso_depth_mm,
             self.chest_depth_mm,
             self.chest_width_mm,
+            self.chest_anterior_mm,
+            self.chest_posterior_mm,
             self.belly_depth_mm,
             self.waist_width_mm,
+            self.belly_anterior_mm,
+            self.belly_posterior_mm,
             self.pelvis_depth_mm,
             self.hip_width_mm,
+            self.pelvis_anterior_mm,
+            self.pelvis_posterior_mm,
             self.limb_radius_mm,
             self.arm_radius_mm,
             self.thigh_radius_mm,
         ]);
     }
 
-    const fn compute_hash(values: [u16; 16]) -> SkeletonHash {
+    const fn compute_hash(values: [u16; 23]) -> SkeletonHash {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut i = 0;
         while i < values.len() {
@@ -688,6 +764,239 @@ impl SkeletonMetrics {
             heel_offset_mm,
         )
     }
+
+    /// Derive pose-invariant `SkeletonMetrics` purely from rest-pose object-space bone
+    /// positions (`(canonical_bone_id, [x, y, z])`) and live skeleton scale `skel_scale`,
+    /// completely independent of transient crouch/sit/emote/ragdoll animations.
+    ///
+    /// Supports both ground-referenced (`SKEL_ROOT` at ground `z = 0`, feet at `z >= 0`) and
+    /// pelvis-centered (`SKEL_ROOT` at capsule center, feet at `z < -0.10`) rest poses.
+    /// Missing or non-finite bones fall back cleanly to `SkeletonMetrics::preset_average()`.
+    pub fn from_rest_pose_positions(
+        rest_obj_positions: &[(u16, [f32; 3])],
+        skel_scale: f32,
+    ) -> Self {
+        let avg = Self::preset_average();
+        if rest_obj_positions.is_empty() {
+            return avg;
+        }
+        let scale = if skel_scale.is_finite() && skel_scale > 1e-4 {
+            skel_scale
+        } else {
+            1.0
+        };
+
+        let pos = |bone_id: u16| -> Option<Vec3> {
+            rest_obj_positions.iter().find_map(|&(id, p)| {
+                if id == bone_id {
+                    let v = Vec3::from_array(p);
+                    v.is_finite().then_some(v * scale)
+                } else {
+                    None
+                }
+            })
+        };
+
+        let to_mm = |meters: f32| -> u16 {
+            if meters.is_finite() {
+                (meters * 1000.0).round().clamp(0.0, u16::MAX as f32) as u16
+            } else {
+                0
+            }
+        };
+
+        let l_ua = pos(crate::bones::SKEL_L_UPPER_ARM);
+        let l_fa = pos(crate::bones::SKEL_L_FOREARM);
+        let l_hand = pos(crate::bones::SKEL_L_HAND);
+        let r_ua = pos(crate::bones::SKEL_R_UPPER_ARM);
+        let r_fa = pos(crate::bones::SKEL_R_FOREARM);
+        let r_hand = pos(crate::bones::SKEL_R_HAND);
+
+        let left_arm_len = match (l_ua, l_fa, l_hand) {
+            (Some(ua), Some(fa), Some(h)) => Some(ua.distance(fa) + fa.distance(h)),
+            _ => None,
+        };
+        let right_arm_len = match (r_ua, r_fa, r_hand) {
+            (Some(ua), Some(fa), Some(h)) => Some(ua.distance(fa) + fa.distance(h)),
+            _ => None,
+        };
+        let shoulder_width_m = match (l_ua, r_ua) {
+            (Some(l), Some(r)) => {
+                let d = l.distance(r);
+                (d.is_finite() && d > 1e-4).then_some(d)
+            }
+            _ => None,
+        };
+        let arm_span_mm = match (shoulder_width_m, left_arm_len, right_arm_len) {
+            (Some(sw), Some(la), Some(ra)) => to_mm((sw + la + ra) / 0.95).max(1),
+            (Some(sw), Some(arm), None) | (Some(sw), None, Some(arm)) => {
+                to_mm((sw + 2.0 * arm) / 0.95).max(1)
+            }
+            _ => avg.arm_span_mm,
+        };
+
+        let l_thigh = pos(crate::bones::SKEL_L_THIGH);
+        let l_calf = pos(crate::bones::SKEL_L_CALF);
+        let l_foot = pos(crate::bones::SKEL_L_FOOT);
+        let r_thigh = pos(crate::bones::SKEL_R_THIGH);
+        let r_calf = pos(crate::bones::SKEL_R_CALF);
+        let r_foot = pos(crate::bones::SKEL_R_FOOT);
+
+        let mut upper_leg_sum = 0.0f32;
+        let mut upper_leg_cnt = 0u32;
+        if let (Some(t), Some(c)) = (l_thigh, l_calf) {
+            upper_leg_sum += t.distance(c);
+            upper_leg_cnt += 1;
+        }
+        if let (Some(t), Some(c)) = (r_thigh, r_calf) {
+            upper_leg_sum += t.distance(c);
+            upper_leg_cnt += 1;
+        }
+        let upper_leg_measured = (upper_leg_cnt > 0)
+            .then(|| to_mm(upper_leg_sum / upper_leg_cnt as f32))
+            .filter(|&v| v > 0);
+        let upper_leg_mm = upper_leg_measured.unwrap_or(avg.upper_leg_mm);
+
+        let mut lower_leg_sum = 0.0f32;
+        let mut lower_leg_cnt = 0u32;
+        if let (Some(c), Some(f)) = (l_calf, l_foot) {
+            lower_leg_sum += c.distance(f);
+            lower_leg_cnt += 1;
+        }
+        if let (Some(c), Some(f)) = (r_calf, r_foot) {
+            lower_leg_sum += c.distance(f);
+            lower_leg_cnt += 1;
+        }
+        let lower_leg_measured = (lower_leg_cnt > 0)
+            .then(|| to_mm(lower_leg_sum / lower_leg_cnt as f32))
+            .filter(|&v| v > 0);
+        let lower_leg_mm = lower_leg_measured.unwrap_or(avg.lower_leg_mm);
+
+        let root_z = pos(crate::bones::SKEL_ROOT).map_or(0.0, |p| p.z);
+        let mut foot_z_sum = 0.0f32;
+        let mut foot_z_cnt = 0u32;
+        if let Some(f) = l_foot {
+            foot_z_sum += f.z - root_z;
+            foot_z_cnt += 1;
+        }
+        if let Some(f) = r_foot {
+            foot_z_sum += f.z - root_z;
+            foot_z_cnt += 1;
+        }
+        let (heel_offset_mm, sole_z) = if foot_z_cnt > 0 {
+            let mean_foot_z_rel = foot_z_sum / foot_z_cnt as f32;
+            if mean_foot_z_rel < -0.10 {
+                // Pelvis-centered rest pose (e.g. RAGE crSkeletonData with feet below SKEL_ROOT).
+                let heel_m = (avg.heel_offset_mm as f32 / 1000.0) * scale;
+                (to_mm(heel_m), root_z + mean_foot_z_rel - heel_m)
+            } else {
+                // Ground-referenced rest pose (SKEL_ROOT at sole plane z = 0).
+                (to_mm(mean_foot_z_rel.max(0.0)), root_z)
+            }
+        } else {
+            (avg.heel_offset_mm, root_z)
+        };
+
+        let pelvis_height_mm = pos(crate::bones::SKEL_PELVIS)
+            .map(|p| to_mm((p.z - sole_z).max(0.0)))
+            .filter(|&v| v > 0)
+            .or_else(|| match (upper_leg_measured, lower_leg_measured) {
+                (Some(u), Some(l)) => Some(heel_offset_mm.saturating_add(u).saturating_add(l)),
+                _ => None,
+            })
+            .unwrap_or(avg.pelvis_height_mm);
+
+        let mut shoulder_z_sum = 0.0f32;
+        let mut shoulder_z_cnt = 0u32;
+        for id in [
+            crate::bones::SKEL_SPINE3,
+            crate::bones::SKEL_L_UPPER_ARM,
+            crate::bones::SKEL_R_UPPER_ARM,
+        ] {
+            if let Some(p) = pos(id) {
+                shoulder_z_sum += p.z - sole_z;
+                shoulder_z_cnt += 1;
+            }
+        }
+        let shoulder_height_mm = if shoulder_z_cnt > 0 {
+            let mm = to_mm((shoulder_z_sum / shoulder_z_cnt as f32).max(0.0));
+            if mm > 0 {
+                mm
+            } else {
+                avg.shoulder_height_mm
+            }
+        } else {
+            avg.shoulder_height_mm
+        };
+
+        let mut metrics = Self::from_measurements_mm(
+            pelvis_height_mm,
+            shoulder_height_mm,
+            arm_span_mm,
+            upper_leg_mm,
+            lower_leg_mm,
+            heel_offset_mm,
+        );
+        if let Some(sw) = shoulder_width_m {
+            let q_sw = quantize_mm_5(to_mm(sw));
+            if q_sw > 0 {
+                metrics.shoulder_width_mm = q_sw;
+                metrics.recompute_hash();
+            }
+        }
+        metrics
+    }
+}
+
+/// Stable identity key for caching per-ped anatomical scans and body-volume profiles
+/// across outfits and sessions without leaking transient props or animation pose state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+pub struct AnatomyIdentityKey {
+    pub ped_model_hash: u64,
+    pub base_body_upper_hash: u64,
+    pub base_body_lower_hash: u64,
+    pub skeleton_sig_hash: u64,
+    pub weight_bucket_q: i8,
+}
+
+impl AnatomyIdentityKey {
+    /// Deterministic 64-bit FNV-1a hash of all identity fields.
+    pub const fn stable_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let fields = [
+            self.ped_model_hash,
+            self.base_body_upper_hash,
+            self.base_body_lower_hash,
+            self.skeleton_sig_hash,
+        ];
+        let mut i = 0;
+        while i < fields.len() {
+            let bytes = fields[i].to_le_bytes();
+            let mut j = 0;
+            while j < 8 {
+                h ^= bytes[j] as u64;
+                h = h.wrapping_mul(0x00000100000001b3);
+                j += 1;
+            }
+            i += 1;
+        }
+        h ^= (self.weight_bucket_q as u8) as u64;
+        h = h.wrapping_mul(0x00000100000001b3);
+        h
+    }
+
+    /// Filesystem-safe canonical slug for per-anatomy cache files.
+    pub fn file_slug(&self) -> String {
+        let sign = if self.weight_bucket_q < 0 { 'm' } else { 'p' };
+        let mag = self.weight_bucket_q.unsigned_abs();
+        format!(
+            "ped_{:016x}_w{}{:03}_{:016x}",
+            self.ped_model_hash,
+            sign,
+            mag,
+            self.stable_hash()
+        )
+    }
 }
 
 bitflags! {
@@ -701,6 +1010,10 @@ bitflags! {
         const DOWNED         = 1 << 5;
         const MASKED         = 1 << 6;
         const LETHAL_PENDING = 1 << 7;
+        /// Snapshot `bones` were read directly from live engine world-space bone matrices
+        /// (e.g., RAGE `crSkeleton::m_ObjectTransforms * m_ParentMatrix`) and are already in
+        /// current world space — grounding must never re-anchor them against `SKEL_ROOT`.
+        const BONES_LIVE_WORLD_SPACE = 1 << 8;
     }
 }
 
@@ -803,7 +1116,58 @@ pub struct BonePoseOverride {
     pub bone_id: u16,
     pub local_translation: Option<[f32; 3]>,
     pub local_rotation: Option<[f32; 4]>,
+    #[serde(default)]
+    pub local_scale: Option<[f32; 3]>,
     pub weight: f32,
+}
+
+impl BonePoseOverride {
+    pub const fn new(
+        bone_id: u16,
+        local_translation: Option<[f32; 3]>,
+        local_rotation: Option<[f32; 4]>,
+        weight: f32,
+    ) -> Self {
+        Self {
+            bone_id,
+            local_translation,
+            local_rotation,
+            local_scale: None,
+            weight,
+        }
+    }
+
+    pub const fn with_scale(mut self, scale: [f32; 3]) -> Self {
+        self.local_scale = Some(scale);
+        self
+    }
+}
+
+/// Engine-agnostic wardrobe/garment mutation action (RAGE 8/9 wearable states,
+/// body-expression squash, sub-mesh masking, component swap, or category removal).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GarmentActionKind {
+    WearableState {
+        state_hash: u32,
+    },
+    ExpressionSquash {
+        expression_id: u32,
+        value: f32,
+    },
+    SubMeshMask {
+        hide_chunk_bits: u32,
+    },
+    ComponentSwap {
+        item_hash: u32,
+        drawable_id: i32,
+        texture_id: i32,
+        drop_as_prop: bool,
+    },
+    RemoveCategory {
+        category_hash: u32,
+        drop_as_prop: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -812,6 +1176,113 @@ pub struct SurfaceHit {
     pub normal: [f32; 3],
     pub distance: f32,
     pub hit_entity: Option<EntityHandle>,
+}
+
+/// Geometric shape swept during a [`WorldProbeRequest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum WorldProbeShape {
+    #[default]
+    Ray,
+    SweptSphere {
+        radius_m: f32,
+    },
+}
+
+/// Bitmask of collision layers queried by [`WorldProbeRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct WorldProbeMask(pub u32);
+
+impl WorldProbeMask {
+    pub const WORLD: Self = Self(1);
+    pub const VEHICLES: Self = Self(2);
+    pub const PEDS: Self = Self(4);
+    pub const RAGDOLLS: Self = Self(8);
+    pub const OBJECTS: Self = Self(16);
+    pub const FOLIAGE: Self = Self(256);
+    pub const GROUND_DEFAULT: Self = Self(1 | 2 | 16);
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+impl Default for WorldProbeMask {
+    fn default() -> Self {
+        Self::GROUND_DEFAULT
+    }
+}
+
+impl std::ops::BitOr for WorldProbeMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for WorldProbeMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for WorldProbeMask {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Broad entity classification returned by [`WorldProbeHit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeEntityKind {
+    StaticWorld,
+    Vehicle,
+    Ped,
+    Object,
+    #[default]
+    Unknown,
+}
+
+/// Single ray or swept-sphere spatial probe request for batched world queries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldProbeRequest {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    #[serde(default)]
+    pub shape: WorldProbeShape,
+    #[serde(default)]
+    pub mask: WorldProbeMask,
+    #[serde(default)]
+    pub ignore: Vec<EntityHandle>,
+}
+
+/// Hit payload returned by [`crate::bridge::GameBridge::probe_world_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WorldProbeHit {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub distance: f32,
+    pub hit_entity: Option<EntityHandle>,
+    pub entity_kind: ProbeEntityKind,
+    pub entity_transform: Option<TransformPod>,
+    pub material_hash: u32,
 }
 
 /// Result of a synchronous pre-entry slope and bounding-volume clearance probe.
@@ -856,6 +1327,8 @@ pub struct ActorSnapshot {
     pub interior_id: u32,
     #[serde(default)]
     pub active_weapon_hash: u32,
+    #[serde(default)]
+    pub anatomy_key: AnatomyIdentityKey,
 }
 
 /// First-class RAGE 9 vehicle snapshot with seat/occupant graph for moving-frame interactions.
@@ -889,6 +1362,51 @@ pub struct AnchorSnapshot {
     #[serde(default)]
     pub parent_bone_hash: u32,
     pub reserved_by: Option<SceneInstanceId>,
+}
+
+/// Live attached prop geometry measured directly from the engine's model bounds
+/// (`GET_MODEL_DIMENSIONS` in RAGE) so corridor & facial drivers adapt automatically
+/// to any spawned prop's real dimensions without hardcoded sizes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttachedPropSnapshot {
+    pub actor: EntityHandle,
+    pub prop_hash: InternedId,
+    pub bone_id: u16,
+    /// Measured bounding-box half-extents `[hx, hy, hz]` in meters in prop-local space.
+    pub bounds_half_extents: [f32; 3],
+    /// Derived effective cross-sectional radius in meters (average of the two minor half-extents).
+    pub radius_m: f32,
+    /// Derived length along the prop's principal axis in meters (`2 * max(hx, hy, hz)`).
+    pub length_m: f32,
+}
+
+impl AttachedPropSnapshot {
+    /// Derive cross-sectional radius and principal-axis length directly from bounding-box half-extents.
+    pub fn from_half_extents(
+        actor: EntityHandle,
+        prop_hash: InternedId,
+        bone_id: u16,
+        half_extents: [f32; 3],
+    ) -> Self {
+        let mut h = [
+            if half_extents[0].is_finite() { half_extents[0].abs() } else { 0.0 },
+            if half_extents[1].is_finite() { half_extents[1].abs() } else { 0.0 },
+            if half_extents[2].is_finite() { half_extents[2].abs() } else { 0.0 },
+        ];
+        let mut sorted = h;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let radius_m = 0.5 * (sorted[0] + sorted[1]);
+        let length_m = 2.0 * sorted[2];
+        h = [h[0], h[1], h[2]];
+        Self {
+            actor,
+            prop_hash,
+            bone_id,
+            bounds_half_extents: h,
+            radius_m,
+            length_m,
+        }
+    }
 }
 
 /// Pre-allocated per-tick world snapshot reused in-place with zero runtime heap allocations.
@@ -925,6 +1443,9 @@ pub struct WorldSnapshot {
     /// Animation dictionaries confirmed loaded and resident on this tick (prevents T-posing).
     #[serde(default)]
     pub loaded_anim_dicts: Vec<AnimDictHash>,
+    /// Live props currently attached to actors with measured model bounds.
+    #[serde(default)]
+    pub attached_props: Vec<AttachedPropSnapshot>,
 }
 
 impl WorldSnapshot {
@@ -936,6 +1457,7 @@ impl WorldSnapshot {
             anchors: Vec::with_capacity(anchors),
             witnesses: Vec::with_capacity(witnesses),
             loaded_anim_dicts: Vec::with_capacity(16),
+            attached_props: Vec::with_capacity(8),
             ..Self::default()
         }
     }
@@ -953,6 +1475,7 @@ impl WorldSnapshot {
         self.time_of_day_sec = 0;
         self.weather_hash = 0;
         self.venue_tag = 0;
+        self.interior_id = 0;
         self.listener_transform = None;
         self.camera_fov_deg = 0.0;
         self.beat_bpm = 0.0;
@@ -963,6 +1486,19 @@ impl WorldSnapshot {
         self.anchors.clear();
         self.witnesses.clear();
         self.loaded_anim_dicts.clear();
+        self.attached_props.clear();
+    }
+
+    /// Returns the most recently attached prop snapshot on `actor` matching `bone_id` (if any).
+    pub fn attached_prop_for(
+        &self,
+        actor: EntityHandle,
+        bone_id: u16,
+    ) -> Option<&AttachedPropSnapshot> {
+        self.attached_props
+            .iter()
+            .rev()
+            .find(|p| p.actor == actor && p.bone_id == bone_id)
     }
 
     /// Returns the bone transform slice belonging to `actor`.
@@ -1069,5 +1605,275 @@ mod tests {
         let avg = SkeletonMetrics::preset_average();
         let empty = SkeletonMetrics::from_live_world_bones(TransformPod::IDENTITY, &[]);
         assert_eq!(empty, avg);
+    }
+
+    #[test]
+    fn entity_handle_is_valid_requires_non_zero_raw() {
+        assert!(!EntityHandle::INVALID.is_valid());
+        assert!(!EntityHandle::new(0, 0).is_valid());
+        assert!(!EntityHandle::new(0, 1).is_valid());
+        assert!(!EntityHandle::new(0, u32::MAX).is_valid());
+        assert!(EntityHandle::new(1, 0).is_valid());
+        assert!(EntityHandle::new(42, 7).is_valid());
+    }
+
+    #[test]
+    fn world_snapshot_clear_in_place_resets_all_fields_including_interior_id() {
+        let mut snap = WorldSnapshot::with_capacity(2, 8, 2, 2);
+        snap.tick = 99;
+        snap.sim_time_sec = 12.5;
+        snap.delta_sec = 0.016;
+        snap.game_clock_sec = 400.0;
+        snap.player_handle = EntityHandle::new(1, 2);
+        snap.lock_on_target = Some(EntityHandle::new(2, 1));
+        snap.wanted_level = 3;
+        snap.police_bolo.active = true;
+        snap.time_of_day_sec = 43_200;
+        snap.weather_hash = 0xCAFE;
+        snap.venue_tag = 0xBEEF;
+        snap.interior_id = 777;
+        snap.listener_transform = Some(TransformPod::IDENTITY);
+        snap.camera_fov_deg = 55.0;
+        snap.beat_bpm = 124.0;
+        snap.beat_phase = 0.75;
+        snap.loaded_anim_dicts.push(0x1234);
+
+        snap.clear_in_place();
+        assert_eq!(snap, WorldSnapshot::default());
+        assert_eq!(snap.interior_id, 0);
+    }
+
+    #[test]
+    fn bone_pose_override_constructors_and_backward_compat_serde() {
+        let base = BonePoseOverride::new(
+            crate::bones::SKEL_HEAD,
+            Some([0.0, 0.01, 0.02]),
+            Some([0.0, 0.0, 0.0, 1.0]),
+            0.75,
+        );
+        assert_eq!(base.local_scale, None);
+        assert_eq!(base.bone_id, crate::bones::SKEL_HEAD);
+        assert!((base.weight - 0.75).abs() < 1e-6);
+
+        let scaled = base.with_scale([1.1, 0.9, 1.0]);
+        assert_eq!(scaled.local_scale, Some([1.1, 0.9, 1.0]));
+
+        // Legacy JSON missing `local_scale` must deserialize cleanly to `None`.
+        let legacy_json = r#"{"bone_id":31086,"local_translation":null,"local_rotation":[0.0,0.0,0.0,1.0],"weight":1.0}"#;
+        let parsed: BonePoseOverride = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.local_scale, None);
+        assert_eq!(parsed.bone_id, 31086);
+    }
+
+    #[test]
+    fn skeleton_metrics_directional_radii_hash_and_from_rest_pose_positions() {
+        let avg = SkeletonMetrics::preset_average();
+        assert_eq!(
+            avg.shoulder_width_mm,
+            quantize_mm_5((avg.shoulder_height_mm as f32 * 0.275) as u16)
+        );
+        assert_eq!(
+            avg.chest_anterior_mm + avg.chest_posterior_mm,
+            avg.chest_depth_mm
+        );
+        assert_eq!(
+            avg.belly_anterior_mm + avg.belly_posterior_mm,
+            avg.belly_depth_mm
+        );
+        assert_eq!(
+            avg.pelvis_anterior_mm + avg.pelvis_posterior_mm,
+            avg.pelvis_depth_mm
+        );
+        assert!(avg.chest_anterior_mm > avg.chest_posterior_mm);
+        assert!(avg.belly_anterior_mm > avg.belly_posterior_mm);
+        assert!(avg.pelvis_posterior_mm > avg.pelvis_anterior_mm);
+
+        // Mutating directional radii changes hash upon recompute_hash().
+        let mut tweaked = avg;
+        tweaked.chest_anterior_mm += 15;
+        tweaked.recompute_hash();
+        assert_ne!(tweaked.hash, avg.hash);
+
+        let mut tweaked_sw = avg;
+        tweaked_sw.shoulder_width_mm += 20;
+        tweaked_sw.recompute_hash();
+        assert_ne!(tweaked_sw.hash, avg.hash);
+
+        // Ground-referenced rest pose positions with skel_scale 1.0, 0.85, 1.15.
+        let rest_ground: Vec<(u16, [f32; 3])> = default_biped_bones(TransformPod::IDENTITY, avg)
+            .into_iter()
+            .map(|(id, tf)| (id, tf.position))
+            .collect();
+
+        let m_100 = SkeletonMetrics::from_rest_pose_positions(&rest_ground, 1.0);
+        let m_085 = SkeletonMetrics::from_rest_pose_positions(&rest_ground, 0.85);
+        let m_115 = SkeletonMetrics::from_rest_pose_positions(&rest_ground, 1.15);
+
+        assert_eq!(m_100.pelvis_height_mm, 950);
+        assert_eq!(m_100.shoulder_height_mm, 1460);
+        assert_eq!(m_100.heel_offset_mm, 25);
+        assert!(m_100.shoulder_width_mm > 0 && m_100.shoulder_width_mm.is_multiple_of(5));
+        assert!(m_085.pelvis_height_mm < m_100.pelvis_height_mm);
+        assert!(m_100.pelvis_height_mm < m_115.pelvis_height_mm);
+        assert!(m_085.shoulder_width_mm < m_100.shoulder_width_mm);
+        assert!(m_100.shoulder_width_mm < m_115.shoulder_width_mm);
+        assert_ne!(m_085.hash, m_100.hash);
+        assert_ne!(m_100.hash, m_115.hash);
+
+        // Pelvis-centered RAGE crSkeletonData rest pose (feet at z < -0.10 below root):
+        // shifting all non-root bones by -0.95m in Z must produce matching heights & bone lengths!
+        let rest_pelvis_centered: Vec<(u16, [f32; 3])> = rest_ground
+            .iter()
+            .map(|&(id, p)| {
+                if id == crate::bones::SKEL_ROOT {
+                    (id, [0.0, 0.0, 0.0])
+                } else {
+                    (id, [p[0], p[1], p[2] - 0.95])
+                }
+            })
+            .collect();
+        let m_rage = SkeletonMetrics::from_rest_pose_positions(&rest_pelvis_centered, 1.0);
+        assert_eq!(m_rage.pelvis_height_mm, m_100.pelvis_height_mm);
+        assert_eq!(m_rage.shoulder_height_mm, m_100.shoulder_height_mm);
+        assert_eq!(m_rage.shoulder_width_mm, m_100.shoulder_width_mm);
+        assert_eq!(m_rage.arm_span_mm, m_100.arm_span_mm);
+        assert_eq!(m_rage.upper_leg_mm, m_100.upper_leg_mm);
+        assert_eq!(m_rage.lower_leg_mm, m_100.lower_leg_mm);
+
+        // Empty / non-finite scale fallback.
+        assert_eq!(SkeletonMetrics::from_rest_pose_positions(&[], 1.0), avg);
+        let m_nan = SkeletonMetrics::from_rest_pose_positions(&rest_ground, f32::NAN);
+        assert_eq!(m_nan, m_100);
+    }
+
+    #[test]
+    fn anatomy_identity_key_hash_slug_and_actor_snapshot_serde() {
+        let key_a = AnatomyIdentityKey {
+            ped_model_hash: 0x1122_3344_5566_7788,
+            base_body_upper_hash: 0xAA,
+            base_body_lower_hash: 0xBB,
+            skeleton_sig_hash: 0xCC,
+            weight_bucket_q: -12,
+        };
+        let key_b = AnatomyIdentityKey {
+            weight_bucket_q: 12,
+            ..key_a
+        };
+        assert_ne!(key_a.stable_hash(), key_b.stable_hash());
+        assert_eq!(key_a.stable_hash(), key_a.stable_hash());
+
+        let slug_a = key_a.file_slug();
+        let slug_b = key_b.file_slug();
+        assert_ne!(slug_a, slug_b);
+        assert!(slug_a.contains("wm012"));
+        assert!(slug_b.contains("wp012"));
+        assert!(slug_a
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+
+        // Extreme i8::MIN must not overflow in file_slug().
+        let key_min = AnatomyIdentityKey {
+            weight_bucket_q: i8::MIN,
+            ..key_a
+        };
+        assert!(key_min.file_slug().contains("wm128"));
+
+        // ActorSnapshot roundtrips anatomy_key and defaults it when absent in legacy JSON.
+        let snap = ActorSnapshot {
+            handle: EntityHandle::new(1, 1),
+            actor_seed: 42,
+            archetype_hash: 0xBEEF,
+            root: TransformPod::IDENTITY,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: SkeletonMetrics::preset_average(),
+            bone_slice: (0, 0),
+            flags: ActorStateFlags::empty(),
+            wearables: WearableFlags::empty(),
+            outfit_hash: 99,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
+            anatomy_key: key_a,
+        };
+        let mut val = serde_json::to_value(&snap).unwrap();
+        let roundtrip: ActorSnapshot = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(roundtrip.anatomy_key, key_a);
+
+        val.as_object_mut().unwrap().remove("anatomy_key");
+        let legacy: ActorSnapshot = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.anatomy_key, AnatomyIdentityKey::default());
+    }
+
+    #[test]
+    fn garment_action_kind_and_world_probe_contracts_serde_and_masks() {
+        let actions = [
+            GarmentActionKind::WearableState {
+                state_hash: 0x1234_5678,
+            },
+            GarmentActionKind::ExpressionSquash {
+                expression_id: 7,
+                value: 0.65,
+            },
+            GarmentActionKind::SubMeshMask {
+                hide_chunk_bits: 0b1010,
+            },
+            GarmentActionKind::ComponentSwap {
+                item_hash: 0xCAFE,
+                drawable_id: 4,
+                texture_id: 2,
+                drop_as_prop: true,
+            },
+            GarmentActionKind::RemoveCategory {
+                category_hash: 0xBEEF,
+                drop_as_prop: false,
+            },
+        ];
+        for action in actions {
+            let json = serde_json::to_string(&action).unwrap();
+            let decoded: GarmentActionKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, action);
+        }
+
+        assert_eq!(WorldProbeMask::WORLD.bits(), 1);
+        assert_eq!(WorldProbeMask::VEHICLES.bits(), 2);
+        assert_eq!(WorldProbeMask::PEDS.bits(), 4);
+        assert_eq!(WorldProbeMask::RAGDOLLS.bits(), 8);
+        assert_eq!(WorldProbeMask::OBJECTS.bits(), 16);
+        assert_eq!(WorldProbeMask::FOLIAGE.bits(), 256);
+        assert_eq!(
+            WorldProbeMask::GROUND_DEFAULT,
+            WorldProbeMask::WORLD | WorldProbeMask::VEHICLES | WorldProbeMask::OBJECTS
+        );
+        assert!(WorldProbeMask::GROUND_DEFAULT.contains(WorldProbeMask::VEHICLES));
+        assert!(!WorldProbeMask::GROUND_DEFAULT.intersects(WorldProbeMask::PEDS));
+
+        let req = WorldProbeRequest {
+            start: [0.0, 0.0, 1.5],
+            end: [0.0, 0.0, -0.5],
+            shape: WorldProbeShape::SweptSphere { radius_m: 0.08 },
+            mask: WorldProbeMask::GROUND_DEFAULT,
+            ignore: vec![EntityHandle::new(1, 1)],
+        };
+        let req_rt: WorldProbeRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(req_rt, req);
+
+        let hit = WorldProbeHit {
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            distance: 1.42,
+            hit_entity: Some(EntityHandle::new(5, 1)),
+            entity_kind: ProbeEntityKind::Vehicle,
+            entity_transform: Some(TransformPod::IDENTITY),
+            material_hash: 0x9988,
+        };
+        let hit_rt: WorldProbeHit =
+            serde_json::from_str(&serde_json::to_string(&hit).unwrap()).unwrap();
+        assert_eq!(hit_rt, hit);
     }
 }

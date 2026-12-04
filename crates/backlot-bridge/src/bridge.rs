@@ -5,7 +5,10 @@ use crate::{
     intercept::InterceptedGameEvent,
     ipc::{LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry, LiveSkeletonInspectResult},
     streaming::{StreamResourceKind, StreamResourceStatus},
-    types::{AnimDictHash, EntityHandle, SpatialClearance, SurfaceHit, TickId, WorldSnapshot},
+    types::{
+        AnimDictHash, EntityHandle, ProbeEntityKind, SpatialClearance, SurfaceHit, TickId,
+        WorldProbeHit, WorldProbeRequest, WorldSnapshot,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +51,12 @@ pub trait GameBridge: Send + 'static {
         }
     }
 
+    /// Notify headless/mock bridges that `clip_hash` stores Canonical T-Pose overrides
+    /// (`BclipFlags::TPOSE_REFERENCE`) so `default_biped_local_bones` FK simulation retargets
+    /// arms accurately. Live RAGE bridges already retarget from Canonical T-Pose via
+    /// `crSkeletonData` and keep this as a no-op.
+    fn register_tpose_clip(&mut self, _clip_hash: crate::types::InternedId) {}
+
     /// Drain intercepted inbound game events collected on the previous simulation tick.
     fn drain_inbound_events(&mut self) -> Vec<InterceptedGameEvent> {
         Vec::new()
@@ -66,6 +75,44 @@ pub trait GameBridge: Send + 'static {
         max_dist: f32,
         ignore: &[EntityHandle],
     ) -> Option<SurfaceHit>;
+
+    /// Batched synchronous spatial probes (rays or swept spheres) for foot grounding, stairs,
+    /// moving-platform frames, and contact surface resolution (main tick only).
+    fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
+        let mut results = Vec::with_capacity(requests.len());
+        for req in requests {
+            let start = glam::Vec3::from_array(req.start);
+            let end = glam::Vec3::from_array(req.end);
+            if !start.is_finite() || !end.is_finite() {
+                results.push(None);
+                continue;
+            }
+            let delta = end - start;
+            let len = delta.length();
+            if !len.is_finite() || len <= 1e-6 {
+                results.push(None);
+                continue;
+            }
+            let dir = (delta / len).to_array();
+            let hit = self
+                .raycast_surface(req.start, dir, len, &req.ignore)
+                .map(|s| WorldProbeHit {
+                    position: s.position,
+                    normal: s.normal,
+                    distance: s.distance,
+                    hit_entity: s.hit_entity,
+                    entity_kind: if s.hit_entity.is_some() {
+                        ProbeEntityKind::Unknown
+                    } else {
+                        ProbeEntityKind::StaticWorld
+                    },
+                    entity_transform: None,
+                    material_hash: 0,
+                });
+            results.push(hit);
+        }
+        results
+    }
 
     /// Returns `true` when an online / multiplayer network session is active (fail-closed safety gate).
     fn is_online_session_active(&mut self) -> bool {
@@ -137,5 +184,103 @@ pub trait GameBridge: Send + 'static {
                 obstruction_dist_m: None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{WorldProbeMask, WorldProbeShape};
+
+    struct FlatFloorBridge {
+        floor_z: f32,
+        hit_entity: Option<EntityHandle>,
+    }
+
+    impl GameBridge for FlatFloorBridge {
+        fn capabilities(&self) -> BridgeCapabilities {
+            BridgeCapabilities {
+                supports_additive_bone_masks: false,
+                supports_two_bone_ik: false,
+                supports_continuous_euphoria: false,
+                supports_scaleform_hud: false,
+            }
+        }
+
+        fn capture_snapshot(&mut self, _tick: TickId, _out: &mut WorldSnapshot) {}
+
+        fn execute_commands(&mut self, _tick: TickId, _cmds: &[StampedCommand]) -> u32 {
+            0
+        }
+
+        fn anim_dict_status(&self, _dict: AnimDictHash) -> AnimDictStatus {
+            AnimDictStatus::Unloaded
+        }
+
+        fn raycast_surface(
+            &self,
+            origin: [f32; 3],
+            dir: [f32; 3],
+            max_dist: f32,
+            _ignore: &[EntityHandle],
+        ) -> Option<SurfaceHit> {
+            if dir[2] >= -1e-5 {
+                return None;
+            }
+            let t = (self.floor_z - origin[2]) / dir[2];
+            if t < 0.0 || t > max_dist {
+                return None;
+            }
+            Some(SurfaceHit {
+                position: [origin[0] + dir[0] * t, origin[1] + dir[1] * t, self.floor_z],
+                normal: [0.0, 0.0, 1.0],
+                distance: t,
+                hit_entity: self.hit_entity,
+            })
+        }
+    }
+
+    #[test]
+    fn default_probe_world_batch_delegates_to_raycast_surface_and_guards_invalid_requests() {
+        let bridge = FlatFloorBridge {
+            floor_z: 0.25,
+            hit_entity: None,
+        };
+        let reqs = [
+            WorldProbeRequest {
+                start: [1.0, 2.0, 1.25],
+                end: [1.0, 2.0, -0.25],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            },
+            // Zero-length probe must return None cleanly.
+            WorldProbeRequest {
+                start: [0.0, 0.0, 1.0],
+                end: [0.0, 0.0, 1.0],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            },
+            // NaN probe must return None cleanly.
+            WorldProbeRequest {
+                start: [f32::NAN, 0.0, 1.0],
+                end: [0.0, 0.0, -1.0],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            },
+        ];
+        let hits = bridge.probe_world_batch(&reqs);
+        assert_eq!(hits.len(), 3);
+        let h0 = hits[0].expect("expected floor hit");
+        assert!((h0.position[2] - 0.25).abs() < 1e-5);
+        assert!((h0.distance - 1.0).abs() < 1e-5);
+        assert_eq!(h0.entity_kind, ProbeEntityKind::StaticWorld);
+        assert_eq!(h0.hit_entity, None);
+        assert_eq!(h0.entity_transform, None);
+        assert_eq!(h0.material_hash, 0);
+        assert!(hits[1].is_none());
+        assert!(hits[2].is_none());
     }
 }

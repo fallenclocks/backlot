@@ -136,6 +136,7 @@ fn rot_override(bone_id: u16, rad_x: f32) -> BonePoseOverride {
         bone_id,
         local_translation: None,
         local_rotation: Some(rot_x(rad_x)),
+        local_scale: None,
         weight: 1.0,
     }
 }
@@ -170,6 +171,7 @@ pub fn posture_base_pose_overrides(
                     bone_id: SKEL_PELVIS,
                     local_translation: Some([0.0, 0.04, adj_pelvis_z]),
                     local_rotation: Some(rot_x(pelvis_pitch)),
+                    local_scale: None,
                     weight: 1.0,
                 },
                 rot_override(SKEL_SPINE0, -0.04),
@@ -198,6 +200,7 @@ pub fn posture_base_pose_overrides(
                     bone_id: SKEL_PELVIS,
                     local_translation: Some([0.0, 0.0, adj_pelvis_z]),
                     local_rotation: Some(rot_x(0.04)),
+                    local_scale: None,
                     weight: 1.0,
                 },
                 rot_override(SKEL_SPINE0, -0.02),
@@ -223,6 +226,7 @@ pub fn posture_base_pose_overrides(
                     bone_id: SKEL_PELVIS,
                     local_translation: Some([0.0, 0.05, adj_pelvis_z]),
                     local_rotation: Some(rot_x(-0.08)),
+                    local_scale: None,
                     weight: 1.0,
                 },
                 rot_override(SKEL_SPINE0, 0.08),
@@ -252,6 +256,7 @@ pub fn posture_base_pose_overrides(
                     bone_id: SKEL_PELVIS,
                     local_translation: Some([0.0, 0.0, adj_pelvis_z]),
                     local_rotation: Some(rot_x(half_pi - 0.03)),
+                    local_scale: None,
                     weight: 1.0,
                 },
                 rot_override(SKEL_SPINE2, -0.05),
@@ -277,6 +282,7 @@ pub fn posture_base_pose_overrides(
                     bone_id: SKEL_ROOT,
                     local_translation: Some([0.0, 0.0, 0.45]),
                     local_rotation: None,
+                    local_scale: None,
                     weight: 1.0,
                 },
                 rot_override(SKEL_L_THIGH, -0.08),
@@ -477,7 +483,10 @@ fn normalize_layers_into(
             for ov in &layer.overrides {
                 if !layer.additive && ov.bone_id == SKEL_PELVIS {
                     if let Some(t) = ov.local_translation {
-                        if t[2].is_finite() && t[2].abs() < 0.45 {
+                        // Negative Z deltas (e.g. kneeling `-0.48 m`, prone `-0.82 m`) and small
+                        // positive deltas (`< 0.45 m`) are canonical rest-relative pelvis offsets;
+                        // only values `>= 0.45 m` are legacy absolute ground-relative heights.
+                        if t[2].is_finite() && t[2] < 0.45 && t[2] > -1.20 {
                             let mut adj = *ov;
                             adj.local_translation = Some([
                                 t[0] * pelvis_scale,
@@ -719,6 +728,9 @@ pub fn evaluate_pose_layer_stack_into(
         let pole_v = Vec3::from_array(pole_arr);
         let pole_override =
             (pole_v.is_finite() && pole_v.length_squared() > 1e-10).then_some(pole_v);
+        let preserve_end_orientation = matches!(limb, LimbSlot::LeftFoot | LimbSlot::RightFoot)
+            && matches!(posture, PostureState::Standing | PostureState::Wall)
+            && target_world.z <= root_pos.z + heel_m * 3.0;
         if let Some(diag) = apply_two_bone_ik_to_bones(
             &mut scratch.bones,
             root,
@@ -727,7 +739,7 @@ pub fn evaluate_pose_layer_stack_into(
             target_world,
             pole_override,
             weight,
-            false,
+            preserve_end_orientation,
         ) {
             ik_pins_applied.push(diag);
         }

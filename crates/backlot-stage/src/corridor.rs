@@ -1,12 +1,270 @@
 //! Corridor contact solver: 5-DoF constrained sliding (2-DoF lateral centering,
-//! 2-DoF angular cone alignment, 1-DoF bounded axial slide) plus multi-bone
-//! chain spline conformance.
+//! 2-DoF angular cone alignment with hysteresis locking, 1-DoF bounded axial slide),
+//! bone-anchored multi-waypoint Cubic Hermite spline chain conformance, hand-grip
+//! drag/follow-through conforming, and 3-knob high-level biomechanical defaults.
 
 use backlot_bridge::{BonePoseOverride, TransformPod};
-use glam::{Quat, Vec2, Vec3};
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::ik::split_delta_by_yield;
+
+/// Bone-anchored interior waypoint along a contact corridor (`[[depth_waypoints]]`),
+/// used to construct a piecewise Cubic Hermite spline in corridor-local space.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthWaypoint {
+    /// Depth along corridor axis in meters (`>= 0.0`).
+    pub depth_m: f32,
+    /// Optional anchor bone on the corridor owner (defaults to socket `parent_bone`).
+    #[serde(default)]
+    pub bone: Option<String>,
+    /// Local offset `[x, y, z]` in meters relative to anchor bone or corridor entry frame.
+    #[serde(default)]
+    pub offset_local: [f32; 3],
+    /// Optional local inward tangent direction (defaults to smoothed Catmull-Rom / `+Y`).
+    #[serde(default)]
+    pub tangent_local: Option<[f32; 3]>,
+    /// Optional corridor cross-sectional radius in meters at this waypoint.
+    #[serde(default)]
+    pub radius_m: Option<f32>,
+    /// Optional corner smoothing factor (`0.0..=1.9`, default `1.0`) scaling Hermite tangent
+    /// handles (`0.0` = sharp linear turn, `1.0..=1.9` = wide smooth arc).
+    #[serde(default)]
+    pub corner_smoothing: Option<f32>,
+    /// Internal runtime flag: when `true`, `offset_local` already stores the full corridor-local
+    /// position `(x, y, z)` resolved from an anchor bone (skipping `d + off.y`).
+    #[serde(skip)]
+    pub pre_resolved_corridor_local: bool,
+}
+
+fn default_half() -> f32 {
+    0.5
+}
+
+fn default_friction() -> f32 {
+    0.35
+}
+
+fn default_responsiveness() -> f32 {
+    0.6
+}
+
+/// 3-knob high-level biomechanical defaults (`0.0..=1.0`) replacing 200-line INI boilerplate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CorridorBiomechanics {
+    /// Tissue firmness (`0.0` = very soft/compliant, `1.0` = firm/resilient).
+    #[serde(default = "default_half")]
+    pub firmness: f32,
+    /// Surface friction (`0.0` = slick/gliding, `1.0` = high-drag/grippy).
+    #[serde(default = "default_friction")]
+    pub friction: f32,
+    /// Dynamic responsiveness (`0.0` = slow/languid, `1.0` = crisp/immediate).
+    #[serde(default = "default_responsiveness")]
+    pub responsiveness: f32,
+}
+
+impl Default for CorridorBiomechanics {
+    fn default() -> Self {
+        Self {
+            firmness: default_half(),
+            friction: default_friction(),
+            responsiveness: default_responsiveness(),
+        }
+    }
+}
+
+/// Concrete low-level corridor & spring parameters derived automatically from [`CorridorBiomechanics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DerivedCorridorTuning {
+    pub compliance: f32,
+    pub spring_freq_hz: f32,
+    pub spring_damping: f32,
+    pub stroke_drag: f32,
+    pub stroke_follow_through: f32,
+    pub aim_angle_deg: f32,
+    pub hold_aim_angle_deg: f32,
+    pub max_squish_mm: f32,
+}
+
+impl CorridorBiomechanics {
+    pub fn sanitized(self) -> Self {
+        let cu = |v: f32, fb: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { fb };
+        Self {
+            firmness: cu(self.firmness, 0.5),
+            friction: cu(self.friction, 0.35),
+            responsiveness: cu(self.responsiveness, 0.6),
+        }
+    }
+
+    /// Derive physically coherent low-level compliance, spring frequency/damping, drag,
+    /// follow-through, and angular hysteresis cone limits from the 3 authoring knobs.
+    pub fn to_derived_tuning(self) -> DerivedCorridorTuning {
+        let b = self.sanitized();
+        let compliance = 0.85 - 0.65 * b.firmness; // 0.85 (soft) .. 0.20 (firm)
+        let spring_freq_hz = 2.4 + 4.8 * b.firmness + 1.2 * b.responsiveness; // 2.4 .. 8.4 Hz
+        let spring_damping = 0.38 + 0.52 * b.friction + 0.12 * (1.0 - b.responsiveness); // 0.38 .. 1.02
+        let stroke_drag = 0.08 + 0.72 * b.friction; // 0.08 .. 0.80
+        let stroke_follow_through = 0.15 + 0.65 * b.responsiveness * (1.0 - 0.45 * b.friction);
+        let aim_angle_deg = 22.0 - 8.0 * b.firmness; // 14 .. 22 deg entry cone
+        let hold_aim_angle_deg = aim_angle_deg + 10.0 + 8.0 * (1.0 - b.firmness); // strictly > aim_angle_deg
+        let max_squish_mm = 26.0 - 18.0 * b.firmness; // 26 mm .. 8 mm
+        DerivedCorridorTuning {
+            compliance,
+            spring_freq_hz,
+            spring_damping,
+            stroke_drag,
+            stroke_follow_through,
+            aim_angle_deg,
+            hold_aim_angle_deg,
+            max_squish_mm,
+        }
+    }
+}
+
+/// Angular hysteresis cone-locking configuration (`aim_angle_deg < hold_aim_angle_deg`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CorridorConeHysteresisConfig {
+    /// Maximum approach angle (degrees) required to initially acquire cone lock.
+    pub aim_angle_deg: f32,
+    /// Wider angular hold tolerance (degrees) once locked; must satisfy `hold_aim_angle_deg > aim_angle_deg`.
+    pub hold_aim_angle_deg: f32,
+    /// Optional approach-hemisphere guard (degrees, `0..=180`). When `Some(deg)`, rejects
+    /// rear-hemisphere captures where angle between `-corridor_inward_world` and
+    /// `(probe_base_pos - corridor_pos)` exceeds `deg`.
+    #[serde(default)]
+    pub approach_angle_deg: Option<f32>,
+}
+
+impl Default for CorridorConeHysteresisConfig {
+    fn default() -> Self {
+        Self {
+            aim_angle_deg: 18.0,
+            hold_aim_angle_deg: 32.0,
+            approach_angle_deg: Some(120.0),
+        }
+    }
+}
+
+/// Hand-grip conforming configuration modeling skin drag and reversal follow-through.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HandGripConformingConfig {
+    /// Skin drag coefficient (`0.0..=1.0`) pulling gripped tissue along stroke velocity.
+    pub stroke_drag: f32,
+    /// Inertial follow-through coefficient (`0.0..=1.0`) at stroke reversals.
+    pub stroke_follow_through: f32,
+    /// Maximum tangential/axial grip offset in meters (default `0.035 m`).
+    pub max_offset_m: f32,
+}
+
+impl Default for HandGripConformingConfig {
+    fn default() -> Self {
+        Self {
+            stroke_drag: 0.35,
+            stroke_follow_through: 0.40,
+            max_offset_m: 0.035,
+        }
+    }
+}
+
+/// Stateful per-corridor angular cone hysteresis, hand-grip follow-through, velocity smoothing,
+/// sliding foley debounce, and peak-depth impact tracker.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CorridorHysteresisState {
+    pub cone_locked: bool,
+    pub cone_blend: f32,
+    pub eff_w_smooth: f32,
+    /// Last non-zero unattenuated corridor position correction (world meters) held during
+    /// smooth effector fade-out so `target_world` never jumps when `approach_weight` hits zero.
+    pub last_full_pos_corr_world: [f32; 3],
+    pub grip_follow_through_m: f32,
+    pub grip_follow_through_vel: f32,
+    pub prev_axial_vel_mps: f32,
+    /// Exponentially smoothed axial velocity in m/s (`tau ~ 0.045s`).
+    pub smoothed_axial_vel_mps: f32,
+    /// Hysteretic sliding state (activates at `>= 0.06 m/s`, deactivates after `<= 0.025 m/s` for `>= 0.12s`).
+    pub is_sliding: bool,
+    /// Accumulated dwell duration below the sliding stop threshold (seconds).
+    pub slide_stop_grace_sec: f32,
+    /// Cooldown timer preventing duplicate impact triggers within `0.15s`.
+    pub impact_cooldown_sec: f32,
+    /// Peak inward axial velocity observed during the current inward thrust stroke (m/s).
+    pub peak_inward_vel_mps: f32,
+    /// Whether the active stroke was moving inward prior to peak reversal or bottom-out.
+    pub stroke_was_inward: bool,
+}
+
+impl CorridorHysteresisState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Resolved hand-grip conforming displacement and strain telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HandGripConformingOutput {
+    pub grip_offset_world: Vec3,
+    pub drag_offset_m: f32,
+    pub follow_through_offset_m: f32,
+}
+
+/// Optional extended corridor solve inputs (waypoints, hysteresis cone, hand-grip, 3-knob biomechanics,
+/// explicit oriented probe axis, and rigid-prop taper radii).
+#[derive(Debug, Clone, Default)]
+pub struct CorridorExtendedOptions<'a> {
+    /// Corridor-local resolved spline waypoints (ordered by `depth_m`).
+    pub waypoints: &'a [DepthWaypoint],
+    /// Optional explicit angular hysteresis cone (`aim_angle_deg < hold_aim_angle_deg`).
+    pub cone_hysteresis: Option<CorridorConeHysteresisConfig>,
+    /// Optional hand-grip drag + follow-through config.
+    pub hand_grip: Option<HandGripConformingConfig>,
+    /// Optional 3-knob biomechanical defaults filling unspecified hysteresis/hand-grip values.
+    pub biomechanics: Option<CorridorBiomechanics>,
+    /// Uniform parent scale factor (clamped to `[0.25, 4.0]`).
+    pub parent_scale: f32,
+    /// Optional explicit oriented probe insertion axis in world space (e.g. canonical socket `+Y`
+    /// rotated by `probe_base_rot`), overriding the base-to-tip chord during cone alignment.
+    pub probe_axis_world: Option<Vec3>,
+    /// Optional depth-varying taper radii in meters (`index 0` = base/widest -> `last` = tip/cap)
+    /// for rigid props or probes that do not define `chain_bones`.
+    pub probe_segment_radii_m: &'a [f32],
+}
+
+/// Extended corridor output bundling base [`CorridorSolveOutput`] with cone lock & hand-grip data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorridorExtendedOutput {
+    pub base: CorridorSolveOutput,
+    pub approach_weight: f32,
+    pub cone_locked: bool,
+    pub effective_cone_limit_deg: f32,
+    pub hand_grip: HandGripConformingOutput,
+}
+
+/// Evaluate a 2-point Cubic Hermite spline segment `(p0, m0) -> (p1, m1)` at `t in [0, 1]`,
+/// returning `(position, unit_tangent)`.
+pub fn eval_cubic_hermite(p0: Vec3, m0: Vec3, p1: Vec3, m1: Vec3, t: f32) -> (Vec3, Vec3) {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let t2 = t * t;
+    let t3 = t2 * t;
+
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    let pos = p0 * h00 + m0 * h10 + p1 * h01 + m1 * h11;
+
+    let dh00 = 6.0 * t2 - 6.0 * t;
+    let dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+    let dh01 = -6.0 * t2 + 6.0 * t;
+    let dh11 = 3.0 * t2 - 2.0 * t;
+    let deriv = p0 * dh00 + m0 * dh10 + p1 * dh01 + m1 * dh11;
+    let tangent = deriv
+        .try_normalize()
+        .or_else(|| (p1 - p0).try_normalize())
+        .unwrap_or(Vec3::Y);
+    (pos, tangent)
+}
 
 /// Geometric definition of a cylindrical/curved contact corridor in its own
 /// local frame (origin at entry `0`, inward axis `+Y`, radial plane `X/Z`).
@@ -20,15 +278,24 @@ pub struct CorridorGeometry {
 }
 
 /// Optional multi-bone chain attached to the probe for spline conformance.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChainProbeGeometry {
     pub chain_bone_ids: Vec<u16>,
     pub segment_radii_m: Vec<f32>,
     pub max_bend_per_joint_deg: f32,
+    /// Optional per-segment lengths in meters (`index 0` = base -> `last` = tip). When non-empty,
+    /// enables progressive depth-aware chain conformance where each segment tracks the spline at
+    /// its own physical depth.
+    #[serde(default)]
+    pub segment_lengths_m: Vec<f32>,
+    /// Optional progressive bend-cone ramp (degrees) added linearly from base (`0.0`) to tip
+    /// (`bend_cone_range_deg`) on top of `max_bend_per_joint_deg`.
+    #[serde(default)]
+    pub bend_cone_range_deg: f32,
 }
 
 /// Frame-level contact diagnostics emitted by [`solve_corridor_contact`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CorridorContactTelemetry {
     pub depth_m: f32,
     pub normalized_depth: f32,
@@ -36,6 +303,82 @@ pub struct CorridorContactTelemetry {
     pub radial_strain: f32,
     pub axial_velocity_mps: f32,
     pub entry_contact: bool,
+    /// Cross-sectional radius (meters) of the probe currently at the corridor entry plane
+    /// (tip/last radius while approaching `depth_m < 0.0`, interpolated along taper radii as
+    /// `normalized_depth` increases).
+    #[serde(default)]
+    pub effective_probe_radius_m: f32,
+    /// Smooth anticipatory radial strain `(effective_probe_radius_m / effective_corridor_radius) * approach_weight`
+    /// ramping continuously across the approach capture funnel before lip touch (`depth_m == 0.0`)
+    /// and tracking tapered cross-sectional strain during insertion.
+    #[serde(default)]
+    pub anticipated_radial_strain: f32,
+    /// Exponentially smoothed axial velocity in m/s (`tau ~ 0.045s`).
+    #[serde(default)]
+    pub smoothed_axial_vel_mps: f32,
+    /// Hysteretic sliding foley state (`true` when actively sliding with debounce against apex flicker).
+    #[serde(default)]
+    pub is_sliding: bool,
+    /// Signed axial tissue drag displacement (meters) driven by stroke velocity and skin friction.
+    #[serde(default)]
+    pub stroke_drag_m: f32,
+    /// Inertial follow-through overshoot displacement (meters) on stroke reversals.
+    #[serde(default)]
+    pub follow_through_m: f32,
+    /// Smooth sliding friction/rub intensity (`0.0..=1.0`) combining `entry_contact`, `radial_strain`,
+    /// and `|smoothed_axial_vel_mps|`.
+    #[serde(default)]
+    pub rub_intensity: f32,
+    /// One-shot stroke impact impulse (`0.0..=1.0`) firing at inward peak-depth reversal or
+    /// max-depth bottom-out with cooldown gating.
+    #[serde(default)]
+    pub impact_impulse: f32,
+    /// Smooth deep-corridor bulge driver factor (`0.0..=1.5`) ramping over `normalized_depth in [0.35, 1.0]`
+    /// scaled by `radial_strain` while in `entry_contact`.
+    #[serde(default)]
+    pub deep_bulge_factor: f32,
+}
+
+/// Candidate corridor evaluated during multi-corridor aim-weighted arbitration
+/// ([`select_best_corridor`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorridorCandidate<'a> {
+    pub id: &'a str,
+    pub corridor_world: TransformPod,
+    pub corridor: CorridorGeometry,
+    pub approach_angle_deg: f32,
+    pub aim_angle_deg: f32,
+    pub hold_aim_angle_deg: f32,
+}
+
+/// Tuning parameters for multi-corridor aim-weighted selection ([`select_best_corridor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CorridorSelectionConfig {
+    pub detection_angle_deg: f32,
+    pub detection_margin_m: f32,
+    pub aim_weight: f32,
+    pub lock_bonus: f32,
+}
+
+impl Default for CorridorSelectionConfig {
+    fn default() -> Self {
+        Self {
+            detection_angle_deg: 100.0,
+            detection_margin_m: 0.06,
+            aim_weight: 2.5,
+            lock_bonus: 0.25,
+        }
+    }
+}
+
+/// Deterministic winner and diagnostic angles produced by [`select_best_corridor`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CorridorSelectionResult {
+    pub selected_id: Option<String>,
+    pub score: f32,
+    pub aim_angle_deg: f32,
+    pub approach_angle_deg: f32,
+    pub depth_m: f32,
 }
 
 /// Inputs to [`solve_corridor_contact`].
@@ -92,6 +435,7 @@ fn normalize_yield_weights(yield_a: f32, yield_b: f32) -> (f32, f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_cone_alignment(
     probe_axis_world: Vec3,
     corridor_inward_world: Vec3,
@@ -100,7 +444,11 @@ fn solve_cone_alignment(
     max_cone_deg: f32,
     probe_yield: f32,
     corridor_yield: f32,
+    approach_weight: f32,
 ) -> (Quat, Quat) {
+    if approach_weight <= 1e-6 {
+        return (probe_base_rot, corridor_rot);
+    }
     let max_cone_rad = sanitize_non_neg(max_cone_deg, 0.0).to_radians();
     let dot = probe_axis_world.dot(corridor_inward_world).clamp(-1.0, 1.0);
     let angle_rad = dot.acos();
@@ -109,7 +457,7 @@ fn solve_cone_alignment(
         return (probe_base_rot, corridor_rot);
     }
 
-    let excess_rad = angle_rad - max_cone_rad;
+    let excess_rad = (angle_rad - max_cone_rad) * approach_weight.clamp(0.0, 1.0);
     let cross = probe_axis_world.cross(corridor_inward_world);
     let axis = if cross.length_squared() > 1e-8 {
         cross.normalize()
@@ -135,12 +483,463 @@ fn solve_cone_alignment(
     )
 }
 
+fn interpolate_probe_radius(
+    explicit_radii: &[f32],
+    chain: Option<&ChainProbeGeometry>,
+    normalized_depth: f32,
+    fallback_radius: f32,
+) -> f32 {
+    let radii = if !explicit_radii.is_empty() {
+        explicit_radii
+    } else if let Some(chain_radii) = chain
+        .map(|c| c.segment_radii_m.as_slice())
+        .filter(|r| !r.is_empty())
+    {
+        chain_radii
+    } else {
+        return fallback_radius;
+    };
+    if radii.len() == 1 {
+        return sanitize_non_neg(radii[0], fallback_radius);
+    }
+    // `segment_radii_m` runs base (index 0) -> tip (last index).
+    // At shallow depth (`normalized_depth = 0.0`) the tip sits at entry;
+    // at full depth (`normalized_depth = 1.0`) the base reaches entry.
+    let max_idx = (radii.len() - 1) as f32;
+    let idx_f = (max_idx * (1.0 - normalized_depth.clamp(0.0, 1.0))).clamp(0.0, max_idx);
+    let i0 = (idx_f.floor() as usize).min(radii.len() - 1);
+    let i1 = (i0 + 1).min(radii.len() - 1);
+    let frac = (idx_f - i0 as f32).clamp(0.0, 1.0);
+    let r0 = sanitize_non_neg(radii[i0], fallback_radius);
+    let r1 = sanitize_non_neg(radii[i1], fallback_radius);
+    r0 + (r1 - r0) * frac
+}
+
+fn clamp_quat_angle(q: Quat, max_angle_rad: f32) -> Quat {
+    let qn = if q.is_finite() && q.length_squared() > 1e-8 {
+        let mut norm = q.normalize();
+        if norm.w < 0.0 {
+            norm = -norm;
+        }
+        norm
+    } else {
+        return Quat::IDENTITY;
+    };
+    let (axis, angle) = qn.to_axis_angle();
+    if !angle.is_finite() || angle <= 1e-6 {
+        return Quat::IDENTITY;
+    }
+    let clamped = angle.min(max_angle_rad.max(0.0));
+    if clamped <= 1e-6 || !axis.is_finite() || axis.length_squared() <= 1e-8 {
+        Quat::IDENTITY
+    } else {
+        Quat::from_axis_angle(axis.normalize(), clamped).normalize()
+    }
+}
+
+type CorridorKnot = (f32, Vec3, Option<Vec3>, f32);
+
+fn build_corridor_knots(waypoints: &[DepthWaypoint], depth_span: f32) -> Vec<CorridorKnot> {
+    let mut knots: Vec<CorridorKnot> = Vec::with_capacity(waypoints.len() + 1);
+    for wp in waypoints {
+        let d = if wp.depth_m.is_finite() {
+            wp.depth_m.max(0.0)
+        } else {
+            0.0
+        };
+        let off = sanitize_vec3(Vec3::from_array(wp.offset_local), Vec3::ZERO);
+        let pos = if wp.pre_resolved_corridor_local {
+            off
+        } else {
+            Vec3::new(off.x, d + off.y, off.z)
+        };
+        let tang = wp.tangent_local.and_then(|t| {
+            let tv = Vec3::from_array(t);
+            (tv.is_finite() && tv.length_squared() > 1e-8).then(|| tv.normalize())
+        });
+        let smoothing = wp
+            .corner_smoothing
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.9))
+            .unwrap_or(1.0);
+        knots.push((d, pos, tang, smoothing));
+    }
+    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if knots[0].0 > 1e-4 {
+        knots.insert(0, (0.0, Vec3::ZERO, Some(Vec3::Y), 1.0));
+    }
+    if knots.len() == 1 {
+        let d_end = depth_span.max(knots[0].0 + 0.05);
+        let end_dir = knots[0].2.unwrap_or(Vec3::Y);
+        let end_pos = knots[0].1 + end_dir * (d_end - knots[0].0);
+        knots.push((d_end, end_pos, Some(end_dir), knots[0].3));
+    }
+    knots
+}
+
+fn eval_corridor_knots_at_depth(knots: &[CorridorKnot], target_depth: f32) -> (Vec3, Vec3) {
+    let n_knots = knots.len();
+    let mut tangents: Vec<Vec3> = Vec::with_capacity(n_knots);
+    for i in 0..n_knots {
+        if let Some(t) = knots[i].2 {
+            tangents.push(t);
+        } else if i == 0 {
+            tangents.push((knots[1].1 - knots[0].1).try_normalize().unwrap_or(Vec3::Y));
+        } else if i + 1 == n_knots {
+            tangents.push(
+                (knots[i].1 - knots[i - 1].1)
+                    .try_normalize()
+                    .unwrap_or(Vec3::Y),
+            );
+        } else {
+            tangents.push(
+                (knots[i + 1].1 - knots[i - 1].1)
+                    .try_normalize()
+                    .unwrap_or(Vec3::Y),
+            );
+        }
+    }
+
+    let seg_count = n_knots - 1;
+    let d_target = if target_depth.is_finite() {
+        target_depth
+    } else {
+        knots[0].0
+    };
+    let mut seg_idx = seg_count - 1;
+    let mut local_t = 1.0_f32;
+    if d_target <= knots[0].0 {
+        seg_idx = 0;
+        local_t = 0.0;
+    } else if d_target < knots[seg_count].0 {
+        for i in 0..seg_count {
+            let d0 = knots[i].0;
+            let d1 = knots[i + 1].0;
+            if d_target <= d1 || i + 1 == seg_count {
+                seg_idx = i;
+                let span = d1 - d0;
+                local_t = if span > 1e-6 {
+                    ((d_target - d0) / span).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                break;
+            }
+        }
+    }
+
+    let p0 = knots[seg_idx].1;
+    let p1 = knots[seg_idx + 1].1;
+    let chord = (p1 - p0).length().max(1e-4);
+    let m0 = tangents[seg_idx] * (chord * knots[seg_idx].3);
+    let m1 = tangents[seg_idx + 1] * (chord * knots[seg_idx + 1].3);
+    eval_cubic_hermite(p0, m0, p1, m1, local_t)
+}
+
+fn eval_synthetic_curve_bend(curve_bend_deg: [f32; 2], depth_span: f32, u: f32) -> (Vec3, Vec3) {
+    let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+    // 2-point Cubic Hermite spline synthesized from `curve_bend_deg` and `max_depth_m`.
+    let rx = if curve_bend_deg[0].is_finite() {
+        curve_bend_deg[0].to_radians()
+    } else {
+        0.0
+    };
+    let rz = if curve_bend_deg[1].is_finite() {
+        curve_bend_deg[1].to_radians()
+    } else {
+        0.0
+    };
+    let total_bend = rx.hypot(rz);
+    if !total_bend.is_finite() || total_bend <= 1e-6 {
+        return (Vec3::new(0.0, u * depth_span, 0.0), Vec3::Y);
+    }
+
+    let axis = Vec3::new(rx / total_bend, 0.0, rz / total_bend);
+    let q_end = Quat::from_axis_angle(axis, total_bend);
+    let t0 = Vec3::Y;
+    let t1 = (q_end * Vec3::Y).normalize_or(Vec3::Y);
+    let p0 = Vec3::ZERO;
+    let p1 = (t0 + t1).normalize_or(Vec3::Y) * depth_span;
+    let m0 = t0 * (depth_span * 1.10);
+    let m1 = t1 * (depth_span * 0.90);
+    eval_cubic_hermite(p0, m0, p1, m1, u)
+}
+
+/// Evaluate corridor-local Cubic Hermite spline `(position, unit_tangent)` at physical depth
+/// `depth_m` (meters) across either explicit `waypoints` or a synthesized 2-point Hermite curve
+/// from `curve_bend_deg`.
+pub fn sample_corridor_hermite_spline_at_depth(
+    waypoints: &[DepthWaypoint],
+    curve_bend_deg: [f32; 2],
+    max_depth_m: f32,
+    depth_m: f32,
+) -> (Vec3, Vec3) {
+    let depth_span = if max_depth_m.is_finite() {
+        max_depth_m.max(0.05)
+    } else {
+        0.05
+    };
+    if !waypoints.is_empty() {
+        let knots = build_corridor_knots(waypoints, depth_span);
+        return eval_corridor_knots_at_depth(&knots, depth_m);
+    }
+
+    let u = if depth_m.is_finite() {
+        (depth_m / depth_span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    eval_synthetic_curve_bend(curve_bend_deg, depth_span, u)
+}
+
+/// Evaluate corridor-local Cubic Hermite spline `(position, unit_tangent)` at `u in [0, 1]`
+/// across either explicit `waypoints` (parameterized by physical depth) or a synthesized 2-point
+/// Hermite curve from `curve_bend_deg`.
+pub fn sample_corridor_hermite_spline(
+    waypoints: &[DepthWaypoint],
+    curve_bend_deg: [f32; 2],
+    max_depth_m: f32,
+    u: f32,
+) -> (Vec3, Vec3) {
+    let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+    let depth_span = if max_depth_m.is_finite() {
+        max_depth_m.max(0.05)
+    } else {
+        0.05
+    };
+
+    if !waypoints.is_empty() {
+        let knots = build_corridor_knots(waypoints, depth_span);
+        let d_min = knots[0].0;
+        let d_max = knots[knots.len() - 1].0;
+        let target_depth = d_min + u * (d_max - d_min).max(0.0);
+        return eval_corridor_knots_at_depth(&knots, target_depth);
+    }
+
+    eval_synthetic_curve_bend(curve_bend_deg, depth_span, u)
+}
+
+fn interpolate_corridor_radius(
+    waypoints: &[DepthWaypoint],
+    entry_radius: f32,
+    depth_m: f32,
+    scale: f32,
+) -> f32 {
+    let entry_r = entry_radius.max(1e-4);
+    if waypoints.is_empty() {
+        return entry_r;
+    }
+    let mut samples: Vec<(f32, f32)> = Vec::with_capacity(waypoints.len() + 1);
+    for wp in waypoints {
+        if let Some(wr) = wp.radius_m.filter(|v| v.is_finite() && *v > 1e-4) {
+            let d = sanitize_non_neg(wp.depth_m, 0.0) * scale;
+            let r = (wr * scale).max(1e-4);
+            samples.push((d, r));
+        }
+    }
+    if samples.is_empty() {
+        return entry_r;
+    }
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if samples[0].0 > 1e-4 * scale {
+        samples.insert(0, (0.0, entry_r));
+    }
+    let d = if depth_m.is_finite() { depth_m } else { 0.0 };
+    if d <= samples[0].0 {
+        return samples[0].1;
+    }
+    let last = samples[samples.len() - 1];
+    if d >= last.0 {
+        return last.1;
+    }
+    for win in samples.windows(2) {
+        let (d0, r0) = win[0];
+        let (d1, r1) = win[1];
+        if d <= d1 {
+            let span = d1 - d0;
+            if span <= 1e-6 {
+                return r0.max(1e-4);
+            }
+            let t = ((d - d0) / span).clamp(0.0, 1.0);
+            return (r0 + (r1 - r0) * t).max(1e-4);
+        }
+    }
+    last.1
+}
+
+/// Arbitrate across multiple candidate corridors using approach-hemisphere filtering, probe
+/// forward detection cone filtering, aim-angle hysteresis, and proximity + aim-weighted scoring.
+pub fn select_best_corridor(
+    probe_base_world: TransformPod,
+    probe_tip_world: Vec3,
+    probe_axis_world: Option<Vec3>,
+    candidates: &[CorridorCandidate<'_>],
+    current_locked_id: Option<&str>,
+    cfg: &CorridorSelectionConfig,
+) -> CorridorSelectionResult {
+    let probe_base_pos = sanitize_vec3(probe_base_world.position_vec3(), Vec3::ZERO);
+    let probe_base_rot = probe_base_world.rotation_quat();
+    let probe_tip_pos = sanitize_vec3(probe_tip_world, probe_base_pos);
+    let probe_axis = probe_axis_world
+        .and_then(|v| {
+            if v.is_finite() {
+                v.try_normalize().filter(|n| n.is_finite())
+            } else {
+                None
+            }
+        })
+        .or_else(|| (probe_tip_pos - probe_base_pos).try_normalize())
+        .or_else(|| (probe_base_rot * Vec3::Y).try_normalize())
+        .unwrap_or(Vec3::Y);
+
+    let detection_angle_deg = if cfg.detection_angle_deg.is_finite() {
+        cfg.detection_angle_deg.clamp(0.0, 180.0)
+    } else {
+        100.0
+    };
+    let detection_margin_m = sanitize_non_neg(cfg.detection_margin_m, 0.06);
+    let aim_weight = sanitize_non_neg(cfg.aim_weight, 2.5);
+    let lock_bonus = sanitize_non_neg(cfg.lock_bonus, 0.25);
+
+    let mut best: Option<(String, f32, f32, f32, f32)> = None;
+
+    for cand in candidates {
+        let corridor_pos = sanitize_vec3(cand.corridor_world.position_vec3(), Vec3::ZERO);
+        let corridor_rot = cand.corridor_world.rotation_quat();
+        let corridor_inward = (corridor_rot * Vec3::Y)
+            .try_normalize()
+            .unwrap_or(Vec3::Y);
+
+        let entry_radius = sanitize_non_neg(cand.corridor.entry_radius_m, 0.04).max(1e-4);
+        let max_depth = sanitize_non_neg(cand.corridor.max_depth_m, 0.20);
+
+        let tip_local = corridor_rot.inverse() * (probe_tip_pos - corridor_pos);
+        if !tip_local.is_finite() {
+            continue;
+        }
+        let depth_m = tip_local.y;
+        let radial_dist = tip_local.x.hypot(tip_local.z);
+
+        let radial_capture = entry_radius * 3.0 + detection_margin_m;
+        let min_detect_depth = -radial_capture;
+        let max_detect_depth = max_depth + 0.05;
+        if depth_m < min_detect_depth || depth_m > max_detect_depth || radial_dist > radial_capture {
+            continue;
+        }
+
+        // Reject rear-hemisphere approaches relative to corridor outward normal `-corridor_inward`.
+        let max_approach_deg = if cand.approach_angle_deg.is_finite() {
+            cand.approach_angle_deg.clamp(0.0, 180.0)
+        } else {
+            100.0
+        };
+        let approach_angle_deg = if let Some(dir) = (probe_base_pos - corridor_pos).try_normalize()
+        {
+            dir.dot(-corridor_inward)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees()
+        } else {
+            0.0
+        };
+        if !approach_angle_deg.is_finite() || approach_angle_deg > max_approach_deg {
+            continue;
+        }
+
+        // Reject candidates outside the probe's forward detection cone.
+        let target_pt = corridor_pos + corridor_inward * depth_m.clamp(0.0, max_depth);
+        let detect_angle_deg = if let Some(to_target) = (target_pt - probe_base_pos).try_normalize()
+        {
+            probe_axis
+                .dot(to_target)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees()
+        } else {
+            0.0
+        };
+        if !detect_angle_deg.is_finite() || detect_angle_deg > detection_angle_deg {
+            continue;
+        }
+
+        // Aim alignment & anti-chatter lock hysteresis.
+        let is_locked = current_locked_id.is_some_and(|locked| locked == cand.id);
+        let aim_limit_deg = sanitize_non_neg(cand.aim_angle_deg, 18.0).min(180.0);
+        let hold_limit_deg = sanitize_non_neg(cand.hold_aim_angle_deg, aim_limit_deg + 10.0)
+            .max(aim_limit_deg)
+            .min(180.0);
+        let active_aim_limit = if is_locked {
+            hold_limit_deg
+        } else {
+            aim_limit_deg
+        };
+
+        let aim_cos = probe_axis.dot(corridor_inward).clamp(-1.0, 1.0);
+        let aim_angle_deg = aim_cos.acos().to_degrees();
+        if !aim_angle_deg.is_finite() || aim_angle_deg > active_aim_limit {
+            continue;
+        }
+
+        // Normalized proximity in [0, 1] + aim-weighted score + lock stickiness.
+        let radial_prox = 1.0 - (radial_dist / radial_capture.max(1e-4)).clamp(0.0, 1.0);
+        let axial_prox = if depth_m < 0.0 {
+            (1.0 + depth_m / radial_capture.max(1e-4)).clamp(0.0, 1.0)
+        } else if depth_m > max_depth {
+            (1.0 - (depth_m - max_depth) / 0.05).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let proximity = 0.65 * radial_prox + 0.35 * axial_prox;
+        let mut score = proximity + aim_weight * aim_cos.max(0.0);
+        if is_locked {
+            score += lock_bonus;
+        }
+        if !score.is_finite() {
+            continue;
+        }
+
+        let is_better = match &best {
+            None => true,
+            Some((best_id, best_score, _, _, _)) => {
+                score > *best_score + 1e-6
+                    || ((score - *best_score).abs() <= 1e-6 && cand.id < best_id.as_str())
+            }
+        };
+        if is_better {
+            best = Some((
+                cand.id.to_string(),
+                score,
+                aim_angle_deg,
+                approach_angle_deg,
+                depth_m,
+            ));
+        }
+    }
+
+    match best {
+        Some((id, score, aim_angle_deg, approach_angle_deg, depth_m)) => CorridorSelectionResult {
+            selected_id: Some(id),
+            score,
+            aim_angle_deg,
+            approach_angle_deg,
+            depth_m,
+        },
+        None => CorridorSelectionResult::default(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_chain_conformance(
     chain: Option<&ChainProbeGeometry>,
+    waypoints: &[DepthWaypoint],
     curve_bend_deg: [f32; 2],
     depth_m: f32,
     clamped_depth_m: f32,
+    max_depth_m: f32,
     entry_radius_m: f32,
+    probe_base_rot: Quat,
+    corridor_rot: Quat,
+    approach_hemi_rejected: bool,
 ) -> Vec<BonePoseOverride> {
     let Some(chain) = chain else {
         return Vec::new();
@@ -149,74 +948,192 @@ fn solve_chain_conformance(
         return Vec::new();
     }
 
-    let weight = if depth_m >= 0.0 && clamped_depth_m >= 0.0 {
-        1.0
-    } else {
-        let approach_window = entry_radius_m.max(0.05);
-        let t = (1.0 + depth_m / approach_window).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-
-    let n = chain.chain_bone_ids.len() as f32;
-    let bx = if curve_bend_deg[0].is_finite() {
-        curve_bend_deg[0] / n
-    } else {
-        0.0
-    };
-    let bz = if curve_bend_deg[1].is_finite() {
-        curve_bend_deg[1] / n
-    } else {
-        0.0
-    };
-
-    let mut per_joint_deg = Vec2::new(bx, bz);
-    let max_bend = sanitize_non_neg(chain.max_bend_per_joint_deg, 0.0);
-    let mag = per_joint_deg.length();
-    if mag > max_bend && mag > 1e-6 {
-        per_joint_deg *= max_bend / mag;
+    let n = chain.chain_bone_ids.len();
+    if approach_hemi_rejected {
+        return chain
+            .chain_bone_ids
+            .iter()
+            .map(|&bone_id| BonePoseOverride {
+                bone_id,
+                local_translation: None,
+                local_rotation: Some(Quat::IDENTITY.to_array()),
+                local_scale: None,
+                weight: 0.0,
+            })
+            .collect();
     }
 
-    let rx = per_joint_deg.x.to_radians();
-    let rz = per_joint_deg.y.to_radians();
-    let angle_rad = (rx * rx + rz * rz).sqrt();
-    let target_rot = if angle_rad > 1e-6 && angle_rad.is_finite() {
-        let axis = Vec3::new(rx / angle_rad, 0.0, rz / angle_rad);
-        Quat::from_axis_angle(axis, angle_rad)
+    let base_bend_deg = sanitize_non_neg(chain.max_bend_per_joint_deg, 0.0);
+    let bend_range_deg = sanitize_non_neg(chain.bend_cone_range_deg, 0.0);
+
+    if chain.segment_lengths_m.is_empty() {
+        let weight = if depth_m >= 0.0 && clamped_depth_m >= 0.0 {
+            1.0
+        } else {
+            let approach_window = entry_radius_m.max(0.05);
+            let t = (1.0 + depth_m / approach_window).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+
+        let mut overrides = Vec::with_capacity(n);
+        let mut prev_tangent = Vec3::Y;
+        for (idx, &bone_id) in chain.chain_bone_ids.iter().enumerate() {
+            let u = (idx + 1) as f32 / n as f32;
+            let frac = if n <= 1 {
+                0.0
+            } else {
+                idx as f32 / (n - 1) as f32
+            };
+            let joint_max_bend_rad = (base_bend_deg + frac * bend_range_deg).to_radians();
+            let (_pos, tangent) =
+                sample_corridor_hermite_spline(waypoints, curve_bend_deg, max_depth_m, u);
+            let raw_inc = Quat::from_rotation_arc(prev_tangent, tangent);
+            let clamped_inc = clamp_quat_angle(raw_inc, joint_max_bend_rad);
+            let attenuated_rot = Quat::IDENTITY.slerp(clamped_inc, weight).normalize();
+            prev_tangent = tangent;
+
+            overrides.push(BonePoseOverride {
+                bone_id,
+                local_translation: None,
+                local_rotation: Some(attenuated_rot.to_array()),
+                local_scale: None,
+                weight,
+            });
+        }
+        return overrides;
+    }
+
+    // Progressive depth-aware conformance: distal tip sits at `tip_depth_m`, while each proximal
+    // joint sits `dist_from_tip` behind it and only starts conforming once `seg_depth > -entry_radius_m`.
+    let fallback_seg_len = (max_depth_m / n as f32).max(0.02);
+    let seg_lens: Vec<f32> = (0..n)
+        .map(|i| {
+            let raw = chain
+                .segment_lengths_m
+                .get(i)
+                .or_else(|| chain.segment_lengths_m.last())
+                .copied()
+                .unwrap_or(fallback_seg_len);
+            if raw.is_finite() && raw > 1e-4 {
+                raw
+            } else {
+                fallback_seg_len
+            }
+        })
+        .collect();
+    let total_chain_len: f32 = seg_lens.iter().sum();
+    if !total_chain_len.is_finite() || total_chain_len <= 1e-6 {
+        return Vec::new();
+    }
+
+    let tip_depth_m = if depth_m < 0.0 {
+        depth_m
     } else {
-        Quat::IDENTITY
+        clamped_depth_m
     };
+    let approach_window = entry_radius_m.max(1e-4);
 
-    let attenuated_rot = Quat::IDENTITY.slerp(target_rot, weight);
+    // Track probe orientation frame in corridor-local space so joint 0 smoothly aligns from
+    // `(corridor_rot.inverse() * (probe_base_rot * Vec3::Y))` into the corridor tangent regardless
+    // of arbitrary 3D probe twist/roll.
+    let mut cur_frame = (corridor_rot.inverse() * probe_base_rot).normalize();
+    if !cur_frame.is_finite() || cur_frame.length_squared() <= 1e-8 {
+        cur_frame = Quat::IDENTITY;
+    }
 
-    chain
-        .chain_bone_ids
-        .iter()
-        .map(|&bone_id| BonePoseOverride {
+    let mut overrides = Vec::with_capacity(n);
+    for (idx, &bone_id) in chain.chain_bone_ids.iter().enumerate() {
+        let dist_from_tip: f32 = seg_lens[(idx + 1)..n].iter().sum();
+        let seg_depth = tip_depth_m - dist_from_tip;
+        let seg_weight = if seg_depth >= 0.0 {
+            1.0
+        } else if seg_depth > -approach_window {
+            let t = (1.0 + seg_depth / approach_window).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            0.0
+        };
+
+        if seg_weight <= 1e-6 {
+            overrides.push(BonePoseOverride {
+                bone_id,
+                local_translation: None,
+                local_rotation: Some(Quat::IDENTITY.to_array()),
+                local_scale: None,
+                weight: 0.0,
+            });
+            continue;
+        }
+
+        let cur_tangent = (cur_frame * Vec3::Y).try_normalize().unwrap_or(Vec3::Y);
+        let (_pos, target_tangent) = sample_corridor_hermite_spline_at_depth(
+            waypoints,
+            curve_bend_deg,
+            max_depth_m,
+            seg_depth.max(0.0),
+        );
+        let frac = if n <= 1 {
+            0.0
+        } else {
+            idx as f32 / (n - 1) as f32
+        };
+        let joint_max_bend_rad = (base_bend_deg + frac * bend_range_deg).to_radians();
+        let raw_inc_corridor = Quat::from_rotation_arc(cur_tangent, target_tangent);
+        let clamped_corridor = clamp_quat_angle(raw_inc_corridor, joint_max_bend_rad);
+        let attenuated_corridor = Quat::IDENTITY.slerp(clamped_corridor, seg_weight).normalize();
+        let local_rot_raw = (cur_frame.inverse() * attenuated_corridor * cur_frame).normalize();
+        let local_rot = if local_rot_raw.is_finite() {
+            local_rot_raw
+        } else {
+            Quat::IDENTITY
+        };
+        cur_frame = (attenuated_corridor * cur_frame).normalize();
+
+        overrides.push(BonePoseOverride {
             bone_id,
             local_translation: None,
-            local_rotation: Some(attenuated_rot.to_array()),
-            weight,
-        })
-        .collect()
+            local_rotation: Some(local_rot.to_array()),
+            local_scale: None,
+            weight: seg_weight,
+        });
+    }
+    overrides
 }
 
-/// Solve 5-DoF constrained corridor contact and optional multi-bone chain conformance
+/// Solve 5-DoF constrained corridor contact and optional multi-bone Cubic Hermite chain conformance
 /// with `parent_scale = 1.0`.
 pub fn solve_corridor_contact(input: &CorridorSolveInput) -> CorridorSolveOutput {
     solve_corridor_contact_scaled(input, 1.0)
 }
 
-/// Solve 5-DoF constrained corridor contact and optional multi-bone chain conformance,
+/// Solve 5-DoF constrained corridor contact and optional multi-bone Cubic Hermite chain conformance,
 /// scaling `entry_radius_m`, `min_depth_m`, and `max_depth_m` by `parent_scale.clamp(0.25, 4.0)`.
 pub fn solve_corridor_contact_scaled(
     input: &CorridorSolveInput,
     parent_scale: f32,
 ) -> CorridorSolveOutput {
-    let scale = if parent_scale.is_finite() {
-        parent_scale.clamp(0.25, 4.0)
+    let opts = CorridorExtendedOptions {
+        parent_scale,
+        ..Default::default()
+    };
+    solve_corridor_contact_extended(input, &opts, None).base
+}
+
+/// Full corridor contact solver supporting bone-anchored `[[depth_waypoints]]` Cubic Hermite
+/// splines, angular hysteresis cone locking (`aim_angle_deg < hold_aim_angle_deg`),
+/// hand-grip conforming (`stroke_drag`, `stroke_follow_through`), and 3-knob biomechanical defaults.
+pub fn solve_corridor_contact_extended(
+    input: &CorridorSolveInput,
+    opts: &CorridorExtendedOptions<'_>,
+    mut state: Option<&mut CorridorHysteresisState>,
+) -> CorridorExtendedOutput {
+    let raw_scale = if opts.parent_scale.is_finite() && opts.parent_scale > 0.0 {
+        opts.parent_scale
     } else {
         1.0
     };
+    let scale = raw_scale.clamp(0.25, 4.0);
+    let derived = opts.biomechanics.map(CorridorBiomechanics::to_derived_tuning);
 
     let corridor_pos = sanitize_vec3(input.corridor_world.position_vec3(), Vec3::ZERO);
     let corridor_rot = input.corridor_world.rotation_quat();
@@ -232,7 +1149,7 @@ pub fn solve_corridor_contact_scaled(
     let dz = if tip_local.z.is_finite() { tip_local.z } else { 0.0 };
     let depth_m = if tip_local.y.is_finite() { tip_local.y } else { 0.0 };
 
-    // 2. Lateral Centering (2 DoF) & 4. Bounded Axial Slide (1 DoF).
+    // 2. Lateral Centering (2 DoF) & 4. Bounded Axial Slide (1 DoF) with smooth approach attenuation.
     let radial_corr_local = -Vec3::new(dx, 0.0, dz);
     let entry_radius = if input.corridor.entry_radius_m.is_finite() {
         (input.corridor.entry_radius_m * scale).max(1e-4)
@@ -240,7 +1157,6 @@ pub fn solve_corridor_contact_scaled(
         1e-4
     };
     let probe_radius = sanitize_non_neg(input.probe_radius_m, 0.0);
-    let radial_strain = probe_radius / entry_radius;
 
     let min_depth = if input.corridor.min_depth_m.is_finite() {
         input.corridor.min_depth_m * scale
@@ -253,48 +1169,360 @@ pub fn solve_corridor_contact_scaled(
         min_depth
     };
     let clamped_depth_m = depth_m.clamp(min_depth, max_depth);
-    let axial_corr_local = Vec3::new(0.0, clamped_depth_m - depth_m, 0.0);
+    // Approach-funnel clearance: when approaching in front of a non-negative entry plane
+    // (`depth_m < 0.0 && min_depth >= 0.0`), center radially and align cone without sucking the
+    // probe axially forward into the face/lips before the animation advances into the entry plane.
+    let axial_corr_local = if depth_m < 0.0 && min_depth >= 0.0 {
+        Vec3::ZERO
+    } else {
+        Vec3::new(0.0, clamped_depth_m - depth_m, 0.0)
+    };
 
-    let total_corr_world = corridor_rot * (radial_corr_local + axial_corr_local);
+    let effective_hyst_cfg = opts.cone_hysteresis.or_else(|| {
+        derived.map(|d| CorridorConeHysteresisConfig {
+            aim_angle_deg: d.aim_angle_deg,
+            hold_aim_angle_deg: d.hold_aim_angle_deg,
+            approach_angle_deg: Some(120.0),
+        })
+    });
+
+    let corridor_inward_world = corridor_rot * Vec3::Y;
+    let explicit_probe_axis = opts.probe_axis_world.and_then(|v| {
+        if v.is_finite() {
+            v.try_normalize().filter(|n| n.is_finite())
+        } else {
+            None
+        }
+    });
+    let probe_axis_world = explicit_probe_axis
+        .or_else(|| (probe_tip_pos - probe_base_pos).try_normalize())
+        .unwrap_or(corridor_inward_world);
+
+    // Optional approach-hemisphere guard rejecting rear-hemisphere captures where `probe_base_pos`
+    // lies behind the corridor entry plane relative to `-corridor_inward_world`.
+    // Once locked, apply a smooth 15 deg hysteresis fade band so grazing the boundary never snaps.
+    let was_locked_prior = state.as_deref().is_some_and(|s| s.cone_locked);
+    let (approach_hemi_rejected, hemi_weight) = effective_hyst_cfg
+        .and_then(|c| c.approach_angle_deg)
+        .filter(|deg| deg.is_finite())
+        .map_or((false, 1.0_f32), |max_approach_deg| {
+            let limit = max_approach_deg.clamp(0.0, 180.0);
+            let hold_limit = if was_locked_prior {
+                (limit + 15.0).min(165.0)
+            } else {
+                limit
+            };
+            if let Some(dir) = (probe_base_pos - corridor_pos).try_normalize() {
+                let angle_deg = dir
+                    .dot(-corridor_inward_world)
+                    .clamp(-1.0, 1.0)
+                    .acos()
+                    .to_degrees();
+                if !angle_deg.is_finite() || angle_deg <= limit {
+                    (false, 1.0)
+                } else if was_locked_prior && angle_deg < hold_limit {
+                    let t = ((hold_limit - angle_deg) / (hold_limit - limit).max(1e-3))
+                        .clamp(0.0, 1.0);
+                    (false, t * t * (3.0 - 2.0 * t))
+                } else {
+                    (true, 0.0)
+                }
+            } else {
+                (false, 1.0)
+            }
+        });
+
+    // Smoothstep approach attenuation over `[-entry_capture_m, 0.0]` so distant actors are never
+    // snapped or teleported together when `depth_m < 0.0`.
+    let entry_capture_m = (entry_radius * 3.0).max(0.15 * scale);
+    let base_approach_weight = if depth_m >= 0.0 {
+        1.0
+    } else {
+        let t = (1.0 + depth_m / entry_capture_m).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let approach_weight = (base_approach_weight * hemi_weight).clamp(0.0, 1.0);
+
+    let total_corr_world = corridor_rot * (radial_corr_local + axial_corr_local) * approach_weight;
     let (probe_position_correction_world, corridor_delta_to_probe) =
         split_delta_by_yield(total_corr_world, input.probe_yield, input.corridor_yield);
     let corridor_position_correction_world = -corridor_delta_to_probe;
 
-    // 3. Angular Cone Alignment (2 DoF).
-    let corridor_inward_world = corridor_rot * Vec3::Y;
-    let probe_axis_world = (probe_tip_pos - probe_base_pos)
-        .try_normalize()
-        .unwrap_or(corridor_inward_world);
+    // 3. Angular Cone Alignment (2 DoF) with optional angular hysteresis (`aim_angle_deg < hold_aim_angle_deg`).
+    let current_angle_deg = probe_axis_world
+        .dot(corridor_inward_world)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+
+    let (cone_locked, effective_cone_limit_deg) = if let Some(hyst_cfg) = effective_hyst_cfg {
+        let aim_deg = sanitize_non_neg(hyst_cfg.aim_angle_deg, 18.0).min(85.0);
+        let hold_deg = sanitize_non_neg(hyst_cfg.hold_aim_angle_deg, aim_deg + 10.0)
+            .max(aim_deg + 1.0)
+            .min(89.0);
+        let was_locked = state.as_deref().is_some_and(|s| s.cone_locked);
+        let in_capture =
+            !approach_hemi_rejected && depth_m >= -entry_capture_m && depth_m <= max_depth + 0.05;
+        let now_locked = if !in_capture {
+            false
+        } else if was_locked {
+            current_angle_deg <= hold_deg
+        } else {
+            current_angle_deg <= aim_deg
+        };
+        if let Some(st) = state.as_deref_mut() {
+            st.cone_locked = now_locked;
+            let target_blend = if now_locked { 1.0 } else { 0.0 };
+            if input.dt.is_finite() && input.dt > 1e-6 {
+                let alpha = 1.0 - (-input.dt / 0.18).exp();
+                st.cone_blend =
+                    (st.cone_blend + (target_blend - st.cone_blend) * alpha).clamp(0.0, 1.0);
+            } else {
+                st.cone_blend = target_blend;
+            }
+        }
+        let safe_max_cone_deg = sanitize_non_neg(input.corridor.max_cone_deg, 0.0);
+        let eff_limit = if now_locked {
+            safe_max_cone_deg.min(hold_deg)
+        } else {
+            safe_max_cone_deg
+        };
+        (now_locked, eff_limit)
+    } else {
+        (
+            !approach_hemi_rejected && depth_m >= 0.0,
+            sanitize_non_neg(input.corridor.max_cone_deg, 0.0),
+        )
+    };
+
+    let cone_weight = if effective_hyst_cfg.is_some() {
+        let lock_factor = state
+            .as_deref()
+            .map_or(if cone_locked { 1.0 } else { 0.0 }, |st| st.cone_blend);
+        approach_weight * lock_factor
+    } else {
+        approach_weight
+    };
+
     let (probe_target_rot_world, corridor_target_rot_world) = solve_cone_alignment(
         probe_axis_world,
         corridor_inward_world,
         probe_base_rot,
         corridor_rot,
-        input.corridor.max_cone_deg,
+        effective_cone_limit_deg,
         input.probe_yield,
         input.corridor_yield,
+        cone_weight,
     );
 
-    // 5. Multi-Bone Chain Conformance.
+    // 5. Multi-Bone Cubic Hermite Spline Chain Conformance.
     let chain_bone_overrides = solve_chain_conformance(
         input.chain.as_ref(),
+        opts.waypoints,
         input.corridor.curve_bend_deg,
         depth_m,
         clamped_depth_m,
+        max_depth,
         entry_radius,
+        probe_base_rot,
+        corridor_rot,
+        approach_hemi_rejected,
     );
 
-    // 6. Telemetry.
+    // 6. Telemetry, motion smoothing, hysteretic sliding foley, & peak-depth impact detection.
+    let dt_valid = input.dt.is_finite() && input.dt > 1e-6;
+    let dt = if dt_valid { input.dt } else { 1.0 / 60.0 };
     let axial_velocity_mps = match input.prev_depth_m {
-        Some(prev) if prev.is_finite() && input.dt.is_finite() && input.dt > 1e-6 => {
-            (depth_m - prev) / input.dt
-        }
+        Some(prev) if prev.is_finite() && dt_valid => (depth_m - prev) / input.dt,
         _ => 0.0,
     };
     let normalized_depth = (clamped_depth_m / max_depth.max(1e-4)).clamp(0.0, 1.0);
-    let entry_contact = depth_m >= 0.0;
+    let radial_dist = dx.hypot(dz);
+    let entry_contact = !approach_hemi_rejected
+        && depth_m >= 0.0
+        && depth_m <= max_depth + 0.02
+        && radial_dist <= entry_radius * 1.5;
 
-    CorridorSolveOutput {
+    // Continuous piecewise-linear waypoint corridor radius interpolation for accurate radial_strain.
+    let effective_corridor_radius =
+        interpolate_corridor_radius(opts.waypoints, entry_radius, clamped_depth_m.max(0.0), scale);
+
+    let radius_depth_u = if depth_m < 0.0 { 0.0 } else { normalized_depth };
+    let effective_probe_radius_m = interpolate_probe_radius(
+        opts.probe_segment_radii_m,
+        input.chain.as_ref(),
+        radius_depth_u,
+        probe_radius,
+    );
+    let radial_strain = if entry_contact {
+        effective_probe_radius_m / effective_corridor_radius
+    } else {
+        0.0
+    };
+    let anticipated_radial_strain =
+        (effective_probe_radius_m / effective_corridor_radius) * approach_weight;
+
+    const VEL_TAU_SEC: f32 = 0.045;
+    const SLIDE_START_SPEED_MPS: f32 = 0.06;
+    const SLIDE_STOP_SPEED_MPS: f32 = 0.025;
+    const SLIDE_STOP_GRACE_SEC: f32 = 0.12;
+    const IMPACT_COOLDOWN_SEC: f32 = 0.15;
+    const IMPACT_MIN_VEL_MPS: f32 = 0.14;
+
+    let raw_vel = if axial_velocity_mps.is_finite() {
+        axial_velocity_mps
+    } else {
+        0.0
+    };
+    let min_impact_depth = (0.02 * scale).min(max_depth * 0.45);
+
+    let (smoothed_axial_vel_mps, is_sliding, impact_impulse) =
+        if let Some(st) = state.as_deref_mut() {
+            if dt_valid {
+                let alpha = (1.0 - (-dt / VEL_TAU_SEC).exp()).clamp(0.0, 1.0);
+                st.smoothed_axial_vel_mps += (raw_vel - st.smoothed_axial_vel_mps) * alpha;
+            } else {
+                st.smoothed_axial_vel_mps = raw_vel;
+            }
+            if !st.smoothed_axial_vel_mps.is_finite() {
+                st.smoothed_axial_vel_mps = 0.0;
+            }
+            let smooth_v = st.smoothed_axial_vel_mps;
+
+            if !entry_contact {
+                st.is_sliding = false;
+                st.slide_stop_grace_sec = 0.0;
+            } else {
+                let abs_v = smooth_v.abs();
+                if !st.is_sliding {
+                    if abs_v >= SLIDE_START_SPEED_MPS {
+                        st.is_sliding = true;
+                        st.slide_stop_grace_sec = 0.0;
+                    }
+                } else if abs_v <= SLIDE_STOP_SPEED_MPS {
+                    if dt_valid {
+                        st.slide_stop_grace_sec += dt;
+                    }
+                    if st.slide_stop_grace_sec >= SLIDE_STOP_GRACE_SEC {
+                        st.is_sliding = false;
+                        st.slide_stop_grace_sec = 0.0;
+                    }
+                } else {
+                    st.slide_stop_grace_sec = 0.0;
+                }
+            }
+
+            if dt_valid && st.impact_cooldown_sec > 0.0 {
+                st.impact_cooldown_sec = (st.impact_cooldown_sec - dt).max(0.0);
+            }
+            let mut impulse = 0.0_f32;
+            if !entry_contact {
+                st.stroke_was_inward = false;
+                st.peak_inward_vel_mps = 0.0;
+            } else {
+                if raw_vel > 0.02 {
+                    st.stroke_was_inward = true;
+                    st.peak_inward_vel_mps = st.peak_inward_vel_mps.max(raw_vel);
+                }
+                let hit_bottom = st.stroke_was_inward && depth_m >= max_depth - 0.005 * scale;
+                let reversed_at_peak = st.stroke_was_inward && raw_vel <= 0.0;
+                if hit_bottom || reversed_at_peak {
+                    if depth_m >= min_impact_depth
+                        && st.peak_inward_vel_mps >= IMPACT_MIN_VEL_MPS
+                        && st.impact_cooldown_sec <= 0.0
+                    {
+                        let vel_norm = (st.peak_inward_vel_mps / 1.2).clamp(0.0, 1.0);
+                        let depth_norm = (0.35 + 0.65 * normalized_depth).clamp(0.0, 1.0);
+                        impulse = (vel_norm * depth_norm).clamp(0.0, 1.0);
+                        st.impact_cooldown_sec = IMPACT_COOLDOWN_SEC;
+                    }
+                    st.stroke_was_inward = false;
+                    st.peak_inward_vel_mps = 0.0;
+                }
+            }
+
+            (smooth_v, st.is_sliding, impulse)
+        } else {
+            (
+                raw_vel,
+                entry_contact && raw_vel.abs() >= SLIDE_START_SPEED_MPS,
+                0.0,
+            )
+        };
+
+    let rub_intensity = if entry_contact {
+        let speed_norm = (smoothed_axial_vel_mps.abs() / 0.45).clamp(0.0, 1.0);
+        let speed_smooth = speed_norm * speed_norm * (3.0 - 2.0 * speed_norm);
+        let strain_factor = (0.35 + 0.65 * radial_strain.clamp(0.0, 1.5) / 1.5).clamp(0.0, 1.0);
+        (speed_smooth * strain_factor).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let deep_bulge_factor = if entry_contact {
+        let t = ((normalized_depth - 0.35) / 0.65).clamp(0.0, 1.0);
+        let smooth_ramp = t * t * (3.0 - 2.0 * t);
+        (smooth_ramp * radial_strain.clamp(0.0, 1.5)).clamp(0.0, 1.5)
+    } else {
+        0.0
+    };
+
+    // 7. Hand-Grip Conforming (`stroke_drag` + `stroke_follow_through`).
+    let grip_cfg = opts.hand_grip.or_else(|| {
+        derived.map(|d| HandGripConformingConfig {
+            stroke_drag: d.stroke_drag,
+            stroke_follow_through: d.stroke_follow_through,
+            max_offset_m: 0.035,
+        })
+    });
+    let hand_grip = if let Some(cfg) = grip_cfg {
+        let drag = sanitize_non_neg(cfg.stroke_drag, 0.35).clamp(0.0, 1.0);
+        let ft = sanitize_non_neg(cfg.stroke_follow_through, 0.40).clamp(0.0, 1.0);
+        let max_off = sanitize_non_neg(cfg.max_offset_m, 0.035).clamp(0.0, 0.12) * scale;
+        let drag_offset_m = if entry_contact {
+            (axial_velocity_mps * 0.025 * drag).clamp(-max_off, max_off)
+        } else {
+            0.0
+        };
+        let follow_through_offset_m = if let Some(st) = state {
+            // Framerate-independent reversal velocity kick when axial stroke velocity changes or reverses.
+            let delta_v = axial_velocity_mps - st.prev_axial_vel_mps;
+            let is_reversal = st.prev_axial_vel_mps.abs() > 0.05
+                && (st.prev_axial_vel_mps * axial_velocity_mps < 0.0
+                    || axial_velocity_mps.abs() < st.prev_axial_vel_mps.abs());
+            st.prev_axial_vel_mps = axial_velocity_mps;
+            let v_kick = if entry_contact && is_reversal && delta_v.is_finite() {
+                (-delta_v * 0.14 * ft).clamp(-0.9, 0.9)
+            } else {
+                0.0
+            };
+            let omega = 16.0f32;
+            let zeta = 0.72f32;
+            let denom = 1.0 + 2.0 * zeta * omega * dt + omega * omega * dt * dt;
+            let v_next = (st.grip_follow_through_vel
+                + v_kick
+                - dt * omega * omega * st.grip_follow_through_m)
+                / denom;
+            let x_next = (st.grip_follow_through_m + dt * v_next).clamp(-max_off, max_off);
+            if x_next.is_finite() && v_next.is_finite() {
+                st.grip_follow_through_m = x_next;
+                st.grip_follow_through_vel = v_next;
+            }
+            st.grip_follow_through_m
+        } else {
+            0.0
+        };
+        let total_axial = (drag_offset_m + follow_through_offset_m).clamp(-max_off, max_off);
+        HandGripConformingOutput {
+            grip_offset_world: corridor_inward_world * total_axial,
+            drag_offset_m,
+            follow_through_offset_m,
+        }
+    } else {
+        HandGripConformingOutput::default()
+    };
+
+    let base = CorridorSolveOutput {
         probe_position_correction_world,
         corridor_position_correction_world,
         probe_target_rot_world,
@@ -308,7 +1536,24 @@ pub fn solve_corridor_contact_scaled(
             radial_strain,
             axial_velocity_mps,
             entry_contact,
+            effective_probe_radius_m,
+            anticipated_radial_strain,
+            smoothed_axial_vel_mps,
+            is_sliding,
+            stroke_drag_m: hand_grip.drag_offset_m,
+            follow_through_m: hand_grip.follow_through_offset_m,
+            rub_intensity,
+            impact_impulse,
+            deep_bulge_factor,
         },
+    };
+
+    CorridorExtendedOutput {
+        base,
+        approach_weight,
+        cone_locked,
+        effective_cone_limit_deg,
+        hand_grip,
     }
 }
 
@@ -351,7 +1596,7 @@ mod tests {
         assert!(!out.telemetry.entry_contact);
         assert!((out.telemetry.depth_m + 0.10).abs() < 1e-6);
         assert_eq!(out.telemetry.normalized_depth, 0.0);
-        assert!((out.telemetry.radial_strain - 0.5).abs() < 1e-6);
+        assert_eq!(out.telemetry.radial_strain, 0.0);
     }
 
     #[test]
@@ -363,19 +1608,20 @@ mod tests {
         assert!(out.telemetry.entry_contact);
         assert!((out.clamped_depth_m - 0.10).abs() < 1e-6);
         assert!((out.telemetry.normalized_depth - 0.5).abs() < 1e-6);
+        assert!((out.telemetry.radial_strain - 0.5).abs() < 1e-6);
         assert!(out.probe_position_correction_world.y.abs() < 1e-6);
         assert!(out.corridor_position_correction_world.y.abs() < 1e-6);
     }
 
     #[test]
     fn depth_clamping_at_min_and_max_emits_axial_pushback() {
-        // Below min_depth_m
+        // Below min_depth_m (engaged >= 0.0 -> full unattenuated axial pushback)
         let mut input_min = base_input();
-        input_min.corridor.min_depth_m = 0.02;
-        input_min.probe_tip_world = Vec3::new(0.0, -0.03, 0.0);
+        input_min.corridor.min_depth_m = 0.05;
+        input_min.probe_tip_world = Vec3::new(0.0, 0.01, 0.0);
         let out_min = solve_corridor_contact(&input_min);
-        assert!((out_min.clamped_depth_m - 0.02).abs() < 1e-6);
-        assert!((out_min.probe_position_correction_world.y - 0.05).abs() < 1e-6);
+        assert!((out_min.clamped_depth_m - 0.05).abs() < 1e-6);
+        assert!((out_min.probe_position_correction_world.y - 0.04).abs() < 1e-6);
 
         // Above max_depth_m
         let mut input_max = base_input();
@@ -429,6 +1675,7 @@ mod tests {
             chain_bone_ids: vec![10, 11, 12],
             segment_radii_m: vec![0.02, 0.018, 0.015],
             max_bend_per_joint_deg: 6.0,
+            ..Default::default()
         });
 
         let out = solve_corridor_contact(&input);
@@ -520,6 +1767,788 @@ mod tests {
         assert!(out.corridor_target_rot_world.is_finite());
         assert!(out.clamped_depth_m.is_finite());
         assert!(out.telemetry.radial_strain.is_finite());
+        assert!(out.telemetry.effective_probe_radius_m.is_finite());
+        assert!(out.telemetry.anticipated_radial_strain.is_finite());
         assert!(out.telemetry.axial_velocity_mps.is_finite());
+        assert!(out.telemetry.smoothed_axial_vel_mps.is_finite());
+        assert!(out.telemetry.stroke_drag_m.is_finite());
+        assert!(out.telemetry.follow_through_m.is_finite());
+        assert!(out.telemetry.rub_intensity.is_finite());
+        assert!(out.telemetry.impact_impulse.is_finite());
+        assert!(out.telemetry.deep_bulge_factor.is_finite());
+    }
+
+    #[test]
+    fn distant_probe_never_teleports_and_approach_window_attenuates_smoothly() {
+        let mut input = base_input();
+        input.corridor.min_depth_m = 0.02;
+        input.corridor.max_cone_deg = 15.0;
+        input.probe_yield = 0.5;
+        input.corridor_yield = 0.5;
+        // 3 meters away laterally and axially, tilted 60 degrees -> must emit ZERO correction.
+        input.probe_base_world = TransformPod::from_glam(Vec3::new(1.5, -3.5, 0.4), Quat::IDENTITY);
+        input.probe_tip_world = Vec3::new(1.8, -3.0, 0.4);
+
+        let distant = solve_corridor_contact(&input);
+        assert!(!distant.telemetry.entry_contact);
+        assert_eq!(distant.telemetry.radial_strain, 0.0);
+        assert_eq!(distant.probe_position_correction_world, Vec3::ZERO);
+        assert_eq!(distant.corridor_position_correction_world, Vec3::ZERO);
+        assert!(distant.probe_target_rot_world.angle_between(Quat::IDENTITY) < 1e-5);
+        assert!(distant.corridor_target_rot_world.angle_between(Quat::IDENTITY) < 1e-5);
+
+        // Mid-approach (`depth_m = -0.075`, halfway through `entry_capture_m = 0.15`):
+        // smoothstep(0.5) == 0.5 attenuation.
+        input.probe_tip_world = Vec3::new(0.04, -0.075, 0.0);
+        input.probe_yield = 1.0;
+        input.corridor_yield = 0.0;
+        let mid = solve_corridor_contact(&input);
+        assert!(!mid.telemetry.entry_contact);
+        assert!(
+            (mid.probe_position_correction_world.x + 0.02).abs() < 1e-4,
+            "expected 0.5x attenuated radial correction -0.02, got {:?}",
+            mid.probe_position_correction_world
+        );
+    }
+
+    #[test]
+    fn entry_contact_checks_radial_and_max_depth_and_interpolates_chain_radii() {
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.04;
+        input.corridor.max_depth_m = 0.20;
+        input.chain = Some(ChainProbeGeometry {
+            chain_bone_ids: vec![10, 11, 12],
+            // Base = 0.06m, Mid = 0.04m, Tip = 0.02m
+            segment_radii_m: vec![0.06, 0.04, 0.02],
+            max_bend_per_joint_deg: 10.0,
+            ..Default::default()
+        });
+
+        // Radially outside `1.5 * entry_radius = 0.06m` -> no contact, radial_strain == 0.
+        input.probe_tip_world = Vec3::new(0.08, 0.10, 0.0);
+        let far_radial = solve_corridor_contact(&input);
+        assert!(!far_radial.telemetry.entry_contact);
+        assert_eq!(far_radial.telemetry.radial_strain, 0.0);
+
+        // Beyond `max_depth + 0.02 = 0.22m` -> no contact, radial_strain == 0.
+        input.probe_tip_world = Vec3::new(0.0, 0.25, 0.0);
+        let over_deep = solve_corridor_contact(&input);
+        assert!(!over_deep.telemetry.entry_contact);
+        assert_eq!(over_deep.telemetry.radial_strain, 0.0);
+
+        // Shallow entry (`depth = 0.0`, tip radius = 0.02m) -> strain = 0.02 / 0.04 = 0.5.
+        input.probe_tip_world = Vec3::new(0.0, 0.0, 0.0);
+        let shallow = solve_corridor_contact(&input);
+        assert!(shallow.telemetry.entry_contact);
+        assert!((shallow.telemetry.radial_strain - 0.5).abs() < 1e-5);
+
+        // Mid depth (`depth = 0.10`, mid radius = 0.04m) -> strain = 0.04 / 0.04 = 1.0.
+        input.probe_tip_world = Vec3::new(0.0, 0.10, 0.0);
+        let mid = solve_corridor_contact(&input);
+        assert!(mid.telemetry.entry_contact);
+        assert!((mid.telemetry.radial_strain - 1.0).abs() < 1e-5);
+
+        // Full depth (`depth = 0.20`, base radius = 0.06m) -> strain = 0.06 / 0.04 = 1.5.
+        input.probe_tip_world = Vec3::new(0.0, 0.20, 0.0);
+        let deep = solve_corridor_contact(&input);
+        assert!(deep.telemetry.entry_contact);
+        assert!((deep.telemetry.radial_strain - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn multi_waypoint_cubic_hermite_hysteresis_cone_hand_grip_and_3knob_biomechanics() {
+        // 1. Multi-waypoint Cubic Hermite spline: straight entry [0..0.08m], then sharp upward curve at 0.18m.
+        let waypoints = vec![
+            DepthWaypoint {
+                depth_m: 0.0,
+                bone: Some("SKEL_Pelvis".into()),
+                offset_local: [0.0, 0.0, 0.0],
+                tangent_local: Some([0.0, 1.0, 0.0]),
+                radius_m: Some(0.04),
+                ..Default::default()
+            },
+            DepthWaypoint {
+                depth_m: 0.08,
+                bone: Some("SKEL_Spine0".into()),
+                offset_local: [0.0, 0.0, 0.0],
+                tangent_local: Some([0.0, 1.0, 0.0]),
+                radius_m: Some(0.035),
+                ..Default::default()
+            },
+            DepthWaypoint {
+                depth_m: 0.18,
+                bone: Some("SKEL_Spine1".into()),
+                offset_local: [0.0, 0.0, 0.055],
+                tangent_local: Some([0.0, 0.707, 0.707]),
+                radius_m: Some(0.03),
+                ..Default::default()
+            },
+        ];
+
+        let mut input = base_input();
+        input.probe_tip_world = Vec3::new(0.0, 0.14, 0.0);
+        input.chain = Some(ChainProbeGeometry {
+            chain_bone_ids: vec![100, 101, 102],
+            segment_radii_m: vec![0.025, 0.022, 0.018],
+            max_bend_per_joint_deg: 35.0,
+            ..Default::default()
+        });
+
+        let opts = CorridorExtendedOptions {
+            waypoints: &waypoints,
+            cone_hysteresis: Some(CorridorConeHysteresisConfig {
+                aim_angle_deg: 18.0,
+                hold_aim_angle_deg: 32.0,
+                approach_angle_deg: None,
+            }),
+            hand_grip: Some(HandGripConformingConfig {
+                stroke_drag: 0.65,
+                stroke_follow_through: 0.70,
+                max_offset_m: 0.04,
+            }),
+            biomechanics: None,
+            parent_scale: 1.0,
+            ..Default::default()
+        };
+        let mut hyst = CorridorHysteresisState::default();
+        let ext = solve_corridor_contact_extended(&input, &opts, Some(&mut hyst));
+        assert!(ext.cone_locked);
+        assert_eq!(ext.base.chain_bone_overrides.len(), 3);
+        let ang = |ov: &BonePoseOverride| -> f32 {
+            Quat::from_array(ov.local_rotation.unwrap())
+                .to_axis_angle()
+                .1
+                .to_degrees()
+        };
+        let a0 = ang(&ext.base.chain_bone_overrides[0]);
+        let a2 = ang(&ext.base.chain_bone_overrides[2]);
+        // Non-uniform Hermite spline: entry joint stays nearly straight while distal joint bends strongly!
+        assert!(
+            a0 < 2.0 && a2 > 12.0,
+            "expected non-uniform Hermite bend (straight entry, curved distal), got a0={a0:.2}, a2={a2:.2}"
+        );
+
+        // 2. Angular hysteresis cone locking (`aim = 18 deg`, `hold = 32 deg`):
+        // Start unlocked at 24 deg -> must NOT lock!
+        let mut hyst2 = CorridorHysteresisState::default();
+        let mut aim_input = base_input();
+        let set_angle = |inp: &mut CorridorSolveInput, deg: f32| {
+            let rad = deg.to_radians();
+            inp.probe_base_world = TransformPod::IDENTITY;
+            inp.probe_tip_world = Vec3::new(0.10 * rad.sin(), 0.10 * rad.cos(), 0.0);
+        };
+        set_angle(&mut aim_input, 24.0);
+        let r_unengaged = solve_corridor_contact_extended(&aim_input, &opts, Some(&mut hyst2));
+        assert!(!r_unengaged.cone_locked, "24 deg > aim 18 deg must not acquire lock");
+
+        // Align to 14 deg <= 18 deg -> acquires lock!
+        set_angle(&mut aim_input, 14.0);
+        let r_locked = solve_corridor_contact_extended(&aim_input, &opts, Some(&mut hyst2));
+        assert!(r_locked.cone_locked, "14 deg <= aim 18 deg must acquire lock");
+
+        // Tilt back out to 26 deg (18 < 26 <= 32) -> HOLDS lock via hysteresis!
+        set_angle(&mut aim_input, 26.0);
+        let r_held = solve_corridor_contact_extended(&aim_input, &opts, Some(&mut hyst2));
+        assert!(r_held.cone_locked, "26 deg <= hold 32 deg must hold lock");
+
+        // Exceed 36 deg > 32 deg -> releases lock!
+        set_angle(&mut aim_input, 36.0);
+        let r_released = solve_corridor_contact_extended(&aim_input, &opts, Some(&mut hyst2));
+        assert!(!r_released.cone_locked, "36 deg > hold 32 deg must release lock");
+
+        // 3. Hand-grip drag + stroke reversal follow-through!
+        let mut grip_in = base_input();
+        grip_in.dt = 1.0 / 60.0;
+        grip_in.prev_depth_m = Some(0.08);
+        grip_in.probe_tip_world = Vec3::new(0.0, 0.10, 0.0); // +1.2 m/s inward
+        let g_fwd = solve_corridor_contact_extended(&grip_in, &opts, Some(&mut hyst));
+        assert!(g_fwd.hand_grip.drag_offset_m > 0.005);
+
+        grip_in.prev_depth_m = Some(0.10);
+        grip_in.probe_tip_world = Vec3::new(0.0, 0.085, 0.0); // sudden reversal -0.9 m/s
+        let g_rev = solve_corridor_contact_extended(&grip_in, &opts, Some(&mut hyst));
+        assert!(g_rev.hand_grip.drag_offset_m < -0.005);
+        assert!(g_rev.hand_grip.follow_through_offset_m.abs() > 1e-4);
+
+        // 4. 3-knob high-level biomechanical defaults.
+        let soft = CorridorBiomechanics {
+            firmness: 0.1,
+            friction: 0.2,
+            responsiveness: 0.8,
+        }
+        .to_derived_tuning();
+        let firm = CorridorBiomechanics {
+            firmness: 0.9,
+            friction: 0.85,
+            responsiveness: 0.3,
+        }
+        .to_derived_tuning();
+        assert!(soft.compliance > firm.compliance);
+        assert!(firm.spring_freq_hz > soft.spring_freq_hz);
+        assert!(firm.stroke_drag > soft.stroke_drag);
+        assert!(soft.hold_aim_angle_deg > soft.aim_angle_deg);
+        assert!(firm.hold_aim_angle_deg > firm.aim_angle_deg);
+    }
+
+    #[test]
+    fn oriented_probe_axis_world_overrides_wrist_to_tip_chord_for_cone_alignment() {
+        let mut input = base_input();
+        input.corridor.max_cone_deg = 10.0;
+        input.probe_yield = 1.0;
+        input.corridor_yield = 0.0;
+        // Wrist-to-tip chord is perfectly aligned with corridor +Y,
+        // while the bottle's actual neck axis (`probe_axis_world`) is tilted 40 deg toward +Z!
+        input.probe_base_world = TransformPod::from_glam(Vec3::new(0.0, -0.20, 0.0), Quat::IDENTITY);
+        input.probe_tip_world = Vec3::new(0.0, 0.05, 0.0);
+
+        let tilt_rad = 40.0_f32.to_radians();
+        let neck_axis = Vec3::new(0.0, tilt_rad.cos(), tilt_rad.sin());
+        // Pass unnormalized vector to verify normalization.
+        let opts = CorridorExtendedOptions {
+            probe_axis_world: Some(neck_axis * 3.5),
+            ..Default::default()
+        };
+
+        // Without `probe_axis_world`, chord matches +Y -> zero rotation.
+        let chord_out = solve_corridor_contact(&input);
+        assert!(chord_out.probe_target_rot_world.angle_between(Quat::IDENTITY) < 1e-5);
+
+        // With `probe_axis_world`, rotates the bottle neck by 30 deg (40 - 10) down toward +Y!
+        let oriented_out = solve_corridor_contact_extended(&input, &opts, None);
+        let rot_deg = oriented_out
+            .base
+            .probe_target_rot_world
+            .angle_between(Quat::IDENTITY)
+            .to_degrees();
+        assert!(
+            (rot_deg - 30.0).abs() < 1e-2,
+            "expected 30 deg cone alignment on explicit probe_axis_world, got {rot_deg:.3}"
+        );
+        let aligned_neck = oriented_out.base.probe_target_rot_world * neck_axis;
+        let final_angle_deg = aligned_neck.dot(Vec3::Y).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            (final_angle_deg - 10.0).abs() < 1e-2,
+            "aligned neck axis must sit on 10 deg cone boundary, got {final_angle_deg:.3}"
+        );
+
+        // Zero or NaN `probe_axis_world` falls back safely to the chord.
+        for bad_axis in [Vec3::ZERO, Vec3::splat(f32::NAN)] {
+            let bad_opts = CorridorExtendedOptions {
+                probe_axis_world: Some(bad_axis),
+                ..Default::default()
+            };
+            let fb = solve_corridor_contact_extended(&input, &bad_opts, None);
+            assert!(fb.base.probe_target_rot_world.is_finite());
+            assert!(fb.base.probe_target_rot_world.angle_between(Quat::IDENTITY) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn approach_funnel_clears_face_without_axial_suction_before_entry() {
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.04;
+        input.corridor.min_depth_m = 0.0;
+        input.corridor.max_depth_m = 0.12;
+        input.corridor.max_cone_deg = 15.0;
+        input.probe_yield = 1.0;
+        input.corridor_yield = 0.0;
+        // Approaching 6 cm in front of lips (`depth_m = -0.06 < 0`), offset laterally (+0.04 X)
+        // and vertically (-0.03 Z), tilted 45 deg off axis.
+        input.probe_base_world =
+            TransformPod::from_glam(Vec3::new(0.04, -0.20, -0.03), Quat::IDENTITY);
+        input.probe_tip_world = Vec3::new(0.04, -0.06, -0.03);
+        let tilted_axis = Vec3::new(
+            45.0_f32.to_radians().sin(),
+            45.0_f32.to_radians().cos(),
+            0.0,
+        );
+        let opts = CorridorExtendedOptions {
+            probe_axis_world: Some(tilted_axis),
+            ..Default::default()
+        };
+
+        let out = solve_corridor_contact_extended(&input, &opts, None);
+        assert!(out.approach_weight > 0.5 && out.approach_weight < 1.0);
+        assert!(!out.base.telemetry.entry_contact);
+        // Zero axial suction in front of the entry plane!
+        assert!(
+            out.base.probe_position_correction_world.y.abs() < 1e-6,
+            "approaching probe (depth_m < 0 && min_depth >= 0) must NOT be sucked axially forward, got {:?}",
+            out.base.probe_position_correction_world
+        );
+        // Still centers radially onto the centerline and aligns angle inside the funnel.
+        assert!(out.base.probe_position_correction_world.x < -0.01);
+        assert!(out.base.probe_position_correction_world.z > 0.01);
+        assert!(
+            out.base
+                .probe_target_rot_world
+                .angle_between(Quat::IDENTITY)
+                .to_degrees()
+                > 10.0,
+            "cone alignment must still engage in the approach funnel"
+        );
+
+        // Once inside (`depth_m >= 0`) with `min_depth > 0`, axial clamping preserves `[min_depth, max_depth]`.
+        let mut inside = input.clone();
+        inside.corridor.min_depth_m = 0.04;
+        inside.probe_tip_world = Vec3::new(0.0, 0.01, 0.0);
+        let inside_out = solve_corridor_contact_extended(&inside, &opts, None);
+        assert!((inside_out.base.probe_position_correction_world.y - 0.03).abs() < 1e-6);
+
+        // When `min_depth < 0` explicitly, axial clamping below `min_depth` is preserved.
+        let mut neg_min = input.clone();
+        neg_min.corridor.min_depth_m = -0.04;
+        neg_min.probe_tip_world = Vec3::new(0.0, -0.06, 0.0);
+        let neg_min_out = solve_corridor_contact_extended(&neg_min, &opts, None);
+        assert!(
+            neg_min_out.base.probe_position_correction_world.y > 1e-3,
+            "explicit min_depth < 0 preserves axial clamping"
+        );
+    }
+
+    #[test]
+    fn rigid_prop_taper_radii_and_smooth_anticipated_radial_strain() {
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.04;
+        input.corridor.min_depth_m = 0.0;
+        input.corridor.max_depth_m = 0.10;
+        input.chain = None; // Rigid prop without chain_bones!
+
+        // Bottle taper: base/body = 0.040m, shoulder = 0.028m, neck/cap = 0.016m.
+        let taper = [0.040_f32, 0.028, 0.016];
+        let opts = CorridorExtendedOptions {
+            probe_segment_radii_m: &taper,
+            ..Default::default()
+        };
+
+        // 1. Outside capture funnel (`depth_m = -0.25 <= -entry_capture_m`):
+        //    effective_probe_radius_m == tip radius (0.016), anticipated_radial_strain == 0.
+        input.probe_tip_world = Vec3::new(0.0, -0.25, 0.0);
+        let far = solve_corridor_contact_extended(&input, &opts, None);
+        assert!((far.base.telemetry.effective_probe_radius_m - 0.016).abs() < 1e-6);
+        assert_eq!(far.base.telemetry.anticipated_radial_strain, 0.0);
+        assert_eq!(far.base.telemetry.radial_strain, 0.0);
+
+        // 2. Smooth anticipatory ramp across `[-0.15, 0.0]` before lip contact:
+        let mut prev_ant = 0.0_f32;
+        for d in [-0.12_f32, -0.075, -0.03, 0.0] {
+            input.probe_tip_world = Vec3::new(0.0, d, 0.0);
+            let step = solve_corridor_contact_extended(&input, &opts, None);
+            assert!(
+                (step.base.telemetry.effective_probe_radius_m - 0.016).abs() < 1e-6,
+                "while approaching (depth={d}), effective_probe_radius_m must stay at tip radius 0.016"
+            );
+            assert!(
+                step.base.telemetry.anticipated_radial_strain > prev_ant,
+                "anticipated_radial_strain must ramp monotonically: prev={prev_ant}, now={} at d={d}",
+                step.base.telemetry.anticipated_radial_strain
+            );
+            prev_ant = step.base.telemetry.anticipated_radial_strain;
+        }
+        // At lip touch (`depth = 0.0`), anticipated_radial_strain == radial_strain == 0.016 / 0.04 = 0.40!
+        assert!((prev_ant - 0.40).abs() < 1e-5);
+
+        // 3. Mid-insertion (`depth = 0.05`, `normalized_depth = 0.5`): shoulder radius = 0.028m -> strain = 0.70.
+        input.probe_tip_world = Vec3::new(0.0, 0.05, 0.0);
+        let mid = solve_corridor_contact_extended(&input, &opts, None);
+        assert!(mid.base.telemetry.entry_contact);
+        assert!((mid.base.telemetry.effective_probe_radius_m - 0.028).abs() < 1e-5);
+        assert!((mid.base.telemetry.radial_strain - 0.70).abs() < 1e-5);
+        assert!((mid.base.telemetry.anticipated_radial_strain - 0.70).abs() < 1e-5);
+
+        // 4. Full insertion (`depth = 0.10`, `normalized_depth = 1.0`): body radius = 0.040m -> strain = 1.00.
+        input.probe_tip_world = Vec3::new(0.0, 0.10, 0.0);
+        let deep = solve_corridor_contact_extended(&input, &opts, None);
+        assert!(deep.base.telemetry.entry_contact);
+        assert!((deep.base.telemetry.effective_probe_radius_m - 0.040).abs() < 1e-5);
+        assert!((deep.base.telemetry.radial_strain - 1.00).abs() < 1e-5);
+        assert!((deep.base.telemetry.anticipated_radial_strain - 1.00).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pre_resolved_corridor_local_avoids_double_depth_and_corner_smoothing_shapes_arc() {
+        // 1. Bone-anchored pre-resolved waypoint uses `offset_local` directly (no `d + off.y` double depth).
+        let wp_resolved = DepthWaypoint {
+            depth_m: 0.12,
+            offset_local: [0.01, 0.12, 0.04],
+            pre_resolved_corridor_local: true,
+            ..Default::default()
+        };
+        let (pos_res, _) =
+            sample_corridor_hermite_spline_at_depth(&[wp_resolved], [0.0, 0.0], 0.20, 0.12);
+        assert!((pos_res - Vec3::new(0.01, 0.12, 0.04)).length() < 1e-5);
+
+        let wp_relative = DepthWaypoint {
+            depth_m: 0.12,
+            offset_local: [0.01, 0.0, 0.04],
+            pre_resolved_corridor_local: false,
+            ..Default::default()
+        };
+        let (pos_rel, _) =
+            sample_corridor_hermite_spline_at_depth(&[wp_relative], [0.0, 0.0], 0.20, 0.12);
+        assert!((pos_rel - pos_res).length() < 1e-5);
+
+        // 2. Corner smoothing: `0.0` = sharp linear turn with zero transverse bow; `1.8` > `1.0` arc width.
+        let make_elbow = |smoothing: f32| {
+            vec![
+                DepthWaypoint {
+                    depth_m: 0.0,
+                    offset_local: [0.0, 0.0, 0.0],
+                    corner_smoothing: Some(smoothing),
+                    pre_resolved_corridor_local: true,
+                    ..Default::default()
+                },
+                DepthWaypoint {
+                    depth_m: 0.10,
+                    offset_local: [0.0, 0.10, 0.0],
+                    corner_smoothing: Some(smoothing),
+                    pre_resolved_corridor_local: true,
+                    ..Default::default()
+                },
+                DepthWaypoint {
+                    depth_m: 0.20,
+                    offset_local: [0.0, 0.10, 0.10],
+                    corner_smoothing: Some(smoothing),
+                    pre_resolved_corridor_local: true,
+                    ..Default::default()
+                },
+            ]
+        };
+
+        let sharp = make_elbow(0.0);
+        let (p_s0, t_s0) = sample_corridor_hermite_spline_at_depth(&sharp, [0.0, 0.0], 0.20, 0.05);
+        let (p_s1, t_s1) = sample_corridor_hermite_spline_at_depth(&sharp, [0.0, 0.0], 0.20, 0.15);
+        let (_, t_end) = sample_corridor_hermite_spline_at_depth(&sharp, [0.0, 0.0], 0.20, 0.20);
+        assert!(p_s0.z.abs() < 1e-6, "sharp corner must stay straight on segment 0");
+        assert!(t_s0.dot(Vec3::Y) > 0.999);
+        assert!((p_s1.y - 0.10).abs() < 1e-6, "sharp corner must stay straight on segment 1");
+        assert!(t_s1.dot(Vec3::Z) > 0.999);
+        assert!(t_end.dot(Vec3::Z) > 0.999, "endpoint tangent with smoothing=0 must preserve chord");
+
+        let std_arc = make_elbow(1.0);
+        let wide_arc = make_elbow(1.8);
+        let (p_std, _) = sample_corridor_hermite_spline_at_depth(&std_arc, [0.0, 0.0], 0.20, 0.05);
+        let (p_wide, _) = sample_corridor_hermite_spline_at_depth(&wide_arc, [0.0, 0.0], 0.20, 0.05);
+        assert!(p_std.z.abs() > 1e-3);
+        assert!(
+            p_wide.z.abs() > p_std.z.abs(),
+            "corner_smoothing=1.8 should bow wider than 1.0: wide={}, std={}",
+            p_wide.z,
+            p_std.z
+        );
+    }
+
+    #[test]
+    fn continuous_waypoint_radius_interpolation_with_entry_anchor_and_scale() {
+        let waypoints = vec![
+            DepthWaypoint {
+                depth_m: 0.10,
+                radius_m: Some(0.02),
+                ..Default::default()
+            },
+            DepthWaypoint {
+                depth_m: 0.20,
+                radius_m: Some(0.04),
+                ..Default::default()
+            },
+        ];
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.04;
+        input.corridor.max_depth_m = 0.20;
+        input.probe_radius_m = 0.02;
+
+        let opts = CorridorExtendedOptions {
+            waypoints: &waypoints,
+            parent_scale: 1.0,
+            ..Default::default()
+        };
+
+        // Depth 0.0 -> auto-anchored entry_radius = 0.04 -> strain = 0.50.
+        input.probe_tip_world = Vec3::new(0.0, 0.0, 0.0);
+        let s0 = solve_corridor_contact_extended(&input, &opts, None);
+        assert!((s0.base.telemetry.radial_strain - 0.50).abs() < 1e-5);
+
+        // Depth 0.05 -> interpolated corridor radius = 0.03 -> strain = 0.02 / 0.03 = 2/3.
+        input.probe_tip_world = Vec3::new(0.0, 0.05, 0.0);
+        let s1 = solve_corridor_contact_extended(&input, &opts, None);
+        assert!((s1.base.telemetry.radial_strain - (2.0 / 3.0)).abs() < 1e-4);
+
+        // Depth 0.10 -> waypoint radius = 0.02 -> strain = 1.00.
+        input.probe_tip_world = Vec3::new(0.0, 0.10, 0.0);
+        let s2 = solve_corridor_contact_extended(&input, &opts, None);
+        assert!((s2.base.telemetry.radial_strain - 1.00).abs() < 1e-5);
+
+        // Depth 0.15 -> interpolated corridor radius = 0.03 -> strain = 2/3.
+        input.probe_tip_world = Vec3::new(0.0, 0.15, 0.0);
+        let s3 = solve_corridor_contact_extended(&input, &opts, None);
+        assert!((s3.base.telemetry.radial_strain - (2.0 / 3.0)).abs() < 1e-4);
+
+        // Scaled 2x: depth 0.10 is halfway to scaled waypoint at 0.20 -> radius = 0.06.
+        input.probe_radius_m = 0.04;
+        input.probe_tip_world = Vec3::new(0.0, 0.10, 0.0);
+        let opts_2x = CorridorExtendedOptions {
+            waypoints: &waypoints,
+            parent_scale: 2.0,
+            ..Default::default()
+        };
+        let s2x = solve_corridor_contact_extended(&input, &opts_2x, None);
+        assert!((s2x.base.telemetry.radial_strain - (0.04 / 0.06)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn progressive_segment_lengths_and_bend_cone_range_chain_conformance() {
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.04;
+        input.corridor.max_depth_m = 0.20;
+        input.corridor.curve_bend_deg = [45.0, 0.0];
+        input.chain = Some(ChainProbeGeometry {
+            chain_bone_ids: vec![10, 11, 12],
+            segment_radii_m: vec![0.025, 0.022, 0.018],
+            max_bend_per_joint_deg: 6.0,
+            segment_lengths_m: vec![0.06, 0.06, 0.06],
+            bend_cone_range_deg: 18.0, // base = 6 deg, mid = 15 deg, tip = 24 deg
+        });
+
+        let ang = |ov: &BonePoseOverride| -> f32 {
+            Quat::from_array(ov.local_rotation.unwrap())
+                .to_axis_angle()
+                .1
+                .to_degrees()
+        };
+
+        // 1. Shallow insertion (`depth = 0.02`): only distal tip (`idx = 2`) is inside; proximal
+        //    segments (`seg_depth <= -entry_radius`) stay weight 0 / identity.
+        input.probe_tip_world = Vec3::new(0.0, 0.02, 0.0);
+        let shallow = solve_corridor_contact(&input);
+        assert_eq!(shallow.chain_bone_overrides[0].weight, 0.0);
+        assert_eq!(shallow.chain_bone_overrides[1].weight, 0.0);
+        assert!((shallow.chain_bone_overrides[2].weight - 1.0).abs() < 1e-6);
+        assert!(ang(&shallow.chain_bone_overrides[0]) < 1e-4);
+        assert!(ang(&shallow.chain_bone_overrides[1]) < 1e-4);
+
+        // 2. Deep insertion (`depth = 0.20`): all 3 segments engage with progressive bend limits
+        //    (base <= 6 deg, mid <= 15 deg, tip <= 24 deg).
+        input.probe_tip_world = Vec3::new(0.0, 0.20, 0.0);
+        let deep = solve_corridor_contact(&input);
+        let a0 = ang(&deep.chain_bone_overrides[0]);
+        let a1 = ang(&deep.chain_bone_overrides[1]);
+        let a2 = ang(&deep.chain_bone_overrides[2]);
+        assert!(a0 <= 6.01 && a0 > 5.0, "base joint should clamp near 6 deg, got {a0:.2}");
+        assert!(a1 <= 15.01 && a1 > 10.0, "mid joint should bend more than base (<=15), got {a1:.2}");
+        assert!(a2 <= 24.01 && a2 > a1, "tip joint should bend widest (<=24), got {a2:.2}");
+
+        // 3. Incoming tilted probe aligns smoothly from `probe_base_rot` into straight corridor `+Y`.
+        let mut tilted = input.clone();
+        tilted.corridor.curve_bend_deg = [0.0, 0.0];
+        let base_rot = Quat::from_rotation_z(20.0_f32.to_radians());
+        tilted.probe_base_world = TransformPod::from_glam(Vec3::new(0.0, -0.20, 0.0), base_rot);
+        tilted.probe_tip_world = Vec3::new(0.0, 0.18, 0.0);
+        let out_t = solve_corridor_contact(&tilted);
+        let q0 = Quat::from_array(out_t.chain_bone_overrides[0].local_rotation.unwrap());
+        let q1 = Quat::from_array(out_t.chain_bone_overrides[1].local_rotation.unwrap());
+        let q2 = Quat::from_array(out_t.chain_bone_overrides[2].local_rotation.unwrap());
+        let final_dir = (base_rot * q0 * q1 * q2) * Vec3::Y;
+        assert!(
+            final_dir.dot(Vec3::Y) > 0.999,
+            "chain must align tilted incoming probe_base_rot into corridor +Y, got {final_dir:?}"
+        );
+    }
+
+    #[test]
+    fn approach_angle_deg_rejects_rear_hemisphere_capture() {
+        let mut input = base_input();
+        input.chain = Some(ChainProbeGeometry {
+            chain_bone_ids: vec![10, 11],
+            segment_radii_m: vec![0.02, 0.018],
+            max_bend_per_joint_deg: 15.0,
+            ..Default::default()
+        });
+        input.corridor.curve_bend_deg = [25.0, 0.0];
+
+        let opts = CorridorExtendedOptions {
+            cone_hysteresis: Some(CorridorConeHysteresisConfig {
+                aim_angle_deg: 25.0,
+                hold_aim_angle_deg: 40.0,
+                approach_angle_deg: Some(100.0),
+            }),
+            probe_axis_world: Some(Vec3::Y),
+            ..Default::default()
+        };
+
+        // Probe base behind the corridor (`y = +0.20` -> 180 deg from outward normal `-Y`).
+        input.probe_base_world = TransformPod::from_glam(Vec3::new(0.0, 0.20, 0.0), Quat::IDENTITY);
+        input.probe_tip_world = Vec3::new(0.02, 0.05, 0.0);
+        let mut st = CorridorHysteresisState::default();
+        let rear = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert!(!rear.cone_locked);
+        assert_eq!(rear.approach_weight, 0.0);
+        assert!(!rear.base.telemetry.entry_contact);
+        assert_eq!(rear.base.probe_position_correction_world, Vec3::ZERO);
+        assert_eq!(rear.base.telemetry.anticipated_radial_strain, 0.0);
+        assert!(rear.base.chain_bone_overrides.iter().all(|o| o.weight == 0.0));
+
+        // Probe base in front (`y = -0.20` -> 0 deg from outward normal `-Y`) engages cleanly.
+        input.probe_base_world = TransformPod::from_glam(Vec3::new(0.0, -0.20, 0.0), Quat::IDENTITY);
+        let front = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert!(front.cone_locked);
+        assert!((front.approach_weight - 1.0).abs() < 1e-6);
+        assert!(front.base.telemetry.entry_contact);
+    }
+
+    #[test]
+    fn select_best_corridor_aim_weighted_arbitration_and_lock_hysteresis() {
+        let geom = default_corridor();
+        let candidates = [
+            CorridorCandidate {
+                id: "corridor_a",
+                corridor_world: TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.0), Quat::IDENTITY),
+                corridor: geom.clone(),
+                approach_angle_deg: 100.0,
+                aim_angle_deg: 25.0,
+                hold_aim_angle_deg: 40.0,
+            },
+            CorridorCandidate {
+                id: "corridor_b",
+                corridor_world: TransformPod::from_glam(
+                    Vec3::new(0.0, 0.0, 0.08),
+                    Quat::from_rotation_x(20.0_f32.to_radians()),
+                ),
+                corridor: geom.clone(),
+                approach_angle_deg: 100.0,
+                aim_angle_deg: 25.0,
+                hold_aim_angle_deg: 40.0,
+            },
+            // Rear-hemisphere candidate facing opposite direction must never be selected.
+            CorridorCandidate {
+                id: "corridor_backside",
+                corridor_world: TransformPod::from_glam(
+                    Vec3::new(0.0, 0.0, 0.04),
+                    Quat::from_rotation_z(std::f32::consts::PI),
+                ),
+                corridor: geom,
+                approach_angle_deg: 100.0,
+                aim_angle_deg: 25.0,
+                hold_aim_angle_deg: 40.0,
+            },
+        ];
+
+        let cfg = CorridorSelectionConfig::default();
+        let base = TransformPod::from_glam(Vec3::new(0.0, -0.20, 0.04), Quat::IDENTITY);
+        let tip = Vec3::new(0.0, -0.02, 0.04);
+
+        // Aiming straight `+Y` selects `corridor_a`.
+        let r1 = select_best_corridor(base, tip, Some(Vec3::Y), &candidates, None, &cfg);
+        assert_eq!(r1.selected_id.as_deref(), Some("corridor_a"));
+        assert!(r1.aim_angle_deg < 1e-3);
+        assert!(r1.score.is_finite() && r1.score > 2.0);
+
+        // Slight 12 deg tilt toward `corridor_b` while locked on `corridor_a` stays sticky (anti-chatter).
+        let axis_12 = Quat::from_rotation_x(12.0_f32.to_radians()) * Vec3::Y;
+        let r_hold =
+            select_best_corridor(base, tip, Some(axis_12), &candidates, Some("corridor_a"), &cfg);
+        assert_eq!(r_hold.selected_id.as_deref(), Some("corridor_a"));
+
+        // Clear 35 deg re-aim toward `corridor_b` overcomes lock bonus and switches cleanly.
+        let axis_35 = Quat::from_rotation_x(35.0_f32.to_radians()) * Vec3::Y;
+        let r_switch =
+            select_best_corridor(base, tip, Some(axis_35), &candidates, Some("corridor_a"), &cfg);
+        assert_eq!(r_switch.selected_id.as_deref(), Some("corridor_b"));
+
+        // Aiming backwards (`-Y`) rejects every candidate.
+        let r_none = select_best_corridor(base, tip, Some(-Vec3::Y), &candidates, None, &cfg);
+        assert_eq!(r_none.selected_id, None);
+    }
+
+    #[test]
+    fn motion_smoothing_sliding_hysteresis_peak_impact_and_deep_bulge_telemetry() {
+        let mut input = base_input();
+        input.dt = 1.0 / 60.0;
+        let opts = CorridorExtendedOptions {
+            hand_grip: Some(HandGripConformingConfig::default()),
+            ..Default::default()
+        };
+        let mut st = CorridorHysteresisState::default();
+
+        // 1. Inward thrust from 0.02 -> 0.14 in 6 steps (+1.2 m/s): activates sliding, drag, rub.
+        let mut prev_d = 0.02_f32;
+        for step in 1..=6 {
+            let d = 0.02 + step as f32 * 0.02;
+            input.prev_depth_m = Some(prev_d);
+            input.probe_tip_world = Vec3::new(0.0, d, 0.0);
+            let out = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+            assert_eq!(out.base.telemetry.impact_impulse, 0.0);
+            prev_d = d;
+        }
+        assert!(st.smoothed_axial_vel_mps > 0.5);
+        assert!(st.is_sliding);
+
+        // 2. Peak-depth reversal (0.14 -> 0.13, -0.6 m/s) fires one-shot impact impulse + follow-through.
+        input.prev_depth_m = Some(0.14);
+        input.probe_tip_world = Vec3::new(0.0, 0.13, 0.0);
+        let rev = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert!(
+            rev.base.telemetry.impact_impulse > 0.2,
+            "peak-depth reversal should fire impact_impulse, got {}",
+            rev.base.telemetry.impact_impulse
+        );
+        assert!(rev.base.telemetry.is_sliding);
+        assert!(rev.base.telemetry.rub_intensity > 0.0);
+        assert!(rev.base.telemetry.follow_through_m.abs() > 1e-4);
+
+        // 3. Immediate second stroke+reversal within 0.15s cooldown is suppressed.
+        input.prev_depth_m = Some(0.13);
+        input.probe_tip_world = Vec3::new(0.0, 0.15, 0.0);
+        let _ = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        input.prev_depth_m = Some(0.15);
+        input.probe_tip_world = Vec3::new(0.0, 0.14, 0.0);
+        let sup = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert_eq!(sup.base.telemetry.impact_impulse, 0.0);
+
+        // 4. Sliding stop debounce: remains `is_sliding` across a short stall (<0.12s), then clears.
+        input.dt = 0.02;
+        input.prev_depth_m = Some(0.14);
+        input.probe_tip_world = Vec3::new(0.0, 0.14, 0.0);
+        // Settle EMA below 0.025 m/s while checking debounce grace prevents instant drop.
+        let mut saw_grace_hold = false;
+        let mut cleared_sliding = false;
+        for _ in 0..25 {
+            let s = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+            if s.base.telemetry.smoothed_axial_vel_mps.abs() <= 0.025
+                && s.base.telemetry.is_sliding
+            {
+                saw_grace_hold = true;
+            }
+            if !s.base.telemetry.is_sliding {
+                cleared_sliding = true;
+                break;
+            }
+        }
+        assert!(saw_grace_hold, "is_sliding must hold during 0.12s grace window");
+        assert!(cleared_sliding, "is_sliding must deactivate after >= 0.12s stall");
+
+        // 5. Deep bulge factor ramps smoothly over normalized_depth in [0.35, 1.0].
+        input.prev_depth_m = Some(0.05);
+        input.probe_tip_world = Vec3::new(0.0, 0.05, 0.0); // normalized_depth = 0.25 <= 0.35
+        let b_shallow = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert_eq!(b_shallow.base.telemetry.deep_bulge_factor, 0.0);
+
+        input.prev_depth_m = Some(0.14);
+        input.probe_tip_world = Vec3::new(0.0, 0.14, 0.0); // normalized_depth = 0.70
+        let b_mid = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert!(b_mid.base.telemetry.deep_bulge_factor > 0.2);
+
+        // 6. Bottom-out impact after cooldown has expired (0.14 -> 0.20 in 0.05s = +1.2 m/s).
+        input.dt = 0.05;
+        input.prev_depth_m = Some(0.14);
+        input.probe_tip_world = Vec3::new(0.0, 0.20, 0.0);
+        let bottom = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert!(bottom.base.telemetry.impact_impulse > 0.5);
+        assert!((bottom.base.telemetry.deep_bulge_factor - 0.50).abs() < 1e-5);
+
+        // Immediate withdrawal from bottom-out must not double-trigger.
+        input.prev_depth_m = Some(0.20);
+        input.probe_tip_world = Vec3::new(0.0, 0.18, 0.0);
+        let after_bottom = solve_corridor_contact_extended(&input, &opts, Some(&mut st));
+        assert_eq!(after_bottom.base.telemetry.impact_impulse, 0.0);
     }
 }

@@ -13,6 +13,10 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    body_profile::{
+        DirectionalBodyMetricsMm, GarmentRefitMode, GarmentRefitParams, ResolvedBodyProfile,
+    },
+    garment::{GarmentRegistry, GarmentSlot, GarmentState},
     ik::solve_two_bone_ik,
     local_sdf::LocalSdfGrid,
     manifest::{ContactProfileSpec, ContactRuleMode, ContactRuleSpec, NodeSpec},
@@ -114,8 +118,18 @@ pub fn target_bone_or_socket_to_proxy_parts(
     pack_id: &str,
     snapshot: Option<&ManifestSnapshot>,
 ) -> &'static [&'static str] {
+    target_bone_or_socket_to_proxy_parts_for_actor(bone_or_socket, pack_id, snapshot, None)
+}
+
+/// Actor-scoped variant of [`target_bone_or_socket_to_proxy_parts`] honoring `actor_profile` socket overrides.
+pub fn target_bone_or_socket_to_proxy_parts_for_actor(
+    bone_or_socket: Option<&str>,
+    pack_id: &str,
+    snapshot: Option<&ManifestSnapshot>,
+    actor_profile: Option<&ResolvedBodyProfile>,
+) -> &'static [&'static str] {
     if let (Some(name), Some(snap)) = (bone_or_socket, snapshot) {
-        if let Some(socket) = snap.resolve_socket(pack_id, name) {
+        if let Some(socket) = snap.resolve_socket_for_actor(pack_id, name, actor_profile) {
             if let Some(slice) = socket.proxy_part.as_deref().and_then(canonical_proxy_part_slice) {
                 return slice;
             }
@@ -311,6 +325,176 @@ pub fn build_actor_torso_ellipsoids(
     [pelvis, belly, chest]
 }
 
+/// Build `[pelvis, belly, chest]` oriented ellipsoids honoring exact directional anterior/posterior
+/// millimeter measurements (`DirectionalBodyMetricsMm`), [`GarmentRefitParams`] compression/armor
+/// multipliers, and active garment thicknesses.
+pub fn build_actor_torso_ellipsoids_with_directional(
+    root: TransformPod,
+    skel: SkeletonMetrics,
+    bones: &[(u16, TransformPod)],
+    directional: DirectionalBodyMetricsMm,
+    refit_params: GarmentRefitParams,
+    torso_thickness_mm: f32,
+    lower_thickness_mm: f32,
+) -> [OrientedEllipsoid; 3] {
+    let ant_mult = refit_params.effective_anterior_mult();
+    let post_mult = refit_params.effective_posterior_mult();
+    let width_mult = refit_params.effective_width_mult();
+    let torso_pad = if torso_thickness_mm.is_finite() {
+        torso_thickness_mm.max(0.0) / 1000.0
+    } else {
+        0.0
+    };
+    let lower_pad = if lower_thickness_mm.is_finite() {
+        lower_thickness_mm.max(0.0) / 1000.0
+    } else {
+        0.0
+    };
+
+    let bone_or = |id: u16| -> (Vec3, Quat) {
+        let fb = spine_bone_fallback(root, skel, id);
+        bone_pos_rot(bones, id, fb)
+    };
+    let (p_pelvis, r_pelvis) = bone_or(SKEL_PELVIS);
+    let (p_spine0, r_spine0) = bone_or(SKEL_SPINE0);
+    let (p_spine1, r_spine1) = bone_or(SKEL_SPINE1);
+    let (p_spine2, r_spine2) = bone_or(SKEL_SPINE2);
+    let (p_spine3, r_spine3) = bone_or(SKEL_SPINE3);
+
+    let make_dir = |ant_mm: u16, post_mm: u16, width_mm: u16, pad_m: f32| -> (f32, f32, f32) {
+        let ant_m = (ant_mm as f32 / 1000.0) * ant_mult;
+        let post_m = (post_mm as f32 / 1000.0) * post_mult;
+        let rx = ((width_mm as f32 / 1000.0) * 0.5 * width_mult + pad_m).max(0.05);
+        let ry = ((ant_m + post_m) * 0.5 + pad_m).max(0.04);
+        let shift_y = -(ant_m - post_m) * 0.5;
+        (shift_y, rx, ry)
+    };
+
+    let (pel_shift, pel_rx, pel_ry) = make_dir(
+        directional.pelvis_anterior_mm,
+        directional.pelvis_posterior_mm,
+        directional.hip_width_mm,
+        lower_pad,
+    );
+    let pel_rz = ((p_spine0 - p_pelvis).length() * 0.78).clamp(0.08, 0.16) + lower_pad;
+    let pelvis = OrientedEllipsoid {
+        center: (p_pelvis + r_pelvis * Vec3::new(0.0, pel_shift, 0.01)).to_array(),
+        rotation: r_pelvis.to_array(),
+        radii: [pel_rx, pel_ry, pel_rz],
+    };
+
+    let belly_rot = r_spine0.slerp(r_spine1, 0.5).normalize();
+    let (belly_shift, belly_rx, belly_ry) = make_dir(
+        directional.belly_anterior_mm,
+        directional.belly_posterior_mm,
+        directional.waist_width_mm,
+        torso_pad,
+    );
+    let belly_rz = ((p_spine2 - p_spine0).length() * 0.55).clamp(0.09, 0.18) + torso_pad;
+    let belly_mid = (p_spine0 + p_spine1) * 0.5;
+    let belly = OrientedEllipsoid {
+        center: (belly_mid + belly_rot * Vec3::new(0.0, belly_shift, 0.0)).to_array(),
+        rotation: belly_rot.to_array(),
+        radii: [belly_rx, belly_ry, belly_rz],
+    };
+
+    let chest_rot = r_spine2.slerp(r_spine3, 0.5).normalize();
+    let (chest_shift, chest_rx, chest_ry) = make_dir(
+        directional.chest_anterior_mm,
+        directional.chest_posterior_mm,
+        directional.chest_width_mm,
+        torso_pad,
+    );
+    let chest_rz = ((p_spine3 - p_spine2).length() * 1.15).clamp(0.12, 0.22) + torso_pad;
+    let chest_mid = p_spine2.lerp(p_spine3, 0.58);
+    let chest = OrientedEllipsoid {
+        center: (chest_mid + chest_rot * Vec3::new(0.0, chest_shift, 0.0)).to_array(),
+        rotation: chest_rot.to_array(),
+        radii: [chest_rx, chest_ry, chest_rz],
+    };
+
+    [pelvis, belly, chest]
+}
+
+/// Resolve an actor-scoped watertight [`ActorBodyVolume`] honoring:
+/// - `profile`'s directional anterior/posterior/width/limb metrics (`DirectionalBodyMetricsMm`),
+/// - `refit_mode` (`GarmentRefitMode` radial compression/armor scaling), and
+/// - real active garment thicknesses per body region from `garment_states`.
+///
+/// Two actors with different `body_profile.toml` profiles in the same paired scene resolve
+/// completely independent volumes with zero shared-state clobbering.
+pub fn resolve_body_volume_for_actor(
+    rig: &ActorRigPose,
+    fallback_skel: SkeletonMetrics,
+    profile: Option<&ResolvedBodyProfile>,
+    refit_mode: GarmentRefitMode,
+    garment_states: Option<&BTreeMap<GarmentSlot, (GarmentState, f32)>>,
+) -> ActorBodyVolume {
+    let skel = profile.map_or(fallback_skel, |p| p.effective_metrics);
+    let directional = profile.map_or_else(
+        || DirectionalBodyMetricsMm::from_skeleton_metrics(fallback_skel),
+        |p| p.directional_mm,
+    );
+    let refit_params = profile.map_or_else(
+        || refit_mode.default_params(),
+        |p| p.effective_refit(refit_mode),
+    );
+    let (torso_mm, lower_mm, limb_mm) = if let Some(states) = garment_states {
+        (
+            GarmentRegistry::active_thickness_mm_for_part(states, "chest"),
+            GarmentRegistry::active_thickness_mm_for_part(states, "pelvis"),
+            GarmentRegistry::active_thickness_mm_for_part(states, "l_forearm"),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let mut vol = ActorBodyVolume::from_rig_pose_with_garment_thickness(
+        rig, skel, torso_mm, lower_mm, limb_mm,
+    );
+    let [pelvis, belly, chest] = build_actor_torso_ellipsoids_with_directional(
+        rig.root,
+        skel,
+        &rig.bones,
+        directional,
+        refit_params,
+        torso_mm,
+        lower_mm,
+    );
+    vol.pelvis = pelvis;
+    vol.belly = belly;
+    vol.chest = chest;
+
+    // Apply directional arm/thigh radii + refit radial scale cleanly to limbs.
+    let rad_scale = refit_params.sanitized().radial_scale;
+    let limb_pad = if limb_mm.is_finite() {
+        limb_mm.max(0.0) / 1000.0
+    } else {
+        0.0
+    };
+    let lower_pad = if lower_mm.is_finite() {
+        lower_mm.max(0.0) / 1000.0
+    } else {
+        0.0
+    };
+    let arm_r = ((directional.arm_radius_mm as f32 / 1000.0) * rad_scale).max(0.020) + limb_pad;
+    let forearm_r = (arm_r * 0.84).max(0.018);
+    let thigh_r =
+        ((directional.thigh_radius_mm as f32 / 1000.0) * rad_scale).max(0.030) + lower_pad;
+    let calf_r = (thigh_r * 0.78).max(0.024);
+
+    vol.l_upper_arm.radius = arm_r;
+    vol.r_upper_arm.radius = arm_r;
+    vol.l_forearm.radius = forearm_r;
+    vol.r_forearm.radius = forearm_r;
+    vol.l_thigh.radius = thigh_r;
+    vol.r_thigh.radius = thigh_r;
+    vol.l_calf.radius = calf_r;
+    vol.r_calf.radius = calf_r;
+
+    vol
+}
+
 /// 2-iteration lower-limb (`mid -> end`) capsule push-out around partner torso ellipsoids
 /// (`[pelvis, belly, chest]`). Keeps `pole` finite and non-collinear with `upper -> target`.
 pub fn push_limb_pole_out_of_torso(
@@ -482,10 +666,12 @@ impl ActorBodyVolume {
             let delta = p_calf - p_foot;
             let len = delta.length();
             let up_dir = if len > 1e-6 { delta / len } else { Vec3::Z };
-            // Keep the fat calf capsule's lower endpoint above the foot sole when the shin tilts
-            // during standing knee flexion without inflating kneeling/prone shins.
-            let trim = if p_calf.z > p_foot.z + calf_r && up_dir.z > 0.25 {
-                ((calf_r - foot_r).max(0.0) / up_dir.z).min(len * 0.5)
+            // Continuously taper the calf capsule endpoint away from the narrow ankle whenever
+            // the knee sits above the ankle, eliminating discontinuous ground-penetration cliffs
+            // as an actor blends smoothly from standing into kneeling.
+            let needed_dz = (calf_r - foot_r).max(0.0);
+            let trim = if up_dir.z > 1e-3 && (p_calf.z - p_foot.z) > needed_dz {
+                (needed_dz / up_dir.z).clamp(calf_ankle_trim, len * 0.5)
             } else {
                 calf_ankle_trim
             };
@@ -1911,6 +2097,7 @@ mod tests {
             posture_out: None,
             euphoria_stiffness: BTreeMap::new(),
             contact_anchor: None,
+            contact_anchors: Vec::new(),
             contact_profile: Some("base".into()),
             contact_rules: vec![
                 ContactRuleSpec {
@@ -1933,6 +2120,7 @@ mod tests {
             keyframes: vec![],
             entry_match: crate::pose_match::EntryMatchMode::None,
             inertialize_half_life_sec: None,
+            intensity_rate_range: None,
         };
 
         let rules = resolve_node_contact_rules(&node, &profiles, Some("test"));

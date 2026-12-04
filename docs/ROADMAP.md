@@ -2,7 +2,7 @@
 
 > **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the updated 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.
 
-**Baseline Commit:** `d84b408` + **Phase 3.5 Complete** (`backlot-vfs`, `QuestGraph`, `backlot-audio`, Stage 10C DX, DX12 Overlay & Perf HUD, Live Studio Profiler/Logs/Streaming, Safe Mode + `ModBisectSession`, `backlot-cli` onboarding/watch/sim-plugin/bundles, and built-in Pause Menu tabs & Toast UX tracked in [`docs/ARCHITECTURE.md`](ARCHITECTURE.md))
+**Baseline Commit:** `d84b408` + **Phase 3.5 & Phases A–F Complete** (verified 48-byte `RageTransformV` SQT + `CrFrame` Stage-1 hooks, Level-0 grounding & auto `foot_lock`, `AnchorModelCatalog`, 4-tier `body_profile.toml` + `GarmentActionKind`/`GarmentRefitMode`, corridor Cubic Hermite `depth_waypoints` + 3-knob biomechanics, 27-row `[F9]` Live Body Calibrator, offline `calibrate-mesh` + standalone `body_profile.toml` linter, upgraded 3D Live Studio, Blender 1-click Quick-Pack / Body Profile / Preflight UX, `backlot-vfs`, `QuestGraph`, `backlot-audio`, DX12 Overlay & Perf HUD, Safe Mode + `ModBisectSession` tracked in [`docs/ARCHITECTURE.md`](ARCHITECTURE.md))
 **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for current Phase 0–4 completion checklists, CI baselines, and Phase 1 PoCs ([`showcase/phase1-pocs/`](../showcase/phase1-pocs/README.md)).
 **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned  
 

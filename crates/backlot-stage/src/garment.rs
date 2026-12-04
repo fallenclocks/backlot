@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
-use backlot_bridge::{SkeletonMetrics, WearableFlags};
+use backlot_bridge::{GarmentActionKind, SkeletonMetrics, WearableFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{SocketKind, SocketSpec};
+use crate::{
+    body_profile::GarmentRefitMode,
+    manifest::{SocketKind, SocketSpec},
+};
 
 /// Semantic clothing/wearable slot on a humanoid actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -140,10 +143,11 @@ impl GarmentState {
     }
 }
 
-/// Drawable/texture target and physical thickness for a non-worn garment state.
+/// Drawable/texture target, engine-agnostic action, refit mode, and physical thickness for a non-worn garment state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GarmentVariantSpec {
+    #[serde(default)]
     pub drawable_id: i32,
     #[serde(default)]
     pub texture_id: i32,
@@ -151,6 +155,23 @@ pub struct GarmentVariantSpec {
     pub thickness_mm: f32,
     #[serde(default)]
     pub exposes_flags: Vec<String>,
+    #[serde(default)]
+    pub action: Option<GarmentActionKind>,
+    #[serde(default)]
+    pub refit_mode: Option<GarmentRefitMode>,
+}
+
+impl GarmentVariantSpec {
+    /// Resolve the concrete [`GarmentActionKind`] for this variant, falling back to a
+    /// backward-compatible `ComponentSwap` derived from `(drawable_id, texture_id)`.
+    pub fn effective_action(&self, target_state: GarmentState) -> GarmentActionKind {
+        self.action.unwrap_or(GarmentActionKind::ComponentSwap {
+            item_hash: 0,
+            drawable_id: self.drawable_id,
+            texture_id: self.texture_id,
+            drop_as_prop: target_state == GarmentState::Removed,
+        })
+    }
 }
 
 /// Declarative rule mapping a worn garment drawable to its `open`, `displaced`, and `removed` variants.
@@ -164,12 +185,41 @@ pub struct GarmentRuleSpec {
     #[serde(default)]
     pub worn_thickness_mm: f32,
     #[serde(default)]
+    pub worn_action: Option<GarmentActionKind>,
+    #[serde(default)]
+    pub worn_refit_mode: Option<GarmentRefitMode>,
+    #[serde(default)]
     pub open: Option<GarmentVariantSpec>,
     #[serde(default)]
     pub displaced: Option<GarmentVariantSpec>,
     #[serde(default)]
     pub removed: Option<GarmentVariantSpec>,
 }
+
+impl GarmentRuleSpec {
+    /// Resolve the concrete [`GarmentActionKind`] when transitioning to `Worn`.
+    pub fn effective_worn_action(&self, texture_id: i32) -> GarmentActionKind {
+        self.worn_action
+            .unwrap_or(GarmentActionKind::ComponentSwap {
+                item_hash: 0,
+                drawable_id: self.worn_drawable_id,
+                texture_id,
+                drop_as_prop: false,
+            })
+    }
+}
+
+/// Canonical `WearableFlags` managed by composite garment evaluation.
+pub const MANAGED_GARMENT_WEARABLE_FLAGS: [WearableFlags; 8] = [
+    WearableFlags::HAT,
+    WearableFlags::GLASSES,
+    WearableFlags::MASK,
+    WearableFlags::JACKET,
+    WearableFlags::GLOVES,
+    WearableFlags::EXPOSED_TORSO,
+    WearableFlags::EXPOSED_LOWER,
+    WearableFlags::UNIFORM,
+];
 
 /// Compiled deterministic registry of garment state transition rules.
 #[derive(Debug, Clone, Default)]
@@ -252,6 +302,27 @@ impl GarmentRegistry {
             .find_map(|(_, rule)| Self::variant_for_rule(rule, target_state))
     }
 
+    /// Look up the first rule matching `(model_hash, slot)` when the actor's active drawable ID
+    /// is unknown. Checks exact `model_hash` first, falling back to `None` wildcard.
+    pub fn get_any_rule_for_slot(
+        &self,
+        model_hash: Option<u64>,
+        slot: GarmentSlot,
+    ) -> Option<&GarmentRuleSpec> {
+        if let Some(hash) = model_hash {
+            if let Some(found) = self
+                .rules
+                .iter()
+                .find_map(|((mh, s, _), rule)| (*mh == Some(hash) && *s == slot).then_some(rule))
+            {
+                return Some(found);
+            }
+        }
+        self.rules
+            .iter()
+            .find_map(|((mh, s, _), rule)| (mh.is_none() && *s == slot).then_some(rule))
+    }
+
     fn variant_for_rule(
         rule: &GarmentRuleSpec,
         target_state: GarmentState,
@@ -262,6 +333,161 @@ impl GarmentRegistry {
             GarmentState::Displaced => rule.displaced.as_ref(),
             GarmentState::Removed => rule.removed.as_ref(),
         }
+    }
+
+    /// Evaluate composite multi-slot [`WearableFlags`] across all currently tracked garment slots.
+    ///
+    /// Multi-slot coverage invariants:
+    /// - `EXPOSED_TORSO` is set ONLY when at least one torso slot (`Outerwear`, `Top`, `UnderTop`)
+    ///   is tracked AND every tracked torso slot currently exposes the torso (e.g. `Outerwear`
+    ///   opened/removed while `Top` is still `Worn` keeps `EXPOSED_TORSO` clear!).
+    /// - `EXPOSED_LOWER` is set ONLY when at least one lower slot (`Bottom`, `UnderBottom`)
+    ///   is tracked AND every tracked lower slot exposes the lower body.
+    /// - Variant `exposes_flags` are only applied when the slot's current state is NOT `Worn`,
+    ///   so returning a slot to `Worn` cleanly clears any previously set `exposes_flags`.
+    pub fn compute_composite_wearable_flags(
+        states: &BTreeMap<GarmentSlot, (GarmentState, f32)>,
+        variants: &BTreeMap<GarmentSlot, &GarmentVariantSpec>,
+    ) -> WearableFlags {
+        let mut flags = WearableFlags::empty();
+
+        if let Some(&(st, _)) = states.get(&GarmentSlot::Hat) {
+            if st != GarmentState::Removed {
+                flags |= WearableFlags::HAT;
+            }
+        }
+        if let Some(&(st, _)) = states.get(&GarmentSlot::Eyewear) {
+            if st != GarmentState::Removed {
+                flags |= WearableFlags::GLASSES;
+            }
+        }
+        if let Some(&(st, _)) = states.get(&GarmentSlot::Mask) {
+            if st != GarmentState::Removed {
+                flags |= WearableFlags::MASK;
+            }
+        }
+        if let Some(&(st, _)) = states.get(&GarmentSlot::Outerwear) {
+            if matches!(st, GarmentState::Worn | GarmentState::Open) {
+                flags |= WearableFlags::JACKET;
+            }
+        }
+        if let Some(&(st, _)) = states.get(&GarmentSlot::Gloves) {
+            if st != GarmentState::Removed {
+                flags |= WearableFlags::GLOVES;
+            }
+        }
+
+        let variant_exposes = |slot: GarmentSlot, state: GarmentState, target: WearableFlags| -> bool {
+            if state == GarmentState::Worn {
+                return false;
+            }
+            variants.get(&slot).is_some_and(|var| {
+                var.exposes_flags
+                    .iter()
+                    .any(|f| WearableFlags::from_canonical_name(f) == Some(target))
+            })
+        };
+
+        // Multi-slot torso coverage across Outerwear + Top + UnderTop.
+        let mut any_torso_tracked = false;
+        let mut any_torso_covering = false;
+        for slot in [GarmentSlot::Outerwear, GarmentSlot::Top, GarmentSlot::UnderTop] {
+            if let Some(&(st, _)) = states.get(&slot) {
+                any_torso_tracked = true;
+                let explicitly_exposed = variant_exposes(slot, st, WearableFlags::EXPOSED_TORSO);
+                let covers = match slot {
+                    // Outerwear covers the torso when Worn (Open jacket exposes underlying layers).
+                    GarmentSlot::Outerwear => st == GarmentState::Worn && !explicitly_exposed,
+                    GarmentSlot::Top | GarmentSlot::UnderTop => {
+                        matches!(st, GarmentState::Worn | GarmentState::Open) && !explicitly_exposed
+                    }
+                    _ => false,
+                };
+                if covers {
+                    any_torso_covering = true;
+                }
+            }
+        }
+        if any_torso_tracked && !any_torso_covering {
+            flags |= WearableFlags::EXPOSED_TORSO;
+        }
+
+        // Multi-slot lower coverage across Bottom + UnderBottom.
+        let mut any_lower_tracked = false;
+        let mut any_lower_covering = false;
+        for slot in [GarmentSlot::Bottom, GarmentSlot::UnderBottom] {
+            if let Some(&(st, _)) = states.get(&slot) {
+                any_lower_tracked = true;
+                let explicitly_exposed = variant_exposes(slot, st, WearableFlags::EXPOSED_LOWER);
+                let covers =
+                    matches!(st, GarmentState::Worn | GarmentState::Open) && !explicitly_exposed;
+                if covers {
+                    any_lower_covering = true;
+                }
+            }
+        }
+        if any_lower_tracked && !any_lower_covering {
+            flags |= WearableFlags::EXPOSED_LOWER;
+        }
+
+        // Apply non-coverage explicit `exposes_flags` from active non-Worn variants only.
+        for (&slot, &(st, _)) in states {
+            if st == GarmentState::Worn {
+                continue;
+            }
+            if let Some(var) = variants.get(&slot) {
+                for flag_name in &var.exposes_flags {
+                    if let Some(flag) = WearableFlags::from_canonical_name(flag_name) {
+                        if flag != WearableFlags::EXPOSED_TORSO
+                            && flag != WearableFlags::EXPOSED_LOWER
+                        {
+                            flags |= flag;
+                        }
+                    }
+                }
+            }
+        }
+
+        flags
+    }
+
+    /// Compute `(WearableFlags, equipped)` transitions between `prev` and `next` composite masks
+    /// across all managed garment wearable bits (cleanly clearing flags returning to `false`).
+    pub fn diff_composite_wearable_flags(
+        prev: WearableFlags,
+        next: WearableFlags,
+    ) -> Vec<(WearableFlags, bool)> {
+        let mut out = Vec::new();
+        for flag in MANAGED_GARMENT_WEARABLE_FLAGS {
+            let was = prev.contains(flag);
+            let now = next.contains(flag);
+            if was != now {
+                out.push((flag, now));
+            }
+        }
+        out
+    }
+
+    /// Combine active per-slot [`GarmentRefitMode`]s with precedence
+    /// `RigidArmor > Compressed > Squished > Natural`.
+    pub fn effective_refit_mode(
+        modes: &BTreeMap<GarmentSlot, GarmentRefitMode>,
+    ) -> GarmentRefitMode {
+        let mut best = GarmentRefitMode::Natural;
+        let rank = |m: GarmentRefitMode| -> u8 {
+            match m {
+                GarmentRefitMode::Natural => 0,
+                GarmentRefitMode::Squished => 1,
+                GarmentRefitMode::Compressed => 2,
+                GarmentRefitMode::RigidArmor => 3,
+            }
+        };
+        for &m in modes.values() {
+            if rank(m) > rank(best) {
+                best = m;
+            }
+        }
+        best
     }
 
     /// Sum active garment thickness in millimeters for a canonical body-proxy part.
@@ -382,6 +608,14 @@ pub fn standard_garment_socket(
         compliance: None,
         max_squish_mm: None,
         sdf_path: None,
+        depth_waypoints: Vec::new(),
+        hold_aim_angle_deg: None,
+        approach_angle_deg: None,
+        segment_lengths_m: Vec::new(),
+        bend_cone_range_deg: None,
+        biomechanics: None,
+        stroke_drag: None,
+        stroke_follow_through: None,
     };
 
     match name {
@@ -443,11 +677,15 @@ mod tests {
             slot: GarmentSlot::Outerwear,
             worn_drawable_id: 12,
             worn_thickness_mm: 15.0,
+            worn_action: None,
+            worn_refit_mode: Some(GarmentRefitMode::Compressed),
             open: Some(GarmentVariantSpec {
                 drawable_id: 13,
                 texture_id: 0,
                 thickness_mm: 10.0,
                 exposes_flags: vec![],
+                action: None,
+                refit_mode: Some(GarmentRefitMode::Natural),
             }),
             displaced: None,
             removed: None,
@@ -457,11 +695,17 @@ mod tests {
             slot: GarmentSlot::Outerwear,
             worn_drawable_id: 12,
             worn_thickness_mm: 18.0,
+            worn_action: None,
+            worn_refit_mode: None,
             open: Some(GarmentVariantSpec {
                 drawable_id: 23,
                 texture_id: 1,
                 thickness_mm: 12.0,
                 exposes_flags: vec!["exposed_torso".into()],
+                action: Some(GarmentActionKind::WearableState {
+                    state_hash: 0x1234_5678,
+                }),
+                refit_mode: Some(GarmentRefitMode::Squished),
             }),
             displaced: None,
             removed: None,
@@ -471,15 +715,73 @@ mod tests {
             .lookup(Some(0xDEAD_BEEF), GarmentSlot::Outerwear, 12, GarmentState::Open)
             .expect("exact match");
         assert_eq!(exact.drawable_id, 23);
+        assert_eq!(
+            exact.effective_action(GarmentState::Open),
+            GarmentActionKind::WearableState {
+                state_hash: 0x1234_5678
+            }
+        );
 
         let fallback = reg
             .lookup(Some(0x1234), GarmentSlot::Outerwear, 12, GarmentState::Open)
             .expect("wildcard fallback");
         assert_eq!(fallback.drawable_id, 13);
+        assert!(matches!(
+            fallback.effective_action(GarmentState::Open),
+            GarmentActionKind::ComponentSwap { drawable_id: 13, .. }
+        ));
 
         assert!(reg
             .lookup(Some(0xDEAD_BEEF), GarmentSlot::Outerwear, 12, GarmentState::Worn)
             .is_none());
+    }
+
+    #[test]
+    fn composite_wearable_flags_requires_all_torso_slots_exposed_and_clears_on_worn() {
+        let open_var = GarmentVariantSpec {
+            drawable_id: 13,
+            texture_id: 0,
+            thickness_mm: 4.0,
+            exposes_flags: vec!["exposed_torso".into(), "uniform".into()],
+            action: None,
+            refit_mode: None,
+        };
+
+        // 1. Outerwear removed, Top still Worn -> EXPOSED_TORSO must remain CLEAR!
+        let mut states = BTreeMap::new();
+        states.insert(GarmentSlot::Outerwear, (GarmentState::Removed, 0.0));
+        states.insert(GarmentSlot::Top, (GarmentState::Worn, 4.0));
+        states.insert(GarmentSlot::UnderTop, (GarmentState::Worn, 2.0));
+        let mut variants: BTreeMap<GarmentSlot, &GarmentVariantSpec> = BTreeMap::new();
+        variants.insert(GarmentSlot::Outerwear, &open_var);
+
+        let f1 = GarmentRegistry::compute_composite_wearable_flags(&states, &variants);
+        assert!(!f1.contains(WearableFlags::EXPOSED_TORSO));
+        assert!(!f1.contains(WearableFlags::JACKET));
+
+        // 2. Top removed, UnderTop still Worn -> EXPOSED_TORSO still CLEAR!
+        states.insert(GarmentSlot::Top, (GarmentState::Removed, 0.0));
+        let f2 = GarmentRegistry::compute_composite_wearable_flags(&states, &variants);
+        assert!(!f2.contains(WearableFlags::EXPOSED_TORSO));
+
+        // 3. UnderTop also Displaced -> now Outerwear + Top + UnderTop all expose -> EXPOSED_TORSO SET!
+        states.insert(GarmentSlot::UnderTop, (GarmentState::Displaced, 1.0));
+        let f3 = GarmentRegistry::compute_composite_wearable_flags(&states, &variants);
+        assert!(f3.contains(WearableFlags::EXPOSED_TORSO));
+        assert!(f3.contains(WearableFlags::UNIFORM));
+
+        // 4. Returning Outerwear & Top to Worn clears EXPOSED_TORSO and variant exposes_flags cleanly!
+        states.insert(GarmentSlot::Outerwear, (GarmentState::Worn, 14.0));
+        states.insert(GarmentSlot::Top, (GarmentState::Worn, 4.0));
+        let f4 = GarmentRegistry::compute_composite_wearable_flags(&states, &variants);
+        assert!(!f4.contains(WearableFlags::EXPOSED_TORSO));
+        assert!(!f4.contains(WearableFlags::UNIFORM));
+        assert!(f4.contains(WearableFlags::JACKET));
+
+        let diff = GarmentRegistry::diff_composite_wearable_flags(f3, f4);
+        assert!(diff.contains(&(WearableFlags::EXPOSED_TORSO, false)));
+        assert!(diff.contains(&(WearableFlags::UNIFORM, false)));
+        assert!(diff.contains(&(WearableFlags::JACKET, true)));
     }
 
     #[test]

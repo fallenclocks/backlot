@@ -1,17 +1,160 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use backlot_bridge::{
-    hash_canonical_str, joaat, ActorStateFlags, AnimClipHash, AnimDictHash, EntityHandle,
-    InternedId, SceneCommand, WorldSnapshot,
+    bones::SKEL_R_HAND, hash_canonical_str, joaat, resolve_bone_id, ActorStateFlags, AnimClipHash,
+    AnimDictHash, EntityHandle, InternedId, SceneCommand, SceneInstanceId, TransformPod,
+    WorldSnapshot,
 };
+use glam::{Quat, Vec3};
 
 use crate::{
-    bclip::{BclipFlags, BclipLibrary},
+    bclip::{BclipFlags, BclipLibrary, BclipMarker, BclipMarkerKind, RootMotionSample},
     runner::SceneRunner,
     snapshot::AnimStreamLedger,
 };
 
 pub const DIRECT_CLIP_DEFAULT_MASK: &str = "__backlot_direct_clip";
+
+/// Recorded `.bclip` timeline marker fired when playback crosses `marker.time_ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiredBclipMarker {
+    pub actor: EntityHandle,
+    pub kind: BclipMarkerKind,
+    pub name: String,
+    pub time_sec: f32,
+}
+
+/// Detect `.bclip` markers crossed between `prev_time_sec` and `curr_time_sec` (handling loop
+/// wrap-around cleanly), record them in `fired_out`, and emit corresponding [`SceneCommand`]s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fire_crossed_bclip_markers(
+    actor: EntityHandle,
+    scene_id: SceneInstanceId,
+    actor_pos: [f32; 3],
+    markers: &[BclipMarker],
+    prev_time_sec: Option<f32>,
+    curr_time_sec: f32,
+    looping: bool,
+    mut attached_props: Option<&mut Vec<(EntityHandle, InternedId)>>,
+    fired_out: &mut Vec<FiredBclipMarker>,
+    out_cmds: &mut Vec<SceneCommand>,
+) {
+    if markers.is_empty() || !curr_time_sec.is_finite() {
+        return;
+    }
+    for marker in markers {
+        let m_sec = marker.time_ms as f32 / 1000.0;
+        let crossed = match prev_time_sec {
+            None => m_sec <= curr_time_sec + 1e-5,
+            Some(prev) if !prev.is_finite() => m_sec <= curr_time_sec + 1e-5,
+            Some(prev) if looping && curr_time_sec + 1e-5 < prev => {
+                m_sec > prev + 1e-6 || m_sec <= curr_time_sec + 1e-5
+            }
+            Some(prev) => m_sec > prev + 1e-6 && m_sec <= curr_time_sec + 1e-5,
+        };
+        if !crossed {
+            continue;
+        }
+        fired_out.push(FiredBclipMarker {
+            actor,
+            kind: marker.kind,
+            name: marker.name.clone(),
+            time_sec: m_sec,
+        });
+        match marker.kind {
+            BclipMarkerKind::AudioCue => {
+                if !marker.name.is_empty() {
+                    out_cmds.push(SceneCommand::TriggerAudioCue {
+                        actor,
+                        cue: hash_canonical_str(&marker.name),
+                        volume: 1.0,
+                    });
+                }
+            }
+            BclipMarkerKind::PropAttach => {
+                let raw = marker.name.trim();
+                if let Some(detach_name) = raw.strip_prefix("detach:") {
+                    let prop_hash = hash_canonical_str(detach_name.trim());
+                    if let Some(props) = attached_props.as_deref_mut() {
+                        props.retain(|&(a, p)| !(a == actor && p == prop_hash));
+                    }
+                    out_cmds.push(SceneCommand::DetachProp {
+                        actor,
+                        scene: scene_id,
+                        prop_model_hash: prop_hash,
+                    });
+                } else if !raw.is_empty() {
+                    let (prop_name, bone_id) = match raw.split_once('@') {
+                        Some((p, b)) if !b.trim().is_empty() => (p.trim(), resolve_bone_id(b.trim())),
+                        _ => (raw, SKEL_R_HAND),
+                    };
+                    let prop_hash = hash_canonical_str(prop_name);
+                    if let Some(props) = attached_props.as_deref_mut() {
+                        if !props.contains(&(actor, prop_hash)) {
+                            props.push((actor, prop_hash));
+                        }
+                    }
+                    out_cmds.push(SceneCommand::AttachProp {
+                        actor,
+                        scene: scene_id,
+                        prop_model_hash: prop_hash,
+                        bone_id,
+                        offset_local: [0.0; 3],
+                        rotation_local_euler_deg: [0.0; 3],
+                    });
+                }
+            }
+            BclipMarkerKind::Event | BclipMarkerKind::Hit | BclipMarkerKind::Parry => {
+                let safe_pos = if actor_pos.iter().all(|v| v.is_finite()) {
+                    actor_pos
+                } else {
+                    [0.0; 3]
+                };
+                out_cmds.push(SceneCommand::InjectGameEvent {
+                    event_hash: joaat(&marker.name),
+                    source_actor: Some(actor),
+                    target_actor: None,
+                    world_pos: safe_pos,
+                    radius_m: if matches!(marker.kind, BclipMarkerKind::Hit | BclipMarkerKind::Parry)
+                    {
+                        2.0
+                    } else {
+                        1.5
+                    },
+                });
+            }
+        }
+    }
+}
+
+/// Integrate a sampled `.bclip` [`RootMotionSample`] onto `current_root`, returning `Some(next_root)`
+/// only when displacement or yaw delta is non-zero and finite.
+pub(crate) fn integrate_root_motion_delta(
+    current_root: TransformPod,
+    rm: RootMotionSample,
+) -> Option<TransformPod> {
+    let delta_local = Vec3::from_array(rm.delta_m);
+    if !delta_local.is_finite() || !rm.delta_yaw_deg.is_finite() {
+        return None;
+    }
+    if delta_local.length_squared() <= 1e-10 && rm.delta_yaw_deg.abs() <= 1e-5 {
+        return None;
+    }
+    let cur_pos = current_root.position_vec3();
+    let safe_pos = if cur_pos.is_finite() {
+        cur_pos
+    } else {
+        Vec3::ZERO
+    };
+    let cur_rot = current_root.rotation_quat();
+    let world_delta = cur_rot * delta_local;
+    let next_pos = safe_pos + world_delta;
+    let next_rot = (Quat::from_rotation_z(rm.delta_yaw_deg.to_radians()) * cur_rot).normalize();
+    if !next_pos.is_finite() || !next_rot.is_finite() {
+        return None;
+    }
+    Some(TransformPod::from_glam(next_pos, next_rot))
+}
 
 /// Playback tuning options for standalone [`DirectClipPlayer::play_clip`] calls.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +202,7 @@ struct ActiveDirectClip {
     source: DirectClipSource,
     options: DirectClipOptions,
     elapsed_sec: f32,
+    prev_sample_time_sec: Option<f32>,
     stopping: bool,
     stop_elapsed_sec: f32,
 }
@@ -69,11 +213,25 @@ struct ActiveDirectClip {
 #[derive(Debug, Default)]
 pub struct DirectClipPlayer {
     active: BTreeMap<EntityHandle, ActiveDirectClip>,
+    fired_markers: Vec<FiredBclipMarker>,
+    last_root_motion: BTreeMap<EntityHandle, RootMotionSample>,
+    attached_props: Vec<(EntityHandle, InternedId)>,
 }
 
 impl DirectClipPlayer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drain all `.bclip` timeline markers (`AudioCue`, `PropAttach`, `Event`, `Hit`, `Parry`)
+    /// fired during previous [`Self::tick`] calls.
+    pub fn drain_fired_markers(&mut self) -> Vec<FiredBclipMarker> {
+        std::mem::take(&mut self.fired_markers)
+    }
+
+    /// Return the most recent non-zero `.bclip` [`RootMotionSample`] applied to `actor`, if any.
+    pub fn last_root_motion_delta(&self, actor: EntityHandle) -> Option<RootMotionSample> {
+        self.last_root_motion.get(&actor).copied()
     }
 
     pub fn active_count(&self) -> usize {
@@ -148,6 +306,8 @@ impl DirectClipPlayer {
         // Tear down any previous direct clip on this actor cleanly first.
         if let Some(prev) = self.active.remove(&actor) {
             Self::emit_teardown(actor, &prev, ledger.as_deref_mut(), out_cmds);
+            self.detach_actor_props(actor, out_cmds);
+            self.last_root_motion.remove(&actor);
         }
 
         let clean_rate = if opts.rate.is_finite() && opts.rate > 0.0 {
@@ -179,6 +339,7 @@ impl DirectClipPlayer {
                     },
                     options: clean_opts,
                     elapsed_sec: 0.0,
+                    prev_sample_time_sec: None,
                     stopping: false,
                     stop_elapsed_sec: 0.0,
                 },
@@ -214,6 +375,7 @@ impl DirectClipPlayer {
                     },
                     options: clean_opts,
                     elapsed_sec: 0.0,
+                    prev_sample_time_sec: None,
                     stopping: false,
                     stop_elapsed_sec: 0.0,
                 },
@@ -235,6 +397,8 @@ impl DirectClipPlayer {
         if immediate {
             if let Some(prev) = self.active.remove(&actor) {
                 Self::emit_teardown(actor, &prev, ledger, out_cmds);
+                self.detach_actor_props(actor, out_cmds);
+                self.last_root_motion.remove(&actor);
                 return true;
             }
             return false;
@@ -250,6 +414,8 @@ impl DirectClipPlayer {
         {
             if let Some(prev) = self.active.remove(&actor) {
                 Self::emit_teardown(actor, &prev, ledger, out_cmds);
+                self.detach_actor_props(actor, out_cmds);
+                self.last_root_motion.remove(&actor);
             }
         } else {
             entry.stopping = true;
@@ -273,6 +439,8 @@ impl DirectClipPlayer {
         for actor in matching {
             if let Some(prev) = self.active.remove(&actor) {
                 Self::emit_teardown(actor, &prev, ledger.as_deref_mut(), out_cmds);
+                self.detach_actor_props(actor, out_cmds);
+                self.last_root_motion.remove(&actor);
             }
         }
         count
@@ -288,6 +456,8 @@ impl DirectClipPlayer {
         for actor in keys {
             if let Some(prev) = self.active.remove(&actor) {
                 Self::emit_teardown(actor, &prev, ledger.as_deref_mut(), out_cmds);
+                self.detach_actor_props(actor, out_cmds);
+                self.last_root_motion.remove(&actor);
             }
         }
         count
@@ -366,6 +536,34 @@ impl DirectClipPlayer {
                     };
                     let weight = blend_in_w.min(blend_out_w);
                     let sampled = bclip.sample_with_looping(entry.elapsed_sec, looping);
+                    let actor_snap = world.actors.iter().find(|a| a.handle == actor);
+                    let actor_root = actor_snap.map_or(TransformPod::IDENTITY, |a| a.root);
+                    if !entry.stopping {
+                        fire_crossed_bclip_markers(
+                            actor,
+                            0,
+                            actor_root.position,
+                            &bclip.markers,
+                            entry.prev_sample_time_sec,
+                            sampled.time_sec,
+                            looping,
+                            Some(&mut self.attached_props),
+                            &mut self.fired_markers,
+                            out_cmds,
+                        );
+                        entry.prev_sample_time_sec = Some(sampled.time_sec);
+                        if let Some(rm) = sampled.root_motion_delta {
+                            if let Some(next_root) = integrate_root_motion_delta(actor_root, rm) {
+                                self.last_root_motion.insert(actor, rm);
+                                out_cmds.push(SceneCommand::SetActorRootTransform {
+                                    actor,
+                                    position: next_root.position,
+                                    rotation: next_root.rotation,
+                                    no_offset: true,
+                                });
+                            }
+                        }
+                    }
                     let additive = entry
                         .options
                         .additive
@@ -419,7 +617,28 @@ impl DirectClipPlayer {
         for actor in remove_list {
             if let Some(prev) = self.active.remove(&actor) {
                 Self::emit_teardown(actor, &prev, ledger.as_deref_mut(), out_cmds);
+                self.detach_actor_props(actor, out_cmds);
+                self.last_root_motion.remove(&actor);
             }
+        }
+    }
+
+    fn detach_actor_props(&mut self, actor: EntityHandle, out_cmds: &mut Vec<SceneCommand>) {
+        let mut to_detach = Vec::new();
+        self.attached_props.retain(|&(a, prop)| {
+            if a == actor {
+                to_detach.push(prop);
+                false
+            } else {
+                true
+            }
+        });
+        for prop_model_hash in to_detach {
+            out_cmds.push(SceneCommand::DetachProp {
+                actor,
+                scene: 0,
+                prop_model_hash,
+            });
         }
     }
 
@@ -541,6 +760,7 @@ mod tests {
                 vehicle_seat: None,
                 interior_id: 0,
                 active_weapon_hash: 0,
+                anatomy_key: Default::default(),
             }],
             ..WorldSnapshot::default()
         };
@@ -608,6 +828,7 @@ mod tests {
                 vehicle_seat: None,
                 interior_id: 0,
                 active_weapon_hash: 0,
+                anatomy_key: Default::default(),
             }],
             ..WorldSnapshot::default()
         };
@@ -626,5 +847,157 @@ mod tests {
         assert!(cmds
             .iter()
             .any(|c| matches!(c, SceneCommand::ReleaseAnimDict { dict } if *dict == dict_hash)));
+    }
+
+    #[test]
+    fn direct_clip_fires_bclip_markers_and_applies_root_motion_delta() {
+        let mut lib = BclipLibrary::new();
+        let clip = Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: BclipFlags::HAS_ROOT_MOTION,
+                fps: 30,
+                bone_count: 1,
+                frame_count: 4,
+                marker_count: 5,
+                reserved: 0,
+                duration_ms: 150,
+                clip_id_hash: hash_canonical_str("clips/strike_step.bclip"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 24818,
+                translations: Some(vec![
+                    [0.0, 0.0, 0.0],
+                    [0.0, -0.05, 0.0],
+                    [0.0, -0.10, 0.0],
+                    [0.0, -0.12, 0.0],
+                ]),
+                rotations: None,
+            }],
+            root_motion: Some(vec![
+                RootMotionSample { delta_m: [0.0, 0.0, 0.0], delta_yaw_deg: 0.0 },
+                RootMotionSample { delta_m: [0.0, -0.10, 0.0], delta_yaw_deg: 5.0 },
+                RootMotionSample { delta_m: [0.0, -0.10, 0.0], delta_yaw_deg: 5.0 },
+                RootMotionSample { delta_m: [0.0, -0.05, 0.0], delta_yaw_deg: 0.0 },
+            ]),
+            markers: vec![
+                BclipMarker {
+                    time_ms: 20,
+                    kind: BclipMarkerKind::AudioCue,
+                    name: "sfx_whoosh".into(),
+                },
+                BclipMarker {
+                    time_ms: 40,
+                    kind: BclipMarkerKind::PropAttach,
+                    name: "prop_baton@SKEL_R_Hand".into(),
+                },
+                BclipMarker {
+                    time_ms: 60,
+                    kind: BclipMarkerKind::Hit,
+                    name: "strike_hit".into(),
+                },
+                BclipMarker {
+                    time_ms: 80,
+                    kind: BclipMarkerKind::Parry,
+                    name: "parry_window".into(),
+                },
+                BclipMarker {
+                    time_ms: 100,
+                    kind: BclipMarkerKind::Event,
+                    name: "combo_end".into(),
+                },
+            ],
+        };
+        lib.insert("clips/strike_step.bclip", std::sync::Arc::new(clip));
+
+        let actor = EntityHandle::new(11, 1);
+        let runner = SceneRunner::default();
+        let mut player = DirectClipPlayer::new();
+        let mut cmds = Vec::new();
+        player
+            .play_clip(
+                actor,
+                7,
+                "strike_step",
+                DirectClipOptions {
+                    blend_in_sec: 0.0,
+                    ..DirectClipOptions::default()
+                },
+                Some(&lib),
+                None,
+                &mut cmds,
+            )
+            .unwrap();
+
+        let world = WorldSnapshot {
+            tick: 1,
+            delta_sec: 0.04,
+            actors: vec![backlot_bridge::ActorSnapshot {
+                handle: actor,
+                actor_seed: 1,
+                archetype_hash: 1,
+                root: TransformPod::IDENTITY,
+                velocity: [0.0; 3],
+                ground_normal: [0.0, 0.0, 1.0],
+                skeleton: SkeletonMetrics::preset_average(),
+                bone_slice: (0, 0),
+                flags: ActorStateFlags::empty(),
+                wearables: Default::default(),
+                outfit_hash: 0,
+                health_norm: 1.0,
+                stamina_norm: 1.0,
+                active_anchor_id: None,
+                vehicle_handle: None,
+                vehicle_seat: None,
+                interior_id: 0,
+                active_weapon_hash: 0,
+                anatomy_key: Default::default(),
+            }],
+            ..WorldSnapshot::default()
+        };
+
+        let mut all_cmds = Vec::new();
+        for _ in 0..3 {
+            cmds.clear();
+            player.tick(&world, &runner, Some(&lib), None, &mut cmds);
+            all_cmds.append(&mut cmds);
+        }
+
+        let fired = player.drain_fired_markers();
+        assert_eq!(fired.len(), 5, "all 5 bclip markers should fire exactly once: {fired:?}");
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::TriggerAudioCue { cue, .. } if *cue == hash_canonical_str("sfx_whoosh")
+        )));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::AttachProp { prop_model_hash, .. } if *prop_model_hash == hash_canonical_str("prop_baton")
+        )));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::InjectGameEvent { event_hash, .. } if *event_hash == joaat("strike_hit")
+        )));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::InjectGameEvent { event_hash, .. } if *event_hash == joaat("parry_window")
+        )));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::InjectGameEvent { event_hash, .. } if *event_hash == joaat("combo_end")
+        )));
+        assert!(all_cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetActorRootTransform { actor: a, position, no_offset: true, .. }
+                if *a == actor && position[1] < -0.02
+        )));
+        assert!(player.last_root_motion_delta(actor).is_some());
+
+        // Stopping clip detaches marker-attached prop cleanly.
+        cmds.clear();
+        player.stop_clip(actor, Some(0.0), None, &mut cmds);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::DetachProp { prop_model_hash, .. } if *prop_model_hash == hash_canonical_str("prop_baton")
+        )));
     }
 }

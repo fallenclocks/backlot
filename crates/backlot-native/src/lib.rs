@@ -9,39 +9,68 @@ pub mod detour;
 pub mod direct_fiber;
 pub mod dumpers;
 pub mod dx12_overlay;
+pub mod frame_capture;
+pub mod graphics_hook;
 pub mod intercept;
 pub mod native_invoker;
 pub mod overlay_tessellator;
+pub mod ragdoll_bounds;
 pub mod rdr2_natives;
 pub mod scripthook_rdr2;
 pub mod seh;
+pub mod tier2_deform;
 pub mod triple_buffer;
+pub mod vulkan_overlay;
 
 pub use basis::{
     backlot_heading_rad_to_rage_deg, backlot_to_rage_transform, euler_xyz_deg_to_rage_yxz_deg,
     ground_root_to_rage_entity_coords, rage_entity_coords_to_ground_root,
     rage_heading_deg_to_backlot_rad, rage_to_backlot_transform, rage_yxz_deg_to_euler_xyz_deg,
 };
-pub use bone_map::{BoneIdMap, CanonicalBoneId, EngineBoneId, SkeletonBoneIndex};
+pub use bone_map::{
+    classify_aux_semantic_role, classify_facial_semantic_role, rdr2_convert_bone_name_to_id,
+    BoneIdMap, CanonicalBoneId, EngineBoneId, SkeletonBoneIndex,
+};
 pub use cr_skeleton::{
-    apply_resolved_pose_layers_to_transform_v, canonical_quat_to_rage_obj_delta,
-    canonical_vec_to_rage_obj_delta, compute_live_rest_object_rotations,
-    derive_skeleton_metrics_from_cr_skeleton, is_post_facial_or_helper_bone,
-    rebuild_object_matrices, reconcile_root_motion_with_entity_matrix,
-    resolve_arm_torso_self_collision, retarget_local_rotation, retarget_local_translation,
-    should_preserve_physics_bone, ClothColliderCapsule, CrActorSkeletonOverride, CrBoneMatrix3x4,
+    apply_live_pelvis_offset, apply_live_pelvis_offset_and_ik, apply_live_six_dof_effectors,
+    apply_live_two_bone_ik_pins, apply_resolved_pose_layers_to_cr_frame_buffer,
+    apply_resolved_pose_layers_to_transform_v,
+    apply_resolved_pose_layers_to_transform_v_with_skip_mask, canonical_quat_to_rage_obj_delta,
+    canonical_quat_to_rest_obj_delta, canonical_vec_to_rage_obj_delta,
+    canonical_vec_to_rest_obj_delta, compute_live_rest_object_positions,
+    compute_live_rest_object_rotations, compute_live_tpose_retarget_frames,
+    derive_skeleton_metrics_from_cr_skeleton,
+    detect_canon_to_rest_obj_rot, is_post_facial_or_helper_bone, rebuild_object_matrices,
+    reconcile_root_motion_with_entity_matrix, resolve_arm_torso_self_collision,
+    retarget_local_rotation, retarget_local_rotation_with_align, retarget_local_translation,
+    retarget_local_translation_with_align, should_preserve_physics_bone,
+    should_preserve_physics_bone_with_prefixes, world_to_entity_object, ClothColliderCapsule,
+    CrActorSkeletonOverride, CrBoneMatrix3x4, CrFrameInjectionResult, CrFrameLayoutSpec,
     CrSkeletonFrame, CrSkeletonHookContract, CrSkeletonPassOrder, CrSkeletonPoseView,
-    CrSkeletonWriteBatch, CrSkeletonWriteQueue, EuphoriaHandoffPayload, LiveRestBone,
-    PoseLayerMode, PoseRetargetMode, RageMat34V, RageTransformV, ResolvedBoneWrite,
-    ResolvedPoseLayer, SelfCollisionArmIndices, SkeletonLayoutSpec, SkeletonTransformFormat,
-    MAX_SAFE_BONE_TRANSLATION_DELTA_M,
+    CrSkeletonSnapshotGuard, CrSkeletonWriteBatch, CrSkeletonWriteQueue, EuphoriaHandoffPayload,
+    LiveIkPelvisSnapshot, LiveRestBone, LiveSixDofEffector, LiveTwoBoneIkPin, PoseLayerMode,
+    PoseRetargetMode,
+    RageMat34V, RageTransformV, ResolvedBoneWrite, ResolvedPoseLayer, ResolvedRetargetLimbTarget,
+    SelfCollisionArmIndices, SkeletonLayoutSpec, SkeletonTransformFormat,
+    Stage2SkeletonApplyResult,
+    CR_FRAME_SENTINEL_RESERVE_BYTES, CR_FRAME_TRACK_BONE_ROTATION, CR_FRAME_TRACK_BONE_SCALE,
+    CR_FRAME_TRACK_BONE_TRANSLATION, CR_FRAME_TRACK_MOVER_ROTATION,
+    CR_FRAME_TRACK_MOVER_TRANSLATION, DEFAULT_CANON_TO_REST_OBJ_ROT,
+    DEFAULT_PHYSICS_BONE_PREFIXES, MAX_SAFE_BONE_TRANSLATION_DELTA_M,
 };
 pub use cr_skeleton_hook::{
-    cr_skeleton_hook_stats, discover_cr_skeleton_symbols_from_pe,
+    cr_skeleton_hook_stats, discover_cr_frame_symbols_from_pe,
+    discover_cr_skeleton_symbols_from_pe, discover_live_cr_frame_symbols,
     discover_live_cr_skeleton_symbols, read_live_entity_skeleton, sample_live_world_bones_fast,
     set_cr_skeleton_has_active_overrides, set_cr_skeleton_hook_write_enabled, CrSkeletonHookStats,
-    CrSkeletonUpdateDetour, DiscoveredCrSkeletonSymbols, LiveEntitySkeletonSnapshot,
+    CrSkeletonUpdateDetour, DiscoveredCrFrameSymbols, DiscoveredCrSkeletonSymbols,
+    LiveEntitySkeletonSnapshot, RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG,
+    RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG, RDR2_CRMT_NODE_EXPRESSION_TASK_SIG,
     RDR2_CR_FRAME_FAST_POSE_SIG, RDR2_CR_SKELETON_UPDATE_SIG,
+};
+pub use ragdoll_bounds::{
+    calibrate_skeleton_metrics_from_capsules, read_live_ragdoll_capsules, RagdollBoundsLayoutSpec,
+    RagdollCapsule,
 };
 pub use detour::{
     analyze_x64_prologue, build_abs_jmp_detour, disassemble_x64_slice, encode_abs_jmp,
@@ -59,6 +88,10 @@ pub use intercept::{
     RuntimeSnifferLog, SniffedDatabindingEntry, SniffedEventEntry, SniffedUiAppTransition,
     DEFAULT_SNIFFER_RING_CAP,
 };
+pub use frame_capture::{
+    encode_rgb24_png, frame_capture_status, is_frame_capture_active, start_frame_capture,
+    stop_frame_capture,
+};
 pub use dx12_overlay::{
     global_overlay_queue, poll_xinput_gamepad_to_queue, project_world_to_screen,
     push_world_axes_3d, push_world_box_3d, push_world_line_3d, rasterize_draw_list_rgba,
@@ -66,6 +99,12 @@ pub use dx12_overlay::{
     OverlayKeyEvent, OverlayPointerEvent, OverlayPointerKind, VK_GAMEPAD_A, VK_GAMEPAD_B,
     VK_GAMEPAD_DPAD_DOWN, VK_GAMEPAD_DPAD_LEFT, VK_GAMEPAD_DPAD_RIGHT, VK_GAMEPAD_DPAD_UP,
     VK_GAMEPAD_LEFT_SHOULDER, VK_GAMEPAD_RIGHT_SHOULDER, VK_GAMEPAD_X, VK_GAMEPAD_Y,
+};
+pub use graphics_hook::{
+    active_render_backend, active_render_backend_name, probe_loaded_graphics_apis,
+    resolve_hook_plan, set_active_render_backend, try_install_graphics_hooks,
+    uninstall_graphics_hooks, ActiveRenderBackend, Dx12HookState, GraphicsApiProbe,
+    GraphicsHookPlan, GraphicsHookSummary, RenderBackendPreference,
 };
 pub use overlay_tessellator::{
     build_font_atlas_rgba8, glyph_bitmap_8x8, tessellate_draw_list, OverlayVertex,
@@ -79,6 +118,27 @@ pub use native_invoker::{
 pub use rdr2_natives::joaat;
 pub use scripthook_rdr2::ScriptHookRdr2Exports;
 pub use seh::{is_seh_guard_active_on_current_thread, seh_probe_read_u64, try_seh, SehFault};
+pub use tier2_deform::{
+    global_deform_queue, validate_dxil_blob, validate_spirv_blob, ActorDeformDispatchItem,
+    DeformDispatchPlan, DxilBlobInfo, NativeDeformDispatchParams, NativeDeformFieldPod,
+    NativeDeformVertexPod, RageSkinningHookContract, ShaderBlobError, SkinningBufferCandidate,
+    SpirvBlobInfo, Tier2ActorBinding, Tier2BudgetTelemetry, Tier2DeformQueue, Tier2DeformSnapshot,
+    Tier2GraphicsBackend, DEFAULT_MAX_DISPLACEMENT_M, DEFAULT_NORMAL_EPS_M, DEFORM_THREADGROUP_SIZE,
+    DXIL_CONTAINER_MAGIC, MAX_TIER2_ACTORS, MAX_TIER2_PRIMITIVES_PER_ACTOR,
+    MAX_TIER2_TOTAL_PRIMITIVES, NATIVE_DEFORM_DISPATCH_PARAMS_BYTES, NATIVE_DEFORM_FIELD_POD_BYTES,
+    NATIVE_DEFORM_VERTEX_POD_BYTES, SPIRV_MAGIC_LE, SPIRV_MAGIC_U32, TARGET_GPU_BUDGET_US,
+    TIER2_DEFORM_DXIL_BYTES, TIER2_DEFORM_SPIRV_BYTES,
+};
+pub use triple_buffer::{SpmcReadGuard, SpmcSlotLease, SpmcSnapshotRing, TripleBuffer};
+pub use vulkan_overlay::{
+    is_vulkan_dll_loaded_in_process, probe_vulkan_dll_availability, spirv_bytes_to_words,
+    try_install_vulkan_present_hook, try_install_vulkan_present_hook_with_load,
+    uninstall_vulkan_present_hook, validate_spirv_header, vulkan_overlay_stats, SpirvHeaderInfo,
+    VulkanDllAvailability, VulkanHookStatus, VulkanOverlayCommandPlan, VulkanOverlayDrawPacket,
+    VulkanOverlayPushConstants, VulkanOverlayStats, VulkanOverlayViewportRect,
+    VulkanSwapchainCapture, MAX_CAPTURED_SWAPCHAIN_IMAGES, PUSH_FLAG_FLIP_Y,
+    PUSH_FLAG_INPUT_IS_PIXELS, SPIRV_MAGIC, VULKAN_OVERLAY_PS_SPV, VULKAN_OVERLAY_VS_SPV,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -87,22 +147,25 @@ use std::{
 };
 
 use backlot_bridge::{
-    bones::bone_id_to_name, default_biped_bones, ActorSnapshot, ActorStateFlags, AnimClipHash,
-    AnimCommand, AnimDictHash, AnimDictStatus, BonePoseOverride, BridgeCapabilities,
-    CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand, EntityHandle,
-    EventsCommand, GameBridge, InternedId, LimbSlot, LiveNativeArg, LiveNativeCallResult,
-    LiveNativeTraceEntry, LiveSkeletonBoneSample, LiveSkeletonInspectResult, MenuUiCommand,
-    NativeCommand, PedCommand, ResourceStreamLedger,
-    SceneCommand, SceneInstanceId, SkeletonMetrics, SpatialClearance, StampedCommand,
-    StreamResourceKind, StreamResourceStatus, SurfaceHit, TickId, TransformPod, VehicleCommand,
-    VehicleSnapshot, WearableFlags, WorldFxCommand, WorldSnapshot,
+    bones::bone_id_to_name, default_biped_bones, ActorSnapshot, ActorStateFlags,
+    AnatomyIdentityKey, AnimClipHash, AnimCommand, AnimDictHash, AnimDictStatus,
+    AttachedPropSnapshot, BonePoseOverride,
+    BridgeCapabilities, CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand,
+    EntityHandle, EventsCommand, GameBridge, GarmentActionKind, InternedId, LimbSlot,
+    LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry, LiveSkeletonBoneSample,
+    LiveSkeletonInspectResult, MenuUiCommand, NativeCommand, PedCommand, ProbeEntityKind,
+    ResourceStreamLedger, RetargetRigProfile, SceneCommand, SceneInstanceId, SkeletonMetrics,
+    SpatialClearance,
+    StampedCommand, StreamResourceKind, StreamResourceStatus, SurfaceHit, TickId, TransformPod,
+    VehicleCommand, VehicleSnapshot, WearableFlags, WorldFxCommand, WorldProbeHit, WorldProbeMask,
+    WorldProbeRequest, WorldProbeShape, WorldSnapshot,
 };
 pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
 
 /// Data-driven engine target profile separating game-specific AddressLib and NativeCrossmap
 /// tables from the core engine. Defaults to GTA VI (`rage9`), with an optional RDR2 (`rage8`)
 /// testbed constructor for validating hooks ahead of GTA VI PC launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GameTargetProfile {
     pub game_id: String,
     pub engine_gen: String,
@@ -110,7 +173,11 @@ pub struct GameTargetProfile {
     pub address_lib: Option<AddressLib>,
     pub crossmap: Option<NativeCrossmap>,
     pub bone_map: BoneIdMap,
+    pub retarget_profile: RetargetRigProfile,
     pub skeleton_layout: SkeletonLayoutSpec,
+    pub cr_frame_layout: CrFrameLayoutSpec,
+    pub ragdoll_bounds_layout: RagdollBoundsLayoutSpec,
+    pub physics_bone_prefixes: Vec<String>,
 }
 
 impl GameTargetProfile {
@@ -122,7 +189,14 @@ impl GameTargetProfile {
             address_lib: None,
             crossmap: None,
             bone_map: BoneIdMap::gta5_canonical(),
+            retarget_profile: RetargetRigProfile::rage9_biped_v1(),
             skeleton_layout: SkeletonLayoutSpec::gta6_rage9_unverified(),
+            cr_frame_layout: CrFrameLayoutSpec::gta6_rage9_unverified(),
+            ragdoll_bounds_layout: RagdollBoundsLayoutSpec::gta6_rage9_unverified(),
+            physics_bone_prefixes: DEFAULT_PHYSICS_BONE_PREFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }
     }
 
@@ -136,9 +210,194 @@ impl GameTargetProfile {
             address_lib: None,
             crossmap: None,
             bone_map: BoneIdMap::rdr2_rage8(),
+            retarget_profile: RetargetRigProfile::rage9_biped_v1(),
             skeleton_layout: SkeletonLayoutSpec::rdr2_rage8(),
+            cr_frame_layout: CrFrameLayoutSpec::rdr2_rage8(),
+            ragdoll_bounds_layout: RagdollBoundsLayoutSpec::rdr2_rage8(),
+            physics_bone_prefixes: DEFAULT_PHYSICS_BONE_PREFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }
     }
+}
+
+/// Verified unique retail RDR2 AoB for encrypted `CPedPool` pointer decryption.
+pub const RDR2_PED_POOL_DECRYPT_SIG: SignatureChain = SignatureChain {
+    symbol: "rdr2_ped_pool",
+    patterns: &["8A 05 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? 48 C1 C1 20 48 C1 C9 02 48 33 D1 8B C1 83 E0 1F 83 C0 03 8A C8 8A 05 ?? ?? ?? ?? 48 D3 C2 48 C1 C2 20 84 C0 74 ?? 48 F7 D2 48 85 D2 74 ?? 8A 05 ?? ?? ?? ?? 84 C0 75 05"],
+};
+
+/// Verified unique retail RDR2 AoB for encrypted `CVehiclePool` pointer decryption.
+pub const RDR2_VEHICLE_POOL_DECRYPT_SIG: SignatureChain = SignatureChain {
+    symbol: "rdr2_vehicle_pool",
+    patterns: &["8A 05 ?? ?? ?? ?? 44 8B C3 84 C0 0F 84 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? 48 D1 C9 48 C1 C1 20 48 33 D1 8B C1 83 E0 1F 48 C1 C2 20 83 C0 04 8A C8 8A 05 ?? ?? ?? ?? 48 D3 C2 84 C0 74 ?? 48 F7 D2 48 85 D2 74 ?? 4C 63 4A 18"],
+};
+
+/// Verified unique retail RDR2 AoB for encrypted `CObjectPool` pointer decryption.
+pub const RDR2_OBJECT_POOL_DECRYPT_SIG: SignatureChain = SignatureChain {
+    symbol: "rdr2_object_pool",
+    patterns: &["8A 05 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? 48 C1 C9 02 48 C1 C1 20 48 33 D1 8B C1 83 E0 1F 48 C1 C2 20 83 C0 02 8A C8 8A 05 ?? ?? ?? ?? 48 D3 C2 84 C0 74 ?? 48 F7 D2 48 85 D2 74 ?? 8A 05 ?? ?? ?? ?? 84 C0 74 3A"],
+};
+
+/// Verified unique retail RDR2 AoB for `rage::fwScriptGuid::CreateGuid(fwExtensibleBase*) -> i32`.
+pub const RDR2_FW_SCRIPT_GUID_CREATE_SIG: SignatureChain = SignatureChain {
+    symbol: "rdr2_fw_script_guid_create",
+    patterns: &["48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B 15 ?? ?? ?? ?? 48 8B F1 48 83 C1 10 33 FF 32 DB"],
+};
+
+/// Decrypt retail RDR2 `CPedPool` pointer from `(is_set, key, val)` (instruction-verified from PE).
+#[inline]
+pub const fn decrypt_rdr2_ped_pool_ptr(is_set: u8, key: u64, val: u64) -> u64 {
+    if is_set == 0 {
+        return 0;
+    }
+    let k = key.rotate_left(32).rotate_right(2);
+    let cl = ((k as u32) & 0x1F) + 3;
+    !((val ^ k).rotate_left(cl).rotate_left(32))
+}
+
+/// Decrypt retail RDR2 `CVehiclePool` pointer from `(is_set, key, val)` (instruction-verified).
+#[inline]
+pub const fn decrypt_rdr2_vehicle_pool_ptr(is_set: u8, key: u64, val: u64) -> u64 {
+    if is_set == 0 {
+        return 0;
+    }
+    let k = key.rotate_right(1).rotate_left(32);
+    let cl = ((k as u32) & 0x1F) + 4;
+    !((val ^ k).rotate_left(32).rotate_left(cl))
+}
+
+/// Decrypt retail RDR2 `CObjectPool` pointer from `(is_set, key, val)` (instruction-verified).
+#[inline]
+pub const fn decrypt_rdr2_object_pool_ptr(is_set: u8, key: u64, val: u64) -> u64 {
+    if is_set == 0 {
+        return 0;
+    }
+    let k = key.rotate_right(2).rotate_left(32);
+    let cl = ((k as u32) & 0x1F) + 2;
+    !((val ^ k).rotate_left(32).rotate_left(cl))
+}
+
+/// Returns `true` when a `rage::fwBasePool::m_Flags[i]` entry represents an active allocated slot.
+#[inline]
+pub const fn is_rage_pool_slot_active(flag: u8) -> bool {
+    (flag & 0x80) == 0
+}
+
+/// Discovered RIP-relative RVAs for RDR2 encrypted entity pools and `fwScriptGuid::CreateGuid`
+/// (zero hardcoded RVAs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiscoveredRagePoolSymbols {
+    pub ped_pool_flag_rva: u64,
+    pub ped_pool_key_rva: u64,
+    pub ped_pool_val_rva: u64,
+    pub vehicle_pool_flag_rva: u64,
+    pub vehicle_pool_key_rva: u64,
+    pub vehicle_pool_val_rva: u64,
+    pub object_pool_flag_rva: u64,
+    pub object_pool_key_rva: u64,
+    pub object_pool_val_rva: u64,
+    pub fw_script_guid_create_rva: u64,
+}
+
+fn resolve_rip_rel_rva(slice: &[u8], insn_rva: u64, disp_off: usize, insn_end: usize) -> Option<u64> {
+    let bytes: [u8; 4] = slice.get(disp_off..disp_off + 4)?.try_into().ok()?;
+    let disp = i32::from_le_bytes(bytes) as i64;
+    let next_rip = insn_rva.checked_add(insn_end as u64)? as i64;
+    u64::try_from(next_rip.checked_add(disp)?).ok()
+}
+
+fn scan_unique_sig_rva_and_slice<'a>(
+    pe: &'a backlot_scan::PeImageView<'a>,
+    sig: &SignatureChain,
+) -> Result<(u64, &'a [u8]), String> {
+    let mut found: Option<(u64, &'a [u8])> = None;
+    for sec in pe.sections.iter().filter(|s| s.is_executable()) {
+        let Some((base_rva, slice)) = pe.section_slice(sec) else {
+            continue;
+        };
+        for &pat_str in sig.patterns {
+            let pat = backlot_scan::AobPattern::parse(pat_str)
+                .map_err(|e| format!("invalid {} pattern: {e}", sig.symbol))?;
+            if let Ok(off) = backlot_scan::scan_unique_fast(&pat, sig.symbol, slice) {
+                if found.is_some() {
+                    return Err(format!("ambiguous {} match across sections", sig.symbol));
+                }
+                found = Some((u64::from(base_rva) + off as u64, &slice[off..]));
+                break;
+            }
+        }
+    }
+    found.ok_or_else(|| format!("failed to uniquely locate {} in PE", sig.symbol))
+}
+
+/// Discover RDR2 encrypted `CPedPool`, `CVehiclePool`, `CObjectPool` globals and
+/// `fwScriptGuid::CreateGuid` from a parsed host PE image with zero hardcoded RVAs.
+pub fn discover_rdr2_pool_symbols_from_pe(
+    pe: &backlot_scan::PeImageView<'_>,
+) -> Result<DiscoveredRagePoolSymbols, String> {
+    let (ped_rva, ped_s) = scan_unique_sig_rva_and_slice(pe, &RDR2_PED_POOL_DECRYPT_SIG)?;
+    let (veh_rva, veh_s) = scan_unique_sig_rva_and_slice(pe, &RDR2_VEHICLE_POOL_DECRYPT_SIG)?;
+    let (obj_rva, obj_s) = scan_unique_sig_rva_and_slice(pe, &RDR2_OBJECT_POOL_DECRYPT_SIG)?;
+    let (guid_rva, _) = scan_unique_sig_rva_and_slice(pe, &RDR2_FW_SCRIPT_GUID_CREATE_SIG)?;
+
+    Ok(DiscoveredRagePoolSymbols {
+        ped_pool_flag_rva: resolve_rip_rel_rva(ped_s, ped_rva, 2, 6)
+            .ok_or("invalid ped_pool flag disp32")?,
+        ped_pool_key_rva: resolve_rip_rel_rva(ped_s, ped_rva, 17, 21)
+            .ok_or("invalid ped_pool key disp32")?,
+        ped_pool_val_rva: resolve_rip_rel_rva(ped_s, ped_rva, 24, 28)
+            .ok_or("invalid ped_pool val disp32")?,
+        vehicle_pool_flag_rva: resolve_rip_rel_rva(veh_s, veh_rva, 2, 6)
+            .ok_or("invalid vehicle_pool flag disp32")?,
+        vehicle_pool_key_rva: resolve_rip_rel_rva(veh_s, veh_rva, 20, 24)
+            .ok_or("invalid vehicle_pool key disp32")?,
+        vehicle_pool_val_rva: resolve_rip_rel_rva(veh_s, veh_rva, 27, 31)
+            .ok_or("invalid vehicle_pool val disp32")?,
+        object_pool_flag_rva: resolve_rip_rel_rva(obj_s, obj_rva, 2, 6)
+            .ok_or("invalid object_pool flag disp32")?,
+        object_pool_key_rva: resolve_rip_rel_rva(obj_s, obj_rva, 17, 21)
+            .ok_or("invalid object_pool key disp32")?,
+        object_pool_val_rva: resolve_rip_rel_rva(obj_s, obj_rva, 24, 28)
+            .ok_or("invalid object_pool val disp32")?,
+        fw_script_guid_create_rva: guid_rva,
+    })
+}
+
+/// Lossless RDR2 meta-ped wardrobe component snapshot including category, wearable state,
+/// asset GUIDs, material palette/tints, and canonical inside-out restoration layer order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rdr2ComponentSnapshot {
+    pub component_hash: u32,
+    pub category_hash: u32,
+    pub wearable_state_hash: u32,
+    pub drawable_hash: u32,
+    pub albedo_hash: u32,
+    pub normal_hash: u32,
+    pub material_hash: u32,
+    pub palette_hash: u32,
+    pub tint0: i32,
+    pub tint1: i32,
+    pub tint2: i32,
+    pub layer_order: u16,
+}
+
+/// Sort RDR2 wardrobe component snapshots strictly inside-out (base body -> underwear -> shirts
+/// -> pants -> vests -> coats -> belts/holsters -> hats/accessories) so restoration never breaks
+/// garment layering.
+pub fn sort_rdr2_components_inside_out(components: &mut [Rdr2ComponentSnapshot]) {
+    components.sort_by_key(|c| (c.layer_order, c.category_hash, c.component_hash));
+}
+
+/// Config-driven optional `SET_PED_RESET_FLAG` IDs for [`Rage9NativeOps::set_ped_ik_control`].
+///
+/// Defaults to `None` across all channels so unverified flag indices are never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PedIkResetFlagConfig {
+    pub disable_leg_ik_flag: Option<i32>,
+    pub disable_torso_ik_flag: Option<i32>,
+    pub disable_head_ik_flag: Option<i32>,
 }
 
 /// Placeholder AoB signature table for future official GTA VI PC RAGE 9 hooking.
@@ -229,14 +488,8 @@ pub const RDR2_TESTBED_SIGNATURE_CHAINS: &[SignatureChain] = &[
         symbol: "rdr2_script_fiber_tick",
         patterns: &[],
     },
-    SignatureChain {
-        symbol: "rdr2_ped_pool",
-        patterns: &[],
-    },
-    SignatureChain {
-        symbol: "rdr2_vehicle_pool",
-        patterns: &[],
-    },
+    RDR2_PED_POOL_DECRYPT_SIG,
+    RDR2_VEHICLE_POOL_DECRYPT_SIG,
     SignatureChain {
         symbol: "rdr2_native_registration_table",
         patterns: &[],
@@ -500,6 +753,24 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         texture: i32,
         thickness_mm: f32,
     );
+    fn apply_garment_action(
+        &mut self,
+        _actor: EntityHandle,
+        _slot_id: u8,
+        _state_id: u8,
+        _action: GarmentActionKind,
+        _thickness_mm: f32,
+    ) {
+    }
+    fn reset_actor_cloth(&mut self, _actor: EntityHandle) {}
+    fn set_ped_ik_control(
+        &mut self,
+        _actor: EntityHandle,
+        _disable_leg_ik: bool,
+        _disable_torso_ik: bool,
+        _disable_head_ik: bool,
+    ) {
+    }
     fn inject_cloth_colliders(
         &mut self,
         target_actor: EntityHandle,
@@ -581,6 +852,44 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         ignore: &[EntityHandle],
     ) -> Option<SurfaceHit>;
 
+    /// Batched spatial query supporting rays, swept spheres, layer masks, entity classification,
+    /// and hit-entity transform capture (defaults to delegating each request to `raycast_surface`).
+    fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
+        let mut out = Vec::with_capacity(requests.len());
+        for req in requests {
+            if !req.start.iter().all(|v| v.is_finite()) || !req.end.iter().all(|v| v.is_finite()) {
+                out.push(None);
+                continue;
+            }
+            let dx = req.end[0] - req.start[0];
+            let dy = req.end[1] - req.start[1];
+            let dz = req.end[2] - req.start[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !dist.is_finite() || dist <= 1e-6 {
+                out.push(None);
+                continue;
+            }
+            let dir = [dx / dist, dy / dist, dz / dist];
+            let hit = self
+                .raycast_surface(req.start, dir, dist, &req.ignore)
+                .map(|s| WorldProbeHit {
+                    position: s.position,
+                    normal: s.normal,
+                    distance: s.distance,
+                    hit_entity: s.hit_entity,
+                    entity_kind: if s.hit_entity.is_some() {
+                        ProbeEntityKind::Unknown
+                    } else {
+                        ProbeEntityKind::StaticWorld
+                    },
+                    entity_transform: None,
+                    material_hash: 0,
+                });
+            out.push(hit);
+        }
+        out
+    }
+
     fn is_online_session_active(&mut self) -> bool {
         false
     }
@@ -643,6 +952,8 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         _clip_names: &[(AnimClipHash, String)],
     ) {
     }
+
+    fn register_prop_names(&mut self, _prop_names: &[(InternedId, String)]) {}
 
     fn request_stream_asset(&mut self, kind: StreamResourceKind, hash: u64, _name: Option<&str>) {
         if kind == StreamResourceKind::AnimDict {
@@ -782,6 +1093,13 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         _value_i32: i32,
     ) {
     }
+
+    /// Begin a tick's `execute_commands` batch so skeleton overrides accumulate cleanly before
+    /// publishing a single tear-free snapshot at [`Self::end_command_batch`].
+    fn begin_command_batch(&mut self, _tick: TickId) {}
+
+    /// Flush accumulated per-tick skeleton pose layers once at the end of `execute_commands`.
+    fn end_command_batch(&mut self, _tick: TickId) {}
 }
 
 /// Recorded native invocation captured by `StubNativeOps` for deterministic assertions.
@@ -901,6 +1219,22 @@ pub enum RecordedNativeCall {
         drawable: i32,
         texture: i32,
         thickness_mm: f32,
+    },
+    ApplyGarmentAction {
+        actor: EntityHandle,
+        slot_id: u8,
+        state_id: u8,
+        action: GarmentActionKind,
+        thickness_mm: f32,
+    },
+    ResetActorCloth {
+        actor: EntityHandle,
+    },
+    SetPedIkControl {
+        actor: EntityHandle,
+        disable_leg_ik: bool,
+        disable_torso_ik: bool,
+        disable_head_ik: bool,
     },
     InjectClothColliders {
         target_actor: EntityHandle,
@@ -1091,6 +1425,14 @@ pub struct StubObstructionBox {
     pub entity: Option<EntityHandle>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StubAttachedProp {
+    prop_hash: InternedId,
+    bone_id: u16,
+    bounds_half_extents: Option<[f32; 3]>,
+    attached_seq: u64,
+}
+
 /// 100% safe, cross-platform stub implementation of `Rage9NativeOps` for deterministic CI
 /// on macOS and Windows.
 #[derive(Debug, Default)]
@@ -1113,9 +1455,21 @@ pub struct StubNativeOps {
     completed_prompts: Vec<u64>,
     player_cash_cents: i32,
     vehicles: BTreeMap<u32, VehicleSnapshot>,
+    prop_model_bounds: BTreeMap<InternedId, [f32; 3]>,
+    attached_props: BTreeMap<(EntityHandle, SceneInstanceId, InternedId), StubAttachedProp>,
+    attached_prop_seq: u64,
 }
 
 impl StubNativeOps {
+    /// Register synthetic prop bounding-box half-extents (in meters) for deterministic offline tests.
+    pub fn set_prop_model_half_extents(
+        &mut self,
+        prop_model_hash: InternedId,
+        half_extents: [f32; 3],
+    ) {
+        self.prop_model_bounds.insert(prop_model_hash, half_extents);
+    }
+
     pub fn set_online_session_active(&mut self, active: bool) {
         self.online_session_active = active;
     }
@@ -1164,6 +1518,7 @@ impl StubNativeOps {
                 vehicle_seat: None,
                 interior_id: 0,
                 active_weapon_hash: 0,
+                anatomy_key: AnatomyIdentityKey::default(),
             },
         );
         handle
@@ -1173,6 +1528,8 @@ impl StubNativeOps {
         if let Some(existing) = self.actors.get(&handle.raw) {
             if existing.handle.gen == handle.gen {
                 self.actors.remove(&handle.raw);
+                self.attached_props
+                    .retain(|&(actor, _, _), _| actor != handle);
                 return true;
             }
         }
@@ -1214,6 +1571,7 @@ impl StubNativeOps {
                 vehicle_seat: None,
                 interior_id: 0,
                 active_weapon_hash: 0,
+                anatomy_key: AnatomyIdentityKey::default(),
             },
         );
         handle
@@ -1354,6 +1712,27 @@ impl Rage9NativeOps for StubNativeOps {
         for (&dict, &(_refs, status)) in &self.dicts {
             if status == AnimDictStatus::Loaded {
                 out.loaded_anim_dicts.push(dict);
+            }
+        }
+        let mut last_prop_seq = 0u64;
+        for _ in 0..self.attached_props.len() {
+            let Some((&(actor, _, _), prop)) = self
+                .attached_props
+                .iter()
+                .filter(|(_, p)| p.attached_seq > last_prop_seq)
+                .min_by_key(|(_, p)| p.attached_seq)
+            else {
+                break;
+            };
+            last_prop_seq = prop.attached_seq;
+            if let Some(half_extents) = prop.bounds_half_extents {
+                out.attached_props
+                    .push(AttachedPropSnapshot::from_half_extents(
+                        actor,
+                        prop.prop_hash,
+                        prop.bone_id,
+                        half_extents,
+                    ));
             }
         }
     }
@@ -1587,6 +1966,26 @@ impl Rage9NativeOps for StubNativeOps {
         offset_local: [f32; 3],
         rotation_local_euler_deg: [f32; 3],
     ) {
+        let bounds_half_extents = self
+            .prop_model_bounds
+            .get(&prop_model_hash)
+            .copied()
+            .filter(|he| {
+                he.iter().all(|v| v.is_finite() && *v >= 0.0) && {
+                    let extent_sum = 2.0 * (he[0] + he[1] + he[2]);
+                    extent_sum.is_finite() && extent_sum > 1e-4 && extent_sum < 50.0
+                }
+            });
+        self.attached_prop_seq = self.attached_prop_seq.saturating_add(1);
+        self.attached_props.insert(
+            (actor, scene, prop_model_hash),
+            StubAttachedProp {
+                prop_hash: prop_model_hash,
+                bone_id,
+                bounds_half_extents,
+                attached_seq: self.attached_prop_seq,
+            },
+        );
         self.recorded_calls.push(RecordedNativeCall::AttachProp {
             actor,
             scene,
@@ -1603,6 +2002,8 @@ impl Rage9NativeOps for StubNativeOps {
         scene: SceneInstanceId,
         prop_model_hash: InternedId,
     ) {
+        self.attached_props
+            .remove(&(actor, scene, prop_model_hash));
         self.recorded_calls.push(RecordedNativeCall::DetachProp {
             actor,
             scene,
@@ -1656,6 +2057,45 @@ impl Rage9NativeOps for StubNativeOps {
                 drawable,
                 texture,
                 thickness_mm,
+            });
+    }
+
+    fn apply_garment_action(
+        &mut self,
+        actor: EntityHandle,
+        slot_id: u8,
+        state_id: u8,
+        action: GarmentActionKind,
+        thickness_mm: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::ApplyGarmentAction {
+                actor,
+                slot_id,
+                state_id,
+                action,
+                thickness_mm,
+            });
+    }
+
+    fn reset_actor_cloth(&mut self, actor: EntityHandle) {
+        self.recorded_calls
+            .push(RecordedNativeCall::ResetActorCloth { actor });
+    }
+
+    fn set_ped_ik_control(
+        &mut self,
+        actor: EntityHandle,
+        disable_leg_ik: bool,
+        disable_torso_ik: bool,
+        disable_head_ik: bool,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetPedIkControl {
+                actor,
+                disable_leg_ik,
+                disable_torso_ik,
+                disable_head_ik,
             });
     }
 
@@ -1874,6 +2314,114 @@ impl Rage9NativeOps for StubNativeOps {
         best
     }
 
+    fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
+        let mut out = Vec::with_capacity(requests.len());
+        for req in requests {
+            if !req.start.iter().all(|v| v.is_finite()) || !req.end.iter().all(|v| v.is_finite()) {
+                out.push(None);
+                continue;
+            }
+            let radius = match req.shape {
+                WorldProbeShape::Ray => 0.0,
+                WorldProbeShape::SweptSphere { radius_m }
+                    if radius_m.is_finite() && radius_m >= 0.0 =>
+                {
+                    radius_m
+                }
+                WorldProbeShape::SweptSphere { .. } => {
+                    out.push(None);
+                    continue;
+                }
+            };
+            let dx = req.end[0] - req.start[0];
+            let dy = req.end[1] - req.start[1];
+            let dz = req.end[2] - req.start[2];
+            let max_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !max_dist.is_finite() || max_dist <= 1e-6 {
+                out.push(None);
+                continue;
+            }
+            let dir = [dx / max_dist, dy / max_dist, dz / max_dist];
+            let mut best: Option<WorldProbeHit> = None;
+
+            for obs in &self.obstructions {
+                if let Some(ent) = obs.entity {
+                    if req.ignore.contains(&ent) {
+                        continue;
+                    }
+                }
+                let kind = match obs.entity {
+                    Some(h) if self.actors.contains_key(&h.raw) => ProbeEntityKind::Ped,
+                    Some(h) if self.vehicles.contains_key(&h.raw) => ProbeEntityKind::Vehicle,
+                    Some(_) => ProbeEntityKind::Object,
+                    None => ProbeEntityKind::StaticWorld,
+                };
+                let mask_ok = match kind {
+                    ProbeEntityKind::StaticWorld => req.mask.intersects(WorldProbeMask::WORLD),
+                    ProbeEntityKind::Vehicle => req.mask.intersects(WorldProbeMask::VEHICLES),
+                    ProbeEntityKind::Ped => req.mask.intersects(WorldProbeMask::PEDS),
+                    ProbeEntityKind::Object => req.mask.intersects(WorldProbeMask::OBJECTS),
+                    ProbeEntityKind::Unknown => true,
+                };
+                if !mask_ok {
+                    continue;
+                }
+                let mut inflated = *obs;
+                if radius > 0.0 {
+                    for k in 0..3 {
+                        inflated.min[k] -= radius;
+                        inflated.max[k] += radius;
+                    }
+                }
+                if let Some(hit) = Self::ray_aabb_hit(req.start, dir, max_dist, &inflated) {
+                    if best.is_none_or(|b| hit.distance < b.distance) {
+                        let entity_transform = hit.hit_entity.and_then(|h| {
+                            self.actors
+                                .get(&h.raw)
+                                .map(|a| a.root)
+                                .or_else(|| self.vehicles.get(&h.raw).map(|v| v.root))
+                        });
+                        best = Some(WorldProbeHit {
+                            position: hit.position,
+                            normal: hit.normal,
+                            distance: hit.distance,
+                            hit_entity: hit.hit_entity,
+                            entity_kind: kind,
+                            entity_transform,
+                            material_hash: 0,
+                        });
+                    }
+                }
+            }
+
+            if req.mask.intersects(WorldProbeMask::WORLD)
+                && !self.ground_missing
+                && dir[2] < -1e-5
+            {
+                let target_z = self.ground_z + radius;
+                let t = (target_z - req.start[2]) / dir[2];
+                if t >= 0.0 && t <= max_dist && best.is_none_or(|b| t < b.distance) {
+                    best = Some(WorldProbeHit {
+                        position: [
+                            req.start[0] + dir[0] * t,
+                            req.start[1] + dir[1] * t,
+                            self.ground_z,
+                        ],
+                        normal: self.effective_ground_normal(),
+                        distance: t,
+                        hit_entity: None,
+                        entity_kind: ProbeEntityKind::StaticWorld,
+                        entity_transform: None,
+                        material_hash: 0,
+                    });
+                }
+            }
+
+            out.push(best);
+        }
+        out
+    }
+
     fn is_online_session_active(&mut self) -> bool {
         self.online_session_active
     }
@@ -1899,6 +2447,13 @@ impl Rage9NativeOps for StubNativeOps {
         for (h, name) in dict_names {
             self.stream_ledger
                 .register_name(StreamResourceKind::AnimDict, *h, name.clone());
+        }
+    }
+
+    fn register_prop_names(&mut self, prop_names: &[(InternedId, String)]) {
+        for (h, name) in prop_names {
+            self.stream_ledger
+                .register_name(StreamResourceKind::Model, *h, name.clone());
         }
     }
 
@@ -2207,12 +2762,43 @@ struct PendingAnimPlay {
     retries: u8,
 }
 
+/// Pending `CREATE_OBJECT` + `ATTACH_ENTITY_TO_ENTITY` queued while a prop model streams in.
+#[derive(Debug, Clone)]
+struct PendingPropAttach {
+    actor: EntityHandle,
+    scene: SceneInstanceId,
+    prop_model_hash: InternedId,
+    model_joaat: u32,
+    bone_id: u16,
+    offset_local: [f32; 3],
+    rotation_local_euler_deg: [f32; 3],
+    retries: u8,
+}
+
+/// Live spawned RAGE object currently attached to an actor bone for clean teardown on detach,
+/// plus one-shot `MISC::GET_MODEL_DIMENSIONS` half-extents cached at spawn/attach time.
+#[derive(Debug, Clone, Copy)]
+struct AttachedLiveProp {
+    object_handle: i32,
+    model_joaat: u32,
+    prop_hash: InternedId,
+    bone_id: u16,
+    bounds_half_extents: Option<[f32; 3]>,
+    attached_seq: u64,
+}
+
 #[derive(Debug, Clone)]
 struct CachedLiveSkeleton {
     cr_skeleton_ptr: usize,
     total_bones: u32,
     skel_scale: f32,
     bones_by_engine_id: BTreeMap<u16, LiveRestBone>,
+    /// Unified bone table indexed by:
+    /// 1. `backlot_bridge::resolve_bone_id(&bone.name)` (all 300+ live `crBoneData::m_Name` bones),
+    /// 2. canonical `BoneIdMap` IDs,
+    /// 3. raw `engine_bone_id`, and
+    /// 4. auto-classified `@role:aux.*` semantic role tokens.
+    bones_by_resolved_id: BTreeMap<u16, LiveRestBone>,
     /// Root bone (`SKEL_ROOT`, idx 0) used for translation-only whole-body sway so holsters,
     /// gunbelts, coats, and composite sub-skeletons never detach or float.
     root_bone: Option<LiveRestBone>,
@@ -2220,9 +2806,463 @@ struct CachedLiveSkeleton {
     spine_root_bone: Option<LiveRestBone>,
     /// Pre-resolved bone indices for real-time arm-vs-torso/coat/gunbelt self-collision pushout.
     self_collision: SelfCollisionArmIndices,
-    /// Pre-resolved `(canonical_bone_id, live_bone_index, rest_obj_rot)` tuples for fast per-tick `WorldSnapshot`.
+    /// Pre-resolved `(canonical_bone_id, live_bone_index, live_rest_obj_rot)` tuples for fast per-tick `WorldSnapshot`.
     canonical_bone_indices: Vec<(u16, u16, [f32; 4])>,
+    /// Pre-resolved composite parent index for each bone (`0..rest_bones.len()`), accounting for
+    /// multi-sub-skeleton attachments so live IK/pelvis offsets conjugate by the exact composite parent.
+    composite_parents: Vec<i16>,
+    /// Pose-invariant `SkeletonMetrics` derived from rest-pose `crSkeletonData` and optionally
+    /// refined via CPU `phBoundComposite` ragdoll capsules.
+    rest_metrics: SkeletonMetrics,
+    /// One-shot grounded idle boot/ankle heel offset (5 mm quantized) measured directly from
+    /// live standing `SKEL_L_Foot`/`SKEL_R_Foot` elevation above RAGE `GET_ENTITY_HEIGHT_ABOVE_GROUND`,
+    /// preserved across periodic skeleton cache refreshes so grounding matches exact footwear height.
+    calibrated_heel_mm: Option<u16>,
+    /// Auto-detected cardinal Z-yaw alignment quaternion (`[x, y, z, w]`) mapping Backlot
+    /// canonical `z_up_rh` (`+X = Left`, `-Y = Forward`, `+Z = Up`) into this skeleton's
+    /// `crSkeletonData` rest object space.
+    canon_to_rest_obj_rot: [f32; 4],
+    /// Pre-aligned live entity-space (`+Y` forward) rest local rotation for `SKEL_ROOT`
+    /// (`rest_root_to_live_root * root_bone.default_rot`). On retail RDR2 (`default_rot = R_z(π)`,
+    /// `canon_to_rest_obj_rot = I`) and on `+Y`-forward rigs (`default_rot = I`,
+    /// `canon_to_rest_obj_rot = R_z(π)`), this resolves to `[0, 0, 0, 1]` so full-body clips
+    /// containing a `SKEL_ROOT` track always align the ped's visual front with `SET_ENTITY_HEADING`.
+    live_root_rest_rot: [f32; 4],
+    /// Auto-detected cardinal yaw angle in degrees (`0.0`, `90.0`, `180.0`, `-90.0`) for telemetry.
+    canon_to_rest_yaw_deg: f32,
+    /// Deterministic 64-bit signature of the live skeleton bone hierarchy & names.
+    skeleton_sig_hash: u64,
+    /// Equipped upper base-body component hash (for `AnatomyIdentityKey`).
+    base_body_upper_hash: u64,
+    /// Equipped lower base-body component hash (for `AnatomyIdentityKey`).
+    base_body_lower_hash: u64,
     cached_at_tick: TickId,
+}
+
+impl CachedLiveSkeleton {
+    #[inline]
+    fn composite_parent_index(&self, bone: &LiveRestBone) -> i16 {
+        self.composite_parents
+            .get(bone.bone_index as usize)
+            .copied()
+            .unwrap_or(bone.parent_index)
+    }
+
+    #[inline]
+    fn resolve_bone(&self, canon_id: u16, bone_map: &BoneIdMap) -> Option<&LiveRestBone> {
+        let eng_id = bone_map.to_engine(CanonicalBoneId(canon_id)).0;
+        self.bones_by_resolved_id
+            .get(&canon_id)
+            .or_else(|| self.bones_by_engine_id.get(&eng_id))
+            .or_else(|| self.bones_by_engine_id.get(&canon_id))
+    }
+
+    fn resolve_limb_chain(
+        &self,
+        limb: LimbSlot,
+        bone_map: &BoneIdMap,
+    ) -> Option<(i16, u16, u16, u16)> {
+        let (upper_id, mid_id, end_id) = backlot_bridge::limb_chain_bone_ids(limb);
+        let upper = self.resolve_bone(upper_id, bone_map)?;
+        let mid = self.resolve_bone(mid_id, bone_map)?;
+        let end = self.resolve_bone(end_id, bone_map)?;
+        let upper_parent_idx = self.composite_parent_index(upper);
+        Some((
+            upper_parent_idx,
+            upper.bone_index,
+            mid.bone_index,
+            end.bone_index,
+        ))
+    }
+
+    fn resolve_pelvis_offset_target(&self, bone_map: &BoneIdMap) -> Option<(u16, i16)> {
+        // Route whole-body pelvis offset onto `SKEL_ROOT` when present so RAGE 8 split-pelvis
+        // rigs (`SKEL_Spine_Root` sibling of `SKEL_Pelvis`) and composite sub-skeletons
+        // (holsters/coats/gunbelts) shift cleanly together, falling back to `SKEL_Pelvis`.
+        if let Some(ref rb) = self.root_bone {
+            return Some((rb.bone_index, self.composite_parent_index(rb)));
+        }
+        let pelvis = self.resolve_bone(backlot_bridge::bones::SKEL_PELVIS, bone_map)?;
+        Some((pelvis.bone_index, self.composite_parent_index(pelvis)))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSkeletonLayerEntry {
+    bone_mask: InternedId,
+    weight: f32,
+    owns_full_body_root: bool,
+    resolved_layers: Vec<ResolvedPoseLayer>,
+    batch: CrSkeletonWriteBatch,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveActorSkeletonState {
+    actor: EntityHandle,
+    cr_skeleton_ptr: usize,
+    expected_bone_count: u16,
+    skel_scale: f32,
+    self_collision: SelfCollisionArmIndices,
+    layers: BTreeMap<(AnimClipHash, InternedId), ActiveSkeletonLayerEntry>,
+    live_ik_pins: [Option<LiveTwoBoneIkPin>; 4],
+    live_six_dof_effectors: [Option<LiveSixDofEffector>; 4],
+    live_pelvis_offset_world: Option<([f32; 3], f32)>,
+    pelvis_bone_idx: u16,
+    pelvis_parent_idx: i16,
+}
+
+impl ActiveActorSkeletonState {
+    #[inline]
+    fn has_any_active_work(&self) -> bool {
+        !self.layers.is_empty()
+            || self
+                .live_ik_pins
+                .iter()
+                .any(|p| p.is_some_and(|pin| pin.weight.is_finite() && pin.weight > 1e-4))
+            || self.live_six_dof_effectors.iter().any(|e| {
+                e.is_some_and(|eff| {
+                    (eff.position_weight.is_finite() && eff.position_weight > 1e-4)
+                        || (eff.orientation_weight.is_finite() && eff.orientation_weight > 1e-4)
+                })
+            })
+            || self
+                .live_pelvis_offset_world
+                .is_some_and(|(_, w)| w.is_finite() && w > 1e-4)
+    }
+}
+
+/// Build a [`CachedLiveSkeleton`] purely from a [`LiveEntitySkeletonSnapshot`], data-driven
+/// [`RetargetRigProfile`], and optional CPU ragdoll capsules (shared between live Win32 runtime
+/// and deterministic unit tests).
+fn build_cached_live_skeleton_from_snapshot(
+    snap: &LiveEntitySkeletonSnapshot,
+    bone_map: &BoneIdMap,
+    retarget_profile: &RetargetRigProfile,
+    tick: TickId,
+    ragdoll_capsules: &[RagdollCapsule],
+    base_body_upper_hash: u64,
+    base_body_lower_hash: u64,
+) -> CachedLiveSkeleton {
+    let mut rest_bones = snap.rest_bones.clone();
+    let mut idx_by_engine_id = BTreeMap::new();
+    let mut idx_by_resolved_id = BTreeMap::new();
+
+    // Pass 1: exact `crBoneData::m_Name` -> `backlot_bridge::resolve_bone_id(&bone.name)`.
+    for (i, bone) in rest_bones.iter().enumerate() {
+        idx_by_engine_id.entry(bone.engine_bone_id).or_insert(i);
+        if !bone.name.is_empty() {
+            let resolved_id = backlot_bridge::resolve_bone_id(&bone.name);
+            idx_by_resolved_id.entry(resolved_id).or_insert(i);
+        }
+    }
+
+    // Pass 2: canonical biped IDs via `bone_map` (handles snapshots where `m_Name` is empty).
+    for &(_, canon_id) in backlot_bridge::RAGE9_BIPED_V1_BONES {
+        let eng_id = bone_map.to_engine(CanonicalBoneId(canon_id)).0;
+        if let Some(&i) = idx_by_engine_id.get(&eng_id) {
+            idx_by_resolved_id.entry(canon_id).or_insert(i);
+        }
+    }
+
+    // Pass 3: raw `engine_bone_id` fallback & auto-classified `@role:aux.*` / `@role:face.*`
+    // semantic role tokens (with specificity priority for facial rigs).
+    let mut facial_role_best_prio: BTreeMap<u16, u8> = BTreeMap::new();
+    for (i, bone) in rest_bones.iter().enumerate() {
+        idx_by_resolved_id.entry(bone.engine_bone_id).or_insert(i);
+        if !bone.name.is_empty() {
+            if let Some(role_token) = classify_aux_semantic_role(&bone.name) {
+                let role_id = backlot_bridge::resolve_bone_id(role_token);
+                idx_by_resolved_id.entry(role_id).or_insert(i);
+            }
+            if let Some((face_role, prio)) = classify_facial_semantic_role(&bone.name) {
+                let role_id = backlot_bridge::resolve_bone_id(face_role);
+                let prev_prio = facial_role_best_prio.get(&role_id).copied().unwrap_or(0);
+                if prio > prev_prio {
+                    facial_role_best_prio.insert(role_id, prio);
+                    idx_by_resolved_id.insert(role_id, i);
+                }
+            }
+        }
+    }
+
+    // Reconstruct composite sub-skeleton spans for pose-invariant rest-pose FK positions.
+    let mut sub_spans: Vec<(usize, usize, Option<u16>)> =
+        Vec::with_capacity(snap.sub_skeleton_attachments.len().max(1));
+    if snap.sub_skeleton_attachments.is_empty() {
+        sub_spans.push((0, rest_bones.len(), None));
+    } else {
+        let mut base = 0usize;
+        for &(sub_i, sub_count, attach_bone) in &snap.sub_skeleton_attachments {
+            let count = sub_count as usize;
+            sub_spans.push((base, count, (sub_i > 0).then_some(attach_bone)));
+            base += count;
+        }
+    }
+    let composite_parents: Vec<i16> = (0..rest_bones.len())
+        .map(|i| snap.composite_parent_index(i as u16))
+        .collect();
+    let rest_obj_positions = compute_live_rest_object_positions(&rest_bones, &sub_spans);
+
+    // Helper resolving canonical bone ID -> index into `rest_bones`.
+    let lookup_canon_idx = |canon_id: u16| -> Option<usize> {
+        idx_by_resolved_id.get(&canon_id).copied().or_else(|| {
+            let eng = bone_map.to_engine(CanonicalBoneId(canon_id)).0;
+            idx_by_engine_id.get(&eng).copied()
+        })
+    };
+
+    // Derive pose-invariant `SkeletonMetrics` (refined by live ragdoll capsules when available)
+    // BEFORE T-pose retargeting and self-collision setup so both consume real measured scale.
+    let mut canon_rest_positions = Vec::with_capacity(backlot_bridge::RAGE9_BIPED_V1_BONES.len());
+    for &(_, canon_id) in backlot_bridge::RAGE9_BIPED_V1_BONES {
+        if let Some(idx) = lookup_canon_idx(canon_id) {
+            if let Some(&pos) = rest_obj_positions.get(rest_bones[idx].bone_index as usize) {
+                canon_rest_positions.push((canon_id, pos));
+            }
+        }
+    }
+    let mut rest_metrics =
+        SkeletonMetrics::from_rest_pose_positions(&canon_rest_positions, snap.skel_scale);
+    if !ragdoll_capsules.is_empty() {
+        rest_metrics = calibrate_skeleton_metrics_from_capsules(rest_metrics, ragdoll_capsules);
+    }
+
+    // Auto-detect the exact cardinal Z-yaw alignment mapping Backlot canonical `z_up_rh`
+    // (`+X = Left`, `-Y = Forward`, `+Z = Up`) into this skeleton's `crSkeletonData` rest object
+    // space from rest-pose shoulders (`SKEL_L_UpperArm`, `SKEL_R_UpperArm`), falling back to hips
+    // (`SKEL_L_Thigh`, `SKEL_R_Thigh`) if arms are absent on a custom rig.
+    let lookup_rest_pos = |canon_id: u16| -> Option<glam::Vec3> {
+        let idx = lookup_canon_idx(canon_id)?;
+        let pos = rest_obj_positions.get(idx)?;
+        let v = glam::Vec3::from_array(*pos);
+        v.is_finite().then_some(v)
+    };
+    let align_pair = match (
+        lookup_rest_pos(backlot_bridge::bones::SKEL_L_UPPER_ARM),
+        lookup_rest_pos(backlot_bridge::bones::SKEL_R_UPPER_ARM),
+    ) {
+        (Some(l), Some(r)) if {
+            let d = l - r;
+            d.x * d.x + d.y * d.y >= 0.05 * 0.05
+        } =>
+        {
+            Some((l, r))
+        }
+        _ => match (
+            lookup_rest_pos(backlot_bridge::bones::SKEL_L_THIGH),
+            lookup_rest_pos(backlot_bridge::bones::SKEL_R_THIGH),
+        ) {
+            (Some(l), Some(r)) => Some((l, r)),
+            _ => None,
+        },
+    };
+    let canon_to_rest_q = match align_pair {
+        Some((l_pos, r_pos)) => detect_canon_to_rest_obj_rot(l_pos, r_pos),
+        None => glam::Quat::from_array(DEFAULT_CANON_TO_REST_OBJ_ROT),
+    };
+    let canon_to_rest_obj_rot = canon_to_rest_q.to_array();
+    let canon_to_rest_yaw_deg = {
+        let left_axis = canon_to_rest_q.mul_vec3(glam::Vec3::X);
+        let y = if left_axis.y.abs() < 1e-6 {
+            0.0
+        } else {
+            left_axis.y
+        };
+        y.atan2(left_axis.x).to_degrees()
+    };
+
+    // Resolve data-driven limb alignment targets from `retarget_profile.limbs` using a
+    // skeleton-height-proportional minimum bone length guard (`0.02 * pelvis_height_m`).
+    let pelvis_height_m = f32::from(rest_metrics.pelvis_height_mm) / 1000.0;
+    let min_bone_len_m = (0.02 * pelvis_height_m).max(1e-3);
+    let mut limb_child_targets = Vec::with_capacity(retarget_profile.limbs.len());
+    for limb in &retarget_profile.limbs {
+        if let (Some(p_idx), Some(c_idx)) = (
+            lookup_canon_idx(limb.bone_id),
+            lookup_canon_idx(limb.child_bone_id),
+        ) {
+            if composite_parents.get(c_idx).copied() == Some(p_idx as i16) {
+                let child_pos = glam::Vec3::from_array(rest_bones[c_idx].default_pos);
+                if child_pos.is_finite() && child_pos.length() > min_bone_len_m {
+                    limb_child_targets.push(ResolvedRetargetLimbTarget {
+                        bone_index: rest_bones[p_idx].bone_index,
+                        child_index: rest_bones[c_idx].bone_index,
+                        canonical_dir: limb.canonical_dir,
+                        child_is_world_level: limb.child_is_world_level,
+                    });
+                }
+            }
+        }
+    }
+    compute_live_tpose_retarget_frames(
+        &mut rest_bones,
+        &sub_spans,
+        canon_to_rest_q,
+        &limb_child_targets,
+        min_bone_len_m,
+    );
+
+    // Materialize lookup tables AFTER T-pose retargeting so every cached `LiveRestBone` carries
+    // its computed `retarget_rest_local_rot` and `retarget_parent_rest_obj_rot`.
+    let bones_by_engine_id: BTreeMap<u16, LiveRestBone> = idx_by_engine_id
+        .into_iter()
+        .map(|(k, i)| (k, rest_bones[i].clone()))
+        .collect();
+    let bones_by_resolved_id: BTreeMap<u16, LiveRestBone> = idx_by_resolved_id
+        .into_iter()
+        .map(|(k, i)| (k, rest_bones[i].clone()))
+        .collect();
+
+    let lookup_canon = |canon_id: u16| -> Option<LiveRestBone> {
+        bones_by_resolved_id
+            .get(&canon_id)
+            .cloned()
+            .or_else(|| {
+                let eng = bone_map.to_engine(CanonicalBoneId(canon_id)).0;
+                bones_by_engine_id.get(&eng).cloned()
+            })
+    };
+
+    // Deterministic 64-bit FNV-1a skeleton signature hash from total_bones + bone IDs + bone names.
+    let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in snap.total_bones.to_le_bytes() {
+        sig ^= u64::from(b);
+        sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for bone in &rest_bones {
+        for b in bone.engine_bone_id.to_le_bytes() {
+            sig ^= u64::from(b);
+            sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &b in bone.name.as_bytes() {
+            sig ^= u64::from(b);
+            sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    // Dynamically discover sibling `SKEL_Spine_Root` whenever `SKEL_Spine0`'s composite parent is
+    // distinct from `SKEL_Pelvis`.
+    let spine_root_bone = match (
+        lookup_canon(backlot_bridge::bones::SKEL_PELVIS),
+        lookup_canon(backlot_bridge::bones::SKEL_SPINE0),
+    ) {
+        (Some(pel), Some(sp0)) => {
+            let sp0_parent = snap.composite_parent_index(sp0.bone_index);
+            if sp0_parent >= 0
+                && sp0_parent as u16 != pel.bone_index
+                && (sp0_parent as usize) < rest_bones.len()
+            {
+                Some(rest_bones[sp0_parent as usize].clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let root_bone = rest_bones.first().cloned();
+
+    // Pre-resolve physics-calibrated anisotropic elliptical arm-vs-torso self-collision spec
+    // directly from `rest_metrics` (pose-invariant + ragdoll-capsule-calibrated).
+    let self_collision = match (
+        lookup_canon(backlot_bridge::bones::SKEL_PELVIS),
+        lookup_canon(backlot_bridge::bones::SKEL_SPINE2),
+        lookup_canon(backlot_bridge::bones::SKEL_L_UPPER_ARM),
+        lookup_canon(backlot_bridge::bones::SKEL_L_FOREARM),
+        lookup_canon(backlot_bridge::bones::SKEL_L_HAND),
+        lookup_canon(backlot_bridge::bones::SKEL_R_UPPER_ARM),
+        lookup_canon(backlot_bridge::bones::SKEL_R_FOREARM),
+        lookup_canon(backlot_bridge::bones::SKEL_R_HAND),
+    ) {
+        (Some(pel), Some(ch), Some(lu), Some(lf), Some(lh), Some(ru), Some(rf), Some(rh)) => {
+            SelfCollisionArmIndices::from_skeleton_metrics(
+                root_bone.as_ref().map_or(0, |b| b.bone_index),
+                pel.bone_index,
+                ch.bone_index,
+                snap.composite_parent_index(lu.bone_index),
+                lu.bone_index,
+                lf.bone_index,
+                lh.bone_index,
+                snap.composite_parent_index(ru.bone_index),
+                ru.bone_index,
+                rf.bone_index,
+                rh.bone_index,
+                &rest_metrics,
+            )
+        }
+        _ => SelfCollisionArmIndices::default(),
+    };
+
+    // Align `crSkeletonData` rest object orientations into live RAGE entity object space
+    // (`+Y` forward) once per skeleton cache build so per-tick bone sampling and `SKEL_ROOT`
+    // override writes use one uniform formula across RDR2 (`default_rot = R_z(π)`), `+Y`-forward
+    // rigs (`default_rot = I`), and `±90°` custom rigs with zero special cases.
+    let rest_root_to_live_root = (glam::Quat::from_array(DEFAULT_CANON_TO_REST_OBJ_ROT)
+        * canon_to_rest_q.conjugate())
+    .normalize();
+    let live_root_rest_rot = root_bone
+        .as_ref()
+        .map(|rb| {
+            let def_q = glam::Quat::from_xyzw(
+                rb.default_rot[0],
+                rb.default_rot[1],
+                rb.default_rot[2],
+                rb.default_rot[3],
+            );
+            if def_q.is_finite() && def_q.length_squared() > 1e-8 {
+                let mut q = (rest_root_to_live_root * def_q.normalize()).normalize();
+                if q.w < 0.0 {
+                    q = -q;
+                }
+                q.to_array()
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        })
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let mut canonical_bone_indices = Vec::with_capacity(backlot_bridge::RAGE9_BIPED_V1_BONES.len());
+    for &(_, canon_id) in backlot_bridge::RAGE9_BIPED_V1_BONES {
+        if let Some(b) = lookup_canon(canon_id) {
+            let rest_q = glam::Quat::from_xyzw(
+                b.rest_obj_rot[0],
+                b.rest_obj_rot[1],
+                b.rest_obj_rot[2],
+                b.rest_obj_rot[3],
+            );
+            let live_rest_obj_rot = if rest_q.is_finite() && rest_q.length_squared() > 1e-8 {
+                let mut q = (rest_root_to_live_root * rest_q.normalize()).normalize();
+                if q.w < 0.0 {
+                    q = -q;
+                }
+                q.to_array()
+            } else {
+                b.rest_obj_rot
+            };
+            canonical_bone_indices.push((canon_id, b.bone_index, live_rest_obj_rot));
+        }
+    }
+
+    CachedLiveSkeleton {
+        cr_skeleton_ptr: snap.cr_skeleton_ptr,
+        total_bones: snap.total_bones,
+        skel_scale: snap.skel_scale,
+        bones_by_engine_id,
+        bones_by_resolved_id,
+        root_bone,
+        spine_root_bone,
+        self_collision,
+        canonical_bone_indices,
+        composite_parents,
+        rest_metrics,
+        calibrated_heel_mm: None,
+        canon_to_rest_obj_rot,
+        live_root_rest_rot,
+        canon_to_rest_yaw_deg,
+        skeleton_sig_hash: sig,
+        base_body_upper_hash,
+        base_body_lower_hash,
+        cached_at_tick: tick,
+    }
 }
 
 /// RAGE 8/9 native ops adapter supporting `ScriptHookRdr2`, `DirectRage`, and deterministic
@@ -2240,6 +3280,8 @@ pub struct Win32Rage9Ops {
     sim_time_accum_sec: f64,
     anim_dicts_by_hash: BTreeMap<AnimDictHash, String>,
     clip_names_by_hash: BTreeMap<AnimClipHash, String>,
+    /// Backlot canonical prop hash (`hash_canonical_str(name)`) -> `(joaat(name), name)`.
+    prop_models_by_hash: BTreeMap<InternedId, (u32, String)>,
     anim_dict_refcounts: BTreeMap<AnimDictHash, u32>,
     active_ped_clips: BTreeMap<(EntityHandle, InternedId), (AnimDictHash, AnimClipHash)>,
     stream_ledger: ResourceStreamLedger,
@@ -2248,19 +3290,38 @@ pub struct Win32Rage9Ops {
     registered_prompts: BTreeMap<u64, i32>,
     prompt_modes: BTreeMap<u64, u8>,
     databinding_containers: BTreeMap<String, u64>,
+    databinding_entries: BTreeMap<String, u64>,
     known_bone_names: BTreeMap<u16, String>,
     skeleton_queue: Arc<CrSkeletonWriteQueue>,
     skeleton_layout: SkeletonLayoutSpec,
+    ragdoll_bounds_layout: RagdollBoundsLayoutSpec,
+    physics_bone_prefixes: Vec<String>,
+    explicitly_driven_physics_bones: Vec<u16>,
+    ped_ik_reset_flags: PedIkResetFlagConfig,
+    rage_pool_symbols: Option<DiscoveredRagePoolSymbols>,
     bone_map: BoneIdMap,
+    retarget_profile: RetargetRigProfile,
     handle_to_entity_va: u64,
     live_skeleton_cache: BTreeMap<i32, CachedLiveSkeleton>,
+    /// Last measured capsule-center-to-ground offset per ped (`GET_ENTITY_HEIGHT_ABOVE_GROUND`)
+    /// so `set_actor_root_transform` is the exact vertical inverse of `capture_snapshot`.
+    last_ground_offset_m: BTreeMap<i32, f32>,
+    last_player_ped_id: i32,
     skeleton_tick: u64,
-    pending_skeleton_actors: Vec<CrActorSkeletonOverride>,
-    skeleton_overrides_written_this_tick: bool,
-    /// Live meta-ped component snapshots backing `OutfitPoolHandle` (`handle_id -> (ped, hashes)`).
-    live_outfit_snapshots: BTreeMap<u64, (i32, Vec<u32>)>,
+    last_published_skeleton_tick: u64,
+    active_skeleton_actors: BTreeMap<EntityHandle, ActiveActorSkeletonState>,
+    skeleton_state_dirty: bool,
+    in_command_batch: bool,
+    /// Lossless meta-ped component snapshots backing `OutfitPoolHandle` (`handle_id -> (ped, comps)`).
+    live_outfit_snapshots: BTreeMap<u64, (i32, Vec<Rdr2ComponentSnapshot>)>,
     /// Queued vehicle spawns awaiting async `REQUEST_MODEL` / `HAS_MODEL_LOADED` completion.
     pending_vehicle_spawns: Vec<(u32, [f32; 3], f32, u8)>,
+    /// Queued prop attachments awaiting async `REQUEST_MODEL` / `HAS_MODEL_LOADED` completion.
+    pending_prop_attaches: Vec<PendingPropAttach>,
+    /// Live attached prop handles keyed by `(actor, scene, prop_model_hash)` for leak-free cleanup.
+    attached_live_props: BTreeMap<(EntityHandle, SceneInstanceId, InternedId), AttachedLiveProp>,
+    /// Monotonic sequence counter ordering active attached props chronologically in `WorldSnapshot`.
+    attached_prop_seq: u64,
     /// Queued `TASK_PLAY_ANIM` calls awaiting async `REQUEST_ANIM_DICT` / `HAS_ANIM_DICT_LOADED`.
     pending_anim_plays: Vec<PendingAnimPlay>,
     /// Ring buffer of recent live native / animation / camera calls for `backlot-cli live trace`.
@@ -2284,6 +3345,14 @@ impl Win32Rage9Ops {
             "FACIAL_lipLower",
             "FACIAL_lipUpper",
             "FACIAL_tongueA",
+            "@role:face.jaw",
+            "@role:face.cheek_l",
+            "@role:face.cheek_r",
+            "@role:face.lip_lower",
+            "@role:face.lip_upper",
+            "@role:face.lip_corner_l",
+            "@role:face.lip_corner_r",
+            "@role:face.tongue",
             "FB_Jaw",
             "FB_L_Lid_Upper",
             "FB_R_Lid_Upper",
@@ -2312,6 +3381,7 @@ impl Win32Rage9Ops {
             sim_time_accum_sec: 0.0,
             anim_dicts_by_hash: BTreeMap::new(),
             clip_names_by_hash: BTreeMap::new(),
+            prop_models_by_hash: BTreeMap::new(),
             anim_dict_refcounts: BTreeMap::new(),
             active_ped_clips: BTreeMap::new(),
             stream_ledger: ResourceStreamLedger::new(),
@@ -2320,17 +3390,34 @@ impl Win32Rage9Ops {
             registered_prompts: BTreeMap::new(),
             prompt_modes: BTreeMap::new(),
             databinding_containers: BTreeMap::new(),
+            databinding_entries: BTreeMap::new(),
             known_bone_names,
             skeleton_queue: Arc::new(CrSkeletonWriteQueue::new()),
             skeleton_layout: SkeletonLayoutSpec::rdr2_rage8(),
+            ragdoll_bounds_layout: RagdollBoundsLayoutSpec::rdr2_rage8(),
+            physics_bone_prefixes: DEFAULT_PHYSICS_BONE_PREFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            explicitly_driven_physics_bones: Vec::new(),
+            ped_ik_reset_flags: PedIkResetFlagConfig::default(),
+            rage_pool_symbols: None,
             bone_map: BoneIdMap::rdr2_rage8(),
+            retarget_profile: RetargetRigProfile::rage9_biped_v1(),
             handle_to_entity_va: 0,
             live_skeleton_cache: BTreeMap::new(),
+            last_ground_offset_m: BTreeMap::new(),
+            last_player_ped_id: 0,
             skeleton_tick: 0,
-            pending_skeleton_actors: Vec::new(),
-            skeleton_overrides_written_this_tick: false,
+            last_published_skeleton_tick: 0,
+            active_skeleton_actors: BTreeMap::new(),
+            skeleton_state_dirty: false,
+            in_command_batch: false,
             live_outfit_snapshots: BTreeMap::new(),
             pending_vehicle_spawns: Vec::new(),
+            pending_prop_attaches: Vec::new(),
+            attached_live_props: BTreeMap::new(),
+            attached_prop_seq: 0,
             pending_anim_plays: Vec::new(),
             native_trace: VecDeque::with_capacity(128),
             native_trace_seq: 0,
@@ -2431,6 +3518,38 @@ impl Win32Rage9Ops {
         self.live_skeleton_cache.clear();
     }
 
+    /// Configure data-driven physics/helper bone prefixes preserved for native solvers.
+    pub fn configure_physics_bone_prefixes(&mut self, prefixes: Vec<String>) {
+        self.physics_bone_prefixes = prefixes;
+    }
+
+    /// Configure physics/helper bone IDs explicitly allowed to be driven by active layers.
+    pub fn configure_explicitly_driven_physics_bones(&mut self, bone_ids: Vec<u16>) {
+        self.explicitly_driven_physics_bones = bone_ids;
+    }
+
+    /// Configure data-driven `phBoundComposite` ragdoll capsule layout spec for CPU auto-calibration.
+    pub fn configure_ragdoll_bounds_layout(&mut self, layout: RagdollBoundsLayoutSpec) {
+        self.ragdoll_bounds_layout = layout;
+        self.live_skeleton_cache.clear();
+    }
+
+    /// Configure data-driven skeleton retargeting profile (biped, quadruped, or custom rig).
+    pub fn configure_retarget_profile(&mut self, profile: RetargetRigProfile) {
+        self.retarget_profile = profile;
+        self.live_skeleton_cache.clear();
+    }
+
+    /// Configure optional verified `SET_PED_RESET_FLAG` IDs for `set_ped_ik_control`.
+    pub fn configure_ped_ik_reset_flags(&mut self, flags: PedIkResetFlagConfig) {
+        self.ped_ik_reset_flags = flags;
+    }
+
+    /// Configure discovered encrypted RAGE entity pool RVAs for `DirectRage` world enumeration.
+    pub fn configure_rage_pool_symbols(&mut self, symbols: DiscoveredRagePoolSymbols) {
+        self.rage_pool_symbols = Some(symbols);
+    }
+
     fn resolve_or_refresh_cached_skeleton(&mut self, entity_id: i32) -> Option<CachedLiveSkeleton> {
         if entity_id == 0 || self.handle_to_entity_va == 0 || !self.skeleton_layout.is_verified() {
             return None;
@@ -2447,185 +3566,83 @@ impl Win32Rage9Ops {
             &self.skeleton_layout,
         )
         .ok()?;
-        let mut bones_by_engine_id = BTreeMap::new();
-        for bone in &snap.rest_bones {
-            bones_by_engine_id
-                .entry(bone.engine_bone_id)
-                .or_insert(*bone);
-        }
 
-        // Dynamically discover sibling `SKEL_Spine_Root` (e.g. idx 81 in RDR2) whenever
-        // `SKEL_Spine0`'s parent is distinct from `SKEL_Pelvis`.
-        let pel_eng = self
-            .bone_map
-            .to_engine(CanonicalBoneId(backlot_bridge::bones::SKEL_PELVIS))
-            .0;
-        let sp0_eng = self
-            .bone_map
-            .to_engine(CanonicalBoneId(backlot_bridge::bones::SKEL_SPINE0))
-            .0;
-        let spine_root_bone = match (
-            bones_by_engine_id.get(&pel_eng),
-            bones_by_engine_id.get(&sp0_eng),
-        ) {
-            (Some(pel), Some(sp0))
-                if sp0.parent_index >= 0
-                    && sp0.parent_index as u16 != pel.bone_index
-                    && (sp0.parent_index as usize) < snap.rest_bones.len() =>
+        let ragdoll_capsules = if self.ragdoll_bounds_layout.is_verified() {
+            read_live_ragdoll_capsules(
+                self.handle_to_entity_va,
+                entity_id,
+                &self.ragdoll_bounds_layout,
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // Capture upper/lower base-body hashes on cache refresh for `AnatomyIdentityKey`.
+        let (base_upper, base_lower) = self.query_base_body_hashes(entity_id);
+
+        let mut cached = build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &self.bone_map,
+            &self.retarget_profile,
+            cur_tick,
+            &ragdoll_capsules,
+            base_upper,
+            base_lower,
+        );
+        let prev_entry = self.live_skeleton_cache.get(&entity_id);
+        let prev_yaw = prev_entry.map(|e| e.canon_to_rest_yaw_deg);
+        if let Some(prev) = prev_entry {
+            if prev.cr_skeleton_ptr == cached.cr_skeleton_ptr
+                && prev.skeleton_sig_hash == cached.skeleton_sig_hash
             {
-                Some(snap.rest_bones[sp0.parent_index as usize])
-            }
-            _ => None,
-        };
-
-        // Pre-resolve arm-vs-torso/coat/gunbelt self-collision & foot-floor clamp indices.
-        let root_bone = snap.rest_bones.first().copied();
-        let lookup_canon = |canon_id: u16| -> Option<LiveRestBone> {
-            let eng = self.bone_map.to_engine(CanonicalBoneId(canon_id)).0;
-            bones_by_engine_id.get(&eng).copied()
-        };
-        let l_foot = lookup_canon(backlot_bridge::bones::SKEL_L_FOOT);
-        let r_foot = lookup_canon(backlot_bridge::bones::SKEL_R_FOOT);
-        let prev_cached = self.live_skeleton_cache.get(&entity_id).cloned();
-        let has_active_override_for_ped = self.skeleton_queue.has_active_overrides()
-            && self
-                .pending_skeleton_actors
-                .iter()
-                .any(|e| Self::resolve_entity_id(e.actor) == entity_id);
-        let (l_foot_idx, r_foot_idx, foot_floor_z, foot_floor_clamp_enabled) =
-            match (l_foot, r_foot) {
-                (Some(lf), Some(rf)) => {
-                    // Freeze `foot_floor_z` while overrides are active on this ped so the 30-tick
-                    // refresh never ratchets the standing floor up from a mid-bounce pose!
-                    if let Some(ref prev) = prev_cached {
-                        if has_active_override_for_ped
-                            && prev.self_collision.foot_floor_clamp_enabled
-                            && prev.self_collision.foot_floor_z.is_finite()
-                        {
-                            (
-                                lf.bone_index,
-                                rf.bone_index,
-                                prev.self_collision.foot_floor_z,
-                                true,
-                            )
-                        } else {
-                            let lf_z = snap
-                                .object_positions
-                                .get(lf.bone_index as usize)
-                                .map(|p| p[2])
-                                .unwrap_or(-0.90);
-                            let rf_z = snap
-                                .object_positions
-                                .get(rf.bone_index as usize)
-                                .map(|p| p[2])
-                                .unwrap_or(-0.90);
-                            let floor_z = if lf_z.is_finite() && rf_z.is_finite() {
-                                lf_z.min(rf_z).clamp(-1.35, -0.45)
-                            } else {
-                                -0.90
-                            };
-                            (lf.bone_index, rf.bone_index, floor_z, true)
-                        }
-                    } else {
-                        let lf_z = snap
-                            .object_positions
-                            .get(lf.bone_index as usize)
-                            .map(|p| p[2])
-                            .unwrap_or(-0.90);
-                        let rf_z = snap
-                            .object_positions
-                            .get(rf.bone_index as usize)
-                            .map(|p| p[2])
-                            .unwrap_or(-0.90);
-                        let floor_z = if lf_z.is_finite() && rf_z.is_finite() {
-                            lf_z.min(rf_z).clamp(-1.35, -0.45)
-                        } else {
-                            -0.90
-                        };
-                        (lf.bone_index, rf.bone_index, floor_z, true)
-                    }
+                if let Some(heel_mm) = prev.calibrated_heel_mm {
+                    cached.calibrated_heel_mm = Some(heel_mm);
+                    cached.rest_metrics.heel_offset_mm = heel_mm;
+                    cached.rest_metrics.recompute_hash();
                 }
-                _ => (0, 0, -0.90, false),
-            };
-
-        let self_collision = match (
-            lookup_canon(backlot_bridge::bones::SKEL_PELVIS),
-            lookup_canon(backlot_bridge::bones::SKEL_SPINE2),
-            lookup_canon(backlot_bridge::bones::SKEL_L_UPPER_ARM),
-            lookup_canon(backlot_bridge::bones::SKEL_L_FOREARM),
-            lookup_canon(backlot_bridge::bones::SKEL_L_HAND),
-            lookup_canon(backlot_bridge::bones::SKEL_R_UPPER_ARM),
-            lookup_canon(backlot_bridge::bones::SKEL_R_FOREARM),
-            lookup_canon(backlot_bridge::bones::SKEL_R_HAND),
-        ) {
-            (Some(pel), Some(ch), Some(lu), Some(lf), Some(lh), Some(ru), Some(rf), Some(rh)) => {
-                // Derive torso & arm collision capsule radii directly from the actor's live
-                // shoulder-to-shoulder width (scales automatically across ped sizes/builds).
-                let shoulder_width = match (
-                    snap.object_positions.get(lu.bone_index as usize),
-                    snap.object_positions.get(ru.bone_index as usize),
-                ) {
-                    (Some(lp), Some(rp)) => {
-                        let dx = lp[0] - rp[0];
-                        let dy = lp[1] - rp[1];
-                        let dz = lp[2] - rp[2];
-                        let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                        if d.is_finite() && d > 0.15 && d < 1.2 {
-                            d
-                        } else {
-                            0.38
-                        }
-                    }
-                    _ => 0.38,
-                };
-                let torso_radius_m = (shoulder_width * 0.40).clamp(0.11, 0.24);
-                let arm_radius_m = (shoulder_width * 0.11).clamp(0.03, 0.065);
-                SelfCollisionArmIndices {
-                    enabled: true,
-                    root_idx: root_bone.map_or(0, |b| b.bone_index),
-                    pelvis_idx: pel.bone_index,
-                    chest_idx: ch.bone_index,
-                    l_shoulder_parent_idx: lu.parent_index,
-                    l_upper_arm_idx: lu.bone_index,
-                    l_forearm_idx: lf.bone_index,
-                    l_hand_idx: lh.bone_index,
-                    r_shoulder_parent_idx: ru.parent_index,
-                    r_upper_arm_idx: ru.bone_index,
-                    r_forearm_idx: rf.bone_index,
-                    r_hand_idx: rh.bone_index,
-                    l_foot_idx,
-                    r_foot_idx,
-                    foot_floor_z,
-                    foot_floor_clamp_enabled,
-                    torso_radius_m,
-                    arm_radius_m,
-                    blend_weight: 0.0,
-                }
-            }
-            _ => SelfCollisionArmIndices::default(),
-        };
-
-        // Pre-resolve the 22 canonical biped bone indices + rest object rotations for fast per-tick `WorldSnapshot` reads.
-        let mut canonical_bone_indices = Vec::with_capacity(backlot_bridge::RAGE9_BIPED_V1_BONES.len());
-        for &(_, canon_id) in backlot_bridge::RAGE9_BIPED_V1_BONES {
-            if let Some(b) = lookup_canon(canon_id) {
-                canonical_bone_indices.push((canon_id, b.bone_index, b.rest_obj_rot));
             }
         }
-
-        let cached = CachedLiveSkeleton {
-            cr_skeleton_ptr: snap.cr_skeleton_ptr,
-            total_bones: snap.total_bones,
-            skel_scale: snap.skel_scale,
-            bones_by_engine_id,
-            root_bone,
-            spine_root_bone,
-            self_collision,
-            canonical_bone_indices,
-            cached_at_tick: cur_tick,
-        };
         self.live_skeleton_cache.insert(entity_id, cached.clone());
+        if prev_yaw != Some(cached.canon_to_rest_yaw_deg) {
+            self.record_native_trace(
+                "SKELETON_REST_ALIGN",
+                format!(
+                    "ped={entity_id} yaw_deg={:.1} q=[{:.3},{:.3},{:.3},{:.3}]",
+                    cached.canon_to_rest_yaw_deg,
+                    cached.canon_to_rest_obj_rot[0],
+                    cached.canon_to_rest_obj_rot[1],
+                    cached.canon_to_rest_obj_rot[2],
+                    cached.canon_to_rest_obj_rot[3],
+                ),
+                true,
+            );
+        }
         Some(cached)
+    }
+
+    fn query_base_body_hashes(&self, ped: i32) -> (u64, u64) {
+        if self.mode == LiveBackendMode::StubFallback || ped == 0 {
+            return (0, 0);
+        }
+        let comps = self.snapshot_ped_shop_components(ped);
+        let mut upper = 0u64;
+        let mut lower = 0u64;
+        for c in &comps {
+            if upper == 0
+                && (c.category_hash == rdr2_natives::PED_CATEGORY_BODIES_UPPER
+                    || c.category_hash == rdr2_natives::PED_CATEGORY_SHIRTS_FULL)
+            {
+                upper = u64::from(c.component_hash);
+            }
+            if lower == 0
+                && (c.category_hash == rdr2_natives::PED_CATEGORY_BODIES_LOWER
+                    || c.category_hash == rdr2_natives::PED_CATEGORY_PANTS)
+            {
+                lower = u64::from(c.component_hash);
+            }
+        }
+        (upper, lower)
     }
 
     pub fn register_anim_dict_name(&mut self, dict: AnimDictHash, name: impl Into<String>) {
@@ -2634,6 +3651,281 @@ impl Win32Rage9Ops {
 
     pub fn register_clip_name(&mut self, clip: AnimClipHash, name: impl Into<String>) {
         self.clip_names_by_hash.insert(clip, name.into());
+    }
+
+    pub fn register_prop_model(&mut self, prop_hash: InternedId, name: impl Into<String>) {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let model_joaat = crate::rdr2_natives::joaat(trimmed);
+        self.prop_models_by_hash
+            .insert(prop_hash, (model_joaat, trimmed.to_string()));
+        self.stream_ledger.register_name(
+            StreamResourceKind::Model,
+            u64::from(model_joaat),
+            trimmed.to_string(),
+        );
+    }
+
+    fn resolve_prop_model_joaat(&self, prop_model_hash: InternedId) -> Option<(u32, String)> {
+        if let Some((j, name)) = self.prop_models_by_hash.get(&prop_model_hash) {
+            return (*j != 0).then(|| (*j, name.clone()));
+        }
+        if prop_model_hash != 0 && prop_model_hash <= u64::from(u32::MAX) {
+            let j = prop_model_hash as u32;
+            return Some((j, format!("0x{j:08X}")));
+        }
+        None
+    }
+
+    fn resolve_live_ped_bone_index(&mut self, ped: i32, bone_id: u16) -> i32 {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::arg_i32;
+
+        let eng_id = self.bone_map.to_engine(CanonicalBoneId(bone_id)).0;
+        let cached = if self.handle_to_entity_va != 0 {
+            self.resolve_or_refresh_cached_skeleton(ped)
+        } else {
+            self.live_skeleton_cache.get(&ped).cloned()
+        };
+        if let Some(skel) = cached {
+            if let Some(lb) = skel
+                .bones_by_resolved_id
+                .get(&bone_id)
+                .or_else(|| skel.bones_by_engine_id.get(&eng_id))
+                .or_else(|| skel.bones_by_engine_id.get(&bone_id))
+            {
+                return i32::from(lb.bone_index);
+            }
+        }
+        self.call_native_readonly(
+            rdr2_natives::GET_PED_BONE_INDEX,
+            &[arg_i32(ped), arg_i32(i32::from(eng_id))],
+        )
+        .map(|r| r[0] as i32)
+        .filter(|&idx| idx >= 0)
+        .unwrap_or(0)
+    }
+
+    fn cleanup_live_prop_handle(&mut self, obj_handle: i32) {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        if self.mode == LiveBackendMode::StubFallback || obj_handle == 0 {
+            return;
+        }
+        let exists = self
+            .call_native_readonly(rdr2_natives::DOES_ENTITY_EXIST, &[arg_i32(obj_handle)])
+            .is_none_or(|r| (r[0] & 1) != 0);
+        if !exists {
+            return;
+        }
+        let _ = self.call_native_readonly(
+            rdr2_natives::DETACH_ENTITY,
+            &[arg_i32(obj_handle), arg_bool(false), arg_bool(false)],
+        );
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_ENTITY_AS_MISSION_ENTITY,
+            &[arg_i32(obj_handle), arg_bool(true), arg_bool(true)],
+        );
+        let mut ent_slot: u64 = obj_handle as u32 as u64;
+        let ptr = (&raw mut ent_slot) as usize as u64;
+        let _ = self.call_native_readonly(rdr2_natives::DELETE_ENTITY, &[ptr]);
+    }
+
+    /// Measure a loaded RAGE model's local-space bounding box `(min, max)` via
+    /// `MISC::GET_MODEL_DIMENSIONS` (`0xDCB8_DDD5_D054_A7E7`).
+    ///
+    /// Returns `None` in `StubFallback`, for model hash `0`, on native invocation failure,
+    /// or whenever the output bounds are non-finite, inverted (`max < min`), degenerate
+    /// (`extent_x + extent_y + extent_z <= 1e-4` m), or implausibly large (`>= 50.0` m).
+    pub fn query_model_dimensions(&self, model_joaat: u32) -> Option<([f32; 3], [f32; 3])> {
+        if self.mode == LiveBackendMode::StubFallback || model_joaat == 0 {
+            return None;
+        }
+        let mut min_buf = ScrVector3::default();
+        let mut max_buf = ScrVector3::default();
+        self.call_native_readonly(
+            crate::rdr2_natives::GET_MODEL_DIMENSIONS,
+            &[
+                u64::from(model_joaat),
+                (&raw mut min_buf) as usize as u64,
+                (&raw mut max_buf) as usize as u64,
+            ],
+        )?;
+        let min = min_buf.to_array();
+        let max = max_buf.to_array();
+        if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if max[0] < min[0] || max[1] < min[1] || max[2] < min[2] {
+            return None;
+        }
+        let extent_x = max[0] - min[0];
+        let extent_y = max[1] - min[1];
+        let extent_z = max[2] - min[2];
+        let extent_sum = extent_x + extent_y + extent_z;
+        if !extent_sum.is_finite() || extent_sum <= 1e-4 || extent_sum >= 50.0 {
+            return None;
+        }
+        Some((min, max))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_spawn_and_attach_live_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+        model_joaat: u32,
+        bone_id: u16,
+        offset_local: [f32; 3],
+        rotation_local_euler_deg: [f32; 3],
+    ) -> Option<i32> {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
+        let ped = Self::resolve_entity_id(actor);
+        if self.mode == LiveBackendMode::StubFallback || ped == 0 || model_joaat == 0 {
+            return None;
+        }
+        let loaded = self
+            .call_native_readonly(rdr2_natives::HAS_MODEL_LOADED, &[u64::from(model_joaat)])
+            .is_some_and(|r| (r[0] & 1) != 0);
+        if !loaded {
+            return None;
+        }
+        let ped_coords = self
+            .call_native_readonly(
+                rdr2_natives::GET_ENTITY_COORDS,
+                &[arg_i32(ped), arg_bool(false), arg_bool(false)],
+            )
+            .map(decode_vec3)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let obj_raw = self
+            .call_native_readonly(
+                rdr2_natives::CREATE_OBJECT,
+                &[
+                    u64::from(model_joaat),
+                    arg_f32(ped_coords[0]),
+                    arg_f32(ped_coords[1]),
+                    arg_f32(ped_coords[2]),
+                    arg_bool(false), // isNetwork = false (strictly single-player)
+                    arg_bool(true),  // bScriptHostObj = true
+                    arg_bool(false), // dynamic = false (kinematic attached prop)
+                    arg_bool(false),
+                    arg_bool(false),
+                ],
+            )
+            .map(|r| r[0] as i32)
+            .unwrap_or(0);
+        if obj_raw == 0 {
+            self.record_native_trace(
+                "PROP_ATTACH",
+                format!("ped={ped} model=0x{model_joaat:08X} CREATE_OBJECT returned 0"),
+                false,
+            );
+            return None;
+        }
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_ENTITY_AS_MISSION_ENTITY,
+            &[arg_i32(obj_raw), arg_bool(true), arg_bool(true)],
+        );
+        // Disable prop collision while attached so held items never shove or ragdoll partner peds.
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_ENTITY_COLLISION,
+            &[arg_i32(obj_raw), arg_bool(false), arg_bool(false)],
+        );
+        let bone_index = self.resolve_live_ped_bone_index(ped, bone_id);
+        let off = [
+            if offset_local[0].is_finite() { offset_local[0] } else { 0.0 },
+            if offset_local[1].is_finite() { offset_local[1] } else { 0.0 },
+            if offset_local[2].is_finite() { offset_local[2] } else { 0.0 },
+        ];
+        let rot = [
+            if rotation_local_euler_deg[0].is_finite() { rotation_local_euler_deg[0] } else { 0.0 },
+            if rotation_local_euler_deg[1].is_finite() { rotation_local_euler_deg[1] } else { 0.0 },
+            if rotation_local_euler_deg[2].is_finite() { rotation_local_euler_deg[2] } else { 0.0 },
+        ];
+        let _ = self.call_native_readonly(
+            rdr2_natives::ATTACH_ENTITY_TO_ENTITY,
+            &[
+                arg_i32(obj_raw),
+                arg_i32(ped),
+                arg_i32(bone_index),
+                arg_f32(off[0]),
+                arg_f32(off[1]),
+                arg_f32(off[2]),
+                arg_f32(rot[0]),
+                arg_f32(rot[1]),
+                arg_f32(rot[2]),
+                arg_bool(false), // p9
+                arg_bool(false), // useSoftPinning
+                arg_bool(false), // collision = false
+                arg_bool(false), // isPed = false
+                arg_i32(2),      // rotationOrder / vertexIndex = 2 (standard RAGE Euler order)
+                arg_bool(true),  // fixedRot / syncRot = true
+                arg_bool(false), // p15
+                arg_bool(false), // p16
+            ],
+        );
+        // Measure prop bounding box ONCE right at spawn/attach time while the model archetype
+        // is guaranteed resident (before `SET_MODEL_AS_NO_LONGER_NEEDED`), avoiding any per-tick
+        // native calls during `capture_snapshot`.
+        let bounds_half_extents = self.query_model_dimensions(model_joaat).map(|(min, max)| {
+            [
+                0.5 * (max[0] - min[0]),
+                0.5 * (max[1] - min[1]),
+                0.5 * (max[2] - min[2]),
+            ]
+        });
+        if self
+            .stream_ledger
+            .refs(StreamResourceKind::Model, u64::from(model_joaat))
+            == 0
+        {
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_MODEL_AS_NO_LONGER_NEEDED,
+                &[u64::from(model_joaat)],
+            );
+        }
+        self.attached_prop_seq = self.attached_prop_seq.saturating_add(1);
+        if let Some(prev) = self.attached_live_props.insert(
+            (actor, scene, prop_model_hash),
+            AttachedLiveProp {
+                object_handle: obj_raw,
+                model_joaat,
+                prop_hash: prop_model_hash,
+                bone_id,
+                bounds_half_extents,
+                attached_seq: self.attached_prop_seq,
+            },
+        ) {
+            if prev.object_handle != obj_raw {
+                self.cleanup_live_prop_handle(prev.object_handle);
+            }
+        }
+        let bounds_detail = if let Some(he) = bounds_half_extents {
+            let derived =
+                AttachedPropSnapshot::from_half_extents(actor, prop_model_hash, bone_id, he);
+            format!(
+                "half=[{:.3},{:.3},{:.3}] r={:.3}m len={:.3}m",
+                he[0], he[1], he[2], derived.radius_m, derived.length_m
+            )
+        } else {
+            "bounds=none".to_string()
+        };
+        self.record_native_trace(
+            "PROP_ATTACH",
+            format!(
+                "ped={ped} obj={obj_raw} model=0x{model_joaat:08X} bone_idx={bone_index} off=[{:.3},{:.3},{:.3}] rot=[{:.1},{:.1},{:.1}] {bounds_detail}",
+                off[0], off[1], off[2], rot[0], rot[1], rot[2]
+            ),
+            true,
+        );
+        Some(obj_raw)
     }
 
     pub fn register_bone_name(&mut self, bone_id: u16, name: impl Into<String>) {
@@ -2645,10 +3937,85 @@ impl Win32Rage9Ops {
         (handle.raw & 0x7FFF_FFFF) as i32
     }
 
-    /// Snapshot all equipped meta-ped shop component hashes on `ped` via RDR2's verified
-    /// `GET_NUM_COMPONENTS_IN_PED` + `GET_SHOP_PED_COMPONENT_AT_INDEX` natives.
+    #[inline]
+    fn compute_pose_layer_id(clip_hash: AnimClipHash, bone_mask: InternedId) -> u64 {
+        let mixed = clip_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ bone_mask
+                .rotate_left(29)
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if mixed == 0 {
+            1
+        } else {
+            mixed
+        }
+    }
+
+    fn publish_active_skeleton_actors(&mut self, tick: u64) {
+        self.skeleton_state_dirty = false;
+        self.skeleton_tick = tick;
+        self.last_published_skeleton_tick = tick;
+        if self.active_skeleton_actors.is_empty() {
+            self.skeleton_queue.clear(tick);
+            set_cr_skeleton_has_active_overrides(false);
+            return;
+        }
+        let actors_map = &self.active_skeleton_actors;
+        let _ = self.skeleton_queue.publish_tick(tick, |dst| {
+            for state in actors_map.values() {
+                if !state.has_any_active_work() {
+                    continue;
+                }
+                let mut combined_batch = CrSkeletonWriteBatch::new();
+                let mut combined_layers = Vec::new();
+                let mut owns_full_body_root = false;
+                for layer_entry in state.layers.values() {
+                    owns_full_body_root |= layer_entry.owns_full_body_root;
+                    combined_batch
+                        .post_anim_pre_skinning
+                        .extend_from_slice(&layer_entry.batch.post_anim_pre_skinning);
+                    combined_batch
+                        .post_facial_and_helper
+                        .extend_from_slice(&layer_entry.batch.post_facial_and_helper);
+                    combined_layers.extend(layer_entry.resolved_layers.iter().cloned());
+                }
+                combined_layers.sort_by_key(|layer| layer.priority);
+                let mut sc = state.self_collision;
+                let mut skip_arms_mask = 0u8;
+                if state.live_six_dof_effectors[LimbSlot::LeftHand as usize].is_some()
+                    || state.live_ik_pins[LimbSlot::LeftHand as usize].is_some()
+                {
+                    skip_arms_mask |= 1;
+                }
+                if state.live_six_dof_effectors[LimbSlot::RightHand as usize].is_some()
+                    || state.live_ik_pins[LimbSlot::RightHand as usize].is_some()
+                {
+                    skip_arms_mask |= 2;
+                }
+                sc.skip_arms_mask = skip_arms_mask;
+                dst.push(CrActorSkeletonOverride {
+                    actor: state.actor,
+                    cr_skeleton_ptr: state.cr_skeleton_ptr,
+                    expected_bone_count: state.expected_bone_count,
+                    skel_scale: state.skel_scale,
+                    owns_full_body_root,
+                    batch: combined_batch,
+                    resolved_layers: combined_layers,
+                    self_collision: sc,
+                    live_ik_pins: state.live_ik_pins,
+                    live_six_dof_effectors: state.live_six_dof_effectors,
+                    live_pelvis_offset_world: state.live_pelvis_offset_world,
+                    pelvis_bone_idx: state.pelvis_bone_idx,
+                    pelvis_parent_idx: state.pelvis_parent_idx,
+                });
+            }
+        });
+        set_cr_skeleton_has_active_overrides(self.skeleton_queue.has_active_overrides());
+    }
+
+    /// Snapshot all equipped meta-ped shop components on `ped` (component hash, category hash,
+    /// asset GUIDs, material palette/tints, and canonical inside-out layer order).
     #[allow(unsafe_code)]
-    fn snapshot_ped_shop_components(&self, ped: i32) -> Vec<u32> {
+    fn snapshot_ped_shop_components(&self, ped: i32) -> Vec<Rdr2ComponentSnapshot> {
         if self.mode == LiveBackendMode::StubFallback || ped == 0 {
             return Vec::new();
         }
@@ -2661,7 +4028,8 @@ impl Win32Rage9Ops {
         if count <= 0 || count > 128 {
             return Vec::new();
         }
-        let mut hashes = Vec::with_capacity(count as usize);
+        let mut snaps = Vec::with_capacity(count as usize);
+        let mut seen = BTreeSet::new();
         for idx in 0..count {
             let mut out_flag = [0u64; 16];
             let mut out_slot = [0u64; 16];
@@ -2680,16 +4048,75 @@ impl Win32Rage9Ops {
                 )
                 .map(|r| r[0] as u32)
                 .unwrap_or(0);
-            if comp_hash != 0 && !hashes.contains(&comp_hash) {
-                hashes.push(comp_hash);
+            if comp_hash == 0 || !seen.insert(comp_hash) {
+                continue;
             }
+            let category_hash = self
+                .call_native_readonly(
+                    rdr2_natives::GET_SHOP_PED_COMPONENT_CATEGORY,
+                    &[u64::from(comp_hash), 0, arg_bool(true)],
+                )
+                .map(|r| r[0] as u32)
+                .unwrap_or(0);
+
+            let mut drawable_slot: u64 = 0;
+            let mut albedo_slot: u64 = 0;
+            let mut normal_slot: u64 = 0;
+            let mut material_slot: u64 = 0;
+            let _ = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_ASSET_GUID,
+                &[
+                    arg_i32(ped),
+                    arg_i32(idx),
+                    (&raw mut drawable_slot) as usize as u64,
+                    (&raw mut albedo_slot) as usize as u64,
+                    (&raw mut normal_slot) as usize as u64,
+                    (&raw mut material_slot) as usize as u64,
+                ],
+            );
+
+            let mut palette_slot: u64 = 0;
+            let mut tint0_slot: u64 = 0;
+            let mut tint1_slot: u64 = 0;
+            let mut tint2_slot: u64 = 0;
+            let _ = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_ASSET_TINT,
+                &[
+                    arg_i32(ped),
+                    arg_i32(idx),
+                    (&raw mut palette_slot) as usize as u64,
+                    (&raw mut tint0_slot) as usize as u64,
+                    (&raw mut tint1_slot) as usize as u64,
+                    (&raw mut tint2_slot) as usize as u64,
+                ],
+            );
+
+            snaps.push(Rdr2ComponentSnapshot {
+                component_hash: comp_hash,
+                category_hash,
+                wearable_state_hash: 0,
+                drawable_hash: drawable_slot as u32,
+                albedo_hash: albedo_slot as u32,
+                normal_hash: normal_slot as u32,
+                material_hash: material_slot as u32,
+                palette_hash: palette_slot as u32,
+                tint0: tint0_slot as i32,
+                tint1: tint1_slot as i32,
+                tint2: tint2_slot as i32,
+                layer_order: rdr2_natives::rdr2_wardrobe_category_layer_order(category_hash),
+            });
         }
-        hashes
+        sort_rdr2_components_inside_out(&mut snaps);
+        snaps
     }
 
-    /// Re-apply a previously snapshotted list of meta-ped shop component hashes onto `ped` and
-    /// flush the visual variation rebuild cleanly.
-    fn restore_ped_shop_components(&mut self, ped: i32, components: &[u32]) -> bool {
+    /// Re-apply a previously snapshotted list of meta-ped shop components strictly inside-out,
+    /// restoring wearable states and material tints, then flushing once with `UPDATE_PED_VARIATION`.
+    fn restore_ped_shop_components(
+        &mut self,
+        ped: i32,
+        components: &[Rdr2ComponentSnapshot],
+    ) -> bool {
         if self.mode == LiveBackendMode::StubFallback || ped == 0 || components.is_empty() {
             return false;
         }
@@ -2701,37 +4128,73 @@ impl Win32Rage9Ops {
         if !exists {
             return false;
         }
-        for &comp_hash in components {
+        let mut ordered = components.to_vec();
+        sort_rdr2_components_inside_out(&mut ordered);
+        for comp in &ordered {
             let _ = self.call_native_readonly(
                 rdr2_natives::APPLY_SHOP_ITEM_TO_PED,
                 &[
                     arg_i32(ped),
-                    u64::from(comp_hash),
+                    u64::from(comp.component_hash),
                     arg_bool(true),
                     arg_bool(false),
                     arg_bool(true),
                 ],
             );
+            if comp.wearable_state_hash != 0 {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
+                    &[
+                        arg_i32(ped),
+                        u64::from(comp.component_hash),
+                        u64::from(comp.wearable_state_hash),
+                        arg_bool(true),
+                        arg_bool(false),
+                        arg_bool(false),
+                    ],
+                );
+            }
+            if comp.drawable_hash != 0 || comp.palette_hash != 0 {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_META_PED_TAG,
+                    &[
+                        arg_i32(ped),
+                        u64::from(comp.drawable_hash),
+                        u64::from(comp.albedo_hash),
+                        u64::from(comp.normal_hash),
+                        u64::from(comp.material_hash),
+                        u64::from(comp.palette_hash),
+                        arg_i32(comp.tint0),
+                        arg_i32(comp.tint1),
+                        arg_i32(comp.tint2),
+                    ],
+                );
+            }
         }
-        let ok = self
-            .call_native_readonly(
-                rdr2_natives::UPDATE_PED_VARIATION,
-                &[
-                    arg_i32(ped),
-                    arg_bool(false),
-                    arg_bool(true),
-                    arg_bool(true),
-                    arg_bool(true),
-                    arg_bool(false),
-                ],
-            )
-            .is_some();
+        let ok = self.flush_ped_variation(ped);
         self.record_native_trace(
             "RESTORE_PED_COMPONENTS",
-            format!("ped={ped} restored={} ok={ok}", components.len()),
+            format!("ped={ped} restored={} ok={ok}", ordered.len()),
             ok,
         );
         ok
+    }
+
+    fn flush_ped_variation(&self, ped: i32) -> bool {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+        self.call_native_readonly(
+            rdr2_natives::UPDATE_PED_VARIATION,
+            &[
+                arg_i32(ped),
+                arg_bool(false),
+                arg_bool(true),
+                arg_bool(true),
+                arg_bool(true),
+                arg_bool(false),
+            ],
+        )
+        .is_some()
     }
 
     /// Map virtual `backlot@*` showcase animation dictionaries to real RDR2 archive dicts
@@ -2820,27 +4283,28 @@ impl Win32Rage9Ops {
             return 0;
         };
 
-        let mut target: i32 = 0;
-        let out_ptr = (&mut target as *mut i32) as usize as u64;
+        let mut target_slot: u64 = 0;
+        let out_ptr = (&raw mut target_slot) as usize as u64;
         let mut found = self
             .call_native_readonly(
                 rdr2_natives::GET_PLAYER_INTERACTION_TARGET_ENTITY,
                 &[arg_i32(player_id), out_ptr, arg_bool(true), arg_bool(true)],
             )
             .is_some_and(|r| (r[0] & 1) != 0)
-            && target > 0;
+            && (target_slot as i32) > 0;
 
         if !found {
-            target = 0;
-            let out_ptr2 = (&mut target as *mut i32) as usize as u64;
+            target_slot = 0;
+            let out_ptr2 = (&raw mut target_slot) as usize as u64;
             found = self
                 .call_native_readonly(
                     rdr2_natives::GET_PLAYER_TARGET_ENTITY,
                     &[arg_i32(player_id), out_ptr2],
                 )
                 .is_some_and(|r| (r[0] & 1) != 0)
-                && target > 0;
+                && (target_slot as i32) > 0;
         }
+        let target = target_slot as i32;
         if !found || target == player_ped {
             return 0;
         }
@@ -2850,12 +4314,152 @@ impl Win32Rage9Ops {
         if is_ped { target } else { 0 }
     }
 
+    /// Safely walk a live decrypted RDR2 `fwBasePool` (`CPedPool` / `CVehiclePool`) inside a
+    /// zero-`Drop` MSVC SEH block, converting active entity pointers into script handles via
+    /// `fwScriptGuid::CreateGuid`.
+    #[allow(unsafe_code)]
+    fn enumerate_live_rage_pool_handles(
+        module_base: u64,
+        flag_rva: u64,
+        key_rva: u64,
+        val_rva: u64,
+        decrypt_fn: fn(u8, u64, u64) -> u64,
+        create_guid_rva: u64,
+        max_handles: usize,
+    ) -> Vec<i32> {
+        if module_base == 0 || flag_rva == 0 || key_rva == 0 || val_rva == 0 || create_guid_rva == 0
+        {
+            return Vec::new();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use core::ffi::c_void;
+            let cap = max_handles.min(128);
+            let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::seh::try_seh(|| unsafe {
+                    // ZERO `Drop` locals inside `try_seh`!
+                    let mut buf = [0i32; 128];
+                    let mut count = 0usize;
+                    let is_plausible =
+                        |p: usize| (0x0001_0000..=0x0000_7FFF_FFFF_FFFF).contains(&p);
+
+                    let flag_ptr = (module_base + flag_rva) as usize;
+                    let key_ptr = (module_base + key_rva) as usize;
+                    let val_ptr = (module_base + val_rva) as usize;
+                    let create_guid_va = (module_base + create_guid_rva) as usize;
+                    if !is_plausible(flag_ptr)
+                        || !is_plausible(key_ptr)
+                        || !is_plausible(val_ptr)
+                        || !is_plausible(create_guid_va)
+                    {
+                        return (buf, 0usize);
+                    }
+                    let is_set = *(flag_ptr as *const u8);
+                    let key = *(key_ptr as *const u64);
+                    let val = *(val_ptr as *const u64);
+                    let pool_ptr = decrypt_fn(is_set, key, val) as usize;
+                    if !is_plausible(pool_ptr) {
+                        return (buf, 0usize);
+                    }
+                    // Verified `fwBasePool` offsets (`pe_image.bin` 0x010e62de..0x010e6304):
+                    // +0x08 m_PoolAddress, +0x10 m_Flags, +0x18 m_Size, +0x1C m_ItemSize.
+                    let data_base = *((pool_ptr + 0x08) as *const usize);
+                    let flags_ptr = *((pool_ptr + 0x10) as *const usize);
+                    let size = *((pool_ptr + 0x18) as *const u32) as usize;
+                    let item_size = *((pool_ptr + 0x1C) as *const u32) as usize;
+                    if !is_plausible(data_base)
+                        || !is_plausible(flags_ptr)
+                        || size == 0
+                        || size > 16_384
+                        || !(16..=65_536).contains(&item_size)
+                    {
+                        return (buf, 0usize);
+                    }
+                    let create_guid: unsafe extern "C" fn(*mut c_void) -> i32 =
+                        core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void) -> i32>(
+                            create_guid_va,
+                        );
+                    for i in 0..size {
+                        if count >= cap {
+                            break;
+                        }
+                        let flag = *((flags_ptr + i) as *const u8);
+                        if !is_rage_pool_slot_active(flag) {
+                            continue;
+                        }
+                        let ent_ptr = data_base + i * item_size;
+                        let guid = create_guid(ent_ptr as *mut c_void);
+                        if guid > 0 {
+                            buf[count] = guid;
+                            count += 1;
+                        }
+                    }
+                    (buf, count)
+                })
+            }));
+            match probe {
+                Ok(Ok((buf, count))) => buf[..count].to_vec(),
+                _ => Vec::new(),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (decrypt_fn, max_handles);
+            Vec::new()
+        }
+    }
+
     #[allow(unsafe_code)]
     fn query_live_peds_and_vehicles(&self, player_ped: i32) -> (Vec<i32>, Vec<i32>, i32) {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
         let mut peds = match (&self.mode, &self.scripthook) {
             (LiveBackendMode::ScriptHookRdr2, Some(sh)) => {
                 // SAFETY: Executed on active RAGE script fiber with SEH inside `world_get_all_peds`.
                 unsafe { sh.world_get_all_peds(128) }
+            }
+            (LiveBackendMode::DirectRage, _) => {
+                let mut found = Vec::new();
+                // 1. Primary safe script-fiber discovery via `GET_PED_NEARBY_PEDS` using an
+                //    aligned 64-bit `scrValue` array buffer (`buf[0] = max_count`).
+                if player_ped != 0 {
+                    let mut scr_buf = [0u64; 65];
+                    scr_buf[0] = 64;
+                    let count = self
+                        .call_native_readonly(
+                            rdr2_natives::GET_PED_NEARBY_PEDS,
+                            &[
+                                arg_i32(player_ped),
+                                scr_buf.as_mut_ptr() as usize as u64,
+                                arg_i32(-1),
+                                arg_i32(-1),
+                            ],
+                        )
+                        .map(|r| (r[0] as i32).clamp(0, 64) as usize)
+                        .unwrap_or(0);
+                    for &slot in &scr_buf[1..=count] {
+                        let h = slot as i32;
+                        if h > 0 && !found.contains(&h) {
+                            found.push(h);
+                        }
+                    }
+                }
+                // 2. Augment/fallback via decrypted `CPedPool` when discovered pool RVAs are configured.
+                if found.is_empty() {
+                    if let Some(ref syms) = self.rage_pool_symbols {
+                        found = Self::enumerate_live_rage_pool_handles(
+                            self.module_base,
+                            syms.ped_pool_flag_rva,
+                            syms.ped_pool_key_rva,
+                            syms.ped_pool_val_rva,
+                            decrypt_rdr2_ped_pool_ptr,
+                            syms.fw_script_guid_create_rva,
+                            128,
+                        );
+                    }
+                }
+                found
             }
             _ => Vec::new(),
         };
@@ -2870,6 +4474,67 @@ impl Win32Rage9Ops {
             (LiveBackendMode::ScriptHookRdr2, Some(sh)) => {
                 // SAFETY: Executed on active RAGE script fiber with SEH inside `world_get_all_vehicles`.
                 unsafe { sh.world_get_all_vehicles(64) }
+            }
+            (LiveBackendMode::DirectRage, _) => {
+                let mut found = Vec::new();
+                if player_ped != 0 {
+                    let mut scr_buf = [0u64; 33];
+                    scr_buf[0] = 32;
+                    let count = self
+                        .call_native_readonly(
+                            rdr2_natives::GET_PED_NEARBY_VEHICLES,
+                            &[arg_i32(player_ped), scr_buf.as_mut_ptr() as usize as u64],
+                        )
+                        .map(|r| (r[0] as i32).clamp(0, 32) as usize)
+                        .unwrap_or(0);
+                    for &slot in &scr_buf[1..=count] {
+                        let h = slot as i32;
+                        if h > 0 && !found.contains(&h) {
+                            found.push(h);
+                        }
+                    }
+                }
+                if found.is_empty() {
+                    if let Some(ref syms) = self.rage_pool_symbols {
+                        found = Self::enumerate_live_rage_pool_handles(
+                            self.module_base,
+                            syms.vehicle_pool_flag_rva,
+                            syms.vehicle_pool_key_rva,
+                            syms.vehicle_pool_val_rva,
+                            decrypt_rdr2_vehicle_pool_ptr,
+                            syms.fw_script_guid_create_rva,
+                            64,
+                        );
+                    }
+                }
+                if found.is_empty() && player_ped != 0 {
+                    if let Some(coords) = self
+                        .call_native_readonly(
+                            rdr2_natives::GET_ENTITY_COORDS,
+                            &[arg_i32(player_ped), arg_bool(false), arg_bool(false)],
+                        )
+                        .map(decode_vec3)
+                    {
+                        if let Some(veh) = self
+                            .call_native_readonly(
+                                rdr2_natives::GET_CLOSEST_VEHICLE,
+                                &[
+                                    arg_f32(coords[0]),
+                                    arg_f32(coords[1]),
+                                    arg_f32(coords[2]),
+                                    arg_f32(60.0),
+                                    0,
+                                    arg_i32(70),
+                                ],
+                            )
+                            .map(|r| r[0] as i32)
+                            .filter(|&v| v > 0)
+                        {
+                            found.push(veh);
+                        }
+                    }
+                }
+                found
             }
             _ => Vec::new(),
         };
@@ -3156,6 +4821,11 @@ impl Rage9NativeOps for Win32Rage9Ops {
             hook_total_calls: stats.total_update_calls,
             hook_matched_calls: stats.matched_update_calls,
             hook_bones_written: stats.bones_written_total,
+            hook_post_facial_written: stats.post_facial_bones_written,
+            hook_pre_expr_calls: stats.pre_expr_calls,
+            hook_pre_expr_dofs_written: stats.pre_expr_dofs_written,
+            hook_ik_pins_solved: stats.ik_pins_solved_total,
+            hook_six_dof_solved: stats.six_dof_effectors_solved,
             hook_self_collision_pushouts: stats.self_collision_pushouts,
             hook_seh_faults: stats.seh_faults,
             ..LiveSkeletonInspectResult::default()
@@ -3202,20 +4872,19 @@ impl Rage9NativeOps for Win32Rage9Ops {
             .iter()
             .map(|&(sub_i, cnt, attach)| [sub_i, u32::from(cnt), u32::from(attach)])
             .collect();
-        out.cached_foot_floor_z = self
-            .live_skeleton_cache
-            .get(&entity_id)
-            .filter(|c| c.self_collision.foot_floor_clamp_enabled)
-            .map(|c| c.self_collision.foot_floor_z);
+        // Legacy flat worker-thread foot-floor clamp was replaced by Phase D terrain grounding.
+        out.cached_foot_floor_z = None;
         if let Some(active) = self
-            .pending_skeleton_actors
-            .iter()
+            .active_skeleton_actors
+            .values()
             .find(|e| Self::resolve_entity_id(e.actor) == entity_id)
         {
-            for layer in &active.resolved_layers {
-                for w in &layer.writes {
-                    if !out.active_layer_bone_indices.contains(&w.bone_index) {
-                        out.active_layer_bone_indices.push(w.bone_index);
+            for layer_entry in active.layers.values() {
+                for layer in &layer_entry.resolved_layers {
+                    for w in &layer.writes {
+                        if !out.active_layer_bone_indices.contains(&w.bone_index) {
+                            out.active_layer_bone_indices.push(w.bone_index);
+                        }
                     }
                 }
             }
@@ -3294,6 +4963,41 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 });
             }
         }
+        // Inspect live `@role:face.*` semantic facial bone resolution across all sub-skeletons.
+        let mut resolved_face: BTreeMap<&'static str, (u8, usize)> = BTreeMap::new();
+        for (i, bone) in snap.rest_bones.iter().enumerate() {
+            if let Some((role_tok, prio)) = classify_facial_semantic_role(&bone.name) {
+                let prev = resolved_face.get(role_tok).map_or(0, |&(p, _)| p);
+                if prio > prev {
+                    resolved_face.insert(role_tok, (prio, i));
+                }
+            }
+        }
+        for (role_tok, (_, idx)) in &resolved_face {
+            let b = &snap.rest_bones[*idx];
+            out.facial_roles.push(format!(
+                "{role_tok} -> `{}` (idx={}, eng_id={}, p={})",
+                b.name, b.bone_index, b.engine_bone_id, b.parent_index
+            ));
+        }
+        if resolved_face.len() < 7 {
+            let sub0_n = snap
+                .sub_skeleton_attachments
+                .first()
+                .map_or(0usize, |&(_, c, _)| c as usize);
+            let sub1_names: Vec<String> = snap
+                .rest_bones
+                .iter()
+                .skip(sub0_n)
+                .filter(|b| !b.name.is_empty())
+                .take(24)
+                .map(|b| format!("{}(idx={},id={})", b.name, b.bone_index, b.engine_bone_id))
+                .collect();
+            if !sub1_names.is_empty() {
+                out.facial_roles
+                    .push(format!("sub1_sample: {}", sub1_names.join(", ")));
+            }
+        }
         out
     }
 
@@ -3322,16 +5026,14 @@ impl Rage9NativeOps for Win32Rage9Ops {
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32, decode_vec3};
 
-        // Clear skeleton overrides cleanly if the previous tick emitted zero overrides
-        // (e.g., player toggled off a custom `.bclip` emote), then reset per-tick scratch.
+        // Preserve persistent per-actor active skeleton layers across ticks so `has_active_override_for_ped`
+        // accurately freezes `foot_floor_z` during 30-tick refreshes and sibling layers/actors are
+        // never wiped mid-frame. Only clear `skeleton_queue` when zero active layers remain.
         self.skeleton_tick = tick;
-        if !self.skeleton_overrides_written_this_tick && self.skeleton_queue.has_active_overrides()
-        {
+        if self.active_skeleton_actors.is_empty() && self.skeleton_queue.has_active_overrides() {
             self.skeleton_queue.clear(tick);
             set_cr_skeleton_has_active_overrides(false);
         }
-        self.pending_skeleton_actors.clear();
-        self.skeleton_overrides_written_this_tick = false;
 
         out.clear_in_place();
         out.tick = tick;
@@ -3373,6 +5075,35 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     );
                     self.pending_vehicle_spawns
                         .push((model_hash, pos, heading_deg, retries - 1));
+                }
+            }
+        }
+
+        // Drain any queued prop attachments once their streamed model finishes loading.
+        if !self.pending_prop_attaches.is_empty() {
+            let pending = core::mem::take(&mut self.pending_prop_attaches);
+            for item in pending {
+                if self
+                    .try_spawn_and_attach_live_prop(
+                        item.actor,
+                        item.scene,
+                        item.prop_model_hash,
+                        item.model_joaat,
+                        item.bone_id,
+                        item.offset_local,
+                        item.rotation_local_euler_deg,
+                    )
+                    .is_none()
+                    && item.retries > 1
+                {
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::REQUEST_MODEL,
+                        &[u64::from(item.model_joaat), arg_bool(false)],
+                    );
+                    self.pending_prop_attaches.push(PendingPropAttach {
+                        retries: item.retries - 1,
+                        ..item
+                    });
                 }
             }
         }
@@ -3489,6 +5220,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             .map(|r| r[0] as i32)
             .unwrap_or(0);
         if player_ped != 0 {
+            self.last_player_ped_id = player_ped;
             out.player_handle = EntityHandle::new(player_ped as u32, 1);
         }
 
@@ -3578,43 +5310,134 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 flags.insert(ActorStateFlags::IN_VEHICLE);
             }
 
-            let ground_pos = rage_entity_coords_to_ground_root(rage_coords, 0.9);
+            let handle = EntityHandle::new(ped_id as u32, 1);
+            // Resolve cached live skeleton BEFORE deriving ground root so fallback capsule-to-sole
+            // offset and grounded footwear heel calibration use measured skeleton/physics geometry
+            // with zero hardcoded `0.9 m` / `25 mm` magic numbers.
+            let mut cached_skel = if (ped_id == player_ped
+                || ped_id == focused_ped
+                || out.actors.len() < 12)
+                && self.handle_to_entity_va != 0
+            {
+                self.resolve_or_refresh_cached_skeleton(ped_id)
+            } else {
+                None
+            };
+            let height_above_ground = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND, &[ped_arg])
+                .map(|r| f32::from_bits(r[0] as u32))
+                .filter(|h| h.is_finite());
+            let fallback_pelvis_offset_m = cached_skel
+                .as_ref()
+                .map_or(default_skel.pelvis_height_mm, |c| c.rest_metrics.pelvis_height_mm)
+                as f32
+                / 1000.0;
+            let measured_ground_offset_m = match height_above_ground {
+                Some(h) if (0.25..=1.50).contains(&h) => h,
+                _ => fallback_pelvis_offset_m.clamp(0.40, 1.40),
+            };
+            // Latch `last_ground_offset_m` while the ped is standing under native RAGE control so
+            // mid-scene kneeling/alignment never feeds oscillating `GET_ENTITY_HEIGHT_ABOVE_GROUND`
+            // readings back into `set_actor_root_transform` (eliminating vertical entry jitter).
+            let ground_offset_m = if self.active_skeleton_actors.contains_key(&handle) {
+                *self
+                    .last_ground_offset_m
+                    .entry(ped_id)
+                    .or_insert(measured_ground_offset_m)
+            } else {
+                self.last_ground_offset_m
+                    .insert(ped_id, measured_ground_offset_m);
+                measured_ground_offset_m
+            };
+            let ground_pos = rage_entity_coords_to_ground_root(rage_coords, ground_offset_m);
             let yaw_rad = rage_heading_deg_to_backlot_rad(heading_deg);
             let root = TransformPod::from_glam(
                 glam::Vec3::from_array(ground_pos),
                 glam::Quat::from_rotation_z(yaw_rad),
             );
             // Sample live `crSkeleton` world bones (< 2 us/ped) for the player, focused ped, and
-            // up to 10 nearby NPCs so runtime IK, anti-clipping, and paired alignment see live poses.
-            let live_bones = if (ped_id == player_ped
-                || ped_id == focused_ped
-                || out.actors.len() < 12)
-                && self.handle_to_entity_va != 0
-            {
-                self.resolve_or_refresh_cached_skeleton(ped_id)
-                    .and_then(|cached| {
-                        sample_live_world_bones_fast(
-                            self.handle_to_entity_va,
-                            ped_id,
-                            &self.skeleton_layout,
-                            &cached.canonical_bone_indices,
-                        )
-                    })
-            } else {
-                None
+            // up to 10 nearby NPCs so runtime IK, anti-clipping, and paired alignment see live poses,
+            // while using pose-invariant rest-pose + ragdoll-calibrated `SkeletonMetrics` and a
+            // stable `AnatomyIdentityKey` cached on `CachedLiveSkeleton`.
+            let live_bones = cached_skel.as_ref().and_then(|cached| {
+                sample_live_world_bones_fast(
+                    self.handle_to_entity_va,
+                    ped_id,
+                    &self.skeleton_layout,
+                    &cached.canonical_bone_indices,
+                )
+            });
+            // One-shot grounded idle footwear heel calibration: while the ped is standing on
+            // ground under native RAGE control (no active Backlot overrides), measure exact ankle
+            // height above the RAGE physics ground plane so Level-0 grounding matches boots,
+            // barefoot, and high heels to ~2 mm without hardcoded 25 mm offsets.
+            if let (Some(ref mut cached), Some(ref lb)) = (&mut cached_skel, &live_bones) {
+                if cached.calibrated_heel_mm.is_none()
+                    && !self.active_skeleton_actors.contains_key(&handle)
+                    && !in_vehicle
+                    && !is_ragdoll
+                    && !is_dead
+                    && height_above_ground.is_some_and(|h| (0.50..=1.35).contains(&h))
+                {
+                    let lf_z = lb
+                        .iter()
+                        .find_map(|&(id, tf)| (id == backlot_bridge::bones::SKEL_L_FOOT).then_some(tf.position[2]))
+                        .filter(|z| z.is_finite());
+                    let rf_z = lb
+                        .iter()
+                        .find_map(|&(id, tf)| (id == backlot_bridge::bones::SKEL_R_FOOT).then_some(tf.position[2]))
+                        .filter(|z| z.is_finite());
+                    if let (Some(lz), Some(rz)) = (lf_z, rf_z) {
+                        let min_ankle_z = lz.min(rz);
+                        let measured_heel_m = min_ankle_z - ground_pos[2];
+                        if (0.02..=0.22).contains(&measured_heel_m) {
+                            let raw_mm = (measured_heel_m * 1000.0).round() as u16;
+                            let q_mm = (((raw_mm.saturating_add(2)) / 5) * 5).clamp(20, 220);
+                            cached.calibrated_heel_mm = Some(q_mm);
+                            cached.rest_metrics.heel_offset_mm = q_mm;
+                            cached.rest_metrics.recompute_hash();
+                            if let Some(entry) = self.live_skeleton_cache.get_mut(&ped_id) {
+                                entry.calibrated_heel_mm = Some(q_mm);
+                                entry.rest_metrics.heel_offset_mm = q_mm;
+                                entry.rest_metrics.recompute_hash();
+                            }
+                        }
+                    }
+                }
+            }
+            let (bones, skel_metrics) = match (&cached_skel, live_bones) {
+                (Some(cached), Some(lb)) => {
+                    flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+                    (lb, cached.rest_metrics)
+                }
+                (Some(cached), None) => (default_biped_bones(root, cached.rest_metrics), cached.rest_metrics),
+                (None, Some(lb)) => {
+                    flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+                    let metrics = SkeletonMetrics::from_live_world_bones(root, &lb);
+                    (lb, metrics)
+                }
+                (None, None) => (default_biped_bones(root, default_skel), default_skel),
             };
-            let (bones, skel_metrics) = if let Some(lb) = live_bones {
-                let metrics = SkeletonMetrics::from_live_world_bones(root, &lb);
-                (lb, metrics)
+            let anatomy_key = if let Some(ref cached) = cached_skel {
+                AnatomyIdentityKey {
+                    ped_model_hash: model_hash,
+                    base_body_upper_hash: cached.base_body_upper_hash,
+                    base_body_lower_hash: cached.base_body_lower_hash,
+                    skeleton_sig_hash: cached.skeleton_sig_hash,
+                    weight_bucket_q: 0,
+                }
             } else {
-                (default_biped_bones(root, default_skel), default_skel)
+                AnatomyIdentityKey {
+                    ped_model_hash: model_hash,
+                    ..AnatomyIdentityKey::default()
+                }
             };
             let start = out.bones.len() as u32;
             let len = bones.len() as u16;
             out.bones.extend(bones);
 
             out.actors.push(ActorSnapshot {
-                handle: EntityHandle::new(ped_id as u32, 1),
+                handle,
                 actor_seed: ped_id as u64,
                 archetype_hash: model_hash,
                 root,
@@ -3632,6 +5455,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 vehicle_seat: None,
                 interior_id: 0,
                 active_weapon_hash: 0,
+                anatomy_key,
             });
         }
 
@@ -3687,6 +5511,29 @@ impl Rage9NativeOps for Win32Rage9Ops {
             .filter(|&d| self.anim_dict_status(d) == AnimDictStatus::Loaded)
             .collect();
         out.loaded_anim_dicts.extend(loaded_dicts);
+
+        // Emit cached attached prop dimensions in chronological attach order with zero per-tick native calls.
+        let mut last_prop_seq = 0u64;
+        for _ in 0..self.attached_live_props.len() {
+            let Some((&(actor, _, _), prop)) = self
+                .attached_live_props
+                .iter()
+                .filter(|(_, p)| p.attached_seq > last_prop_seq)
+                .min_by_key(|(_, p)| p.attached_seq)
+            else {
+                break;
+            };
+            last_prop_seq = prop.attached_seq;
+            if let Some(half_extents) = prop.bounds_half_extents {
+                out.attached_props
+                    .push(AttachedPropSnapshot::from_half_extents(
+                        actor,
+                        prop.prop_hash,
+                        prop.bone_id,
+                        half_extents,
+                    ));
+            }
+        }
     }
 
     fn request_anim_dict(&mut self, dict: AnimDictHash) {
@@ -3843,13 +5690,25 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
+            use crate::scripthook_rdr2::{arg_bool, arg_i32};
             let _ = self.call_native_readonly(
                 crate::rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
-                &[
-                    crate::scripthook_rdr2::arg_i32(ped),
-                    crate::scripthook_rdr2::arg_bool(locked),
-                ],
+                &[arg_i32(ped), arg_bool(locked)],
             );
+            // Halt ambient walking/scenario tasks on non-player NPCs immediately so they wait
+            // cleanly for Stage-1 approach instead of wandering away; restore ambient AI on unlock.
+            if ped != self.last_player_ped_id {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::CLEAR_PED_TASKS,
+                    &[arg_i32(ped), arg_bool(true), arg_bool(false)],
+                );
+                if locked {
+                    let _ = self.call_native_readonly(
+                        crate::rdr2_natives::TASK_STAND_STILL,
+                        &[arg_i32(ped), arg_i32(-1)],
+                    );
+                }
+            }
         }
     }
 
@@ -3872,20 +5731,63 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
-            use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
-            let _ = self.call_native_readonly(
-                crate::rdr2_natives::TASK_GO_TO_COORD_ANY_MEANS,
-                &[
-                    arg_i32(ped),
-                    arg_f32(target_world[0]),
-                    arg_f32(target_world[1]),
-                    arg_f32(target_world[2]),
-                    arg_f32(speed_mps.max(0.5)),
-                    0,
-                    arg_bool(false),
-                    arg_i32(786_603),
-                    arg_f32(stop_radius_m.max(0.0)),
-                ],
+            use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+            // Convert Backlot walk/jog/sprint m/s into RAGE moveBlendRatio (1.0=walk, 2.0=run, 3.0=sprint).
+            let move_blend = (speed_mps / 1.4).clamp(1.0, 3.0);
+            let heading_deg = backlot_heading_rad_to_rage_deg(heading_rad);
+            let stop_r = stop_radius_m.max(0.05);
+            let ped_coords = self
+                .call_native_readonly(
+                    crate::rdr2_natives::GET_ENTITY_COORDS,
+                    &[arg_i32(ped), arg_bool(false), arg_bool(false)],
+                )
+                .map(decode_vec3);
+            let horiz_dist = ped_coords.map_or(0.0, |c| {
+                (target_world[0] - c[0]).hypot(target_world[1] - c[1])
+            });
+            // Use direct straight-line approach within 4.5 m so RAGE navmesh ped-avoidance does
+            // not stall the actor ~1 m short of a paired partner; fall back to navmesh routing
+            // farther away so the ped walks cleanly around fences/obstacles first.
+            let (mode_label, ok) = if horiz_dist <= 4.5 {
+                let res = self.call_native_readonly(
+                    crate::rdr2_natives::TASK_GO_STRAIGHT_TO_COORD,
+                    &[
+                        arg_i32(ped),
+                        arg_f32(target_world[0]),
+                        arg_f32(target_world[1]),
+                        arg_f32(target_world[2]),
+                        arg_f32(move_blend),
+                        arg_i32(6000),
+                        arg_f32(heading_deg),
+                        arg_f32(stop_r),
+                        arg_i32(0),
+                    ],
+                );
+                ("straight", res.is_some())
+            } else {
+                let res = self.call_native_readonly(
+                    crate::rdr2_natives::TASK_GO_TO_COORD_ANY_MEANS,
+                    &[
+                        arg_i32(ped),
+                        arg_f32(target_world[0]),
+                        arg_f32(target_world[1]),
+                        arg_f32(target_world[2]),
+                        arg_f32(move_blend),
+                        0,
+                        arg_bool(false),
+                        arg_i32(0),
+                        arg_f32(stop_r),
+                    ],
+                );
+                ("navmesh", res.is_some())
+            };
+            self.record_native_trace(
+                "NAV_APPROACH",
+                format!(
+                    "ped={ped} mode={mode_label} dist={horiz_dist:.2}m dest=[{:.2},{:.2},{:.2}] hdg={heading_deg:.1}deg ok={ok}",
+                    target_world[0], target_world[1], target_world[2]
+                ),
+                ok,
             );
         }
     }
@@ -4008,6 +5910,47 @@ impl Rage9NativeOps for Win32Rage9Ops {
         } else if let Some(pair) = self.active_ped_clips.remove(&(actor, bone_mask)) {
             to_stop.push(pair);
         }
+
+        // Remove ONLY the target actor's matching layers without ever disturbing sibling actors
+        // or active live Stage-2 IK pins / pelvis offsets!
+        let mut skeleton_changed = false;
+        if bone_mask == 0 {
+            if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
+                if !state.layers.is_empty() {
+                    state.layers.clear();
+                    state.self_collision.blend_weight = 0.0;
+                    skeleton_changed = true;
+                }
+                if !state.has_any_active_work() {
+                    self.active_skeleton_actors.remove(&actor);
+                    skeleton_changed = true;
+                }
+            }
+        } else if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
+            let before = state.layers.len();
+            state.layers.retain(|_, entry| entry.bone_mask != bone_mask);
+            if state.layers.len() != before {
+                skeleton_changed = true;
+                if !state.has_any_active_work() {
+                    self.active_skeleton_actors.remove(&actor);
+                } else {
+                    state.self_collision.blend_weight = state
+                        .layers
+                        .values()
+                        .map(|l| l.weight)
+                        .fold(0.0f32, f32::max)
+                        .clamp(0.0, 1.0);
+                }
+            }
+        }
+        if skeleton_changed {
+            self.skeleton_state_dirty = true;
+            if !self.in_command_batch {
+                let tick = self.skeleton_tick.saturating_add(1);
+                self.publish_active_skeleton_actors(tick);
+            }
+        }
+
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.stop_layered_clip(actor, bone_mask, blend_out_sec);
             return;
@@ -4015,22 +5958,6 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
             self.pending_anim_plays.retain(|p| p.ped != ped);
-            let before_len = self.pending_skeleton_actors.len();
-            self.pending_skeleton_actors.retain(|e| e.actor != actor);
-            if self.pending_skeleton_actors.len() != before_len
-                || (bone_mask == 0 && self.skeleton_queue.has_active_overrides())
-            {
-                self.skeleton_tick = self.skeleton_tick.saturating_add(1);
-                let tick = self.skeleton_tick;
-                if self.pending_skeleton_actors.is_empty() {
-                    self.skeleton_queue.clear(tick);
-                    set_cr_skeleton_has_active_overrides(false);
-                } else {
-                    let _ = self.skeleton_queue.publish_tick(tick, |dst| {
-                        dst.extend(self.pending_skeleton_actors.iter().cloned());
-                    });
-                }
-            }
             let mut stopped_any_task = false;
             for (dict_h, clip_h) in to_stop {
                 if let (Some(dict_s), Some(clip_s)) = (
@@ -4085,16 +6012,299 @@ impl Rage9NativeOps for Win32Rage9Ops {
         pole_world: [f32; 3],
         weight: f32,
     ) {
-        self.inner
-            .set_two_bone_ik_pin(actor, limb, target_world, pole_world, weight);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner
+                .set_two_bone_ik_pin(actor, limb, target_world, pole_world, weight);
+        }
+        let slot_idx = limb as usize;
+        if slot_idx >= 4 {
+            return;
+        }
+        let active_pin = weight.is_finite()
+            && weight > 1e-4
+            && target_world.iter().all(|v| v.is_finite())
+            && pole_world.iter().all(|v| v.is_finite());
+
+        if !active_pin {
+            let mut changed = false;
+            if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
+                if state.live_ik_pins[slot_idx].take().is_some() {
+                    changed = true;
+                    if !state.has_any_active_work() {
+                        self.active_skeleton_actors.remove(&actor);
+                    }
+                }
+            }
+            if changed {
+                self.skeleton_state_dirty = true;
+                if !self.in_command_batch {
+                    let tick = self.skeleton_tick.saturating_add(1);
+                    self.publish_active_skeleton_actors(tick);
+                }
+            }
+            return;
+        }
+
+        let ped = Self::resolve_entity_id(actor);
+        let cached_skel = if ped != 0 {
+            if self.mode != LiveBackendMode::StubFallback && self.handle_to_entity_va != 0 {
+                self.resolve_or_refresh_cached_skeleton(ped)
+            } else {
+                self.live_skeleton_cache.get(&ped).cloned()
+            }
+        } else {
+            None
+        };
+        let Some(skel) = cached_skel else {
+            return;
+        };
+        let Some((upper_parent_idx, upper_idx, mid_idx, end_idx)) =
+            skel.resolve_limb_chain(limb, &self.bone_map)
+        else {
+            return;
+        };
+        let (pelvis_bone_idx, pelvis_parent_idx) = skel
+            .resolve_pelvis_offset_target(&self.bone_map)
+            .unwrap_or((0, -1));
+        let pin = LiveTwoBoneIkPin {
+            upper_parent_idx,
+            upper_idx,
+            mid_idx,
+            end_idx,
+            target_world,
+            pole_world,
+            weight: weight.clamp(0.0, 1.0),
+            keep_end_level: matches!(limb, LimbSlot::LeftFoot | LimbSlot::RightFoot),
+        };
+
+        let state = self
+            .active_skeleton_actors
+            .entry(actor)
+            .or_insert_with(|| ActiveActorSkeletonState {
+                actor,
+                cr_skeleton_ptr: skel.cr_skeleton_ptr,
+                expected_bone_count: skel.total_bones as u16,
+                skel_scale: skel.skel_scale,
+                self_collision: skel.self_collision,
+                layers: BTreeMap::new(),
+                live_ik_pins: [None; 4],
+                live_six_dof_effectors: [None; 4],
+                live_pelvis_offset_world: None,
+                pelvis_bone_idx,
+                pelvis_parent_idx,
+            });
+        state.cr_skeleton_ptr = skel.cr_skeleton_ptr;
+        state.expected_bone_count = skel.total_bones as u16;
+        state.skel_scale = skel.skel_scale;
+        state.pelvis_bone_idx = pelvis_bone_idx;
+        state.pelvis_parent_idx = pelvis_parent_idx;
+        state.live_ik_pins[slot_idx] = Some(pin);
+
+        self.skeleton_state_dirty = true;
+        if !self.in_command_batch {
+            let tick = self.skeleton_tick.saturating_add(1);
+            self.publish_active_skeleton_actors(tick);
+        }
     }
 
     fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) {
-        self.inner.set_six_dof_effector(params);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_six_dof_effector(params);
+        }
+        let Some(limb) = (match params.source_bone_id {
+            backlot_bridge::bones::SKEL_L_HAND => Some(LimbSlot::LeftHand),
+            backlot_bridge::bones::SKEL_R_HAND => Some(LimbSlot::RightHand),
+            backlot_bridge::bones::SKEL_L_FOOT => Some(LimbSlot::LeftFoot),
+            backlot_bridge::bones::SKEL_R_FOOT => Some(LimbSlot::RightFoot),
+            _ => None,
+        }) else {
+            return;
+        };
+        let slot_idx = limb as usize;
+        let pos_w = if params.position_weight.is_finite() {
+            params.position_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ori_w = if params.orientation_weight.is_finite() {
+            params.orientation_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let active_eff = (pos_w > 1e-4 || ori_w > 1e-4)
+            && params.target_world.iter().all(|v| v.is_finite())
+            && params.source_offset_local.iter().all(|v| v.is_finite());
+
+        if !active_eff {
+            let mut changed = false;
+            if let Some(state) = self.active_skeleton_actors.get_mut(&params.actor) {
+                if state.live_six_dof_effectors[slot_idx].take().is_some() {
+                    changed = true;
+                    if !state.has_any_active_work() {
+                        self.active_skeleton_actors.remove(&params.actor);
+                    }
+                }
+            }
+            if changed {
+                self.skeleton_state_dirty = true;
+                if !self.in_command_batch {
+                    let tick = self.skeleton_tick.saturating_add(1);
+                    self.publish_active_skeleton_actors(tick);
+                }
+            }
+            return;
+        }
+
+        let ped = Self::resolve_entity_id(params.actor);
+        let cached_skel = if ped != 0 {
+            if self.mode != LiveBackendMode::StubFallback && self.handle_to_entity_va != 0 {
+                self.resolve_or_refresh_cached_skeleton(ped)
+            } else {
+                self.live_skeleton_cache.get(&ped).cloned()
+            }
+        } else {
+            None
+        };
+        let Some(skel) = cached_skel else {
+            return;
+        };
+        let Some((upper_parent_idx, upper_idx, mid_idx, end_idx)) =
+            skel.resolve_limb_chain(limb, &self.bone_map)
+        else {
+            return;
+        };
+        let end_live_rest_obj_rot = skel
+            .canonical_bone_indices
+            .iter()
+            .find_map(|&(cid, _, rest)| (cid == params.source_bone_id).then_some(rest))
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let (pelvis_bone_idx, pelvis_parent_idx) = skel
+            .resolve_pelvis_offset_target(&self.bone_map)
+            .unwrap_or((0, -1));
+        let eff = LiveSixDofEffector {
+            upper_parent_idx,
+            upper_idx,
+            mid_idx,
+            end_idx,
+            source_offset_local: params.source_offset_local,
+            source_rot_local: params.source_rot_local,
+            target_world: params.target_world,
+            target_rot_canon_world: params.target_rot,
+            end_live_rest_obj_rot,
+            position_weight: pos_w,
+            orientation_weight: ori_w,
+            is_leg: matches!(limb, LimbSlot::LeftFoot | LimbSlot::RightFoot),
+        };
+
+        let state = self
+            .active_skeleton_actors
+            .entry(params.actor)
+            .or_insert_with(|| ActiveActorSkeletonState {
+                actor: params.actor,
+                cr_skeleton_ptr: skel.cr_skeleton_ptr,
+                expected_bone_count: skel.total_bones as u16,
+                skel_scale: skel.skel_scale,
+                self_collision: skel.self_collision,
+                layers: BTreeMap::new(),
+                live_ik_pins: [None; 4],
+                live_six_dof_effectors: [None; 4],
+                live_pelvis_offset_world: None,
+                pelvis_bone_idx,
+                pelvis_parent_idx,
+            });
+        state.cr_skeleton_ptr = skel.cr_skeleton_ptr;
+        state.expected_bone_count = skel.total_bones as u16;
+        state.skel_scale = skel.skel_scale;
+        state.pelvis_bone_idx = pelvis_bone_idx;
+        state.pelvis_parent_idx = pelvis_parent_idx;
+        state.live_six_dof_effectors[slot_idx] = Some(eff);
+
+        self.skeleton_state_dirty = true;
+        if !self.in_command_batch {
+            let tick = self.skeleton_tick.saturating_add(1);
+            self.publish_active_skeleton_actors(tick);
+        }
     }
 
     fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) {
-        self.inner.set_pelvis_offset(actor, delta_world, weight);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.set_pelvis_offset(actor, delta_world, weight);
+        }
+        let delta_finite = delta_world.iter().all(|v| v.is_finite());
+        let delta_nonzero = delta_finite
+            && (delta_world[0] * delta_world[0]
+                + delta_world[1] * delta_world[1]
+                + delta_world[2] * delta_world[2])
+                > 1e-10;
+        let active_offset = weight.is_finite() && weight > 1e-4 && delta_nonzero;
+
+        if !active_offset {
+            let mut changed = false;
+            if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
+                if state.live_pelvis_offset_world.take().is_some() {
+                    changed = true;
+                    if !state.has_any_active_work() {
+                        self.active_skeleton_actors.remove(&actor);
+                    }
+                }
+            }
+            if changed {
+                self.skeleton_state_dirty = true;
+                if !self.in_command_batch {
+                    let tick = self.skeleton_tick.saturating_add(1);
+                    self.publish_active_skeleton_actors(tick);
+                }
+            }
+            return;
+        }
+
+        let ped = Self::resolve_entity_id(actor);
+        let cached_skel = if ped != 0 {
+            if self.mode != LiveBackendMode::StubFallback && self.handle_to_entity_va != 0 {
+                self.resolve_or_refresh_cached_skeleton(ped)
+            } else {
+                self.live_skeleton_cache.get(&ped).cloned()
+            }
+        } else {
+            None
+        };
+        let Some(skel) = cached_skel else {
+            return;
+        };
+        let Some((pelvis_bone_idx, pelvis_parent_idx)) =
+            skel.resolve_pelvis_offset_target(&self.bone_map)
+        else {
+            return;
+        };
+
+        let state = self
+            .active_skeleton_actors
+            .entry(actor)
+            .or_insert_with(|| ActiveActorSkeletonState {
+                actor,
+                cr_skeleton_ptr: skel.cr_skeleton_ptr,
+                expected_bone_count: skel.total_bones as u16,
+                skel_scale: skel.skel_scale,
+                self_collision: skel.self_collision,
+                layers: BTreeMap::new(),
+                live_ik_pins: [None; 4],
+                live_six_dof_effectors: [None; 4],
+                live_pelvis_offset_world: None,
+                pelvis_bone_idx,
+                pelvis_parent_idx,
+            });
+        state.cr_skeleton_ptr = skel.cr_skeleton_ptr;
+        state.expected_bone_count = skel.total_bones as u16;
+        state.skel_scale = skel.skel_scale;
+        state.pelvis_bone_idx = pelvis_bone_idx;
+        state.pelvis_parent_idx = pelvis_parent_idx;
+        state.live_pelvis_offset_world = Some((delta_world, weight.clamp(0.0, 1.0)));
+
+        self.skeleton_state_dirty = true;
+        if !self.in_command_batch {
+            let tick = self.skeleton_tick.saturating_add(1);
+            self.publish_active_skeleton_actors(tick);
+        }
     }
 
     fn set_euphoria_stiffness(
@@ -4164,81 +6374,164 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 overrides,
             );
         }
+        let layer_key = (clip_hash, bone_mask);
         if overrides.is_empty() || !weight.is_finite() || weight <= 0.0 {
-            self.pending_skeleton_actors.retain(|e| e.actor != actor);
-            self.skeleton_tick = self.skeleton_tick.saturating_add(1);
-            let tick = self.skeleton_tick;
-            if self.pending_skeleton_actors.is_empty() {
-                self.skeleton_queue.clear(tick);
-                set_cr_skeleton_has_active_overrides(false);
-            } else {
-                let _ = self.skeleton_queue.publish_tick(tick, |dst| {
-                    dst.extend(self.pending_skeleton_actors.iter().cloned());
-                });
+            // Remove ONLY the matching `(clip_hash, bone_mask)` layer; preserve sibling layers on
+            // the same actor and remove the actor entry only once all layers are gone.
+            let mut changed = false;
+            if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
+                if state.layers.remove(&layer_key).is_some() {
+                    changed = true;
+                    if !state.has_any_active_work() {
+                        self.active_skeleton_actors.remove(&actor);
+                    } else {
+                        state.self_collision.blend_weight = state
+                            .layers
+                            .values()
+                            .map(|l| l.weight)
+                            .fold(0.0f32, f32::max)
+                            .clamp(0.0, 1.0);
+                    }
+                }
+            }
+            if changed {
+                self.skeleton_state_dirty = true;
+                if !self.in_command_batch {
+                    let tick = self.skeleton_tick.saturating_add(1);
+                    self.publish_active_skeleton_actors(tick);
+                }
             }
             return;
         }
 
         // Pre-resolve live `crSkeleton*`, composite bone indices, and rest-pose orientations on
-        // the script fiber so worker-thread `crSkeleton::Update` performs zero allocations/lookups.
-        // Note: We do NOT strip Arthur's equipment components automatically here (re-applying all
-        // 22 components out of draw order disturbs undershirt/jacket layering); native gear
-        // animation is tracked in Epic #13 (Pre-Expression `crFrame` Injection).
+        // the script fiber so worker-thread `crSkeleton::Update` / Stage 1 `crFrame` hooks perform
+        // zero allocations/lookups.
         let ped = Self::resolve_entity_id(actor);
-        let cached_skel = if self.mode != LiveBackendMode::StubFallback && ped != 0 {
-            self.resolve_or_refresh_cached_skeleton(ped)
+        let cached_skel = if ped != 0 {
+            if self.mode != LiveBackendMode::StubFallback && self.handle_to_entity_va != 0 {
+                self.resolve_or_refresh_cached_skeleton(ped)
+            } else {
+                self.live_skeleton_cache.get(&ped).cloned()
+            }
         } else {
             None
         };
 
-        let mut root_additive_writes = Vec::new();
+        let mut root_writes = Vec::new();
         let mut pre_skin_writes = Vec::new();
         let mut post_facial_writes = Vec::new();
+        let mut layer_batch = CrSkeletonWriteBatch::new();
+        let owns_full_body_root = !additive
+            && overrides.iter().any(|o| {
+                o.bone_id == backlot_bridge::bones::SKEL_PELVIS
+                    || o.bone_id == backlot_bridge::bones::SKEL_ROOT
+            });
+
         if let Some(ref skel) = cached_skel {
+            let mut root_rot: Option<[f32; 4]> = None;
+            let mut root_rot_w: f32 = 0.0;
+            let mut root_trans: Option<[f32; 3]> = None;
+            let mut root_trans_w: f32 = 0.0;
+            let mut root_scale: Option<[f32; 3]> = None;
+            let mut full_body_root_w: f32 = 0.0;
+
             for ov in overrides {
                 let eng_id = self.bone_map.to_engine(CanonicalBoneId(ov.bone_id)).0;
-                // Dynamic discovery: try mapped engine bone ID first, then raw ID for custom `.yft`
-                // extra bones (tails, wings, custom props, NSFW bones).
+                // Dynamic discovery: resolve by unified live `m_Name` / canonical / `@role:aux.*`
+                // index first, then fall back to mapped engine ID or raw engine ID.
                 let live_bone = skel
-                    .bones_by_engine_id
-                    .get(&eng_id)
+                    .bones_by_resolved_id
+                    .get(&ov.bone_id)
+                    .or_else(|| skel.bones_by_engine_id.get(&eng_id))
                     .or_else(|| skel.bones_by_engine_id.get(&ov.bone_id));
                 let Some(live_bone) = live_bone else {
                     continue;
                 };
-                let bone_name = self
-                    .known_bone_names
-                    .get(&ov.bone_id)
-                    .map(String::as_str)
+                // Prefer real live `crBoneData::m_Name` read from `crSkeletonData`, falling back
+                // to registered names or canonical biped names.
+                let bone_name = (!live_bone.name.is_empty())
+                    .then_some(live_bone.name.as_str())
+                    .or_else(|| self.known_bone_names.get(&ov.bone_id).map(String::as_str))
                     .or_else(|| bone_id_to_name(ov.bone_id));
 
-                // Convert canonical absolute standing pelvis translation (~0.95m) into a rest-pose
-                // delta when overriding SKEL_Pelvis, preserving live ped height cleanly.
-                let adjusted_translation = ov.local_translation.map(|t| {
-                    if !additive
-                        && ov.bone_id == backlot_bridge::bones::SKEL_PELVIS
-                        && t[2].is_finite()
-                        && t[2] > 0.4
-                        && t[2] < 1.5
-                    {
-                        [t[0], t[1], t[2] - 0.95]
-                    } else {
-                        t
+                // Preserve native cloth/muscle/helper physics bones matching data-driven
+                // `physics_bone_prefixes` unless explicitly driven in `explicitly_driven_physics_bones`.
+                if let Some(name) = bone_name {
+                    let preserve = should_preserve_physics_bone_with_prefixes(
+                        name,
+                        &self.physics_bone_prefixes,
+                        &self.explicitly_driven_physics_bones,
+                        ov.bone_id,
+                    ) && should_preserve_physics_bone_with_prefixes(
+                        name,
+                        &self.physics_bone_prefixes,
+                        &self.explicitly_driven_physics_bones,
+                        live_bone.engine_bone_id,
+                    );
+                    if preserve {
+                        continue;
                     }
-                });
+                }
 
-                // Route `SKEL_Pelvis` translation onto `SKEL_ROOT` (translation-only, NEVER
-                // touching `SKEL_ROOT` rotation!) so all 1,050 bones move together.
+                // Push resolved `live_bone.bone_index` (not canonical bone tag e.g. `57005`) into
+                // the Mat34V fallback batch so `try_apply_for_actor` indexes valid skeleton slots.
+                let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                    position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
+                    rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                });
+                layer_batch.push(live_bone.bone_index, bone_name, mat);
+
+                // Handle canonical rest-relative deltas smoothly with zero threshold jumps.
+                let adjusted_translation = ov
+                    .local_translation
+                    .filter(|t| t.iter().all(|v| v.is_finite()));
+                let adjusted_scale = ov
+                    .local_scale
+                    .filter(|s| s.iter().all(|v| v.is_finite()));
+
+                let is_root_bone = ov.bone_id == backlot_bridge::bones::SKEL_ROOT
+                    || skel
+                        .root_bone
+                        .as_ref()
+                        .is_some_and(|rb| live_bone.bone_index == rb.bone_index);
+                if is_root_bone && skel.root_bone.is_some() {
+                    // NEVER send `SKEL_ROOT` (`parent = -1`) into `pre_skin_writes`: `pre_skin_writes`
+                    // uses `crSkeletonData` bind-pose alignment (`default_rot = R_z(π)` on RDR2),
+                    // which would spin the entire skeleton 180° backward away from `SET_ENTITY_HEADING`
+                    // and overwrite `SKEL_Pelvis`'s routed root translation! Route ALL `SKEL_ROOT`
+                    // channels into `root_writes` (`DEFAULT_CANON_TO_REST_OBJ_ROT` Entity `+Y`-forward
+                    // basis + `skel.live_root_rest_rot`).
+                    full_body_root_w = full_body_root_w.max(ov.weight);
+                    if let Some(q) = ov
+                        .local_rotation
+                        .filter(|q| q.iter().all(|v| v.is_finite()))
+                    {
+                        root_rot = Some(q);
+                        root_rot_w = root_rot_w.max(ov.weight);
+                    }
+                    if let Some(t) = adjusted_translation {
+                        root_trans = Some(match root_trans {
+                            Some(prev) => [prev[0] + t[0], prev[1] + t[1], prev[2] + t[2]],
+                            None => t,
+                        });
+                        root_trans_w = root_trans_w.max(ov.weight);
+                    }
+                    if let Some(s) = adjusted_scale {
+                        root_scale = Some(s);
+                    }
+                    continue;
+                }
+
+                if ov.bone_id == backlot_bridge::bones::SKEL_PELVIS {
+                    full_body_root_w = full_body_root_w.max(ov.weight);
+                }
+
+                // Route `SKEL_Pelvis` translation onto `SKEL_ROOT` so all composite sub-skeletons
+                // (holsters, gunbelts, coats, head) move together without detachment.
                 let route_pelvis_trans_to_root = ov.bone_id == backlot_bridge::bones::SKEL_PELVIS
                     && adjusted_translation.is_some()
                     && skel.root_bone.is_some();
-
-                // For upright standing clips (`pelvis_delta < 60°`, `|w| > cos(30°) ≈ 0.866`),
-                // apply `SKEL_Pelvis` and sibling `SKEL_Spine_Root` rotation additively onto the
-                // live gameplay upright pose so RAGE's `m_DefaultRotation` axis convention can
-                // never trigger a 180° upside-down slerp flip or 90° yaw snap during `blend_in`.
-                let upright_pelvis_additive = ov.bone_id == backlot_bridge::bones::SKEL_PELVIS
-                    && ov.local_rotation.is_none_or(|q| q[3].abs() > 0.866);
 
                 let entry = ResolvedBoneWrite {
                     bone_index: live_bone.bone_index,
@@ -4249,72 +6542,151 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     } else {
                         adjusted_translation
                     },
-                    local_scale: None,
-                    rest_local_rot: live_bone.default_rot,
+                    local_scale: adjusted_scale,
+                    rest_local_rot: live_bone.retarget_rest_local_rot,
                     rest_local_pos: live_bone.default_pos,
-                    parent_rest_obj_rot: live_bone.parent_rest_obj_rot,
+                    parent_rest_obj_rot: live_bone.retarget_parent_rest_obj_rot,
                     weight: ov.weight,
                     apply_translation: !route_pelvis_trans_to_root
                         && adjusted_translation.is_some(),
                 };
-                if upright_pelvis_additive {
-                    root_additive_writes.push(entry);
-                } else if bone_name.is_some_and(is_post_facial_or_helper_bone) {
+                // Strictly respect the command's `additive` flag and route facial/helper/aux bones
+                // to Stage 2 `PostFacialAndHelper` using the live `crBoneData::m_Name`.
+                if bone_name.is_some_and(is_post_facial_or_helper_bone) {
                     post_facial_writes.push(entry);
                 } else {
                     pre_skin_writes.push(entry);
                 }
 
                 if route_pelvis_trans_to_root {
-                    if let Some(rb) = skel.root_bone {
-                        // Always apply `SKEL_ROOT` translation as ADDITIVE onto the live RAGE
-                        // `anim_local_pos` so we NEVER wipe out RDR2's live ground-seating offset
-                        // (overwriting `SKEL_ROOT` with `rest_local_pos` lifts peds ~10 cm off the
-                        // ground and shocks cloth/foot-IK on frame 1!).
-                        root_additive_writes.push(ResolvedBoneWrite {
-                            bone_index: rb.bone_index,
-                            engine_bone_id: rb.engine_bone_id,
-                            local_rotation: None,
-                            local_translation: adjusted_translation,
-                            local_scale: None,
-                            rest_local_rot: rb.default_rot,
-                            rest_local_pos: rb.default_pos,
-                            parent_rest_obj_rot: rb.parent_rest_obj_rot,
-                            weight: ov.weight,
-                            apply_translation: true,
+                    if let Some(t) = adjusted_translation {
+                        root_trans = Some(match root_trans {
+                            Some(prev) => [prev[0] + t[0], prev[1] + t[1], prev[2] + t[2]],
+                            None => t,
                         });
+                        root_trans_w = root_trans_w.max(ov.weight);
                     }
                 }
 
                 // RAGE 8 split-pelvis bridge: when `SKEL_Spine_Root` is a sibling of `SKEL_Pelvis`
-                // under `SKEL_ROOT`, propagate `SKEL_Pelvis`'s rotation onto `SKEL_Spine_Root` so
-                // upper torso and waist stay aligned.
+                // under `SKEL_ROOT`, propagate `SKEL_Pelvis`'s rotation onto `SKEL_Spine_Root` with
+                // the same `mode` so upper torso and waist stay aligned at every angle.
                 if ov.bone_id == backlot_bridge::bones::SKEL_PELVIS {
-                    if let Some(sr) = skel.spine_root_bone {
+                    if let Some(ref sr) = skel.spine_root_bone {
                         let already_driven = overrides
                             .iter()
                             .any(|o| o.bone_id == sr.engine_bone_id);
                         if !already_driven {
-                            let sr_write = ResolvedBoneWrite {
+                            pre_skin_writes.push(ResolvedBoneWrite {
                                 bone_index: sr.bone_index,
                                 engine_bone_id: sr.engine_bone_id,
                                 local_rotation: ov.local_rotation,
                                 local_translation: None,
                                 local_scale: None,
-                                rest_local_rot: sr.default_rot,
+                                rest_local_rot: sr.retarget_rest_local_rot,
                                 rest_local_pos: sr.default_pos,
-                                parent_rest_obj_rot: sr.parent_rest_obj_rot,
+                                parent_rest_obj_rot: sr.retarget_parent_rest_obj_rot,
                                 weight: ov.weight,
                                 apply_translation: false,
-                            };
-                            if upright_pelvis_additive {
-                                root_additive_writes.push(sr_write);
-                            } else {
-                                pre_skin_writes.push(sr_write);
-                            }
+                            });
                         }
                     }
                 }
+            }
+
+            if let Some(ref rb) = skel.root_bone {
+                // For full-body Override clips (`owns_full_body_root`), also pin `SKEL_ROOT`
+                // rotation to canonical identity (`skel.live_root_rest_rot`) when the clip has no
+                // explicit `SKEL_ROOT` track so residual vanilla idle/turn yaw on `SKEL_ROOT`
+                // never twists paired actors off `SET_ENTITY_HEADING`.
+                if owns_full_body_root && root_rot.is_none() && full_body_root_w > 0.0 {
+                    root_rot = Some([0.0, 0.0, 0.0, 1.0]);
+                    root_rot_w = full_body_root_w;
+                }
+                if root_rot.is_some() || root_trans.is_some() || root_scale.is_some() {
+                    let pelvis_h_m =
+                        (f32::from(skel.rest_metrics.pelvis_height_mm) / 1000.0).max(0.1);
+                    let root_rest_pos = {
+                        let dp = glam::Vec3::from_array(rb.default_pos);
+                        if dp.is_finite() && dp.length() < 0.5 * pelvis_h_m {
+                            rb.default_pos
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        }
+                    };
+                    if root_rot.is_some()
+                        && root_trans.is_some()
+                        && (root_rot_w - root_trans_w).abs() > 1e-4
+                    {
+                        root_writes.push(ResolvedBoneWrite {
+                            bone_index: rb.bone_index,
+                            engine_bone_id: rb.engine_bone_id,
+                            local_rotation: root_rot,
+                            local_translation: None,
+                            local_scale: root_scale,
+                            rest_local_rot: skel.live_root_rest_rot,
+                            rest_local_pos: root_rest_pos,
+                            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                            weight: root_rot_w,
+                            apply_translation: false,
+                        });
+                        root_writes.push(ResolvedBoneWrite {
+                            bone_index: rb.bone_index,
+                            engine_bone_id: rb.engine_bone_id,
+                            local_rotation: None,
+                            local_translation: root_trans,
+                            local_scale: None,
+                            rest_local_rot: skel.live_root_rest_rot,
+                            rest_local_pos: root_rest_pos,
+                            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                            weight: root_trans_w,
+                            apply_translation: true,
+                        });
+                    } else {
+                        let w = if root_trans.is_some() {
+                            root_trans_w.max(root_rot_w)
+                        } else if root_rot.is_some() {
+                            root_rot_w
+                        } else {
+                            full_body_root_w.max(1.0)
+                        };
+                        root_writes.push(ResolvedBoneWrite {
+                            bone_index: rb.bone_index,
+                            engine_bone_id: rb.engine_bone_id,
+                            local_rotation: root_rot,
+                            local_translation: root_trans,
+                            local_scale: root_scale,
+                            rest_local_rot: skel.live_root_rest_rot,
+                            rest_local_pos: root_rest_pos,
+                            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                            weight: w,
+                            apply_translation: root_trans.is_some(),
+                        });
+                    }
+                }
+            }
+        } else {
+            for ov in overrides {
+                let bone_name = self
+                    .known_bone_names
+                    .get(&ov.bone_id)
+                    .map(String::as_str)
+                    .or_else(|| bone_id_to_name(ov.bone_id));
+                if let Some(name) = bone_name {
+                    if should_preserve_physics_bone_with_prefixes(
+                        name,
+                        &self.physics_bone_prefixes,
+                        &self.explicitly_driven_physics_bones,
+                        ov.bone_id,
+                    ) {
+                        continue;
+                    }
+                }
+                let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                    position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
+                    rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                });
+                layer_batch.push(ov.bone_id, bone_name, mat);
             }
         }
 
@@ -4323,95 +6695,111 @@ impl Rage9NativeOps for Win32Rage9Ops {
         } else {
             PoseLayerMode::Override
         };
-        let layer_id = clip_hash ^ bone_mask;
+        let layer_id = Self::compute_pose_layer_id(clip_hash, bone_mask);
         let priority = if additive { 20 } else { 10 };
+        let clamped_w = weight.clamp(0.0, 1.0);
 
-        let target_entry = if let Some(existing) = self
-            .pending_skeleton_actors
-            .iter_mut()
-            .find(|e| e.actor == actor)
-        {
-            existing
-        } else {
-            self.pending_skeleton_actors.push(CrActorSkeletonOverride {
-                actor,
-                cr_skeleton_ptr: cached_skel.as_ref().map_or(0, |s| s.cr_skeleton_ptr),
-                expected_bone_count: cached_skel.as_ref().map_or(0, |s| s.total_bones as u16),
-                skel_scale: cached_skel.as_ref().map_or(1.0, |s| s.skel_scale),
-                batch: CrSkeletonWriteBatch::new(),
-                resolved_layers: Vec::new(),
-                self_collision: cached_skel
-                    .as_ref()
-                    .map_or_else(SelfCollisionArmIndices::default, |s| s.self_collision),
-            });
-            self.pending_skeleton_actors.last_mut().expect("just pushed")
-        };
-
-        if let Some(ref skel) = cached_skel {
-            target_entry.cr_skeleton_ptr = skel.cr_skeleton_ptr;
-            target_entry.expected_bone_count = skel.total_bones as u16;
-            target_entry.skel_scale = skel.skel_scale;
-            let prev_w = target_entry.self_collision.blend_weight;
-            target_entry.self_collision = skel.self_collision;
-            target_entry.self_collision.blend_weight = prev_w.max(weight.clamp(0.0, 1.0));
-        }
-        for ov in overrides {
-            let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
-                position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
-                rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-            });
-            let bone_name = self
-                .known_bone_names
-                .get(&ov.bone_id)
-                .map(String::as_str)
-                .or_else(|| bone_id_to_name(ov.bone_id));
-            target_entry.batch.push(ov.bone_id, bone_name, mat);
-        }
-        if !root_additive_writes.is_empty() {
-            target_entry.resolved_layers.push(ResolvedPoseLayer {
+        let canon_to_rest_obj_rot = cached_skel
+            .as_ref()
+            .map_or(DEFAULT_CANON_TO_REST_OBJ_ROT, |s| s.canon_to_rest_obj_rot);
+        let mut layer_resolved = Vec::new();
+        if !root_writes.is_empty() {
+            // `SKEL_ROOT` (`parent = -1`) translation lives directly in RAGE entity object space
+            // (`+X = Right, +Y = Forward, +Z = Up`) BEFORE `Local[0].rotation` is applied, so
+            // canonical `z_up_rh` (`+X = Left, -Y = Forward`) maps into `SKEL_ROOT` translation
+            // via entity-space `R_z(π)` (`DEFAULT_CANON_TO_REST_OBJ_ROT`), while all child bones
+            // under `SKEL_ROOT` use the auto-detected `crSkeletonData` rest alignment.
+            // Full-body `Override` clips emit `PoseLayerMode::Override` (100% idempotent, zero
+            // vanilla idle hip-sway drift, exact 1.0x sway); additive clips keep `Additive`.
+            layer_resolved.push(ResolvedPoseLayer {
                 layer_id: layer_id ^ 0x524F_4F54_u64,
                 priority: 5,
-                mode: PoseLayerMode::Additive,
+                mode,
                 retarget: PoseRetargetMode::CanonicalDelta,
                 pass: CrSkeletonPassOrder::PostAnimPreSkinning,
-                weight,
-                writes: root_additive_writes,
+                weight: clamped_w,
+                canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                writes: root_writes,
             });
         }
         if !pre_skin_writes.is_empty() {
-            target_entry.resolved_layers.push(ResolvedPoseLayer {
+            layer_resolved.push(ResolvedPoseLayer {
                 layer_id,
                 priority,
                 mode,
                 retarget: PoseRetargetMode::CanonicalDelta,
                 pass: CrSkeletonPassOrder::PostAnimPreSkinning,
-                weight,
+                weight: clamped_w,
+                canon_to_rest_obj_rot,
                 writes: pre_skin_writes,
             });
         }
         if !post_facial_writes.is_empty() {
-            target_entry.resolved_layers.push(ResolvedPoseLayer {
+            layer_resolved.push(ResolvedPoseLayer {
                 layer_id,
                 priority,
                 mode,
                 retarget: PoseRetargetMode::CanonicalDelta,
                 pass: CrSkeletonPassOrder::PostFacialAndHelper,
-                weight,
+                weight: clamped_w,
+                canon_to_rest_obj_rot,
                 writes: post_facial_writes,
             });
         }
-        target_entry
-            .resolved_layers
-            .sort_by_key(|layer| layer.priority);
 
-        self.skeleton_overrides_written_this_tick = true;
-        self.skeleton_tick = self.skeleton_tick.saturating_add(1);
-        let tick = self.skeleton_tick;
-        let has_any = !self.pending_skeleton_actors.is_empty();
-        let _ = self.skeleton_queue.publish_tick(tick, |dst| {
-            dst.extend(self.pending_skeleton_actors.iter().cloned());
-        });
-        set_cr_skeleton_has_active_overrides(has_any);
+        let (pelvis_bone_idx, pelvis_parent_idx) = cached_skel
+            .as_ref()
+            .and_then(|s| s.resolve_pelvis_offset_target(&self.bone_map))
+            .unwrap_or((0, -1));
+        let state = self
+            .active_skeleton_actors
+            .entry(actor)
+            .or_insert_with(|| ActiveActorSkeletonState {
+                actor,
+                cr_skeleton_ptr: cached_skel.as_ref().map_or(0, |s| s.cr_skeleton_ptr),
+                expected_bone_count: cached_skel.as_ref().map_or(0, |s| s.total_bones as u16),
+                skel_scale: cached_skel.as_ref().map_or(1.0, |s| s.skel_scale),
+                self_collision: cached_skel
+                    .as_ref()
+                    .map_or_else(SelfCollisionArmIndices::default, |s| s.self_collision),
+                layers: BTreeMap::new(),
+                live_ik_pins: [None; 4],
+                live_six_dof_effectors: [None; 4],
+                live_pelvis_offset_world: None,
+                pelvis_bone_idx,
+                pelvis_parent_idx,
+            });
+
+        if let Some(ref skel) = cached_skel {
+            state.cr_skeleton_ptr = skel.cr_skeleton_ptr;
+            state.expected_bone_count = skel.total_bones as u16;
+            state.skel_scale = skel.skel_scale;
+            state.self_collision = skel.self_collision;
+            state.pelvis_bone_idx = pelvis_bone_idx;
+            state.pelvis_parent_idx = pelvis_parent_idx;
+        }
+        state.layers.insert(
+            layer_key,
+            ActiveSkeletonLayerEntry {
+                bone_mask,
+                weight: clamped_w,
+                owns_full_body_root,
+                resolved_layers: layer_resolved,
+                batch: layer_batch,
+            },
+        );
+        state.self_collision.blend_weight = state
+            .layers
+            .values()
+            .map(|l| l.weight)
+            .fold(0.0f32, f32::max)
+            .clamp(0.0, 1.0);
+
+        self.skeleton_state_dirty = true;
+        if !self.in_command_batch {
+            let tick = self.skeleton_tick.saturating_add(1);
+            self.publish_active_skeleton_actors(tick);
+        }
     }
 
     fn attach_prop(
@@ -4431,6 +6819,92 @@ impl Rage9NativeOps for Win32Rage9Ops {
             offset_local,
             rotation_local_euler_deg,
         );
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        // Idempotent live guard: if this `(actor, scene, prop)` is already spawned & alive,
+        // keep the existing attached prop rather than spawning & leaking a duplicate object.
+        if let Some(existing) = self
+            .attached_live_props
+            .get(&(actor, scene, prop_model_hash))
+            .copied()
+        {
+            let still_exists = self
+                .call_native_readonly(
+                    crate::rdr2_natives::DOES_ENTITY_EXIST,
+                    &[crate::scripthook_rdr2::arg_i32(existing.object_handle)],
+                )
+                .is_none_or(|r| (r[0] & 1) != 0);
+            if still_exists {
+                return;
+            }
+            self.attached_live_props
+                .remove(&(actor, scene, prop_model_hash));
+        }
+        if self.pending_prop_attaches.iter().any(|p| {
+            p.actor == actor && p.scene == scene && p.prop_model_hash == prop_model_hash
+        }) {
+            return;
+        }
+        let Some((model_joaat, label)) = self.resolve_prop_model_joaat(prop_model_hash) else {
+            self.record_native_trace(
+                "PROP_ATTACH",
+                format!("ped={ped} unregistered prop_hash=0x{prop_model_hash:016X}"),
+                false,
+            );
+            return;
+        };
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::arg_bool;
+
+        // If `IS_MODEL_VALID` explicitly reports invalid (`0`), avoid spinning the streaming queue.
+        if self
+            .call_native_readonly(rdr2_natives::IS_MODEL_VALID, &[u64::from(model_joaat)])
+            .is_some_and(|r| (r[0] & 1) == 0)
+        {
+            self.record_native_trace(
+                "PROP_ATTACH",
+                format!("ped={ped} invalid prop model `{label}` (0x{model_joaat:08X})"),
+                false,
+            );
+            return;
+        }
+        let _ = self.call_native_readonly(
+            rdr2_natives::REQUEST_MODEL,
+            &[u64::from(model_joaat), arg_bool(false)],
+        );
+        if self
+            .try_spawn_and_attach_live_prop(
+                actor,
+                scene,
+                prop_model_hash,
+                model_joaat,
+                bone_id,
+                offset_local,
+                rotation_local_euler_deg,
+            )
+            .is_none()
+        {
+            self.pending_prop_attaches.retain(|p| {
+                !(p.actor == actor && p.scene == scene && p.prop_model_hash == prop_model_hash)
+            });
+            if self.pending_prop_attaches.len() < 16 {
+                self.pending_prop_attaches.push(PendingPropAttach {
+                    actor,
+                    scene,
+                    prop_model_hash,
+                    model_joaat,
+                    bone_id,
+                    offset_local,
+                    rotation_local_euler_deg,
+                    retries: 160,
+                });
+            }
+        }
     }
 
     fn detach_prop(
@@ -4440,6 +6914,25 @@ impl Rage9NativeOps for Win32Rage9Ops {
         prop_model_hash: InternedId,
     ) {
         self.inner.detach_prop(actor, scene, prop_model_hash);
+        self.pending_prop_attaches.retain(|p| {
+            !(p.actor == actor && p.scene == scene && p.prop_model_hash == prop_model_hash)
+        });
+        if let Some(live) = self
+            .attached_live_props
+            .remove(&(actor, scene, prop_model_hash))
+        {
+            self.cleanup_live_prop_handle(live.object_handle);
+            self.record_native_trace(
+                "PROP_DETACH",
+                format!(
+                    "ped={} obj={} model=0x{:08X}",
+                    Self::resolve_entity_id(actor),
+                    live.object_handle,
+                    live.model_joaat
+                ),
+                true,
+            );
+        }
     }
 
     fn trigger_witness_alert(
@@ -4470,6 +6963,175 @@ impl Rage9NativeOps for Win32Rage9Ops {
     ) {
         self.inner
             .set_garment_state(actor, slot, state, drawable, texture, thickness_mm);
+    }
+
+    fn apply_garment_action(
+        &mut self,
+        actor: EntityHandle,
+        slot_id: u8,
+        state_id: u8,
+        action: GarmentActionKind,
+        thickness_mm: f32,
+    ) {
+        self.inner
+            .apply_garment_action(actor, slot_id, state_id, action, thickness_mm);
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        let mut needs_flush = false;
+        match action {
+            GarmentActionKind::RemoveCategory { category_hash, .. } => {
+                if category_hash != 0 {
+                    let ok = self
+                        .call_native_readonly(
+                            rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+                            &[
+                                arg_i32(ped),
+                                u64::from(category_hash),
+                                arg_i32(0),
+                                arg_bool(true),
+                            ],
+                        )
+                        .is_some();
+                    needs_flush = ok;
+                } else {
+                    for &cat in rdr2_natives::rdr2_garment_slot_categories(slot_id) {
+                        if self
+                            .call_native_readonly(
+                                rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+                                &[arg_i32(ped), u64::from(cat), arg_i32(0), arg_bool(true)],
+                            )
+                            .is_some()
+                        {
+                            needs_flush = true;
+                        }
+                    }
+                }
+            }
+            GarmentActionKind::WearableState { state_hash } => {
+                if state_hash != 0 {
+                    let slot_cats = rdr2_natives::rdr2_garment_slot_categories(slot_id);
+                    let comps = self.snapshot_ped_shop_components(ped);
+                    let mut matched_any = false;
+                    for comp in &comps {
+                        let matches_slot = slot_cats.is_empty()
+                            || slot_cats.contains(&comp.category_hash);
+                        if matches_slot
+                            && self
+                                .call_native_readonly(
+                                    rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
+                                    &[
+                                        arg_i32(ped),
+                                        u64::from(comp.component_hash),
+                                        u64::from(state_hash),
+                                        arg_bool(true),
+                                        arg_bool(false),
+                                        arg_bool(false),
+                                    ],
+                                )
+                                .is_some()
+                        {
+                            matched_any = true;
+                        }
+                    }
+                    needs_flush = matched_any;
+                }
+            }
+            GarmentActionKind::ComponentSwap { item_hash, .. } => {
+                if item_hash != 0 {
+                    let ok = self
+                        .call_native_readonly(
+                            rdr2_natives::APPLY_SHOP_ITEM_TO_PED,
+                            &[
+                                arg_i32(ped),
+                                u64::from(item_hash),
+                                arg_bool(true),
+                                arg_bool(false),
+                                arg_bool(true),
+                            ],
+                        )
+                        .is_some();
+                    needs_flush = ok;
+                }
+            }
+            GarmentActionKind::ExpressionSquash { .. } | GarmentActionKind::SubMeshMask { .. } => {}
+        }
+
+        let flushed = if needs_flush {
+            self.flush_ped_variation(ped)
+        } else {
+            true
+        };
+        self.record_native_trace(
+            "APPLY_GARMENT_ACTION",
+            format!("ped={ped} slot={slot_id} state={state_id} flushed={flushed}"),
+            flushed,
+        );
+    }
+
+    fn reset_actor_cloth(&mut self, actor: EntityHandle) {
+        self.inner.reset_actor_cloth(actor);
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        // Flushing ped variation cleanly re-initializes RAGE character cloth / coat skirts
+        // without stripping or disturbing equipped component layering.
+        let ok = self.flush_ped_variation(ped);
+        self.record_native_trace("RESET_ACTOR_CLOTH", format!("ped={ped} ok={ok}"), ok);
+    }
+
+    fn set_ped_ik_control(
+        &mut self,
+        actor: EntityHandle,
+        disable_leg_ik: bool,
+        disable_torso_ik: bool,
+        disable_head_ik: bool,
+    ) {
+        self.inner
+            .set_ped_ik_control(actor, disable_leg_ik, disable_torso_ik, disable_head_ik);
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        // Strictly config-driven optional flag IDs: never guess an unverified reset flag index.
+        let pairs = [
+            (disable_leg_ik, self.ped_ik_reset_flags.disable_leg_ik_flag),
+            (
+                disable_torso_ik,
+                self.ped_ik_reset_flags.disable_torso_ik_flag,
+            ),
+            (
+                disable_head_ik,
+                self.ped_ik_reset_flags.disable_head_ik_flag,
+            ),
+        ];
+        for (enabled, flag_opt) in pairs {
+            if enabled {
+                if let Some(flag_id) = flag_opt {
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::SET_PED_RESET_FLAG,
+                        &[arg_i32(ped), arg_i32(flag_id), arg_bool(true)],
+                    );
+                }
+            }
+        }
     }
 
     fn inject_cloth_colliders(
@@ -4679,7 +7341,17 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let tf = TransformPod { position, rotation };
             let (yaw_z, _, _) = tf.rotation_quat().to_euler(glam::EulerRot::ZXY);
             let heading_deg = backlot_heading_rad_to_rage_deg(yaw_z);
-            let rage_pos = ground_root_to_rage_entity_coords(position, 0.9);
+            let ground_offset_m = self
+                .last_ground_offset_m
+                .get(&ped)
+                .copied()
+                .or_else(|| {
+                    self.live_skeleton_cache
+                        .get(&ped)
+                        .map(|c| (f32::from(c.rest_metrics.pelvis_height_mm) / 1000.0).clamp(0.40, 1.40))
+                })
+                .unwrap_or(0.95);
+            let rage_pos = ground_root_to_rage_entity_coords(position, ground_offset_m);
             let _ = self.call_native_readonly(
                 rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET,
                 &[
@@ -4859,7 +7531,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     arg_f32(end[0]),
                     arg_f32(end[1]),
                     arg_f32(end[2]),
-                    arg_i32(-1),
+                    arg_i32(WorldProbeMask::GROUND_DEFAULT.bits() as i32),
                     arg_i32(ignore_ent),
                     arg_i32(7),
                 ],
@@ -4870,36 +7542,243 @@ impl Rage9NativeOps for Win32Rage9Ops {
             return None;
         }
 
-        let mut hit: i32 = 0;
+        let mut hit_slot: u64 = 0;
         let mut end_coords = ScrVector3::default();
         let mut surface_normal = ScrVector3::default();
-        let mut entity_hit: i32 = 0;
-        let ok = self
-            .call_native_readonly(
-                rdr2_natives::GET_SHAPE_TEST_RESULT,
-                &[
-                    arg_i32(sh_handle),
-                    (&raw mut hit) as usize as u64,
-                    (&raw mut end_coords) as usize as u64,
-                    (&raw mut surface_normal) as usize as u64,
-                    (&raw mut entity_hit) as usize as u64,
-                ],
-            )
-            .is_some();
-        if !ok || hit == 0 {
+        let mut entity_hit_slot: u64 = 0;
+        let ret = self.call_native_readonly(
+            rdr2_natives::GET_SHAPE_TEST_RESULT,
+            &[
+                arg_i32(sh_handle),
+                (&raw mut hit_slot) as usize as u64,
+                (&raw mut end_coords) as usize as u64,
+                (&raw mut surface_normal) as usize as u64,
+                (&raw mut entity_hit_slot) as usize as u64,
+            ],
+        )?;
+        // RAGE `GET_SHAPE_TEST_RESULT` returns status `2` (`SHAPETEST_STATUS_RESULTS_READY`).
+        let status = ret[0] as i32;
+        let hit = hit_slot as i32;
+        if status != 2 || hit == 0 {
             return None;
         }
         let hit_pos = [end_coords.x, end_coords.y, end_coords.z];
+        let raw_n = [surface_normal.x, surface_normal.y, surface_normal.z];
+        if !hit_pos.iter().all(|v| v.is_finite()) || !raw_n.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let n_len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+        let normal = if n_len.is_finite() && n_len > 1e-5 {
+            [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
         let dx = hit_pos[0] - origin[0];
         let dy = hit_pos[1] - origin[1];
         let dz = hit_pos[2] - origin[2];
         let hit_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !hit_dist.is_finite() {
+            return None;
+        }
+        let entity_hit = entity_hit_slot as i32;
         Some(SurfaceHit {
             position: hit_pos,
-            normal: [surface_normal.x, surface_normal.y, surface_normal.z],
+            normal,
             distance: hit_dist,
             hit_entity: (entity_hit != 0).then(|| EntityHandle::new(entity_hit as u32, 1)),
         })
+    }
+
+    fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.probe_world_batch(requests);
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
+        let mut out = Vec::with_capacity(requests.len());
+        for req in requests {
+            if !req.start.iter().all(|v| v.is_finite()) || !req.end.iter().all(|v| v.is_finite()) {
+                out.push(None);
+                continue;
+            }
+            let seg_dx = req.end[0] - req.start[0];
+            let seg_dy = req.end[1] - req.start[1];
+            let seg_dz = req.end[2] - req.start[2];
+            let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy + seg_dz * seg_dz).sqrt();
+            if !seg_len.is_finite() || seg_len <= 1e-6 {
+                out.push(None);
+                continue;
+            }
+
+            let raw_mask = req.mask.bits() & 0x7FFF_FFFF;
+            let flags = if raw_mask == 0 {
+                WorldProbeMask::GROUND_DEFAULT.bits() as i32
+            } else {
+                raw_mask as i32
+            };
+            let ignore_ent = req
+                .ignore
+                .first()
+                .copied()
+                .map(Self::resolve_entity_id)
+                .unwrap_or(0);
+
+            let sh_handle = match req.shape {
+                WorldProbeShape::Ray => self
+                    .call_native_readonly(
+                        rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+                        &[
+                            arg_f32(req.start[0]),
+                            arg_f32(req.start[1]),
+                            arg_f32(req.start[2]),
+                            arg_f32(req.end[0]),
+                            arg_f32(req.end[1]),
+                            arg_f32(req.end[2]),
+                            arg_i32(flags),
+                            arg_i32(ignore_ent),
+                            arg_i32(7),
+                        ],
+                    )
+                    .map(|r| r[0] as i32)
+                    .unwrap_or(0),
+                WorldProbeShape::SweptSphere { radius_m } => {
+                    if !radius_m.is_finite() || radius_m <= 0.0 {
+                        out.push(None);
+                        continue;
+                    }
+                    self.call_native_readonly(
+                        rdr2_natives::START_SHAPE_TEST_SWEPT_SPHERE,
+                        &[
+                            arg_f32(req.start[0]),
+                            arg_f32(req.start[1]),
+                            arg_f32(req.start[2]),
+                            arg_f32(req.end[0]),
+                            arg_f32(req.end[1]),
+                            arg_f32(req.end[2]),
+                            arg_f32(radius_m),
+                            arg_i32(flags),
+                            arg_i32(ignore_ent),
+                            arg_i32(7),
+                        ],
+                    )
+                    .map(|r| r[0] as i32)
+                    .unwrap_or(0)
+                }
+            };
+
+            if sh_handle == 0 {
+                out.push(None);
+                continue;
+            }
+
+            let mut hit_slot: u64 = 0;
+            let mut end_coords = ScrVector3::default();
+            let mut surface_normal = ScrVector3::default();
+            let mut entity_hit_slot: u64 = 0;
+            let Some(ret) = self.call_native_readonly(
+                rdr2_natives::GET_SHAPE_TEST_RESULT,
+                &[
+                    arg_i32(sh_handle),
+                    (&raw mut hit_slot) as usize as u64,
+                    (&raw mut end_coords) as usize as u64,
+                    (&raw mut surface_normal) as usize as u64,
+                    (&raw mut entity_hit_slot) as usize as u64,
+                ],
+            ) else {
+                out.push(None);
+                continue;
+            };
+            let status = ret[0] as i32;
+            let hit = hit_slot as i32;
+            if status != 2 || hit == 0 {
+                out.push(None);
+                continue;
+            }
+            let hit_pos = [end_coords.x, end_coords.y, end_coords.z];
+            let raw_n = [surface_normal.x, surface_normal.y, surface_normal.z];
+            if !hit_pos.iter().all(|v| v.is_finite()) || !raw_n.iter().all(|v| v.is_finite()) {
+                out.push(None);
+                continue;
+            }
+            let n_len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+            let normal = if n_len.is_finite() && n_len > 1e-5 {
+                [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let dx = hit_pos[0] - req.start[0];
+            let dy = hit_pos[1] - req.start[1];
+            let dz = hit_pos[2] - req.start[2];
+            let hit_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !hit_dist.is_finite() {
+                out.push(None);
+                continue;
+            }
+
+            let entity_hit = entity_hit_slot as i32;
+            let (hit_entity, entity_kind, entity_transform) = if entity_hit == 0 {
+                (None, ProbeEntityKind::StaticWorld, None)
+            } else {
+                let ent_arg = arg_i32(entity_hit);
+                let kind = if self
+                    .call_native_readonly(rdr2_natives::IS_ENTITY_A_PED, &[ent_arg])
+                    .is_some_and(|r| (r[0] & 1) != 0)
+                {
+                    ProbeEntityKind::Ped
+                } else if self
+                    .call_native_readonly(rdr2_natives::IS_ENTITY_A_VEHICLE, &[ent_arg])
+                    .is_some_and(|r| (r[0] & 1) != 0)
+                {
+                    ProbeEntityKind::Vehicle
+                } else if self
+                    .call_native_readonly(rdr2_natives::IS_ENTITY_AN_OBJECT, &[ent_arg])
+                    .is_some_and(|r| (r[0] & 1) != 0)
+                {
+                    ProbeEntityKind::Object
+                } else {
+                    ProbeEntityKind::Unknown
+                };
+
+                let tf = self
+                    .call_native_readonly(
+                        rdr2_natives::GET_ENTITY_COORDS,
+                        &[ent_arg, arg_bool(false), arg_bool(false)],
+                    )
+                    .map(decode_vec3)
+                    .filter(|p| p.iter().all(|v| v.is_finite()))
+                    .map(|pos| {
+                        let rot_deg = self
+                            .call_native_readonly(
+                                rdr2_natives::GET_ENTITY_ROTATION,
+                                &[ent_arg, arg_i32(2)],
+                            )
+                            .map(decode_vec3)
+                            .filter(|r| r.iter().all(|v| v.is_finite()))
+                            .unwrap_or([0.0, 0.0, 0.0]);
+                        let pitch = rot_deg[0].to_radians();
+                        let roll = rot_deg[1].to_radians();
+                        let yaw = rot_deg[2].to_radians();
+                        let q = (glam::Quat::from_rotation_z(yaw)
+                            * glam::Quat::from_rotation_x(pitch)
+                            * glam::Quat::from_rotation_y(roll))
+                        .normalize();
+                        TransformPod::from_glam(glam::Vec3::from_array(pos), q)
+                    });
+                (Some(EntityHandle::new(entity_hit as u32, 1)), kind, tf)
+            };
+
+            out.push(Some(WorldProbeHit {
+                position: hit_pos,
+                normal,
+                distance: hit_dist,
+                hit_entity,
+                entity_kind,
+                entity_transform,
+                material_hash: 0,
+            }));
+        }
+        out
     }
 
     fn stream_resource_status(
@@ -4961,6 +7840,13 @@ impl Rage9NativeOps for Win32Rage9Ops {
             self.clip_names_by_hash.insert(*h, name.clone());
         }
         self.inner.register_anim_names(dict_names, clip_names);
+    }
+
+    fn register_prop_names(&mut self, prop_names: &[(InternedId, String)]) {
+        for (h, name) in prop_names {
+            self.register_prop_model(*h, name.clone());
+        }
+        self.inner.register_prop_names(prop_names);
     }
 
     fn request_stream_asset(&mut self, kind: StreamResourceKind, hash: u64, name: Option<&str>) {
@@ -5142,9 +8028,23 @@ impl Rage9NativeOps for Win32Rage9Ops {
             self.inner.delete_entity(entity);
             return;
         }
-        let mut ent = Self::resolve_entity_id(entity);
+        let ent = Self::resolve_entity_id(entity);
+        self.pending_prop_attaches.retain(|p| p.actor != entity);
+        let orphan_props: Vec<((EntityHandle, SceneInstanceId, InternedId), AttachedLiveProp)> =
+            self.attached_live_props
+                .iter()
+                .filter(|(&(actor, _, _), live)| actor == entity || (ent != 0 && live.object_handle == ent))
+                .map(|(&k, &v)| (k, v))
+                .collect();
+        for (k, live) in orphan_props {
+            self.attached_live_props.remove(&k);
+            if live.object_handle != ent {
+                self.cleanup_live_prop_handle(live.object_handle);
+            }
+        }
         if ent != 0 {
-            let ptr = (&raw mut ent) as usize as u64;
+            let mut ent_slot: u64 = ent as u32 as u64;
+            let ptr = (&raw mut ent_slot) as usize as u64;
             let _ = self.call_native_readonly(crate::rdr2_natives::DELETE_ENTITY, &[ptr]);
         }
     }
@@ -5547,10 +8447,31 @@ impl Rage9NativeOps for Win32Rage9Ops {
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
 
+        if op == "remove_entry" {
+            let entry_handle = self
+                .databinding_entries
+                .remove(path)
+                .or_else(|| self.databinding_containers.remove(path));
+            if let Some(h) = entry_handle {
+                if h != 0 {
+                    self.databinding_containers.retain(|_, v| *v != h);
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::DATABINDING_REMOVE_DATA_ENTRY,
+                        &[h],
+                    );
+                }
+            }
+            return;
+        }
+
         let (container_key, field_key) = path
             .rsplit_once('.')
             .unwrap_or(("backlot_mcm", path));
-        let container_handle = if let Some(&h) = self.databinding_containers.get(container_key) {
+        let container_handle = if let Some(&h) = self
+            .databinding_containers
+            .get(container_key)
+            .or_else(|| self.databinding_entries.get(container_key))
+        {
             h
         } else {
             let c_ptr = self.push_cstr_ptr(container_key);
@@ -5561,83 +8482,143 @@ impl Rage9NativeOps for Win32Rage9Ops {
             if h != 0 {
                 self.databinding_containers
                     .insert(container_key.to_string(), h);
+                self.databinding_entries
+                    .insert(container_key.to_string(), h);
             }
             h
         };
         let key_ptr = self.push_cstr_ptr(field_key);
-        let full_ptr = self.push_cstr_ptr(path);
         match op {
             "add_container" => {
-                let _ = self.call_native_readonly(
+                if let Some(res) = self.call_native_readonly(
                     rdr2_natives::DATABINDING_ADD_DATA_CONTAINER,
                     &[container_handle, key_ptr],
-                );
+                ) {
+                    let h = res[0];
+                    if h != 0 {
+                        self.databinding_entries.insert(path.to_string(), h);
+                        self.databinding_containers.insert(path.to_string(), h);
+                        self.databinding_containers.insert(field_key.to_string(), h);
+                    }
+                }
             }
             "add_string" => {
                 let v_ptr = self.push_cstr_ptr(value_str);
-                let _ = self.call_native_readonly(
+                if let Some(res) = self.call_native_readonly(
                     rdr2_natives::DATABINDING_ADD_DATA_STRING,
                     &[container_handle, key_ptr, v_ptr],
-                );
+                ) {
+                    let h = res[0];
+                    if h != 0 {
+                        self.databinding_entries.insert(path.to_string(), h);
+                    }
+                }
             }
             "write_string" => {
-                let v_ptr = self.push_cstr_ptr(value_str);
-                let _ = self.call_native_readonly(
-                    rdr2_natives::DATABINDING_WRITE_DATA_STRING,
-                    &[full_ptr, v_ptr],
-                );
+                if let Some(&entry_handle) = self.databinding_entries.get(path) {
+                    if entry_handle != 0 {
+                        let v_ptr = self.push_cstr_ptr(value_str);
+                        let _ = self.call_native_readonly(
+                            rdr2_natives::DATABINDING_WRITE_DATA_STRING,
+                            &[entry_handle, v_ptr],
+                        );
+                    }
+                }
             }
             "add_bool" => {
-                let _ = self.call_native_readonly(
+                if let Some(res) = self.call_native_readonly(
                     rdr2_natives::DATABINDING_ADD_DATA_BOOL,
                     &[container_handle, key_ptr, arg_bool(value_bool)],
-                );
+                ) {
+                    let h = res[0];
+                    if h != 0 {
+                        self.databinding_entries.insert(path.to_string(), h);
+                    }
+                }
             }
             "write_bool" => {
-                let _ = self.call_native_readonly(
-                    rdr2_natives::DATABINDING_WRITE_DATA_BOOL,
-                    &[full_ptr, arg_bool(value_bool)],
-                );
+                if let Some(&entry_handle) = self.databinding_entries.get(path) {
+                    if entry_handle != 0 {
+                        let _ = self.call_native_readonly(
+                            rdr2_natives::DATABINDING_WRITE_DATA_BOOL,
+                            &[entry_handle, arg_bool(value_bool)],
+                        );
+                    }
+                }
             }
             "add_int" => {
-                let _ = self.call_native_readonly(
+                if let Some(res) = self.call_native_readonly(
                     rdr2_natives::DATABINDING_ADD_DATA_INT,
                     &[container_handle, key_ptr, arg_i32(value_i32)],
-                );
+                ) {
+                    let h = res[0];
+                    if h != 0 {
+                        self.databinding_entries.insert(path.to_string(), h);
+                    }
+                }
             }
             "write_int" => {
-                let _ = self.call_native_readonly(
-                    rdr2_natives::DATABINDING_WRITE_DATA_INT,
-                    &[full_ptr, arg_i32(value_i32)],
-                );
+                if let Some(&entry_handle) = self.databinding_entries.get(path) {
+                    if entry_handle != 0 {
+                        let _ = self.call_native_readonly(
+                            rdr2_natives::DATABINDING_WRITE_DATA_INT,
+                            &[entry_handle, arg_i32(value_i32)],
+                        );
+                    }
+                }
             }
             "add_hash" => {
-                let _ = self.call_native_readonly(
+                if let Some(res) = self.call_native_readonly(
                     rdr2_natives::DATABINDING_ADD_DATA_HASH,
                     &[container_handle, key_ptr, arg_i32(value_i32)],
-                );
+                ) {
+                    let h = res[0];
+                    if h != 0 {
+                        self.databinding_entries.insert(path.to_string(), h);
+                    }
+                }
             }
             "add_ui_item_list" => {
-                let _ = self.call_native_readonly(
+                if let Some(res) = self.call_native_readonly(
                     rdr2_natives::DATABINDING_ADD_UI_ITEM_LIST,
                     &[container_handle, key_ptr],
-                );
+                ) {
+                    let h = res[0];
+                    if h != 0 {
+                        self.databinding_entries.insert(path.to_string(), h);
+                        self.databinding_containers.insert(path.to_string(), h);
+                    }
+                }
             }
             "insert_ui_item" => {
                 let alias_ptr = self.push_cstr_ptr(value_str);
-                let item_h = self.databinding_containers.get(field_key).copied().unwrap_or(0);
+                let item_h = self
+                    .databinding_entries
+                    .get(path)
+                    .or_else(|| self.databinding_containers.get(field_key))
+                    .copied()
+                    .unwrap_or(0);
                 let _ = self.call_native_readonly(
                     rdr2_natives::DATABINDING_INSERT_UI_ITEM_TO_LIST_FROM_CONTEXT_STRING_ALIAS,
                     &[container_handle, arg_i32(value_i32), alias_ptr, item_h],
                 );
             }
-            "remove_entry" => {
-                let _ = self.call_native_readonly(
-                    rdr2_natives::DATABINDING_REMOVE_DATA_ENTRY,
-                    &[container_handle],
-                );
-            }
             _ => {}
+        }
+    }
+
+    fn begin_command_batch(&mut self, tick: TickId) {
+        self.in_command_batch = true;
+        self.skeleton_tick = tick;
+    }
+
+    fn end_command_batch(&mut self, tick: TickId) {
+        self.in_command_batch = false;
+        if self.skeleton_state_dirty
+            || (!self.active_skeleton_actors.is_empty()
+                && tick != self.last_published_skeleton_tick)
+        {
+            self.publish_active_skeleton_actors(tick);
         }
     }
 }
@@ -5851,12 +8832,25 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
     /// Re-apply per-frame RAGE invariants (such as `SET_ENTITY_NO_COLLISION_ENTITY(..., thisFrameOnly=true)`
     /// across N>2 active scene actor pairs) while pruning despawned pairs.
     pub fn reapply_frame_invariants(&mut self) {
+        self.reapply_frame_invariants_excluding(&[]);
+    }
+
+    fn reapply_frame_invariants_excluding(
+        &mut self,
+        already_applied: &[(EntityHandle, EntityHandle)],
+    ) {
         if !self.enforce_fiber_affinity() {
+            return;
+        }
+        if self.pairwise_no_collision.is_empty() {
             return;
         }
         let pairs: Vec<(EntityHandle, EntityHandle)> =
             self.pairwise_no_collision.iter().copied().collect();
         for (a, b) in pairs {
+            if already_applied.contains(&(a, b)) {
+                continue;
+            }
             if self.is_valid_entity(a) && self.is_valid_entity(b) {
                 self.ops.set_pairwise_no_collision(a, b, true);
             } else {
@@ -6093,6 +9087,23 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 self.ops
                     .set_euphoria_velocity_handoff(*actor, *stiffness, bone_velocities);
             }
+            SceneCommand::SetPedIkControl {
+                actor,
+                disable_leg_ik,
+                disable_torso_ik,
+                disable_head_ik,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.set_ped_ik_control(
+                    *actor,
+                    *disable_leg_ik,
+                    *disable_torso_ik,
+                    *disable_head_ik,
+                );
+            }
             SceneCommand::Anim(anim_cmd) => match anim_cmd {
                 AnimCommand::PlayDirectClip {
                     actor,
@@ -6245,6 +9256,32 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *texture,
                     *thickness_mm,
                 );
+            }
+            SceneCommand::ApplyGarmentAction {
+                actor,
+                slot_id,
+                state_id,
+                action,
+                thickness_mm,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.apply_garment_action(
+                    *actor,
+                    *slot_id,
+                    *state_id,
+                    *action,
+                    *thickness_mm,
+                );
+            }
+            SceneCommand::ResetActorCloth { actor } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops.reset_actor_cloth(*actor);
             }
             SceneCommand::InjectClothColliders {
                 target_actor,
@@ -6788,6 +9825,9 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 } => {
                     self.ops.register_anim_names(dict_names, clip_names);
                 }
+                NativeCommand::RegisterPropNames { prop_names } => {
+                    self.ops.register_prop_names(prop_names);
+                }
                 NativeCommand::RequestStreamAsset { kind, hash, name } => {
                     self.ops.request_stream_asset(*kind, *hash, name.as_deref());
                     if *kind == StreamResourceKind::AnimDict {
@@ -6889,9 +9929,15 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return u32::try_from(cmds.len()).unwrap_or(u32::MAX);
         }
 
+        self.ops.begin_command_batch(tick);
+
         let mut dropped = 0u32;
+        let mut touched_no_collision_pairs: Vec<(EntityHandle, EntityHandle)> = Vec::new();
 
         for stamped in cmds {
+            if let SceneCommand::SetPairwiseNoCollision { a, b, .. } = &stamped.command {
+                touched_no_collision_pairs.push(Self::canonical_pair(*a, *b));
+            }
             match stamped.command.domain() {
                 CommandDomain::Anim => self.exec_anim_domain(&stamped.command, &mut dropped),
                 CommandDomain::Ped => self.exec_ped_domain(&stamped.command, &mut dropped),
@@ -6911,6 +9957,12 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                 CommandDomain::MenuUi => self.exec_menu_ui_domain(&stamped.command, &mut dropped),
             }
         }
+
+        // Re-apply persistent per-frame RAGE invariants (e.g., pairwise `thisFrameOnly=true`
+        // no-collision) for any active pairs not already issued in this tick's command batch.
+        self.reapply_frame_invariants_excluding(&touched_no_collision_pairs);
+        // Publish accumulated skeleton overrides cleanly ONCE at the end of `execute_commands`.
+        self.ops.end_command_batch(tick);
 
         dropped
     }
@@ -6966,6 +10018,13 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return None;
         }
         self.ops.raycast_surface(origin, dir, max_dist, ignore)
+    }
+
+    fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
+        if !self.check_fiber_affinity() {
+            return vec![None; requests.len()];
+        }
+        self.ops.probe_world_batch(requests)
     }
 
     fn check_spatial_clearance(
@@ -7643,6 +10702,7 @@ mod tests {
             bone_id: 57005,
             local_translation: Some([0.01, 0.02, 0.03]),
             local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+            local_scale: None,
             weight: 1.0,
         }];
         let cmds = [
@@ -8416,6 +11476,9 @@ mod tests {
                 crate::rdr2_natives::NETWORK_IS_SESSION_STARTED => {
                     RET[0].store(u64::from(ONLINE_MOCK.load(Ordering::SeqCst)), Ordering::SeqCst);
                 }
+                crate::rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND => {
+                    RET[0].store(u64::from(0.98f32.to_bits()), Ordering::SeqCst);
+                }
                 crate::rdr2_natives::MONEY_GET_CASH_BALANCE => {
                     RET[0].store(12_500, Ordering::SeqCst);
                 }
@@ -8437,7 +11500,7 @@ mod tests {
         assert_eq!(snap.player_handle, EntityHandle::new(77, 1));
         assert_eq!(snap.actors.len(), 1);
         assert!((snap.actors[0].root.position[0] - 10.0).abs() < 1e-3);
-        assert!((snap.actors[0].root.position[2] - 2.1).abs() < 1e-3);
+        assert!((snap.actors[0].root.position[2] - 2.02).abs() < 1e-3);
         assert_eq!(ops.adjust_cash_cents(500), 12_500);
 
         ONLINE_MOCK.store(false, Ordering::SeqCst);
@@ -8606,6 +11669,7 @@ mod tests {
                 bone_id: facial_jaw,
                 local_translation: Some([0.0, 0.0, -0.02]),
                 local_rotation: None,
+                local_scale: None,
                 weight: 1.0,
             }],
         );
@@ -8639,5 +11703,2742 @@ mod tests {
             .unwrap()
             .iter()
             .any(|(h, _)| *h == crate::rdr2_natives::SET_MODEL_AS_NO_LONGER_NEEDED));
+    }
+
+    #[test]
+    fn multi_layer_weight_zero_preserves_sibling_layers_and_stop_actor_a_preserves_actor_b() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let actor_a = ops.stub_inner_mut().spawn_actor(
+            1,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let actor_b = ops.stub_inner_mut().spawn_actor(
+            2,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut bridge = Rage9Bridge::new(ops);
+        bridge.bind_current_thread_as_script_fiber();
+        let mut snap = WorldSnapshot::with_capacity(4, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        let body_clip = hash_canonical_str("clip_body");
+        let body_mask = hash_canonical_str("mask_full");
+        // Intentionally use `clip_hash == bone_mask` (just like lipsync & spring bones) to verify
+        // zero hash collisions between distinct additive layers!
+        let lipsync_id = hash_canonical_str("backlot.audio.lipsync");
+        let spring_id = hash_canonical_str("__backlot_spring_bones");
+        let jaw_bone = backlot_bridge::resolve_bone_id("FACIAL_jaw");
+
+        // Tick 1: Publish 3 layers on Actor A + 1 layer on Actor B in a single batch.
+        let cmds_t1 = [
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: actor_a,
+                    clip_hash: body_clip,
+                    bone_mask: body_mask,
+                    additive: false,
+                    weight: 1.0,
+                    overrides: vec![BonePoseOverride {
+                        bone_id: backlot_bridge::bones::SKEL_SPINE0,
+                        local_rotation: Some([0.0, 0.0, 0.1, 0.995]),
+                        local_translation: None,
+                        local_scale: None,
+                        weight: 1.0,
+                    }],
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: actor_a,
+                    clip_hash: lipsync_id,
+                    bone_mask: lipsync_id,
+                    additive: true,
+                    weight: 0.8,
+                    overrides: vec![BonePoseOverride {
+                        bone_id: jaw_bone,
+                        local_rotation: None,
+                        local_translation: Some([0.0, 0.0, -0.02]),
+                        local_scale: None,
+                        weight: 1.0,
+                    }],
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: actor_a,
+                    clip_hash: spring_id,
+                    bone_mask: spring_id,
+                    additive: true,
+                    weight: 0.6,
+                    overrides: vec![BonePoseOverride {
+                        bone_id: backlot_bridge::bones::SKEL_HEAD,
+                        local_rotation: Some([0.05, 0.0, 0.0, 0.9987]),
+                        local_translation: None,
+                        local_scale: None,
+                        weight: 1.0,
+                    }],
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor: actor_b,
+                    clip_hash: body_clip,
+                    bone_mask: body_mask,
+                    additive: false,
+                    weight: 1.0,
+                    overrides: vec![BonePoseOverride {
+                        bone_id: backlot_bridge::bones::SKEL_SPINE0,
+                        local_rotation: Some([0.0, 0.0, -0.1, 0.995]),
+                        local_translation: None,
+                        local_scale: None,
+                        weight: 1.0,
+                    }],
+                },
+            },
+        ];
+        assert_eq!(bridge.execute_commands(1, &cmds_t1), 0);
+
+        // Published ONCE at tick 1 with both actors and all 3 layers on Actor A.
+        bridge
+            .ops()
+            .skeleton_queue()
+            .consume_latest(|frame, fresh| {
+                assert!(fresh);
+                assert_eq!(frame.tick, 1);
+                assert_eq!(frame.actors.len(), 2);
+                let a = frame.actors.iter().find(|e| e.actor == actor_a).unwrap();
+                assert_eq!(a.batch.post_anim_pre_skinning.len(), 2);
+                assert_eq!(a.batch.post_facial_and_helper.len(), 1);
+            })
+            .expect("frame published");
+
+        // Tick 2: capture_snapshot must NOT wipe persistent active actors!
+        bridge.capture_snapshot(2, &mut snap);
+        assert!(bridge.ops().active_skeleton_actors.contains_key(&actor_a));
+        assert!(bridge.ops().active_skeleton_actors.contains_key(&actor_b));
+
+        // Fade lipsync layer to weight 0.0 on Actor A: MUST preserve body + spring layers on Actor A!
+        let cmds_t2 = [StampedCommand {
+            issued_tick: 2,
+            command: SceneCommand::ApplyBonePoseOverrides {
+                actor: actor_a,
+                clip_hash: lipsync_id,
+                bone_mask: lipsync_id,
+                additive: true,
+                weight: 0.0,
+                overrides: Vec::new(),
+            },
+        }];
+        assert_eq!(bridge.execute_commands(2, &cmds_t2), 0);
+        bridge
+            .ops()
+            .skeleton_queue()
+            .consume_latest(|frame, fresh| {
+                assert!(fresh);
+                assert_eq!(frame.tick, 2);
+                assert_eq!(frame.actors.len(), 2);
+                let a = frame.actors.iter().find(|e| e.actor == actor_a).unwrap();
+                // Lipsync (FACIAL_jaw) removed, body + spring preserved!
+                assert_eq!(a.batch.post_facial_and_helper.len(), 0);
+                assert_eq!(a.batch.post_anim_pre_skinning.len(), 2);
+            })
+            .expect("frame published");
+
+        // Tick 3: StopLayeredClip on Actor A (bone_mask=0) must NOT clear Actor B!
+        bridge.capture_snapshot(3, &mut snap);
+        let cmds_t3 = [StampedCommand {
+            issued_tick: 3,
+            command: SceneCommand::StopLayeredClip {
+                actor: actor_a,
+                bone_mask: 0,
+                blend_out_sec: 0.2,
+            },
+        }];
+        assert_eq!(bridge.execute_commands(3, &cmds_t3), 0);
+        bridge
+            .ops()
+            .skeleton_queue()
+            .consume_latest(|frame, _| {
+                assert_eq!(frame.tick, 3);
+                assert_eq!(frame.actors.len(), 1);
+                assert_eq!(frame.actors[0].actor, actor_b);
+            })
+            .expect("frame published");
+        assert!(bridge.ops().skeleton_queue().has_active_overrides());
+
+        // Tick 4: Removing the last layer on Actor B clears the queue cleanly.
+        let cmds_t4 = [StampedCommand {
+            issued_tick: 4,
+            command: SceneCommand::ApplyBonePoseOverrides {
+                actor: actor_b,
+                clip_hash: body_clip,
+                bone_mask: body_mask,
+                additive: false,
+                weight: 0.0,
+                overrides: Vec::new(),
+            },
+        }];
+        assert_eq!(bridge.execute_commands(4, &cmds_t4), 0);
+        assert!(!bridge.ops().skeleton_queue().has_active_overrides());
+    }
+
+    #[test]
+    fn reapply_frame_invariants_runs_automatically_every_tick_and_prunes_despawned() {
+        let mut ops = StubNativeOps::default();
+        let a = ops.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = ops.spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        let mut bridge = Rage9Bridge::new(ops);
+        bridge.bind_current_thread_as_script_fiber();
+        let mut snap = WorldSnapshot::with_capacity(4, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        let count_suppress_true = |bridge: &Rage9Bridge<StubNativeOps>| {
+            bridge
+                .ops()
+                .recorded_calls()
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        RecordedNativeCall::SetPairwiseNoCollision { suppress: true, .. }
+                    )
+                })
+                .count()
+        };
+
+        // Tick 1: Register pairwise no-collision once (not duplicated on tick 1).
+        let dropped = bridge.execute_commands(
+            1,
+            &[StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetPairwiseNoCollision {
+                    a,
+                    b,
+                    suppress: true,
+                },
+            }],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(count_suppress_true(&bridge), 1);
+
+        // Tick 2 & Tick 3: Empty command batches MUST automatically re-issue pairwise no-collision!
+        bridge.capture_snapshot(2, &mut snap);
+        assert_eq!(bridge.execute_commands(2, &[]), 0);
+        assert_eq!(count_suppress_true(&bridge), 2);
+
+        bridge.capture_snapshot(3, &mut snap);
+        assert_eq!(bridge.execute_commands(3, &[]), 0);
+        assert_eq!(count_suppress_true(&bridge), 3);
+
+        // Tick 4: Despawning Actor B automatically prunes the pair on next tick!
+        assert!(bridge.ops_mut().despawn_actor(b));
+        bridge.capture_snapshot(4, &mut snap);
+        assert_eq!(bridge.execute_commands(4, &[]), 0);
+        assert_eq!(count_suppress_true(&bridge), 3);
+    }
+
+    #[test]
+    fn pelvis_smoothness_and_resolved_live_bone_indices_in_batch() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        // Put ops into DirectRage mode with a synthetic cached live skeleton to verify live
+        // bone-index resolution, smooth pelvis translation, and additive-flag fidelity.
+        ops.mode = LiveBackendMode::DirectRage;
+        let actor = EntityHandle::new(42, 1);
+        let bone_map = BoneIdMap::rdr2_rage8();
+        let pelvis_eng = bone_map
+            .to_engine(CanonicalBoneId(backlot_bridge::bones::SKEL_PELVIS))
+            .0;
+        let r_hand_eng = bone_map
+            .to_engine(CanonicalBoneId(backlot_bridge::bones::SKEL_R_HAND))
+            .0;
+
+        let root_bone = LiveRestBone {
+            bone_index: 0,
+            engine_bone_id: 0,
+            parent_index: -1,
+            name: "SKEL_ROOT".into(),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: [0.0; 3],
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let pelvis_bone = LiveRestBone {
+            bone_index: 1,
+            engine_bone_id: pelvis_eng,
+            parent_index: 0,
+            name: "SKEL_Pelvis".into(),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: [0.0, 0.0, 0.95],
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let r_hand_bone = LiveRestBone {
+            bone_index: 47,
+            engine_bone_id: r_hand_eng,
+            parent_index: 46,
+            name: "SKEL_R_Hand".into(),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: [0.0; 3],
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut bones_by_engine_id = BTreeMap::new();
+        bones_by_engine_id.insert(0, root_bone.clone());
+        bones_by_engine_id.insert(pelvis_eng, pelvis_bone.clone());
+        bones_by_engine_id.insert(r_hand_eng, r_hand_bone.clone());
+
+        ops.handle_to_entity_va = 0x7FF7_0001_0000;
+        ops.last_trace_tick = 10;
+        ops.live_skeleton_cache.insert(
+            42,
+            CachedLiveSkeleton {
+                cr_skeleton_ptr: 0x0000_0123_4567_8900,
+                total_bones: 120,
+                skel_scale: 1.0,
+                bones_by_engine_id,
+                bones_by_resolved_id: BTreeMap::new(),
+                root_bone: Some(root_bone),
+                spine_root_bone: None,
+                self_collision: SelfCollisionArmIndices::default(),
+                canonical_bone_indices: Vec::new(),
+                composite_parents: Vec::new(),
+                rest_metrics: SkeletonMetrics::preset_average(),
+                calibrated_heel_mm: None,
+                canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                live_root_rest_rot: [0.0, 0.0, 0.0, 1.0],
+                canon_to_rest_yaw_deg: 180.0,
+                skeleton_sig_hash: 1,
+                base_body_upper_hash: 0,
+                base_body_lower_hash: 0,
+                cached_at_tick: 10,
+            },
+        );
+
+        // Apply Override with upright pelvis rotation (`|q.w| > 0.866`) and pelvis z = 0.45m (> 0.4):
+        // - MUST stay PoseLayerMode::Override (NOT flipped to Additive!)
+        // - Pelvis z MUST remain 0.45m (NOT jumped by -0.95m to -0.50m!)
+        // - `batch` MUST receive resolved `live_bone_index` (1 and 47), NOT canonical 57005!
+        let upright_q = glam::Quat::from_rotation_x(0.2); // |w| ≈ 0.995 > 0.866
+        Rage9NativeOps::apply_bone_pose_overrides(
+            &mut ops,
+            actor,
+            100,
+            200,
+            false,
+            1.0,
+            &[
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                    local_rotation: Some([upright_q.x, upright_q.y, upright_q.z, upright_q.w]),
+                    local_translation: Some([0.0, 0.0, 0.45]),
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_R_HAND,
+                    local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                    local_translation: None,
+                    local_scale: None,
+                    weight: 1.0,
+                },
+            ],
+        );
+
+        ops.skeleton_queue()
+            .consume_latest(|frame, _| {
+                assert_eq!(frame.actors.len(), 1);
+                let a = &frame.actors[0];
+                // Batch must hold resolved live bone indices `1` and `47`, NEVER canonical `57005`.
+                let batch_indices: Vec<u16> = a
+                    .batch
+                    .post_anim_pre_skinning
+                    .iter()
+                    .map(|(idx, _)| *idx)
+                    .collect();
+                assert_eq!(batch_indices, vec![1, 47]);
+                assert!(!batch_indices.contains(&backlot_bridge::bones::SKEL_R_HAND));
+
+                // Pelvis rotation layer must strictly honor `additive == false` -> Override!
+                let pelvis_rot_layer = a
+                    .resolved_layers
+                    .iter()
+                    .find(|l| l.writes.iter().any(|w| w.bone_index == 1))
+                    .expect("pelvis rotation layer present");
+                assert_eq!(pelvis_rot_layer.mode, PoseLayerMode::Override);
+
+                // Root translation must preserve smooth z = 0.45 (no -0.95m jump!).
+                let root_layer = a
+                    .resolved_layers
+                    .iter()
+                    .find(|l| l.writes.iter().any(|w| w.bone_index == 0))
+                    .expect("root translation layer present");
+                let root_t = root_layer.writes[0].local_translation.expect("translation");
+                assert!((root_t[2] - 0.45).abs() < 1e-5, "got z={}", root_t[2]);
+            })
+            .expect("published");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn raycast_validates_status_normal_and_64bit_out_params_and_databinding_uses_entry_handles() {
+        use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static DB_CALLS: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+        static RAY_STATUS: AtomicI32 = AtomicI32::new(2);
+        static RAY_BAD_NORMAL: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        static NEXT_DB_HANDLE: AtomicU64 = AtomicU64::new(0x1000);
+        static CUR_HASH: AtomicU64 = AtomicU64::new(0);
+        static CUR_ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static RET_WORDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+        unsafe extern "C" fn sh_reg(_h: *mut core::ffi::c_void, _f: crate::scripthook_rdr2::ScriptMainFn) {}
+        unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+        unsafe extern "C" fn sh_wait(_ms: u32) {}
+        unsafe extern "C" fn sh_init(hash: u64) {
+            CUR_HASH.store(hash, Ordering::SeqCst);
+            if let Ok(mut g) = CUR_ARGS.lock() {
+                g.clear();
+            }
+        }
+        unsafe extern "C" fn sh_push(arg: u64) {
+            if let Ok(mut g) = CUR_ARGS.lock() {
+                g.push(arg);
+            }
+        }
+        unsafe extern "C" fn sh_call() -> *mut u64 {
+            let h = CUR_HASH.load(Ordering::SeqCst);
+            let args = CUR_ARGS.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(mut log) = DB_CALLS.lock() {
+                log.push((h, args.clone()));
+            }
+            let r0 = match h {
+                crate::rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE => 77,
+                crate::rdr2_natives::GET_SHAPE_TEST_RESULT => {
+                    // Deliberately write full 64-bit values with high-dword sentinel `0xDEAD_BEEF`
+                    // into out-param pointers to verify 64-bit aligned slots never smash stack!
+                    let hit_ptr = args[1] as *mut u64;
+                    let end_ptr = args[2] as *mut ScrVector3;
+                    let norm_ptr = args[3] as *mut ScrVector3;
+                    let ent_ptr = args[4] as *mut u64;
+                    unsafe {
+                        *hit_ptr = 0xDEAD_BEEF_0000_0001u64;
+                        (*end_ptr).x = 1.0;
+                        (*end_ptr).y = 2.0;
+                        (*end_ptr).z = 3.0;
+                        if RAY_BAD_NORMAL.load(Ordering::SeqCst) {
+                            (*norm_ptr).x = f32::NAN;
+                            (*norm_ptr).y = 0.0;
+                            (*norm_ptr).z = 1.0;
+                        } else {
+                            // Unnormalized vector `(0, 3, 4)` -> length 5 -> normalized `(0, 0.6, 0.8)`.
+                            (*norm_ptr).x = 0.0;
+                            (*norm_ptr).y = 3.0;
+                            (*norm_ptr).z = 4.0;
+                        }
+                        *ent_ptr = 0xCAFE_BABE_0000_002Au64;
+                    }
+                    RAY_STATUS.load(Ordering::SeqCst) as u32 as u64
+                }
+                crate::rdr2_natives::DATABINDING_ADD_DATA_CONTAINER
+                | crate::rdr2_natives::DATABINDING_ADD_DATA_STRING
+                | crate::rdr2_natives::DATABINDING_ADD_DATA_BOOL
+                | crate::rdr2_natives::DATABINDING_ADD_DATA_INT => {
+                    NEXT_DB_HANDLE.fetch_add(1, Ordering::SeqCst)
+                }
+                _ => 0,
+            };
+            RET_WORDS[0].store(r0, Ordering::SeqCst);
+            RET_WORDS[0].as_ptr()
+        }
+
+        DB_CALLS.lock().unwrap().clear();
+        NEXT_DB_HANDLE.store(0x1000, Ordering::SeqCst);
+        let sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+            sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+        );
+        let mut ops = Win32Rage9Ops::from_scripthook(sh);
+
+        // 1. Raycast status != 2 must be rejected.
+        RAY_STATUS.store(1, Ordering::SeqCst);
+        RAY_BAD_NORMAL.store(false, Ordering::SeqCst);
+        assert!(ops.raycast_surface([1.0, 2.0, 6.0], [0.0, 0.0, -1.0], 10.0, &[]).is_none());
+
+        // 2. Raycast status == 2 with NaN normal must be rejected.
+        RAY_STATUS.store(2, Ordering::SeqCst);
+        RAY_BAD_NORMAL.store(true, Ordering::SeqCst);
+        assert!(ops.raycast_surface([1.0, 2.0, 6.0], [0.0, 0.0, -1.0], 10.0, &[]).is_none());
+
+        // 3. Raycast status == 2 with valid hit normalizes surface_normal and reads low 32-bit entity id.
+        RAY_BAD_NORMAL.store(false, Ordering::SeqCst);
+        let hit = ops
+            .raycast_surface([1.0, 2.0, 6.0], [0.0, 0.0, -1.0], 10.0, &[])
+            .expect("valid raycast hit");
+        assert_eq!(hit.position, [1.0, 2.0, 3.0]);
+        assert!((hit.normal[0]).abs() < 1e-5);
+        assert!((hit.normal[1] - 0.6).abs() < 1e-5);
+        assert!((hit.normal[2] - 0.8).abs() < 1e-5);
+        assert!((hit.distance - 3.0).abs() < 1e-5);
+        assert_eq!(hit.hit_entity, Some(EntityHandle::new(0x2A, 1)));
+
+        // 4. Databinding stores entry handles keyed by full path and passes integer handles (not C-str ptrs!).
+        DB_CALLS.lock().unwrap().clear();
+        ops.apply_databinding_op("add_string", "mcm.title", "Hello", false, 0);
+        ops.apply_databinding_op("write_string", "mcm.title", "Updated", false, 0);
+        ops.apply_databinding_op("add_bool", "mcm.enabled", "", true, 0);
+        ops.apply_databinding_op("write_bool", "mcm.enabled", "", false, 0);
+        ops.apply_databinding_op("add_int", "mcm.count", "", false, 7);
+        ops.apply_databinding_op("write_int", "mcm.count", "", false, 9);
+        ops.apply_databinding_op("remove_entry", "mcm.title", "", false, 0);
+
+        let calls = DB_CALLS.lock().unwrap();
+        // Container "mcm" -> 0x1000, "mcm.title" -> 0x1001, "mcm.enabled" -> 0x1002, "mcm.count" -> 0x1003.
+        let write_str = calls
+            .iter()
+            .find(|(h, _)| *h == crate::rdr2_natives::DATABINDING_WRITE_DATA_STRING)
+            .expect("write_string called");
+        assert_eq!(write_str.1[0], 0x1001);
+
+        let write_bool = calls
+            .iter()
+            .find(|(h, _)| *h == crate::rdr2_natives::DATABINDING_WRITE_DATA_BOOL)
+            .expect("write_bool called");
+        assert_eq!(write_bool.1[0], 0x1002);
+
+        let write_int = calls
+            .iter()
+            .find(|(h, _)| *h == crate::rdr2_natives::DATABINDING_WRITE_DATA_INT)
+            .expect("write_int called");
+        assert_eq!(write_int.1[0], 0x1003);
+
+        let remove = calls
+            .iter()
+            .find(|(h, _)| *h == crate::rdr2_natives::DATABINDING_REMOVE_DATA_ENTRY)
+            .expect("remove_entry called");
+        // Must remove the specific entry handle `0x1001`, NOT parent container `0x1000`!
+        assert_eq!(remove.1[0], 0x1001);
+    }
+
+    #[test]
+    fn rage9_bridge_dispatches_garment_action_cloth_reset_and_ik_control_with_stale_checks() {
+        let mut ops = StubNativeOps::default();
+        let actor = ops.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let stale = EntityHandle::new(999, 1);
+
+        let mut bridge = Rage9Bridge::new(ops);
+        bridge.bind_current_thread_as_script_fiber();
+        let mut snap = WorldSnapshot::with_capacity(4, 32, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        let action = GarmentActionKind::SubMeshMask {
+            hide_chunk_bits: 0x0F,
+        };
+        let cmds = [
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyGarmentAction {
+                    actor,
+                    slot_id: 2,
+                    state_id: 1,
+                    action,
+                    thickness_mm: 2.0,
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ResetActorCloth { actor },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetPedIkControl {
+                    actor,
+                    disable_leg_ik: true,
+                    disable_torso_ik: true,
+                    disable_head_ik: false,
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ResetActorCloth { actor: stale },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetPedIkControl {
+                    actor: stale,
+                    disable_leg_ik: false,
+                    disable_torso_ik: false,
+                    disable_head_ik: false,
+                },
+            },
+        ];
+
+        assert_eq!(bridge.execute_commands(1, &cmds), 2);
+        let recorded = bridge.ops().recorded_calls();
+        assert!(recorded.contains(&RecordedNativeCall::ApplyGarmentAction {
+            actor,
+            slot_id: 2,
+            state_id: 1,
+            action,
+            thickness_mm: 2.0,
+        }));
+        assert!(recorded.contains(&RecordedNativeCall::ResetActorCloth { actor }));
+        assert!(recorded.contains(&RecordedNativeCall::SetPedIkControl {
+            actor,
+            disable_leg_ik: true,
+            disable_torso_ik: true,
+            disable_head_ik: false,
+        }));
+    }
+
+    #[test]
+    fn game_target_profile_carries_verified_rdr2_and_fail_closed_gta6_specs() {
+        let gta6 = GameTargetProfile::gta6_default();
+        assert!(!gta6.skeleton_layout.is_verified());
+        assert!(!gta6.cr_frame_layout.is_verified());
+        assert!(!gta6.ragdoll_bounds_layout.is_verified());
+        assert_eq!(gta6.retarget_profile, RetargetRigProfile::rage9_biped_v1());
+        assert!(gta6.physics_bone_prefixes.iter().any(|p| p == "PH_"));
+
+        let rdr2 = GameTargetProfile::rdr2_testbed();
+        assert!(rdr2.skeleton_layout.is_verified());
+        assert!(rdr2.cr_frame_layout.is_verified());
+        assert!(rdr2.ragdoll_bounds_layout.is_verified());
+        assert_eq!(rdr2.retarget_profile, RetargetRigProfile::rage9_biped_v1());
+        assert!(rdr2.physics_bone_prefixes.iter().any(|p| p == "CLOTH_"));
+    }
+
+    #[test]
+    fn live_m_name_aux_roles_local_scale_post_facial_and_physics_preservation_work() {
+        let mk_bone = |idx: u16, id: u16, parent: i16, name: &str, def_pos: [f32; 3]| LiveRestBone {
+            bone_index: idx,
+            engine_bone_id: id,
+            parent_index: parent,
+            name: name.to_string(),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: def_pos,
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let rest_bones = vec![
+            mk_bone(0, 0, -1, "SKEL_ROOT", [0.0, 0.0, 0.0]),
+            mk_bone(1, 56200, 0, "SKEL_Pelvis", [0.0, 0.0, 0.95]),
+            mk_bone(2, 14410, 1, "SKEL_Spine0", [0.0, 0.0, 0.12]),
+            mk_bone(3, 14412, 2, "SKEL_Spine2", [0.0, 0.0, 0.28]),
+            mk_bone(4, 21030, 3, "SKEL_Head", [0.0, 0.0, 0.30]),
+            mk_bone(5, 37873, 3, "SKEL_L_UpperArm", [-0.20, 0.0, 0.05]),
+            mk_bone(6, 46065, 3, "SKEL_R_UpperArm", [0.20, 0.0, 0.05]),
+            mk_bone(7, 53675, 5, "SKEL_L_Forearm", [-0.28, 0.0, 0.0]),
+            mk_bone(8, 34606, 7, "SKEL_L_Hand", [-0.26, 0.0, 0.0]),
+            mk_bone(9, 54187, 6, "SKEL_R_Forearm", [0.28, 0.0, 0.0]),
+            mk_bone(10, 22798, 9, "SKEL_R_Hand", [0.26, 0.0, 0.0]),
+            mk_bone(11, 65478, 1, "SKEL_L_Thigh", [-0.10, 0.0, -0.05]),
+            mk_bone(12, 55120, 11, "SKEL_L_Calf", [0.0, 0.0, -0.44]),
+            mk_bone(13, 45454, 12, "SKEL_L_Foot", [0.0, 0.0, -0.44]),
+            mk_bone(14, 6884, 1, "SKEL_R_Thigh", [0.10, 0.0, -0.05]),
+            mk_bone(15, 43312, 14, "SKEL_R_Calf", [0.0, 0.0, -0.44]),
+            mk_bone(16, 33646, 15, "SKEL_R_Foot", [0.0, 0.0, -0.44]),
+            mk_bone(17, 41111, 4, "FACIAL_L_Cheek", [-0.05, 0.06, -0.02]),
+            mk_bone(18, 42222, 8, "SKEL_L_Finger22", [-0.04, 0.0, 0.0]),
+            mk_bone(19, 43333, 3, "AUX_Chest_L", [-0.08, 0.11, 0.0]),
+            mk_bone(20, 44444, 1, "PH_CoatTail_L", [-0.10, -0.10, -0.30]),
+        ];
+        let snap = LiveEntitySkeletonSnapshot {
+            entity_id: 77,
+            entity_ptr: 0x10000,
+            cr_skeleton_ptr: 0x0000_0200_1234_5670,
+            transforms_ptr: 0x30000,
+            parent_matrix_ptr: 0x40000,
+            num_sub_skeletons: 1,
+            total_bones: rest_bones.len() as u32,
+            skel_scale: 1.0,
+            parent_matrix: None,
+            sub_skeleton_attachments: vec![(0, rest_bones.len() as u16, 0)],
+            rest_bones,
+            local_rotations: Vec::new(),
+            local_positions: Vec::new(),
+            // Intentionally crouched live object positions (0.4m shorter) to prove rest_metrics
+            // ignores transient animation crouch poses!
+            object_positions: vec![[0.0, 0.0, 0.50]; 21],
+        };
+        let capsules = vec![
+            RagdollCapsule {
+                part_index: 0,
+                center_local: [0.0, 0.04, 1.35],
+                axis_local: [0.0, 0.0, 1.0],
+                radius_m: 0.17,
+                half_height_m: 0.12,
+                radius_around_centroid_m: 0.29,
+            },
+            RagdollCapsule {
+                part_index: 1,
+                center_local: [0.0, 0.0, 0.95],
+                axis_local: [0.0, 0.0, 1.0],
+                radius_m: 0.16,
+                half_height_m: 0.10,
+                radius_around_centroid_m: 0.26,
+            },
+        ];
+
+        let cached = build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &BoneIdMap::rdr2_rage8(),
+            &RetargetRigProfile::rage9_biped_v1(),
+            1,
+            &capsules,
+            0xAAA1,
+            0xBBB2,
+        );
+        // Pose-invariant rest pose shoulder height (~1.40m = 1400mm), NOT crouched 0.50m!
+        assert!(cached.rest_metrics.shoulder_height_mm >= 1300);
+        // Ragdoll capsule refined chest anterior depth (>= 170mm) flows directly into elliptical self-collision!
+        assert!(cached.rest_metrics.chest_anterior_mm >= 170);
+        assert!(cached.self_collision.enabled);
+        assert!(cached.self_collision.torso_depth_front_m >= 0.17);
+        assert_ne!(cached.skeleton_sig_hash, 0);
+
+        let cheek_id = backlot_bridge::resolve_bone_id("FACIAL_L_Cheek");
+        let finger_id = backlot_bridge::resolve_bone_id("SKEL_L_Finger22");
+        let aux_role_id = backlot_bridge::resolve_bone_id("@role:aux.chest_l");
+        let coat_id = backlot_bridge::resolve_bone_id("PH_CoatTail_L");
+        assert_eq!(cached.bones_by_resolved_id.get(&cheek_id).unwrap().bone_index, 17);
+        assert_eq!(cached.bones_by_resolved_id.get(&finger_id).unwrap().bone_index, 18);
+        assert_eq!(cached.bones_by_resolved_id.get(&aux_role_id).unwrap().bone_index, 19);
+        assert_eq!(cached.bones_by_resolved_id.get(&coat_id).unwrap().bone_index, 20);
+
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        ops.live_skeleton_cache.insert(77, cached);
+        let actor = EntityHandle::new(77, 1);
+        let q = [0.0, 0.0, 0.258819, 0.9659258];
+        let overrides = vec![
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                local_rotation: Some(q),
+                local_translation: None,
+                local_scale: Some([1.08, 1.08, 1.08]),
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: finger_id,
+                local_rotation: Some(q),
+                local_translation: None,
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: cheek_id,
+                local_rotation: Some(q),
+                local_translation: None,
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: aux_role_id,
+                local_rotation: Some(q),
+                local_translation: None,
+                local_scale: Some([1.12, 1.12, 1.12]),
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: coat_id,
+                local_rotation: Some(q),
+                local_translation: None,
+                local_scale: None,
+                weight: 1.0,
+            },
+        ];
+
+        ops.apply_bone_pose_overrides(actor, 9001, 1, false, 1.0, &overrides);
+        let frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("published frame");
+        assert_eq!(frame.actors.len(), 1);
+        let entry = &frame.actors[0];
+        assert!(entry.owns_full_body_root, "Override pelvis layer owns full-body root");
+
+        let pre_skin = entry
+            .resolved_layers
+            .iter()
+            .find(|l| l.pass == CrSkeletonPassOrder::PostAnimPreSkinning && l.priority == 10)
+            .expect("PreSkinning layer");
+        // Pelvis (idx 1) + Finger22 (idx 18) present, PH_CoatTail_L (idx 20) PRESERVED (skipped)!
+        assert!(pre_skin
+            .writes
+            .iter()
+            .any(|w| w.bone_index == 1 && w.local_scale == Some([1.08, 1.08, 1.08])));
+        assert!(pre_skin.writes.iter().any(|w| w.bone_index == 18));
+        assert!(
+            !pre_skin.writes.iter().any(|w| w.bone_index == 20),
+            "PH_CoatTail_L must be preserved unless explicitly driven"
+        );
+
+        let post_facial = entry
+            .resolved_layers
+            .iter()
+            .find(|l| l.pass == CrSkeletonPassOrder::PostFacialAndHelper)
+            .expect("PostFacialAndHelper layer");
+        // FACIAL_L_Cheek (idx 17) and @role:aux.chest_l -> AUX_Chest_L (idx 19 with local_scale!)
+        assert!(post_facial.writes.iter().any(|w| w.bone_index == 17));
+        assert!(post_facial
+            .writes
+            .iter()
+            .any(|w| w.bone_index == 19 && w.local_scale == Some([1.12, 1.12, 1.12])));
+
+        // Now explicitly drive `PH_CoatTail_L` -> must pass through!
+        ops.configure_explicitly_driven_physics_bones(vec![coat_id]);
+        ops.apply_bone_pose_overrides(actor, 9001, 1, false, 1.0, &overrides);
+        let frame2 = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("republished frame");
+        let pre_skin2 = frame2.actors[0]
+            .resolved_layers
+            .iter()
+            .find(|l| l.pass == CrSkeletonPassOrder::PostAnimPreSkinning && l.priority == 10)
+            .expect("PreSkinning layer 2");
+        assert!(pre_skin2.writes.iter().any(|w| w.bone_index == 20));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_ops_wardrobe_inside_out_restore_surgical_actions_and_ik_flags() {
+        use std::sync::Mutex;
+
+        static CALLS: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+
+        const COMP_HAT: u32 = 0x1111_0001;
+        const COMP_COAT: u32 = 0x2222_0002;
+        const COMP_SHIRT: u32 = 0x3333_0003;
+        const COMP_BODY_UP: u32 = 0x4444_0004;
+
+        unsafe extern "C" fn mock_does_exist(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            c.set_result_u64(1);
+        }
+        unsafe extern "C" fn mock_num_comps(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            c.set_result_u64(4);
+        }
+        unsafe extern "C" fn mock_comp_at_idx(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let idx = c.arg_u64(1).unwrap_or(0) as i32;
+            // Deliberately returned outside-in to prove snapshot/restore sorts inside-out!
+            let hash = match idx {
+                0 => COMP_HAT,
+                1 => COMP_COAT,
+                2 => COMP_SHIRT,
+                _ => COMP_BODY_UP,
+            };
+            c.set_result_u64(u64::from(hash));
+        }
+        unsafe extern "C" fn mock_comp_cat(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let comp = c.arg_u64(0).unwrap_or(0) as u32;
+            let cat = match comp {
+                COMP_HAT => rdr2_natives::PED_CATEGORY_HATS,
+                COMP_COAT => rdr2_natives::PED_CATEGORY_COATS,
+                COMP_SHIRT => rdr2_natives::PED_CATEGORY_SHIRTS_FULL,
+                _ => rdr2_natives::PED_CATEGORY_BODIES_UPPER,
+            };
+            c.set_result_u64(u64::from(cat));
+        }
+        unsafe extern "C" fn mock_asset_guid(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let idx = c.arg_u64(1).unwrap_or(0) as u32;
+            *(c.arg_u64(2).unwrap_or(0) as *mut u64) = u64::from(0xD000 + idx);
+            *(c.arg_u64(3).unwrap_or(0) as *mut u64) = u64::from(0xA000 + idx);
+            *(c.arg_u64(4).unwrap_or(0) as *mut u64) = u64::from(0xB000 + idx);
+            *(c.arg_u64(5).unwrap_or(0) as *mut u64) = u64::from(0xC000 + idx);
+        }
+        unsafe extern "C" fn mock_asset_tint(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let idx = c.arg_u64(1).unwrap_or(0) as u32;
+            *(c.arg_u64(2).unwrap_or(0) as *mut u64) = u64::from(0xE000 + idx);
+            *(c.arg_u64(3).unwrap_or(0) as *mut u64) = 1;
+            *(c.arg_u64(4).unwrap_or(0) as *mut u64) = 2;
+            *(c.arg_u64(5).unwrap_or(0) as *mut u64) = 3;
+        }
+        macro_rules! rec_handler {
+            ($name:ident, $hash:expr, $argc:expr) => {
+                unsafe extern "C" fn $name(ctx: *mut ScrNativeCallContext) {
+                    let c = &mut *ctx;
+                    let args: Vec<u64> = (0..$argc).map(|i| c.arg_u64(i).unwrap_or(0)).collect();
+                    CALLS.lock().unwrap().push(($hash, args));
+                }
+            };
+        }
+        rec_handler!(mock_apply, rdr2_natives::APPLY_SHOP_ITEM_TO_PED, 5);
+        rec_handler!(mock_set_tag, rdr2_natives::SET_META_PED_TAG, 9);
+        rec_handler!(
+            mock_remove_cat,
+            rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+            4
+        );
+        rec_handler!(
+            mock_wear_state,
+            rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
+            6
+        );
+        rec_handler!(mock_update_var, rdr2_natives::UPDATE_PED_VARIATION, 6);
+        rec_handler!(mock_reset_flag, rdr2_natives::SET_PED_RESET_FLAG, 3);
+
+        CALLS.lock().unwrap().clear();
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(rdr2_natives::DOES_ENTITY_EXIST, mock_does_exist);
+        table.register(rdr2_natives::GET_NUM_COMPONENTS_IN_PED, mock_num_comps);
+        table.register(rdr2_natives::GET_SHOP_PED_COMPONENT_AT_INDEX, mock_comp_at_idx);
+        table.register(rdr2_natives::GET_SHOP_PED_COMPONENT_CATEGORY, mock_comp_cat);
+        table.register(rdr2_natives::GET_META_PED_ASSET_GUID, mock_asset_guid);
+        table.register(rdr2_natives::GET_META_PED_ASSET_TINT, mock_asset_tint);
+        table.register(rdr2_natives::APPLY_SHOP_ITEM_TO_PED, mock_apply);
+        table.register(rdr2_natives::SET_META_PED_TAG, mock_set_tag);
+        table.register(
+            rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+            mock_remove_cat,
+        );
+        table.register(
+            rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
+            mock_wear_state,
+        );
+        table.register(rdr2_natives::UPDATE_PED_VARIATION, mock_update_var);
+        table.register(rdr2_natives::SET_PED_RESET_FLAG, mock_reset_flag);
+
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        let ped = EntityHandle::new(42, 1);
+
+        // 1. Snapshot & inside-out restore with SET_META_PED_TAG + single UPDATE_PED_VARIATION!
+        let handle = ops.alloc_outfit_snapshot(ped, 1).expect("outfit snapshot");
+        assert!(ops.restore_outfit_snapshot(handle));
+        {
+            let calls = CALLS.lock().unwrap();
+            let applied: Vec<u32> = calls
+                .iter()
+                .filter(|(h, _)| *h == rdr2_natives::APPLY_SHOP_ITEM_TO_PED)
+                .map(|(_, a)| a[1] as u32)
+                .collect();
+            assert_eq!(
+                applied,
+                vec![COMP_BODY_UP, COMP_SHIRT, COMP_COAT, COMP_HAT],
+                "restoration must strictly apply components inside-out!"
+            );
+            let tag_calls = calls
+                .iter()
+                .filter(|(h, _)| *h == rdr2_natives::SET_META_PED_TAG)
+                .count();
+            assert_eq!(tag_calls, 4, "all 4 component tints/GUIDs must be restored via SET_META_PED_TAG");
+            let var_calls = calls
+                .iter()
+                .filter(|(h, _)| *h == rdr2_natives::UPDATE_PED_VARIATION)
+                .count();
+            assert_eq!(var_calls, 1, "restore must flush with a SINGLE final UPDATE_PED_VARIATION");
+        }
+
+        // 2. Surgical RemoveCategory (4 args) + WearableState (6 args) + ComponentSwap!
+        CALLS.lock().unwrap().clear();
+        ops.apply_garment_action(
+            ped,
+            1,
+            2,
+            GarmentActionKind::RemoveCategory {
+                category_hash: rdr2_natives::PED_CATEGORY_COATS,
+                drop_as_prop: false,
+            },
+            0.0,
+        );
+        ops.apply_garment_action(
+            ped,
+            1, // upper slot -> shirts/vests/coats
+            1,
+            GarmentActionKind::WearableState {
+                state_hash: 0xDEAD_BEEF,
+            },
+            2.0,
+        );
+        ops.apply_garment_action(
+            ped,
+            0,
+            0,
+            GarmentActionKind::ComponentSwap {
+                item_hash: 0x5555_1234,
+                drawable_id: 0,
+                texture_id: 0,
+                drop_as_prop: false,
+            },
+            1.0,
+        );
+        {
+            let calls = CALLS.lock().unwrap();
+            let rem = calls
+                .iter()
+                .find(|(h, _)| *h == rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY)
+                .expect("remove category called");
+            assert_eq!(rem.1.len(), 4);
+            assert_eq!(rem.1[1] as u32, rdr2_natives::PED_CATEGORY_COATS);
+
+            let ws = calls
+                .iter()
+                .find(|(h, _)| *h == rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE)
+                .expect("wearable state called");
+            assert_eq!(ws.1.len(), 6, "UPDATE_SHOP_ITEM_WEARABLE_STATE must pass all 6 args");
+            assert_eq!(ws.1[2] as u32, 0xDEAD_BEEF);
+        }
+
+        // 3. Config-driven SET_PED_RESET_FLAG: default None calls 0 natives; configured IDs emit exact flags!
+        CALLS.lock().unwrap().clear();
+        ops.set_ped_ik_control(ped, true, true, true);
+        assert!(
+            CALLS.lock().unwrap().is_empty(),
+            "unconfigured IK reset flags must NEVER guess an unverified flag index"
+        );
+        ops.configure_ped_ik_reset_flags(PedIkResetFlagConfig {
+            disable_leg_ik_flag: Some(111),
+            disable_torso_ik_flag: None,
+            disable_head_ik_flag: Some(222),
+        });
+        ops.set_ped_ik_control(ped, true, true, true);
+        {
+            let calls = CALLS.lock().unwrap();
+            let flag_ids: Vec<i32> = calls
+                .iter()
+                .filter(|(h, _)| *h == rdr2_natives::SET_PED_RESET_FLAG)
+                .map(|(_, a)| a[1] as i32)
+                .collect();
+            assert_eq!(flag_ids, vec![111, 222]);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_ops_probe_world_batch_and_direct_rage_nearby_discovery_work() {
+        use std::sync::Mutex;
+
+        static PROBE_MASKS: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn mock_los_probe(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let flags = c.arg_u64(6).unwrap_or(0) as i32;
+            PROBE_MASKS
+                .lock()
+                .unwrap()
+                .push((rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, flags));
+            c.set_result_u64(101); // static world ray handle
+        }
+        unsafe extern "C" fn mock_swept_sphere(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let radius = f32::from_bits(c.arg_u64(6).unwrap_or(0) as u32);
+            let flags = c.arg_u64(7).unwrap_or(0) as i32;
+            assert!((radius - 0.12).abs() < 1e-4);
+            PROBE_MASKS
+                .lock()
+                .unwrap()
+                .push((rdr2_natives::START_SHAPE_TEST_SWEPT_SPHERE, flags));
+            c.set_result_u64(202); // vehicle swept-sphere handle
+        }
+        unsafe extern "C" fn mock_shape_result(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let handle = c.arg_u64(0).unwrap_or(0) as i32;
+            *(c.arg_u64(1).unwrap_or(0) as *mut u64) = 1; // hit = true
+            let end_p = c.arg_u64(2).unwrap_or(0) as *mut ScrVector3;
+            let norm_p = c.arg_u64(3).unwrap_or(0) as *mut ScrVector3;
+            let ent_p = c.arg_u64(4).unwrap_or(0) as *mut u64;
+            (*end_p).x = 1.0;
+            (*end_p).y = 2.0;
+            (*end_p).z = 0.0;
+            (*norm_p).x = 0.0;
+            (*norm_p).y = 0.0;
+            (*norm_p).z = 1.0;
+            *ent_p = if handle == 202 { 555 } else { 0 };
+            c.set_result_u64(2); // SHAPETEST_STATUS_RESULTS_READY
+        }
+        unsafe extern "C" fn mock_is_ped(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let id = c.arg_u64(0).unwrap_or(0) as i32;
+            c.set_result_u64(u64::from(id == 10 || id == 11));
+        }
+        unsafe extern "C" fn mock_is_veh(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let id = c.arg_u64(0).unwrap_or(0) as i32;
+            c.set_result_u64(u64::from(id == 555 || id == 556));
+        }
+        unsafe extern "C" fn mock_entity_coords(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            c.result_storage[0] = 10.0f32.to_bits() as u64;
+            c.result_storage[1] = 20.0f32.to_bits() as u64;
+            c.result_storage[2] = 3.0f32.to_bits() as u64;
+        }
+        unsafe extern "C" fn mock_entity_rot(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            c.result_storage[0] = 0.0f32.to_bits() as u64;
+            c.result_storage[1] = 0.0f32.to_bits() as u64;
+            c.result_storage[2] = 90.0f32.to_bits() as u64;
+        }
+        unsafe extern "C" fn mock_player_ped(ctx: *mut ScrNativeCallContext) {
+            (&mut *ctx).set_result_u64(10);
+        }
+        unsafe extern "C" fn mock_does_exist(ctx: *mut ScrNativeCallContext) {
+            (&mut *ctx).set_result_u64(1);
+        }
+        unsafe extern "C" fn mock_entity_model(ctx: *mut ScrNativeCallContext) {
+            (&mut *ctx).set_result_u64(0x1234_ABCD);
+        }
+        unsafe extern "C" fn mock_nearby_peds(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let buf = c.arg_u64(1).unwrap_or(0) as *mut u64;
+            assert!(*buf >= 2);
+            *buf.add(1) = 11;
+            c.set_result_u64(1);
+        }
+        unsafe extern "C" fn mock_nearby_vehs(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let buf = c.arg_u64(1).unwrap_or(0) as *mut u64;
+            assert!(*buf >= 2);
+            *buf.add(1) = 556;
+            c.set_result_u64(1);
+        }
+
+        PROBE_MASKS.lock().unwrap().clear();
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(
+            rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+            mock_los_probe,
+        );
+        table.register(rdr2_natives::START_SHAPE_TEST_SWEPT_SPHERE, mock_swept_sphere);
+        table.register(rdr2_natives::GET_SHAPE_TEST_RESULT, mock_shape_result);
+        table.register(rdr2_natives::IS_ENTITY_A_PED, mock_is_ped);
+        table.register(rdr2_natives::IS_ENTITY_A_VEHICLE, mock_is_veh);
+        table.register(rdr2_natives::GET_ENTITY_COORDS, mock_entity_coords);
+        table.register(rdr2_natives::GET_ENTITY_ROTATION, mock_entity_rot);
+        table.register(rdr2_natives::PLAYER_PED_ID, mock_player_ped);
+        table.register(rdr2_natives::DOES_ENTITY_EXIST, mock_does_exist);
+        table.register(rdr2_natives::GET_ENTITY_MODEL, mock_entity_model);
+        table.register(rdr2_natives::GET_PED_NEARBY_PEDS, mock_nearby_peds);
+        table.register(rdr2_natives::GET_PED_NEARBY_VEHICLES, mock_nearby_vehs);
+
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+
+        // 1. `raycast_surface` must use `WorldProbeMask::GROUND_DEFAULT` (19), never `-1`!
+        let ray_hit = ops
+            .raycast_surface([1.0, 2.0, 2.0], [0.0, 0.0, -1.0], 5.0, &[])
+            .expect("raycast hit");
+        assert!((ray_hit.distance - 2.0).abs() < 1e-4);
+        assert_eq!(PROBE_MASKS.lock().unwrap()[0].1, 19);
+
+        // 2. `probe_world_batch` handles Ray + SweptSphere + entity classification + transform!
+        let batch_hits = ops.probe_world_batch(&[
+            WorldProbeRequest {
+                start: [1.0, 2.0, 2.0],
+                end: [1.0, 2.0, -1.0],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            },
+            WorldProbeRequest {
+                start: [1.0, 2.0, 2.0],
+                end: [1.0, 2.0, -1.0],
+                shape: WorldProbeShape::SweptSphere { radius_m: 0.12 },
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            },
+        ]);
+        assert_eq!(batch_hits.len(), 2);
+        assert_eq!(batch_hits[0].unwrap().entity_kind, ProbeEntityKind::StaticWorld);
+        let veh_hit = batch_hits[1].unwrap();
+        assert_eq!(veh_hit.entity_kind, ProbeEntityKind::Vehicle);
+        assert_eq!(veh_hit.hit_entity, Some(EntityHandle::new(555, 1)));
+        assert_eq!(veh_hit.entity_transform.unwrap().position, [10.0, 20.0, 3.0]);
+
+        // 3. `DirectRage` `capture_snapshot` discovers nearby peds AND vehicles without ScriptHook!
+        let mut snap = WorldSnapshot::with_capacity(8, 32, 4, 0);
+        ops.capture_snapshot(1, &mut snap);
+        assert_eq!(snap.actors.len(), 2, "player + nearby ped discovered in DirectRage");
+        assert_eq!(snap.vehicles.len(), 1, "nearby vehicle discovered in DirectRage");
+        assert_eq!(snap.vehicles[0].handle, EntityHandle::new(556, 1));
+        assert_eq!(snap.actors[0].anatomy_key.ped_model_hash, 0x1234_ABCD);
+
+        // 4. Encrypted RDR2 pool decryptors fail closed when is_set == 0 and round-trip when set.
+        assert_eq!(decrypt_rdr2_ped_pool_ptr(0, 0x1234, 0x5678), 0);
+        assert_eq!(decrypt_rdr2_vehicle_pool_ptr(0, 0x1234, 0x5678), 0);
+        assert_eq!(decrypt_rdr2_object_pool_ptr(0, 0x1234, 0x5678), 0);
+        let target_ptr = 0x0000_01F0_1234_5678u64;
+        let key = 0x9E37_79B9_7F4A_7C15u64;
+        let k_ped = key.rotate_left(32).rotate_right(2);
+        let cl_ped = ((k_ped as u32) & 0x1F) + 3;
+        let enc_ped = ((!target_ptr).rotate_right(32).rotate_right(cl_ped)) ^ k_ped;
+        assert_eq!(decrypt_rdr2_ped_pool_ptr(1, key, enc_ped), target_ptr);
+        assert!(is_rage_pool_slot_active(0x01));
+        assert!(!is_rage_pool_slot_active(0x80));
+    }
+
+    #[test]
+    fn win32_rage9_ops_two_bone_ik_pin_and_pelvis_offset_populate_and_clear_queue() {
+        let bone_map = BoneIdMap::rdr2_rage8();
+        let mk_bone = |bone_index: u16, canon_id: u16, parent_index: i16, name: &str| LiveRestBone {
+            bone_index,
+            engine_bone_id: bone_map.to_engine(CanonicalBoneId(canon_id)).0,
+            parent_index,
+            name: name.into(),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: [0.0; 3],
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        // Construct a realistic multi-sub-skeleton snapshot with RAGE 8 split pelvis
+        // (`SKEL_ROOT` -> `SKEL_Pelvis` + `SKEL_Spine_Root`) + all 4 IK limb chains.
+        let snap = LiveEntitySkeletonSnapshot {
+            entity_id: 77,
+            entity_ptr: 0x0000_0100_0001_0000,
+            cr_skeleton_ptr: 0x0000_0200_CAFE_BAB0,
+            transforms_ptr: 0x0000_0200_1000_0000,
+            parent_matrix_ptr: 0x0000_0200_2000_0000,
+            num_sub_skeletons: 1,
+            total_bones: 18,
+            skel_scale: 1.0,
+            parent_matrix: Some(RageMat34V::IDENTITY),
+            sub_skeleton_attachments: vec![(0, 18, 0)],
+            rest_bones: vec![
+                mk_bone(0, backlot_bridge::bones::SKEL_ROOT, -1, "SKEL_ROOT"),
+                mk_bone(1, backlot_bridge::bones::SKEL_PELVIS, 0, "SKEL_Pelvis"),
+                LiveRestBone {
+                    bone_index: 2,
+                    engine_bone_id: 9999,
+                    parent_index: 0,
+                    name: "SKEL_Spine_Root".into(),
+                    default_rot: [0.0, 0.0, 0.0, 1.0],
+                    default_pos: [0.0; 3],
+                    rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                    retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                },
+                mk_bone(3, backlot_bridge::bones::SKEL_SPINE0, 2, "SKEL_Spine0"),
+                mk_bone(4, backlot_bridge::bones::SKEL_L_CLAVICLE, 3, "SKEL_L_Clavicle"),
+                mk_bone(5, backlot_bridge::bones::SKEL_L_UPPER_ARM, 4, "SKEL_L_UpperArm"),
+                mk_bone(6, backlot_bridge::bones::SKEL_L_FOREARM, 5, "SKEL_L_Forearm"),
+                mk_bone(7, backlot_bridge::bones::SKEL_L_HAND, 6, "SKEL_L_Hand"),
+                mk_bone(8, backlot_bridge::bones::SKEL_R_CLAVICLE, 3, "SKEL_R_Clavicle"),
+                mk_bone(9, backlot_bridge::bones::SKEL_R_UPPER_ARM, 8, "SKEL_R_UpperArm"),
+                mk_bone(10, backlot_bridge::bones::SKEL_R_FOREARM, 9, "SKEL_R_Forearm"),
+                mk_bone(11, backlot_bridge::bones::SKEL_R_HAND, 10, "SKEL_R_Hand"),
+                mk_bone(12, backlot_bridge::bones::SKEL_L_THIGH, 1, "SKEL_L_Thigh"),
+                mk_bone(13, backlot_bridge::bones::SKEL_L_CALF, 12, "SKEL_L_Calf"),
+                mk_bone(14, backlot_bridge::bones::SKEL_L_FOOT, 13, "SKEL_L_Foot"),
+                mk_bone(15, backlot_bridge::bones::SKEL_R_THIGH, 1, "SKEL_R_Thigh"),
+                mk_bone(16, backlot_bridge::bones::SKEL_R_CALF, 15, "SKEL_R_Calf"),
+                mk_bone(17, backlot_bridge::bones::SKEL_R_FOOT, 16, "SKEL_R_Foot"),
+            ],
+            local_rotations: Vec::new(),
+            local_positions: Vec::new(),
+            object_positions: Vec::new(),
+        };
+        let cached = build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &bone_map,
+            &RetargetRigProfile::rage9_biped_v1(),
+            1,
+            &[],
+            0,
+            0,
+        );
+
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        ops.mode = LiveBackendMode::DirectRage;
+        ops.handle_to_entity_va = 0x7FF7_0001_0000;
+        ops.last_trace_tick = 1;
+        ops.live_skeleton_cache.insert(77, cached.clone());
+
+        let actor = EntityHandle::new(77, 1);
+
+        // Tick 1: Issue ONLY SetTwoBoneIkPin (LeftFoot + RightFoot + LeftHand) & SetPelvisOffset
+        // inside a command batch with ZERO pose layers — actor MUST publish into CrSkeletonWriteQueue!
+        Rage9NativeOps::begin_command_batch(&mut ops, 1);
+        Rage9NativeOps::set_pelvis_offset(&mut ops, actor, [0.0, 0.0, -0.09], 0.85);
+        Rage9NativeOps::set_two_bone_ik_pin(
+            &mut ops,
+            actor,
+            LimbSlot::LeftFoot,
+            [-0.10, 0.0, 0.08],
+            [-0.10, 0.35, 0.45],
+            1.0,
+        );
+        Rage9NativeOps::set_two_bone_ik_pin(
+            &mut ops,
+            actor,
+            LimbSlot::RightFoot,
+            [0.10, 0.0, 0.08],
+            [0.10, 0.35, 0.45],
+            1.0,
+        );
+        Rage9NativeOps::set_two_bone_ik_pin(
+            &mut ops,
+            actor,
+            LimbSlot::LeftHand,
+            [-0.25, 0.40, 1.10],
+            [-0.45, 0.0, 1.00],
+            0.75,
+        );
+        // Not yet published until end_command_batch!
+        assert!(!ops.skeleton_queue().has_active_overrides());
+        Rage9NativeOps::end_command_batch(&mut ops, 1);
+        assert!(ops.skeleton_queue().has_active_overrides());
+
+        let (pins, _effs, pel_off, pel_idx, pel_parent) = ops
+            .skeleton_queue()
+            .acquire_live_ik_snapshot(snap.cr_skeleton_ptr, 18, true)
+            .expect("live IK & pelvis snapshot published");
+        assert_eq!(pel_idx, 0, "RAGE 8 split-pelvis routes offset onto SKEL_ROOT");
+        assert_eq!(pel_parent, -1);
+        assert_eq!(pel_off, Some(([0.0, 0.0, -0.09], 0.85)));
+
+        let lh = pins[LimbSlot::LeftHand as usize].expect("LeftHand pin resolved");
+        assert_eq!((lh.upper_parent_idx, lh.upper_idx, lh.mid_idx, lh.end_idx), (4, 5, 6, 7));
+        assert!(!lh.keep_end_level, "hands must NOT force keep_end_level");
+
+        assert!(pins[LimbSlot::RightHand as usize].is_none());
+
+        let lf = pins[LimbSlot::LeftFoot as usize].expect("LeftFoot pin resolved");
+        assert_eq!((lf.upper_parent_idx, lf.upper_idx, lf.mid_idx, lf.end_idx), (1, 12, 13, 14));
+        assert!(lf.keep_end_level, "LeftFoot must enable keep_end_level");
+
+        let rf = pins[LimbSlot::RightFoot as usize].expect("RightFoot pin resolved");
+        assert_eq!((rf.upper_parent_idx, rf.upper_idx, rf.mid_idx, rf.end_idx), (1, 15, 16, 17));
+        assert!(rf.keep_end_level, "RightFoot must enable keep_end_level");
+
+        // Tick 2: Add a pose layer and then stop it — actor MUST stay active because IK pins remain!
+        Rage9NativeOps::begin_command_batch(&mut ops, 2);
+        Rage9NativeOps::apply_bone_pose_overrides(
+            &mut ops,
+            actor,
+            500,
+            1,
+            false,
+            1.0,
+            &[BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_SPINE0,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_translation: None,
+                local_scale: None,
+                weight: 1.0,
+            }],
+        );
+        Rage9NativeOps::stop_layered_clip(&mut ops, actor, 0, 0.1);
+        Rage9NativeOps::end_command_batch(&mut ops, 2);
+        assert!(
+            ops.skeleton_queue().has_active_overrides(),
+            "actor must stay active while IK pins & pelvis offset remain"
+        );
+
+        // Tick 3: Clear ALL pins and pelvis offset with weight = 0.0 -> queue clears cleanly!
+        Rage9NativeOps::begin_command_batch(&mut ops, 3);
+        Rage9NativeOps::set_pelvis_offset(&mut ops, actor, [0.0; 3], 0.0);
+        Rage9NativeOps::set_two_bone_ik_pin(&mut ops, actor, LimbSlot::LeftFoot, [0.0; 3], [0.0; 3], 0.0);
+        Rage9NativeOps::set_two_bone_ik_pin(&mut ops, actor, LimbSlot::RightFoot, [0.0; 3], [0.0; 3], 0.0);
+        Rage9NativeOps::set_two_bone_ik_pin(&mut ops, actor, LimbSlot::LeftHand, [0.0; 3], [0.0; 3], 0.0);
+        Rage9NativeOps::end_command_batch(&mut ops, 3);
+        assert!(
+            !ops.skeleton_queue().has_active_overrides(),
+            "queue must clear cleanly once all pins & pelvis offsets are zeroed"
+        );
+        assert!(ops
+            .skeleton_queue()
+            .acquire_live_ik_snapshot(snap.cr_skeleton_ptr, 18, true)
+            .is_none());
+
+        // Also verify Rage9Bridge end-to-end dispatch in StubFallback (records into `inner` AND
+        // populates `CrSkeletonWriteQueue` when a cached skeleton is present).
+        let mut stub_ops = Win32Rage9Ops::new_stub_fallback();
+        let stub_actor = stub_ops.stub_inner_mut().spawn_actor(
+            77,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        stub_ops
+            .live_skeleton_cache
+            .insert(Win32Rage9Ops::resolve_entity_id(stub_actor), cached);
+        let mut bridge = Rage9Bridge::new(stub_ops);
+        bridge.bind_current_thread_as_script_fiber();
+        let mut world_snap = WorldSnapshot::with_capacity(4, 0, 0, 0);
+        bridge.capture_snapshot(1, &mut world_snap);
+        let bridge_cmds = [
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetTwoBoneIkPin {
+                    actor: stub_actor,
+                    limb: LimbSlot::RightFoot,
+                    target_world: [0.10, 0.0, 0.08],
+                    pole_world: [0.10, 0.35, 0.45],
+                    weight: 1.0,
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetPelvisOffset {
+                    actor: stub_actor,
+                    delta_world: [0.0, 0.0, -0.05],
+                    weight: 1.0,
+                },
+            },
+        ];
+        assert_eq!(bridge.execute_commands(1, &bridge_cmds), 0);
+        assert_eq!(bridge.ops().stub_inner().recorded_calls().len(), 2);
+        assert!(bridge.ops().skeleton_queue().has_active_overrides());
+        assert!(bridge
+            .ops()
+            .skeleton_queue()
+            .acquire_live_ik_snapshot(snap.cr_skeleton_ptr, 18, true)
+            .is_some());
+    }
+
+    #[test]
+    fn cached_live_skeleton_auto_detects_rest_facing_and_propagates_to_all_pose_layers() {
+        let bone_map = BoneIdMap::rdr2_rage8();
+        let mk_bone = |idx: u16, canon_id: u16, parent: i16, name: &str, pos: [f32; 3]| LiveRestBone {
+            bone_index: idx,
+            engine_bone_id: bone_map.to_engine(CanonicalBoneId(canon_id)).0,
+            parent_index: parent,
+            name: name.to_string(),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: pos,
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        let make_snap = |l_sh_x: f32, r_sh_x: f32, include_arms: bool| {
+            let mut rest_bones = vec![
+                mk_bone(0, backlot_bridge::bones::SKEL_ROOT, -1, "SKEL_ROOT", [0.0, 0.0, 0.0]),
+                mk_bone(1, backlot_bridge::bones::SKEL_PELVIS, 0, "SKEL_Pelvis", [0.0, 0.0, 0.95]),
+                LiveRestBone {
+                    bone_index: 2,
+                    engine_bone_id: 9999,
+                    parent_index: 0,
+                    name: "SKEL_Spine_Root".into(),
+                    default_rot: [0.0, 0.0, 0.0, 1.0],
+                    default_pos: [0.0, 0.0, 0.95],
+                    rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                    retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                },
+                mk_bone(3, backlot_bridge::bones::SKEL_SPINE0, 2, "SKEL_Spine0", [0.0, 0.0, 0.12]),
+                mk_bone(4, backlot_bridge::bones::SKEL_SPINE2, 3, "SKEL_Spine2", [0.0, 0.0, 0.34]),
+                mk_bone(5, backlot_bridge::bones::SKEL_L_THIGH, 1, "SKEL_L_Thigh", [l_sh_x * 0.5, 0.0, -0.05]),
+                mk_bone(6, backlot_bridge::bones::SKEL_R_THIGH, 1, "SKEL_R_Thigh", [r_sh_x * 0.5, 0.0, -0.05]),
+                LiveRestBone {
+                    bone_index: 7,
+                    engine_bone_id: 46240,
+                    parent_index: 4,
+                    name: "FACIAL_jaw".into(),
+                    default_rot: [0.0, 0.0, 0.0, 1.0],
+                    default_pos: [0.0, 0.0, 0.25],
+                    rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                    retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                    retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            ];
+            if include_arms {
+                rest_bones.push(mk_bone(
+                    8,
+                    backlot_bridge::bones::SKEL_L_UPPER_ARM,
+                    4,
+                    "SKEL_L_UpperArm",
+                    [l_sh_x, 0.0, 0.05],
+                ));
+                rest_bones.push(mk_bone(
+                    9,
+                    backlot_bridge::bones::SKEL_R_UPPER_ARM,
+                    4,
+                    "SKEL_R_UpperArm",
+                    [r_sh_x, 0.0, 0.05],
+                ));
+            }
+            LiveEntitySkeletonSnapshot {
+                entity_id: 88,
+                entity_ptr: 0x10000,
+                cr_skeleton_ptr: 0x0000_0200_8888_0000,
+                transforms_ptr: 0x30000,
+                parent_matrix_ptr: 0x40000,
+                num_sub_skeletons: 1,
+                total_bones: rest_bones.len() as u32,
+                skel_scale: 1.0,
+                parent_matrix: None,
+                sub_skeleton_attachments: vec![(0, rest_bones.len() as u16, 0)],
+                rest_bones,
+                local_rotations: Vec::new(),
+                local_positions: Vec::new(),
+                object_positions: Vec::new(),
+            }
+        };
+
+        // 1) Retail RDR2 `-Y`-forward rest pose (`L_UpperArm = +0.20`, `R_UpperArm = -0.20`) -> 0 deg Identity!
+        let biped_profile = RetargetRigProfile::rage9_biped_v1();
+        let rdr2_cached = build_cached_live_skeleton_from_snapshot(
+            &make_snap(0.20, -0.20, true),
+            &bone_map,
+            &biped_profile,
+            1,
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(rdr2_cached.canon_to_rest_obj_rot, [0.0, 0.0, 0.0, 1.0]);
+        assert!(rdr2_cached.canon_to_rest_yaw_deg.abs() < 1e-4);
+
+        // Verify ALL 3 ResolvedPoseLayer types (root additive trans, pre-skin body + split-pelvis
+        // SKEL_Spine_Root, and post-facial) receive `canon_to_rest_obj_rot == Identity`!
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        ops.live_skeleton_cache.insert(88, rdr2_cached);
+        let actor = EntityHandle::new(88, 1);
+        let jaw_id = backlot_bridge::resolve_bone_id("FACIAL_jaw");
+        ops.apply_bone_pose_overrides(
+            actor,
+            777,
+            1,
+            false,
+            1.0,
+            &[
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                    local_rotation: Some(glam::Quat::from_rotation_x(0.2).to_array()),
+                    local_translation: Some([0.12, 0.0, 0.0]),
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_L_UPPER_ARM,
+                    local_rotation: Some(
+                        glam::Quat::from_rotation_y(core::f32::consts::FRAC_PI_2).to_array(),
+                    ),
+                    local_translation: None,
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: jaw_id,
+                    local_rotation: Some(glam::Quat::from_rotation_x(0.1).to_array()),
+                    local_translation: None,
+                    local_scale: None,
+                    weight: 1.0,
+                },
+            ],
+        );
+        let frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("published frame");
+        assert_eq!(frame.actors.len(), 1);
+        let layers = &frame.actors[0].resolved_layers;
+        assert_eq!(layers.len(), 3, "root trans + pre-skin + post-facial layers expected");
+        let root_layer = layers
+            .iter()
+            .find(|l| l.priority == 5 && l.mode == PoseLayerMode::Override)
+            .expect("full-body override clip must emit Override root translation layer");
+        assert_eq!(
+            root_layer.canon_to_rest_obj_rot,
+            DEFAULT_CANON_TO_REST_OBJ_ROT,
+            "SKEL_ROOT translation (parent=-1) must map into RAGE entity space via R_z(pi)"
+        );
+        for layer in layers.iter().filter(|l| l.priority != 5) {
+            assert_eq!(
+                layer.canon_to_rest_obj_rot,
+                [0.0, 0.0, 0.0, 1.0],
+                "child-bone layers under SKEL_ROOT must inherit RDR2 0 deg crSkeletonData alignment"
+            );
+        }
+        // Confirm split-pelvis SKEL_Spine_Root (bone_index 2) is inside pre-skin layer with 0 deg align.
+        let pre_skin = layers
+            .iter()
+            .find(|l| {
+                l.priority == 10
+                    && l.mode == PoseLayerMode::Override
+                    && l.pass == CrSkeletonPassOrder::PostAnimPreSkinning
+            })
+            .expect("pre-skin layer");
+        assert!(pre_skin.writes.iter().any(|w| w.bone_index == 2));
+
+        // Confirm `additive == true` keeps `PoseLayerMode::Additive` on the root layer.
+        ops.apply_bone_pose_overrides(
+            actor,
+            778,
+            2,
+            true,
+            1.0,
+            &[BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                local_rotation: None,
+                local_translation: Some([0.05, 0.0, 0.0]),
+                local_scale: None,
+                weight: 1.0,
+            }],
+        );
+        let add_frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("published additive frame");
+        assert!(
+            add_frame.actors[0]
+                .resolved_layers
+                .iter()
+                .any(|l| l.priority == 5 && l.mode == PoseLayerMode::Additive),
+            "additive clip must preserve PoseLayerMode::Additive on SKEL_ROOT translation"
+        );
+
+        // 2) `+Y`-forward rest pose (`L_UpperArm = -0.20`, `R_UpperArm = +0.20`) -> 180 deg R_z(PI)!
+        let plus_y_cached = build_cached_live_skeleton_from_snapshot(
+            &make_snap(-0.20, 0.20, true),
+            &bone_map,
+            &biped_profile,
+            1,
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(plus_y_cached.canon_to_rest_obj_rot, DEFAULT_CANON_TO_REST_OBJ_ROT);
+        assert!((plus_y_cached.canon_to_rest_yaw_deg - 180.0).abs() < 1e-4);
+
+        // 3) Armless custom rig falls back cleanly to `SKEL_L_Thigh` / `SKEL_R_Thigh`!
+        let armless_cached = build_cached_live_skeleton_from_snapshot(
+            &make_snap(0.20, -0.20, false),
+            &bone_map,
+            &biped_profile,
+            1,
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(armless_cached.canon_to_rest_obj_rot, [0.0, 0.0, 0.0, 1.0]);
+        assert!(armless_cached.canon_to_rest_yaw_deg.abs() < 1e-4);
+    }
+
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn skel_root_explicit_override_preserves_entity_plus_y_facing_on_rdr2_and_plus_y_rigs() {
+        let bone_map = BoneIdMap::rdr2_rage8();
+        let biped_profile = RetargetRigProfile::rage9_biped_v1();
+        let mk = |idx: u16, canon_id: u16, parent: i16, name: &str, rot: [f32; 4], pos: [f32; 3]| {
+            LiveRestBone {
+                bone_index: idx,
+                engine_bone_id: bone_map.to_engine(CanonicalBoneId(canon_id)).0,
+                parent_index: parent,
+                name: name.to_string(),
+                default_rot: rot,
+                default_pos: pos,
+                rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_rest_local_rot: rot,
+                retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            }
+        };
+
+        // Case A: Retail RDR2 Arthur skeleton where `SKEL_ROOT.default_rot = R_z(180 deg)` puts
+        // bind-pose shoulders at `L = +X, R = -X` (`-Y`-forward), while live RAGE entity space
+        // faces `+Y` (`SET_ENTITY_HEADING = 270 deg` -> East `+X`, Left = `-X` = World North).
+        let mut rdr2_bones = vec![
+            mk(0, backlot_bridge::bones::SKEL_ROOT, -1, "SKEL_ROOT", [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
+            mk(1, backlot_bridge::bones::SKEL_PELVIS, 0, "SKEL_Pelvis", [0.0, 0.707107, 0.0, 0.707107], [0.0, 0.0, 0.95]),
+            mk(2, backlot_bridge::bones::SKEL_SPINE2, 0, "SKEL_Spine2", [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.40]),
+            mk(3, backlot_bridge::bones::SKEL_L_UPPER_ARM, 2, "SKEL_L_UpperArm", [0.0, 0.0, 0.0, 1.0], [0.18, 0.0, 0.05]),
+            mk(4, backlot_bridge::bones::SKEL_R_UPPER_ARM, 2, "SKEL_R_UpperArm", [0.0, 0.0, 0.0, 1.0], [-0.18, 0.0, 0.05]),
+        ];
+        // Note: `Spine2` has `default_rot = R_z(180 deg)` under `SKEL_ROOT = R_z(180 deg)`, so
+        // `rest_obj_rot[Spine2] = I` and `L_UpperArm = [+0.18, 0, 1.45]` (`+X`), `R_UpperArm = [-0.18, 0, 1.45]` (`-X`)!
+        let rdr2_len = rdr2_bones.len();
+        compute_live_rest_object_rotations(&mut rdr2_bones, &[(0, rdr2_len, None)]);
+        let rdr2_snap = LiveEntitySkeletonSnapshot {
+            entity_id: 64258,
+            entity_ptr: 0x10000,
+            cr_skeleton_ptr: 0x0000_0200_6425_8000,
+            transforms_ptr: 0x30000,
+            parent_matrix_ptr: 0x40000,
+            num_sub_skeletons: 1,
+            total_bones: rdr2_bones.len() as u32,
+            skel_scale: 1.0,
+            parent_matrix: None,
+            sub_skeleton_attachments: vec![(0, rdr2_bones.len() as u16, 0)],
+            rest_bones: rdr2_bones.clone(),
+            local_rotations: Vec::new(),
+            local_positions: Vec::new(),
+            object_positions: Vec::new(),
+        };
+        let rdr2_cached = build_cached_live_skeleton_from_snapshot(
+            &rdr2_snap,
+            &bone_map,
+            &biped_profile,
+            1,
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(rdr2_cached.canon_to_rest_obj_rot, [0.0, 0.0, 0.0, 1.0]);
+        assert!(
+            glam::Quat::from_array(rdr2_cached.live_root_rest_rot)
+                .angle_between(glam::Quat::IDENTITY)
+                < 1e-4,
+            "RDR2 live_root_rest_rot must pre-align to Identity so SKEL_ROOT faces Entity +Y"
+        );
+
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        ops.live_skeleton_cache.insert(64258, rdr2_cached);
+        let actor = EntityHandle::new(64258, 1);
+
+        // Simulate a `.bclip` frame (like TonicCare / CorridorQA) that explicitly drives BOTH
+        // `SKEL_ROOT` (`identity rot`, `[0,0,0]` trans) and `SKEL_Pelvis` (`[0, -0.05, 0.02]`
+        // forward+up canonical delta).
+        ops.apply_bone_pose_overrides(
+            actor,
+            901,
+            0,
+            false,
+            1.0,
+            &[
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_ROOT,
+                    local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                    local_translation: Some([0.0, 0.0, 0.0]),
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                    local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                    local_translation: Some([0.0, -0.05, 0.02]),
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_SPINE2,
+                    local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                    local_translation: None,
+                    local_scale: None,
+                    weight: 1.0,
+                },
+            ],
+        );
+        let frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("published frame");
+        let layers = &frame.actors[0].resolved_layers;
+        // `SKEL_ROOT` (bone 0) MUST appear ONLY in priority 5 root layer, NEVER in pre_skin!
+        let pre_skin = layers
+            .iter()
+            .find(|l| l.priority == 10)
+            .expect("pre_skin layer");
+        assert!(
+            !pre_skin.writes.iter().any(|w| w.bone_index == 0),
+            "SKEL_ROOT must never be written in bind-pose pre_skin layer"
+        );
+        let root_layer = layers
+            .iter()
+            .find(|l| l.priority == 5)
+            .expect("root layer");
+        assert_eq!(root_layer.canon_to_rest_obj_rot, DEFAULT_CANON_TO_REST_OBJ_ROT);
+        assert_eq!(root_layer.writes.len(), 1);
+        assert_eq!(
+            root_layer.writes[0].local_translation,
+            Some([0.0, -0.05, 0.02]),
+            "SKEL_ROOT zero translation must not clobber SKEL_Pelvis routed translation"
+        );
+
+        // Apply onto live `RageTransformV` starting from worst-case backward `SKEL_ROOT = R_z(pi)`
+        // and rebuild `m_ObjectTransforms`: Arthur MUST face Entity `+Y` (`L = -X`, `R = +X`)!
+        let mut locals: Vec<RageTransformV> = rdr2_bones
+            .iter()
+            .map(|b| RageTransformV {
+                rotation: b.default_rot,
+                translation: [b.default_pos[0], b.default_pos[1], b.default_pos[2], 0.0],
+                scale: [1.0, 1.0, 1.0, 1.0],
+            })
+            .collect();
+        apply_resolved_pose_layers_to_transform_v(
+            layers,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            1.0,
+            false,
+            &mut locals,
+        );
+        assert!(
+            locals[0].rotation_quat().angle_between(glam::Quat::IDENTITY) < 1e-4,
+            "live SKEL_ROOT must rotate to Identity (Entity +Y forward), got {:?}",
+            locals[0].rotation
+        );
+        assert!(
+            (locals[0].translation[1] - 0.05).abs() < 1e-4
+                && (locals[0].translation[2] - 0.02).abs() < 1e-4,
+            "canonical -Y forward delta must map to Entity +Y forward (+0.05), got {:?}",
+            locals[0].translation
+        );
+        let eval_objects = |locs: &[RageTransformV], pars: &[i16]| -> Vec<glam::Vec3> {
+            let mut pos = vec![glam::Vec3::ZERO; locs.len()];
+            let mut rot = vec![glam::Quat::IDENTITY; locs.len()];
+            for i in 0..locs.len() {
+                let p = pars[i];
+                let (pp, pr) = if p >= 0 {
+                    (pos[p as usize], rot[p as usize])
+                } else {
+                    (glam::Vec3::ZERO, glam::Quat::IDENTITY)
+                };
+                pos[i] = pp + pr.mul_vec3(locs[i].translation_vec3());
+                rot[i] = (pr * locs[i].rotation_quat()).normalize();
+            }
+            pos
+        };
+        let parents: Vec<i16> = rdr2_bones.iter().map(|b| b.parent_index).collect();
+        let objects = eval_objects(&locals, &parents);
+        assert!(
+            objects[3].x < -0.15 && objects[4].x > 0.15,
+            "Arthur shoulders must face Entity +Y (L=-X, R=+X), got L={:?} R={:?}",
+            objects[3],
+            objects[4]
+        );
+
+        // Case B: Explicit non-zero canonical root yaw (+30 deg CCW around +Z) rotates live
+        // `SKEL_ROOT` by +30 deg CCW around +Z in Entity space!
+        let yaw30 = glam::Quat::from_rotation_z(30.0_f32.to_radians());
+        ops.apply_bone_pose_overrides(
+            actor,
+            902,
+            0,
+            false,
+            1.0,
+            &[BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_ROOT,
+                local_rotation: Some(yaw30.to_array()),
+                local_translation: None,
+                local_scale: None,
+                weight: 1.0,
+            }],
+        );
+        let yaw_frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("yaw frame");
+        let mut yaw_locals = locals.clone();
+        apply_resolved_pose_layers_to_transform_v(
+            &yaw_frame.actors[0].resolved_layers,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            1.0,
+            false,
+            &mut yaw_locals,
+        );
+        assert!(
+            yaw_locals[0].rotation_quat().angle_between(yaw30) < 1e-4,
+            "canonical +30 deg root yaw must produce +30 deg live Entity yaw, got {:?}",
+            yaw_locals[0].rotation
+        );
+
+        // Case C: Standard `+Y`-forward rig (`SKEL_ROOT.default_rot = I`, `L = -X`, `R = +X`)
+        // ALSO keeps `SKEL_ROOT = Identity` (Entity `+Y` forward) under the exact same clip!
+        let mut plus_y_bones = vec![
+            mk(0, backlot_bridge::bones::SKEL_ROOT, -1, "SKEL_ROOT", [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+            mk(1, backlot_bridge::bones::SKEL_PELVIS, 0, "SKEL_Pelvis", [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.95]),
+            mk(2, backlot_bridge::bones::SKEL_SPINE2, 1, "SKEL_Spine2", [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.45]),
+            mk(3, backlot_bridge::bones::SKEL_L_UPPER_ARM, 2, "SKEL_L_UpperArm", [0.0, 0.0, 0.0, 1.0], [-0.18, 0.0, 0.05]),
+            mk(4, backlot_bridge::bones::SKEL_R_UPPER_ARM, 2, "SKEL_R_UpperArm", [0.0, 0.0, 0.0, 1.0], [0.18, 0.0, 0.05]),
+        ];
+        let plus_y_len = plus_y_bones.len();
+        compute_live_rest_object_rotations(&mut plus_y_bones, &[(0, plus_y_len, None)]);
+        let plus_y_snap = LiveEntitySkeletonSnapshot {
+            entity_id: 99001,
+            entity_ptr: 0x10000,
+            cr_skeleton_ptr: 0x0000_0200_9900_1000,
+            transforms_ptr: 0x30000,
+            parent_matrix_ptr: 0x40000,
+            num_sub_skeletons: 1,
+            total_bones: plus_y_bones.len() as u32,
+            skel_scale: 1.0,
+            parent_matrix: None,
+            sub_skeleton_attachments: vec![(0, plus_y_bones.len() as u16, 0)],
+            rest_bones: plus_y_bones.clone(),
+            local_rotations: Vec::new(),
+            local_positions: Vec::new(),
+            object_positions: Vec::new(),
+        };
+        let plus_y_cached = build_cached_live_skeleton_from_snapshot(
+            &plus_y_snap,
+            &bone_map,
+            &biped_profile,
+            1,
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(plus_y_cached.canon_to_rest_obj_rot, DEFAULT_CANON_TO_REST_OBJ_ROT);
+        assert!(
+            glam::Quat::from_array(plus_y_cached.live_root_rest_rot)
+                .angle_between(glam::Quat::IDENTITY)
+                < 1e-4
+        );
+        ops.live_skeleton_cache.insert(99001, plus_y_cached);
+        let plus_actor = EntityHandle::new(99001, 1);
+        ops.apply_bone_pose_overrides(
+            plus_actor,
+            903,
+            0,
+            false,
+            1.0,
+            &[BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_ROOT,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_translation: Some([0.0, -0.05, 0.0]),
+                local_scale: None,
+                weight: 1.0,
+            }],
+        );
+        let py_frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("plus_y frame");
+        let py_actor = py_frame
+            .actors
+            .iter()
+            .find(|a| a.actor == plus_actor)
+            .expect("plus_y actor");
+        let mut py_locals: Vec<RageTransformV> = plus_y_bones
+            .iter()
+            .map(|b| RageTransformV {
+                rotation: b.default_rot,
+                translation: [b.default_pos[0], b.default_pos[1], b.default_pos[2], 0.0],
+                scale: [1.0, 1.0, 1.0, 1.0],
+            })
+            .collect();
+        apply_resolved_pose_layers_to_transform_v(
+            &py_actor.resolved_layers,
+            CrSkeletonPassOrder::PostAnimPreSkinning,
+            1.0,
+            false,
+            &mut py_locals,
+        );
+        assert!(py_locals[0].rotation_quat().angle_between(glam::Quat::IDENTITY) < 1e-4);
+        let py_parents: Vec<i16> = plus_y_bones.iter().map(|b| b.parent_index).collect();
+        let py_objects = eval_objects(&py_locals, &py_parents);
+        assert!(
+            py_objects[3].x < -0.15 && py_objects[4].x > 0.15,
+            "+Y-forward rig shoulders must also stay facing Entity +Y, got L={:?} R={:?}",
+            py_objects[3],
+            py_objects[4]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn build_cached_live_skeleton_wires_tpose_retarget_tight_self_collision_and_inspect_counters() {
+        let bone_map = BoneIdMap::rdr2_rage8();
+        let mk = |idx: u16, canon_id: u16, parent: i16, name: &str, rot: [f32; 4], pos: [f32; 3]| {
+            LiveRestBone {
+                bone_index: idx,
+                engine_bone_id: bone_map.to_engine(CanonicalBoneId(canon_id)).0,
+                parent_index: parent,
+                name: name.to_string(),
+                default_rot: rot,
+                default_pos: pos,
+                rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_rest_local_rot: rot,
+                retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            }
+        };
+        let mut rest_bones = vec![
+            mk(0, backlot_bridge::bones::SKEL_ROOT, -1, "SKEL_ROOT", [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
+            mk(1, backlot_bridge::bones::SKEL_PELVIS, 0, "SKEL_Pelvis", [0.0, 0.707107, 0.0, 0.707107], [0.0, 0.0, 0.95]),
+            mk(2, backlot_bridge::bones::SKEL_SPINE2, 0, "SKEL_Spine2", [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.40]),
+            mk(3, backlot_bridge::bones::SKEL_L_CLAVICLE, 2, "SKEL_L_Clavicle", [1.0, 0.0, 0.0, 0.0], [0.05, 0.0, 0.05]),
+            mk(4, backlot_bridge::bones::SKEL_L_UPPER_ARM, 3, "SKEL_L_UpperArm", [0.002053, -0.325861, 0.148025, 0.933755], [0.15, 0.0, 0.0]),
+            mk(5, backlot_bridge::bones::SKEL_L_FOREARM, 4, "SKEL_L_Forearm", [-0.009861, -0.026928, 0.244864, 0.969133], [0.2995225, 0.0, 0.0]),
+            mk(6, backlot_bridge::bones::SKEL_L_HAND, 5, "SKEL_L_Hand", [0.0, 0.0, 0.0, 1.0], [0.25878483, 0.0, 0.0]),
+            mk(7, backlot_bridge::bones::SKEL_R_CLAVICLE, 2, "SKEL_R_Clavicle", [0.0, 0.0, 1.0, 0.0], [-0.05, 0.0, 0.05]),
+            mk(8, backlot_bridge::bones::SKEL_R_UPPER_ARM, 7, "SKEL_R_UpperArm", [-0.002051, 0.325869, 0.148016, 0.933754], [0.15, 0.0, 0.0]),
+            mk(9, backlot_bridge::bones::SKEL_R_FOREARM, 8, "SKEL_R_Forearm", [0.009859, 0.026925, 0.244865, 0.969133], [0.29952362, 0.0, 0.0]),
+            mk(10, backlot_bridge::bones::SKEL_R_HAND, 9, "SKEL_R_Hand", [0.0, 0.0, 0.0, 1.0], [0.25878355, 0.0, 0.0]),
+        ];
+        let bone_count = rest_bones.len();
+        compute_live_rest_object_rotations(&mut rest_bones, &[(0, bone_count, None)]);
+        let snap = LiveEntitySkeletonSnapshot {
+            entity_id: 64514,
+            entity_ptr: 0x10000,
+            cr_skeleton_ptr: 0x0000_0200_6451_4000,
+            transforms_ptr: 0x30000,
+            parent_matrix_ptr: 0x40000,
+            num_sub_skeletons: 1,
+            total_bones: rest_bones.len() as u32,
+            skel_scale: 1.0,
+            parent_matrix: None,
+            sub_skeleton_attachments: vec![(0, rest_bones.len() as u16, 0)],
+            rest_bones,
+            local_rotations: Vec::new(),
+            local_positions: Vec::new(),
+            object_positions: Vec::new(),
+        };
+
+        let cached = build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &bone_map,
+            &RetargetRigProfile::rage9_biped_v1(),
+            1,
+            &[],
+            0,
+            0,
+        );
+        // Elliptical self-collision parameters derived directly from `rest_metrics` (zero magic multipliers!).
+        let m = cached.rest_metrics;
+        assert!(cached.self_collision.enabled);
+        let expected_hw = 0.5 * (f32::from(m.chest_width_mm.max(m.waist_width_mm)) / 1000.0);
+        let expected_df = f32::from(m.chest_anterior_mm.max(m.belly_anterior_mm)) / 1000.0;
+        let expected_db = f32::from(m.chest_posterior_mm.max(m.belly_posterior_mm)) / 1000.0;
+        let expected_pe = f32::from(m.pelvis_anterior_mm.max(m.pelvis_posterior_mm)) / 1000.0;
+        let expected_ar = f32::from(m.effective_arm_radius_mm()) / 1000.0;
+        assert!((cached.self_collision.torso_half_width_m - expected_hw).abs() < 1e-6);
+        assert!((cached.self_collision.torso_depth_front_m - expected_df).abs() < 1e-6);
+        assert!((cached.self_collision.torso_depth_back_m - expected_db).abs() < 1e-6);
+        assert!((cached.self_collision.torso_pelvis_ext_m - expected_pe).abs() < 1e-6);
+        assert!((cached.self_collision.arm_radius_m - expected_ar).abs() < 1e-6);
+        assert!((cached.self_collision.soft_margin_m - 0.5 * expected_ar).abs() < 1e-6);
+
+        // Verify uniform root-basis `canonical_bone_indices` pre-alignment on RDR2 (`SKEL_ROOT.default_rot = R_z(pi)`):
+        // - `SKEL_ROOT`: `R_z(pi) * R_z(pi) = Identity`
+        // - `SKEL_Pelvis`: `R_z(pi) * (R_z(pi) * R_y(90 deg)) = R_y(90 deg)`
+        let (_, _, root_live_rest) = cached
+            .canonical_bone_indices
+            .iter()
+            .copied()
+            .find(|&(cid, _, _)| cid == backlot_bridge::bones::SKEL_ROOT)
+            .expect("SKEL_ROOT in canonical_bone_indices");
+        let (_, _, pel_live_rest) = cached
+            .canonical_bone_indices
+            .iter()
+            .copied()
+            .find(|&(cid, _, _)| cid == backlot_bridge::bones::SKEL_PELVIS)
+            .expect("SKEL_Pelvis in canonical_bone_indices");
+        assert!(
+            glam::Quat::from_array(root_live_rest).angle_between(glam::Quat::IDENTITY) < 1e-4,
+            "RDR2 SKEL_ROOT live_rest_obj_rot must pre-align to Identity, got {root_live_rest:?}"
+        );
+        let ry_90 = glam::Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
+        assert!(
+            glam::Quat::from_array(pel_live_rest).angle_between(ry_90) < 1e-4,
+            "RDR2 SKEL_Pelvis live_rest_obj_rot must pre-align to R_y(90 deg), got {pel_live_rest:?}"
+        );
+
+        // Verify `RetargetRigProfile::quadruped_v1()` dynamically swaps target limb directions
+        // (`L_UpperArm` aligns to `-Z` instead of `+X`, and `L_Hand` is held world-level).
+        let quad_cached = build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &bone_map,
+            &RetargetRigProfile::quadruped_v1(),
+            1,
+            &[],
+            0,
+            0,
+        );
+        let quad_l_upper = quad_cached
+            .resolve_bone(backlot_bridge::bones::SKEL_L_UPPER_ARM, &bone_map)
+            .expect("quad L_UpperArm");
+        let biped_l_upper_q = glam::Quat::from_array(
+            cached
+                .resolve_bone(backlot_bridge::bones::SKEL_L_UPPER_ARM, &bone_map)
+                .unwrap()
+                .retarget_rest_local_rot,
+        );
+        let quad_l_upper_q = glam::Quat::from_array(quad_l_upper.retarget_rest_local_rot);
+        assert!(
+            biped_l_upper_q.angle_between(quad_l_upper_q).to_degrees() > 75.0,
+            "quadruped_v1 (-Z forelegs) must produce distinct ~90 deg retarget frame vs rage9_biped_v1 (+X arms)"
+        );
+
+        let l_upper = cached
+            .resolve_bone(backlot_bridge::bones::SKEL_L_UPPER_ARM, &bone_map)
+            .expect("L_UpperArm cached")
+            .clone();
+        let l_forearm = cached
+            .resolve_bone(backlot_bridge::bones::SKEL_L_FOREARM, &bone_map)
+            .expect("L_Forearm cached")
+            .clone();
+        let q_def_u = glam::Quat::from_array(l_upper.default_rot);
+        let q_ret_u = glam::Quat::from_array(l_upper.retarget_rest_local_rot);
+        assert!(
+            q_def_u.angle_between(q_ret_u).to_degrees() > 35.0,
+            "Arthur's ~39.3 deg A-pose upper arm must be straightened in retarget_rest_local_rot"
+        );
+        let q_p_raw = glam::Quat::from_array(l_forearm.parent_rest_obj_rot);
+        let q_p_ret = glam::Quat::from_array(l_forearm.retarget_parent_rest_obj_rot);
+        assert!(
+            q_p_raw.angle_between(q_p_ret).to_degrees() > 35.0,
+            "L_Forearm must inherit straightened virtual parent orientation"
+        );
+
+        // Verify `apply_bone_pose_overrides` wires `retarget_rest_local_rot` & `retarget_parent_rest_obj_rot`.
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        ops.configure_retarget_profile(RetargetRigProfile::quadruped_v1());
+        assert_eq!(ops.retarget_profile, RetargetRigProfile::quadruped_v1());
+        ops.configure_retarget_profile(RetargetRigProfile::rage9_biped_v1());
+        ops.live_skeleton_cache.insert(64514, cached);
+        let actor = EntityHandle::new(64514, 1);
+        ops.apply_bone_pose_overrides(
+            actor,
+            888,
+            1,
+            false,
+            1.0,
+            &[
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_L_UPPER_ARM,
+                    local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                    local_translation: None,
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: backlot_bridge::bones::SKEL_L_FOREARM,
+                    local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                    local_translation: None,
+                    local_scale: None,
+                    weight: 1.0,
+                },
+            ],
+        );
+        let frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("published frame");
+        let pre_skin = &frame.actors[0].resolved_layers[0];
+        let w_u = pre_skin.writes.iter().find(|w| w.bone_index == 4).unwrap();
+        let w_f = pre_skin.writes.iter().find(|w| w.bone_index == 5).unwrap();
+        assert_eq!(w_u.rest_local_rot, l_upper.retarget_rest_local_rot);
+        assert_eq!(w_u.parent_rest_obj_rot, l_upper.retarget_parent_rest_obj_rot);
+        assert_eq!(w_f.rest_local_rot, l_forearm.retarget_rest_local_rot);
+        assert_eq!(w_f.parent_rest_obj_rot, l_forearm.retarget_parent_rest_obj_rot);
+
+        // Verify new Stage-1 & IK telemetry fields on `LiveSkeletonInspectResult` serde round-trip.
+        let inspect = LiveSkeletonInspectResult {
+            ok: true,
+            hook_pre_expr_calls: 123,
+            hook_pre_expr_dofs_written: 4567,
+            hook_ik_pins_solved: 89,
+            ..LiveSkeletonInspectResult::default()
+        };
+        let json = serde_json::to_string(&inspect).expect("serialize inspect");
+        let parsed: LiveSkeletonInspectResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.hook_pre_expr_calls, 123);
+        assert_eq!(parsed.hook_pre_expr_dofs_written, 4567);
+        assert_eq!(parsed.hook_ik_pins_solved, 89);
+    }
+
+    #[test]
+    fn facial_semantic_roles_resolve_rdr2_fb_and_gta_facial_into_post_facial_pass() {
+        let bone_map = BoneIdMap::rdr2_rage8();
+        let make_bone = |idx: u16, parent: i16, eng_id: u16, name: &str, pos: [f32; 3]| LiveRestBone {
+            bone_index: idx,
+            parent_index: parent,
+            engine_bone_id: eng_id,
+            name: name.to_string(),
+            default_rot: [0.0, 0.0, 0.0, 1.0],
+            default_pos: pos,
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut rest_bones = vec![
+            make_bone(0, -1, 0, "SKEL_ROOT", [0.0, 0.0, 0.0]),
+            make_bone(1, 0, 56200, "SKEL_Pelvis", [0.0, 0.0, 0.98]),
+            make_bone(2, 1, 21030, "SKEL_Head", [0.0, 0.0, 0.65]),
+            make_bone(3, 2, 46240, "FB_Jaw_000", [0.0, 0.04, -0.05]),
+            make_bone(4, 2, 21550, "FB_L_CheekBone_000", [-0.05, 0.06, -0.02]),
+            make_bone(5, 2, 21551, "FB_L_CheekInner_000", [-0.045, 0.07, -0.04]),
+            make_bone(6, 2, 19336, "FB_R_CheekBone_000", [0.05, 0.06, -0.02]),
+            make_bone(7, 3, 20623, "FB_LowerLip_000", [0.0, 0.08, -0.03]),
+            make_bone(8, 2, 61839, "FB_UpperLip_000", [0.0, 0.08, -0.04]),
+            make_bone(9, 2, 29868, "FB_L_Lip_Corner_000", [-0.03, 0.08, -0.045]),
+        ];
+        let bone_count = rest_bones.len();
+        compute_live_rest_object_rotations(&mut rest_bones, &[(0, bone_count, None)]);
+        let snap = LiveEntitySkeletonSnapshot {
+            entity_id: 777,
+            entity_ptr: 0x1000_0000,
+            cr_skeleton_ptr: 0x2000_0000,
+            transforms_ptr: 0x3000_0000,
+            parent_matrix_ptr: 0x4000_0000,
+            num_sub_skeletons: 1,
+            total_bones: rest_bones.len() as u32,
+            skel_scale: 1.0,
+            parent_matrix: None,
+            sub_skeleton_attachments: vec![(0, rest_bones.len() as u16, 0)],
+            rest_bones,
+            local_rotations: Vec::new(),
+            local_positions: Vec::new(),
+            object_positions: Vec::new(),
+        };
+        let cached = build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &bone_map,
+            &RetargetRigProfile::rage9_biped_v1(),
+            1,
+            &[],
+            0,
+            0,
+        );
+
+        // Soft cheek inner (`idx 5`) must outrank bony cheekbone (`idx 4`), while right cheek falls
+        // back cleanly to `FB_R_CheekBone_000` (`idx 6`).
+        let jaw_id = backlot_bridge::resolve_bone_id("@role:face.jaw");
+        let cheek_l_id = backlot_bridge::resolve_bone_id("@role:face.cheek_l");
+        let cheek_r_id = backlot_bridge::resolve_bone_id("@role:face.cheek_r");
+        let lip_low_id = backlot_bridge::resolve_bone_id("@role:face.lip_lower");
+        assert_eq!(cached.bones_by_resolved_id.get(&jaw_id).unwrap().bone_index, 3);
+        assert_eq!(cached.bones_by_resolved_id.get(&cheek_l_id).unwrap().bone_index, 5);
+        assert_eq!(cached.bones_by_resolved_id.get(&cheek_r_id).unwrap().bone_index, 6);
+        assert_eq!(cached.bones_by_resolved_id.get(&lip_low_id).unwrap().bone_index, 7);
+
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        ops.live_skeleton_cache.insert(777, cached);
+        let actor = EntityHandle::new(777, 1);
+        ops.apply_bone_pose_overrides(
+            actor,
+            9001,
+            42,
+            true,
+            1.0,
+            &[
+                BonePoseOverride {
+                    bone_id: jaw_id,
+                    local_rotation: Some(glam::Quat::from_rotation_x(25.0f32.to_radians()).to_array()),
+                    local_translation: None,
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                BonePoseOverride {
+                    bone_id: cheek_l_id,
+                    local_rotation: None,
+                    local_translation: Some([0.008, 0.0, 0.0]),
+                    local_scale: Some([1.08, 1.08, 1.08]),
+                    weight: 1.0,
+                },
+            ],
+        );
+        let frame = ops
+            .skeleton_queue()
+            .consume_latest(|f, _| f.clone())
+            .expect("published facial frame");
+        assert_eq!(frame.actors.len(), 1);
+        let post_facial = frame.actors[0]
+            .resolved_layers
+            .iter()
+            .find(|l| l.pass == CrSkeletonPassOrder::PostFacialAndHelper)
+            .expect("@role:face.* overrides must route to Stage 2 PostFacialAndHelper");
+        assert!(post_facial.writes.iter().any(|w| w.bone_index == 3));
+        assert!(post_facial
+            .writes
+            .iter()
+            .any(|w| w.bone_index == 5 && w.local_scale == Some([1.08, 1.08, 1.08])));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_live_prop_streams_spawns_attaches_collision_off_and_detaches_cleanly() {
+        use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+        static MODEL_LOADED: AtomicBool = AtomicBool::new(false);
+        static ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static CALL_LOG: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+        static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+        unsafe extern "C" fn sh_reg(_h: *mut core::ffi::c_void, _f: crate::scripthook_rdr2::ScriptMainFn) {}
+        unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+        unsafe extern "C" fn sh_wait(_ms: u32) {}
+        unsafe extern "C" fn sh_init(hash: u64) {
+            LAST_HASH.store(hash, Ordering::SeqCst);
+            if let Ok(mut g) = ARGS.lock() {
+                g.clear();
+            }
+        }
+        unsafe extern "C" fn sh_push(arg: u64) {
+            if let Ok(mut g) = ARGS.lock() {
+                g.push(arg);
+            }
+        }
+        unsafe extern "C" fn sh_call() -> *mut u64 {
+            let h = LAST_HASH.load(Ordering::SeqCst);
+            let args_snapshot = ARGS.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(mut log) = CALL_LOG.lock() {
+                log.push((h, args_snapshot.clone()));
+            }
+            match h {
+                crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
+                crate::rdr2_natives::IS_MODEL_VALID => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::HAS_MODEL_LOADED => {
+                    RET[0].store(u64::from(MODEL_LOADED.load(Ordering::SeqCst)), Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_ENTITY_COORDS => {
+                    RET[0].store(1.0f32.to_bits() as u64, Ordering::SeqCst);
+                    RET[1].store(2.0f32.to_bits() as u64, Ordering::SeqCst);
+                    RET[2].store(3.0f32.to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_PED_BONE_INDEX => RET[0].store(57, Ordering::SeqCst),
+                crate::rdr2_natives::CREATE_OBJECT => RET[0].store(8801, Ordering::SeqCst),
+                crate::rdr2_natives::DOES_ENTITY_EXIST => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::GET_FRAME_TIME => {
+                    RET[0].store((1.0f32 / 60.0).to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND => {
+                    RET[0].store(0.99f32.to_bits() as u64, Ordering::SeqCst);
+                }
+                _ => RET[0].store(0, Ordering::SeqCst),
+            }
+            RET.as_ptr() as *mut u64
+        }
+
+        CALL_LOG.lock().unwrap().clear();
+        MODEL_LOADED.store(false, Ordering::SeqCst);
+        let sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+            sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+        );
+        let mut ops = Win32Rage9Ops::from_scripthook(sh);
+        let prop_hash = backlot_bridge::hash_canonical_str("p_bottlemedicine01x");
+        ops.register_prop_names(&[(prop_hash, "p_bottlemedicine01x".to_string())]);
+        let actor = EntityHandle::new(77, 1);
+
+        // Tick 1: model not yet loaded -> queued asynchronously without blocking.
+        ops.attach_prop(
+            actor,
+            10,
+            prop_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.08, 0.02, -0.01],
+            [90.0, 0.0, 0.0],
+        );
+        assert_eq!(ops.pending_prop_attaches.len(), 1);
+        assert!(ops.attached_live_props.is_empty());
+
+        // Tick 2: model finishes streaming -> capture_snapshot spawns & attaches cleanly.
+        MODEL_LOADED.store(true, Ordering::SeqCst);
+        let mut world = WorldSnapshot::default();
+        ops.capture_snapshot(1, &mut world);
+        assert!(ops.pending_prop_attaches.is_empty());
+        assert_eq!(ops.attached_live_props.len(), 1);
+        assert_eq!(
+            ops.attached_live_props
+                .get(&(actor, 10, prop_hash))
+                .unwrap()
+                .object_handle,
+            8801
+        );
+
+        let log = CALL_LOG.lock().unwrap().clone();
+        let create_call = log
+            .iter()
+            .find(|(h, _)| *h == crate::rdr2_natives::CREATE_OBJECT)
+            .expect("CREATE_OBJECT must be invoked");
+        assert_eq!(create_call.1[0], u64::from(crate::rdr2_natives::joaat("p_bottlemedicine01x")));
+        assert_eq!(create_call.1[4], 0, "isNetwork MUST be false in single-player");
+        let col_call = log
+            .iter()
+            .find(|(h, _)| *h == crate::rdr2_natives::SET_ENTITY_COLLISION)
+            .expect("SET_ENTITY_COLLISION(false, false) must be invoked");
+        assert_eq!(col_call.1[0], 8801);
+        assert_eq!(col_call.1[1], 0);
+        let attach_call = log
+            .iter()
+            .find(|(h, _)| *h == crate::rdr2_natives::ATTACH_ENTITY_TO_ENTITY)
+            .expect("ATTACH_ENTITY_TO_ENTITY must be invoked");
+        assert_eq!(attach_call.1[0], 8801);
+        assert_eq!(attach_call.1[1], 77);
+        assert_eq!(attach_call.1[2], 57);
+
+        // Detach must detach and delete the live entity cleanly with zero leaks.
+        ops.detach_prop(actor, 10, prop_hash);
+        assert!(ops.attached_live_props.is_empty());
+        let log2 = CALL_LOG.lock().unwrap().clone();
+        assert!(log2.iter().any(|(h, a)| *h == crate::rdr2_natives::DETACH_ENTITY && a[0] == 8801));
+        assert!(log2.iter().any(|(h, _)| *h == crate::rdr2_natives::DELETE_ENTITY));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_measures_live_prop_dimensions_populates_snapshot_and_clears_on_detach() {
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+        static MODEL_LOADED: AtomicBool = AtomicBool::new(false);
+        static NEXT_OBJ_ID: AtomicU32 = AtomicU32::new(9100);
+        static ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static DIM_CALL_COUNT: AtomicU32 = AtomicU32::new(0);
+        static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+        unsafe extern "C" fn sh_reg(
+            _h: *mut core::ffi::c_void,
+            _f: crate::scripthook_rdr2::ScriptMainFn,
+        ) {
+        }
+        unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+        unsafe extern "C" fn sh_wait(_ms: u32) {}
+        unsafe extern "C" fn sh_init(hash: u64) {
+            LAST_HASH.store(hash, Ordering::SeqCst);
+            if let Ok(mut g) = ARGS.lock() {
+                g.clear();
+            }
+        }
+        unsafe extern "C" fn sh_push(arg: u64) {
+            if let Ok(mut g) = ARGS.lock() {
+                g.push(arg);
+            }
+        }
+        unsafe extern "C" fn sh_call() -> *mut u64 {
+            let h = LAST_HASH.load(Ordering::SeqCst);
+            let args = ARGS.lock().map(|g| g.clone()).unwrap_or_default();
+            let bottle_joaat = u64::from(crate::rdr2_natives::joaat("p_bottlemedicine01x"));
+            let canteen_joaat = u64::from(crate::rdr2_natives::joaat("p_canteen01x"));
+            match h {
+                crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
+                crate::rdr2_natives::IS_MODEL_VALID => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::HAS_MODEL_LOADED => {
+                    RET[0].store(u64::from(MODEL_LOADED.load(Ordering::SeqCst)), Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_ENTITY_COORDS => {
+                    RET[0].store(1.0f32.to_bits() as u64, Ordering::SeqCst);
+                    RET[1].store(2.0f32.to_bits() as u64, Ordering::SeqCst);
+                    RET[2].store(3.0f32.to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_PED_BONE_INDEX => RET[0].store(57, Ordering::SeqCst),
+                crate::rdr2_natives::CREATE_OBJECT => {
+                    let obj = NEXT_OBJ_ID.fetch_add(1, Ordering::SeqCst);
+                    RET[0].store(u64::from(obj), Ordering::SeqCst);
+                }
+                crate::rdr2_natives::DOES_ENTITY_EXIST => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::GET_FRAME_TIME => {
+                    RET[0].store((1.0f32 / 60.0).to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND => {
+                    RET[0].store(0.99f32.to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_MODEL_DIMENSIONS => {
+                    DIM_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+                    let model = args[0];
+                    let min_ptr = args[1] as *mut ScrVector3;
+                    let max_ptr = args[2] as *mut ScrVector3;
+                    if !min_ptr.is_null() && !max_ptr.is_null() {
+                        if model == bottle_joaat {
+                            unsafe {
+                                *min_ptr = ScrVector3::from_array([-0.025, -0.025, -0.05]);
+                                *max_ptr = ScrVector3::from_array([0.025, 0.025, 0.125]);
+                            }
+                        } else if model == canteen_joaat {
+                            unsafe {
+                                *min_ptr = ScrVector3::from_array([-0.055, -0.045, -0.08]);
+                                *max_ptr = ScrVector3::from_array([0.055, 0.045, 0.08]);
+                            }
+                        }
+                    }
+                    RET[0].store(0, Ordering::SeqCst);
+                }
+                _ => RET[0].store(0, Ordering::SeqCst),
+            }
+            RET.as_ptr() as *mut u64
+        }
+
+        DIM_CALL_COUNT.store(0, Ordering::SeqCst);
+        NEXT_OBJ_ID.store(9100, Ordering::SeqCst);
+        MODEL_LOADED.store(false, Ordering::SeqCst);
+
+        let sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+            sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+        );
+        let mut ops = Win32Rage9Ops::from_scripthook(sh);
+        let bottle_hash = backlot_bridge::hash_canonical_str("p_bottlemedicine01x");
+        let canteen_hash = backlot_bridge::hash_canonical_str("p_canteen01x");
+        ops.register_prop_names(&[
+            (bottle_hash, "p_bottlemedicine01x".to_string()),
+            (canteen_hash, "p_canteen01x".to_string()),
+        ]);
+        let actor = EntityHandle::new(77, 1);
+
+        // 1. Deferred path: bottle model finishes loading on tick 1 -> measured ONCE via GET_MODEL_DIMENSIONS.
+        ops.attach_prop(
+            actor,
+            10,
+            bottle_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.08, 0.02, -0.01],
+            [90.0, 0.0, 0.0],
+        );
+        assert_eq!(DIM_CALL_COUNT.load(Ordering::SeqCst), 0);
+
+        MODEL_LOADED.store(true, Ordering::SeqCst);
+        let mut world = WorldSnapshot::with_capacity(4, 32, 0, 0);
+        ops.capture_snapshot(1, &mut world);
+        assert_eq!(DIM_CALL_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(world.attached_props.len(), 1);
+        let bottle_snap = world
+            .attached_prop_for(actor, backlot_bridge::bones::SKEL_R_HAND)
+            .cloned()
+            .expect("WorldSnapshot must emit measured bottle prop");
+        assert_eq!(bottle_snap.prop_hash, bottle_hash);
+        assert!((bottle_snap.bounds_half_extents[0] - 0.025).abs() < 1e-5);
+        assert!((bottle_snap.bounds_half_extents[1] - 0.025).abs() < 1e-5);
+        assert!((bottle_snap.bounds_half_extents[2] - 0.0875).abs() < 1e-5);
+        assert!((bottle_snap.radius_m - 0.025).abs() < 1e-5);
+        assert!((bottle_snap.length_m - 0.175).abs() < 1e-5);
+
+        // PROP_ATTACH trace must record the measured bounds/radius/length for `backlot-cli live trace`.
+        let traces = ops.recent_native_traces(8);
+        let attach_trace = traces
+            .iter()
+            .rev()
+            .find(|t| t.op == "PROP_ATTACH" && t.ok)
+            .expect("PROP_ATTACH trace entry expected");
+        assert!(
+            attach_trace.detail.contains("r=0.025m") && attach_trace.detail.contains("len=0.175m"),
+            "unexpected PROP_ATTACH trace detail: {}",
+            attach_trace.detail
+        );
+
+        // Subsequent capture_snapshot ticks must make ZERO additional GET_MODEL_DIMENSIONS calls.
+        ops.capture_snapshot(2, &mut world);
+        ops.capture_snapshot(3, &mut world);
+        assert_eq!(DIM_CALL_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(world.attached_props.len(), 1);
+
+        // 2. Detach bottle & swap to wider canteen (immediate path: MODEL_LOADED already true).
+        ops.detach_prop(actor, 10, bottle_hash);
+        ops.capture_snapshot(4, &mut world);
+        assert!(
+            world.attached_props.is_empty(),
+            "detach_prop must remove prop from WorldSnapshot::attached_props"
+        );
+
+        ops.attach_prop(
+            actor,
+            10,
+            canteen_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.05, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        );
+        assert_eq!(DIM_CALL_COUNT.load(Ordering::SeqCst), 2);
+        ops.capture_snapshot(5, &mut world);
+        assert_eq!(DIM_CALL_COUNT.load(Ordering::SeqCst), 2);
+        assert_eq!(world.attached_props.len(), 1);
+        let canteen_snap = world
+            .attached_prop_for(actor, backlot_bridge::bones::SKEL_R_HAND)
+            .expect("WorldSnapshot must emit measured canteen prop");
+        assert_eq!(canteen_snap.prop_hash, canteen_hash);
+        assert!((canteen_snap.radius_m - 0.050).abs() < 1e-5);
+        assert!((canteen_snap.length_m - 0.160).abs() < 1e-5);
+        assert!(canteen_snap.radius_m > bottle_snap.radius_m);
+
+        // 3. Actor cleanup via delete_entity also clears attached_props cleanly.
+        ops.delete_entity(actor);
+        ops.capture_snapshot(6, &mut world);
+        assert!(
+            world.attached_props.is_empty(),
+            "actor deletion must clear its attached props from WorldSnapshot"
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_rejects_degenerate_nan_inverted_and_huge_model_dimensions() {
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+        static MODE_CASE: AtomicU32 = AtomicU32::new(0);
+        static ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+        unsafe extern "C" fn sh_reg(
+            _h: *mut core::ffi::c_void,
+            _f: crate::scripthook_rdr2::ScriptMainFn,
+        ) {
+        }
+        unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+        unsafe extern "C" fn sh_wait(_ms: u32) {}
+        unsafe extern "C" fn sh_init(hash: u64) {
+            LAST_HASH.store(hash, Ordering::SeqCst);
+            if let Ok(mut g) = ARGS.lock() {
+                g.clear();
+            }
+        }
+        unsafe extern "C" fn sh_push(arg: u64) {
+            if let Ok(mut g) = ARGS.lock() {
+                g.push(arg);
+            }
+        }
+        unsafe extern "C" fn sh_call() -> *mut u64 {
+            let h = LAST_HASH.load(Ordering::SeqCst);
+            let args = ARGS.lock().map(|g| g.clone()).unwrap_or_default();
+            match h {
+                crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
+                crate::rdr2_natives::IS_MODEL_VALID => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::HAS_MODEL_LOADED => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::GET_ENTITY_COORDS => {
+                    RET[0].store(0, Ordering::SeqCst);
+                    RET[1].store(0, Ordering::SeqCst);
+                    RET[2].store(0, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_PED_BONE_INDEX => RET[0].store(57, Ordering::SeqCst),
+                crate::rdr2_natives::CREATE_OBJECT => RET[0].store(9201, Ordering::SeqCst),
+                crate::rdr2_natives::DOES_ENTITY_EXIST => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::GET_FRAME_TIME => {
+                    RET[0].store((1.0f32 / 60.0).to_bits() as u64, Ordering::SeqCst);
+                }
+                crate::rdr2_natives::GET_MODEL_DIMENSIONS => {
+                    let min_ptr = args[1] as *mut ScrVector3;
+                    let max_ptr = args[2] as *mut ScrVector3;
+                    if !min_ptr.is_null() && !max_ptr.is_null() {
+                        match MODE_CASE.load(Ordering::SeqCst) {
+                            // 0 = zero/unloaded stub bounds
+                            0 => unsafe {
+                                *min_ptr = ScrVector3::from_array([0.0, 0.0, 0.0]);
+                                *max_ptr = ScrVector3::from_array([0.0, 0.0, 0.0]);
+                            },
+                            // 1 = NaN in min/max
+                            1 => unsafe {
+                                *min_ptr = ScrVector3::from_array([f32::NAN, -0.02, -0.05]);
+                                *max_ptr = ScrVector3::from_array([0.02, 0.02, 0.05]);
+                            },
+                            // 2 = inverted (max < min)
+                            2 => unsafe {
+                                *min_ptr = ScrVector3::from_array([0.1, -0.02, -0.05]);
+                                *max_ptr = ScrVector3::from_array([-0.1, 0.02, 0.05]);
+                            },
+                            // 3 = corrupted oversized (>= 50m sum of extents)
+                            3 => unsafe {
+                                *min_ptr = ScrVector3::from_array([-10.0, -10.0, -10.0]);
+                                *max_ptr = ScrVector3::from_array([10.0, 10.0, 10.0]);
+                            },
+                            // 4 = infinity
+                            _ => unsafe {
+                                *min_ptr = ScrVector3::from_array([-0.02, -0.02, -0.05]);
+                                *max_ptr = ScrVector3::from_array([f32::INFINITY, 0.02, 0.05]);
+                            },
+                        }
+                    }
+                    RET[0].store(0, Ordering::SeqCst);
+                }
+                _ => RET[0].store(0, Ordering::SeqCst),
+            }
+            RET.as_ptr() as *mut u64
+        }
+
+        let sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+            sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+        );
+        let mut ops = Win32Rage9Ops::from_scripthook(sh);
+        let model_joaat = crate::rdr2_natives::joaat("p_bottlemedicine01x");
+
+        // Model hash 0 must always return None.
+        assert!(ops.query_model_dimensions(0).is_none());
+
+        for case in 0..=4 {
+            MODE_CASE.store(case, Ordering::SeqCst);
+            assert!(
+                ops.query_model_dimensions(model_joaat).is_none(),
+                "invalid bounds case {case} must yield None"
+            );
+        }
+
+        // Attaching a prop whose model returns zero/degenerate bounds still tracks the live handle,
+        // but MUST NOT emit any garbage AttachedPropSnapshot into WorldSnapshot::attached_props.
+        MODE_CASE.store(0, Ordering::SeqCst);
+        let prop_hash = backlot_bridge::hash_canonical_str("p_bottlemedicine01x");
+        ops.register_prop_names(&[(prop_hash, "p_bottlemedicine01x".to_string())]);
+        let actor = EntityHandle::new(77, 1);
+        ops.attach_prop(
+            actor,
+            12,
+            prop_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert_eq!(ops.attached_live_props.len(), 1);
+        assert!(ops
+            .attached_live_props
+            .get(&(actor, 12, prop_hash))
+            .unwrap()
+            .bounds_half_extents
+            .is_none());
+
+        let mut world = WorldSnapshot::default();
+        ops.capture_snapshot(1, &mut world);
+        assert!(
+            world.attached_props.is_empty(),
+            "degenerate bounds must not emit any AttachedPropSnapshot"
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn direct_rage_and_stub_ops_emit_and_clear_attached_prop_bounds() {
+        // 1. DirectRage path via LiveNativeHandlerTable + ScrNativeCallContext.
+        unsafe extern "C" fn mock_get_model_dims(ctx: *mut ScrNativeCallContext) {
+            let c = unsafe { &mut *ctx };
+            let min_ptr = c.arg_u64(1).unwrap_or(0) as *mut ScrVector3;
+            let max_ptr = c.arg_u64(2).unwrap_or(0) as *mut ScrVector3;
+            if !min_ptr.is_null() && !max_ptr.is_null() {
+                unsafe {
+                    *min_ptr = ScrVector3::from_array([-0.025, -0.025, -0.05]);
+                    *max_ptr = ScrVector3::from_array([0.025, 0.025, 0.125]);
+                }
+            }
+        }
+
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(crate::rdr2_natives::GET_MODEL_DIMENSIONS, mock_get_model_dims);
+        let direct_ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        let (min, max) = direct_ops
+            .query_model_dimensions(crate::rdr2_natives::joaat("p_bottlemedicine01x"))
+            .expect("DirectRage GET_MODEL_DIMENSIONS must decode ScrVector3 min/max");
+        assert!((min[0] - (-0.025)).abs() < 1e-6);
+        assert!((max[2] - 0.125).abs() < 1e-6);
+
+        // 2. StubNativeOps emits configured prop bounds and clears on detach/despawn.
+        let mut stub = StubNativeOps::default();
+        let actor = stub.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let prop_hash = backlot_bridge::hash_canonical_str("p_canteen01x");
+        stub.set_prop_model_half_extents(prop_hash, [0.055, 0.045, 0.08]);
+        stub.attach_prop(
+            actor,
+            5,
+            prop_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.0; 3],
+            [0.0; 3],
+        );
+        let mut world = WorldSnapshot::default();
+        stub.capture_snapshot(1, &mut world);
+        assert_eq!(world.attached_props.len(), 1);
+        assert!((world.attached_props[0].radius_m - 0.050).abs() < 1e-5);
+        assert!((world.attached_props[0].length_m - 0.160).abs() < 1e-5);
+
+        assert!(stub.despawn_actor(actor));
+        stub.capture_snapshot(2, &mut world);
+        assert!(world.attached_props.is_empty());
     }
 }

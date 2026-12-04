@@ -1,0 +1,250 @@
+schema_version = 1
+
+[pack]
+id = "backlot.poc.corridor-qa"
+name = "Backlot Phase 1 PoC: Pelvis & Multi-Corridor Physics QA (2-Actor + Tier 1/2 Soft Tissue)"
+version = "0.1.0"
+authors = ["Backlot Framework"]
+min_framework_version = "0.1.0"
+tags = ["paired", "corridor_qa", "showcase", "soft_tissue"]
+
+[blender]
+coordinate_space = "z_up_rh"
+forward_axis = "-Y"
+unit_scale = 1.0
+fps = 30
+rig_profile = "rage9_biped_v1"
+root_motion_bone = "SKEL_ROOT"
+
+[assets]
+clips_dir = "clips"
+props = []
+
+[bone_masks.full_body_locomotion]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+preserve_cloth_hair = true
+
+# Initiator's 3-segment flexible pelvic probe chain anchored to `SKEL_Pelvis`.
+# Drives progressive depth-aware chain conformance on Tier 1 custom rigs (`AUX_genital_01..03`)
+# and cleanly drives Tier 2 `DeformFieldPod` primitives on unmodified vanilla NPCs.
+[sockets.pelvic_probe]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.105, -0.034]
+rotation_deg = [0.0, 0.0, 0.0]
+proxy_part = "pelvis"
+kind = "chain"
+chain_bones = ["AUX_genital_01", "AUX_genital_02", "AUX_genital_03"]
+entry_radius_m = 0.022
+segment_radii_m = [0.022, 0.020, 0.017]
+segment_lengths_m = [0.0484, 0.0474, 0.0464]
+bend_cone_range_deg = 42.0
+max_bend_per_joint_deg = 25.0
+compliance = 0.15
+
+# Target's curved pelvic receiving corridor anchored to `SKEL_Pelvis` with bone-anchored
+# `SKEL_Pelvis` / `SKEL_Spine0` depth waypoints, rear-hemisphere rejection, and grip-drag.
+[sockets.pelvic_corridor]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.072, -0.034]
+rotation_deg = [23.8, 0.0, 0.0]
+proxy_part = "pelvis"
+kind = "corridor"
+entry_radius_m = 0.019
+min_depth_m = 0.0
+max_depth_m = 0.135
+compliance = 0.25
+hold_aim_angle_deg = 42.0
+approach_angle_deg = 120.0
+stroke_drag = 0.45
+stroke_follow_through = 0.35
+
+[sockets.pelvic_corridor.biomechanics]
+firmness = 0.35
+friction = 0.32
+responsiveness = 0.80
+
+[[sockets.pelvic_corridor.depth_waypoints]]
+depth_m = 0.055
+bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.020, -0.008]
+corner_smoothing = 1.0
+radius_m = 0.021
+
+[[sockets.pelvic_corridor.depth_waypoints]]
+depth_m = 0.135
+bone = "SKEL_Spine0"
+offset_local = [0.0, 0.038, -0.040]
+corner_smoothing = 0.85
+radius_m = 0.024
+
+# Secondary oral corridor candidate exercising live multi-corridor arbitration (`select_best_corridor`)
+# alongside `pelvic_corridor` with strict region-scoped recoil isolation (zero facial spillover).
+[sockets.oral_cavity]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.095, 0.046]
+rotation_deg = [-3.4, 0.0, 0.0]
+proxy_part = "head"
+kind = "corridor"
+entry_radius_m = 0.020
+min_depth_m = 0.0
+max_depth_m = 0.120
+compliance = 0.15
+hold_aim_angle_deg = 42.0
+approach_angle_deg = 120.0
+stroke_drag = 0.45
+stroke_follow_through = 0.35
+
+[[contact_drivers]]
+id = "pelvis_corridor_soft_tissue"
+target_role = "target"
+source_socket = "pelvic_corridor"
+inputs = ["anticipated_radial_strain", "radial_strain", "depth_m", "normalized_depth", "grip_offset_mm", "deep_bulge_factor", "impact_impulse"]
+
+  [[contact_drivers.targets]]
+  bone = "@role:aux.belly"
+  channel = "pos_y_mm"
+  source = "deep_bulge_factor"
+  curve = [[0.0, 0.0], [0.5, -5.0], [1.0, -11.5]]
+  clamp = [-14.0, 0.0]
+  spring_freq_hz = 5.2
+  damping = 0.48
+
+  [[contact_drivers.targets]]
+  bone = "@role:aux.glute_l"
+  channel = "pos_y_mm"
+  source = "impact_impulse"
+  curve = [[0.0, 0.0], [0.5, 5.0], [1.0, 12.0]]
+  clamp = [0.0, 16.0]
+  spring_freq_hz = 4.6
+  damping = 0.38
+
+  [[contact_drivers.targets]]
+  bone = "@role:aux.glute_r"
+  channel = "pos_y_mm"
+  source = "impact_impulse"
+  curve = [[0.0, 0.0], [0.5, 5.0], [1.0, 12.0]]
+  clamp = [0.0, 16.0]
+  spring_freq_hz = 4.6
+  damping = 0.38
+
+[[spring_bones]]
+id = "glute_l_recoil_spring"
+bone = "@role:aux.glute_l"
+freq_hz = 4.6
+damping = 0.36
+response = 0.55
+max_offset_mm = 16.0
+max_rot_deg = 10.0
+soft_clamp = true
+squash_strength = 0.16
+coupled_with = "@role:aux.glute_r"
+coupling_strength = 0.28
+adaptive_damping = true
+
+[[spring_bones]]
+id = "glute_r_recoil_spring"
+bone = "@role:aux.glute_r"
+freq_hz = 4.6
+damping = 0.36
+response = 0.55
+max_offset_mm = 16.0
+max_rot_deg = 10.0
+soft_clamp = true
+squash_strength = 0.16
+coupled_with = "@role:aux.glute_l"
+coupling_strength = 0.28
+adaptive_damping = true
+
+[[spring_bones]]
+id = "belly_lower_bulge_spring"
+bone = "@role:aux.belly"
+freq_hz = 5.0
+damping = 0.42
+response = 0.45
+max_offset_mm = 14.0
+max_rot_deg = 8.0
+soft_clamp = true
+squash_strength = 0.12
+adaptive_damping = true
+
+[[scenes]]
+id = "pelvis_corridor_qa"
+display_name = "Pelvis & Multi-Corridor QA"
+entry_node = "pelvis_corridor_loop"
+priority = 70
+tags = ["paired", "corridor_qa", "pelvis_qa"]
+visibility_tags = ["public_social"]
+wanted_escalation = "none"
+allowed_anchors = ["open_ground"]
+intensity_rate_range = [0.75, 1.35]
+
+[scenes.trigger]
+mode = "radial"
+radial_category = "social"
+max_distance_m = 8.0
+require_idle = false
+cooldown_sec = 0.5
+
+[scenes.approach]
+capture_radius_m = 1.25
+move_speed = "walk"
+max_slope_deg = 15.0
+warp_duration_sec = 0.50
+pair_align_facing = true
+pair_separation_m = 0.62
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+
+[[scenes.roles]]
+slot = "target"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+
+[[scenes.nodes]]
+id = "pelvis_corridor_loop"
+duration_sec = 3.0
+looping = true
+posture_in = "standing"
+posture_out = "standing"
+
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "pelvic_probe"
+  target_bone = "pelvic_corridor"
+  candidate_target_bones = ["pelvic_corridor", "oral_cavity"]
+  max_cone_deg = 42.0
+  min_depth_m = 0.0
+  max_depth_m = 0.135
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "backlot@poc@corridor_qa"
+  anim_clip = "backlot_pelvis_qa_initiator"
+  bclip_path = "clips/backlot_pelvis_qa_initiator.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 1.40
+  blend_out_sec = 0.45
+  rate = 1.0
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "backlot@poc@corridor_qa"
+  anim_clip = "backlot_pelvis_qa_target"
+  bclip_path = "clips/backlot_pelvis_qa_target.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 1.40
+  blend_out_sec = 0.45
+  rate = 1.0

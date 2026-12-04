@@ -420,10 +420,12 @@ impl BclipPoseFeatures {
     }
 }
 
-/// Deterministic cache of extracted [`BclipPoseFeatures`] keyed by `clip.header.clip_id_hash`.
+/// Deterministic cache of extracted [`BclipPoseFeatures`] keyed by
+/// `(clip.header.clip_id_hash, skeleton_metrics_hash)` so distinct actor proportions
+/// (e.g. 5'0" vs 6'5") never collide on cached features.
 #[derive(Debug, Default)]
 pub struct PoseFeatureCache {
-    entries: BTreeMap<u64, BclipPoseFeatures>,
+    entries: BTreeMap<(u64, u64), BclipPoseFeatures>,
 }
 
 impl PoseFeatureCache {
@@ -432,13 +434,50 @@ impl PoseFeatureCache {
         Self::default()
     }
 
-    /// Return cached features for `clip`, extracting and storing them on first access.
+    /// Number of cached `(clip, skeleton)` feature tables.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the cache holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Remove all cached feature tables.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Return cached features for `(clip, skel)`, extracting and storing them on first access.
     pub fn get_or_build(&mut self, clip: &Bclip, skel: SkeletonMetrics) -> &BclipPoseFeatures {
-        let key = clip.header.clip_id_hash;
+        let key = (clip.header.clip_id_hash, skeleton_metrics_cache_key(skel));
         self.entries
             .entry(key)
             .or_insert_with(|| BclipPoseFeatures::extract_from_bclip(clip, skel))
     }
+}
+
+fn skeleton_metrics_cache_key(skel: SkeletonMetrics) -> u64 {
+    if skel.hash != 0 {
+        return skel.hash;
+    }
+    let dims = [
+        skel.pelvis_height_mm,
+        skel.shoulder_height_mm,
+        skel.arm_span_mm,
+        skel.upper_leg_mm,
+        skel.lower_leg_mm,
+        skel.heel_offset_mm,
+    ];
+    let mut h: u64 = 0xcbf29ce484222325;
+    for v in dims {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x00000100000001b3);
+        }
+    }
+    h
 }
 
 fn find_bone_transform(world_bones: &[(u16, TransformPod)], bone_id: u16) -> Option<TransformPod> {
@@ -1124,5 +1163,27 @@ mod tests {
         let (t, cost) = find_best_generic_frame(&one_table, &nan_query, EntryMatchMode::BestPose);
         assert!(t.is_finite());
         assert!(cost.is_finite());
+    }
+
+    #[test]
+    fn pose_feature_cache_separates_5ft0_and_6ft5_skeletons_for_same_clip() {
+        let clip = make_test_clip(30, 30, true);
+        let short = SkeletonMetrics::preset_5ft0();
+        let tall = SkeletonMetrics::preset_6ft5();
+        let mut cache = PoseFeatureCache::new();
+
+        let short_pelvis_h = cache.get_or_build(&clip, short).features[0].pelvis_height_m;
+        let tall_pelvis_h = cache.get_or_build(&clip, tall).features[0].pelvis_height_m;
+
+        assert_eq!(cache.len(), 2, "distinct skeletons must occupy separate cache entries");
+        assert!(
+            tall_pelvis_h - short_pelvis_h > 0.15,
+            "6'5\" cached features must not return 5'0\" pelvis height: short={short_pelvis_h}, tall={tall_pelvis_h}"
+        );
+
+        // Re-fetching 5'0" hits existing cache entry without growing cache.
+        let short_again = cache.get_or_build(&clip, short).features[0].pelvis_height_m;
+        assert_eq!(cache.len(), 2);
+        assert!((short_again - short_pelvis_h).abs() < 1e-6);
     }
 }

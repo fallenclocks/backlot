@@ -16,10 +16,11 @@ use crate::{
     },
     trace::{TraceFrame, TraceRecorder},
     types::{
-        ActorSnapshot, ActorStateFlags, AnchorSnapshot, AnimClipHash, AnimDictHash,
-        BonePoseOverride, EntityHandle, InternedId, PoliceBoloSnapshot, SceneInstanceId,
-        SkeletonMetrics, SurfaceHit, TickId, TransformPod, VehicleSnapshot, WearableFlags,
-        WitnessEvent, WorldSnapshot,
+        ActorSnapshot, ActorStateFlags, AnatomyIdentityKey, AnchorSnapshot, AnimClipHash,
+        AnimDictHash, BonePoseOverride, EntityHandle, GarmentActionKind, InternedId,
+        PoliceBoloSnapshot, ProbeEntityKind, SceneInstanceId, SkeletonMetrics, SurfaceHit, TickId,
+        TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldProbeHit, WorldProbeMask,
+        WorldProbeRequest, WorldProbeShape, WorldSnapshot,
     },
 };
 
@@ -40,6 +41,36 @@ struct MockAppearanceSnapshot {
     wearables: WearableFlags,
     outfit_hash: u64,
     garment_states: BTreeMap<u8, (u8, i32, i32, f32)>,
+    garment_actions: BTreeMap<u8, (u8, GarmentActionKind, f32)>,
+}
+
+/// Deterministic mock surface volume for `MockBridge` raycast and `probe_world_batch` tests
+/// (e.g. stairs, uneven terrain steps, ramps, vehicles, or moving platforms).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MockProbeSurface {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// Optional explicit surface normal override; `[0.0, 0.0, 0.0]` uses the hit AABB face normal.
+    pub normal: [f32; 3],
+    pub entity: Option<EntityHandle>,
+    pub entity_kind: ProbeEntityKind,
+    pub entity_transform: Option<TransformPod>,
+    pub material_hash: u32,
+}
+
+impl MockProbeSurface {
+    /// Construct a static axis-aligned surface volume (floor step, stair tread, ledge, or wall).
+    pub const fn flat_box(min: [f32; 3], max: [f32; 3]) -> Self {
+        Self {
+            min,
+            max,
+            normal: [0.0, 0.0, 0.0],
+            entity: None,
+            entity_kind: ProbeEntityKind::StaticWorld,
+            entity_transform: None,
+            material_hash: 0,
+        }
+    }
 }
 
 pub type ClothCapsuleTuple = ([f32; 3], [f32; 3], f32);
@@ -47,6 +78,7 @@ pub type EuphoriaBoneVelocityTuple = (u16, [f32; 3], [f32; 3]);
 pub type EuphoriaHandoffTuple = (f32, Vec<EuphoriaBoneVelocityTuple>);
 pub type MockInjectedEventTuple = (u32, Option<EntityHandle>, Option<EntityHandle>, [f32; 3], f32);
 pub type MockNativePromptTuple = (String, bool, bool, Option<EntityHandle>);
+pub type MockPoseOverrideLayerMap = BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>;
 
 #[derive(Debug, Clone)]
 struct MockActor {
@@ -54,9 +86,12 @@ struct MockActor {
     bones: Vec<(u16, TransformPod)>,
     six_dof_effectors: BTreeMap<u16, MockSixDofEffector>,
     garment_states: BTreeMap<u8, (u8, i32, i32, f32)>,
+    garment_actions: BTreeMap<u8, (u8, GarmentActionKind, f32)>,
+    cloth_reset_count: u64,
+    ik_control: (bool, bool, bool),
     cloth_colliders: Option<Vec<ClothCapsuleTuple>>,
     euphoria_handoff: Option<EuphoriaHandoffTuple>,
-    pose_override_layers: BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>,
+    pose_override_layers: MockPoseOverrideLayerMap,
     head_visibility: Option<(bool, f32)>,
 }
 
@@ -134,6 +169,8 @@ pub struct MockBridge {
     last_pose_overrides: BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
     ground_z: f32,
     ground_normal: [f32; 3],
+    ground_material_hash: u32,
+    probe_surfaces: Vec<MockProbeSurface>,
     wanted_level: u8,
     weather_hash: InternedId,
     time_of_day_sec: u32,
@@ -167,6 +204,7 @@ pub struct MockBridge {
     active_blips: BTreeMap<InternedId, MockBlip>,
     door_locks: BTreeMap<u64, bool>,
     active_ai_packages: BTreeMap<EntityHandle, MockAiPackageTask>,
+    tpose_clip_hashes: BTreeSet<InternedId>,
 }
 
 impl Default for MockBridge {
@@ -200,6 +238,8 @@ impl MockBridge {
             last_pose_overrides: BTreeMap::new(),
             ground_z: 0.0,
             ground_normal: [0.0, 0.0, 1.0],
+            ground_material_hash: 0,
+            probe_surfaces: Vec::new(),
             wanted_level: 0,
             weather_hash: 0,
             time_of_day_sec: 43_200,
@@ -233,6 +273,7 @@ impl MockBridge {
             active_blips: BTreeMap::new(),
             door_locks: BTreeMap::new(),
             active_ai_packages: BTreeMap::new(),
+            tpose_clip_hashes: BTreeSet::new(),
         }
     }
 
@@ -291,6 +332,29 @@ impl MockBridge {
         }
     }
 
+    /// Set the base floor elevation (`z`, meters) returned by mock ground probes.
+    pub fn set_ground_z(&mut self, ground_z: f32) {
+        if ground_z.is_finite() {
+            self.ground_z = ground_z;
+        }
+    }
+
+    /// Set the material hash reported for hits against the base ground plane.
+    pub fn set_ground_material_hash(&mut self, material_hash: u32) {
+        self.ground_material_hash = material_hash;
+    }
+
+    /// Register an additional mock surface volume (step, stair, ledge, ramp, vehicle, platform)
+    /// queried by `raycast_surface` and `probe_world_batch`.
+    pub fn add_probe_surface(&mut self, surface: MockProbeSurface) {
+        self.probe_surfaces.push(surface);
+    }
+
+    /// Remove all registered mock probe surface volumes.
+    pub fn clear_probe_surfaces(&mut self) {
+        self.probe_surfaces.clear();
+    }
+
     /// Spawn a deterministic mock actor with explicit `SkeletonMetrics` (e.g., 5'0" or 6'5").
     pub fn spawn_actor(
         &mut self,
@@ -329,6 +393,7 @@ impl MockBridge {
             vehicle_seat: None,
             interior_id: 0,
             active_weapon_hash: 0,
+            anatomy_key: AnatomyIdentityKey::default(),
         };
 
         self.actors.insert(
@@ -338,6 +403,9 @@ impl MockBridge {
                 bones: default_biped_bones(root, skeleton),
                 six_dof_effectors: BTreeMap::new(),
                 garment_states: BTreeMap::new(),
+                garment_actions: BTreeMap::new(),
+                cloth_reset_count: 0,
+                ik_control: (false, false, false),
                 cloth_colliders: None,
                 euphoria_handoff: None,
                 pose_override_layers: BTreeMap::new(),
@@ -345,6 +413,21 @@ impl MockBridge {
             },
         );
         handle
+    }
+
+    /// Override an actor's `AnatomyIdentityKey` at runtime (debug test hook).
+    pub fn set_actor_anatomy_key(
+        &mut self,
+        handle: EntityHandle,
+        anatomy_key: AnatomyIdentityKey,
+    ) -> bool {
+        if let Some(actor) = self.actors.get_mut(&handle.raw) {
+            if actor.snapshot.handle.gen == handle.gen {
+                actor.snapshot.anatomy_key = anatomy_key;
+                return true;
+            }
+        }
+        false
     }
 
     /// Override an actor's bone transforms at runtime (debug test hook).
@@ -666,6 +749,30 @@ impl MockBridge {
         self.last_pose_overrides.get(&handle).map(Vec::as_slice)
     }
 
+    pub fn actor_root(&self, handle: EntityHandle) -> Option<TransformPod> {
+        self.actors
+            .get(&handle.raw)
+            .filter(|a| a.snapshot.handle.gen == handle.gen)
+            .map(|a| a.snapshot.root)
+    }
+
+    pub fn actor_bones(&self, handle: EntityHandle) -> Option<&[(u16, TransformPod)]> {
+        self.actors
+            .get(&handle.raw)
+            .filter(|a| a.snapshot.handle.gen == handle.gen)
+            .map(|a| a.bones.as_slice())
+    }
+
+    pub fn actor_pose_override_layers(
+        &self,
+        handle: EntityHandle,
+    ) -> Option<&MockPoseOverrideLayerMap> {
+        self.actors
+            .get(&handle.raw)
+            .filter(|a| a.snapshot.handle.gen == handle.gen)
+            .map(|a| &a.pose_override_layers)
+    }
+
     pub fn actor_six_dof_effectors(
         &self,
         handle: EntityHandle,
@@ -685,6 +792,31 @@ impl MockBridge {
             .get(&actor.raw)
             .filter(|a| a.snapshot.handle.gen == actor.gen)
             .and_then(|a| a.garment_states.get(&slot).copied())
+    }
+
+    pub fn actor_garment_action(
+        &self,
+        actor: EntityHandle,
+        slot_id: u8,
+    ) -> Option<(u8, GarmentActionKind, f32)> {
+        self.actors
+            .get(&actor.raw)
+            .filter(|a| a.snapshot.handle.gen == actor.gen)
+            .and_then(|a| a.garment_actions.get(&slot_id).copied())
+    }
+
+    pub fn actor_cloth_reset_count(&self, actor: EntityHandle) -> u64 {
+        self.actors
+            .get(&actor.raw)
+            .filter(|a| a.snapshot.handle.gen == actor.gen)
+            .map_or(0, |a| a.cloth_reset_count)
+    }
+
+    pub fn actor_ik_control(&self, actor: EntityHandle) -> Option<(bool, bool, bool)> {
+        self.actors
+            .get(&actor.raw)
+            .filter(|a| a.snapshot.handle.gen == actor.gen)
+            .map(|a| a.ik_control)
     }
 
     pub fn injected_cloth_colliders(
@@ -880,13 +1012,27 @@ impl MockBridge {
                     a.euphoria_handoff = Some((*stiffness, bone_velocities.clone()));
                 }
             }
+            SceneCommand::SetPedIkControl {
+                actor,
+                disable_leg_ik,
+                disable_torso_ik,
+                disable_head_ik,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.ik_control = (*disable_leg_ik, *disable_torso_ik, *disable_head_ik);
+                }
+            }
             SceneCommand::ApplyBonePoseOverrides {
                 actor,
+                clip_hash,
                 bone_mask,
                 additive,
                 weight,
                 overrides,
-                ..
             } => {
                 if !self.is_valid_actor(*actor) {
                     *dropped += 1;
@@ -899,25 +1045,31 @@ impl MockBridge {
                             self.last_pose_overrides.remove(actor);
                             a.bones = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
                         } else {
-                            let layers = collect_fk_layers(&a.pose_override_layers);
-                            a.bones = solve_fk_world_bones_layered(
+                            a.bones = solve_mock_fk_bones(
                                 a.snapshot.root,
                                 a.snapshot.skeleton,
-                                &layers,
+                                &a.pose_override_layers,
                             );
                         }
                     }
                 } else {
                     self.pose_override_apply_count += 1;
                     self.last_pose_overrides.insert(*actor, overrides.clone());
+                    let is_tpose = !*additive && self.tpose_clip_hashes.contains(clip_hash);
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        let mut stored = overrides.clone();
+                        if is_tpose {
+                            crate::bones::retarget_tpose_overrides_to_default_biped(
+                                a.snapshot.skeleton,
+                                &mut stored,
+                            );
+                        }
                         a.pose_override_layers
-                            .insert(*bone_mask, (*additive, *weight, overrides.clone()));
-                        let layers = collect_fk_layers(&a.pose_override_layers);
-                        a.bones = solve_fk_world_bones_layered(
+                            .insert(*bone_mask, (*additive, *weight, stored));
+                        a.bones = solve_mock_fk_bones(
                             a.snapshot.root,
                             a.snapshot.skeleton,
-                            &layers,
+                            &a.pose_override_layers,
                         );
                     }
                 }
@@ -964,6 +1116,7 @@ impl MockBridge {
                             wearables: a.snapshot.wearables,
                             outfit_hash: a.snapshot.outfit_hash,
                             garment_states: a.garment_states.clone(),
+                            garment_actions: a.garment_actions.clone(),
                         },
                     );
                 }
@@ -985,6 +1138,7 @@ impl MockBridge {
                             snap.wearables.contains(WearableFlags::MASK),
                         );
                         a.garment_states = snap.garment_states;
+                        a.garment_actions = snap.garment_actions;
                         cur_wearables = a.snapshot.wearables;
                         cur_outfit = a.snapshot.outfit_hash;
                     }
@@ -1088,6 +1242,42 @@ impl MockBridge {
                 if let Some(a) = self.actors.get_mut(&actor.raw) {
                     a.garment_states
                         .insert(*slot, (*state, *drawable, *texture, *thickness_mm));
+                }
+            }
+            SceneCommand::ApplyGarmentAction {
+                actor,
+                slot_id,
+                state_id,
+                action,
+                thickness_mm,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.garment_actions
+                        .insert(*slot_id, (*state_id, *action, *thickness_mm));
+                    if let GarmentActionKind::ComponentSwap {
+                        drawable_id,
+                        texture_id,
+                        ..
+                    } = *action
+                    {
+                        a.garment_states.insert(
+                            *slot_id,
+                            (*state_id, drawable_id, texture_id, *thickness_mm),
+                        );
+                    }
+                }
+            }
+            SceneCommand::ResetActorCloth { actor } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.cloth_reset_count = a.cloth_reset_count.saturating_add(1);
                 }
             }
             SceneCommand::InjectClothColliders {
@@ -1728,6 +1918,15 @@ impl MockBridge {
                         self.anim_clip_names.insert(*hash, name.clone());
                     }
                 }
+                NativeCommand::RegisterPropNames { prop_names } => {
+                    for (hash, name) in prop_names {
+                        self.stream_ledger.register_name(
+                            StreamResourceKind::Model,
+                            *hash,
+                            name.clone(),
+                        );
+                    }
+                }
                 NativeCommand::RequestStreamAsset { kind, hash, name } => {
                     let newly = self.stream_ledger.request(*kind, *hash, name.as_deref(), tick);
                     if newly {
@@ -1809,24 +2008,62 @@ impl MockBridge {
     }
 }
 
-fn collect_fk_layers(
+/// Solve MockBridge FK bone transforms while normalizing canonical rest-relative `SKEL_Pelvis`
+/// translations (`-1.20 < z < 0.45 m`) by `rest_pelvis_z` + proportional leg scale, matching
+/// `backlot_stage::pose_eval` and `grounding` so `.bclip` actors never evaluate underground.
+fn solve_mock_fk_bones(
+    root: TransformPod,
+    skel: SkeletonMetrics,
     map: &BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>,
-) -> Vec<(&[BonePoseOverride], bool, f32)> {
-    let mut layers = Vec::with_capacity(map.len());
-    for (additive, weight, overrides) in map.values() {
-        if !*additive {
-            layers.push((overrides.as_slice(), false, *weight));
+) -> Vec<(u16, TransformPod)> {
+    let rest_pelvis_z = skel.pelvis_height_mm as f32 / 1000.0;
+    let avg_pelvis_z =
+        (SkeletonMetrics::preset_average().pelvis_height_mm as f32 / 1000.0).max(0.001);
+    let pelvis_scale = (rest_pelvis_z / avg_pelvis_z).clamp(0.5, 1.8);
+
+    let mut owned: Vec<(Vec<BonePoseOverride>, bool, f32)> = Vec::with_capacity(map.len());
+    for pass_additive in [false, true] {
+        for (additive, weight, overrides) in map.values() {
+            if *additive != pass_additive {
+                continue;
+            }
+            if !*additive {
+                let mut adjusted = Vec::with_capacity(overrides.len());
+                for ov in overrides {
+                    if ov.bone_id == crate::bones::SKEL_PELVIS {
+                        if let Some(t) = ov.local_translation {
+                            if t[2].is_finite() && t[2] < 0.45 && t[2] > -1.20 {
+                                let mut a = *ov;
+                                a.local_translation = Some([
+                                    t[0] * pelvis_scale,
+                                    t[1] * pelvis_scale,
+                                    rest_pelvis_z + t[2] * pelvis_scale,
+                                ]);
+                                adjusted.push(a);
+                                continue;
+                            }
+                        }
+                    }
+                    adjusted.push(*ov);
+                }
+                owned.push((adjusted, false, *weight));
+            } else {
+                owned.push((overrides.clone(), true, *weight));
+            }
         }
     }
-    for (additive, weight, overrides) in map.values() {
-        if *additive {
-            layers.push((overrides.as_slice(), true, *weight));
-        }
-    }
-    layers
+    let refs: Vec<(&[BonePoseOverride], bool, f32)> = owned
+        .iter()
+        .map(|(v, add, w)| (v.as_slice(), *add, *w))
+        .collect();
+    solve_fk_world_bones_layered(root, skel, &refs)
 }
 
 impl GameBridge for MockBridge {
+    fn register_tpose_clip(&mut self, clip_hash: InternedId) {
+        self.tpose_clip_hashes.insert(clip_hash);
+    }
+
     fn capabilities(&self) -> BridgeCapabilities {
         BridgeCapabilities {
             supports_additive_bone_masks: true,
@@ -2011,25 +2248,188 @@ impl GameBridge for MockBridge {
         origin: [f32; 3],
         dir: [f32; 3],
         max_dist: f32,
-        _ignore: &[EntityHandle],
+        ignore: &[EntityHandle],
     ) -> Option<SurfaceHit> {
-        if dir[2] >= -1e-5 {
+        let start = glam::Vec3::from_array(origin);
+        let dir_v = glam::Vec3::from_array(dir);
+        if !start.is_finite() || !dir_v.is_finite() || !max_dist.is_finite() || max_dist < 0.0 {
             return None;
         }
-        let t = (self.ground_z - origin[2]) / dir[2];
-        if t < 0.0 || t > max_dist {
+        let dir_len = dir_v.length();
+        if dir_len <= 1e-6 {
             return None;
         }
+        let unit_dir = dir_v / dir_len;
+        let scaled_max = max_dist * dir_len;
+        let end = (start + unit_dir * scaled_max).to_array();
+        let req = WorldProbeRequest {
+            start: origin,
+            end,
+            shape: WorldProbeShape::Ray,
+            mask: WorldProbeMask(u32::MAX),
+            ignore: ignore.to_vec(),
+        };
+        let hit = self.eval_world_probe(&req)?;
         Some(SurfaceHit {
-            position: [origin[0] + dir[0] * t, origin[1] + dir[1] * t, self.ground_z],
-            normal: self.ground_normal,
-            distance: t,
-            hit_entity: None,
+            position: hit.position,
+            normal: hit.normal,
+            distance: hit.distance / dir_len,
+            hit_entity: hit.hit_entity,
         })
+    }
+
+    fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
+        requests.iter().map(|req| self.eval_world_probe(req)).collect()
     }
 
     fn is_online_session_active(&mut self) -> bool {
         self.online_session_active
+    }
+}
+
+impl MockBridge {
+    fn probe_mask_matches(mask: WorldProbeMask, kind: ProbeEntityKind) -> bool {
+        match kind {
+            ProbeEntityKind::StaticWorld => mask.intersects(WorldProbeMask::WORLD),
+            ProbeEntityKind::Vehicle => mask.intersects(WorldProbeMask::VEHICLES),
+            ProbeEntityKind::Ped => mask.intersects(WorldProbeMask::PEDS),
+            ProbeEntityKind::Object => mask.intersects(WorldProbeMask::OBJECTS),
+            ProbeEntityKind::Unknown => mask.bits() != 0,
+        }
+    }
+
+    fn intersect_probe_surface(
+        start: glam::Vec3,
+        dir: glam::Vec3,
+        max_dist: f32,
+        radius: f32,
+        surface: &MockProbeSurface,
+    ) -> Option<WorldProbeHit> {
+        let min_v = glam::Vec3::from_array(surface.min);
+        let max_v = glam::Vec3::from_array(surface.max);
+        if !min_v.is_finite() || !max_v.is_finite() {
+            return None;
+        }
+        let lo = min_v.min(max_v);
+        let hi = min_v.max(max_v);
+        let bmin = [lo.x - radius, lo.y - radius, lo.z - radius];
+        let bmax = [hi.x + radius, hi.y + radius, hi.z + radius];
+        let s = start.to_array();
+        let d = dir.to_array();
+
+        let mut t_min = 0.0f32;
+        let mut t_max = max_dist;
+        let mut hit_axis: Option<(usize, f32)> = None;
+
+        for i in 0..3 {
+            if d[i].abs() <= 1e-7 {
+                if s[i] < bmin[i] || s[i] > bmax[i] {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d[i];
+                let mut t1 = (bmin[i] - s[i]) * inv;
+                let mut t2 = (bmax[i] - s[i]) * inv;
+                let mut n_sign = -1.0f32;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                    n_sign = 1.0;
+                }
+                if t1 > t_min {
+                    t_min = t1;
+                    hit_axis = Some((i, n_sign));
+                }
+                t_max = t_max.min(t2);
+                if t_min > t_max {
+                    return None;
+                }
+            }
+        }
+        if t_min < 0.0 || t_min > max_dist {
+            return None;
+        }
+
+        let center_hit = start + dir * t_min;
+        let clamped_pos = [
+            center_hit.x.clamp(lo.x, hi.x),
+            center_hit.y.clamp(lo.y, hi.y),
+            center_hit.z.clamp(lo.z, hi.z),
+        ];
+
+        let custom_n = glam::Vec3::from_array(surface.normal);
+        let normal = if custom_n.is_finite() && custom_n.length_squared() > 1e-6 {
+            custom_n.normalize().to_array()
+        } else if let Some((axis, sign)) = hit_axis {
+            let mut n = [0.0f32; 3];
+            n[axis] = sign;
+            n
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+
+        Some(WorldProbeHit {
+            position: clamped_pos,
+            normal,
+            distance: t_min,
+            hit_entity: surface.entity,
+            entity_kind: surface.entity_kind,
+            entity_transform: surface.entity_transform,
+            material_hash: surface.material_hash,
+        })
+    }
+
+    fn eval_world_probe(&self, req: &WorldProbeRequest) -> Option<WorldProbeHit> {
+        let start = glam::Vec3::from_array(req.start);
+        let end = glam::Vec3::from_array(req.end);
+        if !start.is_finite() || !end.is_finite() {
+            return None;
+        }
+        let delta = end - start;
+        let len = delta.length();
+        if !len.is_finite() || len <= 1e-6 {
+            return None;
+        }
+        let dir = delta / len;
+        let radius = match req.shape {
+            WorldProbeShape::Ray => 0.0,
+            WorldProbeShape::SweptSphere { radius_m } if radius_m.is_finite() => {
+                radius_m.max(0.0)
+            }
+            WorldProbeShape::SweptSphere { .. } => return None,
+        };
+
+        let mut best: Option<WorldProbeHit> = None;
+
+        for surface in &self.probe_surfaces {
+            if !Self::probe_mask_matches(req.mask, surface.entity_kind) {
+                continue;
+            }
+            if surface.entity.is_some_and(|e| req.ignore.contains(&e)) {
+                continue;
+            }
+            if let Some(hit) = Self::intersect_probe_surface(start, dir, len, radius, surface) {
+                if best.is_none_or(|b| hit.distance < b.distance) {
+                    best = Some(hit);
+                }
+            }
+        }
+
+        if req.mask.intersects(WorldProbeMask::WORLD) && dir.z < -1e-5 {
+            let t = (self.ground_z + radius - start.z) / dir.z;
+            if t >= 0.0 && t <= len && best.is_none_or(|b| t < b.distance) {
+                best = Some(WorldProbeHit {
+                    position: [start.x + dir.x * t, start.y + dir.y * t, self.ground_z],
+                    normal: self.ground_normal,
+                    distance: t,
+                    hit_entity: None,
+                    entity_kind: ProbeEntityKind::StaticWorld,
+                    entity_transform: None,
+                    material_hash: self.ground_material_hash,
+                });
+            }
+        }
+
+        best
     }
 }
 
@@ -2204,12 +2604,14 @@ mod tests {
             bone_id: 24818,
             local_translation: Some([0.0, 0.0, 0.1]),
             local_rotation: None,
+            local_scale: None,
             weight: 1.0,
         }];
         let ov_b = vec![BonePoseOverride {
             bone_id: 31086,
             local_translation: Some([0.0, 0.2, 0.0]),
             local_rotation: None,
+            local_scale: None,
             weight: 1.0,
         }];
 
@@ -2390,5 +2792,209 @@ mod tests {
         bridge.trigger_prompt_completed(42);
         assert_eq!(bridge.drain_completed_prompts(), vec![42]);
         assert!(bridge.drain_completed_prompts().is_empty());
+    }
+
+    #[test]
+    fn mock_bridge_tracks_garment_actions_cloth_reset_and_ik_control() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            7,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let stale = EntityHandle::new(999, 1);
+
+        let action = GarmentActionKind::ComponentSwap {
+            item_hash: 0xAA11,
+            drawable_id: 14,
+            texture_id: 3,
+            drop_as_prop: false,
+        };
+        let cmds = [
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SnapshotActorAppearance { actor, scene: 5 },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyGarmentAction {
+                    actor,
+                    slot_id: 4,
+                    state_id: 2,
+                    action,
+                    thickness_mm: 4.0,
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ResetActorCloth { actor },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetPedIkControl {
+                    actor,
+                    disable_leg_ik: true,
+                    disable_torso_ik: false,
+                    disable_head_ik: true,
+                },
+            },
+            // Stale handles must be rejected and counted.
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyGarmentAction {
+                    actor: stale,
+                    slot_id: 4,
+                    state_id: 2,
+                    action,
+                    thickness_mm: 1.0,
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ResetActorCloth { actor: stale },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::SetPedIkControl {
+                    actor: stale,
+                    disable_leg_ik: true,
+                    disable_torso_ik: true,
+                    disable_head_ik: true,
+                },
+            },
+        ];
+
+        assert_eq!(bridge.execute_commands(1, &cmds), 3);
+        assert_eq!(bridge.actor_garment_action(actor, 4), Some((2, action, 4.0)));
+        assert_eq!(bridge.actor_garment_state(actor, 4), Some((2, 14, 3, 4.0)));
+        assert_eq!(bridge.actor_cloth_reset_count(actor), 1);
+        assert_eq!(bridge.actor_ik_control(actor), Some((true, false, true)));
+
+        // Appearance restore clears garment action applied after snapshot.
+        assert_eq!(
+            bridge.execute_commands(
+                2,
+                &[StampedCommand {
+                    issued_tick: 2,
+                    command: SceneCommand::RestoreActorAppearance { actor, scene: 5 },
+                }]
+            ),
+            0
+        );
+        assert_eq!(bridge.actor_garment_action(actor, 4), None);
+        assert_eq!(bridge.actor_garment_state(actor, 4), None);
+    }
+
+    #[test]
+    fn mock_bridge_probe_world_batch_handles_rays_swept_spheres_masks_ignore_and_platforms() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        bridge.set_ground_z(0.0);
+        bridge.set_ground_material_hash(0x1111);
+
+        // Stair tread static surface at z = [0.0, 0.20] over x in [1.0, 2.0].
+        bridge.add_probe_surface(MockProbeSurface {
+            material_hash: 0x2222,
+            ..MockProbeSurface::flat_box([1.0, -1.0, 0.0], [2.0, 1.0, 0.20])
+        });
+
+        // Moving vehicle deck at z = [0.40, 0.60] over x in [3.0, 5.0].
+        let veh = EntityHandle::new(50, 1);
+        let veh_tf = TransformPod::from_glam(
+            glam::Vec3::new(4.0, 0.0, 0.50),
+            glam::Quat::from_rotation_z(0.5),
+        );
+        bridge.add_probe_surface(MockProbeSurface {
+            min: [3.0, -1.0, 0.40],
+            max: [5.0, 1.0, 0.60],
+            normal: [0.0, 0.0, 1.0],
+            entity: Some(veh),
+            entity_kind: ProbeEntityKind::Vehicle,
+            entity_transform: Some(veh_tf),
+            material_hash: 0x3333,
+        });
+
+        let reqs = [
+            // 0: Ray hits base floor at z = 0.0.
+            WorldProbeRequest {
+                start: [0.0, 0.0, 1.0],
+                end: [0.0, 0.0, -1.0],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            },
+            // 1: Swept sphere (r=0.05) hits stair tread top at z = 0.20 (center travels 0.75m).
+            WorldProbeRequest {
+                start: [1.5, 0.0, 1.0],
+                end: [1.5, 0.0, -0.5],
+                shape: WorldProbeShape::SweptSphere { radius_m: 0.05 },
+                mask: WorldProbeMask::WORLD,
+                ignore: Vec::new(),
+            },
+            // 2: Ray hits vehicle deck with entity_transform preserved.
+            WorldProbeRequest {
+                start: [4.0, 0.0, 1.2],
+                end: [4.0, 0.0, -0.5],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            },
+            // 3: Same ray ignoring vehicle falls through to base ground at z = 0.0.
+            WorldProbeRequest {
+                start: [4.0, 0.0, 1.2],
+                end: [4.0, 0.0, -0.5],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: vec![veh],
+            },
+            // 4: Mask WORLD only ignores Vehicle deck and hits base ground at z = 0.0.
+            WorldProbeRequest {
+                start: [4.0, 0.0, 1.2],
+                end: [4.0, 0.0, -0.5],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::WORLD,
+                ignore: Vec::new(),
+            },
+            // 5: Non-finite swept sphere radius returns None cleanly.
+            WorldProbeRequest {
+                start: [0.0, 0.0, 1.0],
+                end: [0.0, 0.0, -1.0],
+                shape: WorldProbeShape::SweptSphere { radius_m: f32::NAN },
+                mask: WorldProbeMask::WORLD,
+                ignore: Vec::new(),
+            },
+        ];
+
+        let hits = bridge.probe_world_batch(&reqs);
+        assert_eq!(hits.len(), 6);
+
+        let h0 = hits[0].unwrap();
+        assert!((h0.position[2] - 0.0).abs() < 1e-5);
+        assert!((h0.distance - 1.0).abs() < 1e-5);
+        assert_eq!(h0.material_hash, 0x1111);
+        assert_eq!(h0.entity_kind, ProbeEntityKind::StaticWorld);
+
+        let h1 = hits[1].unwrap();
+        assert!((h1.position[2] - 0.20).abs() < 1e-5);
+        assert!((h1.distance - 0.75).abs() < 1e-5);
+        assert_eq!(h1.normal, [0.0, 0.0, 1.0]);
+        assert_eq!(h1.material_hash, 0x2222);
+
+        let h2 = hits[2].unwrap();
+        assert!((h2.position[2] - 0.60).abs() < 1e-5);
+        assert_eq!(h2.hit_entity, Some(veh));
+        assert_eq!(h2.entity_kind, ProbeEntityKind::Vehicle);
+        assert_eq!(h2.entity_transform, Some(veh_tf));
+        assert_eq!(h2.material_hash, 0x3333);
+
+        let h3 = hits[3].unwrap();
+        assert!((h3.position[2] - 0.0).abs() < 1e-5);
+        assert_eq!(h3.hit_entity, None);
+
+        let h4 = hits[4].unwrap();
+        assert!((h4.position[2] - 0.0).abs() < 1e-5);
+        assert_eq!(h4.entity_kind, ProbeEntityKind::StaticWorld);
+
+        assert!(hits[5].is_none());
     }
 }

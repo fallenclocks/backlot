@@ -8,12 +8,26 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
+    affordance::AnchorModelEntry,
+    body_profile::BodyProfileSpec,
     contact_driver::ContactDriverSpec,
+    corridor::{CorridorBiomechanics, DepthWaypoint},
     garment::{GarmentRuleSpec, GarmentSlot, GarmentState},
     ik::EffectorAlignMode,
     pose_match::EntryMatchMode,
     spring_bones::SpringBoneSpec,
 };
+
+/// Backward-compatible default playback-rate scaling range `[min_rate, max_rate]` across
+/// normalized scene intensity (`0.0..=1.0`) when neither `NodeSpec::intensity_rate_range` nor
+/// `SceneSpec::intensity_rate_range` is authored.
+pub const DEFAULT_INTENSITY_RATE_RANGE: [f32; 2] = [0.70, 1.50];
+
+/// Minimum legal rate bound in `intensity_rate_range`.
+pub const MIN_INTENSITY_RATE: f32 = 0.1;
+
+/// Maximum legal rate bound in `intensity_rate_range`.
+pub const MAX_INTENSITY_RATE: f32 = 4.0;
 
 #[derive(Debug, Error)]
 pub enum ManifestParseError {
@@ -21,6 +35,13 @@ pub enum ManifestParseError {
     Toml(#[from] toml::de::Error),
     #[error("unsupported schema_version {0} (expected 1)")]
     UnsupportedSchemaVersion(u32),
+    #[error("invalid intensity_rate_range [{lo}, {hi}] at `{field}`: {reason}")]
+    InvalidIntensityRateRange {
+        field: String,
+        lo: f32,
+        hi: f32,
+        reason: &'static str,
+    },
 }
 
 /// Optional pack-local asset paths and streaming declarations.
@@ -66,6 +87,10 @@ pub struct PackManifest {
     pub spring_bones: Vec<SpringBoneSpec>,
     #[serde(default)]
     pub garment_states: BTreeMap<String, GarmentRuleSpec>,
+    #[serde(default)]
+    pub body_profiles: Vec<BodyProfileSpec>,
+    #[serde(default)]
+    pub anchor_models: Vec<AnchorModelEntry>,
     #[serde(default)]
     pub vfs_mounts: Vec<VfsMountSpec>,
     #[serde(default)]
@@ -270,6 +295,14 @@ pub struct ApproachSpec {
     pub clearance_radius_m: f32,
     #[serde(default)]
     pub warp_duration_sec: Option<f32>,
+    /// When `true`, orient both actors cleanly face-to-face on Stage-2 scene entry at the
+    /// resolved separation distance (`pair_separation_m` or dynamic reach separation).
+    #[serde(default)]
+    pub pair_align_facing: bool,
+    /// Optional nominal horizontal separation in meters between paired actors when
+    /// `pair_align_facing = true` (adjusted proportionally by pair torso depth).
+    #[serde(default)]
+    pub pair_separation_m: Option<f32>,
 }
 
 impl Default for ApproachSpec {
@@ -281,6 +314,8 @@ impl Default for ApproachSpec {
             max_slope_deg: default_max_slope_deg(),
             clearance_radius_m: default_clearance_radius_m(),
             warp_duration_sec: None,
+            pair_align_facing: false,
+            pair_separation_m: None,
         }
     }
 }
@@ -371,6 +406,8 @@ pub struct SceneSpec {
     pub trigger: Option<SceneTriggerSpec>,
     #[serde(default)]
     pub approach: ApproachSpec,
+    #[serde(default)]
+    pub intensity_rate_range: Option<[f32; 2]>,
     pub roles: Vec<RoleSpec>,
     pub nodes: Vec<NodeSpec>,
     #[serde(default)]
@@ -434,7 +471,7 @@ pub enum SocketKind {
 }
 
 /// Named mesh/bone socket declared in `[sockets.<name>]` for anatomical or prop contact targeting.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SocketSpec {
     pub parent_bone: String,
@@ -468,6 +505,22 @@ pub struct SocketSpec {
     pub max_squish_mm: Option<f32>,
     #[serde(default)]
     pub sdf_path: Option<String>,
+    #[serde(default)]
+    pub depth_waypoints: Vec<DepthWaypoint>,
+    #[serde(default)]
+    pub hold_aim_angle_deg: Option<f32>,
+    #[serde(default)]
+    pub approach_angle_deg: Option<f32>,
+    #[serde(default)]
+    pub segment_lengths_m: Vec<f32>,
+    #[serde(default)]
+    pub bend_cone_range_deg: Option<f32>,
+    #[serde(default)]
+    pub biomechanics: Option<CorridorBiomechanics>,
+    #[serde(default)]
+    pub stroke_drag: Option<f32>,
+    #[serde(default)]
+    pub stroke_follow_through: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +543,11 @@ pub struct ContactAnchorSpec {
     pub source_bone: Option<String>,
     #[serde(default)]
     pub target_bone: Option<String>,
+    /// Optional list of candidate corridor sockets/bones on `target_role` dynamically arbitrated
+    /// per tick via `select_best_corridor(...)` (aim-weighted + rear-hemisphere rejection +
+    /// hysteresis stickiness) when `kind == CorridorAlign`.
+    #[serde(default)]
+    pub candidate_target_bones: Vec<String>,
     #[serde(default)]
     pub offset_local: [f32; 3],
     #[serde(default)]
@@ -498,6 +556,24 @@ pub struct ContactAnchorSpec {
     pub min_depth_m: Option<f32>,
     #[serde(default)]
     pub max_depth_m: Option<f32>,
+}
+
+impl ContactAnchorSpec {
+    /// Collect all non-empty target socket/bone names (`target_bone` followed by unique entries
+    /// from `candidate_target_bones`).
+    pub fn resolved_target_candidates(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if let Some(tb) = self.target_bone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(tb);
+        }
+        for c in &self.candidate_target_bones {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -515,6 +591,10 @@ pub struct NodeSpec {
     pub euphoria_stiffness: BTreeMap<String, f32>,
     #[serde(default)]
     pub contact_anchor: Option<ContactAnchorSpec>,
+    /// Optional additional simultaneous contact anchors/corridors active on this node (e.g.
+    /// dual-hand, mouth + pelvis, or 3+ actor scenes), evaluated alongside `contact_anchor`.
+    #[serde(default)]
+    pub contact_anchors: Vec<ContactAnchorSpec>,
     #[serde(default)]
     pub contact_profile: Option<String>,
     #[serde(default)]
@@ -532,6 +612,16 @@ pub struct NodeSpec {
     pub entry_match: EntryMatchMode,
     #[serde(default)]
     pub inertialize_half_life_sec: Option<f32>,
+    #[serde(default)]
+    pub intensity_rate_range: Option<[f32; 2]>,
+}
+
+impl NodeSpec {
+    /// Iterate over every contact anchor on this node (`contact_anchor` followed by all
+    /// entries in `contact_anchors`).
+    pub fn all_contact_anchors(&self) -> impl Iterator<Item = &ContactAnchorSpec> {
+        self.contact_anchor.iter().chain(self.contact_anchors.iter())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -819,13 +909,67 @@ pub struct AnimLayerSpec {
     pub condition: LayerConditionNode,
 }
 
+/// Validate an explicit `intensity_rate_range = [lo, hi]` pair.
+/// Rejects non-finite values, `lo < 0.1`, `hi > 4.0`, or `lo > hi`.
+pub fn validate_intensity_rate_range(
+    range: [f32; 2],
+    field: impl Into<String>,
+) -> Result<(), ManifestParseError> {
+    let [lo, hi] = range;
+    let reason = if !lo.is_finite() || !hi.is_finite() {
+        Some("values must be finite")
+    } else if lo < MIN_INTENSITY_RATE {
+        Some("min rate must be >= 0.1")
+    } else if hi > MAX_INTENSITY_RATE {
+        Some("max rate must be <= 4.0")
+    } else if lo > hi {
+        Some("min rate must be <= max rate")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(ManifestParseError::InvalidIntensityRateRange {
+            field: field.into(),
+            lo,
+            hi,
+            reason,
+        });
+    }
+    Ok(())
+}
+
+impl PackManifest {
+    /// Validate manifest-level invariants (schema version and `intensity_rate_range` bounds on all
+    /// scenes and nodes).
+    pub fn validate(&self) -> Result<(), ManifestParseError> {
+        if self.schema_version != 1 {
+            return Err(ManifestParseError::UnsupportedSchemaVersion(
+                self.schema_version,
+            ));
+        }
+        for (s_idx, scene) in self.scenes.iter().enumerate() {
+            if let Some(range) = scene.intensity_rate_range {
+                validate_intensity_rate_range(
+                    range,
+                    format!("scenes[{s_idx}].intensity_rate_range"),
+                )?;
+            }
+            for (n_idx, node) in scene.nodes.iter().enumerate() {
+                if let Some(range) = node.intensity_rate_range {
+                    validate_intensity_rate_range(
+                        range,
+                        format!("scenes[{s_idx}].nodes[{n_idx}].intensity_rate_range"),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn parse_manifest_toml(input: &str) -> Result<PackManifest, ManifestParseError> {
     let manifest: PackManifest = toml::from_str(input)?;
-    if manifest.schema_version != 1 {
-        return Err(ManifestParseError::UnsupportedSchemaVersion(
-            manifest.schema_version,
-        ));
-    }
+    manifest.validate()?;
     Ok(manifest)
 }
 
@@ -904,5 +1048,197 @@ duration_sec = 0.5
         assert!(p1.assets.anim_dicts.is_empty());
         assert!(p1.scenes.iter().all(|s| s.trigger.is_none()));
         assert!(p2.assets.anim_dicts.is_empty());
+    }
+
+    #[test]
+    fn parses_and_validates_scene_and_node_intensity_rate_range() {
+        let valid_toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.rate-range"
+name = "Rate Range Test"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "bpm_dance"
+display_name = "BPM Dance"
+entry_node = "intro"
+intensity_rate_range = [1.0, 1.0]
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "intro"
+duration_sec = 1.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@dance"
+  anim_clip = "intro"
+  bone_mask = "full"
+
+[[scenes.nodes]]
+id = "frenzy"
+duration_sec = 1.0
+intensity_rate_range = [0.8, 1.8]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "acme@dance"
+  anim_clip = "frenzy"
+  bone_mask = "full"
+"#;
+        let parsed = parse_manifest_toml(valid_toml).expect("valid intensity_rate_range must parse");
+        assert_eq!(parsed.scenes[0].intensity_rate_range, Some([1.0, 1.0]));
+        assert_eq!(parsed.scenes[0].nodes[0].intensity_rate_range, None);
+        assert_eq!(
+            parsed.scenes[0].nodes[1].intensity_rate_range,
+            Some([0.8, 1.8])
+        );
+
+        // Real Floss showcase pack locks intensity_rate_range to [1.0, 1.0].
+        let floss_toml = include_str!(
+            "../../../showcase/phase1-pocs/floss-emote/packs/backlot.poc.floss/manifest.toml"
+        );
+        let floss = parse_manifest_toml(floss_toml).expect("floss manifest must parse cleanly");
+        assert_eq!(
+            floss.scenes[0].intensity_rate_range,
+            Some([1.0, 1.0]),
+            "floss_dance scene must lock playback speed to [1.0, 1.0]"
+        );
+
+        // Invalid scene-level & node-level ranges must be rejected cleanly by manifest validation.
+        let cases = [
+            ("[1.5, 0.8]", "min rate must be <= max rate"),
+            ("[0.0, 1.0]", "min rate must be >= 0.1"),
+            ("[0.5, 4.5]", "max rate must be <= 4.0"),
+            ("[nan, 1.0]", "values must be finite"),
+            ("[1.0, inf]", "values must be finite"),
+        ];
+        for (range_lit, expected_reason) in cases {
+            let bad_scene = format!(
+                r#"
+schema_version = 1
+[pack]
+id = "acme.bad-scene"
+name = "Bad Scene"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "s"
+display_name = "S"
+entry_node = "n"
+intensity_rate_range = {range_lit}
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n"
+duration_sec = 1.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a"
+  anim_clip = "c"
+  bone_mask = "full"
+"#
+            );
+            let err = parse_manifest_toml(&bad_scene)
+                .expect_err(&format!("scene intensity_rate_range = {range_lit} must fail"));
+            assert!(
+                matches!(
+                    err,
+                    ManifestParseError::InvalidIntensityRateRange { ref field, reason, .. }
+                        if field == "scenes[0].intensity_rate_range" && reason == expected_reason
+                ),
+                "unexpected error for scene {range_lit}: {err}"
+            );
+
+            let bad_node = format!(
+                r#"
+schema_version = 1
+[pack]
+id = "acme.bad-node"
+name = "Bad Node"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "s"
+display_name = "S"
+entry_node = "n"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n"
+duration_sec = 1.0
+intensity_rate_range = {range_lit}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a"
+  anim_clip = "c"
+  bone_mask = "full"
+"#
+            );
+            let err = parse_manifest_toml(&bad_node)
+                .expect_err(&format!("node intensity_rate_range = {range_lit} must fail"));
+            assert!(
+                matches!(
+                    err,
+                    ManifestParseError::InvalidIntensityRateRange { ref field, reason, .. }
+                        if field == "scenes[0].nodes[0].intensity_rate_range" && reason == expected_reason
+                ),
+                "unexpected error for node {range_lit}: {err}"
+            );
+        }
+
+        // Programmatic NaN mutation caught by `PackManifest::validate()`.
+        let mut mutated = parsed;
+        mutated.scenes[0].intensity_rate_range = Some([f32::NAN, 1.0]);
+        assert!(matches!(
+            mutated.validate(),
+            Err(ManifestParseError::InvalidIntensityRateRange { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_corridor_socket_approach_segments_bend_cone_range_and_waypoint_smoothing() {
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.corridor-v2"
+name = "Corridor V2 Socket Fields"
+version = "1.0.0"
+
+[sockets.corridor_a]
+parent_bone = "SKEL_Pelvis"
+kind = "corridor"
+entry_radius_m = 0.04
+max_depth_m = 0.20
+hold_aim_angle_deg = 36.0
+approach_angle_deg = 105.0
+segment_lengths_m = [0.06, 0.06, 0.06]
+bend_cone_range_deg = 18.0
+
+  [[sockets.corridor_a.depth_waypoints]]
+  depth_m = 0.10
+  offset_local = [0.0, 0.0, 0.02]
+  radius_m = 0.032
+  corner_smoothing = 1.35
+"#;
+        let parsed = parse_manifest_toml(toml).expect("extended socket fields must parse");
+        let sock = parsed.sockets.get("corridor_a").expect("socket present");
+        assert_eq!(sock.approach_angle_deg, Some(105.0));
+        assert_eq!(sock.segment_lengths_m, vec![0.06, 0.06, 0.06]);
+        assert_eq!(sock.bend_cone_range_deg, Some(18.0));
+        assert_eq!(sock.depth_waypoints.len(), 1);
+        assert_eq!(sock.depth_waypoints[0].corner_smoothing, Some(1.35));
+        assert!(!sock.depth_waypoints[0].pre_resolved_corridor_local);
     }
 }

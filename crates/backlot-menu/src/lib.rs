@@ -15,8 +15,9 @@ pub use console::{
 };
 
 pub use creator_overlay::{
-    CreatorOverlayAction, CreatorOverlayState, OverlayTimelineState, OverlayTuningSliders,
-    OverlayWireframeFlags, CREATOR_OVERLAY_ROW_COUNT,
+    BodyCalibrationRegion, CreatorOverlayAction, CreatorOverlayState, OverlayTimelineState,
+    OverlayTuningSliders, OverlayWireframeFlags, BODY_CALIBRATION_STEP_MM,
+    CREATOR_OVERLAY_ROW_COUNT, SOCKET_NUDGE_STEP_MM,
 };
 pub use hotkeys::{
     HotkeyConflict, HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MAX_HOTKEYS,

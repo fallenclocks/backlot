@@ -1,0 +1,360 @@
+schema_version = 1
+
+[pack]
+id = "backlot.poc.tonic-care"
+name = "Backlot Phase 1 PoC: Frontier Tonic Care (2-Actor + Prop + Facial Soft Tissue)"
+version = "0.1.0"
+authors = ["Backlot Framework"]
+min_framework_version = "0.1.0"
+tags = ["paired", "care", "showcase", "prop", "soft_tissue"]
+
+[blender]
+coordinate_space = "z_up_rh"
+forward_axis = "-Y"
+unit_scale = 1.0
+fps = 60
+rig_profile = "rage9_biped_v1"
+root_motion_bone = "SKEL_ROOT"
+
+[assets]
+clips_dir = "clips"
+props = ["p_bottlemedicine01x"]
+
+[bone_masks.full_body_locomotion]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+preserve_cloth_hair = true
+
+# Tip of the spawned frontier medicine bottle (`p_bottlemedicine01x`) held snugly in Arthur's
+# right palm/thumb-index grip. Verified visually in Blender (`tonic_care_scene.blend`, `TonicCare`
+# scene v17 MP4 QA) in canonical `z_up_rh` T-pose (`SKEL_R_Hand`: `-X` fingers, `-Y` thumb, `-Z` palm).
+# `rotation_deg` orients socket `+Y` directly along the bottle's cylindrical neck axis so the
+# corridor solver aligns the actual bottle neck (not the wrist-to-tip chord) into the mouth.
+# `segment_radii_m` (base -> shoulder -> neck/cap) scales automatically from live RAGE
+# `GET_MODEL_DIMENSIONS` when a narrower vial or wider canteen is attached.
+[sockets.tonic_vial_tip]
+parent_bone = "SKEL_R_Hand"
+offset_local = [-0.1051, -0.1320, -0.0981]
+rotation_deg = [-14.06, 0.0, 164.92]
+kind = "point"
+entry_radius_m = 0.010
+segment_radii_m = [0.022, 0.014, 0.010]
+compliance = 0.0
+
+# Target's oral entry corridor anchored to `SKEL_Head` in canonical `z_up_rh`
+# (`-Y` out of face, `+Y` inward into the mouth/throat), biased slightly toward the lower lip
+# for generous nose clearance (`36.6 mm` minimum nose clearance verified across all 240 frames).
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.1106, 0.0357]
+rotation_deg = [0.0, 0.0, 0.0]
+proxy_part = "head"
+kind = "corridor"
+entry_radius_m = 0.024
+min_depth_m = 0.0
+max_depth_m = 0.065
+compliance = 0.0
+hold_aim_angle_deg = 42.0
+approach_angle_deg = 120.0
+stroke_drag = 0.45
+stroke_follow_through = 0.35
+
+[sockets.mouth_entry.biomechanics]
+firmness = 0.25
+friction = 0.30
+responsiveness = 0.75
+
+[[sockets.mouth_entry.depth_waypoints]]
+depth_m = 0.035
+bone = "SKEL_Head"
+offset_local = [0.0, -0.075, 0.032]
+corner_smoothing = 1.0
+radius_m = 0.022
+
+[[sockets.mouth_entry.depth_waypoints]]
+depth_m = 0.065
+bone = "SKEL_Neck_1"
+offset_local = [0.0, -0.015, 0.025]
+corner_smoothing = 0.75
+radius_m = 0.018
+
+# Dynamic size-responsive facial & soft-tissue deformation on the kneeling target, resolving
+# cross-game via `@role:face.*` (`FB_*` on RDR2 / RAGE 8, `FACIAL_*` on GTA V / GTA VI / RAGE 9)
+# in Stage 2 `PostFacialAndHelper` after RAGE's native expression pass.
+# Driven by `anticipated_radial_strain` (smoothly anticipates the incoming cap radius during
+# approach and scales dynamically with bottle taper & measured RAGE prop size) plus lateral/vertical
+# `radial_offset_*` for asymmetric lip and cheek tracking.
+[[contact_drivers]]
+id = "tonic_mouth_soft_tissue"
+target_role = "target"
+source_socket = "mouth_entry"
+inputs = ["anticipated_radial_strain", "radial_strain", "depth_m", "normalized_depth", "radial_offset_x_pos", "radial_offset_x_neg", "radial_offset_z_pos", "radial_offset_z_neg", "axial_velocity_mps", "grip_offset_mm"]
+
+  # Size-proportional anticipatory jaw opening: opens gently for a slim vial, wider for a medicine
+  # bottle neck/shoulder, and automatically wider still for a thicker canteen (`clamp = [0, 44]`).
+  [[contact_drivers.targets]]
+  bone = "@role:face.jaw"
+  channel = "rot_x_deg"
+  source = "anticipated_radial_strain"
+  curve = [[0.0, 0.0], [0.15, 7.0], [0.42, 18.0], [0.75, 30.0], [1.15, 42.0]]
+  clamp = [0.0, 44.0]
+  spring_freq_hz = 6.5
+  damping = 0.65
+
+  # Lower lip drops proportionally to incoming prop radius and wraps inward during insertion.
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_lower"
+  channel = "pos_z_mm"
+  source = "anticipated_radial_strain"
+  curve = [[0.0, 0.0], [0.42, -4.5], [1.0, -10.5]]
+  clamp = [-13.0, 0.0]
+  spring_freq_hz = 7.5
+  damping = 0.55
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_lower"
+  channel = "pos_y_mm"
+  source = "normalized_depth"
+  curve = [[0.0, 0.0], [1.0, 4.5]]
+  spring_freq_hz = 7.0
+  damping = 0.50
+
+  # Skin-drag & reversal follow-through on lips: gently pulls inward on insertion and outward on withdrawal.
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_lower"
+  channel = "pos_y_mm"
+  source = "grip_offset_mm"
+  curve = [[-12.0, -3.0], [0.0, 0.0], [12.0, 3.0]]
+  clamp = [-3.0, 3.0]
+  spring_freq_hz = 8.0
+  damping = 0.58
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_upper"
+  channel = "pos_y_mm"
+  source = "grip_offset_mm"
+  curve = [[-12.0, -2.5], [0.0, 0.0], [12.0, 2.5]]
+  clamp = [-2.5, 2.5]
+  spring_freq_hz = 8.0
+  damping = 0.58
+
+  # Upper lip parts upward proportionally to incoming prop radius and yields slightly if prop shifts high.
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_upper"
+  channel = "pos_z_mm"
+  source = "anticipated_radial_strain"
+  curve = [[0.0, 0.0], [0.42, 3.0], [1.0, 7.0]]
+  clamp = [0.0, 9.0]
+  spring_freq_hz = 7.5
+  damping = 0.55
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_upper"
+  channel = "pos_z_mm"
+  source = "radial_offset_z_pos"
+  curve = [[0.0, 0.0], [0.02, 4.0]]
+  clamp = [0.0, 5.0]
+  spring_freq_hz = 7.5
+  damping = 0.55
+
+  # Left & right cheeks distend outward proportionally to radial strain + asymmetrically with lateral offset.
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_l"
+  channel = "pos_x_mm"
+  source = "radial_strain"
+  curve = [[0.0, 0.0], [0.45, 4.0], [1.0, 10.5]]
+  clamp = [0.0, 14.0]
+  spring_freq_hz = 5.5
+  damping = 0.42
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_l"
+  channel = "pos_x_mm"
+  source = "radial_offset_x_pos"
+  curve = [[0.0, 0.0], [0.02, 6.0]]
+  clamp = [0.0, 8.0]
+  spring_freq_hz = 6.0
+  damping = 0.45
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_l"
+  channel = "scale_uniform"
+  source = "radial_strain"
+  curve = [[0.0, 0.0], [1.0, 0.14]]
+  clamp = [0.0, 0.22]
+  spring_freq_hz = 5.5
+  damping = 0.42
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_r"
+  channel = "pos_x_mm"
+  source = "radial_strain"
+  curve = [[0.0, 0.0], [0.45, -4.0], [1.0, -10.5]]
+  clamp = [-14.0, 0.0]
+  spring_freq_hz = 5.5
+  damping = 0.42
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_r"
+  channel = "pos_x_mm"
+  source = "radial_offset_x_neg"
+  curve = [[0.0, 0.0], [0.02, -6.0]]
+  clamp = [-8.0, 0.0]
+  spring_freq_hz = 6.0
+  damping = 0.45
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.cheek_r"
+  channel = "scale_uniform"
+  source = "radial_strain"
+  curve = [[0.0, 0.0], [1.0, 0.14]]
+  clamp = [0.0, 0.22]
+  spring_freq_hz = 5.5
+  damping = 0.42
+
+  # Mouth corners stretch outward proportionally to the bottle's cross-sectional size.
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_corner_l"
+  channel = "pos_x_mm"
+  source = "anticipated_radial_strain"
+  curve = [[0.0, 0.0], [0.42, 2.5], [1.0, 6.0]]
+  clamp = [0.0, 8.0]
+  spring_freq_hz = 6.5
+  damping = 0.55
+
+  [[contact_drivers.targets]]
+  bone = "@role:face.lip_corner_r"
+  channel = "pos_x_mm"
+  source = "anticipated_radial_strain"
+  curve = [[0.0, 0.0], [0.42, -2.5], [1.0, -6.0]]
+  clamp = [-8.0, 0.0]
+  spring_freq_hz = 6.5
+  damping = 0.55
+
+# Second-order soft-tissue spring channels reacting to corridor axial recoil, bilateral coupling,
+# asymptotic soft-clamp compression, volume-preserving squash-and-stretch, and staggered impact waves.
+[[spring_bones]]
+id = "cheek_l_soft_tissue"
+bone = "@role:face.cheek_l"
+freq_hz = 5.0
+damping = 0.36
+response = 0.45
+max_offset_mm = 10.0
+max_rot_deg = 8.0
+soft_clamp = true
+squash_strength = 0.14
+coupled_with = "@role:face.cheek_r"
+coupling_strength = 0.25
+adaptive_damping = true
+
+[[spring_bones]]
+id = "cheek_r_soft_tissue"
+bone = "@role:face.cheek_r"
+freq_hz = 5.0
+damping = 0.36
+response = 0.45
+max_offset_mm = 10.0
+max_rot_deg = 8.0
+soft_clamp = true
+squash_strength = 0.14
+coupled_with = "@role:face.cheek_l"
+coupling_strength = 0.25
+adaptive_damping = true
+
+[[spring_bones]]
+id = "lip_lower_soft_tissue"
+bone = "@role:face.lip_lower"
+freq_hz = 6.2
+damping = 0.40
+response = 0.40
+max_offset_mm = 8.0
+max_rot_deg = 10.0
+soft_clamp = true
+squash_strength = 0.10
+adaptive_damping = true
+
+[[scenes]]
+id = "tonic_care_feed"
+display_name = "Frontier Tonic Care"
+entry_node = "tonic_feed_loop"
+priority = 70
+tags = ["paired", "care", "tonic_care"]
+visibility_tags = ["public_social"]
+wanted_escalation = "none"
+allowed_anchors = ["open_ground"]
+intensity_rate_range = [0.75, 1.35]
+
+[scenes.trigger]
+mode = "radial"
+radial_category = "social"
+max_distance_m = 8.0
+require_idle = false
+cooldown_sec = 0.5
+
+[scenes.approach]
+capture_radius_m = 1.25
+move_speed = "walk"
+max_slope_deg = 15.0
+warp_duration_sec = 0.50
+pair_align_facing = true
+pair_separation_m = 0.645
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+
+[[scenes.roles]]
+slot = "target"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 90.0
+
+[[scenes.nodes]]
+id = "tonic_feed_loop"
+duration_sec = 4.0
+looping = true
+posture_in = "standing"
+posture_out = "standing"
+
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "tonic_vial_tip"
+  target_bone = "mouth_entry"
+  max_cone_deg = 38.0
+  min_depth_m = 0.0
+  max_depth_m = 0.065
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "backlot@poc@tonic_care"
+  anim_clip = "backlot_tonic_initiator"
+  bclip_path = "clips/backlot_tonic_initiator.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.80
+  blend_out_sec = 0.45
+  rate = 1.0
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "backlot@poc@tonic_care"
+  anim_clip = "backlot_tonic_target"
+  bclip_path = "clips/backlot_tonic_target.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.80
+  blend_out_sec = 0.45
+  rate = 1.0
+
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.0
+  kind = "prop_attach"
+  role = "initiator"
+  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand", offset = [0.0735, 0.0149, -0.0678], rot_deg = [0.0, 104.06, 74.92] }
