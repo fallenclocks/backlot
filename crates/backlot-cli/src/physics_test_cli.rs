@@ -3902,12 +3902,304 @@ fn flag_arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 /// Execute all 12 deterministic corridor, soft-tissue, Tier 1 body-swap, Tier 2 deform-field,
 /// and multi-API DX12/Vulkan verification checks and return a structured [`DiagnosticReport`].
+/// 13. Epic #17: Bijective A-pose/T-pose retargeting & `RigCalibration` fixture round-trip
+///     (`< 1.0 mm` position error, `< 0.5 deg` rotation error).
+fn check_epic17_rig_calibration_bijection() -> Result<String, String> {
+    let skel = backlot_bridge::SkeletonMetrics::preset_average();
+    let snap = backlot_native::build_synthetic_biped_skeleton_snapshot(101, skel);
+    let bone_map = backlot_native::BoneIdMap::default();
+    let retarget = backlot_bridge::RetargetRigProfile::rage9_biped_v1();
+    let calib = backlot_native::build_rig_calibration_from_snapshot(
+        &snap,
+        &bone_map,
+        &retarget,
+        "generic_biped",
+        "test-build",
+        101,
+        0,
+        &[],
+        vec![],
+    );
+    if calib.bones.is_empty() {
+        return Err("RigCalibration exported 0 bones".into());
+    }
+    let json = serde_json::to_string(&calib).map_err(|e| format!("serialize failed: {e}"))?;
+    let roundtrip: backlot_bridge::RigCalibration =
+        serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
+
+    if roundtrip.bones.len() != calib.bones.len() {
+        return Err(format!(
+            "bone count mismatch after round-trip: {} vs {}",
+            roundtrip.bones.len(),
+            calib.bones.len()
+        ));
+    }
+
+    let mut max_pos_err_mm = 0.0_f32;
+    let mut max_rot_err_deg = 0.0_f32;
+    for (a, b) in calib.bones.iter().zip(roundtrip.bones.iter()) {
+        let dp = (Vec3::from_array(a.rest_obj_pos) - Vec3::from_array(b.rest_obj_pos)).length()
+            * 1000.0;
+        max_pos_err_mm = max_pos_err_mm.max(dp);
+        let qa = Quat::from_array(a.retarget_rest_local_rot).normalize();
+        let qb = Quat::from_array(b.retarget_rest_local_rot).normalize();
+        let ang_deg = qa.angle_between(qb).to_degrees();
+        max_rot_err_deg = max_rot_err_deg.max(ang_deg);
+    }
+
+    if max_pos_err_mm >= 1.0 || max_rot_err_deg >= 0.5 {
+        return Err(format!(
+            "RigCalibration round-trip exceeded budget: max_pos_err={max_pos_err_mm:.4}mm, max_rot_err={max_rot_err_deg:.4}deg"
+        ));
+    }
+
+    Ok(format!(
+        "bones={}, max_pos_err={max_pos_err_mm:.4}mm (<1mm), max_rot_err={max_rot_err_deg:.4}deg (<0.5deg)",
+        calib.bones.len()
+    ))
+}
+
+/// 14. Epic #17: Procedural grasp synthesis (`CylinderWrap` & `PinchNeck`) achieves `>= 10`
+///     active curled fingers and zero interpenetration (`max_finger_penetration_mm <= 1.0`).
+fn check_epic17_grasp_synthesis() -> Result<String, String> {
+    let bottle = backlot_bridge::PropGeometry::from_min_max(
+        "synthetic_bottle",
+        0x1234_5678,
+        [-0.024, -0.024, 0.0],
+        [0.024, 0.024, 0.18],
+    );
+
+    let cyl = backlot_stage::synthesize_grasp(&backlot_stage::GraspRequest {
+        side: backlot_stage::HandSide::Right,
+        archetype: backlot_bridge::GraspArchetype::CylinderWrap,
+        prop: bottle.clone(),
+        hand_scale: 1.0,
+        grip_pressure: 0.75,
+        has_four_phalanx_fingers: true,
+    });
+    if cyl.active_curled_finger_bones < 10 || cyl.max_finger_penetration_mm > 1.0 {
+        return Err(format!(
+            "CylinderWrap failed: curled={}, max_pen={:.2}mm",
+            cyl.active_curled_finger_bones, cyl.max_finger_penetration_mm
+        ));
+    }
+
+    let pinch = backlot_stage::synthesize_grasp(&backlot_stage::GraspRequest {
+        side: backlot_stage::HandSide::Right,
+        archetype: backlot_bridge::GraspArchetype::PinchNeck,
+        prop: bottle,
+        hand_scale: 1.0,
+        grip_pressure: 0.70,
+        has_four_phalanx_fingers: true,
+    });
+    if pinch.active_curled_finger_bones < 10 || pinch.max_finger_penetration_mm > 1.0 {
+        return Err(format!(
+            "PinchNeck failed: curled={}, max_pen={:.2}mm",
+            pinch.active_curled_finger_bones, pinch.max_finger_penetration_mm
+        ));
+    }
+
+    Ok(format!(
+        "CylinderWrap(curled={}, pen={:.2}mm), PinchNeck(curled={}, pen={:.2}mm)",
+        cyl.active_curled_finger_bones,
+        cyl.max_finger_penetration_mm,
+        pinch.active_curled_finger_bones,
+        pinch.max_finger_penetration_mm
+    ))
+}
+
+/// 15. Epic #17: Live `face.mouth_center` semantic landmark corridor resolution (`< 15 mm`).
+fn check_epic17_semantic_mouth_landmark_corridor() -> Result<String, String> {
+    let skel = backlot_bridge::SkeletonMetrics::preset_average();
+    let snap = backlot_native::build_synthetic_biped_skeleton_snapshot(102, skel);
+    let bone_map = backlot_native::BoneIdMap::default();
+    let retarget = backlot_bridge::RetargetRigProfile::rage9_biped_v1();
+    let calib = backlot_native::build_rig_calibration_from_snapshot(
+        &snap,
+        &bone_map,
+        &retarget,
+        "generic_biped",
+        "test-build",
+        102,
+        0,
+        &[],
+        vec![],
+    );
+
+    let mouth = calib
+        .landmarks
+        .iter()
+        .find(|l| l.id == "face.mouth_center")
+        .ok_or_else(|| "RigCalibration missing `face.mouth_center` landmark".to_string())?;
+    let mouth_pos = Vec3::from_array(mouth.local_from_anchor_m);
+    if !mouth_pos.is_finite() {
+        return Err("`face.mouth_center` position is non-finite".into());
+    }
+
+    let mut input = default_solve_input();
+    input.corridor_world = TransformPod::from_glam(mouth_pos, Quat::IDENTITY);
+    input.probe_base_world =
+        TransformPod::from_glam(mouth_pos + Vec3::new(0.0, -0.18, 0.0), Quat::IDENTITY);
+    input.probe_tip_world = mouth_pos + Vec3::new(0.0, 0.025, 0.0);
+    let out = solve_corridor_contact_extended(&input, &CorridorExtendedOptions::default(), None);
+    let tip_err_mm = out.base.probe_position_correction_world.length() * 1000.0;
+    if tip_err_mm >= 15.0 {
+        return Err(format!(
+            "semantic mouth corridor tip error {tip_err_mm:.2}mm >= 15.0mm"
+        ));
+    }
+
+    Ok(format!(
+        "face.mouth_center resolved at [{:.3}, {:.3}, {:.3}], corridor_tip_err={tip_err_mm:.2}mm (<15mm)",
+        mouth_pos.x, mouth_pos.y, mouth_pos.z
+    ))
+}
+
+/// 16. Epic #17: Strict `sub1` facial trap rejection (`FACIAL_L_CheekEyeOuterSkin`, `sub0` traps)
+///     + `AnatomicalFacialSolver` `local_scale: None` unity-scale invariant.
+fn check_epic17_facial_sub1_trap_and_unity_scale() -> Result<String, String> {
+    let eye_skin_trap =
+        backlot_native::facial_map::classify_facial_semantic_roles_strict("FACIAL_L_CheekEyeOuterSkin", true);
+    if !eye_skin_trap.is_empty() {
+        return Err(format!(
+            "FACIAL_L_CheekEyeOuterSkin trap was not rejected: {eye_skin_trap:?}"
+        ));
+    }
+    let sub0_trap =
+        backlot_native::facial_map::classify_facial_semantic_roles_strict("FACIAL_C_Jaw", false);
+    if !sub0_trap.is_empty() {
+        return Err(format!(
+            "sub0 facial trap was not rejected: {sub0_trap:?}"
+        ));
+    }
+    let valid_jaw =
+        backlot_native::facial_map::classify_facial_semantic_roles_strict("FACIAL_C_Jaw", true);
+    if valid_jaw.is_empty() {
+        return Err("valid sub1 FACIAL_C_Jaw failed to resolve".into());
+    }
+
+    let mut solver = backlot_stage::AnatomicalFacialSolver::default();
+    let input = backlot_stage::AnatomicalFacialInput {
+        effective_probe_radius_m: 0.014,
+        anticipated_radial_strain: 0.65,
+        radial_strain: 0.55,
+        normalized_depth: 0.50,
+        entry_contact: true,
+        radial_offset_m: [0.004, 0.002],
+        stroke_drag_m: 0.003,
+        follow_through_m: 0.001,
+        deep_bulge_factor: 0.25,
+        approach_weight: 1.0,
+    };
+    let out = solver.solve(&input, 1.0 / 60.0);
+    if out.overrides.is_empty() {
+        return Err("AnatomicalFacialSolver emitted 0 overrides".into());
+    }
+    for ov in &out.overrides {
+        if ov.local_scale.is_some() {
+            return Err(format!(
+                "AnatomicalFacialSolver violated unity-scale invariant on bone_id={}",
+                ov.bone_id
+            ));
+        }
+    }
+
+    Ok(format!(
+        "sub1 traps rejected, AnatomicalFacialSolver emitted {} unity-scale overrides (jaw={:.1}deg)",
+        out.overrides.len(),
+        out.jaw_rot_x_deg
+    ))
+}
+
+/// 17. Epic #17: 12 deg slope kneeling adaptation (`max_knee_error_mm <= 10.0`) & obstacle-free
+///     paired staging (`obstruction_free == true`).
+fn check_epic17_slope_kneeling_and_obstacle_free_staging() -> Result<String, String> {
+    let slope_rad = 12.0_f32.to_radians();
+    let normal = Vec3::new(0.0, -slope_rad.sin(), slope_rad.cos()).normalize();
+    let ground_z = |y: f32| -> f32 { y * slope_rad.tan() };
+
+    let mk_sample = |x: f32, y: f32| backlot_bridge::TerrainContactSample {
+        point_world: [x, y, ground_z(y)],
+        ground_z: ground_z(y),
+        normal: normal.to_array(),
+        clearance_m: 0.0,
+        hit_entity: None,
+        material_hash: 0,
+        valid: true,
+    };
+
+    let mut mock = backlot_bridge::MockBridge::default();
+    let actor_handle = mock.spawn_actor(
+        77,
+        TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.0), Quat::IDENTITY),
+        backlot_bridge::SkeletonMetrics::preset_average(),
+        false,
+    );
+    let mut snap = backlot_bridge::WorldSnapshot::default();
+    <backlot_bridge::MockBridge as backlot_bridge::GameBridge>::capture_snapshot(&mut mock, 1, &mut snap);
+    let actor = snap
+        .actors
+        .iter()
+        .find(|a| a.handle == actor_handle)
+        .ok_or_else(|| "MockBridge failed to spawn kneeling actor".to_string())?;
+    let terrain = backlot_bridge::ActorTerrainPerception {
+        actor: actor_handle,
+        pelvis: mk_sample(0.0, 0.0),
+        left_foot: mk_sample(0.11, 0.36),
+        right_foot: mk_sample(-0.11, 0.36),
+        left_knee: mk_sample(0.11, -0.02),
+        right_knee: mk_sample(-0.11, -0.02),
+        slope_deg: 12.0,
+        avg_normal: normal.to_array(),
+    };
+    let kneel = backlot_stage::grounding::solve_kneeling_terrain_adaptation(actor, &[], &terrain);
+    if !kneel.valid || kneel.max_knee_error_mm > 10.0 {
+        return Err(format!(
+            "12 deg kneeling adaptation failed: valid={}, max_knee_error_mm={:.2}mm",
+            kneel.valid, kneel.max_knee_error_mm
+        ));
+    }
+
+    let perception = backlot_bridge::WorldPerceptionSnapshot {
+        tick: 1,
+        actor_terrain: vec![terrain],
+        obstacles: vec![backlot_bridge::WorldObstacle {
+            entity: Some(EntityHandle::new(9001, 1)),
+            kind: backlot_bridge::ObstacleKind::Prop,
+            center_world: [0.0, -0.35, 0.7],
+            half_extents: [0.25, 0.20, 0.70],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            nearest_dist_m: 0.35,
+            normal_toward_actor: [0.0, 1.0, 0.0],
+        }],
+        ..Default::default()
+    };
+    let staged = backlot_stage::grounding::solve_obstacle_free_paired_staging(
+        Vec3::ZERO,
+        0.0,
+        0.65,
+        0.28,
+        &perception,
+    );
+    if !staged.obstruction_free || staged.max_penetration_m > 0.0 {
+        return Err(format!(
+            "obstacle-free paired staging failed: obstruction_free={}, max_pen={:.4}m",
+            staged.obstruction_free, staged.max_penetration_m
+        ));
+    }
+
+    Ok(format!(
+        "12deg kneeling max_knee_err={:.2}mm (<=10mm), staged obstruction_free=true (min_clearance={:.3}m)",
+        kneel.max_knee_error_mm, staged.min_clearance_m
+    ))
+}
+
 pub fn run_physics_test_report() -> DiagnosticReport {
     let suite_start = Instant::now();
     let mut report = DiagnosticReport::new("physics-test");
 
     let mut passed = 0u32;
-    let total = 12u32;
+    let total = 17u32;
 
     if push_check(
         &mut report,
@@ -4002,6 +4294,46 @@ pub fn run_physics_test_report() -> DiagnosticReport {
         12,
         "multi_api_vulkan_and_dx12_hook_readiness",
         check_multi_api_vulkan_and_dx12_hook_readiness(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        13,
+        "epic17_rig_calibration_bijection",
+        check_epic17_rig_calibration_bijection(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        14,
+        "epic17_grasp_synthesis",
+        check_epic17_grasp_synthesis(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        15,
+        "epic17_semantic_mouth_landmark_corridor",
+        check_epic17_semantic_mouth_landmark_corridor(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        16,
+        "epic17_facial_sub1_trap_and_unity_scale",
+        check_epic17_facial_sub1_trap_and_unity_scale(),
+    ) {
+        passed += 1;
+    }
+    if push_check(
+        &mut report,
+        17,
+        "epic17_slope_kneeling_and_obstacle_free_staging",
+        check_epic17_slope_kneeling_and_obstacle_free_staging(),
     ) {
         passed += 1;
     }
@@ -4125,7 +4457,7 @@ mod tests {
 
         assert!(r1.ok, "physics-test suite failed: {r1:?}");
         assert_eq!(r1.command, "physics-test");
-        assert_eq!(r1.diagnostics.len(), 13);
+        assert_eq!(r1.diagnostics.len(), 18);
         assert!(
             r1.diagnostics
                 .iter()
@@ -4134,7 +4466,7 @@ mod tests {
         );
         let expected_codes = [
             "I1101", "I1102", "I1103", "I1104", "I1105", "I1106", "I1107", "I1108", "I1109",
-            "I1110", "I1111", "I1112", "I1100",
+            "I1110", "I1111", "I1112", "I1113", "I1114", "I1115", "I1116", "I1117", "I1100",
         ];
         let actual_codes: Vec<&str> = r1.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(actual_codes, expected_codes);
@@ -4145,7 +4477,7 @@ mod tests {
 
         let r2 = run_physics_test_report();
         assert!(r2.ok);
-        for i in 0..12 {
+        for i in 0..17 {
             assert_eq!(
                 r1.diagnostics[i], r2.diagnostics[i],
                 "check {} must be 100% deterministic across runs",
@@ -4167,7 +4499,7 @@ mod tests {
         let parsed: DiagnosticReport =
             serde_json::from_str(&json).expect("physics-test JSON must deserialize");
         assert!(parsed.ok);
-        assert_eq!(parsed.diagnostics.len(), 13);
+        assert_eq!(parsed.diagnostics.len(), 18);
         for expected_field in [
             "waypoint_hermite_spline",
             "progressive_chain_6bone",
