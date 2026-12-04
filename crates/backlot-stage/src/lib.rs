@@ -44,13 +44,16 @@ use backlot_bridge::{EntityHandle, InternedId, TickId};
 use serde::{Deserialize, Serialize};
 
 pub use affordance::{
-    build_wall_tree_cross_probes, classify_wall_or_tree_cross_probes, resolve_vehicle_bone_anchor,
-    AffordanceKind, AffordanceScanContext, AffordanceScanner, AffordanceTier, AnchorModelCatalog,
-    AnchorModelEntry, ContactPriorityLevel, GeometryFallbackHit, ResolvedAffordance,
-    ScenarioPointCandidate, VehicleAnchorBone, WorldPropCandidate, AFFORDANCE_MAX_HAND_SPEED_MPS,
-    AFFORDANCE_MAX_PULL_M, AFFORDANCE_MAX_TORSO_TWIST_DEG, AFFORDANCE_MAX_YAW_SPEED_DEG_S,
-    AFFORDANCE_MIN_DWELL_SEC, AFFORDANCE_MIN_SPAN_M, LAMPPOST_MAX_DIAMETER_M, TREE_MIN_DIAMETER_M,
-    VERTICAL_SURFACE_MAX_ABS_NZ, WALL_MAX_NORMAL_SPREAD_DEG,
+    build_wall_tree_cross_probes, classify_wall_or_tree_cross_probes,
+    resolve_perceived_affordance_staging, resolve_vehicle_bone_anchor, AffordanceKind,
+    AffordanceScanContext, AffordanceScanner, AffordanceTier, AnchorModelCatalog,
+    AnchorModelEntry, ContactPriorityLevel, GeometryFallbackHit, PerceivedAffordanceSnap,
+    ResolvedAffordance, ScenarioPointCandidate, VehicleAnchorBone, WorldPropCandidate,
+    AFFORDANCE_MAX_HAND_SPEED_MPS, AFFORDANCE_MAX_PULL_M, AFFORDANCE_MAX_TORSO_TWIST_DEG,
+    AFFORDANCE_MAX_YAW_SPEED_DEG_S, AFFORDANCE_MIN_DWELL_SEC, AFFORDANCE_MIN_SPAN_M,
+    LAMPPOST_MAX_DIAMETER_M, PERCEIVED_AFFORDANCE_MAX_SEARCH_M,
+    PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M, PERCEIVED_AFFORDANCE_MIN_FREE_DEPTH_M,
+    TREE_MIN_DIAMETER_M, VERTICAL_SURFACE_MAX_ABS_NZ, WALL_MAX_NORMAL_SPREAD_DEG,
 };
 pub use anim_layer::{
     ActorLayerEvalTrace, ConditionTraceNode, ConditionalLayerRunner, LayerCandidateTrace,
@@ -102,27 +105,33 @@ pub use contact_driver::{
     eval_driver_curve, warp_phase, ContactDriverChannel, ContactDriverEvalOutput,
     ContactDriverRuntime, ContactDriverSpec, ContactDriverTargetSpec, PhaseWarpProfile,
 };
+pub use contact_synth::*;
 pub use corridor::{
-    eval_cubic_hermite, sample_corridor_hermite_spline, sample_corridor_hermite_spline_at_depth,
-    select_best_corridor, solve_corridor_contact, solve_corridor_contact_extended,
-    solve_corridor_contact_scaled, ChainProbeGeometry, CorridorBiomechanics, CorridorCandidate,
-    CorridorConeHysteresisConfig, CorridorContactTelemetry, CorridorExtendedOptions,
-    CorridorExtendedOutput, CorridorGeometry, CorridorHysteresisState, CorridorSelectionConfig,
-    CorridorSelectionResult, CorridorSolveInput, CorridorSolveOutput, DepthWaypoint,
-    DerivedCorridorTuning, HandGripConformingConfig, HandGripConformingOutput,
+    eval_cubic_hermite, eval_elliptical_funnel_radii, eval_elliptical_radial_norm,
+    eval_entry_yield_gate, eval_keep_out_deflection, eval_pre_entry_funnel_weight_with_depth,
+    resolve_semantic_landmark_with_profile, sample_corridor_hermite_spline,
+    sample_corridor_hermite_spline_at_depth, select_best_corridor, solve_corridor_contact,
+    solve_corridor_contact_extended, solve_corridor_contact_scaled,
+    solve_corridor_contact_with_funnel, ChainProbeGeometry, CorridorBiomechanics,
+    CorridorCandidate, CorridorConeHysteresisConfig, CorridorContactTelemetry,
+    CorridorExtendedOptions, CorridorExtendedOutput, CorridorFunnelConfig, CorridorGeometry,
+    CorridorHysteresisState, CorridorSelectionConfig, CorridorSelectionResult, CorridorSolveInput,
+    CorridorSolveOutput, DepthWaypoint, DerivedCorridorTuning, HandGripConformingConfig,
+    HandGripConformingOutput,
 };
 pub use deform_field::{
     deform_falloff_c2, deform_mesh_vertices_cpu, deform_mesh_vertices_cpu_into,
     deform_region_mask_for_corridor_region, deform_region_mask_for_part,
-    emit_corridor_deform_fields, emit_surface_contact_deform_field, evaluate_deform_vertex_cpu,
-    evaluate_deform_vertex_cpu_filtered, ActorDeformBuffer, ActorDeformEntry, ActorDeformHeader,
-    DeformFieldPod, DeformPrimitiveKind, DeformTierCoverage, DEFORM_FIELD_POD_BYTES,
-    DEFORM_FLAG_ANISOTROPIC_ELLIPSE, DEFORM_FLAG_MICRO_SURFACE_ONLY, DEFORM_FLAG_VOLUME_PRESERVE,
-    DEFORM_NORMAL_EPS_M, DEFORM_REGION_ALL, DEFORM_REGION_BELLY, DEFORM_REGION_HEAD_FACE,
-    DEFORM_REGION_KNOWN_MASK, DEFORM_REGION_LIMB, DEFORM_REGION_PELVIS_LOWER,
-    DEFORM_REGION_TORSO_CHEST, MAX_DEFORM_ACTORS, MAX_DEFORM_PRIMITIVES_PER_ACTOR,
-    MAX_TOTAL_DEFORM_PRIMITIVES, MAX_VERTEX_DISPLACEMENT_M, MIN_DEFORM_RADIUS_M,
-    TIER1_COVERED_MICRO_SURFACE_GAIN,
+    emit_corridor_deform_fields, emit_orifice_soft_tissue_deform_fields,
+    emit_surface_contact_deform_field, evaluate_deform_vertex_cpu,
+    evaluate_deform_vertex_cpu_filtered, evaluate_single_primitive, ActorDeformBuffer,
+    ActorDeformEntry, ActorDeformHeader, DeformFieldPod, DeformPrimitiveKind, DeformTierCoverage,
+    DEFORM_FIELD_POD_BYTES, DEFORM_FLAG_ANISOTROPIC_ELLIPSE, DEFORM_FLAG_MICRO_SURFACE_ONLY,
+    DEFORM_FLAG_VOLUME_PRESERVE, DEFORM_NORMAL_EPS_M, DEFORM_REGION_ALL, DEFORM_REGION_BELLY,
+    DEFORM_REGION_HEAD_FACE, DEFORM_REGION_KNOWN_MASK, DEFORM_REGION_LIMB,
+    DEFORM_REGION_PELVIS_LOWER, DEFORM_REGION_TORSO_CHEST, MAX_DEFORM_ACTORS,
+    MAX_DEFORM_PRIMITIVES_PER_ACTOR, MAX_TOTAL_DEFORM_PRIMITIVES, MAX_VERTEX_DISPLACEMENT_M,
+    MIN_DEFORM_RADIUS_M, TIER1_COVERED_MICRO_SURFACE_GAIN,
 };
 pub use direct_clip::{
     DirectClipOptions, DirectClipPlayer, FiredBclipMarker, DIRECT_CLIP_DEFAULT_MASK,
@@ -155,17 +164,23 @@ pub use grounding::{
 };
 pub use lease::{EmergencyReleaseMask, EntityLease, EntityLeaseRegistry, LeaseScope};
 pub use ik::{
-    clamp_local_rotation_swing_twist, compute_pair_torso_separation_delta_m,
-    compute_pole_pushout_offset_for_pair_m, compute_pole_pushout_offset_m,
-    compute_region_surface_clearance_m, compute_region_surface_clearance_with_context_m,
-    decompose_swing_twist, default_joint_limit_for_bone, soft_stretch_ik_reach,
-    solve_bone_space_ik, solve_bone_space_ik_with_pole, solve_multi_chain_ik,
-    solve_pair_alignment_probe, solve_two_bone_ik, split_delta_by_yield, AlignmentProbeReport,
-    BoneSpaceIkInput, BoneSpaceIkSolution, EffectorAlignMode, EffectorTarget,
-    JointSwingTwistLimit, MultiChainIkConfig, MultiChainIkResult, TwoBoneIkResult,
+    build_support_polygon_xy, clamp_local_rotation_swing_twist,
+    compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
+    compute_pole_pushout_offset_m, compute_region_surface_clearance_m,
+    compute_region_surface_clearance_with_context_m, decompose_swing_twist,
+    default_joint_limit_for_bone, estimate_biped_com_world, project_point_into_support_hull_xy,
+    soft_stretch_ik_reach, solve_bone_space_ik, solve_bone_space_ik_with_pole,
+    solve_multi_chain_ik, solve_pair_alignment_probe, solve_prioritized_whole_body_ik,
+    solve_prioritized_whole_body_ik_with_balance, solve_two_bone_ik, split_delta_by_yield,
+    AlignmentProbeReport, BalanceCollisionContext, BoneSpaceIkInput, BoneSpaceIkSolution,
+    EffectorAlignMode, EffectorTarget, JointSwingTwistLimit, MultiChainIkConfig,
+    MultiChainIkResult, PostureKind, PrioritizedWholeBodyIkConfig, PrioritizedWholeBodyIkResult,
+    TwoBoneIkResult, DEFAULT_COLLISION_CLEARANCE_M, DEFAULT_COM_BIAS_RATE_MPS,
+    MAX_COM_BALANCE_PELVIS_BIAS_M,
 };
 pub use inertialize::{
     damper_exact, damper_exact_vec3, ActorInertializer, InertializeBoneState, InertializeConfig,
+    DEAD_BLEND_JUMP_THRESHOLD_RAD, DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC,
 };
 pub use linter::{
     lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
@@ -220,9 +235,12 @@ pub use snapshot::{
     AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, SceneCatalogEntry,
     SceneCatalogQuery, MAX_RETIRED_GENERATIONS,
 };
+pub use soft_tissue::*;
 pub use spring_bones::{
-    compute_procedural_breathing, compute_procedural_breathing_at_phase, ActorSpringBoneRuntime,
-    BreathingPhaseState, SpringBoneChannelState, SpringBoneSpec,
+    compute_procedural_breathing, compute_procedural_breathing_at_phase,
+    project_chain_outside_body_volumes, solve_xpbd_chain_constraints, ActorSpringBoneRuntime,
+    BreathingPhaseState, SpringBoneChannelState, SpringBoneRuntime, SpringBoneSpec,
+    XpbdChainConfig, XpbdChainSolveResult,
 };
 pub use subtle_contact::{
     adaptive_damping_ratio, garment_surface_modifiers, log_micro_velocity,
