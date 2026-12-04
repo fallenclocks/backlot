@@ -477,6 +477,113 @@ TIER1_HELPER_BONE_SPEC: Tuple[HelperBoneSpec, ...] = (
 
 TIER1_HELPER_BONE_MAP: Dict[str, HelperBoneSpec] = {b.name: b for b in TIER1_HELPER_BONE_SPEC}
 
+# Standardized V2.1 universal orifice / spreader pelvic ring & labia / perineum bones
+# matching `crates/backlot-stage/src/body_profile.rs` Stage 0 `@role:aux.*` tokens.
+ORIFICE_HELPER_BONE_SPEC: Tuple[HelperBoneSpec, ...] = (
+    HelperBoneSpec(
+        name="AUX_PELVIS_RING_TOP",
+        parent="SKEL_Pelvis",
+        head=(0.0, -0.068, 0.940),
+        tail=(0.0, -0.095, 0.948),
+        use_connect=False,
+        role="@role:aux.pelvis_ring_top",
+        region="pelvis_orifice",
+        radius_m=0.016,
+        falloff_m=0.036,
+        strength=1.55,
+    ),
+    HelperBoneSpec(
+        name="AUX_PELVIS_RING_BOT",
+        parent="SKEL_Pelvis",
+        head=(0.0, -0.068, 0.892),
+        tail=(0.0, -0.095, 0.884),
+        use_connect=False,
+        role="@role:aux.pelvis_ring_bot",
+        region="pelvis_orifice",
+        radius_m=0.016,
+        falloff_m=0.036,
+        strength=1.55,
+    ),
+    HelperBoneSpec(
+        name="AUX_PELVIS_RING_L",
+        parent="SKEL_Pelvis",
+        head=(0.024, -0.070, 0.916),
+        tail=(0.048, -0.094, 0.916),
+        use_connect=False,
+        role="@role:aux.pelvis_ring_l",
+        region="pelvis_orifice",
+        radius_m=0.016,
+        falloff_m=0.036,
+        strength=1.55,
+        side="l",
+    ),
+    HelperBoneSpec(
+        name="AUX_PELVIS_RING_R",
+        parent="SKEL_Pelvis",
+        head=(-0.024, -0.070, 0.916),
+        tail=(-0.048, -0.094, 0.916),
+        use_connect=False,
+        role="@role:aux.pelvis_ring_r",
+        region="pelvis_orifice",
+        radius_m=0.016,
+        falloff_m=0.036,
+        strength=1.55,
+        side="r",
+    ),
+    HelperBoneSpec(
+        name="AUX_LABIA_L",
+        parent="SKEL_Pelvis",
+        head=(0.014, -0.068, 0.912),
+        tail=(0.028, -0.090, 0.908),
+        use_connect=False,
+        role="@role:aux.labia_l",
+        region="pelvis_orifice",
+        radius_m=0.013,
+        falloff_m=0.030,
+        strength=1.65,
+        side="l",
+    ),
+    HelperBoneSpec(
+        name="AUX_LABIA_R",
+        parent="SKEL_Pelvis",
+        head=(-0.014, -0.068, 0.912),
+        tail=(-0.028, -0.090, 0.908),
+        use_connect=False,
+        role="@role:aux.labia_r",
+        region="pelvis_orifice",
+        radius_m=0.013,
+        falloff_m=0.030,
+        strength=1.65,
+        side="r",
+    ),
+    HelperBoneSpec(
+        name="AUX_SPHINCTER_RING",
+        parent="SKEL_Pelvis",
+        head=(0.0, 0.032, 0.905),
+        tail=(0.0, 0.062, 0.905),
+        use_connect=False,
+        role="@role:aux.sphincter_ring",
+        region="pelvis_orifice",
+        radius_m=0.016,
+        falloff_m=0.036,
+        strength=1.55,
+    ),
+    HelperBoneSpec(
+        name="AUX_PERINEUM",
+        parent="SKEL_Pelvis",
+        head=(0.0, -0.018, 0.892),
+        tail=(0.0, -0.018, 0.866),
+        use_connect=False,
+        role="@role:aux.perineum",
+        region="pelvis_orifice",
+        radius_m=0.015,
+        falloff_m=0.034,
+        strength=1.45,
+    ),
+)
+
+ORIFICE_HELPER_BONE_MAP: Dict[str, HelperBoneSpec] = {b.name: b for b in ORIFICE_HELPER_BONE_SPEC}
+
 
 # ---------------------------------------------------------------------------
 # Pure-Python Hashing, Bone IDs, & Aux Classification (exact Rust mirrors)
@@ -562,6 +669,23 @@ def classify_aux_bone_role(bone_name: str) -> Optional[str]:
     if any(k in lower for k in ("belly", "abdomen", "stomach", "tummy", "gut", "paunch")):
         return "@role:aux.belly"
 
+    # Orifice / spreader pelvic ring & labia / perineum helper bones (Stage 0 mirror).
+    if "sphincter" in lower or "anal_ring" in lower or "analring" in lower:
+        return "@role:aux.sphincter_ring"
+    if "perineum" in lower or "taint" in lower:
+        return "@role:aux.perineum"
+    if "pelvis_ring" in lower or "orifice_ring" in lower:
+        if "top" in lower or "upper" in lower or "ant" in lower:
+            return "@role:aux.pelvis_ring_top"
+        if "bot" in lower or "lower" in lower or "post" in lower:
+            return "@role:aux.pelvis_ring_bot"
+        return "@role:aux.pelvis_ring_l" if side == "l" else ("@role:aux.pelvis_ring_r" if side == "r" else None)
+    if "labia" in lower:
+        if side == "l":
+            return "@role:aux.labia_l"
+        if side == "r":
+            return "@role:aux.labia_r"
+
     if any(
         k in lower
         for k in (
@@ -607,22 +731,58 @@ def classify_aux_bone_role(bone_name: str) -> Optional[str]:
     return None
 
 
+def get_orifice_helper_bone_specs(
+    calibration: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[str, Optional[str], Vec3, Vec3, bool]]:
+    """Return `(name, parent, head, tail, use_connect)` for the 8 standardized orifice/spreader bones
+    (`AUX_PELVIS_RING_*`, `AUX_LABIA_*`, `AUX_SPHINCTER_RING`, `AUX_PERINEUM`), shifted cleanly onto
+    the calibrated pelvis pivot when `calibration` is provided.
+    """
+    template_pelvis = dict((s[0], s[2]) for s in RAGE9_BIPED_V1_SPEC)["SKEL_Pelvis"]
+    delta: Vec3 = (0.0, 0.0, 0.0)
+    if calibration is not None:
+        for b in calibration.get("bones", []):
+            if str(b.get("name", "")) == "SKEL_Pelvis" and len(b.get("rest_obj_pos", ())) == 3:
+                cal_pel = (float(b["rest_obj_pos"][0]), float(b["rest_obj_pos"][1]), float(b["rest_obj_pos"][2]))
+                delta = (
+                    cal_pel[0] - template_pelvis[0],
+                    cal_pel[1] - template_pelvis[1],
+                    cal_pel[2] - template_pelvis[2],
+                )
+                break
+    out: List[Tuple[str, Optional[str], Vec3, Vec3, bool]] = []
+    for hb in ORIFICE_HELPER_BONE_SPEC:
+        h = (hb.head[0] + delta[0], hb.head[1] + delta[1], hb.head[2] + delta[2])
+        t = (hb.tail[0] + delta[0], hb.tail[1] + delta[1], hb.tail[2] + delta[2])
+        out.append((hb.name, hb.parent, h, t, hb.use_connect))
+    return out
+
+
 def get_tier1_bone_specs(
     include_probe_chain: bool = True,
     calibration: Optional[Dict[str, Any]] = None,
+    include_orifice_bones: bool = False,
 ) -> List[Tuple[str, Optional[str], Vec3, Vec3, bool]]:
     """Return full topological `(name, parent, head, tail, use_connect)` list for the Tier 1 rig.
 
     With a live `rig_calibration.json` (`calibration`), core bone pivots come verbatim from the engine skeleton
     and every helper bone is re-anchored to the calibrated landmarks/pivots (see `calibrated_tier1_layout`).
+    Pass `include_orifice_bones=True` to append `AUX_PELVIS_RING_*`, `AUX_LABIA_*`, `AUX_SPHINCTER_RING`,
+    and `AUX_PERINEUM`.
     """
     if calibration is not None:
-        return list(calibrated_tier1_layout(calibration, include_probe_chain)["specs"])
-    specs: List[Tuple[str, Optional[str], Vec3, Vec3, bool]] = list(RAGE9_BIPED_V1_SPEC)
-    for hb in TIER1_HELPER_BONE_SPEC:
-        if hb.probe_only and not include_probe_chain:
-            continue
-        specs.append((hb.name, hb.parent, hb.head, hb.tail, hb.use_connect))
+        specs = list(calibrated_tier1_layout(calibration, include_probe_chain)["specs"])
+    else:
+        specs = list(RAGE9_BIPED_V1_SPEC)
+        for hb in TIER1_HELPER_BONE_SPEC:
+            if hb.probe_only and not include_probe_chain:
+                continue
+            specs.append((hb.name, hb.parent, hb.head, hb.tail, hb.use_connect))
+    if include_orifice_bones:
+        existing = {s[0] for s in specs}
+        for spec in get_orifice_helper_bone_specs(calibration=calibration):
+            if spec[0] not in existing:
+                specs.append(spec)
     return specs
 
 
@@ -2961,8 +3121,298 @@ def _toml_str(s: str) -> str:
     return f'"{escaped}"'
 
 
+def _toml_table_key(k: str) -> str:
+    """Format a TOML subtable key, quoting keys that contain dots or non-bare characters."""
+    if re.fullmatch(r"[A-Za-z0-9_-]+", k):
+        return k
+    return _toml_str(k)
+
+
 def _toml_float_list(vals: Sequence[float]) -> str:
     return "[" + ", ".join(f"{float(v):.4f}" for v in vals) + "]"
+
+
+VALID_SOFT_TISSUE_PRESETS = frozenset(
+    {"oral", "pelvic_vaginal", "pelvic_anal", "glute_cleft", "chest_cleavage", "custom"}
+)
+_CUSTOM_LANDMARK_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$")
+
+
+def validate_custom_landmark_name(name: str) -> str:
+    """Validate structural `namespace.identifier` custom landmark id (ASCII alnum/`_`/`.`, max 64 chars)."""
+    clean = str(name or "").strip()
+    if not clean or len(clean) > 64 or not _CUSTOM_LANDMARK_RE.fullmatch(clean):
+        raise ValueError(
+            f"Invalid custom landmark name '{name}': expected 'namespace.identifier' "
+            f"(ASCII alphanumeric/'_'/'.', max 64 chars)"
+        )
+    return clean
+
+
+@dataclass(frozen=True)
+class CustomLandmarkSpec:
+    """Declarative `[custom_landmarks.<name>]` entry matching Rust `body_profile::CustomLandmarkSpec`."""
+
+    name: str
+    parent_bone: str
+    offset_local_m: Vec3
+    forward_local: Vec3 = (0.0, -1.0, 0.0)
+    up_local: Vec3 = (0.0, 0.0, 1.0)
+    default_opening_radii_m: Optional[Tuple[float, float]] = None
+
+
+@dataclass(frozen=True)
+class SoftTissueClusterBinding:
+    """Declarative `[[soft_tissue_profiles.<name>.clusters]]` entry matching Rust `SoftTissueClusterBinding`."""
+
+    role_token: str
+    axis_local: Vec3 = (0.0, 1.0, 0.0)
+    max_displacement_m: float = 0.015
+    max_rotation_deg: float = 0.0
+    rotation_axis_local: Vec3 = (1.0, 0.0, 0.0)
+    gain: float = 1.0
+    phase_delay_sec: float = 0.0
+
+
+@dataclass(frozen=True)
+class SoftTissueProfileSpec:
+    """Declarative `[soft_tissue_profiles.<name>]` entry matching Rust `SoftTissueProfileSpec`."""
+
+    name: str
+    preset: str = "custom"
+    entry_radii_m: Optional[Tuple[float, float]] = None
+    yield_threshold: float = 0.15
+    compliance: float = 0.55
+    viscoelastic_creep_sec: float = 0.25
+    viscoelastic_rebound_sec: float = 0.35
+    tier2_bulge_gain: float = 1.0
+    clusters: Tuple[SoftTissueClusterBinding, ...] = ()
+
+
+def build_custom_landmark_spec(
+    name: str,
+    parent_bone: str = "SKEL_Pelvis",
+    offset_local_m: Sequence[float] = (0.0, -0.072, -0.034),
+    forward_local: Sequence[float] = (0.0, -1.0, 0.0),
+    up_local: Sequence[float] = (0.0, 0.0, 1.0),
+    default_opening_radii_m: Optional[Sequence[float]] = None,
+) -> CustomLandmarkSpec:
+    """Construct and validate a `CustomLandmarkSpec` for `body_profile.toml`."""
+    clean_name = validate_custom_landmark_name(name)
+    radii: Optional[Tuple[float, float]] = None
+    if default_opening_radii_m is not None:
+        if len(default_opening_radii_m) != 2:
+            raise ValueError("default_opening_radii_m must have exactly 2 floats [rx, rz]")
+        rx, rz = float(default_opening_radii_m[0]), float(default_opening_radii_m[1])
+        if rx <= 0.0 or rz <= 0.0:
+            raise ValueError("default_opening_radii_m values must be positive")
+        radii = (rx, rz)
+    return CustomLandmarkSpec(
+        name=clean_name,
+        parent_bone=str(parent_bone).strip() or "SKEL_Pelvis",
+        offset_local_m=(float(offset_local_m[0]), float(offset_local_m[1]), float(offset_local_m[2])),
+        forward_local=(float(forward_local[0]), float(forward_local[1]), float(forward_local[2])),
+        up_local=(float(up_local[0]), float(up_local[1]), float(up_local[2])),
+        default_opening_radii_m=radii,
+    )
+
+
+def build_soft_tissue_profile_spec(
+    name: str,
+    preset: str = "pelvic_vaginal",
+    entry_radii_m: Optional[Sequence[float]] = None,
+    yield_threshold: float = 0.15,
+    compliance: float = 0.55,
+    viscoelastic_creep_sec: float = 0.25,
+    viscoelastic_rebound_sec: float = 0.35,
+    tier2_bulge_gain: float = 1.0,
+    clusters: Optional[Sequence[Any]] = None,
+) -> SoftTissueProfileSpec:
+    """Construct and validate a `SoftTissueProfileSpec` for `body_profile.toml`."""
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise ValueError("SoftTissueProfileSpec name must be non-empty")
+    clean_preset = str(preset or "custom").strip().lower()
+    if clean_preset not in VALID_SOFT_TISSUE_PRESETS:
+        raise ValueError(
+            f"Unsupported soft_tissue preset '{preset}'; expected one of {sorted(VALID_SOFT_TISSUE_PRESETS)}"
+        )
+    radii: Optional[Tuple[float, float]] = None
+    if entry_radii_m is not None:
+        if len(entry_radii_m) != 2:
+            raise ValueError("entry_radii_m must have exactly 2 floats [rx, rz]")
+        rx, rz = float(entry_radii_m[0]), float(entry_radii_m[1])
+        if rx <= 0.0 or rz <= 0.0:
+            raise ValueError("entry_radii_m values must be positive")
+        radii = (rx, rz)
+    parsed_clusters: List[SoftTissueClusterBinding] = []
+    for cl in clusters or ():
+        if isinstance(cl, SoftTissueClusterBinding):
+            parsed_clusters.append(cl)
+        elif isinstance(cl, dict):
+            ax = cl.get("axis_local", (0.0, 1.0, 0.0))
+            rax = cl.get("rotation_axis_local", (1.0, 0.0, 0.0))
+            parsed_clusters.append(
+                SoftTissueClusterBinding(
+                    role_token=str(cl["role_token"]),
+                    axis_local=(float(ax[0]), float(ax[1]), float(ax[2])),
+                    max_displacement_m=float(cl.get("max_displacement_m", 0.015)),
+                    max_rotation_deg=float(cl.get("max_rotation_deg", 0.0)),
+                    rotation_axis_local=(float(rax[0]), float(rax[1]), float(rax[2])),
+                    gain=float(cl.get("gain", 1.0)),
+                    phase_delay_sec=float(cl.get("phase_delay_sec", 0.0)),
+                )
+            )
+    return SoftTissueProfileSpec(
+        name=clean_name,
+        preset=clean_preset,
+        entry_radii_m=radii,
+        yield_threshold=float(yield_threshold),
+        compliance=float(compliance),
+        viscoelastic_creep_sec=float(viscoelastic_creep_sec),
+        viscoelastic_rebound_sec=float(viscoelastic_rebound_sec),
+        tier2_bulge_gain=float(tier2_bulge_gain),
+        clusters=tuple(parsed_clusters),
+    )
+
+
+def default_orifice_soft_tissue_profiles() -> Dict[str, SoftTissueProfileSpec]:
+    """Return ready-to-use `pelvic_vaginal` and `pelvic_anal` soft-tissue profiles bound to
+    the standardized `@role:aux.pelvis_ring_*`, `@role:aux.labia_*`, `@role:aux.sphincter_ring`,
+    and `@role:aux.perineum` tokens."""
+    return {
+        "pelvic_vaginal": build_soft_tissue_profile_spec(
+            name="pelvic_vaginal",
+            preset="pelvic_vaginal",
+            entry_radii_m=(0.018, 0.028),
+            yield_threshold=0.14,
+            compliance=0.62,
+            viscoelastic_creep_sec=0.28,
+            viscoelastic_rebound_sec=0.40,
+            tier2_bulge_gain=1.0,
+            clusters=(
+                SoftTissueClusterBinding("@role:aux.pelvis_ring_top", (0.0, 0.0, 1.0), 0.014, 10.0, (1.0, 0.0, 0.0)),
+                SoftTissueClusterBinding("@role:aux.pelvis_ring_bot", (0.0, 0.0, -1.0), 0.014, -10.0, (1.0, 0.0, 0.0)),
+                SoftTissueClusterBinding("@role:aux.pelvis_ring_l", (1.0, 0.0, 0.0), 0.016, 12.0, (0.0, 0.0, 1.0)),
+                SoftTissueClusterBinding("@role:aux.pelvis_ring_r", (-1.0, 0.0, 0.0), 0.016, -12.0, (0.0, 0.0, 1.0)),
+                SoftTissueClusterBinding("@role:aux.labia_l", (1.0, 0.0, 0.0), 0.012, 16.0, (0.0, 1.0, 0.0)),
+                SoftTissueClusterBinding("@role:aux.labia_r", (-1.0, 0.0, 0.0), 0.012, -16.0, (0.0, 1.0, 0.0)),
+                SoftTissueClusterBinding("@role:aux.perineum", (0.0, 0.0, -1.0), 0.010, -6.0, (1.0, 0.0, 0.0)),
+            ),
+        ),
+        "pelvic_anal": build_soft_tissue_profile_spec(
+            name="pelvic_anal",
+            preset="pelvic_anal",
+            entry_radii_m=(0.016, 0.016),
+            yield_threshold=0.20,
+            compliance=0.52,
+            viscoelastic_creep_sec=0.32,
+            viscoelastic_rebound_sec=0.45,
+            tier2_bulge_gain=0.95,
+            clusters=(
+                SoftTissueClusterBinding("@role:aux.sphincter_ring", (0.0, 1.0, 0.0), 0.015, 0.0, (1.0, 0.0, 0.0)),
+                SoftTissueClusterBinding("@role:aux.perineum", (0.0, -0.5, -0.866), 0.008, -5.0, (1.0, 0.0, 0.0)),
+            ),
+        ),
+    }
+
+
+def serialize_custom_landmarks_toml(
+    custom_landmarks: Optional[Dict[str, Any]],
+) -> List[str]:
+    """Serialize `[custom_landmarks.<name>]` TOML lines matching Rust `BodyProfileSpec::custom_landmarks`."""
+    if not custom_landmarks:
+        return []
+    lines: List[str] = []
+    for raw_name in sorted(custom_landmarks.keys()):
+        item = custom_landmarks[raw_name]
+        if isinstance(item, CustomLandmarkSpec):
+            spec = item
+        elif isinstance(item, dict):
+            spec = build_custom_landmark_spec(
+                name=str(item.get("name") or raw_name),
+                parent_bone=str(item.get("parent_bone", "SKEL_Pelvis")),
+                offset_local_m=item.get("offset_local_m", (0.0, 0.0, 0.0)),
+                forward_local=item.get("forward_local", (0.0, -1.0, 0.0)),
+                up_local=item.get("up_local", (0.0, 0.0, 1.0)),
+                default_opening_radii_m=item.get("default_opening_radii_m"),
+            )
+        else:
+            continue
+        lines.extend(
+            [
+                "",
+                f"[custom_landmarks.{_toml_table_key(spec.name)}]",
+                f"parent_bone = {_toml_str(spec.parent_bone)}",
+                f"offset_local_m = {_toml_float_list(spec.offset_local_m)}",
+                f"forward_local = {_toml_float_list(spec.forward_local)}",
+                f"up_local = {_toml_float_list(spec.up_local)}",
+            ]
+        )
+        if spec.default_opening_radii_m is not None:
+            lines.append(f"default_opening_radii_m = {_toml_float_list(spec.default_opening_radii_m)}")
+    return lines
+
+
+def serialize_soft_tissue_profiles_toml(
+    soft_tissue_profiles: Optional[Dict[str, Any]],
+) -> List[str]:
+    """Serialize `[soft_tissue_profiles.<name>]` TOML lines matching Rust `BodyProfileSpec::soft_tissue_profiles`."""
+    if not soft_tissue_profiles:
+        return []
+    lines: List[str] = []
+    for raw_name in sorted(soft_tissue_profiles.keys()):
+        item = soft_tissue_profiles[raw_name]
+        if isinstance(item, SoftTissueProfileSpec):
+            spec = item
+        elif isinstance(item, dict):
+            spec = build_soft_tissue_profile_spec(
+                name=str(item.get("name") or raw_name),
+                preset=str(item.get("preset", "custom")),
+                entry_radii_m=item.get("entry_radii_m"),
+                yield_threshold=float(item.get("yield_threshold", 0.15)),
+                compliance=float(item.get("compliance", 0.55)),
+                viscoelastic_creep_sec=float(item.get("viscoelastic_creep_sec", 0.25)),
+                viscoelastic_rebound_sec=float(item.get("viscoelastic_rebound_sec", 0.35)),
+                tier2_bulge_gain=float(item.get("tier2_bulge_gain", 1.0)),
+                clusters=item.get("clusters", ()),
+            )
+        else:
+            continue
+        key = _toml_table_key(spec.name)
+        lines.extend(
+            [
+                "",
+                f"[soft_tissue_profiles.{key}]",
+                f"preset = {_toml_str(spec.preset)}",
+            ]
+        )
+        if spec.entry_radii_m is not None:
+            lines.append(f"entry_radii_m = {_toml_float_list(spec.entry_radii_m)}")
+        lines.extend(
+            [
+                f"yield_threshold = {spec.yield_threshold:.4f}",
+                f"compliance = {spec.compliance:.4f}",
+                f"viscoelastic_creep_sec = {spec.viscoelastic_creep_sec:.4f}",
+                f"viscoelastic_rebound_sec = {spec.viscoelastic_rebound_sec:.4f}",
+                f"tier2_bulge_gain = {spec.tier2_bulge_gain:.4f}",
+            ]
+        )
+        for cl in spec.clusters:
+            lines.extend(
+                [
+                    "",
+                    f"[[soft_tissue_profiles.{key}.clusters]]",
+                    f"role_token = {_toml_str(cl.role_token)}",
+                    f"axis_local = {_toml_float_list(cl.axis_local)}",
+                    f"max_displacement_m = {cl.max_displacement_m:.4f}",
+                    f"max_rotation_deg = {cl.max_rotation_deg:.2f}",
+                    f"rotation_axis_local = {_toml_float_list(cl.rotation_axis_local)}",
+                    f"gain = {cl.gain:.4f}",
+                    f"phase_delay_sec = {cl.phase_delay_sec:.4f}",
+                ]
+            )
+    return lines
 
 
 def _sanitize_body_id(raw: str) -> str:
@@ -2988,6 +3438,8 @@ def serialize_tier1_body_profile_toml(
     lower_drawable_id: int = 15,
     include_probe_socket: bool = True,
     calibration: Optional[Dict[str, Any]] = None,
+    custom_landmarks: Optional[Dict[str, Any]] = None,
+    soft_tissue_profiles: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Serialize a complete, lint-clean Tier 1 `body_profile.toml` matching `BodyProfileSpec`.
 
@@ -3207,6 +3659,10 @@ def serialize_tier1_body_profile_toml(
             ]
         )
 
+    # [custom_landmarks.*] and [soft_tissue_profiles.*] (Stage 0 universal custom anatomy)
+    lines.extend(serialize_custom_landmarks_toml(custom_landmarks))
+    lines.extend(serialize_soft_tissue_profiles_toml(soft_tissue_profiles))
+
     # [[spring_bones]]
     spring_entries = [
         ("chest_l", "@role:aux.chest_l", 3.8, 0.48, 22.0, 15.0, "chest_r", 0.18, 0.25),
@@ -3329,6 +3785,9 @@ def export_body_pack_pure(
     bsdf_dims: Tuple[int, int, int] = (16, 16, 16),
     bsdf_voxel_size_mm: float = 8.0,
     calibration: Optional[Dict[str, Any]] = None,
+    custom_landmarks: Optional[Dict[str, Any]] = None,
+    soft_tissue_profiles: Optional[Dict[str, Any]] = None,
+    include_orifice_bones: bool = False,
 ) -> Dict[str, Any]:
     """Pure-Python 1-click body pack exporter (metrics + weight audit + `.bsdf` grids + `body_profile.toml`)."""
     out_dir = Path(out_dir).resolve()
@@ -3354,8 +3813,16 @@ def export_body_pack_pure(
     bone_heads = (
         {k: v[0] for k, v in effective_segments.items()}
         if effective_segments is not None
-        else {spec[0]: spec[2] for spec in get_tier1_bone_specs(include_probe_chain=include_probe)}
+        else {
+            spec[0]: spec[2]
+            for spec in get_tier1_bone_specs(
+                include_probe_chain=include_probe, include_orifice_bones=include_orifice_bones
+            )
+        }
     )
+    if include_orifice_bones:
+        for spec in get_orifice_helper_bone_specs(calibration=calibration):
+            bone_heads.setdefault(spec[0], spec[2])
     metrics_mm = measure_body_metrics_mm(verts, bone_heads=bone_heads, calibration=calibration)
     bsdf_info = bake_standard_corridor_bsdfs(
         out_dir / "sdfs", dims=bsdf_dims, voxel_size_mm=bsdf_voxel_size_mm, calibration=calibration
@@ -3368,6 +3835,8 @@ def export_body_pack_pure(
         bone_names=bone_heads.keys(),
         include_probe_socket=include_probe,
         calibration=calibration,
+        custom_landmarks=custom_landmarks,
+        soft_tissue_profiles=soft_tissue_profiles,
     )
     profile_path = out_dir / "body_profile.toml"
     profile_path.write_text(toml_text, encoding="utf-8")
@@ -3601,6 +4070,133 @@ def build_tier1_test_mannequin(
     return (mesh_obj, audit)
 
 
+def add_orifice_helper_bones(
+    arm_obj: object,
+    calibration: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Add standardized `AUX_PELVIS_RING_*`, `AUX_LABIA_*`, `AUX_SPHINCTER_RING`, and `AUX_PERINEUM`
+    bones onto an existing Blender Armature with `@role:aux.*` semantic tags and translation-enabled metadata.
+    """
+    if not HAS_BPY:
+        raise RuntimeError("add_orifice_helper_bones() requires Blender (bpy unavailable)")
+    if arm_obj is None or getattr(arm_obj, "type", None) != "ARMATURE":
+        raise ValueError("add_orifice_helper_bones() requires an ARMATURE object")
+
+    bpy.context.view_layer.objects.active = arm_obj
+    arm_obj.select_set(True)  # type: ignore[attr-defined]
+    bpy.ops.object.mode_set(mode="EDIT")
+    edit_bones = arm_obj.data.edit_bones  # type: ignore[attr-defined]
+    added: List[str] = []
+    for bname, parent_name, head, tail, use_connect in get_orifice_helper_bone_specs(calibration=calibration):
+        if bname in edit_bones:
+            continue
+        eb = edit_bones.new(bname)
+        eb.head = head
+        eb.tail = tail
+        eb.use_deform = True
+        if parent_name and parent_name in edit_bones:
+            eb.parent = edit_bones[parent_name]
+            eb.use_connect = use_connect
+        added.append(bname)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    for bname in added:
+        hb = ORIFICE_HELPER_BONE_MAP[bname]
+        db = arm_obj.data.bones.get(bname)  # type: ignore[attr-defined]
+        pb = arm_obj.pose.bones.get(bname)  # type: ignore[attr-defined]
+        if db is not None:
+            db["backlot_aux_role"] = hb.role
+            db["backlot_export_translation"] = True
+        if pb is not None:
+            pb.rotation_mode = "QUATERNION"
+            pb["backlot_aux_role"] = hb.role
+            pb["backlot_export_translation"] = True
+    bpy.context.view_layer.update()
+    return added
+
+
+def collect_scene_custom_landmarks(
+    scene: Any,
+    arm_obj: Optional[object] = None,
+) -> Dict[str, CustomLandmarkSpec]:
+    """Collect `[custom_landmarks.<name>]` declarations authored as `LANDMARK_*` empties in Blender."""
+    out: Dict[str, CustomLandmarkSpec] = {}
+    if not HAS_BPY or scene is None:
+        return out
+    for obj in scene.objects:
+        if obj.type != "EMPTY":
+            continue
+        lm_id = obj.get("backlot_custom_landmark_id", None)
+        if not lm_id:
+            continue
+        parent_bone = (
+            str(obj.parent_bone).strip()
+            if getattr(obj, "parent_type", None) == "BONE" and getattr(obj, "parent_bone", "")
+            else str(obj.get("backlot_parent_bone", "SKEL_Pelvis")).strip() or "SKEL_Pelvis"
+        )
+        # Compute offset relative to parent bone rest head in armature space
+        ref_arm = obj.parent if (obj.parent is not None and obj.parent.type == "ARMATURE") else arm_obj
+        w_pos = obj.matrix_world.to_translation()
+        if ref_arm is not None and parent_bone in ref_arm.data.bones:  # type: ignore[attr-defined]
+            bone_world = (ref_arm.matrix_world @ ref_arm.data.bones[parent_bone].matrix_local).to_translation()  # type: ignore[attr-defined]
+            off = w_pos - bone_world
+        else:
+            off = w_pos
+        rot_m = obj.matrix_world.to_3x3().normalized()
+        fwd_v = rot_m @ Vector((0.0, -1.0, 0.0))
+        up_v = rot_m @ Vector((0.0, 0.0, 1.0))
+        raw_radii = obj.get("backlot_default_opening_radii_m", None)
+        radii = (
+            (float(raw_radii[0]), float(raw_radii[1]))
+            if raw_radii is not None and len(raw_radii) == 2
+            else None
+        )
+        spec = build_custom_landmark_spec(
+            name=str(lm_id),
+            parent_bone=parent_bone,
+            offset_local_m=(float(off.x), float(off.y), float(off.z)),
+            forward_local=(float(fwd_v.x), float(fwd_v.y), float(fwd_v.z)),
+            up_local=(float(up_v.x), float(up_v.y), float(up_v.z)),
+            default_opening_radii_m=radii,
+        )
+        out[spec.name] = spec
+    return out
+
+
+def collect_scene_soft_tissue_profiles(
+    scene: Any,
+    arm_obj: Optional[object] = None,
+) -> Dict[str, SoftTissueProfileSpec]:
+    """Collect `[soft_tissue_profiles.<name>]` entries stored on `arm_obj` or `scene`."""
+    out: Dict[str, SoftTissueProfileSpec] = {}
+    for src in (arm_obj, scene):
+        if src is None or not hasattr(src, "get"):
+            continue
+        raw = src.get("backlot_soft_tissue_profiles_json", None)
+        if not raw:
+            continue
+        try:
+            data = json.loads(str(raw)) if isinstance(raw, str) else raw
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            for name, entry in data.items():
+                if isinstance(entry, dict):
+                    spec = build_soft_tissue_profile_spec(
+                        name=str(entry.get("name") or name),
+                        preset=str(entry.get("preset", "custom")),
+                        entry_radii_m=entry.get("entry_radii_m"),
+                        yield_threshold=float(entry.get("yield_threshold", 0.15)),
+                        compliance=float(entry.get("compliance", 0.55)),
+                        viscoelastic_creep_sec=float(entry.get("viscoelastic_creep_sec", 0.25)),
+                        viscoelastic_rebound_sec=float(entry.get("viscoelastic_rebound_sec", 0.35)),
+                        tier2_bulge_gain=float(entry.get("tier2_bulge_gain", 1.0)),
+                        clusters=entry.get("clusters", ()),
+                    )
+                    out[spec.name] = spec
+    return out
+
+
 def export_body_pack(
     out_dir: Path,
     mesh_obj: Optional[object] = None,
@@ -3611,6 +4207,8 @@ def export_body_pack(
     bsdf_dims: Tuple[int, int, int] = (16, 16, 16),
     bsdf_voxel_size_mm: float = 8.0,
     calibration: Optional[Dict[str, Any]] = None,
+    custom_landmarks: Optional[Dict[str, Any]] = None,
+    soft_tissue_profiles: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """1-click Body Pack exporter usable both inside Blender (from live objects) and headless."""
     if HAS_BPY and mesh_obj is not None and arm_obj is not None:
@@ -3626,6 +4224,12 @@ def export_body_pack(
             h = arm_mat @ b.head_local
             t = arm_mat @ b.tail_local
             bone_segments[b.name] = ((float(h.x), float(h.y), float(h.z)), (float(t.x), float(t.y), float(t.z)))
+        merged_landmarks = dict(collect_scene_custom_landmarks(bpy.context.scene, arm_obj=arm_obj))
+        if custom_landmarks:
+            merged_landmarks.update(custom_landmarks)
+        merged_st = dict(collect_scene_soft_tissue_profiles(bpy.context.scene, arm_obj=arm_obj))
+        if soft_tissue_profiles:
+            merged_st.update(soft_tissue_profiles)
         return export_body_pack_pure(
             out_dir=out_dir,
             body_id=body_id,
@@ -3636,6 +4240,8 @@ def export_body_pack(
             bsdf_dims=bsdf_dims,
             bsdf_voxel_size_mm=bsdf_voxel_size_mm,
             calibration=calibration,
+            custom_landmarks=merged_landmarks or None,
+            soft_tissue_profiles=merged_st or None,
         )
     return export_body_pack_pure(
         out_dir=out_dir,
@@ -3645,6 +4251,8 @@ def export_body_pack(
         bsdf_dims=bsdf_dims,
         bsdf_voxel_size_mm=bsdf_voxel_size_mm,
         calibration=calibration,
+        custom_landmarks=custom_landmarks,
+        soft_tissue_profiles=soft_tissue_profiles,
     )
 
 
@@ -3734,6 +4342,165 @@ if HAS_BPY:
             self.report({"INFO"}, f"Exported Tier 1 Body Pack to {report['profile_path']}")
             return {"FINISHED"}
 
+    class BACKLOT_OT_add_orifice_bones(bpy.types.Operator):
+        bl_idname = "backlot.add_orifice_bones"
+        bl_label = "Add Orifice/Spreader Ring Bones"
+        bl_description = (
+            "Add standardized AUX_PELVIS_RING_*, AUX_LABIA_*, AUX_SPHINCTER_RING, and AUX_PERINEUM "
+            "helper bones with @role:aux.* semantic tags to the active Armature"
+        )
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context: Any) -> set:
+            arm_obj = context.active_object
+            if arm_obj is None or arm_obj.type != "ARMATURE":
+                arm_obj = next((o for o in context.selected_objects if o.type == "ARMATURE"), None)
+            if arm_obj is None:
+                self.report({"ERROR"}, "Select a Backlot Armature first")
+                return {"CANCELLED"}
+            calib = None
+            if arm_obj.get("backlot_calibration_json"):
+                try:
+                    calib = json.loads(str(arm_obj["backlot_calibration_json"]))
+                except Exception:
+                    calib = None
+            added = add_orifice_helper_bones(arm_obj, calibration=calib)
+            self.report({"INFO"}, f"Added {len(added)} orifice/spreader bone(s) to '{arm_obj.name}'")
+            return {"FINISHED"}
+
+    class BACKLOT_OT_add_custom_landmark(bpy.types.Operator):
+        bl_idname = "backlot.add_custom_landmark"
+        bl_label = "Add Custom Landmark Empty"
+        bl_description = (
+            "Create a LANDMARK_* Empty anchored to a skeleton bone for [custom_landmarks.<name>] export into body_profile.toml"
+        )
+        bl_options = {"REGISTER", "UNDO"}
+
+        landmark_name: bpy.props.StringProperty(
+            name="Landmark ID",
+            description="Namespaced custom landmark ID (e.g. pelvis.custom_entry)",
+            default="pelvis.custom_entry",
+        )
+        parent_bone: bpy.props.StringProperty(
+            name="Parent Bone",
+            default="SKEL_Pelvis",
+        )
+        opening_rx_m: bpy.props.FloatProperty(
+            name="Opening Radius X (m)", default=0.020, min=0.002, max=0.25
+        )
+        opening_rz_m: bpy.props.FloatProperty(
+            name="Opening Radius Z (m)", default=0.028, min=0.002, max=0.25
+        )
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            return context.window_manager.invoke_props_dialog(self, width=340)
+
+        def execute(self, context: Any) -> set:
+            try:
+                clean_id = validate_custom_landmark_name(self.landmark_name)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            arm_obj = context.active_object if (context.active_object and context.active_object.type == "ARMATURE") else next(
+                (o for o in context.scene.objects if o.type == "ARMATURE"), None
+            )
+            empty_name = "LANDMARK_" + re.sub(r"[^A-Za-z0-9]+", "_", clean_id).strip("_")
+            empty = bpy.data.objects.new(empty_name, None)
+            empty.empty_display_type = "SPHERE"
+            empty.empty_display_size = 0.015
+            context.scene.collection.objects.link(empty)
+            if arm_obj is not None and self.parent_bone in arm_obj.data.bones:
+                empty.parent = arm_obj
+                empty.parent_type = "BONE"
+                empty.parent_bone = self.parent_bone
+                empty.matrix_parent_inverse = Matrix.Identity(4)
+                bpy.context.view_layer.update()
+                bone_pos = (arm_obj.matrix_world @ arm_obj.data.bones[self.parent_bone].matrix_local).to_translation()
+                empty.matrix_world = Matrix.Translation(bone_pos + Vector((0.0, -0.072, -0.034)))
+            empty["backlot_custom_landmark_id"] = clean_id
+            empty["backlot_landmark_id"] = clean_id
+            empty["backlot_parent_bone"] = self.parent_bone
+            empty["backlot_default_opening_radii_m"] = [float(self.opening_rx_m), float(self.opening_rz_m)]
+            self.report({"INFO"}, f"Created custom landmark '{clean_id}' ({empty.name}) on {self.parent_bone}")
+            return {"FINISHED"}
+
+    class BACKLOT_OT_add_soft_tissue_profile(bpy.types.Operator):
+        bl_idname = "backlot.add_soft_tissue_profile"
+        bl_label = "Add Soft-Tissue Profile"
+        bl_description = (
+            "Attach a declarative [soft_tissue_profiles.<name>] preset (pelvic_vaginal/pelvic_anal/oral/custom) "
+            "onto the active Armature for body_profile.toml export"
+        )
+        bl_options = {"REGISTER", "UNDO"}
+
+        profile_name: bpy.props.StringProperty(name="Profile Name", default="pelvic_vaginal")
+        preset: bpy.props.EnumProperty(
+            name="Preset",
+            items=[
+                ("pelvic_vaginal", "Pelvic Vaginal", "Elliptical pelvic spreader ring + labia + perineum"),
+                ("pelvic_anal", "Pelvic Anal", "Sphincter ring + perineum compliance profile"),
+                ("oral", "Oral", "Oral cavity lip/cheek/jaw compliance profile"),
+                ("glute_cleft", "Glute Cleft", "Glute lateral spread profile"),
+                ("chest_cleavage", "Chest Cleavage", "Chest cleavage compression profile"),
+                ("custom", "Custom", "Custom soft-tissue cluster profile"),
+            ],
+            default="pelvic_vaginal",
+        )
+        compliance: bpy.props.FloatProperty(name="Compliance", default=0.60, min=0.05, max=2.0)
+        yield_threshold: bpy.props.FloatProperty(name="Yield Threshold", default=0.15, min=0.0, max=1.0)
+
+        def invoke(self, context: Any, _event: Any) -> set:
+            return context.window_manager.invoke_props_dialog(self, width=340)
+
+        def execute(self, context: Any) -> set:
+            target = context.active_object if (context.active_object and context.active_object.type == "ARMATURE") else context.scene
+            defaults = default_orifice_soft_tissue_profiles()
+            if self.preset in defaults:
+                base = defaults[self.preset]
+                spec = dataclasses.replace(
+                    base,
+                    name=self.profile_name.strip() or self.preset,
+                    compliance=float(self.compliance),
+                    yield_threshold=float(self.yield_threshold),
+                )
+            else:
+                spec = build_soft_tissue_profile_spec(
+                    name=self.profile_name.strip() or self.preset,
+                    preset=self.preset,
+                    compliance=float(self.compliance),
+                    yield_threshold=float(self.yield_threshold),
+                )
+            existing_raw = target.get("backlot_soft_tissue_profiles_json", "{}")
+            try:
+                existing = json.loads(str(existing_raw)) if existing_raw else {}
+            except Exception:
+                existing = {}
+            existing[spec.name] = {
+                "name": spec.name,
+                "preset": spec.preset,
+                "entry_radii_m": list(spec.entry_radii_m) if spec.entry_radii_m else None,
+                "yield_threshold": spec.yield_threshold,
+                "compliance": spec.compliance,
+                "viscoelastic_creep_sec": spec.viscoelastic_creep_sec,
+                "viscoelastic_rebound_sec": spec.viscoelastic_rebound_sec,
+                "tier2_bulge_gain": spec.tier2_bulge_gain,
+                "clusters": [
+                    {
+                        "role_token": c.role_token,
+                        "axis_local": list(c.axis_local),
+                        "max_displacement_m": c.max_displacement_m,
+                        "max_rotation_deg": c.max_rotation_deg,
+                        "rotation_axis_local": list(c.rotation_axis_local),
+                        "gain": c.gain,
+                        "phase_delay_sec": c.phase_delay_sec,
+                    }
+                    for c in spec.clusters
+                ],
+            }
+            target["backlot_soft_tissue_profiles_json"] = json.dumps(existing)
+            self.report({"INFO"}, f"Attached soft_tissue_profile '{spec.name}' (preset={spec.preset}) to {target.name}")
+            return {"FINISHED"}
+
     class BACKLOT_PT_body_kit(bpy.types.Panel):
         bl_label = "Backlot Tier 1 Body Kit"
         bl_idname = "BACKLOT_PT_body_kit"
@@ -3745,15 +4512,22 @@ if HAS_BPY:
             layout = self.layout
             col = layout.column(align=True)
             col.operator("backlot.build_tier1_rig", icon="ARMATURE_DATA")
+            col.operator("backlot.add_orifice_bones", icon="BONE_DATA")
             col.operator("backlot.build_tier1_mannequin", icon="OUTLINER_OB_MESH")
             col.operator("backlot.bind_tier1_weights", icon="MOD_VERTEX_WEIGHT")
+            col.separator()
+            col.operator("backlot.add_custom_landmark", icon="EMPTY_AXIS")
+            col.operator("backlot.add_soft_tissue_profile", icon="MOD_SOFT")
             col.separator()
             col.operator("backlot.export_tier1_body_pack", icon="EXPORT")
 
     _BLENDER_CLASSES = (
         BACKLOT_OT_build_tier1_rig,
+        BACKLOT_OT_add_orifice_bones,
         BACKLOT_OT_build_tier1_mannequin,
         BACKLOT_OT_bind_tier1_weights,
+        BACKLOT_OT_add_custom_landmark,
+        BACKLOT_OT_add_soft_tissue_profile,
         BACKLOT_OT_export_tier1_body_pack,
         BACKLOT_PT_body_kit,
     )

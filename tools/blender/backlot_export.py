@@ -21,6 +21,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -31,7 +32,12 @@ import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:
+    tomllib = None  # type: ignore[assignment]
 
 bl_info = {
     "name": "Backlot Scene Pack Exporter",
@@ -70,6 +76,18 @@ VALID_CONTACT_ANCHORS = {
     "corridor_align",
 }
 VALID_SOCKET_KINDS = {"point", "corridor", "chain", "surface_patch"}
+VALID_CONTACT_ARCHETYPES = {
+    "hand_body_wrap",
+    "limb_capsule_wrap",
+    "surface_press",
+    "surface_slide",
+    "orifice_seal",
+}
+DEFAULT_LIVE_IPC_HOST = "127.0.0.1"
+DEFAULT_LIVE_IPC_PORT = 7879
+DEFAULT_LIVE_IPC_TIMEOUT_SEC = 2.5
+MIN_PELVIS_HEIGHT_MM = 300
+MAX_PELVIS_HEIGHT_MM = 2000
 # Procedural grasp archetypes (mirror of `GraspArchetype` in `crates/backlot-bridge/src/calibration.rs`).
 VALID_GRASP_ARCHETYPES = {"cylinder_wrap", "pinch_neck", "handle_grip", "palm_cup"}
 _GRASP_ARCHETYPE_ALIASES = {
@@ -367,6 +385,145 @@ BVH_STANDARD_TO_RAGE9_BONE_MAP: Dict[str, str] = {
     "R Thigh": "SKEL_R_Thigh",
     "R Calf": "SKEL_R_Calf",
     "R Foot": "SKEL_R_Foot",
+    # Rigify (`DEF-*` / `ORG-*` stripped in `_strip_bone_namespace`)
+    "spine.001": "SKEL_Spine0",
+    "spine.002": "SKEL_Spine1",
+    "spine.003": "SKEL_Spine3",
+    "spine.004": "SKEL_Neck_1",
+    "spine.005": "SKEL_Neck_1",
+    "spine.006": "SKEL_Head",
+    "pelvis.L": "SKEL_Pelvis",
+    "pelvis.R": "SKEL_Pelvis",
+    "breast.L": "AUX_chest_L",
+    "breast.R": "AUX_chest_R",
+    "upper_arm.L.001": "SKEL_L_UpperArm",
+    "forearm.L.001": "SKEL_L_Forearm",
+    "upper_arm.R.001": "SKEL_R_UpperArm",
+    "forearm.R.001": "SKEL_R_Forearm",
+    "thigh.L.001": "SKEL_L_Thigh",
+    "shin.L.001": "SKEL_L_Calf",
+    "thigh.R.001": "SKEL_R_Thigh",
+    "shin.R.001": "SKEL_R_Calf",
+    "thumb.01.L": "SKEL_L_Finger00",
+    "thumb.02.L": "SKEL_L_Finger01",
+    "thumb.03.L": "SKEL_L_Finger02",
+    "f_index.01.L": "SKEL_L_Finger11",
+    "f_index.02.L": "SKEL_L_Finger12",
+    "f_index.03.L": "SKEL_L_Finger13",
+    "f_middle.01.L": "SKEL_L_Finger21",
+    "f_middle.02.L": "SKEL_L_Finger22",
+    "f_middle.03.L": "SKEL_L_Finger23",
+    "f_ring.01.L": "SKEL_L_Finger31",
+    "f_ring.02.L": "SKEL_L_Finger32",
+    "f_ring.03.L": "SKEL_L_Finger33",
+    "f_pinky.01.L": "SKEL_L_Finger41",
+    "f_pinky.02.L": "SKEL_L_Finger42",
+    "f_pinky.03.L": "SKEL_L_Finger43",
+    "thumb.01.R": "SKEL_R_Finger00",
+    "thumb.02.R": "SKEL_R_Finger01",
+    "thumb.03.R": "SKEL_R_Finger02",
+    "f_index.01.R": "SKEL_R_Finger11",
+    "f_index.02.R": "SKEL_R_Finger12",
+    "f_index.03.R": "SKEL_R_Finger13",
+    "f_middle.01.R": "SKEL_R_Finger21",
+    "f_middle.02.R": "SKEL_R_Finger22",
+    "f_middle.03.R": "SKEL_R_Finger23",
+    "f_ring.01.R": "SKEL_R_Finger31",
+    "f_ring.02.R": "SKEL_R_Finger32",
+    "f_ring.03.R": "SKEL_R_Finger33",
+    "f_pinky.01.R": "SKEL_R_Finger41",
+    "f_pinky.02.R": "SKEL_R_Finger42",
+    "f_pinky.03.R": "SKEL_R_Finger43",
+    # DAZ Genesis 8 / 8.1 / 9
+    "hip": "SKEL_Pelvis",
+    "abdomenLower": "SKEL_Spine0",
+    "abdomenUpper": "SKEL_Spine1",
+    "chestLower": "SKEL_Spine2",
+    "chestUpper": "SKEL_Spine3",
+    "neckLower": "SKEL_Neck_1",
+    "neckUpper": "SKEL_Neck_1",
+    "lCollar": "SKEL_L_Clavicle",
+    "lShldrBend": "SKEL_L_UpperArm",
+    "lForearmBend": "SKEL_L_Forearm",
+    "lHand": "SKEL_L_Hand",
+    "rCollar": "SKEL_R_Clavicle",
+    "rShldrBend": "SKEL_R_UpperArm",
+    "rForearmBend": "SKEL_R_Forearm",
+    "rHand": "SKEL_R_Hand",
+    "lThighBend": "SKEL_L_Thigh",
+    "lShin": "SKEL_L_Calf",
+    "lFoot": "SKEL_L_Foot",
+    "rThighBend": "SKEL_R_Thigh",
+    "rShin": "SKEL_R_Calf",
+    "rFoot": "SKEL_R_Foot",
+    "lThumb1": "SKEL_L_Finger00",
+    "lThumb2": "SKEL_L_Finger01",
+    "lThumb3": "SKEL_L_Finger02",
+    "lIndex1": "SKEL_L_Finger11",
+    "lIndex2": "SKEL_L_Finger12",
+    "lIndex3": "SKEL_L_Finger13",
+    "lMid1": "SKEL_L_Finger21",
+    "lMid2": "SKEL_L_Finger22",
+    "lMid3": "SKEL_L_Finger23",
+    "lRing1": "SKEL_L_Finger31",
+    "lRing2": "SKEL_L_Finger32",
+    "lRing3": "SKEL_L_Finger33",
+    "lPinky1": "SKEL_L_Finger41",
+    "lPinky2": "SKEL_L_Finger42",
+    "lPinky3": "SKEL_L_Finger43",
+    "rThumb1": "SKEL_R_Finger00",
+    "rThumb2": "SKEL_R_Finger01",
+    "rThumb3": "SKEL_R_Finger02",
+    "rIndex1": "SKEL_R_Finger11",
+    "rIndex2": "SKEL_R_Finger12",
+    "rIndex3": "SKEL_R_Finger13",
+    "rMid1": "SKEL_R_Finger21",
+    "rMid2": "SKEL_R_Finger22",
+    "rMid3": "SKEL_R_Finger23",
+    "rRing1": "SKEL_R_Finger31",
+    "rRing2": "SKEL_R_Finger32",
+    "rRing3": "SKEL_R_Finger33",
+    "rPinky1": "SKEL_R_Finger41",
+    "rPinky2": "SKEL_R_Finger42",
+    "rPinky3": "SKEL_R_Finger43",
+    # Cascadeur standard biped
+    "stomach": "SKEL_Spine1",
+    "neck_01": "SKEL_Neck_1",
+    "upperarm_l": "SKEL_L_UpperArm",
+    "lowerarm_l": "SKEL_L_Forearm",
+    "upperarm_r": "SKEL_R_UpperArm",
+    "lowerarm_r": "SKEL_R_Forearm",
+    # Mixamo fingers (after namespace strip)
+    "LeftHandThumb1": "SKEL_L_Finger00",
+    "LeftHandThumb2": "SKEL_L_Finger01",
+    "LeftHandThumb3": "SKEL_L_Finger02",
+    "LeftHandIndex1": "SKEL_L_Finger11",
+    "LeftHandIndex2": "SKEL_L_Finger12",
+    "LeftHandIndex3": "SKEL_L_Finger13",
+    "LeftHandMiddle1": "SKEL_L_Finger21",
+    "LeftHandMiddle2": "SKEL_L_Finger22",
+    "LeftHandMiddle3": "SKEL_L_Finger23",
+    "LeftHandRing1": "SKEL_L_Finger31",
+    "LeftHandRing2": "SKEL_L_Finger32",
+    "LeftHandRing3": "SKEL_L_Finger33",
+    "LeftHandPinky1": "SKEL_L_Finger41",
+    "LeftHandPinky2": "SKEL_L_Finger42",
+    "LeftHandPinky3": "SKEL_L_Finger43",
+    "RightHandThumb1": "SKEL_R_Finger00",
+    "RightHandThumb2": "SKEL_R_Finger01",
+    "RightHandThumb3": "SKEL_R_Finger02",
+    "RightHandIndex1": "SKEL_R_Finger11",
+    "RightHandIndex2": "SKEL_R_Finger12",
+    "RightHandIndex3": "SKEL_R_Finger13",
+    "RightHandMiddle1": "SKEL_R_Finger21",
+    "RightHandMiddle2": "SKEL_R_Finger22",
+    "RightHandMiddle3": "SKEL_R_Finger23",
+    "RightHandRing1": "SKEL_R_Finger31",
+    "RightHandRing2": "SKEL_R_Finger32",
+    "RightHandRing3": "SKEL_R_Finger33",
+    "RightHandPinky1": "SKEL_R_Finger41",
+    "RightHandPinky2": "SKEL_R_Finger42",
+    "RightHandPinky3": "SKEL_R_Finger43",
 }
 
 
@@ -376,7 +533,7 @@ _SPINE1_CANDIDATE_NAMES = frozenset({"Spine1", "spine1", "Spine_01"})
 
 
 def _strip_bone_namespace(raw_name: str) -> str:
-    s = re.sub(r"^(?:mixamorig\d*[:_]|Armature\|)", "", raw_name)
+    s = re.sub(r"^(?:mixamorig\d*[:_]|Armature\||DEF-|ORG-)", "", raw_name)
     # Strip trailing glTF/Sketchfab numeric joint suffixes (`_00`, `_01`, `_02`, `_010`, `_029`),
     # preserving single-digit canonical suffixes like `SKEL_Neck_1`.
     s = re.sub(r"_\d{2,}$", "", s)
@@ -458,8 +615,152 @@ def _missing_required_biped_bones(bone_names: Iterable[str]) -> List[str]:
 
 MAX_BCLIP_BONES = 256
 TRANSLATION_ENABLED_BONES = frozenset({"SKEL_ROOT", "SKEL_Pelvis"})
+TRANSLATION_ENABLED_PREFIXES = ("FB_", "FACIAL_", "FACE_", "AUX_")
+CONTROL_RIG_BONE_PREFIXES = ("CTRL_", "MCH_")
 SECONDARY_PHYSICS_BONE_PREFIXES = ("PH_", "MH_", "CLOTH_", "HAIR_")
+_CORE_ROTATION_ONLY_BONES = frozenset(RAGE9_BIPED_V1_EXTENDED_BONE_IDS.keys()) - TRANSLATION_ENABLED_BONES
 _CANONICAL_BONE_IDS = frozenset(RAGE9_BIPED_V1_EXTENDED_BONE_IDS.values()) | {0}
+
+
+def _is_control_rig_bone(bone_name: str, dbone: Any = None, pbone: Any = None) -> bool:
+    """Return True if a bone is a non-deforming animator control/mechanism bone (`CTRL_*`, `MCH_*`)."""
+    if str(bone_name or "").upper().startswith(CONTROL_RIG_BONE_PREFIXES):
+        return True
+    if dbone is not None and hasattr(dbone, "get") and dbone.get("backlot_control_bone", False):
+        return True
+    if pbone is not None and hasattr(pbone, "get") and pbone.get("backlot_control_bone", False):
+        return True
+    return False
+
+
+def extract_translation_enabled_bones_from_body_profile(
+    profile_or_toml: Optional[Union[str, Path, Dict[str, Any]]],
+) -> Set[str]:
+    """Extract custom auxiliary/orifice bone names eligible for local translation export from a
+    `body_profile.toml` dict, path, or raw TOML string.
+
+    Includes all bone names mapped under `[aux_bones]` (`@role:aux.*` entries) and any explicit
+    `translation_enabled_bones` list if present. Core humanoid limb/spine bones are excluded.
+    """
+    if profile_or_toml is None:
+        return set()
+    parsed: Optional[Dict[str, Any]] = None
+    if isinstance(profile_or_toml, dict):
+        parsed = profile_or_toml
+    elif isinstance(profile_or_toml, Path):
+        if profile_or_toml.is_file() and tomllib is not None:
+            parsed = tomllib.loads(profile_or_toml.read_text(encoding="utf-8"))
+    elif isinstance(profile_or_toml, str):
+        raw = profile_or_toml.strip()
+        if raw:
+            p = Path(raw)
+            if p.is_file() and tomllib is not None:
+                parsed = tomllib.loads(p.read_text(encoding="utf-8"))
+            elif tomllib is not None and ("=" in raw or "[" in raw):
+                parsed = tomllib.loads(raw)
+    if not isinstance(parsed, dict):
+        return set()
+
+    out: Set[str] = set()
+    aux_bones = parsed.get("aux_bones")
+    if isinstance(aux_bones, dict):
+        for role_key, bone_val in aux_bones.items():
+            if not str(role_key).startswith("@role:aux."):
+                continue
+            if isinstance(bone_val, str) and bone_val.strip():
+                b = bone_val.strip()
+                if b not in _CORE_ROTATION_ONLY_BONES:
+                    out.add(b)
+            elif isinstance(bone_val, (list, tuple)):
+                for item in bone_val:
+                    b = str(item).strip()
+                    if b and b not in _CORE_ROTATION_ONLY_BONES:
+                        out.add(b)
+    explicit_list = parsed.get("translation_enabled_bones")
+    if isinstance(explicit_list, (list, tuple)):
+        for item in explicit_list:
+            b = str(item).strip()
+            if b and b not in _CORE_ROTATION_ONLY_BONES:
+                out.add(b)
+    return out
+
+
+def is_translation_enabled_bone(
+    bone_name: str,
+    canonical_name: Optional[str] = None,
+    root_bone_name: str = "SKEL_ROOT",
+    extra_translation_bones: Optional[Iterable[str]] = None,
+    bone_role: Optional[str] = None,
+    explicit_enable: Optional[bool] = None,
+) -> bool:
+    """Return True if a bone should export local translation tracks alongside rotations in `.bclip`.
+
+    - Always True for `SKEL_ROOT`, `SKEL_Pelvis`, and `root_bone_name`.
+    - Always False for core humanoid limb/spine/hand/finger bones (`SKEL_Spine*`, `SKEL_*_UpperArm`,
+      `SKEL_*_Forearm`, `SKEL_*_Hand`, `SKEL_*_Thigh`, `SKEL_*_Calf`, `SKEL_*_Foot`, `SKEL_*_Finger*`,
+      `SKEL_Head`, `SKEL_Neck_1`, `PH_*_Hand`) unless `explicit_enable=True`, so runtime proportion
+      retargeting preserves native ped rest bone lengths.
+    - True for facial bones (`FB_*`, `FACIAL_*`, `FACE_*`), custom auxiliary/orifice bones (`AUX_*`),
+      bones tagged with `@role:aux.*` (via `bone_role` or `classify_aux_bone_role_pure`), and bones
+      declared in `body_profile.toml` (`extra_translation_bones`).
+    """
+    if explicit_enable is not None:
+        return bool(explicit_enable)
+
+    raw = str(bone_name or "").strip()
+    if not raw:
+        return False
+    canon = str(canonical_name or raw).strip()
+
+    if raw in TRANSLATION_ENABLED_BONES or canon in TRANSLATION_ENABLED_BONES:
+        return True
+    if raw == root_bone_name or canon == root_bone_name:
+        return True
+
+    # Core humanoid limb/spine/head/finger/socket bones stay rotations-only.
+    if raw in _CORE_ROTATION_ONLY_BONES or canon in _CORE_ROTATION_ONLY_BONES:
+        return False
+
+    if extra_translation_bones is not None:
+        extra_set = set(extra_translation_bones)
+        if raw in extra_set or canon in extra_set:
+            return True
+
+    upper_raw = raw.upper()
+    upper_canon = canon.upper()
+    if upper_raw.startswith(TRANSLATION_ENABLED_PREFIXES) or upper_canon.startswith(TRANSLATION_ENABLED_PREFIXES):
+        return True
+
+    if bone_role is not None and str(bone_role).strip().lower().startswith("@role:aux."):
+        return True
+
+    classified = classify_aux_bone_role_pure(raw)
+    if classified is not None and classified.startswith("@role:aux."):
+        return True
+
+    return False
+
+
+def encode_source_pelvis_height_mm(pelvis_z_m: Optional[float]) -> int:
+    """Encode rest pelvis height in meters into `.bclip` header `reserved` u16 (`300..=2000`, `0` if unavailable)."""
+    if pelvis_z_m is None:
+        return 0
+    try:
+        val = float(pelvis_z_m)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0
+    mm = int(round(val * 1000.0))
+    return max(MIN_PELVIS_HEIGHT_MM, min(MAX_PELVIS_HEIGHT_MM, mm))
+
+
+def decode_source_pelvis_height_mm(reserved_u16: int) -> Optional[int]:
+    """Decode `.bclip` header `reserved` u16 into `source_pelvis_height_mm` (`None` if legacy/0)."""
+    val = int(reserved_u16)
+    if MIN_PELVIS_HEIGHT_MM <= val <= MAX_PELVIS_HEIGHT_MM:
+        return val
+    return None
 _POSE_BONE_FPATH_RE = re.compile(
     r'^pose\.bones\[(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')\]\.'
     r"(location|rotation_quaternion|rotation_euler|rotation_axis_angle|scale)\b"
@@ -504,6 +805,7 @@ class BclipData:
     looping: bool = False
     additive: bool = False
     tpose_reference: bool = False
+    source_pelvis_height_mm: int = 0
     tracks: List[BclipBoneTrack] = field(default_factory=list)
     root_motion: Optional[List[Tuple[float, float, float, float]]] = None
     markers: List[BclipMarker] = field(default_factory=list)
@@ -557,6 +859,13 @@ class SocketData:
     proxy_part: Optional[str] = None
     kind: str = "point"
     entry_radius_m: Optional[float] = None
+    entry_radius_x_m: Optional[float] = None
+    entry_radius_z_m: Optional[float] = None
+    funnel_depth_m: Optional[float] = None
+    funnel_flare_ratio: Optional[float] = None
+    keep_out_normal_local: Optional[Tuple[float, float, float]] = None
+    keep_out_clearance_m: Optional[float] = None
+    entry_yield_threshold: Optional[float] = None
     min_depth_m: Optional[float] = None
     max_depth_m: Optional[float] = None
     curve_bend_deg: Optional[Tuple[float, float]] = None
@@ -569,6 +878,8 @@ class SocketData:
     sdf_path: Optional[str] = None
     anchor_landmark: Optional[str] = None
     grasp_archetype: Optional[str] = None
+    contact_archetype: Optional[str] = None
+    soft_tissue_profile: Optional[str] = None
 
 
 @dataclass
@@ -732,6 +1043,12 @@ def serialize_bclip(clip: BclipData) -> bytes:
         | (8 if clip.tpose_reference else 0)
     )
     clip_id_hash = _fnv1a_64(clip.clip_name.encode("utf-8"))
+    raw_pelvis_mm = int(getattr(clip, "source_pelvis_height_mm", 0) or 0)
+    reserved_u16 = (
+        0
+        if raw_pelvis_mm <= 0
+        else max(MIN_PELVIS_HEIGHT_MM, min(MAX_PELVIS_HEIGHT_MM, raw_pelvis_mm))
+    )
 
     buf = bytearray()
     buf.extend(
@@ -743,7 +1060,7 @@ def serialize_bclip(clip: BclipData) -> bytes:
             len(clip.tracks),
             clip.frame_count,
             len(clip.markers),
-            0,
+            reserved_u16,
             clip.duration_ms,
             clip_id_hash,
         )
@@ -884,6 +1201,7 @@ def verify_bclip_bytes(raw: bytes) -> Dict[str, Any]:
         "frame_count": frame_count,
         "marker_count": marker_count,
         "reserved": reserved,
+        "source_pelvis_height_mm": decode_source_pelvis_height_mm(reserved),
         "duration_ms": duration_ms,
         "clip_id_hash": clip_id_hash,
         "tracks": tracks,
@@ -1232,6 +1550,97 @@ def resolve_retarget_rig_profile(
     )
 
 
+def _calib_canon_to_rest_obj_rot(calib: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Return normalized `canon_to_rest_obj_rot` from `calib` (identity when unset/invalid)."""
+    raw = calib.get("canon_to_rest_obj_rot")
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        try:
+            q = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+            if all(math.isfinite(c) for c in q) and (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) > 1e-10:
+                return _quat_normalize(q)
+        except (TypeError, ValueError):
+            pass
+    return (0.0, 0.0, 0.0, 1.0)
+
+
+def compute_calibrated_tpose_rest_corrections(
+    calib: Dict[str, Any],
+    bone_names: Optional[Iterable[str]] = None,
+    canonical_name_map: Optional[Dict[str, str]] = None,
+    parent_map: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, Tuple[float, float, float, float]]:
+    """Compute exact swing+roll source-rest-to-virtual-T-pose rotations `R_tpose_canon(b)` from
+    a live `rig_calibration.json`.
+
+    Matches `crates/backlot-native/src/cr_skeleton.rs` verbatim:
+      1. In engine rest object space, `Q_virt_obj(b) = R_tpose_obj(b) * Q_rest_obj(b)`, so
+         `R_tpose_obj(b) = retarget_obj_rot(b) * inv(rest_obj_rot(b))`.
+      2. Conjugating back into Backlot canonical `z_up_rh` space by `canon_to_rest_obj_rot` (`Q_align`):
+         `R_tpose_canon(b) = inv(Q_align) * R_tpose_obj(b) * Q_align`.
+
+    Unlike swing-only geometric approximation, this preserves exact 3-axis swing+roll for clamped
+    elbows, pronated forearms, angled fingers, and arbitrary engine bone conventions so round-trip
+    orientation error stays `< 0.5 deg` (limited only by i16 `.bclip` quantization).
+    """
+    identity = (0.0, 0.0, 0.0, 1.0)
+    validate_rig_calibration_dict(calib)
+    q_align = _calib_canon_to_rest_obj_rot(calib)
+    q_align_inv = _quat_conj(q_align)
+
+    by_name: Dict[str, Tuple[float, float, float, float]] = {}
+    for entry in calib.get("bones", []):
+        bname = str(entry["name"])
+        rest_q = _quat_normalize(tuple(float(v) for v in entry["rest_obj_rot"]))  # type: ignore[arg-type]
+        raw_retarget = entry.get("retarget_obj_rot")
+        if isinstance(raw_retarget, (list, tuple)) and len(raw_retarget) == 4:
+            retarget_q = _quat_normalize(tuple(float(v) for v in raw_retarget))  # type: ignore[arg-type]
+        else:
+            retarget_q = rest_q
+        r_obj = _quat_normalize(_quat_mul(retarget_q, _quat_conj(rest_q)))
+        if q_align != identity:
+            r_canon = _quat_normalize(_quat_mul(_quat_mul(q_align_inv, r_obj), q_align))
+        else:
+            r_canon = r_obj
+        if r_canon[3] < 0.0:
+            r_canon = (-r_canon[0], -r_canon[1], -r_canon[2], -r_canon[3])
+        by_name[bname] = r_canon
+
+    if bone_names is None:
+        return by_name
+
+    all_bones = list(bone_names)
+    result: Dict[str, Tuple[float, float, float, float]] = {}
+    visiting: Set[str] = set()
+
+    def _lookup(bname: str) -> Tuple[float, float, float, float]:
+        if bname in result:
+            return result[bname]
+        if bname in by_name:
+            result[bname] = by_name[bname]
+            return by_name[bname]
+        cname = (
+            canonical_name_map.get(bname, bname)
+            if canonical_name_map is not None
+            else _remap_bone_name(bname, all_bones)
+        )
+        if cname in by_name:
+            result[bname] = by_name[cname]
+            return by_name[cname]
+        if parent_map is not None and bname not in visiting:
+            visiting.add(bname)
+            pname = parent_map.get(bname)
+            val = _lookup(pname) if pname is not None and pname != bname else identity
+            visiting.discard(bname)
+            result[bname] = val
+            return val
+        result[bname] = identity
+        return identity
+
+    for bname in all_bones:
+        _lookup(bname)
+    return result
+
+
 def compute_source_tpose_rest_corrections(
     rest_positions_upright: Dict[str, Any],
     parent_map: Optional[Dict[str, Optional[str]]] = None,
@@ -1239,26 +1648,34 @@ def compute_source_tpose_rest_corrections(
     min_bone_length: Optional[float] = None,
     max_swing_deg: float = _TPOSE_MAX_SWING_DEG,
     rig_profile: Optional[Union[str, Dict[str, Any]]] = None,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Tuple[float, float, float, float]]:
     """Compute cumulative source-rest-to-Canonical-T-Pose rotations `R_tpose(b)` in canonical upright `z_up_rh` space.
 
-    Driven 100% by `rig_profile` (preset name in `DEFAULT_RETARGET_RIG_PROFILES` such as `"rage9_biped_v1"`
-    or `"quadruped_v1"`, or an inline `{"limbs": {bone: (child, target_dir, child_is_world_level)}}` dict).
-    Walks top-down (parent before child) across all bones in the source skeleton:
-    - Non-limb bones inherit their parent's cumulative correction: `R_tpose(b) = R_tpose(par)`.
-    - Ground-contact bones flagged `child_is_world_level=True` by their parent limb reset to `identity`.
-    - Profile limb bones whose mapped child exists with rest segment length > `eff_min_len`
-      (when `min_bone_length is None`, derived height-proportionally from the skeleton's vertical Z-span:
-      `max(1e-3, 0.02 * z_span)` when `z_span > 1e-3` else `1e-3`) compute the minimal swing
-      `Q_swing(b) = arc(normalize(R_base * v_rest(b -> c)), d_canon(b))` (applied only when
-      `1e-6 < angle <= max_swing_deg`) and set `R_tpose(b) = Q_swing(b) * R_base`.
-    - For a virtual Canonical T-Pose orientation `Q_tpose(b) = R_tpose(b) * Q_rest(b)`, a bone's
-      T-pose-normalized object-space delta is `Q_obj_delta(b) = Q_pose(b) * Q_rest(b)^-1 * R_tpose(b)^-1`,
-      and its parent-relative local `.bclip` delta is
-      `Q_local_delta(b) = R_tpose(par) * Q_local_raw(b) * R_tpose(b)^-1`.
-    - Gracefully returns identity `(0.0, 0.0, 0.0, 1.0)` for T-pose rigs, missing limbs, custom
-      unprofiled rigs, and degenerate zero-length or >85° limb segments.
+    When `calibration` (`rig_calibration.json`) is provided, uses the exact swing+roll calibration
+    bijection `R_tpose_obj = retarget_obj_rot * inv(rest_obj_rot)` conjugated by `canon_to_rest_obj_rot`
+    for all calibrated bones (falling back to geometric swing approximation only for uncalibrated bones
+    or when `calibration is None`).
     """
+    if calibration is not None:
+        all_requested: List[str] = list(rest_positions_upright.keys())
+        seen_req: Set[str] = set(all_requested)
+        if parent_map is not None:
+            for bname, pname in parent_map.items():
+                if bname not in seen_req:
+                    all_requested.append(bname)
+                    seen_req.add(bname)
+                if pname is not None and pname not in seen_req:
+                    all_requested.append(pname)
+                    seen_req.add(pname)
+        calib_r = compute_calibrated_tpose_rest_corrections(
+            calibration,
+            bone_names=all_requested if all_requested else None,
+            canonical_name_map=canonical_name_map,
+            parent_map=parent_map,
+        )
+        return calib_r
+
     profile = resolve_retarget_rig_profile(rig_profile)
     raw_limbs = profile.get("limbs", {})
     profile_limbs: Dict[str, Tuple[str, Tuple[float, float, float], bool]] = {}
@@ -1650,21 +2067,34 @@ def calibration_fk_world_poses(
     calib: Dict[str, Any],
     rotation_deltas: Optional[Dict[str, QuatT]] = None,
     translation_deltas: Optional[Dict[str, Vec3T]] = None,
+    use_retarget_frames: bool = False,
 ) -> Dict[str, Tuple[Vec3T, QuatT]]:
     """Forward-kinematics world poses of every calibrated bone given exporter-convention pose deltas.
 
-    Deltas use the `.bclip` canonical convention produced by `_sample_pose_bone_canonical_delta`: rotation and
-    translation deltas are expressed in the bone's *parent rest frame* (identity == rest pose), i.e.
-    `local_rot = conj(P) * delta * P * rest_local_rot` with `P` the parent's rest object-space rotation.
+    When `use_retarget_frames=False` (default, rest-relative deltas):
+      `local_rot = conj(P_rest) * delta * P_rest * rest_local_rot`.
+    When `use_retarget_frames=True` (exact `cr_skeleton.rs` T-pose-normalized `.bclip` bijection):
+      `delta_obj = Q_align * delta * conj(Q_align)` and
+      `local_rot = conj(P_virt) * delta_obj * B_virt`, where `P_virt`/`B_virt` are `retarget_obj_rot`
+      from `rig_calibration.json`.
     """
     rot_d = rotation_deltas or {}
     loc_d = translation_deltas or {}
     bones = list(calib.get("bones", []))
     by_index = {int(b.get("index", i)): b for i, b in enumerate(bones)}
     cache: Dict[int, Tuple[Vec3T, QuatT]] = {}
+    q_align = _calib_canon_to_rest_obj_rot(calib) if use_retarget_frames else (0.0, 0.0, 0.0, 1.0)
+    q_align_inv = _quat_conj(q_align)
 
     def parent_index_of(b: Dict[str, Any]) -> int:
         return int(b.get("composite_parent_index", b.get("parent_index", -1)))
+
+    def bone_frame_rot(b: Dict[str, Any]) -> QuatT:
+        if use_retarget_frames:
+            raw = b.get("retarget_obj_rot")
+            if isinstance(raw, (list, tuple)) and len(raw) == 4:
+                return _quat_normalize(tuple(float(v) for v in raw))  # type: ignore[arg-type]
+        return _calib_bone_rest_pose(b)[1]
 
     def solve(idx: int, depth: int = 0) -> Tuple[Vec3T, QuatT]:
         if idx in cache:
@@ -1673,23 +2103,35 @@ def calibration_fk_world_poses(
             raise ValueError("rig calibration bone hierarchy is cyclic or too deep")
         b = by_index[idx]
         rest_pos, rest_rot = _calib_bone_rest_pose(b)
+        b_frame_rot = bone_frame_rot(b)
         p_idx = parent_index_of(b)
         name = str(b["name"])
-        d_rot = _quat_normalize(tuple(rot_d.get(name, (0.0, 0.0, 0.0, 1.0))))  # type: ignore[arg-type]
-        d_loc = tuple(loc_d.get(name, (0.0, 0.0, 0.0)))
+        d_rot_canon = _quat_normalize(tuple(rot_d.get(name, (0.0, 0.0, 0.0, 1.0))))  # type: ignore[arg-type]
+        d_rot = (
+            _quat_normalize(_quat_mul(_quat_mul(q_align, d_rot_canon), q_align_inv))
+            if use_retarget_frames and q_align != (0.0, 0.0, 0.0, 1.0)
+            else d_rot_canon
+        )
+        d_loc_canon = tuple(loc_d.get(name, (0.0, 0.0, 0.0)))
+        d_loc = (
+            _quat_rotate_vec(q_align, d_loc_canon)  # type: ignore[arg-type]
+            if use_retarget_frames and q_align != (0.0, 0.0, 0.0, 1.0)
+            else d_loc_canon
+        )
         if p_idx < 0 or p_idx not in by_index:
             # Root: delta applies directly in object space.
             pos = (rest_pos[0] + d_loc[0], rest_pos[1] + d_loc[1], rest_pos[2] + d_loc[2])
-            rot = _quat_normalize(_quat_mul(d_rot, rest_rot))
+            rot = _quat_normalize(_quat_mul(d_rot, b_frame_rot))
         else:
-            p_pos_rest, p_rot_rest = _calib_bone_rest_pose(by_index[p_idx])
+            p_entry = by_index[p_idx]
+            p_pos_rest, p_rot_rest = _calib_bone_rest_pose(p_entry)
+            p_frame_rot = bone_frame_rot(p_entry)
             p_pos, p_rot = solve(p_idx, depth + 1)
             p_inv_rest = _quat_conj(p_rot_rest)
-            rest_local_rot = _quat_mul(p_inv_rest, rest_rot)
+            p_inv_frame = _quat_conj(p_frame_rot)
             rest_rel = (rest_pos[0] - p_pos_rest[0], rest_pos[1] - p_pos_rest[1], rest_pos[2] - p_pos_rest[2])
             rest_local_pos = _quat_rotate_vec(p_inv_rest, rest_rel)
-            delta_local = _quat_mul(_quat_mul(p_inv_rest, d_rot), p_rot_rest)
-            local_rot = _quat_normalize(_quat_mul(delta_local, rest_local_rot))
+            local_rot = _quat_normalize(_quat_mul(_quat_mul(p_inv_frame, d_rot), b_frame_rot))
             loc_local = _quat_rotate_vec(p_inv_rest, d_loc)  # type: ignore[arg-type]
             local_pos = (
                 rest_local_pos[0] + loc_local[0],
@@ -1773,7 +2215,10 @@ def validate_export_against_calibration(
 
     pose_deltas = {k: tuple(v) for k, v in (data.get("pose_deltas") or {}).items()}
     translation_deltas = {k: tuple(v) for k, v in (data.get("translation_deltas") or {}).items()}
-    expected = calibration_fk_world_poses(calib, pose_deltas, translation_deltas)  # type: ignore[arg-type]
+    use_retarget = bool(data.get("use_retarget_frames", False))
+    expected = calibration_fk_world_poses(
+        calib, pose_deltas, translation_deltas, use_retarget_frames=use_retarget  # type: ignore[arg-type]
+    )
 
     for name, actual in (data.get("bones") or {}).items():
         if name not in expected:
@@ -2204,7 +2649,7 @@ def _bvh_to_bclip_data(
             break
         bone_id = resolve_bclip_bone_id(mapped_name, used_ids)
 
-        emit_translation = mapped_name in TRANSLATION_ENABLED_BONES and any(
+        emit_translation = is_translation_enabled_bone(joint.name, canonical_name=mapped_name) and any(
             c in ch_names for c in ("Xposition", "Yposition", "Zposition")
         )
         translations: Optional[List[Tuple[float, float, float]]] = [] if emit_translation else None
@@ -2254,11 +2699,26 @@ def _bvh_to_bclip_data(
             )
         )
 
+    # Compute rest pelvis height in meters for proportional runtime pelvis translation scaling.
+    bvh_pelvis_mm = 0
+    pelvis_idx = next((i for i, mn in enumerate(mapped_names) if mn == "SKEL_Pelvis"), None)
+    if pelvis_idx is not None:
+        rest_canon_zs = [
+            _quat_rotate_vec(q_basis, (p[0] * resolved_scale, p[1] * resolved_scale, p[2] * resolved_scale))[2]
+            for p in rest_positions
+        ]
+        pelvis_z = rest_canon_zs[pelvis_idx]
+        floor_z = min(rest_canon_zs) if rest_canon_zs else 0.0
+        pelvis_h = pelvis_z - floor_z
+        if pelvis_h > 0.10:
+            bvh_pelvis_mm = encode_source_pelvis_height_mm(pelvis_h)
+
     return BclipData(
         clip_name=clip_id,
         fps=fps,
         frame_count=frame_count,
         duration_ms=duration_ms,
+        source_pelvis_height_mm=bvh_pelvis_mm,
         tracks=tracks,
         root_motion=root_motion,
     )
@@ -2598,6 +3058,27 @@ def classify_aux_bone_role_pure(bone_name: str) -> Optional[str]:
 
     if any(k in lower for k in ("belly", "abdomen", "stomach", "tummy", "gut", "paunch")):
         return "@role:aux.belly"
+
+    # Orifice / spreader pelvic ring & labia / perineum helper bones (Stage 0 mirror).
+    if "sphincter" in lower or "anal_ring" in lower or "analring" in lower:
+        return "@role:aux.sphincter_ring"
+    if "perineum" in lower or "taint" in lower:
+        return "@role:aux.perineum"
+    if "pelvis_ring" in lower or "orifice_ring" in lower:
+        if "top" in lower or "upper" in lower or "ant" in lower:
+            return "@role:aux.pelvis_ring_top"
+        if "bot" in lower or "lower" in lower or "post" in lower:
+            return "@role:aux.pelvis_ring_bot"
+        if side == "l":
+            return "@role:aux.pelvis_ring_l"
+        if side == "r":
+            return "@role:aux.pelvis_ring_r"
+        return None
+    if "labia" in lower:
+        if side == "l":
+            return "@role:aux.labia_l"
+        if side == "r":
+            return "@role:aux.labia_r"
 
     if any(
         k in lower
@@ -2984,6 +3465,85 @@ def detect_bclip_loop_continuity(
         and root_travel_m <= max_root_travel_m
     )
     return (is_looping, round(max_rot_deg, 3), round(max_pos_m, 4))
+
+
+def check_bclip_loop_seam(
+    clip: BclipData,
+    pos_tol_m: float = 0.04,
+    rot_tol_deg: float = 12.0,
+    max_root_travel_m: float = 0.10,
+) -> Dict[str, Any]:
+    """Validate frame-0 vs frame-(N-1) loop-seam continuity for a looping `.bclip`.
+
+    Non-looping clips pass immediately with `checked=False`. Looping clips report the worst
+    angular discontinuity (deg), worst positional discontinuity (m), total root travel (m),
+    and offending bone IDs so preflight/export can flag seam pops before hitting the engine.
+    """
+    if not clip.looping:
+        return {
+            "clip_name": clip.clip_name,
+            "checked": False,
+            "ok": True,
+            "max_rot_delta_deg": 0.0,
+            "max_pos_delta_m": 0.0,
+            "root_travel_m": 0.0,
+            "worst_rot_bone_id": None,
+            "worst_pos_bone_id": None,
+        }
+    if clip.frame_count < 2 or not clip.tracks:
+        return {
+            "clip_name": clip.clip_name,
+            "checked": True,
+            "ok": True,
+            "max_rot_delta_deg": 0.0,
+            "max_pos_delta_m": 0.0,
+            "root_travel_m": 0.0,
+            "worst_rot_bone_id": None,
+            "worst_pos_bone_id": None,
+        }
+
+    max_rot_deg = 0.0
+    max_pos_m = 0.0
+    worst_rot_id: Optional[int] = None
+    worst_pos_id: Optional[int] = None
+    for tr in clip.tracks:
+        if tr.rotations and len(tr.rotations) >= 2:
+            q0 = _quat_normalize(tr.rotations[0])
+            q1 = _quat_normalize(tr.rotations[-1])
+            dot = _clamp(abs(_quat_dot(q0, q1)), 0.0, 1.0)
+            ang_deg = math.degrees(2.0 * math.acos(dot))
+            if ang_deg > max_rot_deg:
+                max_rot_deg = ang_deg
+                worst_rot_id = tr.bone_id
+        if tr.translations and len(tr.translations) >= 2:
+            p0 = tr.translations[0]
+            p1 = tr.translations[-1]
+            dp = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+            if dp > max_pos_m:
+                max_pos_m = dp
+                worst_pos_id = tr.bone_id
+
+    root_travel_m = 0.0
+    if clip.root_motion:
+        rx = sum(s[0] for s in clip.root_motion)
+        ry = sum(s[1] for s in clip.root_motion)
+        root_travel_m = math.hypot(rx, ry)
+
+    ok = (
+        max_rot_deg <= rot_tol_deg
+        and max_pos_m <= pos_tol_m
+        and root_travel_m <= max_root_travel_m
+    )
+    return {
+        "clip_name": clip.clip_name,
+        "checked": True,
+        "ok": ok,
+        "max_rot_delta_deg": round(max_rot_deg, 3),
+        "max_pos_delta_m": round(max_pos_m, 4),
+        "root_travel_m": round(root_travel_m, 4),
+        "worst_rot_bone_id": worst_rot_id,
+        "worst_pos_bone_id": worst_pos_id,
+    }
 
 
 def detect_bclip_foot_contacts_pure(
@@ -3408,6 +3968,50 @@ def run_preflight_checks_pure(scene_info: Dict[str, Any]) -> Dict[str, Any]:
                 "Re-bake `.bsdf` using `Bake Local SDF` (dims 4..32, voxel_size_mm 0.25..50).",
             )
 
+    # Automatic loop-seam discontinuity check for looping `.bclip` tracks.
+    loop_seam_reports: List[Dict[str, Any]] = []
+    for clip_entry in scene_info.get("clips") or []:
+        if isinstance(clip_entry, BclipData):
+            seam = check_bclip_loop_seam(clip_entry)
+            loop_seam_reports.append(seam)
+            if seam["checked"] and not seam["ok"]:
+                _add(
+                    "PF040",
+                    "warning",
+                    f"clip:{seam['clip_name']}",
+                    f"Looping clip `{seam['clip_name']}` has loop-seam discontinuity "
+                    f"(rot={seam['max_rot_delta_deg']:.2f} deg, pos={seam['max_pos_delta_m'] * 1000.0:.1f} mm, "
+                    f"root_travel={seam['root_travel_m'] * 1000.0:.1f} mm)",
+                    "Match frame 0 and final frame poses (or unmark `:loop` on the node marker) to prevent loop pops.",
+                )
+
+    # Automatic calibration parity validation (`< 1 mm` / `< 0.5 deg`) when `rig_calibration.json` is attached.
+    calib_parity_report: Optional[Dict[str, Any]] = None
+    calib = scene_info.get("calibration")
+    calib_export_data = scene_info.get("calibration_export_data")
+    if isinstance(calib, dict) and calib_export_data is not None:
+        try:
+            calib_parity_report = validate_export_against_calibration(calib_export_data, calib)
+            if not calib_parity_report["ok"]:
+                summary = "; ".join(calib_parity_report["errors"][:3])
+                _add(
+                    "PF041",
+                    "error",
+                    "calibration:parity",
+                    f"Calibration parity exceeded tolerance (< 1 mm / < 0.5 deg): "
+                    f"max_pos={calib_parity_report['max_pos_err_mm']:.2f} mm, "
+                    f"max_rot={calib_parity_report['max_rot_err_deg']:.2f} deg ({summary})",
+                    "Rebuild rig from live `rig_calibration.json` (Pull Live Calibration) and avoid editing deform bone rest matrices.",
+                )
+        except Exception as exc:
+            _add(
+                "PF041",
+                "error",
+                "calibration:parity",
+                f"Calibration parity check failed: {exc}",
+                "Verify `rig_calibration.json` schema_version=1 and matching bone hierarchy.",
+            )
+
     error_count = sum(1 for i in issues if i["severity"] == "error")
     warning_count = sum(1 for i in issues if i["severity"] == "warning")
     return {
@@ -3415,6 +4019,8 @@ def run_preflight_checks_pure(scene_info: Dict[str, Any]) -> Dict[str, Any]:
         "error_count": error_count,
         "warning_count": warning_count,
         "issues": issues,
+        "loop_seam_reports": loop_seam_reports,
+        "calibration_parity": calib_parity_report,
     }
 
 
@@ -4183,6 +4789,21 @@ def render_manifest_toml(data: SceneExportData) -> str:
             lines.append(f"kind = {_toml_str(sock.kind)}")
         if sock.entry_radius_m is not None:
             lines.append(f"entry_radius_m = {float(sock.entry_radius_m):.4f}")
+        if sock.entry_radius_x_m is not None:
+            lines.append(f"entry_radius_x_m = {float(sock.entry_radius_x_m):.4f}")
+        if sock.entry_radius_z_m is not None:
+            lines.append(f"entry_radius_z_m = {float(sock.entry_radius_z_m):.4f}")
+        if sock.funnel_depth_m is not None:
+            lines.append(f"funnel_depth_m = {float(sock.funnel_depth_m):.4f}")
+        if sock.funnel_flare_ratio is not None:
+            lines.append(f"funnel_flare_ratio = {float(sock.funnel_flare_ratio):.4f}")
+        if sock.keep_out_normal_local is not None:
+            ko_str = ", ".join(f"{float(v):.4f}" for v in sock.keep_out_normal_local)
+            lines.append(f"keep_out_normal_local = [{ko_str}]")
+        if sock.keep_out_clearance_m is not None:
+            lines.append(f"keep_out_clearance_m = {float(sock.keep_out_clearance_m):.4f}")
+        if sock.entry_yield_threshold is not None:
+            lines.append(f"entry_yield_threshold = {float(sock.entry_yield_threshold):.4f}")
         if sock.min_depth_m is not None:
             lines.append(f"min_depth_m = {float(sock.min_depth_m):.4f}")
         if sock.max_depth_m is not None:
@@ -4210,6 +4831,10 @@ def render_manifest_toml(data: SceneExportData) -> str:
             lines.append(f"anchor_landmark = {_toml_str(sock.anchor_landmark)}")
         if sock.grasp_archetype:
             lines.append(f"grasp_archetype = {_toml_str(sock.grasp_archetype)}")
+        if sock.contact_archetype:
+            lines.append(f"contact_archetype = {_toml_str(sock.contact_archetype)}")
+        if sock.soft_tissue_profile:
+            lines.append(f"soft_tissue_profile = {_toml_str(sock.soft_tissue_profile)}")
         lines.append("")
 
     lines.extend([
@@ -4347,17 +4972,37 @@ def render_manifest_toml(data: SceneExportData) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def write_export_bundle(data: SceneExportData, out_dir: Path) -> Tuple[Path, Path]:
+def write_export_bundle(
+    data: SceneExportData,
+    out_dir: Path,
+    calibration: Optional[Dict[str, Any]] = None,
+    calibration_export_data: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, Path]:
     errors = validate_scene_export(data)
     if errors:
         raise ValueError("Blender export validation failed:\n  - " + "\n  - ".join(errors))
     out_dir.mkdir(parents=True, exist_ok=True)
     written_bclips: List[str] = []
+    loop_seam_checks: List[Dict[str, Any]] = []
+    pelvis_heights_mm: Dict[str, Optional[int]] = {}
+    all_tracks: List[BclipBoneTrack] = []
     for node in data.nodes:
         for role_slot, bclip in node.bclips.items():
             bclip_rel = f"clips/{node.id}_{role_slot}.bclip"
             write_bclip(bclip, out_dir / bclip_rel)
             written_bclips.append(bclip_rel)
+            pelvis_heights_mm[bclip_rel] = decode_source_pelvis_height_mm(bclip.source_pelvis_height_mm)
+            all_tracks.extend(bclip.tracks)
+            if bclip.looping:
+                loop_seam_checks.append(check_bclip_loop_seam(bclip))
+
+    calib_parity: Optional[Dict[str, Any]] = None
+    if isinstance(calibration, dict):
+        payload: Dict[str, Any] = dict(calibration_export_data or {})
+        payload.setdefault("sockets", list(data.sockets))
+        payload.setdefault("tracks", all_tracks)
+        calib_parity = validate_export_against_calibration(payload, calibration)
+
     manifest_path = out_dir / "manifest.toml"
     report_path = out_dir / "rig_export_report.json"
     manifest_path.write_text(render_manifest_toml(data), encoding="utf-8")
@@ -4369,6 +5014,9 @@ def write_export_bundle(data: SceneExportData, out_dir: Path) -> Tuple[Path, Pat
         "roles": [r.slot for r in data.roles],
         "sockets": [s.name for s in data.sockets],
         "bclips": written_bclips,
+        "source_pelvis_height_mm": pelvis_heights_mm,
+        "loop_seam_checks": loop_seam_checks,
+        "calibration_parity": calib_parity,
         "nodes": [
             {
                 "id": n.id,
@@ -4996,13 +5644,16 @@ def _select_bclip_bones_for_armature(arm_obj: Any) -> List[Tuple[str, int]]:
             seen_raw_names.add(raw_name)
 
     # 2. Include additional explicitly keyed pose bones (fingers, toes, face, props, etc.),
-    #    skipping unkeyed bones and PH_/MH_/CLOTH_/HAIR_ physics bones unless explicitly opted in.
+    #    skipping non-deforming CTRL_*/MCH_* control rig bones and PH_/MH_/CLOTH_/HAIR_ physics bones
+    #    unless explicitly opted in.
     extra_candidates: List[str] = []
     for dbone in data_bones:
         bname = dbone.name
         if bname in seen_raw_names:
             continue
         pbone = pose_bones.get(bname) if pose_bones is not None else None
+        if _is_control_rig_bone(bname, dbone, pbone):
+            continue
         explicit_opt_in = bool(
             (hasattr(dbone, "get") and dbone.get("backlot_export", False))
             or (pbone is not None and hasattr(pbone, "get") and pbone.get("backlot_export", False))
@@ -5022,21 +5673,243 @@ def _select_bclip_bones_for_armature(arm_obj: Any) -> List[Tuple[str, int]]:
     return selected
 
 
+def _resolve_armature_calibration(arm_obj: Any, scene: Any = None) -> Optional[Dict[str, Any]]:
+    """Resolve an attached `rig_calibration.json` dict from `arm_obj` or `scene` custom properties."""
+    sources = [arm_obj]
+    if scene is not None:
+        sources.append(scene)
+    for src in sources:
+        if src is None or not hasattr(src, "get"):
+            continue
+        raw_json = src.get("backlot_calibration_json", None)
+        if isinstance(raw_json, dict) and raw_json.get("bones"):
+            try:
+                return validate_rig_calibration_dict(raw_json)
+            except Exception:
+                pass
+        elif isinstance(raw_json, str) and raw_json.strip().startswith("{"):
+            try:
+                return validate_rig_calibration_dict(json.loads(raw_json))
+            except Exception:
+                pass
+        raw_path = src.get("backlot_calibration_path", None)
+        if isinstance(raw_path, str) and raw_path.strip():
+            p = Path(raw_path.strip())
+            if p.is_file():
+                try:
+                    return load_rig_calibration(p)
+                except Exception:
+                    pass
+    return None
+
+
+def _resolve_armature_extra_translation_bones(arm_obj: Any, scene: Any = None) -> Set[str]:
+    """Resolve any extra translation-enabled bones from an attached `body_profile.toml` or custom property."""
+    extra: Set[str] = set()
+    sources = [arm_obj]
+    if scene is not None:
+        sources.append(scene)
+    for src in sources:
+        if src is None or not hasattr(src, "get"):
+            continue
+        bp_path = src.get("backlot_body_profile_path", None)
+        if bp_path:
+            extra.update(extract_translation_enabled_bones_from_body_profile(str(bp_path)))
+        bp_toml = src.get("backlot_body_profile_toml", None)
+        if bp_toml:
+            extra.update(extract_translation_enabled_bones_from_body_profile(str(bp_toml)))
+        raw_list = src.get("backlot_translation_bones", None)
+        if isinstance(raw_list, str):
+            extra.update(s.strip() for s in raw_list.split(",") if s.strip())
+        elif isinstance(raw_list, (list, tuple)):
+            extra.update(str(s).strip() for s in raw_list if str(s).strip())
+    return extra
+
+
+def _bone_wants_translation_export(
+    arm_obj: Any,
+    raw_name: str,
+    canon_name: str,
+    root_bone_name: str = "SKEL_ROOT",
+    extra_translation_bones: Optional[Set[str]] = None,
+) -> bool:
+    """Determine whether `raw_name` on `arm_obj` should export local translations into `.bclip`."""
+    data_bones = getattr(getattr(arm_obj, "data", None), "bones", None)
+    pose_bones = getattr(getattr(arm_obj, "pose", None), "bones", None)
+    dbone = data_bones.get(raw_name) if data_bones is not None and hasattr(data_bones, "get") else None
+    pbone = pose_bones.get(raw_name) if pose_bones is not None and hasattr(pose_bones, "get") else None
+
+    explicit_enable: Optional[bool] = None
+    for src in (pbone, dbone):
+        if src is not None and hasattr(src, "get"):
+            flag = src.get("backlot_export_translation", None)
+            if flag is not None:
+                explicit_enable = bool(flag)
+                break
+
+    bone_role: Optional[str] = None
+    for src in (pbone, dbone):
+        if src is not None and hasattr(src, "get"):
+            r = src.get("backlot_aux_role", None) or src.get("backlot_semantic_role", None)
+            if isinstance(r, str) and r.strip():
+                bone_role = r.strip()
+                break
+
+    return is_translation_enabled_bone(
+        bone_name=raw_name,
+        canonical_name=canon_name,
+        root_bone_name=root_bone_name,
+        extra_translation_bones=extra_translation_bones,
+        bone_role=bone_role,
+        explicit_enable=explicit_enable,
+    )
+
+
+def _compute_armature_pelvis_height_mm(
+    arm_eval: Any,
+    arm_q: Tuple[float, float, float, float],
+    arm_scale: Tuple[float, float, float],
+    rest_to_upright_q: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
+    calibration: Optional[Dict[str, Any]] = None,
+) -> int:
+    """Measure the armature's rest pelvis height in millimeters (`300..=2000`, `0` if unavailable)."""
+    arm_data = getattr(arm_eval, "data", None)
+    data_bones = getattr(arm_data, "bones", None) if arm_data is not None else None
+    if data_bones:
+        _q_twist, q_basis, (sx, sy, sz) = extract_armature_basis_transform(arm_q, arm_scale)
+        all_names = [db.name for db in data_bones]
+        pelvis_z: Optional[float] = None
+        root_z: Optional[float] = None
+        for db in data_bones:
+            cname = _remap_bone_name(db.name, all_names)
+            if cname not in ("SKEL_Pelvis", "SKEL_ROOT"):
+                continue
+            mat_local = getattr(db, "matrix_local", None)
+            if mat_local is None:
+                continue
+            loc = mat_local.to_translation()
+            scaled = (float(loc.x) * sx, float(loc.y) * sy, float(loc.z) * sz)
+            pos_u = _quat_rotate_vec(q_basis, scaled)
+            if rest_to_upright_q != (0.0, 0.0, 0.0, 1.0):
+                pos_u = _quat_rotate_vec(rest_to_upright_q, pos_u)
+            if cname == "SKEL_Pelvis" and (pelvis_z is None or db.name == "SKEL_Pelvis"):
+                pelvis_z = pos_u[2]
+            elif cname == "SKEL_ROOT" and (root_z is None or db.name == "SKEL_ROOT"):
+                root_z = pos_u[2]
+        if pelvis_z is not None:
+            height_m = pelvis_z - (root_z if root_z is not None else 0.0)
+            if height_m > 0.05:
+                return encode_source_pelvis_height_mm(height_m)
+
+    if isinstance(calibration, dict):
+        metrics = calibration.get("skeleton_metrics")
+        if isinstance(metrics, dict) and metrics.get("pelvis_height_mm"):
+            try:
+                mm = int(round(float(metrics["pelvis_height_mm"])))
+                if mm > 0:
+                    return max(MIN_PELVIS_HEIGHT_MM, min(MAX_PELVIS_HEIGHT_MM, mm))
+            except (TypeError, ValueError):
+                pass
+        for b in calibration.get("bones", []):
+            if str(b.get("name", "")) == "SKEL_Pelvis":
+                pos = b.get("rest_obj_pos")
+                if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                    return encode_source_pelvis_height_mm(float(pos[2]))
+    return 0
+
+
+def _collect_blender_calibration_export_data(
+    scene: Any,
+    armatures_by_role: Dict[str, Any],
+    sockets: Optional[List[SocketData]] = None,
+    clips: Optional[List[BclipData]] = None,
+    calibration: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Snapshot rest bone positions, LANDMARK_* empties, sockets, and `.bclip` tracks from Blender
+    into the dict format consumed by `validate_export_against_calibration()`.
+
+    Custom body-mod helper bones (`AUX_*`) and custom landmarks not present in `calibration` are
+    skipped from parity error checks so third-party custom anatomy layers validate cleanly alongside
+    the calibrated 62-bone core rig.
+    """
+    calib_bone_names: Optional[Set[str]] = (
+        {str(b["name"]) for b in calibration.get("bones", [])}
+        if isinstance(calibration, dict) and calibration.get("bones")
+        else None
+    )
+    calib_landmark_keys: Optional[Set[str]] = (
+        {str(lm["id"]).lower().replace(".", "_") for lm in calibration.get("landmarks", [])}
+        if isinstance(calibration, dict) and calibration.get("landmarks")
+        else None
+    )
+
+    bones_map: Dict[str, Dict[str, Any]] = {}
+    for arm_obj in armatures_by_role.values():
+        arm_data = getattr(arm_obj, "data", None)
+        data_bones = getattr(arm_data, "bones", None) if arm_data is not None else None
+        if not data_bones:
+            continue
+        for db in data_bones:
+            if _is_control_rig_bone(db.name, db):
+                continue
+            if calib_bone_names is not None and db.name not in calib_bone_names:
+                continue
+            if calib_bone_names is None and db.name not in RAGE9_BIPED_V1_EXTENDED_BONE_IDS:
+                continue
+            mat_local = getattr(db, "matrix_local", None)
+            if mat_local is None:
+                continue
+            loc = mat_local.to_translation()
+            bones_map[db.name] = {
+                "position": (float(loc.x), float(loc.y), float(loc.z)),
+            }
+        break
+
+    landmarks_map: Dict[str, Tuple[float, float, float]] = {}
+    for obj in getattr(scene, "objects", ()):
+        if getattr(obj, "type", None) != "EMPTY":
+            continue
+        lm_id = obj.get("backlot_landmark_id", None) if hasattr(obj, "get") else None
+        if not lm_id and str(getattr(obj, "name", "")).startswith("LANDMARK_"):
+            lm_id = str(obj.name)
+        if lm_id:
+            norm_k = str(lm_id).strip()
+            if norm_k.startswith("LANDMARK_"):
+                norm_k = norm_k[len("LANDMARK_") :]
+            norm_k = norm_k.lower().replace(".", "_")
+            if calib_landmark_keys is not None and norm_k not in calib_landmark_keys:
+                continue
+            pos = obj.matrix_world.to_translation()
+            landmarks_map[str(lm_id)] = (float(pos.x), float(pos.y), float(pos.z))
+
+    tracks: List[BclipBoneTrack] = []
+    for clip in clips or []:
+        tracks.extend(clip.tracks)
+
+    return {
+        "bones": bones_map,
+        "landmarks": landmarks_map,
+        "sockets": list(sockets or []),
+        "tracks": tracks,
+    }
+
+
 def _compute_armature_upright_and_tpose_corrections(
     arm_eval: Any,
     arm_q: Tuple[float, float, float, float],
     arm_scale: Tuple[float, float, float],
     rig_profile: Optional[Union[str, Dict[str, Any]]] = None,
+    calibration: Optional[Dict[str, Any]] = None,
+    scene: Any = None,
 ) -> Tuple[Tuple[float, float, float, float], Dict[str, Tuple[float, float, float, float]]]:
     """Compute `(rest_to_upright_q, r_tpose_by_bone)` for an armature's rest skeleton.
 
-    Transforms rest bone head positions by `arm_scale` and `q_basis`, aligns lying Y-up or
-    reversed `+Y`-forward rest poses into canonical `z_up_rh` via `compute_rest_to_upright_quat`
-    (when the resolved `rig_profile` declares `upright_landmarks`), and computes cumulative
-    source-rest-to-Canonical-T-Pose rotations `R_tpose(b)` via
-    `compute_source_tpose_rest_corrections`.
+    When `calibration` is provided or attached to `arm_eval`/`scene`, uses the exact swing+roll
+    `retarget_obj_rot * inv(rest_obj_rot)` bijection via `compute_source_tpose_rest_corrections`.
+    Otherwise falls back to geometric upright + swing-based T-pose alignment.
     """
     identity = (0.0, 0.0, 0.0, 1.0)
+    resolved_calib = calibration if calibration is not None else _resolve_armature_calibration(arm_eval, scene=scene)
     eff_profile_spec = rig_profile
     if eff_profile_spec is None and hasattr(arm_eval, "get"):
         prop_val = arm_eval.get("backlot_rig_profile", None)
@@ -5093,7 +5966,7 @@ def _compute_armature_upright_and_tpose_corrections(
             pos_basis[bname] = _quat_rotate_vec(q_basis, scaled)
 
     rest_to_upright_q = identity
-    if upright_landmarks is not None and len(upright_landmarks) == 4:
+    if resolved_calib is None and upright_landmarks is not None and len(upright_landmarks) == 4:
         pelvis_raw = raw_by_canon.get(upright_landmarks[0])
         head_raw = raw_by_canon.get(upright_landmarks[1])
         l_sh_raw = raw_by_canon.get(upright_landmarks[2])
@@ -5124,6 +5997,7 @@ def _compute_armature_upright_and_tpose_corrections(
         parent_map=parent_map,
         canonical_name_map=canon_map,
         rig_profile=profile,
+        calibration=resolved_calib,
     )
     return rest_to_upright_q, r_tpose
 
@@ -5135,9 +6009,16 @@ def _sample_pose_bone_canonical_delta(
     arm_scale: Tuple[float, float, float],
     rest_to_upright_q: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
     r_tpose_by_bone: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]:
-    """Sample a Blender pose bone's canonical `z_up_rh` translation and T-pose-normalized local delta quaternion."""
+    """Sample a Blender pose bone's canonical `z_up_rh` translation and T-pose-normalized local delta quaternion.
+
+    When `calibration` is provided and `r_tpose_by_bone` is omitted, derives exact swing+roll
+    `retarget_obj_rot * inv(rest_obj_rot)` rest corrections directly from `calibration`.
+    """
     identity = (0.0, 0.0, 0.0, 1.0)
+    if r_tpose_by_bone is None and calibration is not None:
+        r_tpose_by_bone = compute_calibrated_tpose_rest_corrections(calibration)
     local_mat = (
         pbone.parent.matrix.inverted() @ pbone.matrix
         if pbone.parent is not None
@@ -5242,6 +6123,8 @@ def _extract_bclips_for_node(
     arm_tpose_cache: Dict[
         str, Tuple[Tuple[float, float, float, float], Dict[str, Tuple[float, float, float, float]]]
     ] = {}
+    arm_pelvis_mm: Dict[str, int] = {}
+    arm_calib_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
     for slot, arm_obj in armatures_by_role.items():
         all_raw_names = [db.name for db in arm_obj.data.bones]
@@ -5249,10 +6132,18 @@ def _extract_bclips_for_node(
         selected_bones[slot] = bones_with_ids
         cmap = {raw_b: _remap_bone_name(raw_b, all_raw_names) for raw_b, _ in bones_with_ids}
         bone_canonical_names[slot] = cmap
+        extra_trans = _resolve_armature_extra_translation_bones(arm_obj, scene=scene)
+        arm_calib_cache[slot] = _resolve_armature_calibration(arm_obj, scene=scene)
         trans_samples[slot] = {
             raw_b: []
             for raw_b, _ in bones_with_ids
-            if raw_b in translation_bones or cmap[raw_b] in translation_bones
+            if _bone_wants_translation_export(
+                arm_obj,
+                raw_b,
+                cmap[raw_b],
+                root_bone_name=root_bone_name,
+                extra_translation_bones=extra_trans,
+            )
         }
         rot_samples[slot] = {raw_b: [] for raw_b, _ in bones_with_ids}
         prev_rots[slot] = {}
@@ -5275,7 +6166,19 @@ def _extract_bclips_for_node(
                 arm_q, arm_scale = _mat_decompose_quat_scale_xyzw(arm_eval.matrix_world)
                 if slot not in arm_tpose_cache:
                     arm_tpose_cache[slot] = _compute_armature_upright_and_tpose_corrections(
-                        arm_eval, arm_q, arm_scale, rig_profile=rig_profile
+                        arm_eval,
+                        arm_q,
+                        arm_scale,
+                        rig_profile=rig_profile,
+                        calibration=arm_calib_cache.get(slot),
+                        scene=scene,
+                    )
+                    arm_pelvis_mm[slot] = _compute_armature_pelvis_height_mm(
+                        arm_eval,
+                        arm_q,
+                        arm_scale,
+                        rest_to_upright_q=arm_tpose_cache[slot][0],
+                        calibration=arm_calib_cache.get(slot),
                     )
                 rest_to_upright_q, r_tpose_by_bone = arm_tpose_cache[slot]
 
@@ -5348,6 +6251,7 @@ def _extract_bclips_for_node(
             looping=node.looping,
             additive=False,
             tpose_reference=True,
+            source_pelvis_height_mm=arm_pelvis_mm.get(slot, 0),
             tracks=tracks,
             root_motion=root_deltas,
             markers=_collect_bclip_markers(node, slot),
@@ -5674,6 +6578,8 @@ def _extract_node_frame_data_single_pass(
     arm_tpose_cache: Dict[
         str, Tuple[Tuple[float, float, float, float], Dict[str, Tuple[float, float, float, float]]]
     ] = {}
+    arm_pelvis_mm: Dict[str, int] = {}
+    arm_calib_cache: Dict[str, Optional[Dict[str, Any]]] = {}
     contact_samples: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {
         slot: {} for slot in armatures_by_role
     }
@@ -5683,10 +6589,18 @@ def _extract_node_frame_data_single_pass(
         bones_with_ids = _select_bclip_bones_for_armature(arm_obj)
         selected_bones[slot] = bones_with_ids
         cmap = {raw_b: _remap_bone_name(raw_b, all_raw_names) for raw_b, _ in bones_with_ids}
+        extra_trans = _resolve_armature_extra_translation_bones(arm_obj, scene=scene)
+        arm_calib_cache[slot] = _resolve_armature_calibration(arm_obj, scene=scene)
         trans_samples[slot] = {
             raw_b: []
             for raw_b, _ in bones_with_ids
-            if raw_b in translation_bones or cmap[raw_b] in translation_bones
+            if _bone_wants_translation_export(
+                arm_obj,
+                raw_b,
+                cmap[raw_b],
+                root_bone_name=root_bone_name,
+                extra_translation_bones=extra_trans,
+            )
         }
         rot_samples[slot] = {raw_b: [] for raw_b, _ in bones_with_ids}
         prev_rots[slot] = {}
@@ -5726,7 +6640,19 @@ def _extract_node_frame_data_single_pass(
                     arm_q, arm_scale = _mat_decompose_quat_scale_xyzw(arm_eval.matrix_world)
                     if slot not in arm_tpose_cache:
                         arm_tpose_cache[slot] = _compute_armature_upright_and_tpose_corrections(
-                            arm_eval, arm_q, arm_scale, rig_profile=rig_profile
+                            arm_eval,
+                            arm_q,
+                            arm_scale,
+                            rig_profile=rig_profile,
+                            calibration=arm_calib_cache.get(slot),
+                            scene=scene,
+                        )
+                        arm_pelvis_mm[slot] = _compute_armature_pelvis_height_mm(
+                            arm_eval,
+                            arm_q,
+                            arm_scale,
+                            rest_to_upright_q=arm_tpose_cache[slot][0],
+                            calibration=arm_calib_cache.get(slot),
                         )
                     rest_to_upright_q, r_tpose_by_bone = arm_tpose_cache[slot]
 
@@ -5856,6 +6782,7 @@ def _extract_node_frame_data_single_pass(
             looping=node.looping,
             additive=False,
             tpose_reference=True,
+            source_pelvis_height_mm=arm_pelvis_mm.get(slot, 0),
             tracks=tracks,
             root_motion=root_deltas,
             markers=_collect_bclip_markers(node, slot),
@@ -6172,6 +7099,24 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
         if grasp_archetype is None and raw_grasp is not None and str(raw_grasp).strip():
             # Preserve the invalid raw token so `validate_scene_export` reports it instead of silently dropping it.
             grasp_archetype = str(raw_grasp).strip().lower()
+        raw_keep_out = _opt_float_list("keep_out_normal_local")
+        keep_out_normal: Optional[Tuple[float, float, float]] = (
+            (raw_keep_out[0], raw_keep_out[1], raw_keep_out[2])
+            if raw_keep_out is not None and len(raw_keep_out) >= 3
+            else None
+        )
+        raw_contact_arch = _sock_prop("contact_archetype")
+        contact_archetype = (
+            str(raw_contact_arch).strip().lower()
+            if raw_contact_arch is not None and str(raw_contact_arch).strip()
+            else None
+        )
+        raw_st_prof = _sock_prop("soft_tissue_profile")
+        soft_tissue_profile = (
+            str(raw_st_prof).strip()
+            if raw_st_prof is not None and str(raw_st_prof).strip()
+            else None
+        )
         sockets.append(
             SocketData(
                 name=sock_name,
@@ -6181,6 +7126,13 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 proxy_part=proxy_part,
                 kind=sock_kind,
                 entry_radius_m=_opt_float("entry_radius_m"),
+                entry_radius_x_m=_opt_float("entry_radius_x_m"),
+                entry_radius_z_m=_opt_float("entry_radius_z_m"),
+                funnel_depth_m=_opt_float("funnel_depth_m"),
+                funnel_flare_ratio=_opt_float("funnel_flare_ratio"),
+                keep_out_normal_local=keep_out_normal,
+                keep_out_clearance_m=_opt_float("keep_out_clearance_m"),
+                entry_yield_threshold=_opt_float("entry_yield_threshold"),
                 min_depth_m=_opt_float("min_depth_m"),
                 max_depth_m=_opt_float("max_depth_m"),
                 curve_bend_deg=curve_bend,
@@ -6193,6 +7145,8 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 sdf_path=sdf_path,
                 anchor_landmark=anchor_landmark,
                 grasp_archetype=grasp_archetype,
+                contact_archetype=contact_archetype,
+                soft_tissue_profile=soft_tissue_profile,
             )
         )
 
@@ -6216,6 +7170,352 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
         visibility_tags=_parse_csv_list(scene.get("backlot_visibility_tags"), []),
         allowed_anchors=_parse_csv_list(scene.get("backlot_allowed_anchors"), ["open_ground"]),
     )
+
+
+def compute_pelvis_height_scale(
+    src_pelvis_z_m: Optional[float],
+    dst_pelvis_z_m: Optional[float],
+) -> float:
+    """Compute proportional pelvis translation scale factor (`dst / src`, clamped to `0.65..=1.45`).
+
+    Mirrors `bclip::scale_pelvis_translation_for_metrics` so retargeted Rigify/Mixamo/DAZ/Cascadeur
+    animations transfer cleanly onto calibrated `rage9_biped_v1` rigs of differing stature.
+    """
+    if src_pelvis_z_m is None or dst_pelvis_z_m is None:
+        return 1.0
+    try:
+        src = float(src_pelvis_z_m)
+        dst = float(dst_pelvis_z_m)
+    except (TypeError, ValueError):
+        return 1.0
+    if not (math.isfinite(src) and math.isfinite(dst)) or src <= 0.10 or dst <= 0.10:
+        return 1.0
+    return _clamp(dst / src, 0.65, 1.45)
+
+
+def send_live_ipc_request(
+    request_dict: Dict[str, Any],
+    host: str = DEFAULT_LIVE_IPC_HOST,
+    port: int = DEFAULT_LIVE_IPC_PORT,
+    timeout_sec: float = DEFAULT_LIVE_IPC_TIMEOUT_SEC,
+    max_response_bytes: int = 8 * 1024 * 1024,
+) -> Dict[str, Any]:
+    """Send a newline-delimited JSON-RPC request to the live Backlot Studio IPC server (`127.0.0.1:7879`)."""
+    payload = (json.dumps(request_dict, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        with socket.create_connection((host, int(port)), timeout=float(timeout_sec)) as sock:
+            sock.settimeout(float(timeout_sec))
+            sock.sendall(payload)
+            chunks: List[bytes] = []
+            total = 0
+            while total < max_response_bytes:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if b"\n" in chunk:
+                    break
+    except (OSError, socket.timeout) as exc:
+        raise ConnectionError(
+            f"Backlot live bridge offline at {host}:{port} ({exc}). "
+            f"Start the game with Backlot.asi attached or load an existing rig_calibration.json."
+        ) from exc
+
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise ConnectionError(f"Backlot live bridge at {host}:{port} closed connection without a response")
+    line = raw.splitlines()[0].strip()
+    try:
+        decoded = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON from live IPC server at {host}:{port}: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError(f"Expected JSON object from live IPC server, got {type(decoded).__name__}")
+    if decoded.get("kind") == "error":
+        raise RuntimeError(str(decoded.get("message", "Live IPC returned error")))
+    return decoded
+
+
+def pull_live_rig_calibration(
+    host: str = DEFAULT_LIVE_IPC_HOST,
+    port: int = DEFAULT_LIVE_IPC_PORT,
+    actor_raw: int = 0,
+    prop_models: Optional[Sequence[str]] = None,
+    out_path: Optional[Union[str, Path]] = None,
+    timeout_sec: float = DEFAULT_LIVE_IPC_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    """Pull a live `rig_calibration.json` over TCP JSON-RPC (`ExportRigCalibration`) and optionally write it."""
+    resp = send_live_ipc_request(
+        {
+            "op": "export_rig_calibration",
+            "actor_raw": int(actor_raw),
+            "prop_models": [str(m) for m in (prop_models or ()) if str(m).strip()],
+        },
+        host=host,
+        port=port,
+        timeout_sec=timeout_sec,
+    )
+    if resp.get("kind") not in (None, "rig_calibration"):
+        raise ValueError(f"Unexpected live IPC response kind '{resp.get('kind')}' (expected 'rig_calibration')")
+    calib = {k: v for k, v in resp.items() if k != "kind"}
+    validate_rig_calibration_dict(calib, source=f"ipc://{host}:{port}")
+    if out_path is not None:
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp.write_text(json.dumps(calib, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, dest)
+    return calib
+
+
+def trigger_live_hot_reload(
+    host: str = DEFAULT_LIVE_IPC_HOST,
+    port: int = DEFAULT_LIVE_IPC_PORT,
+    timeout_sec: float = DEFAULT_LIVE_IPC_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    """Send `HotReloadPacks` over TCP JSON-RPC to `127.0.0.1:7879` and return the server acknowledgement."""
+    resp = send_live_ipc_request(
+        {"op": "hot_reload_packs"},
+        host=host,
+        port=port,
+        timeout_sec=timeout_sec,
+    )
+    return {
+        "ok": bool(resp.get("ok", True)),
+        "kind": str(resp.get("kind", "action_ack")),
+        "message": str(resp.get("message", "Packs hot-reloaded")),
+    }
+
+
+def _hermite_eval_vec3(
+    p0: Vec3T,
+    m0: Vec3T,
+    p1: Vec3T,
+    m1: Vec3T,
+    t: float,
+) -> Vec3T:
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    return (
+        h00 * p0[0] + h10 * m0[0] + h01 * p1[0] + h11 * m1[0],
+        h00 * p0[1] + h10 * m0[1] + h01 * p1[1] + h11 * m1[1],
+        h00 * p0[2] + h10 * m0[2] + h01 * p1[2] + h11 * m1[2],
+    )
+
+
+def _transform_local_point(
+    origin: Vec3T,
+    rot_xyzw: QuatT,
+    local_pt: Vec3T,
+) -> Vec3T:
+    r = _quat_rotate_vec(rot_xyzw, local_pt)
+    return (origin[0] + r[0], origin[1] + r[1], origin[2] + r[2])
+
+
+def build_corridor_gizmo_batches(
+    gizmo_scene: Dict[str, Any],
+    ring_segments: int = 24,
+    hermite_steps: int = 12,
+) -> List[Dict[str, Any]]:
+    """Build lightweight 3D line-segment batches for Blender `gpu` viewport corridor/landmark/prop gizmos.
+
+    Pure Python (zero `bpy`/`gpu` imports) so geometry generation is unit-testable headless.
+    `gizmo_scene` keys:
+      - `corridors`: list of dicts `{world_pos, world_rot_xyzw, entry_radius_m, entry_radius_x_m,
+        entry_radius_z_m, funnel_depth_m, funnel_flare_ratio, min_depth_m, max_depth_m,
+        curve_bend_deg, depth_waypoints (list of world pts or {pos, radius_m}),
+        keep_out_normal_local, keep_out_clearance_m}`
+      - `landmarks`: list of dicts `{name, world_pos, outward_normal}`
+      - `prop_previews`: list of dicts `{name, world_pos, world_rot_xyzw, length_m}`
+    Returns list of `{"label": str, "color": (r, g, b, a), "vertices": List[Vec3T]}` (`LINES` pairs).
+    """
+    batches: List[Dict[str, Any]] = []
+    segs = max(8, int(ring_segments))
+
+    ellipse_verts: List[Vec3T] = []
+    funnel_verts: List[Vec3T] = []
+    spline_verts: List[Vec3T] = []
+    keepout_verts: List[Vec3T] = []
+    landmark_verts: List[Vec3T] = []
+    prop_x_verts: List[Vec3T] = []
+    prop_y_verts: List[Vec3T] = []
+    prop_z_verts: List[Vec3T] = []
+
+    def _add_ring(
+        out: List[Vec3T],
+        origin: Vec3T,
+        rot_q: QuatT,
+        y_local: float,
+        rx: float,
+        rz: float,
+    ) -> List[Vec3T]:
+        pts: List[Vec3T] = []
+        for i in range(segs):
+            ang = 2.0 * math.pi * (i / float(segs))
+            pts.append(_transform_local_point(origin, rot_q, (rx * math.cos(ang), y_local, rz * math.sin(ang))))
+        for i in range(segs):
+            out.append(pts[i])
+            out.append(pts[(i + 1) % segs])
+        return pts
+
+    for corr in gizmo_scene.get("corridors") or []:
+        origin = _as_xyz(corr.get("world_pos", (0.0, 0.0, 0.0)))
+        rot_q = _quat_normalize(tuple(float(v) for v in corr.get("world_rot_xyzw", (0.0, 0.0, 0.0, 1.0))))  # type: ignore[arg-type]
+        base_r = float(corr.get("entry_radius_m") or 0.025)
+        rx = float(corr.get("entry_radius_x_m") or base_r)
+        rz = float(corr.get("entry_radius_z_m") or base_r)
+        rx = max(0.002, rx)
+        rz = max(0.002, rz)
+
+        # 1. Elliptical corridor opening ring at y_local = 0
+        inner_ring = _add_ring(ellipse_verts, origin, rot_q, 0.0, rx, rz)
+
+        # 2. Flared pre-entry funnel
+        f_depth = float(corr.get("funnel_depth_m") or 0.0)
+        f_flare = float(corr.get("funnel_flare_ratio") or 1.0)
+        if f_depth > 1e-4 and f_flare > 1.0:
+            outer_ring = _add_ring(funnel_verts, origin, rot_q, -f_depth, rx * f_flare, rz * f_flare)
+            stride = max(1, segs // 8)
+            for idx in range(0, segs, stride):
+                funnel_verts.append(inner_ring[idx])
+                funnel_verts.append(outer_ring[idx])
+
+        # 3. Curved Hermite `depth_waypoints` centerline (or curve_bend_deg synthesis)
+        raw_wps = corr.get("depth_waypoints") or []
+        wp_pts: List[Vec3T] = []
+        wp_radii: List[float] = []
+        for wp in raw_wps:
+            if isinstance(wp, dict) and "world_pos" in wp:
+                wp_pts.append(_as_xyz(wp["world_pos"]))
+                wp_radii.append(float(wp.get("radius_m") or min(rx, rz)))
+            elif isinstance(wp, (list, tuple)) and len(wp) >= 3:
+                wp_pts.append(_as_xyz(wp))
+                wp_radii.append(min(rx, rz))
+        if len(wp_pts) < 2:
+            max_d = float(corr.get("max_depth_m") or 0.12)
+            bend = corr.get("curve_bend_deg") or (0.0, 0.0)
+            pitch_rad = math.radians(float(bend[0]) if len(bend) > 0 else 0.0)
+            yaw_rad = math.radians(float(bend[1]) if len(bend) > 1 else 0.0)
+            mid_local = (
+                math.sin(yaw_rad * 0.5) * (0.5 * max_d),
+                0.5 * max_d,
+                math.sin(pitch_rad * 0.5) * (0.5 * max_d),
+            )
+            end_local = (
+                math.sin(yaw_rad) * max_d,
+                max_d,
+                math.sin(pitch_rad) * max_d,
+            )
+            wp_pts = [
+                origin,
+                _transform_local_point(origin, rot_q, mid_local),
+                _transform_local_point(origin, rot_q, end_local),
+            ]
+            wp_radii = [min(rx, rz), min(rx, rz) * 0.9, min(rx, rz) * 0.8]
+
+        # Sample cubic Hermite spline across waypoints using Catmull-Rom tangents
+        n_wp = len(wp_pts)
+        tangents: List[Vec3T] = []
+        for i in range(n_wp):
+            p_prev = wp_pts[max(0, i - 1)]
+            p_next = wp_pts[min(n_wp - 1, i + 1)]
+            scale = 0.5 if (0 < i < n_wp - 1) else 1.0
+            tangents.append(
+                (
+                    (p_next[0] - p_prev[0]) * scale,
+                    (p_next[1] - p_prev[1]) * scale,
+                    (p_next[2] - p_prev[2]) * scale,
+                )
+            )
+        steps = max(4, int(hermite_steps))
+        for i in range(n_wp - 1):
+            prev_pt = wp_pts[i]
+            for s in range(1, steps + 1):
+                cur_pt = _hermite_eval_vec3(wp_pts[i], tangents[i], wp_pts[i + 1], tangents[i + 1], s / float(steps))
+                spline_verts.append(prev_pt)
+                spline_verts.append(cur_pt)
+                prev_pt = cur_pt
+            # Intermediate ring at waypoint end
+            r_wp = max(0.002, wp_radii[i + 1] if i + 1 < len(wp_radii) else min(rx, rz))
+            _add_ring(spline_verts, wp_pts[i + 1], rot_q, 0.0, r_wp, r_wp)
+
+        # 4. Keep-out clearance cone / hyperplane
+        ko_norm_raw = corr.get("keep_out_normal_local")
+        ko_clear = float(corr.get("keep_out_clearance_m") or 0.0)
+        if ko_norm_raw is not None and ko_clear > 1e-4:
+            ko_local = _vec3_normalize(_as_xyz(ko_norm_raw))
+            if ko_local is not None:
+                ko_w = _quat_rotate_vec(rot_q, ko_local)
+                tip = (
+                    origin[0] + ko_w[0] * ko_clear,
+                    origin[1] + ko_w[1] * ko_clear,
+                    origin[2] + ko_w[2] * ko_clear,
+                )
+                keepout_verts.append(origin)
+                keepout_verts.append(tip)
+                # Build an orthonormal basis perpendicular to ko_w for an 8-rib clearance cone
+                ref = (0.0, 0.0, 1.0) if abs(ko_w[2]) < 0.9 else (1.0, 0.0, 0.0)
+                u_axis = _vec3_normalize(_vec3_cross(ko_w, ref)) or (1.0, 0.0, 0.0)
+                v_axis = _vec3_normalize(_vec3_cross(ko_w, u_axis)) or (0.0, 1.0, 0.0)
+                cone_r = max(0.015, ko_clear * 0.75)
+                cone_pts: List[Vec3T] = []
+                for k in range(8):
+                    a = 2.0 * math.pi * (k / 8.0)
+                    ca, sa = math.cos(a) * cone_r, math.sin(a) * cone_r
+                    cone_pts.append(
+                        (
+                            tip[0] + u_axis[0] * ca + v_axis[0] * sa,
+                            tip[1] + u_axis[1] * ca + v_axis[1] * sa,
+                            tip[2] + u_axis[2] * ca + v_axis[2] * sa,
+                        )
+                    )
+                for k in range(8):
+                    keepout_verts.append(cone_pts[k])
+                    keepout_verts.append(cone_pts[(k + 1) % 8])
+                    keepout_verts.append(origin)
+                    keepout_verts.append(cone_pts[k])
+
+    # 5. LANDMARK_* crosshairs & normal vectors
+    for lm in gizmo_scene.get("landmarks") or []:
+        pos = _as_xyz(lm.get("world_pos", (0.0, 0.0, 0.0)))
+        s = 0.014
+        for dx, dy, dz in ((s, 0.0, 0.0), (0.0, s, 0.0), (0.0, 0.0, s)):
+            landmark_verts.append((pos[0] - dx, pos[1] - dy, pos[2] - dz))
+            landmark_verts.append((pos[0] + dx, pos[1] + dy, pos[2] + dz))
+        out_n = lm.get("outward_normal")
+        if out_n is not None:
+            n_u = _vec3_normalize(_as_xyz(out_n))
+            if n_u is not None:
+                landmark_verts.append(pos)
+                landmark_verts.append((pos[0] + n_u[0] * 0.045, pos[1] + n_u[1] * 0.045, pos[2] + n_u[2] * 0.045))
+
+    # 6. PROP_PREVIEW_* basis vectors
+    for prop in gizmo_scene.get("prop_previews") or []:
+        origin = _as_xyz(prop.get("world_pos", (0.0, 0.0, 0.0)))
+        rot_q = _quat_normalize(tuple(float(v) for v in prop.get("world_rot_xyzw", (0.0, 0.0, 0.0, 1.0))))  # type: ignore[arg-type]
+        axis_len = max(0.05, float(prop.get("length_m") or 0.08))
+        prop_x_verts.extend([origin, _transform_local_point(origin, rot_q, (axis_len, 0.0, 0.0))])
+        prop_y_verts.extend([origin, _transform_local_point(origin, rot_q, (0.0, axis_len, 0.0))])
+        prop_z_verts.extend([origin, _transform_local_point(origin, rot_q, (0.0, 0.0, axis_len))])
+
+    for label, color, verts in (
+        ("corridor_ellipse", (0.15, 0.90, 0.95, 0.95), ellipse_verts),
+        ("corridor_funnel", (0.98, 0.72, 0.15, 0.85), funnel_verts),
+        ("corridor_spline", (0.25, 0.95, 0.45, 0.95), spline_verts),
+        ("corridor_keepout", (0.98, 0.25, 0.25, 0.90), keepout_verts),
+        ("landmarks", (1.00, 0.92, 0.20, 0.95), landmark_verts),
+        ("prop_axis_x", (0.95, 0.25, 0.25, 0.95), prop_x_verts),
+        ("prop_axis_y", (0.25, 0.95, 0.35, 0.95), prop_y_verts),
+        ("prop_axis_z", (0.25, 0.55, 0.98, 0.95), prop_z_verts),
+    ):
+        if verts:
+            batches.append({"label": label, "color": color, "vertices": verts})
+    return batches
 
 
 def _probe_studio_running(port: int, timeout_sec: float = 0.3) -> bool:
@@ -7521,6 +8821,18 @@ if HAS_BPY:
                 self.report({"INFO"}, f"Loaded {len(entries)} Studio nudge(s): {summary}")
             return {"FINISHED"}
 
+    def _collect_scene_calibration_and_arms(scene: Any) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        arms: Dict[str, Any] = {}
+        calib: Optional[Dict[str, Any]] = None
+        for obj in scene.objects:
+            if obj.type == "ARMATURE" and "backlot_role" in obj:
+                arms[str(obj["backlot_role"])] = obj
+                if calib is None:
+                    calib = _resolve_armature_calibration(obj, scene=scene)
+        if calib is None:
+            calib = _resolve_armature_calibration(None, scene=scene)
+        return calib, arms
+
     class EXPORT_SCENE_OT_backlot_pack(bpy.types.Operator):
         bl_idname = "export_scene.backlot_pack"
         bl_label = "Export Backlot Scene Pack (manifest.toml)"
@@ -7532,12 +8844,41 @@ if HAS_BPY:
             try:
                 out_dir = _resolve_export_dir(context, explicit_dir=self.directory, default_leaf="backlot-export")
                 data = extract_from_blender_scene(context.scene)
-                manifest_path, _ = write_export_bundle(data, out_dir)
+                calib, arms = _collect_scene_calibration_and_arms(context.scene)
+                all_clips = [c for n in data.nodes for c in n.bclips.values()]
+                calib_export = (
+                    _collect_blender_calibration_export_data(
+                        context.scene, arms, sockets=data.sockets, clips=all_clips, calibration=calib
+                    )
+                    if calib is not None
+                    else None
+                )
+                manifest_path, report_path = write_export_bundle(
+                    data, out_dir, calibration=calib, calibration_export_data=calib_export
+                )
                 _sync_export_dir(context, out_dir)
                 prefs = _get_addon_prefs(context)
                 cli_override = getattr(prefs, "backlot_cli_path", None) or None
                 ok, msg = run_backlot_lint(manifest_path, cli_override)
-                self.report({"INFO" if ok else "WARNING"}, f"Exported {manifest_path} ({msg[:140]})")
+                extra_notes: List[str] = []
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                parity = report.get("calibration_parity")
+                if isinstance(parity, dict):
+                    if parity.get("ok"):
+                        extra_notes.append(
+                            f"parity OK ({parity['max_pos_err_mm']:.2f}mm/{parity['max_rot_err_deg']:.2f}deg)"
+                        )
+                    else:
+                        ok = False
+                        extra_notes.append(
+                            f"PARITY FAIL ({parity['max_pos_err_mm']:.2f}mm/{parity['max_rot_err_deg']:.2f}deg)"
+                        )
+                bad_seams = [s for s in (report.get("loop_seam_checks") or []) if s.get("checked") and not s.get("ok")]
+                if bad_seams:
+                    ok = False
+                    extra_notes.append(f"loop seam pop on {len(bad_seams)} clip(s)")
+                suffix = f" | {', '.join(extra_notes)}" if extra_notes else ""
+                self.report({"INFO" if ok else "WARNING"}, f"Exported {manifest_path} ({msg[:120]}{suffix})")
                 return {"FINISHED"}
             except Exception as exc:
                 self.report({"ERROR"}, str(exc))
@@ -7660,31 +9001,47 @@ if HAS_BPY:
 
     class BACKLOT_OT_import_animation(bpy.types.Operator):
         bl_idname = "backlot.import_animation"
-        bl_label = "Import Anim (FBX/BVH/GLB)"
-        bl_description = "Import FBX, BVH, or GLB/glTF animation and auto-remap Mixamo/BVH/Biped bones to rage9_biped_v1"
+        bl_label = "Retarget & Bake Anim (FBX/BVH/Rigify/DAZ)"
+        bl_description = (
+            "1-click Rigify, Mixamo, DAZ Genesis, Cascadeur, FBX, BVH, or GLB retarget & bake "
+            "onto calibrated rage9_biped_v1 with automatic pelvis-height scaling and parity report"
+        )
         bl_options = {"REGISTER", "UNDO"}
 
         filepath: bpy.props.StringProperty(  # type: ignore
             name="Animation File",
-            description="Path to an FBX, BVH, GLB, or glTF animation file",
+            description="Path to an FBX, BVH, GLB, or glTF animation file (leave empty to retarget selected armature)",
             subtype="FILE_PATH",
+            default="",
         )
         filter_glob: bpy.props.StringProperty(  # type: ignore
             default="*.fbx;*.bvh;*.glb;*.gltf",
             options={"HIDDEN"},
         )
+        source_armature: bpy.props.StringProperty(  # type: ignore
+            name="Source Armature",
+            description="Optional existing Rigify/Mixamo/DAZ/Cascadeur armature in scene to retarget onto active calibrated rig",
+            default="",
+        )
+        scale_pelvis_height: bpy.props.BoolProperty(  # type: ignore
+            name="Auto Pelvis-Height Scaling",
+            description="Proportionally scale SKEL_Pelvis translation deltas by (target_pelvis_z / source_pelvis_z)",
+            default=True,
+        )
 
         def invoke(self, context: Any, _event: Any) -> set:
+            if self.source_armature and self.source_armature in bpy.data.objects:
+                return self.execute(context)
+            # If user selected two armatures (source + active calibrated target), retarget directly without file dialog.
+            sel_arms = [o for o in context.selected_objects if o.type == "ARMATURE"]
+            if len(sel_arms) == 2 and context.active_object in sel_arms:
+                other = next(o for o in sel_arms if o is not context.active_object)
+                self.source_armature = other.name
+                return self.execute(context)
             context.window_manager.fileselect_add(self)
             return {"RUNNING_MODAL"}
 
         def execute(self, context: Any) -> set:
-            path = Path(self.filepath)
-            ext = path.suffix.lower()
-            if ext not in (".fbx", ".bvh", ".glb", ".gltf"):
-                self.report({"ERROR"}, f"Unsupported animation format '{ext}'. Expected .fbx, .bvh, .glb, or .gltf")
-                return {"CANCELLED"}
-
             target_arm = context.active_object if (
                 context.active_object is not None and context.active_object.type == "ARMATURE"
             ) else None
@@ -7694,33 +9051,46 @@ if HAS_BPY:
                         target_arm = obj
                         break
 
-            before_objs = set(bpy.data.objects)
-            if ext == ".bvh":
-                bpy.ops.import_anim.bvh(filepath=str(path))
-            elif ext in (".glb", ".gltf"):
-                bpy.ops.import_scene.gltf(filepath=str(path))
-            else:
-                bpy.ops.import_scene.fbx(filepath=str(path))
+            imported_from_file = False
+            imported_arm = None
+            if self.source_armature and self.source_armature in bpy.data.objects:
+                cand = bpy.data.objects[self.source_armature]
+                if cand.type == "ARMATURE":
+                    imported_arm = cand
+            if imported_arm is None:
+                path = Path(self.filepath)
+                ext = path.suffix.lower()
+                if ext not in (".fbx", ".bvh", ".glb", ".gltf"):
+                    self.report({"ERROR"}, f"Unsupported animation format '{ext}'. Expected .fbx, .bvh, .glb, or .gltf")
+                    return {"CANCELLED"}
+                before_objs = set(bpy.data.objects)
+                if ext == ".bvh":
+                    bpy.ops.import_anim.bvh(filepath=str(path))
+                elif ext in (".glb", ".gltf"):
+                    bpy.ops.import_scene.gltf(filepath=str(path))
+                else:
+                    bpy.ops.import_scene.fbx(filepath=str(path))
+                new_armatures = [
+                    obj for obj in bpy.data.objects
+                    if obj not in before_objs and obj.type == "ARMATURE"
+                ]
+                if not new_armatures:
+                    self.report({"WARNING"}, f"Imported {path.name}, but no armature was created")
+                    return {"FINISHED"}
+                imported_arm = new_armatures[0]
+                imported_from_file = True
 
-            new_armatures = [
-                obj for obj in bpy.data.objects
-                if obj not in before_objs and obj.type == "ARMATURE"
-            ]
-            if not new_armatures:
-                self.report({"WARNING"}, f"Imported {path.name}, but no armature was created")
-                return {"FINISHED"}
-
-            imported_arm = new_armatures[0]
             all_src_names = [b.name for b in imported_arm.data.bones]
             remapped_count = 0
-            existing_names = set(all_src_names)
-            for bone in list(imported_arm.data.bones):
-                mapped = _remap_bone_name(bone.name, all_src_names)
-                if mapped != bone.name and mapped not in existing_names:
-                    existing_names.discard(bone.name)
-                    bone.name = mapped
-                    existing_names.add(mapped)
-                    remapped_count += 1
+            if imported_from_file:
+                existing_names = set(all_src_names)
+                for bone in list(imported_arm.data.bones):
+                    mapped = _remap_bone_name(bone.name, all_src_names)
+                    if mapped != bone.name and mapped not in existing_names:
+                        existing_names.discard(bone.name)
+                        bone.name = mapped
+                        existing_names.add(mapped)
+                        remapped_count += 1
 
             action = imported_arm.animation_data.action if imported_arm.animation_data else None
             if action is not None:
@@ -7740,7 +9110,9 @@ if HAS_BPY:
 
                 # Build matched (src_bone_name, dst_bone_name, canonical_name) pairs across armatures.
                 src_names_now = [b.name for b in imported_arm.data.bones]
-                dst_names_now = [b.name for b in target_arm.data.bones]
+                dst_names_now = [
+                    b.name for b in target_arm.data.bones if not _is_control_rig_bone(b.name, b)
+                ]
                 dst_by_canon: Dict[str, str] = {}
                 for dname in dst_names_now:
                     dcanon = _remap_bone_name(dname, dst_names_now)
@@ -7749,22 +9121,49 @@ if HAS_BPY:
                 matched_bones: List[Tuple[str, str, str]] = []
                 seen_dst: Set[str] = set()
                 for sname in src_names_now:
+                    if _is_control_rig_bone(sname):
+                        continue
                     scanon = _remap_bone_name(sname, src_names_now)
-                    dname = sname if sname in target_arm.data.bones else dst_by_canon.get(scanon)
+                    dname = sname if (sname in target_arm.data.bones and not _is_control_rig_bone(sname)) else dst_by_canon.get(scanon)
                     if dname is not None and dname not in seen_dst:
                         matched_bones.append((sname, dname, scanon))
                         seen_dst.add(dname)
 
-                # Sample canonical rest-pose deltas from `imported_arm` and retarget into `target_arm`'s
-                # bone-local `matrix_basis` so differing Edit-Mode bone rolls and Mixamo 0.01/+90°X
-                # transforms transfer accurately without mangling limb rotations.
+                # Compute automatic pelvis-height scale factor between source and calibrated target rigs.
+                dst_calib = _resolve_armature_calibration(target_arm, scene=scene)
+                src_arm_q0, src_arm_s0 = _mat_decompose_quat_scale_xyzw(imported_arm.matrix_world)
+                dst_arm_q0, dst_arm_s0 = _mat_decompose_quat_scale_xyzw(target_arm.matrix_world)
+                src_upright_q, src_r_tpose = _compute_armature_upright_and_tpose_corrections(
+                    imported_arm, src_arm_q0, src_arm_s0, scene=scene
+                )
+                dst_upright_q, dst_r_tpose = _compute_armature_upright_and_tpose_corrections(
+                    target_arm, dst_arm_q0, dst_arm_s0, calibration=dst_calib, scene=scene
+                )
+                src_pelvis_mm = _compute_armature_pelvis_height_mm(
+                    imported_arm, src_arm_q0, src_arm_s0, rest_to_upright_q=src_upright_q
+                )
+                dst_pelvis_mm = _compute_armature_pelvis_height_mm(
+                    target_arm, dst_arm_q0, dst_arm_s0, rest_to_upright_q=dst_upright_q, calibration=dst_calib
+                )
+                pelvis_scale = (
+                    compute_pelvis_height_scale(
+                        src_pelvis_mm / 1000.0 if src_pelvis_mm > 0 else None,
+                        dst_pelvis_mm / 1000.0 if dst_pelvis_mm > 0 else None,
+                    )
+                    if self.scale_pelvis_height
+                    else 1.0
+                )
+
+                extra_trans = _resolve_armature_extra_translation_bones(target_arm, scene=scene)
                 sampled_rot: Dict[str, List[Tuple[float, float, float, float]]] = {
                     dname: [] for _s, dname, _c in matched_bones
                 }
                 sampled_loc: Dict[str, List[Tuple[float, float, float]]] = {
                     dname: []
                     for _s, dname, canon in matched_bones
-                    if canon in TRANSLATION_ENABLED_BONES or dname in TRANSLATION_ENABLED_BONES
+                    if _bone_wants_translation_export(
+                        target_arm, dname, canon, extra_translation_bones=extra_trans
+                    )
                 }
                 prev_basis_q: Dict[str, Tuple[float, float, float, float]] = {}
 
@@ -7779,58 +9178,38 @@ if HAS_BPY:
                         src_arm_q, src_arm_scale = _mat_decompose_quat_scale_xyzw(src_eval.matrix_world)
                         dst_arm_q, dst_arm_scale = _mat_decompose_quat_scale_xyzw(dst_eval.matrix_world)
 
-                        for sname, dname, _canon in matched_bones:
+                        for sname, dname, canon in matched_bones:
                             spbone = src_eval.pose.bones.get(sname)
                             dbone = target_arm.data.bones.get(dname)
                             if spbone is None or dbone is None:
                                 continue
 
-                            src_local = (
-                                spbone.parent.matrix.inverted() @ spbone.matrix
-                                if spbone.parent is not None
-                                else spbone.matrix
+                            wants_loc = dname in sampled_loc
+                            loc_canon, rot_canon = _sample_pose_bone_canonical_delta(
+                                pbone=spbone,
+                                wants_trans=wants_loc,
+                                arm_q=src_arm_q,
+                                arm_scale=src_arm_scale,
+                                rest_to_upright_q=src_upright_q,
+                                r_tpose_by_bone=src_r_tpose,
                             )
-                            src_rest = getattr(getattr(spbone, "bone", None), "matrix_local", None)
-                            src_parent_rest = (
-                                getattr(getattr(spbone.parent, "bone", None), "matrix_local", None)
-                                if spbone.parent is not None
-                                else None
-                            )
-                            if src_rest is not None:
-                                src_rest_local = (
-                                    src_parent_rest.inverted() @ src_rest
-                                    if src_parent_rest is not None
-                                    else src_rest
+                            if wants_loc and canon in ("SKEL_Pelvis", "SKEL_ROOT"):
+                                loc_canon = (
+                                    loc_canon[0] * pelvis_scale,
+                                    loc_canon[1] * pelvis_scale,
+                                    loc_canon[2] * pelvis_scale,
                                 )
-                                p_rest_q = (
-                                    _quat_obj_to_xyzw(src_parent_rest.to_quaternion())
-                                    if src_parent_rest is not None
+                            # Convert T-pose canonical delta back into target armature's rest-relative delta
+                            if dst_r_tpose:
+                                dst_b_r = dst_r_tpose.get(dname, (0.0, 0.0, 0.0, 1.0))
+                                dst_p_r = (
+                                    dst_r_tpose.get(dbone.parent.name, (0.0, 0.0, 0.0, 1.0))
+                                    if dbone.parent is not None
                                     else (0.0, 0.0, 0.0, 1.0)
                                 )
-                                if dname in sampled_loc:
-                                    loc_delta_local = src_local.to_translation() - src_rest_local.to_translation()
-                                    loc_arm = _quat_rotate_vec(
-                                        p_rest_q,
-                                        (float(loc_delta_local.x), float(loc_delta_local.y), float(loc_delta_local.z)),
-                                    )
-                                else:
-                                    loc_arm = (0.0, 0.0, 0.0)
-                                delta_local_q = _quat_normalize(
-                                    _quat_mul(
-                                        _quat_obj_to_xyzw(src_local.to_quaternion()),
-                                        _quat_conj(_quat_obj_to_xyzw(src_rest_local.to_quaternion())),
-                                    )
+                                rot_canon = _quat_normalize(
+                                    _quat_mul(_quat_mul(_quat_conj(dst_p_r), rot_canon), dst_b_r)
                                 )
-                                rot_arm = _quat_normalize(
-                                    _quat_mul(_quat_mul(p_rest_q, delta_local_q), _quat_conj(p_rest_q))
-                                )
-                            else:
-                                loc_arm = (0.0, 0.0, 0.0)
-                                rot_arm = _quat_obj_to_xyzw(src_local.to_quaternion())
-
-                            loc_canon, rot_canon = armature_bone_delta_to_canonical(
-                                loc_arm, rot_arm, src_arm_q, src_arm_scale
-                            )
                             dst_rest_q = _quat_obj_to_xyzw(dbone.matrix_local.to_quaternion())
                             dst_loc_basis, dst_rot_basis = retarget_canonical_delta_to_bone_basis(
                                 loc_canon, rot_canon, dst_rest_q, dst_arm_q, dst_arm_scale
@@ -7845,7 +9224,7 @@ if HAS_BPY:
                                 )
                             prev_basis_q[dname] = dst_rot_basis
                             sampled_rot[dname].append(dst_rot_basis)
-                            if dname in sampled_loc:
+                            if wants_loc:
                                 sampled_loc[dname].append(dst_loc_basis)
 
                     retargeted_action = bpy.data.actions.new(name=f"{action.name}_retargeted")
@@ -7870,11 +9249,32 @@ if HAS_BPY:
                 finally:
                     scene.frame_set(orig_frame)
 
-                bpy.data.objects.remove(imported_arm, do_unlink=True)
+                if imported_from_file:
+                    bpy.data.objects.remove(imported_arm, do_unlink=True)
+
+                parity_str = ""
+                if dst_calib is not None:
+                    export_payload = _collect_blender_calibration_export_data(
+                        scene,
+                        {str(target_arm.get("backlot_role", "initiator")): target_arm},
+                        calibration=dst_calib,
+                    )
+                    parity = validate_export_against_calibration(export_payload, dst_calib)
+                    parity_str = (
+                        f", parity={'OK' if parity['ok'] else 'WARN'} "
+                        f"({parity['max_pos_err_mm']:.2f}mm/{parity['max_rot_err_deg']:.2f}deg)"
+                    )
+                    print(
+                        f"[Backlot Retarget Parity] {target_arm.name}: ok={parity['ok']}, "
+                        f"max_pos={parity['max_pos_err_mm']:.3f}mm, max_rot={parity['max_rot_err_deg']:.3f}deg, "
+                        f"pelvis_scale={pelvis_scale:.3f}x ({src_pelvis_mm}mm -> {dst_pelvis_mm}mm)"
+                    )
+
                 self.report(
                     {"INFO"},
                     f"Retargeted '{retargeted_action.name}' onto '{target_arm.name}' "
-                    f"({len(matched_bones)} bones, {len(frame_indices)} frames, {remapped_count} remapped)",
+                    f"({len(matched_bones)} bones, {len(frame_indices)} frames, "
+                    f"pelvis_scale={pelvis_scale:.2f}x{parity_str})",
                 )
             else:
                 self.report(
@@ -8204,6 +9604,23 @@ if HAS_BPY:
                 )
 
             base_dir = str(getattr(scene, "backlot_export_dir", "") or "").strip() or None
+            calib, role_arms = _collect_scene_calibration_and_arms(scene)
+            preflight_clips: List[BclipData] = []
+            calib_export_data: Optional[Dict[str, Any]] = None
+            if role_arms:
+                try:
+                    extracted = extract_from_blender_scene(scene)
+                    preflight_clips = [c for n in extracted.nodes for c in n.bclips.values()]
+                    if calib is not None:
+                        calib_export_data = _collect_blender_calibration_export_data(
+                            scene, role_arms, sockets=extracted.sockets, clips=preflight_clips, calibration=calib
+                        )
+                except Exception:
+                    if calib is not None:
+                        calib_export_data = _collect_blender_calibration_export_data(
+                            scene, role_arms, calibration=calib
+                        )
+
             result = run_preflight_checks_pure(
                 {
                     "unit_scale": float(scene.unit_settings.scale_length),
@@ -8211,6 +9628,9 @@ if HAS_BPY:
                     "armatures": armatures_info,
                     "sockets": sockets_info,
                     "base_dir": base_dir,
+                    "clips": preflight_clips,
+                    "calibration": calib,
+                    "calibration_export_data": calib_export_data,
                 }
             )
             for issue in result["issues"]:
@@ -8218,20 +9638,298 @@ if HAS_BPY:
                     f"[Backlot Preflight] {issue['severity'].upper()} {issue['code']} "
                     f"({issue['target']}): {issue['message']} -> Fix: {issue['hint']}"
                 )
+            parity = result.get("calibration_parity")
+            parity_tag = ""
+            if isinstance(parity, dict):
+                parity_tag = f" | parity {parity['max_pos_err_mm']:.2f}mm/{parity['max_rot_err_deg']:.2f}deg"
             if result["ok"] and result["warning_count"] == 0:
-                self.report({"INFO"}, "Backlot Preflight OK: 0 errors, 0 warnings — ready to export!")
+                self.report({"INFO"}, f"Backlot Preflight OK: 0 errors, 0 warnings{parity_tag} — ready to export!")
             elif result["ok"]:
                 top = result["issues"][0]
                 self.report(
                     {"WARNING"},
-                    f"Preflight passed with {result['warning_count']} warning(s): {top['message']} ({top['hint']})",
+                    f"Preflight passed with {result['warning_count']} warning(s){parity_tag}: {top['message']} ({top['hint']})",
                 )
             else:
                 first_err = next(i for i in result["issues"] if i["severity"] == "error")
                 self.report(
                     {"ERROR"},
-                    f"Preflight failed ({result['error_count']} error(s)): {first_err['message']} -> {first_err['hint']}",
+                    f"Preflight failed ({result['error_count']} error(s)){parity_tag}: {first_err['message']} -> {first_err['hint']}",
                 )
+            return {"FINISHED"}
+
+    _CORRIDOR_GIZMO_HANDLE: Any = None
+
+    def _collect_scene_gizmo_data(scene: Any) -> Dict[str, Any]:
+        corridors: List[Dict[str, Any]] = []
+        landmarks: List[Dict[str, Any]] = []
+        prop_previews: List[Dict[str, Any]] = []
+        for obj in getattr(scene, "objects", ()):
+            mw = obj.matrix_world
+            pos = mw.to_translation()
+            q = mw.to_quaternion()
+            pos_t = (float(pos.x), float(pos.y), float(pos.z))
+            rot_t = (float(q.x), float(q.y), float(q.z), float(q.w))
+            if obj.type == "EMPTY":
+                sname = parse_socket_empty_name(obj.name)
+                if sname is not None:
+                    kind = str(obj.get("backlot_socket_kind", "point")).strip().lower()
+                    if kind == "corridor" or obj.get("entry_radius_x_m") is not None or obj.get("entry_radius_m") is not None:
+                        raw_bend = obj.get("curve_bend_deg", obj.get("backlot_curve_bend_deg"))
+                        bend_val = (
+                            (float(raw_bend[0]), float(raw_bend[1]) if len(raw_bend) > 1 else 0.0)
+                            if isinstance(raw_bend, (list, tuple)) and len(raw_bend) >= 1
+                            else (0.0, 0.0)
+                        )
+                        raw_ko = obj.get("keep_out_normal_local", obj.get("backlot_keep_out_normal_local"))
+                        ko_norm = (
+                            (float(raw_ko[0]), float(raw_ko[1]), float(raw_ko[2]))
+                            if isinstance(raw_ko, (list, tuple)) and len(raw_ko) >= 3
+                            else None
+                        )
+                        raw_wps = obj.get("depth_waypoints", obj.get("backlot_depth_waypoints"))
+                        wps: List[Any] = []
+                        if isinstance(raw_wps, str) and raw_wps.strip().startswith("["):
+                            try:
+                                wps = json.loads(raw_wps)
+                            except Exception:
+                                wps = []
+                        elif isinstance(raw_wps, (list, tuple)):
+                            wps = list(raw_wps)
+                        corridors.append(
+                            {
+                                "name": sname,
+                                "world_pos": pos_t,
+                                "world_rot_xyzw": rot_t,
+                                "entry_radius_m": obj.get("entry_radius_m", obj.get("backlot_entry_radius_m")),
+                                "entry_radius_x_m": obj.get("entry_radius_x_m", obj.get("backlot_entry_radius_x_m")),
+                                "entry_radius_z_m": obj.get("entry_radius_z_m", obj.get("backlot_entry_radius_z_m")),
+                                "funnel_depth_m": obj.get("funnel_depth_m", obj.get("backlot_funnel_depth_m")),
+                                "funnel_flare_ratio": obj.get("funnel_flare_ratio", obj.get("backlot_funnel_flare_ratio")),
+                                "min_depth_m": obj.get("min_depth_m", obj.get("backlot_min_depth_m")),
+                                "max_depth_m": obj.get("max_depth_m", obj.get("backlot_max_depth_m")),
+                                "curve_bend_deg": bend_val,
+                                "depth_waypoints": wps,
+                                "keep_out_normal_local": ko_norm,
+                                "keep_out_clearance_m": obj.get("keep_out_clearance_m", obj.get("backlot_keep_out_clearance_m")),
+                            }
+                        )
+                elif obj.name.startswith("LANDMARK_") or obj.get("backlot_landmark_id") or obj.get("backlot_custom_landmark_id"):
+                    out_n = _quat_rotate_vec(rot_t, (0.0, -1.0, 0.0))
+                    landmarks.append({"name": obj.name, "world_pos": pos_t, "outward_normal": out_n})
+            if obj.name.startswith("PROP_PREVIEW_"):
+                dims = getattr(obj, "dimensions", None)
+                axis_len = max(0.06, float(max(dims)) * 0.5) if dims is not None and len(dims) == 3 else 0.08
+                prop_previews.append(
+                    {"name": obj.name, "world_pos": pos_t, "world_rot_xyzw": rot_t, "length_m": axis_len}
+                )
+        return {"corridors": corridors, "landmarks": landmarks, "prop_previews": prop_previews}
+
+    def _draw_corridor_gizmos_callback() -> None:
+        try:
+            import gpu  # type: ignore
+            from gpu_extras.batch import batch_for_shader  # type: ignore
+        except ImportError:
+            return
+        scene = getattr(bpy.context, "scene", None)
+        if scene is None:
+            return
+        batches = build_corridor_gizmo_batches(_collect_scene_gizmo_data(scene))
+        if not batches:
+            return
+        try:
+            shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+        except Exception:
+            shader = gpu.shader.from_builtin("3D_UNIFORM_COLOR")
+        gpu.state.blend_set("ALPHA")
+        gpu.state.line_width_set(2.0)
+        try:
+            for item in batches:
+                batch = batch_for_shader(shader, "LINES", {"pos": item["vertices"]})
+                shader.bind()
+                shader.uniform_float("color", item["color"])
+                batch.draw(shader)
+        finally:
+            gpu.state.line_width_set(1.0)
+            gpu.state.blend_set("NONE")
+
+    def _disable_corridor_gizmos() -> bool:
+        global _CORRIDOR_GIZMO_HANDLE
+        if _CORRIDOR_GIZMO_HANDLE is not None:
+            try:
+                bpy.types.SpaceView3D.draw_handler_remove(_CORRIDOR_GIZMO_HANDLE, "WINDOW")
+            except Exception:
+                pass
+            _CORRIDOR_GIZMO_HANDLE = None
+            return True
+        return False
+
+    class BACKLOT_OT_build_control_rig(bpy.types.Operator):
+        bl_idname = "backlot.build_control_rig"
+        bl_label = "Build IK/FK Control Rig"
+        bl_description = (
+            "Layer non-deforming CTRL_* IK/FK hands/feet, poles, foot-roll pivots, chest/head aim, "
+            "finger curl drivers, and PROP_PREVIEW socket toggle onto the active calibrated armature"
+        )
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context: Any) -> set:
+            arm_obj = context.active_object
+            if arm_obj is None or arm_obj.type != "ARMATURE":
+                arm_obj = next(
+                    (o for o in context.scene.objects if o.type == "ARMATURE" and "backlot_role" in o),
+                    None,
+                )
+            if arm_obj is None:
+                self.report({"ERROR"}, "Select a Backlot Armature first")
+                return {"CANCELLED"}
+            try:
+                this_dir = str(Path(__file__).resolve().parent)
+                if this_dir not in sys.path:
+                    sys.path.insert(0, this_dir)
+                import create_starter_rig as csr  # type: ignore
+
+                calib = _resolve_armature_calibration(arm_obj, scene=context.scene)
+                summary = csr.build_calibrated_control_rig(arm_obj, calibration_dict=calib)
+                self.report(
+                    {"INFO"},
+                    f"Layered control rig on '{arm_obj.name}': {summary['control_bone_count']} CTRL_* bones, "
+                    f"{summary['constraints_added']} constraints ({summary['deform_bone_count']} deform bones untouched)",
+                )
+                return {"FINISHED"}
+            except Exception as exc:
+                self.report({"ERROR"}, f"Failed to build control rig: {exc}")
+                return {"CANCELLED"}
+
+    class BACKLOT_OT_pull_live_calibration(bpy.types.Operator):
+        bl_idname = "backlot.pull_live_calibration"
+        bl_label = "Pull Live Calibration (IPC)"
+        bl_description = (
+            "1-click TCP JSON-RPC pull of rig_calibration.json from live Backlot bridge (127.0.0.1:7879) "
+            "and optionally build the engine-true 62-bone calibrated armature"
+        )
+        bl_options = {"REGISTER", "UNDO"}
+
+        host: bpy.props.StringProperty(name="Host", default=DEFAULT_LIVE_IPC_HOST)  # type: ignore
+        port: bpy.props.IntProperty(name="Port", default=DEFAULT_LIVE_IPC_PORT, min=1024, max=65535)  # type: ignore
+        actor_raw: bpy.props.IntProperty(name="Actor Handle (0=Player)", default=0, min=0)  # type: ignore
+        build_rig: bpy.props.BoolProperty(name="Build Calibrated Rig", default=True)  # type: ignore
+
+        def execute(self, context: Any) -> set:
+            out_dir = _resolve_export_dir(context, default_leaf="backlot-calibration")
+            out_path = out_dir / "rig_calibration.json"
+            try:
+                calib = pull_live_rig_calibration(
+                    host=self.host,
+                    port=int(self.port),
+                    actor_raw=int(self.actor_raw),
+                    out_path=out_path,
+                    timeout_sec=DEFAULT_LIVE_IPC_TIMEOUT_SEC,
+                )
+            except (ConnectionError, TimeoutError, OSError) as exc:
+                self.report({"WARNING"}, str(exc))
+                return {"CANCELLED"}
+            except Exception as exc:
+                self.report({"ERROR"}, f"Pull Live Calibration failed: {exc}")
+                return {"CANCELLED"}
+
+            context.scene["backlot_calibration_path"] = str(out_path)
+            context.scene["backlot_calibration_profile"] = str(calib.get("engine_profile", "unknown"))
+
+            arm_note = ""
+            if self.build_rig:
+                this_dir = str(Path(__file__).resolve().parent)
+                if this_dir not in sys.path:
+                    sys.path.insert(0, this_dir)
+                import create_starter_rig as csr  # type: ignore
+
+                arm_obj = csr.build_calibrated_rig(calib)
+                arm_obj["backlot_calibration_path"] = str(out_path)
+                arm_note = f", built '{arm_obj.name}' ({len(arm_obj.data.bones)} bones)"
+            elif context.active_object is not None and context.active_object.type == "ARMATURE":
+                context.active_object["backlot_calibration_path"] = str(out_path)
+                context.active_object["backlot_calibration_json"] = json.dumps(calib)
+                context.active_object["backlot_calibration_profile"] = str(calib.get("engine_profile", "unknown"))
+
+            self.report(
+                {"INFO"},
+                f"Pulled live calibration '{calib.get('engine_profile')}' ({len(calib.get('bones', []))} bones) -> {out_path}{arm_note}",
+            )
+            return {"FINISHED"}
+
+    class BACKLOT_OT_toggle_corridor_gizmos(bpy.types.Operator):
+        bl_idname = "backlot.toggle_corridor_gizmos"
+        bl_label = "Toggle Corridor & Landmark Gizmos"
+        bl_description = (
+            "Toggle lightweight 3D viewport overlay rendering elliptical corridor openings, flared funnels, "
+            "Hermite depth waypoints, keep-out clearance cones, LANDMARK_* arrows, and PROP_PREVIEW_* vectors"
+        )
+
+        def execute(self, context: Any) -> set:
+            global _CORRIDOR_GIZMO_HANDLE
+            if _CORRIDOR_GIZMO_HANDLE is not None:
+                _disable_corridor_gizmos()
+                msg = "Backlot Corridor/Landmark Gizmos OFF"
+            else:
+                _CORRIDOR_GIZMO_HANDLE = bpy.types.SpaceView3D.draw_handler_add(
+                    _draw_corridor_gizmos_callback, (), "WINDOW", "POST_VIEW"
+                )
+                msg = "Backlot Corridor/Landmark Gizmos ON"
+            for window in getattr(context.window_manager, "windows", ()):
+                for area in getattr(window.screen, "areas", ()):
+                    if area.type == "VIEW_3D":
+                        area.tag_redraw()
+            self.report({"INFO"}, msg)
+            return {"FINISHED"}
+
+    class BACKLOT_OT_live_hot_reload(bpy.types.Operator):
+        bl_idname = "backlot.live_hot_reload"
+        bl_label = "Push & Live Hot-Reload (IPC)"
+        bl_description = (
+            "1-click pack export (with calibration parity & loop-seam checks) + TCP HotReloadPacks trigger on 127.0.0.1:7879"
+        )
+
+        host: bpy.props.StringProperty(name="Host", default=DEFAULT_LIVE_IPC_HOST)  # type: ignore
+        port: bpy.props.IntProperty(name="Port", default=DEFAULT_LIVE_IPC_PORT, min=1024, max=65535)  # type: ignore
+
+        def execute(self, context: Any) -> set:
+            try:
+                out_dir = _resolve_export_dir(context, default_leaf="backlot-export")
+                data = extract_from_blender_scene(context.scene)
+                calib, arms = _collect_scene_calibration_and_arms(context.scene)
+                all_clips = [c for n in data.nodes for c in n.bclips.values()]
+                calib_export = (
+                    _collect_blender_calibration_export_data(
+                        context.scene, arms, sockets=data.sockets, clips=all_clips, calibration=calib
+                    )
+                    if calib is not None
+                    else None
+                )
+                manifest_path, _report_path = write_export_bundle(
+                    data, out_dir, calibration=calib, calibration_export_data=calib_export
+                )
+                _sync_export_dir(context, out_dir)
+            except Exception as exc:
+                self.report({"ERROR"}, f"Pack export failed: {exc}")
+                return {"CANCELLED"}
+
+            try:
+                ack = trigger_live_hot_reload(
+                    host=self.host,
+                    port=int(self.port),
+                    timeout_sec=DEFAULT_LIVE_IPC_TIMEOUT_SEC,
+                )
+                self.report(
+                    {"INFO" if ack.get("ok") else "WARNING"},
+                    f"Exported {manifest_path.name} & live hot-reload: {ack.get('message', 'OK')}",
+                )
+            except (ConnectionError, TimeoutError, OSError) as exc:
+                self.report(
+                    {"WARNING"},
+                    f"Exported {manifest_path} (live bridge offline at {self.host}:{self.port}: {exc})",
+                )
+            except Exception as exc:
+                self.report({"WARNING"}, f"Exported {manifest_path} (hot-reload error: {exc})")
             return {"FINISHED"}
 
     class VIEW3D_PT_backlot_export(bpy.types.Panel):
@@ -8249,8 +9947,16 @@ if HAS_BPY:
             author_box = layout.box()
             author_box.label(text="1. Authoring Tools (1-Click)", icon="TOOL_SETTINGS")
             author_col = author_box.column(align=True)
+            author_col.operator("backlot.pull_live_calibration", text="Pull Live Calibration (IPC)", icon="IMPORT")
+            author_col.operator("backlot.build_control_rig", text="Build IK/FK Control Rig", icon="CON_KINEMATIC")
+            author_col.operator(
+                "backlot.toggle_corridor_gizmos",
+                text="Hide Corridor Gizmos" if _CORRIDOR_GIZMO_HANDLE is not None else "Show Corridor Gizmos",
+                icon="HIDE_OFF" if _CORRIDOR_GIZMO_HANDLE is not None else "GIZMO",
+            )
+            author_col.separator()
             author_col.operator("backlot.setup_role", text="Setup Actor Role", icon="ARMATURE_DATA")
-            author_col.operator("backlot.import_animation", text="Import Anim (FBX/BVH)", icon="IMPORT")
+            author_col.operator("backlot.import_animation", text="Retarget & Bake (FBX/BVH/Rigify/DAZ)", icon="IMPORT")
             author_col.operator("backlot.quick_pack_from_fbx", text="Quick-Pack FBX/BVH (1-Click)", icon="PACKAGE")
             author_col.operator("backlot.export_body_profile", text="Export body_profile.toml", icon="MESH_DATA")
             author_col.operator("backlot.add_contact_pin", text="Add Contact Pin", icon="EMPTY_AXIS")
@@ -8269,6 +9975,7 @@ if HAS_BPY:
             export_col.operator("backlot.preflight_check", text="Preflight Check (1-Click)", icon="CHECKMARK")
             export_op = export_col.operator("export_scene.backlot_pack", text="Export & Lint Pack", icon="EXPORT")
             export_op.use_scene_dir = True
+            export_col.operator("backlot.live_hot_reload", text="Push & Live Hot-Reload (IPC)", icon="FILE_REFRESH")
             export_col.operator("backlot.preview_studio", text="Preview in Backlot Studio", icon="PLAY")
             export_col.operator("backlot.import_studio_nudges", text="Import Studio Nudges", icon="IMPORT")
             if _STUDIO_PROC is not None and _STUDIO_PROC.poll() is None:
@@ -8311,6 +10018,10 @@ if HAS_BPY:
 
     classes = (
         BacklotAddonPreferences,
+        BACKLOT_OT_pull_live_calibration,
+        BACKLOT_OT_build_control_rig,
+        BACKLOT_OT_toggle_corridor_gizmos,
+        BACKLOT_OT_live_hot_reload,
         BACKLOT_OT_setup_role,
         BACKLOT_OT_import_animation,
         BACKLOT_OT_quick_pack_from_fbx,
@@ -8343,6 +10054,7 @@ if HAS_BPY:
         bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
     def unregister() -> None:
+        _disable_corridor_gizmos()
         _stop_studio_process()
         try:
             bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)

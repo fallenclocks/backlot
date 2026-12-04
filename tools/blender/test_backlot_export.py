@@ -2844,5 +2844,490 @@ class TestLiveRigCalibrationParity(unittest.TestCase):
             self.assertEqual(parsed.calibration, self.fixture_path)
 
 
+class TestEpic18BlenderWysiwyg(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.repo_root = Path(__file__).resolve().parents[2]
+        cls.fixture_path = cls.repo_root / "schemas" / "fixtures" / "rdr2_human_calibration.json"
+        cls.calib = be.load_rig_calibration(cls.fixture_path)
+
+    def test_exact_swing_and_roll_calibration_bijection_under_0_5_deg(self) -> None:
+        import copy
+
+        # Construct a calibration with strong SWING + ROLL discrepancies (pronated forearm roll 38 deg,
+        # angled wrist roll -24 deg, rolled finger 28 deg) AND a 180-deg canon_to_rest_obj_rot!
+        calib = copy.deepcopy(self.calib)
+        q_align = be._axis_angle_quat("Z", 180.0)
+        calib["canon_to_rest_obj_rot"] = list(q_align)
+        by_name = {b["name"]: b for b in calib["bones"]}
+
+        # Inject realistic rest vs retarget swing+roll differences
+        injected_r_obj = {
+            "SKEL_L_UpperArm": be._quat_normalize(
+                be._quat_mul(be._axis_angle_quat("Y", -32.0), be._axis_angle_quat("X", 18.0))
+            ),
+            "SKEL_L_Forearm": be._quat_normalize(
+                be._quat_mul(be._axis_angle_quat("Z", 22.0), be._axis_angle_quat("X", 38.0))
+            ),
+            "SKEL_L_Hand": be._quat_normalize(
+                be._quat_mul(be._axis_angle_quat("Z", 14.0), be._axis_angle_quat("X", -24.0))
+            ),
+            "SKEL_L_Finger11": be._quat_normalize(
+                be._quat_mul(be._axis_angle_quat("Y", 12.0), be._axis_angle_quat("X", 28.0))
+            ),
+        }
+        for bname, r_diff in injected_r_obj.items():
+            rest_q = tuple(float(v) for v in by_name[bname]["rest_obj_rot"])
+            by_name[bname]["retarget_obj_rot"] = list(be._quat_normalize(be._quat_mul(r_diff, rest_q)))
+
+        # Compute exact calibrated swing+roll rest corrections
+        rest_pos = {b["name"]: tuple(b["rest_obj_pos"]) for b in calib["bones"]}
+        r_tpose = be.compute_source_tpose_rest_corrections(rest_pos, calibration=calib)
+        self.assertGreater(len(r_tpose), 60)
+
+        # Compare against uncalibrated swing-only fallback: pronated forearm must differ significantly (> 20 deg)
+        uncalib_r = be.compute_source_tpose_rest_corrections(rest_pos, calibration=None)
+        roll_diff_deg = _quat_angle_between_deg(
+            r_tpose["SKEL_L_Forearm"], uncalib_r.get("SKEL_L_Forearm", (0.0, 0.0, 0.0, 1.0))
+        )
+        self.assertGreater(roll_diff_deg, 20.0, "calibrated bijection must capture forearm roll missed by swing-only")
+
+        # Simulate posing the chain in canonical space: Q_pose_canon[b] = delta_obj[b] * Q_rest_canon[b]
+        chain = ["SKEL_ROOT", "SKEL_Pelvis", "SKEL_Spine0", "SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3",
+                 "SKEL_L_Clavicle", "SKEL_L_UpperArm", "SKEL_L_Forearm", "SKEL_L_Hand", "SKEL_L_Finger10", "SKEL_L_Finger11"]
+        authored_obj_deltas_canon = {
+            "SKEL_L_UpperArm": be._axis_angle_quat("X", -40.0),
+            "SKEL_L_Forearm": be._quat_normalize(
+                be._quat_mul(be._axis_angle_quat("Z", 55.0), be._axis_angle_quat("X", 25.0))
+            ),
+            "SKEL_L_Hand": be._axis_angle_quat("Y", -18.0),
+            "SKEL_L_Finger11": be._axis_angle_quat("Y", 42.0),
+        }
+
+        # Build posed world orientations in engine rest object space (what Blender viewport shows)
+        q_align_inv = be._quat_conj(q_align)
+        posed_obj_raw_canon: Dict[str, Tuple[float, float, float, float]] = {}
+        expected_engine_world_rot: Dict[str, Tuple[float, float, float, float]] = {}
+        parent_map: Dict[str, Optional[str]] = {}
+        by_idx = {int(b["index"]): b for b in calib["bones"]}
+        for b in calib["bones"]:
+            p_idx = int(b.get("composite_parent_index", b.get("parent_index", -1)))
+            parent_map[b["name"]] = by_idx[p_idx]["name"] if p_idx in by_idx else None
+
+        for bname in chain:
+            d_c = authored_obj_deltas_canon.get(bname, (0.0, 0.0, 0.0, 1.0))
+            p_name = parent_map[bname]
+            p_raw = posed_obj_raw_canon.get(p_name, (0.0, 0.0, 0.0, 1.0)) if p_name else (0.0, 0.0, 0.0, 1.0)
+            posed_obj_raw_canon[bname] = be._quat_normalize(be._quat_mul(p_raw, d_c))
+            # Convert cumulative raw delta to engine rest object space and apply to rest_obj_rot
+            raw_eng = be._quat_normalize(be._quat_mul(be._quat_mul(q_align, posed_obj_raw_canon[bname]), q_align_inv))
+            rest_eng = be._quat_normalize(tuple(float(v) for v in by_name[bname]["rest_obj_rot"]))
+            expected_engine_world_rot[bname] = be._quat_normalize(be._quat_mul(raw_eng, rest_eng))
+
+        # Exporter computes local raw delta then applies exact calibrated R_tpose bijection
+        exported_deltas: Dict[str, Tuple[float, float, float, float]] = {}
+        tracks: list[be.BclipBoneTrack] = []
+        for bname in chain:
+            p_name = parent_map[bname]
+            p_raw = posed_obj_raw_canon.get(p_name, (0.0, 0.0, 0.0, 1.0)) if p_name else (0.0, 0.0, 0.0, 1.0)
+            local_raw = be._quat_normalize(be._quat_mul(be._quat_conj(p_raw), posed_obj_raw_canon[bname]))
+            b_r = r_tpose[bname]
+            p_r = r_tpose[p_name] if p_name else (0.0, 0.0, 0.0, 1.0)
+            q_bclip = be.apply_tpose_rest_correction_to_local_delta(local_raw, b_r, p_r)
+            exported_deltas[bname] = q_bclip
+            tracks.append(be.BclipBoneTrack(bone_id=be.resolve_bclip_bone_id(bname), rotations=[q_bclip, q_bclip]))
+
+        # Round-trip through binary .bclip i16 quantization
+        clip = be.BclipData(
+            clip_name="bijection_swing_roll",
+            fps=30,
+            frame_count=2,
+            duration_ms=33,
+            tpose_reference=True,
+            tracks=tracks,
+        )
+        raw_bytes = be.serialize_bclip(clip)
+        be.verify_bclip_bytes(raw_bytes)
+
+        # Decode i16-quantized frame-0 deltas back
+        id_to_name = {be.resolve_bclip_bone_id(b): b for b in chain}
+        decoded_deltas: Dict[str, Tuple[float, float, float, float]] = {}
+        header_sz = be._BCLIP_HEADER_STRUCT.size
+        desc_sz = be._BCLIP_TRACK_DESC_STRUCT.size
+        q_sz = be._BCLIP_VEC4_I16_STRUCT.size
+        off = header_sz + len(tracks) * desc_sz
+        for i in range(len(tracks)):
+            bid, _tflags = be._BCLIP_TRACK_DESC_STRUCT.unpack_from(raw_bytes, header_sz + i * desc_sz)
+            qxi, qyi, qzi, qwi = be._BCLIP_VEC4_I16_STRUCT.unpack_from(raw_bytes, off)
+            off += clip.frame_count * q_sz
+            decoded_deltas[id_to_name[bid]] = be._quat_normalize((qxi / 32767.0, qyi / 32767.0, qzi / 32767.0, qwi / 32767.0))
+
+        # Evaluate exact cr_skeleton.rs retarget_obj_rot FK and assert < 0.5 deg on every bone!
+        fk_world = be.calibration_fk_world_poses(calib, rotation_deltas=decoded_deltas, use_retarget_frames=True)
+        for bname in chain:
+            _pos, got_rot = fk_world[bname]
+            err_deg = _quat_angle_between_deg(got_rot, expected_engine_world_rot[bname])
+            self.assertLess(err_deg, 0.5, f"{bname} swing+roll bijection error {err_deg:.4f} deg >= 0.5 deg")
+
+    def test_facial_and_aux_translation_eligibility_vs_core_limb_exclusion(self) -> None:
+        # Root & Pelvis always enabled
+        self.assertTrue(be.is_translation_enabled_bone("SKEL_ROOT"))
+        self.assertTrue(be.is_translation_enabled_bone("SKEL_Pelvis"))
+
+        # Facial prefixes enabled
+        for fb in ("FB_Jaw", "FACIAL_lipUpper", "FACIAL_cheekL", "FACE_eyelid_R"):
+            self.assertTrue(be.is_translation_enabled_bone(fb), f"{fb} must export translations")
+
+        # Aux & orifice bones enabled (by prefix and by @role:aux.* classification)
+        for ab in (
+            "AUX_PELVIS_RING_TOP",
+            "AUX_PELVIS_RING_BOT",
+            "AUX_PELVIS_RING_L",
+            "AUX_PELVIS_RING_R",
+            "AUX_LABIA_L",
+            "AUX_LABIA_R",
+            "AUX_SPHINCTER_RING",
+            "AUX_PERINEUM",
+            "AUX_chest_L",
+            "Custom_Labia_Left",
+            "Custom_Sphincter",
+        ):
+            self.assertTrue(be.is_translation_enabled_bone(ab), f"{ab} must export translations")
+
+        # Role tag & body_profile.toml allowlist
+        self.assertTrue(be.is_translation_enabled_bone("CustomTissue01", bone_role="@role:aux.perineum"))
+        bp_toml = """
+schema_version = 1
+[aux_bones]
+"@role:aux.labia_l" = "MyMod_LipFold_L"
+"@role:aux.pelvis_ring_top" = ["MyMod_RingTop_01", "MyMod_RingTop_02"]
+"""
+        extra = be.extract_translation_enabled_bones_from_body_profile(bp_toml)
+        self.assertEqual(extra, {"MyMod_LipFold_L", "MyMod_RingTop_01", "MyMod_RingTop_02"})
+        self.assertTrue(be.is_translation_enabled_bone("MyMod_LipFold_L", extra_translation_bones=extra))
+
+        # Core humanoid limbs, spine, head, fingers, and prop sockets MUST remain rotations-only!
+        for core_bone in (
+            "SKEL_Spine0",
+            "SKEL_Spine1",
+            "SKEL_Spine2",
+            "SKEL_Spine3",
+            "SKEL_Neck_1",
+            "SKEL_Head",
+            "SKEL_L_Clavicle",
+            "SKEL_L_UpperArm",
+            "SKEL_L_Forearm",
+            "SKEL_L_Hand",
+            "SKEL_R_UpperArm",
+            "SKEL_R_Forearm",
+            "SKEL_R_Hand",
+            "SKEL_L_Thigh",
+            "SKEL_L_Calf",
+            "SKEL_L_Foot",
+            "SKEL_R_Thigh",
+            "SKEL_R_Calf",
+            "SKEL_R_Foot",
+            "SKEL_R_Finger11",
+            "PH_R_Hand",
+            "PH_L_Hand",
+        ):
+            self.assertFalse(be.is_translation_enabled_bone(core_bone), f"{core_bone} must stay rotations-only")
+
+        # Control rig bones are excluded from .bclip export
+        self.assertTrue(be._is_control_rig_bone("CTRL_IK_Hand_R"))
+        self.assertTrue(be._is_control_rig_bone("CTRL_ROOT"))
+        self.assertTrue(be._is_control_rig_bone("MCH_pelvis"))
+        self.assertFalse(be._is_control_rig_bone("SKEL_Pelvis"))
+        self.assertFalse(be._is_control_rig_bone("AUX_LABIA_L"))
+
+    def test_bclip_source_pelvis_height_mm_header_offset_18_roundtrip(self) -> None:
+        import struct
+
+        self.assertEqual(be.encode_source_pelvis_height_mm(0.95), 950)
+        self.assertEqual(be.encode_source_pelvis_height_mm(0.10), 300)
+        self.assertEqual(be.encode_source_pelvis_height_mm(3.50), 2000)
+        self.assertEqual(be.encode_source_pelvis_height_mm(None), 0)
+        self.assertEqual(be.encode_source_pelvis_height_mm(0.0), 0)
+        self.assertIsNone(be.decode_source_pelvis_height_mm(0))
+        self.assertEqual(be.decode_source_pelvis_height_mm(950), 950)
+
+        clip = be.BclipData(
+            clip_name="pelvis_height_test",
+            fps=30,
+            frame_count=2,
+            duration_ms=33,
+            source_pelvis_height_mm=965,
+            tracks=[
+                be.BclipBoneTrack(
+                    bone_id=be.resolve_bclip_bone_id("SKEL_Pelvis"),
+                    translations=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.05)],
+                    rotations=[(0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)],
+                )
+            ],
+        )
+        raw = be.serialize_bclip(clip)
+        # Verify exact Rust BclipHeader::reserved byte offset 18 (little-endian u16)
+        self.assertEqual(struct.unpack_from("<H", raw, 18)[0], 965)
+        info = be.verify_bclip_bytes(raw)
+        self.assertEqual(info["reserved"], 965)
+        self.assertEqual(info["source_pelvis_height_mm"], 965)
+
+        # Legacy 0 encodes cleanly and decodes as None
+        clip_legacy = be.BclipData(
+            clip_name="legacy_test",
+            fps=30,
+            frame_count=2,
+            duration_ms=33,
+            source_pelvis_height_mm=0,
+            tracks=clip.tracks,
+        )
+        raw_legacy = be.serialize_bclip(clip_legacy)
+        self.assertEqual(struct.unpack_from("<H", raw_legacy, 18)[0], 0)
+        self.assertIsNone(be.verify_bclip_bytes(raw_legacy)["source_pelvis_height_mm"])
+
+    def test_loop_seam_detection_and_preflight_calibration_parity(self) -> None:
+        ident = (0.0, 0.0, 0.0, 1.0)
+        rot_45 = be._axis_angle_quat("Z", 45.0)
+        pel_id = be.resolve_bclip_bone_id("SKEL_Pelvis")
+
+        clean_loop = be.BclipData(
+            clip_name="clean_idle",
+            fps=30,
+            frame_count=5,
+            duration_ms=133,
+            looping=True,
+            tracks=[be.BclipBoneTrack(bone_id=pel_id, rotations=[ident, rot_45, rot_45, ident, ident])],
+        )
+        seam_ok = be.check_bclip_loop_seam(clean_loop)
+        self.assertTrue(seam_ok["checked"])
+        self.assertTrue(seam_ok["ok"])
+        self.assertLess(seam_ok["max_rot_delta_deg"], 0.1)
+
+        broken_loop = be.BclipData(
+            clip_name="popped_loop",
+            fps=30,
+            frame_count=5,
+            duration_ms=133,
+            looping=True,
+            tracks=[be.BclipBoneTrack(bone_id=pel_id, rotations=[ident, ident, rot_45, rot_45, rot_45])],
+        )
+        seam_bad = be.check_bclip_loop_seam(broken_loop)
+        self.assertTrue(seam_bad["checked"])
+        self.assertFalse(seam_bad["ok"])
+        self.assertGreater(seam_bad["max_rot_delta_deg"], 40.0)
+        self.assertEqual(seam_bad["worst_rot_bone_id"], pel_id)
+
+        # Preflight catches both PF040 (loop seam) and PF041 (calibration parity failure)
+        spec = csr.spec_from_rig_calibration(self.calib)
+        good_bones = {name: {"position": head} for name, _p, head, _t, _c in spec.bones}
+        pf_ok = be.run_preflight_checks_pure(
+            {
+                "unit_scale": 1.0,
+                "fps": 30,
+                "armatures": [
+                    {
+                        "name": "rage9_biped_v1",
+                        "role": "initiator",
+                        "scale": (1.0, 1.0, 1.0),
+                        "rotation_deg": (0.0, 0.0, 0.0),
+                        "bones": list(good_bones.keys()),
+                        "foot_min_z": 0.02,
+                    }
+                ],
+                "clips": [clean_loop],
+                "calibration": self.calib,
+                "calibration_export_data": {"bones": good_bones},
+            }
+        )
+        self.assertTrue(pf_ok["ok"], f"expected clean preflight, got {pf_ok['issues']}")
+        self.assertTrue(pf_ok["calibration_parity"]["ok"])
+
+        drifted_bones = dict(good_bones)
+        hx, hy, hz = drifted_bones["SKEL_Head"]["position"]
+        drifted_bones["SKEL_Head"] = {"position": (hx, hy, hz + 0.005)}  # 5 mm drift > 1 mm tol
+        pf_fail = be.run_preflight_checks_pure(
+            {
+                "unit_scale": 1.0,
+                "fps": 30,
+                "armatures": [
+                    {
+                        "name": "rage9_biped_v1",
+                        "role": "initiator",
+                        "scale": (1.0, 1.0, 1.0),
+                        "rotation_deg": (0.0, 0.0, 0.0),
+                        "bones": list(good_bones.keys()),
+                        "foot_min_z": 0.02,
+                    }
+                ],
+                "clips": [broken_loop],
+                "calibration": self.calib,
+                "calibration_export_data": {"bones": drifted_bones},
+            }
+        )
+        self.assertFalse(pf_fail["ok"])
+        codes = {i["code"] for i in pf_fail["issues"]}
+        self.assertIn("PF040", codes)
+        self.assertIn("PF041", codes)
+
+    def test_control_rig_spec_external_remapping_and_pelvis_scaling(self) -> None:
+        spec = csr.spec_from_rig_calibration(self.calib)
+        heads = {name: head for name, _p, head, _t, _c in spec.bones}
+        tails = {name: tail for name, _p, _h, tail, _c in spec.bones}
+        ctrl_specs = csr.control_rig_spec_from_bones(heads, tails, calibration_dict=self.calib)
+        ctrl_names = {c.name for c in ctrl_specs}
+        for required_ctrl in (
+            "CTRL_ROOT",
+            "CTRL_Pelvis",
+            "CTRL_IK_Hand_L",
+            "CTRL_IK_Hand_R",
+            "CTRL_Pole_Elbow_L",
+            "CTRL_Pole_Elbow_R",
+            "CTRL_IK_Foot_L",
+            "CTRL_IK_Foot_R",
+            "CTRL_FootRoll_Heel_L",
+            "CTRL_FootRoll_Ball_L",
+            "CTRL_FootRoll_Ankle_L",
+            "CTRL_FootRoll_Heel_R",
+            "CTRL_FootRoll_Ball_R",
+            "CTRL_FootRoll_Ankle_R",
+            "CTRL_Pole_Knee_L",
+            "CTRL_Pole_Knee_R",
+            "CTRL_Aim_Chest",
+            "CTRL_Aim_Head",
+            "CTRL_FingerCurl_L",
+            "CTRL_FingerCurl_R",
+            "CTRL_Prop_L",
+            "CTRL_Prop_R",
+        ):
+            self.assertIn(required_ctrl, ctrl_names, f"missing control bone {required_ctrl}")
+        self.assertTrue(all(c.name.startswith("CTRL_") for c in ctrl_specs))
+
+        # Rigify / DAZ Genesis / Cascadeur remapping
+        self.assertEqual(be._remap_bone_name("DEF-upper_arm.L"), "SKEL_L_UpperArm")
+        self.assertEqual(be._remap_bone_name("DEF-shin.R"), "SKEL_R_Calf")
+        self.assertEqual(be._remap_bone_name("DEF-f_index.01.L"), "SKEL_L_Finger11")
+        self.assertEqual(be._remap_bone_name("hip"), "SKEL_Pelvis")
+        self.assertEqual(be._remap_bone_name("lShldrBend"), "SKEL_L_UpperArm")
+        self.assertEqual(be._remap_bone_name("rForearmBend"), "SKEL_R_Forearm")
+        self.assertEqual(be._remap_bone_name("lShin"), "SKEL_L_Calf")
+        self.assertEqual(be._remap_bone_name("rIndex2"), "SKEL_R_Finger12")
+        self.assertEqual(be._remap_bone_name("stomach"), "SKEL_Spine1")
+        self.assertEqual(be._remap_bone_name("upperarm_l"), "SKEL_L_UpperArm")
+
+        # Pelvis height scaling clamps cleanly to [0.65, 1.45]
+        self.assertAlmostEqual(be.compute_pelvis_height_scale(0.95, 0.95), 1.0, places=5)
+        self.assertAlmostEqual(be.compute_pelvis_height_scale(0.80, 1.00), 1.25, places=5)
+        self.assertAlmostEqual(be.compute_pelvis_height_scale(0.50, 1.50), 1.45, places=5)
+        self.assertAlmostEqual(be.compute_pelvis_height_scale(1.80, 0.60), 0.65, places=5)
+        self.assertAlmostEqual(be.compute_pelvis_height_scale(None, 0.95), 1.0, places=5)
+
+    def test_live_ipc_client_and_corridor_gizmo_batches(self) -> None:
+        import json
+        from unittest import mock
+
+        received_ops: list[str] = []
+        calib_payload = self.calib
+
+        class _FakeIpcSocket:
+            def __init__(self) -> None:
+                self._buf = b""
+                self._resp = b""
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def sendall(self, data: bytes) -> None:
+                self._buf += data
+                req = json.loads(self._buf.decode("utf-8").strip())
+                received_ops.append(req["op"])
+                if req["op"] == "export_rig_calibration":
+                    resp = {"kind": "rig_calibration", **calib_payload}
+                elif req["op"] == "hot_reload_packs":
+                    resp = {"kind": "action_ack", "ok": True, "message": "hot reloaded 2 packs"}
+                else:
+                    resp = {"kind": "error", "message": "unknown op"}
+                self._resp = (json.dumps(resp) + "\n").encode("utf-8")
+
+            def recv(self, n: int) -> bytes:
+                # Deliver response in two chunks to exercise multi-chunk newline framing
+                if not self._resp:
+                    return b""
+                step = max(1, min(n, max(16, len(self._resp) // 2)))
+                chunk = self._resp[:step]
+                self._resp = self._resp[step:]
+                return chunk
+
+            def __enter__(self) -> "_FakeIpcSocket":
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        with mock.patch("backlot_export.socket.create_connection", side_effect=lambda *_a, **_kw: _FakeIpcSocket()):
+            with tempfile.TemporaryDirectory() as tmp:
+                out_json = Path(tmp) / "rig_calibration.json"
+                pulled = be.pull_live_rig_calibration(host="127.0.0.1", port=7879, out_path=out_json, timeout_sec=2.5)
+                self.assertEqual(pulled["engine_profile"], self.calib["engine_profile"])
+                self.assertNotIn("kind", pulled)
+                self.assertTrue(out_json.is_file())
+                reloaded = be.load_rig_calibration(out_json)
+                self.assertEqual(len(reloaded["bones"]), len(self.calib["bones"]))
+
+                ack = be.trigger_live_hot_reload(host="127.0.0.1", port=7879, timeout_sec=2.5)
+                self.assertTrue(ack["ok"])
+                self.assertIn("hot reloaded", ack["message"])
+        self.assertEqual(received_ops, ["export_rig_calibration", "hot_reload_packs"])
+
+        # Offline server raises clear ConnectionError
+        with mock.patch(
+            "backlot_export.socket.create_connection",
+            side_effect=ConnectionRefusedError("connection refused"),
+        ):
+            with self.assertRaises(ConnectionError) as ctx:
+                be.pull_live_rig_calibration(host="127.0.0.1", port=7879, timeout_sec=0.2)
+            self.assertIn("offline", str(ctx.exception).lower())
+
+        # Corridor gizmo batches render elliptical opening, funnel, Hermite spline, keep-out cone, landmarks, props
+        batches = be.build_corridor_gizmo_batches(
+            {
+                "corridors": [
+                    {
+                        "world_pos": (0.0, -0.08, 0.92),
+                        "world_rot_xyzw": (0.0, 0.0, 0.0, 1.0),
+                        "entry_radius_x_m": 0.018,
+                        "entry_radius_z_m": 0.028,
+                        "funnel_depth_m": 0.035,
+                        "funnel_flare_ratio": 1.6,
+                        "depth_waypoints": [
+                            {"world_pos": (0.0, -0.08, 0.92), "radius_m": 0.022},
+                            {"world_pos": (0.0, -0.02, 0.95), "radius_m": 0.020},
+                            {"world_pos": (0.0, 0.04, 0.97), "radius_m": 0.018},
+                        ],
+                        "keep_out_normal_local": (0.0, -0.3, 0.95),
+                        "keep_out_clearance_m": 0.03,
+                    }
+                ],
+                "landmarks": [{"name": "LANDMARK_face_mouth_center", "world_pos": (0.0, -0.10, 1.65), "outward_normal": (0.0, -1.0, 0.0)}],
+                "prop_previews": [{"name": "PROP_PREVIEW_bottle", "world_pos": (-0.30, -0.10, 1.10), "world_rot_xyzw": (0.0, 0.0, 0.0, 1.0), "length_m": 0.12}],
+            }
+        )
+        labels = {b["label"] for b in batches}
+        self.assertTrue(
+            {
+                "corridor_ellipse",
+                "corridor_funnel",
+                "corridor_spline",
+                "corridor_keepout",
+                "landmarks",
+                "prop_axis_x",
+                "prop_axis_y",
+                "prop_axis_z",
+            }.issubset(labels)
+        )
+        for batch in batches:
+            self.assertEqual(len(batch["vertices"]) % 2, 0, f"{batch['label']} LINES vertices must be pairs")
+            self.assertGreater(len(batch["vertices"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
