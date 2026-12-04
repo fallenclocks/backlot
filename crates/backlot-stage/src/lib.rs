@@ -124,6 +124,7 @@ pub use direct_clip::{
 pub use distribution::{
     evaluate_actor_distributions, parse_actor_flag, EffectiveEntityTags, EntityTagProvenance,
 };
+pub use facial::*;
 pub use first_person::{
     FirstPersonCameraOutput, FirstPersonStabilizer, FirstPersonStabilizerConfig,
 };
@@ -131,6 +132,7 @@ pub use garment::{
     standard_garment_socket, GarmentRegistry, GarmentRuleSpec, GarmentSlot, GarmentState,
     GarmentVariantSpec, MANAGED_GARMENT_WEARABLE_FLAGS,
 };
+pub use grasp::*;
 pub use grounding::{
     build_foot_ground_probes, clamp_ankle_tilt_quat, compute_anti_clip_pushback_m,
     extract_foot_lock_curve, is_posture_foot_lock_eligible, resolve_dual_foot_probe,

@@ -1342,14 +1342,33 @@ mod tests {
 
     #[test]
     fn export_rig_calibration_roundtrips_over_ipc_and_writes_atomically() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader, ErrorKind, Write};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
 
         let calib: RigCalibration = serde_json::from_str(RIG_CALIBRATION_FIXTURE).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let served = calib.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = loop {
+                if stop_srv.load(Ordering::Relaxed) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            let _ = stream.set_nonblocking(false);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -1387,6 +1406,7 @@ mod tests {
             Duration::from_secs(5),
             OutputFormat::Json,
         );
+        stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         let written: RigCalibration =

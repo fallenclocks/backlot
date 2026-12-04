@@ -3156,8 +3156,21 @@ fn build_cached_live_skeleton_from_snapshot(
         }
     }
 
+    let composite_parents: Vec<i16> = (0..rest_bones.len())
+        .map(|i| snap.composite_parent_index(i as u16))
+        .collect();
+    let head_idx = idx_by_resolved_id
+        .get(&backlot_bridge::bones::SKEL_HEAD)
+        .copied()
+        .or_else(|| {
+            let eng = bone_map
+                .to_engine(CanonicalBoneId(backlot_bridge::bones::SKEL_HEAD))
+                .0;
+            idx_by_engine_id.get(&eng).copied()
+        });
+
     // Pass 3: raw `engine_bone_id` fallback & auto-classified `@role:aux.*` / `@role:face.*`
-    // semantic role tokens (with specificity priority for facial rigs).
+    // semantic role tokens (strictly gated to head-attached facial sub-skeleton with priority).
     let mut facial_role_best_prio: BTreeMap<u16, u8> = BTreeMap::new();
     for (i, bone) in rest_bones.iter().enumerate() {
         idx_by_resolved_id.entry(bone.engine_bone_id).or_insert(i);
@@ -3166,7 +3179,16 @@ fn build_cached_live_skeleton_from_snapshot(
                 let role_id = backlot_bridge::resolve_bone_id(role_token);
                 idx_by_resolved_id.entry(role_id).or_insert(i);
             }
-            if let Some((face_role, prio)) = classify_facial_semantic_role(&bone.name) {
+            let in_facial_subskel = crate::facial_map::is_bone_in_facial_subskel(
+                i,
+                &snap.sub_skeleton_attachments,
+                &composite_parents,
+                head_idx,
+            );
+            for (face_role, prio) in crate::facial_map::classify_facial_semantic_roles_strict(
+                &bone.name,
+                in_facial_subskel,
+            ) {
                 let role_id = backlot_bridge::resolve_bone_id(face_role);
                 let prev_prio = facial_role_best_prio.get(&role_id).copied().unwrap_or(0);
                 if prio > prev_prio {
@@ -3190,9 +3212,6 @@ fn build_cached_live_skeleton_from_snapshot(
             base += count;
         }
     }
-    let composite_parents: Vec<i16> = (0..rest_bones.len())
-        .map(|i| snap.composite_parent_index(i as u16))
-        .collect();
     let rest_obj_positions = compute_live_rest_object_positions(&rest_bones, &sub_spans);
 
     // Helper resolving canonical bone ID -> index into `rest_bones`.
@@ -3850,16 +3869,14 @@ pub fn build_rig_calibration_from_snapshot(
         } else {
             head_idx.is_none_or(|h| is_descendant_of(i, h))
         };
-        let semantic_role = if allow_facial {
-            if let Some((role, prio)) = classify_facial_semantic_role(&b.name) {
-                let prev = best_face_role.get(role).map_or(0, |&(p, _)| p);
-                if prio > prev {
-                    best_face_role.insert(role, (prio, i));
-                }
-                Some(role.to_string())
-            } else {
-                classify_aux_semantic_role(&b.name).map(str::to_string)
+        let semantic_role = if let Some((role, prio)) =
+            crate::facial_map::classify_facial_semantic_role_strict(&b.name, allow_facial)
+        {
+            let prev = best_face_role.get(role).map_or(0, |&(p, _)| p);
+            if prio > prev {
+                best_face_role.insert(role, (prio, i));
             }
+            Some(role.to_string())
         } else {
             classify_aux_semantic_role(&b.name).map(str::to_string)
         };
@@ -5949,10 +5966,31 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 });
             }
         }
-        // Inspect live `@role:face.*` semantic facial bone resolution across all sub-skeletons.
+        // Inspect live `@role:face.*` semantic facial bone resolution strictly within head-attached sub-skeletons.
+        let inspect_comp_parents: Vec<i16> = (0..snap.rest_bones.len())
+            .map(|idx| snap.composite_parent_index(idx as u16))
+            .collect();
+        let inspect_head_eng = self
+            .bone_map
+            .to_engine(CanonicalBoneId(backlot_bridge::bones::SKEL_HEAD))
+            .0;
+        let inspect_head_idx = snap.rest_bones.iter().position(|b| {
+            (!b.name.is_empty()
+                && backlot_bridge::resolve_bone_id(&b.name) == backlot_bridge::bones::SKEL_HEAD)
+                || b.engine_bone_id == inspect_head_eng
+        });
         let mut resolved_face: BTreeMap<&'static str, (u8, usize)> = BTreeMap::new();
         for (i, bone) in snap.rest_bones.iter().enumerate() {
-            if let Some((role_tok, prio)) = classify_facial_semantic_role(&bone.name) {
+            let in_facial_subskel = crate::facial_map::is_bone_in_facial_subskel(
+                i,
+                &snap.sub_skeleton_attachments,
+                &inspect_comp_parents,
+                inspect_head_idx,
+            );
+            for (role_tok, prio) in crate::facial_map::classify_facial_semantic_roles_strict(
+                &bone.name,
+                in_facial_subskel,
+            ) {
                 let prev = resolved_face.get(role_tok).map_or(0, |&(p, _)| p);
                 if prio > prev {
                     resolved_face.insert(role_tok, (prio, i));
@@ -9870,6 +9908,7 @@ pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     interception_pipeline: EventInterceptionPipeline,
     inbound_events: Vec<InterceptedGameEvent>,
     vfs_interceptor: VfsDeviceInterceptor,
+    world_perception_scanner: crate::world_perception::Rage8WorldPerceptionScanner,
 }
 
 impl Default for Rage9Bridge<StubNativeOps> {
@@ -9896,6 +9935,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             interception_pipeline: EventInterceptionPipeline::default(),
             inbound_events: Vec::new(),
             vfs_interceptor: VfsDeviceInterceptor::new(),
+            world_perception_scanner: crate::world_perception::Rage8WorldPerceptionScanner::new(),
         }
     }
 
@@ -11068,6 +11108,23 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
     }
 }
 
+struct OpsProbeBackend<'a, O: Rage9NativeOps>(&'a O);
+
+impl<'a, O: Rage9NativeOps> crate::world_perception::WorldProbeBackend for OpsProbeBackend<'a, O> {
+    fn probe_batch(
+        &mut self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+    ) {
+        let hits = self.0.probe_world_batch(requests);
+        let n = results.len().min(hits.len());
+        results[..n].clone_from_slice(&hits[..n]);
+        for slot in &mut results[n..] {
+            *slot = None;
+        }
+    }
+}
+
 impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
     fn capabilities(&self) -> BridgeCapabilities {
         self.ops.capabilities()
@@ -11079,6 +11136,14 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return;
         }
         self.ops.capture_snapshot(tick, out);
+        self.world_perception_scanner.observe_world(out);
+        let mut backend = OpsProbeBackend(&self.ops);
+        self.world_perception_scanner.sample_with_backend(
+            &mut backend,
+            tick,
+            &out.actors,
+            &mut out.world_perception,
+        );
         self.known_generations.clear();
         for actor in &out.actors {
             self.known_generations
@@ -11318,6 +11383,21 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return Err("called off bound script fiber".into());
         }
         self.ops.export_rig_calibration(actor_raw, prop_models)
+    }
+
+    fn capture_world_perception(
+        &mut self,
+        tick: TickId,
+        actors: &[ActorSnapshot],
+        out: &mut backlot_bridge::WorldPerceptionSnapshot,
+    ) {
+        if !self.check_fiber_affinity() {
+            out.clear_in_place();
+            return;
+        }
+        let mut backend = OpsProbeBackend(&self.ops);
+        self.world_perception_scanner
+            .sample_with_backend(&mut backend, tick, actors, out);
     }
 }
 
