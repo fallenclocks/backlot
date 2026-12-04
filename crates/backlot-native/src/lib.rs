@@ -21,6 +21,7 @@ pub mod seh;
 pub mod tier2_deform;
 pub mod triple_buffer;
 pub mod vulkan_overlay;
+pub mod world_perception;
 
 pub use basis::{
     backlot_heading_rad_to_rage_deg, backlot_to_rage_transform, euler_xyz_deg_to_rage_yxz_deg,

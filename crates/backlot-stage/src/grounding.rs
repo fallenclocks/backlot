@@ -11,8 +11,9 @@ use backlot_bridge::{
         SKEL_L_UPPER_ARM, SKEL_PELVIS, SKEL_ROOT, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_THIGH,
         SKEL_R_UPPER_ARM, SKEL_SPINE3,
     },
-    ActorSnapshot, ActorStateFlags, EntityHandle, LimbSlot, SkeletonMetrics, TransformPod,
-    WorldProbeHit, WorldProbeMask, WorldProbeRequest, WorldProbeShape, WorldSnapshot,
+    ActorSnapshot, ActorStateFlags, ActorTerrainPerception, EntityHandle, LimbSlot,
+    SkeletonMetrics, TransformPod, WorldObstacle, WorldPerceptionSnapshot, WorldProbeHit,
+    WorldProbeMask, WorldProbeRequest, WorldProbeShape, WorldSnapshot,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -1654,6 +1655,700 @@ pub fn solve_paired_slope_placement(
     }
 }
 
+/// Patella / kneeling knee bone contact radius above the ground surface (`55 mm`).
+pub const KNEELING_KNEE_CONTACT_RADIUS_M: f32 = 0.055;
+/// Resting ankle bone contact radius above the ground surface while kneeling (`60 mm`).
+pub const KNEELING_ANKLE_CONTACT_RADIUS_M: f32 = 0.060;
+/// Maximum pelvis slope pitch angle (`±25°`) for kneeling terrain alignment.
+pub const MAX_KNEELING_PITCH_DEG: f32 = 25.0;
+/// Maximum pelvis slope roll angle (`±20°`) for kneeling terrain alignment.
+pub const MAX_KNEELING_ROLL_DEG: f32 = 20.0;
+/// Maximum lateral anchor shift (`0.35 m`) evaluated by [`solve_obstacle_free_paired_staging`].
+pub const STAGED_PAIR_MAX_LATERAL_OFFSET_M: f32 = 0.35;
+/// Clearance radius (`0.35 m`) within which nearby obstacles bias limb IK poles away.
+pub const POLE_AVOIDANCE_MARGIN_M: f32 = 0.35;
+
+/// Output of [`solve_kneeling_terrain_adaptation`] for a kneeling actor on uneven or sloped ground.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct KneelingGroundingOutput {
+    /// Smooth pelvis root Z offset (m) bringing both thighs into comfortable kneeling reach.
+    pub pelvis_offset_z_m: f32,
+    /// Actor-local slope pitch alignment (radians, clamped to `±25°`).
+    pub pelvis_pitch_rad: f32,
+    /// Actor-local slope roll alignment (radians, clamped to `±20°`).
+    pub pelvis_roll_rad: f32,
+    /// Combined world-space slope-aligned pelvis orientation quaternion (`[x, y, z, w]`).
+    pub pelvis_slope_rot: [f32; 4],
+    /// Adapted world-space left knee (`SKEL_L_Calf`) contact target (`None` if left knee unplanted).
+    pub left_knee_target: Option<[f32; 3]>,
+    /// Adapted world-space right knee (`SKEL_R_Calf`) contact target (`None` if right knee unplanted).
+    pub right_knee_target: Option<[f32; 3]>,
+    /// Residual per-leg left knee Z adjustment (m) after applying `pelvis_offset_z_m`.
+    pub left_knee_z_offset_m: f32,
+    /// Residual per-leg right knee Z adjustment (m) after applying `pelvis_offset_z_m`.
+    pub right_knee_z_offset_m: f32,
+    /// Adapted world-space left ankle/shin (`SKEL_L_Foot`) resting target on the terrain slope.
+    pub left_shin_target: Option<[f32; 3]>,
+    /// Adapted world-space right ankle/shin (`SKEL_R_Foot`) resting target on the terrain slope.
+    pub right_shin_target: Option<[f32; 3]>,
+    /// Resolved terrain slope under the kneeling knees (degrees).
+    pub slope_deg: f32,
+    /// Worst-case vertical contact error across planted knees (millimeters).
+    pub max_knee_error_mm: f32,
+    /// `true` when at least one knee had a valid terrain contact sample.
+    pub valid: bool,
+}
+
+impl Default for KneelingGroundingOutput {
+    fn default() -> Self {
+        Self {
+            pelvis_offset_z_m: 0.0,
+            pelvis_pitch_rad: 0.0,
+            pelvis_roll_rad: 0.0,
+            pelvis_slope_rot: [0.0, 0.0, 0.0, 1.0],
+            left_knee_target: None,
+            right_knee_target: None,
+            left_knee_z_offset_m: 0.0,
+            right_knee_z_offset_m: 0.0,
+            left_shin_target: None,
+            right_shin_target: None,
+            slope_deg: 0.0,
+            max_knee_error_mm: 0.0,
+            valid: false,
+        }
+    }
+}
+
+/// Solve per-knee terrain adaptation for a kneeling actor using individual `left_knee` and
+/// `right_knee` samples from [`ActorTerrainPerception`].
+///
+/// Computes a smooth pelvis root Z offset, slope pitch/roll alignment, and per-leg knee & shin
+/// targets so both knees sit within `±10 mm` of uneven or sloped terrain without floating or
+/// clipping.
+pub fn solve_kneeling_terrain_adaptation(
+    actor: &ActorSnapshot,
+    bones: &[(u16, TransformPod)],
+    terrain: &ActorTerrainPerception,
+) -> KneelingGroundingOutput {
+    let root_pos = {
+        let p = actor.root.position_vec3();
+        if p.is_finite() { p } else { Vec3::ZERO }
+    };
+    let root_rot = actor.root.rotation_quat();
+
+    let find_bone = |bid: u16, fallback: Vec3| -> Vec3 {
+        bones
+            .iter()
+            .find_map(|&(id, tf)| (id == bid).then(|| tf.position_vec3()))
+            .filter(|p| p.is_finite())
+            .unwrap_or(fallback)
+    };
+
+    let upper_leg_m = (f32::from(actor.skeleton.upper_leg_mm) / 1000.0).clamp(0.25, 0.70);
+    let lower_leg_m = (f32::from(actor.skeleton.lower_leg_mm) / 1000.0).clamp(0.25, 0.70);
+
+    let l_knee_pos = find_bone(
+        SKEL_L_CALF,
+        root_pos + root_rot * Vec3::new(0.11, -0.02, KNEELING_KNEE_CONTACT_RADIUS_M),
+    );
+    let r_knee_pos = find_bone(
+        SKEL_R_CALF,
+        root_pos + root_rot * Vec3::new(-0.11, -0.02, KNEELING_KNEE_CONTACT_RADIUS_M),
+    );
+    let l_foot_pos = find_bone(
+        SKEL_L_FOOT,
+        l_knee_pos + root_rot * Vec3::new(0.0, lower_leg_m * 0.90, 0.01),
+    );
+    let r_foot_pos = find_bone(
+        SKEL_R_FOOT,
+        r_knee_pos + root_rot * Vec3::new(0.0, lower_leg_m * 0.90, 0.01),
+    );
+
+    // Detect half-kneeling where one knee is intentionally raised > 15 cm above the other.
+    let knee_split_anim = l_knee_pos.z - r_knee_pos.z;
+    let l_planted = terrain.left_knee.valid
+        && terrain.left_knee.ground_z.is_finite()
+        && !(terrain.right_knee.valid && knee_split_anim > 0.15);
+    let r_planted = terrain.right_knee.valid
+        && terrain.right_knee.ground_z.is_finite()
+        && !(terrain.left_knee.valid && -knee_split_anim > 0.15);
+
+    if !l_planted && !r_planted {
+        return KneelingGroundingOutput {
+            pelvis_slope_rot: root_rot.to_array(),
+            ..KneelingGroundingOutput::default()
+        };
+    }
+
+    let l_desired_z = l_planted.then_some(terrain.left_knee.ground_z + KNEELING_KNEE_CONTACT_RADIUS_M);
+    let r_desired_z = r_planted.then_some(terrain.right_knee.ground_z + KNEELING_KNEE_CONTACT_RADIUS_M);
+
+    let delta_l = l_desired_z.map(|z| z - l_knee_pos.z);
+    let delta_r = r_desired_z.map(|z| z - r_knee_pos.z);
+
+    // Maximum physiological per-leg knee vertical offset relative to the shifted pelvis.
+    let max_leg_adj = (0.45 * upper_leg_m).clamp(0.12, 0.28);
+    let max_pelvis_shift = 0.45f32;
+
+    let raw_pelvis_offset = match (delta_l, delta_r) {
+        (Some(dl), Some(dr)) => {
+            // Smooth midpoint shift keeps both thighs balanced; if one knee requires more than
+            // `max_leg_adj`, bias pelvis toward the deeper requirement so both stay reachable.
+            let mid = 0.5 * (dl + dr);
+            let lo_bound = (dl - max_leg_adj).max(dr - max_leg_adj);
+            let hi_bound = (dl + max_leg_adj).min(dr + max_leg_adj);
+            if lo_bound <= hi_bound {
+                mid.clamp(lo_bound, hi_bound)
+            } else {
+                // Terrain height split exceeds `2 * max_leg_adj`; center between both extremes.
+                mid
+            }
+        }
+        (Some(d), None) | (None, Some(d)) => d,
+        (None, None) => 0.0,
+    };
+    let pelvis_offset_z_m = raw_pelvis_offset.clamp(-max_pelvis_shift, max_pelvis_shift);
+
+    let solve_knee = |knee_pos: Vec3, desired_z: Option<f32>| -> (Option<[f32; 3]>, f32, f32) {
+        let Some(target_z) = desired_z else {
+            return (None, 0.0, 0.0);
+        };
+        let post_pelvis_z = knee_pos.z + pelvis_offset_z_m;
+        let leg_adj = (target_z - post_pelvis_z).clamp(-max_leg_adj, max_leg_adj);
+        let final_z = post_pelvis_z + leg_adj;
+        let err_mm = (final_z - target_z).abs() * 1000.0;
+        (Some([knee_pos.x, knee_pos.y, final_z]), leg_adj, err_mm)
+    };
+
+    let (left_knee_target, left_knee_z_offset_m, err_l_mm) = solve_knee(l_knee_pos, l_desired_z);
+    let (right_knee_target, right_knee_z_offset_m, err_r_mm) = solve_knee(r_knee_pos, r_desired_z);
+    let max_knee_error_mm = err_l_mm.max(err_r_mm);
+
+    // Solve shin/ankle resting targets along the local terrain plane behind each planted knee.
+    let solve_shin = |knee_target: Option<[f32; 3]>,
+                      knee_pos: Vec3,
+                      foot_pos: Vec3,
+                      knee_sample: &backlot_bridge::TerrainContactSample,
+                      foot_sample: &backlot_bridge::TerrainContactSample|
+     -> Option<[f32; 3]> {
+        let kt = Vec3::from_array(knee_target?);
+        let knee_n = sanitize_ground_normal(knee_sample.normal);
+        let mut shin_xy = Vec3::new(foot_pos.x - knee_pos.x, foot_pos.y - knee_pos.y, 0.0);
+        if shin_xy.length_squared() <= 1e-6 {
+            shin_xy = root_rot * Vec3::new(0.0, lower_leg_m * 0.90, 0.0);
+            shin_xy.z = 0.0;
+        }
+        let shin_horiz_len = shin_xy.length().clamp(0.18, lower_leg_m);
+        let shin_dir_xy = shin_xy.normalize_or(Vec3::Y);
+        let fx = kt.x + shin_dir_xy.x * shin_horiz_len;
+        let fy = kt.y + shin_dir_xy.y * shin_horiz_len;
+
+        // Plane elevation extrapolated from knee sample along shin direction, blended with direct
+        // foot terrain sample when valid so shins neither float nor clip into sloped ground.
+        let plane_dz = -(knee_n.x * (fx - kt.x) + knee_n.y * (fy - kt.y)) / knee_n.z.max(0.35);
+        let plane_foot_z = (knee_sample.ground_z + plane_dz) + KNEELING_ANKLE_CONTACT_RADIUS_M;
+        let target_z = if foot_sample.valid && foot_sample.ground_z.is_finite() {
+            let direct_z = foot_sample.ground_z + KNEELING_ANKLE_CONTACT_RADIUS_M;
+            // Keep shin seated on the higher of the local plane and direct sample so ankle never clips.
+            direct_z.max(plane_foot_z - 0.015)
+        } else {
+            plane_foot_z
+        };
+        Some([fx, fy, target_z])
+    };
+
+    let left_shin_target = solve_shin(
+        left_knee_target,
+        l_knee_pos,
+        l_foot_pos,
+        &terrain.left_knee,
+        &terrain.left_foot,
+    );
+    let right_shin_target = solve_shin(
+        right_knee_target,
+        r_knee_pos,
+        r_foot_pos,
+        &terrain.right_knee,
+        &terrain.right_foot,
+    );
+
+    // Combine sampled knee surface normals + lateral roll implied by knee height split.
+    let mut n_sum = Vec3::ZERO;
+    if l_planted {
+        n_sum += sanitize_ground_normal(terrain.left_knee.normal);
+    }
+    if r_planted {
+        n_sum += sanitize_ground_normal(terrain.right_knee.normal);
+    }
+    let mut avg_n = if n_sum.length_squared() > 1e-8 {
+        n_sum.normalize()
+    } else {
+        sanitize_ground_normal(terrain.avg_normal)
+    };
+
+    // Incorporate cross-knee step/slope gradient into pelvis roll when both knees are planted.
+    let local_n = (root_rot.inverse() * avg_n).normalize_or(Vec3::Z);
+    let align_local = Quat::from_rotation_arc(Vec3::Z, local_n);
+    let (raw_pitch, mut raw_roll, _) = align_local.to_euler(EulerRot::XYZ);
+
+    if l_planted && r_planted {
+        let local_l = root_rot.inverse() * l_knee_pos;
+        let local_r = root_rot.inverse() * r_knee_pos;
+        let dx = (local_l.x - local_r.x).abs().max(0.14);
+        let dz = terrain.left_knee.ground_z - terrain.right_knee.ground_z;
+        let step_roll = (-dz / dx).atan();
+        // Blend step-induced roll when knee normals are flatter than the height difference (e.g.
+        // left knee on a curb/stone and right knee on flat dirt).
+        if step_roll.abs() > raw_roll.abs() {
+            raw_roll = step_roll;
+            let tilted_local =
+                Quat::from_euler(EulerRot::XYZ, raw_pitch, raw_roll, 0.0) * Vec3::Z;
+            avg_n = (root_rot * tilted_local).normalize_or(avg_n);
+        }
+    }
+
+    let max_pitch = MAX_KNEELING_PITCH_DEG.to_radians();
+    let max_roll = MAX_KNEELING_ROLL_DEG.to_radians();
+    let pelvis_pitch_rad = raw_pitch.clamp(-max_pitch, max_pitch);
+    let pelvis_roll_rad = raw_roll.clamp(-max_roll, max_roll);
+    let pelvis_slope_rot = (root_rot
+        * Quat::from_euler(EulerRot::XYZ, pelvis_pitch_rad, pelvis_roll_rad, 0.0))
+    .normalize();
+
+    KneelingGroundingOutput {
+        pelvis_offset_z_m,
+        pelvis_pitch_rad,
+        pelvis_roll_rad,
+        pelvis_slope_rot: pelvis_slope_rot.to_array(),
+        left_knee_target,
+        right_knee_target,
+        left_knee_z_offset_m,
+        right_knee_z_offset_m,
+        left_shin_target,
+        right_shin_target,
+        slope_deg: slope_deg(avg_n),
+        max_knee_error_mm,
+        valid: true,
+    }
+}
+
+/// Closest point and signed distance from world point `p` to an oriented [`WorldObstacle`] box,
+/// plus the outward world normal.
+fn obstacle_closest_point_and_normal(obs: &WorldObstacle, p: Vec3) -> (Vec3, Vec3, f32) {
+    let center = Vec3::from_array(obs.center_world);
+    let half = Vec3::from_array(obs.half_extents).abs();
+    let raw_q = Quat::from_xyzw(
+        obs.rotation[0],
+        obs.rotation[1],
+        obs.rotation[2],
+        obs.rotation[3],
+    );
+    let rot = if raw_q.is_finite() && raw_q.length_squared() > 1e-8 {
+        raw_q.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let local = rot.inverse() * (p - center);
+    let clamped = local.clamp(-half, half);
+    let delta = local - clamped;
+    let dist_sq = delta.length_squared();
+    if dist_sq > 1e-10 {
+        let dist = dist_sq.sqrt();
+        let normal = (rot * (delta / dist)).normalize_or(Vec3::Z);
+        (center + rot * clamped, normal, dist)
+    } else {
+        // Point lies inside (or on the face of) the box: push out along nearest face.
+        let pen = half - local.abs();
+        let axis = if pen.x <= pen.y && pen.x <= pen.z {
+            0
+        } else if pen.y <= pen.z {
+            1
+        } else {
+            2
+        };
+        let sign = if local[axis] >= 0.0 { 1.0 } else { -1.0 };
+        let mut c = local;
+        c[axis] = sign * half[axis];
+        let mut n = Vec3::ZERO;
+        n[axis] = sign;
+        (center + rot * c, (rot * n).normalize_or(Vec3::Z), -pen[axis])
+    }
+}
+
+/// Horizontal signed distance from cylinder `(p.x, p.y)` over vertical span `[z_lo, z_hi]` to an
+/// obstacle's oriented bounding box. Returns `None` if the obstacle does not overlap vertically.
+fn obstacle_horizontal_signed_dist(
+    obs: &WorldObstacle,
+    p_xy: Vec3,
+    z_lo: f32,
+    z_hi: f32,
+) -> Option<f32> {
+    let center = Vec3::from_array(obs.center_world);
+    let half = Vec3::from_array(obs.half_extents).abs();
+    if !center.is_finite() || !half.is_finite() {
+        return None;
+    }
+    let raw_q = Quat::from_xyzw(
+        obs.rotation[0],
+        obs.rotation[1],
+        obs.rotation[2],
+        obs.rotation[3],
+    );
+    let rot = if raw_q.is_finite() && raw_q.length_squared() > 1e-8 {
+        raw_q.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let world_half_z = (rot * Vec3::X).z.abs() * half.x
+        + (rot * Vec3::Y).z.abs() * half.y
+        + (rot * Vec3::Z).z.abs() * half.z;
+    if center.z + world_half_z < z_lo || center.z - world_half_z > z_hi {
+        return None;
+    }
+    let sample_z = center.z.clamp(z_lo, z_hi);
+    let local = rot.inverse() * (Vec3::new(p_xy.x, p_xy.y, sample_z) - center);
+    let dx = local.x.abs() - half.x;
+    let dy = local.y.abs() - half.y;
+    let dist = if dx > 0.0 || dy > 0.0 {
+        dx.max(0.0).hypot(dy.max(0.0))
+    } else {
+        dx.max(dy)
+    };
+    Some(dist)
+}
+
+/// Shortest signed angular difference `(a - b)` wrapped into `[-PI, PI]`.
+fn shortest_angle_diff_rad(a: f32, b: f32) -> f32 {
+    let mut d = (a - b) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    } else if d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
+    }
+    d
+}
+
+/// Result of [`solve_obstacle_free_paired_staging`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StagedPairPlacement {
+    /// Selected midpoint anchor (world space, including any lateral offset `<= 0.35 m`).
+    pub anchor_pos: [f32; 3],
+    /// Selected pair axis heading (radians, canonical `-Y` forward).
+    pub resolved_yaw_rad: f32,
+    /// Absolute angular deviation from `preferred_yaw_rad` (radians).
+    pub yaw_deviation_rad: f32,
+    /// Applied horizontal anchor offset `[dx, dy]` in meters (`hypot(dx, dy) <= 0.35 m`).
+    pub lateral_offset_m: [f32; 2],
+    /// World placement for partner A (`anchor - 0.5 * sep * dir`).
+    pub pos_a: [f32; 3],
+    /// World placement for partner B (`anchor + 0.5 * sep * dir`).
+    pub pos_b: [f32; 3],
+    /// Representative terrain slope angle at the staging site (degrees).
+    pub slope_deg: f32,
+    /// `true` when the chosen yaw aligns perpendicular to a steep terrain slope (`> 6°`).
+    pub contour_aligned: bool,
+    /// `true` when the selected placement has zero AABB interpenetration with all obstacles.
+    pub obstruction_free: bool,
+    /// Minimum horizontal surface clearance (m) from any perceived obstacle (`10.0` if none).
+    pub min_clearance_m: f32,
+    /// Maximum AABB penetration depth (m); exact `0.0` whenever `obstruction_free == true`.
+    pub max_penetration_m: f32,
+}
+
+/// Evaluate candidate yaws (`0°`, contour slope yaw, `±30°`, `±60°`, `±90°`, `±120°`, `±150°`,
+/// `180°`) and small lateral offsets (`<= 0.35 m`) against `perception.obstacles` AABBs & terrain
+/// slope, choosing the minimum-deviation obstruction-free placement with zero AABB
+/// interpenetration.
+pub fn solve_obstacle_free_paired_staging(
+    anchor_pos: Vec3,
+    preferred_yaw_rad: f32,
+    separation_m: f32,
+    actor_radius_m: f32,
+    perception: &WorldPerceptionSnapshot,
+) -> StagedPairPlacement {
+    let base_anchor = if anchor_pos.is_finite() {
+        anchor_pos
+    } else {
+        Vec3::ZERO
+    };
+    let pref_yaw = if preferred_yaw_rad.is_finite() {
+        preferred_yaw_rad
+    } else {
+        0.0
+    };
+    let sep = if separation_m.is_finite() {
+        separation_m.max(0.0)
+    } else {
+        0.7
+    };
+    let radius = if actor_radius_m.is_finite() {
+        actor_radius_m.clamp(0.10, 0.75)
+    } else {
+        0.30
+    };
+
+    // Representative terrain normal from perceived actors.
+    let mut n_sum = Vec3::ZERO;
+    for t in &perception.actor_terrain {
+        let n = sanitize_ground_normal(t.avg_normal);
+        n_sum += n;
+    }
+    let ground_n = if n_sum.length_squared() > 1e-8 {
+        n_sum.normalize()
+    } else {
+        Vec3::Z
+    };
+    let site_slope_deg = slope_deg(ground_n);
+
+    // Canonical `-Y` forward: heading `theta` points along `(sin(theta), -cos(theta), 0)`.
+    let yaw_to_dir = |theta: f32| Vec3::new(theta.sin(), -theta.cos(), 0.0);
+    let dir_to_yaw = |d: Vec3| d.x.atan2(-d.y);
+
+    // Build candidate yaw list: 0°, contour slope yaws (when sloped), ±30°, ±60°, ±90°, ±120°, ±150°, 180°.
+    let mut candidate_yaws: Vec<(f32, bool)> = Vec::with_capacity(14);
+    candidate_yaws.push((pref_yaw, false));
+
+    let mut contour_yaws: [Option<f32>; 2] = [None, None];
+    let grad_xy = Vec3::new(-ground_n.x, -ground_n.y, 0.0);
+    if grad_xy.length_squared() > 1e-6 {
+        let g = grad_xy.normalize();
+        let c1 = Vec3::new(-g.y, g.x, 0.0).normalize();
+        let c2 = -c1;
+        let y1 = dir_to_yaw(c1);
+        let y2 = dir_to_yaw(c2);
+        contour_yaws = [Some(y1), Some(y2)];
+        candidate_yaws.push((y1, true));
+        candidate_yaws.push((y2, true));
+    }
+
+    const REL_YAW_DEGS: [f32; 11] = [
+        30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0,
+    ];
+    for deg in REL_YAW_DEGS {
+        let y = pref_yaw + deg.to_radians();
+        let is_contour = contour_yaws
+            .iter()
+            .flatten()
+            .any(|&cy| shortest_angle_diff_rad(y, cy).abs() < 2.5f32.to_radians());
+        candidate_yaws.push((y, is_contour));
+    }
+
+    // Build candidate lateral offsets (zero offset first, then 8 azimuths at 0.15/0.25/0.35 m, plus
+    // obstacle pushout normals at 0.15/0.25/0.35 m).
+    let mut candidate_offsets: Vec<[f32; 2]> = Vec::with_capacity(32);
+    candidate_offsets.push([0.0, 0.0]);
+    for dist in [0.15f32, 0.25, STAGED_PAIR_MAX_LATERAL_OFFSET_M] {
+        for k in 0..8 {
+            let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+            candidate_offsets.push([dist * a.cos(), dist * a.sin()]);
+        }
+    }
+    for obs in &perception.obstacles {
+        let n = Vec3::new(obs.normal_toward_actor[0], obs.normal_toward_actor[1], 0.0);
+        if n.length_squared() > 1e-6 {
+            let u = n.normalize();
+            for dist in [0.15f32, 0.25, STAGED_PAIR_MAX_LATERAL_OFFSET_M] {
+                candidate_offsets.push([u.x * dist, u.y * dist]);
+            }
+        }
+    }
+
+    let ground_z_at = |x: f32, y: f32| -> f32 {
+        base_anchor.z
+            - (ground_n.x * (x - base_anchor.x) + ground_n.y * (y - base_anchor.y))
+                / ground_n.z.max(0.25)
+    };
+
+    let eval_candidate = |yaw: f32, is_contour: bool, off: [f32; 2]| -> (StagedPairPlacement, f32) {
+        let mid_x = base_anchor.x + off[0];
+        let mid_y = base_anchor.y + off[1];
+        let mid_z = ground_z_at(mid_x, mid_y);
+        let dir = yaw_to_dir(yaw);
+        let half = sep * 0.5;
+        let ax = mid_x - dir.x * half;
+        let ay = mid_y - dir.y * half;
+        let bx = mid_x + dir.x * half;
+        let by = mid_y + dir.y * half;
+        let az = ground_z_at(ax, ay);
+        let bz = ground_z_at(bx, by);
+
+        let z_lo = az.min(bz) + 0.05;
+        let z_hi = az.max(bz) + 1.80;
+        let pa = Vec3::new(ax, ay, az);
+        let pb = Vec3::new(bx, by, bz);
+
+        let mut max_pen = 0.0f32;
+        let mut min_clear = 10.0f32;
+
+        // Test both actor cylinders (full radius) + 3 interior corridor points (preventing a wall
+        // or table from bisecting the pair between A and B).
+        let samples = [
+            (pa, radius),
+            (pb, radius),
+            (pa.lerp(pb, 0.25), radius * 0.35),
+            (pa.lerp(pb, 0.50), radius * 0.35),
+            (pa.lerp(pb, 0.75), radius * 0.35),
+        ];
+
+        for obs in &perception.obstacles {
+            for (pt, r_req) in samples {
+                if let Some(sdist) = obstacle_horizontal_signed_dist(obs, pt, z_lo, z_hi) {
+                    let clearance = sdist - r_req;
+                    if clearance < min_clear {
+                        min_clear = clearance;
+                    }
+                    let pen = (-clearance).max(0.0);
+                    if pen > max_pen {
+                        max_pen = pen;
+                    }
+                }
+            }
+        }
+
+        let obstruction_free = max_pen <= 1e-5;
+        let yaw_dev = shortest_angle_diff_rad(yaw, pref_yaw).abs();
+        let off_len = off[0].hypot(off[1]);
+        let dz_split = (az - bz).abs();
+        let slope_penalty = if site_slope_deg > PAIRED_SLOPE_CONTOUR_THRESHOLD_DEG {
+            20.0 * dz_split
+        } else {
+            0.0
+        };
+        // Prefer rotation at the exact anchor over drifting laterally; penalize any penetration
+        // heavily so every obstruction-free candidate strictly beats any penetrating candidate.
+        let pen_penalty = if obstruction_free {
+            0.0
+        } else {
+            1_000.0 + 100.0 * max_pen
+        };
+        let cost = pen_penalty + yaw_dev + 10.0 * off_len + slope_penalty;
+
+        let placement = StagedPairPlacement {
+            anchor_pos: [mid_x, mid_y, mid_z],
+            resolved_yaw_rad: yaw,
+            yaw_deviation_rad: yaw_dev,
+            lateral_offset_m: off,
+            pos_a: pa.to_array(),
+            pos_b: pb.to_array(),
+            slope_deg: site_slope_deg,
+            contour_aligned: is_contour && site_slope_deg > PAIRED_SLOPE_CONTOUR_THRESHOLD_DEG,
+            obstruction_free,
+            min_clearance_m: min_clear,
+            max_penetration_m: if obstruction_free { 0.0 } else { max_pen },
+        };
+        (placement, cost)
+    };
+
+    let mut best: Option<(StagedPairPlacement, f32)> = None;
+    for &off in &candidate_offsets {
+        for &(yaw, is_contour) in &candidate_yaws {
+            let cand = eval_candidate(yaw, is_contour, off);
+            if best.is_none_or(|b| cand.1 < b.1) {
+                best = Some(cand);
+            }
+        }
+    }
+
+    best.map(|(p, _)| p).unwrap_or_else(|| {
+        eval_candidate(pref_yaw, false, [0.0, 0.0]).0
+    })
+}
+
+/// Bias a world-space limb IK pole hint (`default_pole`) away from nearby [`WorldObstacle`] AABBs
+/// (tables, walls, pillars, vehicles) so reaching arms bow cleanly clear without clipping.
+pub fn compute_obstacle_avoidance_pole_bias(
+    shoulder_pos: Vec3,
+    hand_target: Vec3,
+    default_pole: Vec3,
+    obstacles: &[WorldObstacle],
+) -> Vec3 {
+    if !shoulder_pos.is_finite() || !hand_target.is_finite() || !default_pole.is_finite() {
+        return if default_pole.is_finite() {
+            default_pole
+        } else {
+            Vec3::ZERO
+        };
+    }
+    if obstacles.is_empty() {
+        return default_pole;
+    }
+    let axis = hand_target - shoulder_pos;
+    let axis_len = axis.length();
+    if !axis_len.is_finite() || axis_len <= 1e-4 {
+        return default_pole;
+    }
+    let dir = axis / axis_len;
+    let mid = 0.5 * (shoulder_pos + hand_target);
+
+    let pole_rel = default_pole - shoulder_pos;
+    let pole_perp = pole_rel - dir * pole_rel.dot(dir);
+    let pole_perp_len = pole_perp.length();
+    let bend_dir = if pole_perp_len > 1e-5 {
+        pole_perp / pole_perp_len
+    } else {
+        let up = Vec3::Z - dir * dir.z;
+        if up.length_squared() > 1e-6 {
+            up.normalize()
+        } else {
+            Vec3::X
+        }
+    };
+
+    // Approximate mid-joint (elbow) position along the default bend plane.
+    let elbow_bow_m = (0.30 * axis_len).clamp(0.08, 0.25);
+    let est_elbow = mid + bend_dir * elbow_bow_m;
+
+    let mut total_push = Vec3::ZERO;
+    for obs in obstacles {
+        let center = Vec3::from_array(obs.center_world);
+        let half = Vec3::from_array(obs.half_extents);
+        if !center.is_finite() || !half.is_finite() {
+            continue;
+        }
+        let (_, n_elbow, d_elbow) = obstacle_closest_point_and_normal(obs, est_elbow);
+        let (_, n_mid, d_mid) = obstacle_closest_point_and_normal(obs, mid);
+        let (away, signed_dist) = if d_elbow <= d_mid {
+            (n_elbow, d_elbow)
+        } else {
+            (n_mid, d_mid)
+        };
+        if signed_dist >= POLE_AVOIDANCE_MARGIN_M {
+            continue;
+        }
+
+        // Project repulsion perpendicular to the shoulder->hand axis so the pole never collapses
+        // onto the limb line.
+        let mut away_perp = away - dir * away.dot(dir);
+        if away_perp.length_squared() <= 1e-6 {
+            // Obstacle lies directly along the limb axis: bias upward (+Z) perpendicular to dir.
+            away_perp = Vec3::Z - dir * dir.z;
+            if away_perp.length_squared() <= 1e-6 {
+                away_perp = Vec3::X - dir * dir.x;
+            }
+        }
+        let away_u = away_perp.normalize_or(Vec3::Z);
+        let proximity =
+            ((POLE_AVOIDANCE_MARGIN_M - signed_dist) / POLE_AVOIDANCE_MARGIN_M).clamp(0.0, 2.0);
+        // Smooth quadratic ramp for gentle proximity bowing and decisive push when close/inside.
+        let magnitude = 0.65 * proximity * proximity + 0.15 * proximity;
+        total_push += away_u * magnitude;
+    }
+
+    if total_push.length_squared() <= 1e-10 {
+        return default_pole;
+    }
+
+    let mut biased = default_pole + total_push;
+    // Guard against pole-collinearity if repulsion opposed the default pole head-on.
+    let new_rel = biased - shoulder_pos;
+    let new_perp = new_rel - dir * new_rel.dot(dir);
+    if new_perp.length() < 0.15 {
+        let push_u = total_push.normalize_or(bend_dir);
+        biased = mid + push_u * pole_perp_len.max(0.35);
+    }
+    biased
+}
+
 #[cfg(test)]
 mod tests {
     use backlot_bridge::{
@@ -2918,6 +3613,323 @@ mod tests {
         assert!(
             sol.left_foot_target.is_none() && sol.right_foot_target.is_none(),
             "kneeling ankles at +6.5 cm must not trigger standing 10 cm boot-heel anti-clip pushback"
+        );
+    }
+
+    fn make_contact(pt: Vec3, ground_z: f32, normal: Vec3) -> backlot_bridge::TerrainContactSample {
+        backlot_bridge::TerrainContactSample {
+            point_world: pt.to_array(),
+            ground_z,
+            normal: normal.normalize().to_array(),
+            clearance_m: pt.z - ground_z,
+            hit_entity: None,
+            material_hash: 0,
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn kneeling_terrain_adaptation_handles_6cm_knee_split_within_10mm() {
+        let skel = SkeletonMetrics::preset_average();
+        let actor = make_actor(
+            EntityHandle::new(80, 1),
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            skel,
+        );
+        // Kneeling pose authored on flat z = 0 (`calf` at +5.5 cm, `foot` behind at +6.5 cm).
+        let bones = vec![
+            (SKEL_PELVIS, TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.50), Quat::IDENTITY)),
+            (SKEL_L_CALF, TransformPod::from_glam(Vec3::new(0.11, -0.02, 0.055), Quat::IDENTITY)),
+            (SKEL_R_CALF, TransformPod::from_glam(Vec3::new(-0.11, -0.02, 0.055), Quat::IDENTITY)),
+            (SKEL_L_FOOT, TransformPod::from_glam(Vec3::new(0.11, 0.36, 0.065), Quat::IDENTITY)),
+            (SKEL_R_FOOT, TransformPod::from_glam(Vec3::new(-0.11, 0.36, 0.065), Quat::IDENTITY)),
+        ];
+
+        // Uneven terrain: left knee sits on a +6 cm mound (`z = 0.06`), right knee at `z = 0.00`.
+        let terrain = ActorTerrainPerception {
+            actor: actor.handle,
+            pelvis: make_contact(Vec3::new(0.0, 0.0, 0.50), 0.03, Vec3::Z),
+            left_foot: make_contact(Vec3::new(0.11, 0.36, 0.065), 0.05, Vec3::Z),
+            right_foot: make_contact(Vec3::new(-0.11, 0.36, 0.065), 0.00, Vec3::Z),
+            left_knee: make_contact(Vec3::new(0.11, -0.02, 0.055), 0.06, Vec3::Z),
+            right_knee: make_contact(Vec3::new(-0.11, -0.02, 0.055), 0.00, Vec3::Z),
+            slope_deg: 0.0,
+            avg_normal: [0.0, 0.0, 1.0],
+        };
+
+        let out = solve_kneeling_terrain_adaptation(&actor, &bones, &terrain);
+        assert!(out.valid);
+        assert!(
+            out.max_knee_error_mm <= 10.0,
+            "both knees must sit within ±10 mm (got {} mm)",
+            out.max_knee_error_mm
+        );
+        // Smooth pelvis compromise sits midway (+3 cm) between the +6 cm and 0 cm knee targets.
+        assert!((out.pelvis_offset_z_m - 0.03).abs() < 1e-3, "pelvis_offset_z={}", out.pelvis_offset_z_m);
+        assert!((out.left_knee_z_offset_m - 0.03).abs() < 1e-3);
+        assert!((out.right_knee_z_offset_m + 0.03).abs() < 1e-3);
+
+        let lk = out.left_knee_target.expect("left knee target");
+        let rk = out.right_knee_target.expect("right knee target");
+        let l_err_mm = (lk[2] - (0.06 + KNEELING_KNEE_CONTACT_RADIUS_M)).abs() * 1000.0;
+        let r_err_mm = (rk[2] - (0.00 + KNEELING_KNEE_CONTACT_RADIUS_M)).abs() * 1000.0;
+        assert!(l_err_mm < 1.0 && r_err_mm < 1.0, "l={l_err_mm} mm, r={r_err_mm} mm");
+        // Cross-knee 6 cm split induces measurable roll alignment.
+        assert!(out.pelvis_roll_rad.abs() > 0.15, "roll={}", out.pelvis_roll_rad);
+        // Both shins rest on or above their local ground surfaces without clipping.
+        let ls = out.left_shin_target.expect("left shin");
+        let rs = out.right_shin_target.expect("right shin");
+        assert!(ls[2] >= 0.05 + KNEELING_ANKLE_CONTACT_RADIUS_M - 0.005);
+        assert!(rs[2] >= 0.00 + KNEELING_ANKLE_CONTACT_RADIUS_M - 0.005);
+    }
+
+    #[test]
+    fn kneeling_terrain_adaptation_aligns_pelvis_and_shins_on_12_degree_slope() {
+        let skel = SkeletonMetrics::preset_average();
+        let actor = make_actor(
+            EntityHandle::new(81, 1),
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            skel,
+        );
+        let bones = vec![
+            (SKEL_PELVIS, TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.50), Quat::IDENTITY)),
+            (SKEL_L_CALF, TransformPod::from_glam(Vec3::new(0.11, -0.02, 0.055), Quat::IDENTITY)),
+            (SKEL_R_CALF, TransformPod::from_glam(Vec3::new(-0.11, -0.02, 0.055), Quat::IDENTITY)),
+            (SKEL_L_FOOT, TransformPod::from_glam(Vec3::new(0.11, 0.36, 0.065), Quat::IDENTITY)),
+            (SKEL_R_FOOT, TransformPod::from_glam(Vec3::new(-0.11, 0.36, 0.065), Quat::IDENTITY)),
+        ];
+
+        // 12° hillside rising along -Y (forward) so knees are higher than ankles behind them.
+        let slope_rad = 12.0f32.to_radians();
+        let tan = slope_rad.tan();
+        let n = Vec3::new(0.0, slope_rad.sin(), slope_rad.cos()).normalize();
+        let z_at = |y: f32| -tan * y;
+
+        let terrain = ActorTerrainPerception {
+            actor: actor.handle,
+            pelvis: make_contact(Vec3::new(0.0, 0.0, 0.50), z_at(0.0), n),
+            left_foot: make_contact(Vec3::new(0.11, 0.36, 0.065), z_at(0.36), n),
+            right_foot: make_contact(Vec3::new(-0.11, 0.36, 0.065), z_at(0.36), n),
+            left_knee: make_contact(Vec3::new(0.11, -0.02, 0.055), z_at(-0.02), n),
+            right_knee: make_contact(Vec3::new(-0.11, -0.02, 0.055), z_at(-0.02), n),
+            slope_deg: 12.0,
+            avg_normal: n.to_array(),
+        };
+
+        let out = solve_kneeling_terrain_adaptation(&actor, &bones, &terrain);
+        assert!(out.valid);
+        assert!(out.max_knee_error_mm <= 10.0);
+        assert!((out.slope_deg - 12.0).abs() < 0.2, "slope_deg={}", out.slope_deg);
+        assert!(
+            (out.pelvis_pitch_rad.abs() - slope_rad).abs() < 0.02,
+            "pelvis pitch should track 12° slope: {} vs {}",
+            out.pelvis_pitch_rad.to_degrees(),
+            12.0
+        );
+        // Shins trail downhill behind knees (`y = +0.36 -> z_at = -0.076 m`) without floating.
+        let ls = out.left_shin_target.expect("left shin");
+        assert!(
+            (ls[2] - (z_at(0.36) + KNEELING_ANKLE_CONTACT_RADIUS_M)).abs() < 0.015,
+            "shin z={} vs expected={}",
+            ls[2],
+            z_at(0.36) + KNEELING_ANKLE_CONTACT_RADIUS_M
+        );
+    }
+
+    #[test]
+    fn obstacle_free_paired_staging_contour_aligns_on_12_degree_slope() {
+        let slope_rad = 12.0f32.to_radians();
+        let n = Vec3::new(-slope_rad.sin(), 0.0, slope_rad.cos()).normalize();
+        let perception = WorldPerceptionSnapshot {
+            tick: 1,
+            actor_terrain: vec![ActorTerrainPerception {
+                actor: EntityHandle::new(1, 1),
+                slope_deg: 12.0,
+                avg_normal: n.to_array(),
+                ..ActorTerrainPerception::default()
+            }],
+            ..WorldPerceptionSnapshot::default()
+        };
+
+        // Preferred yaw = +90° (pointing directly uphill along +X). Solver should contour-align to
+        // 0° or 180° (along ±Y) so both partners stand on identical elevation.
+        let staged = solve_obstacle_free_paired_staging(
+            Vec3::new(0.0, 0.0, 2.0),
+            std::f32::consts::FRAC_PI_2,
+            0.80,
+            0.30,
+            &perception,
+        );
+        assert!(staged.obstruction_free);
+        assert_eq!(staged.max_penetration_m, 0.0);
+        assert!(staged.contour_aligned);
+        assert!((staged.slope_deg - 12.0).abs() < 0.1);
+        assert!(
+            (staged.pos_a[2] - staged.pos_b[2]).abs() < 1e-3,
+            "contour-aligned pair must share level elevation: A={} B={}",
+            staged.pos_a[2],
+            staged.pos_b[2]
+        );
+        assert_eq!(staged.lateral_offset_m, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn obstacle_free_paired_staging_avoids_wall_and_table_with_zero_aabb_interpenetration() {
+        use backlot_bridge::ObstacleKind;
+
+        let wall = WorldObstacle {
+            entity: None,
+            kind: ObstacleKind::Wall,
+            center_world: [0.0, -0.55, 1.2],
+            half_extents: [3.0, 0.10, 1.2],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            nearest_dist_m: 0.45,
+            normal_toward_actor: [0.0, 1.0, 0.0],
+        };
+        let table = WorldObstacle {
+            entity: Some(EntityHandle::new(900, 1)),
+            kind: ObstacleKind::Furniture,
+            center_world: [0.55, 0.65, 0.40],
+            half_extents: [0.35, 0.30, 0.40],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            nearest_dist_m: 0.40,
+            normal_toward_actor: [0.0, -1.0, 0.0],
+        };
+        let perception = WorldPerceptionSnapshot {
+            tick: 1,
+            obstacles: vec![wall, table],
+            ..WorldPerceptionSnapshot::default()
+        };
+
+        // Preferred yaw 0° puts Actor B at (0, -0.40) into the wall and Actor A at (0, +0.40)
+        // too close to the table; rotating parallel (±90°) clears both at zero lateral offset.
+        let radius = 0.30;
+        let staged = solve_obstacle_free_paired_staging(
+            Vec3::ZERO,
+            0.0,
+            0.80,
+            radius,
+            &perception,
+        );
+        assert!(staged.obstruction_free, "expected clear staging: {:?}", staged);
+        assert_eq!(staged.max_penetration_m, 0.0);
+        assert!(staged.min_clearance_m >= -1e-5);
+        assert!(
+            staged.yaw_deviation_rad > 10.0f32.to_radians(),
+            "must rotate away from blocking wall (yaw_dev={} deg)",
+            staged.yaw_deviation_rad.to_degrees()
+        );
+        let off_len = staged.lateral_offset_m[0].hypot(staged.lateral_offset_m[1]);
+        assert!(off_len <= STAGED_PAIR_MAX_LATERAL_OFFSET_M + 1e-5);
+
+        // Explicit zero-interpenetration AABB verification for both actors & corridor midpoint.
+        let pa = Vec3::from_array(staged.pos_a);
+        let pb = Vec3::from_array(staged.pos_b);
+        for obs in &perception.obstacles {
+            for (pt, r) in [(pa, radius), (pb, radius), (0.5 * (pa + pb), radius * 0.35)] {
+                let sdist = obstacle_horizontal_signed_dist(obs, pt, 0.05, 1.80).unwrap();
+                assert!(
+                    sdist >= r - 1e-4,
+                    "interpenetration detected against {:?}: dist={sdist} < r={r}",
+                    obs.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn obstacle_free_paired_staging_uses_lateral_offset_when_wall_is_closer_than_radius() {
+        use backlot_bridge::ObstacleKind;
+
+        // Wall face at y = -0.20 (closer than actor_radius = 0.30 at anchor y = 0.0), so rotation
+        // alone cannot clear the wall — solver must combine lateral offset <= 0.35 m + parallel yaw.
+        let wall = WorldObstacle {
+            entity: None,
+            kind: ObstacleKind::Wall,
+            center_world: [0.0, -0.30, 1.2],
+            half_extents: [4.0, 0.10, 1.2],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            nearest_dist_m: 0.20,
+            normal_toward_actor: [0.0, 1.0, 0.0],
+        };
+        let perception = WorldPerceptionSnapshot {
+            tick: 2,
+            obstacles: vec![wall],
+            ..WorldPerceptionSnapshot::default()
+        };
+
+        let radius = 0.30;
+        let staged = solve_obstacle_free_paired_staging(Vec3::ZERO, 0.0, 0.80, radius, &perception);
+        assert!(staged.obstruction_free, "{:?}", staged);
+        assert_eq!(staged.max_penetration_m, 0.0);
+        let off = staged.lateral_offset_m[0].hypot(staged.lateral_offset_m[1]);
+        assert!(off > 0.05 && off <= STAGED_PAIR_MAX_LATERAL_OFFSET_M + 1e-5, "off={off}");
+        assert!(staged.pos_a[1] >= -0.20 + radius - 1e-4);
+        assert!(staged.pos_b[1] >= -0.20 + radius - 1e-4);
+    }
+
+    #[test]
+    fn obstacle_avoidance_pole_bias_bows_elbows_clear_of_tables_and_walls() {
+        use backlot_bridge::ObstacleKind;
+
+        let shoulder = Vec3::new(-0.20, 0.0, 1.35);
+        let hand = Vec3::new(-0.20, -0.50, 0.90);
+        let default_pole = Vec3::new(-0.35, 0.05, 0.90);
+
+        // No obstacles -> exact identity.
+        assert_eq!(
+            compute_obstacle_avoidance_pole_bias(shoulder, hand, default_pole, &[]),
+            default_pole
+        );
+
+        // 1. Table beneath the reaching arm: elbow pole must lift upward (+Z) clear of tabletop.
+        let table = WorldObstacle {
+            entity: Some(EntityHandle::new(10, 1)),
+            kind: ObstacleKind::Furniture,
+            center_world: [-0.25, -0.25, 0.40],
+            half_extents: [0.50, 0.45, 0.40], // tabletop at z = 0.80
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            nearest_dist_m: 0.20,
+            normal_toward_actor: [0.0, 1.0, 0.0],
+        };
+        let lifted_pole =
+            compute_obstacle_avoidance_pole_bias(shoulder, hand, default_pole, &[table]);
+        assert!(
+            lifted_pole.z > default_pole.z + 0.05,
+            "tabletop must bias elbow pole upward: default={} biased={}",
+            default_pole.z,
+            lifted_pole.z
+        );
+        let ik_table = solve_two_bone_ik(shoulder, hand, lifted_pole, 0.34, 0.32);
+        assert!(!ik_table.pole_flip_detected);
+        assert!(ik_table.mid_joint[2] > 0.85, "elbow should clear tabletop z=0.80: {:?}", ik_table.mid_joint);
+
+        // 2. Wall to the right (-X) of the arm: elbow pole must bow inward (+X) away from wall.
+        let hand_fwd = Vec3::new(-0.20, -0.50, 1.30);
+        let pole_out = Vec3::new(-0.50, -0.25, 1.25);
+        let wall = WorldObstacle {
+            entity: None,
+            kind: ObstacleKind::Wall,
+            center_world: [-0.70, -0.25, 1.0],
+            half_extents: [0.20, 0.80, 1.0], // wall face at x = -0.50
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            nearest_dist_m: 0.30,
+            normal_toward_actor: [1.0, 0.0, 0.0],
+        };
+        let wall_pole =
+            compute_obstacle_avoidance_pole_bias(shoulder, hand_fwd, pole_out, &[wall]);
+        assert!(
+            wall_pole.x > pole_out.x + 0.05,
+            "wall at -X must bias elbow pole toward +X: default={} biased={}",
+            pole_out.x,
+            wall_pole.x
+        );
+        let ik_wall = solve_two_bone_ik(shoulder, hand_fwd, wall_pole, 0.34, 0.32);
+        assert!(!ik_wall.pole_flip_detected);
+        assert!(
+            ik_wall.mid_joint[0] > -0.45,
+            "elbow must bow clear of wall face x=-0.50: {:?}",
+            ik_wall.mid_joint
         );
     }
 }
