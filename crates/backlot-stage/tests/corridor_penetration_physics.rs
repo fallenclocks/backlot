@@ -1373,7 +1373,7 @@ fn orifice_grip_drag_and_reversal_follow_through_are_framerate_invariant() {
                 damping: None,
             },
             ContactDriverTargetSpec {
-                bone: "@role:face.cheek_l".to_string(),
+                bone: "@role:aux.chest_l".to_string(),
                 channel: ContactDriverChannel::ScaleUniform,
                 source: Some("rub_intensity".to_string()),
                 curve: vec![[0.0, 0.0], [1.0, 0.12]],
@@ -1401,7 +1401,7 @@ fn orifice_grip_drag_and_reversal_follow_through_are_framerate_invariant() {
     let lip_lo_id = resolve_bone_id("@role:face.lip_lower");
     let lip_hi_id = resolve_bone_id("@role:face.lip_upper");
     let corner_l_id = resolve_bone_id("@role:face.lip_corner_l");
-    let cheek_l_id = resolve_bone_id("@role:face.cheek_l");
+    let cheek_l_id = resolve_bone_id("@role:aux.chest_l");
 
     let simulate_hz = |hz: usize| -> SimSummary {
         let dt = 1.0 / hz as f32;
@@ -1737,14 +1737,15 @@ fn peak_depth_impact_detector_cooldown_gating_and_hysteretic_sliding_foley() {
 // ============================================================================
 #[test]
 fn staggered_bilateral_soft_tissue_wave_soft_clamp_and_volume_preserving_squash() {
-    let left_id = resolve_bone_id("@role:face.cheek_l");
-    let right_id = resolve_bone_id("@role:face.cheek_r");
-    let down_id = resolve_bone_id("@role:face.lip_lower");
+    let left_id = resolve_bone_id("@role:aux.chest_l");
+    let right_id = resolve_bone_id("@role:aux.chest_r");
+    let down_id = resolve_bone_id("@role:aux.belly");
 
     let specs = vec![
         SpringBoneSpec {
             id: "left_pad".to_string(),
-            bone: "@role:face.cheek_l".to_string(),
+            bone: "@role:aux.chest_l".to_string(),
+            target_role: None,
             freq_hz: 4.5,
             damping: 0.35,
             response: 0.4,
@@ -1761,7 +1762,8 @@ fn staggered_bilateral_soft_tissue_wave_soft_clamp_and_volume_preserving_squash(
         },
         SpringBoneSpec {
             id: "right_pad".to_string(),
-            bone: "@role:face.cheek_r".to_string(),
+            bone: "@role:aux.chest_r".to_string(),
+            target_role: None,
             freq_hz: 4.5,
             damping: 0.35,
             response: 0.4,
@@ -1778,7 +1780,8 @@ fn staggered_bilateral_soft_tissue_wave_soft_clamp_and_volume_preserving_squash(
         },
         SpringBoneSpec {
             id: "downstream_pad".to_string(),
-            bone: "@role:face.lip_lower".to_string(),
+            bone: "@role:aux.belly".to_string(),
+            target_role: None,
             freq_hz: 4.5,
             damping: 0.35,
             response: 0.4,
@@ -2484,6 +2487,7 @@ fn adversarial_fuzz_nan_inf_teleports_and_extreme_dt_stability() {
         SpringBoneSpec {
             id: "fuzz_l".to_string(),
             bone: "@role:face.cheek_l".to_string(),
+            target_role: None,
             freq_hz: 5.0,
             damping: 0.4,
             response: 0.6,
@@ -2501,6 +2505,7 @@ fn adversarial_fuzz_nan_inf_teleports_and_extreme_dt_stability() {
         SpringBoneSpec {
             id: "fuzz_r".to_string(),
             bone: "@role:face.cheek_r".to_string(),
+            target_role: None,
             freq_hz: 5.0,
             damping: 0.4,
             response: 0.6,
@@ -2829,9 +2834,11 @@ fn adversarial_fuzz_nan_inf_teleports_and_extreme_dt_stability() {
 
     // Dedicated instant 5.0m teleport recovery assertion: zero velocity spike on teleport + next frame!
     let mut tp_rt = ActorSpringBoneRuntime::new();
+    let tp_bone_id = resolve_bone_id("@role:aux.chest_l");
     let tp_specs = vec![SpringBoneSpec {
         id: "tp_pad".to_string(),
-        bone: "@role:face.cheek_l".to_string(),
+        bone: "@role:aux.chest_l".to_string(),
+        target_role: None,
         freq_hz: 5.0,
         damping: 0.4,
         response: 0.5,
@@ -2850,11 +2857,11 @@ fn adversarial_fuzz_nan_inf_teleports_and_extreme_dt_stability() {
     // Excite spring at origin first.
     let _ = tp_rt.step(
         &tp_specs,
-        &[(SKEL_HEAD, TransformPod::IDENTITY)],
-        &[(cheek_l_id, Vec3::new(0.5, 0.8, 0.2))],
+        &[(tp_bone_id, TransformPod::IDENTITY)],
+        &[(tp_bone_id, Vec3::new(0.5, 0.8, 0.2))],
         dt60,
     );
-    let active = tp_rt.step(&tp_specs, &[(SKEL_HEAD, TransformPod::IDENTITY)], &[], dt60);
+    let active = tp_rt.step(&tp_specs, &[(tp_bone_id, TransformPod::IDENTITY)], &[], dt60);
     assert!(
         Vec3::from_array(active[0].local_translation.unwrap()).length() > 0.002,
         "spring must be excited prior to teleport test"
@@ -2862,8 +2869,8 @@ fn adversarial_fuzz_nan_inf_teleports_and_extreme_dt_stability() {
 
     // Instant 5.0m teleport: displacement & squash MUST reset cleanly on teleport tick AND next tick!
     let teleported_pose = TransformPod::from_glam(Vec3::new(5.0, 0.0, 0.0), Quat::IDENTITY);
-    let on_tp = tp_rt.step(&tp_specs, &[(SKEL_HEAD, teleported_pose)], &[], dt60);
-    let after_tp = tp_rt.step(&tp_specs, &[(SKEL_HEAD, teleported_pose)], &[], dt60);
+    let on_tp = tp_rt.step(&tp_specs, &[(tp_bone_id, teleported_pose)], &[], dt60);
+    let after_tp = tp_rt.step(&tp_specs, &[(tp_bone_id, teleported_pose)], &[], dt60);
     for (phase, ovs) in [("on_teleport", &on_tp), ("after_teleport", &after_tp)] {
         let disp = Vec3::from_array(ovs[0].local_translation.unwrap()).length();
         let sc = ovs[0].local_scale.unwrap();

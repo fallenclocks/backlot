@@ -35,6 +35,9 @@ pub const DEFORM_FIELD_POD_BYTES: usize = 64;
 /// Maximum total vertex displacement magnitude in meters (`65 mm`) preventing mesh inversion.
 pub const MAX_VERTEX_DISPLACEMENT_M: f32 = 0.065;
 
+/// Maximum facial soft-tissue Tier 2 vertex displacement in meters (`18 mm`).
+pub const MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M: f32 = 0.018;
+
 /// Finite-difference tangent step in meters (`2 mm`) matching HLSL `DEFAULT_NORMAL_EPS_M`.
 pub const DEFORM_NORMAL_EPS_M: f32 = 0.002;
 
@@ -674,6 +677,29 @@ impl ActorDeformBuffer {
             tier1_coverage,
         )
     }
+
+    /// Emit facial soft-tissue Tier 2 [`DeformFieldPod`] primitives (perioral
+    /// [`DeformPrimitiveKind::RadialStretch`] + bilateral cheek [`DeformPrimitiveKind::CorridorBulge`])
+    /// strictly masked to [`DEFORM_REGION_HEAD_FACE`] with [`DEFORM_FLAG_VOLUME_PRESERVE`] and
+    /// `<= 18 mm` max displacement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_facial_soft_tissue_deform_fields(
+        &mut self,
+        mouth_corridor_world: TransformPod,
+        solve: &CorridorExtendedOutput,
+        probe_radius_m: f32,
+        actor_slot: u32,
+        tier1_coverage: DeformTierCoverage,
+    ) -> usize {
+        emit_facial_soft_tissue_deform_fields(
+            self,
+            mouth_corridor_world,
+            solve,
+            probe_radius_m,
+            actor_slot,
+            tier1_coverage,
+        )
+    }
 }
 
 /// Emit corridor deformation fields into `out` from a live corridor solve.
@@ -923,6 +949,145 @@ pub fn emit_surface_contact_deform_field(
         ))
     {
         emitted += 1;
+    }
+
+    emitted
+}
+
+/// Emit facial soft-tissue Tier 2 deformation primitives into `out`:
+/// 1. Perioral [`DeformPrimitiveKind::RadialStretch`] at the mouth entry plane.
+/// 2. Bilateral cheek [`DeformPrimitiveKind::CorridorBulge`] (left and right buccal pouches,
+///    asymmetrically modulated by `radial_offset_m[0]`).
+///
+/// Every emitted primitive is masked strictly to [`DEFORM_REGION_HEAD_FACE`], sets
+/// [`DEFORM_FLAG_VOLUME_PRESERVE`], and clamps `strength_m` to
+/// `<= MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M` (`18 mm`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_facial_soft_tissue_deform_fields(
+    out: &mut ActorDeformBuffer,
+    mouth_corridor_world: TransformPod,
+    solve: &CorridorExtendedOutput,
+    probe_radius_m: f32,
+    actor_slot: u32,
+    tier1_coverage: DeformTierCoverage,
+) -> usize {
+    let tel = &solve.base.telemetry;
+    let entry_pos =
+        sanitize_vec3_clamped(mouth_corridor_world.position_vec3(), Vec3::ZERO, 1_000_000.0);
+    let corridor_rot = mouth_corridor_world.rotation_quat();
+    let inward_axis = safe_normalize_vec3(corridor_rot * Vec3::Y, Vec3::Y);
+    let left_axis = safe_normalize_vec3(corridor_rot * Vec3::X, Vec3::X);
+
+    let fallback_probe_r = sanitize_positive(probe_radius_m, 0.020);
+    let eff_probe_r = if tel.effective_probe_radius_m.is_finite()
+        && tel.effective_probe_radius_m > 1e-4
+    {
+        tel.effective_probe_radius_m
+    } else {
+        fallback_probe_r
+    };
+    let depth_frac = sanitize_non_neg(tel.normalized_depth, 0.0).clamp(0.0, 1.0);
+    let approach_w = sanitize_unit(solve.approach_weight);
+    let radial_strain = sanitize_non_neg(tel.radial_strain, 0.0).clamp(0.0, 3.0);
+    let anticipated_strain = sanitize_non_neg(tel.anticipated_radial_strain, 0.0).clamp(0.0, 2.0);
+    let deep_bulge = sanitize_non_neg(tel.deep_bulge_factor, 0.0).clamp(0.0, 1.5);
+    let radial_x = sanitize_finite(tel.radial_offset_m[0], 0.0).clamp(-0.08, 0.08);
+
+    let contact_active = tel.entry_contact || depth_frac > 0.01 || anticipated_strain > 0.05;
+    if !contact_active {
+        return 0;
+    }
+
+    let (tier_gain, tier_flags) = tier1_coverage
+        .gain_and_flags_for_region(DEFORM_REGION_HEAD_FACE, DEFORM_FLAG_VOLUME_PRESERVE);
+    let flags = tier_flags | DEFORM_FLAG_VOLUME_PRESERVE;
+    let mut emitted = 0usize;
+
+    // 1. Perioral RadialStretch around the lips / oral ring.
+    let opening_factor = if tel.entry_contact {
+        (0.40 + 0.60 * depth_frac).clamp(0.0, 1.0)
+    } else {
+        (approach_w * anticipated_strain.clamp(0.0, 1.0) * 0.50).clamp(0.0, 0.55)
+    };
+    let perioral_strength = ((eff_probe_r * 0.55 + 0.004 * radial_strain.clamp(0.0, 1.5))
+        * opening_factor
+        * tier_gain)
+        .clamp(0.0, MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M);
+    if perioral_strength > 1e-4 {
+        let stretch_radius = (eff_probe_r * 2.8 + 0.032).clamp(0.045, 0.12);
+        let inner_radius = (eff_probe_r * 0.85).clamp(0.004, stretch_radius * 0.65);
+        if out.push_primitive(DeformFieldPod::new(
+            DeformPrimitiveKind::RadialStretch,
+            entry_pos.to_array(),
+            stretch_radius,
+            inward_axis.to_array(),
+            perioral_strength,
+            [inner_radius, 0.0, 0.0],
+            2.0,
+            actor_slot,
+            DEFORM_REGION_HEAD_FACE,
+            flags,
+        )) {
+            emitted += 1;
+        }
+    }
+
+    // 2. Bilateral cheek CorridorBulge (left +X and right -X buccal regions) with asymmetric offset.
+    if tel.entry_contact || depth_frac > 0.01 || deep_bulge > 0.01 {
+        let cheek_drive = (0.35 * depth_frac + 0.45 * deep_bulge.clamp(0.0, 1.0)
+            + 0.20 * radial_strain.clamp(0.0, 1.5) / 1.5)
+            .clamp(0.0, 1.0);
+        let base_cheek_m = (eff_probe_r * 0.45 * cheek_drive * tier_gain)
+            .clamp(0.0, MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M);
+        let asym_l_m = ((radial_x.max(0.0) / 0.025).clamp(0.0, 1.0) * 0.008 * cheek_drive * tier_gain)
+            .clamp(0.0, MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M);
+        let asym_r_m = (((-radial_x).max(0.0) / 0.025).clamp(0.0, 1.0)
+            * 0.008
+            * cheek_drive
+            * tier_gain)
+            .clamp(0.0, MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M);
+
+        let strength_l = (base_cheek_m + asym_l_m).clamp(0.0, MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M);
+        let strength_r = (base_cheek_m + asym_r_m).clamp(0.0, MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M);
+        let cheek_radius = (eff_probe_r * 2.6 + 0.036).clamp(0.048, 0.12);
+        let inward_offset = inward_axis * (0.028 + 0.022 * depth_frac);
+        let lateral_offset = 0.036;
+
+        if strength_l > 1e-4 {
+            let center_l = entry_pos + inward_offset + left_axis * lateral_offset;
+            if out.push_primitive(DeformFieldPod::new(
+                DeformPrimitiveKind::CorridorBulge,
+                center_l.to_array(),
+                cheek_radius,
+                inward_axis.to_array(),
+                strength_l,
+                [0.0, 0.0, 0.0],
+                2.0,
+                actor_slot,
+                DEFORM_REGION_HEAD_FACE,
+                flags,
+            )) {
+                emitted += 1;
+            }
+        }
+
+        if strength_r > 1e-4 {
+            let center_r = entry_pos + inward_offset - left_axis * lateral_offset;
+            if out.push_primitive(DeformFieldPod::new(
+                DeformPrimitiveKind::CorridorBulge,
+                center_r.to_array(),
+                cheek_radius,
+                inward_axis.to_array(),
+                strength_r,
+                [0.0, 0.0, 0.0],
+                2.0,
+                actor_slot,
+                DEFORM_REGION_HEAD_FACE,
+                flags,
+            )) {
+                emitted += 1;
+            }
+        }
     }
 
     emitted
@@ -1695,5 +1860,69 @@ mod tests {
         assert!(out_p[0][0] > 0.012, "mouth lip vertex must open outward");
         assert!(out_p[1][1] > -0.14, "chest surface vertex must indent inward (+Y)");
         assert!(out_n.iter().all(|n| n.iter().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn facial_soft_tissue_deform_fields_emits_perioral_stretch_and_bilateral_cheek_bulges_clamped_18mm()
+    {
+        let mut buf = ActorDeformBuffer::with_default_capacity();
+        buf.clear_for_tick(42);
+        let actor = EntityHandle::new(77, 1);
+        let slot = buf.register_actor(actor, 0).unwrap();
+
+        let mouth_world = TransformPod::from_glam(Vec3::new(0.0, 0.0, 1.55), glam::Quat::IDENTITY);
+        let solve = CorridorExtendedOutput {
+            base: crate::corridor::CorridorSolveOutput {
+                probe_position_correction_world: Vec3::ZERO,
+                corridor_position_correction_world: Vec3::ZERO,
+                probe_target_rot_world: glam::Quat::IDENTITY,
+                corridor_target_rot_world: glam::Quat::IDENTITY,
+                clamped_depth_m: 0.08,
+                chain_bone_overrides: Vec::new(),
+                telemetry: crate::corridor::CorridorContactTelemetry {
+                    depth_m: 0.08,
+                    normalized_depth: 0.85,
+                    radial_offset_m: [0.022, 0.0], // shifted toward left cheek (+X)
+                    radial_strain: 2.5,
+                    anticipated_radial_strain: 2.0,
+                    effective_probe_radius_m: 0.055, // deliberately large to test 18 mm clamp
+                    entry_contact: true,
+                    deep_bulge_factor: 1.4,
+                    ..crate::corridor::CorridorContactTelemetry::default()
+                },
+            },
+            approach_weight: 1.0,
+            cone_locked: true,
+            effective_cone_limit_deg: 28.0,
+            hand_grip: Default::default(),
+        };
+
+        let n = buf.emit_facial_soft_tissue_deform_fields(
+            mouth_world,
+            &solve,
+            0.055,
+            slot,
+            DeformTierCoverage::vanilla(),
+        );
+        assert_eq!(n, 3, "expected 1 perioral RadialStretch + 2 bilateral cheek CorridorBulges");
+
+        let prims = buf.primitives_for_actor(actor);
+        assert_eq!(prims.len(), 3);
+        assert_eq!(prims[0].primitive_kind(), DeformPrimitiveKind::RadialStretch);
+        assert_eq!(prims[1].primitive_kind(), DeformPrimitiveKind::CorridorBulge);
+        assert_eq!(prims[2].primitive_kind(), DeformPrimitiveKind::CorridorBulge);
+
+        for p in &prims {
+            assert_eq!(p.region_mask, DEFORM_REGION_HEAD_FACE);
+            assert_ne!(p.flags & DEFORM_FLAG_VOLUME_PRESERVE, 0);
+            assert!(
+                p.strength_m <= MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M + 1e-6,
+                "facial soft-tissue strength exceeded 18 mm: {}",
+                p.strength_m
+            );
+        }
+        // Left cheek (+X) has larger offset center x > 0, right cheek has x < 0.
+        assert!(prims[1].center_world[0] > 0.0);
+        assert!(prims[2].center_world[0] < 0.0);
     }
 }

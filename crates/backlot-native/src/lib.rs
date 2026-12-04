@@ -9,6 +9,7 @@ pub mod detour;
 pub mod direct_fiber;
 pub mod dumpers;
 pub mod dx12_overlay;
+pub mod facial_map;
 pub mod frame_capture;
 pub mod graphics_hook;
 pub mod intercept;

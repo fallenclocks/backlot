@@ -15,6 +15,7 @@ pub mod corridor;
 pub mod deform_field;
 pub mod direct_clip;
 pub mod distribution;
+pub mod facial;
 pub mod first_person;
 pub mod garment;
 pub mod grasp;
