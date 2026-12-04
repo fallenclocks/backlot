@@ -47,6 +47,7 @@ compliance = 0.15
 # `SKEL_Pelvis` / `SKEL_Spine0` depth waypoints, rear-hemisphere rejection, and grip-drag.
 [sockets.pelvic_corridor]
 parent_bone = "SKEL_Pelvis"
+anchor_landmark = "pelvis.corridor_entry"
 offset_local = [0.0, -0.072, -0.034]
 rotation_deg = [23.8, 0.0, 0.0]
 proxy_part = "pelvis"
@@ -83,6 +84,7 @@ radius_m = 0.024
 # alongside `pelvic_corridor` with strict region-scoped recoil isolation (zero facial spillover).
 [sockets.oral_cavity]
 parent_bone = "SKEL_Head"
+anchor_landmark = "face.mouth_center"
 offset_local = [0.0, -0.095, 0.046]
 rotation_deg = [-3.4, 0.0, 0.0]
 proxy_part = "head"
@@ -131,6 +133,7 @@ inputs = ["anticipated_radial_strain", "radial_strain", "depth_m", "normalized_d
 
 [[spring_bones]]
 id = "glute_l_recoil_spring"
+target_role = "target"
 bone = "@role:aux.glute_l"
 freq_hz = 4.6
 damping = 0.36
@@ -145,6 +148,7 @@ adaptive_damping = true
 
 [[spring_bones]]
 id = "glute_r_recoil_spring"
+target_role = "target"
 bone = "@role:aux.glute_r"
 freq_hz = 4.6
 damping = 0.36
@@ -159,6 +163,7 @@ adaptive_damping = true
 
 [[spring_bones]]
 id = "belly_lower_bulge_spring"
+target_role = "target"
 bone = "@role:aux.belly"
 freq_hz = 5.0
 damping = 0.42

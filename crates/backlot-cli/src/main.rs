@@ -5,6 +5,7 @@ mod devtools_cli;
 mod diagnostics;
 mod live_cli;
 mod physics_test_cli;
+mod qa_cli;
 mod scaffold;
 mod store;
 mod studio;
@@ -1766,6 +1767,14 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Evaluate live geometric and visual QA reports against Epic #17 pass/fail gates.
+    #[command(
+        after_help = "Usage:\n  backlot-cli qa evaluate-live-report <report.json> [--format human|json]"
+    )]
+    Qa {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Calibrate a `.obj` character mesh or JSON skeleton/bounds dump into a lint-clean `body_profile.toml`.
     CalibrateMesh {
         /// Input Wavefront `.obj` mesh or JSON skeleton/bounds file.
@@ -1876,6 +1885,10 @@ fn main() -> ExitCode {
             live_cli::cmd_live(&args, fmt)
         }
         Some(Commands::DisasmPe { args }) => live_cli::cmd_disasm_pe(&args),
+        Some(Commands::Qa { args }) => {
+            let fmt = resolve_cli_format(cli.format, &args);
+            qa_cli::cmd_qa(&args, fmt)
+        }
         Some(Commands::CalibrateMesh {
             input,
             body_id,

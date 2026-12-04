@@ -7,8 +7,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$OutDir,
+    [string]$OutDir = "",
 
     [string]$GameRoot = "C:\Program Files (x86)\Steam\steamapps\common\Red Dead Redemption 2",
     [string]$PackDir = "",
@@ -70,11 +69,20 @@ function Invoke-CliJson {
     }
 }
 
+if (-not $OutDir) {
+    if ($DryRun) {
+        $OutDir = Join-Path ([System.IO.Path]::GetTempPath()) ("backlot-qa-dryrun-" + [Guid]::NewGuid().ToString("N"))
+    } else {
+        throw "Parameter -OutDir is required unless -DryRun is specified."
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $framesDir = Join-Path $OutDir "_frames"
 New-Item -ItemType Directory -Force -Path $framesDir | Out-Null
 $mp4Path = Join-Path $OutDir "game_capture.mp4"
 $reportPath = Join-Path $OutDir "game_qa_report.json"
+$rigCalibrationPath = Join-Path $OutDir "rig_calibration.json"
 
 # 1. Optional Pack Sync + Live Hot-Reload (no game restart needed for .bclip / manifest.toml!)
 $hotReloadResult = $null
@@ -93,18 +101,75 @@ if ($HotReload -and $PackDir) {
 }
 
 if ($DryRun) {
+    if (-not $CliPath -or -not (Test-Path $CliPath)) {
+        throw "backlot-cli.exe not found; build it first or pass -CliPath"
+    }
     $ffmpegCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
     $blenderExe = Find-BlenderExe
+
+    # Smoke-test `backlot-cli qa evaluate-live-report` with both a passing and failing temporary report.
+    $passPath = Join-Path $OutDir "dryrun_pass_report.json"
+    $failPath = Join-Path $OutDir "dryrun_fail_report.json"
+    @{
+        metrics = @{
+            prop_tip_to_mouth_error_mm = 6.2
+            prop_grip_to_ph_hand_error_mm = 3.1
+            active_curled_fingers = 14
+            invalid_facial_bindings = 0
+            facial_max_scale_deviation = 0.0
+            max_terrain_clearance_error_mm = 7.5
+            obstacle_clip_count = 0
+            seh_fault_count = 0
+        }
+        skeleton_target = @{
+            facial_roles = @("FB_Jaw_000", "FB_LowerLip_000", "FB_UpperLip_000")
+        }
+        native_trace = @()
+    } | ConvertTo-Json -Depth 6 | Set-Content -Path $passPath -Encoding UTF8
+
+    @{
+        metrics = @{
+            prop_tip_to_mouth_error_mm = 22.0
+            prop_grip_to_ph_hand_error_mm = 3.1
+            active_curled_fingers = 8
+            invalid_facial_bindings = 0
+            facial_max_scale_deviation = 0.0
+            max_terrain_clearance_error_mm = 7.5
+            obstacle_clip_count = 0
+            seh_fault_count = 0
+        }
+        skeleton_target = @{
+            facial_roles = @("FACIAL_L_CheekEyeOuterSkin")
+        }
+        native_trace = @()
+    } | ConvertTo-Json -Depth 6 | Set-Content -Path $failPath -Encoding UTF8
+
+    $passOut = & $CliPath qa evaluate-live-report $passPath --format json 2>&1 | Out-String
+    $passCode = $LASTEXITCODE
+    $failOut = & $CliPath qa evaluate-live-report $failPath --format json 2>&1 | Out-String
+    $failCode = $LASTEXITCODE
+
+    $passOk = ($passCode -eq 0)
+    $failRejected = ($failCode -ne 0)
+
     $summary = [ordered]@{
         dry_run = $true
+        ok = ($passOk -and $failRejected)
         cli_path = $CliPath
+        qa_smoke_pass_exit_code = $passCode
+        qa_smoke_fail_exit_code = $failCode
         ffmpeg = if ($ffmpegCmd) { $ffmpegCmd.Source } else { $null }
         blender_encoder = $blenderExe
         game_running = [bool](Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
         out_mp4 = $mp4Path
         report_path = $reportPath
+        rig_calibration_path = $rigCalibrationPath
     }
     $summary | ConvertTo-Json -Depth 6
+    if (-not ($passOk -and $failRejected)) {
+        Write-Error "DryRun QA smoke check failed: pass_code=$passCode fail_code=$failCode`npass=$passOut`nfail=$failOut"
+        exit 1
+    }
     exit 0
 }
 
@@ -382,6 +447,8 @@ public static class BacklotWinCapture {
     }
 }
 
+$rigCalibResult = Invoke-CliJson @("live", "export-rig-calibration", "--out", $rigCalibrationPath)
+
 $report = [ordered]@{
     mp4_path = $mp4Path
     mp4_bytes = if (Test-Path $mp4Path) { (Get-Item $mp4Path).Length } else { 0 }
@@ -392,6 +459,8 @@ $report = [ordered]@{
     fps = $Fps
     duration_sec = $DurationSec
     hot_reload = $hotReloadResult
+    rig_calibration_path = $rigCalibrationPath
+    rig_calibration = $rigCalibResult
     status_before = $statusBefore
     status_mid = $statusMid
     skeleton_player = $skelPlayer
@@ -399,4 +468,11 @@ $report = [ordered]@{
     native_trace = $traceData
 }
 $report | ConvertTo-Json -Depth 10 | Set-Content -Path $reportPath -Encoding UTF8
-Write-Output ($report | ConvertTo-Json -Depth 4)
+
+# Final Epic #17 closed-loop QA gate
+$qaGateRaw = & $CliPath qa evaluate-live-report $reportPath --format json 2>&1 | Out-String
+$qaGateExit = $LASTEXITCODE
+Write-Output $qaGateRaw.Trim()
+if ($qaGateExit -ne 0) {
+    exit $qaGateExit
+}
