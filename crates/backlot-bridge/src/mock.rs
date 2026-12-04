@@ -1,8 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    bones::{default_biped_bones, solve_fk_world_bones_layered},
+    bones::{
+        bone_id_to_name, default_biped_bones, solve_fk_world_bones_layered, BIPED_V1_PARENTS,
+        PH_L_HAND, PH_R_HAND, SKEL_L_CALF, SKEL_L_FOOT, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT,
+    },
     bridge::{AnimDictStatus, BridgeCapabilities, GameBridge},
+    calibration::{
+        CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, PropGeometry, RigCalibration,
+        SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
+    },
     command_queue::{SceneCommand, StampedCommand},
     commands::{
         AnimCommand, CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand,
@@ -14,9 +21,13 @@ use crate::{
     streaming::{
         ResourceStreamLedger, StreamResourceKey, StreamResourceKind, StreamResourceStatus,
     },
+    perception::{
+        ActorTerrainPerception, ObstacleKind, PerceivedActorDimensions, PerceivedAffordance,
+        TerrainContactSample, WorldObstacle, WorldPerceptionSnapshot,
+    },
     trace::{TraceFrame, TraceRecorder},
     types::{
-        ActorSnapshot, ActorStateFlags, AnatomyIdentityKey, AnchorSnapshot, AnimClipHash,
+        joaat, ActorSnapshot, ActorStateFlags, AnatomyIdentityKey, AnchorSnapshot, AnimClipHash,
         AnimDictHash, BonePoseOverride, EntityHandle, GarmentActionKind, InternedId,
         PoliceBoloSnapshot, ProbeEntityKind, SceneInstanceId, SkeletonMetrics, SurfaceHit, TickId,
         TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldProbeHit, WorldProbeMask,
@@ -72,6 +83,64 @@ impl MockProbeSurface {
         }
     }
 }
+
+/// Axis-aligned world obstacle (wall, boulder, table, crate, pillar) registered on [`MockBridge`].
+///
+/// Obstacles are both probe-able geometry (`raycast_surface` / `probe_world_batch`) and are
+/// reported verbatim in `WorldSnapshot::world_perception.obstacles` / `.affordances`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MockObstacle {
+    pub entity: Option<EntityHandle>,
+    pub kind: ObstacleKind,
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+impl MockObstacle {
+    pub const fn new(kind: ObstacleKind, center: [f32; 3], half_extents: [f32; 3]) -> Self {
+        Self {
+            entity: None,
+            kind,
+            center,
+            half_extents,
+        }
+    }
+
+    pub const fn with_entity(mut self, entity: EntityHandle) -> Self {
+        self.entity = Some(entity);
+        self
+    }
+
+    fn probe_surface(&self) -> MockProbeSurface {
+        let c = glam::Vec3::from_array(self.center);
+        let h = glam::Vec3::from_array(self.half_extents).abs();
+        MockProbeSurface {
+            min: (c - h).to_array(),
+            max: (c + h).to_array(),
+            normal: [0.0, 0.0, 0.0],
+            entity: self.entity,
+            entity_kind: match self.kind {
+                ObstacleKind::Vehicle => ProbeEntityKind::Vehicle,
+                ObstacleKind::Ped => ProbeEntityKind::Ped,
+                ObstacleKind::Prop | ObstacleKind::Furniture => ProbeEntityKind::Object,
+                ObstacleKind::StaticWorld
+                | ObstacleKind::Wall
+                | ObstacleKind::Hazard
+                | ObstacleKind::Unknown => ProbeEntityKind::StaticWorld,
+            },
+            entity_transform: self
+                .entity
+                .map(|_| TransformPod::from_glam(c, glam::Quat::IDENTITY)),
+            material_hash: 0,
+        }
+    }
+}
+
+/// Maximum scene actors sampled by mock world perception (matches the RAGE 8 scanner).
+const MOCK_PERCEPTION_MAX_ACTORS: usize = 4;
+const MOCK_PERCEPTION_MAX_OBSTACLES: usize = 32;
+const MOCK_PERCEPTION_MAX_AFFORDANCES: usize = 16;
+const MOCK_PERCEPTION_NEARBY_M: f32 = 5.0;
 
 pub type ClothCapsuleTuple = ([f32; 3], [f32; 3], f32);
 pub type EuphoriaBoneVelocityTuple = (u16, [f32; 3], [f32; 3]);
@@ -171,6 +240,12 @@ pub struct MockBridge {
     ground_normal: [f32; 3],
     ground_material_hash: u32,
     probe_surfaces: Vec<MockProbeSurface>,
+    /// `true` when `set_terrain_slope_deg` made the base ground plane a tilted plane through
+    /// `(0, 0, ground_z)` (otherwise the ground stays horizontal at `ground_z`).
+    terrain_slope_active: bool,
+    mock_obstacles: Vec<MockObstacle>,
+    mock_affordances: Vec<PerceivedAffordance>,
+    world_perception_enabled: bool,
     wanted_level: u8,
     weather_hash: InternedId,
     time_of_day_sec: u32,
@@ -240,6 +315,10 @@ impl MockBridge {
             ground_normal: [0.0, 0.0, 1.0],
             ground_material_hash: 0,
             probe_surfaces: Vec::new(),
+            terrain_slope_active: false,
+            mock_obstacles: Vec::new(),
+            mock_affordances: Vec::new(),
+            world_perception_enabled: true,
             wanted_level: 0,
             weather_hash: 0,
             time_of_day_sec: 43_200,
@@ -353,6 +432,55 @@ impl MockBridge {
     /// Remove all registered mock probe surface volumes.
     pub fn clear_probe_surfaces(&mut self) {
         self.probe_surfaces.clear();
+    }
+
+    /// Tilt the base ground into a plane rising along `+X` by `slope_deg` through
+    /// `(0, 0, ground_z)`. Probes then report sloped heights and a matching surface normal.
+    /// `0.0` restores a horizontal floor.
+    pub fn set_terrain_slope_deg(&mut self, slope_deg: f32) {
+        self.set_terrain_slope_deg_toward(slope_deg, 0.0);
+    }
+
+    /// Tilt the base ground so it rises toward world heading `uphill_azimuth_deg`
+    /// (`0° = +X`, `90° = +Y`) at `slope_deg` through `(0, 0, ground_z)`.
+    pub fn set_terrain_slope_deg_toward(&mut self, slope_deg: f32, uphill_azimuth_deg: f32) {
+        if !slope_deg.is_finite() || !uphill_azimuth_deg.is_finite() {
+            return;
+        }
+        let slope = slope_deg.clamp(0.0, 80.0).to_radians();
+        let az = uphill_azimuth_deg.to_radians();
+        self.terrain_slope_active = slope > 1e-6;
+        self.set_ground_normal([-slope.sin() * az.cos(), -slope.sin() * az.sin(), slope.cos()]);
+    }
+
+    /// Terrain surface height (`z`) at world `(x, y)` for the configured ground plane.
+    pub fn terrain_height_at(&self, x: f32, y: f32) -> f32 {
+        if self.terrain_slope_active {
+            let n = glam::Vec3::from_array(self.ground_normal);
+            self.ground_z - (n.x * x + n.y * y) / n.z.max(1e-4)
+        } else {
+            self.ground_z
+        }
+    }
+
+    /// Replace all mock world obstacles (also probe-able geometry).
+    pub fn set_mock_obstacles(&mut self, obstacles: Vec<MockObstacle>) {
+        self.mock_obstacles = obstacles;
+    }
+
+    /// Register one mock world obstacle (also probe-able geometry).
+    pub fn add_mock_obstacle(&mut self, obstacle: MockObstacle) {
+        self.mock_obstacles.push(obstacle);
+    }
+
+    /// Replace explicit mock affordances reported in addition to those derived from obstacles.
+    pub fn set_mock_affordances(&mut self, affordances: Vec<PerceivedAffordance>) {
+        self.mock_affordances = affordances;
+    }
+
+    /// Toggle population of `WorldSnapshot::world_perception` in `capture_snapshot` (default on).
+    pub fn set_world_perception_enabled(&mut self, enabled: bool) {
+        self.world_perception_enabled = enabled;
     }
 
     /// Spawn a deterministic mock actor with explicit `SkeletonMetrics` (e.g., 5'0" or 6'5").
@@ -2174,6 +2302,29 @@ impl GameBridge for MockBridge {
         }
         out.witnesses.append(&mut self.pending_witnesses);
 
+        if self.world_perception_enabled {
+            let WorldSnapshot {
+                actors,
+                bones,
+                vehicles,
+                world_perception,
+                ..
+            } = &mut *out;
+            let scene_n = actors.len().min(MOCK_PERCEPTION_MAX_ACTORS);
+            let (scene, others) = actors.split_at(scene_n);
+            world_perception.tick = tick;
+            world_perception.actor_terrain.clear();
+            for actor in scene {
+                let start = actor.bone_slice.0 as usize;
+                let end = start.saturating_add(actor.bone_slice.1 as usize);
+                let actor_bones = bones.get(start..end).unwrap_or(&[]);
+                world_perception
+                    .actor_terrain
+                    .push(self.perceive_actor_terrain(actor, actor_bones));
+            }
+            self.perceive_spatial(world_perception, scene, others.iter(), vehicles.iter());
+        }
+
         self.last_snapshot_hash = out.content_hash();
     }
 
@@ -2284,6 +2435,189 @@ impl GameBridge for MockBridge {
 
     fn is_online_session_active(&mut self) -> bool {
         self.online_session_active
+    }
+
+    fn capture_world_perception(
+        &mut self,
+        tick: TickId,
+        actors: &[ActorSnapshot],
+        out: &mut WorldPerceptionSnapshot,
+    ) {
+        out.tick = tick;
+        out.actor_terrain.clear();
+        let scene = &actors[..actors.len().min(MOCK_PERCEPTION_MAX_ACTORS)];
+        for actor in scene {
+            let bones = self
+                .actors
+                .get(&actor.handle.raw)
+                .map_or(&[][..], |m| m.bones.as_slice());
+            out.actor_terrain
+                .push(self.perceive_actor_terrain(actor, bones));
+        }
+        let others = self
+            .actors
+            .values()
+            .map(|m| &m.snapshot)
+            .filter(|a| !scene.iter().any(|s| s.handle == a.handle));
+        self.perceive_spatial(out, scene, others, self.vehicles.values());
+    }
+
+    fn export_rig_calibration(
+        &mut self,
+        actor_raw: u32,
+        prop_models: &[String],
+    ) -> Result<RigCalibration, String> {
+        let actor = if actor_raw == 0 {
+            self.actors
+                .get(&self.player_handle.raw)
+                .or_else(|| self.actors.values().next())
+        } else {
+            Some(
+                self.actors
+                    .get(&actor_raw)
+                    .ok_or_else(|| format!("mock bridge has no actor with raw handle {actor_raw}"))?,
+            )
+        };
+        let (handle_raw, skeleton, model_hash) = actor.map_or(
+            (0, SkeletonMetrics::preset_average(), MOCK_PED_MODEL_HASH),
+            |a| {
+                (
+                    a.snapshot.handle.raw,
+                    a.snapshot.skeleton,
+                    a.snapshot.archetype_hash,
+                )
+            },
+        );
+        Ok(Self::mock_rig_calibration(
+            handle_raw,
+            skeleton,
+            model_hash,
+            prop_models,
+        ))
+    }
+}
+
+/// Stable pseudo model hash reported by mock rig calibrations when no actor is available.
+const MOCK_PED_MODEL_HASH: u64 = 0x4D4F_434B;
+
+impl MockBridge {
+    /// Deterministic rest-pose `RigCalibration` for `skeleton` on the canonical `rage9_biped_v1`
+    /// bone set (identity canonical-to-rest rotation, zero engine-specific hashes).
+    fn mock_rig_calibration(
+        actor_handle: u32,
+        skeleton: SkeletonMetrics,
+        ped_model_hash: u64,
+        prop_models: &[String],
+    ) -> RigCalibration {
+        let rest = default_biped_bones(TransformPod::IDENTITY, skeleton);
+        let pos_of = |id: u16| -> glam::Vec3 {
+            rest.iter()
+                .find_map(|(b, tf)| (*b == id).then(|| tf.position_vec3()))
+                .unwrap_or(glam::Vec3::ZERO)
+        };
+        let index_of = |id: u16| BIPED_V1_PARENTS.iter().position(|(b, _)| *b == id);
+
+        let mut bones = Vec::with_capacity(BIPED_V1_PARENTS.len());
+        for (idx, &(id, parent)) in BIPED_V1_PARENTS.iter().enumerate() {
+            let world = pos_of(id);
+            let (parent_index, local) = match parent.and_then(|p| index_of(p).map(|pi| (p, pi))) {
+                Some((pid, pi)) => (pi as i16, world - pos_of(pid)),
+                None => (-1, world),
+            };
+            bones.push(CalibratedBone {
+                index: idx as u16,
+                parent_index,
+                composite_parent_index: parent_index,
+                sub_skeleton: 0,
+                name: bone_id_to_name(id).unwrap_or("SKEL_UNKNOWN").to_string(),
+                engine_bone_id: id,
+                canonical_bone_id: Some(id),
+                semantic_role: None,
+                default_pos: local.to_array(),
+                default_rot: [0.0, 0.0, 0.0, 1.0],
+                rest_obj_pos: world.to_array(),
+                rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            });
+        }
+        let core = bones.len() as u16;
+
+        let prop_sockets = vec![
+            CalibratedPropSocket {
+                name: "hand.prop_socket_l".into(),
+                bone_name: bone_id_to_name(PH_L_HAND).unwrap_or("PH_L_Hand").into(),
+                bone_index: core,
+                parent_bone_name: "SKEL_L_Hand".into(),
+                offset_from_parent_m: [0.05, -0.019, -0.049],
+                rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            },
+            CalibratedPropSocket {
+                name: "hand.prop_socket_r".into(),
+                bone_name: bone_id_to_name(PH_R_HAND).unwrap_or("PH_R_Hand").into(),
+                bone_index: core + 1,
+                parent_bone_name: "SKEL_R_Hand".into(),
+                offset_from_parent_m: [-0.05, -0.019, -0.049],
+                rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                retarget_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            },
+        ];
+
+        let landmark = |id: &str, bone: &str, off: [f32; 3]| SemanticLandmark {
+            id: id.into(),
+            anchor_bone: bone.into(),
+            source_bones: Vec::new(),
+            local_from_anchor_m: off,
+            outward_normal_local: [0.0, -1.0, 0.0],
+            inward_axis_local: [0.0, 1.0, 0.0],
+        };
+        let landmarks = vec![
+            landmark("face.mouth_center", "SKEL_Head", [0.007, -0.088, -0.045]),
+            landmark("face.nose_tip", "SKEL_Head", [-0.001, -0.109, -0.019]),
+            landmark("face.jaw_hinge", "SKEL_Head", [-0.005, -0.01, 0.015]),
+            landmark("pelvis.corridor_entry", "SKEL_Pelvis", [0.0, -0.072, -0.034]),
+        ];
+
+        let mut prop_geometries = Vec::with_capacity(prop_models.len());
+        for name in prop_models {
+            let name = name.trim();
+            if name.is_empty() || prop_geometries.iter().any(|g: &PropGeometry| g.model_name == name) {
+                continue;
+            }
+            let hash = joaat(name);
+            let radius = 0.02 + ((hash % 40) as f32) / 1000.0;
+            let half_len = 0.08 + (((hash >> 8) % 120) as f32) / 1000.0;
+            prop_geometries.push(PropGeometry::from_min_max(
+                name,
+                hash,
+                [-radius, -radius, -half_len],
+                [radius, radius, half_len],
+            ));
+        }
+
+        RigCalibration {
+            schema_version: RIG_CALIBRATION_SCHEMA_VERSION,
+            engine_profile: "mock_rage9_biped_v1".into(),
+            game_build: "mock_headless".into(),
+            actor_handle,
+            ped_model_hash,
+            total_bones: u32::from(core),
+            skel_scale: 1.0,
+            canon_to_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            skeleton_metrics: skeleton,
+            sub_skeletons: vec![CalibratedSubSkeleton {
+                sub_index: 0,
+                bone_offset: 0,
+                bone_count: core,
+                attach_bone_index: 0,
+                is_facial: false,
+            }],
+            bones,
+            prop_sockets,
+            landmarks,
+            prop_geometries,
+        }
     }
 }
 
@@ -2400,21 +2734,48 @@ impl MockBridge {
 
         let mut best: Option<WorldProbeHit> = None;
 
-        for surface in &self.probe_surfaces {
+        for surface in self
+            .probe_surfaces
+            .iter()
+            .copied()
+            .chain(self.mock_obstacles.iter().map(MockObstacle::probe_surface))
+        {
             if !Self::probe_mask_matches(req.mask, surface.entity_kind) {
                 continue;
             }
             if surface.entity.is_some_and(|e| req.ignore.contains(&e)) {
                 continue;
             }
-            if let Some(hit) = Self::intersect_probe_surface(start, dir, len, radius, surface) {
+            if let Some(hit) = Self::intersect_probe_surface(start, dir, len, radius, &surface) {
                 if best.is_none_or(|b| hit.distance < b.distance) {
                     best = Some(hit);
                 }
             }
         }
 
-        if req.mask.intersects(WorldProbeMask::WORLD) && dir.z < -1e-5 {
+        if self.terrain_slope_active {
+            // Tilted ground plane `n . (p - p0) = 0` with `p0 = (0, 0, ground_z)`.
+            if req.mask.intersects(WorldProbeMask::WORLD) {
+                let n = glam::Vec3::from_array(self.ground_normal);
+                let p0 = glam::Vec3::new(0.0, 0.0, self.ground_z);
+                let nd = n.dot(dir);
+                if nd < -1e-5 {
+                    let t = (radius - n.dot(start - p0)) / nd;
+                    if t >= 0.0 && t <= len && best.is_none_or(|b| t < b.distance) {
+                        let center = start + dir * t;
+                        best = Some(WorldProbeHit {
+                            position: (center - n * radius).to_array(),
+                            normal: self.ground_normal,
+                            distance: t,
+                            hit_entity: None,
+                            entity_kind: ProbeEntityKind::StaticWorld,
+                            entity_transform: None,
+                            material_hash: self.ground_material_hash,
+                        });
+                    }
+                }
+            }
+        } else if req.mask.intersects(WorldProbeMask::WORLD) && dir.z < -1e-5 {
             let t = (self.ground_z + radius - start.z) / dir.z;
             if t >= 0.0 && t <= len && best.is_none_or(|b| t < b.distance) {
                 best = Some(WorldProbeHit {
@@ -2430,6 +2791,347 @@ impl MockBridge {
         }
 
         best
+    }
+
+    /// `[pelvis, left_foot, right_foot, left_knee, right_knee]` world positions.
+    fn mock_contact_points(
+        actor: &ActorSnapshot,
+        bones: &[(u16, TransformPod)],
+    ) -> [glam::Vec3; 5] {
+        let root = actor.root.position_vec3();
+        let rot = actor.root.rotation_quat();
+        let sk = &actor.skeleton;
+        let pelvis_h = if sk.pelvis_height_mm > 0 {
+            f32::from(sk.pelvis_height_mm) / 1000.0
+        } else {
+            0.95
+        };
+        let heel = f32::from(sk.heel_offset_mm) / 1000.0;
+        let lower = (f32::from(sk.lower_leg_mm) / 1000.0).max(0.1);
+        let find = |id: u16, fallback: glam::Vec3| -> glam::Vec3 {
+            bones
+                .iter()
+                .find_map(|(b, tf)| (*b == id).then(|| tf.position_vec3()))
+                .filter(|p| p.is_finite())
+                .unwrap_or(fallback)
+        };
+        let local = |x: f32, z: f32| root + rot * glam::Vec3::new(x, 0.0, z);
+        [
+            find(SKEL_PELVIS, local(0.0, pelvis_h)),
+            find(SKEL_L_FOOT, local(0.10, heel)),
+            find(SKEL_R_FOOT, local(-0.10, heel)),
+            find(SKEL_L_CALF, local(0.10, lower)),
+            find(SKEL_R_CALF, local(-0.10, lower)),
+        ]
+    }
+
+    /// Per-contact terrain perception (pelvis, both feet, both knees) for one actor, using the
+    /// same ray geometry as the RAGE 8 scanner (`GROUND_DEFAULT` downward rays).
+    fn perceive_actor_terrain(
+        &self,
+        actor: &ActorSnapshot,
+        bones: &[(u16, TransformPod)],
+    ) -> ActorTerrainPerception {
+        let points = Self::mock_contact_points(actor, bones);
+        let sample = |k: usize| -> TerrainContactSample {
+            let p = points[k];
+            let (up, down) = if k == 0 { (0.3, 2.0) } else { (0.5, 1.2) };
+            let req = WorldProbeRequest {
+                start: [p.x, p.y, p.z + up],
+                end: [p.x, p.y, p.z - down],
+                shape: WorldProbeShape::Ray,
+                mask: WorldProbeMask::GROUND_DEFAULT,
+                ignore: Vec::new(),
+            };
+            match self.eval_world_probe(&req) {
+                Some(h) => {
+                    let n = glam::Vec3::from_array(h.normal);
+                    let n = if n.is_finite() && n.length_squared() > 1e-8 {
+                        let n = n.normalize();
+                        if n.z < 0.0 {
+                            -n
+                        } else {
+                            n
+                        }
+                    } else {
+                        glam::Vec3::Z
+                    };
+                    TerrainContactSample {
+                        point_world: p.to_array(),
+                        ground_z: h.position[2],
+                        normal: n.to_array(),
+                        clearance_m: p.z - h.position[2],
+                        hit_entity: h.hit_entity,
+                        material_hash: h.material_hash,
+                        valid: true,
+                    }
+                }
+                None => TerrainContactSample {
+                    point_world: p.to_array(),
+                    ..TerrainContactSample::default()
+                },
+            }
+        };
+        let mut t = ActorTerrainPerception {
+            actor: actor.handle,
+            pelvis: sample(0),
+            left_foot: sample(1),
+            right_foot: sample(2),
+            left_knee: sample(3),
+            right_knee: sample(4),
+            slope_deg: 0.0,
+            avg_normal: [0.0, 0.0, 1.0],
+        };
+        let mut sum = glam::Vec3::ZERO;
+        for s in [&t.left_foot, &t.right_foot, &t.left_knee, &t.right_knee] {
+            if s.valid && s.normal[2] >= 0.5 {
+                sum += glam::Vec3::from_array(s.normal);
+            }
+        }
+        if sum.length_squared() < 1e-8 && t.pelvis.valid && t.pelvis.normal[2] >= 0.5 {
+            sum = glam::Vec3::from_array(t.pelvis.normal);
+        }
+        let avg = if sum.length_squared() > 1e-8 {
+            sum.normalize()
+        } else {
+            glam::Vec3::Z
+        };
+        t.avg_normal = avg.to_array();
+        t.slope_deg = avg.z.clamp(-1.0, 1.0).acos().to_degrees();
+        t
+    }
+
+    fn mock_actor_dimensions(actor: &ActorSnapshot) -> PerceivedActorDimensions {
+        let sk = &actor.skeleton;
+        let mm = |v: u16| f32::from(v) / 1000.0;
+        let pelvis = if sk.pelvis_height_mm > 0 {
+            mm(sk.pelvis_height_mm)
+        } else {
+            0.95
+        };
+        let shoulder = if sk.shoulder_height_mm > 0 {
+            mm(sk.shoulder_height_mm)
+        } else {
+            1.55 * pelvis
+        };
+        let hat = if actor.wearables.contains(WearableFlags::HAT) {
+            0.10
+        } else {
+            0.0
+        };
+        let base_height = shoulder / 0.818;
+        let arm_len = if sk.arm_span_mm > sk.shoulder_width_mm && sk.shoulder_width_mm > 0 {
+            0.5 * (mm(sk.arm_span_mm) - mm(sk.shoulder_width_mm))
+        } else if sk.arm_span_mm > 0 {
+            0.5 * mm(sk.arm_span_mm) - 0.10
+        } else {
+            0.36 * base_height
+        };
+        PerceivedActorDimensions {
+            actor: actor.handle,
+            standing_height_m: base_height + hat,
+            shoulder_height_m: shoulder,
+            head_height_m: 0.936 * base_height + hat,
+            upper_leg_m: mm(sk.upper_leg_mm),
+            lower_leg_m: mm(sk.lower_leg_mm),
+            arm_len_m: arm_len.max(0.0),
+            wearables: actor.wearables,
+        }
+    }
+
+    fn terrain_ground_ref(t: &ActorTerrainPerception, fallback_z: f32) -> f32 {
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for s in [&t.left_foot, &t.right_foot] {
+            if s.valid {
+                sum += s.ground_z;
+                n += 1.0;
+            }
+        }
+        if n > 0.0 {
+            sum / n
+        } else if t.pelvis.valid {
+            t.pelvis.ground_z
+        } else {
+            fallback_z
+        }
+    }
+
+    /// Fill obstacles, affordances and dimensions for `scene` actors (terrain must already be in
+    /// `wp.actor_terrain`, one entry per scene actor in order).
+    fn perceive_spatial<'a>(
+        &self,
+        wp: &mut WorldPerceptionSnapshot,
+        scene: &[ActorSnapshot],
+        others: impl Iterator<Item = &'a ActorSnapshot>,
+        vehicles: impl Iterator<Item = &'a VehicleSnapshot>,
+    ) {
+        wp.obstacles.clear();
+        wp.affordances.clear();
+        wp.actor_dimensions.clear();
+        for actor in scene {
+            wp.actor_dimensions.push(Self::mock_actor_dimensions(actor));
+        }
+        if scene.is_empty() {
+            return;
+        }
+
+        // Closest scene actor + horizontal distance/normal to an axis-aligned box.
+        let nearest = |center: glam::Vec3, half: glam::Vec3| -> (usize, f32, glam::Vec3) {
+            let mut best = (0usize, f32::INFINITY, glam::Vec3::Y);
+            for (i, a) in scene.iter().enumerate() {
+                let p = a.root.position_vec3();
+                let closest = p.clamp(center - half, center + half);
+                let d = glam::Vec2::new(closest.x - p.x, closest.y - p.y).length();
+                if d < best.1 {
+                    let away = glam::Vec3::new(p.x - closest.x, p.y - closest.y, 0.0);
+                    let n = if away.length_squared() > 1e-8 {
+                        away.normalize()
+                    } else {
+                        glam::Vec3::Y
+                    };
+                    best = (i, d, n);
+                }
+            }
+            best
+        };
+        let ground_ref = |wp: &WorldPerceptionSnapshot, i: usize| {
+            wp.actor_terrain
+                .get(i)
+                .map_or(scene[i].root.position[2], |t| {
+                    Self::terrain_ground_ref(t, scene[i].root.position[2])
+                })
+        };
+
+        // (obstacle, derive-affordance?, kind-of-source)
+        let mut derived: Vec<(WorldObstacle, usize)> = Vec::new();
+        for o in &self.mock_obstacles {
+            let c = glam::Vec3::from_array(o.center);
+            let h = glam::Vec3::from_array(o.half_extents).abs();
+            let (ci, d, n) = nearest(c, h);
+            derived.push((
+                WorldObstacle {
+                    entity: o.entity,
+                    kind: o.kind,
+                    center_world: o.center,
+                    half_extents: h.to_array(),
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    nearest_dist_m: d,
+                    normal_toward_actor: n.to_array(),
+                },
+                ci,
+            ));
+        }
+        for v in vehicles {
+            if scene.iter().any(|a| a.vehicle_handle == Some(v.handle)) {
+                continue;
+            }
+            let c = v.root.position_vec3();
+            let h = glam::Vec3::from_array(v.bounds_half_extents).abs();
+            let (ci, d, n) = nearest(c, h);
+            if d > MOCK_PERCEPTION_NEARBY_M {
+                continue;
+            }
+            derived.push((
+                WorldObstacle {
+                    entity: Some(v.handle),
+                    kind: ObstacleKind::Vehicle,
+                    center_world: v.root.position,
+                    half_extents: h.to_array(),
+                    rotation: v.root.rotation,
+                    nearest_dist_m: d,
+                    normal_toward_actor: n.to_array(),
+                },
+                ci,
+            ));
+        }
+        for a in others {
+            let dims = Self::mock_actor_dimensions(a);
+            let half_h = 0.5 * dims.standing_height_m.max(0.5);
+            let root = a.root.position_vec3();
+            let c = root + glam::Vec3::new(0.0, 0.0, half_h);
+            let h = glam::Vec3::new(0.25, 0.25, half_h);
+            let (ci, d, n) = nearest(c, h);
+            if d > MOCK_PERCEPTION_NEARBY_M {
+                continue;
+            }
+            derived.push((
+                WorldObstacle {
+                    entity: Some(a.handle),
+                    kind: ObstacleKind::Ped,
+                    center_world: c.to_array(),
+                    half_extents: h.to_array(),
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    nearest_dist_m: d,
+                    normal_toward_actor: n.to_array(),
+                },
+                ci,
+            ));
+        }
+        derived.sort_by(|a, b| {
+            a.0.nearest_dist_m
+                .total_cmp(&b.0.nearest_dist_m)
+                .then_with(|| a.0.center_world[0].total_cmp(&b.0.center_world[0]))
+                .then_with(|| a.0.center_world[1].total_cmp(&b.0.center_world[1]))
+        });
+        derived.truncate(MOCK_PERCEPTION_MAX_OBSTACLES);
+
+        // Affordances derived from obstacle geometry (same thresholds as the RAGE 8 scanner).
+        for (o, ci) in &derived {
+            if wp.affordances.len() >= MOCK_PERCEPTION_MAX_AFFORDANCES {
+                break;
+            }
+            let c = glam::Vec3::from_array(o.center_world);
+            let h = glam::Vec3::from_array(o.half_extents);
+            let n = glam::Vec3::from_array(o.normal_toward_actor);
+            let g = ground_ref(wp, *ci);
+            let top = c.z + h.z;
+            let height = top - g;
+            let kind = match o.kind {
+                ObstacleKind::Vehicle => "vehicle",
+                ObstacleKind::Ped | ObstacleKind::Hazard => continue,
+                _ if height >= 1.3 => "wall",
+                _ if height < 0.30 => continue,
+                _ if height < 0.65 => {
+                    if 2.0 * (n.y.abs() * h.x + n.x.abs() * h.y) >= 0.9 {
+                        "bench"
+                    } else {
+                        "seat"
+                    }
+                }
+                ObstacleKind::Furniture => "counter",
+                _ => "ledge",
+            };
+            let tangent = glam::Vec3::new(-n.y, n.x, 0.0);
+            let span = 2.0 * (tangent.x.abs() * h.x + tangent.y.abs() * h.y);
+            let depth = if kind == "wall" {
+                o.nearest_dist_m
+            } else {
+                2.0 * (n.x.abs() * h.x + n.y.abs() * h.y)
+            };
+            let edge = c + n * (n.x.abs() * h.x + n.y.abs() * h.y);
+            let entity_or_pos = o.entity.map_or(
+                ((c.x * 100.0) as i32 as u32) ^ (((c.y * 100.0) as i32 as u32).rotate_left(16)),
+                |e| e.raw,
+            );
+            wp.affordances.push(PerceivedAffordance {
+                id: (u64::from(joaat(kind)) << 32) | u64::from(entity_or_pos),
+                kind: kind.to_string(),
+                edge_world: [edge.x, edge.y, top],
+                normal: n.to_array(),
+                height_above_ground_m: height.min(2.2),
+                free_depth_m: depth,
+                span_m: span,
+                parent_entity: o.entity,
+            });
+        }
+        for aff in &self.mock_affordances {
+            if wp.affordances.len() >= MOCK_PERCEPTION_MAX_AFFORDANCES {
+                break;
+            }
+            wp.affordances.push(aff.clone());
+        }
+        wp.obstacles.extend(derived.into_iter().map(|(o, _)| o));
     }
 }
 
@@ -2996,5 +3698,218 @@ mod tests {
         assert_eq!(h4.entity_kind, ProbeEntityKind::StaticWorld);
 
         assert!(hits[5].is_none());
+    }
+
+    fn spawn_standing(bridge: &mut MockBridge, seed: u64, x: f32) -> EntityHandle {
+        let z = bridge.terrain_height_at(x, 0.0);
+        bridge.spawn_actor(
+            seed,
+            TransformPod::from_glam(glam::Vec3::new(x, 0.0, z), glam::Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        )
+    }
+
+    #[test]
+    fn mock_world_perception_reports_12_degree_hillside_per_contact() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        bridge.set_terrain_slope_deg(12.0);
+        let tan = 12.0f32.to_radians().tan();
+        let actor = spawn_standing(&mut bridge, 1, 1.0);
+        let mut snap = WorldSnapshot::with_capacity(4, 64, 4, 4);
+        bridge.capture_snapshot(1, &mut snap);
+
+        let t = snap.world_perception.terrain_for(actor).expect("terrain");
+        assert!((t.slope_deg - 12.0).abs() < 0.05, "{}", t.slope_deg);
+        assert!(t.avg_normal[0] < -0.2 && t.avg_normal[2] > 0.97);
+        for s in [&t.pelvis, &t.left_foot, &t.right_foot, &t.left_knee, &t.right_knee] {
+            assert!(s.valid);
+            let expect = tan * s.point_world[0];
+            assert!((s.ground_z - expect).abs() < 1e-3, "{} vs {expect}", s.ground_z);
+            assert!((s.clearance_m - (s.point_world[2] - s.ground_z)).abs() < 1e-5);
+        }
+        assert_eq!(snap.world_perception.tick, 1);
+        assert_eq!(snap.world_perception.actor_dimensions.len(), 1);
+        // Probes through the public bridge API agree with `terrain_height_at`.
+        let hit = bridge
+            .raycast_surface([2.0, 0.5, 3.0], [0.0, 0.0, -1.0], 6.0, &[])
+            .unwrap();
+        assert!((hit.position[2] - bridge.terrain_height_at(2.0, 0.5)).abs() < 1e-4);
+        // Flat terrain restores a zero slope.
+        bridge.set_terrain_slope_deg(0.0);
+        bridge.capture_snapshot(2, &mut snap);
+        assert!(snap.world_perception.terrain_for(actor).unwrap().slope_deg < 1e-3);
+    }
+
+    #[test]
+    fn mock_world_perception_reports_obstacles_affordances_vehicles_and_peds() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = spawn_standing(&mut bridge, 1, 0.0);
+        let bystander = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(glam::Vec3::new(0.0, 3.0, 0.0), glam::Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        // Scene is capped at 4 actors, so fill the first four slots with the actor + 3 fillers
+        // would hide the bystander; instead keep both in scene and check dimensions below.
+        bridge.set_mock_obstacles(vec![
+            MockObstacle::new(ObstacleKind::Wall, [3.0, 0.0, 1.5], [0.1, 3.0, 1.5]),
+            MockObstacle::new(ObstacleKind::Furniture, [1.5, 0.0, 0.37], [0.4, 0.6, 0.37]),
+            MockObstacle::new(ObstacleKind::StaticWorld, [0.0, -2.0, 0.225], [1.0, 0.25, 0.225]),
+        ]);
+        let veh = bridge.spawn_vehicle(
+            0xCAFE,
+            1,
+            TransformPod::from_glam(glam::Vec3::new(-4.0, 0.0, 0.8), glam::Quat::IDENTITY),
+            4,
+        );
+        let mut snap = WorldSnapshot::with_capacity(4, 64, 4, 4);
+        bridge.capture_snapshot(1, &mut snap);
+        let wp = &snap.world_perception;
+
+        // Both actors are scene actors (<= 4) so neither is reported as a ped obstacle.
+        assert_eq!(wp.actor_terrain.len(), 2);
+        assert_eq!(wp.actor_dimensions.len(), 2);
+        assert!(wp.dimensions_for(bystander).is_some());
+        assert!(wp.obstacles.windows(2).all(|w| w[0].nearest_dist_m <= w[1].nearest_dist_m));
+
+        let table = wp.obstacles.iter().find(|o| o.kind == ObstacleKind::Furniture).unwrap();
+        assert!((table.nearest_dist_m - 1.1).abs() < 1e-4);
+        assert!(table.normal_toward_actor[0] < -0.99);
+        let wall = wp.obstacles.iter().find(|o| o.kind == ObstacleKind::Wall).unwrap();
+        assert!((wall.nearest_dist_m - 2.9).abs() < 1e-4);
+        let low = wp.obstacles.iter().find(|o| o.kind == ObstacleKind::StaticWorld).unwrap();
+        assert!((low.nearest_dist_m - 1.75).abs() < 1e-4);
+        let vehicle = wp.obstacles.iter().find(|o| o.entity == Some(veh)).unwrap();
+        assert_eq!(vehicle.kind, ObstacleKind::Vehicle);
+
+        let kinds: Vec<&str> = wp.affordances.iter().map(|a| a.kind.as_str()).collect();
+        for k in ["counter", "wall", "bench", "vehicle"] {
+            assert!(kinds.contains(&k), "{k} missing in {kinds:?}");
+        }
+        let counter = wp.affordances.iter().find(|a| a.kind == "counter").unwrap();
+        assert!((counter.height_above_ground_m - 0.74).abs() < 0.02);
+        assert!((counter.edge_world[0] - 1.1).abs() < 1e-4);
+
+        // Obstacles are real probe geometry.
+        let hit = bridge
+            .raycast_surface([0.0, 0.0, 0.5], [1.0, 0.0, 0.0], 5.0, &[])
+            .unwrap();
+        assert!((hit.position[0] - 1.1).abs() < 1e-4);
+
+        // Explicit affordances are appended verbatim.
+        bridge.set_mock_affordances(vec![PerceivedAffordance {
+            id: 77,
+            kind: "ledge".into(),
+            edge_world: [0.0, 5.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+            height_above_ground_m: 1.0,
+            free_depth_m: 0.5,
+            span_m: 2.0,
+            parent_entity: None,
+        }]);
+        bridge.capture_snapshot(2, &mut snap);
+        assert!(snap.world_perception.affordances.iter().any(|a| a.id == 77));
+        // Scene actors are not obstacles of each other.
+        assert!(!snap
+            .world_perception
+            .obstacles
+            .iter()
+            .any(|o| o.entity == Some(actor)));
+    }
+
+    #[test]
+    fn mock_world_perception_caps_scene_at_four_actors_and_reports_the_rest_as_peds() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let mut handles = Vec::new();
+        for i in 0..5u32 {
+            handles.push(spawn_standing(&mut bridge, u64::from(i), i as f32 * 1.0));
+        }
+        let mut snap = WorldSnapshot::with_capacity(8, 128, 4, 4);
+        bridge.capture_snapshot(1, &mut snap);
+        let wp = &snap.world_perception;
+        assert_eq!(wp.actor_terrain.len(), 4);
+        let ped = wp.obstacles.iter().find(|o| o.kind == ObstacleKind::Ped).unwrap();
+        assert_eq!(ped.entity, Some(handles[4]));
+        assert_eq!(wp.obstacles.iter().filter(|o| o.kind == ObstacleKind::Ped).count(), 1);
+    }
+
+    #[test]
+    fn capture_world_perception_trait_path_matches_snapshot_path_and_can_be_disabled() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        bridge.set_terrain_slope_deg_toward(8.0, 90.0);
+        bridge.add_mock_obstacle(MockObstacle::new(
+            ObstacleKind::Prop,
+            [1.2, 0.2, 0.5],
+            [0.3, 0.3, 0.5],
+        ));
+        let _actor = spawn_standing(&mut bridge, 1, 0.0);
+        let mut snap = WorldSnapshot::with_capacity(4, 64, 4, 4);
+        bridge.capture_snapshot(9, &mut snap);
+        let via_snapshot = snap.world_perception.clone();
+        assert!(via_snapshot.actor_terrain[0].avg_normal[1] < -0.1);
+
+        let mut out = WorldPerceptionSnapshot::default();
+        bridge.capture_world_perception(9, &snap.actors, &mut out);
+        assert_eq!(out, via_snapshot);
+
+        bridge.set_world_perception_enabled(false);
+        bridge.capture_snapshot(10, &mut snap);
+        assert!(snap.world_perception.actor_terrain.is_empty());
+        assert!(snap.world_perception.obstacles.is_empty());
+    }
+
+    #[test]
+    fn mock_export_rig_calibration_is_deterministic_and_self_consistent() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = spawn_standing(&mut bridge, 1, 0.0);
+        let props = vec![
+            "prop_bottle".to_string(),
+            "  ".to_string(),
+            "prop_bottle".to_string(),
+            "prop_knife".to_string(),
+        ];
+        let a = bridge.export_rig_calibration(actor.raw, &props).unwrap();
+        let b = bridge.export_rig_calibration(actor.raw, &props).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.schema_version, RIG_CALIBRATION_SCHEMA_VERSION);
+        assert_eq!(a.actor_handle, actor.raw);
+        assert_eq!(a.total_bones, 22);
+        assert_eq!(a.bones.len(), 22);
+        assert_eq!(a.sub_skeletons.len(), 1);
+        assert_eq!(a.bones[0].name, "SKEL_ROOT");
+        assert_eq!(a.bones[0].parent_index, -1);
+        // Parent links resolve and child rest = parent rest + default local offset.
+        for bone in a.bones.iter().skip(1) {
+            let p = &a.bones[bone.parent_index as usize];
+            for i in 0..3 {
+                let expect = p.rest_obj_pos[i] + bone.default_pos[i];
+                assert!((bone.rest_obj_pos[i] - expect).abs() < 1e-5, "{}", bone.name);
+            }
+            assert_eq!(bone.canonical_bone_id, Some(bone.engine_bone_id));
+        }
+        let pelvis = a.bones.iter().find(|b| b.name == "SKEL_Pelvis").unwrap();
+        let sk = SkeletonMetrics::preset_average();
+        assert!((pelvis.rest_obj_pos[2] - f32::from(sk.pelvis_height_mm) / 1000.0).abs() < 1e-4);
+        assert_eq!(a.prop_sockets.len(), 2);
+        assert_eq!(a.prop_sockets[0].bone_name, "PH_L_Hand");
+        assert_eq!(a.prop_sockets[1].bone_name, "PH_R_Hand");
+        let ids: Vec<&str> = a.landmarks.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["face.mouth_center", "face.nose_tip", "face.jaw_hinge", "pelvis.corridor_entry"]
+        );
+        assert_eq!(a.prop_geometries.len(), 2);
+        assert_eq!(a.prop_geometries[0].model_name, "prop_bottle");
+        assert_eq!(a.prop_geometries[0].model_hash, joaat("prop_bottle"));
+        assert!(a.prop_geometries[0].length_m > 0.15);
+        // JSON round trip.
+        let json = serde_json::to_string(&a).unwrap();
+        let back: RigCalibration = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, a);
+        // Unknown actor fails; raw 0 picks the first/player actor.
+        assert!(bridge.export_rig_calibration(9999, &[]).is_err());
+        assert_eq!(bridge.export_rig_calibration(0, &[]).unwrap().actor_handle, actor.raw);
     }
 }
