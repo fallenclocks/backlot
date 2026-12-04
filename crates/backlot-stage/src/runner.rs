@@ -6539,7 +6539,10 @@ impl SceneRunner {
                         / 1000.0)
                         .clamp(0.35, 1.0);
                     let dist_m = shoulder_pos.distance(target_tip_pos);
-                    if dist_m > arm_reach_m * 0.80 || !world.world_perception.obstacles.is_empty() {
+                    // Engage whole-body spine lean assist ONLY smoothly beyond `0.98 * arm_reach_m`
+                    // (`SetSixDofEffector` already solves `Spine3 -> Clavicle -> Arm` within reach).
+                    let overreach_blend = ((dist_m - arm_reach_m * 0.98) / 0.12).clamp(0.0, 1.0);
+                    if overreach_blend > 1e-3 {
                         let reach_limb = if is_left_arm {
                             LimbSlot::LeftHand
                         } else {
@@ -6585,33 +6588,34 @@ impl SceneRunner {
                                 ..PrioritizedWholeBodyIkConfig::default()
                             },
                         );
-                        let mut wb_overrides = Vec::with_capacity(4);
-                        for (bid, bname, share_scale) in [
-                            (SKEL_SPINE2, "SKEL_Spine2", 0.55_f32),
-                            (SKEL_SPINE3, "SKEL_Spine3", 0.70_f32),
-                            (clavicle_id, clavicle_name, 0.85_f32),
-                        ] {
-                            let _ = upper_arm_id;
-                            if let Some((_, solved_tf)) =
-                                ik_res.bones.iter().find(|&&(id, _)| id == bid)
+                        let _ = (upper_arm_id, clavicle_id, clavicle_name);
+                        let mut wb_overrides = Vec::with_capacity(1);
+                        if let Some((_, solved_tf)) =
+                            ik_res.bones.iter().find(|&&(id, _)| id == SKEL_SPINE2)
+                        {
+                            let cur_w = lookup_actor_bone_world_rot(world, src_actor, "SKEL_Spine2");
+                            let mut dq = (cur_w.inverse() * solved_tf.rotation_quat()).normalize();
+                            if dq.w < 0.0 {
+                                dq = -dq;
+                            }
+                            let max_step_rad = 12.0_f32.to_radians();
+                            let ang = Quat::IDENTITY.angle_between(dq);
+                            let cap_scale = if ang > max_step_rad && ang > 1e-5 {
+                                (max_step_rad / ang) * overreach_blend
+                            } else {
+                                overreach_blend
+                            };
+                            let blended = Quat::IDENTITY.slerp(dq, cap_scale * 0.35).normalize();
+                            if blended.is_finite()
+                                && Quat::IDENTITY.angle_between(blended).to_degrees() > 0.25
                             {
-                                let cur_w = lookup_actor_bone_world_rot(world, src_actor, bname);
-                                let mut dq = (cur_w.inverse() * solved_tf.rotation_quat()).normalize();
-                                if dq.w < 0.0 {
-                                    dq = -dq;
-                                }
-                                let blended = Quat::IDENTITY.slerp(dq, share_scale).normalize();
-                                if blended.is_finite()
-                                    && Quat::IDENTITY.angle_between(blended).to_degrees() > 0.25
-                                {
-                                    wb_overrides.push(BonePoseOverride {
-                                        bone_id: bid,
-                                        local_translation: None,
-                                        local_rotation: Some(blended.to_array()),
-                                        local_scale: None,
-                                        weight: 1.0,
-                                    });
-                                }
+                                wb_overrides.push(BonePoseOverride {
+                                    bone_id: SKEL_SPINE2,
+                                    local_translation: None,
+                                    local_rotation: Some(blended.to_array()),
+                                    local_scale: None,
+                                    weight: 1.0,
+                                });
                             }
                         }
                         if !wb_overrides.is_empty() {
