@@ -8,6 +8,7 @@
 # For Animators & Pack Authors
 - [Animator Guide](animator-guide.md)
 - [Body & Wardrobe Override Pack Guide](body-wardrobe-override-guide.md)
+- [Custom Body & Animation Framework Guide (V2.1)](custom-body-framework-guide.md)
 - [Blender Rig & Export Spec (rage9_biped_v1)](BLENDER_RIG_SPEC.md)
 
 # For Plugin & Framework Developers
@@ -18,6 +19,8 @@
 
 # Project & AI Agent Index
 - [Universal Architecture & Execution Roadmap](ARCHITECTURE.md)
+- [V2 Algorithms & Cross-Engine Contracts (ADR)](ARCHITECTURE_V2_ALGORITHMS.md)
+- [V2.1 Universal Anatomy & Blender WYSIWYG (ADR)](ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md)
 - [RAGE 8 / RAGE 9 Discovery & Interception Playbook](DISCOVERY_PLAYBOOK.md)
 - [Publishing & Release Plan](PUBLISHING.md)
 - [Roadmap & Stage Tracker](ROADMAP.md)
