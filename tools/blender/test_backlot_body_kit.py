@@ -415,5 +415,121 @@ class TestBodyPackExport(unittest.TestCase):
             self.assertEqual(rep_json["bone_count"], 46)
 
 
+class TestUniversalCustomAnatomyAuthoring(unittest.TestCase):
+    def test_orifice_spreader_bones_and_aux_role_classification_match_rust(self) -> None:
+        import backlot_export as be
+
+        expected_roles = {
+            "AUX_PELVIS_RING_TOP": "@role:aux.pelvis_ring_top",
+            "AUX_PELVIS_RING_BOT": "@role:aux.pelvis_ring_bot",
+            "AUX_PELVIS_RING_L": "@role:aux.pelvis_ring_l",
+            "AUX_PELVIS_RING_R": "@role:aux.pelvis_ring_r",
+            "AUX_LABIA_L": "@role:aux.labia_l",
+            "AUX_LABIA_R": "@role:aux.labia_r",
+            "AUX_SPHINCTER_RING": "@role:aux.sphincter_ring",
+            "AUX_PERINEUM": "@role:aux.perineum",
+        }
+        self.assertEqual(len(kit.ORIFICE_HELPER_BONE_SPEC), 8)
+        for bname, expected_role in expected_roles.items():
+            self.assertEqual(kit.classify_aux_bone_role(bname), expected_role)
+            self.assertEqual(be.classify_aux_bone_role_pure(bname), expected_role)
+            self.assertEqual(kit.ORIFICE_HELPER_BONE_MAP[bname].role, expected_role)
+
+        # Default get_tier1_bone_specs stays 46 bones; include_orifice_bones=True appends all 8 (54 total)
+        self.assertEqual(len(kit.get_tier1_bone_specs(include_probe_chain=True)), 46)
+        with_orifice = kit.get_tier1_bone_specs(include_probe_chain=True, include_orifice_bones=True)
+        self.assertEqual(len(with_orifice), 54)
+        names = [s[0] for s in with_orifice]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(set(expected_roles.keys()).issubset(set(names)))
+
+    def test_custom_landmarks_and_soft_tissue_profiles_toml_roundtrip(self) -> None:
+        custom_landmarks = {
+            "pelvis.custom_entry": kit.build_custom_landmark_spec(
+                name="pelvis.custom_entry",
+                parent_bone="SKEL_Pelvis",
+                offset_local_m=(0.0, -0.072, -0.034),
+                forward_local=(0.0, -0.92, -0.39),
+                up_local=(0.0, -0.39, 0.92),
+                default_opening_radii_m=(0.018, 0.028),
+            ),
+            "chest.custom_cleavage": kit.build_custom_landmark_spec(
+                name="chest.custom_cleavage",
+                parent_bone="SKEL_Spine3",
+                offset_local_m=(0.0, -0.115, 0.010),
+                default_opening_radii_m=(0.022, 0.045),
+            ),
+        }
+        soft_tissue_profiles = kit.default_orifice_soft_tissue_profiles()
+        soft_tissue_profiles["chest_custom"] = kit.build_soft_tissue_profile_spec(
+            name="chest_custom",
+            preset="chest_cleavage",
+            entry_radii_m=(0.022, 0.045),
+            yield_threshold=0.12,
+            compliance=0.70,
+            viscoelastic_creep_sec=0.20,
+            viscoelastic_rebound_sec=0.30,
+            tier2_bulge_gain=1.15,
+            clusters=(
+                kit.SoftTissueClusterBinding("@role:aux.chest_l", (1.0, 0.0, 0.0), 0.020, 8.0, (0.0, 0.0, 1.0)),
+                kit.SoftTissueClusterBinding("@role:aux.chest_r", (-1.0, 0.0, 0.0), 0.020, -8.0, (0.0, 0.0, 1.0)),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="backlot_v21_anatomy_") as tmp:
+            out_dir = Path(tmp)
+            report = kit.export_body_pack_pure(
+                out_dir=out_dir,
+                body_id="acme.custom-anatomy",
+                name="Custom Anatomy Test",
+                variant="dual",
+                include_orifice_bones=True,
+                custom_landmarks=custom_landmarks,
+                soft_tissue_profiles=soft_tissue_profiles,
+            )
+            self.assertEqual(report["bone_count"], 54)
+            parsed = tomllib.loads((out_dir / "body_profile.toml").read_text(encoding="utf-8"))
+
+            # Verify [aux_bones] includes all 8 standardized orifice/spreader tokens
+            aux = parsed["aux_bones"]
+            self.assertEqual(aux["@role:aux.pelvis_ring_top"], "AUX_PELVIS_RING_TOP")
+            self.assertEqual(aux["@role:aux.pelvis_ring_bot"], "AUX_PELVIS_RING_BOT")
+            self.assertEqual(aux["@role:aux.pelvis_ring_l"], "AUX_PELVIS_RING_L")
+            self.assertEqual(aux["@role:aux.pelvis_ring_r"], "AUX_PELVIS_RING_R")
+            self.assertEqual(aux["@role:aux.labia_l"], "AUX_LABIA_L")
+            self.assertEqual(aux["@role:aux.labia_r"], "AUX_LABIA_R")
+            self.assertEqual(aux["@role:aux.sphincter_ring"], "AUX_SPHINCTER_RING")
+            self.assertEqual(aux["@role:aux.perineum"], "AUX_PERINEUM")
+
+            # Verify [custom_landmarks."namespace.id"] parses as flat map keys (not nested tables!)
+            clm = parsed["custom_landmarks"]
+            self.assertIn("pelvis.custom_entry", clm)
+            self.assertIn("chest.custom_cleavage", clm)
+            pel_lm = clm["pelvis.custom_entry"]
+            self.assertEqual(pel_lm["parent_bone"], "SKEL_Pelvis")
+            self.assertAlmostEqual(pel_lm["offset_local_m"][1], -0.072, places=4)
+            self.assertEqual(pel_lm["default_opening_radii_m"], [0.018, 0.028])
+
+            # Verify [soft_tissue_profiles.*] & [[soft_tissue_profiles.*.clusters]]
+            stp = parsed["soft_tissue_profiles"]
+            self.assertIn("pelvic_vaginal", stp)
+            self.assertIn("pelvic_anal", stp)
+            self.assertIn("chest_custom", stp)
+            pv = stp["pelvic_vaginal"]
+            self.assertEqual(pv["preset"], "pelvic_vaginal")
+            self.assertEqual(pv["entry_radii_m"], [0.018, 0.028])
+            self.assertEqual(len(pv["clusters"]), 7)
+            self.assertEqual(pv["clusters"][0]["role_token"], "@role:aux.pelvis_ring_top")
+            self.assertAlmostEqual(stp["chest_custom"]["tier2_bulge_gain"], 1.15, places=4)
+
+        # Validation guards reject bad landmark ids and invalid soft-tissue presets
+        with self.assertRaises(ValueError):
+            kit.build_custom_landmark_spec(name="no_namespace")
+        with self.assertRaises(ValueError):
+            kit.build_custom_landmark_spec(name="bad space.id")
+        with self.assertRaises(ValueError):
+            kit.build_soft_tissue_profile_spec(name="x", preset="unknown_preset")
+
+
 if __name__ == "__main__":
     unittest.main()

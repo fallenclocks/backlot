@@ -650,6 +650,7 @@ def build_calibrated_rig(calib: Dict[str, object]) -> object:
     arm_obj["backlot_rig_profile"] = "rage9_biped_v1"
     arm_obj["backlot_calibration_profile"] = calib["engine_profile"]
     arm_obj["backlot_calibration_build"] = str(calib.get("game_build", ""))
+    arm_obj["backlot_calibration_json"] = json.dumps(calib)
 
     for pbone in arm_obj.pose.bones:
         pbone.rotation_mode = "QUATERNION"
@@ -702,6 +703,661 @@ def build_calibrated_rig(calib: Dict[str, object]) -> object:
     return arm_obj
 
 
+# ---------------------------------------------------------------------------
+# Calibrated IK/FK Animator Control Rig (`CTRL_*` layered non-destructively
+# over the exact 62-bone calibrated `SKEL_*`/`PH_*` deform hierarchy).
+# ---------------------------------------------------------------------------
+CONTROL_BONE_PREFIX = "CTRL_"
+_FINGER_GROUP_NAMES = ("thumb", "index", "middle", "ring", "pinky")
+
+
+@dataclass
+class ControlBoneSpec:
+    """Pure-Python specification for a single non-deforming `CTRL_*` control bone."""
+
+    name: str
+    parent: Optional[str]
+    head: Vec3
+    tail: Vec3
+    roll_source_bone: Optional[str] = None
+    group: str = "Controls"
+
+
+def _compute_pole_position(
+    upper_head: Vec3,
+    mid_head: Vec3,
+    end_head: Vec3,
+    fallback_dir: Vec3,
+    distance_m: float,
+) -> Vec3:
+    """Place an IK pole target along the natural rest bend plane (or `fallback_dir` if straight)."""
+    v_chord = _v_sub(end_head, upper_head)
+    chord_len = _v_len(v_chord)
+    if chord_len > 1e-5:
+        chord_dir = _v_scale(v_chord, 1.0 / chord_len)
+        v_mid = _v_sub(mid_head, upper_head)
+        proj = _v_scale(chord_dir, _v_dot(v_mid, chord_dir))
+        bend_vec = _v_sub(v_mid, proj)
+        if _v_len(bend_vec) > 0.004:
+            bend_dir = _v_unit(bend_vec, fallback_dir)
+            return _v_add(mid_head, _v_scale(bend_dir, distance_m))
+    return _v_add(mid_head, _v_scale(_v_unit(fallback_dir, (0.0, -1.0, 0.0)), distance_m))
+
+
+def control_rig_spec_from_bones(
+    bone_heads: Dict[str, Vec3],
+    bone_tails: Dict[str, Vec3],
+    forward: Vec3 = _FALLBACK_FORWARD,
+    calibration_dict: Optional[Dict[str, object]] = None,
+) -> List[ControlBoneSpec]:
+    """Build the pure-Python `CTRL_*` control-rig layout on top of an existing skeleton's rest bones.
+
+    Never alters deform bone coordinates; every returned bone is non-deforming (`CTRL_*`).
+    """
+    fwd = _v_unit((forward[0], forward[1], 0.0), _FALLBACK_FORWARD)
+    if calibration_dict is not None:
+        try:
+            fwd = spec_from_rig_calibration(calibration_dict).forward
+        except Exception:
+            pass
+    bwd = _v_scale(fwd, -1.0)
+
+    specs: List[ControlBoneSpec] = []
+
+    def _tail_or(name: str, fallback_offset: Vec3) -> Vec3:
+        if name in bone_tails and name in bone_heads and _v_len(_v_sub(bone_tails[name], bone_heads[name])) > 1e-4:
+            return bone_tails[name]
+        h = bone_heads.get(name, (0.0, 0.0, 0.0))
+        return _v_add(h, fallback_offset)
+
+    # 1. Root & Pelvis controls
+    root_h = bone_heads.get("SKEL_ROOT", (0.0, 0.0, 0.0))
+    root_t = _tail_or("SKEL_ROOT", _v_scale(fwd, 0.25))
+    specs.append(ControlBoneSpec("CTRL_ROOT", None, root_h, root_t, roll_source_bone="SKEL_ROOT", group="Root"))
+
+    if "SKEL_Pelvis" in bone_heads:
+        pel_h = bone_heads["SKEL_Pelvis"]
+        pel_t = _tail_or("SKEL_Pelvis", (0.0, 0.0, 0.14))
+        specs.append(
+            ControlBoneSpec("CTRL_Pelvis", "CTRL_ROOT", pel_h, pel_t, roll_source_bone="SKEL_Pelvis", group="Torso")
+        )
+
+    # 2. Chest & Head Aim Targets
+    if "SKEL_Spine3" in bone_heads:
+        ch_h = _v_add(bone_heads["SKEL_Spine3"], _v_scale(fwd, 0.60))
+        ch_t = _v_add(ch_h, (0.0, 0.0, 0.10))
+        specs.append(ControlBoneSpec("CTRL_Aim_Chest", "CTRL_ROOT", ch_h, ch_t, group="Aim"))
+    if "SKEL_Head" in bone_heads:
+        hd_h = _v_add(bone_heads["SKEL_Head"], _v_scale(fwd, 0.60))
+        hd_t = _v_add(hd_h, (0.0, 0.0, 0.08))
+        aim_parent = "CTRL_Aim_Chest" if "SKEL_Spine3" in bone_heads else "CTRL_ROOT"
+        specs.append(ControlBoneSpec("CTRL_Aim_Head", aim_parent, hd_h, hd_t, group="Aim"))
+
+    # 3. Left & Right IK/FK Hands + Elbow Poles + Finger Curl Drivers + Prop Socket Controls
+    for side in ("L", "R"):
+        ua = f"SKEL_{side}_UpperArm"
+        fa = f"SKEL_{side}_Forearm"
+        ha = f"SKEL_{side}_Hand"
+        clav = f"SKEL_{side}_Clavicle"
+        ph = f"PH_{side}_Hand"
+        if ua in bone_heads and fa in bone_heads and ha in bone_heads:
+            ik_h = bone_heads[ha]
+            ik_t = _tail_or(ha, _v_scale(fwd, 0.10))
+            specs.append(
+                ControlBoneSpec(f"CTRL_IK_Hand_{side}", "CTRL_ROOT", ik_h, ik_t, roll_source_bone=ha, group="IK_Arms")
+            )
+            pole_h = _compute_pole_position(bone_heads[ua], bone_heads[fa], bone_heads[ha], bwd, 0.35)
+            pole_t = _v_add(pole_h, _v_scale(bwd, 0.08))
+            specs.append(ControlBoneSpec(f"CTRL_Pole_Elbow_{side}", "CTRL_ROOT", pole_h, pole_t, group="IK_Arms"))
+
+            # FK arm chain matching exact deform rest geometry
+            fk_parent = clav if clav in bone_heads else ("SKEL_Spine3" if "SKEL_Spine3" in bone_heads else "CTRL_ROOT")
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FK_UpperArm_{side}", fk_parent, bone_heads[ua], _tail_or(ua, (0.0, 0.0, -0.25)),
+                    roll_source_bone=ua, group="FK_Arms",
+                )
+            )
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FK_Forearm_{side}", f"CTRL_FK_UpperArm_{side}", bone_heads[fa], _tail_or(fa, (0.0, 0.0, -0.22)),
+                    roll_source_bone=fa, group="FK_Arms",
+                )
+            )
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FK_Hand_{side}", f"CTRL_FK_Forearm_{side}", bone_heads[ha], _tail_or(ha, (0.0, 0.0, -0.10)),
+                    roll_source_bone=ha, group="FK_Arms",
+                )
+            )
+
+        if ha in bone_heads:
+            # Finger curl master + 5 per-finger curl drivers parented under SKEL_{L,R}_Hand
+            fc_h = _v_add(bone_heads[ha], (0.0, 0.0, 0.05))
+            fc_t = _v_add(fc_h, (0.0, 0.0, 0.04))
+            specs.append(ControlBoneSpec(f"CTRL_FingerCurl_{side}", ha, fc_h, fc_t, group="Fingers"))
+            for d_idx, _dname in enumerate(_FINGER_GROUP_NAMES):
+                has_digit = any(
+                    b.startswith(f"SKEL_{side}_Finger{d_idx}") for b in bone_heads
+                )
+                if has_digit:
+                    f_off = (0.012 * (d_idx - 2), 0.0, 0.02)
+                    fh = _v_add(fc_h, f_off)
+                    ft = _v_add(fh, (0.0, 0.0, 0.025))
+                    specs.append(
+                        ControlBoneSpec(
+                            f"CTRL_Finger_{side}_{d_idx}", f"CTRL_FingerCurl_{side}", fh, ft, group="Fingers"
+                        )
+                    )
+
+            # Prop socket control bone (parented to PH_{L,R}_Hand if present else SKEL_{L,R}_Hand)
+            prop_parent = ph if ph in bone_heads else ha
+            prop_h = bone_heads[prop_parent]
+            prop_t = _tail_or(prop_parent, (0.0, 0.04, 0.0))
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_Prop_{side}", prop_parent, prop_h, prop_t, roll_source_bone=prop_parent, group="Props"
+                )
+            )
+
+    # 4. Left & Right IK/FK Feet + Knee Poles + Foot-Roll Pivots
+    for side in ("L", "R"):
+        th = f"SKEL_{side}_Thigh"
+        ca = f"SKEL_{side}_Calf"
+        ft = f"SKEL_{side}_Foot"
+        if th in bone_heads and ca in bone_heads and ft in bone_heads:
+            foot_h = bone_heads[ft]
+            foot_t = _tail_or(ft, _v_scale(fwd, 0.14))
+            floor_z = min(foot_h[2], foot_t[2], root_h[2])
+            ik_foot_h = (foot_h[0], foot_h[1], floor_z)
+            ik_foot_t = _v_add(ik_foot_h, _v_scale(fwd, 0.16))
+            specs.append(ControlBoneSpec(f"CTRL_IK_Foot_{side}", "CTRL_ROOT", ik_foot_h, ik_foot_t, group="IK_Legs"))
+
+            heel_h = _v_add(ik_foot_h, _v_scale(bwd, 0.06))
+            heel_t = _v_add(heel_h, (0.0, 0.0, 0.05))
+            specs.append(
+                ControlBoneSpec(f"CTRL_FootRoll_Heel_{side}", f"CTRL_IK_Foot_{side}", heel_h, heel_t, group="IK_Legs")
+            )
+
+            ball_h = _v_add(ik_foot_h, _v_scale(fwd, 0.10))
+            ball_t = _v_add(ball_h, (0.0, 0.0, 0.05))
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FootRoll_Ball_{side}", f"CTRL_FootRoll_Heel_{side}", ball_h, ball_t, group="IK_Legs"
+                )
+            )
+
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FootRoll_Ankle_{side}",
+                    f"CTRL_FootRoll_Ball_{side}",
+                    foot_h,
+                    foot_t,
+                    roll_source_bone=ft,
+                    group="IK_Legs",
+                )
+            )
+
+            pole_h = _compute_pole_position(bone_heads[th], bone_heads[ca], bone_heads[ft], fwd, 0.40)
+            pole_t = _v_add(pole_h, _v_scale(fwd, 0.08))
+            specs.append(ControlBoneSpec(f"CTRL_Pole_Knee_{side}", "CTRL_ROOT", pole_h, pole_t, group="IK_Legs"))
+
+            fk_leg_parent = "SKEL_Pelvis" if "SKEL_Pelvis" in bone_heads else "CTRL_ROOT"
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FK_Thigh_{side}", fk_leg_parent, bone_heads[th], _tail_or(th, (0.0, 0.0, -0.40)),
+                    roll_source_bone=th, group="FK_Legs",
+                )
+            )
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FK_Calf_{side}", f"CTRL_FK_Thigh_{side}", bone_heads[ca], _tail_or(ca, (0.0, 0.0, -0.40)),
+                    roll_source_bone=ca, group="FK_Legs",
+                )
+            )
+            specs.append(
+                ControlBoneSpec(
+                    f"CTRL_FK_Foot_{side}", f"CTRL_FK_Calf_{side}", foot_h, foot_t,
+                    roll_source_bone=ft, group="FK_Legs",
+                )
+            )
+
+    return specs
+
+
+def _compute_blender_ik_pole_angle(upper_eb: object, end_head: object, pole_head: object) -> float:
+    """Compute Blender IK `pole_angle` (radians) so the 2-bone chain has zero twist drift at rest."""
+    bone_y = (upper_eb.tail - upper_eb.head).normalized()  # type: ignore[attr-defined]
+    bone_x = upper_eb.x_axis.normalized()  # type: ignore[attr-defined]
+    to_pole = pole_head - upper_eb.head  # type: ignore[operator,attr-defined]
+    pole_proj = to_pole - bone_y * to_pole.dot(bone_y)
+    if pole_proj.length < 1e-6:
+        return 0.0
+    pole_proj.normalize()
+    cos_a = max(-1.0, min(1.0, float(bone_x.dot(pole_proj))))
+    sin_a = float(bone_y.dot(pole_proj.cross(bone_x)))
+    return math.atan2(sin_a, cos_a)
+
+
+def _add_prop_driver(
+    target_struct: object,
+    data_path: str,
+    arm_obj: object,
+    source_bone_name: str,
+    prop_name: str,
+    expression: str = "var",
+    array_index: int = -1,
+) -> None:
+    """Attach a single-variable Blender driver from `pose.bones[source_bone_name][prop_name]`."""
+    fcurve = (
+        target_struct.driver_add(data_path, array_index)  # type: ignore[attr-defined]
+        if array_index >= 0
+        else target_struct.driver_add(data_path)  # type: ignore[attr-defined]
+    )
+    drv = fcurve.driver
+    drv.type = "SCRIPTED"
+    drv.expression = expression
+    var = drv.variables.new()
+    var.name = "var"
+    var.type = "SINGLE_PROP"
+    tgt = var.targets[0]
+    tgt.id_type = "OBJECT"
+    tgt.id = arm_obj
+    tgt.data_path = f'pose.bones["{source_bone_name}"]["{prop_name}"]'
+
+
+def set_prop_preview_hand_socket(armature_obj: object, side: str = "R") -> int:
+    """Toggle any `PROP_PREVIEW_*` objects attached to `armature_obj` between `PH_R_Hand`, `PH_L_Hand`, or `NONE`."""
+    if not HAS_BPY:
+        raise RuntimeError("set_prop_preview_hand_socket() requires Blender (bpy unavailable)")
+    mode = str(side or "R").strip().upper()
+    if mode not in ("R", "L", "NONE"):
+        raise ValueError(f"Expected side 'R', 'L', or 'NONE', got {side!r}")
+
+    ctrl_root = armature_obj.pose.bones.get("CTRL_ROOT")  # type: ignore[attr-defined]
+    if ctrl_root is not None:
+        ctrl_root["prop_preview_socket"] = mode
+        ctrl_root["prop_preview_hand_r"] = 1.0 if mode == "R" else 0.0
+        ctrl_root["prop_preview_hand_l"] = 1.0 if mode == "L" else 0.0
+    armature_obj["backlot_prop_preview_socket"] = mode  # type: ignore[index]
+
+    updated = 0
+    for obj in bpy.data.objects:
+        if not obj.name.startswith("PROP_PREVIEW_"):
+            continue
+        if obj.parent is not armature_obj and not any(
+            getattr(c, "target", None) is armature_obj for c in getattr(obj, "constraints", ())
+        ):
+            continue
+        obj.hide_viewport = mode == "NONE"
+        obj.hide_render = mode == "NONE"
+        if mode in ("R", "L"):
+            target_bone = f"PH_{mode}_Hand"
+            if target_bone not in armature_obj.data.bones:  # type: ignore[attr-defined]
+                target_bone = f"SKEL_{mode}_Hand"
+            if target_bone in armature_obj.data.bones:  # type: ignore[attr-defined]
+                if obj.parent is armature_obj and obj.parent_type == "BONE":
+                    obj.parent_bone = target_bone
+            for c in getattr(obj, "constraints", ()):
+                if c.name == "Backlot_Prop_R":
+                    c.influence = 1.0 if mode == "R" else 0.0
+                elif c.name == "Backlot_Prop_L":
+                    c.influence = 1.0 if mode == "L" else 0.0
+        updated += 1
+    bpy.context.view_layer.update()
+    return updated
+
+
+def build_calibrated_control_rig(
+    armature_obj: object,
+    calibration_dict: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    """Layer non-deforming `CTRL_*` IK/FK animator controls onto a calibrated `rage9_biped_v1` armature.
+
+    - Leaves every existing `SKEL_*` / `PH_*` deform bone's rest matrix (`matrix_local`) 100% untouched.
+    - Adds `CTRL_ROOT`, `CTRL_Pelvis`, IK/FK hands + elbow poles, IK/FK feet + knee poles + foot-roll pivots
+      (`Heel` -> `Ball` -> `Ankle`), chest/head aim targets (`CTRL_Aim_Chest`, `CTRL_Aim_Head`),
+      per-finger curl drivers (`CTRL_FingerCurl_{L,R}`, `CTRL_Finger_{L,R}_{0..4}`), and `PROP_PREVIEW_*`
+      hand-socket toggles (`CTRL_Prop_{L,R}`).
+    - Safe to call repeatedly (idempotently refreshes existing `CTRL_*` bones & `Backlot_CTRL_*` constraints).
+    """
+    if not HAS_BPY:
+        raise RuntimeError("build_calibrated_control_rig() must be run inside Blender (bpy unavailable)")
+    if armature_obj is None or getattr(armature_obj, "type", None) != "ARMATURE":
+        raise ValueError("build_calibrated_control_rig() requires an ARMATURE object")
+
+    if calibration_dict is None and armature_obj.get("backlot_calibration_json"):  # type: ignore[attr-defined]
+        try:
+            calibration_dict = json.loads(str(armature_obj["backlot_calibration_json"]))  # type: ignore[index]
+        except Exception:
+            calibration_dict = None
+    elif calibration_dict is not None:
+        armature_obj["backlot_calibration_json"] = json.dumps(calibration_dict)  # type: ignore[index]
+        if "engine_profile" in calibration_dict:
+            armature_obj["backlot_calibration_profile"] = str(calibration_dict["engine_profile"])  # type: ignore[index]
+
+    arm_data = armature_obj.data  # type: ignore[attr-defined]
+    bpy.context.view_layer.objects.active = armature_obj
+    armature_obj.select_set(True)  # type: ignore[attr-defined]
+
+    # Snapshot deform bone rest transforms before editing.
+    deform_heads: Dict[str, Vec3] = {}
+    deform_tails: Dict[str, Vec3] = {}
+    for db in arm_data.bones:
+        if db.name.startswith(CONTROL_BONE_PREFIX):
+            continue
+        deform_heads[db.name] = (float(db.head_local.x), float(db.head_local.y), float(db.head_local.z))
+        deform_tails[db.name] = (float(db.tail_local.x), float(db.tail_local.y), float(db.tail_local.z))
+
+    ctrl_specs = control_rig_spec_from_bones(
+        deform_heads, deform_tails, calibration_dict=calibration_dict
+    )
+
+    # Remove any prior Backlot_CTRL_* constraints on deform bones before recreating cleanly.
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for pbone in armature_obj.pose.bones:  # type: ignore[attr-defined]
+        for con in list(pbone.constraints):
+            if con.name.startswith("Backlot_CTRL_"):
+                pbone.constraints.remove(con)
+
+    # Create non-deforming CTRL_* bones in EDIT mode without modifying any deform bone.
+    bpy.ops.object.mode_set(mode="EDIT")
+    edit_bones = arm_data.edit_bones
+    for eb in list(edit_bones):
+        if eb.name.startswith(CONTROL_BONE_PREFIX):
+            edit_bones.remove(eb)
+
+    created_ctrl: Dict[str, object] = {}
+    for spec in ctrl_specs:
+        eb = edit_bones.new(spec.name)
+        eb.head = Vector(spec.head)
+        eb.tail = Vector(spec.tail)
+        eb.use_deform = False
+        if spec.roll_source_bone and spec.roll_source_bone in edit_bones:
+            eb.roll = edit_bones[spec.roll_source_bone].roll
+        if spec.parent is not None:
+            if spec.parent in created_ctrl:
+                eb.parent = created_ctrl[spec.parent]
+            elif spec.parent in edit_bones:
+                eb.parent = edit_bones[spec.parent]
+            eb.use_connect = False
+        eb["backlot_control_bone"] = True
+        created_ctrl[spec.name] = eb
+
+    # Precompute exact zero-drift IK pole angles while edit bones are available.
+    ik_pole_angles: Dict[str, float] = {}
+    for side in ("L", "R"):
+        ua, fa, ha = f"SKEL_{side}_UpperArm", f"SKEL_{side}_Forearm", f"SKEL_{side}_Hand"
+        pole_e = f"CTRL_Pole_Elbow_{side}"
+        if ua in edit_bones and fa in edit_bones and ha in edit_bones and pole_e in edit_bones:
+            ik_pole_angles[fa] = _compute_blender_ik_pole_angle(
+                edit_bones[ua], edit_bones[ha].head, edit_bones[pole_e].head
+            )
+        th, ca, ft = f"SKEL_{side}_Thigh", f"SKEL_{side}_Calf", f"SKEL_{side}_Foot"
+        pole_k = f"CTRL_Pole_Knee_{side}"
+        if th in edit_bones and ca in edit_bones and ft in edit_bones and pole_k in edit_bones:
+            ik_pole_angles[ca] = _compute_blender_ik_pole_angle(
+                edit_bones[th], edit_bones[ft].head, edit_bones[pole_k].head
+            )
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Organize into Bone Collections (Blender 4.0+ / 5.3) so Controls and Deform stay cleanly separated.
+    if hasattr(arm_data, "collections"):
+        deform_coll = arm_data.collections.get("Deform") or arm_data.collections.new("Deform")
+        ctrl_coll = arm_data.collections.get("Controls") or arm_data.collections.new("Controls")
+        for db in arm_data.bones:
+            if db.name.startswith(CONTROL_BONE_PREFIX):
+                ctrl_coll.assign(db)
+                db["backlot_control_bone"] = True
+            else:
+                deform_coll.assign(db)
+
+    pose_bones = armature_obj.pose.bones  # type: ignore[attr-defined]
+    for spec in ctrl_specs:
+        pb = pose_bones.get(spec.name)
+        if pb is not None:
+            pb.rotation_mode = "QUATERNION"
+            pb["backlot_control_bone"] = True
+
+    # Animator switch custom properties on CTRL_ROOT (defaults keep rest pose at 0.000 mm / 0.000 deg drift).
+    ctrl_root = pose_bones.get("CTRL_ROOT")
+    if ctrl_root is not None:
+        ctrl_root["ik_fk_arm_l"] = 0.0
+        ctrl_root["ik_fk_arm_r"] = 0.0
+        ctrl_root["ik_fk_leg_l"] = 0.0
+        ctrl_root["ik_fk_leg_r"] = 0.0
+        ctrl_root["aim_chest_weight"] = 0.0
+        ctrl_root["aim_head_weight"] = 0.0
+        ctrl_root["prop_preview_socket"] = "R"
+        ctrl_root["prop_preview_hand_r"] = 1.0
+        ctrl_root["prop_preview_hand_l"] = 0.0
+        for prop_k in (
+            "ik_fk_arm_l",
+            "ik_fk_arm_r",
+            "ik_fk_leg_l",
+            "ik_fk_leg_r",
+            "aim_chest_weight",
+            "aim_head_weight",
+            "prop_preview_hand_r",
+            "prop_preview_hand_l",
+        ):
+            try:
+                ui = ctrl_root.id_properties_ui(prop_k)
+                ui.update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0)
+            except Exception:
+                pass
+
+    constraints_added = 0
+
+    def _add_copy_transforms(deform_name: str, ctrl_name: str, con_name: str) -> object:
+        nonlocal constraints_added
+        pb = pose_bones[deform_name]
+        con = pb.constraints.new("COPY_TRANSFORMS")
+        con.name = con_name
+        con.target = armature_obj
+        con.subtarget = ctrl_name
+        con.target_space = "WORLD"
+        con.owner_space = "WORLD"
+        constraints_added += 1
+        return con
+
+    def _add_copy_rot(
+        deform_name: str,
+        ctrl_name: str,
+        con_name: str,
+        space: str = "WORLD",
+        mix_mode: str = "REPLACE",
+    ) -> object:
+        nonlocal constraints_added
+        pb = pose_bones[deform_name]
+        con = pb.constraints.new("COPY_ROTATION")
+        con.name = con_name
+        con.target = armature_obj
+        con.subtarget = ctrl_name
+        con.target_space = space
+        con.owner_space = space
+        con.mix_mode = mix_mode
+        constraints_added += 1
+        return con
+
+    # Root & Pelvis constraints
+    if "SKEL_ROOT" in pose_bones and "CTRL_ROOT" in pose_bones:
+        _add_copy_transforms("SKEL_ROOT", "CTRL_ROOT", "Backlot_CTRL_Root")
+    if "SKEL_Pelvis" in pose_bones and "CTRL_Pelvis" in pose_bones:
+        _add_copy_transforms("SKEL_Pelvis", "CTRL_Pelvis", "Backlot_CTRL_Pelvis")
+
+    # Chest & Head Aim Targets (DAMPED_TRACK driven by aim_*_weight, 0.0 at rest)
+    if "SKEL_Spine3" in pose_bones and "CTRL_Aim_Chest" in pose_bones:
+        con = pose_bones["SKEL_Spine3"].constraints.new("DAMPED_TRACK")
+        con.name = "Backlot_CTRL_Aim_Chest"
+        con.target = armature_obj
+        con.subtarget = "CTRL_Aim_Chest"
+        con.track_axis = "TRACK_NEGATIVE_Y"
+        con.influence = 0.0
+        _add_prop_driver(con, "influence", armature_obj, "CTRL_ROOT", "aim_chest_weight", "max(0.0, min(1.0, var))")
+        constraints_added += 1
+
+    if "SKEL_Head" in pose_bones and "CTRL_Aim_Head" in pose_bones:
+        con = pose_bones["SKEL_Head"].constraints.new("DAMPED_TRACK")
+        con.name = "Backlot_CTRL_Aim_Head"
+        con.target = armature_obj
+        con.subtarget = "CTRL_Aim_Head"
+        con.track_axis = "TRACK_NEGATIVE_Y"
+        con.influence = 0.0
+        _add_prop_driver(con, "influence", armature_obj, "CTRL_ROOT", "aim_head_weight", "max(0.0, min(1.0, var))")
+        constraints_added += 1
+
+    # Left & Right IK/FK Arms
+    for side in ("L", "R"):
+        sw_prop = f"ik_fk_arm_{side.lower()}"
+        ua, fa, ha = f"SKEL_{side}_UpperArm", f"SKEL_{side}_Forearm", f"SKEL_{side}_Hand"
+        if ua in pose_bones and fa in pose_bones and ha in pose_bones:
+            # FK copy-rotations (influence = 1 - ik_fk)
+            for deform_b, fk_b in (
+                (ua, f"CTRL_FK_UpperArm_{side}"),
+                (fa, f"CTRL_FK_Forearm_{side}"),
+                (ha, f"CTRL_FK_Hand_{side}"),
+            ):
+                if fk_b in pose_bones:
+                    c_fk = _add_copy_rot(deform_b, fk_b, f"Backlot_CTRL_FK_{deform_b}")
+                    _add_prop_driver(c_fk, "influence", armature_obj, "CTRL_ROOT", sw_prop, "1.0 - max(0.0, min(1.0, var))")
+
+            # IK constraint on Forearm (chain_count=2) + hand orientation copy
+            if f"CTRL_IK_Hand_{side}" in pose_bones:
+                ik_con = pose_bones[fa].constraints.new("IK")
+                ik_con.name = f"Backlot_CTRL_IK_Arm_{side}"
+                ik_con.target = armature_obj
+                ik_con.subtarget = f"CTRL_IK_Hand_{side}"
+                if f"CTRL_Pole_Elbow_{side}" in pose_bones:
+                    ik_con.pole_target = armature_obj
+                    ik_con.pole_subtarget = f"CTRL_Pole_Elbow_{side}"
+                    ik_con.pole_angle = ik_pole_angles.get(fa, 0.0)
+                ik_con.chain_count = 2
+                ik_con.influence = 0.0
+                _add_prop_driver(ik_con, "influence", armature_obj, "CTRL_ROOT", sw_prop, "max(0.0, min(1.0, var))")
+                constraints_added += 1
+
+                c_ik_rot = _add_copy_rot(ha, f"CTRL_IK_Hand_{side}", f"Backlot_CTRL_IK_Rot_{ha}")
+                c_ik_rot.influence = 0.0
+                _add_prop_driver(c_ik_rot, "influence", armature_obj, "CTRL_ROOT", sw_prop, "max(0.0, min(1.0, var))")
+
+        # Finger curl drivers
+        fc_name = f"CTRL_FingerCurl_{side}"
+        if fc_name in pose_bones:
+            fc_pb = pose_bones[fc_name]
+            fc_pb["curl_all"] = 0.0
+            for dname in _FINGER_GROUP_NAMES:
+                fc_pb[f"curl_{dname}"] = 0.0
+            for prop_k in ("curl_all",) + tuple(f"curl_{d}" for d in _FINGER_GROUP_NAMES):
+                try:
+                    ui = fc_pb.id_properties_ui(prop_k)
+                    ui.update(min=-0.5, max=1.5, soft_min=0.0, soft_max=1.0)
+                except Exception:
+                    pass
+
+            for d_idx, dname in enumerate(_FINGER_GROUP_NAMES):
+                f_ctrl_name = f"CTRL_Finger_{side}_{d_idx}"
+                if f_ctrl_name not in pose_bones:
+                    continue
+                f_ctrl = pose_bones[f_ctrl_name]
+                f_ctrl.rotation_mode = "XYZ"
+                # Drive CTRL_Finger_{side}_{d_idx}.rotation_euler[0] from curl_all + curl_{dname} (up to 75 deg)
+                fcurve = f_ctrl.driver_add("rotation_euler", 0)
+                drv = fcurve.driver
+                drv.type = "SCRIPTED"
+                drv.expression = "max(-0.4, min(1.35, (c_all + c_digit) * 1.309))"
+                v1 = drv.variables.new()
+                v1.name = "c_all"
+                v1.type = "SINGLE_PROP"
+                v1.targets[0].id_type = "OBJECT"
+                v1.targets[0].id = armature_obj
+                v1.targets[0].data_path = f'pose.bones["{fc_name}"]["curl_all"]'
+                v2 = drv.variables.new()
+                v2.name = "c_digit"
+                v2.type = "SINGLE_PROP"
+                v2.targets[0].id_type = "OBJECT"
+                v2.targets[0].id = armature_obj
+                v2.targets[0].data_path = f'pose.bones["{fc_name}"]["curl_{dname}"]'
+
+                # Copy local curl onto every phalanx of this finger (SKEL_{L,R}_Finger{d_idx}*)
+                for pb_name in sorted(pose_bones.keys()):
+                    if pb_name.startswith(f"SKEL_{side}_Finger{d_idx}"):
+                        _add_copy_rot(
+                            pb_name,
+                            f_ctrl_name,
+                            f"Backlot_CTRL_Curl_{pb_name}",
+                            space="LOCAL",
+                            mix_mode="AFTER",
+                        )
+
+    # Left & Right IK/FK Legs + Foot-Roll
+    for side in ("L", "R"):
+        sw_prop = f"ik_fk_leg_{side.lower()}"
+        th, ca, ft = f"SKEL_{side}_Thigh", f"SKEL_{side}_Calf", f"SKEL_{side}_Foot"
+        if th in pose_bones and ca in pose_bones and ft in pose_bones:
+            for deform_b, fk_b in (
+                (th, f"CTRL_FK_Thigh_{side}"),
+                (ca, f"CTRL_FK_Calf_{side}"),
+                (ft, f"CTRL_FK_Foot_{side}"),
+            ):
+                if fk_b in pose_bones:
+                    c_fk = _add_copy_rot(deform_b, fk_b, f"Backlot_CTRL_FK_{deform_b}")
+                    _add_prop_driver(c_fk, "influence", armature_obj, "CTRL_ROOT", sw_prop, "1.0 - max(0.0, min(1.0, var))")
+
+            ankle_ctrl = f"CTRL_FootRoll_Ankle_{side}"
+            if ankle_ctrl in pose_bones:
+                ik_con = pose_bones[ca].constraints.new("IK")
+                ik_con.name = f"Backlot_CTRL_IK_Leg_{side}"
+                ik_con.target = armature_obj
+                ik_con.subtarget = ankle_ctrl
+                if f"CTRL_Pole_Knee_{side}" in pose_bones:
+                    ik_con.pole_target = armature_obj
+                    ik_con.pole_subtarget = f"CTRL_Pole_Knee_{side}"
+                    ik_con.pole_angle = ik_pole_angles.get(ca, 0.0)
+                ik_con.chain_count = 2
+                ik_con.influence = 0.0
+                _add_prop_driver(ik_con, "influence", armature_obj, "CTRL_ROOT", sw_prop, "max(0.0, min(1.0, var))")
+                constraints_added += 1
+
+                c_ik_rot = _add_copy_rot(ft, ankle_ctrl, f"Backlot_CTRL_IK_Rot_{ft}")
+                c_ik_rot.influence = 0.0
+                _add_prop_driver(c_ik_rot, "influence", armature_obj, "CTRL_ROOT", sw_prop, "max(0.0, min(1.0, var))")
+
+    # Wire PROP_PREVIEW_* socket toggle constraints if any preview mesh is attached
+    prop_preview_wired = 0
+    for obj in bpy.data.objects:
+        if obj.name.startswith("PROP_PREVIEW_") and obj.parent is armature_obj:
+            for con in list(obj.constraints):
+                if con.name in ("Backlot_Prop_R", "Backlot_Prop_L"):
+                    obj.constraints.remove(con)
+            for side_c, bone_c, prop_k in (
+                ("R", "CTRL_Prop_R", "prop_preview_hand_r"),
+                ("L", "CTRL_Prop_L", "prop_preview_hand_l"),
+            ):
+                if bone_c in pose_bones:
+                    con = obj.constraints.new("CHILD_OF")
+                    con.name = f"Backlot_Prop_{side_c}"
+                    con.target = armature_obj
+                    con.subtarget = bone_c
+                    con.influence = 1.0 if side_c == "R" else 0.0
+                    _add_prop_driver(con, "influence", armature_obj, "CTRL_ROOT", prop_k, "max(0.0, min(1.0, var))")
+            prop_preview_wired += 1
+
+    armature_obj["backlot_control_rig"] = True  # type: ignore[index]
+    armature_obj["backlot_prop_preview_socket"] = "R"  # type: ignore[index]
+    bpy.context.view_layer.update()
+
+    return {
+        "armature": armature_obj.name,  # type: ignore[attr-defined]
+        "deform_bone_count": len(deform_heads),
+        "control_bone_count": len(ctrl_specs),
+        "constraints_added": constraints_added,
+        "prop_preview_wired": prop_preview_wired,
+        "control_bones": [s.name for s in ctrl_specs],
+    }
+
+
 def _parse_blender_args(argv: List[str]) -> argparse.Namespace:
     if "--" in argv:
         script_args = argv[argv.index("--") + 1 :]
@@ -716,6 +1372,11 @@ def _parse_blender_args(argv: List[str]) -> argparse.Namespace:
         help="Path to a live rig_calibration.json (backlot-cli live export-rig-calibration); builds an "
         "engine-true rig (exact pivots, 38 fingers, PH_* sockets, LANDMARK_* empties) instead of the legacy starter",
     )
+    parser.add_argument(
+        "--with-control-rig",
+        action="store_true",
+        help="Layer non-deforming CTRL_* IK/FK animator controls onto the generated armature",
+    )
     return parser.parse_args(script_args)
 
 
@@ -729,6 +1390,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     args = _parse_blender_args(sys.argv if argv is None else argv)
+    calib = None
     if args.calibration is not None:
         calib = load_calibration_json(args.calibration)
         arm_obj = build_calibrated_rig(calib)
@@ -739,6 +1401,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         arm_obj = build_starter_rig()
         print(f"[create_starter_rig] built {arm_obj.name} ({len(arm_obj.data.bones)} bones, 30 fps, 1.0 m)")
+
+    if args.with_control_rig:
+        ctrl_summary = build_calibrated_control_rig(arm_obj, calibration_dict=calib)
+        print(
+            f"[create_starter_rig] layered control rig ({ctrl_summary['control_bone_count']} CTRL_* bones, "
+            f"{ctrl_summary['constraints_added']} constraints, {ctrl_summary['deform_bone_count']} deform bones untouched)"
+        )
 
     if args.out is not None:
         out_path = args.out.resolve()
