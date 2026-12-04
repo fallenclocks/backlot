@@ -1,7 +1,8 @@
 use std::{process::ExitCode, time::Duration};
 
 use backlot_bridge::{
-    LiveNativeArg, StudioIpcRequest, StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT,
+    write_file_atomic, LiveNativeArg, RigCalibration, StudioIpcRequest, StudioIpcResponse,
+    DEFAULT_STUDIO_IPC_PORT,
 };
 use backlot_runtime::send_ipc_request;
 
@@ -137,6 +138,8 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--frames"
             | "--fps"
             | "--max-width"
+            | "--out"
+            | "--props"
             | "--timeout-sec" => {
                 i += 2;
             }
@@ -164,7 +167,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|reload|key|skeleton|capture|capture-status|capture-stop> [args...] [--port 7879] [--format human|json]".into(),
+            message: "usage: backlot-cli live <status|trace|call-native|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration> [args...] [--port 7879] [--format human|json]".into(),
             hint: Some("Examples: `backlot-cli live status`, `backlot-cli live skeleton`, `backlot-cli live capture --out-dir ./frames --frames 60 --fps 15`.".into()),
         });
         println!("{}", report.render(format));
@@ -181,6 +184,9 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
         "capture" => cmd_live_capture(port, args, timeout, format),
         "capture-status" => cmd_live_capture_status(port, timeout, format),
         "capture-stop" => cmd_live_capture_stop(port, timeout, format),
+        "export-rig-calibration" | "rig-calibration" => {
+            cmd_live_export_rig_calibration(port, args, RIG_CALIBRATION_TIMEOUT, format)
+        }
         other => {
             let mut report = DiagnosticReport::new("live");
             report.push(Diagnostic {
@@ -189,7 +195,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop.".into()),
+                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -861,6 +867,148 @@ fn cmd_live_capture_stop(port: u16, timeout: Duration, format: OutputFormat) -> 
     }
 }
 
+/// Live skeleton + prop-geometry probing can take noticeably longer than a status ping.
+const RIG_CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Split a `--props m1,m2,...` value into trimmed, non-empty model names.
+fn parse_prop_models(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Engine-agnostic one-glance summary of an exported [`RigCalibration`].
+fn summarize_rig_calibration(calib: &RigCalibration, out: &str) -> serde_json::Value {
+    let sockets: Vec<&str> = calib
+        .prop_sockets
+        .iter()
+        .map(|s| s.bone_name.as_str())
+        .collect();
+    let landmarks: Vec<&str> = calib.landmarks.iter().map(|l| l.id.as_str()).collect();
+    let props: Vec<&str> = calib
+        .prop_geometries
+        .iter()
+        .map(|p| p.model_name.as_str())
+        .collect();
+    serde_json::json!({
+        "out": out,
+        "engine_profile": calib.engine_profile,
+        "game_build": calib.game_build,
+        "actor_handle": calib.actor_handle,
+        "bone_count": calib.bones.len(),
+        "total_bones": calib.total_bones,
+        "sub_skeleton_count": calib.sub_skeletons.len(),
+        "prop_sockets": sockets,
+        "landmarks": landmarks,
+        "prop_geometries": props,
+    })
+}
+
+fn cmd_live_export_rig_calibration(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    const USAGE: &str = "usage: backlot-cli live export-rig-calibration [--actor <handle>] --out <path> [--props <m1,m2,...>] [--port 7879] [--format human|json]";
+    let Some(out_raw) = parse_str_flag(args, "--out") else {
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let actor_raw = parse_u32_flag(args, "--actor", 0);
+    let prop_models = parse_str_flag(args, "--props")
+        .map(|raw| parse_prop_models(&raw))
+        .unwrap_or_default();
+
+    let resp = send_ipc_request(
+        port,
+        &StudioIpcRequest::ExportRigCalibration {
+            actor_raw,
+            prop_models,
+        },
+        timeout,
+    );
+    let calib = match resp {
+        Ok(StudioIpcResponse::RigCalibration(calib)) => *calib,
+        Ok(StudioIpcResponse::Error { message }) => {
+            eprintln!("export-rig-calibration failed: {message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("unexpected IPC response: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("failed to export rig calibration from 127.0.0.1:{port}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let out_path = std::path::PathBuf::from(out_raw);
+    let mut bytes = match serde_json::to_vec_pretty(&calib) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("failed to serialize rig calibration: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    bytes.push(b'\n');
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            eprintln!("failed to create {}: {err}", parent.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = write_file_atomic(&out_path, &bytes) {
+        eprintln!("failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    let summary = summarize_rig_calibration(&calib, &out_path.to_string_lossy());
+    if matches!(format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        let join = |key: &str| -> String {
+            summary[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        };
+        println!(
+            "Rig calibration [{}] build={} actor={} -> {}",
+            calib.engine_profile,
+            calib.game_build,
+            calib.actor_handle,
+            out_path.display()
+        );
+        println!(
+            "  bones={} (total={}) sub-skeletons={} scale={:.3}",
+            calib.bones.len(),
+            calib.total_bones,
+            calib.sub_skeletons.len(),
+            calib.skel_scale
+        );
+        println!("  PH_* sockets ({}): {}", calib.prop_sockets.len(), join("prop_sockets"));
+        println!("  facial landmarks ({}): {}", calib.landmarks.len(), join("landmarks"));
+        println!(
+            "  prop geometries ({}): {}",
+            calib.prop_geometries.len(),
+            join("prop_geometries")
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
     let t = raw.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -1144,5 +1292,106 @@ mod tests {
         assert_eq!(parse_u32_flag(&args, "--fps", 15), 15);
         assert_eq!(parse_u32_flag(&args, "--max-width", 960), 960);
         assert_eq!(parse_u32_flag(&args, "--timeout-sec", 20), 25);
+    }
+
+    const RIG_CALIBRATION_FIXTURE: &str =
+        include_str!("../../../schemas/fixtures/rdr2_human_calibration.json");
+
+    #[test]
+    fn strip_flags_strips_export_rig_calibration_options() {
+        let args: Vec<String> = [
+            "export-rig-calibration",
+            "--actor",
+            "118018",
+            "--out",
+            "C:/tmp/rig_calibration.json",
+            "--props",
+            "model_a,model_b",
+            "--port",
+            "7879",
+            "--format",
+            "json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(strip_flags(&args), vec!["export-rig-calibration"]);
+        assert_eq!(
+            parse_str_flag(&args, "--out").as_deref(),
+            Some("C:/tmp/rig_calibration.json")
+        );
+        assert_eq!(parse_u32_flag(&args, "--actor", 0), 118018);
+        assert_eq!(
+            parse_prop_models(&parse_str_flag(&args, "--props").unwrap()),
+            vec!["model_a".to_string(), "model_b".to_string()]
+        );
+        assert!(parse_prop_models(" , ,").is_empty());
+    }
+
+    #[test]
+    fn summarize_rig_calibration_reports_fixture_counts() {
+        let calib: RigCalibration = serde_json::from_str(RIG_CALIBRATION_FIXTURE).unwrap();
+        let s = summarize_rig_calibration(&calib, "out.json");
+        assert_eq!(s["bone_count"], calib.bones.len());
+        assert_eq!(s["sub_skeleton_count"], 2);
+        assert_eq!(s["prop_sockets"], serde_json::json!(["PH_L_Hand", "PH_R_Hand"]));
+        assert_eq!(s["landmarks"].as_array().unwrap().len(), 4);
+        assert_eq!(s["prop_geometries"].as_array().unwrap().len(), 1);
+        assert_eq!(s["out"], "out.json");
+    }
+
+    #[test]
+    fn export_rig_calibration_roundtrips_over_ipc_and_writes_atomically() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let calib: RigCalibration = serde_json::from_str(RIG_CALIBRATION_FIXTURE).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = calib.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: StudioIpcRequest = backlot_bridge::decode_ipc_line(&line).unwrap();
+            assert_eq!(
+                req,
+                StudioIpcRequest::ExportRigCalibration {
+                    actor_raw: 77,
+                    prop_models: vec!["model_a".into()],
+                }
+            );
+            let resp = StudioIpcResponse::RigCalibration(Box::new(served));
+            let mut out = stream;
+            out.write_all(&backlot_bridge::encode_ipc_line(&resp).unwrap())
+                .unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("backlot_rigcal_{}", std::process::id()));
+        let out_path = dir.join("nested").join("rig_calibration.json");
+        let args: Vec<String> = [
+            "export-rig-calibration",
+            "--actor",
+            "77",
+            "--out",
+            out_path.to_str().unwrap(),
+            "--props",
+            "model_a",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let code = cmd_live_export_rig_calibration(
+            port,
+            &args,
+            Duration::from_secs(5),
+            OutputFormat::Json,
+        );
+        server.join().unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let written: RigCalibration =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(written, calib);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

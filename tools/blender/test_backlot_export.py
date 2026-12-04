@@ -2491,5 +2491,358 @@ class TestSourceTposeNormalization(unittest.TestCase):
             self.assertEqual(corr["MechLeg_FL_Claw"], ident)
 
 
+class TestLiveRigCalibrationParity(unittest.TestCase):
+    """End-to-end pure-Python round-trip parity tests against `schemas/fixtures/rdr2_human_calibration.json`."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.repo_root = TOOLS_BLENDER_DIR.parent.parent
+        cls.fixture_path = cls.repo_root / "schemas" / "fixtures" / "rdr2_human_calibration.json"
+        cls.bones_rs_path = cls.repo_root / "crates" / "backlot-bridge" / "src" / "bones.rs"
+        cls.calib = be.load_rig_calibration(cls.fixture_path)
+
+    def test_extended_62_bone_ids_match_rust_bones_rs_and_calibration_fixture(self) -> None:
+        import re
+
+        self.assertEqual(len(be.RAGE9_BIPED_V1_BONE_IDS), 22)
+        self.assertEqual(
+            be.RAGE9_BIPED_V1_PROP_SOCKET_IDS,
+            {"PH_L_Hand": 60309, "PH_R_Hand": 28422},
+        )
+        self.assertEqual(len(be.RAGE9_BIPED_V1_FINGER_BONE_IDS), 38)
+        self.assertEqual(len(be.RAGE9_BIPED_V1_EXTENDED_BONE_IDS), 62)
+
+        # Parse canonical Rust constants directly from crates/backlot-bridge/src/bones.rs
+        bones_src = self.bones_rs_path.read_text(encoding="utf-8")
+        rust_consts = {
+            k: int(v)
+            for k, v in re.findall(r"pub const ([A-Z0-9_]+): u16 = (\d+);", bones_src)
+        }
+        ext_block = bones_src.split("pub const RAGE9_BIPED_V1_EXTENDED_BONES")[1].split("];")[0]
+        rust_extended = {
+            name: rust_consts[const_name]
+            for name, const_name in re.findall(r'\("([^"]+)",\s*([A-Z0-9_]+)\)', ext_block)
+        }
+        self.assertEqual(len(rust_extended), 62)
+        self.assertEqual(be.RAGE9_BIPED_V1_EXTENDED_BONE_IDS, rust_extended)
+
+        # Every one of the 62 extended bones resolves to its exact Rust canonical u16 ID (never FNV-1a).
+        used: set[int] = set()
+        for name, expected_id in rust_extended.items():
+            resolved = be.resolve_bclip_bone_id(name, used)
+            self.assertEqual(resolved, expected_id, f"canonical bone_id mismatch for {name}")
+        self.assertEqual(len(used), 62)
+        self.assertEqual(be.resolve_bclip_bone_id("SKEL_L_Finger11"), 4169)
+        self.assertEqual(be.resolve_bclip_bone_id("PH_L_Hand"), 60309)
+        self.assertEqual(be.resolve_bclip_bone_id("PH_R_Hand"), 28422)
+
+        # Verify fixture canonical_bone_id entries match resolve_bclip_bone_id 1-to-1.
+        fixture_canon = {
+            b["name"]: int(b["canonical_bone_id"])
+            for b in self.calib["bones"]
+            if b.get("canonical_bone_id") is not None
+        }
+        self.assertEqual(fixture_canon, rust_extended)
+
+        # PH_L_Hand / PH_R_Hand are canonical prop sockets, not excluded secondary physics bones.
+        self.assertFalse(be._is_secondary_physics_bone("PH_L_Hand"))
+        self.assertFalse(be._is_secondary_physics_bone("PH_R_Hand"))
+        self.assertTrue(be._is_secondary_physics_bone("PH_Hair_01"))
+
+        # Custom unmapped bones never collide with any of the 62 canonical IDs.
+        custom_id = be.resolve_bclip_bone_id("CUSTOM_Extra_Prop_Bone")
+        self.assertNotIn(custom_id, be._CANONICAL_BONE_IDS)
+
+    def test_calibration_helpers_world_pose_sockets_and_landmarks(self) -> None:
+        head_pos, head_rot = be.calibration_bone_world_pose(self.calib, "SKEL_Head")
+        raw_head = next(b for b in self.calib["bones"] if b["name"] == "SKEL_Head")
+        self.assertLess(be._vec_dist(head_pos, tuple(raw_head["rest_obj_pos"])), 1e-6)
+        self.assertLess(_quat_angle_between_deg(head_rot, tuple(raw_head["rest_obj_rot"])), 1e-4)
+
+        for side, bone_name in (("l", "PH_L_Hand"), ("r", "PH_R_Hand")):
+            ps = be.calibration_prop_socket_transform(self.calib, side)
+            self.assertEqual(ps["bone_name"], bone_name)
+            raw_sock = next(b for b in self.calib["bones"] if b["name"] == bone_name)
+            self.assertLess(be._vec_dist(ps["position"], tuple(raw_sock["rest_obj_pos"])), 1e-6)
+            self.assertLess(_quat_angle_between_deg(ps["rotation_xyzw"], tuple(raw_sock["rest_obj_rot"])), 1e-4)
+
+        mouth_pos = be.calibration_landmark_world_pos(self.calib, "face.mouth_center")
+        mouth_alias = be.calibration_landmark_world_pos(self.calib, "LANDMARK_face_mouth_center")
+        self.assertLess(be._vec_dist(mouth_pos, mouth_alias), 1e-9)
+        raw_mouth = next(lm for lm in self.calib["landmarks"] if lm["id"] == "face.mouth_center")
+        expected_mouth = (
+            head_pos[0] + raw_mouth["local_from_anchor_m"][0],
+            head_pos[1] + raw_mouth["local_from_anchor_m"][1],
+            head_pos[2] + raw_mouth["local_from_anchor_m"][2],
+        )
+        self.assertLess(be._vec_dist(mouth_pos, expected_mouth), 1e-4)
+
+    def test_spec_from_rig_calibration_places_bones_sockets_fingers_and_landmarks_within_0_1mm(self) -> None:
+        # Legacy starter spec remains intact (22 core bones).
+        self.assertEqual(len(csr.RAGE9_BIPED_V1_SPEC), 22)
+
+        spec = csr.spec_from_rig_calibration(self.calib)
+        self.assertEqual(spec.engine_profile, self.calib["engine_profile"])
+        self.assertEqual(len(spec.bones), 62)
+
+        raw_by_name = {b["name"]: b for b in self.calib["bones"]}
+        # Every core bone, PH_*_Hand socket, and all 38 fingers sit within < 0.1 mm of calibration rest_obj_pos.
+        checked_fingers = 0
+        for bname, _parent, head, _tail, _conn in spec.bones:
+            expected_pos = tuple(float(v) for v in raw_by_name[bname]["rest_obj_pos"])
+            err_m = be._vec_dist(head, expected_pos)
+            self.assertLess(err_m, 1e-4, f"{bname} head error {err_m * 1000:.4f} mm >= 0.1 mm")
+            if bname in be.RAGE9_BIPED_V1_FINGER_BONE_IDS:
+                checked_fingers += 1
+        self.assertEqual(checked_fingers, 38)
+
+        # Spot-check SKEL_Head, PH_R_Hand, PH_L_Hand explicitly.
+        self.assertLess(be._vec_dist(spec.head("SKEL_Head"), tuple(raw_by_name["SKEL_Head"]["rest_obj_pos"])), 1e-4)
+        self.assertLess(be._vec_dist(spec.head("PH_R_Hand"), tuple(raw_by_name["PH_R_Hand"]["rest_obj_pos"])), 1e-4)
+        self.assertLess(be._vec_dist(spec.head("PH_L_Hand"), tuple(raw_by_name["PH_L_Hand"]["rest_obj_pos"])), 1e-4)
+
+        # Landmarks match within < 0.1 mm and map to expected LANDMARK_* empty names.
+        for lm_id, expected_empty in (
+            ("face.mouth_center", "LANDMARK_face_mouth_center"),
+            ("face.nose_tip", "LANDMARK_face_nose_tip"),
+            ("face.jaw_hinge", "LANDMARK_face_jaw_hinge"),
+            ("pelvis.corridor_entry", "LANDMARK_pelvis_corridor_entry"),
+        ):
+            self.assertEqual(csr.landmark_empty_name(lm_id), expected_empty)
+            self.assertIn(lm_id, spec.landmarks)
+            err_m = be._vec_dist(
+                spec.landmarks[lm_id],
+                be.calibration_landmark_world_pos(self.calib, lm_id),
+            )
+            self.assertLess(err_m, 1e-4, f"landmark {lm_id} error {err_m * 1000:.4f} mm >= 0.1 mm")
+
+        # Prop preview helper sits in the exact PH_R_Hand socket frame.
+        self.assertIsNotNone(spec.prop_preview)
+        assert spec.prop_preview is not None
+        self.assertEqual(spec.prop_preview["parent_bone"], "PH_R_Hand")
+        ph_r = be.calibration_prop_socket_transform(self.calib, "r")
+        self.assertLess(be._vec_dist(spec.prop_preview["world_pos"], ph_r["position"]), 1e-4)
+
+    def test_bclip_pose_deltas_finger_curls_and_prop_socket_roundtrip_within_1mm_0_5deg(self) -> None:
+        # Realistic arm raise + forearm flex + wrist twist + multi-finger curl + PH_R_Hand orientation.
+        authored_deltas: Dict[str, Tuple[float, float, float, float]] = {
+            "SKEL_Spine3": be._axis_angle_quat("X", 8.0),
+            "SKEL_R_UpperArm": be._quat_normalize(
+                be._quat_mul(be._axis_angle_quat("X", -35.0), be._axis_angle_quat("Y", 22.0))
+            ),
+            "SKEL_R_Forearm": be._axis_angle_quat("Z", 48.0),
+            "SKEL_R_Hand": be._axis_angle_quat("Y", -15.0),
+            "PH_R_Hand": be._axis_angle_quat("X", 12.0),
+            "SKEL_R_Finger00": be._axis_angle_quat("Z", -18.0),
+            "SKEL_R_Finger01": be._axis_angle_quat("Y", 25.0),
+            "SKEL_R_Finger02": be._axis_angle_quat("Y", 30.0),
+            "SKEL_R_Finger10": be._axis_angle_quat("Y", 15.0),
+            "SKEL_R_Finger11": be._axis_angle_quat("Y", 45.0),
+            "SKEL_R_Finger12": be._axis_angle_quat("Y", 55.0),
+            "SKEL_R_Finger13": be._axis_angle_quat("Y", 40.0),
+            "SKEL_R_Finger21": be._axis_angle_quat("Y", 50.0),
+            "SKEL_R_Finger22": be._axis_angle_quat("Y", 60.0),
+            "SKEL_L_Finger11": be._axis_angle_quat("Y", -35.0),
+        }
+
+        # Serialize through real .bclip binary wire format and decode back i16-quantized quaternions.
+        tracks = [
+            be.BclipBoneTrack(
+                bone_id=be.resolve_bclip_bone_id(bname),
+                rotations=[q, q],
+            )
+            for bname, q in authored_deltas.items()
+        ]
+        clip = be.BclipData(
+            clip_name="calib_roundtrip_test",
+            fps=30,
+            frame_count=2,
+            duration_ms=33,
+            tracks=tracks,
+        )
+        raw = be.serialize_bclip(clip)
+        info = be.verify_bclip_bytes(raw)
+        self.assertEqual(info["bone_count"], len(tracks))
+
+        # Decode quantized frame-0 quaternions from the serialized .bclip buffer.
+        id_to_name = {be.resolve_bclip_bone_id(b): b for b in authored_deltas}
+        decoded_deltas: Dict[str, Tuple[float, float, float, float]] = {}
+        header_sz = be._BCLIP_HEADER_STRUCT.size
+        desc_sz = be._BCLIP_TRACK_DESC_STRUCT.size
+        q_sz = be._BCLIP_VEC4_I16_STRUCT.size
+        data_offset = header_sz + len(tracks) * desc_sz
+        for i in range(len(tracks)):
+            bid, flags = be._BCLIP_TRACK_DESC_STRUCT.unpack_from(raw, header_sz + i * desc_sz)
+            self.assertEqual(flags & 0x01, 0)
+            self.assertNotEqual(flags & 0x02, 0)
+            qx_i, qy_i, qz_i, qw_i = be._BCLIP_VEC4_I16_STRUCT.unpack_from(raw, data_offset)
+            data_offset += clip.frame_count * q_sz
+            q_dec = be._quat_normalize((qx_i / 32767.0, qy_i / 32767.0, qz_i / 32767.0, qw_i / 32767.0))
+            decoded_deltas[id_to_name[bid]] = q_dec
+
+        # Evaluate posed world transforms from decoded .bclip tracks and check < 1 mm / < 0.5 deg parity.
+        decoded_world = be.calibration_fk_world_poses(self.calib, rotation_deltas=decoded_deltas)
+        ph_r = be.calibration_prop_socket_transform(self.calib, "r")
+        mouth_pos = be.calibration_landmark_world_pos(self.calib, "face.mouth_center")
+        head_pos, head_rot = be.calibration_bone_world_pose(self.calib, "SKEL_Head")
+        oral_off, oral_rot = be.compute_socket_local_transform_pure(
+            mouth_pos, (0.0, 0.0, 0.0, 1.0), head_pos, head_rot
+        )
+        prop_off, prop_rot = be.compute_socket_local_transform_pure(
+            ph_r["position"], ph_r["rotation_xyzw"], *be.calibration_bone_world_pose(self.calib, "PH_R_Hand")
+        )
+
+        export_payload = {
+            "pose_deltas": authored_deltas,
+            "bones": {
+                bname: {"position": pos, "rotation_xyzw": rot}
+                for bname, (pos, rot) in decoded_world.items()
+            },
+            "landmarks": {
+                lm["id"]: be.calibration_landmark_world_pos(self.calib, lm["id"])
+                for lm in self.calib["landmarks"]
+            },
+            "sockets": [
+                be.SocketData(
+                    name="oral_cavity",
+                    parent_bone="SKEL_Head",
+                    offset_local=oral_off,
+                    rotation_deg=oral_rot,
+                    kind="corridor",
+                    anchor_landmark="face.mouth_center",
+                ),
+                be.SocketData(
+                    name="prop_hand_r",
+                    parent_bone="PH_R_Hand",
+                    offset_local=prop_off,
+                    rotation_deg=prop_rot,
+                    kind="point",
+                    anchor_landmark="hand.prop_socket_r",
+                    grasp_archetype="cylinder_wrap",
+                ),
+            ],
+            "tracks": tracks,
+        }
+        report = be.validate_export_against_calibration(export_payload, self.calib)
+        self.assertTrue(report["ok"], f"round-trip parity failed: {report['errors']}")
+        self.assertLess(report["max_pos_err_mm"], 1.0)
+        self.assertLess(report["max_rot_err_deg"], 0.5)
+        self.assertGreaterEqual(report["checked"]["bones"], 62)
+        self.assertEqual(report["checked"]["landmarks"], 4)
+        self.assertEqual(report["checked"]["sockets"], 2)
+
+        # Negative test: drifting SKEL_Head by 3 mm or rotating PH_R_Hand by 2 deg must fail validation.
+        bad_payload = dict(export_payload)
+        bad_bones = dict(export_payload["bones"])
+        hx, hy, hz = bad_bones["SKEL_Head"]["position"]
+        bad_bones["SKEL_Head"] = {
+            "position": (hx, hy, hz + 0.003),
+            "rotation_xyzw": bad_bones["SKEL_Head"]["rotation_xyzw"],
+        }
+        bad_bones["PH_R_Hand"] = {
+            "position": bad_bones["PH_R_Hand"]["position"],
+            "rotation_xyzw": be._quat_mul(
+                be._axis_angle_quat("Z", 2.0), bad_bones["PH_R_Hand"]["rotation_xyzw"]
+            ),
+        }
+        bad_payload["bones"] = bad_bones
+        bad_report = be.validate_export_against_calibration(bad_payload, self.calib)
+        self.assertFalse(bad_report["ok"])
+        self.assertGreaterEqual(bad_report["max_pos_err_mm"], 2.9)
+        self.assertGreaterEqual(bad_report["max_rot_err_deg"], 1.9)
+
+    def test_socket_anchor_landmark_and_grasp_archetype_manifest_export(self) -> None:
+        scene = be.SceneExportData(
+            pack_id="test.calib-pack",
+            pack_name="Calibrated Test Pack",
+            pack_version="0.1.0",
+            scene_id="calib_scene",
+            display_name="Calibrated Scene",
+            fps=30,
+            unit_scale=1.0,
+            roles=[
+                be.RoleData(
+                    slot="initiator",
+                    anim_dict="test@calib",
+                    bones=list(be.RAGE9_BIPED_V1_BONE_IDS.keys()),
+                )
+            ],
+            nodes=[
+                be.NodeData(
+                    id="idle",
+                    start_frame=1,
+                    end_frame=31,
+                    duration_sec=1.0,
+                    posture_in="standing",
+                    posture_out="standing",
+                )
+            ],
+            sockets=[
+                be.SocketData(
+                    name="oral_cavity",
+                    parent_bone="SKEL_Head",
+                    offset_local=(0.007, -0.088, -0.045),
+                    kind="corridor",
+                    entry_radius_m=0.025,
+                    min_depth_m=0.02,
+                    max_depth_m=0.14,
+                    anchor_landmark="face.mouth_center",
+                ),
+                be.SocketData(
+                    name="prop_hand_r",
+                    parent_bone="PH_R_Hand",
+                    offset_local=(0.0, 0.0, 0.0),
+                    kind="point",
+                    anchor_landmark="hand.prop_socket_r",
+                    grasp_archetype="cylinder_wrap",
+                ),
+            ],
+        )
+        self.assertEqual(be.validate_scene_export(scene), [])
+        toml_text = be.render_manifest_toml(scene)
+        self.assertIn('anchor_landmark = "face.mouth_center"', toml_text)
+        self.assertIn('anchor_landmark = "hand.prop_socket_r"', toml_text)
+        self.assertIn('grasp_archetype = "cylinder_wrap"', toml_text)
+
+        # Invalid grasp archetype & malformed landmark id must be caught by validator.
+        scene.sockets[1].grasp_archetype = "bad_grasp"
+        scene.sockets[0].anchor_landmark = "Bad Landmark!"
+        errs = be.validate_scene_export(scene)
+        self.assertTrue(any("grasp_archetype" in e for e in errs))
+        self.assertTrue(any("anchor_landmark" in e for e in errs))
+
+    def test_body_kit_calibration_aligns_rig_corridors_and_metrics(self) -> None:
+        import backlot_body_kit as bbk
+
+        specs = bbk.get_tier1_bone_specs(include_probe_chain=True, calibration=self.calib)
+        by_name = {s[0]: s for s in specs}
+        raw_head = next(b for b in self.calib["bones"] if b["name"] == "SKEL_Head")
+        self.assertLess(be._vec_dist(by_name["SKEL_Head"][2], tuple(raw_head["rest_obj_pos"])), 1e-4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = bbk.export_body_pack_pure(Path(tmp), calibration=self.calib)
+            self.assertEqual(report["calibration_profile"], self.calib["engine_profile"])
+            self.assertTrue(report["weight_audit"]["passed"], f"weight audit failed: {report['weight_audit']}")
+
+            raw_mouth = next(lm for lm in self.calib["landmarks"] if lm["id"] == "face.mouth_center")
+            raw_pel = next(lm for lm in self.calib["landmarks"] if lm["id"] == "pelvis.corridor_entry")
+            self.assertLess(
+                be._vec_dist(tuple(report["bsdfs"]["head_oral"]["entry_local"]), tuple(raw_mouth["local_from_anchor_m"])),
+                1e-4,
+            )
+            self.assertLess(
+                be._vec_dist(tuple(report["bsdfs"]["pelvis_corridor"]["entry_local"]), tuple(raw_pel["local_from_anchor_m"])),
+                1e-4,
+            )
+            self.assertGreater(report["metrics_mm"]["pelvis_height_mm"], 400)
+            self.assertGreater(report["metrics_mm"]["shoulder_height_mm"], report["metrics_mm"]["pelvis_height_mm"])
+
+            # Verify --calibration CLI flag parses cleanly.
+            parsed = bbk._parse_cli_args(
+                ["backlot_body_kit.py", "--build-test-pack", tmp, "--calibration", str(self.fixture_path)]
+            )
+            self.assertEqual(parsed.calibration, self.fixture_path)
+
+
 if __name__ == "__main__":
     unittest.main()
