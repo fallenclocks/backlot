@@ -26,6 +26,52 @@ pub const SKEL_R_THIGH: u16 = 51826;
 pub const SKEL_R_CALF: u16 = 36864;
 pub const SKEL_R_FOOT: u16 = 52301;
 
+// --- Prop Hand Sockets (`PH_*_Hand`) ---
+pub const PH_L_HAND: u16 = 60309;
+pub const PH_R_HAND: u16 = 28422;
+
+// --- Left Hand Finger Phalanges (19 bones: 3 thumb + 4×4 fingers) ---
+pub const SKEL_L_FINGER00: u16 = 26610;
+pub const SKEL_L_FINGER01: u16 = 4089;
+pub const SKEL_L_FINGER02: u16 = 4090;
+pub const SKEL_L_FINGER10: u16 = 26611;
+pub const SKEL_L_FINGER11: u16 = 4169;
+pub const SKEL_L_FINGER12: u16 = 4170;
+pub const SKEL_L_FINGER13: u16 = 4171;
+pub const SKEL_L_FINGER20: u16 = 26612;
+pub const SKEL_L_FINGER21: u16 = 4185;
+pub const SKEL_L_FINGER22: u16 = 4186;
+pub const SKEL_L_FINGER23: u16 = 4187;
+pub const SKEL_L_FINGER30: u16 = 26613;
+pub const SKEL_L_FINGER31: u16 = 4137;
+pub const SKEL_L_FINGER32: u16 = 4138;
+pub const SKEL_L_FINGER33: u16 = 4139;
+pub const SKEL_L_FINGER40: u16 = 26614;
+pub const SKEL_L_FINGER41: u16 = 4153;
+pub const SKEL_L_FINGER42: u16 = 4154;
+pub const SKEL_L_FINGER43: u16 = 4155;
+
+// --- Right Hand Finger Phalanges (19 bones: 3 thumb + 4×4 fingers) ---
+pub const SKEL_R_FINGER00: u16 = 58866;
+pub const SKEL_R_FINGER01: u16 = 64016;
+pub const SKEL_R_FINGER02: u16 = 64017;
+pub const SKEL_R_FINGER10: u16 = 58867;
+pub const SKEL_R_FINGER11: u16 = 64096;
+pub const SKEL_R_FINGER12: u16 = 64097;
+pub const SKEL_R_FINGER13: u16 = 64098;
+pub const SKEL_R_FINGER20: u16 = 58868;
+pub const SKEL_R_FINGER21: u16 = 64112;
+pub const SKEL_R_FINGER22: u16 = 64113;
+pub const SKEL_R_FINGER23: u16 = 64114;
+pub const SKEL_R_FINGER30: u16 = 58869;
+pub const SKEL_R_FINGER31: u16 = 64064;
+pub const SKEL_R_FINGER32: u16 = 64065;
+pub const SKEL_R_FINGER33: u16 = 64066;
+pub const SKEL_R_FINGER40: u16 = 58870;
+pub const SKEL_R_FINGER41: u16 = 64080;
+pub const SKEL_R_FINGER42: u16 = 64081;
+pub const SKEL_R_FINGER43: u16 = 64082;
+
 /// Canonical `rage9_biped_v1` skeleton bone registry (`(name, bone_id)`).
 pub const RAGE9_BIPED_V1_BONES: &[(&str, u16)] = &[
     ("SKEL_ROOT", SKEL_ROOT),
@@ -52,25 +98,139 @@ pub const RAGE9_BIPED_V1_BONES: &[(&str, u16)] = &[
     ("SKEL_R_Foot", SKEL_R_FOOT),
 ];
 
-/// Look up a canonical `rage9_biped_v1` bone ID by its exact skeleton bone name.
+/// Canonical prop-hand attachment sockets (`PH_L_Hand`, `PH_R_Hand`).
+pub const RAGE9_BIPED_V1_PROP_SOCKETS: &[(&str, u16)] = &[
+    ("PH_L_Hand", PH_L_HAND),
+    ("PH_R_Hand", PH_R_HAND),
+];
+
+/// All 38 canonical finger phalanx bones (`SKEL_{L,R}_Finger00..43`).
+pub const RAGE9_BIPED_V1_FINGER_BONES: &[(&str, u16)] = &[
+    ("SKEL_L_Finger00", SKEL_L_FINGER00),
+    ("SKEL_L_Finger01", SKEL_L_FINGER01),
+    ("SKEL_L_Finger02", SKEL_L_FINGER02),
+    ("SKEL_L_Finger10", SKEL_L_FINGER10),
+    ("SKEL_L_Finger11", SKEL_L_FINGER11),
+    ("SKEL_L_Finger12", SKEL_L_FINGER12),
+    ("SKEL_L_Finger13", SKEL_L_FINGER13),
+    ("SKEL_L_Finger20", SKEL_L_FINGER20),
+    ("SKEL_L_Finger21", SKEL_L_FINGER21),
+    ("SKEL_L_Finger22", SKEL_L_FINGER22),
+    ("SKEL_L_Finger23", SKEL_L_FINGER23),
+    ("SKEL_L_Finger30", SKEL_L_FINGER30),
+    ("SKEL_L_Finger31", SKEL_L_FINGER31),
+    ("SKEL_L_Finger32", SKEL_L_FINGER32),
+    ("SKEL_L_Finger33", SKEL_L_FINGER33),
+    ("SKEL_L_Finger40", SKEL_L_FINGER40),
+    ("SKEL_L_Finger41", SKEL_L_FINGER41),
+    ("SKEL_L_Finger42", SKEL_L_FINGER42),
+    ("SKEL_L_Finger43", SKEL_L_FINGER43),
+    ("SKEL_R_Finger00", SKEL_R_FINGER00),
+    ("SKEL_R_Finger01", SKEL_R_FINGER01),
+    ("SKEL_R_Finger02", SKEL_R_FINGER02),
+    ("SKEL_R_Finger10", SKEL_R_FINGER10),
+    ("SKEL_R_Finger11", SKEL_R_FINGER11),
+    ("SKEL_R_Finger12", SKEL_R_FINGER12),
+    ("SKEL_R_Finger13", SKEL_R_FINGER13),
+    ("SKEL_R_Finger20", SKEL_R_FINGER20),
+    ("SKEL_R_Finger21", SKEL_R_FINGER21),
+    ("SKEL_R_Finger22", SKEL_R_FINGER22),
+    ("SKEL_R_Finger23", SKEL_R_FINGER23),
+    ("SKEL_R_Finger30", SKEL_R_FINGER30),
+    ("SKEL_R_Finger31", SKEL_R_FINGER31),
+    ("SKEL_R_Finger32", SKEL_R_FINGER32),
+    ("SKEL_R_Finger33", SKEL_R_FINGER33),
+    ("SKEL_R_Finger40", SKEL_R_FINGER40),
+    ("SKEL_R_Finger41", SKEL_R_FINGER41),
+    ("SKEL_R_Finger42", SKEL_R_FINGER42),
+    ("SKEL_R_Finger43", SKEL_R_FINGER43),
+];
+
+/// Full 62-bone extended registry (22 core + 2 `PH_*_Hand` sockets + 38 finger phalanges).
+pub const RAGE9_BIPED_V1_EXTENDED_BONES: &[(&str, u16)] = &[
+    ("SKEL_ROOT", SKEL_ROOT),
+    ("SKEL_Pelvis", SKEL_PELVIS),
+    ("SKEL_Spine0", SKEL_SPINE0),
+    ("SKEL_Spine1", SKEL_SPINE1),
+    ("SKEL_Spine2", SKEL_SPINE2),
+    ("SKEL_Spine3", SKEL_SPINE3),
+    ("SKEL_Neck_1", SKEL_NECK_1),
+    ("SKEL_Head", SKEL_HEAD),
+    ("SKEL_L_Clavicle", SKEL_L_CLAVICLE),
+    ("SKEL_L_UpperArm", SKEL_L_UPPER_ARM),
+    ("SKEL_L_Forearm", SKEL_L_FOREARM),
+    ("SKEL_L_Hand", SKEL_L_HAND),
+    ("SKEL_R_Clavicle", SKEL_R_CLAVICLE),
+    ("SKEL_R_UpperArm", SKEL_R_UPPER_ARM),
+    ("SKEL_R_Forearm", SKEL_R_FOREARM),
+    ("SKEL_R_Hand", SKEL_R_HAND),
+    ("SKEL_L_Thigh", SKEL_L_THIGH),
+    ("SKEL_L_Calf", SKEL_L_CALF),
+    ("SKEL_L_Foot", SKEL_L_FOOT),
+    ("SKEL_R_Thigh", SKEL_R_THIGH),
+    ("SKEL_R_Calf", SKEL_R_CALF),
+    ("SKEL_R_Foot", SKEL_R_FOOT),
+    ("PH_L_Hand", PH_L_HAND),
+    ("PH_R_Hand", PH_R_HAND),
+    ("SKEL_L_Finger00", SKEL_L_FINGER00),
+    ("SKEL_L_Finger01", SKEL_L_FINGER01),
+    ("SKEL_L_Finger02", SKEL_L_FINGER02),
+    ("SKEL_L_Finger10", SKEL_L_FINGER10),
+    ("SKEL_L_Finger11", SKEL_L_FINGER11),
+    ("SKEL_L_Finger12", SKEL_L_FINGER12),
+    ("SKEL_L_Finger13", SKEL_L_FINGER13),
+    ("SKEL_L_Finger20", SKEL_L_FINGER20),
+    ("SKEL_L_Finger21", SKEL_L_FINGER21),
+    ("SKEL_L_Finger22", SKEL_L_FINGER22),
+    ("SKEL_L_Finger23", SKEL_L_FINGER23),
+    ("SKEL_L_Finger30", SKEL_L_FINGER30),
+    ("SKEL_L_Finger31", SKEL_L_FINGER31),
+    ("SKEL_L_Finger32", SKEL_L_FINGER32),
+    ("SKEL_L_Finger33", SKEL_L_FINGER33),
+    ("SKEL_L_Finger40", SKEL_L_FINGER40),
+    ("SKEL_L_Finger41", SKEL_L_FINGER41),
+    ("SKEL_L_Finger42", SKEL_L_FINGER42),
+    ("SKEL_L_Finger43", SKEL_L_FINGER43),
+    ("SKEL_R_Finger00", SKEL_R_FINGER00),
+    ("SKEL_R_Finger01", SKEL_R_FINGER01),
+    ("SKEL_R_Finger02", SKEL_R_FINGER02),
+    ("SKEL_R_Finger10", SKEL_R_FINGER10),
+    ("SKEL_R_Finger11", SKEL_R_FINGER11),
+    ("SKEL_R_Finger12", SKEL_R_FINGER12),
+    ("SKEL_R_Finger13", SKEL_R_FINGER13),
+    ("SKEL_R_Finger20", SKEL_R_FINGER20),
+    ("SKEL_R_Finger21", SKEL_R_FINGER21),
+    ("SKEL_R_Finger22", SKEL_R_FINGER22),
+    ("SKEL_R_Finger23", SKEL_R_FINGER23),
+    ("SKEL_R_Finger30", SKEL_R_FINGER30),
+    ("SKEL_R_Finger31", SKEL_R_FINGER31),
+    ("SKEL_R_Finger32", SKEL_R_FINGER32),
+    ("SKEL_R_Finger33", SKEL_R_FINGER33),
+    ("SKEL_R_Finger40", SKEL_R_FINGER40),
+    ("SKEL_R_Finger41", SKEL_R_FINGER41),
+    ("SKEL_R_Finger42", SKEL_R_FINGER42),
+    ("SKEL_R_Finger43", SKEL_R_FINGER43),
+];
+
+/// Look up any canonical `rage9_biped_v1` bone, `PH_*_Hand` socket, or finger phalanx ID by name.
 pub fn bone_name_to_id(name: &str) -> Option<u16> {
-    RAGE9_BIPED_V1_BONES
+    RAGE9_BIPED_V1_EXTENDED_BONES
         .iter()
         .find_map(|&(bone_name, id)| (bone_name == name).then_some(id))
 }
 
-/// Look up a canonical `rage9_biped_v1` bone name by its `u16` bone ID.
+/// Look up any canonical `rage9_biped_v1` bone, `PH_*_Hand` socket, or finger phalanx name by `u16` ID.
 pub fn bone_id_to_name(id: u16) -> Option<&'static str> {
-    RAGE9_BIPED_V1_BONES
+    RAGE9_BIPED_V1_EXTENDED_BONES
         .iter()
         .find_map(|&(bone_name, bone_id)| (bone_id == id).then_some(bone_name))
 }
 
 /// Resolve any skeleton bone name to a deterministic `u16` bone ID.
 ///
-/// Returns the canonical `rage9_biped_v1` ID when matched; otherwise computes the
-/// exact same folded 64-bit FNV-1a ID (skipping `0` and all 22 canonical IDs) as
-/// `tools/blender/backlot_export.py::resolve_bclip_bone_id`.
+/// Returns the canonical `rage9_biped_v1` (core, `PH_*_Hand`, or finger) ID when matched;
+/// otherwise computes the exact same folded 64-bit FNV-1a ID (skipping `0` and all 62 canonical IDs)
+/// as `tools/blender/backlot_export.py::resolve_bclip_bone_id`.
 pub fn resolve_bone_id(name: &str) -> u16 {
     if let Some(canonical) = bone_name_to_id(name) {
         return canonical;
@@ -78,12 +238,115 @@ pub fn resolve_bone_id(name: &str) -> u16 {
     let h = crate::types::hash_canonical_str(name);
     let mut cand = (((h >> 48) ^ (h >> 32) ^ (h >> 16) ^ h) & 0xFFFF) as u16;
     for _ in 0..=u16::MAX {
-        if cand != 0 && !is_canonical_biped_bone(cand) {
+        if cand != 0 && !is_canonical_extended_bone(cand) {
             return cand;
         }
         cand = cand.wrapping_add(1);
     }
     cand
+}
+
+/// Returns `true` if `bone_id` is one of the 2 canonical `PH_{L,R}_Hand` prop sockets.
+pub const fn is_canonical_prop_socket(bone_id: u16) -> bool {
+    matches!(bone_id, PH_L_HAND | PH_R_HAND)
+}
+
+/// Returns `true` if `bone_id` is one of the 38 canonical `SKEL_{L,R}_Finger*` phalanx bones.
+pub const fn is_canonical_finger_bone(bone_id: u16) -> bool {
+    matches!(
+        bone_id,
+        SKEL_L_FINGER00
+            | SKEL_L_FINGER01
+            | SKEL_L_FINGER02
+            | SKEL_L_FINGER10
+            | SKEL_L_FINGER11
+            | SKEL_L_FINGER12
+            | SKEL_L_FINGER13
+            | SKEL_L_FINGER20
+            | SKEL_L_FINGER21
+            | SKEL_L_FINGER22
+            | SKEL_L_FINGER23
+            | SKEL_L_FINGER30
+            | SKEL_L_FINGER31
+            | SKEL_L_FINGER32
+            | SKEL_L_FINGER33
+            | SKEL_L_FINGER40
+            | SKEL_L_FINGER41
+            | SKEL_L_FINGER42
+            | SKEL_L_FINGER43
+            | SKEL_R_FINGER00
+            | SKEL_R_FINGER01
+            | SKEL_R_FINGER02
+            | SKEL_R_FINGER10
+            | SKEL_R_FINGER11
+            | SKEL_R_FINGER12
+            | SKEL_R_FINGER13
+            | SKEL_R_FINGER20
+            | SKEL_R_FINGER21
+            | SKEL_R_FINGER22
+            | SKEL_R_FINGER23
+            | SKEL_R_FINGER30
+            | SKEL_R_FINGER31
+            | SKEL_R_FINGER32
+            | SKEL_R_FINGER33
+            | SKEL_R_FINGER40
+            | SKEL_R_FINGER41
+            | SKEL_R_FINGER42
+            | SKEL_R_FINGER43
+    )
+}
+
+/// Returns `true` if `bone_id` is in the 62-bone extended registry (core + prop sockets + fingers).
+pub const fn is_canonical_extended_bone(bone_id: u16) -> bool {
+    is_canonical_biped_bone(bone_id)
+        || is_canonical_prop_socket(bone_id)
+        || is_canonical_finger_bone(bone_id)
+}
+
+/// Return the canonical parent bone ID across all 62 extended `rage9_biped_v1` bones.
+pub const fn extended_bone_parent_id(bone_id: u16) -> Option<u16> {
+    if let Some(p) = bone_parent_id(bone_id) {
+        return Some(p);
+    }
+    match bone_id {
+        PH_L_HAND => Some(SKEL_L_HAND),
+        PH_R_HAND => Some(SKEL_R_HAND),
+        SKEL_L_FINGER00 | SKEL_L_FINGER10 | SKEL_L_FINGER20 | SKEL_L_FINGER30 | SKEL_L_FINGER40 => {
+            Some(SKEL_L_HAND)
+        }
+        SKEL_L_FINGER01 => Some(SKEL_L_FINGER00),
+        SKEL_L_FINGER02 => Some(SKEL_L_FINGER01),
+        SKEL_L_FINGER11 => Some(SKEL_L_FINGER10),
+        SKEL_L_FINGER12 => Some(SKEL_L_FINGER11),
+        SKEL_L_FINGER13 => Some(SKEL_L_FINGER12),
+        SKEL_L_FINGER21 => Some(SKEL_L_FINGER20),
+        SKEL_L_FINGER22 => Some(SKEL_L_FINGER21),
+        SKEL_L_FINGER23 => Some(SKEL_L_FINGER22),
+        SKEL_L_FINGER31 => Some(SKEL_L_FINGER30),
+        SKEL_L_FINGER32 => Some(SKEL_L_FINGER31),
+        SKEL_L_FINGER33 => Some(SKEL_L_FINGER32),
+        SKEL_L_FINGER41 => Some(SKEL_L_FINGER40),
+        SKEL_L_FINGER42 => Some(SKEL_L_FINGER41),
+        SKEL_L_FINGER43 => Some(SKEL_L_FINGER42),
+        SKEL_R_FINGER00 | SKEL_R_FINGER10 | SKEL_R_FINGER20 | SKEL_R_FINGER30 | SKEL_R_FINGER40 => {
+            Some(SKEL_R_HAND)
+        }
+        SKEL_R_FINGER01 => Some(SKEL_R_FINGER00),
+        SKEL_R_FINGER02 => Some(SKEL_R_FINGER01),
+        SKEL_R_FINGER11 => Some(SKEL_R_FINGER10),
+        SKEL_R_FINGER12 => Some(SKEL_R_FINGER11),
+        SKEL_R_FINGER13 => Some(SKEL_R_FINGER12),
+        SKEL_R_FINGER21 => Some(SKEL_R_FINGER20),
+        SKEL_R_FINGER22 => Some(SKEL_R_FINGER21),
+        SKEL_R_FINGER23 => Some(SKEL_R_FINGER22),
+        SKEL_R_FINGER31 => Some(SKEL_R_FINGER30),
+        SKEL_R_FINGER32 => Some(SKEL_R_FINGER31),
+        SKEL_R_FINGER33 => Some(SKEL_R_FINGER32),
+        SKEL_R_FINGER41 => Some(SKEL_R_FINGER40),
+        SKEL_R_FINGER42 => Some(SKEL_R_FINGER41),
+        SKEL_R_FINGER43 => Some(SKEL_R_FINGER42),
+        _ => None,
+    }
 }
 
 /// Return the canonical `(upper, mid, end)` bone IDs for a 3-bone IK limb chain.
@@ -587,5 +850,44 @@ pub fn retarget_tpose_overrides_to_default_biped(
             .unwrap_or(Quat::IDENTITY);
         let q_native = (r_parent * q_tpose * r_self.inverse()).normalize();
         ov.local_rotation = Some(q_native.to_array());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn extended_62_bone_registry_is_unique_and_roundtrips() {
+        assert_eq!(RAGE9_BIPED_V1_BONES.len(), 22);
+        assert_eq!(RAGE9_BIPED_V1_PROP_SOCKETS.len(), 2);
+        assert_eq!(RAGE9_BIPED_V1_FINGER_BONES.len(), 38);
+        assert_eq!(RAGE9_BIPED_V1_EXTENDED_BONES.len(), 62);
+
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_names = BTreeSet::new();
+        for &(name, id) in RAGE9_BIPED_V1_EXTENDED_BONES {
+            assert!(seen_names.insert(name), "duplicate bone name `{name}`");
+            assert!(seen_ids.insert(id), "duplicate bone id `{id}` for `{name}`");
+            if name != "SKEL_ROOT" {
+                assert_ne!(id, 0, "non-root bone `{name}` must not use id 0");
+            }
+            assert_eq!(bone_name_to_id(name), Some(id));
+            assert_eq!(bone_id_to_name(id), Some(name));
+            assert_eq!(resolve_bone_id(name), id);
+            assert!(is_canonical_extended_bone(id));
+            if id != SKEL_ROOT {
+                assert!(
+                    extended_bone_parent_id(id).is_some(),
+                    "missing parent for `{name}`"
+                );
+            }
+        }
+        assert!(is_canonical_prop_socket(PH_R_HAND));
+        assert!(is_canonical_prop_socket(PH_L_HAND));
+        assert!(is_canonical_finger_bone(SKEL_R_FINGER12));
+        assert!(!is_canonical_finger_bone(SKEL_R_HAND));
     }
 }

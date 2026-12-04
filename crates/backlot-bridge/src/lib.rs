@@ -3,6 +3,7 @@
 
 pub mod bones;
 pub mod bridge;
+pub mod calibration;
 pub mod command_queue;
 pub mod commands;
 pub mod fs_util;
@@ -11,6 +12,7 @@ pub mod ipc;
 #[cfg(feature = "mock")]
 pub mod mock;
 pub mod paths;
+pub mod perception;
 pub mod snapshot_buffer;
 pub mod streaming;
 pub mod trace;
@@ -19,12 +21,31 @@ pub mod veh_context;
 
 pub use bones::{
     bone_id_to_name, bone_name_to_id, bone_parent_id, canonical_bone_children,
-    default_biped_bones, default_biped_local_bones, is_canonical_biped_bone,
-    limb_chain_bone_ids, resolve_bone_id, retarget_tpose_overrides_to_default_biped,
-    solve_fk_world_bones, solve_fk_world_bones_layered, solve_fk_world_bones_with_mode,
-    RetargetLimbSpec, RetargetRigProfile, BIPED_V1_PARENTS, RAGE9_BIPED_V1_BONES,
+    default_biped_bones, default_biped_local_bones, extended_bone_parent_id,
+    is_canonical_biped_bone, is_canonical_extended_bone, is_canonical_finger_bone,
+    is_canonical_prop_socket, limb_chain_bone_ids, resolve_bone_id,
+    retarget_tpose_overrides_to_default_biped, solve_fk_world_bones,
+    solve_fk_world_bones_layered, solve_fk_world_bones_with_mode, RetargetLimbSpec,
+    RetargetRigProfile, BIPED_V1_PARENTS, PH_L_HAND, PH_R_HAND, RAGE9_BIPED_V1_BONES,
+    RAGE9_BIPED_V1_EXTENDED_BONES, RAGE9_BIPED_V1_FINGER_BONES, RAGE9_BIPED_V1_PROP_SOCKETS,
+    SKEL_L_FINGER00, SKEL_L_FINGER01, SKEL_L_FINGER02, SKEL_L_FINGER10, SKEL_L_FINGER11,
+    SKEL_L_FINGER12, SKEL_L_FINGER13, SKEL_L_FINGER20, SKEL_L_FINGER21, SKEL_L_FINGER22,
+    SKEL_L_FINGER23, SKEL_L_FINGER30, SKEL_L_FINGER31, SKEL_L_FINGER32, SKEL_L_FINGER33,
+    SKEL_L_FINGER40, SKEL_L_FINGER41, SKEL_L_FINGER42, SKEL_L_FINGER43, SKEL_R_FINGER00,
+    SKEL_R_FINGER01, SKEL_R_FINGER02, SKEL_R_FINGER10, SKEL_R_FINGER11, SKEL_R_FINGER12,
+    SKEL_R_FINGER13, SKEL_R_FINGER20, SKEL_R_FINGER21, SKEL_R_FINGER22, SKEL_R_FINGER23,
+    SKEL_R_FINGER30, SKEL_R_FINGER31, SKEL_R_FINGER32, SKEL_R_FINGER33, SKEL_R_FINGER40,
+    SKEL_R_FINGER41, SKEL_R_FINGER42, SKEL_R_FINGER43,
 };
 pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
+pub use calibration::{
+    CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, GraspArchetype, PropGeometry,
+    RigCalibration, SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
+};
+pub use perception::{
+    ActorTerrainPerception, ObstacleKind, PerceivedActorDimensions, PerceivedAffordance,
+    TerrainContactSample, WorldObstacle, WorldPerceptionProvider, WorldPerceptionSnapshot,
+};
 pub use command_queue::{
     command_queue_pair, CommandChannel, CommandConsumer, CommandProducer, CommandQueueError,
     QueueTelemetrySnapshot, SceneCommand, StampedCommand,
@@ -972,31 +993,31 @@ mod tests {
 
     #[test]
     fn resolve_bone_id_matches_canonical_and_python_extra_bone_hashes() {
-        for &(name, expected_id) in RAGE9_BIPED_V1_BONES {
+        for &(name, expected_id) in RAGE9_BIPED_V1_EXTENDED_BONES {
             assert_eq!(resolve_bone_id(name), expected_id);
         }
 
         // Exact parity with `tools/blender/backlot_export.py::resolve_bclip_bone_id`.
         let jaw = resolve_bone_id("FACIAL_jaw");
         let finger = resolve_bone_id("SKEL_L_Finger11");
+        let ph_r = resolve_bone_id("PH_R_Hand");
         assert_eq!(jaw, 28589);
-        assert_eq!(finger, 4769);
+        assert_eq!(finger, SKEL_L_FINGER11);
+        assert_eq!(ph_r, PH_R_HAND);
         assert_eq!(resolve_bone_id("FACIAL_jaw"), jaw);
         assert_eq!(resolve_bone_id("SKEL_L_Finger11"), finger);
 
         for extra in [
             "FACIAL_jaw",
-            "SKEL_L_Finger11",
             "FACIAL_lipUpper",
             "SKEL_R_Toe0",
-            "PH_R_Hand",
             "MH_L_Elbow",
         ] {
             let id = resolve_bone_id(extra);
             assert_ne!(id, 0, "custom bone `{extra}` must not collide with SKEL_ROOT (0)");
             assert!(
-                !is_canonical_biped_bone(id),
-                "custom bone `{extra}` id {id} must not collide with canonical biped bones"
+                !is_canonical_extended_bone(id),
+                "custom bone `{extra}` id {id} must not collide with canonical extended bones"
             );
         }
     }

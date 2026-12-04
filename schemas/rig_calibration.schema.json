@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gta-modding.local/schemas/rig_calibration.schema.json",
+  "title": "Backlot Rig Calibration",
+  "description": "Versioned live skeleton calibration exported from RAGE 8/9 or custom engines for true-to-game Blender authoring and cross-engine retargeting.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "engine_profile",
+    "game_build",
+    "actor_handle",
+    "ped_model_hash",
+    "total_bones",
+    "skel_scale",
+    "canon_to_rest_obj_rot",
+    "skeleton_metrics"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "engine_profile": { "type": "string", "minLength": 1 },
+    "game_build": { "type": "string", "minLength": 1 },
+    "actor_handle": { "type": "integer", "minimum": 0 },
+    "ped_model_hash": { "type": "integer", "minimum": 0 },
+    "total_bones": { "type": "integer", "minimum": 1 },
+    "skel_scale": { "type": "number", "exclusiveMinimum": 0 },
+    "canon_to_rest_obj_rot": { "$ref": "#/$defs/quat4" },
+    "skeleton_metrics": { "type": "object" },
+    "sub_skeletons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["sub_index", "bone_offset", "bone_count", "attach_bone_index", "is_facial"],
+        "properties": {
+          "sub_index": { "type": "integer", "minimum": 0 },
+          "bone_offset": { "type": "integer", "minimum": 0 },
+          "bone_count": { "type": "integer", "minimum": 0 },
+          "attach_bone_index": { "type": "integer", "minimum": 0 },
+          "is_facial": { "type": "boolean" }
+        }
+      }
+    },
+    "bones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "index",
+          "parent_index",
+          "composite_parent_index",
+          "sub_skeleton",
+          "name",
+          "engine_bone_id",
+          "default_pos",
+          "default_rot",
+          "rest_obj_pos",
+          "rest_obj_rot",
+          "retarget_rest_local_rot",
+          "retarget_obj_rot"
+        ],
+        "properties": {
+          "index": { "type": "integer", "minimum": 0 },
+          "parent_index": { "type": "integer" },
+          "composite_parent_index": { "type": "integer" },
+          "sub_skeleton": { "type": "integer", "minimum": 0 },
+          "name": { "type": "string" },
+          "engine_bone_id": { "type": "integer", "minimum": 0 },
+          "canonical_bone_id": { "type": ["integer", "null"] },
+          "semantic_role": { "type": ["string", "null"] },
+          "default_pos": { "$ref": "#/$defs/vec3" },
+          "default_rot": { "$ref": "#/$defs/quat4" },
+          "rest_obj_pos": { "$ref": "#/$defs/vec3" },
+          "rest_obj_rot": { "$ref": "#/$defs/quat4" },
+          "retarget_rest_local_rot": { "$ref": "#/$defs/quat4" },
+          "retarget_obj_rot": { "$ref": "#/$defs/quat4" }
+        }
+      }
+    },
+    "prop_sockets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "bone_name",
+          "bone_index",
+          "parent_bone_name",
+          "offset_from_parent_m",
+          "rest_obj_rot",
+          "retarget_obj_rot"
+        ],
+        "properties": {
+          "name": { "type": "string" },
+          "bone_name": { "type": "string" },
+          "bone_index": { "type": "integer", "minimum": 0 },
+          "parent_bone_name": { "type": "string" },
+          "offset_from_parent_m": { "$ref": "#/$defs/vec3" },
+          "rest_obj_rot": { "$ref": "#/$defs/quat4" },
+          "retarget_obj_rot": { "$ref": "#/$defs/quat4" }
+        }
+      }
+    },
+    "landmarks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "anchor_bone",
+          "local_from_anchor_m",
+          "outward_normal_local",
+          "inward_axis_local"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "anchor_bone": { "type": "string" },
+          "source_bones": { "type": "array", "items": { "type": "string" } },
+          "local_from_anchor_m": { "$ref": "#/$defs/vec3" },
+          "outward_normal_local": { "$ref": "#/$defs/vec3" },
+          "inward_axis_local": { "$ref": "#/$defs/vec3" }
+        }
+      }
+    },
+    "prop_geometries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "model_name",
+          "model_hash",
+          "min_local",
+          "max_local",
+          "half_extents",
+          "pivot_offset_local",
+          "principal_axis_local",
+          "radius_m",
+          "length_m"
+        ],
+        "properties": {
+          "model_name": { "type": "string" },
+          "model_hash": { "type": "integer", "minimum": 0 },
+          "min_local": { "$ref": "#/$defs/vec3" },
+          "max_local": { "$ref": "#/$defs/vec3" },
+          "half_extents": { "$ref": "#/$defs/vec3" },
+          "pivot_offset_local": { "$ref": "#/$defs/vec3" },
+          "principal_axis_local": { "$ref": "#/$defs/vec3" },
+          "radius_m": { "type": "number", "minimum": 0 },
+          "length_m": { "type": "number", "minimum": 0 },
+          "default_grasp": {
+            "type": "string",
+            "enum": ["cylinder_wrap", "pinch_neck", "handle_grip", "palm_cup"]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec3": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "quat4": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 4,
+      "maxItems": 4
+    }
+  }
+}

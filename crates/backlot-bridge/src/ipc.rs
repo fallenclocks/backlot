@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::TickId;
+use crate::{calibration::RigCalibration, TickId};
 
 pub const DEFAULT_STUDIO_IPC_PORT: u16 = 7879;
 pub const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
@@ -443,6 +443,13 @@ pub enum StudioIpcRequest {
     GetFrameCaptureStatus,
     /// Stop any active in-process frame capture session and flush queued frames.
     StopFrameCapture,
+    /// Export full live `crSkeletonData` calibration (`sub0`+`sub1`, `PH_*` sockets, facial landmarks, props).
+    ExportRigCalibration {
+        #[serde(default)]
+        actor_raw: u32,
+        #[serde(default)]
+        prop_models: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -489,6 +496,7 @@ pub enum StudioIpcResponse {
     },
     SkeletonInspect(Box<LiveSkeletonInspectResult>),
     FrameCaptureStatus(LiveFrameCaptureStatus),
+    RigCalibration(Box<RigCalibration>),
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {
@@ -545,6 +553,10 @@ mod tests {
             },
             StudioIpcRequest::GetFrameCaptureStatus,
             StudioIpcRequest::StopFrameCapture,
+            StudioIpcRequest::ExportRigCalibration {
+                actor_raw: 67074,
+                prop_models: vec!["p_bottlemedicine01x".into()],
+            },
         ];
         for req in reqs {
             let line = String::from_utf8(encode_ipc_line(&req).unwrap()).unwrap();
@@ -644,6 +656,7 @@ mod tests {
                 backend: "dx12_readback".into(),
                 error: None,
             }),
+            StudioIpcResponse::RigCalibration(Box::default()),
         ];
         for resp in resps {
             let line = String::from_utf8(encode_ipc_line(&resp).unwrap()).unwrap();

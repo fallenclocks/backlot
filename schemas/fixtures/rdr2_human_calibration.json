@@ -1,0 +1,3845 @@
+{
+  "schema_version": 1,
+  "engine_profile": "rdr2_rage8_human_reference",
+  "game_build": "1491.50_empirical_probe",
+  "actor_handle": 118018,
+  "ped_model_hash": 3840464896,
+  "total_bones": 82,
+  "skel_scale": 1.0,
+  "canon_to_rest_obj_rot": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+  ],
+  "skeleton_metrics": {
+    "pelvis_height_mm": 950,
+    "shoulder_height_mm": 1460,
+    "shoulder_width_mm": 400,
+    "arm_span_mm": 1780,
+    "upper_leg_mm": 450,
+    "lower_leg_mm": 440,
+    "heel_offset_mm": 25,
+    "torso_depth_mm": 210,
+    "chest_depth_mm": 210,
+    "chest_width_mm": 360,
+    "chest_anterior_mm": 115,
+    "chest_posterior_mm": 95,
+    "belly_depth_mm": 205,
+    "waist_width_mm": 315,
+    "belly_anterior_mm": 115,
+    "belly_posterior_mm": 90,
+    "pelvis_depth_mm": 210,
+    "hip_width_mm": 345,
+    "pelvis_anterior_mm": 95,
+    "pelvis_posterior_mm": 115,
+    "limb_radius_mm": 60,
+    "arm_radius_mm": 45,
+    "thigh_radius_mm": 80,
+    "hash": 123456789
+  },
+  "sub_skeletons": [
+    {
+      "sub_index": 0,
+      "bone_offset": 0,
+      "bone_count": 62,
+      "attach_bone_index": 0,
+      "is_facial": false
+    },
+    {
+      "sub_index": 1,
+      "bone_offset": 62,
+      "bone_count": 20,
+      "attach_bone_index": 7,
+      "is_facial": true
+    }
+  ],
+  "bones": [
+    {
+      "index": 0,
+      "parent_index": -1,
+      "composite_parent_index": -1,
+      "sub_skeleton": 0,
+      "name": "SKEL_ROOT",
+      "engine_bone_id": 0,
+      "canonical_bone_id": 0,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 1,
+      "parent_index": 0,
+      "composite_parent_index": 0,
+      "sub_skeleton": 0,
+      "name": "SKEL_Pelvis",
+      "engine_bone_id": 56200,
+      "canonical_bone_id": 11816,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.0,
+        0.95
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        0.0,
+        0.95
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 2,
+      "parent_index": 1,
+      "composite_parent_index": 1,
+      "sub_skeleton": 0,
+      "name": "SKEL_Spine0",
+      "engine_bone_id": 14410,
+      "canonical_bone_id": 23553,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.0,
+        0.12
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        0.0,
+        1.07
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 3,
+      "parent_index": 2,
+      "composite_parent_index": 2,
+      "sub_skeleton": 0,
+      "name": "SKEL_Spine1",
+      "engine_bone_id": 14411,
+      "canonical_bone_id": 24816,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.0,
+        0.12
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        0.0,
+        1.19
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 4,
+      "parent_index": 3,
+      "composite_parent_index": 3,
+      "sub_skeleton": 0,
+      "name": "SKEL_Spine2",
+      "engine_bone_id": 14412,
+      "canonical_bone_id": 24817,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.0,
+        0.13
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        0.0,
+        1.32
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 5,
+      "parent_index": 4,
+      "composite_parent_index": 4,
+      "sub_skeleton": 0,
+      "name": "SKEL_Spine3",
+      "engine_bone_id": 14413,
+      "canonical_bone_id": 24818,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.0,
+        0.14
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        0.0,
+        1.46
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 6,
+      "parent_index": 5,
+      "composite_parent_index": 5,
+      "sub_skeleton": 0,
+      "name": "SKEL_Neck_1",
+      "engine_bone_id": 8230,
+      "canonical_bone_id": 39317,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.0,
+        0.1
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        0.0,
+        1.56
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 7,
+      "parent_index": 6,
+      "composite_parent_index": 6,
+      "sub_skeleton": 0,
+      "name": "SKEL_Head",
+      "engine_bone_id": 21030,
+      "canonical_bone_id": 31086,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        -0.005,
+        0.11
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.0,
+        -0.005,
+        1.67
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 8,
+      "parent_index": 5,
+      "composite_parent_index": 5,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Clavicle",
+      "engine_bone_id": 30226,
+      "canonical_bone_id": 64729,
+      "semantic_role": null,
+      "default_pos": [
+        0.04,
+        0.0,
+        0.02
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.04,
+        0.0,
+        1.48
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 9,
+      "parent_index": 8,
+      "composite_parent_index": 8,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_UpperArm",
+      "engine_bone_id": 37873,
+      "canonical_bone_id": 45509,
+      "semantic_role": null,
+      "default_pos": [
+        0.14,
+        0.0,
+        -0.02
+      ],
+      "default_rot": [
+        0.0,
+        0.336274,
+        0.0,
+        0.941764
+      ],
+      "rest_obj_pos": [
+        0.18,
+        0.0,
+        1.46
+      ],
+      "rest_obj_rot": [
+        0.0,
+        0.336274,
+        0.0,
+        0.941764
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 10,
+      "parent_index": 9,
+      "composite_parent_index": 9,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Forearm",
+      "engine_bone_id": 53675,
+      "canonical_bone_id": 61163,
+      "semantic_role": null,
+      "default_pos": [
+        0.284253,
+        0.02,
+        5.3e-05
+      ],
+      "default_rot": [
+        0.082775,
+        -0.325927,
+        -0.231818,
+        0.912787
+      ],
+      "rest_obj_pos": [
+        0.4,
+        0.02,
+        1.28
+      ],
+      "rest_obj_rot": [
+        -0.0,
+        -0.0,
+        -0.246153,
+        0.969231
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 11,
+      "parent_index": 10,
+      "composite_parent_index": 10,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Hand",
+      "engine_bone_id": 34606,
+      "canonical_bone_id": 18905,
+      "semantic_role": null,
+      "default_pos": [
+        0.218708,
+        0.016338,
+        -0.15
+      ],
+      "default_rot": [
+        0.0,
+        0.0,
+        0.246153,
+        0.969231
+      ],
+      "rest_obj_pos": [
+        0.6,
+        -0.07,
+        1.13
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 12,
+      "parent_index": 5,
+      "composite_parent_index": 5,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Clavicle",
+      "engine_bone_id": 54802,
+      "canonical_bone_id": 10706,
+      "semantic_role": null,
+      "default_pos": [
+        -0.04,
+        0.0,
+        0.02
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.04,
+        0.0,
+        1.48
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 13,
+      "parent_index": 12,
+      "composite_parent_index": 12,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_UpperArm",
+      "engine_bone_id": 46065,
+      "canonical_bone_id": 40269,
+      "semantic_role": null,
+      "default_pos": [
+        -0.14,
+        0.0,
+        -0.02
+      ],
+      "default_rot": [
+        0.0,
+        -0.336274,
+        0.0,
+        0.941764
+      ],
+      "rest_obj_pos": [
+        -0.18,
+        0.0,
+        1.46
+      ],
+      "rest_obj_rot": [
+        -0.0,
+        -0.336274,
+        -0.0,
+        0.941764
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 14,
+      "parent_index": 13,
+      "composite_parent_index": 13,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Forearm",
+      "engine_bone_id": 54187,
+      "canonical_bone_id": 28252,
+      "semantic_role": null,
+      "default_pos": [
+        -0.284253,
+        0.02,
+        5.3e-05
+      ],
+      "default_rot": [
+        0.082775,
+        0.325927,
+        0.231818,
+        0.912787
+      ],
+      "rest_obj_pos": [
+        -0.4,
+        0.02,
+        1.28
+      ],
+      "rest_obj_rot": [
+        0.0,
+        0.0,
+        0.246153,
+        0.969231
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 15,
+      "parent_index": 14,
+      "composite_parent_index": 14,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Hand",
+      "engine_bone_id": 22798,
+      "canonical_bone_id": 57005,
+      "semantic_role": null,
+      "default_pos": [
+        -0.218708,
+        0.016338,
+        -0.15
+      ],
+      "default_rot": [
+        0.0,
+        0.0,
+        -0.246153,
+        0.969231
+      ],
+      "rest_obj_pos": [
+        -0.6,
+        -0.07,
+        1.13
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 16,
+      "parent_index": 1,
+      "composite_parent_index": 1,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Thigh",
+      "engine_bone_id": 65478,
+      "canonical_bone_id": 58271,
+      "semantic_role": null,
+      "default_pos": [
+        0.1,
+        0.0,
+        -0.02
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.1,
+        0.0,
+        0.93
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 17,
+      "parent_index": 16,
+      "composite_parent_index": 16,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Calf",
+      "engine_bone_id": 55120,
+      "canonical_bone_id": 63931,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        -0.01,
+        -0.44
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.1,
+        -0.01,
+        0.49
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 18,
+      "parent_index": 17,
+      "composite_parent_index": 17,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Foot",
+      "engine_bone_id": 45454,
+      "canonical_bone_id": 14201,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.02,
+        -0.43
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.1,
+        0.01,
+        0.06
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 19,
+      "parent_index": 1,
+      "composite_parent_index": 1,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Thigh",
+      "engine_bone_id": 6884,
+      "canonical_bone_id": 51826,
+      "semantic_role": null,
+      "default_pos": [
+        -0.1,
+        0.0,
+        -0.02
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.1,
+        0.0,
+        0.93
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 20,
+      "parent_index": 19,
+      "composite_parent_index": 19,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Calf",
+      "engine_bone_id": 43312,
+      "canonical_bone_id": 36864,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        -0.01,
+        -0.44
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.1,
+        -0.01,
+        0.49
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 21,
+      "parent_index": 20,
+      "composite_parent_index": 20,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Foot",
+      "engine_bone_id": 33646,
+      "canonical_bone_id": 52301,
+      "semantic_role": null,
+      "default_pos": [
+        0.0,
+        0.02,
+        -0.43
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.1,
+        0.01,
+        0.06
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "index": 22,
+      "parent_index": 11,
+      "composite_parent_index": 11,
+      "sub_skeleton": 0,
+      "name": "PH_L_Hand",
+      "engine_bone_id": 37709,
+      "canonical_bone_id": 60309,
+      "semantic_role": null,
+      "default_pos": [
+        0.05,
+        -0.019,
+        -0.049
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.65,
+        -0.089,
+        1.081
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 23,
+      "parent_index": 15,
+      "composite_parent_index": 15,
+      "sub_skeleton": 0,
+      "name": "PH_R_Hand",
+      "engine_bone_id": 7966,
+      "canonical_bone_id": 28422,
+      "semantic_role": null,
+      "default_pos": [
+        -0.05,
+        -0.019,
+        -0.049
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.65,
+        -0.089,
+        1.081
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 24,
+      "parent_index": 11,
+      "composite_parent_index": 11,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger00",
+      "engine_bone_id": 41403,
+      "canonical_bone_id": 26610,
+      "semantic_role": null,
+      "default_pos": [
+        0.032,
+        -0.025,
+        -0.012
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.632,
+        -0.095,
+        1.118
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 25,
+      "parent_index": 24,
+      "composite_parent_index": 24,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger01",
+      "engine_bone_id": 41404,
+      "canonical_bone_id": 4089,
+      "semantic_role": null,
+      "default_pos": [
+        0.024,
+        -0.02,
+        -0.008
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.656,
+        -0.115,
+        1.11
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 26,
+      "parent_index": 25,
+      "composite_parent_index": 25,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger02",
+      "engine_bone_id": 41405,
+      "canonical_bone_id": 4090,
+      "semantic_role": null,
+      "default_pos": [
+        0.022,
+        -0.015,
+        -0.005
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.678,
+        -0.13,
+        1.105
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 27,
+      "parent_index": 11,
+      "composite_parent_index": 11,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger10",
+      "engine_bone_id": 41323,
+      "canonical_bone_id": 26611,
+      "semantic_role": null,
+      "default_pos": [
+        0.082,
+        -0.026,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.682,
+        -0.096,
+        1.128
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 28,
+      "parent_index": 27,
+      "composite_parent_index": 27,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger11",
+      "engine_bone_id": 41324,
+      "canonical_bone_id": 4169,
+      "semantic_role": null,
+      "default_pos": [
+        0.036,
+        -0.002,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.718,
+        -0.098,
+        1.126
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 29,
+      "parent_index": 28,
+      "composite_parent_index": 28,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger12",
+      "engine_bone_id": 41325,
+      "canonical_bone_id": 4170,
+      "semantic_role": null,
+      "default_pos": [
+        0.024,
+        -0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.742,
+        -0.099,
+        1.125
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 30,
+      "parent_index": 29,
+      "composite_parent_index": 29,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger13",
+      "engine_bone_id": 41326,
+      "canonical_bone_id": 4171,
+      "semantic_role": null,
+      "default_pos": [
+        0.018,
+        -0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.76,
+        -0.1,
+        1.124
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 31,
+      "parent_index": 11,
+      "composite_parent_index": 11,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger20",
+      "engine_bone_id": 41307,
+      "canonical_bone_id": 26612,
+      "semantic_role": null,
+      "default_pos": [
+        0.085,
+        -0.006,
+        0.0
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.685,
+        -0.076,
+        1.13
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 32,
+      "parent_index": 31,
+      "composite_parent_index": 31,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger21",
+      "engine_bone_id": 41308,
+      "canonical_bone_id": 4185,
+      "semantic_role": null,
+      "default_pos": [
+        0.04,
+        -0.0,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.725,
+        -0.076,
+        1.128
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 33,
+      "parent_index": 32,
+      "composite_parent_index": 32,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger22",
+      "engine_bone_id": 41309,
+      "canonical_bone_id": 4186,
+      "semantic_role": null,
+      "default_pos": [
+        0.026,
+        -0.0,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.751,
+        -0.076,
+        1.127
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 34,
+      "parent_index": 33,
+      "composite_parent_index": 33,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger23",
+      "engine_bone_id": 41310,
+      "canonical_bone_id": 4187,
+      "semantic_role": null,
+      "default_pos": [
+        0.019,
+        -0.0,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.77,
+        -0.076,
+        1.126
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 35,
+      "parent_index": 11,
+      "composite_parent_index": 11,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger30",
+      "engine_bone_id": 41355,
+      "canonical_bone_id": 26613,
+      "semantic_role": null,
+      "default_pos": [
+        0.081,
+        0.014,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.681,
+        -0.056,
+        1.128
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 36,
+      "parent_index": 35,
+      "composite_parent_index": 35,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger31",
+      "engine_bone_id": 41356,
+      "canonical_bone_id": 4137,
+      "semantic_role": null,
+      "default_pos": [
+        0.037,
+        0.001,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.718,
+        -0.055,
+        1.126
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 37,
+      "parent_index": 36,
+      "composite_parent_index": 36,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger32",
+      "engine_bone_id": 41357,
+      "canonical_bone_id": 4138,
+      "semantic_role": null,
+      "default_pos": [
+        0.024,
+        0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.742,
+        -0.054,
+        1.125
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 38,
+      "parent_index": 37,
+      "composite_parent_index": 37,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger33",
+      "engine_bone_id": 41358,
+      "canonical_bone_id": 4139,
+      "semantic_role": null,
+      "default_pos": [
+        0.018,
+        -0.0,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.76,
+        -0.054,
+        1.124
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 39,
+      "parent_index": 11,
+      "composite_parent_index": 11,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger40",
+      "engine_bone_id": 41339,
+      "canonical_bone_id": 26614,
+      "semantic_role": null,
+      "default_pos": [
+        0.074,
+        0.032,
+        -0.005
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.674,
+        -0.038,
+        1.125
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 40,
+      "parent_index": 39,
+      "composite_parent_index": 39,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger41",
+      "engine_bone_id": 41340,
+      "canonical_bone_id": 4153,
+      "semantic_role": null,
+      "default_pos": [
+        0.03,
+        0.002,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.704,
+        -0.036,
+        1.123
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 41,
+      "parent_index": 40,
+      "composite_parent_index": 40,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger42",
+      "engine_bone_id": 41341,
+      "canonical_bone_id": 4154,
+      "semantic_role": null,
+      "default_pos": [
+        0.019,
+        0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.723,
+        -0.035,
+        1.122
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 42,
+      "parent_index": 41,
+      "composite_parent_index": 41,
+      "sub_skeleton": 0,
+      "name": "SKEL_L_Finger43",
+      "engine_bone_id": 41342,
+      "canonical_bone_id": 4155,
+      "semantic_role": null,
+      "default_pos": [
+        0.016,
+        0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.739,
+        -0.034,
+        1.121
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 43,
+      "parent_index": 15,
+      "composite_parent_index": 15,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger00",
+      "engine_bone_id": 16827,
+      "canonical_bone_id": 58866,
+      "semantic_role": null,
+      "default_pos": [
+        -0.032,
+        -0.025,
+        -0.012
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.632,
+        -0.095,
+        1.118
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 44,
+      "parent_index": 43,
+      "composite_parent_index": 43,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger01",
+      "engine_bone_id": 16828,
+      "canonical_bone_id": 64016,
+      "semantic_role": null,
+      "default_pos": [
+        -0.024,
+        -0.02,
+        -0.008
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.656,
+        -0.115,
+        1.11
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 45,
+      "parent_index": 44,
+      "composite_parent_index": 44,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger02",
+      "engine_bone_id": 16829,
+      "canonical_bone_id": 64017,
+      "semantic_role": null,
+      "default_pos": [
+        -0.022,
+        -0.015,
+        -0.005
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.678,
+        -0.13,
+        1.105
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 46,
+      "parent_index": 15,
+      "composite_parent_index": 15,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger10",
+      "engine_bone_id": 16747,
+      "canonical_bone_id": 58867,
+      "semantic_role": null,
+      "default_pos": [
+        -0.082,
+        -0.026,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.682,
+        -0.096,
+        1.128
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 47,
+      "parent_index": 46,
+      "composite_parent_index": 46,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger11",
+      "engine_bone_id": 16748,
+      "canonical_bone_id": 64096,
+      "semantic_role": null,
+      "default_pos": [
+        -0.036,
+        -0.002,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.718,
+        -0.098,
+        1.126
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 48,
+      "parent_index": 47,
+      "composite_parent_index": 47,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger12",
+      "engine_bone_id": 16749,
+      "canonical_bone_id": 64097,
+      "semantic_role": null,
+      "default_pos": [
+        -0.024,
+        -0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.742,
+        -0.099,
+        1.125
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 49,
+      "parent_index": 48,
+      "composite_parent_index": 48,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger13",
+      "engine_bone_id": 16750,
+      "canonical_bone_id": 64098,
+      "semantic_role": null,
+      "default_pos": [
+        -0.018,
+        -0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.76,
+        -0.1,
+        1.124
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 50,
+      "parent_index": 15,
+      "composite_parent_index": 15,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger20",
+      "engine_bone_id": 16731,
+      "canonical_bone_id": 58868,
+      "semantic_role": null,
+      "default_pos": [
+        -0.085,
+        -0.006,
+        0.0
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.685,
+        -0.076,
+        1.13
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 51,
+      "parent_index": 50,
+      "composite_parent_index": 50,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger21",
+      "engine_bone_id": 16732,
+      "canonical_bone_id": 64112,
+      "semantic_role": null,
+      "default_pos": [
+        -0.04,
+        -0.0,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.725,
+        -0.076,
+        1.128
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 52,
+      "parent_index": 51,
+      "composite_parent_index": 51,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger22",
+      "engine_bone_id": 16733,
+      "canonical_bone_id": 64113,
+      "semantic_role": null,
+      "default_pos": [
+        -0.026,
+        -0.0,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.751,
+        -0.076,
+        1.127
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 53,
+      "parent_index": 52,
+      "composite_parent_index": 52,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger23",
+      "engine_bone_id": 16734,
+      "canonical_bone_id": 64114,
+      "semantic_role": null,
+      "default_pos": [
+        -0.019,
+        -0.0,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.77,
+        -0.076,
+        1.126
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 54,
+      "parent_index": 15,
+      "composite_parent_index": 15,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger30",
+      "engine_bone_id": 16779,
+      "canonical_bone_id": 58869,
+      "semantic_role": null,
+      "default_pos": [
+        -0.081,
+        0.014,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.681,
+        -0.056,
+        1.128
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 55,
+      "parent_index": 54,
+      "composite_parent_index": 54,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger31",
+      "engine_bone_id": 16780,
+      "canonical_bone_id": 64064,
+      "semantic_role": null,
+      "default_pos": [
+        -0.037,
+        0.001,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.718,
+        -0.055,
+        1.126
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 56,
+      "parent_index": 55,
+      "composite_parent_index": 55,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger32",
+      "engine_bone_id": 16781,
+      "canonical_bone_id": 64065,
+      "semantic_role": null,
+      "default_pos": [
+        -0.024,
+        0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.742,
+        -0.054,
+        1.125
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 57,
+      "parent_index": 56,
+      "composite_parent_index": 56,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger33",
+      "engine_bone_id": 16782,
+      "canonical_bone_id": 64066,
+      "semantic_role": null,
+      "default_pos": [
+        -0.018,
+        -0.0,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.76,
+        -0.054,
+        1.124
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 58,
+      "parent_index": 15,
+      "composite_parent_index": 15,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger40",
+      "engine_bone_id": 16763,
+      "canonical_bone_id": 58870,
+      "semantic_role": null,
+      "default_pos": [
+        -0.074,
+        0.032,
+        -0.005
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.674,
+        -0.038,
+        1.125
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 59,
+      "parent_index": 58,
+      "composite_parent_index": 58,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger41",
+      "engine_bone_id": 16764,
+      "canonical_bone_id": 64080,
+      "semantic_role": null,
+      "default_pos": [
+        -0.03,
+        0.002,
+        -0.002
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.704,
+        -0.036,
+        1.123
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 60,
+      "parent_index": 59,
+      "composite_parent_index": 59,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger42",
+      "engine_bone_id": 16765,
+      "canonical_bone_id": 64081,
+      "semantic_role": null,
+      "default_pos": [
+        -0.019,
+        0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.723,
+        -0.035,
+        1.122
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 61,
+      "parent_index": 60,
+      "composite_parent_index": 60,
+      "sub_skeleton": 0,
+      "name": "SKEL_R_Finger43",
+      "engine_bone_id": 16766,
+      "canonical_bone_id": 64082,
+      "semantic_role": null,
+      "default_pos": [
+        -0.016,
+        0.001,
+        -0.001
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.739,
+        -0.034,
+        1.121
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 62,
+      "parent_index": -1,
+      "composite_parent_index": 7,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_FacialRoot",
+      "engine_bone_id": 3280,
+      "canonical_bone_id": null,
+      "semantic_role": null,
+      "default_pos": [
+        -0.009,
+        0.005,
+        0.034
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.009,
+        0.0,
+        1.704
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 63,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_Jaw",
+      "engine_bone_id": 56110,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.jaw",
+      "default_pos": [
+        0.004,
+        -0.015,
+        -0.019
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.005,
+        -0.015,
+        1.685
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 64,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_LipUpper",
+      "engine_bone_id": 38321,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.lip_upper",
+      "default_pos": [
+        0.015,
+        -0.096,
+        -0.075
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.006,
+        -0.096,
+        1.629
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 65,
+      "parent_index": 1,
+      "composite_parent_index": 63,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_LipLower",
+      "engine_bone_id": 40136,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.lip_lower",
+      "default_pos": [
+        0.013,
+        -0.075,
+        -0.064
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.008,
+        -0.09,
+        1.621
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 66,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_L_LipCorner",
+      "engine_bone_id": 31911,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.lip_corner_l",
+      "default_pos": [
+        0.041,
+        -0.084,
+        -0.069
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.032,
+        -0.084,
+        1.635
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 67,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_R_LipCorner",
+      "engine_bone_id": 10509,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.lip_corner_r",
+      "default_pos": [
+        -0.009,
+        -0.079,
+        -0.083
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.018,
+        -0.079,
+        1.621
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 68,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_L_CheekLower",
+      "engine_bone_id": 17229,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.cheek_l",
+      "default_pos": [
+        0.054,
+        -0.06,
+        -0.057
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.045,
+        -0.06,
+        1.647
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 69,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_R_CheekLower",
+      "engine_bone_id": 15891,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.cheek_r",
+      "default_pos": [
+        -0.022,
+        -0.05,
+        -0.078
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.031,
+        -0.05,
+        1.626
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 70,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_L_CheekInner",
+      "engine_bone_id": 59649,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.cheek_inner_l",
+      "default_pos": [
+        0.026,
+        -0.09,
+        -0.033
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.017,
+        -0.09,
+        1.671
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 71,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_L_CheekOuter",
+      "engine_bone_id": 23463,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.cheek_outer_l",
+      "default_pos": [
+        0.043,
+        -0.073,
+        -0.026
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.034,
+        -0.073,
+        1.678
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 72,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_R_CheekInner",
+      "engine_bone_id": 58311,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.cheek_inner_r",
+      "default_pos": [
+        -0.019,
+        -0.087,
+        -0.046
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.028,
+        -0.087,
+        1.658
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 73,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_R_CheekOuter",
+      "engine_bone_id": 22125,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.cheek_outer_r",
+      "default_pos": [
+        -0.033,
+        -0.067,
+        -0.047
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.042,
+        -0.067,
+        1.657
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 74,
+      "parent_index": 1,
+      "composite_parent_index": 63,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_Tongue1",
+      "engine_bone_id": 39998,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.tongue",
+      "default_pos": [
+        0.01,
+        -0.01,
+        -0.042
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.005,
+        -0.025,
+        1.643
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 75,
+      "parent_index": 12,
+      "composite_parent_index": 74,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_Tongue2",
+      "engine_bone_id": 39999,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.tongue_2",
+      "default_pos": [
+        0.0,
+        -0.022,
+        0.0
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.005,
+        -0.047,
+        1.643
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 76,
+      "parent_index": 13,
+      "composite_parent_index": 75,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_Tongue3",
+      "engine_bone_id": 40000,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.tongue_3",
+      "default_pos": [
+        0.0,
+        -0.022,
+        0.0
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.005,
+        -0.069,
+        1.643
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 77,
+      "parent_index": 14,
+      "composite_parent_index": 76,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_Tongue4",
+      "engine_bone_id": 40001,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.tongue_4",
+      "default_pos": [
+        0.0,
+        -0.022,
+        0.0
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.005,
+        -0.091,
+        1.643
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 78,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_NoseTip",
+      "engine_bone_id": 26497,
+      "canonical_bone_id": null,
+      "semantic_role": "@role:face.nose_tip",
+      "default_pos": [
+        0.008,
+        -0.114,
+        -0.053
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.001,
+        -0.114,
+        1.651
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 79,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_L_CheekEyeOuterSkin",
+      "engine_bone_id": 30801,
+      "canonical_bone_id": null,
+      "semantic_role": null,
+      "default_pos": [
+        0.061,
+        -0.059,
+        0.005
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.052,
+        -0.059,
+        1.709
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 80,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_R_CheekEyeOuterSkin",
+      "engine_bone_id": 24164,
+      "canonical_bone_id": null,
+      "semantic_role": null,
+      "default_pos": [
+        -0.065,
+        -0.068,
+        -0.032
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        -0.074,
+        -0.068,
+        1.672
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "index": 81,
+      "parent_index": 0,
+      "composite_parent_index": 62,
+      "sub_skeleton": 1,
+      "name": "FACIAL_C_LipUpperSkin",
+      "engine_bone_id": 30927,
+      "canonical_bone_id": null,
+      "semantic_role": null,
+      "default_pos": [
+        0.013,
+        -0.101,
+        -0.07
+      ],
+      "default_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "rest_obj_pos": [
+        0.004,
+        -0.101,
+        1.634
+      ],
+      "rest_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_rest_local_rot": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "retarget_obj_rot": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "prop_sockets": [
+    {
+      "name": "hand.prop_socket_l",
+      "bone_name": "PH_L_Hand",
+      "bone_index": 22,
+      "parent_bone_name": "SKEL_L_Hand",
+      "offset_from_parent_m": [
+        0.05,
+        -0.019,
+        -0.049
+      ],
+      "rest_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "hand.prop_socket_r",
+      "bone_name": "PH_R_Hand",
+      "bone_index": 23,
+      "parent_bone_name": "SKEL_R_Hand",
+      "offset_from_parent_m": [
+        -0.05,
+        -0.019,
+        -0.049
+      ],
+      "rest_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "retarget_obj_rot": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    }
+  ],
+  "landmarks": [
+    {
+      "id": "face.mouth_center",
+      "anchor_bone": "SKEL_Head",
+      "source_bones": [
+        "FACIAL_C_LipUpper",
+        "FACIAL_C_LipLower",
+        "FACIAL_L_LipCorner",
+        "FACIAL_R_LipCorner",
+        "FACIAL_C_NoseTip"
+      ],
+      "local_from_anchor_m": [
+        0.007,
+        -0.088,
+        -0.045
+      ],
+      "outward_normal_local": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "inward_axis_local": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": "face.nose_tip",
+      "anchor_bone": "SKEL_Head",
+      "source_bones": [
+        "FACIAL_C_NoseTip"
+      ],
+      "local_from_anchor_m": [
+        -0.001,
+        -0.109,
+        -0.019
+      ],
+      "outward_normal_local": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "inward_axis_local": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": "face.jaw_hinge",
+      "anchor_bone": "SKEL_Head",
+      "source_bones": [
+        "FACIAL_C_Jaw"
+      ],
+      "local_from_anchor_m": [
+        -0.005,
+        -0.01,
+        0.015
+      ],
+      "outward_normal_local": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "inward_axis_local": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": "pelvis.corridor_entry",
+      "anchor_bone": "SKEL_Pelvis",
+      "source_bones": [
+        "SKEL_Pelvis",
+        "SKEL_L_Thigh",
+        "SKEL_R_Thigh"
+      ],
+      "local_from_anchor_m": [
+        0.0,
+        -0.072,
+        -0.034
+      ],
+      "outward_normal_local": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "inward_axis_local": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    }
+  ],
+  "prop_geometries": [
+    {
+      "model_name": "p_bottlemedicine01x",
+      "model_hash": 2375735792,
+      "min_local": [
+        -0.022,
+        -0.022,
+        -0.095
+      ],
+      "max_local": [
+        0.022,
+        0.022,
+        0.123
+      ],
+      "half_extents": [
+        0.022,
+        0.022,
+        0.109
+      ],
+      "pivot_offset_local": [
+        0.0,
+        0.0,
+        0.014
+      ],
+      "principal_axis_local": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "radius_m": 0.022,
+      "length_m": 0.218,
+      "default_grasp": "cylinder_wrap"
+    }
+  ]
+}

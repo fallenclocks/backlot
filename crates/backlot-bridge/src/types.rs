@@ -1,4 +1,5 @@
 use bitflags::bitflags;
+use crate::perception::WorldPerceptionSnapshot;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -1378,6 +1379,15 @@ pub struct AttachedPropSnapshot {
     pub radius_m: f32,
     /// Derived length along the prop's principal axis in meters (`2 * max(hx, hy, hz)`).
     pub length_m: f32,
+    /// Local-space AABB minimum from `GET_MODEL_DIMENSIONS` (zeros if unavailable).
+    #[serde(default)]
+    pub min_local: [f32; 3],
+    /// Local-space AABB maximum from `GET_MODEL_DIMENSIONS` (zeros if unavailable).
+    #[serde(default)]
+    pub max_local: [f32; 3],
+    /// Prop origin-to-centroid offset `0.5 * (min_local + max_local)` for pivot compensation.
+    #[serde(default)]
+    pub pivot_offset_local: [f32; 3],
 }
 
 impl AttachedPropSnapshot {
@@ -1405,6 +1415,52 @@ impl AttachedPropSnapshot {
             bounds_half_extents: h,
             radius_m,
             length_m,
+            min_local: [-h[0], -h[1], -h[2]],
+            max_local: [h[0], h[1], h[2]],
+            pivot_offset_local: [0.0; 3],
+        }
+    }
+
+    /// Derive full prop bounds + asymmetric pivot offset from `(min_local, max_local)`.
+    pub fn from_min_max(
+        actor: EntityHandle,
+        prop_hash: InternedId,
+        bone_id: u16,
+        min_local: [f32; 3],
+        max_local: [f32; 3],
+    ) -> Self {
+        let mut min_c = [0.0f32; 3];
+        let mut max_c = [0.0f32; 3];
+        for i in 0..3 {
+            let a = if min_local[i].is_finite() { min_local[i] } else { 0.0 };
+            let b = if max_local[i].is_finite() { max_local[i] } else { 0.0 };
+            min_c[i] = a.min(b);
+            max_c[i] = a.max(b);
+        }
+        let half_extents = [
+            0.5 * (max_c[0] - min_c[0]),
+            0.5 * (max_c[1] - min_c[1]),
+            0.5 * (max_c[2] - min_c[2]),
+        ];
+        let pivot_offset_local = [
+            0.5 * (min_c[0] + max_c[0]),
+            0.5 * (min_c[1] + max_c[1]),
+            0.5 * (min_c[2] + max_c[2]),
+        ];
+        let mut sorted = half_extents;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let radius_m = 0.5 * (sorted[0] + sorted[1]);
+        let length_m = 2.0 * sorted[2];
+        Self {
+            actor,
+            prop_hash,
+            bone_id,
+            bounds_half_extents: half_extents,
+            radius_m,
+            length_m,
+            min_local: min_c,
+            max_local: max_c,
+            pivot_offset_local,
         }
     }
 }
@@ -1446,6 +1502,9 @@ pub struct WorldSnapshot {
     /// Live props currently attached to actors with measured model bounds.
     #[serde(default)]
     pub attached_props: Vec<AttachedPropSnapshot>,
+    /// Engine-agnostic live world perception (per-contact terrain, obstacles, affordances, dimensions).
+    #[serde(default)]
+    pub world_perception: WorldPerceptionSnapshot,
 }
 
 impl WorldSnapshot {
@@ -1458,6 +1517,7 @@ impl WorldSnapshot {
             witnesses: Vec::with_capacity(witnesses),
             loaded_anim_dicts: Vec::with_capacity(16),
             attached_props: Vec::with_capacity(8),
+            world_perception: WorldPerceptionSnapshot::with_capacity(actors, 16, 8),
             ..Self::default()
         }
     }
@@ -1487,6 +1547,7 @@ impl WorldSnapshot {
         self.witnesses.clear();
         self.loaded_anim_dicts.clear();
         self.attached_props.clear();
+        self.world_perception.clear_in_place();
     }
 
     /// Returns the most recently attached prop snapshot on `actor` matching `bone_id` (if any).

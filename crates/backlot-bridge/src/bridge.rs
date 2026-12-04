@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    calibration::RigCalibration,
     command_queue::StampedCommand,
     intercept::InterceptedGameEvent,
     ipc::{LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry, LiveSkeletonInspectResult},
+    perception::WorldPerceptionSnapshot,
     streaming::{StreamResourceKind, StreamResourceStatus},
     types::{
         AnimDictHash, EntityHandle, ProbeEntityKind, SpatialClearance, SurfaceHit, TickId,
@@ -155,6 +157,24 @@ pub trait GameBridge: Send + 'static {
             error: Some("live skeleton inspection is not supported on this bridge".into()),
             ..LiveSkeletonInspectResult::default()
         }
+    }
+
+    /// Export full live rig calibration (`rig_calibration.json`) for Blender & cross-engine parity.
+    fn export_rig_calibration(
+        &mut self,
+        _actor_raw: u32,
+        _prop_models: &[String],
+    ) -> Result<RigCalibration, String> {
+        Err("rig calibration export is not supported on this bridge".into())
+    }
+
+    /// Populate engine-agnostic `WorldPerceptionSnapshot` for active scene actors.
+    fn capture_world_perception(
+        &mut self,
+        _tick: TickId,
+        _actors: &[crate::types::ActorSnapshot],
+        _out: &mut WorldPerceptionSnapshot,
+    ) {
     }
 
     /// Synchronous ground-slope & bounding clearance probe before entering Stage 2.
