@@ -607,14 +607,240 @@ def classify_aux_bone_role(bone_name: str) -> Optional[str]:
     return None
 
 
-def get_tier1_bone_specs(include_probe_chain: bool = True) -> List[Tuple[str, Optional[str], Vec3, Vec3, bool]]:
-    """Return full topological `(name, parent, head, tail, use_connect)` list for the Tier 1 rig."""
+def get_tier1_bone_specs(
+    include_probe_chain: bool = True,
+    calibration: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[str, Optional[str], Vec3, Vec3, bool]]:
+    """Return full topological `(name, parent, head, tail, use_connect)` list for the Tier 1 rig.
+
+    With a live `rig_calibration.json` (`calibration`), core bone pivots come verbatim from the engine skeleton
+    and every helper bone is re-anchored to the calibrated landmarks/pivots (see `calibrated_tier1_layout`).
+    """
+    if calibration is not None:
+        return list(calibrated_tier1_layout(calibration, include_probe_chain)["specs"])
     specs: List[Tuple[str, Optional[str], Vec3, Vec3, bool]] = list(RAGE9_BIPED_V1_SPEC)
     for hb in TIER1_HELPER_BONE_SPEC:
         if hb.probe_only and not include_probe_chain:
             continue
         specs.append((hb.name, hb.parent, hb.head, hb.tail, hb.use_connect))
     return specs
+
+
+# ---------------------------------------------------------------------------
+# Live Rig Calibration Support (`rig_calibration.json` from `backlot-cli live export-rig-calibration`)
+#
+# The legacy template above is the *default* layout. When a calibration dict is supplied, every position used
+# for the rig, mannequin, metrics, and `.bsdf` corridors is derived from the calibration (engine rest pivots,
+# semantic landmarks, skeleton metrics) -- no engine-specific constants live in this section.
+# ---------------------------------------------------------------------------
+# Template (legacy default) corridor frames in parent-bone-local space; used when no calibration is supplied.
+_TEMPLATE_ORAL_ENTRY_LOCAL: Vec3 = (0.0, -0.095, 0.046)
+_TEMPLATE_ORAL_INWARD: Vec3 = (0.0, 1.0, -0.06)
+_TEMPLATE_PELVIC_ENTRY_LOCAL: Vec3 = (0.0, -0.072, -0.034)
+_TEMPLATE_PELVIC_INWARD: Vec3 = (0.0, 0.915, 0.404)
+_TEMPLATE_PELVIC_PITCH_DEG: float = 22.0
+_TEMPLATE_ORAL_CENTER_LOCAL: Vec3 = (0.0, -0.045, 0.045)
+_TEMPLATE_PELVIC_CENTER_LOCAL: Vec3 = (0.0, -0.018, -0.010)
+_MOUTH_LANDMARK_ID = "face.mouth_center"
+_CORRIDOR_LANDMARK_ID = "pelvis.corridor_entry"
+# Leaf bones whose calibrated tail is extrapolated (no child bone): keep their template length when warping.
+_SYNTHETIC_TAIL_BONES = frozenset({"SKEL_Head", "SKEL_L_Foot", "SKEL_R_Foot"})
+
+
+def _load_starter_rig_module() -> Any:
+    """Import the sibling `create_starter_rig` module (pure-Python calibration spec builder)."""
+    mod = sys.modules.get("create_starter_rig")
+    if mod is not None:
+        return mod
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import importlib
+
+    return importlib.import_module("create_starter_rig")
+
+
+def _calib_landmark(calibration: Dict[str, Any], landmark_id: str) -> Optional[Dict[str, Any]]:
+    for lm in calibration.get("landmarks", []):
+        if str(lm.get("id")) == landmark_id:
+            return lm
+    return None
+
+
+def _calibrated_corridor_frame(
+    calibration: Dict[str, Any], landmark_id: str
+) -> Optional[Tuple[Vec3, Vec3]]:
+    """`(entry_local, inward_axis_local)` of a landmark in its anchor bone's local frame, or `None`."""
+    lm = _calib_landmark(calibration, landmark_id)
+    if lm is None:
+        return None
+    entry = tuple(float(v) for v in lm["local_from_anchor_m"])
+    inward = tuple(float(v) for v in lm["inward_axis_local"])
+    return (entry[0], entry[1], entry[2]), (inward[0], inward[1], inward[2])  # type: ignore[return-value]
+
+
+def calibrated_tier1_layout(
+    calibration: Dict[str, Any],
+    include_probe_chain: bool = True,
+) -> Dict[str, Any]:
+    """Derive the full Tier 1 rig layout (core + helper bones) from a live rig calibration.
+
+    Returns `{"specs", "segments", "template_segments", "refs", "landmarks", "engine_profile"}` where
+    - `specs`: `(name, parent, head, tail, use_connect)` tuples (core in template order, then helpers),
+    - `segments`: `{bone: (head, tail)}` calibrated, `template_segments`: same for the template layout,
+    - `refs`: `{bone: (template_ref_point, calibrated_ref_point)}` used to warp the template mannequin
+      (head -> mouth landmark, pelvis -> corridor-entry landmark, everything else -> bone pivot).
+    """
+    starter = _load_starter_rig_module()
+    cal_spec = starter.spec_from_rig_calibration(calibration)
+    cal_by_name = {b[0]: b for b in cal_spec.bones}
+    core_specs: List[Tuple[str, Optional[str], Vec3, Vec3, bool]] = []
+    for name, parent, t_head, t_tail, t_conn in RAGE9_BIPED_V1_SPEC:
+        b = cal_by_name.get(name)
+        if b is None:
+            core_specs.append((name, parent, t_head, t_tail, t_conn))
+        else:
+            core_specs.append((name, parent, b[2], b[3], b[4]))
+    cal_head = {s[0]: s[2] for s in core_specs}
+    tmpl_head = {s[0]: s[2] for s in RAGE9_BIPED_V1_SPEC}
+
+    tmpl_by_name = {hb.name: hb for hb in TIER1_HELPER_BONE_SPEC}
+
+    def _mid(a: Vec3, b: Vec3) -> Vec3:
+        return ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5)
+
+    tmpl_mouth = _mid(tmpl_by_name["FACIAL_lipUpper"].head, tmpl_by_name["FACIAL_lipLower"].head)
+    tmpl_corr = _mid(tmpl_by_name["AUX_pelvis_orifice_upper"].head, tmpl_by_name["AUX_pelvis_orifice_lower"].head)
+    cal_mouth = cal_spec.landmarks.get(_MOUTH_LANDMARK_ID)
+    cal_corr = cal_spec.landmarks.get(_CORRIDOR_LANDMARK_ID)
+
+    def _delta(a: Vec3, b: Vec3) -> Vec3:
+        return _v_sub(b, a)
+
+    head_shift = _delta(tmpl_head["SKEL_Head"], cal_head["SKEL_Head"])
+    pelvis_shift = _delta(tmpl_head["SKEL_Pelvis"], cal_head["SKEL_Pelvis"])
+    mouth_shift = _delta(tmpl_mouth, cal_mouth) if cal_mouth is not None else head_shift
+    corr_shift = _delta(tmpl_corr, cal_corr) if cal_corr is not None else pelvis_shift
+
+    shifts: Dict[str, Vec3] = {}
+
+    def _helper_shift(hb: HelperBoneSpec) -> Vec3:
+        if hb.name in shifts:
+            return shifts[hb.name]
+        if hb.parent in tmpl_head:
+            if hb.region == "facial_oral" and hb.parent == "SKEL_Head":
+                s = mouth_shift
+            elif hb.region in ("pelvis_corridor", "probe_chain") and hb.parent == "SKEL_Pelvis":
+                s = corr_shift
+            else:
+                s = _delta(tmpl_head[hb.parent], cal_head[hb.parent])
+        else:
+            parent_hb = tmpl_by_name[hb.parent]
+            s = _helper_shift(parent_hb)
+        shifts[hb.name] = s
+        return s
+
+    specs: List[Tuple[str, Optional[str], Vec3, Vec3, bool]] = list(core_specs)
+    segments: Dict[str, Tuple[Vec3, Vec3]] = {s[0]: (s[2], s[3]) for s in core_specs}
+    template_segments: Dict[str, Tuple[Vec3, Vec3]] = {s[0]: (s[2], s[3]) for s in RAGE9_BIPED_V1_SPEC}
+    for hb in TIER1_HELPER_BONE_SPEC:
+        if hb.probe_only and not include_probe_chain:
+            continue
+        sh = _helper_shift(hb)
+        h, t = _v_add(hb.head, sh), _v_add(hb.tail, sh)
+        specs.append((hb.name, hb.parent, h, t, hb.use_connect))
+        segments[hb.name] = (h, t)
+        template_segments[hb.name] = (hb.head, hb.tail)
+
+    refs: Dict[str, Tuple[Vec3, Vec3]] = {}
+    for name, (t_h, _t_t) in template_segments.items():
+        c_h = segments[name][0]
+        refs[name] = (t_h, c_h)
+    refs["SKEL_Head"] = (tmpl_mouth, cal_mouth if cal_mouth is not None else cal_head["SKEL_Head"])
+    refs["SKEL_Pelvis"] = (tmpl_corr, cal_corr if cal_corr is not None else cal_head["SKEL_Pelvis"])
+
+    return {
+        "specs": specs,
+        "segments": segments,
+        "template_segments": template_segments,
+        "refs": refs,
+        "landmarks": dict(cal_spec.landmarks),
+        "engine_profile": str(calibration.get("engine_profile", "unknown")),
+    }
+
+
+def _rotate_arc(v: Vec3, a: Vec3, b: Vec3) -> Vec3:
+    """Rotate `v` by the shortest-arc rotation taking unit vector `a` to unit vector `b` (Rodrigues)."""
+    c = max(-1.0, min(1.0, _v_dot(a, b)))
+    if c > 1.0 - 1e-9:
+        return v
+    if c < -1.0 + 1e-9:
+        axis_seed = (1.0, 0.0, 0.0) if abs(a[0]) < 0.9 else (0.0, 1.0, 0.0)
+        k = _v_cross(a, axis_seed)
+        kl = _v_len(k)
+        k = _v_scale(k, 1.0 / kl)
+        return _v_sub(_v_scale(k, 2.0 * _v_dot(k, v)), v)
+    k = _v_cross(a, b)
+    s = _v_len(k)
+    k = _v_scale(k, 1.0 / s)
+    kxv = _v_cross(k, v)
+    return _v_add(
+        _v_add(_v_scale(v, c), _v_scale(kxv, s)),
+        _v_scale(k, _v_dot(k, v) * (1.0 - c)),
+    )
+
+
+def calibrate_template_mesh(
+    vertices: Sequence[Vec3],
+    calibration: Dict[str, Any],
+    include_probe_chain: bool = True,
+) -> List[Vec3]:
+    """Warp the template mannequin vertices onto a calibrated skeleton (smooth capsule-weight LBS).
+
+    Each template bone maps onto its calibrated counterpart by a shortest-arc rotation and an axial stretch about
+    a reference point (bone pivot; the mouth landmark for the head and the corridor-entry landmark for the
+    pelvis so the oral cavity / pelvic corridor land exactly on the live engine landmarks). Girth is preserved.
+    """
+    layout = calibrated_tier1_layout(calibration, include_probe_chain)
+    t_segs: Dict[str, Tuple[Vec3, Vec3]] = layout["template_segments"]
+    c_segs: Dict[str, Tuple[Vec3, Vec3]] = layout["segments"]
+    refs: Dict[str, Tuple[Vec3, Vec3]] = layout["refs"]
+
+    capsules = build_default_bone_capsules(include_probe_chain=include_probe_chain)
+    weights = compute_vertex_weights(list(vertices), capsules, max_influences=4)
+
+    xf: Dict[str, Tuple[Vec3, Vec3, Vec3, Vec3, float]] = {}
+    for name, (th, tt) in t_segs.items():
+        ch, ct = c_segs[name]
+        d_t_raw = _v_sub(tt, th)
+        d_c_raw = _v_sub(ct, ch)
+        len_t = _v_len(d_t_raw)
+        len_c = _v_len(d_c_raw)
+        if len_t < 1e-6 or len_c < 1e-6:
+            d_t, d_c, scale = (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), 1.0
+        else:
+            d_t = _v_scale(d_t_raw, 1.0 / len_t)
+            d_c = _v_scale(d_c_raw, 1.0 / len_c)
+            scale = 1.0 if name in _SYNTHETIC_TAIL_BONES else max(0.6, min(1.6, len_c / len_t))
+        p_t, p_c = refs[name]
+        xf[name] = (p_t, p_c, d_t, d_c, scale)
+
+    out: List[Vec3] = []
+    for v, infls in zip(vertices, weights):
+        acc = (0.0, 0.0, 0.0)
+        for bname, w in infls:
+            t = xf.get(bname)
+            if t is None:
+                acc = _v_add(acc, _v_scale(v, w))
+                continue
+            p_t, p_c, d_t, d_c, scale = t
+            rel = _v_sub(v, p_t)
+            axial = _v_dot(rel, d_t)
+            perp = _v_sub(rel, _v_scale(d_t, axial))
+            moved = _v_add(_v_scale(d_c, axial * scale), _rotate_arc(perp, d_t, d_c))
+            acc = _v_add(acc, _v_scale(_v_add(p_c, moved), w))
+        out.append(acc)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2404,20 +2630,64 @@ def _analytical_corridor_sdf(
     return -math.hypot(s - depth_m, max(0.0, radial - canal_radius_m))
 
 
+def corridor_frames(calibration: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    """Oral / pelvic corridor frames in parent-bone-local space (`entry`, unit `inward`, `pitch_deg`).
+
+    Uses the template defaults unless a live rig calibration supplies `face.mouth_center` /
+    `pelvis.corridor_entry` landmarks (engine-true entry + inward axis).
+    """
+    oral_entry, oral_inward = _TEMPLATE_ORAL_ENTRY_LOCAL, _TEMPLATE_ORAL_INWARD
+    pel_entry, pel_inward = _TEMPLATE_PELVIC_ENTRY_LOCAL, _TEMPLATE_PELVIC_INWARD
+    pel_pitch = _TEMPLATE_PELVIC_PITCH_DEG
+    oral_center, pel_center = _TEMPLATE_ORAL_CENTER_LOCAL, _TEMPLATE_PELVIC_CENTER_LOCAL
+
+    def _unit(v: Vec3) -> Vec3:
+        n = max(_v_len(v), 1e-6)
+        return (v[0] / n, v[1] / n, v[2] / n)
+
+    if calibration is not None:
+        # Keep the template's entry->grid-center distance, re-aimed along the engine-true inward axis.
+        oral_reach = _v_len(_v_sub(_TEMPLATE_ORAL_CENTER_LOCAL, _TEMPLATE_ORAL_ENTRY_LOCAL))
+        pel_reach = _v_len(_v_sub(_TEMPLATE_PELVIC_CENTER_LOCAL, _TEMPLATE_PELVIC_ENTRY_LOCAL))
+        oral = _calibrated_corridor_frame(calibration, _MOUTH_LANDMARK_ID)
+        if oral is not None:
+            oral_entry, oral_inward = oral[0], _unit(oral[1])
+            oral_center = _v_add(oral_entry, _v_scale(oral_inward, oral_reach))
+        pel = _calibrated_corridor_frame(calibration, _CORRIDOR_LANDMARK_ID)
+        if pel is not None:
+            pel_entry, pel_inward = pel[0], _unit(pel[1])
+            pel_center = _v_add(pel_entry, _v_scale(pel_inward, pel_reach))
+            pel_pitch = round(math.degrees(math.atan2(pel_inward[2], max(abs(pel_inward[1]), 1e-6))), 1)
+
+    return {
+        "oral": {"entry": oral_entry, "inward": oral_inward, "center": oral_center, "pitch_deg": 0.0},
+        "pelvic": {"entry": pel_entry, "inward": pel_inward, "center": pel_center, "pitch_deg": pel_pitch},
+    }
+
+
 def bake_standard_corridor_bsdfs(
     out_sdfs_dir: Path,
     dims: Tuple[int, int, int] = (16, 16, 16),
     voxel_size_mm: float = 8.0,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Bake `head_oral.bsdf` (parent `SKEL_Head`) and `pelvis_corridor.bsdf` (parent `SKEL_Pelvis`)."""
+    """Bake `head_oral.bsdf` (parent `SKEL_Head`) and `pelvis_corridor.bsdf` (parent `SKEL_Pelvis`).
+
+    With `calibration`, corridor entries/axes come from the live `face.mouth_center` /
+    `pelvis.corridor_entry` landmarks so the SDFs align with the engine skeleton.
+    """
     out_sdfs_dir.mkdir(parents=True, exist_ok=True)
     dx, dy, dz = dims
     half_x = 0.5 * (dx - 1) * voxel_size_mm * 0.001
     half_y = 0.5 * (dy - 1) * voxel_size_mm * 0.001
     half_z = 0.5 * (dz - 1) * voxel_size_mm * 0.001
+    frames = corridor_frames(calibration)
 
-    # Oral cavity in `SKEL_Head` local space (`SKEL_Head` head at `(0, -0.01, 1.61)`, mouth entry `(0, -0.095, 0.046)`).
-    oral_center = (0.0, -0.045, 0.045)
+    # Oral cavity in `SKEL_Head` local space; grid centered halfway down the cavity.
+    oral_entry: Vec3 = frames["oral"]["entry"]
+    oral_inward: Vec3 = frames["oral"]["inward"]
+    oral_depth = 0.11
+    oral_center: Vec3 = frames["oral"]["center"]
     oral_origin = (oral_center[0] - half_x, oral_center[1] - half_y, oral_center[2] - half_z)
     oral_bytes = bake_bsdf_bytes(
         dims=dims,
@@ -2426,9 +2696,9 @@ def bake_standard_corridor_bsdfs(
         parent_bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Head"],
         sdf_fn=lambda p: _analytical_corridor_sdf(
             pos_local=p,
-            entry_local=(0.0, -0.095, 0.046),
-            inward_dir=(0.0, 1.0, -0.06),
-            depth_m=0.11,
+            entry_local=oral_entry,
+            inward_dir=oral_inward,
+            depth_m=oral_depth,
             entry_radius_m=0.025,
             canal_radius_m=0.019,
         ),
@@ -2436,8 +2706,11 @@ def bake_standard_corridor_bsdfs(
     oral_path = out_sdfs_dir / "head_oral.bsdf"
     oral_path.write_bytes(oral_bytes)
 
-    # Pelvic corridor in `SKEL_Pelvis` local space (`SKEL_Pelvis` head at `(0, 0, 0.95)`, entry `(0, -0.072, -0.034)`).
-    pel_center = (0.0, -0.018, -0.010)
+    # Pelvic corridor in `SKEL_Pelvis` local space.
+    pel_entry: Vec3 = frames["pelvic"]["entry"]
+    pel_inward: Vec3 = frames["pelvic"]["inward"]
+    pel_depth = 0.12
+    pel_center: Vec3 = frames["pelvic"]["center"]
     pel_origin = (pel_center[0] - half_x, pel_center[1] - half_y, pel_center[2] - half_z)
     pel_bytes = bake_bsdf_bytes(
         dims=dims,
@@ -2446,9 +2719,9 @@ def bake_standard_corridor_bsdfs(
         parent_bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Pelvis"],
         sdf_fn=lambda p: _analytical_corridor_sdf(
             pos_local=p,
-            entry_local=(0.0, -0.072, -0.034),
-            inward_dir=(0.0, 0.915, 0.404),
-            depth_m=0.12,
+            entry_local=pel_entry,
+            inward_dir=pel_inward,
+            depth_m=pel_depth,
             entry_radius_m=0.024,
             canal_radius_m=0.020,
         ),
@@ -2465,6 +2738,7 @@ def bake_standard_corridor_bsdfs(
             "parent_bone_id": RAGE9_BIPED_V1_BONE_IDS["SKEL_Head"],
             "dims": list(dims),
             "voxel_size_mm": voxel_size_mm,
+            "entry_local": list(oral_entry),
             "checksum_hex": f"0x{decode_bsdf_bytes(oral_bytes)['checksum']:016x}",
         },
         "pelvis_corridor": {
@@ -2475,6 +2749,7 @@ def bake_standard_corridor_bsdfs(
             "parent_bone_id": RAGE9_BIPED_V1_BONE_IDS["SKEL_Pelvis"],
             "dims": list(dims),
             "voxel_size_mm": voxel_size_mm,
+            "entry_local": list(pel_entry),
             "checksum_hex": f"0x{decode_bsdf_bytes(pel_bytes)['checksum']:016x}",
         },
     }
@@ -2504,8 +2779,13 @@ def _clamp_mm(val_m: Optional[float], fallback_mm: float, lo: int, hi: int) -> i
 def measure_body_metrics_mm(
     vertices: Sequence[Vec3],
     bone_heads: Optional[Dict[str, Vec3]] = None,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, int]:
-    """Auto-measure directional anatomical `metrics_mm` from Z-up meter vertices (`-Y` forward)."""
+    """Auto-measure directional anatomical `metrics_mm` from Z-up meter vertices (`-Y` forward).
+
+    With a live rig `calibration`, default bone pivots come from the engine skeleton and every fallback value
+    (used only when the mesh slice cannot be measured) comes from the calibration's `skeleton_metrics`.
+    """
     pts = [(float(v[0]), float(v[1]), float(v[2])) for v in vertices if all(math.isfinite(c) for c in v)]
     if len(pts) < 8:
         raise ValueError(f"need >= 8 vertices to measure body metrics (got {len(pts)})")
@@ -2516,7 +2796,24 @@ def measure_body_metrics_mm(
     if height_m < 0.40:
         raise ValueError(f"mesh height {height_m:.3f}m too small (< 0.40m)")
 
-    bones = bone_heads or {name: head for name, _p, head, _t, _c in RAGE9_BIPED_V1_SPEC}
+    cal_metrics: Dict[str, Any] = (
+        dict(calibration.get("skeleton_metrics") or {}) if calibration is not None else {}
+    )
+
+    def _fb(key: str, default: float) -> float:
+        """Fallback millimetre value: calibration `skeleton_metrics[key]` when present, else `default`."""
+        val = cal_metrics.get(key)
+        try:
+            return float(val) if val is not None and math.isfinite(float(val)) else default
+        except (TypeError, ValueError):
+            return default
+
+    if bone_heads is not None:
+        bones = bone_heads
+    elif calibration is not None:
+        bones = {s[0]: s[2] for s in calibrated_tier1_layout(calibration, True)["specs"]}
+    else:
+        bones = {name: head for name, _p, head, _t, _c in RAGE9_BIPED_V1_SPEC}
     norm_pts = [(p[0], p[1], p[2] - z_min) for p in pts]
     cx, cy = (bones["SKEL_Pelvis"][0], bones["SKEL_Pelvis"][1]) if "SKEL_Pelvis" in bones else (0.0, 0.0)
     centered = [(p[0] - cx, p[1] - cy, p[2]) for p in norm_pts]
@@ -2540,7 +2837,7 @@ def measure_body_metrics_mm(
     shoulder_width_m = (
         abs(bones["SKEL_L_UpperArm"][0] - bones["SKEL_R_UpperArm"][0])
         if ("SKEL_L_UpperArm" in bones and "SKEL_R_UpperArm" in bones)
-        else 0.38
+        else _fb("shoulder_width_mm", 380.0) / 1000.0
     )
     torso_max_x = max(0.20, min(0.24, 0.5 * shoulder_width_m + 0.025))
 
@@ -2569,9 +2866,11 @@ def measure_body_metrics_mm(
     # Use a slightly narrower X window at chest height so outstretched T-pose arms are excluded.
     c_ant, c_post, c_lat = _slice(chest_z, 0.055 * height_m, min(torso_max_x, 0.5 * shoulder_width_m + 0.015))
 
-    chest_width_mm = _clamp_mm(2.0 * _percentile(c_lat, 0.95) if c_lat else None, 350.0, 140, 720)
+    chest_width_mm = _clamp_mm(
+        2.0 * _percentile(c_lat, 0.95) if c_lat else None, _fb("chest_width_mm", 350.0), 140, 720
+    )
     shoulder_width_mm = (
-        _clamp_mm(shoulder_width_m, 380.0, 220, 760)
+        _clamp_mm(shoulder_width_m, _fb("shoulder_width_mm", 380.0), 220, 760)
         if ("SKEL_L_UpperArm" in bones and "SKEL_R_UpperArm" in bones)
         else max(chest_width_mm, 380)
     )
@@ -2618,42 +2917,42 @@ def measure_body_metrics_mm(
     upper_leg_m = (
         _v_len(_v_sub(bones["SKEL_L_Thigh"], bones["SKEL_L_Calf"]))
         if ("SKEL_L_Thigh" in bones and "SKEL_L_Calf" in bones)
-        else 0.24 * height_m
+        else _fb("upper_leg_mm", 240.0 * height_m) / 1000.0
     )
     lower_leg_m = (
         _v_len(_v_sub(bones["SKEL_L_Calf"], bones["SKEL_L_Foot"]))
         if ("SKEL_L_Calf" in bones and "SKEL_L_Foot" in bones)
-        else 0.23 * height_m
+        else _fb("lower_leg_mm", 230.0 * height_m) / 1000.0
     )
-    heel_m = max(0.0, bones["SKEL_L_Foot"][2] - z_min) if "SKEL_L_Foot" in bones else 0.025
+    heel_m = max(0.0, bones["SKEL_L_Foot"][2] - z_min) if "SKEL_L_Foot" in bones else _fb("heel_offset_mm", 25.0) / 1000.0
     arm_span_m = (
         max(abs(bones["SKEL_L_Hand"][0] - bones["SKEL_R_Hand"][0]), 0.75 * height_m)
         if ("SKEL_L_Hand" in bones and "SKEL_R_Hand" in bones)
-        else 0.96 * height_m
+        else _fb("arm_span_mm", 960.0 * height_m) / 1000.0
     )
 
-    pelvis_height_mm = _clamp_mm(pelvis_z, 950.0, 450, 1350)
-    shoulder_height_mm = _clamp_mm(shoulder_z, 1460.0, max(pelvis_height_mm + 150, 750), 2050)
+    pelvis_height_mm = _clamp_mm(pelvis_z, _fb("pelvis_height_mm", 950.0), 450, 1350)
+    shoulder_height_mm = _clamp_mm(shoulder_z, _fb("shoulder_height_mm", 1460.0), max(pelvis_height_mm + 150, 750), 2050)
 
     return {
         "pelvis_height_mm": pelvis_height_mm,
         "shoulder_height_mm": shoulder_height_mm,
         "shoulder_width_mm": shoulder_width_mm,
-        "arm_span_mm": _clamp_mm(arm_span_m, 1600.0, 800, 2400),
-        "upper_leg_mm": _clamp_mm(upper_leg_m, 430.0, 200, 700),
-        "lower_leg_mm": _clamp_mm(lower_leg_m, 420.0, 200, 700),
-        "heel_offset_mm": _clamp_mm(heel_m, 25.0, 0, 180),
-        "chest_anterior_mm": _clamp_mm(_percentile(c_ant, 0.95), 140.0, 25, 450),
-        "chest_posterior_mm": _clamp_mm(_percentile(c_post, 0.95), 105.0, 25, 350),
+        "arm_span_mm": _clamp_mm(arm_span_m, _fb("arm_span_mm", 1600.0), 800, 2400),
+        "upper_leg_mm": _clamp_mm(upper_leg_m, _fb("upper_leg_mm", 430.0), 200, 700),
+        "lower_leg_mm": _clamp_mm(lower_leg_m, _fb("lower_leg_mm", 420.0), 200, 700),
+        "heel_offset_mm": _clamp_mm(heel_m, _fb("heel_offset_mm", 25.0), 0, 180),
+        "chest_anterior_mm": _clamp_mm(_percentile(c_ant, 0.95), _fb("chest_anterior_mm", 140.0), 25, 450),
+        "chest_posterior_mm": _clamp_mm(_percentile(c_post, 0.95), _fb("chest_posterior_mm", 105.0), 25, 350),
         "chest_width_mm": chest_width_mm,
-        "belly_anterior_mm": _clamp_mm(_percentile(b_ant, 0.95), 125.0, 25, 480),
-        "belly_posterior_mm": _clamp_mm(_percentile(b_post, 0.95), 100.0, 25, 350),
-        "waist_width_mm": _clamp_mm(2.0 * _percentile(b_lat, 0.95) if b_lat else None, 310.0, 130, 720),
-        "pelvis_anterior_mm": _clamp_mm(_percentile(p_ant, 0.95), 120.0, 25, 420),
-        "pelvis_posterior_mm": _clamp_mm(_percentile(p_post, 0.95), 145.0, 25, 420),
-        "hip_width_mm": _clamp_mm(2.0 * _percentile(p_lat, 0.95) if p_lat else None, 360.0, 140, 720),
-        "arm_radius_mm": _clamp_mm(_percentile(arm_r_vals, 0.95), 45.0, 22, 140),
-        "thigh_radius_mm": _clamp_mm(_percentile(thigh_r_vals, 0.95), 85.0, 35, 200),
+        "belly_anterior_mm": _clamp_mm(_percentile(b_ant, 0.95), _fb("belly_anterior_mm", 125.0), 25, 480),
+        "belly_posterior_mm": _clamp_mm(_percentile(b_post, 0.95), _fb("belly_posterior_mm", 100.0), 25, 350),
+        "waist_width_mm": _clamp_mm(2.0 * _percentile(b_lat, 0.95) if b_lat else None, _fb("waist_width_mm", 310.0), 130, 720),
+        "pelvis_anterior_mm": _clamp_mm(_percentile(p_ant, 0.95), _fb("pelvis_anterior_mm", 120.0), 25, 420),
+        "pelvis_posterior_mm": _clamp_mm(_percentile(p_post, 0.95), _fb("pelvis_posterior_mm", 145.0), 25, 420),
+        "hip_width_mm": _clamp_mm(2.0 * _percentile(p_lat, 0.95) if p_lat else None, _fb("hip_width_mm", 360.0), 140, 720),
+        "arm_radius_mm": _clamp_mm(_percentile(arm_r_vals, 0.95), _fb("arm_radius_mm", 45.0), 22, 140),
+        "thigh_radius_mm": _clamp_mm(_percentile(thigh_r_vals, 0.95), _fb("thigh_radius_mm", 85.0), 35, 200),
     }
 
 
@@ -2688,10 +2987,25 @@ def serialize_tier1_body_profile_toml(
     lower_component_id: int = 4,
     lower_drawable_id: int = 15,
     include_probe_socket: bool = True,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Serialize a complete, lint-clean Tier 1 `body_profile.toml` matching `BodyProfileSpec`."""
+    """Serialize a complete, lint-clean Tier 1 `body_profile.toml` matching `BodyProfileSpec`.
+
+    With a live rig `calibration`, the oral / pelvic corridor sockets use the engine-true
+    `face.mouth_center` / `pelvis.corridor_entry` landmark frames instead of the template defaults.
+    """
     clean_id = _sanitize_body_id(body_id)
     tpl_id = template_id or f"{clean_id}.shared-swap"
+    frames = corridor_frames(calibration)
+    oral_entry: Vec3 = frames["oral"]["entry"]
+    pel_entry: Vec3 = frames["pelvic"]["entry"]
+    pel_pitch_deg: float = float(frames["pelvic"]["pitch_deg"])
+
+    def _rel(template_pt: Vec3, template_entry: Vec3, entry: Vec3) -> Vec3:
+        """Move a template waypoint rigidly with its corridor entry (identity for the template defaults)."""
+        if entry == template_entry:
+            return template_pt
+        return _v_add(entry, _v_sub(template_pt, template_entry))
 
     # Classify canonical `@role:aux.*` bones (strictly `@role:aux.*` prefix -> zero linter warnings).
     grouped_aux: Dict[str, List[str]] = {}
@@ -2786,12 +3100,14 @@ def serialize_tier1_body_profile_toml(
                 lines.append(f"{_toml_str(role)} = {rendered}")
 
     # [sockets.oral_cavity]
+    oral_mid = _rel((0.0, -0.030, 0.042), _TEMPLATE_ORAL_ENTRY_LOCAL, oral_entry)
+    oral_deep = _rel((0.0, -0.025, 0.055), _TEMPLATE_ORAL_ENTRY_LOCAL, oral_entry)
     lines.extend(
         [
             "",
             "[sockets.oral_cavity]",
             'parent_bone = "SKEL_Head"',
-            f"offset_local = {_toml_float_list((0.0, -0.095, 0.046))}",
+            f"offset_local = {_toml_float_list(oral_entry)}",
             f"rotation_deg = {_toml_float_list((0.0, 0.0, 0.0))}",
             'proxy_part = "head"',
             'kind = "corridor"',
@@ -2811,19 +3127,19 @@ def serialize_tier1_body_profile_toml(
             "[[sockets.oral_cavity.depth_waypoints]]",
             "depth_m = 0.0",
             'bone = "SKEL_Head"',
-            f"offset_local = {_toml_float_list((0.0, -0.095, 0.046))}",
+            f"offset_local = {_toml_float_list(oral_entry)}",
             "radius_m = 0.025",
             "",
             "[[sockets.oral_cavity.depth_waypoints]]",
             "depth_m = 0.065",
             'bone = "SKEL_Head"',
-            f"offset_local = {_toml_float_list((0.0, -0.030, 0.042))}",
+            f"offset_local = {_toml_float_list(oral_mid)}",
             "radius_m = 0.022",
             "",
             "[[sockets.oral_cavity.depth_waypoints]]",
             "depth_m = 0.115",
             'bone = "SKEL_Neck_1"',
-            f"offset_local = {_toml_float_list((0.0, -0.025, 0.055))}",
+            f"offset_local = {_toml_float_list(oral_deep)}",
             "radius_m = 0.019",
         ]
     )
@@ -2834,8 +3150,8 @@ def serialize_tier1_body_profile_toml(
             "",
             "[sockets.pelvic_corridor]",
             'parent_bone = "SKEL_Pelvis"',
-            f"offset_local = {_toml_float_list((0.0, -0.072, -0.034))}",
-            f"rotation_deg = {_toml_float_list((22.0, 0.0, 0.0))}",
+            f"offset_local = {_toml_float_list(pel_entry)}",
+            f"rotation_deg = {_toml_float_list((pel_pitch_deg, 0.0, 0.0))}",
             'proxy_part = "pelvis"',
             'kind = "corridor"',
             "entry_radius_m = 0.024",
@@ -2854,7 +3170,7 @@ def serialize_tier1_body_profile_toml(
             "[[sockets.pelvic_corridor.depth_waypoints]]",
             "depth_m = 0.0",
             'bone = "SKEL_Pelvis"',
-            f"offset_local = {_toml_float_list((0.0, -0.072, -0.034))}",
+            f"offset_local = {_toml_float_list(pel_entry)}",
             "radius_m = 0.024",
             "",
             "[[sockets.pelvic_corridor.depth_waypoints]]",
@@ -3012,6 +3328,7 @@ def export_body_pack_pure(
     bone_segments: Optional[Dict[str, Tuple[Vec3, Vec3]]] = None,
     bsdf_dims: Tuple[int, int, int] = (16, 16, 16),
     bsdf_voxel_size_mm: float = 8.0,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Pure-Python 1-click body pack exporter (metrics + weight audit + `.bsdf` grids + `body_profile.toml`)."""
     out_dir = Path(out_dir).resolve()
@@ -3020,21 +3337,29 @@ def export_body_pack_pure(
 
     if vertices is None:
         verts, _faces = generate_mannequin_mesh_data(variant=variant, include_probe=include_probe)
+        if calibration is not None:
+            verts = calibrate_template_mesh(verts, calibration, include_probe_chain=include_probe)
     else:
         verts = list(vertices)
 
-    capsules = build_default_bone_capsules(bone_segments=bone_segments, include_probe_chain=include_probe)
+    effective_segments = bone_segments
+    if effective_segments is None and calibration is not None:
+        effective_segments = calibrated_tier1_layout(calibration, include_probe_chain=include_probe)["segments"]
+
+    capsules = build_default_bone_capsules(bone_segments=effective_segments, include_probe_chain=include_probe)
     weights = compute_vertex_weights(verts, capsules, max_influences=4)
     expected_aux = [hb.name for hb in TIER1_HELPER_BONE_SPEC if (not hb.probe_only or include_probe)]
     weight_audit = audit_vertex_weights(weights, expected_aux_bones=expected_aux, max_influences=4)
 
     bone_heads = (
-        {k: v[0] for k, v in bone_segments.items()}
-        if bone_segments is not None
+        {k: v[0] for k, v in effective_segments.items()}
+        if effective_segments is not None
         else {spec[0]: spec[2] for spec in get_tier1_bone_specs(include_probe_chain=include_probe)}
     )
-    metrics_mm = measure_body_metrics_mm(verts, bone_heads=bone_heads)
-    bsdf_info = bake_standard_corridor_bsdfs(out_dir / "sdfs", dims=bsdf_dims, voxel_size_mm=bsdf_voxel_size_mm)
+    metrics_mm = measure_body_metrics_mm(verts, bone_heads=bone_heads, calibration=calibration)
+    bsdf_info = bake_standard_corridor_bsdfs(
+        out_dir / "sdfs", dims=bsdf_dims, voxel_size_mm=bsdf_voxel_size_mm, calibration=calibration
+    )
 
     toml_text = serialize_tier1_body_profile_toml(
         body_id=body_id,
@@ -3042,11 +3367,12 @@ def export_body_pack_pure(
         metrics_mm=metrics_mm,
         bone_names=bone_heads.keys(),
         include_probe_socket=include_probe,
+        calibration=calibration,
     )
     profile_path = out_dir / "body_profile.toml"
     profile_path.write_text(toml_text, encoding="utf-8")
 
-    report = {
+    report: Dict[str, Any] = {
         "body_id": _sanitize_body_id(body_id),
         "variant": variant,
         "profile_path": str(profile_path),
@@ -3055,6 +3381,8 @@ def export_body_pack_pure(
         "bsdfs": bsdf_info,
         "bone_count": len(bone_heads),
     }
+    if calibration is not None:
+        report["calibration_profile"] = str(calibration.get("engine_profile", "unknown"))
     report_path = out_dir / "body_kit_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
@@ -3067,8 +3395,13 @@ def build_tier1_rig(
     name: str = "rage9_biped_tier1",
     include_probe_chain: bool = True,
     clear_scene: bool = False,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> object:
-    """Create the canonical `rage9_biped_v1` + 24 Tier 1 helper-bone armature in Blender."""
+    """Create the canonical `rage9_biped_v1` + 24 Tier 1 helper-bone armature in Blender.
+
+    When `calibration` (a parsed `rig_calibration.json`) is supplied, core pivots and helper bones are placed
+    at the engine's exact calibrated coordinates and `arm_obj["backlot_calibration_profile"]` is recorded.
+    """
     if not HAS_BPY:
         raise RuntimeError("build_tier1_rig() requires Blender (bpy unavailable)")
 
@@ -3094,7 +3427,8 @@ def build_tier1_rig(
     edit_bones = arm_data.edit_bones
     created: Dict[str, object] = {}
     for bname, parent_name, head, tail, use_connect in get_tier1_bone_specs(
-        include_probe_chain=include_probe_chain
+        include_probe_chain=include_probe_chain,
+        calibration=calibration,
     ):
         eb = edit_bones.new(bname)
         eb.head = head
@@ -3110,6 +3444,9 @@ def build_tier1_rig(
     arm_obj["backlot_rig_profile"] = "rage9_biped_v1_tier1"
     arm_obj["backlot_tier1_body_kit"] = True
     arm_obj["backlot_role"] = "receiver" if not include_probe_chain else "initiator"
+    if calibration is not None:
+        arm_obj["backlot_calibration_profile"] = str(calibration.get("engine_profile", "unknown"))
+        arm_obj["backlot_calibration_build"] = str(calibration.get("game_build", ""))
 
     for pbone in arm_obj.pose.bones:
         pbone.rotation_mode = "QUATERNION"
@@ -3186,8 +3523,12 @@ def build_tier1_test_mannequin(
     variant: str = "dual",
     arm_obj: Optional[object] = None,
     bind_weights: bool = True,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> Tuple[object, Optional[Dict[str, Any]]]:
     """Build a watertight sculpted anatomical Tier 1 mannequin mesh in Blender (optionally bound to `arm_obj`).
+
+    When `calibration` is provided, the mannequin vertices are smoothly warped onto the calibrated skeleton and
+    oral/pelvic landmarks before binding so corridors align cleanly to any engine's `rig_calibration.json`.
 
     Assigns two material slots right out of the box:
     - Slot 0 (`<name>_Clay`): neutral warm matte studio clay `(0.74, 0.63, 0.56, 1.0)` for exterior skin.
@@ -3201,6 +3542,8 @@ def build_tier1_test_mannequin(
     verts, faces, face_mats = generate_mannequin_mesh_with_materials(
         variant=variant, include_probe=include_probe
     )
+    if calibration is not None:
+        verts = calibrate_template_mesh(verts, calibration, include_probe_chain=include_probe)
 
     mesh_data = bpy.data.meshes.new(f"{name}_Mesh")
     mesh_data.from_pydata(verts, [], faces)
@@ -3225,6 +3568,8 @@ def build_tier1_test_mannequin(
 
     mesh_obj = bpy.data.objects.new(name, mesh_data)
     bpy.context.scene.collection.objects.link(mesh_obj)
+    if calibration is not None:
+        mesh_obj["backlot_calibration_profile"] = str(calibration.get("engine_profile", "unknown"))
 
     # Slot 0: Neutral matte studio clay shader so visual deformation QA renders cleanly
     mat_clay = bpy.data.materials.new(name=f"{name}_Clay")
@@ -3265,6 +3610,7 @@ def export_body_pack(
     variant: str = "dual",
     bsdf_dims: Tuple[int, int, int] = (16, 16, 16),
     bsdf_voxel_size_mm: float = 8.0,
+    calibration: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """1-click Body Pack exporter usable both inside Blender (from live objects) and headless."""
     if HAS_BPY and mesh_obj is not None and arm_obj is not None:
@@ -3289,6 +3635,7 @@ def export_body_pack(
             bone_segments=bone_segments,
             bsdf_dims=bsdf_dims,
             bsdf_voxel_size_mm=bsdf_voxel_size_mm,
+            calibration=calibration,
         )
     return export_body_pack_pure(
         out_dir=out_dir,
@@ -3297,6 +3644,7 @@ def export_body_pack(
         variant=variant,
         bsdf_dims=bsdf_dims,
         bsdf_voxel_size_mm=bsdf_voxel_size_mm,
+        calibration=calibration,
     )
 
 
@@ -3456,20 +3804,36 @@ def _parse_cli_args(argv: List[str]) -> argparse.Namespace:
         default=None,
         help="Optional .blend output path (only used when running inside Blender)",
     )
+    parser.add_argument(
+        "--calibration",
+        type=Path,
+        default=None,
+        help="Optional path to a live rig_calibration.json to align the Tier 1 rig, mannequin, and .bsdf corridors",
+    )
     return parser.parse_args(script_args)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = _parse_cli_args(sys.argv if argv is None else argv)
     out_dir = args.build_test_pack.resolve()
+    calibration: Optional[Dict[str, Any]] = (
+        _load_starter_rig_module().load_calibration_json(args.calibration)
+        if args.calibration is not None
+        else None
+    )
 
     if HAS_BPY:
         include_probe = args.variant in ("initiator", "dual")
-        arm_obj = build_tier1_rig(include_probe_chain=include_probe, clear_scene=True)
+        arm_obj = build_tier1_rig(
+            include_probe_chain=include_probe,
+            clear_scene=True,
+            calibration=calibration,
+        )
         mesh_obj, audit = build_tier1_test_mannequin(
             variant=args.variant,
             arm_obj=arm_obj,
             bind_weights=True,
+            calibration=calibration,
         )
         report = export_body_pack(
             out_dir=out_dir,
@@ -3478,6 +3842,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             body_id=args.body_id,
             name=args.name,
             variant=args.variant,
+            calibration=calibration,
         )
         report["blender_version"] = list(bpy.app.version)
         report["blender_live_weight_audit"] = audit
@@ -3494,6 +3859,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             body_id=args.body_id,
             name=args.name,
             variant=args.variant,
+            calibration=calibration,
         )
 
     wa = report["weight_audit"]

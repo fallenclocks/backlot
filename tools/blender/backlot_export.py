@@ -70,6 +70,30 @@ VALID_CONTACT_ANCHORS = {
     "corridor_align",
 }
 VALID_SOCKET_KINDS = {"point", "corridor", "chain", "surface_patch"}
+# Procedural grasp archetypes (mirror of `GraspArchetype` in `crates/backlot-bridge/src/calibration.rs`).
+VALID_GRASP_ARCHETYPES = {"cylinder_wrap", "pinch_neck", "handle_grip", "palm_cup"}
+_GRASP_ARCHETYPE_ALIASES = {
+    "cylinder": "cylinder_wrap",
+    "wrap": "cylinder_wrap",
+    "pinch": "pinch_neck",
+    "neck": "pinch_neck",
+    "handle": "handle_grip",
+    "grip": "handle_grip",
+    "cup": "palm_cup",
+    "palm": "palm_cup",
+}
+_LANDMARK_ID_RE = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)*$")
+
+
+def normalize_grasp_archetype(raw: Any) -> Optional[str]:
+    """Normalize a `grasp_archetype` value (aliases accepted) into its canonical snake_case id, or None."""
+    if raw is None:
+        return None
+    key = str(raw).strip().lower()
+    if not key:
+        return None
+    key = _GRASP_ARCHETYPE_ALIASES.get(key, key)
+    return key if key in VALID_GRASP_ARCHETYPES else None
 VALID_PROXY_PARTS = {
     "pelvis",
     "belly",
@@ -142,6 +166,64 @@ RAGE9_BIPED_V1_BONE_IDS: Dict[str, int] = {
     "SKEL_R_Thigh": 51826,
     "SKEL_R_Calf": 36864,
     "SKEL_R_Foot": 52301,
+}
+
+# Canonical prop-hand attachment sockets (mirror of `RAGE9_BIPED_V1_PROP_SOCKETS` in
+# `crates/backlot-bridge/src/bones.rs`).
+RAGE9_BIPED_V1_PROP_SOCKET_IDS: Dict[str, int] = {
+    "PH_L_Hand": 60309,
+    "PH_R_Hand": 28422,
+}
+
+# All 38 canonical finger phalanx bones (mirror of `RAGE9_BIPED_V1_FINGER_BONES` in
+# `crates/backlot-bridge/src/bones.rs`).
+RAGE9_BIPED_V1_FINGER_BONE_IDS: Dict[str, int] = {
+    "SKEL_L_Finger00": 26610,
+    "SKEL_L_Finger01": 4089,
+    "SKEL_L_Finger02": 4090,
+    "SKEL_L_Finger10": 26611,
+    "SKEL_L_Finger11": 4169,
+    "SKEL_L_Finger12": 4170,
+    "SKEL_L_Finger13": 4171,
+    "SKEL_L_Finger20": 26612,
+    "SKEL_L_Finger21": 4185,
+    "SKEL_L_Finger22": 4186,
+    "SKEL_L_Finger23": 4187,
+    "SKEL_L_Finger30": 26613,
+    "SKEL_L_Finger31": 4137,
+    "SKEL_L_Finger32": 4138,
+    "SKEL_L_Finger33": 4139,
+    "SKEL_L_Finger40": 26614,
+    "SKEL_L_Finger41": 4153,
+    "SKEL_L_Finger42": 4154,
+    "SKEL_L_Finger43": 4155,
+    "SKEL_R_Finger00": 58866,
+    "SKEL_R_Finger01": 64016,
+    "SKEL_R_Finger02": 64017,
+    "SKEL_R_Finger10": 58867,
+    "SKEL_R_Finger11": 64096,
+    "SKEL_R_Finger12": 64097,
+    "SKEL_R_Finger13": 64098,
+    "SKEL_R_Finger20": 58868,
+    "SKEL_R_Finger21": 64112,
+    "SKEL_R_Finger22": 64113,
+    "SKEL_R_Finger23": 64114,
+    "SKEL_R_Finger30": 58869,
+    "SKEL_R_Finger31": 64064,
+    "SKEL_R_Finger32": 64065,
+    "SKEL_R_Finger33": 64066,
+    "SKEL_R_Finger40": 58870,
+    "SKEL_R_Finger41": 64080,
+    "SKEL_R_Finger42": 64081,
+    "SKEL_R_Finger43": 64082,
+}
+
+# Full 62-bone extended registry (22 core + 2 `PH_*_Hand` + 38 fingers), 1-to-1 with
+# `RAGE9_BIPED_V1_EXTENDED_BONES` in `crates/backlot-bridge/src/bones.rs`.
+RAGE9_BIPED_V1_EXTENDED_BONE_IDS: Dict[str, int] = {
+    **RAGE9_BIPED_V1_BONE_IDS,
+    **RAGE9_BIPED_V1_PROP_SOCKET_IDS,
+    **RAGE9_BIPED_V1_FINGER_BONE_IDS,
 }
 
 MIXAMO_TO_RAGE9_BONE_MAP: Dict[str, str] = {
@@ -329,7 +411,7 @@ def _remap_bone_name(raw_name: str, all_bone_names: Optional[Iterable[str]] = No
     - 3-spine rigs (`Spine`/`Spine1`/`Spine2` with no `Spine3`/`UpperChest`): `Spine2`/`Chest` -> `SKEL_Spine3`.
     - 2-spine rigs (`Spine`/`Spine1` with no `Spine2`/`Chest` or `Spine3`/`UpperChest`): `Spine1` -> `SKEL_Spine3`.
     """
-    if raw_name in RAGE9_BIPED_V1_BONE_IDS:
+    if raw_name in RAGE9_BIPED_V1_EXTENDED_BONE_IDS:
         return raw_name
 
     stripped = _strip_bone_namespace(raw_name)
@@ -345,7 +427,7 @@ def _remap_bone_name(raw_name: str, all_bone_names: Optional[Iterable[str]] = No
     if raw_name in BVH_STANDARD_TO_RAGE9_BONE_MAP:
         return BVH_STANDARD_TO_RAGE9_BONE_MAP[raw_name]
 
-    if stripped in RAGE9_BIPED_V1_BONE_IDS:
+    if stripped in RAGE9_BIPED_V1_EXTENDED_BONE_IDS:
         return stripped
     mixamo_key = f"mixamorig:{stripped}"
     if mixamo_key in MIXAMO_TO_RAGE9_BONE_MAP:
@@ -377,7 +459,7 @@ def _missing_required_biped_bones(bone_names: Iterable[str]) -> List[str]:
 MAX_BCLIP_BONES = 256
 TRANSLATION_ENABLED_BONES = frozenset({"SKEL_ROOT", "SKEL_Pelvis"})
 SECONDARY_PHYSICS_BONE_PREFIXES = ("PH_", "MH_", "CLOTH_", "HAIR_")
-_CANONICAL_BONE_IDS = frozenset(RAGE9_BIPED_V1_BONE_IDS.values()) | {0}
+_CANONICAL_BONE_IDS = frozenset(RAGE9_BIPED_V1_EXTENDED_BONE_IDS.values()) | {0}
 _POSE_BONE_FPATH_RE = re.compile(
     r'^pose\.bones\[(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')\]\.'
     r"(location|rotation_quaternion|rotation_euler|rotation_axis_angle|scale)\b"
@@ -485,6 +567,8 @@ class SocketData:
     compliance: Optional[float] = None
     max_squish_mm: Optional[float] = None
     sdf_path: Optional[str] = None
+    anchor_landmark: Optional[str] = None
+    grasp_archetype: Optional[str] = None
 
 
 @dataclass
@@ -576,8 +660,9 @@ def _fnv1a_64(data: bytes) -> int:
 
 
 def resolve_bclip_bone_id(bone_name: str, used_ids: Optional[Set[int]] = None) -> int:
-    """Return canonical u16 ID for rage9_biped_v1 bones, or a deterministic non-colliding u16 ID."""
-    canonical = RAGE9_BIPED_V1_BONE_IDS.get(bone_name)
+    """Return the exact canonical u16 ID for any of the 62 extended `rage9_biped_v1` bones (22 core,
+    `PH_{L,R}_Hand`, 38 fingers), or a deterministic non-colliding u16 ID for non-canonical bones."""
+    canonical = RAGE9_BIPED_V1_EXTENDED_BONE_IDS.get(bone_name)
     if canonical is not None:
         if used_ids is not None:
             used_ids.add(canonical)
@@ -596,6 +681,8 @@ def resolve_bclip_bone_id(bone_name: str, used_ids: Optional[Set[int]] = None) -
 
 
 def _is_secondary_physics_bone(bone_name: str) -> bool:
+    if bone_name in RAGE9_BIPED_V1_PROP_SOCKET_IDS:
+        return False
     return bone_name.upper().startswith(SECONDARY_PHYSICS_BONE_PREFIXES)
 
 
@@ -1410,6 +1497,385 @@ def compute_socket_local_transform_pure(
     return offset_local, rot_deg
 
 
+# ---------------------------------------------------------------------------
+# Live rig calibration (`rig_calibration.json`) helpers.
+#
+# Pure Python (no `bpy`/`mathutils`) so they run identically inside Blender, in CI, and in unit tests.
+# Coordinate frame: skeleton object space as exported by the engine (Z-up, right-handed, metres), which is
+# exactly Blender armature object space for an unrotated, unit-scale armature. Quaternions are `(x, y, z, w)`.
+# ---------------------------------------------------------------------------
+SUPPORTED_RIG_CALIBRATION_SCHEMA_VERSIONS = frozenset({1})
+CALIBRATION_POS_TOL_M = 1.0e-3
+CALIBRATION_ROT_TOL_DEG = 0.5
+
+Vec3T = Tuple[float, float, float]
+QuatT = Tuple[float, float, float, float]
+
+
+def load_rig_calibration(path: Union[str, "os.PathLike[str]"]) -> Dict[str, Any]:
+    """Load and structurally validate a `rig_calibration.json` exported by `backlot-cli live export-rig-calibration`."""
+    with open(path, "r", encoding="utf-8") as fh:
+        calib = json.load(fh)
+    return validate_rig_calibration_dict(calib, source=str(path))
+
+
+def validate_rig_calibration_dict(calib: Any, source: str = "<dict>") -> Dict[str, Any]:
+    """Validate the minimal structural contract of a rig calibration dict; returns it unchanged."""
+    if not isinstance(calib, dict):
+        raise ValueError(f"{source}: rig calibration must be a JSON object")
+    version = calib.get("schema_version")
+    if version not in SUPPORTED_RIG_CALIBRATION_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"{source}: unsupported rig calibration schema_version {version!r}; "
+            f"supported: {sorted(SUPPORTED_RIG_CALIBRATION_SCHEMA_VERSIONS)}"
+        )
+    bones = calib.get("bones")
+    if not isinstance(bones, list) or not bones:
+        raise ValueError(f"{source}: rig calibration has no bones")
+    for idx, b in enumerate(bones):
+        for key in ("name", "rest_obj_pos", "rest_obj_rot"):
+            if key not in b:
+                raise ValueError(f"{source}: bones[{idx}] missing '{key}'")
+        if len(b["rest_obj_pos"]) != 3 or len(b["rest_obj_rot"]) != 4:
+            raise ValueError(f"{source}: bones[{idx}] '{b.get('name')}' has malformed rest_obj_pos/rot")
+    return calib
+
+
+def _calib_bones_by_name(calib: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return {str(b["name"]): b for b in calib.get("bones", [])}
+
+
+def _calib_bone_rest_pose(bone: Dict[str, Any]) -> Tuple[Vec3T, QuatT]:
+    pos = (float(bone["rest_obj_pos"][0]), float(bone["rest_obj_pos"][1]), float(bone["rest_obj_pos"][2]))
+    rot = _quat_normalize(tuple(float(v) for v in bone["rest_obj_rot"]))  # type: ignore[arg-type]
+    return pos, rot
+
+
+def calibration_bone_world_pose(calib: Dict[str, Any], bone_name: str) -> Tuple[Vec3T, QuatT]:
+    """Return `(position_m, rotation_xyzw)` of `bone_name` in rest-pose skeleton object space."""
+    bone = _calib_bones_by_name(calib).get(bone_name)
+    if bone is None:
+        raise KeyError(f"bone '{bone_name}' not present in rig calibration")
+    return _calib_bone_rest_pose(bone)
+
+
+def _normalize_socket_side(side: str) -> str:
+    key = str(side).strip().lower()
+    if key in ("l", "left", "ph_l_hand", "hand.prop_socket_l", "prop_socket_l", "skel_l_hand"):
+        return "l"
+    if key in ("r", "right", "ph_r_hand", "hand.prop_socket_r", "prop_socket_r", "skel_r_hand"):
+        return "r"
+    raise ValueError(f"unknown prop socket side '{side}' (expected 'l' or 'r')")
+
+
+def calibration_prop_socket_transform(calib: Dict[str, Any], side: str) -> Dict[str, Any]:
+    """Return the true `PH_{L,R}_Hand` prop-socket frame for `side` (`'l'`/`'r'`).
+
+    Result keys: `name`, `bone_name`, `parent_bone_name`, `position` (object space), `rotation_xyzw` (object
+    space), `offset_from_parent_m` (in the parent bone's rest frame).
+    """
+    want = _normalize_socket_side(side)
+    sock = None
+    for entry in calib.get("prop_sockets", []):
+        if _normalize_socket_side(str(entry.get("bone_name", entry.get("name", "")))) == want:
+            sock = entry
+            break
+    if sock is None:
+        raise KeyError(f"prop socket side '{side}' not present in rig calibration")
+    bones = _calib_bones_by_name(calib)
+    offset = tuple(float(v) for v in sock["offset_from_parent_m"])
+    parent_name = str(sock["parent_bone_name"])
+    sock_bone = bones.get(str(sock["bone_name"]))
+    if sock_bone is not None:
+        position, bone_rot = _calib_bone_rest_pose(sock_bone)
+    else:
+        parent = bones.get(parent_name)
+        if parent is None:
+            raise KeyError(f"parent bone '{parent_name}' of socket '{sock['bone_name']}' not in calibration")
+        parent_pos, parent_rot = _calib_bone_rest_pose(parent)
+        rotated = _quat_rotate_vec(parent_rot, offset)  # type: ignore[arg-type]
+        position = (parent_pos[0] + rotated[0], parent_pos[1] + rotated[1], parent_pos[2] + rotated[2])
+        bone_rot = (0.0, 0.0, 0.0, 1.0)
+    sock_rot_raw = sock.get("rest_obj_rot")
+    rotation = _quat_normalize(tuple(float(v) for v in sock_rot_raw)) if sock_rot_raw else bone_rot  # type: ignore[arg-type]
+    return {
+        "name": str(sock.get("name", sock["bone_name"])),
+        "bone_name": str(sock["bone_name"]),
+        "parent_bone_name": parent_name,
+        "position": position,
+        "rotation_xyzw": rotation,
+        "offset_from_parent_m": offset,
+    }
+
+
+def _find_calibration_landmark(calib: Dict[str, Any], landmark_id: str) -> Dict[str, Any]:
+    raw = str(landmark_id).strip()
+    if raw.startswith("LANDMARK_"):
+        raw = raw[len("LANDMARK_") :]
+    key = raw.lower().replace(".", "_")
+    for lm in calib.get("landmarks", []):
+        if str(lm["id"]).lower().replace(".", "_") == key:
+            return lm
+    raise KeyError(f"landmark '{landmark_id}' not present in rig calibration")
+
+
+def calibration_landmark_world_frame(calib: Dict[str, Any], landmark_id: str) -> Dict[str, Any]:
+    """Return `{id, position, outward_normal, inward_axis, anchor_bone}` for a semantic landmark in object space.
+
+    `landmark_id` accepts `face.mouth_center`, `face_mouth_center`, or the Blender empty name
+    `LANDMARK_face_mouth_center`.
+    """
+    lm = _find_calibration_landmark(calib, landmark_id)
+    anchor_pos, anchor_rot = calibration_bone_world_pose(calib, str(lm["anchor_bone"]))
+    local = tuple(float(v) for v in lm["local_from_anchor_m"])
+    rotated = _quat_rotate_vec(anchor_rot, local)  # type: ignore[arg-type]
+    position = (anchor_pos[0] + rotated[0], anchor_pos[1] + rotated[1], anchor_pos[2] + rotated[2])
+    out_n = _quat_rotate_vec(anchor_rot, tuple(float(v) for v in lm["outward_normal_local"]))  # type: ignore[arg-type]
+    in_a = _quat_rotate_vec(anchor_rot, tuple(float(v) for v in lm["inward_axis_local"]))  # type: ignore[arg-type]
+    return {
+        "id": str(lm["id"]),
+        "anchor_bone": str(lm["anchor_bone"]),
+        "position": position,
+        "outward_normal": out_n,
+        "inward_axis": in_a,
+    }
+
+
+def calibration_landmark_world_pos(calib: Dict[str, Any], landmark_id: str) -> Vec3T:
+    """Return the rest-pose object-space position (metres) of a semantic landmark such as `face.mouth_center`."""
+    return calibration_landmark_world_frame(calib, landmark_id)["position"]
+
+
+def calibration_fk_world_poses(
+    calib: Dict[str, Any],
+    rotation_deltas: Optional[Dict[str, QuatT]] = None,
+    translation_deltas: Optional[Dict[str, Vec3T]] = None,
+) -> Dict[str, Tuple[Vec3T, QuatT]]:
+    """Forward-kinematics world poses of every calibrated bone given exporter-convention pose deltas.
+
+    Deltas use the `.bclip` canonical convention produced by `_sample_pose_bone_canonical_delta`: rotation and
+    translation deltas are expressed in the bone's *parent rest frame* (identity == rest pose), i.e.
+    `local_rot = conj(P) * delta * P * rest_local_rot` with `P` the parent's rest object-space rotation.
+    """
+    rot_d = rotation_deltas or {}
+    loc_d = translation_deltas or {}
+    bones = list(calib.get("bones", []))
+    by_index = {int(b.get("index", i)): b for i, b in enumerate(bones)}
+    cache: Dict[int, Tuple[Vec3T, QuatT]] = {}
+
+    def parent_index_of(b: Dict[str, Any]) -> int:
+        return int(b.get("composite_parent_index", b.get("parent_index", -1)))
+
+    def solve(idx: int, depth: int = 0) -> Tuple[Vec3T, QuatT]:
+        if idx in cache:
+            return cache[idx]
+        if depth > 1024:
+            raise ValueError("rig calibration bone hierarchy is cyclic or too deep")
+        b = by_index[idx]
+        rest_pos, rest_rot = _calib_bone_rest_pose(b)
+        p_idx = parent_index_of(b)
+        name = str(b["name"])
+        d_rot = _quat_normalize(tuple(rot_d.get(name, (0.0, 0.0, 0.0, 1.0))))  # type: ignore[arg-type]
+        d_loc = tuple(loc_d.get(name, (0.0, 0.0, 0.0)))
+        if p_idx < 0 or p_idx not in by_index:
+            # Root: delta applies directly in object space.
+            pos = (rest_pos[0] + d_loc[0], rest_pos[1] + d_loc[1], rest_pos[2] + d_loc[2])
+            rot = _quat_normalize(_quat_mul(d_rot, rest_rot))
+        else:
+            p_pos_rest, p_rot_rest = _calib_bone_rest_pose(by_index[p_idx])
+            p_pos, p_rot = solve(p_idx, depth + 1)
+            p_inv_rest = _quat_conj(p_rot_rest)
+            rest_local_rot = _quat_mul(p_inv_rest, rest_rot)
+            rest_rel = (rest_pos[0] - p_pos_rest[0], rest_pos[1] - p_pos_rest[1], rest_pos[2] - p_pos_rest[2])
+            rest_local_pos = _quat_rotate_vec(p_inv_rest, rest_rel)
+            delta_local = _quat_mul(_quat_mul(p_inv_rest, d_rot), p_rot_rest)
+            local_rot = _quat_normalize(_quat_mul(delta_local, rest_local_rot))
+            loc_local = _quat_rotate_vec(p_inv_rest, d_loc)  # type: ignore[arg-type]
+            local_pos = (
+                rest_local_pos[0] + loc_local[0],
+                rest_local_pos[1] + loc_local[1],
+                rest_local_pos[2] + loc_local[2],
+            )
+            off = _quat_rotate_vec(p_rot, local_pos)
+            pos = (p_pos[0] + off[0], p_pos[1] + off[1], p_pos[2] + off[2])
+            rot = _quat_normalize(_quat_mul(p_rot, local_rot))
+        cache[idx] = (pos, rot)
+        return cache[idx]
+
+    return {str(b["name"]): solve(int(b.get("index", i))) for i, b in enumerate(bones)}
+
+
+def _quat_angle_deg(a: QuatT, b: QuatT) -> float:
+    dot = min(1.0, abs(_quat_dot(_quat_normalize(a), _quat_normalize(b))))
+    return math.degrees(2.0 * math.acos(dot))
+
+
+def _vec_dist(a: Vec3T, b: Vec3T) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def _euler_xyz_deg_to_quat(rot_deg: Tuple[float, float, float]) -> QuatT:
+    """Extrinsic XYZ Euler degrees -> quaternion (inverse of `_quat_to_euler_xyz_deg`)."""
+    qx = _axis_angle_quat("X", rot_deg[0])
+    qy = _axis_angle_quat("Y", rot_deg[1])
+    qz = _axis_angle_quat("Z", rot_deg[2])
+    return _quat_normalize(_quat_mul(qz, _quat_mul(qy, qx)))
+
+
+def validate_export_against_calibration(
+    export_data: Any,
+    calib: Dict[str, Any],
+    pos_tol_m: float = CALIBRATION_POS_TOL_M,
+    rot_tol_deg: float = CALIBRATION_ROT_TOL_DEG,
+) -> Dict[str, Any]:
+    """Check Blender-exported data against a live `rig_calibration.json` (`< 1 mm` / `< 0.5 deg` by default).
+
+    `export_data` is a dict (or a `SceneExportData`/`BclipData`) with any of:
+      - `bones`: `{bone_name: {"position": (x, y, z), "rotation_xyzw": (x, y, z, w)}}` — realised object-space
+        poses of the Blender rig (rest or posed).
+      - `pose_deltas`: `{bone_name: rotation_xyzw}` canonical rotation deltas that were applied; the expected
+        posed world transforms come from `calibration_fk_world_poses` (optional `translation_deltas` too).
+      - `sockets`: `SocketData`s or dicts (`name`, `parent_bone`, `offset_local`, `rotation_deg`, optional
+        `anchor_landmark`). Sockets anchored to a calibration landmark are position-checked against it; sockets
+        parented to a calibrated `PH_*_Hand` socket bone (or anchored to `hand.prop_socket_{l,r}`) are checked
+        against the true prop-socket frame.
+      - `landmarks`: `{landmark_id: (x, y, z)}` realised landmark positions.
+      - `tracks` (e.g. `BclipData.tracks`): `bone_id`s that belong to a calibrated bone must equal that bone's
+        exact canonical id (`resolve_bclip_bone_id`).
+
+    Returns `{"ok", "errors", "max_pos_err_mm", "max_rot_err_deg", "checked": {...}}`.
+    """
+    errors: List[str] = []
+    max_pos = 0.0
+    max_rot = 0.0
+    checked = {"bones": 0, "sockets": 0, "landmarks": 0, "bone_ids": 0}
+
+    def note_pos(label: str, err: float) -> None:
+        nonlocal max_pos
+        max_pos = max(max_pos, err)
+        if err > pos_tol_m:
+            errors.append(f"{label}: position error {err * 1000.0:.3f} mm exceeds {pos_tol_m * 1000.0:.3f} mm")
+
+    def note_rot(label: str, err: float) -> None:
+        nonlocal max_rot
+        max_rot = max(max_rot, err)
+        if err > rot_tol_deg:
+            errors.append(f"{label}: rotation error {err:.3f} deg exceeds {rot_tol_deg:.3f} deg")
+
+    if isinstance(export_data, dict):
+        data: Dict[str, Any] = export_data
+    else:
+        data = {}
+        if hasattr(export_data, "sockets"):
+            data["sockets"] = list(export_data.sockets)
+        if hasattr(export_data, "tracks"):
+            data["tracks"] = list(export_data.tracks)
+
+    pose_deltas = {k: tuple(v) for k, v in (data.get("pose_deltas") or {}).items()}
+    translation_deltas = {k: tuple(v) for k, v in (data.get("translation_deltas") or {}).items()}
+    expected = calibration_fk_world_poses(calib, pose_deltas, translation_deltas)  # type: ignore[arg-type]
+
+    for name, actual in (data.get("bones") or {}).items():
+        if name not in expected:
+            errors.append(f"bone '{name}' not present in calibration")
+            continue
+        exp_pos, exp_rot = expected[name]
+        act_pos = _as_xyz(actual["position"])
+        checked["bones"] += 1
+        note_pos(f"bone '{name}'", _vec_dist(act_pos, exp_pos))
+        if actual.get("rotation_xyzw") is not None:
+            act_rot = tuple(float(v) for v in actual["rotation_xyzw"])
+            note_rot(f"bone '{name}'", _quat_angle_deg(act_rot, exp_rot))  # type: ignore[arg-type]
+
+    for lm_id, pos in (data.get("landmarks") or {}).items():
+        try:
+            exp = calibration_landmark_world_pos(calib, lm_id)
+        except KeyError as exc:
+            errors.append(str(exc))
+            continue
+        checked["landmarks"] += 1
+        note_pos(f"landmark '{lm_id}'", _vec_dist(_as_xyz(pos), exp))
+
+    def sock_field(sock: Any, key: str, default: Any = None) -> Any:
+        if isinstance(sock, dict):
+            return sock.get(key, default)
+        return getattr(sock, key, default)
+
+    for sock in data.get("sockets") or []:
+        sname = str(sock_field(sock, "name", "?"))
+        parent = str(sock_field(sock, "parent_bone", ""))
+        anchor = sock_field(sock, "anchor_landmark")
+        offset = sock_field(sock, "offset_local", (0.0, 0.0, 0.0))
+        rot_deg = sock_field(sock, "rotation_deg", (0.0, 0.0, 0.0))
+        if parent not in expected:
+            continue
+        parent_pos, parent_rot = expected[parent]
+        off_world = _quat_rotate_vec(parent_rot, _as_xyz(offset))
+        sock_pos = (parent_pos[0] + off_world[0], parent_pos[1] + off_world[1], parent_pos[2] + off_world[2])
+        sock_rot = _quat_normalize(_quat_mul(parent_rot, _euler_xyz_deg_to_quat(_as_xyz(rot_deg))))
+        target_side: Optional[str] = None
+        if anchor:
+            try:
+                lm = _find_calibration_landmark(calib, str(anchor))
+                a_pos, a_rot = expected[str(lm["anchor_bone"])]
+                lm_off = _quat_rotate_vec(a_rot, _as_xyz(lm["local_from_anchor_m"]))
+                exp_pos: Optional[Vec3T] = (a_pos[0] + lm_off[0], a_pos[1] + lm_off[1], a_pos[2] + lm_off[2])
+            except KeyError:
+                exp_pos = None
+                try:
+                    target_side = _normalize_socket_side(str(anchor))
+                except ValueError:
+                    pass
+            if exp_pos is not None:
+                checked["sockets"] += 1
+                note_pos(f"socket '{sname}' (landmark {anchor})", _vec_dist(sock_pos, exp_pos))
+                continue
+        if target_side is None:
+            try:
+                target_side = _normalize_socket_side(parent) if parent.upper().startswith("PH_") else None
+            except ValueError:
+                target_side = None
+        if target_side is not None:
+            ps = calibration_prop_socket_transform(calib, target_side)
+            if ps["bone_name"] in expected:
+                exp_ps_pos, exp_ps_rot = expected[ps["bone_name"]]
+            else:
+                p_pos, p_rot = expected[ps["parent_bone_name"]]
+                ps_off = _quat_rotate_vec(p_rot, _as_xyz(ps["offset_from_parent_m"]))
+                exp_ps_pos = (p_pos[0] + ps_off[0], p_pos[1] + ps_off[1], p_pos[2] + ps_off[2])
+                exp_ps_rot = p_rot
+            checked["sockets"] += 1
+            note_pos(f"socket '{sname}' (prop socket {target_side})", _vec_dist(sock_pos, exp_ps_pos))
+            note_rot(f"socket '{sname}' (prop socket {target_side})", _quat_angle_deg(sock_rot, exp_ps_rot))
+
+    bone_ids: Dict[str, int] = {}
+    for b in calib.get("bones", []):
+        if b.get("canonical_bone_id") is not None:
+            bone_ids[str(b["name"])] = int(b["canonical_bone_id"])
+    for name, cid in bone_ids.items():
+        if name in RAGE9_BIPED_V1_EXTENDED_BONE_IDS:
+            checked["bone_ids"] += 1
+            resolved = resolve_bclip_bone_id(name)
+            if resolved != cid:
+                errors.append(f"bone '{name}': exported id {resolved} != calibration canonical id {cid}")
+    id_to_name = {cid: name for name, cid in bone_ids.items()}
+    for trk in data.get("tracks") or []:
+        tid = int(sock_field(trk, "bone_id", -1))
+        owner = id_to_name.get(tid)
+        if owner is not None:
+            checked["bone_ids"] += 1
+            if RAGE9_BIPED_V1_EXTENDED_BONE_IDS.get(owner) != tid:
+                errors.append(f"track bone_id {tid} is not the exported canonical id of '{owner}'")
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "max_pos_err_mm": max_pos * 1000.0,
+        "max_rot_err_deg": max_rot,
+        "checked": checked,
+    }
+
+
 def _axis_angle_quat(axis: str, deg: float) -> Tuple[float, float, float, float]:
     half = math.radians(deg) * 0.5
     s = math.sin(half)
@@ -1731,7 +2197,7 @@ def _bvh_to_bclip_data(
         if _is_secondary_physics_bone(mapped_name):
             continue
 
-        canonical_id = RAGE9_BIPED_V1_BONE_IDS.get(mapped_name)
+        canonical_id = RAGE9_BIPED_V1_EXTENDED_BONE_IDS.get(mapped_name)
         if canonical_id is not None and canonical_id in used_ids:
             continue
         if len(tracks) >= MAX_BCLIP_BONES:
@@ -3576,6 +4042,16 @@ def validate_scene_export(data: SceneExportData) -> List[str]:
                 errors.append(f"Socket '{sock.name}' patch_radii_m must contain 3 finite floats > 0")
         if sock.sdf_path is not None and not str(sock.sdf_path).strip():
             errors.append(f"Socket '{sock.name}' sdf_path cannot be empty")
+        if sock.anchor_landmark is not None and not _LANDMARK_ID_RE.match(str(sock.anchor_landmark)):
+            errors.append(
+                f"Socket '{sock.name}' has invalid anchor_landmark '{sock.anchor_landmark}' "
+                "(expected dotted lowercase id such as 'face.mouth_center')"
+            )
+        if sock.grasp_archetype is not None and sock.grasp_archetype not in VALID_GRASP_ARCHETYPES:
+            errors.append(
+                f"Socket '{sock.name}' has invalid grasp_archetype '{sock.grasp_archetype}'; "
+                f"expected one of {sorted(VALID_GRASP_ARCHETYPES)}"
+            )
 
     for node in data.nodes:
         if node.duration_sec <= 0.0:
@@ -3730,6 +4206,10 @@ def render_manifest_toml(data: SceneExportData) -> str:
             lines.append(f"max_squish_mm = {float(sock.max_squish_mm):.2f}")
         if sock.sdf_path:
             lines.append(f"sdf_path = {_toml_str(sock.sdf_path)}")
+        if sock.anchor_landmark:
+            lines.append(f"anchor_landmark = {_toml_str(sock.anchor_landmark)}")
+        if sock.grasp_archetype:
+            lines.append(f"grasp_archetype = {_toml_str(sock.grasp_archetype)}")
         lines.append("")
 
     lines.extend([
@@ -5681,7 +6161,17 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
             patch_radii = (raw_patch[0], raw_patch[1], r2)
         raw_sdf = _sock_prop("sdf_path")
         sdf_path = str(raw_sdf).strip() if raw_sdf is not None and str(raw_sdf).strip() else None
-
+        raw_landmark = _sock_prop("anchor_landmark")
+        anchor_landmark = (
+            str(raw_landmark).strip().lower()
+            if raw_landmark is not None and str(raw_landmark).strip()
+            else None
+        )
+        raw_grasp = _sock_prop("grasp_archetype")
+        grasp_archetype = normalize_grasp_archetype(raw_grasp)
+        if grasp_archetype is None and raw_grasp is not None and str(raw_grasp).strip():
+            # Preserve the invalid raw token so `validate_scene_export` reports it instead of silently dropping it.
+            grasp_archetype = str(raw_grasp).strip().lower()
         sockets.append(
             SocketData(
                 name=sock_name,
@@ -5701,6 +6191,8 @@ def extract_from_blender_scene(scene: Any) -> SceneExportData:
                 compliance=_opt_float("compliance"),
                 max_squish_mm=_opt_float("max_squish_mm"),
                 sdf_path=sdf_path,
+                anchor_landmark=anchor_landmark,
+                grasp_archetype=grasp_archetype,
             )
         )
 
@@ -6453,6 +6945,16 @@ if HAS_BPY:
             description="Optional relative path to baked .bsdf file (e.g. sdfs/mouth_center.bsdf)",
             default="",
         )
+        anchor_landmark: bpy.props.StringProperty(  # type: ignore
+            name="Anchor Landmark",
+            description="Optional semantic landmark id the socket resolves live (e.g. face.mouth_center, pelvis.corridor_entry)",
+            default="",
+        )
+        grasp_archetype: bpy.props.StringProperty(  # type: ignore
+            name="Grasp Archetype",
+            description="Optional procedural grasp archetype (cylinder_wrap, pinch_neck, handle_grip, palm_cup)",
+            default="",
+        )
 
         def draw(self, _context: Any) -> None:
             layout = self.layout
@@ -6482,6 +6984,8 @@ if HAS_BPY:
                 box.prop(self, "compliance")
                 box.prop(self, "max_squish_mm")
             layout.prop(self, "sdf_path")
+            layout.prop(self, "anchor_landmark")
+            layout.prop(self, "grasp_archetype")
 
         def invoke(self, context: Any, _event: Any) -> set:
             roles = _collect_scene_roles(context.scene)
@@ -6613,6 +7117,14 @@ if HAS_BPY:
             elif "sdf_path" in sock_obj:
                 del sock_obj["sdf_path"]
 
+            for _prop_name, _prop_val in (
+                ("anchor_landmark", self.anchor_landmark.strip().lower()),
+                ("grasp_archetype", self.grasp_archetype.strip().lower()),
+            ):
+                if _prop_val:
+                    sock_obj[_prop_name] = _prop_val
+                elif _prop_name in sock_obj:
+                    del sock_obj[_prop_name]
             try:
                 for obj in context.selected_objects:
                     obj.select_set(False)
@@ -7686,6 +8198,8 @@ if HAS_BPY:
                         "min_depth_m": obj.get("min_depth_m", obj.get("backlot_min_depth_m")),
                         "max_depth_m": obj.get("max_depth_m", obj.get("backlot_max_depth_m")),
                         "sdf_path": obj.get("sdf_path", obj.get("backlot_sdf_path")),
+                        "anchor_landmark": obj.get("anchor_landmark", obj.get("backlot_anchor_landmark")),
+                        "grasp_archetype": obj.get("grasp_archetype", obj.get("backlot_grasp_archetype")),
                     }
                 )
 
