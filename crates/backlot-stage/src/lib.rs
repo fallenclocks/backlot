@@ -11,6 +11,7 @@ pub mod body_proxy;
 pub mod body_swap;
 pub mod consequence;
 pub mod contact_driver;
+pub mod contact_synth;
 pub mod corridor;
 pub mod deform_field;
 pub mod direct_clip;
@@ -34,6 +35,7 @@ pub mod pose_match;
 pub mod rig_profile;
 pub mod runner;
 pub mod snapshot;
+pub mod soft_tissue;
 pub mod spring_bones;
 pub mod subtle_contact;
 pub mod user_overrides;
@@ -61,17 +63,20 @@ pub use audit::{
     BuildPreset, FlaggedTick, RomViolation,
 };
 pub use bclip::{
-    Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary, BclipMarker, BclipMarkerKind,
-    BclipTrack, RootMotionSample, SampledClipPose, BCLIP_VERSION, MAX_BCLIP_BONES,
-    MAX_BCLIP_BYTES, MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
+    scale_pelvis_translation_for_metrics, Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary,
+    BclipMarker, BclipMarkerKind, BclipTrack, RootMotionSample, SampledClipPose, BCLIP_VERSION,
+    MAX_BCLIP_BONES, MAX_BCLIP_BYTES, MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
 };
 pub use body_profile::{
     classify_aux_bone_role, load_body_profile_from_file, parse_body_profile_toml,
     BodyMetricsDeltaMm, BodyMetricsMmSpec, BodyProfileError, BodyProfileMatch, BodyProfileMeta,
-    BodyProfileRegistry, BodyProfileSpec, BodyProfileTier, BoneNameOrList,
+    BodyProfileRegistry, BodyProfileSpec, BodyProfileTier, BoneNameOrList, CustomLandmarkSpec,
     DirectionalBodyMetricsMm, GarmentRefitConfig, GarmentRefitMode, GarmentRefitParams,
-    ResolvedBodyProfile, WeightMorphSpec, AUX_ROLE_BELLY, AUX_ROLE_CHEST_L, AUX_ROLE_CHEST_R,
+    ResolvedBodyProfile, SoftTissueClusterBinding, SoftTissueProfileSpec,
+    SoftTissueRegionPreset, WeightMorphSpec, AUX_ROLE_BELLY, AUX_ROLE_CHEST_L, AUX_ROLE_CHEST_R,
     AUX_ROLE_CLOTH_HAIR, AUX_ROLE_GENITAL_CHAIN, AUX_ROLE_GLUTE_L, AUX_ROLE_GLUTE_R,
+    AUX_ROLE_LABIA_L, AUX_ROLE_LABIA_R, AUX_ROLE_PELVIS_RING_BOT, AUX_ROLE_PELVIS_RING_L,
+    AUX_ROLE_PELVIS_RING_R, AUX_ROLE_PELVIS_RING_TOP, AUX_ROLE_PERINEUM, AUX_ROLE_SPHINCTER_RING,
     AUX_ROLE_TAIL_CHAIN, AUX_ROLE_WING_L, AUX_ROLE_WING_R, DEFAULT_PROFILE_CACHE_CAPACITY,
     MAX_BODY_PROFILE_BYTES,
 };
@@ -112,11 +117,12 @@ pub use deform_field::{
     emit_corridor_deform_fields, emit_surface_contact_deform_field, evaluate_deform_vertex_cpu,
     evaluate_deform_vertex_cpu_filtered, ActorDeformBuffer, ActorDeformEntry, ActorDeformHeader,
     DeformFieldPod, DeformPrimitiveKind, DeformTierCoverage, DEFORM_FIELD_POD_BYTES,
-    DEFORM_FLAG_MICRO_SURFACE_ONLY, DEFORM_FLAG_VOLUME_PRESERVE, DEFORM_NORMAL_EPS_M,
-    DEFORM_REGION_ALL, DEFORM_REGION_BELLY, DEFORM_REGION_HEAD_FACE, DEFORM_REGION_KNOWN_MASK,
-    DEFORM_REGION_LIMB, DEFORM_REGION_PELVIS_LOWER, DEFORM_REGION_TORSO_CHEST, MAX_DEFORM_ACTORS,
-    MAX_DEFORM_PRIMITIVES_PER_ACTOR, MAX_TOTAL_DEFORM_PRIMITIVES, MAX_VERTEX_DISPLACEMENT_M,
-    MIN_DEFORM_RADIUS_M, TIER1_COVERED_MICRO_SURFACE_GAIN,
+    DEFORM_FLAG_ANISOTROPIC_ELLIPSE, DEFORM_FLAG_MICRO_SURFACE_ONLY, DEFORM_FLAG_VOLUME_PRESERVE,
+    DEFORM_NORMAL_EPS_M, DEFORM_REGION_ALL, DEFORM_REGION_BELLY, DEFORM_REGION_HEAD_FACE,
+    DEFORM_REGION_KNOWN_MASK, DEFORM_REGION_LIMB, DEFORM_REGION_PELVIS_LOWER,
+    DEFORM_REGION_TORSO_CHEST, MAX_DEFORM_ACTORS, MAX_DEFORM_PRIMITIVES_PER_ACTOR,
+    MAX_TOTAL_DEFORM_PRIMITIVES, MAX_VERTEX_DISPLACEMENT_M, MIN_DEFORM_RADIUS_M,
+    TIER1_COVERED_MICRO_SURFACE_GAIN,
 };
 pub use direct_clip::{
     DirectClipOptions, DirectClipPlayer, FiredBclipMarker, DIRECT_CLIP_DEFAULT_MASK,
@@ -169,10 +175,11 @@ pub use local_sdf::{
 };
 pub use manifest::{
     parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
-    ConditionKind, ConditionSpec, ContactAnchorKind, ContactAnchorSpec, ContactProfileSpec,
-    ContactRuleMode, ContactRuleSpec, ContentRating, DistributionRuleSpec, DistributionTargetKind,
-    EffectorSpec, LayerConditionNode, ManifestParseError, PackAssetsSpec, PackManifest,
-    PartialOverrideSpec, PostureState, SceneTriggerSpec, SocketKind, SocketSpec, TriggerMode,
+    ConditionKind, ConditionSpec, ContactAnchorKind, ContactAnchorSpec, ContactArchetype,
+    ContactProfileSpec, ContactRuleMode, ContactRuleSpec, ContentRating, DistributionRuleSpec,
+    DistributionTargetKind, EffectorSpec, LayerConditionNode, ManifestParseError, PackAssetsSpec,
+    PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec, SocketKind, SocketSpec,
+    TriggerMode,
 };
 pub use micro_life::{
     eval_trutoiu_blink_envelope, AffectState, FoleyParams, FullChainBreathingState, GazeArbiter,

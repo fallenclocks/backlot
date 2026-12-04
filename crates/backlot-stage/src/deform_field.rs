@@ -70,6 +70,8 @@ pub const DEFORM_REGION_ALL: u32 = 0xFFFF_FFFF;
 pub const DEFORM_FLAG_VOLUME_PRESERVE: u32 = 1 << 0;
 /// Primitive flag bit 1: primitive was attenuated to micro-surface detail because Tier 1 bones cover this region.
 pub const DEFORM_FLAG_MICRO_SURFACE_ONLY: u32 = 1 << 1;
+/// Primitive flag bit 2: `RadialStretch` uses anisotropic `(rx_ratio, rz_ratio)` in `aux_vec[1..=2]`.
+pub const DEFORM_FLAG_ANISOTROPIC_ELLIPSE: u32 = 1 << 2;
 
 /// Deformation kernel kind encoded in [`DeformFieldPod::kind`].
 #[repr(u32)]
@@ -222,8 +224,24 @@ impl DeformFieldPod {
         let aux_vec = match kind_enum {
             DeformPrimitiveKind::RadialStretch => [
                 aux_raw.x.clamp(0.0, radius_m * 0.85),
-                aux_raw.y,
-                aux_raw.z,
+                if (self.flags & DEFORM_FLAG_ANISOTROPIC_ELLIPSE) != 0 {
+                    if aux_raw.y > 1e-4 {
+                        aux_raw.y.clamp(0.25, 4.0)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    aux_raw.y
+                },
+                if (self.flags & DEFORM_FLAG_ANISOTROPIC_ELLIPSE) != 0 {
+                    if aux_raw.z > 1e-4 {
+                        aux_raw.z.clamp(0.25, 4.0)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    aux_raw.z
+                },
             ],
             DeformPrimitiveKind::SurfaceDrag => {
                 if aux_raw.length_squared() > 1e-10 {

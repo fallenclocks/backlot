@@ -470,6 +470,23 @@ pub enum SocketKind {
     SurfacePatch,
 }
 
+/// High-level multi-part surface contact synthesis archetype for a socket or interaction rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactArchetype {
+    /// Five-finger phalanx surface conforming onto a partner torso/limb/head curved surface.
+    #[default]
+    HandBodyWrap,
+    /// Full forearm/arm/calf/thigh capsule wrap around a partner torso, hip, or limb capsule.
+    LimbCapsuleWrap,
+    /// Localized normal indentation pressing into soft tissue with Tier 2 `SurfaceIndent`.
+    SurfacePress,
+    /// Tangential sliding traction with LuGre friction + Tier 2 `SurfaceIndent`/`SurfaceDrag`.
+    SurfaceSlide,
+    /// Perimeter seal compliance around an elliptical orifice opening normal.
+    OrificeSeal,
+}
+
 /// Named mesh/bone socket declared in `[sockets.<name>]` for anatomical or prop contact targeting.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -485,6 +502,20 @@ pub struct SocketSpec {
     pub kind: SocketKind,
     #[serde(default)]
     pub entry_radius_m: Option<f32>,
+    #[serde(default)]
+    pub entry_radius_x_m: Option<f32>,
+    #[serde(default)]
+    pub entry_radius_z_m: Option<f32>,
+    #[serde(default)]
+    pub funnel_depth_m: Option<f32>,
+    #[serde(default)]
+    pub funnel_flare_ratio: Option<f32>,
+    #[serde(default)]
+    pub keep_out_normal_local: Option<[f32; 3]>,
+    #[serde(default)]
+    pub keep_out_clearance_m: Option<f32>,
+    #[serde(default)]
+    pub entry_yield_threshold: Option<f32>,
     #[serde(default)]
     pub min_depth_m: Option<f32>,
     #[serde(default)]
@@ -525,6 +556,10 @@ pub struct SocketSpec {
     pub anchor_landmark: Option<String>,
     #[serde(default)]
     pub grasp_archetype: Option<backlot_bridge::GraspArchetype>,
+    #[serde(default)]
+    pub contact_archetype: Option<ContactArchetype>,
+    #[serde(default)]
+    pub soft_tissue_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

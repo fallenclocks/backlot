@@ -713,6 +713,8 @@ mod tests {
             weight_morph: Default::default(),
             aux_bones: BTreeMap::new(),
             sockets: BTreeMap::new(),
+            custom_landmarks: BTreeMap::new(),
+            soft_tissue_profiles: BTreeMap::new(),
             spring_bones: Vec::new(),
             sdf_overrides: BTreeMap::new(),
             garment_refit: Default::default(),

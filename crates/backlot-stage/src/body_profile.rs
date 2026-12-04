@@ -421,6 +421,10 @@ pub struct BodyProfileSpec {
     #[serde(default)]
     pub sockets: BTreeMap<String, SocketSpec>,
     #[serde(default)]
+    pub custom_landmarks: BTreeMap<String, CustomLandmarkSpec>,
+    #[serde(default)]
+    pub soft_tissue_profiles: BTreeMap<String, SoftTissueProfileSpec>,
+    #[serde(default)]
     pub spring_bones: Vec<SpringBoneSpec>,
     #[serde(default)]
     pub sdf_overrides: BTreeMap<String, String>,
@@ -428,6 +432,135 @@ pub struct BodyProfileSpec {
     pub garment_refit: GarmentRefitConfig,
     #[serde(default)]
     pub body_swap: Option<crate::body_swap::BodySwapTemplateSpec>,
+}
+
+fn default_landmark_forward() -> [f32; 3] {
+    [0.0, -1.0, 0.0]
+}
+
+fn default_landmark_up() -> [f32; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+fn default_unit_y() -> [f32; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn default_unit_x() -> [f32; 3] {
+    [1.0, 0.0, 0.0]
+}
+
+fn default_compliance() -> f32 {
+    0.55
+}
+
+fn default_creep_sec() -> f32 {
+    0.25
+}
+
+fn default_rebound_sec() -> f32 {
+    0.35
+}
+
+/// Custom anatomical landmark anchored to a skeleton bone in `body_profile.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomLandmarkSpec {
+    pub parent_bone: String,
+    pub offset_local_m: [f32; 3],
+    #[serde(default = "default_landmark_forward")]
+    pub forward_local: [f32; 3],
+    #[serde(default = "default_landmark_up")]
+    pub up_local: [f32; 3],
+    pub default_opening_radii_m: Option<[f32; 2]>,
+}
+
+impl Default for CustomLandmarkSpec {
+    fn default() -> Self {
+        Self {
+            parent_bone: "SKEL_Pelvis".to_string(),
+            offset_local_m: [0.0, 0.0, 0.0],
+            forward_local: default_landmark_forward(),
+            up_local: default_landmark_up(),
+            default_opening_radii_m: None,
+        }
+    }
+}
+
+/// Built-in anatomical soft-tissue preset templates or a custom `body_profile.toml` cluster set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoftTissueRegionPreset {
+    #[default]
+    Oral,
+    PelvicVaginal,
+    PelvicAnal,
+    GluteCleft,
+    ChestCleavage,
+    Custom,
+}
+
+/// Individual `@role:aux.*` or named-bone soft-tissue displacement/hinge binding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoftTissueClusterBinding {
+    pub role_token: String,
+    #[serde(default = "default_unit_y")]
+    pub axis_local: [f32; 3],
+    pub max_displacement_m: f32,
+    pub max_rotation_deg: f32,
+    #[serde(default = "default_unit_x")]
+    pub rotation_axis_local: [f32; 3],
+    #[serde(default = "default_one")]
+    pub gain: f32,
+    pub phase_delay_sec: f32,
+}
+
+impl Default for SoftTissueClusterBinding {
+    fn default() -> Self {
+        Self {
+            role_token: String::new(),
+            axis_local: default_unit_y(),
+            max_displacement_m: 0.015,
+            max_rotation_deg: 0.0,
+            rotation_axis_local: default_unit_x(),
+            gain: 1.0,
+            phase_delay_sec: 0.0,
+        }
+    }
+}
+
+/// Declarative soft-tissue compliance & cluster behavior profile (`[soft_tissue_profiles.<name>]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoftTissueProfileSpec {
+    pub preset: SoftTissueRegionPreset,
+    pub entry_radii_m: Option<[f32; 2]>,
+    pub yield_threshold: f32,
+    #[serde(default = "default_compliance")]
+    pub compliance: f32,
+    #[serde(default = "default_creep_sec")]
+    pub viscoelastic_creep_sec: f32,
+    #[serde(default = "default_rebound_sec")]
+    pub viscoelastic_rebound_sec: f32,
+    #[serde(default = "default_one")]
+    pub tier2_bulge_gain: f32,
+    pub clusters: Vec<SoftTissueClusterBinding>,
+}
+
+impl Default for SoftTissueProfileSpec {
+    fn default() -> Self {
+        Self {
+            preset: SoftTissueRegionPreset::Oral,
+            entry_radii_m: None,
+            yield_threshold: 0.15,
+            compliance: default_compliance(),
+            viscoelastic_creep_sec: default_creep_sec(),
+            viscoelastic_rebound_sec: default_rebound_sec(),
+            tier2_bulge_gain: 1.0,
+            clusters: Vec::new(),
+        }
+    }
 }
 
 /// Parse a `body_profile.toml` document with schema version validation.
@@ -685,6 +818,14 @@ pub const AUX_ROLE_TAIL_CHAIN: &str = "@role:aux.tail_chain";
 pub const AUX_ROLE_WING_L: &str = "@role:aux.wing_l";
 pub const AUX_ROLE_WING_R: &str = "@role:aux.wing_r";
 pub const AUX_ROLE_CLOTH_HAIR: &str = "@role:aux.cloth_hair";
+pub const AUX_ROLE_PELVIS_RING_TOP: &str = "@role:aux.pelvis_ring_top";
+pub const AUX_ROLE_PELVIS_RING_BOT: &str = "@role:aux.pelvis_ring_bot";
+pub const AUX_ROLE_PELVIS_RING_L: &str = "@role:aux.pelvis_ring_l";
+pub const AUX_ROLE_PELVIS_RING_R: &str = "@role:aux.pelvis_ring_r";
+pub const AUX_ROLE_LABIA_L: &str = "@role:aux.labia_l";
+pub const AUX_ROLE_LABIA_R: &str = "@role:aux.labia_r";
+pub const AUX_ROLE_SPHINCTER_RING: &str = "@role:aux.sphincter_ring";
+pub const AUX_ROLE_PERINEUM: &str = "@role:aux.perineum";
 
 /// Detect left/right laterality from a normalized lowercase bone name token stream.
 fn detect_side(lower: &str) -> Option<char> {
@@ -792,6 +933,36 @@ pub fn classify_aux_bone_role(bone_name: &str) -> Option<&'static str> {
         return Some(AUX_ROLE_BELLY);
     }
 
+    // Orifice / spreader pelvic ring & labia / perineum helper bones.
+    if lower.contains("sphincter") || lower.contains("anal_ring") || lower.contains("analring") {
+        return Some(AUX_ROLE_SPHINCTER_RING);
+    }
+    if lower.contains("perineum") || lower.contains("taint") {
+        return Some(AUX_ROLE_PERINEUM);
+    }
+    if lower.contains("pelvis_ring") || lower.contains("orifice_ring") {
+        if lower.contains("top") || lower.contains("upper") || lower.contains("ant") {
+            return Some(AUX_ROLE_PELVIS_RING_TOP);
+        }
+        if lower.contains("bot") || lower.contains("lower") || lower.contains("post") {
+            return Some(AUX_ROLE_PELVIS_RING_BOT);
+        }
+        return match side {
+            Some('l') => Some(AUX_ROLE_PELVIS_RING_L),
+            Some('r') => Some(AUX_ROLE_PELVIS_RING_R),
+            _ => None,
+        };
+    }
+    if lower.contains("labia") {
+        if let Some(s) = side {
+            return Some(if s == 'l' {
+                AUX_ROLE_LABIA_L
+            } else {
+                AUX_ROLE_LABIA_R
+            });
+        }
+    }
+
     // Genital / groin anatomical chain helper bones.
     if lower.contains("genital")
         || lower.contains("groin")
@@ -857,6 +1028,8 @@ pub struct ResolvedBodyProfile {
     pub directional_mm: DirectionalBodyMetricsMm,
     pub sockets: BTreeMap<String, SocketSpec>,
     pub aux_bones: BTreeMap<String, Vec<String>>,
+    pub custom_landmarks: BTreeMap<String, CustomLandmarkSpec>,
+    pub soft_tissue_profiles: BTreeMap<String, SoftTissueProfileSpec>,
     pub spring_bones: Vec<SpringBoneSpec>,
     pub sdf_overrides: BTreeMap<String, String>,
     pub garment_refit: GarmentRefitConfig,
@@ -1169,6 +1342,8 @@ impl BodyProfileRegistry {
                 directional_mm,
                 sockets: BTreeMap::new(),
                 aux_bones: auto_aux,
+                custom_landmarks: BTreeMap::new(),
+                soft_tissue_profiles: BTreeMap::new(),
                 spring_bones: Vec::new(),
                 sdf_overrides: BTreeMap::new(),
                 garment_refit: GarmentRefitConfig::default(),
@@ -1185,6 +1360,8 @@ impl BodyProfileRegistry {
             directional_mm,
             sockets: BTreeMap::new(),
             aux_bones: auto_aux,
+            custom_landmarks: BTreeMap::new(),
+            soft_tissue_profiles: BTreeMap::new(),
             spring_bones: Vec::new(),
             sdf_overrides: BTreeMap::new(),
             garment_refit: GarmentRefitConfig::default(),
@@ -1221,6 +1398,8 @@ impl BodyProfileRegistry {
             directional_mm,
             sockets: spec.sockets.clone(),
             aux_bones,
+            custom_landmarks: spec.custom_landmarks.clone(),
+            soft_tissue_profiles: spec.soft_tissue_profiles.clone(),
             spring_bones: spec.spring_bones.clone(),
             sdf_overrides: spec.sdf_overrides.clone(),
             garment_refit: spec.garment_refit.clone(),

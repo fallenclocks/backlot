@@ -2633,6 +2633,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             weight_morph: Default::default(),
             aux_bones: BTreeMap::new(),
             sockets,
+            custom_landmarks: BTreeMap::new(),
+            soft_tissue_profiles: BTreeMap::new(),
             spring_bones: Vec::new(),
             sdf_overrides: BTreeMap::new(),
             garment_refit: Default::default(),

@@ -594,30 +594,9 @@ pub fn standard_garment_socket(
     let make_point = |parent_bone: &str, offset_local: [f32; 3], proxy_part: &str| SocketSpec {
         parent_bone: parent_bone.to_string(),
         offset_local,
-        rotation_deg: [0.0, 0.0, 0.0],
         proxy_part: Some(proxy_part.to_string()),
         kind: SocketKind::Point,
-        entry_radius_m: None,
-        min_depth_m: None,
-        max_depth_m: None,
-        curve_bend_deg: None,
-        chain_bones: Vec::new(),
-        segment_radii_m: Vec::new(),
-        max_bend_per_joint_deg: None,
-        patch_radii_m: None,
-        compliance: None,
-        max_squish_mm: None,
-        sdf_path: None,
-        depth_waypoints: Vec::new(),
-        hold_aim_angle_deg: None,
-        approach_angle_deg: None,
-        segment_lengths_m: Vec::new(),
-        bend_cone_range_deg: None,
-        biomechanics: None,
-        stroke_drag: None,
-        stroke_follow_through: None,
-        anchor_landmark: None,
-        grasp_archetype: None,
+        ..SocketSpec::default()
     };
 
     match name {

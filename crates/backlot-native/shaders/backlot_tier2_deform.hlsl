@@ -20,8 +20,9 @@ static const uint  DEFORM_KIND_SURFACE_DRAG   = 2u;
 static const uint  DEFORM_KIND_SQUASH_VOLUME  = 3u;
 static const uint  DEFORM_KIND_RADIAL_STRETCH = 4u;
 
-static const uint  DEFORM_FLAG_VOLUME_PRESERVE    = 1u << 0;
-static const uint  DEFORM_FLAG_MICRO_SURFACE_ONLY = 1u << 1;
+static const uint  DEFORM_FLAG_VOLUME_PRESERVE      = 1u << 0;
+static const uint  DEFORM_FLAG_MICRO_SURFACE_ONLY   = 1u << 1;
+static const uint  DEFORM_FLAG_ANISOTROPIC_ELLIPSE  = 1u << 2;
 
 static const uint  MAX_DEFORM_PRIMITIVES_PER_ACTOR = 24u;
 static const float MIN_DEFORM_RADIUS_M             = 1e-4f;

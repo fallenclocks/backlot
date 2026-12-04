@@ -97,9 +97,58 @@ pub struct BclipHeader {
     pub bone_count: u16,
     pub frame_count: u32,
     pub marker_count: u16,
+    /// Optional author pelvis rest height in millimeters (`300..=2000`), `0` when unspecified
+    /// (preserving 100% wire compatibility with legacy `.bclip` headers).
     pub reserved: u16,
     pub duration_ms: u32,
     pub clip_id_hash: u64,
+}
+
+impl BclipHeader {
+    /// Returns the authored pelvis rest height in millimeters if present and in `[300, 2000]`.
+    #[inline]
+    pub const fn source_pelvis_height_mm(&self) -> Option<u16> {
+        if self.reserved >= 300 && self.reserved <= 2000 {
+            Some(self.reserved)
+        } else {
+            None
+        }
+    }
+
+    /// Encode the authored pelvis rest height in millimeters into `reserved` (`0` clears it).
+    #[inline]
+    pub fn set_source_pelvis_height_mm(&mut self, height_mm: u16) {
+        self.reserved = if height_mm == 0 {
+            0
+        } else {
+            height_mm.clamp(300, 2000)
+        };
+    }
+}
+
+/// Proportionally scale an authored `SKEL_Pelvis` local translation `[x, y, z]` from the
+/// clip's `source_pelvis_height_mm` to the target ped's `target_pelvis_height_mm`.
+///
+/// Legacy clips with `source_pelvis_height_mm == None` (or `target_pelvis_height_mm == 0`)
+/// return `translation_m` unchanged (`1.0x`). Scale is clamped to `[0.65, 1.45]`.
+#[inline]
+pub fn scale_pelvis_translation_for_metrics(
+    translation_m: [f32; 3],
+    source_pelvis_height_mm: Option<u16>,
+    target_pelvis_height_mm: u16,
+) -> [f32; 3] {
+    let Some(src_mm) = source_pelvis_height_mm else {
+        return translation_m;
+    };
+    if src_mm == 0 || target_pelvis_height_mm == 0 {
+        return translation_m;
+    }
+    let scale = (target_pelvis_height_mm as f32 / src_mm as f32).clamp(0.65, 1.45);
+    [
+        translation_m[0] * scale,
+        translation_m[1] * scale,
+        translation_m[2] * scale,
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
