@@ -13,7 +13,11 @@ use backlot_bridge::{
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::ik::split_delta_by_yield;
+use crate::{
+    body_profile::ResolvedBodyProfile,
+    ik::split_delta_by_yield,
+    manifest::SocketSpec,
+};
 
 /// Pre-entry quadratic capture funnel depth (meters at `scale = 1.0`) guiding incoming probes
 /// smoothly into the corridor centerline over `d in [-0.08 m, 0.0 m]` without nose/lip grazing.
@@ -291,6 +295,64 @@ pub fn resolve_semantic_landmark_world(
     }
 }
 
+/// Resolve an open semantic landmark (`"face.mouth_center"`, `"pelvis.corridor_entry"`, or any
+/// custom `[custom_landmarks.<name>]` declared in `profile`) into a world-space corridor frame.
+///
+/// Checks `profile.custom_landmarks` first (anchoring `offset_local_m`, `forward_local`, and
+/// `up_local` onto live `parent_bone` in `world.bones_for(actor)`), and falls back cleanly to
+/// [`resolve_semantic_landmark_world`] for the 6 built-in landmarks or `(fallback_pos, fallback_rot)`.
+pub fn resolve_semantic_landmark_with_profile(
+    world: &WorldSnapshot,
+    actor: &ActorSnapshot,
+    landmark: &str,
+    profile: Option<&ResolvedBodyProfile>,
+    fallback_pos: Vec3,
+    fallback_rot: Quat,
+) -> ResolvedLandmarkFrame {
+    let trimmed = landmark.trim();
+    if let Some(custom) = profile.and_then(|bp| bp.custom_landmarks.get(trimmed)) {
+        let bones = world.bones_for(actor);
+        let parent_id = resolve_bone_id(&custom.parent_bone);
+        if let Some(parent_tf) = find_live_bone(bones, parent_id) {
+            let parent_pos = parent_tf.position_vec3();
+            if parent_pos.is_finite() {
+                let parent_rot = parent_tf.rotation_quat();
+                let offset_local =
+                    sanitize_vec3(Vec3::from_array(custom.offset_local_m), Vec3::ZERO);
+                let pos_world = parent_pos + parent_rot * offset_local;
+
+                let fwd_local = sanitize_vec3(Vec3::from_array(custom.forward_local), Vec3::NEG_Y)
+                    .try_normalize()
+                    .unwrap_or(Vec3::NEG_Y);
+                let up_local = sanitize_vec3(Vec3::from_array(custom.up_local), Vec3::Z)
+                    .try_normalize()
+                    .unwrap_or(Vec3::Z);
+
+                let outward_raw = (parent_rot * fwd_local).normalize_or(Vec3::NEG_Y);
+                let inward_raw = -outward_raw;
+                let up_world = (parent_rot * up_local).normalize_or(Vec3::Z);
+                let left_raw = inward_raw.cross(up_world);
+                let (rot, outward, inward) =
+                    build_corridor_basis_from_left_and_inward(left_raw, inward_raw);
+
+                if pos_world.is_finite() && rot.is_finite() {
+                    return ResolvedLandmarkFrame {
+                        position_world: pos_world,
+                        rotation_world: rot,
+                        outward_normal_world: outward,
+                        inward_axis_world: inward,
+                        used_live_facial_bones: crate::facial::is_facial_bone_name(
+                            &custom.parent_bone,
+                        ),
+                    };
+                }
+            }
+        }
+    }
+
+    resolve_semantic_landmark_world(world, actor, trimmed, fallback_pos, fallback_rot)
+}
+
 /// Evaluate the $C^1$-smooth pre-entry capture funnel weight over `depth_m in [-0.08 * scale, 0.0]`.
 ///
 /// Returns `0.0` for `depth_m <= -0.08 * scale`, cubic smoothstep `u^2 * (3 - 2u)` inside the
@@ -332,6 +394,230 @@ pub fn eval_pre_entry_funnel_radius(entry_radius_m: f32, depth_m: f32, scale: f3
     let funnel_depth = (PRE_ENTRY_FUNNEL_DEPTH_M * s).max(1e-4);
     let q = (-depth_m / funnel_depth).clamp(0.0, 1.0);
     r_entry * (1.0 + 1.5 * q * q)
+}
+
+/// Optional anisotropic elliptical pre-entry funnel, unilateral keep-out clearance hyperplane,
+/// and viscoelastic entry-yield threshold configuration companion to [`CorridorGeometry`].
+///
+/// Defaults cleanly to isotropic circular legacy behavior when all fields are `0.0` / `None`,
+/// preserving 100% compatibility with existing [`CorridorGeometry`] callers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CorridorFunnelConfig {
+    /// Anisotropic elliptical opening half-axis along corridor local `X` in meters (`<= 0.0` falls back to `entry_radius_m`).
+    pub entry_radius_x_m: f32,
+    /// Anisotropic elliptical opening half-axis along corridor local `Z` in meters (`<= 0.0` falls back to `entry_radius_m`).
+    pub entry_radius_z_m: f32,
+    /// Outer pre-entry capture-funnel depth in meters (`<= 0.0` falls back to [`PRE_ENTRY_FUNNEL_DEPTH_M`]).
+    pub funnel_depth_m: f32,
+    /// Outer funnel flare multiplier at `-funnel_depth_m` (`< 1.0` falls back to `2.5`).
+    pub funnel_flare_ratio: f32,
+    /// Optional unilateral approach keep-out hyperplane unit normal in corridor-local space
+    /// pointing INTO the permitted safe half-space (pushing probes away from rigid stops such as
+    /// nose/chin, pubic symphysis, or sacrum).
+    pub keep_out_normal_local: Option<[f32; 3]>,
+    /// Minimum clearance distance (meters) from the keep-out hyperplane (`>= 0.0`).
+    pub keep_out_clearance_m: f32,
+    /// Normalized contact/push threshold (`0.0..=1.0`) smoothly gating light surface brush
+    /// deflection vs. smooth cavity opening (`0.0` = immediate legacy entry).
+    pub entry_yield_threshold: f32,
+}
+
+impl CorridorFunnelConfig {
+    /// Build a [`CorridorFunnelConfig`] from a [`SocketSpec`] when any anisotropic/funnel/keep-out/yield
+    /// field is authored, returning `None` for purely legacy isotropic sockets.
+    pub fn from_socket_spec(spec: &SocketSpec) -> Option<Self> {
+        let has_any = spec.entry_radius_x_m.is_some()
+            || spec.entry_radius_z_m.is_some()
+            || spec.funnel_depth_m.is_some()
+            || spec.funnel_flare_ratio.is_some()
+            || spec.keep_out_normal_local.is_some()
+            || spec.keep_out_clearance_m.is_some()
+            || spec.entry_yield_threshold.is_some();
+        has_any.then(|| Self::from_socket_spec_or_default(spec))
+    }
+
+    /// Build a [`CorridorFunnelConfig`] from a [`SocketSpec`], defaulting unset fields to legacy zero/None.
+    pub fn from_socket_spec_or_default(spec: &SocketSpec) -> Self {
+        Self {
+            entry_radius_x_m: spec.entry_radius_x_m.unwrap_or(0.0),
+            entry_radius_z_m: spec.entry_radius_z_m.unwrap_or(0.0),
+            funnel_depth_m: spec.funnel_depth_m.unwrap_or(0.0),
+            funnel_flare_ratio: spec.funnel_flare_ratio.unwrap_or(0.0),
+            keep_out_normal_local: spec.keep_out_normal_local,
+            keep_out_clearance_m: spec.keep_out_clearance_m.unwrap_or(0.0),
+            entry_yield_threshold: spec.entry_yield_threshold.unwrap_or(0.0),
+        }
+    }
+
+    /// Returns `true` when every field falls back to legacy isotropic circular corridor behavior.
+    #[inline]
+    pub fn is_legacy_isotropic(&self) -> bool {
+        (!self.entry_radius_x_m.is_finite() || self.entry_radius_x_m <= 1e-6)
+            && (!self.entry_radius_z_m.is_finite() || self.entry_radius_z_m <= 1e-6)
+            && (!self.funnel_depth_m.is_finite() || self.funnel_depth_m <= 1e-6)
+            && (!self.funnel_flare_ratio.is_finite() || self.funnel_flare_ratio < 1.0)
+            && self.keep_out_normal_local.is_none()
+            && (!self.entry_yield_threshold.is_finite() || self.entry_yield_threshold <= 1e-6)
+    }
+
+    /// Resolve scaled anisotropic elliptical half-axes `(rx_m, rz_m)`, falling back to `fallback_entry_r_m`.
+    pub fn resolved_radii_m(&self, fallback_entry_r_m: f32, scale: f32) -> (f32, f32) {
+        let fb = sanitize_non_neg(fallback_entry_r_m, 0.04).max(1e-4);
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let rx = if self.entry_radius_x_m.is_finite() && self.entry_radius_x_m > 1e-6 {
+            (self.entry_radius_x_m * s).max(1e-4)
+        } else {
+            fb
+        };
+        let rz = if self.entry_radius_z_m.is_finite() && self.entry_radius_z_m > 1e-6 {
+            (self.entry_radius_z_m * s).max(1e-4)
+        } else {
+            fb
+        };
+        (rx, rz)
+    }
+
+    /// Resolve effective pre-entry funnel depth in meters (scaled by `scale`).
+    pub fn resolved_funnel_depth_m(&self, scale: f32) -> f32 {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let base = if self.funnel_depth_m.is_finite() && self.funnel_depth_m > 1e-5 {
+            self.funnel_depth_m
+        } else {
+            PRE_ENTRY_FUNNEL_DEPTH_M
+        };
+        (base * s).max(1e-4)
+    }
+
+    /// Resolve effective outer flare ratio (`>= 1.0`, default `2.5`).
+    pub fn resolved_flare_ratio(&self) -> f32 {
+        if self.funnel_flare_ratio.is_finite() && self.funnel_flare_ratio >= 1.0 {
+            self.funnel_flare_ratio.clamp(1.0, 8.0)
+        } else {
+            2.5
+        }
+    }
+}
+
+/// Evaluate $C^1$-smooth pre-entry funnel weight over `depth_m in [-funnel_depth_m, 0.0]`.
+pub fn eval_pre_entry_funnel_weight_with_depth(depth_m: f32, funnel_depth_m: f32) -> f32 {
+    if !depth_m.is_finite() {
+        return 0.0;
+    }
+    if depth_m >= 0.0 {
+        return 1.0;
+    }
+    let fd = if funnel_depth_m.is_finite() && funnel_depth_m > 1e-4 {
+        funnel_depth_m
+    } else {
+        PRE_ENTRY_FUNNEL_DEPTH_M
+    };
+    if depth_m <= -fd {
+        return 0.0;
+    }
+    let u = (1.0 + depth_m / fd).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Evaluate the flared elliptical cross-section half-axes `(rx(d), rz(d))` at `depth_m` across
+/// `[-funnel_depth_m, 0.0]` with exact $C^1$ tangent continuity (`dR/dd = 0`) at `depth_m = 0.0`.
+pub fn eval_elliptical_funnel_radii(
+    rx_entry_m: f32,
+    rz_entry_m: f32,
+    depth_m: f32,
+    funnel_depth_m: f32,
+    flare_ratio: f32,
+) -> (f32, f32) {
+    let rx0 = sanitize_non_neg(rx_entry_m, 0.04).max(1e-4);
+    let rz0 = sanitize_non_neg(rz_entry_m, 0.04).max(1e-4);
+    if !depth_m.is_finite() || depth_m >= 0.0 {
+        return (rx0, rz0);
+    }
+    let fd = if funnel_depth_m.is_finite() && funnel_depth_m > 1e-4 {
+        funnel_depth_m
+    } else {
+        PRE_ENTRY_FUNNEL_DEPTH_M
+    };
+    let flare_max = if flare_ratio.is_finite() && flare_ratio >= 1.0 {
+        flare_ratio.clamp(1.0, 8.0)
+    } else {
+        2.5
+    };
+    let q = (-depth_m / fd).clamp(0.0, 1.0);
+    let flare = 1.0 + (flare_max - 1.0) * q * q;
+    (rx0 * flare, rz0 * flare)
+}
+
+/// Evaluate normalized elliptical radial distance `sqrt((dx/rx)^2 + (dz/rz)^2)`.
+///
+/// Returns `<= 1.0` inside the ellipse and `> 1.0` outside.
+#[inline]
+pub fn eval_elliptical_radial_norm(dx: f32, dz: f32, rx: f32, rz: f32) -> f32 {
+    let safe_rx = sanitize_non_neg(rx, 0.04).max(1e-4);
+    let safe_rz = sanitize_non_neg(rz, 0.04).max(1e-4);
+    let nx = if dx.is_finite() { dx / safe_rx } else { 0.0 };
+    let nz = if dz.is_finite() { dz / safe_rz } else { 0.0 };
+    let sq = nx * nx + nz * nz;
+    if sq.is_finite() { sq.sqrt() } else { 0.0 }
+}
+
+/// Evaluate smooth unilateral keep-out hyperplane deflection in corridor-local coordinates.
+///
+/// `keep_out_normal_local` points INTO the permitted safe half-space. Whenever `pos_local.dot(n)`
+/// drops below `keep_out_clearance_m`, returns a $C^1$-smooth deflection vector along `+n` keeping
+/// the probe clear of rigid anatomical obstructions (nose/chin, pubis, sacrum). Returns
+/// [`Vec3::ZERO`] strictly everywhere on the safe side (`pos_local.dot(n) >= keep_out_clearance_m`).
+pub fn eval_keep_out_deflection(
+    pos_local: Vec3,
+    keep_out_normal_local: [f32; 3],
+    keep_out_clearance_m: f32,
+) -> Vec3 {
+    if !pos_local.is_finite() {
+        return Vec3::ZERO;
+    }
+    let raw_n = Vec3::from_array(keep_out_normal_local);
+    if !raw_n.is_finite() || raw_n.length_squared() <= 1e-8 {
+        return Vec3::ZERO;
+    }
+    let n = raw_n.normalize();
+    let clearance = sanitize_non_neg(keep_out_clearance_m, 0.0).clamp(0.0, 0.25);
+    let signed_clear = pos_local.dot(n);
+    if !signed_clear.is_finite() || signed_clear >= clearance {
+        return Vec3::ZERO;
+    }
+    let raw_pen = clearance - signed_clear;
+    let soft_band = (clearance * 0.25).clamp(0.002, 0.010);
+    let u = (raw_pen / soft_band).clamp(0.0, 1.0);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    n * (raw_pen * smooth)
+}
+
+/// Evaluate smooth $C^1$ viscoelastic entry-yield gate in `[0.0, 1.0]`.
+///
+/// - When `entry_yield_threshold <= 0.0`: returns `1.0` (immediate legacy entry).
+/// - Below threshold: smoothly stays near `0.0` (light surface brush / tangential glide).
+/// - Above threshold: transitions smoothly to `1.0` (cavity yields open).
+#[inline]
+pub fn eval_entry_yield_gate(normalized_push: f32, entry_yield_threshold: f32) -> f32 {
+    if !entry_yield_threshold.is_finite() || entry_yield_threshold <= 1e-5 {
+        return 1.0;
+    }
+    if !normalized_push.is_finite() || normalized_push <= 0.0 {
+        return 0.0;
+    }
+    let thr = entry_yield_threshold.clamp(0.0, 1.0);
+    let edge0 = (thr * 0.5).max(0.0);
+    let edge1 = (thr * 1.5).max(edge0 + 0.05);
+    let t = ((normalized_push - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Compute framerate-independent XPBD compliance radial centering stiffness
@@ -1468,8 +1754,24 @@ pub fn solve_corridor_contact_scaled(
 pub fn solve_corridor_contact_extended(
     input: &CorridorSolveInput,
     opts: &CorridorExtendedOptions<'_>,
+    state: Option<&mut CorridorHysteresisState>,
+) -> CorridorExtendedOutput {
+    solve_corridor_contact_with_funnel(input, opts, None, state)
+}
+
+/// Full corridor contact solver with optional anisotropic elliptical pre-entry funnel,
+/// unilateral keep-out clearance hyperplane, and viscoelastic entry-yield threshold
+/// ([`CorridorFunnelConfig`]).
+///
+/// When `funnel` is `None` or [`CorridorFunnelConfig::is_legacy_isotropic`], produces bit-exact
+/// legacy circular corridor behavior so 100% of existing packs and tests remain unchanged.
+pub fn solve_corridor_contact_with_funnel(
+    input: &CorridorSolveInput,
+    opts: &CorridorExtendedOptions<'_>,
+    funnel: Option<&CorridorFunnelConfig>,
     mut state: Option<&mut CorridorHysteresisState>,
 ) -> CorridorExtendedOutput {
+    let active_funnel = funnel.filter(|f| !f.is_legacy_isotropic());
     let raw_scale = if opts.parent_scale.is_finite() && opts.parent_scale > 0.0 {
         opts.parent_scale
     } else {
@@ -1499,6 +1801,10 @@ pub fn solve_corridor_contact_extended(
     } else {
         1e-4
     };
+    let (entry_rx, entry_rz) = active_funnel.map_or((entry_radius, entry_radius), |f| {
+        f.resolved_radii_m(entry_radius, scale)
+    });
+    let entry_r_mean = (entry_rx * entry_rz).sqrt().max(1e-4);
     let probe_radius = sanitize_non_neg(input.probe_radius_m, 0.0);
 
     let min_depth = if input.corridor.min_depth_m.is_finite() {
@@ -1577,7 +1883,11 @@ pub fn solve_corridor_contact_extended(
 
     // Smoothstep approach attenuation over `[-entry_capture_m, 0.0]` so distant actors are never
     // snapped or teleported together when `depth_m < 0.0`.
-    let entry_capture_m = (entry_radius * 3.0).max(0.15 * scale);
+    let custom_funnel_depth_m = active_funnel
+        .filter(|f| f.funnel_depth_m.is_finite() && f.funnel_depth_m > 1e-5)
+        .map(|f| f.resolved_funnel_depth_m(scale));
+    let entry_capture_m = custom_funnel_depth_m
+        .unwrap_or_else(|| (entry_rx.max(entry_rz) * 3.0).max(0.15 * scale));
     let base_approach_weight = if depth_m >= 0.0 {
         1.0
     } else {
@@ -1676,14 +1986,35 @@ pub fn solve_corridor_contact_extended(
     };
     let normalized_depth = (clamped_depth_m / max_depth.max(1e-4)).clamp(0.0, 1.0);
     let radial_dist = dx.hypot(dz);
+    let ell_entry_norm = eval_elliptical_radial_norm(dx, dz, entry_rx, entry_rz);
+    let within_entry_cross_section = if active_funnel.is_some() {
+        ell_entry_norm <= 1.5
+    } else {
+        radial_dist <= entry_radius * 1.5
+    };
+
+    // Smooth entry-yield threshold gating surface brush deflection vs. cavity opening.
+    let entry_yield_threshold = active_funnel
+        .map_or(0.0, |f| sanitize_non_neg(f.entry_yield_threshold, 0.0).clamp(0.0, 1.0));
+    let yield_ref_depth_m = (0.030 * scale).min((max_depth * 0.35).max(0.010 * scale)).max(1e-4);
+    let entry_push_norm = if depth_m <= 0.0 {
+        0.0
+    } else {
+        let depth_push = (depth_m / yield_ref_depth_m).clamp(0.0, 1.5);
+        let align_factor = (1.0 - (ell_entry_norm - 1.0).max(0.0)).clamp(0.0, 1.0);
+        depth_push * align_factor
+    };
+    let yield_gate = eval_entry_yield_gate(entry_push_norm, entry_yield_threshold);
+
     let entry_contact = !approach_hemi_rejected
         && depth_m >= 0.0
         && depth_m <= max_depth + 0.02
-        && radial_dist <= entry_radius * 1.5;
+        && within_entry_cross_section
+        && (entry_yield_threshold <= 1e-5 || yield_gate >= 0.5);
 
     // Continuous piecewise-linear waypoint corridor radius interpolation for accurate radial_strain.
     let effective_corridor_radius =
-        interpolate_corridor_radius(opts.waypoints, entry_radius, clamped_depth_m.max(0.0), scale);
+        interpolate_corridor_radius(opts.waypoints, entry_r_mean, clamped_depth_m.max(0.0), scale);
 
     let radius_depth_u = if depth_m < 0.0 { 0.0 } else { normalized_depth };
     let effective_probe_radius_m = interpolate_probe_radius(
@@ -1693,7 +2024,7 @@ pub fn solve_corridor_contact_extended(
         probe_radius,
     );
     let radial_strain = if entry_contact {
-        effective_probe_radius_m / effective_corridor_radius
+        (effective_probe_radius_m / effective_corridor_radius) * yield_gate
     } else {
         0.0
     };
@@ -1788,23 +2119,47 @@ pub fn solve_corridor_contact_extended(
             )
         };
 
-    // 6b. Pre-entry quadratic capture funnel (`d in [-0.08*scale, 0.0]`), XPBD compliance radial
-    //     centering (`k = 1 / (1 + alpha / dt^2)` from `CorridorBiomechanics::firmness`), and
-    //     smooth coupled axial velocity/friction damping (zero discontinuous jumps).
-    let total_corr_world = if let Some(bio_raw) = opts.biomechanics {
+    // 6b. Pre-entry quadratic capture funnel (`d in [-funnel_depth, 0.0]`), anisotropic elliptical
+    //     centering + XPBD compliance radial centering, unilateral keep-out hyperplane deflection,
+    //     smooth entry-yield brush resistance, and coupled axial velocity/friction damping.
+    let mut local_corr = if let Some(bio_raw) = opts.biomechanics {
         let bio = bio_raw.sanitized();
         let xpbd_k = compute_xpbd_radial_stiffness(bio.firmness, dt);
-        let funnel_w = eval_pre_entry_funnel_weight(depth_m, scale);
-        let funnel_r = eval_pre_entry_funnel_radius(entry_radius, depth_m, scale);
-        let wall_u = ((radial_dist - funnel_r) / entry_radius.max(1e-4)).clamp(0.0, 1.0);
-        let wall_smooth = wall_u * wall_u * (3.0 - 2.0 * wall_u);
-        let effective_radial_k = xpbd_k + (1.0 - xpbd_k) * wall_smooth;
-        let radial_corr_applied = radial_corr_local * (funnel_w * hemi_weight * effective_radial_k);
+        let radial_corr_applied = if let Some(fcfg) = active_funnel {
+            let f_depth = fcfg.resolved_funnel_depth_m(scale);
+            let f_flare = fcfg.resolved_flare_ratio();
+            let funnel_w = eval_pre_entry_funnel_weight_with_depth(depth_m, f_depth);
+            let (rx_f, rz_f) =
+                eval_elliptical_funnel_radii(entry_rx, entry_rz, depth_m, f_depth, f_flare);
+            let ell_f = eval_elliptical_radial_norm(dx, dz, rx_f, rz_f);
+            let wall_u = (ell_f - 1.0).clamp(0.0, 1.0);
+            let wall_smooth = wall_u * wall_u * (3.0 - 2.0 * wall_u);
+            let ax_gain_x = (entry_r_mean / entry_rx).clamp(0.5, 1.8);
+            let ax_gain_z = (entry_r_mean / entry_rz).clamp(0.5, 1.8);
+            let eff_kx = (xpbd_k * ax_gain_x + (1.0 - xpbd_k) * wall_smooth).clamp(0.05, 1.0);
+            let eff_kz = (xpbd_k * ax_gain_z + (1.0 - xpbd_k) * wall_smooth).clamp(0.05, 1.0);
+            let w_common = funnel_w * hemi_weight;
+            Vec3::new(
+                radial_corr_local.x * w_common * eff_kx,
+                0.0,
+                radial_corr_local.z * w_common * eff_kz,
+            )
+        } else {
+            let funnel_w = eval_pre_entry_funnel_weight(depth_m, scale);
+            let funnel_r = eval_pre_entry_funnel_radius(entry_radius, depth_m, scale);
+            let wall_u = ((radial_dist - funnel_r) / entry_radius.max(1e-4)).clamp(0.0, 1.0);
+            let wall_smooth = wall_u * wall_u * (3.0 - 2.0 * wall_u);
+            let effective_radial_k = xpbd_k + (1.0 - xpbd_k) * wall_smooth;
+            radial_corr_local * (funnel_w * hemi_weight * effective_radial_k)
+        };
 
         let depth_fade_u = (depth_m / (0.015 * scale).max(1e-4)).clamp(0.0, 1.0);
         let depth_fade = depth_fade_u * depth_fade_u * (3.0 - 2.0 * depth_fade_u);
-        let radial_fade_u =
-            ((radial_dist - entry_radius) / (0.5 * entry_radius).max(1e-4)).clamp(0.0, 1.0);
+        let radial_fade_u = if active_funnel.is_some() {
+            ((ell_entry_norm - 1.0) / 0.5).clamp(0.0, 1.0)
+        } else {
+            ((radial_dist - entry_radius) / (0.5 * entry_radius).max(1e-4)).clamp(0.0, 1.0)
+        };
         let radial_fade = 1.0 - radial_fade_u * radial_fade_u * (3.0 - 2.0 * radial_fade_u);
         let strain_ratio = (effective_probe_radius_m / effective_corridor_radius).clamp(0.0, 1.5);
         let strain_coupling = (0.35 + 0.65 * strain_ratio).clamp(0.0, 1.5);
@@ -1822,10 +2177,58 @@ pub fn solve_corridor_contact_extended(
             let damped_depth = (depth_m + total_axial_y).clamp(min_depth, max_depth);
             total_axial_y = damped_depth - depth_m;
         }
-        corridor_rot * (radial_corr_applied + Vec3::new(0.0, total_axial_y, 0.0))
+        radial_corr_applied + Vec3::new(0.0, total_axial_y, 0.0)
+    } else if let Some(fcfg) = active_funnel {
+        let f_depth = fcfg.resolved_funnel_depth_m(scale);
+        let f_flare = fcfg.resolved_flare_ratio();
+        let funnel_w = eval_pre_entry_funnel_weight_with_depth(depth_m, f_depth);
+        let (rx_f, rz_f) =
+            eval_elliptical_funnel_radii(entry_rx, entry_rz, depth_m, f_depth, f_flare);
+        let ell_f = eval_elliptical_radial_norm(dx, dz, rx_f, rz_f);
+        let wall_u = (ell_f - 1.0).clamp(0.0, 1.0);
+        let wall_smooth = wall_u * wall_u * (3.0 - 2.0 * wall_u);
+        // Stronger pull along the narrower elliptical semi-axis; converges smoothly to 1.0 at entry.
+        let base_kx = (entry_r_mean / entry_rx).clamp(0.5, 1.8);
+        let base_kz = (entry_r_mean / entry_rz).clamp(0.5, 1.8);
+        let entry_blend = if depth_m >= 0.0 { 1.0 } else { funnel_w };
+        let kx = ((0.65 * base_kx + 0.35 * wall_smooth) * (1.0 - entry_blend) + entry_blend)
+            .clamp(0.05, 1.0);
+        let kz = ((0.65 * base_kz + 0.35 * wall_smooth) * (1.0 - entry_blend) + entry_blend)
+            .clamp(0.05, 1.0);
+        let w_rad = funnel_w * hemi_weight;
+        Vec3::new(
+            radial_corr_local.x * w_rad * kx,
+            axial_corr_local.y * approach_weight,
+            radial_corr_local.z * w_rad * kz,
+        )
     } else {
-        corridor_rot * (radial_corr_local + axial_corr_local) * approach_weight
+        (radial_corr_local + axial_corr_local) * approach_weight
     };
+
+    // Optional unilateral keep-out hyperplane deflection (active during pre-entry approach and
+    // smoothly tapered across `[0.0, 0.02 * scale]` into the cavity).
+    if let Some(fcfg) = active_funnel {
+        if let Some(ko_normal) = fcfg.keep_out_normal_local {
+            let ko_depth_w = if depth_m <= 0.0 {
+                approach_weight
+            } else {
+                let fade_span = (0.020 * scale).max(1e-4);
+                let u = (1.0 - depth_m / fade_span).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u) * hemi_weight
+            };
+            if ko_depth_w > 1e-6 {
+                let defl = eval_keep_out_deflection(tip_local, ko_normal, fcfg.keep_out_clearance_m);
+                local_corr += defl * ko_depth_w;
+            }
+        }
+        // Smooth entry-yield threshold surface brush pushback when lightly grazing before cavity opens.
+        if entry_yield_threshold > 1e-5 && depth_m > 0.0 && yield_gate < 1.0 && !approach_hemi_rejected {
+            let resist = (1.0 - yield_gate) * depth_m.min(yield_ref_depth_m) * 0.45 * hemi_weight;
+            local_corr.y -= resist;
+        }
+    }
+
+    let total_corr_world = corridor_rot * local_corr;
     let (probe_position_correction_world, corridor_delta_to_probe) =
         split_delta_by_yield(total_corr_world, input.probe_yield, input.corridor_yield);
     let corridor_position_correction_world = -corridor_delta_to_probe;
@@ -3223,5 +3626,243 @@ mod tests {
             low_fric.base.probe_position_correction_world.y,
             high_fric.base.probe_position_correction_world.y
         );
+    }
+
+    #[test]
+    fn elliptical_funnel_keep_out_hyperplane_and_entry_yield_threshold() {
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.030;
+        input.corridor.min_depth_m = 0.0;
+        input.corridor.max_depth_m = 0.16;
+        input.probe_yield = 1.0;
+        input.corridor_yield = 0.0;
+        let opts = CorridorExtendedOptions {
+            parent_scale: 1.0,
+            ..Default::default()
+        };
+
+        // 1. Default CorridorFunnelConfig is bit-exact with legacy circular solve (`funnel = None`).
+        input.probe_tip_world = Vec3::new(0.020, -0.04, 0.015);
+        let legacy = solve_corridor_contact_extended(&input, &opts, None);
+        let default_funnel = CorridorFunnelConfig::default();
+        assert!(default_funnel.is_legacy_isotropic());
+        let with_default =
+            solve_corridor_contact_with_funnel(&input, &opts, Some(&default_funnel), None);
+        assert_eq!(legacy, with_default);
+
+        // 2. Elliptical pre-entry funnel (narrow X = 14 mm, tall Z = 36 mm, depth = 120 mm, flare = 3.0).
+        let ell_funnel = CorridorFunnelConfig {
+            entry_radius_x_m: 0.014,
+            entry_radius_z_m: 0.036,
+            funnel_depth_m: 0.12,
+            funnel_flare_ratio: 3.0,
+            keep_out_normal_local: None,
+            keep_out_clearance_m: 0.0,
+            entry_yield_threshold: 0.0,
+        };
+        let (rx_outer, rz_outer) = eval_elliptical_funnel_radii(0.014, 0.036, -0.12, 0.12, 3.0);
+        assert!((rx_outer - 0.042).abs() < 1e-6);
+        assert!((rz_outer - 0.108).abs() < 1e-6);
+        // At equal 25 mm offset inside funnel (`depth = -0.05`): narrow X axis receives strictly stronger pull than tall Z!
+        input.probe_tip_world = Vec3::new(0.025, -0.05, 0.025);
+        let ell_out = solve_corridor_contact_with_funnel(&input, &opts, Some(&ell_funnel), None);
+        assert!(
+            ell_out.base.probe_position_correction_world.x.abs()
+                > ell_out.base.probe_position_correction_world.z.abs(),
+            "narrow X axis must pull harder than tall Z axis: corr={:?}",
+            ell_out.base.probe_position_correction_world
+        );
+
+        // Elliptical entry_contact boundary: 30 mm along tall Z is inside (30 / 36 = 0.83 <= 1.5),
+        // while 30 mm along narrow X is outside (30 / 14 = 2.14 > 1.5)!
+        input.probe_tip_world = Vec3::new(0.0, 0.04, 0.030);
+        let inside_z = solve_corridor_contact_with_funnel(&input, &opts, Some(&ell_funnel), None);
+        assert!(inside_z.base.telemetry.entry_contact);
+        input.probe_tip_world = Vec3::new(0.030, 0.04, 0.0);
+        let outside_x = solve_corridor_contact_with_funnel(&input, &opts, Some(&ell_funnel), None);
+        assert!(!outside_x.base.telemetry.entry_contact);
+
+        // 3. Unilateral keep-out hyperplane (safe normal = -Z, clearance = 22 mm, e.g. nose overhang above +Z).
+        let ko_funnel = CorridorFunnelConfig {
+            keep_out_normal_local: Some([0.0, 0.0, -1.0]),
+            keep_out_clearance_m: 0.022,
+            funnel_depth_m: 0.10,
+            ..Default::default()
+        };
+        // Safe side (`z = -0.030`, signed_clear = +0.030 >= 0.022): zero keep-out deflection.
+        let defl_safe = eval_keep_out_deflection(Vec3::new(0.0, -0.04, -0.030), [0.0, 0.0, -1.0], 0.022);
+        assert_eq!(defl_safe, Vec3::ZERO);
+        // Forbidden side (`z = +0.015`, signed_clear = -0.015 < 0.022): pushes strongly along -Z!
+        let defl_hit = eval_keep_out_deflection(Vec3::new(0.0, -0.04, 0.015), [0.0, 0.0, -1.0], 0.022);
+        assert!(defl_hit.z < -0.030, "expected strong -Z keep-out deflection, got {defl_hit:?}");
+
+        input.probe_tip_world = Vec3::new(0.0, -0.04, 0.015);
+        let ko_no = solve_corridor_contact_with_funnel(&input, &opts, None, None);
+        let ko_yes = solve_corridor_contact_with_funnel(&input, &opts, Some(&ko_funnel), None);
+        assert!(
+            ko_yes.base.probe_position_correction_world.z
+                < ko_no.base.probe_position_correction_world.z - 0.01,
+            "keep-out hyperplane must add downward -Z clearance: no={:?}, yes={:?}",
+            ko_no.base.probe_position_correction_world,
+            ko_yes.base.probe_position_correction_world
+        );
+
+        // 4. Smooth entry-yield threshold: light graze resists opening; firm push opens smoothly.
+        let yield_funnel = CorridorFunnelConfig {
+            entry_yield_threshold: 0.50,
+            ..Default::default()
+        };
+        assert_eq!(eval_entry_yield_gate(0.0, 0.50), 0.0);
+        assert!(eval_entry_yield_gate(0.15, 0.50) < 0.05);
+        assert!((eval_entry_yield_gate(0.50, 0.50) - 0.50).abs() < 1e-5);
+        assert!((eval_entry_yield_gate(0.85, 0.50) - 1.0).abs() < 1e-5);
+
+        // Very shallow graze (`depth = 0.004 m`, push_norm = 0.133 < 0.50): brush pushback & no entry_contact.
+        input.probe_tip_world = Vec3::new(0.0, 0.004, 0.0);
+        let graze = solve_corridor_contact_with_funnel(&input, &opts, Some(&yield_funnel), None);
+        assert!(!graze.base.telemetry.entry_contact);
+        assert!(
+            graze.base.probe_position_correction_world.y < -1e-4,
+            "light surface brush below entry_yield_threshold should emit gentle outward pushback: {:?}",
+            graze.base.probe_position_correction_world
+        );
+
+        // Firm push (`depth = 0.035 m`, push_norm > 1.0 > 0.50): yields open cleanly with zero brush pushback!
+        input.probe_tip_world = Vec3::new(0.0, 0.035, 0.0);
+        let open = solve_corridor_contact_with_funnel(&input, &opts, Some(&yield_funnel), None);
+        assert!(open.base.telemetry.entry_contact);
+        assert!(open.base.telemetry.radial_strain > 0.5);
+        assert!(open.base.probe_position_correction_world.y.abs() < 1e-6);
+
+        // 5. SocketSpec -> CorridorFunnelConfig conversion.
+        let mut sock = SocketSpec::default();
+        assert!(CorridorFunnelConfig::from_socket_spec(&sock).is_none());
+        sock.entry_radius_x_m = Some(0.015);
+        sock.entry_radius_z_m = Some(0.028);
+        sock.keep_out_normal_local = Some([0.0, 0.0, -1.0]);
+        sock.keep_out_clearance_m = Some(0.020);
+        sock.entry_yield_threshold = Some(0.30);
+        let from_sock = CorridorFunnelConfig::from_socket_spec(&sock).expect("should build funnel");
+        assert!(!from_sock.is_legacy_isotropic());
+        assert!((from_sock.entry_radius_x_m - 0.015).abs() < 1e-6);
+        assert!((from_sock.entry_radius_z_m - 0.028).abs() < 1e-6);
+        assert_eq!(from_sock.keep_out_normal_local, Some([0.0, 0.0, -1.0]));
+    }
+
+    #[test]
+    fn resolve_semantic_landmark_with_profile_resolves_custom_landmarks_and_falls_back() {
+        use crate::body_profile::{
+            parse_body_profile_toml, BodyProfileRegistry, BodyProfileSpec,
+        };
+        use backlot_bridge::{
+            default_biped_bones, AnatomyIdentityKey, EntityHandle, SkeletonMetrics,
+        };
+
+        let profile_toml = r#"
+[body]
+id = "acme.custom-lm"
+name = "Custom Landmarks"
+version = "1.0.0"
+
+[match]
+ped_model_hashes = [777]
+
+[custom_landmarks."pelvis.custom_entry"]
+parent_bone = "SKEL_Pelvis"
+offset_local_m = [0.0, -0.09, -0.03]
+forward_local = [0.0, -1.0, 0.0]
+up_local = [0.0, 0.0, 1.0]
+default_opening_radii_m = [0.012, 0.026]
+"#;
+        let spec: BodyProfileSpec = parse_body_profile_toml(profile_toml).unwrap();
+        let mut reg = BodyProfileRegistry::default();
+        reg.register_author_profile(spec);
+        let key = AnatomyIdentityKey {
+            ped_model_hash: 777,
+            ..Default::default()
+        };
+        let skel = SkeletonMetrics::preset_average();
+        let profile = reg.resolve(key, skel, &[]);
+
+        let root_rot = Quat::from_rotation_z(45.0_f32.to_radians());
+        let root = TransformPod::from_glam(Vec3::new(2.0, -1.0, 0.0), root_rot);
+        let bones = default_biped_bones(root, skel);
+        let pelvis_tf = bones
+            .iter()
+            .find_map(|&(id, tf)| (id == SKEL_PELVIS).then_some(tf))
+            .unwrap();
+        let bone_count = bones.len() as u16;
+        let actor = ActorSnapshot {
+            handle: EntityHandle::new(5, 1),
+            actor_seed: 5,
+            archetype_hash: 0,
+            root,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: skel,
+            bone_slice: (0, bone_count),
+            flags: Default::default(),
+            wearables: Default::default(),
+            outfit_hash: 0,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
+            anatomy_key: key,
+        };
+        let world = WorldSnapshot {
+            actors: vec![actor.clone()],
+            bones,
+            ..Default::default()
+        };
+
+        let fb_pos = Vec3::new(9.0, 9.0, 9.0);
+        let fb_rot = Quat::IDENTITY;
+
+        // 1. Custom profile landmark resolves onto rotated SKEL_Pelvis frame accurately.
+        let custom = resolve_semantic_landmark_with_profile(
+            &world,
+            &actor,
+            "pelvis.custom_entry",
+            Some(&profile),
+            fb_pos,
+            fb_rot,
+        );
+        let expected_pos =
+            pelvis_tf.position_vec3() + pelvis_tf.rotation_quat() * Vec3::new(0.0, -0.09, -0.03);
+        let expected_outward = (pelvis_tf.rotation_quat() * Vec3::NEG_Y).normalize();
+        let expected_inward = -expected_outward;
+        assert!((custom.position_world - expected_pos).length() < 1e-5);
+        assert!((custom.outward_normal_world - expected_outward).length() < 1e-5);
+        assert!((custom.inward_axis_world - expected_inward).length() < 1e-5);
+        assert!((custom.rotation_world * Vec3::Y - expected_inward).length() < 1e-5);
+
+        // 2. Built-in landmark still resolves via fallback when not overridden in profile.
+        let builtin = resolve_semantic_landmark_with_profile(
+            &world,
+            &actor,
+            "pelvis.corridor_entry",
+            Some(&profile),
+            fb_pos,
+            fb_rot,
+        );
+        let direct =
+            resolve_semantic_landmark_world(&world, &actor, "pelvis.corridor_entry", fb_pos, fb_rot);
+        assert_eq!(builtin, direct);
+
+        // 3. Unknown landmark with no profile falls back cleanly to (fb_pos, fb_rot).
+        let unknown = resolve_semantic_landmark_with_profile(
+            &world,
+            &actor,
+            "unknown.landmark",
+            None,
+            fb_pos,
+            fb_rot,
+        );
+        assert_eq!(unknown.position_world, fb_pos);
+        assert_eq!(unknown.rotation_world, fb_rot);
     }
 }

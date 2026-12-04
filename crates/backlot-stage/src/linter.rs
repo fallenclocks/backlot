@@ -12,7 +12,8 @@ use crate::{
     },
 };
 
-/// Canonical engine-agnostic semantic landmark IDs accepted by `SocketSpec::anchor_landmark`.
+/// Canonical built-in engine-agnostic semantic landmark IDs resolved automatically without
+/// requiring a custom `[custom_landmarks.<name>]` entry in `body_profile.toml`.
 pub const VALID_ANCHOR_LANDMARKS: &[&str] = &[
     "face.mouth_center",
     "face.nose_tip",
@@ -21,6 +22,38 @@ pub const VALID_ANCHOR_LANDMARKS: &[&str] = &[
     "hand.prop_socket_r",
     "hand.prop_socket_l",
 ];
+
+/// Structural validator for open `namespace.identifier` semantic landmarks (both built-in and
+/// custom `body_profile.toml` `[custom_landmarks.<name>]` entries).
+///
+/// Enforces:
+/// - length `3..=64` ASCII bytes,
+/// - characters strictly ASCII alphanumeric (`a-z`, `A-Z`, `0-9`), `'_'`, or `'.'`,
+/// - no whitespace, `".."`, `'/'`, or `'\\'`,
+/// - at least two non-empty dot-separated segments (`namespace.identifier`).
+pub fn is_valid_anchor_landmark(landmark: &str) -> bool {
+    let bytes = landmark.as_bytes();
+    if !(3..=64).contains(&bytes.len()) {
+        return false;
+    }
+    if landmark.contains("..") || landmark.contains('/') || landmark.contains('\\') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return false;
+    }
+    let mut seg_count = 0usize;
+    for seg in landmark.split('.') {
+        if seg.is_empty() {
+            return false;
+        }
+        seg_count += 1;
+    }
+    seg_count >= 2
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1527,6 +1560,92 @@ fn lint_socket_spec(
             });
         }
     }
+    if let Some(rx) = socket.entry_radius_x_m {
+        if !rx.is_finite() || rx <= 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.entry_radius_x_m"),
+                message: format!("socket `{socket_name}` entry_radius_x_m must be finite and > 0"),
+                hint: None,
+            });
+        }
+    }
+    if let Some(rz) = socket.entry_radius_z_m {
+        if !rz.is_finite() || rz <= 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.entry_radius_z_m"),
+                message: format!("socket `{socket_name}` entry_radius_z_m must be finite and > 0"),
+                hint: None,
+            });
+        }
+    }
+    if let Some(fd) = socket.funnel_depth_m {
+        if !fd.is_finite() || fd < 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.funnel_depth_m"),
+                message: format!("socket `{socket_name}` funnel_depth_m must be finite and >= 0"),
+                hint: None,
+            });
+        }
+    }
+    if let Some(flare) = socket.funnel_flare_ratio {
+        if !flare.is_finite() || flare < 1.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.funnel_flare_ratio"),
+                message: format!(
+                    "socket `{socket_name}` funnel_flare_ratio must be finite and >= 1.0"
+                ),
+                hint: None,
+            });
+        }
+    }
+    if let Some(n) = socket.keep_out_normal_local {
+        let len_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        if !n.iter().all(|v| v.is_finite()) || !len_sq.is_finite() || len_sq <= 1e-8 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.keep_out_normal_local"),
+                message: format!(
+                    "socket `{socket_name}` keep_out_normal_local must be finite and non-zero"
+                ),
+                hint: None,
+            });
+        }
+    }
+    if let Some(clr) = socket.keep_out_clearance_m {
+        if !clr.is_finite() || clr < 0.0 {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.keep_out_clearance_m"),
+                message: format!(
+                    "socket `{socket_name}` keep_out_clearance_m must be finite and >= 0"
+                ),
+                hint: None,
+            });
+        }
+    }
+    if let Some(yt) = socket.entry_yield_threshold {
+        if !yt.is_finite() || !(0.0..=1.0).contains(&yt) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.entry_yield_threshold"),
+                message: format!(
+                    "socket `{socket_name}` entry_yield_threshold must be finite and within 0.0..=1.0"
+                ),
+                hint: None,
+            });
+        }
+    }
     if let Some(min_d) = socket.min_depth_m {
         if !min_d.is_finite() {
             issues.push(LintIssue {
@@ -1820,19 +1939,18 @@ fn lint_socket_spec(
         }
     }
     if let Some(landmark) = &socket.anchor_landmark {
-        let trimmed = landmark.trim();
-        if !VALID_ANCHOR_LANDMARKS.contains(&trimmed) {
+        if !is_valid_anchor_landmark(landmark) {
             issues.push(LintIssue {
                 code: "E0229",
                 severity: LintSeverity::Error,
                 field: format!("{prefix}.{socket_name}.anchor_landmark"),
                 message: format!(
-                    "socket `{socket_name}` references unknown anchor_landmark `{landmark}`"
+                    "socket `{socket_name}` has malformed anchor_landmark `{landmark}`"
                 ),
-                hint: Some(format!(
-                    "Use one of the canonical semantic landmarks: {}.",
-                    VALID_ANCHOR_LANDMARKS.join(", ")
-                )),
+                hint: Some(
+                    "Use `namespace.identifier` format (ASCII alphanumeric, `_`, `.`; 3..=64 chars; no whitespace, `..`, `/`, or `\\`), e.g. `face.mouth_center` or a custom `body_profile.toml` landmark."
+                        .into(),
+                ),
             });
         }
     }
@@ -1950,6 +2068,132 @@ fn lint_body_profiles_and_anchor_models(manifest: &PackManifest, issues: &mut Ve
         let sock_prefix = format!("body_profiles[{p_idx}].sockets");
         for (sname, sock) in &bp.sockets {
             lint_socket_spec(sname, sock, &sock_prefix, issues);
+        }
+        for (lm_name, lm) in &bp.custom_landmarks {
+            if !is_valid_anchor_landmark(lm_name) {
+                issues.push(LintIssue {
+                    code: "E0229",
+                    severity: LintSeverity::Error,
+                    field: format!("body_profiles[{p_idx}].custom_landmarks.{lm_name}"),
+                    message: format!("invalid custom landmark identifier `{lm_name}`"),
+                    hint: Some(
+                        "Use `namespace.identifier` format (ASCII alphanumeric, `_`, `.`; 3..=64 chars; no whitespace, `..`, `/`, or `\\`)."
+                            .into(),
+                    ),
+                });
+            }
+            if lm.parent_bone.trim().is_empty() {
+                issues.push(LintIssue {
+                    code: "E0229",
+                    severity: LintSeverity::Error,
+                    field: format!("body_profiles[{p_idx}].custom_landmarks.{lm_name}.parent_bone"),
+                    message: format!(
+                        "custom landmark `{lm_name}` requires a non-empty `parent_bone`"
+                    ),
+                    hint: None,
+                });
+            }
+            if !lm.offset_local_m.iter().all(|v| v.is_finite())
+                || !lm.forward_local.iter().all(|v| v.is_finite())
+                || !lm.up_local.iter().all(|v| v.is_finite())
+            {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("body_profiles[{p_idx}].custom_landmarks.{lm_name}"),
+                    message: format!(
+                        "custom landmark `{lm_name}` vectors (`offset_local_m`, `forward_local`, `up_local`) must be finite"
+                    ),
+                    hint: None,
+                });
+            }
+            if let Some(radii) = lm.default_opening_radii_m {
+                if !radii.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "body_profiles[{p_idx}].custom_landmarks.{lm_name}.default_opening_radii_m"
+                        ),
+                        message: format!(
+                            "custom landmark `{lm_name}` default_opening_radii_m must be finite and > 0"
+                        ),
+                        hint: None,
+                    });
+                }
+            }
+        }
+        for (st_name, st) in &bp.soft_tissue_profiles {
+            if let Some(radii) = st.entry_radii_m {
+                if !radii.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "body_profiles[{p_idx}].soft_tissue_profiles.{st_name}.entry_radii_m"
+                        ),
+                        message: format!(
+                            "soft_tissue_profile `{st_name}` entry_radii_m must be finite and > 0"
+                        ),
+                        hint: None,
+                    });
+                }
+            }
+            if !st.yield_threshold.is_finite()
+                || !(0.0..=1.0).contains(&st.yield_threshold)
+                || !st.compliance.is_finite()
+                || !(0.0..=1.0).contains(&st.compliance)
+                || !st.viscoelastic_creep_sec.is_finite()
+                || st.viscoelastic_creep_sec < 0.0
+                || !st.viscoelastic_rebound_sec.is_finite()
+                || st.viscoelastic_rebound_sec < 0.0
+                || !st.tier2_bulge_gain.is_finite()
+                || st.tier2_bulge_gain < 0.0
+            {
+                issues.push(LintIssue {
+                    code: "E0209",
+                    severity: LintSeverity::Error,
+                    field: format!("body_profiles[{p_idx}].soft_tissue_profiles.{st_name}"),
+                    message: format!(
+                        "soft_tissue_profile `{st_name}` viscoelastic/compliance parameters out of valid range"
+                    ),
+                    hint: None,
+                });
+            }
+            for (c_idx, cl) in st.clusters.iter().enumerate() {
+                if cl.role_token.trim().is_empty() {
+                    issues.push(LintIssue {
+                        code: "E0229",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "body_profiles[{p_idx}].soft_tissue_profiles.{st_name}.clusters[{c_idx}].role_token"
+                        ),
+                        message: "soft_tissue cluster `role_token` must not be empty".into(),
+                        hint: None,
+                    });
+                }
+                if !cl.axis_local.iter().all(|v| v.is_finite())
+                    || !cl.rotation_axis_local.iter().all(|v| v.is_finite())
+                    || !cl.max_displacement_m.is_finite()
+                    || cl.max_displacement_m < 0.0
+                    || !cl.max_rotation_deg.is_finite()
+                    || cl.max_rotation_deg < 0.0
+                    || !cl.gain.is_finite()
+                    || !cl.phase_delay_sec.is_finite()
+                    || cl.phase_delay_sec < 0.0
+                {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "body_profiles[{p_idx}].soft_tissue_profiles.{st_name}.clusters[{c_idx}]"
+                        ),
+                        message: "soft_tissue cluster numeric fields must be finite and non-negative"
+                            .into(),
+                        hint: None,
+                    });
+                }
+            }
         }
     }
 
@@ -3415,9 +3659,17 @@ id = "acme.landmarks-bad"
 name = "Landmarks Bad"
 version = "1.0.0"
 
+[sockets.custom_ok]
+parent_bone = "SKEL_Pelvis"
+anchor_landmark = "custom_body.pelvic_orifice_01"
+
 [sockets.bad_lm]
 parent_bone = "SKEL_Head"
-anchor_landmark = "face.invalid_spot"
+anchor_landmark = "../face/bad spot"
+
+[sockets.no_dot_lm]
+parent_bone = "SKEL_Head"
+anchor_landmark = "single_segment"
 
 [[contact_drivers]]
 id = "bad_face_scales"
@@ -3444,12 +3696,24 @@ inputs = ["radial_strain"]
         .unwrap();
         let issues = lint_manifest(&flagged);
         assert!(
+            !issues.iter().any(|i| i.field == "sockets.custom_ok.anchor_landmark"),
+            "valid custom namespace.identifier anchor_landmark must lint cleanly: {issues:?}"
+        );
+        assert!(
             issues.iter().any(|i| {
                 i.code == "E0229"
                     && i.severity == LintSeverity::Error
                     && i.field == "sockets.bad_lm.anchor_landmark"
             }),
-            "expected E0229 for unknown anchor_landmark: {issues:?}"
+            "expected E0229 for malformed anchor_landmark with traversal/slash/space: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| {
+                i.code == "E0229"
+                    && i.severity == LintSeverity::Error
+                    && i.field == "sockets.no_dot_lm.anchor_landmark"
+            }),
+            "expected E0229 for anchor_landmark without namespace dot: {issues:?}"
         );
         let w0231_count = issues
             .iter()
@@ -3459,5 +3723,37 @@ inputs = ["radial_strain"]
             w0231_count, 4,
             "expected 4 W0231 warnings for scale channels on @role:face.* bones: {issues:?}"
         );
+    }
+
+    #[test]
+    fn is_valid_anchor_landmark_enforces_open_namespace_identifier_rules() {
+        for ok in [
+            "face.mouth_center",
+            "pelvis.corridor_entry",
+            "a.b",
+            "body_mod.pelvis_entry_01",
+            "ns.sub_ns.landmark_9",
+            &format!("ns.{}", "a".repeat(61)), // exact 64 chars
+        ] {
+            assert!(is_valid_anchor_landmark(ok), "expected valid landmark `{ok}`");
+        }
+        for bad in [
+            "",
+            "ab",
+            "a.",
+            ".b",
+            "no_namespace_dot",
+            "face..mouth",
+            "face/mouth",
+            "face\\mouth",
+            "face.mouth center",
+            " face.mouth",
+            "face.mouth ",
+            "face.mouth-dash",
+            "face.mouth@1",
+            &format!("ns.{}", "a".repeat(62)), // 65 chars > 64
+        ] {
+            assert!(!is_valid_anchor_landmark(bad), "expected invalid landmark `{bad}`");
+        }
     }
 }
