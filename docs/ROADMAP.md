@@ -2,7 +2,7 @@
 
 > **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the updated 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.
 
-**Baseline Commit:** `d84b408` + **Phase 3.5 & Phases A–F Complete** (verified 48-byte `RageTransformV` SQT + `CrFrame` Stage-1 hooks, Level-0 grounding & auto `foot_lock`, `AnchorModelCatalog`, 4-tier `body_profile.toml` + `GarmentActionKind`/`GarmentRefitMode`, corridor Cubic Hermite `depth_waypoints` + 3-knob biomechanics, 27-row `[F9]` Live Body Calibrator, offline `calibrate-mesh` + standalone `body_profile.toml` linter, upgraded 3D Live Studio, Blender 1-click Quick-Pack / Body Profile / Preflight UX, `backlot-vfs`, `QuestGraph`, `backlot-audio`, DX12 Overlay & Perf HUD, Safe Mode + `ModBisectSession` tracked in [`docs/ARCHITECTURE.md`](ARCHITECTURE.md))
+**Baseline Commit:** `bfc2858` + **Phase 3.5, Phases A–F & Epic #17 Complete; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress** (see [`ARCHITECTURE_V2_ALGORITHMS.md`](ARCHITECTURE_V2_ALGORITHMS.md), [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md), and [`ARCHITECTURE.md`](ARCHITECTURE.md))
 **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for current Phase 0–4 completion checklists, CI baselines, and Phase 1 PoCs ([`showcase/phase1-pocs/`](../showcase/phase1-pocs/README.md)).
 **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned  
 
@@ -134,6 +134,26 @@
   - [x] Add `backlot-cli auto-sig <pe_dump> <rva>` and `backlot-cli dump-anchors` (10 discovery domains, `.rdata` strings, RIP xrefs, 1-hop `CALL` callees, ASLR-corrected MSVC RTTI vtables, binary `diff_struct_snapshots`) + [`docs/DISCOVERY_PLAYBOOK.md`](DISCOVERY_PLAYBOOK.md).
   - [x] Add live before/after struct-diff memory probe (`StructProbeCapture` / `StructProbeDiff`) + Studio IPC dumps (`Anchors`, `Databinding`, `Events`), `EventInterceptionPipeline`, native prompt lifecycle (`SyncNativePrompt` / `RemoveNativePrompt`), `NativeDatabindingMenuBackend` MCM backend, `InputArbiter`, and live Lua/C-ABI menu value getters.
   - [-] Ship Phase 1 live `rdr2_testbed` implementation (`Win32Rage9Ops` dual `ScriptHookRdr2`/`DirectRage` dispatch, MSVC SEH + VEH guard, dynamic DX12 `Present`/`WndProc` hook + 3D `OverlayFrameQueue`, lock-free `CrSkeletonWriteQueue`, continuous AC/Online gate, and [`showcase/phase1-pocs/`](../showcase/phase1-pocs/README.md)); awaiting retail `RDR2.exe` smoke verification on Windows hardware.
+
+---
+
+## Epic #17: Backlot V2 Core Algorithms & Live RAGE 8/9 Parity *(Complete — `dbc8ba9`)*
+
+- [x] **Bijective `rig_calibration.json` & 62-Bone Registry (`ARCHITECTURE_V2_ALGORITHMS.md`):** Unified virtual T-pose Write -> Read -> 6-DoF Inverse identity (`< 0.1 mm` / `< 0.05 deg`), `PH_{L,R}_Hand` prop-socket basis & pivot compensation, and 62-bone `RAGE9_BIPED_V1_EXTENDED_BONES` (22 core + 2 prop sockets + 38 fingers) shared across Rust and Blender.
+- [x] **General 5-Finger Grasp Synthesis (`backlot-stage::grasp`):** Hybrid synergy prior + analytic SDF bisection wrap (`CylinderWrap`, `PinchNeck`, `HandleGrip`, `PalmCup`, `< 0.04 ms/hand`, zero ML assets).
+- [x] **Prioritized Whole-Body Constrained IK & Landmark Corridors (`ik.rs`, `corridor.rs`):** Task-Priority Levenberg-Marquardt DLS upper chain + analytic two-bone legs, smooth overreach ramp (`dbc8ba9`), live semantic landmarks (`face.mouth_center`, `pelvis.corridor_entry`), pre-entry funnel, and XPBD radial compliance.
+- [x] **Anatomical Facial Synergies & World Perception (`facial.rs`, `facial_map.rs`, `WorldPerceptionSnapshot`):** Strict `sub1` facial sub-skeleton classification + trap exclusion, jaw/lip/cheek synergies + Tier 2 GPU `DeformFieldPod` with hard unity-scale invariant (`local_scale: None`), 60 Hz terrain rays + 10 Hz swept-sphere obstacle/affordance perception, and live QA gates (`5ff6907`).
+
+---
+
+## Epic #18: Backlot V2.1 Universal Custom Anatomy, Living Physics & Blender 1:1 WYSIWYG *(In Progress)*
+
+- [x] **Stage 0 — Architecture Lock & Shared Contracts (`bfc2858`):** Locked [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md), standardized `@role:aux.*` orifice/spreader tokens, `CustomLandmarkSpec`, `SoftTissueProfileSpec`, anisotropic elliptical funnel fields on `SocketSpec`, `ContactArchetype`, `DEFORM_FLAG_ANISOTROPIC_ELLIPSE` on 64-byte `DeformFieldPod`, and `BclipHeader::source_pelvis_height_mm`.
+- [-] **Phase A — Universal Custom Anatomy & Soft-Tissue Solver:** Open structural landmark linting, `AnatomicalSoftTissueSolver` (viscoelastic creep/rebound + Tier 0/1/2 graceful degradation), bit-matched CPU/HLSL elliptical `RadialStretch`, anisotropic pre-entry funnels + keep-out clearance hyperplanes, and XPBD soft-tissue chain collision projection.
+- [-] **Phase B — Multi-Part Contact Synthesis, CoM Balance & Living Micro-Life:** `ContactArchetype` (`hand_body_wrap`, `limb_capsule_wrap`, `surface_press`, `surface_slide`, `orifice_seal`), Priority 2.5 CoM support-polygon projection + null-space self/partner collision repulsion, `inertialize.rs` dead-blend discontinuity guard, `source_pelvis_height_mm` runtime pelvis scaling, `micro_life` (`GazeArbiter`, `AffectState`, `FullChainBreathingState`), and perceived affordance staging.
+- [-] **Phase C — Blender 1:1 WYSIWYG Studio:** Exact calibrated swing+roll export bijection, facial/aux local translation preservation, `source_pelvis_height_mm` header stamping, 1-click Live Calibration Pull (IPC `7879`), layered IK/FK Control Rig (`CTRL_*`), 1-click External Rig Retarget & Bake (Rigify/Mixamo/DAZ/Cascadeur/FBX), interactive 3D Viewport corridor/keep-out/landmark gizmos, preflight `< 1 mm` / `< 0.5 deg` parity check, and 1-click Live Push & Hot-Reload.
+- [x] **Phase D — V2 / V2.1 Documentation & Custom-Body Developer Guide:** Authored [`custom-body-framework-guide.md`](custom-body-framework-guide.md), upgraded [`BLENDER_RIG_SPEC.md`](BLENDER_RIG_SPEC.md), [`animator-guide.md`](animator-guide.md), [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), [`SUMMARY.md`](SUMMARY.md), and [`ROADMAP.md`](ROADMAP.md).
+- [ ] **Phase E — Integration, Live Visual QA & Conformance Gates:** End-to-end Blender -> `.bclip` -> live RDR2/Studio round-trip verification, custom-body Tier 0/1/2 regression suite, and full workspace CI green gate.
 
 ---
 

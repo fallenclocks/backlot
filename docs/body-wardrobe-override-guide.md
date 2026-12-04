@@ -57,14 +57,19 @@ targets = [
   { bone = "FACIAL_L_Cheek", channel = "pos_x_mm", source = "radial_offset_x_pos", gain = 0.85, clamp = [0.0, 14.0] },
 ]
 
-# 3. Second-Order Spring Bones (Secondary Motion / Soft Tissue)
+# 3. Second-Order Spring Bones & XPBD Chain Collision Settings
 [[spring_bones]]
 id = "chest_secondary"
-bone = "SKEL_Spine3"
+bone = "@role:aux.chest_l"
+target_role = "receiver"
 freq_hz = 4.2
 damping = 0.55
 max_offset_mm = 18.0
 max_rot_deg = 12.0
+soft_clamp = true
+adaptive_damping = true
+coupled_with = "@role:aux.chest_r"
+coupling_strength = 0.35
 
 # 4. Semantic Garment State Table (Worn -> Open -> Displaced -> Removed)
 # Supports engine-agnostic `GarmentActionKind` (`wearable_state`, `expression_squash`,
@@ -133,12 +138,44 @@ thigh_radius_mm = 85
 "@role:aux.chest_r" = "JIG_Breast_R"
 "@role:aux.glute_l" = "Glute_L"
 "@role:aux.glute_r" = "Glute_R"
+"@role:aux.belly" = "AUX_belly_C"
+"@role:aux.pelvis_ring_top" = "AUX_pelvis_orifice_T"
+"@role:aux.pelvis_ring_bot" = "AUX_pelvis_orifice_B"
+"@role:aux.pelvis_ring_l" = "AUX_pelvis_orifice_L"
+"@role:aux.pelvis_ring_r" = "AUX_pelvis_orifice_R"
+"@role:aux.labia_l" = "AUX_labia_L"
+"@role:aux.labia_r" = "AUX_labia_R"
+"@role:aux.sphincter_ring" = "AUX_sphincter_ring"
+"@role:aux.perineum" = "AUX_perineum"
+"@role:aux.genital_chain" = "AUX_genital_01"
+
+[custom_landmarks."acme.pelvic_entry"]
+parent_bone = "SKEL_Pelvis"
+offset_local_m = [0.0, -0.055, -0.095]
+forward_local = [0.0, 0.25, 0.968]
+up_local = [0.0, -0.968, 0.25]
+default_opening_radii_m = [0.018, 0.032]
+
+[soft_tissue_profiles.pelvic_primary]
+preset = "pelvic_vaginal"   # oral | pelvic_vaginal | pelvic_anal | glute_cleft | chest_cleavage | custom
+entry_radii_m = [0.018, 0.032]
+yield_threshold = 0.14
+compliance = 0.62
+viscoelastic_creep_sec = 0.28
+viscoelastic_rebound_sec = 0.40
+tier2_bulge_gain = 1.0
+clusters = [
+  { role_token = "@role:aux.labia_l", axis_local = [1.0, 0.0, 0.0], max_displacement_m = 0.014, max_rotation_deg = 12.0, rotation_axis_local = [0.0, 1.0, 0.0], gain = 1.0, phase_delay_sec = 0.02 },
+  { role_token = "@role:aux.labia_r", axis_local = [-1.0, 0.0, 0.0], max_displacement_m = 0.014, max_rotation_deg = -12.0, rotation_axis_local = [0.0, 1.0, 0.0], gain = 1.0, phase_delay_sec = 0.02 },
+]
 
 [garment_refit]
 default_mode = "natural"
 ```
 
-### Generate `body_profile.toml` Automatically (Zero Manual Measurement!)
+> **V2.1 Universal Custom Anatomy:** For complete documentation of `[custom_landmarks.<name>]`, `[soft_tissue_profiles.<name>]`, anisotropic elliptical pre-entry funnels, `contact_archetype`, XPBD chain collision against torso/pelvis/thigh volumes, and graceful Tier 0 -> Tier 1 -> Tier 2 degradation, see [`custom-body-framework-guide.md`](custom-body-framework-guide.md).
+
+### Generate `body_profile.toml` & Tier 1 Rigs Automatically (Zero Manual Measurement!)
 
 1. **Offline CLI Auto-Calibrator (`backlot-cli calibrate-mesh`):**
    ```bash
@@ -151,7 +188,11 @@ default_mode = "natural"
    cargo run -p backlot-cli -- lint packs/acme.athletic/body_profile.toml --format json
    ```
 2. **Blender 1-Click Export (`N-Panel -> Backlot -> Export body_profile.toml`):** Measures the selected character mesh along canonical `SKEL_*` bones (95th-percentile anterior/posterior/lateral/limb slices), auto-classifies `@role:aux.*` bones, and writes a lint-clean `body_profile.toml`.
-3. **Offline 3D Live Studio (`backlot-cli studio`):** Preview asymmetric directional volumes & live `GarmentRefitMode` (`Natural / Compressed / Squished / RigidArmor`), then click **Export `body_profile.toml`** in the left sidebar.
+3. **Blender Tier 1 Body Kit (`tools/blender/backlot_body_kit.py`):** Install as a Blender add-on (**View3D -> Sidebar (`N`) -> Backlot Body Kit**) or run headlessly from Python to generate a 46-bone Tier 1 rig (`backlot.build_tier1_rig`), recessed-corridor test mannequin (`backlot.build_tier1_mannequin`), smooth C2 Wendland 4-bone/vertex skinning weights (`backlot.bind_tier1_weights`), and a complete lint-clean pack with baked `.bsdf` grids and `body_profile.toml` (`backlot.export_tier1_body_pack`):
+   ```bash
+   python3 tools/blender/backlot_body_kit.py --build-test-pack /tmp/tier1_body_pack --variant dual
+   ```
+4. **Offline 3D Live Studio (`backlot-cli studio`):** Preview asymmetric directional volumes & live `GarmentRefitMode` (`Natural / Compressed / Squished / RigidArmor`), then click **Export `body_profile.toml`** in the left sidebar.
 
 ---
 
