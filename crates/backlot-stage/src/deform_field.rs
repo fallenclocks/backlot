@@ -718,6 +718,44 @@ impl ActorDeformBuffer {
             tier1_coverage,
         )
     }
+
+    /// Emit universal orifice soft-tissue Tier 2 [`DeformFieldPod`] primitives:
+    /// 1. Anisotropic elliptical [`DeformPrimitiveKind::RadialStretch`] at the opening plane
+    ///    (`DEFORM_FLAG_ANISOTROPIC_ELLIPSE` whenever `entry_radii_m[0] != entry_radii_m[1]`).
+    /// 2. Internal wall [`DeformPrimitiveKind::CorridorBulge`] along the Hermite corridor centerline.
+    /// 3. Tangential [`DeformPrimitiveKind::SurfaceDrag`] from stroke drag + follow-through.
+    ///
+    /// Strictly capped within [`MAX_DEFORM_PRIMITIVES_PER_ACTOR`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_orifice_soft_tissue_deform_fields(
+        &mut self,
+        orifice_world: TransformPod,
+        entry_radii_m: [f32; 2],
+        waypoints: &[DepthWaypoint],
+        curve_bend_deg: [f32; 2],
+        max_depth_m: f32,
+        solve: &CorridorExtendedOutput,
+        probe_radius_m: f32,
+        bulge_gain: f32,
+        region_mask: u32,
+        actor_slot: u32,
+        tier1_coverage: DeformTierCoverage,
+    ) -> usize {
+        emit_orifice_soft_tissue_deform_fields(
+            self,
+            orifice_world,
+            entry_radii_m,
+            waypoints,
+            curve_bend_deg,
+            max_depth_m,
+            solve,
+            probe_radius_m,
+            bulge_gain,
+            region_mask,
+            actor_slot,
+            tier1_coverage,
+        )
+    }
 }
 
 /// Emit corridor deformation fields into `out` from a live corridor solve.
@@ -1111,6 +1149,186 @@ pub fn emit_facial_soft_tissue_deform_fields(
     emitted
 }
 
+/// Emit universal orifice soft-tissue Tier 2 deformation primitives into `out`:
+/// 1. Anisotropic elliptical [`DeformPrimitiveKind::RadialStretch`] at the opening plane
+///    (sets [`DEFORM_FLAG_ANISOTROPIC_ELLIPSE`] with `(rx_ratio, rz_ratio)` in `aux_vec[1..=2]`
+///    whenever `entry_radii_m` is non-circular).
+/// 2. Traveling internal wall [`DeformPrimitiveKind::CorridorBulge`] along the Hermite corridor.
+/// 3. Tangential [`DeformPrimitiveKind::SurfaceDrag`] driven by `stroke_drag_m + follow_through_m`.
+///
+/// Automatically respects [`MAX_DEFORM_PRIMITIVES_PER_ACTOR`], facial `<= 18 mm` limits when
+/// targeting [`DEFORM_REGION_HEAD_FACE`], and [`DeformTierCoverage`] attenuation.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_orifice_soft_tissue_deform_fields(
+    out: &mut ActorDeformBuffer,
+    orifice_world: TransformPod,
+    entry_radii_m: [f32; 2],
+    waypoints: &[DepthWaypoint],
+    curve_bend_deg: [f32; 2],
+    max_depth_m: f32,
+    solve: &CorridorExtendedOutput,
+    probe_radius_m: f32,
+    bulge_gain: f32,
+    region_mask: u32,
+    actor_slot: u32,
+    tier1_coverage: DeformTierCoverage,
+) -> usize {
+    let tel = &solve.base.telemetry;
+    let entry_pos =
+        sanitize_vec3_clamped(orifice_world.position_vec3(), Vec3::ZERO, 1_000_000.0);
+    let corridor_rot = orifice_world.rotation_quat();
+    let inward_axis = safe_normalize_vec3(corridor_rot * Vec3::Y, Vec3::Y);
+
+    let rx = sanitize_positive(entry_radii_m[0], 0.015).max(0.004);
+    let rz = sanitize_positive(entry_radii_m[1], 0.015).max(0.004);
+    let r_mean = (rx * rz).sqrt().max(0.004);
+    let rx_ratio = (rx / r_mean).clamp(0.25, 4.0);
+    let rz_ratio = (rz / r_mean).clamp(0.25, 4.0);
+    let is_anisotropic = (rx_ratio - 1.0).abs() > 1e-3 || (rz_ratio - 1.0).abs() > 1e-3;
+
+    let fallback_probe_r = sanitize_positive(probe_radius_m, 0.020);
+    let eff_probe_r = if tel.effective_probe_radius_m.is_finite()
+        && tel.effective_probe_radius_m > 1e-4
+    {
+        tel.effective_probe_radius_m
+    } else {
+        fallback_probe_r
+    };
+    let safe_max_depth = sanitize_positive(max_depth_m, 0.15).max(0.02);
+    let raw_depth = if tel.depth_m.is_finite() && solve.base.clamped_depth_m.is_finite() {
+        tel.depth_m.max(solve.base.clamped_depth_m)
+    } else if tel.depth_m.is_finite() {
+        tel.depth_m
+    } else if solve.base.clamped_depth_m.is_finite() {
+        solve.base.clamped_depth_m
+    } else {
+        0.0
+    };
+    let depth_m = raw_depth.clamp(0.0, safe_max_depth);
+    let depth_frac = if tel.normalized_depth.is_finite() && tel.normalized_depth > 0.0 {
+        tel.normalized_depth.clamp(0.0, 1.0)
+    } else {
+        (depth_m / safe_max_depth).clamp(0.0, 1.0)
+    };
+    let approach_w = sanitize_unit(solve.approach_weight);
+    let radial_strain = sanitize_non_neg(tel.radial_strain, 0.0).clamp(0.0, 3.0);
+    let anticipated_strain = sanitize_non_neg(tel.anticipated_radial_strain, 0.0).clamp(0.0, 2.0);
+    let safe_bulge_gain = if bulge_gain.is_finite() {
+        bulge_gain.clamp(0.0, 2.5)
+    } else {
+        1.0
+    };
+
+    let contact_active = tel.entry_contact || depth_frac > 0.01 || anticipated_strain > 0.05;
+    if !contact_active {
+        return 0;
+    }
+
+    let max_disp = if region_mask == DEFORM_REGION_HEAD_FACE {
+        MAX_FACIAL_SOFT_TISSUE_DISPLACEMENT_M
+    } else {
+        MAX_VERTEX_DISPLACEMENT_M
+    };
+    let (tier_gain, tier_flags) =
+        tier1_coverage.gain_and_flags_for_region(region_mask, DEFORM_FLAG_VOLUME_PRESERVE);
+    let mut emitted = 0usize;
+
+    // 1. Anisotropic elliptical RadialStretch at the orifice opening plane.
+    let opening_factor = if tel.entry_contact {
+        (0.35 + 0.65 * depth_frac).clamp(0.0, 1.0)
+    } else {
+        (approach_w * anticipated_strain.clamp(0.0, 1.0) * 0.45).clamp(0.0, 0.5)
+    };
+    let excess_r = (eff_probe_r - r_mean).max(0.0);
+    let compliance_r = eff_probe_r * 0.30 * (radial_strain.max(anticipated_strain)).clamp(0.0, 1.5);
+    let stretch_strength = ((excess_r + compliance_r) * opening_factor * tier_gain * safe_bulge_gain)
+        .clamp(0.0, max_disp);
+    if stretch_strength > 1e-4 {
+        let stretch_radius = (eff_probe_r * 3.0 + r_mean * 1.4 + 0.025).clamp(0.045, 0.18);
+        let inner_radius = (eff_probe_r.max(r_mean) * 0.90).clamp(0.004, stretch_radius * 0.65);
+        let (aux_vec, stretch_flags) = if is_anisotropic {
+            (
+                [inner_radius, rx_ratio, rz_ratio],
+                tier_flags | DEFORM_FLAG_ANISOTROPIC_ELLIPSE,
+            )
+        } else {
+            ([inner_radius, 0.0, 0.0], tier_flags)
+        };
+        if out.push_primitive(DeformFieldPod::new(
+            DeformPrimitiveKind::RadialStretch,
+            entry_pos.to_array(),
+            stretch_radius,
+            inward_axis.to_array(),
+            stretch_strength,
+            aux_vec,
+            2.0,
+            actor_slot,
+            region_mask,
+            stretch_flags,
+        )) {
+            emitted += 1;
+        }
+    }
+
+    // 2. Traveling internal wall CorridorBulge along the Hermite corridor centerline.
+    let deep_driver = sanitize_non_neg(tel.deep_bulge_factor, 0.0).clamp(0.0, 1.5);
+    if (depth_m > 0.005 || deep_driver > 0.01) && safe_bulge_gain > 1e-4 {
+        let (local_tip, local_tan) = sample_corridor_hermite_spline_at_depth(
+            waypoints,
+            curve_bend_deg,
+            safe_max_depth,
+            depth_m,
+        );
+        let tip_world = entry_pos + corridor_rot * local_tip;
+        let tip_axis = safe_normalize_vec3(corridor_rot * local_tan, inward_axis);
+        let wall_factor = (0.25 * depth_frac + 0.65 * deep_driver).clamp(0.0, 1.25);
+        let bulge_m = (eff_probe_r * 0.60 * wall_factor * tier_gain * safe_bulge_gain)
+            .clamp(0.0, max_disp);
+        if bulge_m > 1e-4 {
+            let bulge_radius = (eff_probe_r * 3.5 + 0.038).clamp(0.050, 0.20);
+            if out.push_primitive(DeformFieldPod::new(
+                DeformPrimitiveKind::CorridorBulge,
+                tip_world.to_array(),
+                bulge_radius,
+                tip_axis.to_array(),
+                bulge_m,
+                [0.0, 0.0, 0.0],
+                2.0,
+                actor_slot,
+                region_mask,
+                tier_flags | DEFORM_FLAG_VOLUME_PRESERVE,
+            )) {
+                emitted += 1;
+            }
+        }
+    }
+
+    // 3. Tangential SurfaceDrag along the orifice axis from stroke drag + reversal follow-through.
+    let drag_total =
+        sanitize_finite(tel.stroke_drag_m, 0.0) + sanitize_finite(tel.follow_through_m, 0.0);
+    let drag_strength = (drag_total * tier_gain).clamp(-max_disp, max_disp);
+    if drag_strength.abs() > 1e-4 {
+        let drag_center = entry_pos + inward_axis * (depth_m * 0.25).min(0.03);
+        let drag_radius = (eff_probe_r * 2.8 + r_mean + 0.030).clamp(0.045, 0.16);
+        if out.push_primitive(DeformFieldPod::new(
+            DeformPrimitiveKind::SurfaceDrag,
+            drag_center.to_array(),
+            drag_radius,
+            inward_axis.to_array(),
+            drag_strength,
+            inward_axis.to_array(),
+            2.0,
+            actor_slot,
+            region_mask,
+            tier_flags,
+        )) {
+            emitted += 1;
+        }
+    }
+
+    emitted
+}
+
 /// Smooth compactly supported C2 radial falloff matching HLSL `deform_falloff_c2` identically:
 ///
 /// `w(t) = (1 - t)^k * (1 + k * t)` where `k = clamp(falloff_pow, 0.5, 8.0) + 2.0`.
@@ -1147,7 +1365,9 @@ fn compute_radial_dir(rel: Vec3, axis: Vec3, normal: Vec3) -> Vec3 {
     Vec3::ZERO
 }
 
-fn evaluate_single_primitive_cpu(
+/// Evaluate a single [`DeformFieldPod`] primitive at `(pos, normal)`, bit-matched to HLSL
+/// `evaluate_single_primitive` in `crates/backlot-native/shaders/backlot_tier2_deform.hlsl`.
+pub fn evaluate_single_primitive(
     raw_prim: &DeformFieldPod,
     pos: Vec3,
     normal: Vec3,
@@ -1160,16 +1380,43 @@ fn evaluate_single_primitive_cpu(
         return (Vec3::ZERO, false);
     }
 
+    let kind = prim.primitive_kind();
+    let is_aniso_stretch = kind == DeformPrimitiveKind::RadialStretch
+        && (prim.flags & DEFORM_FLAG_ANISOTROPIC_ELLIPSE) != 0;
+    let rx_ratio = if is_aniso_stretch {
+        if prim.aux_vec[1] > 1e-4 {
+            prim.aux_vec[1].clamp(0.25, 4.0)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let rz_ratio = if is_aniso_stretch {
+        if prim.aux_vec[2] > 1e-4 {
+            prim.aux_vec[2].clamp(0.25, 4.0)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let bound_radius = if is_aniso_stretch {
+        radius * rx_ratio.max(rz_ratio).max(1.0)
+    } else {
+        radius
+    };
+
     let center = Vec3::from_array(prim.center_world);
     let rel = pos - center;
     let dist_sq = rel.length_squared();
-    let padded_r = radius + range_pad;
+    let padded_r = bound_radius + range_pad;
     if !dist_sq.is_finite() || dist_sq >= padded_r * padded_r {
         return (Vec3::ZERO, false);
     }
 
     let dist = dist_sq.sqrt();
-    if dist >= radius {
+    if !is_aniso_stretch && dist >= radius {
         return (Vec3::ZERO, true);
     }
 
@@ -1177,7 +1424,7 @@ fn evaluate_single_primitive_cpu(
     let axis = safe_normalize_vec3(Vec3::from_array(prim.axis_world), Vec3::Y);
     let w = deform_falloff_c2(t, prim.falloff_pow);
 
-    let disp = match prim.primitive_kind() {
+    let disp = match kind {
         DeformPrimitiveKind::Indent => {
             let mut d = axis * (strength * w);
             if (prim.flags & DEFORM_FLAG_VOLUME_PRESERVE) != 0 {
@@ -1204,22 +1451,63 @@ fn evaluate_single_primitive_cpu(
         }
         DeformPrimitiveKind::RadialStretch => {
             let inner_r = prim.aux_vec[0].clamp(0.0, radius * 0.85);
-            let w_stretch = if inner_r > 1e-5 {
-                if dist <= inner_r {
-                    1.0
-                } else {
-                    let ring_t = (dist - inner_r) / (radius - inner_r).max(MIN_DEFORM_RADIUS_M);
-                    deform_falloff_c2(ring_t, prim.falloff_pow)
-                }
-            } else {
-                w
-            };
             let radial_dir = compute_radial_dir(rel, axis, normal);
-            radial_dir * (strength * w_stretch)
+            if is_aniso_stretch {
+                // Deterministic right-handed orthonormal tangent frame (t1, t2) perpendicular to `axis`.
+                // Matches HLSL `evaluate_single_primitive` identically.
+                let up_hint = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                let t1 = safe_normalize_vec3(axis.cross(up_hint), Vec3::X);
+                let t2 = safe_normalize_vec3(t1.cross(axis), Vec3::Z);
+
+                let axial = rel.dot(axis);
+                let u_ell = rel.dot(t1) / rx_ratio;
+                let v_ell = rel.dot(t2) / rz_ratio;
+                let eff_dist = (u_ell * u_ell + v_ell * v_ell + axial * axial).sqrt();
+                if !eff_dist.is_finite() || eff_dist >= radius {
+                    return (Vec3::ZERO, true);
+                }
+
+                let w_stretch = if inner_r > 1e-5 {
+                    if eff_dist <= inner_r {
+                        1.0
+                    } else {
+                        let ring_t = (eff_dist - inner_r) / (radius - inner_r).max(MIN_DEFORM_RADIUS_M);
+                        deform_falloff_c2(ring_t, prim.falloff_pow)
+                    }
+                } else {
+                    deform_falloff_c2(eff_dist / radius, prim.falloff_pow)
+                };
+
+                let ru = radial_dir.dot(t1);
+                let rv = radial_dir.dot(t2);
+                let aniso_dir = t1 * (ru * rx_ratio) + t2 * (rv * rz_ratio);
+                aniso_dir * (strength * w_stretch)
+            } else {
+                let w_stretch = if inner_r > 1e-5 {
+                    if dist <= inner_r {
+                        1.0
+                    } else {
+                        let ring_t = (dist - inner_r) / (radius - inner_r).max(MIN_DEFORM_RADIUS_M);
+                        deform_falloff_c2(ring_t, prim.falloff_pow)
+                    }
+                } else {
+                    w
+                };
+                radial_dir * (strength * w_stretch)
+            }
         }
     };
 
     (if disp.is_finite() { disp } else { Vec3::ZERO }, true)
+}
+
+fn evaluate_single_primitive_cpu(
+    raw_prim: &DeformFieldPod,
+    pos: Vec3,
+    normal: Vec3,
+    range_pad: f32,
+) -> (Vec3, bool) {
+    evaluate_single_primitive(raw_prim, pos, normal, range_pad)
 }
 
 fn evaluate_total_displacement_cpu(
@@ -1942,5 +2230,233 @@ mod tests {
         // Left cheek (+X) has larger offset center x > 0, right cheek has x < 0.
         assert!(prims[1].center_world[0] > 0.0);
         assert!(prims[2].center_world[0] < 0.0);
+    }
+
+    #[test]
+    fn anisotropic_elliptical_radial_stretch_circular_fallback_parity_and_asymmetry() {
+        // 1. Circular fallback bit-parity: DEFORM_FLAG_ANISOTROPIC_ELLIPSE with (1.0, 1.0) or (0.0, 0.0)
+        //    must match legacy circular RadialStretch across canonical and arbitrarily tilted axes.
+        let axes = [
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::new(0.35, 0.82, -0.45).normalize(),
+        ];
+        let sample_offsets = [
+            Vec3::new(0.015, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.015),
+            Vec3::new(0.042, 0.018, -0.029),
+            Vec3::new(-0.055, -0.010, 0.031),
+            Vec3::new(0.095, 0.0, 0.0),
+        ];
+
+        for axis in axes {
+            let circular = DeformFieldPod::new(
+                DeformPrimitiveKind::RadialStretch,
+                [0.1, -0.2, 1.1],
+                0.10,
+                axis.to_array(),
+                0.018,
+                [0.024, 0.0, 0.0],
+                2.0,
+                0,
+                DEFORM_REGION_PELVIS_LOWER,
+                0,
+            );
+            let aniso_unit = DeformFieldPod::new(
+                DeformPrimitiveKind::RadialStretch,
+                [0.1, -0.2, 1.1],
+                0.10,
+                axis.to_array(),
+                0.018,
+                [0.024, 1.0, 1.0],
+                2.0,
+                0,
+                DEFORM_REGION_PELVIS_LOWER,
+                DEFORM_FLAG_ANISOTROPIC_ELLIPSE,
+            );
+            let aniso_zero_fallback = DeformFieldPod::new(
+                DeformPrimitiveKind::RadialStretch,
+                [0.1, -0.2, 1.1],
+                0.10,
+                axis.to_array(),
+                0.018,
+                [0.024, 0.0, 0.0],
+                2.0,
+                0,
+                DEFORM_REGION_PELVIS_LOWER,
+                DEFORM_FLAG_ANISOTROPIC_ELLIPSE,
+            );
+            assert_eq!(aniso_unit.aux_vec[1], 1.0);
+            assert_eq!(aniso_unit.aux_vec[2], 1.0);
+            assert_eq!(aniso_zero_fallback.aux_vec[1], 1.0);
+            assert_eq!(aniso_zero_fallback.aux_vec[2], 1.0);
+
+            let center = Vec3::from_array(circular.center_world);
+            for off in sample_offsets {
+                let p = center + off;
+                let n = off.normalize_or(Vec3::X);
+                let (d_circ, h_circ) = evaluate_single_primitive(&circular, p, n, 0.004);
+                let (d_unit, h_unit) = evaluate_single_primitive(&aniso_unit, p, n, 0.004);
+                let (d_zero, h_zero) = evaluate_single_primitive(&aniso_zero_fallback, p, n, 0.004);
+                assert_eq!(h_circ, h_unit);
+                assert_eq!(h_circ, h_zero);
+                assert!(
+                    (d_circ - d_unit).length() < 1e-6,
+                    "circular vs unit-ellipse mismatch on axis {axis:?} at {off:?}: circ={d_circ:?}, unit={d_unit:?}"
+                );
+                assert!(
+                    (d_circ - d_zero).length() < 1e-6,
+                    "circular vs zero-ratio fallback mismatch: circ={d_circ:?}, zero={d_zero:?}"
+                );
+
+                let (vp_c, vn_c) = evaluate_deform_vertex_cpu(p, n, &[circular]);
+                let (vp_u, vn_u) = evaluate_deform_vertex_cpu(p, n, &[aniso_unit]);
+                assert!((vp_c - vp_u).length() < 1e-6);
+                assert!((vn_c - vn_u).length() < 1e-5);
+            }
+        }
+
+        // 2. Elliptical asymmetry along canonical +Y corridor axis:
+        //    Horizontal oval (rx_ratio = 1.6, rz_ratio = 0.65): +X stretches farther and wider than +Z.
+        let horiz_oval = DeformFieldPod::new(
+            DeformPrimitiveKind::RadialStretch,
+            [0.0, 0.0, 0.0],
+            0.08,
+            [0.0, 1.0, 0.0],
+            0.015,
+            [0.020, 1.6, 0.65],
+            2.0,
+            0,
+            DEFORM_REGION_HEAD_FACE,
+            DEFORM_FLAG_ANISOTROPIC_ELLIPSE,
+        );
+        let (dx_near, _) =
+            evaluate_single_primitive(&horiz_oval, Vec3::new(0.030, 0.0, 0.0), Vec3::X, 0.0);
+        let (dz_near, _) =
+            evaluate_single_primitive(&horiz_oval, Vec3::new(0.0, 0.0, 0.030), Vec3::Z, 0.0);
+        assert!(
+            dx_near.x > dz_near.z * 3.0 && dz_near.z > 1e-4,
+            "horizontal oval must stretch strongly more along +X than +Z: dx={dx_near:?}, dz={dz_near:?}"
+        );
+
+        // Beyond circular radius (0.10 > 0.08) along major +X axis (eff_dist = 0.0625 < 0.08): still active!
+        let (dx_far, hit_far) =
+            evaluate_single_primitive(&horiz_oval, Vec3::new(0.10, 0.0, 0.0), Vec3::X, 0.0);
+        assert!(hit_far && dx_far.x > 1e-5, "major axis beyond radius_m must stay active: {dx_far:?}");
+
+        // Inside circular radius (0.06 < 0.08) along minor +Z axis (eff_dist = 0.0923 >= 0.08): cleanly zero!
+        let (dz_cut, _) =
+            evaluate_single_primitive(&horiz_oval, Vec3::new(0.0, 0.0, 0.06), Vec3::Z, 0.0);
+        assert_eq!(dz_cut, Vec3::ZERO, "minor axis outside ellipse boundary must vanish: {dz_cut:?}");
+
+        // Vertical slit (rx_ratio = 0.65, rz_ratio = 1.6): flips asymmetry so +Z > +X.
+        let vert_slit = DeformFieldPod::new(
+            DeformPrimitiveKind::RadialStretch,
+            [0.0, 0.0, 0.0],
+            0.08,
+            [0.0, 1.0, 0.0],
+            0.015,
+            [0.020, 0.65, 1.6],
+            2.0,
+            0,
+            DEFORM_REGION_PELVIS_LOWER,
+            DEFORM_FLAG_ANISOTROPIC_ELLIPSE,
+        );
+        let (vx, _) =
+            evaluate_single_primitive(&vert_slit, Vec3::new(0.030, 0.0, 0.0), Vec3::X, 0.0);
+        let (vz, _) =
+            evaluate_single_primitive(&vert_slit, Vec3::new(0.0, 0.0, 0.030), Vec3::Z, 0.0);
+        assert!(
+            vz.z > vx.x * 3.0 && vx.x > 1e-4,
+            "vertical slit must stretch strongly more along +Z than +X: vx={vx:?}, vz={vz:?}"
+        );
+        assert!((dx_near.x - vz.z).abs() < 1e-6 && (dz_near.z - vx.x).abs() < 1e-6);
+    }
+
+    #[test]
+    fn emit_orifice_soft_tissue_deform_fields_emits_anisotropic_primitives_and_respects_cap() {
+        let mut buf = ActorDeformBuffer::with_default_capacity();
+        buf.clear_for_tick(99);
+        let actor = EntityHandle::new(501, 1);
+        let slot = buf.register_actor(actor, 0).unwrap();
+
+        let orifice_world = TransformPod::from_glam(Vec3::new(0.0, 0.0, 0.92), Quat::IDENTITY);
+        let solve = CorridorExtendedOutput {
+            base: crate::corridor::CorridorSolveOutput {
+                probe_position_correction_world: Vec3::ZERO,
+                corridor_position_correction_world: Vec3::ZERO,
+                probe_target_rot_world: Quat::IDENTITY,
+                corridor_target_rot_world: Quat::IDENTITY,
+                clamped_depth_m: 0.09,
+                chain_bone_overrides: Vec::new(),
+                telemetry: crate::corridor::CorridorContactTelemetry {
+                    depth_m: 0.09,
+                    normalized_depth: 0.60,
+                    radial_strain: 1.25,
+                    anticipated_radial_strain: 1.10,
+                    effective_probe_radius_m: 0.026,
+                    entry_contact: true,
+                    stroke_drag_m: 0.007,
+                    follow_through_m: 0.002,
+                    deep_bulge_factor: 0.85,
+                    ..Default::default()
+                },
+            },
+            approach_weight: 1.0,
+            cone_locked: true,
+            effective_cone_limit_deg: 25.0,
+            hand_grip: Default::default(),
+        };
+
+        // Elliptical pelvic opening (narrow X = 12 mm, taller Z = 26 mm).
+        let n = buf.emit_orifice_soft_tissue_deform_fields(
+            orifice_world,
+            [0.012, 0.026],
+            &[],
+            [10.0, 0.0],
+            0.15,
+            &solve,
+            0.026,
+            1.15,
+            DEFORM_REGION_PELVIS_LOWER,
+            slot,
+            DeformTierCoverage::vanilla(),
+        );
+        assert_eq!(n, 3, "expected RadialStretch + CorridorBulge + SurfaceDrag");
+
+        let prims = buf.primitives_for_actor(actor);
+        assert_eq!(prims.len(), 3);
+        assert_eq!(prims[0].primitive_kind(), DeformPrimitiveKind::RadialStretch);
+        assert_ne!(prims[0].flags & DEFORM_FLAG_ANISOTROPIC_ELLIPSE, 0);
+        assert!(
+            prims[0].aux_vec[2] > prims[0].aux_vec[1],
+            "vertical slit should encode rz_ratio > rx_ratio, got {:?}",
+            prims[0].aux_vec
+        );
+        assert_eq!(prims[1].primitive_kind(), DeformPrimitiveKind::CorridorBulge);
+        assert_eq!(prims[2].primitive_kind(), DeformPrimitiveKind::SurfaceDrag);
+
+        // Repeated calls must never exceed MAX_DEFORM_PRIMITIVES_PER_ACTOR (24).
+        for _ in 0..12 {
+            buf.emit_orifice_soft_tissue_deform_fields(
+                orifice_world,
+                [0.012, 0.026],
+                &[],
+                [10.0, 0.0],
+                0.15,
+                &solve,
+                0.026,
+                1.15,
+                DEFORM_REGION_PELVIS_LOWER,
+                slot,
+                DeformTierCoverage::vanilla(),
+            );
+        }
+        assert_eq!(
+            buf.primitives_for_actor(actor).len(),
+            MAX_DEFORM_PRIMITIVES_PER_ACTOR
+        );
+        assert!(buf.dropped_primitive_count > 0);
     }
 }

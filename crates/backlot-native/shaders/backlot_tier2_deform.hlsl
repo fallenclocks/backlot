@@ -132,9 +132,21 @@ float3 evaluate_single_primitive(DeformFieldPod prim, float3 pos, float3 normal,
         return float3(0.0f, 0.0f, 0.0f);
     }
 
+    bool is_aniso_stretch = (prim.kind == DEFORM_KIND_RADIAL_STRETCH)
+        && ((prim.flags & DEFORM_FLAG_ANISOTROPIC_ELLIPSE) != 0u);
+    float rx_ratio = is_aniso_stretch
+        ? ((prim.aux_vec.y > 1e-4f) ? clamp(prim.aux_vec.y, 0.25f, 4.0f) : 1.0f)
+        : 1.0f;
+    float rz_ratio = is_aniso_stretch
+        ? ((prim.aux_vec.z > 1e-4f) ? clamp(prim.aux_vec.z, 0.25f, 4.0f) : 1.0f)
+        : 1.0f;
+    float bound_radius = is_aniso_stretch
+        ? (radius * max(max(rx_ratio, rz_ratio), 1.0f))
+        : radius;
+
     float3 rel = pos - prim.center_world;
     float dist_sq = dot(rel, rel);
-    float padded_r = radius + range_pad;
+    float padded_r = bound_radius + range_pad;
     if (dist_sq >= padded_r * padded_r)
     {
         return float3(0.0f, 0.0f, 0.0f);
@@ -142,7 +154,7 @@ float3 evaluate_single_primitive(DeformFieldPod prim, float3 pos, float3 normal,
     in_range = true;
 
     float dist = sqrt(dist_sq);
-    if (dist >= radius)
+    if (!is_aniso_stretch && dist >= radius)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -187,6 +199,44 @@ float3 evaluate_single_primitive(DeformFieldPod prim, float3 pos, float3 normal,
     if (prim.kind == DEFORM_KIND_RADIAL_STRETCH)
     {
         float inner_r = clamp(prim.aux_vec.x, 0.0f, radius * 0.85f);
+        float3 radial_dir = compute_radial_dir(rel, axis, normal);
+        if (is_aniso_stretch)
+        {
+            // Deterministic right-handed orthonormal tangent frame (t1, t2) perpendicular to `axis`.
+            // Matches Rust `deform_field::evaluate_single_primitive` identically.
+            float3 up_hint = (abs(axis.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+            float3 t1 = safe_normalize_fallback(cross(axis, up_hint), float3(1.0f, 0.0f, 0.0f));
+            float3 t2 = safe_normalize_fallback(cross(t1, axis), float3(0.0f, 0.0f, 1.0f));
+
+            float axial = dot(rel, axis);
+            float u_ell = dot(rel, t1) / rx_ratio;
+            float v_ell = dot(rel, t2) / rz_ratio;
+            float eff_dist = sqrt(u_ell * u_ell + v_ell * v_ell + axial * axial);
+            if (eff_dist >= radius)
+            {
+                return float3(0.0f, 0.0f, 0.0f);
+            }
+
+            float w_stretch = deform_falloff_c2(eff_dist / radius, prim.falloff_pow);
+            if (inner_r > 1e-5f)
+            {
+                if (eff_dist <= inner_r)
+                {
+                    w_stretch = 1.0f;
+                }
+                else
+                {
+                    float ring_t = (eff_dist - inner_r) / max(radius - inner_r, MIN_DEFORM_RADIUS_M);
+                    w_stretch = deform_falloff_c2(ring_t, prim.falloff_pow);
+                }
+            }
+
+            float ru = dot(radial_dir, t1);
+            float rv = dot(radial_dir, t2);
+            float3 aniso_dir = t1 * (ru * rx_ratio) + t2 * (rv * rz_ratio);
+            return aniso_dir * (strength * w_stretch);
+        }
+
         float w_stretch = w;
         if (inner_r > 1e-5f)
         {
@@ -200,7 +250,6 @@ float3 evaluate_single_primitive(DeformFieldPod prim, float3 pos, float3 normal,
                 w_stretch = deform_falloff_c2(ring_t, prim.falloff_pow);
             }
         }
-        float3 radial_dir = compute_radial_dir(rel, axis, normal);
         return radial_dir * (strength * w_stretch);
     }
 

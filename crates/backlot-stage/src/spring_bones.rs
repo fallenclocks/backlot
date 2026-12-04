@@ -10,6 +10,10 @@ use backlot_bridge::types::{BonePoseOverride, TransformPod};
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::body_proxy::{
+    capsule_vs_capsule, capsule_vs_ellipsoid, ActorBodyVolume, OrientedCapsule,
+};
+
 const TELEPORT_RESET_DIST_M: f32 = 0.5;
 const MAX_DELAYED_IMPULSES: usize = 64;
 
@@ -576,6 +580,600 @@ impl ActorSpringBoneRuntime {
         }
 
         overrides
+    }
+}
+
+/// Alias for [`ActorSpringBoneRuntime`] for ergonomic external references.
+pub type SpringBoneRuntime = ActorSpringBoneRuntime;
+
+/// Tuning parameters for XPBD coupled auxiliary/soft-tissue/cloth chain constraint projection.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct XpbdChainConfig {
+    /// Number of Gauss-Seidel XPBD relaxation iterations per tick (`1..=16`, default `6`).
+    pub iterations: u8,
+    /// XPBD distance compliance `alpha` (`0.0` = inextensible rest lengths, default `0.0`).
+    pub distance_compliance: f32,
+    /// XPBD angular bend-limit compliance (`0.0` = strict cone clamp, default `0.0`).
+    pub bend_compliance: f32,
+    /// Maximum bend angle per chain joint in degrees (`1.0..=170.0`, default `35.0`).
+    pub max_bend_angle_deg: f32,
+    /// Default collision sphere/capsule radius per chain node in meters (default `0.015 m`).
+    pub node_radius_m: f32,
+    /// Extra skin/garment surface clearance margin in meters when projecting outside body volumes.
+    pub collision_clearance_m: f32,
+    /// When `true`, projects against all 13 body-proxy capsules in addition to torso/pelvis
+    /// ellipsoids and left/right thigh capsules (default `false` — torso/pelvis/thighs only).
+    pub include_all_capsules: bool,
+}
+
+impl Default for XpbdChainConfig {
+    fn default() -> Self {
+        Self {
+            iterations: 6,
+            distance_compliance: 0.0,
+            bend_compliance: 0.0,
+            max_bend_angle_deg: 35.0,
+            node_radius_m: 0.015,
+            collision_clearance_m: 0.004,
+            include_all_capsules: false,
+        }
+    }
+}
+
+/// Diagnostic summary returned by [`solve_xpbd_chain_constraints`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct XpbdChainSolveResult {
+    /// Peak relative rest-length error `|actual_len - rest_len| / rest_len` across all segments.
+    pub max_length_error_ratio: f32,
+    /// Peak inter-segment bend angle in degrees after projection.
+    pub max_bend_angle_deg: f32,
+    /// Total node/segment body-volume collision projections applied.
+    pub collision_projections: usize,
+}
+
+fn push_capsule_outside_body_volume(
+    probe: &OrientedCapsule,
+    vol: &ActorBodyVolume,
+    clearance_m: f32,
+    include_all_capsules: bool,
+) -> Option<Vec3> {
+    let mut best_push = Vec3::ZERO;
+    let mut deepest_sd = 0.0_f32;
+
+    // Always test torso/pelvis ellipsoids (pelvis, belly, chest).
+    for (_, ell) in vol.ellipsoids() {
+        let c = capsule_vs_ellipsoid(probe, ell);
+        if c.signed_distance_m.is_finite() && c.signed_distance_m < clearance_m {
+            let pen = clearance_m - c.signed_distance_m;
+            if c.signed_distance_m < deepest_sd || best_push.length_squared() <= 1e-12 {
+                let n = Vec3::from_array(c.normal);
+                if n.is_finite() && n.length_squared() > 1e-8 {
+                    deepest_sd = c.signed_distance_m;
+                    best_push = n.normalize() * pen;
+                }
+            }
+        }
+    }
+
+    // Always test left/right thighs (and optionally all other body capsules).
+    if include_all_capsules {
+        for (_, cap) in vol.capsules() {
+            let c = capsule_vs_capsule(probe, cap);
+            if c.signed_distance_m.is_finite() && c.signed_distance_m < clearance_m {
+                let pen = clearance_m - c.signed_distance_m;
+                if c.signed_distance_m < deepest_sd || best_push.length_squared() <= 1e-12 {
+                    let n = Vec3::from_array(c.normal);
+                    if n.is_finite() && n.length_squared() > 1e-8 {
+                        deepest_sd = c.signed_distance_m;
+                        best_push = n.normalize() * pen;
+                    }
+                }
+            }
+        }
+    } else {
+        for cap in [&vol.l_thigh, &vol.r_thigh] {
+            let c = capsule_vs_capsule(probe, cap);
+            if c.signed_distance_m.is_finite() && c.signed_distance_m < clearance_m {
+                let pen = clearance_m - c.signed_distance_m;
+                if c.signed_distance_m < deepest_sd || best_push.length_squared() <= 1e-12 {
+                    let n = Vec3::from_array(c.normal);
+                    if n.is_finite() && n.length_squared() > 1e-8 {
+                        deepest_sd = c.signed_distance_m;
+                        best_push = n.normalize() * pen;
+                    }
+                }
+            }
+        }
+    }
+
+    (best_push.is_finite() && best_push.length_squared() > 1e-12).then_some(best_push)
+}
+
+/// Project an ordered world-space chain's nodes and segments strictly outside `body_volumes`
+/// (torso/pelvis ellipsoids + thigh capsules, plus all limb capsules when `include_all_capsules`
+/// is `true`).
+///
+/// When `pin_root` is `true`, node `0` stays fixed at its skeletal attachment anchor while nodes
+/// `1..positions.len()` slide cleanly along the body surface. Returns total projections applied.
+pub fn project_chain_outside_body_volumes(
+    positions: &mut [Vec3],
+    node_radii_m: &[f32],
+    body_volumes: &[&ActorBodyVolume],
+    clearance_m: f32,
+    pin_root: bool,
+    include_all_capsules: bool,
+) -> usize {
+    if positions.is_empty() || body_volumes.is_empty() {
+        return 0;
+    }
+    let safe_clearance = if clearance_m.is_finite() {
+        clearance_m.clamp(0.0, 0.08)
+    } else {
+        0.004
+    };
+    let start_idx = if pin_root { 1 } else { 0 };
+    let default_r = node_radii_m
+        .last()
+        .copied()
+        .filter(|r| r.is_finite() && *r >= 0.0)
+        .unwrap_or(0.015)
+        .clamp(0.0, 0.15);
+
+    let radius_for = |idx: usize| -> f32 {
+        node_radii_m
+            .get(idx)
+            .copied()
+            .filter(|r| r.is_finite() && *r >= 0.0)
+            .unwrap_or(default_r)
+            .clamp(0.0, 0.15)
+    };
+
+    let mut total_projections = 0usize;
+    // Two Gauss-Seidel passes handle concave creases (e.g. pelvis/thigh junctions) cleanly.
+    for _pass in 0..2 {
+        let mut moved_any = false;
+
+        // 1. Node-sphere projection.
+        for i in start_idx..positions.len() {
+            if !positions[i].is_finite() {
+                positions[i] = positions.get(i.saturating_sub(1)).copied().unwrap_or(Vec3::ZERO);
+            }
+            let r_i = radius_for(i);
+            for vol in body_volumes {
+                let probe = OrientedCapsule {
+                    start: positions[i].to_array(),
+                    end: positions[i].to_array(),
+                    radius: r_i,
+                };
+                if let Some(push) =
+                    push_capsule_outside_body_volume(&probe, vol, safe_clearance, include_all_capsules)
+                {
+                    positions[i] += push;
+                    total_projections += 1;
+                    moved_any = true;
+                }
+            }
+        }
+
+        // 2. Segment-capsule midspan projection (prevents long segments from chord-clipping).
+        for i in 1..positions.len() {
+            let p0 = positions[i - 1];
+            let p1 = positions[i];
+            if !p0.is_finite() || !p1.is_finite() {
+                continue;
+            }
+            let r_seg = 0.5 * (radius_for(i - 1) + radius_for(i));
+            for vol in body_volumes {
+                let seg_cap = OrientedCapsule {
+                    start: p0.to_array(),
+                    end: p1.to_array(),
+                    radius: r_seg,
+                };
+                if let Some(push) = push_capsule_outside_body_volume(
+                    &seg_cap,
+                    vol,
+                    safe_clearance,
+                    include_all_capsules,
+                ) {
+                    if i > start_idx {
+                        positions[i - 1] += push * 0.4;
+                        positions[i] += push * 0.6;
+                    } else {
+                        positions[i] += push;
+                    }
+                    total_projections += 1;
+                    moved_any = true;
+                }
+            }
+        }
+
+        if !moved_any {
+            break;
+        }
+    }
+
+    total_projections
+}
+
+/// Iteratively solve XPBD distance (rest-length), bounded bend-angle cone, and optional
+/// [`ActorBodyVolume`] collision projection constraints on an ordered world-space chain
+/// (`positions[0]` = pinned root -> `positions[n - 1]` = distal tip).
+///
+/// Guarantees finite outputs, preserves segment rest lengths, enforces `<= cfg.max_bend_angle_deg`
+/// across joints, and slides segments cleanly outside torso/pelvis/thigh body volumes.
+pub fn solve_xpbd_chain_constraints(
+    positions: &mut [Vec3],
+    rest_lengths_m: &[f32],
+    inv_masses: &[f32],
+    root_forward_dir: Option<Vec3>,
+    body_volumes: &[&ActorBodyVolume],
+    cfg: &XpbdChainConfig,
+    dt: f32,
+) -> XpbdChainSolveResult {
+    let n = positions.len();
+    if n < 2 {
+        return XpbdChainSolveResult::default();
+    }
+
+    let safe_dt = if dt.is_finite() && dt > 1e-5 {
+        dt.clamp(1e-4, 0.25)
+    } else {
+        1.0 / 60.0
+    };
+    let dt2 = safe_dt * safe_dt;
+    let iters = cfg.iterations.clamp(1, 16) as usize;
+    let alpha_dist = if cfg.distance_compliance.is_finite() && cfg.distance_compliance > 0.0 {
+        cfg.distance_compliance / dt2
+    } else {
+        0.0
+    };
+    let alpha_bend = if cfg.bend_compliance.is_finite() && cfg.bend_compliance > 0.0 {
+        cfg.bend_compliance / dt2
+    } else {
+        0.0
+    };
+    let bend_relax = (1.0 / (1.0 + alpha_bend)).clamp(0.05, 1.0);
+    let max_bend_rad = if cfg.max_bend_angle_deg.is_finite() {
+        cfg.max_bend_angle_deg.clamp(1.0, 170.0).to_radians()
+    } else {
+        35.0_f32.to_radians()
+    };
+    let node_r = if cfg.node_radius_m.is_finite() {
+        cfg.node_radius_m.clamp(0.0, 0.15)
+    } else {
+        0.015
+    };
+    let root_dir = root_forward_dir
+        .filter(|v| v.is_finite() && v.length_squared() > 1e-8)
+        .map(|v| v.normalize());
+
+    // Sanitize node positions.
+    if !positions[0].is_finite() {
+        positions[0] = Vec3::ZERO;
+    }
+    let fallback_step_dir = root_dir.unwrap_or(Vec3::NEG_Z);
+    let mut clean_rest = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let raw_len = rest_lengths_m.get(i).copied().unwrap_or_else(|| {
+            if positions[i + 1].is_finite() {
+                (positions[i + 1] - positions[i]).length()
+            } else {
+                0.05
+            }
+        });
+        let rest_len = if raw_len.is_finite() && raw_len > 1e-4 {
+            raw_len.clamp(1e-4, 2.0)
+        } else {
+            0.05
+        };
+        clean_rest.push(rest_len);
+        if !positions[i + 1].is_finite() {
+            positions[i + 1] = positions[i] + fallback_step_dir * rest_len;
+        }
+    }
+
+    let mut clean_inv_mass = Vec::with_capacity(n);
+    clean_inv_mass.push(0.0_f32); // Root node 0 is always pinned to skeleton.
+    for i in 1..n {
+        let wm = inv_masses.get(i).copied().unwrap_or(1.0);
+        clean_inv_mass.push(if wm.is_finite() && wm >= 0.0 { wm } else { 1.0 });
+    }
+    let radii = vec![node_r; n];
+
+    let dist_relax = (1.0 / (1.0 + alpha_dist)).clamp(0.05, 1.0);
+
+    let apply_xpbd_pair_distance = |pos: &mut [Vec3], i: usize| {
+        let rest_len = clean_rest[i];
+        let w0 = clean_inv_mass[i];
+        let w1 = clean_inv_mass[i + 1];
+        let denom = w0 + w1 + alpha_dist;
+        if denom <= 1e-12 {
+            return;
+        }
+        let delta = pos[i + 1] - pos[i];
+        let len = delta.length();
+        if !len.is_finite() || len <= 1e-6 {
+            let ref_dir = if i > 0 {
+                (pos[i] - pos[i - 1]).try_normalize().unwrap_or(fallback_step_dir)
+            } else {
+                fallback_step_dir
+            };
+            if w1 > 0.0 {
+                pos[i + 1] = pos[i] + ref_dir * rest_len;
+            }
+            return;
+        }
+        let c = len - rest_len;
+        let lambda = -c / denom;
+        let dir = delta / len;
+        pos[i] -= dir * (w0 * lambda);
+        pos[i + 1] += dir * (w1 * lambda);
+    };
+
+    let apply_distance_pass = |pos: &mut [Vec3]| {
+        // Symmetric forward + backward XPBD mass-weighted sweeps propagate tension both ways.
+        for i in 0..(n - 1) {
+            apply_xpbd_pair_distance(pos, i);
+        }
+        for i in (0..(n - 1)).rev() {
+            apply_xpbd_pair_distance(pos, i);
+        }
+    };
+
+    // Root-to-tip coupled Follow-The-Leader length + bend-cone projection so upstream segments
+    // are never disturbed while preserving exact segment rest lengths and bounded joint angles.
+    let apply_root_to_tip_bend_and_length = |pos: &mut [Vec3]| {
+        for i in 0..(n - 1) {
+            let rest_len = clean_rest[i];
+            let seg = pos[i + 1] - pos[i];
+            let seg_len = seg.length();
+            let ref_dir = if i == 0 {
+                root_dir
+            } else {
+                (pos[i] - pos[i - 1]).try_normalize()
+            };
+            let mut seg_dir = if seg_len.is_finite() && seg_len > 1e-6 {
+                seg / seg_len
+            } else {
+                ref_dir.unwrap_or(fallback_step_dir)
+            };
+
+            if let Some(rd) = ref_dir {
+                let cos_ang = rd.dot(seg_dir).clamp(-1.0, 1.0);
+                let angle = cos_ang.acos();
+                if angle.is_finite() && angle > max_bend_rad {
+                    let excess = (angle - max_bend_rad) * bend_relax;
+                    let cross = seg_dir.cross(rd);
+                    let axis = if cross.length_squared() > 1e-10 {
+                        cross.normalize()
+                    } else {
+                        let hint = if rd.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                        rd.cross(hint).normalize_or(Vec3::X)
+                    };
+                    let rot = Quat::from_axis_angle(axis, excess);
+                    seg_dir = (rot * seg_dir).normalize_or(rd);
+                }
+            }
+
+            if clean_inv_mass[i + 1] > 0.0 {
+                let target_len = if seg_len.is_finite() && seg_len > 1e-6 {
+                    seg_len + (rest_len - seg_len) * dist_relax
+                } else {
+                    rest_len
+                };
+                pos[i + 1] = pos[i] + seg_dir * target_len;
+            }
+        }
+    };
+
+    let mut collision_projections = 0usize;
+
+    for _ in 0..iters {
+        apply_distance_pass(positions);
+        apply_root_to_tip_bend_and_length(positions);
+        if !body_volumes.is_empty() {
+            collision_projections += project_chain_outside_body_volumes(
+                positions,
+                &radii,
+                body_volumes,
+                cfg.collision_clearance_m,
+                true,
+                cfg.include_all_capsules,
+            );
+            // Re-enforce rest length & slide cleanly along body surface after collision push-out.
+            apply_root_to_tip_bend_and_length(positions);
+            collision_projections += project_chain_outside_body_volumes(
+                positions,
+                &radii,
+                body_volumes,
+                cfg.collision_clearance_m,
+                true,
+                cfg.include_all_capsules,
+            );
+        }
+    }
+
+    // Compute post-solve telemetry.
+    let mut max_length_error_ratio = 0.0_f32;
+    let mut max_bend_angle_deg = 0.0_f32;
+    for i in 0..(n - 1) {
+        let len = (positions[i + 1] - positions[i]).length();
+        let err = ((len - clean_rest[i]).abs() / clean_rest[i].max(1e-4)).max(0.0);
+        if err.is_finite() {
+            max_length_error_ratio = max_length_error_ratio.max(err);
+        }
+        let ref_dir = if i == 0 {
+            root_dir
+        } else {
+            (positions[i] - positions[i - 1]).try_normalize()
+        };
+        if let (Some(rd), Some(sd)) = (ref_dir, (positions[i + 1] - positions[i]).try_normalize()) {
+            let deg = rd.dot(sd).clamp(-1.0, 1.0).acos().to_degrees();
+            if deg.is_finite() {
+                max_bend_angle_deg = max_bend_angle_deg.max(deg);
+            }
+        }
+    }
+
+    XpbdChainSolveResult {
+        max_length_error_ratio,
+        max_bend_angle_deg,
+        collision_projections,
+    }
+}
+
+impl ActorSpringBoneRuntime {
+    /// Solve XPBD coupled distance, bend-angle, and body-volume collision constraints on a
+    /// world-space auxiliary/soft-tissue/cloth chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_xpbd_chain_constraints(
+        &self,
+        positions: &mut [Vec3],
+        rest_lengths_m: &[f32],
+        inv_masses: &[f32],
+        root_forward_dir: Option<Vec3>,
+        body_volumes: &[&ActorBodyVolume],
+        cfg: &XpbdChainConfig,
+        dt: f32,
+    ) -> XpbdChainSolveResult {
+        solve_xpbd_chain_constraints(
+            positions,
+            rest_lengths_m,
+            inv_masses,
+            root_forward_dir,
+            body_volumes,
+            cfg,
+            dt,
+        )
+    }
+
+    /// Project a coupled auxiliary/soft-tissue/cloth chain strictly outside `body_volumes`
+    /// torso/pelvis/thigh ellipsoids and capsules.
+    pub fn project_chain_outside_body_volumes(
+        &self,
+        positions: &mut [Vec3],
+        node_radii_m: &[f32],
+        body_volumes: &[&ActorBodyVolume],
+        clearance_m: f32,
+        pin_root: bool,
+        include_all_capsules: bool,
+    ) -> usize {
+        project_chain_outside_body_volumes(
+            positions,
+            node_radii_m,
+            body_volumes,
+            clearance_m,
+            pin_root,
+            include_all_capsules,
+        )
+    }
+
+    /// Step an ordered coupled auxiliary/soft-tissue/cloth bone chain through second-order spring
+    /// dynamics followed by XPBD rest-length, bend-limit, and [`ActorBodyVolume`] collision
+    /// projection, emitting local rotation [`BonePoseOverride`]s with strictly `local_scale: None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_xpbd_chain(
+        &mut self,
+        specs: &[SpringBoneSpec],
+        world_poses: &[(u16, TransformPod)],
+        collision_impulses: &[(u16, Vec3)],
+        body_volumes: &[&ActorBodyVolume],
+        cfg: &XpbdChainConfig,
+        dt: f32,
+    ) -> (Vec<BonePoseOverride>, XpbdChainSolveResult) {
+        if specs.len() < 2 || !self.scale.is_finite() || self.scale <= 1e-4 || !dt.is_finite() || dt <= 0.0 {
+            return (Vec::new(), XpbdChainSolveResult::default());
+        }
+
+        // First advance base second-order spring dynamics so gravity/inertia/impulses update state.
+        let base_overrides = self.step(specs, world_poses, collision_impulses, dt);
+        if base_overrides.len() < 2 {
+            return (base_overrides, XpbdChainSolveResult::default());
+        }
+
+        let mut pose_map: BTreeMap<u16, TransformPod> = BTreeMap::new();
+        for &(id, tf) in world_poses {
+            pose_map.insert(id, tf);
+        }
+
+        let n = specs.len();
+        let mut bone_ids = Vec::with_capacity(n);
+        let mut rest_world_pos = Vec::with_capacity(n);
+        let mut world_rot = Vec::with_capacity(n);
+        let mut sim_positions = Vec::with_capacity(n);
+
+        for (i, spec) in specs.iter().enumerate() {
+            let bid = resolve_bone_id(&spec.bone);
+            bone_ids.push(bid);
+            let tf = pose_map.get(&bid).copied().unwrap_or(TransformPod::IDENTITY);
+            let p_rest = tf.position_vec3();
+            let p_clean = if p_rest.is_finite() { p_rest } else { Vec3::ZERO };
+            let r_clean = tf.rotation_quat();
+            rest_world_pos.push(p_clean);
+            world_rot.push(r_clean);
+            let spring_y = if i == 0 {
+                Vec3::ZERO
+            } else {
+                self.states
+                    .get(&bid)
+                    .map_or(Vec3::ZERO, |st| if st.y.is_finite() { st.y } else { Vec3::ZERO })
+            };
+            sim_positions.push(p_clean + spring_y);
+        }
+
+        let mut rest_lengths = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            let len = (rest_world_pos[i + 1] - rest_world_pos[i]).length();
+            rest_lengths.push(if len.is_finite() && len > 1e-4 { len } else { 0.05 });
+        }
+        let inv_masses = vec![1.0_f32; n];
+        let root_fwd = (rest_world_pos[1] - rest_world_pos[0]).try_normalize();
+
+        let solve_res = solve_xpbd_chain_constraints(
+            &mut sim_positions,
+            &rest_lengths,
+            &inv_masses,
+            root_fwd,
+            body_volumes,
+            cfg,
+            dt,
+        );
+
+        // Sync constrained world displacements back into channel states for temporal coherence
+        // and convert segment direction deltas into clean local BonePoseOverrides (local_scale: None).
+        let mut overrides = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            if let Some(st) = self.states.get_mut(&bone_ids[i + 1]) {
+                let constrained_y = sim_positions[i + 1] - rest_world_pos[i + 1];
+                if constrained_y.is_finite() {
+                    st.y = constrained_y;
+                }
+            }
+            let rest_dir = (rest_world_pos[i + 1] - rest_world_pos[i])
+                .try_normalize()
+                .unwrap_or(Vec3::NEG_Z);
+            let solved_dir = (sim_positions[i + 1] - sim_positions[i])
+                .try_normalize()
+                .unwrap_or(rest_dir);
+            let delta_world = Quat::from_rotation_arc(rest_dir, solved_dir);
+            let q_parent = world_rot[i];
+            let local_rot_raw = (q_parent.inverse() * delta_world * q_parent).normalize();
+            let local_rot = if local_rot_raw.is_finite() {
+                local_rot_raw
+            } else {
+                Quat::IDENTITY
+            };
+            overrides.push(BonePoseOverride {
+                bone_id: bone_ids[i],
+                local_translation: None,
+                local_rotation: Some(local_rot.to_array()),
+                local_scale: None,
+                weight: 1.0,
+            });
+        }
+
+        (overrides, solve_res)
     }
 }
 
@@ -1808,5 +2406,193 @@ mod tests {
             out[0].local_scale, None,
             "@role:face.* spring bone must NEVER emit non-unit local_scale"
         );
+    }
+
+    #[test]
+    fn xpbd_chain_constraints_preserve_rest_lengths_and_bound_bend_angles() {
+        let rt = SpringBoneRuntime::new();
+        let rest_lengths = [0.08_f32, 0.08, 0.08, 0.08];
+        let inv_masses = [0.0_f32, 1.0, 1.0, 1.0, 1.0];
+        // Start with severely over-stretched and folded chain positions (> 100 deg bend!).
+        let mut positions = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.20, 1.0),    // stretched 2.5x along +Y
+            Vec3::new(0.25, 0.15, 0.90),  // sharp fold > 90 deg
+            Vec3::new(0.10, 0.35, 0.70),  // sharp reverse fold
+            Vec3::new(-0.15, 0.40, 0.50), // stretched again
+        ];
+        let cfg = XpbdChainConfig {
+            iterations: 10,
+            distance_compliance: 0.0,
+            bend_compliance: 0.0,
+            max_bend_angle_deg: 28.0,
+            node_radius_m: 0.012,
+            collision_clearance_m: 0.004,
+            include_all_capsules: false,
+        };
+
+        let res = rt.solve_xpbd_chain_constraints(
+            &mut positions,
+            &rest_lengths,
+            &inv_masses,
+            Some(Vec3::Y),
+            &[],
+            &cfg,
+            1.0 / 60.0,
+        );
+
+        // Root must remain strictly pinned.
+        assert_eq!(positions[0], Vec3::new(0.0, 0.0, 1.0));
+        assert!(
+            res.max_length_error_ratio < 0.01,
+            "XPBD chain must preserve segment rest lengths within 1%, got {:.4}",
+            res.max_length_error_ratio
+        );
+        assert!(
+            res.max_bend_angle_deg <= cfg.max_bend_angle_deg + 0.5,
+            "XPBD chain must clamp bend angles <= {} deg, got {:.2}",
+            cfg.max_bend_angle_deg,
+            res.max_bend_angle_deg
+        );
+        for i in 0..rest_lengths.len() {
+            let actual = (positions[i + 1] - positions[i]).length();
+            assert!(
+                (actual - rest_lengths[i]).abs() < 1e-3,
+                "segment {i} length mismatch: expected {}, got {actual}",
+                rest_lengths[i]
+            );
+        }
+    }
+
+    #[test]
+    fn xpbd_chain_projects_cleanly_outside_actor_body_volumes_and_emits_unity_scale_overrides() {
+        use backlot_bridge::{EntityHandle, SkeletonMetrics};
+        use crate::{manifest::PostureState, pose_eval::evaluate_actor_rig_pose};
+
+        let skel = SkeletonMetrics::preset_average();
+        let rig = evaluate_actor_rig_pose(
+            "target",
+            EntityHandle::new(10, 1),
+            TransformPod::IDENTITY,
+            skel,
+            PostureState::Standing,
+            &[],
+            [0.0; 3],
+            &[],
+        );
+        let vol = ActorBodyVolume::from_rig_pose(&rig, skel);
+        let pelvis_center = Vec3::from_array(vol.pelvis.center);
+        let thigh_mid = 0.5
+            * (Vec3::from_array(vol.l_thigh.start) + Vec3::from_array(vol.l_thigh.end));
+
+        // Chain anchored just outside pelvis, with interior nodes penetrating pelvis & left thigh.
+        let root = pelvis_center + Vec3::new(0.0, vol.pelvis.radii[1] + 0.025, 0.02);
+        let mut positions = [
+            root,
+            pelvis_center,                                // deeply inside pelvis ellipsoid!
+            0.5 * (pelvis_center + thigh_mid),            // inside lower pelvis / hip!
+            thigh_mid,                                    // deeply inside left thigh capsule!
+        ];
+        let rest_lengths = [0.09_f32, 0.09, 0.09];
+        let inv_masses = [0.0_f32, 1.0, 1.0, 1.0];
+        let cfg = XpbdChainConfig {
+            iterations: 8,
+            distance_compliance: 0.0,
+            bend_compliance: 0.0,
+            max_bend_angle_deg: 45.0,
+            node_radius_m: 0.015,
+            collision_clearance_m: 0.005,
+            include_all_capsules: false,
+        };
+
+        let mut rt = SpringBoneRuntime::new();
+        let res = rt.solve_xpbd_chain_constraints(
+            &mut positions,
+            &rest_lengths,
+            &inv_masses,
+            None,
+            &[&vol],
+            &cfg,
+            1.0 / 60.0,
+        );
+        assert!(res.collision_projections > 0);
+        assert_eq!(positions[0], root);
+
+        // Every mobile node must now lie strictly outside pelvis, belly, chest ellipsoids and both thighs.
+        for (idx, &p) in positions.iter().enumerate().skip(1) {
+            assert!(p.is_finite());
+            let node_cap = OrientedCapsule {
+                start: p.to_array(),
+                end: p.to_array(),
+                radius: cfg.node_radius_m,
+            };
+            for (name, ell) in vol.ellipsoids() {
+                let c = capsule_vs_ellipsoid(&node_cap, ell);
+                assert!(
+                    c.signed_distance_m >= -1e-3,
+                    "node {idx} still penetrates {name}: sd={:.5}m",
+                    c.signed_distance_m
+                );
+            }
+            for (name, cap) in [("l_thigh", &vol.l_thigh), ("r_thigh", &vol.r_thigh)] {
+                let c = capsule_vs_capsule(&node_cap, cap);
+                assert!(
+                    c.signed_distance_m >= -1e-3,
+                    "node {idx} still penetrates {name}: sd={:.5}m",
+                    c.signed_distance_m
+                );
+            }
+        }
+
+        // Also test full step_xpbd_chain producing BonePoseOverrides with local_scale: None.
+        let specs = [
+            SpringBoneSpec {
+                id: "tail_0".into(),
+                bone: "TAIL_01".into(),
+                gravity_bias: [0.0, -3.0, -4.0],
+                ..Default::default()
+            },
+            SpringBoneSpec {
+                id: "tail_1".into(),
+                bone: "TAIL_02".into(),
+                gravity_bias: [0.0, -3.0, -4.0],
+                ..Default::default()
+            },
+            SpringBoneSpec {
+                id: "tail_2".into(),
+                bone: "TAIL_03".into(),
+                gravity_bias: [0.0, -3.0, -4.0],
+                ..Default::default()
+            },
+        ];
+        let poses = [
+            (
+                resolve_bone_id("TAIL_01"),
+                TransformPod::from_glam(root, Quat::IDENTITY),
+            ),
+            (
+                resolve_bone_id("TAIL_02"),
+                TransformPod::from_glam(root + Vec3::new(0.0, 0.08, -0.06), Quat::IDENTITY),
+            ),
+            (
+                resolve_bone_id("TAIL_03"),
+                TransformPod::from_glam(root + Vec3::new(0.0, 0.14, -0.14), Quat::IDENTITY),
+            ),
+        ];
+        let (ovs, step_res) = rt.step_xpbd_chain(
+            &specs,
+            &poses,
+            &[(resolve_bone_id("TAIL_02"), Vec3::new(0.0, -2.5, 0.0))],
+            &[&vol],
+            &cfg,
+            1.0 / 60.0,
+        );
+        assert_eq!(ovs.len(), 2);
+        assert!(step_res.max_length_error_ratio.is_finite());
+        for ov in &ovs {
+            assert_eq!(ov.local_scale, None, "XPBD chain must NEVER emit non-unit local_scale");
+            let q = Quat::from_array(ov.local_rotation.unwrap());
+            assert!(q.is_finite() && (q.length() - 1.0).abs() < 1e-4);
+        }
     }
 }
