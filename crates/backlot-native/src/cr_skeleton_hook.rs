@@ -1025,6 +1025,7 @@ mod win32 {
                             parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
                             retarget_rest_local_rot: def_rot,
                             retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+                            retarget_obj_rot: [0.0, 0.0, 0.0, 1.0],
                         });
                     }
                 }
@@ -2011,6 +2012,7 @@ mod tests {
             parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
             retarget_rest_local_rot: [0.0, 0.0, 0.0, 1.0],
             retarget_parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            retarget_obj_rot: [0.0, 0.0, 0.0, 1.0],
         };
         let snap = LiveEntitySkeletonSnapshot {
             entity_id: 1,
