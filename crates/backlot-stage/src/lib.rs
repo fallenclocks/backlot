@@ -33,6 +33,7 @@ pub mod local_sdf;
 pub mod manifest;
 pub mod material_feedback;
 pub mod micro_life;
+pub mod motion_import;
 pub mod nudge;
 pub mod pack_loader;
 pub mod pose_eval;
@@ -212,6 +213,12 @@ pub use linter::{
 };
 pub use local_sdf::{
     LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary, LocalSdfSample,
+};
+pub use motion_import::{
+    import_motion_to_bclip, map_source_joint_to_canonical, parse_bvh_str, parse_pose_json_str,
+    render_imported_manifest_toml, BvhChannel, ContactInterval, MotionImportError,
+    MotionImportOptions, MotionImportReport, MotionImportResult, ParsedJoint, ParsedJointSample,
+    ParsedMotion, SourceUpAxis, MAX_MOTION_IMPORT_BYTES, MAX_MOTION_JOINTS,
 };
 pub use material_feedback::{
     compute_jacobian_strain_and_tangent, evaluate_deform_vertex_with_feedback_cpu,

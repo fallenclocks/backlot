@@ -3,6 +3,7 @@ mod calibrate_cli;
 mod conformance;
 mod devtools_cli;
 mod diagnostics;
+mod import_motion_cli;
 mod live_cli;
 mod physics_test_cli;
 mod qa_cli;
@@ -1798,6 +1799,41 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Convert a `.bvh` or SMPL/video-pose `.json` capture onto `rage9_biped_v1` `.bclip` with contact detection, foot-skate elimination, ROM limits, and Interaction-Mesh synthesis.
+    ImportMotion {
+        /// Input motion capture file (`.bvh` or `.json`).
+        input: PathBuf,
+        /// Output binary `.bclip` file path.
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        /// Canonical clip identifier stored in `.bclip` header (defaults to output file stem).
+        #[arg(long)]
+        clip_id: Option<String>,
+        /// Target sample rate in Hz (`1..=240`, defaults to source FPS).
+        #[arg(long)]
+        fps: Option<u16>,
+        /// Explicit unit-to-meter multiplier (auto-detects m/cm/mm when omitted).
+        #[arg(long)]
+        scale: Option<f32>,
+        /// Source up axis (`y` or `z`).
+        #[arg(long, default_value = "y")]
+        up_axis: String,
+        /// Mark the exported `.bclip` as looping.
+        #[arg(long)]
+        looping: bool,
+        /// Disable planted foot-skate elimination.
+        #[arg(long)]
+        no_skate_fix: bool,
+        /// Disable physiological ROM angle clamping.
+        #[arg(long)]
+        no_rom_clamp: bool,
+        /// Optional output path to scaffold a `lint_manifest`-clean `manifest.toml`.
+        #[arg(long)]
+        emit_manifest: Option<PathBuf>,
+        /// Pack ID used when `--emit-manifest` is supplied.
+        #[arg(long, default_value = "backlot.imported")]
+        pack_id: String,
+    },
 }
 
 fn resolve_cli_format(cli_format: Option<FormatArg>, args: &[String]) -> OutputFormat {
@@ -1971,6 +2007,34 @@ fn main() -> ExitCode {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_profile(&args, fmt)
         }
+        Some(Commands::ImportMotion {
+            input,
+            out,
+            clip_id,
+            fps,
+            scale,
+            up_axis,
+            looping,
+            no_skate_fix,
+            no_rom_clamp,
+            emit_manifest,
+            pack_id,
+        }) => import_motion_cli::cmd_import_motion(
+            &import_motion_cli::ImportMotionArgs {
+                input,
+                out,
+                clip_id,
+                fps,
+                scale,
+                up_axis,
+                looping,
+                no_skate_fix,
+                no_rom_clamp,
+                emit_manifest,
+                pack_id,
+            },
+            resolve_cli_format(cli.format, &[]),
+        ),
         None => {
             if matches!(cli.format, Some(FormatArg::Json)) {
                 let mut report = DiagnosticReport::new("help");
@@ -1979,7 +2043,7 @@ fn main() -> ExitCode {
                     severity: Severity::Info,
                     path: None,
                     field: None,
-                    message: "subcommands: new, watch, logs, sim-plugin, safe-mode, studio, audit, doctor, lint, calibrate-mesh, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, uninstall, smoke-mock, diff, abi-check, conformance, physics-test, addresslib, auto-sig, dump-anchors, profile, live, disasm-pe".into(),
+                    message: "subcommands: new, watch, logs, sim-plugin, safe-mode, studio, audit, doctor, lint, calibrate-mesh, import-motion, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, uninstall, smoke-mock, diff, abi-check, conformance, physics-test, addresslib, auto-sig, dump-anchors, profile, live, disasm-pe".into(),
                     hint: Some("Run `backlot-cli --help` or `backlot-cli new --help` to get started.".into()),
                 });
                 println!("{}", report.render(OutputFormat::Json));
