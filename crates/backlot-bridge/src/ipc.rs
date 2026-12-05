@@ -524,6 +524,24 @@ pub enum StudioIpcRequest {
         #[serde(default)]
         remove: bool,
     },
+    /// Control an interactive in-engine Pose & Spline Composer session (Epic #27).
+    PoseComposer {
+        action: String,
+        #[serde(default)]
+        clip_id: Option<String>,
+        #[serde(default)]
+        pack_id: Option<String>,
+        #[serde(default)]
+        fps: Option<u16>,
+        #[serde(default)]
+        looping: Option<bool>,
+        #[serde(default)]
+        time_sec: Option<f32>,
+        #[serde(default)]
+        out_dir: Option<String>,
+        #[serde(default)]
+        roles: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

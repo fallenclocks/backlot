@@ -97,6 +97,20 @@ pub type PendingXpbdTether = (
     std::sync::mpsc::SyncSender<StudioIpcResponse>,
 );
 
+/// Queued `PoseComposer` request handled by `RuntimeHost::apply_pose_composer_ipc`.
+#[derive(Debug, Clone)]
+pub struct PendingPoseComposer {
+    pub action: String,
+    pub clip_id: Option<String>,
+    pub pack_id: Option<String>,
+    pub fps: Option<u16>,
+    pub looping: Option<bool>,
+    pub time_sec: Option<f32>,
+    pub out_dir: Option<String>,
+    pub roles: Vec<String>,
+    pub reply: std::sync::mpsc::SyncSender<StudioIpcResponse>,
+}
+
 /// Per-connection socket read/write timeout (accepted sockets are forced back to blocking mode).
 pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -126,6 +140,7 @@ pub struct LiveIpcState {
     pub pending_direct_touch_grabs: Vec<PendingDirectTouchGrab>,
     pub pending_direct_touch_impulses: Vec<PendingDirectTouchImpulse>,
     pub pending_xpbd_tethers: Vec<PendingXpbdTether>,
+    pub pending_pose_composers: Vec<PendingPoseComposer>,
     pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
@@ -682,6 +697,48 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 Ok(resp) => resp,
                 Err(_) => StudioIpcResponse::Error {
                     message: "timed out waiting for live runtime to update XPBD tether".into(),
+                },
+            }
+        }
+        StudioIpcRequest::PoseComposer {
+            action,
+            clip_id,
+            pack_id,
+            fps,
+            looping,
+            time_sec,
+            out_dir,
+            roles,
+        } => {
+            let norm_action = action.trim().to_ascii_lowercase();
+            if !matches!(
+                norm_action.as_str(),
+                "start" | "stop" | "keyframe" | "delete_keyframe" | "scrub" | "export"
+            ) {
+                return StudioIpcResponse::ActionAck {
+                    ok: false,
+                    message: format!(
+                        "unsupported PoseComposer action `{action}` (expected start|stop|keyframe|delete_keyframe|scrub|export)"
+                    ),
+                };
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard.pending_pose_composers.push(PendingPoseComposer {
+                action: norm_action,
+                clip_id,
+                pack_id,
+                fps,
+                looping,
+                time_sec,
+                out_dir,
+                roles,
+                reply: tx,
+            });
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live runtime to apply PoseComposer action".into(),
                 },
             }
         }

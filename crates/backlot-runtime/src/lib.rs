@@ -56,12 +56,13 @@ use backlot_bridge::{
         LiveTelemetryPayload,
     },
     joaat, resolve_bone_id, triple_buffered_snapshot, write_file_atomic,
-    ActorStateFlags, AnatomyIdentityKey, BacklotPaths, BonePoseOverride, CameraInputCommand,
-    CommandConsumer, CommandProducer, DumpKind, EconomyCommand, EntityHandle, GameBridge,
-    InternedId, LiveActorSummary, LivePluginProfileEntry, LiveWorldSummary, NativeCommand,
-    PedCommand, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
-    StampedCommand, StudioIpcResponse, TickId, TransformPod, VehicleCommand, WearableFlags,
-    WorldProbeHit, WorldProbeRequest, WorldSnapshot, RAGE9_BIPED_V1_BONES,
+    write_file_atomic_with_backup, ActorStateFlags, AnatomyIdentityKey, BacklotPaths,
+    BonePoseOverride, CameraInputCommand, CommandConsumer, CommandProducer, DumpKind,
+    EconomyCommand, EntityHandle, GameBridge, InternedId, LiveActorSummary,
+    LivePluginProfileEntry, LiveWorldSummary, NativeCommand, PedCommand, SceneCommand,
+    SceneInstanceId, SnapshotReader, SnapshotWriter, StampedCommand, StudioIpcResponse, TickId,
+    TransformPod, VehicleCommand, WearableFlags, WorldProbeHit, WorldProbeRequest, WorldSnapshot,
+    RAGE9_BIPED_V1_BONES,
 };
 #[cfg(feature = "menu")]
 use backlot_bridge::{
@@ -1239,6 +1240,7 @@ struct DrainedIpcDevtools {
     direct_touch_grabs: Vec<ipc_server::PendingDirectTouchGrab>,
     direct_touch_impulses: Vec<ipc_server::PendingDirectTouchImpulse>,
     xpbd_tethers: Vec<ipc_server::PendingXpbdTether>,
+    pose_composers: Vec<ipc_server::PendingPoseComposer>,
     injected_keys: Vec<u32>,
 }
 
@@ -1257,6 +1259,7 @@ impl DrainedIpcDevtools {
             direct_touch_grabs: std::mem::take(&mut guard.pending_direct_touch_grabs),
             direct_touch_impulses: std::mem::take(&mut guard.pending_direct_touch_impulses),
             xpbd_tethers: std::mem::take(&mut guard.pending_xpbd_tethers),
+            pose_composers: std::mem::take(&mut guard.pending_pose_composers),
             injected_keys: std::mem::take(&mut guard.pending_injected_keys),
         }
     }
@@ -1274,6 +1277,7 @@ impl DrainedIpcDevtools {
             && self.direct_touch_grabs.is_empty()
             && self.direct_touch_impulses.is_empty()
             && self.xpbd_tethers.is_empty()
+            && self.pose_composers.is_empty()
             && self.injected_keys.is_empty()
     }
 }
@@ -1330,6 +1334,7 @@ pub struct RuntimeHost<B: GameBridge> {
     loaded_author_body_profiles: Vec<BodyProfileSpec>,
     saved_user_body_profiles: BTreeMap<AnatomyIdentityKey, BodyProfileSpec>,
     pub direct_clips: DirectClipPlayer,
+    pub pose_composer: Option<backlot_stage::PoseComposerSession>,
     pub vfs_snapshot: Arc<VfsMountSnapshot>,
     pub pool_plan: PoolAdjustmentPlan,
     pub world_swaps: WorldSwapEngine,
@@ -1579,6 +1584,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             loaded_author_body_profiles: Vec::new(),
             saved_user_body_profiles: BTreeMap::new(),
             direct_clips: DirectClipPlayer::new(),
+            pose_composer: None,
             vfs_snapshot: Arc::new(VfsMountSnapshot::default()),
             pool_plan: PoolAdjustmentPlan::default(),
             world_swaps: WorldSwapEngine::default(),
@@ -3671,6 +3677,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 remove,
             );
             let _ = tx.send(resp);
+            applied += 1;
+        }
+        for req in batch.pose_composers {
+            let resp = self.apply_pose_composer_ipc(&req);
+            let _ = req.reply.send(resp);
             applied += 1;
         }
         for vk in batch.injected_keys {
@@ -6600,6 +6611,314 @@ impl<B: GameBridge> RuntimeHost<B> {
         StudioIpcResponse::ActionAck {
             ok,
             message: format!("upserted XPBD tether {tether_id} on {actor:?} `{bone_name}` (L={max_length_m:.2}m)"),
+        }
+    }
+
+    fn resolve_composer_roles(&self, filter: &[String]) -> BTreeMap<String, EntityHandle> {
+        let mut active_ids = Vec::new();
+        self.runner.active_scene_ids(&mut active_ids);
+        let mut out = BTreeMap::new();
+        if let Some(&sid) = active_ids.first() {
+            if let Some(info) = self.runner.active_scene_info(sid) {
+                for (role, handle) in info.role_bindings {
+                    if filter.is_empty() || filter.iter().any(|r| r == &role) {
+                        out.insert(role, handle);
+                    }
+                }
+                return out;
+            }
+        }
+        if !filter.is_empty() {
+            for (idx, role) in filter.iter().take(4).enumerate() {
+                if let Some(a) = self.main_snapshot.actors.get(idx) {
+                    out.insert(role.clone(), a.handle);
+                }
+            }
+        } else {
+            for (idx, a) in self.main_snapshot.actors.iter().take(4).enumerate() {
+                out.insert(format!("actor_{idx}"), a.handle);
+            }
+        }
+        out
+    }
+
+    /// Execute an in-engine Live Pose & Spline Composer command (`start|keyframe|delete_keyframe|scrub|export|stop`).
+    pub fn apply_pose_composer_ipc(
+        &mut self,
+        req: &ipc_server::PendingPoseComposer,
+    ) -> StudioIpcResponse {
+        match req.action.as_str() {
+            "start" => {
+                let clip_id = req
+                    .clip_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("composed_clip");
+                let pack_id = req
+                    .pack_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("backlot.composed");
+                let fps = req.fps.unwrap_or(30).clamp(1, 240);
+                let looping = req.looping.unwrap_or(true);
+                self.pose_composer = Some(backlot_stage::PoseComposerSession::new(
+                    clip_id, pack_id, fps, looping,
+                ));
+                StudioIpcResponse::ActionAck {
+                    ok: true,
+                    message: format!(
+                        "started PoseComposer session `{clip_id}` (pack `{pack_id}`, {fps} fps, looping={looping})"
+                    ),
+                }
+            }
+            "stop" => {
+                let had = self.pose_composer.take().is_some();
+                StudioIpcResponse::ActionAck {
+                    ok: true,
+                    message: if had {
+                        "stopped active PoseComposer session".into()
+                    } else {
+                        "no active PoseComposer session".into()
+                    },
+                }
+            }
+            "keyframe" => {
+                let roles_map = self.resolve_composer_roles(&req.roles);
+                if roles_map.is_empty() {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: "PoseComposer keyframe found no actors in active scene or WorldSnapshot".into(),
+                    };
+                }
+                let Some(session) = self.pose_composer.as_mut() else {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: "no active PoseComposer session; run `compose start` first".into(),
+                    };
+                };
+                let time_sec = req.time_sec.unwrap_or(session.scrub_time_sec);
+                let mut roles = BTreeMap::new();
+                for (role, handle) in &roles_map {
+                    if let Some(a) = self.main_snapshot.actors.iter().find(|a| a.handle == *handle) {
+                        roles.insert(
+                            role.clone(),
+                            backlot_stage::capture_actor_local_poses(a, &self.main_snapshot),
+                        );
+                    }
+                }
+                if roles.is_empty() {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: "resolved composer actors missing from current WorldSnapshot".into(),
+                    };
+                }
+                let captured_roles = roles.len();
+                let kf = backlot_stage::PoseComposerKeyframe {
+                    time_sec,
+                    roles,
+                    props: Vec::new(),
+                };
+                match session.set_keyframe(kf) {
+                    Ok(()) => StudioIpcResponse::ActionAck {
+                        ok: true,
+                        message: format!(
+                            "captured PoseComposer keyframe at t={time_sec:.3}s ({captured_roles} role(s), total={})",
+                            session.keyframes.len()
+                        ),
+                    },
+                    Err(e) => StudioIpcResponse::ActionAck { ok: false, message: e },
+                }
+            }
+            "delete_keyframe" => {
+                let Some(session) = self.pose_composer.as_mut() else {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: "no active PoseComposer session".into(),
+                    };
+                };
+                let t = req.time_sec.unwrap_or(session.scrub_time_sec);
+                let ok = session.delete_keyframe(t);
+                StudioIpcResponse::ActionAck {
+                    ok,
+                    message: if ok {
+                        format!("deleted keyframe near t={t:.3}s")
+                    } else {
+                        format!("no keyframe near t={t:.3}s")
+                    },
+                }
+            }
+            "scrub" => {
+                let roles_map = self.resolve_composer_roles(&req.roles);
+                let Some(session) = self.pose_composer.as_mut() else {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: "no active PoseComposer session".into(),
+                    };
+                };
+                let t = req.time_sec.unwrap_or(session.scrub_time_sec);
+                if !t.is_finite() || t < 0.0 {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: format!("invalid scrub time_sec {t}"),
+                    };
+                }
+                session.scrub_time_sec = t;
+                let mut applied_roles = 0usize;
+                for role in session.role_names() {
+                    let Some(&actor) = roles_map.get(&role) else {
+                        continue;
+                    };
+                    let pose = session.sample_role_pose(&role, t);
+                    if pose.is_empty() {
+                        continue;
+                    }
+                    let overrides: Vec<BonePoseOverride> = pose
+                        .into_iter()
+                        .map(|(bone_id, bp)| BonePoseOverride {
+                            bone_id,
+                            local_translation: (bone_id == SKEL_PELVIS).then_some(bp.local_pos),
+                            local_rotation: Some(bp.local_rot),
+                            local_scale: None,
+                            weight: 1.0,
+                        })
+                        .collect();
+                    self.pending_init_cmds
+                        .push(SceneCommand::ApplyBonePoseOverrides {
+                            actor,
+                            clip_hash: hash_canonical_str(&format!(
+                                "composer:{}:{role}",
+                                session.clip_id
+                            )),
+                            bone_mask: hash_canonical_str("composer_full"),
+                            additive: false,
+                            weight: 1.0,
+                            overrides,
+                        });
+                    applied_roles += 1;
+                }
+                StudioIpcResponse::ActionAck {
+                    ok: true,
+                    message: format!(
+                        "scrubbed PoseComposer to t={t:.3}s across {applied_roles} role(s)"
+                    ),
+                }
+            }
+            "export" => {
+                let roles_map = self.resolve_composer_roles(&req.roles);
+                let Some(session) = self.pose_composer.as_ref() else {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: "no active PoseComposer session".into(),
+                    };
+                };
+                let role_names = session.role_names();
+                if role_names.is_empty() {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: "PoseComposer has no recorded keyframes to export".into(),
+                    };
+                }
+                let out_dir = std::path::PathBuf::from(
+                    req.out_dir
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("exports/composer"),
+                );
+                let clips_dir = out_dir.join("clips");
+                if let Err(e) = std::fs::create_dir_all(&clips_dir) {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: format!("failed creating `{}`: {e}", clips_dir.display()),
+                    };
+                }
+                let mut manifest_roles = Vec::with_capacity(role_names.len());
+                for role in &role_names {
+                    let pelvis_mm = roles_map
+                        .get(role)
+                        .and_then(|&h| self.main_snapshot.actors.iter().find(|a| a.handle == h))
+                        .and_then(|a| {
+                            self.main_snapshot
+                                .bones_for(a)
+                                .iter()
+                                .find(|(bid, _)| *bid == SKEL_PELVIS)
+                                .map(|(_, tf)| {
+                                    ((tf.position[2] - a.root.position[2]) * 1000.0)
+                                        .round()
+                                        .clamp(300.0, 2000.0) as u16
+                                })
+                        })
+                        .unwrap_or(950);
+                    let bclip = match session.export_role_bclip(role, pelvis_mm) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return StudioIpcResponse::ActionAck {
+                                ok: false,
+                                message: format!("failed exporting role `{role}`: {e}"),
+                            };
+                        }
+                    };
+                    let bytes = match bclip.try_to_bytes() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return StudioIpcResponse::ActionAck {
+                                ok: false,
+                                message: format!("failed encoding `.bclip` for `{role}`: {e}"),
+                            };
+                        }
+                    };
+                    let rel = format!("clips/{}_{role}.bclip", session.clip_id);
+                    if let Err(e) = write_file_atomic_with_backup(&out_dir.join(&rel), &bytes) {
+                        return StudioIpcResponse::ActionAck {
+                            ok: false,
+                            message: format!("failed writing `{rel}`: {e}"),
+                        };
+                    }
+                    manifest_roles.push((role.clone(), rel));
+                }
+
+                let manifest_toml = session.export_manifest_toml(&manifest_roles);
+                if let Err(e) =
+                    write_file_atomic_with_backup(&out_dir.join("manifest.toml"), manifest_toml.as_bytes())
+                {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: format!("failed writing manifest.toml: {e}"),
+                    };
+                }
+
+                let composer_json = match session.export_blender_roundtrip_json() {
+                    Ok(j) => j,
+                    Err(e) => {
+                        return StudioIpcResponse::ActionAck {
+                            ok: false,
+                            message: format!("failed serializing `.composer.json`: {e}"),
+                        };
+                    }
+                };
+                if let Err(e) = write_file_atomic_with_backup(
+                    &out_dir.join(format!("{}.composer.json", session.clip_id)),
+                    composer_json.as_bytes(),
+                ) {
+                    return StudioIpcResponse::ActionAck {
+                        ok: false,
+                        message: format!("failed writing `.composer.json`: {e}"),
+                    };
+                }
+
+                StudioIpcResponse::ActionAck {
+                    ok: true,
+                    message: format!(
+                        "exported {} role `.bclip`(s) + `manifest.toml` + `{}.composer.json` to `{}`",
+                        manifest_roles.len(),
+                        session.clip_id,
+                        out_dir.display()
+                    ),
+                }
+            }
+            other => StudioIpcResponse::ActionAck {
+                ok: false,
+                message: format!("unsupported PoseComposer action `{other}`"),
+            },
         }
     }
 
@@ -18203,5 +18522,113 @@ looping = true
             effs.contains_key(&resolve_bone_id("SKEL_L_Hand")),
             "expected XPBD tether 6-DoF effector on SKEL_L_Hand via IPC: {effs:?}"
         );
+    }
+
+    #[test]
+    fn epic27_live_pose_composer_keyframe_scrub_and_export_via_ipc() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_player = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        bridge.set_actor_bones(h_player, default_biped_bones(TransformPod::IDENTITY, skel));
+
+        let b_tf = TransformPod {
+            position: [0.0, -0.8, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let h_partner = bridge.spawn_actor(2, b_tf, skel, false);
+        bridge.set_actor_bones(h_partner, default_biped_bones(b_tf, skel));
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        assert!(host.guarded_tick(1));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mk_req = |action: &str, time_sec: Option<f32>, out_dir: Option<String>| {
+            ipc_server::PendingPoseComposer {
+                action: action.to_string(),
+                clip_id: Some("ipc_duet".to_string()),
+                pack_id: Some("acme.composer.ipc".to_string()),
+                fps: Some(30),
+                looping: Some(true),
+                time_sec,
+                out_dir,
+                roles: vec!["initiator".to_string(), "target".to_string()],
+                reply: tx.clone(),
+            }
+        };
+
+        assert!(matches!(
+            host.apply_pose_composer_ipc(&mk_req("start", None, None)),
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+        assert!(matches!(
+            host.apply_pose_composer_ipc(&mk_req("keyframe", Some(0.0), None)),
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        // Perturb partner right arm slightly and capture second keyframe at 1.0s.
+        let mut moved_bones = default_biped_bones(b_tf, skel);
+        for (bid, tf) in &mut moved_bones {
+            if *bid == resolve_bone_id("SKEL_R_Hand") {
+                tf.position[2] += 0.25;
+            }
+        }
+        host.bridge.set_actor_bones(h_partner, moved_bones);
+        assert!(host.guarded_tick(2));
+        assert!(matches!(
+            host.apply_pose_composer_ipc(&mk_req("keyframe", Some(1.0), None)),
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        // Scrub to mid-frame 0.5s and verify pending ApplyBonePoseOverrides commands for both roles.
+        assert!(matches!(
+            host.apply_pose_composer_ipc(&mk_req("scrub", Some(0.5), None)),
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+        let has_scrub_overrides = host.pending_init_cmds.iter().any(|c| {
+            matches!(
+                c,
+                SceneCommand::ApplyBonePoseOverrides { actor, overrides, .. }
+                    if (*actor == h_player || *actor == h_partner) && !overrides.is_empty()
+            )
+        });
+        assert!(has_scrub_overrides, "scrub must queue ApplyBonePoseOverrides");
+
+        let export_dir = std::env::temp_dir().join(format!(
+            "backlot_epic27_composer_ipc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&export_dir);
+        assert!(matches!(
+            host.apply_pose_composer_ipc(&mk_req(
+                "export",
+                None,
+                Some(export_dir.display().to_string())
+            )),
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+
+        let bclip_a = backlot_stage::Bclip::load_from_file(
+            &export_dir.join("clips/ipc_duet_initiator.bclip"),
+        )
+        .expect("load initiator bclip");
+        assert_eq!(bclip_a.header.frame_count, 31);
+        let manifest_raw =
+            std::fs::read_to_string(export_dir.join("manifest.toml")).expect("read manifest");
+        let manifest =
+            backlot_stage::parse_manifest_toml(&manifest_raw).expect("parse exported manifest");
+        let lint = backlot_stage::lint_manifest(&manifest);
+        assert!(
+            !lint
+                .iter()
+                .any(|i| matches!(i.severity, backlot_stage::LintSeverity::Error)),
+            "exported composer manifest must lint cleanly: {lint:?}"
+        );
+        let rt_json =
+            std::fs::read_to_string(export_dir.join("ipc_duet.composer.json")).expect("read json");
+        let rt_sess: backlot_stage::PoseComposerSession =
+            serde_json::from_str(&rt_json).expect("deserialize composer json");
+        assert_eq!(rt_sess.keyframes.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&export_dir);
     }
 }

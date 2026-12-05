@@ -171,8 +171,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live direct-touch grab --actor player --bone SKEL_R_Hand --target 0.3,-0.4,1.2`.".into()),
+            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live compose start --clip-id duet --fps 30`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -203,6 +203,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             cmd_live_direct_touch(port, args, &positional[1..], timeout, format)
         }
         "tether" => cmd_live_tether(port, args, &positional[1..], timeout, format),
+        "compose" => cmd_live_compose(port, args, &positional[1..], timeout, format),
         other => {
             let mut report = DiagnosticReport::new("live");
             report.push(Diagnostic {
@@ -211,7 +212,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether.".into()),
+                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -1535,6 +1536,78 @@ fn cmd_live_tether(
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_live_compose(
+    port: u16,
+    args: &[String],
+    tail: &[&str],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(&action_raw) = tail.first() else {
+        eprintln!("usage: backlot-cli live compose <start|keyframe|delete-keyframe|scrub|export|stop> [--clip-id <id>] [--pack-id <id>] [--fps <n>] [--loop] [--time <sec>] [--out-dir <dir>] [--roles <r1,r2>]");
+        return ExitCode::FAILURE;
+    };
+    let action = match action_raw.trim().to_ascii_lowercase().as_str() {
+        "delete-keyframe" => "delete_keyframe".to_string(),
+        other if matches!(other, "start" | "stop" | "keyframe" | "delete_keyframe" | "scrub" | "export") => {
+            other.to_string()
+        }
+        other => {
+            eprintln!("unknown compose action `{other}` (expected start|keyframe|delete-keyframe|scrub|export|stop)");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let clip_id = parse_str_flag(args, "--clip-id");
+    let pack_id = parse_str_flag(args, "--pack-id");
+    let fps = match parse_str_flag(args, "--fps") {
+        Some(raw) => match raw.trim().parse::<u16>() {
+            Ok(v) if (1..=240).contains(&v) => Some(v),
+            _ => {
+                eprintln!("invalid `--fps`: {raw} (expected 1..=240)");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let looping = if args.iter().any(|a| a == "--loop" || a == "--looping") {
+        Some(true)
+    } else {
+        None
+    };
+    let time_sec = match parse_str_flag(args, "--time") {
+        Some(raw) => match raw.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => Some(v),
+            _ => {
+                eprintln!("invalid `--time`: {raw}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let out_dir = parse_str_flag(args, "--out-dir");
+    let roles = parse_str_flag(args, "--roles")
+        .map(|s| {
+            s.split(',')
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let req = StudioIpcRequest::PoseComposer {
+        action: action.clone(),
+        clip_id,
+        pack_id,
+        fps,
+        looping,
+        time_sec,
+        out_dir,
+        roles,
+    };
+    send_ipc_action_ack(port, &req, timeout, format, &format!("compose {action}"))
 }
 
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
