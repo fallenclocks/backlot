@@ -1085,6 +1085,10 @@ impl MockBridge {
         self.player_cash_cents
     }
 
+    pub fn set_player_cash_cents(&mut self, cents: i32) {
+        self.player_cash_cents = cents;
+    }
+
     pub fn ped_weapons(&self, ped: EntityHandle) -> &[(u32, i32)] {
         self.ped_weapons
             .get(&ped)
@@ -2381,6 +2385,7 @@ impl GameBridge for MockBridge {
         out.lock_on_target = self.lock_on_target;
         out.wanted_level = self.wanted_level;
         out.world_reputation = self.world_reputation;
+        out.player_cash_cents = self.player_cash_cents;
         out.weather_hash = self.weather_hash;
         out.time_of_day_sec = self.time_of_day_sec;
         out.police_bolo = self.police_bolo;

@@ -276,6 +276,7 @@ pub struct MenuHost {
     is_open: bool,
     tabs: Vec<MenuTab>,
     items: Vec<MenuItem>,
+    action_value_labels: BTreeMap<u64, String>,
     welcome_guide: WelcomeGuideState,
     action_queue: Vec<MenuActionEvent>,
 }
@@ -292,6 +293,7 @@ impl MenuHost {
             is_open: false,
             tabs: Vec::new(),
             items: Vec::new(),
+            action_value_labels: BTreeMap::new(),
             welcome_guide: WelcomeGuideState::default(),
             action_queue: Vec::new(),
         }
@@ -558,8 +560,27 @@ impl MenuHost {
     }
 
     /// Remove all tabs, items, and queued actions owned by `owner_id`.
+    /// Attach or clear a live value label displayed on an action row.
+    pub fn set_item_value_label(&mut self, item_id_hash: u64, label: impl Into<String>) {
+        let lbl = label.into();
+        if lbl.trim().is_empty() {
+            self.action_value_labels.remove(&item_id_hash);
+        } else {
+            self.action_value_labels.insert(item_id_hash, lbl);
+        }
+    }
+
+    pub fn item_value_label(&self, item_id_hash: u64) -> Option<&str> {
+        self.action_value_labels.get(&item_id_hash).map(String::as_str)
+    }
+
     pub fn clear_owner(&mut self, owner_id: u64) {
         self.tabs.retain(|t| t.owner_id != owner_id);
+        for item in &self.items {
+            if item.owner_id == owner_id {
+                self.action_value_labels.remove(&item.id_hash);
+            }
+        }
         self.items.retain(|i| i.owner_id != owner_id);
         self.action_queue.retain(|a| a.owner_id != owner_id);
     }
@@ -1184,5 +1205,34 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn action_value_labels_attach_and_clear_with_owner() {
+        let mut host = MenuHost::new();
+        let owner = 900u64;
+        host.register_tab(MenuTab {
+            id_hash: 100,
+            owner_id: owner,
+            title: "Sys".into(),
+            priority: 1,
+        })
+        .unwrap();
+        host.register_item(MenuItem {
+            id_hash: 200,
+            tab_id_hash: 100,
+            owner_id: owner,
+            label: "Resolve".into(),
+            value: MenuValue::Action,
+            priority: 10,
+        })
+        .unwrap();
+        host.set_item_value_label(200, "2 conflict(s)");
+        assert_eq!(host.item_value_label(200), Some("2 conflict(s)"));
+        host.set_item_value_label(200, "   ");
+        assert_eq!(host.item_value_label(200), None);
+        host.set_item_value_label(200, "Clean");
+        host.clear_owner(owner);
+        assert_eq!(host.item_value_label(200), None);
     }
 }

@@ -4227,8 +4227,110 @@ impl<B: GameBridge> RuntimeHost<B> {
         *self.runner.body_profiles_mut() = reg;
     }
 
+    /// Build shared live inspector strings + recent log feed for both the F4 menu tab and F9 overlay.
+    #[cfg(feature = "menu")]
+    fn live_inspector_telemetry(
+        &self,
+        max_logs: usize,
+    ) -> (String, String, String, String, Vec<(String, String)>, usize) {
+        let player_actor = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.main_snapshot.player_handle);
+        let cash_dollars = self.main_snapshot.player_cash_cents as f64 / 100.0;
+        let player_line = match player_actor {
+            Some(p) => format!(
+                "{}:{} model=0x{:08X} pos=({:.1},{:.1},{:.1}) ${:.2} Honor={}",
+                p.handle.raw,
+                p.handle.gen,
+                p.archetype_hash as u32,
+                p.root.position[0],
+                p.root.position[1],
+                p.root.position[2],
+                cash_dollars,
+                self.main_snapshot.world_reputation,
+            ),
+            None => format!(
+                "None | ${:.2} Honor={}",
+                cash_dollars, self.main_snapshot.world_reputation
+            ),
+        };
+
+        let focus_line = self
+            .main_snapshot
+            .lock_on_target
+            .and_then(|t| self.main_snapshot.actors.iter().find(|a| a.handle == t))
+            .map(|npc| {
+                let dist_m = player_actor.map_or(0.0, |p| {
+                    let dx = npc.root.position[0] - p.root.position[0];
+                    let dy = npc.root.position[1] - p.root.position[1];
+                    let dz = npc.root.position[2] - p.root.position[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                });
+                format!(
+                    "{}:{} model=0x{:08X} ({:.1},{:.1},{:.1}) dist={:.2}m",
+                    npc.handle.raw,
+                    npc.handle.gen,
+                    npc.archetype_hash as u32,
+                    npc.root.position[0],
+                    npc.root.position[1],
+                    npc.root.position[2],
+                    dist_m,
+                )
+            })
+            .unwrap_or_else(|| "None".to_string());
+
+        let direct_n = self.direct_clips.active_clip_refs().len();
+        let anim_line = match self.runner.primary_scene_timeline() {
+            Some((sid, node_id, phase)) => format!(
+                "Playing scene={sid} node={node_id} phase={:.2} | clips={direct_n}",
+                phase
+            ),
+            None if direct_n > 0 => format!("Playing direct clips={direct_n}"),
+            None => "Idle (0 active)".to_string(),
+        };
+
+        let prof_snap = self.hooks.profiler_snapshot();
+        let err_plugins: Vec<_> = prof_snap.iter().filter(|p| p.error_count > 0).collect();
+        let error_plugin_count = err_plugins.len();
+        let lua_err_line = if err_plugins.is_empty() {
+            "None (0 errors)".to_string()
+        } else {
+            let total_errs: u64 = err_plugins.iter().map(|p| p.error_count).sum();
+            let sample = err_plugins
+                .iter()
+                .find_map(|p| p.last_error.as_deref())
+                .unwrap_or("runtime error");
+            let short: String = sample.chars().take(120).collect();
+            format!("{error_plugin_count} plugin(s), {total_errs} err: {short}")
+        };
+
+        let mut logs: Vec<(String, String)> = Vec::new();
+        if let Some(logger) = &self.logger {
+            let (entries, _) = logger.recent_entries(0, None, max_logs);
+            for e in entries.into_iter().rev() {
+                logs.push((e.level.clone(), format!("[{}] {}: {}", e.level, e.target, e.msg)));
+            }
+        }
+        if logs.is_empty() {
+            for l in self.dev_console.lines().iter().rev().take(max_logs) {
+                logs.push((l.level.clone(), format!("[{}] {}", l.level, l.text)));
+            }
+        }
+
+        (
+            player_line,
+            focus_line,
+            anim_line,
+            lua_err_line,
+            logs,
+            error_plugin_count,
+        )
+    }
+
     /// Populate/refresh the built-in Backlot Pause Menu system tabs (`Mods & Packs`,
-    /// `Keybinds & Conflicts`, and `Health & Diagnostics`) cleanly without clobbering mod tabs.
+    /// `Keybinds & Conflicts`, `Health & Diagnostics`, and `Inspector & Logs`) cleanly.
     #[cfg(feature = "menu")]
     pub fn sync_builtin_system_tabs(&mut self) {
         let owner = hash_canonical_str("backlot.system");
@@ -4238,10 +4340,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         let tab_mods = hash_canonical_str("backlot.sys.mods");
         let tab_keys = hash_canonical_str("backlot.sys.keybinds");
         let tab_health = hash_canonical_str("backlot.sys.health");
+        let tab_inspector = hash_canonical_str("backlot.sys.inspector");
         for (id_hash, title, priority) in [
             (tab_mods, "Mods & Packs", -100),
             (tab_keys, "Keybinds & Conflicts", -110),
             (tab_health, "Health & Diagnostics", -120),
+            (tab_inspector, "Inspector & Logs", -130),
         ] {
             let _ = self.menu_host.register_tab(MenuTab {
                 id_hash,
@@ -4266,17 +4370,27 @@ impl<B: GameBridge> RuntimeHost<B> {
             };
 
         // 1) Mods & Packs tab
-        let _ = push_sys_item(
+        let hot_reload_id = hash_canonical_str("backlot.sys.action.hot_reload");
+        if push_sys_item(
             &mut self.menu_host,
             MenuItem {
-                id_hash: hash_canonical_str("backlot.sys.action.hot_reload"),
+                id_hash: hot_reload_id,
                 tab_id_hash: tab_mods,
                 owner_id: owner,
                 label: "Hot-Reload Packs & Lua".to_string(),
                 value: MenuValue::Action,
                 priority: 1000,
             },
-        );
+        ) {
+            self.menu_host.set_item_value_label(
+                hot_reload_id,
+                format!(
+                    "{}p / {}m",
+                    self.loaded_pack_count(),
+                    self.loaded_plugin_count()
+                ),
+            );
+        }
         let mut pack_prio = 900i32;
         for pid in self.discovered_pack_ids.iter().take(24) {
             let item_id = hash_canonical_str(&format!("backlot.sys.pack.{pid}"));
@@ -4342,17 +4456,29 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         // 2) Keybinds & Conflicts tab
-        let _ = push_sys_item(
+        let resolve_conflicts_id = hash_canonical_str("backlot.sys.action.resolve_conflicts");
+        let conflicts: Vec<backlot_sdk::HotkeyConflict> =
+            self.hotkey_conflicts().into_iter().cloned().collect();
+        if push_sys_item(
             &mut self.menu_host,
             MenuItem {
-                id_hash: hash_canonical_str("backlot.sys.action.resolve_conflicts"),
+                id_hash: resolve_conflicts_id,
                 tab_id_hash: tab_keys,
                 owner_id: owner,
                 label: "Auto-Resolve Conflicts".to_string(),
                 value: MenuValue::Action,
                 priority: 1000,
             },
-        );
+        ) {
+            self.menu_host.set_item_value_label(
+                resolve_conflicts_id,
+                if conflicts.is_empty() {
+                    "Clean".to_string()
+                } else {
+                    format!("{} conflict(s)", conflicts.len())
+                },
+            );
+        }
         let _ = push_sys_item(
             &mut self.menu_host,
             MenuItem {
@@ -4364,8 +4490,6 @@ impl<B: GameBridge> RuntimeHost<B> {
                 priority: 990,
             },
         );
-        let conflicts: Vec<backlot_sdk::HotkeyConflict> =
-            self.hotkey_conflicts().into_iter().cloned().collect();
         let _ = push_sys_item(
             &mut self.menu_host,
             MenuItem {
@@ -4397,8 +4521,23 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         let mut b_prio = 700i32;
         for reg in self.hotkeys.all().into_iter().take(16) {
+            let is_conflicting = conflicts.iter().any(|c| {
+                c.existing_action == reg.action_id_hash
+                    || c.requested_action == reg.action_id_hash
+                    || (reg.active_chord.is_bound() && c.chord == reg.active_chord)
+            });
             let val = if reg.active_chord.is_bound() {
-                format!("vk=0x{:02X} m=0x{:X}", reg.active_chord.vk_code, reg.active_chord.modifiers)
+                let base = format!(
+                    "vk=0x{:02X} m=0x{:X}",
+                    reg.active_chord.vk_code, reg.active_chord.modifiers
+                );
+                if is_conflicting {
+                    format!("{base} [CONFLICT]")
+                } else {
+                    base
+                }
+            } else if is_conflicting {
+                "[UNBOUND] [CONFLICT]".to_string()
             } else {
                 "[UNBOUND]".to_string()
             };
@@ -4551,6 +4690,72 @@ impl<B: GameBridge> RuntimeHost<B> {
                 priority: 910,
             },
         );
+
+        // 4) Live Inspector & Log Console tab
+        let (player_line, focus_line, anim_line, lua_err_line, recent_logs, error_plugin_count) =
+            self.live_inspector_telemetry(8);
+        let refresh_id = hash_canonical_str("backlot.sys.action.refresh_inspector");
+        if push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
+                id_hash: refresh_id,
+                tab_id_hash: tab_inspector,
+                owner_id: owner,
+                label: "Refresh Inspector & Logs".to_string(),
+                value: MenuValue::Action,
+                priority: 1000,
+            },
+        ) {
+            self.menu_host.set_item_value_label(
+                refresh_id,
+                format!("t={} | {} err", self.last_tick, error_plugin_count),
+            );
+        }
+        for (id_key, label, val, priority) in [
+            ("backlot.sys.insp.player", "Player", player_line, 950),
+            ("backlot.sys.insp.focus", "Focus NPC", focus_line, 940),
+            ("backlot.sys.insp.anim", "Scene / Anim", anim_line, 930),
+            ("backlot.sys.insp.lua_err", "Lua / Plugin Errors", lua_err_line, 920),
+        ] {
+            let _ = push_sys_item(
+                &mut self.menu_host,
+                MenuItem {
+                    id_hash: hash_canonical_str(id_key),
+                    tab_id_hash: tab_inspector,
+                    owner_id: owner,
+                    label: label.to_string(),
+                    value: MenuValue::ReadOnly(val),
+                    priority,
+                },
+            );
+        }
+        if recent_logs.is_empty() {
+            let _ = push_sys_item(
+                &mut self.menu_host,
+                MenuItem {
+                    id_hash: hash_canonical_str("backlot.sys.insp.log.empty"),
+                    tab_id_hash: tab_inspector,
+                    owner_id: owner,
+                    label: "Log Feed".to_string(),
+                    value: MenuValue::ReadOnly("(no log entries yet)".to_string()),
+                    priority: 800,
+                },
+            );
+        } else {
+            for (idx, (_, line)) in recent_logs.into_iter().enumerate() {
+                let _ = push_sys_item(
+                    &mut self.menu_host,
+                    MenuItem {
+                        id_hash: hash_canonical_str(&format!("backlot.sys.insp.log.{idx}")),
+                        tab_id_hash: tab_inspector,
+                        owner_id: owner,
+                        label: format!("Log #{idx}"),
+                        value: MenuValue::ReadOnly(line),
+                        priority: 800 - (idx as i32),
+                    },
+                );
+            }
+        }
         self.ui_ctrl.drawer.clamp_to_host(&self.menu_host);
     }
 
@@ -4686,6 +4891,15 @@ impl<B: GameBridge> RuntimeHost<B> {
                     format!("{passed_n}/{} checks passed.", report.checks.len()),
                 );
             }
+            self.sync_builtin_system_tabs();
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.action.refresh_inspector") {
+            let _ = self.push_toast(
+                ToastSeverity::Info,
+                "Inspector Refreshed",
+                format!("Tick {} snapshot & recent logs synced.", self.last_tick),
+            );
             self.sync_builtin_system_tabs();
             return;
         }
@@ -9621,6 +9835,9 @@ impl<B: GameBridge> RuntimeHost<B> {
 
             #[cfg(feature = "menu")]
             {
+                if self.menu_host.is_open() && tick.is_multiple_of(15) {
+                    self.sync_builtin_system_tabs();
+                }
                 let menu_snap = self.menu_host.snapshot();
                 if self.native_mcm.render(&menu_snap).is_ok() {
                     for db_op in self.native_mcm.drain_ops() {
@@ -10546,6 +10763,67 @@ impl<B: GameBridge> RuntimeHost<B> {
                     );
                     ry += lay.row_h;
                 }
+
+                // Compact live world & log console strip directly beneath F9 Creator Overlay.
+                let (player_line, focus_line, anim_line, _, recent_logs, _) =
+                    self.live_inspector_telemetry(3);
+                let insp_y = lay.y + lay.height + (6.0 * lay.ui_scale).round();
+                let line_step = (13.0 * lay.ui_scale).round().max(11.0);
+                let insp_h = (22.0 * lay.ui_scale).round() + line_step * 5.0;
+                if insp_y + insp_h <= (viewport_h as f32) + 8.0 {
+                    dl.push_filled_rect(
+                        lay.x,
+                        insp_y,
+                        lay.width,
+                        insp_h,
+                        OverlayColor::PANEL_BG,
+                    );
+                    dl.push_rect_outline(
+                        lay.x,
+                        insp_y,
+                        lay.width,
+                        insp_h,
+                        1.0,
+                        OverlayColor::ACCENT,
+                    );
+                    let mut iy = insp_y + (5.0 * lay.ui_scale).round();
+                    let iscale = (0.85 * lay.ui_scale).clamp(0.75, 1.5);
+                    dl.push_text(
+                        lay.x + pad_x,
+                        iy,
+                        iscale,
+                        OverlayColor::CYAN,
+                        "LIVE INSPECTOR & LOGS",
+                    );
+                    iy += line_step;
+                    dl.push_text(
+                        lay.x + pad_x,
+                        iy,
+                        iscale,
+                        OverlayColor::WHITE,
+                        format!("P: {player_line}"),
+                    );
+                    iy += line_step;
+                    dl.push_text(
+                        lay.x + pad_x,
+                        iy,
+                        iscale,
+                        OverlayColor::WHITE,
+                        format!("F: {focus_line} | {anim_line}"),
+                    );
+                    iy += line_step;
+                    for (_, line) in recent_logs.iter().take(2) {
+                        let col = if line.contains("[ERROR]") {
+                            OverlayColor::RED
+                        } else if line.contains("[WARN]") {
+                            OverlayColor::AMBER
+                        } else {
+                            OverlayColor::WHITE
+                        };
+                        dl.push_text(lay.x + pad_x, iy, iscale, col, line);
+                        iy += line_step;
+                    }
+                }
             }
 
             if self.ui_ctrl.radial.open {
@@ -10659,18 +10937,32 @@ impl<B: GameBridge> RuntimeHost<B> {
                                 .get(*selected)
                                 .cloned()
                                 .unwrap_or_else(|| format!("#{selected}")),
-                            backlot_menu::MenuValue::Action => "[RUN]".to_string(),
+                            backlot_menu::MenuValue::Action => {
+                                if let Some(lbl) = self.menu_host.item_value_label(item.id_hash) {
+                                    format!("[RUN | {lbl}]")
+                                } else {
+                                    "[RUN]".to_string()
+                                }
+                            }
                             backlot_menu::MenuValue::ReadOnly(s) => s.clone(),
+                        };
+                        let item_color = if is_selected {
+                            OverlayColor::CYAN
+                        } else if val_str.contains("[CONFLICT]")
+                            || val_str.contains("[ERROR]")
+                            || val_str.contains("[QUARANTINED]")
+                        {
+                            OverlayColor::RED
+                        } else if val_str.contains("[WARN]") || val_str.contains("[UNBOUND]") {
+                            OverlayColor::AMBER
+                        } else {
+                            OverlayColor::WHITE
                         };
                         dl.push_text(
                             38.0,
                             row_y,
                             1.0,
-                            if is_selected {
-                                OverlayColor::CYAN
-                            } else {
-                                OverlayColor::WHITE
-                            },
+                            item_color,
                             format!(
                                 "{}{}: {}",
                                 if is_selected { "> " } else { "  " },
@@ -10679,6 +10971,22 @@ impl<B: GameBridge> RuntimeHost<B> {
                             ),
                         );
                         row_y += 20.0;
+                    }
+                    if total_items > vis_rows {
+                        let track_h = (vis_rows as f32 * 20.0).min(204.0);
+                        let thumb_h = ((vis_rows as f32 / total_items as f32) * track_h)
+                            .clamp(16.0, track_h);
+                        let max_start = total_items.saturating_sub(vis_rows).max(1) as f32;
+                        let frac = (start as f32 / max_start).clamp(0.0, 1.0);
+                        let thumb_y = 104.0 + frac * (track_h - thumb_h);
+                        dl.push_filled_rect(
+                            458.0,
+                            104.0,
+                            4.0,
+                            track_h,
+                            OverlayColor::rgba(32, 42, 62, 180),
+                        );
+                        dl.push_filled_rect(458.0, thumb_y, 4.0, thumb_h, OverlayColor::CYAN);
                     }
                     if total_items == 0 {
                         dl.push_text(
@@ -19365,6 +19673,164 @@ end
                 .unwrap()
                 .visible
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m3_live_inspector_log_console_and_menu_ui_polish_e2e() {
+        let tmp = std::env::temp_dir().join(format!("backlot_m3_inspector_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = BacklotPaths::resolve(&tmp, Some(tmp.join("data")));
+        std::fs::create_dir_all(&paths.packs_dir).unwrap();
+        std::fs::create_dir_all(&paths.plugins_dir).unwrap();
+        std::fs::create_dir_all(&paths.user_dir).unwrap();
+        std::fs::create_dir_all(&paths.logs_dir).unwrap();
+
+        // Two plugins claiming F5 (0x74) -> populates hotkey conflicts & `[CONFLICT]` badge.
+        for (dir_name, id, hk_id) in [
+            ("mod_k1", "insp.mod_k1", "insp.k1"),
+            ("mod_k2", "insp.mod_k2", "insp.k2"),
+        ] {
+            let d = paths.plugins_dir.join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("plugin.toml"),
+                format!("id = \"{id}\"\nname = \"{dir_name}\"\nversion = \"1.0.0\"\nentry = \"main.lua\"\nkind = \"lua\"\n"),
+            )
+            .unwrap();
+            let err_hook = if dir_name == "mod_k2" {
+                "\nfunction on_l2_prompt(ev)\n  error(\"sample_lua_inspector_err\")\nend\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                d.join("main.lua"),
+                format!("host.register_hotkey(\"{hk_id}\", \"{dir_name} Key\", 0x74)\n{err_hook}"),
+            )
+            .unwrap();
+        }
+
+        let mut bridge = MockBridge::default();
+        bridge.spawn_actor(
+            1,
+            TransformPod {
+                position: [1.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let target = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [4.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        bridge.set_player_cash_cents(4250);
+        bridge.set_world_reputation(120);
+        bridge.set_lock_on_target(Some(target));
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        let logger = Arc::new(StructuredFileLogger::new(&paths.logs_dir, 65_536).unwrap());
+        let _ = logger.log("INFO", "runtime", "inspector session started");
+        let _ = logger.log("ERROR", "lua", "sample_lua_inspector_err");
+        host.set_logger(logger);
+        host.load_from_paths(&paths, 0).unwrap();
+
+        // Advance so `OnL2Prompt` captures target focus & error counter increments.
+        assert!(host.guarded_tick(1));
+        host.menu_host.set_open(true);
+        host.sync_builtin_system_tabs();
+
+        // Verify 4 built-in tabs including "Inspector & Logs".
+        let insp_tab = hash_canonical_str("backlot.sys.inspector");
+        assert!(host
+            .menu_host
+            .tabs()
+            .iter()
+            .any(|t| t.id_hash == insp_tab && t.title == "Inspector & Logs"));
+
+        // Verify live action value labels & keybind conflict badge.
+        assert_eq!(
+            host.menu_host
+                .item_value_label(hash_canonical_str("backlot.sys.action.resolve_conflicts")),
+            Some("1 conflict(s)")
+        );
+        let k1_val = host
+            .menu_host
+            .items_for_tab(hash_canonical_str("backlot.sys.keybinds"))
+            .into_iter()
+            .find(|i| i.label.starts_with("Bind:"))
+            .map(|i| match &i.value {
+                MenuValue::ReadOnly(s) => s.clone(),
+                _ => String::new(),
+            })
+            .unwrap();
+        assert!(k1_val.contains("[CONFLICT]"), "expected [CONFLICT] badge in {k1_val}");
+
+        // Verify Inspector items report Player cash/Honor, Focus dist=3.00m, Lua error & log feed.
+        let insp_items = host.menu_host.items_for_tab(insp_tab);
+        let find_ro = |id: &str| -> String {
+            insp_items
+                .iter()
+                .find(|i| i.id_hash == hash_canonical_str(id))
+                .and_then(|i| match &i.value {
+                    MenuValue::ReadOnly(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let p_str = find_ro("backlot.sys.insp.player");
+        assert!(p_str.contains("$42.50") && p_str.contains("Honor=120"), "player={p_str}");
+        let f_str = find_ro("backlot.sys.insp.focus");
+        assert!(f_str.contains("dist=3.00m"), "focus={f_str}");
+        let err_str = find_ro("backlot.sys.insp.lua_err");
+        assert!(err_str.contains("sample_lua_inspector_err"), "lua_err={err_str}");
+        let log0 = find_ro("backlot.sys.insp.log.0");
+        assert!(log0.contains("sample_lua_inspector_err"), "log0={log0}");
+        assert!(
+            insp_items.iter().any(|i| matches!(
+                &i.value,
+                MenuValue::ReadOnly(s) if s.contains("[ERROR] lua: sample_lua_inspector_err")
+            )),
+            "expected [ERROR] lua log line in Inspector & Logs feed"
+        );
+
+        // Verify F4 overlay draw list renders `[RUN | ...]` action label + scrollbar, and F9 renders
+        // the `LIVE INSPECTOR & LOGS` strip beneath Creator Overlay.
+        let keys_tab_idx = host
+            .menu_host
+            .tabs()
+            .iter()
+            .position(|t| t.id_hash == hash_canonical_str("backlot.sys.keybinds"))
+            .unwrap();
+        host.ui_ctrl.drawer.selected_tab = keys_tab_idx;
+        host.ui_ctrl.creator.visible = true;
+        let dl = host.build_overlay_draw_list(15, None, 1920, 1080);
+        let texts: Vec<&str> = dl
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                backlot_native::OverlayCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("[RUN | 1 conflict(s)]")),
+            "expected action live value badge in draw list"
+        );
+        assert!(
+            texts.contains(&"LIVE INSPECTOR & LOGS"),
+            "expected F9 Live Inspector header in draw list"
+        );
+
+        // Clean up inspector refresh action toast + verify refresh action works.
+        host.handle_builtin_system_action(hash_canonical_str("backlot.sys.action.refresh_inspector"));
+        assert!(!host.toasts.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

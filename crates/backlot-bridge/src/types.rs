@@ -1524,6 +1524,9 @@ pub struct WorldSnapshot {
     /// Player / world Honor & reputation score (typically `-320..=320`).
     #[serde(default)]
     pub world_reputation: i32,
+    /// Player cash balance in cents (`$1.00 = 100`).
+    #[serde(default)]
+    pub player_cash_cents: i32,
 }
 
 impl WorldSnapshot {
@@ -1569,6 +1572,7 @@ impl WorldSnapshot {
         self.world_perception.clear_in_place();
         self.environment = EnvironmentTelemetrySnapshot::default();
         self.world_reputation = 0;
+        self.player_cash_cents = 0;
     }
 
     /// Returns the most recently attached prop snapshot on `actor` matching `bone_id` (if any).
@@ -1719,10 +1723,12 @@ mod tests {
         snap.beat_bpm = 124.0;
         snap.beat_phase = 0.75;
         snap.loaded_anim_dicts.push(0x1234);
+        snap.player_cash_cents = 4250;
 
         snap.clear_in_place();
         assert_eq!(snap, WorldSnapshot::default());
         assert_eq!(snap.interior_id, 0);
+        assert_eq!(snap.player_cash_cents, 0);
     }
 
     #[test]
