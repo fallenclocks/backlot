@@ -111,7 +111,7 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 ## 2. Priority Hook Chains, Tiered Tick Rates, Panic Isolation & Deferred Actions
 
-`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` and `GtaMutableHookEvent` / `MutableHookEvent` payloads across **25 hook kinds** (`GtaHookKind` / `HookKind`, `0..=24`) and collects both per-plugin aggregate latency (`PluginProfileStats`) and per-hook-tier latency (`HookProfileStats`, surfaced in `backlot-cli profile` as `<plugin>::on_tick_sim` and `<plugin>::on_frame`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
+`HookDispatcher` (`crates/backlot-sdk/src/hooks.rs`) dispatches `GtaHookEvent` / `HookEvent` and `GtaMutableHookEvent` / `MutableHookEvent` payloads across **27 hook kinds** (`GtaHookKind` / `HookKind`, `0..=26`) and collects both per-plugin aggregate latency (`PluginProfileStats`) and per-hook-tier latency (`HookProfileStats`, surfaced in `backlot-cli profile` as `<plugin>::on_tick_sim` and `<plugin>::on_frame`). Across the C-ABI, `HookEvent::kind` is stored as a raw `u32` (never a bare Rust enum); construct events in Rust via `HookEvent::new(HookKind::..., tick, scene_handle, actor_handle, param_hash)` and decode safely via `HookEvent::hook_kind() -> Option<HookKind>` (invalid discriminants are rejected with `SdkStatus::InvalidHandle`):
 
 | Enum Value | C Constant | Rust Variant | Lua Callback |
 | :--- | :--- | :--- | :--- |
@@ -140,6 +140,8 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 | `22` | `GTA_HOOK_ON_ENTITY_CREATED` | `HookKind::OnEntityCreated` | `on_entity_created(ev)` |
 | `23` | `GTA_HOOK_ON_ENTITY_REMOVED` | `HookKind::OnEntityRemoved` | `on_entity_removed(ev)` |
 | `24` | `GTA_HOOK_ON_SHOCKING_EVENT` | `HookKind::OnShockingEvent` | `on_shocking_event(ev)` *(mutable AI/shocking event interception)* |
+| `25` | `GTA_HOOK_ON_PHYSICAL_IMPACT` | `HookKind::OnPhysicalImpact` | `on_physical_impact(ev)` *(physical contact / bump impact telemetry, `VS4`)* |
+| `26` | `GTA_HOOK_ON_WORLD_EVENT` | `HookKind::OnWorldEvent` | `on_world_event(ev)` *(extensible world/witness/law reaction seam, `VS4`)* |
 
 ### 3-Tier Periodic Tick Model & Performance Guardrails
 

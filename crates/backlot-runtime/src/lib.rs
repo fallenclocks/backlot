@@ -7004,6 +7004,28 @@ impl<B: GameBridge> RuntimeHost<B> {
             .lock_on_target
             .map_or(0, |h| pack_opaque_handle(h.raw, h.gen));
         qs.wanted_level = snap.wanted_level;
+        let env = snap.environment;
+        qs.environment = backlot_sdk::EnvironmentQuerySnapshot {
+            weather_hash: if env.weather_hash != 0 {
+                env.weather_hash
+            } else {
+                snap.weather_hash
+            },
+            precipitation_norm: env.precipitation_norm,
+            wetness_norm: env.wetness_norm,
+            time_of_day_sec: if env.time_of_day_sec != 0 {
+                env.time_of_day_sec
+            } else {
+                snap.time_of_day_sec
+            },
+            ambient_light_norm: env.ambient_light_norm,
+            interior_id: if env.interior_id != 0 {
+                env.interior_id
+            } else {
+                snap.interior_id
+            },
+            ground_material_hash: env.ground_material_hash,
+        };
         qs.police_bolo = PoliceBoloQuery {
             active: snap.police_bolo.active,
             described_wearables: snap.police_bolo.described_wearables.bits(),
@@ -8174,6 +8196,108 @@ impl<B: GameBridge> RuntimeHost<B> {
                     tether_id,
                 } => {
                     let _ = self.runner.remove_xpbd_tether(scene_id, tether_id);
+                }
+                DeferredPluginAction::TriggerEuphoria {
+                    actor,
+                    stiffness,
+                    ..
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor);
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::SetEuphoriaStiffness {
+                        actor: EntityHandle::new(raw, gen),
+                        body_part_mask: 0xFFFF_FFFF,
+                        stiffness: stiffness.clamp(0.0, 1.0),
+                        damping: 0.85,
+                    });
+                }
+                DeferredPluginAction::ApplyActorImpulse {
+                    actor,
+                    impulse_ns,
+                    bone_name,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor);
+                    let len = (impulse_ns[0] * impulse_ns[0]
+                        + impulse_ns[1] * impulse_ns[1]
+                        + impulse_ns[2] * impulse_ns[2])
+                        .sqrt();
+                    let scale = if len > backlot_stage::MAX_SAFE_IMPULSE_NS {
+                        backlot_stage::MAX_SAFE_IMPULSE_NS / len
+                    } else {
+                        1.0
+                    };
+                    let clamped = [
+                        impulse_ns[0] * scale,
+                        impulse_ns[1] * scale,
+                        impulse_ns[2] * scale,
+                    ];
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::Ped(PedCommand::ApplyImpulse {
+                        actor: EntityHandle::new(raw, gen),
+                        impulse_ns: clamped,
+                        bone_id: bone_name.as_deref().map(resolve_bone_id),
+                    }));
+                }
+                DeferredPluginAction::SetWantedLevel { level } => {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::Ped(PedCommand::SetWantedLevel {
+                        level: level.min(6),
+                    }));
+                }
+                DeferredPluginAction::EmitShockingEvent {
+                    event_type_hash,
+                    world_pos,
+                    radius_m,
+                    source_actor,
+                } => {
+                    let src = source_actor.map(|s| {
+                        let (r, g) = unpack_opaque_handle(s);
+                        EntityHandle::new(r, g)
+                    });
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::Ped(PedCommand::EmitShockingEvent {
+                        event_type_hash,
+                        world_pos,
+                        radius_m,
+                        source_actor: src,
+                    }));
+                }
+                DeferredPluginAction::InstructPedReaction {
+                    actor,
+                    reaction_hash,
+                    target,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor);
+                    let tgt = target.map(|t| {
+                        let (r, g) = unpack_opaque_handle(t);
+                        EntityHandle::new(r, g)
+                    });
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::Ped(PedCommand::InstructReaction {
+                        actor: EntityHandle::new(raw, gen),
+                        reaction_hash,
+                        target: tgt,
+                    }));
                 }
                 DeferredPluginAction::SetGarmentState { actor, slot, state } => {
                     self.garment_states.insert((actor, slot), state);
@@ -18630,5 +18754,76 @@ looping = true
         assert_eq!(rt_sess.keyframes.len(), 2);
 
         let _ = std::fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn vs4_world_physics_euphoria_and_environment_primitives_work_via_lua() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_player = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        let h_npc = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
+        bridge.set_environment(backlot_bridge::EnvironmentTelemetrySnapshot {
+            weather_hash: hash_canonical_str("thunder"),
+            precipitation_norm: 0.9,
+            wetness_norm: 0.8,
+            time_of_day_sec: 79_200,
+            ambient_light_norm: 0.2,
+            interior_id: 17,
+            ground_material_hash: hash_canonical_str("wet_cobble"),
+        });
+
+        let lua_src = r#"
+            function on_tick_1hz(ev)
+                local env = host.get_environment()
+                if ev.actor_handle ~= 0 and env.wetness > 0.5 and env.interior_id == 17 then
+                    local ok_e = host.trigger_euphoria(ev.actor_handle, "stagger", 350, 0.4)
+                    local ok_i = host.apply_actor_impulse(ev.actor_handle, 500.0, 0.0, 0.0, "SKEL_Spine2")
+                    local ok_w = host.set_wanted_level(3)
+                    local ok_s = host.emit_shocking_event("rumble", 1.0, 2.0, 0.0, 20.0, ev.actor_handle)
+                    local ok_r = host.instruct_ped_reaction(ev.actor_handle, "investigate", ev.actor_handle)
+                    if ok_e and ok_i and ok_w and ok_s and ok_r then
+                        return "handled"
+                    end
+                end
+                return "pass_through"
+            end
+        "#;
+
+        let plugin_dir =
+            std::env::temp_dir().join(format!("backlot_vs4_lua_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&plugin_dir);
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("vs4.test.lua"), lua_src).unwrap();
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        let report = host
+            .reload_lua_plugins_from_dir(&plugin_dir)
+            .expect("load vs4 lua plugin");
+        assert_eq!(report.reloaded_count, 1);
+        assert_eq!(report.failure_count, 0);
+
+        assert!(host.guarded_tick(1));
+        assert!(host.guarded_tick(2));
+
+        let npc_opaque = pack_opaque_handle(h_npc.raw, h_npc.gen);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 2, 0, npc_opaque, 0);
+        assert_eq!(host.dispatch_hook(&ev), Ok(HookResult::Handled));
+        assert!(host.guarded_tick(3));
+
+        assert_eq!(host.bridge.wanted_level(), 3);
+        let imps = host.bridge.applied_impulses();
+        assert_eq!(imps.len(), 1);
+        assert_eq!(imps[0].0, h_npc);
+        let imp_len =
+            (imps[0].1[0] * imps[0].1[0] + imps[0].1[1] * imps[0].1[1] + imps[0].1[2] * imps[0].1[2])
+                .sqrt();
+        assert!(
+            (imp_len - backlot_stage::MAX_SAFE_IMPULSE_NS).abs() < 0.05,
+            "excessive impulse must clamp to MAX_SAFE_IMPULSE_NS, got {imp_len}"
+        );
+        assert_eq!(host.bridge.emitted_shocking_events().len(), 1);
+        assert_eq!(host.bridge.instructed_reactions().len(), 1);
+        let _ = h_player;
+        let _ = std::fs::remove_dir_all(&plugin_dir);
     }
 }

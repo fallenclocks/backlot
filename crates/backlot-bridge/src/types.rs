@@ -1465,6 +1465,19 @@ impl AttachedPropSnapshot {
     }
 }
 
+/// Read-only live weather, precipitation/wetness, time-of-day, lighting, interior, and ground
+/// material telemetry captured per tick (VS4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentTelemetrySnapshot {
+    pub weather_hash: InternedId,
+    pub precipitation_norm: f32,
+    pub wetness_norm: f32,
+    pub time_of_day_sec: u32,
+    pub ambient_light_norm: f32,
+    pub interior_id: u32,
+    pub ground_material_hash: InternedId,
+}
+
 /// Pre-allocated per-tick world snapshot reused in-place with zero runtime heap allocations.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorldSnapshot {
@@ -1505,6 +1518,9 @@ pub struct WorldSnapshot {
     /// Engine-agnostic live world perception (per-contact terrain, obstacles, affordances, dimensions).
     #[serde(default)]
     pub world_perception: WorldPerceptionSnapshot,
+    /// Read-only environment, weather, wetness, and lighting telemetry snapshot (VS4).
+    #[serde(default)]
+    pub environment: EnvironmentTelemetrySnapshot,
 }
 
 impl WorldSnapshot {
@@ -1548,6 +1564,7 @@ impl WorldSnapshot {
         self.loaded_anim_dicts.clear();
         self.attached_props.clear();
         self.world_perception.clear_in_place();
+        self.environment = EnvironmentTelemetrySnapshot::default();
     }
 
     /// Returns the most recently attached prop snapshot on `actor` matching `bone_id` (if any).

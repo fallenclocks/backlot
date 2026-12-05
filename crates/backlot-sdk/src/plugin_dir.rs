@@ -352,6 +352,8 @@ fn load_lua_plugin(
         HookKind::OnEntityCreated,
         HookKind::OnEntityRemoved,
         HookKind::OnShockingEvent,
+        HookKind::OnPhysicalImpact,
+        HookKind::OnWorldEvent,
     ]
     .into_iter()
     .filter(|&kind| sandbox.has_hook_callback(kind))

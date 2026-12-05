@@ -1625,6 +1625,198 @@ impl LuaPluginSandbox {
             })?,
         )?;
 
+        let qs_env = Arc::clone(&query_state);
+        host.set(
+            "get_environment",
+            lua.create_function(move |lua, ()| {
+                let qs = qs_env
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                let env = qs.environment;
+                let tbl = lua.create_table()?;
+                tbl.set("weather_hash", env.weather_hash as i64)?;
+                tbl.set("precipitation", env.precipitation_norm)?;
+                tbl.set("wetness", env.wetness_norm)?;
+                tbl.set("time_of_day_sec", env.time_of_day_sec)?;
+                tbl.set("ambient_light", env.ambient_light_norm)?;
+                tbl.set("interior_id", env.interior_id)?;
+                tbl.set("ground_material_hash", env.ground_material_hash as i64)?;
+                Ok(tbl)
+            })?,
+        )?;
+
+        let st_euph = Arc::clone(&staged_triggers);
+        host.set(
+            "trigger_euphoria",
+            lua.create_function(
+                move |_,
+                      (actor_handle, preset_str, duration_ms, stiffness_opt): (
+                    i64,
+                    String,
+                    u32,
+                    Option<f32>,
+                )| {
+                    let stiffness = stiffness_opt.unwrap_or(0.45);
+                    if actor_handle == 0
+                        || preset_str.trim().is_empty()
+                        || duration_ms == 0
+                        || duration_ms > 30_000
+                        || !stiffness.is_finite()
+                        || !(0.0..=1.0).contains(&stiffness)
+                    {
+                        return Ok(false);
+                    }
+                    validate_key_len(&preset_str, "preset_str")?;
+                    let mut guard = st_euph.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::TriggerEuphoria {
+                        actor: actor_handle as u64,
+                        preset_hash: hash_canonical_str(preset_str.trim()),
+                        duration_ms,
+                        stiffness,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_imp = Arc::clone(&staged_triggers);
+        host.set(
+            "apply_actor_impulse",
+            lua.create_function(
+                move |_,
+                      (actor_handle, ix, iy, iz, bone_opt): (
+                    i64,
+                    f32,
+                    f32,
+                    f32,
+                    Option<String>,
+                )| {
+                    if actor_handle == 0 || !ix.is_finite() || !iy.is_finite() || !iz.is_finite() {
+                        return Ok(false);
+                    }
+                    let bone_name = match bone_opt {
+                        Some(b) if !b.trim().is_empty() => {
+                            validate_key_len(&b, "bone_name")?;
+                            Some(b)
+                        }
+                        _ => None,
+                    };
+                    let mut guard = st_imp.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::ApplyActorImpulse {
+                        actor: actor_handle as u64,
+                        impulse_ns: [ix, iy, iz],
+                        bone_name,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_wanted = Arc::clone(&staged_triggers);
+        host.set(
+            "set_wanted_level",
+            lua.create_function(move |_, level: i64| {
+                if !(0..=6).contains(&level) {
+                    return Ok(false);
+                }
+                let mut guard = st_wanted.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::SetWantedLevel { level: level as u8 });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_shock = Arc::clone(&staged_triggers);
+        host.set(
+            "emit_shocking_event",
+            lua.create_function(
+                move |_,
+                      (event_type_str, x, y, z, radius_m, source_opt): (
+                    String,
+                    f32,
+                    f32,
+                    f32,
+                    f32,
+                    Option<i64>,
+                )| {
+                    if event_type_str.trim().is_empty()
+                        || !x.is_finite()
+                        || !y.is_finite()
+                        || !z.is_finite()
+                        || !radius_m.is_finite()
+                        || radius_m <= 0.0
+                        || radius_m > 250.0
+                    {
+                        return Ok(false);
+                    }
+                    validate_key_len(&event_type_str, "event_type_str")?;
+                    let mut guard = st_shock.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::EmitShockingEvent {
+                        event_type_hash: hash_canonical_str(event_type_str.trim()),
+                        world_pos: [x, y, z],
+                        radius_m,
+                        source_actor: source_opt.filter(|&h| h != 0).map(|h| h as u64),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_react = Arc::clone(&staged_triggers);
+        host.set(
+            "instruct_ped_reaction",
+            lua.create_function(
+                move |_, (actor_handle, reaction_str, target_opt): (i64, String, Option<i64>)| {
+                    let norm = reaction_str.trim().to_ascii_lowercase();
+                    if actor_handle == 0 || norm.is_empty() {
+                        return Ok(false);
+                    }
+                    validate_key_len(&norm, "reaction_str")?;
+                    let mut guard = st_react.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::InstructPedReaction {
+                        actor: actor_handle as u64,
+                        reaction_hash: hash_canonical_str(&norm),
+                        target: target_opt.filter(|&h| h != 0).map(|h| h as u64),
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
         let st_input = Arc::clone(&staged_triggers);
         host.set(
             "submit_scene_input",
@@ -3498,6 +3690,8 @@ impl LuaPluginSandbox {
             HookKind::OnEntityCreated => "on_entity_created",
             HookKind::OnEntityRemoved => "on_entity_removed",
             HookKind::OnShockingEvent => "on_shocking_event",
+            HookKind::OnPhysicalImpact => "on_physical_impact",
+            HookKind::OnWorldEvent => "on_world_event",
         }
     }
 
@@ -4621,6 +4815,65 @@ mod tests {
         assert!(matches!(
             &actions[4],
             DeferredPluginAction::RemoveXpbdTether { scene_id: 55, tether_id: 9 }
+        ));
+    }
+
+    #[test]
+    fn vs4_world_physics_and_environment_lua_apis_work_and_validate() {
+        let sb = LuaPluginSandbox::new("vs4_world_lua", DEFAULT_LUA_MEMORY_BYTES, 10_000).unwrap();
+        sb.load_script(
+            r#"
+            function on_tick_1hz(ev)
+                local env = host.get_environment()
+                assert(env.precipitation > 0.7 and env.wetness > 0.5)
+                assert(env.time_of_day_sec == 75600 and env.interior_id == 42)
+                assert(env.ambient_light > 0.1)
+                assert(host.trigger_euphoria(ev.actor_handle, "stagger_back", 450, 0.4) == true)
+                assert(host.apply_actor_impulse(ev.actor_handle, 12.0, -5.0, 2.0, "SKEL_Spine2") == true)
+                assert(host.set_wanted_level(2) == true)
+                assert(host.emit_shocking_event("disturbance", 1.0, 2.0, 3.0, 18.0, ev.actor_handle) == true)
+                assert(host.instruct_ped_reaction(ev.actor_handle, "flee", ev.actor_handle) == true)
+
+                assert(host.trigger_euphoria(ev.actor_handle, "", 100) == false)
+                assert(host.apply_actor_impulse(0, 1.0, 2.0, 3.0) == false)
+                assert(host.set_wanted_level(99) == false)
+                assert(host.emit_shocking_event("scream", 0.0, 0.0, 0.0, -5.0) == false)
+                assert(host.instruct_ped_reaction(0, "calm") == false)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let actor = crate::abi::pack_opaque_handle(7, 1);
+        let qs = HookQueryState {
+            environment: crate::hooks::EnvironmentQuerySnapshot {
+                weather_hash: hash_canonical_str("rain"),
+                precipitation_norm: 0.85,
+                wetness_norm: 0.70,
+                time_of_day_sec: 75_600,
+                ambient_light_norm: 0.25,
+                interior_id: 42,
+                ground_material_hash: hash_canonical_str("mud"),
+            },
+            ..Default::default()
+        };
+        let mut ctx = HookDispatchContext::with_query_state(vec![], qs);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 1, 0, actor, 0);
+        assert_eq!(sb.invoke_hook(&ev, &mut ctx), Ok(HookResult::Handled));
+        let actions = ctx.drain_actions();
+        assert_eq!(actions.len(), 5);
+        assert!(matches!(
+            &actions[0],
+            DeferredPluginAction::TriggerEuphoria { duration_ms: 450, .. }
+        ));
+        assert!(matches!(
+            &actions[2],
+            DeferredPluginAction::SetWantedLevel { level: 2 }
+        ));
+        assert!(matches!(
+            &actions[4],
+            DeferredPluginAction::InstructPedReaction { .. }
         ));
     }
 }

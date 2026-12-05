@@ -72,7 +72,10 @@ enum {
     GTA_HOOK_ON_WEAPON_FIRED = 21,
     GTA_HOOK_ON_ENTITY_CREATED = 22,
     GTA_HOOK_ON_ENTITY_REMOVED = 23,
-    GTA_HOOK_ON_SHOCKING_EVENT = 24
+    GTA_HOOK_ON_SHOCKING_EVENT = 24,
+    /* v0.10 physical impact & world event primitives */
+    GTA_HOOK_ON_PHYSICAL_IMPACT = 25,
+    GTA_HOOK_ON_WORLD_EVENT = 26
 };
 
 typedef struct GtaPluginInfo {

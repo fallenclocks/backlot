@@ -245,6 +245,31 @@ pub enum DeferredPluginAction {
         initial_value: String,
         max_len: usize,
     },
+    TriggerEuphoria {
+        actor: u64,
+        preset_hash: u64,
+        duration_ms: u32,
+        stiffness: f32,
+    },
+    ApplyActorImpulse {
+        actor: u64,
+        impulse_ns: [f32; 3],
+        bone_name: Option<String>,
+    },
+    SetWantedLevel {
+        level: u8,
+    },
+    EmitShockingEvent {
+        event_type_hash: u64,
+        world_pos: [f32; 3],
+        radius_m: f32,
+        source_actor: Option<u64>,
+    },
+    InstructPedReaction {
+        actor: u64,
+        reaction_hash: u64,
+        target: Option<u64>,
+    },
 }
 
 /// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
@@ -407,6 +432,19 @@ pub struct CorridorTelemetrySnapshot {
     pub entry_contact: bool,
 }
 
+/// Read-only environment, weather, precipitation/wetness, time-of-day, lighting, interior,
+/// and ground material snapshot exposed to hooks via `host.get_environment()` (VS4).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EnvironmentQuerySnapshot {
+    pub weather_hash: u64,
+    pub precipitation_norm: f32,
+    pub wetness_norm: f32,
+    pub time_of_day_sec: u32,
+    pub ambient_light_norm: f32,
+    pub interior_id: u32,
+    pub ground_material_hash: u64,
+}
+
 /// Read-only world, actor, vehicle, custom-meter, scene catalog, wearables, tags, and config snapshot exposed to hooks during dispatch.
 #[derive(Debug, Clone, Default)]
 pub struct HookQueryState {
@@ -433,6 +471,7 @@ pub struct HookQueryState {
     pub config: BTreeMap<String, String>,
     pub menu_values: BTreeMap<u64, backlot_menu::MenuConfigValue>,
     pub text_prompt_results: BTreeMap<u64, String>,
+    pub environment: EnvironmentQuerySnapshot,
 }
 
 /// Host staging buffer passed to hooks during dispatch.
@@ -862,6 +901,59 @@ impl HookDispatchContext {
                 ..
             } => {
                 if prompt_id.trim().is_empty() || title.trim().is_empty() || *max_len == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::TriggerEuphoria {
+                actor,
+                preset_hash,
+                duration_ms,
+                stiffness,
+            } => {
+                if *actor == 0
+                    || *preset_hash == 0
+                    || *duration_ms == 0
+                    || *duration_ms > 30_000
+                    || !stiffness.is_finite()
+                    || *stiffness < 0.0
+                    || *stiffness > 1.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::ApplyActorImpulse {
+                actor, impulse_ns, ..
+            } => {
+                if *actor == 0 || !impulse_ns.iter().all(|v| v.is_finite()) {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::SetWantedLevel { level } => {
+                if *level > 6 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::EmitShockingEvent {
+                event_type_hash,
+                world_pos,
+                radius_m,
+                ..
+            } => {
+                if *event_type_hash == 0
+                    || !world_pos.iter().all(|v| v.is_finite())
+                    || !radius_m.is_finite()
+                    || *radius_m <= 0.0
+                    || *radius_m > 250.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::InstructPedReaction {
+                actor,
+                reaction_hash,
+                ..
+            } => {
+                if *actor == 0 || *reaction_hash == 0 {
                     return SdkStatus::InvalidHandle;
                 }
             }

@@ -280,6 +280,10 @@ pub struct MockBridge {
     door_locks: BTreeMap<u64, bool>,
     active_ai_packages: BTreeMap<EntityHandle, MockAiPackageTask>,
     tpose_clip_hashes: BTreeSet<InternedId>,
+    environment: crate::types::EnvironmentTelemetrySnapshot,
+    applied_impulses: Vec<(EntityHandle, [f32; 3], Option<u16>)>,
+    emitted_shocking_events: Vec<(InternedId, [f32; 3], f32, Option<EntityHandle>)>,
+    instructed_reactions: Vec<(EntityHandle, InternedId, Option<EntityHandle>)>,
 }
 
 impl Default for MockBridge {
@@ -353,7 +357,38 @@ impl MockBridge {
             door_locks: BTreeMap::new(),
             active_ai_packages: BTreeMap::new(),
             tpose_clip_hashes: BTreeSet::new(),
+            environment: crate::types::EnvironmentTelemetrySnapshot::default(),
+            applied_impulses: Vec::new(),
+            emitted_shocking_events: Vec::new(),
+            instructed_reactions: Vec::new(),
         }
+    }
+
+    pub fn set_environment(&mut self, env: crate::types::EnvironmentTelemetrySnapshot) {
+        self.environment = env;
+        self.weather_hash = env.weather_hash;
+        self.time_of_day_sec = env.time_of_day_sec;
+        self.ground_material_hash = (env.ground_material_hash & 0xFFFF_FFFF) as u32;
+    }
+
+    pub fn applied_impulses(&self) -> &[(EntityHandle, [f32; 3], Option<u16>)] {
+        &self.applied_impulses
+    }
+
+    pub fn emitted_shocking_events(
+        &self,
+    ) -> &[(InternedId, [f32; 3], f32, Option<EntityHandle>)] {
+        &self.emitted_shocking_events
+    }
+
+    pub fn instructed_reactions(
+        &self,
+    ) -> &[(EntityHandle, InternedId, Option<EntityHandle>)] {
+        &self.instructed_reactions
+    }
+
+    pub fn wanted_level(&self) -> u8 {
+        self.wanted_level
     }
 
     pub fn enable_trace_recording(&mut self) {
@@ -1636,6 +1671,42 @@ impl MockBridge {
                         v.occupants.retain(|(_, h)| *h != *ped);
                     }
                 }
+                PedCommand::ApplyImpulse {
+                    actor,
+                    impulse_ns,
+                    bone_id,
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.applied_impulses.push((*actor, *impulse_ns, *bone_id));
+                }
+                PedCommand::EmitShockingEvent {
+                    event_type_hash,
+                    world_pos,
+                    radius_m,
+                    source_actor,
+                } => {
+                    self.emitted_shocking_events.push((
+                        *event_type_hash,
+                        *world_pos,
+                        *radius_m,
+                        *source_actor,
+                    ));
+                }
+                PedCommand::InstructReaction {
+                    actor,
+                    reaction_hash,
+                    target,
+                } => {
+                    if !self.is_valid_actor(*actor) {
+                        *dropped += 1;
+                        return;
+                    }
+                    self.instructed_reactions
+                        .push((*actor, *reaction_hash, *target));
+                }
             },
             _ => {}
         }
@@ -2276,8 +2347,21 @@ impl GameBridge for MockBridge {
         out.weather_hash = self.weather_hash;
         out.time_of_day_sec = self.time_of_day_sec;
         out.police_bolo = self.police_bolo;
+        out.environment = self.environment;
+        if out.environment.weather_hash == 0 {
+            out.environment.weather_hash = self.weather_hash;
+        }
+        if out.environment.time_of_day_sec == 0 {
+            out.environment.time_of_day_sec = self.time_of_day_sec;
+        }
+        if out.environment.ground_material_hash == 0 {
+            out.environment.ground_material_hash = u64::from(self.ground_material_hash);
+        }
         if let Some(player) = self.actors.get(&self.player_handle.raw) {
             out.interior_id = player.snapshot.interior_id;
+            if out.environment.interior_id == 0 {
+                out.environment.interior_id = player.snapshot.interior_id;
+            }
             out.listener_transform = Some(player.snapshot.root);
         }
 

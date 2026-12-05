@@ -138,6 +138,10 @@ pub enum HookKind {
     OnEntityRemoved = 23,
     /// Fired when an ambient/shocking/AI event enters the interception pipeline (mutable verdict, v0.9+).
     OnShockingEvent = 24,
+    /// Fired when an actor experiences a physical bump or impact telemetry event (v0.10+).
+    OnPhysicalImpact = 25,
+    /// Extensible world/witness/law/atmosphere event seam for custom NPC reaction packs (v0.10+).
+    OnWorldEvent = 26,
 }
 
 impl HookKind {
@@ -168,6 +172,8 @@ impl HookKind {
             22 => Some(Self::OnEntityCreated),
             23 => Some(Self::OnEntityRemoved),
             24 => Some(Self::OnShockingEvent),
+            25 => Some(Self::OnPhysicalImpact),
+            26 => Some(Self::OnWorldEvent),
             _ => None,
         }
     }
@@ -696,11 +702,11 @@ mod tests {
         assert_eq!(HookVerdict::from_u32(2), Some(HookVerdict::Cancel));
         assert_eq!(HookVerdict::from_u32(3), None);
 
-        for raw in 0..=24 {
+        for raw in 0..=26 {
             let kind = HookKind::from_u32(raw).expect("valid HookKind");
             assert_eq!(kind as u32, raw);
         }
-        assert_eq!(HookKind::from_u32(25), None);
+        assert_eq!(HookKind::from_u32(27), None);
 
         let mev = MutableHookEvent::new(
             HookKind::OnActorDamaged,

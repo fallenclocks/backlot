@@ -10737,6 +10737,42 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     }
                     self.ops.exit_vehicle(*ped, *vehicle, *immediate);
                 }
+                PedCommand::ApplyImpulse {
+                    actor,
+                    impulse_ns,
+                    bone_id,
+                } => {
+                    if !self.is_valid_entity(*actor) {
+                        *dropped += 1;
+                        return;
+                    }
+                    let vel = [impulse_ns[0] * 0.1, impulse_ns[1] * 0.1, impulse_ns[2] * 0.1];
+                    self.ops.set_euphoria_velocity_handoff(
+                        *actor,
+                        0.45,
+                        &[(bone_id.unwrap_or(0), [0.0; 3], vel)],
+                    );
+                }
+                PedCommand::EmitShockingEvent {
+                    event_type_hash,
+                    world_pos,
+                    radius_m,
+                    source_actor,
+                } => {
+                    self.ops.inject_game_event(
+                        (*event_type_hash & 0xFFFF_FFFF) as u32,
+                        *source_actor,
+                        None,
+                        *world_pos,
+                        *radius_m,
+                    );
+                }
+                PedCommand::InstructReaction { actor, .. } => {
+                    if !self.is_valid_entity(*actor) {
+                        *dropped += 1;
+                    }
+                    // Observed by active AI/task layer on RAGE native ticks.
+                }
             },
             _ => {}
         }

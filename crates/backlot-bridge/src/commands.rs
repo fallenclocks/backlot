@@ -139,6 +139,22 @@ pub enum PedCommand {
         vehicle: EntityHandle,
         immediate: bool,
     },
+    ApplyImpulse {
+        actor: EntityHandle,
+        impulse_ns: [f32; 3],
+        bone_id: Option<u16>,
+    },
+    EmitShockingEvent {
+        event_type_hash: InternedId,
+        world_pos: [f32; 3],
+        radius_m: f32,
+        source_actor: Option<EntityHandle>,
+    },
+    InstructReaction {
+        actor: EntityHandle,
+        reaction_hash: InternedId,
+        target: Option<EntityHandle>,
+    },
 }
 
 impl PedCommand {

@@ -33,10 +33,10 @@ pub use mod_storage::{
     MAX_MOD_FILE_BYTES, MAX_SETTINGS_KEYS,
 };
 pub use hooks::{
-    ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry, HookCallback,
-    HookDiagnosticEvent, HookDispatchContext, HookDispatcher, HookProfileStats, HookQueryState,
-    LayerTraceSummary, MutableHookCallback, PluginProfileStats, PoliceBoloQuery, SceneCatalogItem,
-    VehicleQuerySnapshot,
+    ActorWearableSnapshot, AddressLookupTable, DeferredPluginAction, EntityTagEntry,
+    EnvironmentQuerySnapshot, HookCallback, HookDiagnosticEvent, HookDispatchContext,
+    HookDispatcher, HookProfileStats, HookQueryState, LayerTraceSummary, MutableHookCallback,
+    PluginProfileStats, PoliceBoloQuery, SceneCatalogItem, VehicleQuerySnapshot,
 };
 pub use rpc::{
     RpcCallGuard, RpcHandler, RpcRegistry, MAX_RPC_DEPTH, MAX_RPC_PAYLOAD_BYTES,

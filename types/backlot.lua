@@ -416,6 +416,49 @@ function host.upsert_tether(scene_handle, tether_id, actor_handle, bone_name, ax
 ---@return boolean
 function host.remove_tether(scene_handle, tether_id) end
 
+--- Returns read-only live weather, wetness, lighting, interior, and ground material telemetry (`VS4`).
+---@return { weather_hash: integer, precipitation: number, wetness: number, time_of_day_sec: integer, ambient_light: number, interior_id: integer, ground_material_hash: integer }
+function host.get_environment() end
+
+--- Triggers a NaturalMotion / Euphoria preset reaction with bounded duration (`1..=30000` ms) and stiffness (`0.0..=1.0`).
+---@param actor_handle ActorHandle
+---@param preset_str string
+---@param duration_ms integer
+---@param stiffness? number
+---@return boolean
+function host.trigger_euphoria(actor_handle, preset_str, duration_ms, stiffness) end
+
+--- Applies a clamped linear physical impulse (`N*s`) onto an actor or specific bone (`VS4`).
+---@param actor_handle ActorHandle
+---@param ix number
+---@param iy number
+---@param iz number
+---@param bone_name? string
+---@return boolean
+function host.apply_actor_impulse(actor_handle, ix, iy, iz, bone_name) end
+
+--- Sets the active police/law wanted level (`0..=6`) (`VS4`).
+---@param level integer
+---@return boolean
+function host.set_wanted_level(level) end
+
+--- Emits a composable RAGE shocking event at `[x, y, z]` within `radius_m` (`VS4`).
+---@param event_type_str string
+---@param x number
+---@param y number
+---@param z number
+---@param radius_m number
+---@param source_actor? ActorHandle
+---@return boolean
+function host.emit_shocking_event(event_type_str, x, y, z, radius_m, source_actor) end
+
+--- Instructs a ped to enter a reaction (`"flee"`, `"investigate"`, `"dialogue"`, `"calm"`, etc.) toward an optional target (`VS4`).
+---@param actor_handle ActorHandle
+---@param reaction_str string
+---@param target_actor? ActorHandle
+---@return boolean
+function host.instruct_ped_reaction(actor_handle, reaction_str, target_actor) end
+
 --- Submits a named branch/window input action for `role` inside an active scene.
 ---@param scene_handle SceneHandle
 ---@param role string Role slot name (e.g., `"initiator"`, `"target"`).
@@ -836,3 +879,11 @@ on_entity_removed = nil
 --- Called when an AI/shocking/injected game event enters `EventInterceptionPipeline` (`v0.9+`). Mutate `ev` or return `"allow"`, `"modify"`, or `"cancel"`.
 ---@type fun(ev: MutableHookEventView): HookVerdict?
 on_shocking_event = nil
+
+--- Called when an actor experiences a physical contact/bump impact event (`v0.10+`, VS4).
+---@type fun(ev: HookEventView): HookResult?
+on_physical_impact = nil
+
+--- Extensible world/witness/law/atmosphere event seam for custom NPC reaction packs (`v0.10+`, VS4).
+---@type fun(ev: HookEventView): HookResult?
+on_world_event = nil

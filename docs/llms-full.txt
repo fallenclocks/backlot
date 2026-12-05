@@ -50,7 +50,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - **Transactional staging:** Mutating/UI calls roll back if a hook errors or exceeds its instruction/memory budget.
 - **HookEventView (`ev`):** `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.payload_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Never store `ev` across ticks. Return `"handled"` to stop propagation or `"pass_through"` (or `nil`) to continue. Mutable pre-resolution hooks (`on_actor_damaged`, `on_melee_impact`, `on_weapon_fired`, `on_shocking_event`) receive a mutable `MutableHookEventView` and return `"allow"`, `"modify"`, or `"cancel"`.
 
-### All 25 Hook Callbacks (`HookKind` `0..=24`)
+### All 27 Hook Callbacks (`HookKind` `0..=26`)
 
 | ID | C Constant | Lua Global Function | Typical `ev.param_hash` |
 | :--- | :--- | :--- | :--- |
@@ -79,6 +79,8 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 | `22` | `GTA_HOOK_ON_ENTITY_CREATED` | `on_entity_created(ev)` | `ev.actor_handle` = spawned actor, `ev.param_hash` = archetype hash |
 | `23` | `GTA_HOOK_ON_ENTITY_REMOVED` | `on_entity_removed(ev)` | `ev.actor_handle` = despawned actor |
 | `24` | `GTA_HOOK_ON_SHOCKING_EVENT` | `on_shocking_event(ev)` | Mutable AI/shocking event interception (`ev.event_type_hash`, `ev.radius_m`) |
+| `25` | `GTA_HOOK_ON_PHYSICAL_IMPACT` | `on_physical_impact(ev)` | Physical contact / bump impact telemetry (`ev.actor_handle`, `ev.param_hash`) |
+| `26` | `GTA_HOOK_ON_WORLD_EVENT` | `on_world_event(ev)` | Extensible world/witness/law/atmosphere event seam for custom NPC reactions |
 
 ---
 
@@ -124,6 +126,12 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.direct_touch_impulse(scene_handle, actor_handle, bone_name, ix, iy, iz) -> boolean`
 - `host.upsert_tether(scene_handle, tether_id, actor_handle, bone_name, ax, ay, az, max_length_m, compliance?, unilateral_slack?, visual_rope_slot?) -> boolean`
 - `host.remove_tether(scene_handle, tether_id) -> boolean`
+- `host.get_environment() -> { weather_hash, precipitation, wetness, time_of_day_sec, ambient_light, interior_id, ground_material_hash }`
+- `host.trigger_euphoria(actor_handle, preset_str, duration_ms, stiffness?) -> boolean`
+- `host.apply_actor_impulse(actor_handle, ix, iy, iz, bone_name?) -> boolean`
+- `host.set_wanted_level(level) -> boolean` *(`0..=6`)*
+- `host.emit_shocking_event(event_type_str, x, y, z, radius_m, source_actor?) -> boolean`
+- `host.instruct_ped_reaction(actor_handle, reaction_str, target_actor?) -> boolean` *(`"flee" | "investigate" | "dialogue" | "calm"`)*
 - `host.submit_scene_input(scene_handle, role, action) -> boolean`
 - `host.jump_to_node(scene_handle, node_id, opts?) -> boolean` *(optional `opts = { match_mode = "none" | "best_pose" | "match_phase" }`)*
 - `host.set_scene_phase_warp(scene_handle, profile) -> boolean` *(`profile`: `"linear" | "snap_apex" | "heavy_impact" | "beat_synced"` or `0..3`)*

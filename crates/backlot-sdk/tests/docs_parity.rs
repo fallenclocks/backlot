@@ -12,7 +12,7 @@ use backlot_sdk::{
     SceneCatalogItem, DEFAULT_LUA_INSTRUCTION_BUDGET, DEFAULT_LUA_MEMORY_BYTES,
 };
 
-const ALL_HOOK_KINDS: [HookKind; 25] = [
+const ALL_HOOK_KINDS: [HookKind; 27] = [
     HookKind::OnSceneStart,
     HookKind::OnSceneEnd,
     HookKind::OnInputOverride,
@@ -38,6 +38,8 @@ const ALL_HOOK_KINDS: [HookKind; 25] = [
     HookKind::OnEntityCreated,
     HookKind::OnEntityRemoved,
     HookKind::OnShockingEvent,
+    HookKind::OnPhysicalImpact,
+    HookKind::OnWorldEvent,
 ];
 
 fn workspace_root() -> PathBuf {
