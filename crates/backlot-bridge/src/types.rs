@@ -1521,6 +1521,9 @@ pub struct WorldSnapshot {
     /// Read-only environment, weather, wetness, and lighting telemetry snapshot (VS4).
     #[serde(default)]
     pub environment: EnvironmentTelemetrySnapshot,
+    /// Player / world Honor & reputation score (typically `-320..=320`).
+    #[serde(default)]
+    pub world_reputation: i32,
 }
 
 impl WorldSnapshot {
@@ -1565,6 +1568,7 @@ impl WorldSnapshot {
         self.attached_props.clear();
         self.world_perception.clear_in_place();
         self.environment = EnvironmentTelemetrySnapshot::default();
+        self.world_reputation = 0;
     }
 
     /// Returns the most recently attached prop snapshot on `actor` matching `bone_id` (if any).

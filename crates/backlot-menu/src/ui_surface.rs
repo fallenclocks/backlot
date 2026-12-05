@@ -4,6 +4,8 @@ pub const MAX_PROMPTS: usize = 64;
 pub const MAX_RADIAL_ENTRIES: usize = 64;
 pub const MAX_HUD_METERS: usize = 32;
 pub const MAX_UI_LABEL_LEN: usize = 128;
+pub const PROMPT_MORE_PAGE_ID_HASH: u64 = 0x424C_5052_4D4F_5245;
+pub const MAX_VISIBLE_MOD_PROMPTS_PER_PAGE: usize = 3;
 
 /// Engine-agnostic status returned by [`UiRegistry`] registration methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,5 +288,86 @@ impl UiRegistry {
         let mut out: Vec<&HudMeterEntry> = self.hud_meters.iter().collect();
         out.sort_by_key(|a| a.id_hash);
         out
+    }
+
+    /// Look up the owning plugin hash (`plugin_id_hash`) for `id_hash` (or `None` when unowned).
+    pub fn prompt_owner(&self, id_hash: u64) -> Option<u64> {
+        self.prompts
+            .iter()
+            .find(|p| p.id_hash == id_hash)
+            .map(|p| p.plugin_id_hash)
+            .filter(|&owner| owner != 0)
+    }
+
+    /// Return the visible prompts sliced to `max_per_page` plus total page count, appending a
+    /// synthetic `PROMPT_MORE_PAGE_ID_HASH` `"More... (page/total)"` entry when more than
+    /// `max_per_page` prompts are visible simultaneously.
+    pub fn paginated_visible_prompts(
+        &self,
+        page_index: usize,
+        max_per_page: usize,
+    ) -> (Vec<InteractionPrompt>, usize) {
+        let visible: Vec<InteractionPrompt> = self
+            .prompts()
+            .into_iter()
+            .filter(|p| p.visible)
+            .cloned()
+            .collect();
+        if max_per_page == 0 || visible.len() <= max_per_page {
+            return (visible, 1);
+        }
+        let total_pages = visible.len().div_ceil(max_per_page);
+        let page = page_index % total_pages;
+        let start = page * max_per_page;
+        let end = (start + max_per_page).min(visible.len());
+        let mut out = Vec::with_capacity((end - start) + 1);
+        out.extend_from_slice(&visible[start..end]);
+        out.push(InteractionPrompt::simple(
+            PROMPT_MORE_PAGE_ID_HASH,
+            0,
+            0,
+            format!("More... ({}/{})", page + 1, total_pages),
+            "INPUT_FRONTEND_RB",
+            i32::MIN,
+        ));
+        (out, total_pages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_owner_lookup_and_more_pagination() {
+        let mut reg = UiRegistry::default();
+        for i in 1..=5u64 {
+            let mut p = InteractionPrompt::simple(
+                100 + i,
+                200 + i,
+                300 + i,
+                format!("Prompt {i}"),
+                "E",
+                (10 - i) as i32,
+            );
+            p.visible = i != 4;
+            assert_eq!(reg.register_prompt(p), UiSurfaceStatus::Ok);
+        }
+        assert_eq!(reg.prompt_owner(102), Some(202));
+        assert_eq!(reg.prompt_owner(999), None);
+
+        // 4 visible prompts across max_per_page=3 -> 2 pages.
+        let (p0, pages) = reg.paginated_visible_prompts(0, MAX_VISIBLE_MOD_PROMPTS_PER_PAGE);
+        assert_eq!(pages, 2);
+        assert_eq!(p0.len(), 4);
+        assert_eq!(p0[0].id_hash, 101);
+        assert_eq!(p0[3].id_hash, PROMPT_MORE_PAGE_ID_HASH);
+        assert_eq!(p0[3].label, "More... (1/2)");
+
+        let (p1, _) = reg.paginated_visible_prompts(1, MAX_VISIBLE_MOD_PROMPTS_PER_PAGE);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0].id_hash, 105);
+        assert_eq!(p1[1].id_hash, PROMPT_MORE_PAGE_ID_HASH);
+        assert_eq!(p1[1].label, "More... (2/2)");
     }
 }

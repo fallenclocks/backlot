@@ -36,6 +36,7 @@ pub use toast::{
 pub use ui_surface::{
     HudMeterEntry, InteractionPrompt, PromptMode, RadialMenuEntry, UiRegistry, UiSurfaceStatus,
     MAX_HUD_METERS, MAX_PROMPTS, MAX_RADIAL_ENTRIES, MAX_UI_LABEL_LEN,
+    MAX_VISIBLE_MOD_PROMPTS_PER_PAGE, PROMPT_MORE_PAGE_ID_HASH,
 };
 
 use std::collections::BTreeMap;

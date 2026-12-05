@@ -459,6 +459,15 @@ function host.emit_shocking_event(event_type_str, x, y, z, radius_m, source_acto
 ---@return boolean
 function host.instruct_ped_reaction(actor_handle, reaction_str, target_actor) end
 
+--- Returns the live player / world reputation (Honor) score (`-320..=320`).
+---@return integer
+function host.get_world_reputation() end
+
+--- Adjusts the live player / world reputation (Honor) score by `delta` (`-1000..=1000`).
+---@param delta integer
+---@return boolean
+function host.adjust_world_reputation(delta) end
+
 --- Submits a named branch/window input action for `role` inside an active scene.
 ---@param scene_handle SceneHandle
 ---@param role string Role slot name (e.g., `"initiator"`, `"target"`).

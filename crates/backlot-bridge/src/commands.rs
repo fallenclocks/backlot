@@ -200,6 +200,7 @@ impl VehicleCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EconomyCommand {
     AdjustCashCents { delta_cents: i32 },
+    AdjustWorldReputation { delta: i32 },
 }
 
 impl EconomyCommand {

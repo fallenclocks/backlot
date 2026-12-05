@@ -247,6 +247,7 @@ pub struct MockBridge {
     mock_affordances: Vec<PerceivedAffordance>,
     world_perception_enabled: bool,
     wanted_level: u8,
+    lock_on_target: Option<EntityHandle>,
     weather_hash: InternedId,
     time_of_day_sec: u32,
     police_bolo: PoliceBoloSnapshot,
@@ -285,6 +286,7 @@ pub struct MockBridge {
     emitted_shocking_events: Vec<(InternedId, [f32; 3], f32, Option<EntityHandle>)>,
     instructed_reactions: Vec<(EntityHandle, InternedId, Option<EntityHandle>)>,
     native_bindings: BTreeMap<u32, (u64, u64)>,
+    world_reputation: i32,
 }
 
 impl Default for MockBridge {
@@ -325,6 +327,7 @@ impl MockBridge {
             mock_affordances: Vec::new(),
             world_perception_enabled: true,
             wanted_level: 0,
+            lock_on_target: None,
             weather_hash: 0,
             time_of_day_sec: 43_200,
             police_bolo: PoliceBoloSnapshot::default(),
@@ -363,7 +366,16 @@ impl MockBridge {
             emitted_shocking_events: Vec::new(),
             instructed_reactions: Vec::new(),
             native_bindings: BTreeMap::new(),
+            world_reputation: 0,
         }
+    }
+
+    pub fn world_reputation(&self) -> i32 {
+        self.world_reputation
+    }
+
+    pub fn set_world_reputation(&mut self, val: i32) {
+        self.world_reputation = val.clamp(-320, 320);
     }
 
     pub fn set_actor_native_binding(
@@ -688,6 +700,10 @@ impl MockBridge {
 
     pub fn set_wanted_level(&mut self, level: u8) {
         self.wanted_level = level;
+    }
+
+    pub fn set_lock_on_target(&mut self, target: Option<EntityHandle>) {
+        self.lock_on_target = target;
     }
 
     pub fn set_police_bolo(&mut self, bolo: PoliceBoloSnapshot) {
@@ -1912,8 +1928,15 @@ impl MockBridge {
     }
 
     fn exec_economy_domain(&mut self, cmd: &SceneCommand) {
-        if let SceneCommand::Economy(EconomyCommand::AdjustCashCents { delta_cents }) = cmd {
-            self.player_cash_cents = self.player_cash_cents.saturating_add(*delta_cents);
+        if let SceneCommand::Economy(econ) = cmd {
+            match econ {
+                EconomyCommand::AdjustCashCents { delta_cents } => {
+                    self.player_cash_cents = self.player_cash_cents.saturating_add(*delta_cents);
+                }
+                EconomyCommand::AdjustWorldReputation { delta } => {
+                    self.world_reputation = self.world_reputation.saturating_add(*delta).clamp(-320, 320);
+                }
+            }
         }
     }
 
@@ -2355,7 +2378,9 @@ impl GameBridge for MockBridge {
         self.game_clock_sec += self.fixed_dt_sec as f64;
         out.game_clock_sec = self.game_clock_sec;
         out.player_handle = self.player_handle;
+        out.lock_on_target = self.lock_on_target;
         out.wanted_level = self.wanted_level;
+        out.world_reputation = self.world_reputation;
         out.weather_hash = self.weather_hash;
         out.time_of_day_sec = self.time_of_day_sec;
         out.police_bolo = self.police_bolo;

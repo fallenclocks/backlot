@@ -1453,6 +1453,8 @@ pub struct RuntimeHost<B: GameBridge> {
     last_custom_mesh_nonempty: bool,
     curr_tier2_snapshot: backlot_native::Tier2DeformSnapshot,
     prev_tier2_snapshot: backlot_native::Tier2DeformSnapshot,
+    prompt_page_index: usize,
+    last_focus_target: Option<EntityHandle>,
 }
 
 impl<B: GameBridge> Drop for RuntimeHost<B> {
@@ -1713,6 +1715,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             last_custom_mesh_nonempty: false,
             curr_tier2_snapshot: backlot_native::Tier2DeformSnapshot::with_fixed_capacity(),
             prev_tier2_snapshot: backlot_native::Tier2DeformSnapshot::with_fixed_capacity(),
+            prompt_page_index: 0,
+            last_focus_target: None,
         };
         if !initial_packs.is_empty() {
             host.index_pack_audio_cues(initial_packs);
@@ -7043,6 +7047,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             .lock_on_target
             .map_or(0, |h| pack_opaque_handle(h.raw, h.gen));
         qs.wanted_level = snap.wanted_level;
+        qs.world_reputation = snap.world_reputation;
         let env = snap.environment;
         qs.environment = backlot_sdk::EnvironmentQuerySnapshot {
             weather_hash: if env.weather_hash != 0 {
@@ -7485,7 +7490,14 @@ impl<B: GameBridge> RuntimeHost<B> {
             Arc::clone(&self.cached_hook_query_state),
         );
         record_veh_breadcrumb(event.tick, "hook_dispatch", "backlot-sdk");
-        let res = self.hooks.dispatch(event, &mut hctx);
+        let preferred_owner = if kind == HookKind::OnPromptSelected {
+            self.ui_registry.prompt_owner(event.param_hash)
+        } else {
+            None
+        };
+        let res = self
+            .hooks
+            .dispatch_preferred_owner(event, &mut hctx, preferred_owner);
         let actions = hctx.drain_actions();
         drop(hctx);
         self.flush_plugin_diagnostics();
@@ -8338,6 +8350,16 @@ impl<B: GameBridge> RuntimeHost<B> {
                         target: tgt,
                     }));
                 }
+                DeferredPluginAction::AdjustWorldReputation { delta } => {
+                    let out_cmds = if in_tick {
+                        &mut self.cmd_scratch
+                    } else {
+                        &mut self.pending_init_cmds
+                    };
+                    out_cmds.push(SceneCommand::Economy(
+                        EconomyCommand::AdjustWorldReputation { delta },
+                    ));
+                }
                 DeferredPluginAction::SetGarmentState { actor, slot, state } => {
                     self.garment_states.insert((actor, slot), state);
                     let (drawable, texture, thickness_mm) =
@@ -8838,8 +8860,11 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn sync_ui_prompts_into(&mut self) {
-        let current_prompts: Vec<InteractionPrompt> =
-            self.ui_registry.prompts().into_iter().cloned().collect();
+        let (current_prompts, total_pages) = self.ui_registry.paginated_visible_prompts(
+            self.prompt_page_index,
+            backlot_sdk::MAX_VISIBLE_MOD_PROMPTS_PER_PAGE,
+        );
+        self.prompt_page_index %= total_pages.max(1);
         let mut live_ids = BTreeSet::new();
         for p in current_prompts {
             live_ids.insert(p.id_hash);
@@ -9580,6 +9605,18 @@ impl<B: GameBridge> RuntimeHost<B> {
 
             let t_overlay0 = std::time::Instant::now();
             self.drain_plugin_ui();
+            let cur_focus = self.main_snapshot.lock_on_target.filter(|h| h.is_valid());
+            if cur_focus != self.last_focus_target {
+                self.last_focus_target = cur_focus;
+                self.prompt_page_index = 0;
+                if self.hooks.has_active_listeners(HookKind::OnL2Prompt) {
+                    let focus_opaque =
+                        cur_focus.map_or(0, |h| pack_opaque_handle(h.raw, h.gen));
+                    let ev = HookEvent::new(HookKind::OnL2Prompt, tick, 0, focus_opaque, 0);
+                    let _ = self.dispatch_hook_into(&ev, true);
+                }
+            }
+            self.drain_plugin_ui();
             self.sync_ui_prompts_into();
 
             #[cfg(feature = "menu")]
@@ -9626,9 +9663,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
 
             self.last_completed_prompts = self.bridge.drain_completed_prompts();
-            if !self.last_completed_prompts.is_empty()
-                && self.hooks.has_active_listeners(HookKind::OnPromptSelected)
-            {
+            if !self.last_completed_prompts.is_empty() {
+                let mut paginated_changed = false;
                 let player_opaque = if self.main_snapshot.player_handle.is_valid() {
                     pack_opaque_handle(
                         self.main_snapshot.player_handle.raw,
@@ -9637,16 +9673,28 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } else {
                     0
                 };
+                let has_prompt_listeners =
+                    self.hooks.has_active_listeners(HookKind::OnPromptSelected);
                 for idx in 0..self.last_completed_prompts.len() {
                     let prompt_id = self.last_completed_prompts[idx];
-                    let ev = HookEvent::new(
-                        HookKind::OnPromptSelected,
-                        tick,
-                        0,
-                        player_opaque,
-                        prompt_id,
-                    );
-                    let _ = self.dispatch_hook_into(&ev, true);
+                    if prompt_id == backlot_sdk::PROMPT_MORE_PAGE_ID_HASH {
+                        self.prompt_page_index = self.prompt_page_index.wrapping_add(1);
+                        paginated_changed = true;
+                        continue;
+                    }
+                    if has_prompt_listeners {
+                        let ev = HookEvent::new(
+                            HookKind::OnPromptSelected,
+                            tick,
+                            0,
+                            player_opaque,
+                            prompt_id,
+                        );
+                        let _ = self.dispatch_hook_into(&ev, true);
+                    }
+                }
+                if paginated_changed {
+                    self.sync_ui_prompts_into();
                 }
             }
 
@@ -19154,6 +19202,169 @@ ops = [{ op = "set_field", field = "BareBodyHash", value = 998877 }]
             decision,
             backlot_stage::ModularGraftDecision::AttachSkinMatchedGraft(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m3_prompt_owner_routing_l2_visibility_pagination_and_world_reputation_e2e() {
+        let tmp = std::env::temp_dir().join(format!("backlot_m3_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = BacklotPaths::resolve(&tmp, Some(tmp.join("data")));
+        std::fs::create_dir_all(&paths.packs_dir).unwrap();
+        std::fs::create_dir_all(&paths.plugins_dir).unwrap();
+        std::fs::create_dir_all(&paths.user_dir).unwrap();
+
+        // Plugin 1: registers a greedy global on_prompt_selected listener first (lower priority order if same,
+        // or earlier load order), plus registers prompt `p1` + conditional prompt `p5`.
+        let p_greedy = paths.plugins_dir.join("mod_greedy");
+        std::fs::create_dir_all(&p_greedy).unwrap();
+        std::fs::write(
+            p_greedy.join("plugin.toml"),
+            r#"id = "community.greedy"
+name = "Greedy"
+version = "1.0.0"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_greedy.join("main.lua"),
+            r#"host.register_prompt("p1", "", "Prompt 1", "INPUT_CONTEXT", 40)
+host.register_native_prompt("p5", "Focus Conditional", { input_hint = "INPUT_CONTEXT", priority = 5, visible = false, enabled = true })
+
+function on_l2_prompt(ev)
+  host.set_prompt_state("p5", ev.actor_handle ~= 0, true)
+end
+
+function on_prompt_selected(ev)
+  -- Greedy handler returns "handled" for EVERYTHING; owner-first routing should still let mod_owner handle p2!
+  if ev.param_hash == host.intern("p2") then
+    host.set_save_data("hijacked_p2", "yes")
+  end
+  return "handled"
+end
+"#,
+        )
+        .unwrap();
+
+        // Plugin 2: owns `p2`, `p3`, `p4`, and adjusts world reputation on selection of `p2`.
+        let p_owner = paths.plugins_dir.join("mod_owner");
+        std::fs::create_dir_all(&p_owner).unwrap();
+        std::fs::write(
+            p_owner.join("plugin.toml"),
+            r#"id = "community.owner"
+name = "Owner"
+version = "1.0.0"
+entry = "main.lua"
+kind = "lua"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_owner.join("main.lua"),
+            r#"host.register_prompt("p2", "", "Prompt 2", "INPUT_CONTEXT_X", 30)
+host.register_prompt("p3", "", "Prompt 3", "INPUT_CONTEXT_Y", 20)
+host.register_prompt("p4", "", "Prompt 4", "INPUT_CONTEXT_B", 10)
+
+function on_prompt_selected(ev)
+  if ev.param_hash == host.intern("p2") then
+    local rep = host.get_world_reputation()
+    host.set_save_data("seen_rep_before", tostring(rep))
+    host.adjust_world_reputation(25)
+    host.set_save_data("owner_handled_p2", "yes")
+    return "handled"
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::default();
+        bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let target = bridge
+            .spawn_actor(2, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        bridge.set_world_reputation(40);
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_from_paths(&paths, 0).unwrap();
+
+        // Tick 1: both mods registered prompts (`p1..p4` visible, `p5` hidden) -> 4 visible > MAX (3),
+        // so native prompts show page 0 (`p1`, `p2`, `p3` + `More...` = 4 native slots).
+        assert!(host.guarded_tick(1));
+        assert_eq!(host.bridge.active_native_prompt_count(), 4);
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p1")).is_some());
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p2")).is_some());
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p3")).is_some());
+        assert!(
+            host.bridge
+                .native_prompt_state(backlot_sdk::PROMPT_MORE_PAGE_ID_HASH)
+                .is_some()
+        );
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p5")).is_none());
+
+        // Trigger "More..." -> advances to page 1 (`p4` + `More...` = 2 native slots).
+        host.bridge
+            .trigger_prompt_completed(backlot_sdk::PROMPT_MORE_PAGE_ID_HASH);
+        assert!(host.guarded_tick(2));
+        assert_eq!(host.bridge.active_native_prompt_count(), 2);
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p4")).is_some());
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p1")).is_none());
+
+        // Trigger `p2` -> owner-first routing gives `community.owner` priority before `community.greedy`,
+        // sees initial world_reputation = 40, adjusts by +25 -> 65.
+        host.bridge
+            .trigger_prompt_completed(hash_canonical_str("p2"));
+        assert!(host.guarded_tick(3));
+        assert_eq!(host.bridge.world_reputation(), 65);
+        host.flush_cast_worker();
+        assert!(host.guarded_tick(4));
+        let owner_data = host
+            .cached_cast_view
+            .plugin_data()
+            .get("community.owner")
+            .unwrap();
+        assert_eq!(
+            owner_data.get("seen_rep_before").map(String::as_str),
+            Some("40")
+        );
+        assert_eq!(
+            owner_data.get("owner_handled_p2").map(String::as_str),
+            Some("yes")
+        );
+        let hijacked = host
+            .cached_cast_view
+            .plugin_data()
+            .get("community.greedy")
+            .and_then(|m| m.get("hijacked_p2"));
+        assert!(hijacked.is_none());
+
+        // Lock onto `target` -> dispatches OnL2Prompt, resets page to 0, makes `p5` visible.
+        host.bridge.set_lock_on_target(Some(target));
+        assert!(host.guarded_tick(5));
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p1")).is_some());
+        assert!(host.bridge.native_prompt_state(hash_canonical_str("p2")).is_some());
+        assert!(
+            host.ui_registry
+                .prompts()
+                .into_iter()
+                .find(|p| p.id_hash == hash_canonical_str("p5"))
+                .unwrap()
+                .visible
+        );
+
+        // Clear lock-on -> dispatches OnL2Prompt(0), hides `p5`.
+        host.bridge.set_lock_on_target(None);
+        assert!(host.guarded_tick(6));
+        assert!(
+            !host
+                .ui_registry
+                .prompts()
+                .into_iter()
+                .find(|p| p.id_hash == hash_canonical_str("p5"))
+                .unwrap()
+                .visible
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

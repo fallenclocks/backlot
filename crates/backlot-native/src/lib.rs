@@ -800,6 +800,9 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         stiffness: f32,
         bone_velocities: &[(u16, [f32; 3], [f32; 3])],
     );
+    fn adjust_world_reputation(&mut self, _delta: i32) -> i32 {
+        0
+    }
     fn set_wearable_prop(
         &mut self,
         actor: EntityHandle,
@@ -10991,8 +10994,15 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
     }
 
     fn exec_economy_domain(&mut self, cmd: &SceneCommand) {
-        if let SceneCommand::Economy(EconomyCommand::AdjustCashCents { delta_cents }) = cmd {
-            let _ = self.ops.adjust_cash_cents(*delta_cents);
+        if let SceneCommand::Economy(econ) = cmd {
+            match econ {
+                EconomyCommand::AdjustCashCents { delta_cents } => {
+                    let _ = self.ops.adjust_cash_cents(*delta_cents);
+                }
+                EconomyCommand::AdjustWorldReputation { delta } => {
+                    let _ = self.ops.adjust_world_reputation(*delta);
+                }
+            }
         }
     }
 

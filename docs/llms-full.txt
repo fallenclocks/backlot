@@ -132,6 +132,8 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.set_wanted_level(level) -> boolean` *(`0..=6`)*
 - `host.emit_shocking_event(event_type_str, x, y, z, radius_m, source_actor?) -> boolean`
 - `host.instruct_ped_reaction(actor_handle, reaction_str, target_actor?) -> boolean` *(`"flee" | "investigate" | "dialogue" | "calm"`)*
+- `host.get_world_reputation() -> integer`
+- `host.adjust_world_reputation(delta) -> boolean` *(`-1000..=1000`)*
 - `host.submit_scene_input(scene_handle, role, action) -> boolean`
 - `host.jump_to_node(scene_handle, node_id, opts?) -> boolean` *(optional `opts = { match_mode = "none" | "best_pose" | "match_phase" }`)*
 - `host.set_scene_phase_warp(scene_handle, profile) -> boolean` *(`profile`: `"linear" | "snap_apex" | "heavy_impact" | "beat_synced"` or `0..3`)*

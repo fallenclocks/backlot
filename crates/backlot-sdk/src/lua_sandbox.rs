@@ -1645,6 +1645,32 @@ impl LuaPluginSandbox {
             })?,
         )?;
 
+        let qs_rep = Arc::clone(&query_state);
+        host.set(
+            "get_world_reputation",
+            lua.create_function(move |_, ()| {
+                let qs = qs_rep
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+                Ok(qs.world_reputation as i64)
+            })?,
+        )?;
+
+        let st_rep = Arc::clone(&staged_triggers);
+        host.set(
+            "adjust_world_reputation",
+            lua.create_function(move |_, delta: i32| {
+                if delta == 0 || delta.abs() > 1000 {
+                    return Ok(false);
+                }
+                let mut guard = st_rep.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                guard.push(DeferredPluginAction::AdjustWorldReputation { delta });
+                Ok(true)
+            })?,
+        )?;
+
         let st_euph = Arc::clone(&staged_triggers);
         host.set(
             "trigger_euphoria",
@@ -4875,5 +4901,71 @@ mod tests {
             &actions[4],
             DeferredPluginAction::InstructPedReaction { .. }
         ));
+    }
+
+    #[test]
+    fn m3_world_reputation_and_preferred_owner_prompt_dispatch() {
+        let sb = LuaPluginSandbox::new("m3_rep_lua", DEFAULT_LUA_MEMORY_BYTES, 10_000).unwrap();
+        sb.load_script(
+            r#"
+            function on_tick_1hz(ev)
+                assert(host.get_world_reputation() == -120)
+                assert(host.adjust_world_reputation(45) == true)
+                assert(host.adjust_world_reputation(0) == false)
+                assert(host.adjust_world_reputation(5000) == false)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let qs = HookQueryState {
+            world_reputation: -120,
+            ..Default::default()
+        };
+        let mut ctx = HookDispatchContext::with_query_state(vec![], qs);
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 1, 0, 0, 0);
+        assert_eq!(sb.invoke_hook(&ev, &mut ctx), Ok(HookResult::Handled));
+        let actions = ctx.drain_actions();
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            DeferredPluginAction::AdjustWorldReputation { delta: 45 }
+        ));
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let mut dispatcher = crate::hooks::HookDispatcher::new(3);
+        let greedy_hash = hash_canonical_str("greedy");
+        let owner_hash = hash_canonical_str("owner");
+        let seen_greedy = std::sync::Arc::clone(&seen);
+        dispatcher.register(
+            HookKind::OnPromptSelected,
+            "greedy",
+            greedy_hash,
+            10,
+            Box::new(move |_ev, _ctx| {
+                seen_greedy.lock().unwrap().push("greedy");
+                Ok(HookResult::Handled)
+            }),
+        );
+        let seen_owner = std::sync::Arc::clone(&seen);
+        dispatcher.register(
+            HookKind::OnPromptSelected,
+            "owner",
+            owner_hash,
+            0,
+            Box::new(move |_ev, _ctx| {
+                seen_owner.lock().unwrap().push("owner");
+                Ok(HookResult::Handled)
+            }),
+        );
+
+        let mut dctx = HookDispatchContext::new(vec![]);
+        let pev = HookEvent::new(HookKind::OnPromptSelected, 2, 0, 1, hash_canonical_str("my_prompt"));
+        assert_eq!(
+            dispatcher.dispatch_preferred_owner(&pev, &mut dctx, Some(owner_hash)),
+            Ok(HookResult::Handled)
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["owner"]);
     }
 }

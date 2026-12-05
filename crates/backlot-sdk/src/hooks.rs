@@ -270,6 +270,9 @@ pub enum DeferredPluginAction {
         reaction_hash: u64,
         target: Option<u64>,
     },
+    AdjustWorldReputation {
+        delta: i32,
+    },
 }
 
 /// Shared read-only AddressLib + NativeCrossmap lookup table for v0.6+ plugins.
@@ -472,6 +475,7 @@ pub struct HookQueryState {
     pub menu_values: BTreeMap<u64, backlot_menu::MenuConfigValue>,
     pub text_prompt_results: BTreeMap<u64, String>,
     pub environment: EnvironmentQuerySnapshot,
+    pub world_reputation: i32,
 }
 
 /// Host staging buffer passed to hooks during dispatch.
@@ -957,6 +961,11 @@ impl HookDispatchContext {
                     return SdkStatus::InvalidHandle;
                 }
             }
+            DeferredPluginAction::AdjustWorldReputation { delta } => {
+                if *delta == 0 || delta.abs() > 1000 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
         }
         self.deferred.push(action);
         SdkStatus::Ok
@@ -1308,6 +1317,17 @@ impl HookDispatcher {
         event: &HookEvent,
         ctx: &mut HookDispatchContext,
     ) -> Result<HookResult, SdkStatus> {
+        self.dispatch_preferred_owner(event, ctx, None)
+    }
+
+    /// Dispatch `event`, prioritizing hooks owned by `preferred_owner_hash` before falling back
+    /// to other plugins (preventing higher-priority unrelated mods from hijacking prompt clicks).
+    pub fn dispatch_preferred_owner(
+        &mut self,
+        event: &HookEvent,
+        ctx: &mut HookDispatchContext,
+        preferred_owner_hash: Option<u64>,
+    ) -> Result<HookResult, SdkStatus> {
         if self.in_dispatch {
             return Err(SdkStatus::ReentrancyDenied);
         }
@@ -1318,8 +1338,26 @@ impl HookDispatcher {
 
         let mut final_result = HookResult::PassThrough;
         let mut new_diags = Vec::new();
+        let owner_filter = preferred_owner_hash.filter(|&h| h != 0);
         if let Some(chain) = self.chains.get_mut(&kind) {
-            for hook in chain.iter_mut() {
+            let mut order: Vec<usize> = Vec::with_capacity(chain.len());
+            if let Some(owner) = owner_filter {
+                for (idx, hook) in chain.iter().enumerate() {
+                    if hook.plugin_id_hash == owner {
+                        order.push(idx);
+                    }
+                }
+                for (idx, hook) in chain.iter().enumerate() {
+                    if hook.plugin_id_hash != owner {
+                        order.push(idx);
+                    }
+                }
+            } else {
+                order.extend(0..chain.len());
+            }
+
+            for idx in order {
+                let hook = &mut chain[idx];
                 if hook.disabled {
                     continue;
                 }
