@@ -416,3 +416,10 @@ Exclude `.blend` source files, `.git/`, and temporary test traces from the relea
 | `W0202` | Warning | Non-standard `[blender]` convention (recommended: `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`). |
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |
 | `W0206` | Warning | Bare `bone_mask` name collision across multiple loaded packs; qualify with `<pack.id>:<mask_name>` (e.g., `acme.shared-masks:upper_body_additive`). |
+
+---
+
+## 7. Contact-Aware Motion Import & In-Game Live Pose Composer (Tier 3)
+
+- **Headless Motion Import (`backlot-cli import-motion`):** Converts `.bvh` or SMPL / video-pose `.json` captures onto `rage9_biped_v1` with automatic `YUpRh -> ZUpRh` transform, unit scaling (`m`/`cm`/`mm`), floor/hand contact detection, analytic 2-bone leg IK foot-skate elimination, physiological ROM clamping, and Interaction-Mesh synthesis (`backlot-cli import-motion capture.bvh -o pack/clips/out.bclip --emit-manifest pack/manifest.toml`).
+- **Live Pose & Spline Composer (`backlot-cli live compose`):** Poser workflow over Studio IPC (`127.0.0.1:7879`) pairing Direct Touch IK grabs (`backlot-cli live direct-touch grab ...`) with live keyframe capture, Catmull-Rom + SLERP timeline scrubbing, and atomic export to `.bclip` + `manifest.toml` + `<clip_id>.composer.json` for 1-click Blender round-trip (`backlot-cli live compose start|keyframe|scrub|export`).

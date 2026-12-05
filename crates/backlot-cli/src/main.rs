@@ -5,6 +5,7 @@ mod devtools_cli;
 mod diagnostics;
 mod import_motion_cli;
 mod live_cli;
+mod package_cli;
 mod physics_test_cli;
 mod qa_cli;
 mod scaffold;
@@ -1302,6 +1303,12 @@ log_file = "BacklotLoader.log"
 "#;
 
 fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
+    if let Some(conflict_dir) = flag_value(args, "--check-conflicts") {
+        return package_cli::cmd_check_conflicts(Path::new(conflict_dir), format);
+    }
+    if let Some(pack_dir) = flag_value(args, "--pack") {
+        return package_cli::cmd_package_single_mod(Path::new(pack_dir), args, format);
+    }
     let mut report = DiagnosticReport::new("package");
     let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("dist/backlot-release"));
     let version = flag_value(args, "--version").unwrap_or("0.1.0");

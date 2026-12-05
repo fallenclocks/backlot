@@ -27,7 +27,7 @@ cargo run -p backlot-cli -- new anim-pack acme.starter-anims --dir ./mods
 # Conditional override / wardrobe pack
 cargo run -p backlot-cli -- new override-pack acme.starter-overrides --dir ./mods
 
-# Native C++17 or Rust cdylib plugin (C-ABI v0.9)
+# Native C++17 or Rust cdylib plugin (C-ABI v0.10)
 cargo run -p backlot-cli -- new cpp-plugin acme.native-cpp --dir ./mods
 cargo run -p backlot-cli -- new rust-plugin acme.native-rust --dir ./mods
 ```
@@ -92,4 +92,22 @@ cargo run -p backlot-cli -- doctor --game-root "<GAME_DIR>" --bundle support.zip
 
 # Manage crash-loop Safe Mode and O(log N) binary-search mod bisection
 cargo run -p backlot-cli -- safe-mode bisect-start --game-root "<GAME_DIR>"
+```
+
+---
+
+## 7. Import Motion, Compose Live & Package for Nexus/MO2
+
+```bash
+# Convert BVH or SMPL pose JSON directly to `.bclip` + lint-clean manifest.toml
+backlot-cli import-motion walk.bvh -o mods/acme.walk/clips/walk.bclip --emit-manifest mods/acme.walk/manifest.toml
+
+# Capture live keyframes & scrub splines over Studio IPC (`127.0.0.1:7879`)
+backlot-cli live compose start --clip-id duet --fps 30
+backlot-cli live compose keyframe --time 0.0
+backlot-cli live compose export --out-dir ./dist/duet-pack
+
+# Build a ready-to-upload Nexus / MO2 / Vortex ZIP + check USVFS conflicts
+backlot-cli package --pack ./mods/acme.walk --out ./dist --zip
+backlot-cli package --check-conflicts "<GAME_DIR>/Backlot/packs"
 ```

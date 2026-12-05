@@ -9,7 +9,7 @@ Backlot follows a two-phase release strategy designed around **Grand Theft Auto 
 *Goal: Build release artifact history, validate headless tooling, and host human + AI documentation while the repository remains private until GTA VI PC launches.*
 
 - **Repository Visibility:** Private on GitHub (`fallenclocks/backlot`) until GTA VI PC launch; dual-licensed `MIT OR Apache-2.0`.
-- **Versioning:** Keep workspace crates at `0.1.0` (`0.1.0-preview.N` git tags) while C-ABI advances independently (`ABI_MAJOR = 0`, `ABI_MINOR = 9`).
+- **Versioning:** Keep workspace crates at `0.1.0` (`0.1.0-preview.N` git tags) while C-ABI advances independently (`ABI_MAJOR = 0`, `ABI_MINOR = 10`).
 - **Documentation Hosting (GitHub Pages via `mdBook`):**
   - Workflow: `.github/workflows/docs.yml` builds `book.toml` + `docs/SUMMARY.md` on every push to `main` (or manual dispatch), bundles `docs/llms.txt` and `schemas/*.schema.json` into the published site root, and deploys to GitHub Pages.
   - Serves both **human readers** (`mdBook` searchable multi-track guides) and **AI coding agents** (`/llms.txt`, `docs/llms-full.txt`, and `/schemas/{manifest,plugin,menu}.schema.json`).
@@ -48,6 +48,24 @@ Backlot follows a two-phase release strategy designed around **Grand Theft Auto 
 
 ```sh
 # 1. Ensure CI is green and CHANGELOG.md is updated
-git tag -a v0.1.0-preview.6 -m "Backlot 0.1.0-preview.6 (C-ABI v0.9)"
+git tag -a v0.1.0-preview.6 -m "Backlot 0.1.0-preview.6 (C-ABI v0.10)"
 git push origin v0.1.0-preview.6
 ```
+
+---
+
+## Mod Author Publishing Checklist (Nexus Mods / MO2 / Vortex)
+
+Every third-party pack or plugin uses Backlot's zero-residue USVFS layout (`<GAME_ROOT>/Backlot/{packs,plugins}/<mod_id>/`) so disabling or uninstalling leaves zero leftover game files and stacks mods cleanly with zero manual TOML merging:
+
+1. **Lint & Audit:** `backlot-cli lint ./my-mod --format json` and `backlot-cli audit ./my-mod --matrix full`.
+2. **Stage + ZIP Archive:**
+   ```bash
+   backlot-cli package --pack ./my-mod --out ./dist --zip
+   ```
+   Generates `<OUT>/<mod_id>/` (containing `Backlot/{packs,plugins}/<mod_id>/`, `fomod/{info.xml,ModuleConfig.xml}`, and `NEXUS_INSTALL_MANIFEST.json`) plus `<OUT>/<mod_id>-v<version>.zip` ready for Nexus Mods / MO2 / Vortex upload.
+3. **Check Multi-Mod USVFS Conflicts:**
+   ```bash
+   backlot-cli package --check-conflicts "<GAME_ROOT>/Backlot/packs"
+   ```
+   Verifies deterministic load order, dependency satisfaction (`E0913`), unique `[pack].id` (`E0910`), scene ID collisions (`W0911`), and clean `[sockets]` / `[[overrides]]` layering (`I0912`).
