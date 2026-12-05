@@ -4214,6 +4214,10 @@ pub struct Win32Rage9Ops {
     in_command_batch: bool,
     /// Lossless meta-ped component snapshots backing `OutfitPoolHandle` (`handle_id -> (ped, comps)`).
     live_outfit_snapshots: BTreeMap<u64, (i32, Vec<Rdr2ComponentSnapshot>)>,
+    /// Active native `GarmentActionKind::ExpressionSquash` weights keyed by `(ped, expression_hash)`.
+    garment_expression_squashes: BTreeMap<(i32, u32), f32>,
+    /// Active native `GarmentActionKind::SubMeshMask` chunk masks keyed by `(ped, slot_id)`.
+    garment_submesh_masks: BTreeMap<(i32, u8), u32>,
     /// Queued vehicle spawns awaiting async `REQUEST_MODEL` / `HAS_MODEL_LOADED` completion.
     pending_vehicle_spawns: Vec<(u32, [f32; 3], f32, u8)>,
     /// Queued prop attachments awaiting async `REQUEST_MODEL` / `HAS_MODEL_LOADED` completion.
@@ -4316,6 +4320,8 @@ impl Win32Rage9Ops {
             skeleton_state_dirty: false,
             in_command_batch: false,
             live_outfit_snapshots: BTreeMap::new(),
+            garment_expression_squashes: BTreeMap::new(),
+            garment_submesh_masks: BTreeMap::new(),
             pending_vehicle_spawns: Vec::new(),
             pending_prop_attaches: Vec::new(),
             attached_live_props: BTreeMap::new(),
@@ -4460,6 +4466,18 @@ impl Win32Rage9Ops {
         snap: LiveEntitySkeletonSnapshot,
     ) {
         self.test_skeleton_snapshots.insert(entity_id, snap);
+    }
+
+    /// Active `GarmentActionKind::ExpressionSquash` weight stored for `(ped, expression_hash)`.
+    pub fn active_garment_expression_squash(&self, ped: i32, expression_hash: u32) -> Option<f32> {
+        self.garment_expression_squashes
+            .get(&(ped, expression_hash))
+            .copied()
+    }
+
+    /// Active `GarmentActionKind::SubMeshMask` chunk mask stored for `(ped, slot_id)`.
+    pub fn active_garment_submesh_mask(&self, ped: i32, slot_id: u8) -> Option<u32> {
+        self.garment_submesh_masks.get(&(ped, slot_id)).copied()
     }
 
     fn resolve_or_refresh_cached_skeleton(&mut self, entity_id: i32) -> Option<CachedLiveSkeleton> {
@@ -5197,7 +5215,13 @@ impl Win32Rage9Ops {
         ok
     }
 
-    fn flush_ped_variation(&self, ped: i32) -> bool {
+    fn flush_ped_variation(&mut self, ped: i32) -> bool {
+        // UPDATE_PED_VARIATION reallocates CPedDrawable / crSkeleton: invalidate cached pointers
+        // immediately so worker-thread crSkeleton hooks never write into freed memory.
+        self.live_skeleton_cache.remove(&ped);
+        if self.mode == LiveBackendMode::StubFallback {
+            return true;
+        }
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
         self.call_native_readonly(
@@ -6843,6 +6867,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
 
     fn restore_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
         if let Some((ped, saved)) = self.live_outfit_snapshots.remove(&handle.0) {
+            self.garment_expression_squashes
+                .retain(|&(p, _), _| p != ped);
+            self.garment_submesh_masks.retain(|&(p, _), _| p != ped);
             let _ = self.restore_ped_shop_components(ped, &saved);
         }
         self.inner.restore_outfit_snapshot(handle)
@@ -8201,10 +8228,34 @@ impl Rage9NativeOps for Win32Rage9Ops {
     ) {
         self.inner
             .apply_garment_action(actor, slot_id, state_id, action, thickness_mm);
+        let ped = Self::resolve_entity_id(actor);
+        if ped != 0 {
+            match action {
+                GarmentActionKind::ExpressionSquash {
+                    expression_id,
+                    value,
+                } => {
+                    if value.is_finite() && value.abs() >= 1e-4 {
+                        self.garment_expression_squashes
+                            .insert((ped, expression_id), value.clamp(-2.0, 2.0));
+                    } else {
+                        self.garment_expression_squashes
+                            .remove(&(ped, expression_id));
+                    }
+                }
+                GarmentActionKind::SubMeshMask { hide_chunk_bits } => {
+                    if hide_chunk_bits == 0 {
+                        self.garment_submesh_masks.remove(&(ped, slot_id));
+                    } else {
+                        self.garment_submesh_masks.insert((ped, slot_id), hide_chunk_bits);
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.mode == LiveBackendMode::StubFallback {
             return;
         }
-        let ped = Self::resolve_entity_id(actor);
         if ped == 0 {
             return;
         }
@@ -8287,7 +8338,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     needs_flush = ok;
                 }
             }
-            GarmentActionKind::ExpressionSquash { .. } | GarmentActionKind::SubMeshMask { .. } => {}
+            GarmentActionKind::ExpressionSquash { .. } | GarmentActionKind::SubMeshMask { .. } => {
+                // Applied by pre-expression `crFrame` hook / VS2 `grmModel` draw filter without
+                // reallocating CPedDrawable unless component geometry changed.
+            }
         }
 
         let flushed = if needs_flush {
@@ -16519,5 +16573,67 @@ mod tests {
         assert_eq!(stub_calib.prop_sockets.len(), 2);
         assert_eq!(stub_calib.landmarks.len(), 4);
         assert_eq!(stub_calib.prop_geometries.len(), 1);
+    }
+
+    #[test]
+    fn vs3_flush_ped_variation_invalidates_cache_and_tracks_squash_submesh() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let actor = EntityHandle::new(77, 1);
+        ops.live_skeleton_cache.insert(
+            77,
+            CachedLiveSkeleton {
+                entity_ptr: 0x1000,
+                cr_skeleton_ptr: 0x2000,
+                total_bones: 120,
+                skel_scale: 1.0,
+                bones_by_engine_id: BTreeMap::new(),
+                bones_by_resolved_id: BTreeMap::new(),
+                root_bone: None,
+                spine_root_bone: None,
+                self_collision: SelfCollisionArmIndices::default(),
+                canonical_bone_indices: Vec::new(),
+                composite_parents: Vec::new(),
+                rest_metrics: SkeletonMetrics::preset_average(),
+                calibrated_heel_mm: None,
+                canon_to_rest_obj_rot: DEFAULT_CANON_TO_REST_OBJ_ROT,
+                live_root_rest_rot: [0.0, 0.0, 0.0, 1.0],
+                canon_to_rest_yaw_deg: 180.0,
+                skeleton_sig_hash: 1,
+                base_body_upper_hash: 0,
+                base_body_lower_hash: 0,
+                cached_at_tick: 1,
+            },
+        );
+        assert!(ops.resolve_actor_native_binding(actor).is_some());
+
+        // ExpressionSquash & SubMeshMask are tracked natively (no longer no-op arms).
+        ops.apply_garment_action(
+            actor,
+            8,
+            2,
+            GarmentActionKind::ExpressionSquash {
+                expression_id: 0xCAFE_0001,
+                value: -0.65,
+            },
+            4.0,
+        );
+        ops.apply_garment_action(
+            actor,
+            8,
+            2,
+            GarmentActionKind::SubMeshMask {
+                hide_chunk_bits: 0x0000_00F3,
+            },
+            4.0,
+        );
+        assert_eq!(
+            ops.active_garment_expression_squash(77, 0xCAFE_0001),
+            Some(-0.65)
+        );
+        assert_eq!(ops.active_garment_submesh_mask(77, 8), Some(0x0000_00F3));
+
+        // Flushing ped variation invalidates `live_skeleton_cache[77]` immediately to avoid dangling crSkeleton*.
+        assert!(ops.flush_ped_variation(77));
+        assert!(ops.resolve_actor_native_binding(actor).is_none());
     }
 }

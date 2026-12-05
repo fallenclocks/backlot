@@ -274,3 +274,19 @@ Before publishing a custom body or framework pack:
    cargo run -p backlot-cli -- audit packs/<your.pack> --matrix fast --render-sheet /tmp/audit_sheets --format json
    ```
 3. **Verify in 3D Live Studio or Live Game (`[F9]`):** Preview corridor splines, keep-out planes, elliptical openings, and `GarmentRefitMode` compression via `backlot-cli studio` (`127.0.0.1:7878`) or the in-game `[F9]` Body Calibrator.
+
+---
+
+## 8. VS3 Live `fiDevice` VFS, NPC Surface Inspection & Zero-Graft Native Mode
+
+Backlot **VS3** (`crates/backlot-vfs`, `crates/backlot-stage::npc_graft`) preserves every NPC's native head, hair, face, voice, and outer wardrobe while dynamically equipping or binding modular anatomical corridors:
+
+1. **Zero-Alloc `BacklotFiDevice` & Lazy Tree-Preserving `.ymt` Patching:**
+   - Mounted `.ydd`/`.yft`/`.ytd` RSC7 overrides (`parse_rsc7_header`) are preloaded on mount into immutable `Arc<[u8]>` buffers so RAGE `pgStreamer` `read_bulk` calls perform **zero** file opens or heap allocations.
+   - `[[meta_patches]]` targeting unmounted vanilla files (such as `common:/data/metapeds.ymt`) are stored as `PendingMetaPatchRule` entries and composed lazily at `BacklotFiDevice::open_with_base` via `patch_rage_xml_preserving_tree`, preserving attributes, comments, and nested `<Item>` subtrees without shadowing base game files.
+2. **Dynamic Nearby NPC Surface Inspection (`inspect_npc_surface_from_staged_mesh`):**
+   - Inspects CPU-staged `bodies_lower` / `bodies_upper` vertices captured at `fiDevice`/`RSC7` stream-in (never loose `lowr` trousers or synchronous DX12 VRAM readbacks) in `SKEL_Pelvis`-local coordinates alongside `crSkeleton` `sub1` mouth landmarks in `SKEL_Head`-local space.
+   - Extracts `pelvis_anterior_m`, `pelvis_posterior_m`, `pelvis_half_width_m`, `perineal_z_offset_m`, `proportion_scale`, and `oral_mouth_center_head_local`.
+3. **Skin-Matched Modular `.ydd` Grafting vs. GTA VI Zero-Graft Binding (`plan_npc_modular_graft`):**
+   - For unmodified RDR2 NPCs lacking interior corridors, attaches `ModularGraftComponentSpec` modules inheriting `PedNativeSkinShaderBinding` (`palette_hash`, `tint0..2`, `albedo_tex_hash`, `normal_tex_hash`, `material_tex_hash`, `wetness_norm`) directly from the ped's live shader state.
+   - When `native_corridor_vertex_count >= NATIVE_MODELED_CORRIDOR_MIN_VERTICES` (12) — e.g. GTA VI RAGE 9 native modeled bodies — or when a Tier 1 custom body is already bound, automatically returns `ModularGraftDecision::ZeroGraftNativeBind` so VS2 GPU deformers and corridors bind directly onto native vertices.

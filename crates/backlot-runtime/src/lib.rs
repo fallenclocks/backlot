@@ -1336,6 +1336,7 @@ pub struct RuntimeHost<B: GameBridge> {
     pub direct_clips: DirectClipPlayer,
     pub pose_composer: Option<backlot_stage::PoseComposerSession>,
     pub vfs_snapshot: Arc<VfsMountSnapshot>,
+    pub fi_device: backlot_vfs::BacklotFiDevice,
     pub pool_plan: PoolAdjustmentPlan,
     pub world_swaps: WorldSwapEngine,
     pub mlo_carve_outs: Vec<MloCarveOutSpec>,
@@ -1588,6 +1589,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             direct_clips: DirectClipPlayer::new(),
             pose_composer: None,
             vfs_snapshot: Arc::new(VfsMountSnapshot::default()),
+            fi_device: backlot_vfs::BacklotFiDevice::new(),
             pool_plan: PoolAdjustmentPlan::default(),
             world_swaps: WorldSwapEngine::default(),
             mlo_carve_outs: Vec::new(),
@@ -5674,39 +5676,59 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
+        let mut lazy_patches: BTreeMap<String, Vec<backlot_vfs::PendingMetaPatchRule>> =
+            BTreeMap::new();
         for (vpath, plist) in &grouped_patches {
-            let mut doc = if let Ok(Some(raw_bytes)) = base_snap.read_virtual(vpath) {
+            if let Ok(Some(raw_bytes)) = base_snap.read_virtual(vpath) {
                 let txt = String::from_utf8_lossy(&raw_bytes);
                 let trimmed = txt.trim_start();
-                if trimmed.starts_with('<') {
-                    MetaDocument::from_rage_xml_str(&txt).unwrap_or_default()
+                let refs: Vec<(&str, &MetaPatchSpec)> =
+                    plist.iter().map(|(pid, p)| (*pid, p)).collect();
+                let (is_xml, encoded) = if trimmed.starts_with('<') {
+                    if let Ok((patched_xml, _)) =
+                        backlot_vfs::patch_rage_xml_preserving_tree(&txt, &refs)
+                    {
+                        (true, patched_xml.into_bytes())
+                    } else {
+                        let mut doc = MetaDocument::from_rage_xml_str(&txt).unwrap_or_default();
+                        let _ = doc.apply_patches(&refs);
+                        (true, doc.to_rage_xml_string("BacklotMeta").into_bytes())
+                    }
                 } else if trimmed.starts_with('{') {
-                    MetaDocument::from_json_bytes(&raw_bytes).unwrap_or_default()
+                    let mut doc = MetaDocument::from_json_bytes(&raw_bytes).unwrap_or_default();
+                    let _ = doc.apply_patches(&refs);
+                    (false, doc.to_json_bytes().unwrap_or_default())
                 } else {
-                    MetaDocument::from_toml_str(&txt).unwrap_or_default()
+                    let mut doc = MetaDocument::from_toml_str(&txt).unwrap_or_default();
+                    let _ = doc.apply_patches(&refs);
+                    (false, doc.to_json_bytes().unwrap_or_default())
+                };
+                let _ = final_builder.mount_virtual_bytes(
+                    "backlot.vfs.patched",
+                    vpath,
+                    1000,
+                    Some(if is_xml { "xml" } else { "json" }.to_string()),
+                    encoded,
+                );
+            } else {
+                // VS3 Guardrail #2: NEVER construct an empty MetaDocument::new() that would shadow
+                // an unmounted base game `.ymt`/`.meta`. Register lazy open-time patches over
+                // RAGE's real underlying bytes via `BacklotFiDevice` instead.
+                let list = lazy_patches.entry(vpath.clone()).or_default();
+                for (pid, p) in plist {
+                    list.push(backlot_vfs::PendingMetaPatchRule {
+                        virtual_path: vpath.clone(),
+                        pack_id: (*pid).to_string(),
+                        patch: p.clone(),
+                    });
                 }
-            } else {
-                MetaDocument::new()
-            };
-            let refs: Vec<(&str, &MetaPatchSpec)> =
-                plist.iter().map(|(pid, p)| (*pid, p)).collect();
-            let _report = doc.apply_patches(&refs);
-            let is_xml = vpath.ends_with(".xml") || vpath.ends_with(".meta");
-            let encoded = if is_xml {
-                doc.to_rage_xml_string("BacklotMeta").into_bytes()
-            } else {
-                doc.to_json_bytes().unwrap_or_default()
-            };
-            let _ = final_builder.mount_virtual_bytes(
-                "backlot.vfs.patched",
-                vpath,
-                1000,
-                Some(if is_xml { "xml" } else { "json" }.to_string()),
-                encoded,
-            );
+            }
         }
 
         let snap = final_builder.build();
+        if let Err(err) = self.fi_device.rebuild_from_snapshot(&snap, lazy_patches) {
+            self.log_msg("WARN", "vfs", &format!("BacklotFiDevice rebuild failed: {err}"));
+        }
         for conflict in &base_snap.conflicts {
             self.log_msg(
                 "WARN",
@@ -19005,5 +19027,134 @@ looping = true
             ),
             backlot_native::GBufferDeformDecision::ReuseTransientVb { actor_slot: 0, .. }
         ));
+    }
+
+    #[test]
+    fn vs3_fidevice_lazy_xml_patching_garment_layering_and_npc_modular_grafting() {
+        let tmp = std::env::temp_dir().join(format!("backlot_vs3_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        std::fs::create_dir_all(&game_root).unwrap();
+        std::fs::write(game_root.join("RDR2.exe"), b"MZ").unwrap();
+        let paths = BacklotPaths::resolve(&game_root, Some(data_root));
+        paths.ensure_dirs().unwrap();
+
+        let pack_dir = paths.packs_dir.join("vs3_pack");
+        std::fs::create_dir_all(pack_dir.join("vfs/bodies")).unwrap();
+        let mut rsc7 = vec![0u8; 32];
+        rsc7[0..4].copy_from_slice(&backlot_vfs::RSC7_MAGIC.to_le_bytes());
+        rsc7[4..8].copy_from_slice(&7u32.to_le_bytes());
+        rsc7[8..12].copy_from_slice(&1u32.to_le_bytes());
+        rsc7[12..16].copy_from_slice(&1u32.to_le_bytes());
+        rsc7[16..].copy_from_slice(b"GRAFT_PELVIS_YDD");
+        std::fs::write(pack_dir.join("vfs/bodies/graft_pelvis.ydd"), &rsc7).unwrap();
+
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+
+[pack]
+id = "acme.vs3-graft"
+name = "VS3 FiDevice & Graft Pack"
+version = "0.1.0"
+authors = ["Backlot Tests"]
+min_framework_version = "0.1.0"
+
+[[vfs_mounts]]
+virtual_path = "platform:/models/cdimages/graft_pelvis.ydd"
+source_path = "vfs/bodies/graft_pelvis.ydd"
+priority = 10
+
+[[meta_patches]]
+id = "metaped_slot_patch"
+domain = "metapeds"
+target_virtual_path = "common:/data/metapeds.ymt"
+record_key = "a_f_m_valtownfolk_01"
+ops = [{ op = "set_field", field = "BareBodyHash", value = 998877 }]
+"#,
+        )
+        .unwrap();
+
+        let bridge = MockBridge::new(1.0 / 60.0);
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.load_from_paths(&paths, 1).expect("load_from_paths");
+
+        // Guardrail #2: unmounted base file is NOT shadowed by an empty MetaDocument in vfs_snapshot.
+        assert_eq!(
+            host.vfs_snapshot
+                .read_virtual("common:/data/metapeds.ymt")
+                .unwrap(),
+            None
+        );
+        assert!(host
+            .fi_device
+            .has_override_or_patch("common:/data/metapeds.ymt"));
+        assert!(host
+            .fi_device
+            .has_override_or_patch("platform:/models/cdimages/graft_pelvis.ydd"));
+
+        // Opening mounted RSC7 graft YDD streams via zero-alloc ReadBulk.
+        let h_ydd = host
+            .fi_device
+            .open_preloaded("platform:/models/cdimages/graft_pelvis.ydd")
+            .unwrap()
+            .expect("mounted ydd handle");
+        assert_eq!(host.fi_device.rsc7_info(h_ydd).unwrap().version, 7);
+        let mut buf = [0u8; 16];
+        assert_eq!(host.fi_device.read_bulk(h_ydd, 16, &mut buf), 16);
+        assert_eq!(&buf, b"GRAFT_PELVIS_YDD");
+        assert!(host.fi_device.close(h_ydd));
+
+        // Opening unmounted metapeds.ymt with RAGE's native XML bytes lazily applies the patch
+        // while preserving nested <Item> sub-elements and opening attributes.
+        let vanilla_ymt = r#"<CPedModelInfo__InitDataList><Item type="CPedModelInfo__InitData"><Name>a_f_m_valtownfolk_01</Name><Sub><Item><Tag>keep</Tag></Item></Sub></Item></CPedModelInfo__InitDataList>"#;
+        let h_ymt = host
+            .fi_device
+            .open_with_base("common:/data/metapeds.ymt", || {
+                Some(vanilla_ymt.as_bytes().to_vec())
+            })
+            .unwrap()
+            .expect("lazy ymt handle");
+        let ymt_len = host.fi_device.file_size(h_ymt).unwrap();
+        let mut ymt_bytes = vec![0u8; ymt_len];
+        assert_eq!(host.fi_device.read_bulk(h_ymt, 0, &mut ymt_bytes), ymt_len);
+        let patched = String::from_utf8(ymt_bytes).unwrap();
+        assert!(patched.contains("<Item type=\"CPedModelInfo__InitData\">"));
+        assert!(patched.contains("<Tag>keep</Tag>"));
+        assert!(patched.contains("<BareBodyHash value=\"998877\" />"));
+        assert!(host.fi_device.close(h_ymt));
+
+        // Guardrail #4: dynamic NPC inspection + skin-matched graft vs GTA VI zero-graft.
+        let sample = backlot_stage::StagedBodyMeshSample {
+            pelvis_local_vertices: vec![[-0.16, -0.09, -0.05], [0.16, 0.11, -0.085]],
+            sub1_mouth_landmarks_head_local: vec![[0.0, -0.08, -0.036]],
+            native_corridor_vertex_count: 0,
+            skeleton_height_scale: 1.0,
+        };
+        let decision = backlot_stage::plan_npc_modular_graft(
+            EntityHandle::new(9, 1),
+            &sample,
+            backlot_stage::PedNativeSkinShaderBinding {
+                palette_hash: 0x1234,
+                tint0: 2,
+                ..Default::default()
+            },
+            false,
+            &[backlot_stage::ModularGraftComponentSpec {
+                target: backlot_stage::ModularGraftAttachTarget::PelvisLower,
+                vfs_virtual_path: "platform:/models/cdimages/graft_pelvis.ydd".into(),
+                attach_bone_name: "SKEL_Pelvis".into(),
+                metaped_drawable_hash: 0x5678,
+                perimeter_snap_radius_m: 0.04,
+            }],
+        );
+        assert!(matches!(
+            decision,
+            backlot_stage::ModularGraftDecision::AttachSkinMatchedGraft(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

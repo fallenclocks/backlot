@@ -34,6 +34,7 @@ pub mod manifest;
 pub mod material_feedback;
 pub mod micro_life;
 pub mod motion_import;
+pub mod npc_graft;
 pub mod nudge;
 pub mod pack_loader;
 pub mod pose_composer;
@@ -220,6 +221,12 @@ pub use motion_import::{
     render_imported_manifest_toml, BvhChannel, ContactInterval, MotionImportError,
     MotionImportOptions, MotionImportReport, MotionImportResult, ParsedJoint, ParsedJointSample,
     ParsedMotion, SourceUpAxis, MAX_MOTION_IMPORT_BYTES, MAX_MOTION_JOINTS,
+};
+pub use npc_graft::{
+    inspect_npc_surface_from_staged_mesh, plan_npc_modular_graft, AttachedModularGraft,
+    ModularGraftAttachTarget, ModularGraftComponentSpec, ModularGraftDecision, ModularGraftPlan,
+    NpcSurfaceAnatomyProfile, PedNativeSkinShaderBinding, StagedBodyMeshSample, ZeroGraftReason,
+    NATIVE_MODELED_CORRIDOR_MIN_VERTICES, REFERENCE_PELVIS_HALF_WIDTH_M,
 };
 pub use pose_composer::{
     capture_actor_local_poses, ComposerBonePose, ComposerPropPose, PoseComposerKeyframe,

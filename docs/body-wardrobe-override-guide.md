@@ -226,3 +226,11 @@ cargo run -p backlot-cli -- lint packs/<your.pack>/body_profile.toml --format js
 ```
 
 During live testing, click **Hot-Reload Packs** in Backlot Live Studio (or send `HotReloadPacks` over Studio IPC) to reload your pack in-place.
+
+---
+
+## 6. VS3 Native Wardrobe Layering, MetaPed Slots & Cache Safety
+
+- **`BodySwapSlotMapping` MetaPed Hashes:** In addition to `component_id` / `drawable_id`, slots accept `metaped_drawable_hash`, `metaped_albedo_hash`, `metaped_normal_hash`, `metaped_material_hash`, `metaped_palette_hash`, and `bare_body_fallback_hash` so Stage 1 trouser removal pairs cleanly with a bare `bodies_lower` slot without hollow culled hips/thighs.
+- **`GarmentActionKind::ExpressionSquash` & `SubMeshMask`:** Tracked natively per `(ped, expression_id)` and `(ped, slot_id)` (`hide_chunk_bits`) in `Win32Rage9Ops` (and automatically cleared on `restore_outfit_snapshot`) so coats/boots shrink or mask occluded chunks without clothing poke-through.
+- **Skeleton Pointer Invalidation on Flush:** Every `flush_ped_variation` (`UPDATE_PED_VARIATION`) immediately invalidates `live_skeleton_cache[ped]` so worker-thread `crSkeleton` hooks re-resolve fresh `CPedDrawable` / `crSkeleton*` pointers safely.

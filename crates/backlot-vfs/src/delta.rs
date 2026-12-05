@@ -166,26 +166,24 @@ impl MetaDocument {
     }
 
     /// Clean-room parser for RAGE `<Item> ... </Item>` XML tables (e.g. `handling.meta` / `gameconfig.xml`).
-    /// Keyed cleanly by `<handlingName>`, `<PoolName>`, `<Name>`, `<ModelName>`, or `<id>`.
+    /// Keyed cleanly by `<handlingName>`, `<PoolName>`, `<Name>`, `<ModelName>`, or `<id>`,
+    /// handling nested `<Item>` sub-elements via explicit tag depth tracking.
     pub fn from_rage_xml_str(src: &str) -> Result<Self, MetaDocError> {
         let mut records = BTreeMap::new();
-        let mut cursor = src;
         let mut auto_idx = 0usize;
-        while let Some(start) = cursor.find("<Item") {
-            let after_start = &cursor[start..];
-            let Some(tag_end) = after_start.find('>') else {
-                return Err(MetaDocError::InvalidXml("unclosed <Item> opening tag".into()));
+        for (start, end) in find_top_level_item_spans(src)? {
+            let block = &src[start..end];
+            let Some(open_end) = block.find('>') else {
+                continue;
             };
-            // Skip self-closing `<Item .../>` empty tags cleanly.
-            if tag_end > 0 && after_start.as_bytes()[tag_end - 1] == b'/' {
-                cursor = &after_start[tag_end + 1..];
+            if open_end > 0 && block.as_bytes()[open_end - 1] == b'/' {
                 continue;
             }
-            let body_start = tag_end + 1;
-            let Some(close_rel) = after_start[body_start..].find("</Item>") else {
-                return Err(MetaDocError::InvalidXml("missing </Item> closing tag".into()));
-            };
-            let body = &after_start[body_start..body_start + close_rel];
+            let close_len = "</Item>".len();
+            if block.len() < open_end + 1 + close_len {
+                continue;
+            }
+            let body = &block[open_end + 1..block.len() - close_len];
             let mut fields = parse_xml_scalar_fields(body);
             let record_key = ["handlingName", "PoolName", "Name", "ModelName", "id"]
                 .iter()
@@ -199,7 +197,6 @@ impl MetaDocument {
                 .entry("id".to_string())
                 .or_insert_with(|| serde_json::Value::String(record_key.clone()));
             records.insert(record_key, fields);
-            cursor = &after_start[body_start + close_rel + "</Item>".len()..];
         }
         Ok(Self { records })
     }
@@ -475,4 +472,459 @@ fn parse_xml_scalar_fields(body: &str) -> serde_json::Map<String, serde_json::Va
         }
     }
     map
+}
+
+fn find_top_level_item_spans(src: &str) -> Result<Vec<(usize, usize)>, MetaDocError> {
+    let mut spans = Vec::new();
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut top_start = 0usize;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = src[pos..].find('<') else {
+            break;
+        };
+        let tag_pos = pos + rel_lt;
+        let rest = &src[tag_pos..];
+        if rest.starts_with("<!--") {
+            if let Some(end_c) = rest.find("-->") {
+                pos = tag_pos + end_c + 3;
+                continue;
+            }
+            return Err(MetaDocError::InvalidXml("unclosed XML comment".into()));
+        }
+        if rest.starts_with("<Item") {
+            let next_ch = rest.as_bytes().get(5).copied();
+            if matches!(next_ch, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+                let Some(gt) = rest.find('>') else {
+                    return Err(MetaDocError::InvalidXml("unclosed <Item> opening tag".into()));
+                };
+                let self_closing = gt > 0 && rest.as_bytes()[gt - 1] == b'/';
+                if depth == 0 {
+                    top_start = tag_pos;
+                }
+                if !self_closing {
+                    depth += 1;
+                } else if depth == 0 {
+                    spans.push((tag_pos, tag_pos + gt + 1));
+                }
+                pos = tag_pos + gt + 1;
+                continue;
+            }
+        }
+        if rest.starts_with("</Item>") {
+            if depth == 0 {
+                return Err(MetaDocError::InvalidXml("unmatched </Item> closing tag".into()));
+            }
+            depth -= 1;
+            pos = tag_pos + "</Item>".len();
+            if depth == 0 {
+                spans.push((top_start, pos));
+            }
+            continue;
+        }
+        if let Some(gt) = rest.find('>') {
+            pos = tag_pos + gt + 1;
+        } else {
+            break;
+        }
+    }
+
+    if depth != 0 {
+        return Err(MetaDocError::InvalidXml("missing </Item> closing tag".into()));
+    }
+    Ok(spans)
+}
+
+fn item_block_record_key(block: &str, fallback_idx: &mut usize) -> String {
+    let Some(gt) = block.find('>') else {
+        let k = format!("item_{}", *fallback_idx);
+        *fallback_idx += 1;
+        return k;
+    };
+    let close_len = "</Item>".len();
+    let body = if block.len() >= gt + 1 + close_len && block.ends_with("</Item>") {
+        &block[gt + 1..block.len() - close_len]
+    } else {
+        ""
+    };
+    let fields = parse_xml_scalar_fields(body);
+    ["handlingName", "PoolName", "Name", "ModelName", "id"]
+        .iter()
+        .find_map(|key| fields.get(*key).and_then(|v| v.as_str()).map(ToString::to_string))
+        .unwrap_or_else(|| {
+            let k = format!("item_{}", *fallback_idx);
+            *fallback_idx += 1;
+            k
+        })
+}
+
+fn format_xml_field_element(field: &str, val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => format!("<{field}>{}</{field}>", escape_xml(s)),
+        serde_json::Value::Number(n) => format!("<{field} value=\"{n}\" />"),
+        serde_json::Value::Bool(b) => format!("<{field} value=\"{b}\" />"),
+        serde_json::Value::Array(arr) => {
+            let mut out = format!("<{field}>\n");
+            for elem in arr {
+                let txt = match elem {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                out.push_str(&format!("      <Entry>{}</Entry>\n", escape_xml(&txt)));
+            }
+            out.push_str(&format!("    </{field}>"));
+            out
+        }
+        serde_json::Value::Null | serde_json::Value::Object(_) => {
+            format!("<{field}>{}</{field}>", escape_xml(&val.to_string()))
+        }
+    }
+}
+
+fn find_direct_field_span(block: &str, field: &str) -> Option<(usize, usize)> {
+    let open_gt = block.find('>')?;
+    if block.as_bytes().get(open_gt.saturating_sub(1)) == Some(&b'/') {
+        return None;
+    }
+    let inner_start = open_gt + 1;
+    let inner_end = block.rfind("</Item>")?;
+    let mut pos = inner_start;
+    let mut depth = 0usize;
+
+    while pos < inner_end {
+        let Some(rel_lt) = block[pos..inner_end].find('<') else {
+            break;
+        };
+        let tag_pos = pos + rel_lt;
+        let rest = &block[tag_pos..inner_end];
+        if rest.starts_with("<!--") {
+            if let Some(end_c) = rest.find("-->") {
+                pos = tag_pos + end_c + 3;
+                continue;
+            }
+            break;
+        }
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let raw_tag = &rest[1..gt];
+        if let Some(closing) = raw_tag.strip_prefix('/') {
+            let _ = closing;
+            depth = depth.saturating_sub(1);
+            pos = tag_pos + gt + 1;
+            continue;
+        }
+        let self_closing = raw_tag.trim_end().ends_with('/');
+        let tag_name = raw_tag
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if depth == 0 && tag_name == field {
+            if self_closing {
+                return Some((tag_pos, tag_pos + gt + 1));
+            }
+            let close_tag = format!("</{field}>");
+            if let Some(close_rel) = block[tag_pos + gt + 1..inner_end].find(&close_tag) {
+                return Some((tag_pos, tag_pos + gt + 1 + close_rel + close_tag.len()));
+            }
+        }
+        if !self_closing && !raw_tag.starts_with('!') && !raw_tag.starts_with('?') {
+            depth += 1;
+        }
+        pos = tag_pos + gt + 1;
+    }
+    None
+}
+
+fn read_xml_field_number(elem: &str) -> Option<f64> {
+    let gt = elem.find('>')?;
+    let head = &elem[..gt];
+    if let Some(attr) = extract_value_attr(head) {
+        return attr.trim().parse::<f64>().ok();
+    }
+    let body_start = gt + 1;
+    let close_start = elem.rfind("</")?;
+    if close_start >= body_start {
+        return elem[body_start..close_start].trim().parse::<f64>().ok();
+    }
+    None
+}
+
+fn set_xml_field_preserving_block(block: &mut String, field: &str, val: &serde_json::Value) {
+    let formatted = format_xml_field_element(field, val);
+    if let Some((start, end)) = find_direct_field_span(block, field) {
+        block.replace_range(start..end, &formatted);
+        return;
+    }
+    if let Some(close_pos) = block.rfind("</Item>") {
+        let insert = format!("  {formatted}\n  ");
+        block.insert_str(close_pos, &insert);
+    }
+}
+
+/// Apply `[[meta_patches]]` over raw RAGE XML bytes while preserving attributes, comments,
+/// formatting, and untouched nested `<Item>` subtrees (`metapeds.ymt`, `handling.meta`, etc.).
+pub fn patch_rage_xml_preserving_tree(
+    base_xml: &str,
+    patches: &[(&str, &MetaPatchSpec)],
+) -> Result<(String, MetaPatchReport), MetaDocError> {
+    let spans = find_top_level_item_spans(base_xml)?;
+    let mut report = MetaPatchReport::default();
+
+    struct ItemEntry {
+        start: usize,
+        end: usize,
+        key: String,
+        text: String,
+        deleted: bool,
+    }
+
+    let mut fallback_idx = 0usize;
+    let mut items: Vec<ItemEntry> = spans
+        .iter()
+        .map(|&(start, end)| {
+            let text = base_xml[start..end].to_string();
+            let key = item_block_record_key(&text, &mut fallback_idx);
+            ItemEntry {
+                start,
+                end,
+                key,
+                text,
+                deleted: false,
+            }
+        })
+        .collect();
+    let mut inserted_items: Vec<(String, String)> = Vec::new();
+
+    for (pack_id, patch) in patches {
+        let find_item_idx = |items: &[ItemEntry], k: &str| {
+            items.iter().position(|it| !it.deleted && it.key == k)
+        };
+        let find_ins_idx = |ins: &[(String, String)], k: &str| {
+            ins.iter().position(|(ik, _)| ik == k)
+        };
+
+        for op in &patch.ops {
+            match op {
+                MetaPatchOp::InsertRecord { fields } => {
+                    let mut new_block = String::from("<Item>\n");
+                    new_block.push_str(&format!("    <Name>{}</Name>\n", escape_xml(&patch.record_key)));
+                    for (fk, fv) in fields {
+                        if fk != "Name" {
+                            new_block.push_str(&format!(
+                                "    {}\n",
+                                format_xml_field_element(fk, fv)
+                            ));
+                        }
+                        report
+                            .winning_writers
+                            .insert((patch.record_key.clone(), fk.clone()), (*pack_id).to_string());
+                    }
+                    new_block.push_str("  </Item>");
+                    if let Some(idx) = find_item_idx(&items, &patch.record_key) {
+                        items[idx].text = new_block;
+                    } else if let Some(idx) = find_ins_idx(&inserted_items, &patch.record_key) {
+                        inserted_items[idx].1 = new_block;
+                    } else {
+                        inserted_items.push((patch.record_key.clone(), new_block));
+                    }
+                    report.applied_ops += 1;
+                }
+                MetaPatchOp::DeleteRecord => {
+                    if let Some(idx) = find_item_idx(&items, &patch.record_key) {
+                        items[idx].deleted = true;
+                        report
+                            .winning_writers
+                            .insert((patch.record_key.clone(), "*".to_string()), (*pack_id).to_string());
+                        report.applied_ops += 1;
+                    } else if let Some(idx) = find_ins_idx(&inserted_items, &patch.record_key) {
+                        inserted_items.remove(idx);
+                        report.applied_ops += 1;
+                    } else {
+                        report.skipped_missing_records += 1;
+                    }
+                }
+                MetaPatchOp::SetField { field, value } => {
+                    if let Some(idx) = find_item_idx(&items, &patch.record_key) {
+                        set_xml_field_preserving_block(&mut items[idx].text, field, value);
+                        report
+                            .winning_writers
+                            .insert((patch.record_key.clone(), field.clone()), (*pack_id).to_string());
+                        report.applied_ops += 1;
+                    } else if let Some(idx) = find_ins_idx(&inserted_items, &patch.record_key) {
+                        set_xml_field_preserving_block(&mut inserted_items[idx].1, field, value);
+                        report
+                            .winning_writers
+                            .insert((patch.record_key.clone(), field.clone()), (*pack_id).to_string());
+                        report.applied_ops += 1;
+                    } else {
+                        report.skipped_missing_records += 1;
+                    }
+                }
+                MetaPatchOp::MultiplyField { field, factor } => {
+                    if !factor.is_finite() {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    }
+                    let target = if let Some(idx) = find_item_idx(&items, &patch.record_key) {
+                        Some(&mut items[idx].text)
+                    } else {
+                        find_ins_idx(&inserted_items, &patch.record_key)
+                            .map(|idx| &mut inserted_items[idx].1)
+                    };
+                    let Some(block_text) = target else {
+                        report.skipped_missing_records += 1;
+                        continue;
+                    };
+                    let Some((fs, fe)) = find_direct_field_span(block_text, field) else {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    };
+                    let Some(cur) = read_xml_field_number(&block_text[fs..fe]) else {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    };
+                    let Some(num) = serde_json::Number::from_f64(cur * factor) else {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    };
+                    set_xml_field_preserving_block(block_text, field, &serde_json::Value::Number(num));
+                    report
+                        .winning_writers
+                        .insert((patch.record_key.clone(), field.clone()), (*pack_id).to_string());
+                    report.applied_ops += 1;
+                }
+                MetaPatchOp::AddField { field, delta } => {
+                    if !delta.is_finite() {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    }
+                    let target = if let Some(idx) = find_item_idx(&items, &patch.record_key) {
+                        Some(&mut items[idx].text)
+                    } else {
+                        find_ins_idx(&inserted_items, &patch.record_key)
+                            .map(|idx| &mut inserted_items[idx].1)
+                    };
+                    let Some(block_text) = target else {
+                        report.skipped_missing_records += 1;
+                        continue;
+                    };
+                    let Some((fs, fe)) = find_direct_field_span(block_text, field) else {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    };
+                    let Some(cur) = read_xml_field_number(&block_text[fs..fe]) else {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    };
+                    let Some(num) = serde_json::Number::from_f64(cur + delta) else {
+                        report.skipped_invalid_ops += 1;
+                        continue;
+                    };
+                    set_xml_field_preserving_block(block_text, field, &serde_json::Value::Number(num));
+                    report
+                        .winning_writers
+                        .insert((patch.record_key.clone(), field.clone()), (*pack_id).to_string());
+                    report.applied_ops += 1;
+                }
+                MetaPatchOp::AppendList { field, value } => {
+                    let target = if let Some(idx) = find_item_idx(&items, &patch.record_key) {
+                        Some(&mut items[idx].text)
+                    } else {
+                        find_ins_idx(&inserted_items, &patch.record_key)
+                            .map(|idx| &mut inserted_items[idx].1)
+                    };
+                    let Some(block_text) = target else {
+                        report.skipped_missing_records += 1;
+                        continue;
+                    };
+                    let val_txt = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let entry_xml = format!("<Entry>{}</Entry>", escape_xml(&val_txt));
+                    if let Some((fs, fe)) = find_direct_field_span(block_text, field) {
+                        let existing = &block_text[fs..fe];
+                        if !existing.contains(&entry_xml) {
+                            if let Some(rel_close) = existing.rfind(&format!("</{field}>")) {
+                                block_text.insert_str(fs + rel_close, &format!("  {entry_xml}\n    "));
+                            }
+                        }
+                    } else {
+                        set_xml_field_preserving_block(
+                            block_text,
+                            field,
+                            &serde_json::Value::Array(vec![value.clone()]),
+                        );
+                    }
+                    report
+                        .winning_writers
+                        .insert((patch.record_key.clone(), field.clone()), (*pack_id).to_string());
+                    report.applied_ops += 1;
+                }
+                MetaPatchOp::RemoveList { field, value } => {
+                    let target = if let Some(idx) = find_item_idx(&items, &patch.record_key) {
+                        Some(&mut items[idx].text)
+                    } else {
+                        find_ins_idx(&inserted_items, &patch.record_key)
+                            .map(|idx| &mut inserted_items[idx].1)
+                    };
+                    let Some(block_text) = target else {
+                        report.skipped_missing_records += 1;
+                        continue;
+                    };
+                    let val_txt = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let entry_xml = format!("<Entry>{}</Entry>", escape_xml(&val_txt));
+                    if let Some((fs, fe)) = find_direct_field_span(block_text, field) {
+                        let replaced = block_text[fs..fe].replace(&entry_xml, "");
+                        block_text.replace_range(fs..fe, &replaced);
+                        report
+                            .winning_writers
+                            .insert((patch.record_key.clone(), field.clone()), (*pack_id).to_string());
+                        report.applied_ops += 1;
+                    } else {
+                        report.skipped_invalid_ops += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(base_xml.len() + inserted_items.len() * 128);
+    let mut cursor = 0usize;
+    for it in &items {
+        if it.start > cursor {
+            out.push_str(&base_xml[cursor..it.start]);
+        }
+        if !it.deleted {
+            out.push_str(&it.text);
+        }
+        cursor = it.end;
+    }
+    let tail = &base_xml[cursor..];
+    if inserted_items.is_empty() {
+        out.push_str(tail);
+    } else if let Some(last_close) = tail.rfind("</") {
+        out.push_str(&tail[..last_close]);
+        for (_, blk) in &inserted_items {
+            out.push_str("  ");
+            out.push_str(blk);
+            out.push('\n');
+        }
+        out.push_str(&tail[last_close..]);
+    } else {
+        out.push_str(tail);
+        for (_, blk) in &inserted_items {
+            out.push('\n');
+            out.push_str(blk);
+        }
+    }
+
+    Ok((out, report))
 }

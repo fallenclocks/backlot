@@ -139,7 +139,7 @@ impl BodySwapTrigger {
 }
 
 /// Engine-configured drawable/VFS target for swapping one modular [`BodySwapSlot`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodySwapSlotMapping {
     /// Game-profile-configured engine component/slot index (never hardcoded in stage logic).
@@ -158,6 +158,25 @@ pub struct BodySwapSlotMapping {
     /// Re-apply the NPC's native skin tone / tint shader parameters onto the swapped component.
     #[serde(default = "default_true")]
     pub preserve_skin_tint: bool,
+    /// RDR2 MetaPed drawable asset GUID/hash (`0` when unresolved or GTA VI component index used).
+    #[serde(default)]
+    pub metaped_drawable_hash: u32,
+    /// RDR2 MetaPed albedo `grcTexture` hash (`0` to preserve ped's own skin albedo).
+    #[serde(default)]
+    pub metaped_albedo_hash: u32,
+    /// RDR2 MetaPed normal map hash (`0` to inherit).
+    #[serde(default)]
+    pub metaped_normal_hash: u32,
+    /// RDR2 MetaPed material/roughness map hash (`0` to inherit).
+    #[serde(default)]
+    pub metaped_material_hash: u32,
+    /// RDR2 MetaPed color palette hash paired with tint0..2 (`0` to inherit).
+    #[serde(default)]
+    pub metaped_palette_hash: u32,
+    /// Optional bare-body fallback MetaPed item hash paired with Stage 1 strip so removing trousers
+    /// never exposes hollow culled hips/thighs (`0` if native mesh already complete).
+    #[serde(default)]
+    pub bare_body_fallback_hash: u32,
 }
 
 /// Explicit guarantees for which NPC identity traits MUST remain untouched during component swap.
@@ -681,6 +700,7 @@ mod tests {
                 palette_id: 0,
                 vfs_virtual_path: Some(format!("backlot/bodies/{template_id}/upper_torso.ydd")),
                 preserve_skin_tint: true,
+                ..Default::default()
             },
         );
         slots.insert(
@@ -692,6 +712,7 @@ mod tests {
                 palette_id: 0,
                 vfs_virtual_path: Some(format!("backlot/bodies/{template_id}/lower_body.ydd")),
                 preserve_skin_tint: true,
+                ..Default::default()
             },
         );
 
