@@ -5,6 +5,7 @@ pub mod affordance;
 pub mod anim_layer;
 #[cfg(any(test, feature = "mock"))]
 pub mod audit;
+pub mod auto_transition;
 pub mod bclip;
 pub mod body_mesh;
 pub mod body_profile;
@@ -59,6 +60,11 @@ pub use affordance::{
 };
 pub use anim_layer::{
     ActorLayerEvalTrace, ConditionTraceNode, ConditionalLayerRunner, LayerCandidateTrace,
+};
+pub use auto_transition::{
+    partition_transition_contacts, synthesize_collision_free_limb_arc, ActiveAutoTransition,
+    SweptLimbArc, TransitionContactPartition, TransitionPinEndpoint,
+    SAME_KEY_RELOCATE_THRESHOLD_M, SWEPT_ARC_SAFETY_MARGIN_M,
 };
 #[cfg(any(test, feature = "mock"))]
 pub use audit::{
@@ -208,11 +214,12 @@ pub use manifest::{
     TriggerMode,
 };
 pub use micro_life::{
-    eval_trutoiu_blink_envelope, AffectState, FoleyParams, FullChainBreathingState, GazeArbiter,
-    GazeArbiterOutput, GazeTriangleTarget, PartnerAffectSignals, SocialGazeLandmarks,
-    BLINK_ON_HEAD_TURN_PROB, HEAD_TURN_BLINK_DELTA_DEG, HEAD_TURN_BLINK_VEL_DEG_S,
-    NECK_BREATH_COUNTER_STABILIZATION, TRUTOIU_BLINK_CLOSE_SEC, TRUTOIU_BLINK_HOLD_SEC,
-    TRUTOIU_BLINK_OPEN_SEC, TRUTOIU_BLINK_TOTAL_SEC,
+    eval_trutoiu_blink_envelope, AffectState, AntiLoopLifeConfig, AntiLoopLifeModulator,
+    AntiLoopSample, FoleyParams, FullChainBreathingState, GazeArbiter, GazeArbiterOutput,
+    GazeTriangleTarget, PartnerAffectSignals, SocialGazeLandmarks, BLINK_ON_HEAD_TURN_PROB,
+    HEAD_TURN_BLINK_DELTA_DEG, HEAD_TURN_BLINK_VEL_DEG_S, NECK_BREATH_COUNTER_STABILIZATION,
+    TRUTOIU_BLINK_CLOSE_SEC, TRUTOIU_BLINK_HOLD_SEC, TRUTOIU_BLINK_OPEN_SEC,
+    TRUTOIU_BLINK_TOTAL_SEC,
 };
 pub use backlot_vfs::{
     MetaPatchDomain, MetaPatchOp, MetaPatchSpec, MloCarveOutSpec, PoolHintSpec, PoolKind,
@@ -233,6 +240,8 @@ pub use pose_eval::{
 };
 pub use pose_match::{
     BclipPoseFeatures, EntryMatchMode, PoseFeature, PoseFeatureCache, PoseMatchWeights,
+    CONTACT_BIT_HEAD, CONTACT_BIT_L_FOOT, CONTACT_BIT_L_HAND, CONTACT_BIT_PELVIS,
+    CONTACT_BIT_R_FOOT, CONTACT_BIT_R_HAND,
 };
 pub use rig_profile::{solve_fk_with_profile, RigProfile};
 pub use runner::{

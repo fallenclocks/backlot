@@ -20,6 +20,9 @@ use glam::{EulerRot, Quat, Vec3};
 
 use crate::{
     affordance::resolve_perceived_affordance_staging,
+    auto_transition::{
+        partition_transition_contacts, ActiveAutoTransition, TransitionPinEndpoint,
+    },
     bclip::{
         compute_clip_blend_weight, filter_pose_overrides_by_mask, resolve_bone_mask,
         scale_pelvis_translation_for_metrics, smootherstep01, BclipFlags, BclipLibrary,
@@ -33,7 +36,8 @@ use crate::{
         AUX_ROLE_GENITAL_CHAIN, AUX_ROLE_GLUTE_L, AUX_ROLE_GLUTE_R,
     },
     body_proxy::{
-        build_actor_torso_ellipsoids_with_directional, check_actor_pair_penetrations,
+        build_actor_torso_ellipsoids, build_actor_torso_ellipsoids_with_directional,
+        check_actor_pair_penetrations,
         effective_contact_rule_for_pair, limb_part_names, push_limb_pole_out_of_torso,
         refine_contact_with_local_sdf, resolve_body_volume_for_actor, resolve_node_contact_rules,
         target_bone_to_proxy_parts, ActorBodyVolume, OrientedEllipsoid, VolumePairContact,
@@ -87,8 +91,8 @@ use crate::{
         PostureState, SceneSpec, SocketSpec, WantedEscalation, DEFAULT_INTENSITY_RATE_RANGE,
     },
     micro_life::{
-        AffectState, FullChainBreathingState, GazeArbiter, PartnerAffectSignals,
-        SocialGazeLandmarks,
+        AffectState, AntiLoopLifeModulator, FullChainBreathingState, GazeArbiter,
+        PartnerAffectSignals, SocialGazeLandmarks,
     },
     nudge::{AlignmentNudgeStore, NudgeKey},
     pose_eval::{ActorRigPose, PoseEvalScratch},
@@ -548,6 +552,7 @@ struct ActorMicroLifeState {
     gaze: GazeArbiter,
     affect: AffectState,
     full_breathing: FullChainBreathingState,
+    anti_loop: AntiLoopLifeModulator,
 }
 
 impl ActorMicroLifeState {
@@ -556,6 +561,7 @@ impl ActorMicroLifeState {
             gaze: GazeArbiter::new(actor.raw as u64),
             affect: AffectState::default(),
             full_breathing: FullChainBreathingState::new(),
+            anti_loop: AntiLoopLifeModulator::new(actor.raw as u64),
         }
     }
 }
@@ -639,6 +645,7 @@ pub struct ActiveScene {
     last_emitted_bclips: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
+    active_auto_transition: Option<ActiveAutoTransition>,
 }
 
 /// Lightweight read-only summary of a currently active scene instance.
@@ -1872,6 +1879,7 @@ impl SceneRunner {
             &mut self.active_deform_buffer,
             &mut scene.active_bclips,
             &mut scene.contact_friction_states,
+            None,
             &mut scene.active_ik_pins,
             out_cmds,
         );
@@ -2257,6 +2265,7 @@ impl SceneRunner {
                 last_emitted_bclips: BTreeMap::new(),
                 last_emitted_foot_pins: BTreeMap::new(),
                 last_emitted_pelvis_offsets: BTreeMap::new(),
+                active_auto_transition: None,
             },
         );
 
@@ -2873,6 +2882,11 @@ impl SceneRunner {
                     scene.warp_initial_delta.clear();
                 }
             }
+            if let Some(trans) = scene.active_auto_transition.as_mut() {
+                if !trans.advance(effective_delta_sec) {
+                    scene.active_auto_transition = None;
+                }
+            }
             Self::emit_node_ik_pins(
                 node,
                 pack_id.unwrap_or(""),
@@ -2892,6 +2906,7 @@ impl SceneRunner {
                 active_deform_buffer,
                 &mut scene.active_bclips,
                 &mut scene.contact_friction_states,
+                scene.active_auto_transition.as_ref(),
                 &mut scene.active_ik_pins,
                 out_cmds,
             );
@@ -5286,6 +5301,27 @@ impl SceneRunner {
             });
 
             let mut micro_overrides = breath_buf;
+            let actor_in_corridor = corridor_owners
+                .values()
+                .any(|&(a, b, _, _)| a == actor || b == actor)
+                || !corridor_telemetry.is_empty();
+            let pelvis_locked =
+                roles.len() >= 2 || actor_in_corridor || actor_owns_head_corridor;
+            let contact_lock_factor =
+                if per_actor_part_contacts.contains_key(&actor) || actor_in_corridor {
+                    0.85
+                } else {
+                    0.0
+                };
+            let mut anti_loop_buf = Vec::with_capacity(2);
+            let _anti_loop = micro.anti_loop.step_into(
+                &micro.affect,
+                contact_lock_factor,
+                pelvis_locked,
+                safe_dt,
+                &mut anti_loop_buf,
+            );
+            micro_overrides.extend(anti_loop_buf);
             let has_authored_facial = actor_owns_head_corridor
                 || last_emitted_bclips.iter().any(|((a_h, _), layer)| {
                     *a_h == actor
@@ -5717,6 +5753,7 @@ impl SceneRunner {
         active_deform_buffer: &mut ActorDeformBuffer,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         contact_friction_states: &mut BTreeMap<(EntityHandle, String), LuGreFrictionState>,
+        active_auto_transition: Option<&ActiveAutoTransition>,
         active_ik_pins: &mut BTreeMap<(EntityHandle, u32), LimbSlot>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
@@ -5742,7 +5779,7 @@ impl SceneRunner {
 
                 let src_pos = src_actor.root.position_vec3();
                 let src_rot = src_actor.root.rotation_quat();
-                let target_world = Self::resolve_pin_target(
+                let raw_target_world = Self::resolve_pin_target(
                     pin,
                     limb,
                     pack_id,
@@ -5757,6 +5794,11 @@ impl SceneRunner {
                     world,
                     nudges,
                 );
+                let target_world = active_auto_transition
+                    .and_then(|tr| {
+                        tr.override_pin_target(src_h, limb, Vec3::from_array(raw_target_world))
+                    })
+                    .map_or(raw_target_world, |v| v.to_array());
                 let src_bones = world.bones_for(src_actor);
                 let pole_bone_id = pin
                     .pole_hint_bone
@@ -8807,6 +8849,71 @@ impl SceneRunner {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn collect_node_pin_endpoints(
+        node: &NodeSpec,
+        pack_id: &str,
+        snapshot: &ManifestSnapshot,
+        scene_hash: InternedId,
+        anchor_id: Option<u64>,
+        elapsed_sec: f32,
+        roles: &BTreeMap<String, EntityHandle>,
+        actor_garments: &ActorGarmentMap,
+        world: &WorldSnapshot,
+    ) -> Vec<TransitionPinEndpoint> {
+        let empty_profiles: BTreeMap<EntityHandle, Arc<ResolvedBodyProfile>> = BTreeMap::new();
+        let contact_rules =
+            resolve_node_contact_rules(node, &snapshot.contact_profiles, Some(pack_id));
+        let mut out = Vec::new();
+        for pin in &node.ik_pins {
+            if sample_weight_curve(&pin.weight_curve, elapsed_sec) <= 1e-4 {
+                continue;
+            }
+            let Some(&src_h) = roles.get(&pin.source_role) else {
+                continue;
+            };
+            let Some(src_actor) = world.actors.iter().find(|a| a.handle == src_h) else {
+                continue;
+            };
+            let limb = match pin.limb {
+                IkLimb::LeftHand => LimbSlot::LeftHand,
+                IkLimb::RightHand => LimbSlot::RightHand,
+                IkLimb::LeftFoot => LimbSlot::LeftFoot,
+                IkLimb::RightFoot => LimbSlot::RightFoot,
+            };
+            let target_world = Self::resolve_pin_target(
+                pin,
+                limb,
+                pack_id,
+                snapshot,
+                &contact_rules,
+                scene_hash,
+                anchor_id,
+                src_actor,
+                roles,
+                &empty_profiles,
+                actor_garments,
+                world,
+                None,
+            );
+            let target_key = format!(
+                "{:?}:{}:{}",
+                pin.target_kind,
+                pin.target_role.as_deref().unwrap_or(""),
+                pin.target_bone.as_deref().unwrap_or(""),
+            );
+            out.push(TransitionPinEndpoint {
+                actor: src_h,
+                limb,
+                target_key,
+                target_world: Vec3::from_array(target_world),
+                pole_world: Vec3::ZERO,
+                target_vel: Vec3::ZERO,
+            });
+        }
+        out
+    }
+
     fn transition_to_edge(
         scene: &mut ActiveScene,
         spec: &SceneSpec,
@@ -8820,7 +8927,109 @@ impl SceneRunner {
             return false;
         };
         let snapshot = Arc::clone(&scene.snapshot);
-        for (&(actor, _), &limb) in &scene.active_ik_pins {
+        let pack_id = snapshot.scene_packs.get(&scene.scene_hash).map(String::as_str).unwrap_or("");
+        let next_ov = resolve_active_override(
+            &snapshot,
+            scene.scene_hash,
+            &next_node.id,
+            &scene.role_bindings,
+            ctx,
+        );
+        let effective_match = if edge.entry_match != EntryMatchMode::None {
+            edge.entry_match
+        } else {
+            next_node.entry_match
+        };
+        let start_elapsed = Self::resolve_entry_match_time(
+            scene,
+            next_node,
+            next_ov,
+            effective_match,
+            clips,
+            world,
+        );
+        let half_life = edge
+            .inertialize_half_life_sec
+            .or(next_node.inertialize_half_life_sec)
+            .unwrap_or(edge.crossfade_sec.max(0.05));
+
+        let outgoing_endpoints = spec
+            .nodes
+            .iter()
+            .find(|n| n.id == scene.current_node_id)
+            .map(|out_node| {
+                Self::collect_node_pin_endpoints(
+                    out_node,
+                    pack_id,
+                    &snapshot,
+                    scene.scene_hash,
+                    scene.anchor_id,
+                    scene.node_elapsed_sec,
+                    &scene.role_bindings,
+                    &scene.actor_garments,
+                    world,
+                )
+            })
+            .unwrap_or_default();
+        let incoming_endpoints = Self::collect_node_pin_endpoints(
+            next_node,
+            pack_id,
+            &snapshot,
+            scene.scene_hash,
+            scene.anchor_id,
+            start_elapsed,
+            &scene.role_bindings,
+            &scene.actor_garments,
+            world,
+        );
+        let partition = partition_transition_contacts(&outgoing_endpoints, &incoming_endpoints);
+
+        let mut preserved_pins: BTreeSet<(EntityHandle, u32)> = BTreeSet::new();
+        for ep in &partition.shared_locked {
+            preserved_pins.insert((ep.actor, ep.limb as u32));
+        }
+        for (_, inc_ep) in &partition.relocating {
+            preserved_pins.insert((inc_ep.actor, inc_ep.limb as u32));
+        }
+
+        let mut auto_obstacles = Vec::new();
+        if !partition.relocating.is_empty() {
+            let src_actors: BTreeSet<EntityHandle> =
+                partition.relocating.iter().map(|(_, ep)| ep.actor).collect();
+            for &h in scene.role_bindings.values() {
+                if src_actors.len() == 1 && src_actors.contains(&h) {
+                    continue;
+                }
+                if let Some(a) = world.actors.iter().find(|a| a.handle == h) {
+                    auto_obstacles.extend_from_slice(&build_actor_torso_ellipsoids(
+                        a.root,
+                        a.skeleton,
+                        world.bones_for(a),
+                    ));
+                }
+            }
+        }
+        let ground_z = world
+            .world_perception
+            .actor_terrain
+            .iter()
+            .flat_map(|t| [t.left_foot.ground_z, t.right_foot.ground_z])
+            .filter(|z| z.is_finite())
+            .fold(None, |acc: Option<f32>, z| Some(acc.map_or(z, |a| a.min(z))));
+        scene.active_auto_transition = ActiveAutoTransition::from_partition(
+            &partition,
+            half_life.max(0.20),
+            &auto_obstacles,
+            ground_z,
+        );
+
+        let to_release: Vec<(EntityHandle, u32, LimbSlot)> = scene
+            .active_ik_pins
+            .iter()
+            .filter(|&(k, _)| !preserved_pins.contains(k))
+            .map(|(&(a, l), &limb)| (a, l, limb))
+            .collect();
+        for (actor, l_key, limb) in to_release {
             out_cmds.push(SceneCommand::SetTwoBoneIkPin {
                 actor,
                 limb,
@@ -8828,8 +9037,8 @@ impl SceneRunner {
                 pole_world: [0.0, 0.0, 0.0],
                 weight: 0.0,
             });
+            scene.active_ik_pins.remove(&(actor, l_key));
         }
-        scene.active_ik_pins.clear();
         for (&(actor, _), &limb) in &scene.grounding_foot_pins {
             out_cmds.push(SceneCommand::SetTwoBoneIkPin {
                 actor,
@@ -8862,30 +9071,6 @@ impl SceneRunner {
         scene.active_corridor_layers.clear();
         scene.prev_corridor_depths.clear();
         scene.corridor_hysteresis.clear();
-        let next_ov = resolve_active_override(
-            &snapshot,
-            scene.scene_hash,
-            &next_node.id,
-            &scene.role_bindings,
-            ctx,
-        );
-        let effective_match = if edge.entry_match != EntryMatchMode::None {
-            edge.entry_match
-        } else {
-            next_node.entry_match
-        };
-        let start_elapsed = Self::resolve_entry_match_time(
-            scene,
-            next_node,
-            next_ov,
-            effective_match,
-            clips,
-            world,
-        );
-        let half_life = edge
-            .inertialize_half_life_sec
-            .or(next_node.inertialize_half_life_sec)
-            .unwrap_or(edge.crossfade_sec.max(0.05));
         scene.current_node_id = edge.to.clone();
         scene.node_elapsed_sec = start_elapsed;
         scene.node_total_elapsed_sec = 0.0;

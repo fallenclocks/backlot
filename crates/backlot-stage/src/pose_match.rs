@@ -14,6 +14,18 @@ use crate::rig_profile::{solve_fk_with_profile, RigProfile};
 /// Default feature-extraction sample rate in Hz.
 pub const POSE_MATCH_SAMPLE_HZ: f32 = 30.0;
 
+/// Contact graph bitmask flags for [`PoseFeature::active_contact_mask`].
+pub const CONTACT_BIT_L_HAND: u32 = 1 << 0;
+pub const CONTACT_BIT_R_HAND: u32 = 1 << 1;
+pub const CONTACT_BIT_L_FOOT: u32 = 1 << 2;
+pub const CONTACT_BIT_R_FOOT: u32 = 1 << 3;
+pub const CONTACT_BIT_HEAD: u32 = 1 << 4;
+pub const CONTACT_BIT_PELVIS: u32 = 1 << 5;
+
+const fn default_identity_quat() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
 /// Controls how an incoming transition selects the entry time into a target clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +84,18 @@ pub struct PoseFeature {
     pub r_foot_vel: [f32; 3],
     pub head_pos: [f32; 3],
     pub head_vel: [f32; 3],
+    #[serde(default = "default_identity_quat")]
+    pub pelvis_rot: [f32; 4],
+    #[serde(default)]
+    pub active_contact_mask: u32,
+}
+
+impl PoseFeature {
+    /// Return a copy of this feature with `active_contact_mask` set.
+    pub fn with_contact_mask(mut self, mask: u32) -> Self {
+        self.active_contact_mask = mask;
+        self
+    }
 }
 
 /// Configurable per-channel weights for [`EntryMatchMode::BestPose`] distance evaluation.
@@ -86,6 +110,8 @@ pub struct PoseMatchWeights {
     pub head_pos: f32,
     pub head_vel: f32,
     pub phase: f32,
+    pub pelvis_rot: f32,
+    pub contact_mismatch: f32,
 }
 
 impl Default for PoseMatchWeights {
@@ -100,6 +126,8 @@ impl Default for PoseMatchWeights {
             head_pos: 0.8,
             head_vel: 0.15,
             phase: 0.1,
+            pelvis_rot: 1.0,
+            contact_mismatch: 2.5,
         }
     }
 }
@@ -148,6 +176,13 @@ struct LocalPoseSample {
 }
 
 impl BclipPoseFeatures {
+    /// Apply `mask` to `active_contact_mask` across all sampled features in this clip table.
+    pub fn set_contact_mask_all(&mut self, mask: u32) {
+        for f in &mut self.features {
+            f.active_contact_mask = mask;
+        }
+    }
+
     /// Extract 30 Hz pelvis-local pose features and finite-difference velocities from `clip`.
     pub fn extract_from_bclip(clip: &Bclip, skel: SkeletonMetrics) -> Self {
         let frames = clip.header.frame_count as usize;
@@ -282,6 +317,8 @@ impl BclipPoseFeatures {
                 r_foot_vel: r_foot_vel.to_array(),
                 head_pos: curr.head_pos.to_array(),
                 head_vel: head_vel.to_array(),
+                pelvis_rot: curr.pelvis_world_rot.normalize().to_array(),
+                active_contact_mask: 0,
             });
         }
 
@@ -339,6 +376,8 @@ impl BclipPoseFeatures {
             )
         };
 
+        let root_rot = root.rotation_quat();
+        let rel_pelvis_rot = (root_rot.inverse() * curr.pelvis_world_rot).normalize();
         PoseFeature {
             time_sec: 0.0,
             normalized_phase: curr.normalized_phase,
@@ -354,6 +393,8 @@ impl BclipPoseFeatures {
             r_foot_vel: r_foot_vel.to_array(),
             head_pos: curr.head_pos.to_array(),
             head_vel: head_vel.to_array(),
+            pelvis_rot: rel_pelvis_rot.to_array(),
+            active_contact_mask: 0,
         }
     }
 
@@ -533,6 +574,8 @@ fn weighted_pose_cost(
 ) -> f32 {
     let dh = sanitize_f32(candidate.pelvis_height_m) - sanitize_f32(query.pelvis_height_m);
     let dp = circular_phase_distance(candidate.normalized_phase, query.normalized_phase);
+    let rot_cost = quat_geodesic_cost(candidate.pelvis_rot, query.pelvis_rot);
+    let contact_diff = (candidate.active_contact_mask ^ query.active_contact_mask).count_ones() as f32;
 
     sanitize_weight(weights.pelvis_height) * (dh * dh)
         + sanitize_weight(weights.pelvis_vel)
@@ -552,6 +595,27 @@ fn weighted_pose_cost(
         + sanitize_weight(weights.head_pos) * vec3_sq_dist(candidate.head_pos, query.head_pos)
         + sanitize_weight(weights.head_vel) * vec3_sq_dist(candidate.head_vel, query.head_vel)
         + sanitize_weight(weights.phase) * (dp * dp)
+        + sanitize_weight(weights.pelvis_rot) * rot_cost
+        + sanitize_weight(weights.contact_mismatch) * contact_diff
+}
+
+fn quat_geodesic_cost(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let qa = Quat::from_array([
+        sanitize_f32(a[0]),
+        sanitize_f32(a[1]),
+        sanitize_f32(a[2]),
+        sanitize_f32(a[3]),
+    ]);
+    let qb = Quat::from_array([
+        sanitize_f32(b[0]),
+        sanitize_f32(b[1]),
+        sanitize_f32(b[2]),
+        sanitize_f32(b[3]),
+    ]);
+    if qa.length_squared() <= 1e-8 || qb.length_squared() <= 1e-8 {
+        return 0.0;
+    }
+    1.0 - qa.normalize().dot(qb.normalize()).abs().clamp(0.0, 1.0)
 }
 
 fn circular_phase_distance(a: f32, b: f32) -> f32 {
@@ -1185,5 +1249,75 @@ mod tests {
         let short_again = cache.get_or_build(&clip, short).features[0].pelvis_height_m;
         assert_eq!(cache.len(), 2);
         assert!((short_again - short_pelvis_h).abs() < 1e-6);
+    }
+
+    #[test]
+    fn best_pose_scores_pelvis_orientation_antipodal_and_contact_mask() {
+        let base_feat = PoseFeature {
+            time_sec: 0.0,
+            normalized_phase: 0.0,
+            pelvis_height_m: 0.95,
+            pelvis_vel_local: [0.0; 3],
+            l_hand_pos: [0.25, -0.20, 0.15],
+            l_hand_vel: [0.0; 3],
+            r_hand_pos: [-0.25, -0.20, 0.15],
+            r_hand_vel: [0.0; 3],
+            l_foot_pos: [0.15, 0.0, -0.90],
+            l_foot_vel: [0.0; 3],
+            r_foot_pos: [-0.15, 0.0, -0.90],
+            r_foot_vel: [0.0; 3],
+            head_pos: [0.0, 0.0, 0.65],
+            head_vel: [0.0; 3],
+            pelvis_rot: Quat::IDENTITY.to_array(),
+            active_contact_mask: CONTACT_BIT_L_HAND | CONTACT_BIT_R_HAND,
+        };
+
+        // 1. Antipodal invariance: q and -q have zero orientation cost.
+        assert!(quat_geodesic_cost([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, -1.0]) < 1e-6);
+
+        // 2. Identical limb positions, but candidate A is 180 deg flipped while candidate B matches orientation.
+        let mut flipped = base_feat.clone();
+        flipped.time_sec = 0.0;
+        flipped.pelvis_rot = Quat::from_rotation_z(std::f32::consts::PI).to_array();
+
+        let mut aligned = base_feat.clone();
+        aligned.time_sec = 0.5;
+        aligned.pelvis_rot = (-Quat::IDENTITY).to_array(); // antipodal equivalent
+
+        let table = BclipPoseFeatures {
+            sample_hz: POSE_MATCH_SAMPLE_HZ,
+            duration_sec: 1.0,
+            features: vec![flipped, aligned.clone()],
+        };
+        let weights = PoseMatchWeights::default();
+        let (matched_t, cost) =
+            table.find_best_transition_frame(&base_feat, EntryMatchMode::BestPose, &weights);
+        assert!(
+            (matched_t - 0.5).abs() < 1e-5,
+            "expected orientation-matched candidate at 0.5s, got {matched_t}"
+        );
+        assert!(cost < 1e-5);
+
+        // 3. Contact-compatibility scoring prefers frames keeping locked hand contacts.
+        let mut broken_contact = base_feat.clone();
+        broken_contact.time_sec = 0.2;
+        broken_contact.active_contact_mask = 0;
+
+        let mut kept_contact = base_feat.clone();
+        kept_contact.time_sec = 0.8;
+        kept_contact.active_contact_mask = CONTACT_BIT_L_HAND | CONTACT_BIT_R_HAND;
+
+        let table_c = BclipPoseFeatures {
+            sample_hz: POSE_MATCH_SAMPLE_HZ,
+            duration_sec: 1.0,
+            features: vec![broken_contact, kept_contact],
+        };
+        let (matched_c, cost_c) =
+            table_c.find_best_transition_frame(&base_feat, EntryMatchMode::BestPose, &weights);
+        assert!(
+            (matched_c - 0.8).abs() < 1e-5,
+            "expected contact-preserving frame at 0.8s, got {matched_c}"
+        );
+        assert!(cost_c < 1e-5);
     }
 }

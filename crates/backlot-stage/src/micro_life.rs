@@ -9,8 +9,8 @@ use std::f32::consts::{PI, TAU};
 
 use backlot_bridge::{
     bones::{
-        resolve_bone_id, SKEL_L_CLAVICLE, SKEL_NECK_1, SKEL_R_CLAVICLE, SKEL_SPINE1, SKEL_SPINE2,
-        SKEL_SPINE3,
+        resolve_bone_id, SKEL_L_CLAVICLE, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CLAVICLE, SKEL_SPINE1,
+        SKEL_SPINE2, SKEL_SPINE3,
     },
     BonePoseOverride, EntityHandle, TransformPod,
 };
@@ -836,6 +836,212 @@ impl FullChainBreathingState {
     }
 }
 
+/// Irrational-ratio multi-harmonic frequency basis preventing periodic repetition across long loops.
+#[allow(clippy::approx_constant)]
+const ANTI_LOOP_FREQ_RATIOS: [f32; 5] = [
+    1.0,
+    1.618_034_f32, // golden ratio phi (not yet stable in all std editions without feature gate)
+    std::f32::consts::SQRT_2,
+    std::f32::consts::E * 0.5,
+    std::f32::consts::FRAC_PI_3,
+];
+
+/// Bounded amplitude configuration for [`AntiLoopLifeModulator`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AntiLoopLifeConfig {
+    /// Maximum tempo drift fraction around `1.0` (`0.06` => `[0.94, 1.06]`).
+    pub max_tempo_jitter: f32,
+    /// Maximum spine sway angle in degrees (`1.5 deg`).
+    pub max_spine_sway_deg: f32,
+    /// Maximum unlocked pelvis weight-shift angle in degrees (`1.0 deg`).
+    pub max_pelvis_shift_deg: f32,
+    /// Base harmonic drift frequency (Hz).
+    pub base_freq_hz: f32,
+}
+
+impl Default for AntiLoopLifeConfig {
+    fn default() -> Self {
+        Self {
+            max_tempo_jitter: 0.06,
+            max_spine_sway_deg: 1.5,
+            max_pelvis_shift_deg: 1.0,
+            base_freq_hz: 0.13,
+        }
+    }
+}
+
+/// Output sample produced by [`AntiLoopLifeModulator::step_into`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AntiLoopSample {
+    /// Playback tempo multiplier strictly bounded in `[0.94, 1.06]`.
+    pub tempo_scale: f32,
+    /// Breathing depth envelope multiplier in `[0.85, 1.22]` (periodic subtle sighs).
+    pub breath_depth_scale: f32,
+    /// Bounded thoracic sway `[pitch, roll, yaw]` (radians).
+    pub spine_sway_rad: [f32; 3],
+    /// Bounded weight-shift `[roll, yaw]` on pelvis (radians, `0.0` when `pelvis_locked`).
+    pub pelvis_shift_rad: [f32; 2],
+}
+
+impl Default for AntiLoopSample {
+    fn default() -> Self {
+        Self {
+            tempo_scale: 1.0,
+            breath_depth_scale: 1.0,
+            spine_sway_rad: [0.0; 3],
+            pelvis_shift_rad: [0.0; 2],
+        }
+    }
+}
+
+/// Deterministic, non-repeating procedural life modulator using incommensurate harmonic ratios
+/// so looping animation clips do not look robotic over long durations, while strictly yielding
+/// to locked anatomical contacts and corridors.
+#[derive(Debug, Clone)]
+pub struct AntiLoopLifeModulator {
+    config: AntiLoopLifeConfig,
+    phases: [f32; 5],
+    sigh_phase: f32,
+    sigh_period_hz: f32,
+}
+
+impl AntiLoopLifeModulator {
+    pub fn new(actor_seed: u64) -> Self {
+        Self::with_config(actor_seed, AntiLoopLifeConfig::default())
+    }
+
+    pub fn with_config(actor_seed: u64, config: AntiLoopLifeConfig) -> Self {
+        let mut rng = actor_seed ^ 0xA24B_AED4_963E_E407;
+        let phases = [
+            next_unit_f32(&mut rng) * TAU,
+            next_unit_f32(&mut rng) * TAU,
+            next_unit_f32(&mut rng) * TAU,
+            next_unit_f32(&mut rng) * TAU,
+            next_unit_f32(&mut rng) * TAU,
+        ];
+        let sigh_phase = next_unit_f32(&mut rng) * TAU;
+        // Physiological subtle sigh envelope roughly every 22–34 seconds (~0.029–0.045 Hz).
+        let sigh_period_hz = 0.029 + next_unit_f32(&mut rng) * 0.016;
+        Self {
+            config,
+            phases,
+            sigh_phase,
+            sigh_period_hz,
+        }
+    }
+
+    /// Advance non-repeating harmonic oscillators and emit bounded additive posture sway into
+    /// `out_overrides` (`SKEL_Spine1`, plus `SKEL_Pelvis` only when `!pelvis_locked`).
+    /// Never allocates once `out_overrides` has capacity `>= 2`.
+    pub fn step_into(
+        &mut self,
+        affect: &AffectState,
+        contact_lock_factor: f32,
+        pelvis_locked: bool,
+        dt: f32,
+        out_overrides: &mut Vec<BonePoseOverride>,
+    ) -> AntiLoopSample {
+        out_overrides.clear();
+        let safe_dt = if dt.is_finite() && dt > 0.0 {
+            dt.min(0.25)
+        } else {
+            0.0
+        };
+        let lock = if contact_lock_factor.is_finite() {
+            contact_lock_factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let base_freq = if self.config.base_freq_hz.is_finite() && self.config.base_freq_hz > 0.0 {
+            self.config.base_freq_hz
+        } else {
+            0.13
+        };
+        let arousal_scale = 0.85 + 0.45 * affect.arousal.clamp(0.0, 1.0);
+
+        for (i, &ratio) in ANTI_LOOP_FREQ_RATIOS.iter().enumerate() {
+            if !self.phases[i].is_finite() {
+                self.phases[i] = 0.0;
+            }
+            self.phases[i] =
+                (self.phases[i] + TAU * base_freq * ratio * arousal_scale * safe_dt).rem_euclid(TAU);
+        }
+        if !self.sigh_phase.is_finite() {
+            self.sigh_phase = 0.0;
+        }
+        self.sigh_phase = (self.sigh_phase + TAU * self.sigh_period_hz * safe_dt).rem_euclid(TAU);
+
+        let jitter_cap = self.config.max_tempo_jitter.clamp(0.0, 0.06);
+        let tempo_wave =
+            0.55 * self.phases[0].sin() + 0.30 * self.phases[1].sin() + 0.15 * self.phases[2].cos();
+        let tempo_scale = (1.0 + jitter_cap * tempo_wave).clamp(0.94, 1.06);
+
+        // Raised-cosine sigh pulse biased slightly positive (+22% peak) and bounded shallow dip (-15%).
+        let sigh_bell = (0.5 - 0.5 * self.sigh_phase.cos()).powi(3);
+        let breath_ripple = 0.08 * self.phases[3].sin() + 0.04 * self.phases[4].cos();
+        let breath_depth_scale = (0.97 + 0.25 * sigh_bell + breath_ripple).clamp(0.85, 1.22);
+
+        let yield_gain = 1.0 - 0.85 * lock;
+        let max_spine_rad = self.config.max_spine_sway_deg.clamp(0.0, 1.5).to_radians();
+        let sp_pitch = max_spine_rad
+            * yield_gain
+            * (0.60 * self.phases[1].sin() + 0.40 * self.phases[3].cos());
+        let sp_roll = max_spine_rad
+            * yield_gain
+            * (0.55 * self.phases[2].sin() + 0.45 * self.phases[4].sin());
+        let sp_yaw = max_spine_rad
+            * yield_gain
+            * (0.65 * self.phases[0].cos() + 0.35 * self.phases[2].cos());
+
+        let spine_rot = Quat::from_euler(EulerRot::XYZ, sp_pitch, sp_roll, sp_yaw)
+            .normalize()
+            .to_array();
+        if sp_pitch.abs() > 1e-6 || sp_roll.abs() > 1e-6 || sp_yaw.abs() > 1e-6 {
+            out_overrides.push(BonePoseOverride::new(
+                SKEL_SPINE1,
+                None,
+                Some(spine_rot),
+                1.0,
+            ));
+        }
+
+        let pelvis_shift_rad = if pelvis_locked {
+            [0.0, 0.0]
+        } else {
+            let max_pel_rad = self
+                .config
+                .max_pelvis_shift_deg
+                .clamp(0.0, 1.0)
+                .to_radians();
+            let p_roll = max_pel_rad
+                * yield_gain
+                * (0.6 * self.phases[3].sin() + 0.4 * self.phases[0].sin());
+            let p_yaw = max_pel_rad
+                * yield_gain
+                * (0.55 * self.phases[4].cos() + 0.45 * self.phases[1].cos());
+            if p_roll.abs() > 1e-6 || p_yaw.abs() > 1e-6 {
+                let pel_rot = Quat::from_euler(EulerRot::XYZ, 0.0, p_roll, p_yaw)
+                    .normalize()
+                    .to_array();
+                out_overrides.push(BonePoseOverride::new(
+                    SKEL_PELVIS,
+                    None,
+                    Some(pel_rot),
+                    1.0,
+                ));
+            }
+            [p_roll, p_yaw]
+        };
+
+        AntiLoopSample {
+            tempo_scale,
+            breath_depth_scale,
+            spine_sway_rad: [sp_pitch, sp_roll, sp_yaw],
+            pelvis_shift_rad,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,5 +1310,43 @@ mod tests {
             avg_ms < 0.15,
             "2-actor close-up micro-life tick must stay < 0.15 ms, got {avg_ms:.4} ms"
         );
+    }
+
+    #[test]
+    fn anti_loop_modulator_is_non_repeating_bounded_and_respects_pelvis_lock() {
+        let mut modulator = AntiLoopLifeModulator::new(0xBEEF_1234);
+        let affect = AffectState {
+            exertion: 0.35,
+            arousal: 0.45,
+            tension: 0.10,
+            valence: 0.25,
+            fatigue: 0.10,
+        };
+        let mut buf = Vec::with_capacity(2);
+        let dt = 1.0 / 60.0;
+        let max_spine_rad = 1.5_f32.to_radians() + 1e-5;
+        let max_pel_rad = 1.0_f32.to_radians() + 1e-5;
+
+        let mut samples_at_cycle_boundaries = Vec::new();
+        for tick in 0..7200 {
+            let s = modulator.step_into(&affect, 0.0, false, dt, &mut buf);
+            assert!(s.tempo_scale.is_finite() && (0.94..=1.06).contains(&s.tempo_scale));
+            assert!(
+                s.breath_depth_scale.is_finite() && (0.85..=1.22).contains(&s.breath_depth_scale)
+            );
+            assert!(s.spine_sway_rad.iter().all(|v| v.is_finite() && v.abs() <= max_spine_rad));
+            assert!(s.pelvis_shift_rad.iter().all(|v| v.is_finite() && v.abs() <= max_pel_rad));
+            // Sample every 4.0s (240 ticks) to confirm consecutive 4s loop cycles never repeat identically.
+            if tick == 240 || tick == 480 || tick == 720 {
+                samples_at_cycle_boundaries.push(s);
+            }
+        }
+        assert!((samples_at_cycle_boundaries[0].spine_sway_rad[0] - samples_at_cycle_boundaries[1].spine_sway_rad[0]).abs() > 1e-4);
+        assert!((samples_at_cycle_boundaries[1].tempo_scale - samples_at_cycle_boundaries[2].tempo_scale).abs() > 1e-4);
+
+        // Pelvis lock strictly suppresses pelvis shift and omits SKEL_PELVIS override.
+        let locked = modulator.step_into(&affect, 0.85, true, dt, &mut buf);
+        assert_eq!(locked.pelvis_shift_rad, [0.0, 0.0]);
+        assert!(!buf.iter().any(|o| o.bone_id == SKEL_PELVIS));
     }
 }

@@ -660,20 +660,22 @@ impl ActorInertializer {
             }
 
             let (out_pos_opt, out_rot) = if self.active {
+                let mut rot_half_life = if state.dead_blend_active {
+                    self.half_life_sec.max(state.dead_blend_half_life_sec)
+                } else {
+                    self.half_life_sec
+                };
+                // Synchronize SE(3) translation damping half-life with dead-blend rotation half-life
+                // so effector translation and rotation do not drift apart during velocity-guarded blends.
                 let (new_pos_off, new_pos_vel) = if target_pos_opt.is_some() {
                     damper_exact_vec3(
                         state.pos_offset,
                         state.pos_vel,
-                        self.half_life_sec,
+                        rot_half_life,
                         safe_dt,
                     )
                 } else {
                     (Vec3::ZERO, Vec3::ZERO)
-                };
-                let rot_half_life = if state.dead_blend_active {
-                    self.half_life_sec.max(state.dead_blend_half_life_sec)
-                } else {
-                    self.half_life_sec
                 };
                 let (mut new_rot_off, mut new_rot_vel) = damper_exact_vec3(
                     state.rot_offset,
@@ -688,16 +690,19 @@ impl ActorInertializer {
                     sanitize_quat(scaled_axis_to_quat(new_rot_off) * target_rot);
 
                 // If a mid-transition target discontinuity would jump > 90 deg in one step,
-                // escalate to dead-blend guard immediately.
-                if existed && safe_dt > 1e-6 && !state.dead_blend_active {
+                // escalate/re-arm dead-blend guard immediately regardless of prior active state.
+                if existed && safe_dt > 1e-6 {
                     let step_rad = state.last_rot.angle_between(blended_rot);
                     if step_rad.is_finite() && step_rad > DEAD_BLEND_JUMP_THRESHOLD_RAD {
                         state.dead_blend_active = true;
-                        state.dead_blend_half_life_sec = dead_blend_safe_half_life(
+                        let safe_hl = dead_blend_safe_half_life(
                             step_rad,
                             self.half_life_sec,
                             self.max_angular_vel_rad_per_sec,
                         );
+                        state.dead_blend_half_life_sec =
+                            state.dead_blend_half_life_sec.max(safe_hl);
+                        rot_half_life = self.half_life_sec.max(state.dead_blend_half_life_sec);
                         new_rot_vel = Vec3::ZERO;
                     }
                 }
@@ -1463,5 +1468,67 @@ mod tests {
             init.apply_and_advance(&[], dt);
         }
         assert!(!init.is_active(), "inertializer must deactivate once dropped weight decays below eps");
+    }
+
+    #[test]
+    fn mid_transition_second_jump_stays_under_cap_and_syncs_translation_half_life() {
+        let dt = 1.0 / 60.0;
+        let max_w = DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC;
+        let mut init = ActorInertializer::with_config(InertializeConfig {
+            half_life_sec: 0.05,
+            max_angular_vel_rad_per_sec: max_w,
+        });
+
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_rotation_z(165.0_f32.to_radians());
+        let q2 = Quat::IDENTITY;
+        let p0 = [0.0_f32, 0.0, 0.0];
+        let p1 = [0.50_f32, 0.0, 0.0];
+
+        // 1) Start an active transition with both translation & 165 deg rotation discontinuity.
+        let pose0 = [make_override(SKEL_PELVIS, Some(p0), q0)];
+        let pose1 = [make_override(SKEL_PELVIS, Some(p1), q1)];
+        init.apply_and_advance(&pose0, dt);
+        init.capture_transition(&pose0, &pose1, 0.05);
+        assert!(init.is_active());
+
+        // Compare how fast pos_offset decays vs fast base half-life (0.05s):
+        // dead-blend stretched half-life (~0.30s) must keep > 80% of initial pos_offset after 1 tick.
+        let out1 = init.apply_and_advance(&pose1, dt);
+        let cur_p1 = Vec3::from_array(out1[0].local_translation.unwrap());
+        let err_p1 = (Vec3::from_array(p1) - cur_p1).length();
+        let mut pure_fast_pos = Vec3::new(-0.50, 0.0, 0.0);
+        let mut pure_fast_vel = Vec3::ZERO;
+        (pure_fast_pos, pure_fast_vel) = damper_exact_vec3(pure_fast_pos, pure_fast_vel, 0.05, dt);
+        let _ = pure_fast_vel;
+        assert!(
+            err_p1 > pure_fast_pos.length() + 1e-3,
+            "translation must decay at synchronized slower dead-blend half-life ({err_p1:.4} vs fast {:.4})",
+            pure_fast_pos.length()
+        );
+
+        let mut prev_rot = Quat::from_array(out1[0].local_rotation.unwrap()).normalize();
+        for _ in 0..8 {
+            let out = init.apply_and_advance(&pose1, dt);
+            prev_rot = Quat::from_array(out[0].local_rotation.unwrap()).normalize();
+        }
+        assert!(init.is_active(), "inertializer must still be active mid-transition");
+
+        // 2) Inject a SECOND 165 deg target jump while `init.is_active() == true`!
+        let pose2 = [make_override(SKEL_PELVIS, Some(p1), q2)];
+        let mut peak_vel = 0.0_f32;
+        for frame in 0..180 {
+            let out = init.apply_and_advance(&pose2, dt);
+            let cur_rot = Quat::from_array(out[0].local_rotation.unwrap()).normalize();
+            let ang_vel = prev_rot.angle_between(cur_rot) / dt;
+            peak_vel = peak_vel.max(ang_vel);
+            assert!(
+                ang_vel <= max_w + 1e-2,
+                "mid-transition frame {frame}: velocity {ang_vel:.3} rad/s exceeded cap {max_w} rad/s"
+            );
+            prev_rot = cur_rot;
+        }
+        assert!(peak_vel.to_degrees() < 600.0);
+        assert!(prev_rot.angle_between(q2).to_degrees() < 0.25);
     }
 }
