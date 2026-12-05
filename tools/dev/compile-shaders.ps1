@@ -281,6 +281,18 @@ if ($Target -eq "All" -or $Target -eq "Tier2Deform") {
         -Profile "cs_6_0" `
         -EntryPoint "CSMain" `
         -OutBasePath (Join-Path $OutDir "backlot_tier2_deform")
+
+    $tier2MfSrc = Join-Path $ShaderDir "backlot_tier2_material_feedback.hlsl"
+    if (-not (Test-Path -LiteralPath $tier2MfSrc)) {
+        throw "Required shader source not found: $tier2MfSrc"
+    }
+    Invoke-DxcCompile `
+        -DxilExe $dxc.DxilExe `
+        -SpirvExe $dxc.SpirvExe `
+        -SourcePath $tier2MfSrc `
+        -Profile "cs_6_0" `
+        -EntryPoint "CSMainMaterialFeedback" `
+        -OutBasePath (Join-Path $OutDir "backlot_tier2_material_feedback")
 }
 
 if ($Target -eq "All" -or $Target -eq "Overlay") {

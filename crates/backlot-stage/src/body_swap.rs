@@ -718,6 +718,7 @@ mod tests {
             spring_bones: Vec::new(),
             sdf_overrides: BTreeMap::new(),
             garment_refit: Default::default(),
+            material_feedback: None,
             body_swap: Some(BodySwapTemplateSpec {
                 template_id: template_id.to_string(),
                 trigger,

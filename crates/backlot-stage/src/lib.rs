@@ -30,6 +30,7 @@ pub mod lease;
 pub mod linter;
 pub mod local_sdf;
 pub mod manifest;
+pub mod material_feedback;
 pub mod micro_life;
 pub mod nudge;
 pub mod pack_loader;
@@ -204,6 +205,12 @@ pub use linter::{
 };
 pub use local_sdf::{
     LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary, LocalSdfSample,
+};
+pub use material_feedback::{
+    compute_jacobian_strain_and_tangent, evaluate_deform_vertex_with_feedback_cpu,
+    evaluate_gbuffer_material_modulation, ActorMaterialFeedbackSample, ActorMaterialFeedbackState,
+    DeformMaterialFeedbackPod, DeformVertexFeedbackResult, GBufferMaterialPatch,
+    MaterialFeedbackOverlaySpec, MaterialFeedbackSpec, DEFORM_MATERIAL_FEEDBACK_POD_BYTES,
 };
 pub use manifest::{
     parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,

@@ -16,7 +16,11 @@ use backlot_bridge::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{manifest::SocketSpec, spring_bones::SpringBoneSpec};
+use crate::{
+    manifest::SocketSpec,
+    material_feedback::{MaterialFeedbackOverlaySpec, MaterialFeedbackSpec},
+    spring_bones::SpringBoneSpec,
+};
 
 /// Maximum permitted size of a `body_profile.toml` file (512 KiB).
 pub const MAX_BODY_PROFILE_BYTES: u64 = 512 * 1024;
@@ -432,6 +436,8 @@ pub struct BodyProfileSpec {
     pub garment_refit: GarmentRefitConfig,
     #[serde(default)]
     pub body_swap: Option<crate::body_swap::BodySwapTemplateSpec>,
+    #[serde(default)]
+    pub material_feedback: Option<MaterialFeedbackOverlaySpec>,
 }
 
 fn default_landmark_forward() -> [f32; 3] {
@@ -1033,6 +1039,7 @@ pub struct ResolvedBodyProfile {
     pub spring_bones: Vec<SpringBoneSpec>,
     pub sdf_overrides: BTreeMap<String, String>,
     pub garment_refit: GarmentRefitConfig,
+    pub material_feedback: MaterialFeedbackSpec,
 }
 
 impl ResolvedBodyProfile {
@@ -1277,12 +1284,38 @@ impl BodyProfileRegistry {
         Arc::new(self.compute_resolved(key, fallback_skel, extra_bone_names))
     }
 
+    fn resolve_material_feedback(&self, key: AnatomyIdentityKey) -> MaterialFeedbackSpec {
+        let mut resolved = MaterialFeedbackSpec::default();
+        let mut matches: Vec<(u32, usize, MaterialFeedbackOverlaySpec)> = self
+            .author_profiles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, spec)| {
+                let specificity = spec.matcher.match_specificity(key)?;
+                let overlay = spec.material_feedback?;
+                Some((specificity, idx, overlay))
+            })
+            .collect();
+        matches.sort_by_key(|&(specificity, idx, _)| (specificity, idx));
+        for (_, _, overlay) in matches {
+            resolved.apply_overlay(&overlay);
+        }
+        if let Some(user_spec) = self.user_calibrations.get(&key) {
+            if let Some(ref overlay) = user_spec.material_feedback {
+                resolved.apply_overlay(overlay);
+            }
+        }
+        resolved.sanitized()
+    }
+
     fn compute_resolved(
         &self,
         key: AnatomyIdentityKey,
         fallback_skel: SkeletonMetrics,
         extra_bone_names: &[&str],
     ) -> ResolvedBodyProfile {
+        let resolved_material_feedback = self.resolve_material_feedback(key);
+
         // Auto-classify any live extra bone names first so explicit profile `[aux_bones]` can override them.
         let mut auto_aux: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for &bone_name in extra_bone_names {
@@ -1305,6 +1338,7 @@ impl BodyProfileRegistry {
                 fallback_skel,
                 weight_norm,
                 auto_aux,
+                resolved_material_feedback,
             );
         }
 
@@ -1325,6 +1359,7 @@ impl BodyProfileRegistry {
                 fallback_skel,
                 weight_norm,
                 auto_aux,
+                resolved_material_feedback,
             );
         }
 
@@ -1347,6 +1382,7 @@ impl BodyProfileRegistry {
                 spring_bones: Vec::new(),
                 sdf_overrides: BTreeMap::new(),
                 garment_refit: GarmentRefitConfig::default(),
+                material_feedback: resolved_material_feedback,
             };
         }
 
@@ -1365,6 +1401,7 @@ impl BodyProfileRegistry {
             spring_bones: Vec::new(),
             sdf_overrides: BTreeMap::new(),
             garment_refit: GarmentRefitConfig::default(),
+            material_feedback: resolved_material_feedback,
         }
     }
 
@@ -1375,6 +1412,7 @@ impl BodyProfileRegistry {
         fallback_skel: SkeletonMetrics,
         weight_norm: f32,
         mut aux_bones: BTreeMap<String, Vec<String>>,
+        material_feedback: MaterialFeedbackSpec,
     ) -> ResolvedBodyProfile {
         let base_dir = DirectionalBodyMetricsMm::from_skeleton_metrics(fallback_skel)
             .with_overrides(&spec.metrics_mm);
@@ -1403,6 +1441,7 @@ impl BodyProfileRegistry {
             spring_bones: spec.spring_bones.clone(),
             sdf_overrides: spec.sdf_overrides.clone(),
             garment_refit: spec.garment_refit.clone(),
+            material_feedback,
         }
     }
 }
@@ -1619,5 +1658,83 @@ spring_damping_mult = 1.60
         let armor = profile.resolve_spring_bones(&base_springs, GarmentRefitMode::RigidArmor);
         assert!(armor[0].max_offset_mm <= 1.1);
         assert!(armor[0].damping >= 1.2);
+    }
+
+    #[test]
+    fn material_feedback_composes_independently_across_mods_without_clobbering_metrics() {
+        let mod_a_body = parse_body_profile_toml(
+            r#"
+[body]
+id = "mod_a.curvy"
+name = "Mod A Body"
+version = "1.0.0"
+
+[match]
+ped_model_hashes = [4040]
+
+[metrics_mm]
+chest_anterior_mm = 180
+
+[material_feedback]
+blanch_gain = 0.60
+flush_gain = 0.50
+"#,
+        )
+        .unwrap();
+
+        let mod_b_shader = parse_body_profile_toml(
+            r#"
+[body]
+id = "mod_b.wet_flush"
+name = "Mod B Shader"
+version = "1.0.0"
+
+[match]
+ped_model_hashes = [4040]
+skeleton_sig_hashes = [808]
+
+[material_feedback]
+moisture_gain = 0.90
+preserve_weather_wetness = true
+"#,
+        )
+        .unwrap();
+
+        let mut reg = BodyProfileRegistry::default();
+        // Register Mod A and Mod B in registry (Mod A wins body metrics if it's more specific or registered differently,
+        // or test lower-specificity Mod B adding `[material_feedback]` while keeping Mod A's higher-specificity chest).
+        let mod_a_spec = BodyProfileSpec {
+            matcher: BodyProfileMatch {
+                ped_model_hashes: vec![4040],
+                skeleton_sig_hashes: vec![808],
+                ..Default::default()
+            },
+            ..mod_a_body
+        };
+        let mod_b_spec = BodyProfileSpec {
+            matcher: BodyProfileMatch {
+                ped_model_hashes: vec![4040],
+                skeleton_sig_hashes: Vec::new(),
+                ..Default::default()
+            },
+            ..mod_b_shader
+        };
+        reg.register_author_profile(mod_b_spec);
+        reg.register_author_profile(mod_a_spec);
+
+        let key = AnatomyIdentityKey {
+            ped_model_hash: 4040,
+            skeleton_sig_hash: 808,
+            ..Default::default()
+        };
+        let resolved = reg.resolve(key, SkeletonMetrics::preset_average(), &[]);
+        // Higher-specificity Mod A won body profile metrics:
+        assert_eq!(resolved.profile_id, "mod_a.curvy");
+        assert_eq!(resolved.directional_mm.chest_anterior_mm, 180);
+        // Mod B's `[material_feedback]` (moisture_gain = 0.90) AND Mod A's (blanch_gain = 0.60) BOTH composed cleanly!
+        assert!((resolved.material_feedback.moisture_gain - 0.90).abs() < 1e-5);
+        assert!((resolved.material_feedback.blanch_gain - 0.60).abs() < 1e-5);
+        assert!((resolved.material_feedback.flush_gain - 0.50).abs() < 1e-5);
+        assert!(resolved.material_feedback.preserve_weather_wetness);
     }
 }

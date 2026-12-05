@@ -53,9 +53,10 @@ use crate::{
         CorridorSolveInput, HandGripConformingConfig, TaperedProbeSpec,
     },
     deform_field::{
-        deform_region_mask_for_corridor_region, emit_corridor_deform_fields, ActorDeformBuffer,
-        DeformTierCoverage, DEFORM_FLAG_MICRO_SURFACE_ONLY, DEFORM_REGION_BELLY,
-        DEFORM_REGION_HEAD_FACE, DEFORM_REGION_PELVIS_LOWER, DEFORM_REGION_TORSO_CHEST,
+        deform_region_mask_for_corridor_region, deform_region_mask_for_part,
+        emit_corridor_deform_fields, ActorDeformBuffer, DeformTierCoverage,
+        DEFORM_FLAG_MICRO_SURFACE_ONLY, DEFORM_REGION_BELLY, DEFORM_REGION_HEAD_FACE,
+        DEFORM_REGION_PELVIS_LOWER, DEFORM_REGION_TORSO_CHEST,
     },
     direct_clip::{
         fire_crossed_bclip_markers, integrate_root_motion_delta, FiredBclipMarker,
@@ -84,6 +85,9 @@ use crate::{
     interaction_mesh::refine_limb_pin_with_interaction_mesh,
     lease::EntityLeaseRegistry,
     local_sdf::LocalSdfLibrary,
+    material_feedback::{
+        ActorMaterialFeedbackSample, ActorMaterialFeedbackState, MaterialFeedbackSpec,
+    },
     manifest::{
         ActionWindowKind, BoneMaskMode, ClipSpec, ConditionKind, ConditionSpec, ContactAnchorKind,
         ContactAnchorSpec, ContactRuleMode, ContactRuleSpec, EdgeSpec, EdgeTrigger, IkLimb,
@@ -646,6 +650,8 @@ pub struct ActiveScene {
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     active_auto_transition: Option<ActiveAutoTransition>,
+    material_feedback_states: BTreeMap<EntityHandle, ActorMaterialFeedbackState>,
+    last_material_feedback: BTreeMap<EntityHandle, ActorMaterialFeedbackSample>,
 }
 
 /// Lightweight read-only summary of a currently active scene instance.
@@ -2005,6 +2011,17 @@ impl SceneRunner {
             .unwrap_or_default()
     }
 
+    /// Return the latest accumulated exertion/contact thermal flush & moisture sample for `actor`.
+    pub fn actor_material_feedback(
+        &self,
+        instance_id: SceneInstanceId,
+        actor: EntityHandle,
+    ) -> Option<ActorMaterialFeedbackSample> {
+        self.active
+            .get(&instance_id)
+            .and_then(|scene| scene.last_material_feedback.get(&actor).copied())
+    }
+
     /// Smoothly adjust live scene intensity (0.0..=1.0), scaling clip rate and facial expression weight.
     pub fn set_scene_intensity(
         &mut self,
@@ -2266,6 +2283,8 @@ impl SceneRunner {
                 last_emitted_foot_pins: BTreeMap::new(),
                 last_emitted_pelvis_offsets: BTreeMap::new(),
                 active_auto_transition: None,
+                material_feedback_states: BTreeMap::new(),
+                last_material_feedback: BTreeMap::new(),
             },
         );
 
@@ -3006,6 +3025,8 @@ impl SceneRunner {
                 &mut scene.spring_runtimes,
                 &mut scene.breathing_states,
                 &mut scene.micro_life_states,
+                &mut scene.material_feedback_states,
+                &mut scene.last_material_feedback,
                 &mut scene.active_bclips,
                 &mut scene.prev_pair_penetrations,
                 &mut scene.active_driver_expressions,
@@ -4639,6 +4660,8 @@ impl SceneRunner {
         spring_runtimes: &mut BTreeMap<EntityHandle, ActorSpringBoneRuntime>,
         breathing_states: &mut BTreeMap<EntityHandle, BreathingPhaseState>,
         micro_life_states: &mut BTreeMap<EntityHandle, ActorMicroLifeState>,
+        material_feedback_states: &mut BTreeMap<EntityHandle, ActorMaterialFeedbackState>,
+        last_material_feedback: &mut BTreeMap<EntityHandle, ActorMaterialFeedbackSample>,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         prev_pair_penetrations: &mut BTreeMap<
             (EntityHandle, EntityHandle, &'static str, &'static str),
@@ -5283,6 +5306,42 @@ impl SceneRunner {
                 partner_sig,
                 safe_dt,
             );
+            let mut active_region_mask = 0u32;
+            for &(a_h, b_h, region, _) in corridor_owners.values() {
+                if a_h == actor || b_h == actor {
+                    active_region_mask |= deform_region_mask_for_corridor_region(region);
+                }
+            }
+            if let Some(parts) = per_actor_part_contacts.get(&actor) {
+                for part_name in parts.keys() {
+                    active_region_mask |= deform_region_mask_for_part(part_name);
+                }
+            }
+            let corridor_speed_boost: f32 = corridor_telemetry
+                .iter()
+                .filter_map(|(k, tel)| {
+                    corridor_owners
+                        .get(k)
+                        .filter(|&&(a_h, b_h, _, _)| a_h == actor || b_h == actor)
+                        .map(|_| tel.axial_velocity_mps.abs())
+                })
+                .fold(0.0, f32::max);
+            let contact_friction_power = (own_speed_mps + corridor_speed_boost)
+                .clamp(0.0, 2.0)
+                * if active_region_mask != 0 { 1.0 } else { 0.25 };
+            let mf_spec = profile.map_or_else(MaterialFeedbackSpec::default, |p| p.material_feedback);
+            let mf_sample = material_feedback_states
+                .entry(actor)
+                .or_default()
+                .step(
+                    &micro.affect,
+                    contact_friction_power,
+                    active_region_mask,
+                    0.0,
+                    &mf_spec,
+                    safe_dt,
+                );
+            last_material_feedback.insert(actor, mf_sample);
             let mut breath_buf = Vec::with_capacity(6);
             let _foley = micro.full_breathing.step_into(
                 &micro.affect,

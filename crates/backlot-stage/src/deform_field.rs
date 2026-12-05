@@ -1510,7 +1510,7 @@ fn evaluate_single_primitive_cpu(
     evaluate_single_primitive(raw_prim, pos, normal, range_pad)
 }
 
-fn evaluate_total_displacement_cpu(
+pub(crate) fn evaluate_total_displacement_cpu(
     pos: Vec3,
     unit_normal: Vec3,
     primitives: &[DeformFieldPod],
@@ -1683,7 +1683,7 @@ fn sanitize_unit(v: f32) -> f32 {
 }
 
 #[inline]
-fn sanitize_vec3_clamped(v: Vec3, fallback: Vec3, max_abs: f32) -> Vec3 {
+pub(crate) fn sanitize_vec3_clamped(v: Vec3, fallback: Vec3, max_abs: f32) -> Vec3 {
     Vec3::new(
         if v.x.is_finite() { v.x.clamp(-max_abs, max_abs) } else { fallback.x },
         if v.y.is_finite() { v.y.clamp(-max_abs, max_abs) } else { fallback.y },
@@ -1692,7 +1692,7 @@ fn sanitize_vec3_clamped(v: Vec3, fallback: Vec3, max_abs: f32) -> Vec3 {
 }
 
 #[inline]
-fn safe_normalize_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
+pub(crate) fn safe_normalize_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
     if v.is_finite() {
         let len_sq = v.length_squared();
         if len_sq > 1e-10 {

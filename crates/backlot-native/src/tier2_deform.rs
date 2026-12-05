@@ -20,6 +20,14 @@ pub const TIER2_DEFORM_DXIL_BYTES: &[u8] =
 pub const TIER2_DEFORM_SPIRV_BYTES: &[u8] =
     include_bytes!("../shaders/compiled/backlot_tier2_deform.spv");
 
+/// Pre-compiled DirectX 12 SM 6.0 DXIL compute shader blob (`CSMainMaterialFeedback`, `numthreads(64,1,1)`).
+pub const TIER2_MATERIAL_FEEDBACK_DXIL_BYTES: &[u8] =
+    include_bytes!("../shaders/compiled/backlot_tier2_material_feedback.dxil");
+
+/// Pre-compiled Vulkan 1.3 SPIR-V compute shader blob (`CSMainMaterialFeedback`, `numthreads(64,1,1)`).
+pub const TIER2_MATERIAL_FEEDBACK_SPIRV_BYTES: &[u8] =
+    include_bytes!("../shaders/compiled/backlot_tier2_material_feedback.spv");
+
 /// DXBC container four-byte magic header (`"DXBC"`).
 pub const DXIL_CONTAINER_MAGIC: [u8; 4] = *b"DXBC";
 
@@ -46,6 +54,15 @@ pub const NATIVE_DEFORM_VERTEX_POD_BYTES: usize = 32;
 
 /// Exact byte size of [`NativeDeformDispatchParams`] matching HLSL `cbuffer DeformDispatchParams`.
 pub const NATIVE_DEFORM_DISPATCH_PARAMS_BYTES: usize = 32;
+
+/// Exact byte size of [`NativeDeformVertexWithTangentPod`] matching HLSL `DeformVertexWithTangentPod`.
+pub const NATIVE_DEFORM_VERTEX_WITH_TANGENT_POD_BYTES: usize = 48;
+
+/// Exact byte size of [`NativeDeformMaterialFeedbackPod`] matching HLSL `DeformMaterialFeedbackPod`.
+pub const NATIVE_DEFORM_MATERIAL_FEEDBACK_POD_BYTES: usize = 16;
+
+/// Exact byte size of [`NativeMaterialFeedbackDispatchParams`] matching HLSL `MaterialFeedbackDispatchParams`.
+pub const NATIVE_MATERIAL_FEEDBACK_DISPATCH_PARAMS_BYTES: usize = 64;
 
 /// Compute shader threadgroup width (`[numthreads(64, 1, 1)]`).
 pub const DEFORM_THREADGROUP_SIZE: u32 = 64;
@@ -325,6 +342,97 @@ impl NativeDeformVertexPod {
     #[inline]
     pub const fn material_id(&self) -> u32 {
         self.pad1.to_bits()
+    }
+}
+
+/// 48-byteskinned vertex + tangent POD matching HLSL `DeformVertexWithTangentPod`.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct NativeDeformVertexWithTangentPod {
+    pub pos: [f32; 3],     // offset 0..12
+    pub pad0: f32,         // offset 12..16
+    pub normal: [f32; 3],  // offset 16..28
+    pub pad1: f32,         // offset 28..32
+    pub tangent: [f32; 4], // offset 32..48
+}
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<NativeDeformVertexWithTangentPod>()
+            == NATIVE_DEFORM_VERTEX_WITH_TANGENT_POD_BYTES
+    );
+    assert!(core::mem::align_of::<NativeDeformVertexWithTangentPod>() == 16);
+    assert!(core::mem::offset_of!(NativeDeformVertexWithTangentPod, pos) == 0);
+    assert!(core::mem::offset_of!(NativeDeformVertexWithTangentPod, pad0) == 12);
+    assert!(core::mem::offset_of!(NativeDeformVertexWithTangentPod, normal) == 16);
+    assert!(core::mem::offset_of!(NativeDeformVertexWithTangentPod, pad1) == 28);
+    assert!(core::mem::offset_of!(NativeDeformVertexWithTangentPod, tangent) == 32);
+};
+
+/// 16-byte per-vertex strain & thermal feedback output matching HLSL `DeformMaterialFeedbackPod`.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct NativeDeformMaterialFeedbackPod {
+    pub strain_heat: [f32; 4], // .x=stretch_blanch, .y=compression_crease, .z=heat_flush, .w=moisture_sheen
+}
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<NativeDeformMaterialFeedbackPod>()
+            == NATIVE_DEFORM_MATERIAL_FEEDBACK_POD_BYTES
+    );
+    assert!(core::mem::align_of::<NativeDeformMaterialFeedbackPod>() == 16);
+    assert!(core::mem::offset_of!(NativeDeformMaterialFeedbackPod, strain_heat) == 0);
+};
+
+/// Exact 64-byte constant buffer matching HLSL `cbuffer MaterialFeedbackDispatchParams`.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NativeMaterialFeedbackDispatchParams {
+    pub actor_slot: u32,          // offset 0..4
+    pub primitive_offset: u32,    // offset 4..8
+    pub primitive_count: u32,     // offset 8..12
+    pub vertex_count: u32,        // offset 12..16
+    pub region_mask_filter: u32,  // offset 16..20
+    pub max_displacement_m: f32,  // offset 20..24
+    pub normal_eps_m: f32,        // offset 24..28
+    pub flags: u32,               // offset 28..32
+    pub heat_moisture: [f32; 4],  // offset 32..48 (.x=heat, .y=moisture, .z=env_wetness, .w=preserve_flag)
+    pub gains: [f32; 4],          // offset 48..64 (.x=blanch, .y=flush, .z=moisture, .w=wrinkle)
+}
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<NativeMaterialFeedbackDispatchParams>()
+            == NATIVE_MATERIAL_FEEDBACK_DISPATCH_PARAMS_BYTES
+    );
+    assert!(core::mem::align_of::<NativeMaterialFeedbackDispatchParams>() == 16);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, actor_slot) == 0);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, primitive_offset) == 4);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, primitive_count) == 8);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, vertex_count) == 12);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, region_mask_filter) == 16);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, max_displacement_m) == 20);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, normal_eps_m) == 24);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, flags) == 28);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, heat_moisture) == 32);
+    assert!(core::mem::offset_of!(NativeMaterialFeedbackDispatchParams, gains) == 48);
+};
+
+impl Default for NativeMaterialFeedbackDispatchParams {
+    fn default() -> Self {
+        Self {
+            actor_slot: 0,
+            primitive_offset: 0,
+            primitive_count: 0,
+            vertex_count: 0,
+            region_mask_filter: 0xFFFF_FFFF,
+            max_displacement_m: DEFAULT_MAX_DISPLACEMENT_M,
+            normal_eps_m: DEFAULT_NORMAL_EPS_M,
+            flags: 0,
+            heat_moisture: [0.0, 0.0, 0.0, 1.0],
+            gains: [0.35, 0.45, 0.40, 0.30],
+        }
     }
 }
 
@@ -1879,5 +1987,18 @@ mod tests {
         assert!((n_len - 1.0).abs() < 1e-4, "normal stays unit length, got {n_len}");
         assert_eq!(verts[1].region_mask(), 0x0000_000A);
         assert_eq!(verts[1].material_id(), 4);
+    }
+
+    #[test]
+    fn compiled_tier2_material_feedback_dxil_and_spirv_blobs_validate_cleanly() {
+        let dxil_info = validate_dxil_blob(TIER2_MATERIAL_FEEDBACK_DXIL_BYTES)
+            .expect("material feedback DXIL blob must be a valid DXBC container");
+        assert!(dxil_info.has_dxil_part);
+        assert!(dxil_info.byte_len > 1024);
+
+        let spv_info = validate_spirv_blob(TIER2_MATERIAL_FEEDBACK_SPIRV_BYTES)
+            .expect("material feedback SPIR-V blob must be a valid Vulkan 1.3 SPIR-V module");
+        assert_eq!(spv_info.version_major, 1);
+        assert!(spv_info.id_bound > 10);
     }
 }

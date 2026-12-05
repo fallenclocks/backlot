@@ -740,6 +740,7 @@ pub fn calibrate_file(path: &Path, opts: &CalibrateOptions) -> Result<Calibratio
             sdf_overrides: BTreeMap::new(),
             garment_refit: GarmentRefitConfig::default(),
             body_swap: None,
+            material_feedback: None,
         };
         return Ok(CalibrationSummary {
             spec,
@@ -788,6 +789,7 @@ pub fn calibrate_file(path: &Path, opts: &CalibrateOptions) -> Result<Calibratio
         sdf_overrides: BTreeMap::new(),
         garment_refit: GarmentRefitConfig::default(),
         body_swap: None,
+        material_feedback: None,
     };
 
     Ok(CalibrationSummary {
@@ -890,6 +892,7 @@ pub fn build_body_profile_from_metrics(
             ..Default::default()
         },
         body_swap: None,
+        material_feedback: None,
     }
 }
 

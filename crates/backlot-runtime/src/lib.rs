@@ -3021,6 +3021,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             sdf_overrides: BTreeMap::new(),
             garment_refit: Default::default(),
             body_swap: None,
+            material_feedback: None,
         };
         (key, spec)
     }
