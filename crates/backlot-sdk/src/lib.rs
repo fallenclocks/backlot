@@ -15,11 +15,13 @@ pub mod ui;
 
 pub use abi::{
     pack_delta_us, pack_opaque_handle, unpack_delta_sec, unpack_opaque_handle, validate_plugin_abi,
-    ActorQuerySnapshot, HookEvent, HookKind, HookResult, HookVerdict, HostApiVTable, HotkeyDesc,
-    HudMeterDesc, MenuItemDesc, MenuTabDesc, MutableHookEvent, NativeHookFn, NativeMutableHookFn,
-    NativeRpcFn, PlayClipDesc, PluginInfo, PromptDesc, RadialEntryDesc, SdkStatus,
-    TriggerSceneDesc, ABI_MAJOR, ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1, PLAY_CLIP_FLAG_ADDITIVE_SET,
-    PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET, PLAY_CLIP_FLAG_LOOP_VAL,
+    ActorQuerySnapshot, DirectTouchGrabDesc, DirectTouchImpulseDesc, HookEvent, HookKind,
+    HookResult, HookVerdict, HostApiVTable, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc,
+    MutableHookEvent, NativeHookFn, NativeMutableHookFn, NativeRpcFn, PlayClipDesc, PluginInfo,
+    PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, XpbdTetherDesc, ABI_MAJOR,
+    ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1, PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL,
+    PLAY_CLIP_FLAG_LOOP_SET, PLAY_CLIP_FLAG_LOOP_VAL, XPBD_TETHER_FLAG_HAS_ROPE_SLOT,
+    XPBD_TETHER_FLAG_UNILATERAL_SLACK,
 };
 pub use backlot_menu::{
     ConsoleCommandResult, ConsoleCommandSpec, ConsoleLine, DevConsoleState, HotkeyConflict,
@@ -260,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v09_accepts_v01_through_v09_and_rejects_v010() {
+    fn abi_v010_accepts_v01_through_v010_and_rejects_v011() {
         let name = b"compat_plugin";
         let base = PluginInfo {
             abi_major: ABI_MAJOR,
@@ -270,14 +272,17 @@ mod tests {
             name_utf8: name.as_ptr(),
             name_len: name.len(),
         };
-        for minor in 1..=9 {
+        for minor in 1..=ABI_MINOR {
             assert_eq!(
                 validate_plugin_abi(&PluginInfo { abi_minor: minor, ..base }),
                 Ok(())
             );
         }
         assert_eq!(
-            validate_plugin_abi(&PluginInfo { abi_minor: 10, ..base }),
+            validate_plugin_abi(&PluginInfo {
+                abi_minor: ABI_MINOR + 1,
+                ..base
+            }),
             Err(SdkStatus::AbiMismatch)
         );
     }

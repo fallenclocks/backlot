@@ -22,12 +22,14 @@ use thiserror::Error;
 
 use crate::{
     abi::{
-        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, HostApiVTable, HookEvent,
-        HookKind, HookResult, HookVerdict, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc,
-        MutableHookEvent, NativeHookFn, NativeMutableHookFn, NativeRpcFn, PlayClipDesc, PluginInfo,
-        PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, ABI_MAJOR, ABI_MINOR,
+        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, DirectTouchGrabDesc,
+        DirectTouchImpulseDesc, HostApiVTable, HookEvent, HookKind, HookResult, HookVerdict,
+        HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, MutableHookEvent, NativeHookFn,
+        NativeMutableHookFn, NativeRpcFn, PlayClipDesc, PluginInfo, PromptDesc, RadialEntryDesc,
+        SdkStatus, TriggerSceneDesc, XpbdTetherDesc, ABI_MAJOR, ABI_MINOR,
         PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET,
-        PLAY_CLIP_FLAG_LOOP_VAL,
+        PLAY_CLIP_FLAG_LOOP_VAL, XPBD_TETHER_FLAG_HAS_ROPE_SLOT,
+        XPBD_TETHER_FLAG_UNILATERAL_SLACK,
     },
     hooks::{
         AddressLookupTable, DeferredPluginAction, HookDispatchContext, HookDispatcher,
@@ -949,6 +951,196 @@ unsafe extern "C" fn host_get_event_payload_hash(ctx: *mut c_void) -> u64 {
     })
 }
 
+unsafe extern "C" fn host_direct_touch_grab(
+    ctx: *mut c_void,
+    desc: *const DirectTouchGrabDesc,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { desc.read_unaligned() };
+        if (d.struct_size as usize) < std::mem::size_of::<DirectTouchGrabDesc>()
+            || d.scene_handle == 0
+            || d.actor_handle == 0
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let bone_name = match unsafe {
+            read_c_utf8_bounded(d.bone_name_utf8, d.bone_name_len, MAX_INTERN_STR_LEN, false)
+        } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let bone_trimmed = bone_name.trim();
+        if bone_trimmed.is_empty()
+            || !d.target_world.iter().all(|v| v.is_finite())
+            || !d.stiffness_scale.is_finite()
+            || d.stiffness_scale <= 0.0
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::DirectTouchGrab {
+            scene_id: d.scene_handle,
+            actor: d.actor_handle,
+            bone_name: bone_trimmed.to_string(),
+            target_world: d.target_world,
+            stiffness_scale: d.stiffness_scale,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_direct_touch_release(
+    ctx: *mut c_void,
+    scene_handle: u64,
+    actor_handle: u64,
+    bone_name_utf8: *const u8,
+    bone_name_len: usize,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if scene_handle == 0 || actor_handle == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let bone_name = match unsafe {
+            read_c_utf8_bounded(bone_name_utf8, bone_name_len, MAX_INTERN_STR_LEN, false)
+        } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let bone_trimmed = bone_name.trim();
+        if bone_trimmed.is_empty() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::DirectTouchRelease {
+            scene_id: scene_handle,
+            actor: actor_handle,
+            bone_name: bone_trimmed.to_string(),
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_direct_touch_impulse(
+    ctx: *mut c_void,
+    desc: *const DirectTouchImpulseDesc,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { desc.read_unaligned() };
+        if (d.struct_size as usize) < std::mem::size_of::<DirectTouchImpulseDesc>()
+            || d.scene_handle == 0
+            || d.actor_handle == 0
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let bone_name = match unsafe {
+            read_c_utf8_bounded(d.bone_name_utf8, d.bone_name_len, MAX_INTERN_STR_LEN, false)
+        } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let bone_trimmed = bone_name.trim();
+        if bone_trimmed.is_empty() || !d.impulse_ns.iter().all(|v| v.is_finite()) {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::DirectTouchImpulse {
+            scene_id: d.scene_handle,
+            actor: d.actor_handle,
+            bone_name: bone_trimmed.to_string(),
+            impulse_ns: d.impulse_ns,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_upsert_xpbd_tether(
+    ctx: *mut c_void,
+    desc: *const XpbdTetherDesc,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { desc.read_unaligned() };
+        if (d.struct_size as usize) < std::mem::size_of::<XpbdTetherDesc>()
+            || d.scene_handle == 0
+            || d.tether_id == 0
+            || d.actor_handle == 0
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let bone_name = match unsafe {
+            read_c_utf8_bounded(d.bone_name_utf8, d.bone_name_len, MAX_INTERN_STR_LEN, false)
+        } {
+            Ok(s) => s,
+            Err(e) => return e as u32,
+        };
+        let bone_trimmed = bone_name.trim();
+        if bone_trimmed.is_empty()
+            || !d.anchor_world.iter().all(|v| v.is_finite())
+            || !d.max_length_m.is_finite()
+            || d.max_length_m < 0.0
+            || !d.compliance.is_finite()
+            || d.compliance < 0.0
+        {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let unilateral_slack = (d.flags & XPBD_TETHER_FLAG_UNILATERAL_SLACK) != 0;
+        let visual_rope_slot = if (d.flags & XPBD_TETHER_FLAG_HAS_ROPE_SLOT) != 0 {
+            Some(d.visual_rope_slot)
+        } else {
+            None
+        };
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::UpsertXpbdTether {
+            scene_id: d.scene_handle,
+            tether_id: d.tether_id,
+            actor: d.actor_handle,
+            bone_name: bone_trimmed.to_string(),
+            anchor_world: d.anchor_world,
+            max_length_m: d.max_length_m,
+            compliance: d.compliance,
+            unilateral_slack,
+            visual_rope_slot,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_remove_xpbd_tether(
+    ctx: *mut c_void,
+    scene_handle: u64,
+    tether_id: u64,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if scene_handle == 0 || tether_id == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::RemoveXpbdTether {
+            scene_id: scene_handle,
+            tether_id,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
 /// Executes a native hook closure with scoped `query_state`, `deferred_actions`, and RPC re-entrancy guard.
 fn run_native_trampoline_scope<R>(
     hook_alive: &AtomicBool,
@@ -1241,6 +1433,11 @@ pub fn load_native_plugin_with_env_and_rpc(
         stop_clip: Some(host_stop_clip),
         is_playing_clip: Some(host_is_playing_clip),
         get_event_payload_hash: Some(host_get_event_payload_hash),
+        direct_touch_grab: Some(host_direct_touch_grab),
+        direct_touch_release: Some(host_direct_touch_release),
+        direct_touch_impulse: Some(host_direct_touch_impulse),
+        upsert_xpbd_tether: Some(host_upsert_xpbd_tether),
+        remove_xpbd_tether: Some(host_remove_xpbd_tether),
     });
 
     let guard = LoadedLibGuard {
@@ -1910,6 +2107,103 @@ mod tests {
             assert_eq!(host_play_clip(ctx, &desc), SdkStatus::Ok as u32);
             assert_eq!(host_stop_clip(ctx, actor, 0.2), SdkStatus::Ok as u32);
             assert_eq!(state.deferred_actions.lock().unwrap().len(), 2);
+
+            let bone = b"SKEL_R_Hand";
+            let grab_desc = DirectTouchGrabDesc {
+                struct_size: std::mem::size_of::<DirectTouchGrabDesc>() as u32,
+                _pad0: 0,
+                scene_handle: 55,
+                actor_handle: actor,
+                bone_name_utf8: bone.as_ptr(),
+                bone_name_len: bone.len(),
+                target_world: [0.3, -0.4, 1.2],
+                stiffness_scale: 1.25,
+            };
+            assert_eq!(host_direct_touch_grab(ctx, &grab_desc), SdkStatus::Ok as u32);
+            assert_eq!(
+                host_direct_touch_grab(ctx, std::ptr::null()),
+                SdkStatus::InvalidHandle as u32
+            );
+            assert_eq!(
+                host_direct_touch_grab(
+                    ctx,
+                    &DirectTouchGrabDesc {
+                        stiffness_scale: -1.0,
+                        ..grab_desc
+                    }
+                ),
+                SdkStatus::InvalidHandle as u32
+            );
+
+            assert_eq!(
+                host_direct_touch_release(ctx, 55, actor, bone.as_ptr(), bone.len()),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(
+                host_direct_touch_release(ctx, 0, actor, bone.as_ptr(), bone.len()),
+                SdkStatus::InvalidHandle as u32
+            );
+
+            let imp_desc = DirectTouchImpulseDesc {
+                struct_size: std::mem::size_of::<DirectTouchImpulseDesc>() as u32,
+                _pad0: 0,
+                scene_handle: 55,
+                actor_handle: actor,
+                bone_name_utf8: bone.as_ptr(),
+                bone_name_len: bone.len(),
+                impulse_ns: [4.0, 0.0, 2.0],
+                _pad1: 0,
+            };
+            assert_eq!(
+                host_direct_touch_impulse(ctx, &imp_desc),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(
+                host_direct_touch_impulse(
+                    ctx,
+                    &DirectTouchImpulseDesc {
+                        impulse_ns: [f32::NAN, 0.0, 0.0],
+                        ..imp_desc
+                    }
+                ),
+                SdkStatus::InvalidHandle as u32
+            );
+
+            let tether_desc = XpbdTetherDesc {
+                struct_size: std::mem::size_of::<XpbdTetherDesc>() as u32,
+                flags: XPBD_TETHER_FLAG_UNILATERAL_SLACK | XPBD_TETHER_FLAG_HAS_ROPE_SLOT,
+                scene_handle: 55,
+                tether_id: 99,
+                actor_handle: actor,
+                bone_name_utf8: bone.as_ptr(),
+                bone_name_len: bone.len(),
+                anchor_world: [0.0, -1.0, 1.3],
+                max_length_m: 0.45,
+                compliance: 0.002,
+                visual_rope_slot: 2,
+            };
+            assert_eq!(
+                host_upsert_xpbd_tether(ctx, &tether_desc),
+                SdkStatus::Ok as u32
+            );
+            assert_eq!(
+                host_upsert_xpbd_tether(
+                    ctx,
+                    &XpbdTetherDesc {
+                        max_length_m: -0.1,
+                        ..tether_desc
+                    }
+                ),
+                SdkStatus::InvalidHandle as u32
+            );
+            assert_eq!(host_remove_xpbd_tether(ctx, 55, 99), SdkStatus::Ok as u32);
+            assert_eq!(
+                host_remove_xpbd_tether(ctx, 55, 0),
+                SdkStatus::InvalidHandle as u32
+            );
+
+            let actions = state.deferred_actions.lock().unwrap();
+            assert_eq!(actions.len(), 7);
         }
     }
 }

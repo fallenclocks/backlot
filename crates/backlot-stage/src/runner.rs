@@ -62,8 +62,8 @@ use crate::{
         fire_crossed_bclip_markers, integrate_root_motion_delta, FiredBclipMarker,
     },
     direct_touch::{
-        solve_xpbd_tethers, DirectTouchAdmittanceSolver, TetherEndpoint, TetherSolveTelemetry,
-        XpbdTetherConstraint,
+        compute_bidirectional_momentum_impulse, solve_xpbd_tethers, DirectTouchAdmittanceSolver,
+        MomentumTransferInput, TetherEndpoint, TetherSolveTelemetry, XpbdTetherConstraint,
     },
     facial::is_facial_bone_name,
     first_person::{
@@ -3082,7 +3082,7 @@ impl SceneRunner {
                 let mut direct_touch_driven: BTreeSet<(EntityHandle, u16)> = BTreeSet::new();
                 if !scene.direct_touch.is_empty() {
                     let dt_outs = scene.direct_touch.step(&rest_bones, effective_delta_sec);
-                    for out in dt_outs {
+                    for out in &dt_outs {
                         rest_bones.insert((out.actor, out.bone_id), out.solved_pos);
                         direct_touch_driven.insert((out.actor, out.bone_id));
                         scene.active_effectors.insert((out.actor, out.bone_id));
@@ -3105,6 +3105,70 @@ impl SceneRunner {
                                 stiffness: 0.45,
                                 damping: 0.85,
                             });
+                        }
+                    }
+
+                    // Propagate linear momentum from fast-moving Direct Touch effectors into nearby
+                    // bones on opposing scene actors (at most one transfer per actor pair per tick).
+                    let mut transferred_pairs: BTreeSet<(EntityHandle, EntityHandle)> =
+                        BTreeSet::new();
+                    for out in &dt_outs {
+                        if out.solved_vel.length_squared() <= 0.04 {
+                            continue;
+                        }
+                        let mut nearest_by_actor: BTreeMap<EntityHandle, (u16, Vec3, f32)> =
+                            BTreeMap::new();
+                        for (&(other_actor, other_bone), &other_pos) in &rest_bones {
+                            if other_actor == out.actor || !other_pos.is_finite() {
+                                continue;
+                            }
+                            let dist = (other_pos - out.solved_pos).length();
+                            if dist <= 0.14 {
+                                let replace = nearest_by_actor
+                                    .get(&other_actor)
+                                    .is_none_or(|(_, _, prev_d)| dist < *prev_d);
+                                if replace {
+                                    nearest_by_actor
+                                        .insert(other_actor, (other_bone, other_pos, dist));
+                                }
+                            }
+                        }
+                        for (other_actor, (other_bone, other_pos, _)) in nearest_by_actor {
+                            if !transferred_pairs.insert((out.actor, other_actor)) {
+                                continue;
+                            }
+                            let contact_normal = (other_pos - out.solved_pos).normalize_or_zero();
+                            if contact_normal.length_squared() <= 1e-8 {
+                                continue;
+                            }
+                            let transfer = compute_bidirectional_momentum_impulse(
+                                &MomentumTransferInput {
+                                    source_vel: out.solved_vel,
+                                    target_vel: Vec3::ZERO,
+                                    contact_normal,
+                                    source_eff_mass_kg: 4.5,
+                                    target_eff_mass_kg: 6.0,
+                                    restitution: 0.25,
+                                },
+                                18.0,
+                            );
+                            if transfer.impulse_ns > 0.05 {
+                                let target_imp = contact_normal * transfer.impulse_ns;
+                                scene.direct_touch.inject_impulse(
+                                    other_actor,
+                                    other_bone,
+                                    target_imp,
+                                );
+                                if transfer.triggers_euphoria_handoff {
+                                    scene.euphoria_actors.insert(other_actor);
+                                    out_cmds.push(SceneCommand::SetEuphoriaStiffness {
+                                        actor: other_actor,
+                                        body_part_mask: 0xFFFF_FFFF,
+                                        stiffness: 0.45,
+                                        damping: 0.85,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -12913,5 +12977,169 @@ looping = true
         assert!(tel[0].taut);
         assert!(tel[0].distance_m <= 0.351);
         assert!(runner.remove_xpbd_tether(scene_id, 77));
+    }
+
+    #[test]
+    fn epic26_bidirectional_momentum_transfer_propagates_to_opposing_actor() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+        let manifest = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.epic26.momentum"
+name = "Epic 26 Bidirectional Momentum QA"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "pair_contact"
+display_name = "Pair Contact"
+entry_node = "hold"
+
+[[scenes.roles]]
+slot = "actor_a"
+
+[[scenes.roles]]
+slot = "actor_b"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 4.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "actor_a"
+  anim_dict = "t@epic26"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+  [[scenes.nodes.clips]]
+  role = "actor_b"
+  anim_dict = "t@epic26"
+  anim_clip = "hold_b"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+"#,
+        )
+        .expect("parse manifest");
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let actor_a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+        let a_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+        let a_r_hand = a_bones
+            .iter()
+            .find(|(bid, _)| *bid == SKEL_R_HAND)
+            .map(|(_, tf)| tf.position_vec3())
+            .expect("actor_a r_hand");
+        bridge.set_actor_bones(actor_a, a_bones);
+
+        // Position actor_b so actor_b's spine sits ~10 cm from actor_a's rest right hand
+        // (well within max_displacement_m = 0.45 m and the 0.14 m contact radius).
+        let b_tf = TransformPod::from_glam(
+            Vec3::new(a_r_hand.x, a_r_hand.y - 0.10, 0.0),
+            glam::Quat::IDENTITY,
+        );
+        let actor_b = bridge.spawn_actor(2, b_tf, skel, false);
+        let b_bones = default_biped_bones(b_tf, skel);
+        let b_spine = b_bones
+            .iter()
+            .find(|(bid, _)| *bid == SKEL_SPINE3)
+            .map(|(_, tf)| tf.position_vec3())
+            .expect("actor_b spine3");
+        bridge.set_actor_bones(actor_b, b_bones);
+
+        let mut roles = BTreeMap::new();
+        roles.insert("actor_a".to_string(), actor_a);
+        roles.insert("actor_b".to_string(), actor_b);
+        let scene_id = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.epic26.momentum:pair_contact"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("start scene");
+        let stamped: Vec<_> = init_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &stamped);
+
+        // Drive actor_a's right hand straight toward actor_b's spine3 within 14 cm at >0.2 m/s.
+        let hit_dir = (b_spine - a_r_hand).normalize_or_zero();
+        let hit_target = (b_spine - hit_dir * 0.02).to_array();
+        let imp = (hit_dir * 24.0).to_array();
+        assert!(runner.set_direct_touch_grab(scene_id, actor_a, SKEL_R_HAND, hit_target, 3.0));
+        assert!(runner.inject_direct_touch_impulse(
+            scene_id,
+            actor_a,
+            SKEL_R_HAND,
+            imp,
+        ));
+
+        let mut world = WorldSnapshot::with_capacity(2, 64, 0, 0);
+        let mut cmds = Vec::new();
+        let mut actor_b_effector_seen = false;
+        for tick_idx in 1..=6 {
+            bridge.capture_snapshot(tick_idx, &mut world);
+            world.delta_sec = 1.0 / 60.0;
+            cmds.clear();
+            runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+            for cmd in &cmds {
+                if let SceneCommand::SetSixDofEffector {
+                    actor,
+                    target_world,
+                    position_weight,
+                    ..
+                } = cmd
+                {
+                    assert!(
+                        target_world.iter().all(|v| v.is_finite()) && position_weight.is_finite(),
+                        "momentum effector must stay finite: {cmd:?}"
+                    );
+                    if *actor == actor_b && *position_weight > 0.0 {
+                        actor_b_effector_seen = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            actor_b_effector_seen,
+            "Actor A colliding hand velocity must inject bounded momentum impulse into Actor B's bones"
+        );
+
+        // High direct impulse (>18 N*s) must cleanly trigger Euphoria handoff without NaN.
+        assert!(runner.inject_direct_touch_impulse(
+            scene_id,
+            actor_b,
+            SKEL_SPINE3,
+            [30.0, 0.0, 0.0],
+        ));
+        bridge.capture_snapshot(7, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        cmds.clear();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        let euphoria_b = cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetEuphoriaStiffness { actor, stiffness, damping, .. }
+                if *actor == actor_b && stiffness.is_finite() && damping.is_finite()
+        ));
+        assert!(
+            euphoria_b,
+            "High impulse on Actor B must emit SetEuphoriaStiffness on Actor B"
+        );
     }
 }

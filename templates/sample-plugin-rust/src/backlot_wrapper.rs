@@ -1,13 +1,14 @@
 use std::ffi::c_void;
 
 use backlot_plugin_abi::{
-    hash_canonical_str, HostApiVTable, HookEvent, HookKind, HotkeyDesc, MenuItemDesc, MenuTabDesc,
-    NativeHookFn, NativeMutableHookFn, NativeRpcFn, PlayClipDesc, SdkStatus,
-    PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET,
-    PLAY_CLIP_FLAG_LOOP_VAL,
+    hash_canonical_str, DirectTouchGrabDesc, DirectTouchImpulseDesc, HostApiVTable, HookEvent,
+    HookKind, HotkeyDesc, MenuItemDesc, MenuTabDesc, NativeHookFn, NativeMutableHookFn,
+    NativeRpcFn, PlayClipDesc, SdkStatus, XpbdTetherDesc, PLAY_CLIP_FLAG_ADDITIVE_SET,
+    PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET, PLAY_CLIP_FLAG_LOOP_VAL,
+    XPBD_TETHER_FLAG_HAS_ROPE_SLOT, XPBD_TETHER_FLAG_UNILATERAL_SLACK,
 };
 
-/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.9 for native `.dll` plugins.
+/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.10 for native `.dll` plugins.
 pub struct HostApi<'a> {
     vt: &'a HostApiVTable,
 }
@@ -276,5 +277,123 @@ impl<'a> HostApi<'a> {
             return 0;
         };
         unsafe { f(self.vt.host_ctx) }
+    }
+
+    pub fn direct_touch_grab(
+        &self,
+        scene_handle: u64,
+        actor_handle: u64,
+        bone_name: &str,
+        target_world: [f32; 3],
+        stiffness_scale: f32,
+    ) -> SdkStatus {
+        let Some(f) = self.vt.direct_touch_grab else {
+            return SdkStatus::AbiMismatch;
+        };
+        let desc = DirectTouchGrabDesc {
+            struct_size: std::mem::size_of::<DirectTouchGrabDesc>() as u32,
+            _pad0: 0,
+            scene_handle,
+            actor_handle,
+            bone_name_utf8: bone_name.as_ptr(),
+            bone_name_len: bone_name.len(),
+            target_world,
+            stiffness_scale,
+        };
+        let raw = unsafe { f(self.vt.host_ctx, &desc) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn direct_touch_release(
+        &self,
+        scene_handle: u64,
+        actor_handle: u64,
+        bone_name: &str,
+    ) -> SdkStatus {
+        let Some(f) = self.vt.direct_touch_release else {
+            return SdkStatus::AbiMismatch;
+        };
+        let raw = unsafe {
+            f(
+                self.vt.host_ctx,
+                scene_handle,
+                actor_handle,
+                bone_name.as_ptr(),
+                bone_name.len(),
+            )
+        };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn direct_touch_impulse(
+        &self,
+        scene_handle: u64,
+        actor_handle: u64,
+        bone_name: &str,
+        impulse_ns: [f32; 3],
+    ) -> SdkStatus {
+        let Some(f) = self.vt.direct_touch_impulse else {
+            return SdkStatus::AbiMismatch;
+        };
+        let desc = DirectTouchImpulseDesc {
+            struct_size: std::mem::size_of::<DirectTouchImpulseDesc>() as u32,
+            _pad0: 0,
+            scene_handle,
+            actor_handle,
+            bone_name_utf8: bone_name.as_ptr(),
+            bone_name_len: bone_name.len(),
+            impulse_ns,
+            _pad1: 0,
+        };
+        let raw = unsafe { f(self.vt.host_ctx, &desc) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_xpbd_tether(
+        &self,
+        scene_handle: u64,
+        tether_id: u64,
+        actor_handle: u64,
+        bone_name: &str,
+        anchor_world: [f32; 3],
+        max_length_m: f32,
+        compliance: f32,
+        unilateral_slack: bool,
+        visual_rope_slot: Option<u32>,
+    ) -> SdkStatus {
+        let Some(f) = self.vt.upsert_xpbd_tether else {
+            return SdkStatus::AbiMismatch;
+        };
+        let mut flags = 0u32;
+        if unilateral_slack {
+            flags |= XPBD_TETHER_FLAG_UNILATERAL_SLACK;
+        }
+        if visual_rope_slot.is_some() {
+            flags |= XPBD_TETHER_FLAG_HAS_ROPE_SLOT;
+        }
+        let desc = XpbdTetherDesc {
+            struct_size: std::mem::size_of::<XpbdTetherDesc>() as u32,
+            flags,
+            scene_handle,
+            tether_id,
+            actor_handle,
+            bone_name_utf8: bone_name.as_ptr(),
+            bone_name_len: bone_name.len(),
+            anchor_world,
+            max_length_m,
+            compliance,
+            visual_rope_slot: visual_rope_slot.unwrap_or(0),
+        };
+        let raw = unsafe { f(self.vt.host_ctx, &desc) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    pub fn remove_xpbd_tether(&self, scene_handle: u64, tether_id: u64) -> SdkStatus {
+        let Some(f) = self.vt.remove_xpbd_tether else {
+            return SdkStatus::AbiMismatch;
+        };
+        let raw = unsafe { f(self.vt.host_ctx, scene_handle, tether_id) };
+        SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
     }
 }

@@ -1,4 +1,4 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.9).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.10).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 9;
+pub const ABI_MINOR: u16 = 10;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -330,6 +330,54 @@ pub struct PlayClipDesc {
     pub duration_sec: f32,
 }
 
+pub const XPBD_TETHER_FLAG_UNILATERAL_SLACK: u32 = 1 << 0;
+pub const XPBD_TETHER_FLAG_HAS_ROPE_SLOT: u32 = 1 << 1;
+
+/// Direct Touch continuous admittance grab descriptor passed across C-ABI v0.10+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct DirectTouchGrabDesc {
+    pub struct_size: u32,
+    pub _pad0: u32,
+    pub scene_handle: u64,
+    pub actor_handle: u64,
+    pub bone_name_utf8: *const u8,
+    pub bone_name_len: usize,
+    pub target_world: [f32; 3],
+    pub stiffness_scale: f32,
+}
+
+/// Direct Touch one-shot impulse injection descriptor passed across C-ABI v0.10+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct DirectTouchImpulseDesc {
+    pub struct_size: u32,
+    pub _pad0: u32,
+    pub scene_handle: u64,
+    pub actor_handle: u64,
+    pub bone_name_utf8: *const u8,
+    pub bone_name_len: usize,
+    pub impulse_ns: [f32; 3],
+    pub _pad1: u32,
+}
+
+/// XPBD tether upsert descriptor passed across C-ABI v0.10+.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct XpbdTetherDesc {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub scene_handle: u64,
+    pub tether_id: u64,
+    pub actor_handle: u64,
+    pub bone_name_utf8: *const u8,
+    pub bone_name_len: usize,
+    pub anchor_world: [f32; 3],
+    pub max_length_m: f32,
+    pub compliance: f32,
+    pub visual_rope_slot: u32,
+}
+
 /// Declarative interaction prompt descriptor passed across C-ABI v0.2+.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -554,6 +602,24 @@ pub struct HostApiVTable {
         ) -> u32,
     >,
     pub get_event_payload_hash: Option<unsafe extern "C" fn(ctx: *mut c_void) -> u64>,
+    // v0.10 additions
+    pub direct_touch_grab:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, desc: *const DirectTouchGrabDesc) -> u32>,
+    pub direct_touch_release: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            scene_handle: u64,
+            actor_handle: u64,
+            bone_name_utf8: *const u8,
+            bone_name_len: usize,
+        ) -> u32,
+    >,
+    pub direct_touch_impulse:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, desc: *const DirectTouchImpulseDesc) -> u32>,
+    pub upsert_xpbd_tether:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, desc: *const XpbdTetherDesc) -> u32>,
+    pub remove_xpbd_tether:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, scene_handle: u64, tether_id: u64) -> u32>,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
@@ -652,6 +718,9 @@ mod tests {
         assert_eq!(mev.hook_kind(), Some(HookKind::OnActorDamaged));
         assert_eq!(std::mem::size_of::<MutableHookEvent>(), 72);
         assert_eq!(std::mem::size_of::<PlayClipDesc>(), 56);
+        assert_eq!(std::mem::size_of::<DirectTouchGrabDesc>(), 56);
+        assert_eq!(std::mem::size_of::<DirectTouchImpulseDesc>(), 56);
+        assert_eq!(std::mem::size_of::<XpbdTetherDesc>(), 72);
 
         let dt_us = pack_delta_us(0.05);
         assert_eq!(dt_us, 50_000);

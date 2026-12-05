@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 9
+#define GTA_SCENE_ABI_MINOR 10
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -145,6 +145,47 @@ typedef struct GtaPlayClipDesc {
     float blend_out_sec;
     float duration_sec;
 } GtaPlayClipDesc;
+
+enum {
+    GTA_XPBD_TETHER_FLAG_UNILATERAL_SLACK = 1u << 0,
+    GTA_XPBD_TETHER_FLAG_HAS_ROPE_SLOT = 1u << 1
+};
+
+typedef struct GtaDirectTouchGrabDesc {
+    uint32_t struct_size;
+    uint32_t _pad0;
+    uint64_t scene_handle;
+    uint64_t actor_handle;
+    const uint8_t* bone_name_utf8;
+    size_t bone_name_len;
+    float target_world[3];
+    float stiffness_scale;
+} GtaDirectTouchGrabDesc;
+
+typedef struct GtaDirectTouchImpulseDesc {
+    uint32_t struct_size;
+    uint32_t _pad0;
+    uint64_t scene_handle;
+    uint64_t actor_handle;
+    const uint8_t* bone_name_utf8;
+    size_t bone_name_len;
+    float impulse_ns[3];
+    uint32_t _pad1;
+} GtaDirectTouchImpulseDesc;
+
+typedef struct GtaXpbdTetherDesc {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t scene_handle;
+    uint64_t tether_id;
+    uint64_t actor_handle;
+    const uint8_t* bone_name_utf8;
+    size_t bone_name_len;
+    float anchor_world[3];
+    float max_length_m;
+    float compliance;
+    uint32_t visual_rope_slot;
+} GtaXpbdTetherDesc;
 
 typedef struct GtaPromptDesc {
     uint64_t id_hash;
@@ -321,6 +362,18 @@ typedef struct GtaHostApiVTable {
         size_t clip_filter_len
     );
     uint64_t (*get_event_payload_hash)(void* ctx);
+    /* v0.10 additions */
+    uint32_t (*direct_touch_grab)(void* ctx, const GtaDirectTouchGrabDesc* desc);
+    uint32_t (*direct_touch_release)(
+        void* ctx,
+        uint64_t scene_handle,
+        uint64_t actor_handle,
+        const uint8_t* bone_name_utf8,
+        size_t bone_name_len
+    );
+    uint32_t (*direct_touch_impulse)(void* ctx, const GtaDirectTouchImpulseDesc* desc);
+    uint32_t (*upsert_xpbd_tether)(void* ctx, const GtaXpbdTetherDesc* desc);
+    uint32_t (*remove_xpbd_tether)(void* ctx, uint64_t scene_handle, uint64_t tether_id);
 } GtaHostApiVTable;
 
 /* Required plugin exports */

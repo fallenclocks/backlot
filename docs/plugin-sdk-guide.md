@@ -6,7 +6,7 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 ## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
 
-The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.9** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 9`; `ABI_MAJOR = 0`, `ABI_MINOR = 9`), maintaining full backward compatibility with compiled `v0.1`–`v0.8` native plugins.
+The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.10** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 10`; `ABI_MAJOR = 0`, `ABI_MINOR = 10`), maintaining full backward compatibility with compiled `v0.1`–`v0.9` native plugins.
 
 Ergonomic language wrappers are provided out of the box (C# / .NET bindings are deferred until post-Phase 2; see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)):
 - **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
@@ -38,7 +38,7 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
-### Host API Functions (`GtaHostApiVTable` v0.9 — 30 Functions)
+### Host API Functions (`GtaHostApiVTable` v0.10 — 35 Functions)
 
 | Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
@@ -73,6 +73,11 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `stop_clip` | `uint32_t (*)(void* ctx, uint64_t actor_handle, float blend_out_sec)` | Stops the active direct clip on `actor_handle` (`< 0.0` uses default fade-out, `0.0` = immediate) (v0.9+). |
 | `is_playing_clip` | `uint32_t (*)(void* ctx, uint64_t actor_handle, const uint8_t* clip_filter_utf8, size_t clip_filter_len)` | Returns `GTA_SDK_OK` if `actor_handle` is playing a direct clip (matching `clip_filter_utf8` if non-empty), else `GTA_SDK_NOT_FOUND` (v0.9+). |
 | `get_event_payload_hash` | `uint64_t (*)(void* ctx)` | Returns the 64-bit `payload_hash` associated with the currently dispatching `OnCustomEvent` or intercepted game event (v0.9+). |
+| `direct_touch_grab` | `uint32_t (*)(void* ctx, const GtaDirectTouchGrabDesc* desc)` | Activates or updates a physics-coupled Direct Touch admittance grab target on `(scene_handle, actor_handle, bone_name)` (v0.10+). |
+| `direct_touch_release` | `uint32_t (*)(void* ctx, uint64_t scene_handle, uint64_t actor_handle, const uint8_t* bone_name_utf8, size_t bone_name_len)` | Releases an active Direct Touch grab so the bone smoothly settles back to its animation/rest pose (v0.10+). |
+| `direct_touch_impulse` | `uint32_t (*)(void* ctx, const GtaDirectTouchImpulseDesc* desc)` | Injects a bounded linear impulse (`<= 120 N*s`) onto a scene actor bone through the Direct Touch admittance solver and opposing-actor momentum transfer (v0.10+). |
+| `upsert_xpbd_tether` | `uint32_t (*)(void* ctx, const GtaXpbdTetherDesc* desc)` | Creates or updates an XPBD distance tether (`GTA_XPBD_TETHER_FLAG_UNILATERAL_SLACK` / optional `visual_rope_slot`) between an actor bone and a world anchor (v0.10+). |
+| `remove_xpbd_tether` | `uint32_t (*)(void* ctx, uint64_t scene_handle, uint64_t tether_id)` | Removes an active XPBD tether constraint by `tether_id` (v0.10+). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -269,6 +274,14 @@ function on_tick_1hz(ev)
     return "pass_through"
 end
 ```
+
+### Direct Touch & XPBD Tether Control (Epic #26, ABI v0.10 / Lua 5.4 / CLI)
+
+Plugins and external tools can manipulate active scene bones mid-scene while conserving linear momentum across colliding actors and settling cleanly when released:
+
+- **C++17 (`include/backlot_sdk.hpp`) / Rust (`HostApi`):** `direct_touch_grab(scene, actor, "SKEL_R_Hand", {x, y, z}, 1.2f)`, `direct_touch_impulse(scene, actor, "SKEL_Spine3", {ix, iy, iz})`, `direct_touch_release(scene, actor, "SKEL_R_Hand")`, `upsert_xpbd_tether(...)`, and `remove_xpbd_tether(scene, tether_id)`.
+- **Lua 5.4 (`host.*`):** `host.direct_touch_grab(scene, actor, bone, x, y, z, stiffness?)`, `host.direct_touch_release(scene, actor, bone)`, `host.direct_touch_impulse(scene, actor, bone, ix, iy, iz)`, `host.upsert_tether({...})`, and `host.remove_tether(scene, tether_id)`.
+- **Live Studio CLI (`backlot-cli`):** `backlot-cli live direct-touch <grab|release|impulse>` and `backlot-cli live tether <set|remove>`.
 
 ---
 

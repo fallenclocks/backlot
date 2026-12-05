@@ -353,6 +353,99 @@ public:
         return vt_->get_event_payload_hash(vt_->host_ctx);
     }
 
+    // v0.10 additions
+    GtaSdkStatus direct_touch_grab(
+        uint64_t scene_handle,
+        uint64_t actor_handle,
+        std::string_view bone_name,
+        const std::array<float, 3>& target_world,
+        float stiffness_scale = 1.0f
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 10 || !vt_->direct_touch_grab) return GTA_SDK_ABI_MISMATCH;
+        GtaDirectTouchGrabDesc desc{};
+        desc.struct_size = static_cast<uint32_t>(sizeof(GtaDirectTouchGrabDesc));
+        desc.scene_handle = scene_handle;
+        desc.actor_handle = actor_handle;
+        desc.bone_name_utf8 = reinterpret_cast<const uint8_t*>(bone_name.data());
+        desc.bone_name_len = bone_name.size();
+        desc.target_world[0] = target_world[0];
+        desc.target_world[1] = target_world[1];
+        desc.target_world[2] = target_world[2];
+        desc.stiffness_scale = stiffness_scale;
+        return vt_->direct_touch_grab(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus direct_touch_release(
+        uint64_t scene_handle,
+        uint64_t actor_handle,
+        std::string_view bone_name
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 10 || !vt_->direct_touch_release) return GTA_SDK_ABI_MISMATCH;
+        return vt_->direct_touch_release(
+            vt_->host_ctx,
+            scene_handle,
+            actor_handle,
+            reinterpret_cast<const uint8_t*>(bone_name.data()),
+            bone_name.size()
+        );
+    }
+
+    GtaSdkStatus direct_touch_impulse(
+        uint64_t scene_handle,
+        uint64_t actor_handle,
+        std::string_view bone_name,
+        const std::array<float, 3>& impulse_ns
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 10 || !vt_->direct_touch_impulse) return GTA_SDK_ABI_MISMATCH;
+        GtaDirectTouchImpulseDesc desc{};
+        desc.struct_size = static_cast<uint32_t>(sizeof(GtaDirectTouchImpulseDesc));
+        desc.scene_handle = scene_handle;
+        desc.actor_handle = actor_handle;
+        desc.bone_name_utf8 = reinterpret_cast<const uint8_t*>(bone_name.data());
+        desc.bone_name_len = bone_name.size();
+        desc.impulse_ns[0] = impulse_ns[0];
+        desc.impulse_ns[1] = impulse_ns[1];
+        desc.impulse_ns[2] = impulse_ns[2];
+        return vt_->direct_touch_impulse(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus upsert_xpbd_tether(
+        uint64_t scene_handle,
+        uint64_t tether_id,
+        uint64_t actor_handle,
+        std::string_view bone_name,
+        const std::array<float, 3>& anchor_world,
+        float max_length_m,
+        float compliance = 0.0f,
+        bool unilateral_slack = true,
+        std::optional<uint32_t> visual_rope_slot = std::nullopt
+    ) const noexcept {
+        if (!vt_ || vt_->abi_minor < 10 || !vt_->upsert_xpbd_tether) return GTA_SDK_ABI_MISMATCH;
+        uint32_t flags = 0;
+        if (unilateral_slack) flags |= GTA_XPBD_TETHER_FLAG_UNILATERAL_SLACK;
+        if (visual_rope_slot.has_value()) flags |= GTA_XPBD_TETHER_FLAG_HAS_ROPE_SLOT;
+        GtaXpbdTetherDesc desc{};
+        desc.struct_size = static_cast<uint32_t>(sizeof(GtaXpbdTetherDesc));
+        desc.flags = flags;
+        desc.scene_handle = scene_handle;
+        desc.tether_id = tether_id;
+        desc.actor_handle = actor_handle;
+        desc.bone_name_utf8 = reinterpret_cast<const uint8_t*>(bone_name.data());
+        desc.bone_name_len = bone_name.size();
+        desc.anchor_world[0] = anchor_world[0];
+        desc.anchor_world[1] = anchor_world[1];
+        desc.anchor_world[2] = anchor_world[2];
+        desc.max_length_m = max_length_m;
+        desc.compliance = compliance;
+        desc.visual_rope_slot = visual_rope_slot.value_or(0);
+        return vt_->upsert_xpbd_tether(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus remove_xpbd_tether(uint64_t scene_handle, uint64_t tether_id) const noexcept {
+        if (!vt_ || vt_->abi_minor < 10 || !vt_->remove_xpbd_tether) return GTA_SDK_ABI_MISMATCH;
+        return vt_->remove_xpbd_tether(vt_->host_ctx, scene_handle, tether_id);
+    }
+
 private:
     const GtaHostApiVTable* vt_;
 };
