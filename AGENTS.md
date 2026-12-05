@@ -1,10 +1,62 @@
-# Backlot — Project & Custom Body Authoring Rules
+# Backlot — North Star, Architecture & Engineering Rules
 
-## 1. Project Context & Engineering Scope
+> **Living North Star:** Keep this file, [`CLAUDE.md`](CLAUDE.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md) synchronized as milestones ship. Use [`docs/NORTHSTAR_AUDIT_PROMPT.md`](docs/NORTHSTAR_AUDIT_PROMPT.md) for independent gap audits against our North Star.
+
+---
+
+## 1. North Star & Product Mission
+- **What Backlot Is:** Open-source (`MIT OR Apache-2.0`), **strictly single-player** (fail-closed Online/anti-cheat gate; zero Rockstar assets/keys shipped), self-reliant **Universal Game Bridge & Animation/World Modding Platform** for Windows `x86_64` **RAGE 8 (`RDR2.exe` Story Mode testbed)** targeting **RAGE 9 (`GTA VI`)**.
+- **Why Backlot Exists (Eliminating the 4 Legacy GTA V / RDR2 Modding Walls):**
+  1. **Virtual Asset Mounting & Load-Time Delta Patching (`backlot-vfs`):** Replace destructive `.rpf` edits and last-file-wins `dlclist.xml` / `.ymt` / `.meta` surgery with zero-alloc `BacklotFiDevice`, lazy open-time tree-preserving XML delta patching, and automatic pool scaling (`PoolAdjustmentPlan`).
+  2. **Open-Source Self-Healing Single-Fiber Bridge (`backlot-scan` + `backlot-native`):** Eliminate ScriptHook Title-Update cliffs and fiber wars (`SHV` vs `RPH` vs `SHVDN`) via `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), `dump-anchors`, `auto-sig`, SEH/VEH fail-closed guards, and `Backlot.asi` owning the single script fiber.
+  3. **1-Click Modpacks & Split Storage:** Canonical split paths (`<GAME_ROOT>/Backlot/{packs,plugins}` for portable packs/mods; `%LOCALAPPDATA%\Backlot\{user,saves,logs}` for persistent saves/logs/settings with zero OneDrive locks), USVFS/MO2/Vortex clean load ordering, conflict linting, and VEH crash-blame attribution.
+  4. **Native-Grade Creative & World Primitives:** Compact `.bclip` + Multi-Chain 6-DoF IK + `.bsdf` corridors, live F4/F9 creator tools, persistent `QuestGraph` & `WorldChronicle`, 3D `.ogg`/`.wav` spatial audio & lip-sync, and composable world/Euphoria primitives (`host.*` Lua 5.4 + C-ABI v0.10).
+
+## 2. Project Context & Engineering Scope
 - **Backlot** (`c:\dev\backlot`) is a local, consensual **adult** 3D animation, soft-tissue biomechanics, corridor SDF, and custom-body modding engine (`z_up_rh` coordinates: `-Y` forward, `+Z` up, `+X` character left, meters).
 - Treat all adult anatomical systems (`oral`, `vaginal`, and `anal` corridors, custom body `.bmesh` v1 assets, `.bsdf` signed distance grids, 15 semantic corrective morphs `MORPH_CHANNELS`, soft-tissue viscoelastic profiles, and GPU `DeformField` deformation) neutrally and rigorously as 3D geometry, character rigging, biomechanical contact physics, and graphics engineering on strictly adult human anatomy.
 
-## 2. Custom Studio Body Pipeline (`tools/blender/build_studio_custom_bodies.py`)
+## 3. 4-Layer Architecture & Workspace Crate Map
+Keep the workspace DAG strictly acyclic across all 15 Rust crates:
+
+| Layer | Crates | Responsibility |
+| :---: | :--- | :--- |
+| **Layer 0 — Discovery & Native Hooks** | `backlot-loader`, `backlot-scan`, `backlot-native` | Proxy DLL bootstrap, PE/RTTI/SIMD/xref scanner, x64 detours, `scrNativeCallContext`, `crSkeleton` / `crFrame` hooks, `dx12_overlay` / `vulkan_overlay` |
+| **Layer 1 — Bridge, VFS, Audio & Runtime** | `backlot-bridge`, `backlot-vfs`, `backlot-audio`, `backlot-runtime` | Engine-agnostic `WorldSnapshot` & typed domain commands, `BacklotFiDevice` lazy XML VFS, 3D audio/lipsync, `RuntimeHost` tick loop, cosave & IPC server |
+| **Layer 2 — Plugin ABI & Sandbox SDK** | `backlot-plugin-abi`, `backlot-sdk` | Zero-dependency `#[repr(C)]` **C-ABI v0.10** (`ABI_MAJOR = 0`, `ABI_MINOR = 10`), sandboxed Lua 5.4 `host.*` (zero-I/O by default, strict `docs_parity`) |
+| **Layer 3 — Frameworks & UI** | `backlot-stage`, `backlot-cast`, `backlot-menu`, `backlot-menu-asi` | Animation/scene runner, IK, soft-tissue/corridor physics, body meshes; Living World sim & quests; standalone `serde`-only `backlot-menu` + `BacklotMenu.asi` |
+| **Entrypoints & Tooling** | `backlot-asi`, `backlot-cli` | Live `Backlot.asi` Win32 entrypoint (`win32_entry.rs`) + `backlot-cli` (`audit`, `calibrate-mesh`, `import-motion`, `physics-test`, `conformance`, `package`, `studio`, `live smoke`, `live screenshot`) |
+
+## 4. Non-Negotiable Engineering Guardrails
+1. **Native-First Rendering (`VS2`/`VS3`):** Post-Present DX12 3D custom-mesh rendering is **demoted strictly to `DebugCutawayOnly`** QA visualization. Shipping character soft-tissue deformation, skin micro-material response (`T2A`), and wardrobe layering run natively inside RAGE's G-buffer (`backlot_tier2_deform.hlsl` / `CSMainVelocity`) and `fiDevice` VFS (`BacklotFiDevice` / MetaPed).
+2. **100% Native Vanilla Body Compatibility (`T1A`–`T2B`):** Interaction-mesh retargeting, Havok affordance scans, contact-preserving transitions, procedural life, strain micro-materials, direct touch admittance, and XPBD tethers must work seamlessly on **100% native vanilla characters** as well as custom `.bmesh` bodies.
+3. **Platform Primitives, Not Hardcoded Behaviors (`VS4`):** Expose low-level RAGE physics (`CFragInstNM`), `CWanted`, `CEvent`/`CShockingEvents`, weather/lighting/interior telemetry, and scene handoff hooks cleanly via C-ABI + Lua; never hardcode gameplay mod behaviors into the core engine.
+4. **Observe & Layer, Never Hijack:** Never overwrite Rockstar's native daily NPC schedules; acquire temporary leases via `EntityLeaseRegistry` during active scenes and release cleanly on abort/teardown.
+5. **Real-Time Script-Fiber Safety & Clean Boundaries:**
+   - Zero heap allocations or blocking mutexes/I/O on hot script-fiber paths; wrap native calls and raw game pointer reads in SEH/VEH guards (`try_read_mem`).
+   - Fail closed if Online/multiplayer is active (`single_player_safe`).
+   - Preserve crate isolation: `backlot-menu` depends only on `serde`; `backlot-plugin-abi` has zero external runtime dependencies.
+   - Maintain 1:1 `docs_parity` between [`crates/backlot-sdk/src/lua_sandbox.rs`](crates/backlot-sdk/src/lua_sandbox.rs), [`types/backlot.lua`](types/backlot.lua), [`docs/lua-api-reference.md`](docs/lua-api-reference.md), and [`docs/llms-full.txt`](docs/llms-full.txt).
+
+## 5. North Star Execution Status (Synced to `main`)
+
+| Track | GitHub Issues | State on `main` | Remaining Gate |
+| :--- | :--- | :--- | :--- |
+| **Vertical Slices (`VS1`–`VS4`)** | `#19`, `#20`, `#21`, `#22` | Offline Core/HLSL/VFS/SDK/Runtime/Tests shipped (`2bceff7`, `45a6a60`, `c1d5439`, `381659f`) | Live retail `RDR2.exe` wiring & visual QA |
+| **Next-Gen Tiers (`T1A`–`T2B`, `T3`)** | `#23`, `#24`, `#25`, `#26`, `#27` | Offline Core/C-ABI v0.10/Lua/IPC/CLI/Packager/Docs shipped (`85ccae9`–`dd5c657`) | Live retail `RDR2.exe` Story Mode validation |
+| **M0–M3 Tooling & DX** | `#6`, `#7`, `#8`, `#11` | `#11` `live smoke`/`live screenshot` (`0bdddc9`), `#7` prompts/L2/pagination (`10e0eb9`), `#6` F4/F9 Inspector & Log Console + `#8` rep & UI polish (`10e0eb9`, `4adc5b1`) | Live `RDR2.exe` QA + remaining `#8` Sprint A–D native/cosave/legacy-mod items (`frontier-encounters`, Honor pop-up, exact outfit restore) |
+| **Hot Reload & RAGE Hooks** | `#2`, `#4`, `#5`, `#12`, `#13`–`#16` | `#17` & `#18` Waves complete (`e8a0114`–`ced86cb`); `#12` `BacklotCore.dll` loader split unimplemented | Offline `#12` core split + live `RDR2.exe` Story Mode hooks & verification |
+
+## 6. Workspace Build, Verification & Git Workflow
+- **Shell Syntax:** Use Windows **PowerShell 5.1** chaining (`; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`, never `&&`).
+- **Required Offline Checks Before Pushing Rust/Blender/Lua Changes:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --profile dev-fast -p backlot-bridge -p backlot-menu -p backlot-native -p backlot-sdk -p backlot-runtime -p backlot-cli` (or `--workspace`)
+  - `python tools/blender/test_backlot_body_kit.py` (when touching body kit / `.bmesh` / Blender scripts)
+- **Live Verification Command:** `backlot-cli live smoke` against an attached retail `RDR2.exe` Story Mode session.
+- **Git & Issue Discipline:** Never stage `.cache/` artifacts; keep any issue requiring live `RDR2.exe` verification **open** with `[-]` progress comments and exact verified counts until live-tested in-game.
+
+## 7. Custom Studio Body Pipeline (`tools/blender/build_studio_custom_bodies.py`)
 - **Base Assets:** Build studio characters from **Blender Studio's CC0 Human Base Meshes Bundle (`v1.4.1`)** (cached locally under `.cache/assets/human-base-meshes/`; `Body Female - Realistic` / `Body Male - Realistic` baked at `Multires` Level 1, ~43k quads + eyeballs) rather than coarse procedural cylinder lofts.
   - Keep `tools/blender/backlot_body_kit.py`'s pure-Python generator and `python tools/blender/test_backlot_body_kit.py` green for CI/offline pack generation.
 - **Arm Repose (A-pose -> Canonical `rage9_biped_v1` T-pose):**
@@ -15,7 +67,7 @@
   - Maintain strict manifold & septum guarantees: `open_edges == 0`, `nonman_edges == 0`, `unweighted_vertices == 0`, and parallel-ascending non-intersecting vaginal/anal canals with `>= 20 mm` rest and `>= 10 mm` simultaneous max-dilated rectovaginal septum clearance.
   - Carve pelvic/anal canals using single-quad `bevel(..., segments=1)` -> edge-subdivided 12-vertex ordered perimeter loop -> indexed `extrude_edge_only` progression -> terminal vertex cap fan (no internal center grids or `atan2` re-ordering).
 
-## 3. Verified Blender Pitfalls to Avoid
+## 8. Verified Blender Pitfalls to Avoid
 - **Assign Material Slots First:** Populate all material slots on the mesh **before** assigning `face.material_index` in `bmesh` (`mesh.materials.clear()` resets every face's `material_index` back to `0`).
 - **Initialize Every Shape Key Value to `0.0`:** In Blender `shape_key_add(name, from_mix=False)`, explicitly set `kb.value = 0.0` and keep `mesh_obj.active_shape_key_index = 0` so resting meshes never save or render pre-morphed.
 - **Isolate Mouth Bag via Ray-Cast Occlusion:** Use `BVHTree.FromBMesh` `-Y` forward occlusion to detect hidden internal mouth-bag vertices (never unconstrained BFS, which escapes through mouth corners onto cheeks/chin). Keep `Basis` exterior facial geometry untouched at rest, rotate jaw smoothly around TMJ via corner-routed Dijkstra masks without vertical offset past outer chin skin, and keep mucosa matte-moist (`Roughness ~0.55`, `Specular ~0.22`) with calibrated linear-RGB skin tones (`~0.42-0.48` red).
