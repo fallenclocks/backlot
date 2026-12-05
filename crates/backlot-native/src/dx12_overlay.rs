@@ -1361,6 +1361,17 @@ pub mod win32_dx12 {
     static ORIG_RESIZE_ADDR: AtomicUsize = AtomicUsize::new(0);
     static ORIG_EXECUTE_LISTS_ADDR: AtomicUsize = AtomicUsize::new(0);
     static CAPTURED_DIRECT_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static DIRECT_QUEUE_RING: [AtomicUsize; 8] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+    static DIRECT_QUEUE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static SUBCLASSED_HWND: AtomicUsize = AtomicUsize::new(0);
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1371,6 +1382,7 @@ pub mod win32_dx12 {
 
     #[derive(Default)]
     struct CustomMeshScratch {
+        filtered_actors: Vec<crate::tier2_deform::CustomMeshActorDraw>,
         packed_fields: Vec<crate::tier2_deform::NativeDeformFieldPod>,
         actor_prim_ranges: Vec<u32>,
         cpu_deformed_verts: Vec<crate::tier2_deform::NativeDeformVertexPod>,
@@ -1381,6 +1393,10 @@ pub mod win32_dx12 {
 
     extern "C" {
         fn backlot_dx12_is_direct_queue(command_queue: *mut c_void) -> i32;
+        fn backlot_dx12_queue_matches_swapchain(
+            swap_chain: *mut c_void,
+            command_queue: *mut c_void,
+        ) -> i32;
         fn backlot_dx12_on_resize_buffers();
         fn backlot_dx12_shutdown();
         fn backlot_dx12_render_custom_meshes(
@@ -1632,7 +1648,24 @@ pub mod win32_dx12 {
         command_lists: *const *mut c_void,
     ) {
         if !command_queue.is_null() && unsafe { backlot_dx12_is_direct_queue(command_queue) } != 0 {
-            CAPTURED_DIRECT_QUEUE.store(command_queue as usize, Ordering::Release);
+            let q_addr = command_queue as usize;
+            let mut already = false;
+            for slot in &DIRECT_QUEUE_RING {
+                if slot.load(Ordering::Acquire) == q_addr {
+                    already = true;
+                    break;
+                }
+            }
+            if !already {
+                let idx = DIRECT_QUEUE_CURSOR.fetch_add(1, Ordering::Relaxed) % DIRECT_QUEUE_RING.len();
+                DIRECT_QUEUE_RING[idx].store(q_addr, Ordering::Release);
+            }
+            let _ = CAPTURED_DIRECT_QUEUE.compare_exchange(
+                0,
+                q_addr,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         let tramp = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
@@ -1641,6 +1674,27 @@ pub mod win32_dx12 {
             );
             orig(command_queue, num_command_lists, command_lists);
         }
+    }
+
+    unsafe fn select_swapchain_affine_queue(swap_chain: *mut c_void) -> *mut c_void {
+        if swap_chain.is_null() {
+            return core::ptr::null_mut();
+        }
+        let cached = CAPTURED_DIRECT_QUEUE.load(Ordering::Acquire) as *mut c_void;
+        if !cached.is_null() && unsafe { backlot_dx12_queue_matches_swapchain(swap_chain, cached) } != 0
+        {
+            return cached;
+        }
+        for slot in &DIRECT_QUEUE_RING {
+            let candidate = slot.load(Ordering::Acquire) as *mut c_void;
+            if !candidate.is_null()
+                && unsafe { backlot_dx12_queue_matches_swapchain(swap_chain, candidate) } != 0
+            {
+                CAPTURED_DIRECT_QUEUE.store(candidate as usize, Ordering::Release);
+                return candidate;
+            }
+        }
+        core::ptr::null_mut()
     }
 
     unsafe fn refresh_swapchain_viewport(swap_chain: *mut c_void) {
@@ -1672,10 +1726,18 @@ pub mod win32_dx12 {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        scratch.filtered_actors.clear();
         scratch.packed_fields.clear();
         scratch.actor_prim_ranges.clear();
 
+        // VS2: demote post-Present 3D meshes strictly to debug cutaway inspection unless an
+        // explicit ForceAllCustomBodies developer policy override was armed.
+        let policy = custom_q.post_present_mesh_policy();
         for actor in &packet.actors {
+            if !crate::tier2_deform::should_draw_post_present_actor(policy, actor.flags) {
+                continue;
+            }
+            scratch.filtered_actors.push(*actor);
             let off = scratch.packed_fields.len() as u32;
             let mut cnt = 0u32;
             for f in &packet.deform_fields {
@@ -1690,6 +1752,9 @@ pub mod win32_dx12 {
             scratch.actor_prim_ranges.push(off);
             scratch.actor_prim_ranges.push(cnt);
         }
+        if scratch.filtered_actors.is_empty() {
+            return;
+        }
 
         let use_cpu_fallback =
             COMPUTE_PSO_UNAVAILABLE.load(Ordering::Acquire) && !scratch.packed_fields.is_empty();
@@ -1697,7 +1762,7 @@ pub mod win32_dx12 {
             let scratch_ref = &mut *scratch;
             scratch_ref.cpu_deformed_verts.clear();
             scratch_ref.cpu_deformed_verts.extend_from_slice(&packet.vertices);
-            for actor in &packet.actors {
+            for actor in &scratch_ref.filtered_actors {
                 crate::tier2_deform::apply_tier2_deform_cpu_fallback(
                     &mut scratch_ref.cpu_deformed_verts,
                     &scratch_ref.packed_fields,
@@ -1731,8 +1796,8 @@ pub mod win32_dx12 {
         let v_count = packet.vertices.len() as u32;
         let i_ptr = packet.indices.as_ptr();
         let i_count = packet.indices.len() as u32;
-        let a_ptr = packet.actors.as_ptr();
-        let a_count = packet.actors.len() as u32;
+        let a_ptr = scratch.filtered_actors.as_ptr();
+        let a_count = scratch.filtered_actors.len() as u32;
         let vp_ptr = packet.view_proj.as_ptr();
         let cam_ptr = packet.cam_pos.as_ptr();
         let dxil_ptr = dxil.as_ptr();
@@ -1790,7 +1855,7 @@ pub mod win32_dx12 {
         });
 
         let q = global_overlay_queue();
-        let queue = CAPTURED_DIRECT_QUEUE.load(Ordering::Acquire) as *mut c_void;
+        let queue = select_swapchain_affine_queue(swap_chain);
         let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
 
         // 1. Render 3D custom bodies + Tier 2 GPU compute deform BEFORE 2D HUD and BEFORE capture readback.

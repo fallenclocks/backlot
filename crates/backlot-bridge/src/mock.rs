@@ -284,6 +284,7 @@ pub struct MockBridge {
     applied_impulses: Vec<(EntityHandle, [f32; 3], Option<u16>)>,
     emitted_shocking_events: Vec<(InternedId, [f32; 3], f32, Option<EntityHandle>)>,
     instructed_reactions: Vec<(EntityHandle, InternedId, Option<EntityHandle>)>,
+    native_bindings: BTreeMap<u32, (u64, u64)>,
 }
 
 impl Default for MockBridge {
@@ -361,7 +362,18 @@ impl MockBridge {
             applied_impulses: Vec::new(),
             emitted_shocking_events: Vec::new(),
             instructed_reactions: Vec::new(),
+            native_bindings: BTreeMap::new(),
         }
+    }
+
+    pub fn set_actor_native_binding(
+        &mut self,
+        actor: EntityHandle,
+        actor_entity_ptr: u64,
+        vertex_buffer_hash: u64,
+    ) {
+        self.native_bindings
+            .insert(actor.raw, (actor_entity_ptr, vertex_buffer_hash));
     }
 
     pub fn set_environment(&mut self, env: crate::types::EnvironmentTelemetrySnapshot) {
@@ -2459,6 +2471,10 @@ impl GameBridge for MockBridge {
             Some((_, 0)) => AnimDictStatus::Loaded,
             Some((_, _)) => AnimDictStatus::Loading,
         }
+    }
+
+    fn resolve_actor_native_binding(&self, actor: EntityHandle) -> Option<(u64, u64)> {
+        self.native_bindings.get(&actor.raw).copied()
     }
 
     fn stream_resource_status(&self, kind: StreamResourceKind, hash: u64) -> StreamResourceStatus {

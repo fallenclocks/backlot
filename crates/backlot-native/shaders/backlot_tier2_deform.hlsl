@@ -55,6 +55,40 @@ struct DeformVertexPod
 };
 
 // Exact 32-byte dispatch parameter block matching `NativeDeformDispatchParams`.
+#ifdef BACKLOT_VELOCITY_PASS
+// Exact 48-byte temporal velocity dispatch block matching `NativeDeformVelocityDispatchParams`.
+BACKLOT_VK_BINDING(0, 0)
+cbuffer DeformVelocityDispatchParams : register(b0)
+{
+    uint  g_actor_slot;
+    uint  g_primitive_offset;
+    uint  g_primitive_count;
+    uint  g_prev_primitive_offset;
+    uint  g_prev_primitive_count;
+    uint  g_vertex_count;
+    uint  g_region_mask_filter;
+    float g_max_displacement_m;
+    float g_normal_eps_m;
+    uint  g_flags;
+    uint  g_pad0;
+    uint  g_pad1;
+};
+
+BACKLOT_VK_BINDING(1, 0)
+StructuredBuffer<DeformFieldPod> g_primitives : register(t0);
+
+BACKLOT_VK_BINDING(2, 0)
+StructuredBuffer<DeformVertexPod> g_src_vertices : register(t1);
+
+BACKLOT_VK_BINDING(3, 0)
+StructuredBuffer<DeformFieldPod> g_prev_primitives : register(t2);
+
+BACKLOT_VK_BINDING(4, 0)
+RWStructuredBuffer<DeformVertexPod> g_dst_vertices : register(u0);
+
+BACKLOT_VK_BINDING(5, 0)
+RWStructuredBuffer<float4> g_dst_velocity : register(u1);
+#else
 BACKLOT_VK_BINDING(0, 0)
 cbuffer DeformDispatchParams : register(b0)
 {
@@ -76,6 +110,7 @@ StructuredBuffer<DeformVertexPod> g_src_vertices : register(t1);
 
 BACKLOT_VK_BINDING(3, 0)
 RWStructuredBuffer<DeformVertexPod> g_dst_vertices : register(u0);
+#endif
 
 float3 safe_normalize_fallback(float3 v, float3 fallback)
 {
@@ -256,7 +291,8 @@ float3 evaluate_single_primitive(DeformFieldPod prim, float3 pos, float3 normal,
     return float3(0.0f, 0.0f, 0.0f);
 }
 
-float3 evaluate_total_displacement(
+float3 evaluate_total_displacement_buf(
+    StructuredBuffer<DeformFieldPod> prim_buf,
     float3 pos,
     float3 normal,
     uint prim_offset,
@@ -273,7 +309,7 @@ float3 evaluate_total_displacement(
     [loop]
     for (uint i = 0u; i < prim_count; ++i)
     {
-        DeformFieldPod prim = g_primitives[prim_offset + i];
+        DeformFieldPod prim = prim_buf[prim_offset + i];
         if (prim.actor_slot != actor_slot)
         {
             continue;
@@ -291,14 +327,46 @@ float3 evaluate_total_displacement(
     }
 
     float disp_len_sq = dot(total_disp, total_disp);
-    float max_disp_sq = max_disp_m * max_disp_m;
-    if (disp_len_sq > max_disp_sq && disp_len_sq > 1e-12f)
+    float knee = 0.75f * max_disp_m;
+    if (disp_len_sq > knee * knee && disp_len_sq > 1e-12f)
     {
-        total_disp *= max_disp_m * rsqrt(disp_len_sq);
+        float disp_len = sqrt(disp_len_sq);
+        float headroom = 0.25f * max_disp_m;
+        if (headroom > 1e-6f)
+        {
+            float u = min((disp_len - knee) / headroom, 10.0f);
+            float sat_len = knee + headroom * tanh(u);
+            total_disp *= sat_len / disp_len;
+        }
     }
     return total_disp;
 }
 
+float3 evaluate_total_displacement(
+    float3 pos,
+    float3 normal,
+    uint prim_offset,
+    uint prim_count,
+    uint actor_slot,
+    uint region_filter,
+    float max_disp_m,
+    float range_pad,
+    out bool touched)
+{
+    return evaluate_total_displacement_buf(
+        g_primitives,
+        pos,
+        normal,
+        prim_offset,
+        prim_count,
+        actor_slot,
+        region_filter,
+        max_disp_m,
+        range_pad,
+        touched);
+}
+
+#ifndef BACKLOT_VELOCITY_PASS
 [numthreads(64, 1, 1)]
 void CSMain(uint3 dispatch_id : SV_DispatchThreadID)
 {
@@ -373,7 +441,7 @@ void CSMain(uint3 dispatch_id : SV_DispatchThreadID)
     float3 e2 = t2 * eps_m + (d2 - d0);
     float3 raw_n = cross(e1, e2);
     float raw_n_sq = dot(raw_n, raw_n);
-    if (raw_n_sq > 1e-14f && dot(raw_n, unit_n) > 0.0f)
+    if (raw_n_sq > 1e-14f)
     {
         out_normal = raw_n * rsqrt(raw_n_sq);
     }
@@ -385,3 +453,119 @@ void CSMain(uint3 dispatch_id : SV_DispatchThreadID)
     dst.pad1   = v.pad1;
     g_dst_vertices[idx] = dst;
 }
+#else
+[numthreads(64, 1, 1)]
+void CSMainVelocity(uint3 dispatch_id : SV_DispatchThreadID)
+{
+    uint idx = dispatch_id.x;
+    if (idx >= g_vertex_count)
+    {
+        return;
+    }
+
+    DeformVertexPod v = g_src_vertices[idx];
+    uint curr_count = min(g_primitive_count, MAX_DEFORM_PRIMITIVES_PER_ACTOR);
+    uint prev_count = min(g_prev_primitive_count, MAX_DEFORM_PRIMITIVES_PER_ACTOR);
+    if (curr_count == 0u && prev_count == 0u)
+    {
+        g_dst_vertices[idx] = v;
+        g_dst_velocity[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    float max_disp_m = (g_max_displacement_m > 0.0f) ? g_max_displacement_m : DEFAULT_MAX_DISPLACEMENT_M;
+    float eps_m      = (g_normal_eps_m > 1e-5f) ? g_normal_eps_m : DEFAULT_NORMAL_EPS_M;
+    float3 unit_n    = safe_normalize_fallback(v.normal, float3(0.0f, 0.0f, 1.0f));
+
+    bool touched_curr = false;
+    float3 d_curr = float3(0.0f, 0.0f, 0.0f);
+    if (curr_count > 0u)
+    {
+        d_curr = evaluate_total_displacement_buf(
+            g_primitives,
+            v.pos,
+            unit_n,
+            g_primitive_offset,
+            curr_count,
+            g_actor_slot,
+            g_region_mask_filter,
+            max_disp_m,
+            eps_m * 2.0f,
+            touched_curr);
+    }
+
+    bool touched_prev = false;
+    float3 d_prev = float3(0.0f, 0.0f, 0.0f);
+    if (prev_count > 0u)
+    {
+        d_prev = evaluate_total_displacement_buf(
+            g_prev_primitives,
+            v.pos,
+            unit_n,
+            g_prev_primitive_offset,
+            prev_count,
+            g_actor_slot,
+            g_region_mask_filter,
+            max_disp_m,
+            eps_m * 2.0f,
+            touched_prev);
+    }
+
+    float3 out_pos = v.pos;
+    float3 out_normal = v.normal;
+
+    if (touched_curr)
+    {
+        out_pos = v.pos + d_curr;
+        out_normal = unit_n;
+
+        float3 up_hint = (abs(unit_n.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        float3 t1 = safe_normalize_fallback(cross(up_hint, unit_n), float3(1.0f, 0.0f, 0.0f));
+        float3 t2 = cross(unit_n, t1);
+
+        bool unused_hit1 = false;
+        bool unused_hit2 = false;
+        float3 d1 = evaluate_total_displacement_buf(
+            g_primitives,
+            v.pos + t1 * eps_m,
+            unit_n,
+            g_primitive_offset,
+            curr_count,
+            g_actor_slot,
+            g_region_mask_filter,
+            max_disp_m,
+            0.0f,
+            unused_hit1);
+        float3 d2 = evaluate_total_displacement_buf(
+            g_primitives,
+            v.pos + t2 * eps_m,
+            unit_n,
+            g_primitive_offset,
+            curr_count,
+            g_actor_slot,
+            g_region_mask_filter,
+            max_disp_m,
+            0.0f,
+            unused_hit2);
+
+        float3 e1 = t1 * eps_m + (d1 - d_curr);
+        float3 e2 = t2 * eps_m + (d2 - d_curr);
+        float3 raw_n = cross(e1, e2);
+        float raw_n_sq = dot(raw_n, raw_n);
+        if (raw_n_sq > 1e-14f)
+        {
+            out_normal = raw_n * rsqrt(raw_n_sq);
+        }
+    }
+
+    DeformVertexPod dst;
+    dst.pos    = out_pos;
+    dst.pad0   = v.pad0;
+    dst.normal = out_normal;
+    dst.pad1   = v.pad1;
+    g_dst_vertices[idx] = dst;
+
+    float3 delta_disp = d_curr - d_prev;
+    g_dst_velocity[idx] = float4(delta_disp, length(delta_disp));
+}
+#endif

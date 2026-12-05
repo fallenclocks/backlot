@@ -1450,6 +1450,8 @@ pub struct RuntimeHost<B: GameBridge> {
     loaded_plugins: Vec<LoadedPluginSet>,
     active_custom_bodies: BTreeMap<EntityHandle, LiveCustomBodyEntry>,
     last_custom_mesh_nonempty: bool,
+    curr_tier2_snapshot: backlot_native::Tier2DeformSnapshot,
+    prev_tier2_snapshot: backlot_native::Tier2DeformSnapshot,
 }
 
 impl<B: GameBridge> Drop for RuntimeHost<B> {
@@ -1707,6 +1709,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             loaded_plugins: Vec::new(),
             active_custom_bodies: BTreeMap::new(),
             last_custom_mesh_nonempty: false,
+            curr_tier2_snapshot: backlot_native::Tier2DeformSnapshot::with_fixed_capacity(),
+            prev_tier2_snapshot: backlot_native::Tier2DeformSnapshot::with_fixed_capacity(),
         };
         if !initial_packs.is_empty() {
             host.index_pack_audio_cues(initial_packs);
@@ -1949,7 +1953,17 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
-        if self.active_custom_bodies.is_empty() {
+        let policy = backlot_native::global_custom_mesh_queue().post_present_mesh_policy();
+        let any_permitted = self.active_custom_bodies.values().any(|entry| {
+            let flags = if entry.cutaway_mode {
+                backlot_native::CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE
+            } else {
+                0
+            };
+            backlot_native::should_draw_post_present_actor(policy, flags)
+        });
+
+        if self.active_custom_bodies.is_empty() || !any_permitted {
             if self.last_custom_mesh_nonempty {
                 let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
                     dst.clear_for_tick(
@@ -2004,22 +2018,6 @@ impl<B: GameBridge> RuntimeHost<B> {
                     continue;
                 }
 
-                let base_v_off = dst.vertices.len() as u32;
-                let base_i_off = dst.indices.len() as u32;
-                dst.vertices.reserve(skinned.len());
-                for v in &skinned {
-                    dst.vertices.push(backlot_native::NativeDeformVertexPod::with_region_and_material(
-                        v.pos,
-                        v.normal,
-                        v.region_mask,
-                        v.material_id,
-                    ));
-                }
-                dst.indices.reserve(entry.asset.indices.len());
-                for &idx in &entry.asset.indices {
-                    dst.indices.push(base_v_off + idx);
-                }
-
                 let (cutaway_plane, flags) = if entry.cutaway_mode {
                     let axis = vec3_normalize_or(
                         quat_rotate_vec3(actor_snap.root.rotation, [1.0, 0.0, 0.0]),
@@ -2037,6 +2035,25 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } else {
                     ([0.0; 4], 0)
                 };
+                if !backlot_native::should_draw_post_present_actor(policy, flags) {
+                    continue;
+                }
+
+                let base_v_off = dst.vertices.len() as u32;
+                let base_i_off = dst.indices.len() as u32;
+                dst.vertices.reserve(skinned.len());
+                for v in &skinned {
+                    dst.vertices.push(backlot_native::NativeDeformVertexPod::with_region_and_material(
+                        v.pos,
+                        v.normal,
+                        v.region_mask,
+                        v.material_id,
+                    ));
+                }
+                dst.indices.reserve(entry.asset.indices.len());
+                for &idx in &entry.asset.indices {
+                    dst.indices.push(base_v_off + idx);
+                }
 
                 dst.actors.push(backlot_native::CustomMeshActorDraw {
                     actor_slot: draw_slot as u32,
@@ -9252,37 +9269,49 @@ impl<B: GameBridge> RuntimeHost<B> {
                 };
                 let deform_queue = backlot_native::global_deform_queue();
                 deform_queue.set_active_backend(active_backend);
-                if !deform_buf.actors.is_empty() || deform_queue.has_published() {
-                    let _ = deform_queue.publish_with(|dst| {
-                        dst.clear_for_tick(deform_buf.tick, active_backend);
-                        let mut actor_prims = [backlot_native::NativeDeformFieldPod::default();
-                            backlot_native::MAX_TIER2_PRIMITIVES_PER_ACTOR];
-                        for entry in &deform_buf.actors {
-                            let mut count = 0usize;
-                            for pod in deform_buf.iter_primitives_for_slot(entry.actor_slot) {
-                                if count >= backlot_native::MAX_TIER2_PRIMITIVES_PER_ACTOR {
-                                    break;
-                                }
-                                actor_prims[count] =
-                                    backlot_native::NativeDeformFieldPod::from_bytes(
-                                        &pod.to_bytes(),
-                                    );
-                                count += 1;
+                if !deform_buf.actors.is_empty()
+                    || deform_queue.has_published()
+                    || !self.prev_tier2_snapshot.actors.is_empty()
+                {
+                    self.curr_tier2_snapshot
+                        .clear_for_tick(deform_buf.tick, active_backend);
+                    self.curr_tier2_snapshot.set_previous_frame(
+                        self.prev_tier2_snapshot.tick,
+                        &self.prev_tier2_snapshot.actors,
+                        &self.prev_tier2_snapshot.primitives,
+                    );
+                    let mut actor_prims = [backlot_native::NativeDeformFieldPod::default();
+                        backlot_native::MAX_TIER2_PRIMITIVES_PER_ACTOR];
+                    for entry in &deform_buf.actors {
+                        let mut count = 0usize;
+                        for pod in deform_buf.iter_primitives_for_slot(entry.actor_slot) {
+                            if count >= backlot_native::MAX_TIER2_PRIMITIVES_PER_ACTOR {
+                                break;
                             }
-                            let _ = dst.push_actor_primitives(
-                                backlot_native::Tier2ActorBinding {
-                                    actor: entry.actor_id,
-                                    actor_slot: entry.actor_slot,
-                                    actor_entity_ptr: 0,
-                                    vertex_buffer_hash: 0,
-                                    primitive_offset: 0,
-                                    primitive_count: 0,
-                                    tier1_region_mask: entry.tier1_coverage.tier1_region_mask,
-                                },
-                                &actor_prims[..count],
-                            );
+                            actor_prims[count] =
+                                backlot_native::NativeDeformFieldPod::from_bytes(&pod.to_bytes());
+                            count += 1;
                         }
-                    });
+                        let (actor_entity_ptr, vertex_buffer_hash) = self
+                            .bridge
+                            .resolve_actor_native_binding(entry.actor_id)
+                            .unwrap_or((0, 0));
+                        let _ = self.curr_tier2_snapshot.push_actor_primitives(
+                            backlot_native::Tier2ActorBinding {
+                                actor: entry.actor_id,
+                                actor_slot: entry.actor_slot,
+                                actor_entity_ptr,
+                                vertex_buffer_hash,
+                                primitive_offset: 0,
+                                primitive_count: 0,
+                                tier1_region_mask: entry.tier1_coverage.tier1_region_mask,
+                            },
+                            &actor_prims[..count],
+                        );
+                    }
+                    let _ = deform_queue.publish_snapshot(&self.curr_tier2_snapshot);
+                    self.prev_tier2_snapshot
+                        .copy_from_reusing_capacity(&self.curr_tier2_snapshot);
                 }
             }
             self.publish_custom_meshes(tick);
@@ -18825,5 +18854,156 @@ looping = true
         assert_eq!(host.bridge.instructed_reactions().len(), 1);
         let _ = h_player;
         let _ = std::fs::remove_dir_all(&plugin_dir);
+    }
+
+    #[test]
+    fn vs2_gbuffer_deform_queue_wires_native_entity_ptrs_temporal_velocity_and_debug_only_policy() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_actor = bridge.spawn_actor(42, TransformPod::IDENTITY, skel, false);
+        bridge.set_actor_bones(h_actor, default_biped_bones(TransformPod::IDENTITY, skel));
+        let ptr_val = 0x0000_7FF0_CAFE_4200u64;
+        let vb_hash = 0x1122_3344_5566_7788u64;
+        bridge.set_actor_native_binding(h_actor, ptr_val, vb_hash);
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.main_snapshot = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        host.bridge.capture_snapshot(1, &mut host.main_snapshot);
+
+        // Bind a custom body WITHOUT cutaway_mode: default DebugCutawayOnly policy must suppress
+        // post-Present overlay publication so shipping bodies never render x-ray clay over RAGE.
+        let repo_bmesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs/custom-body-qa/packs/backlot.poc.custom-body-qa/body.bmesh");
+        assert!(repo_bmesh.is_file());
+        let resp_no_cut = host.apply_custom_body_request(
+            u64::from(h_actor.raw),
+            Some(repo_bmesh.to_string_lossy().into_owned()),
+            false,
+            false,
+        );
+        assert!(matches!(
+            resp_no_cut,
+            StudioIpcResponse::CustomBodyStatus { ok: true, active: true, .. }
+        ));
+        let custom_q = backlot_native::global_custom_mesh_queue();
+        assert_eq!(
+            custom_q.post_present_mesh_policy(),
+            backlot_native::PostPresentMeshPolicy::DebugCutawayOnly
+        );
+        if custom_q.has_published() {
+            assert!(
+                custom_q.acquire_packet().actors.is_empty(),
+                "non-cutaway custom body must not draw post-Present under DebugCutawayOnly"
+            );
+        }
+
+        // Enabling cutaway publishes strictly for debug cutaway inspection.
+        let resp_cut = host.apply_custom_body_request(
+            u64::from(h_actor.raw),
+            Some(repo_bmesh.to_string_lossy().into_owned()),
+            false,
+            true,
+        );
+        assert!(matches!(
+            resp_cut,
+            StudioIpcResponse::CustomBodyStatus { ok: true, active: true, .. }
+        ));
+        assert_eq!(custom_q.acquire_packet().actors.len(), 1);
+        let _ = host.apply_custom_body_request(u64::from(h_actor.raw), None, false, false);
+
+        // Inject an active Tier 2 deform field for h_actor across two ticks and verify
+        // RuntimeHost resolves native CPed* + vb_hash and carries previous-tick primitives forward.
+        let pod_t1 = backlot_stage::DeformFieldPod::new(
+            backlot_stage::DeformPrimitiveKind::Indent,
+            [0.0, 0.0, 1.0],
+            0.12,
+            [0.0, 1.0, 0.0],
+            0.015,
+            [0.0; 3],
+            2.0,
+            0,
+            backlot_stage::DEFORM_REGION_ALL,
+            0,
+        );
+        let pod_t2 = backlot_stage::DeformFieldPod::new(
+            backlot_stage::DeformPrimitiveKind::Indent,
+            [0.0, 0.0, 1.0],
+            0.12,
+            [0.0, 1.0, 0.0],
+            0.028,
+            [0.0; 3],
+            2.0,
+            0,
+            backlot_stage::DEFORM_REGION_ALL,
+            0,
+        );
+
+        let mut publish_tick = |tick: u64, pod: backlot_stage::DeformFieldPod| {
+            host.curr_tier2_snapshot.clear_for_tick(
+                tick,
+                backlot_native::Tier2GraphicsBackend::DirectX12,
+            );
+            host.curr_tier2_snapshot.set_previous_frame(
+                host.prev_tier2_snapshot.tick,
+                &host.prev_tier2_snapshot.actors,
+                &host.prev_tier2_snapshot.primitives,
+            );
+            let (ep, vb) = host
+                .bridge
+                .resolve_actor_native_binding(h_actor)
+                .expect("mock native binding");
+            let npod = backlot_native::NativeDeformFieldPod::from_bytes(&pod.to_bytes());
+            let _ = host.curr_tier2_snapshot.push_actor_primitives(
+                backlot_native::Tier2ActorBinding {
+                    actor: h_actor,
+                    actor_slot: 0,
+                    actor_entity_ptr: ep,
+                    vertex_buffer_hash: vb,
+                    primitive_offset: 0,
+                    primitive_count: 0,
+                    tier1_region_mask: 0,
+                },
+                &[npod],
+            );
+            assert!(backlot_native::global_deform_queue().publish_snapshot(&host.curr_tier2_snapshot));
+            host.prev_tier2_snapshot
+                .copy_from_reusing_capacity(&host.curr_tier2_snapshot);
+        };
+
+        publish_tick(10, pod_t1);
+        publish_tick(11, pod_t2);
+
+        let snap = backlot_native::global_deform_queue().acquire_snapshot();
+        assert_eq!(snap.tick, 11);
+        assert_eq!(snap.prev_tick, 10);
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(snap.actors[0].actor_entity_ptr, ptr_val);
+        assert_eq!(snap.actors[0].vertex_buffer_hash, vb_hash);
+        assert_eq!(snap.prev_actors.len(), 1);
+        assert_eq!(snap.prev_primitives.len(), 1);
+
+        let mut cache = backlot_native::NativeGBufferDeformCache::new();
+        let cand = backlot_native::SkinningBufferCandidate {
+            actor_entity_ptr: ptr_val,
+            vertex_buffer_hash: vb_hash,
+            vertex_count: 16_000,
+            region_mask_filter: 0xFFFF_FFFF,
+        };
+        assert!(matches!(
+            cache.evaluate_draw(
+                backlot_native::RageRenderPassKind::ShadowCascade,
+                &cand,
+                &snap
+            ),
+            backlot_native::GBufferDeformDecision::DispatchComputeAndRebind(_)
+        ));
+        assert!(matches!(
+            cache.evaluate_draw(
+                backlot_native::RageRenderPassKind::GBufferOpaque,
+                &cand,
+                &snap
+            ),
+            backlot_native::GBufferDeformDecision::ReuseTransientVb { actor_slot: 0, .. }
+        ));
     }
 }

@@ -22,6 +22,7 @@
 - [V2 Algorithms & Cross-Engine Contracts (ADR)](ARCHITECTURE_V2_ALGORITHMS.md)
 - [V2.1 Universal Anatomy & Blender WYSIWYG (ADR)](ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md)
 - [RAGE 8 / RAGE 9 Discovery & Interception Playbook](DISCOVERY_PLAYBOOK.md)
+- [Native RAGE G-Buffer Deformation & Rendering (VS2)](native-deformation-and-rendering.md)
 - [Publishing & Release Plan](PUBLISHING.md)
 - [Roadmap & Stage Tracker](ROADMAP.md)
 - [AI Agent Index (llms.txt)](llms.txt)

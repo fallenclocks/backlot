@@ -298,10 +298,17 @@ float3 evaluate_total_displacement(
     }
 
     float disp_len_sq = dot(total_disp, total_disp);
-    float max_disp_sq = max_disp_m * max_disp_m;
-    if (disp_len_sq > max_disp_sq && disp_len_sq > 1e-12f)
+    float knee = 0.75f * max_disp_m;
+    if (disp_len_sq > knee * knee && disp_len_sq > 1e-12f)
     {
-        total_disp *= max_disp_m * rsqrt(disp_len_sq);
+        float disp_len = sqrt(disp_len_sq);
+        float headroom = 0.25f * max_disp_m;
+        if (headroom > 1e-6f)
+        {
+            float u = min((disp_len - knee) / headroom, 10.0f);
+            float sat_len = knee + headroom * tanh(u);
+            total_disp *= sat_len / disp_len;
+        }
     }
     return total_disp;
 }
@@ -421,7 +428,7 @@ void CSMainMaterialFeedback(uint3 dispatch_id : SV_DispatchThreadID)
     float3 e2 = t2 * eps_m + (d2 - d0);
     float3 raw_n = cross(e1, e2);
     float raw_n_sq = dot(raw_n, raw_n);
-    if (raw_n_sq > 1e-14f && dot(raw_n, unit_n) > 0.0f)
+    if (raw_n_sq > 1e-14f)
     {
         out_normal = raw_n * rsqrt(raw_n_sq);
     }

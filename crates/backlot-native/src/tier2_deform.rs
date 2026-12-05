@@ -20,6 +20,14 @@ pub const TIER2_DEFORM_DXIL_BYTES: &[u8] =
 pub const TIER2_DEFORM_SPIRV_BYTES: &[u8] =
     include_bytes!("../shaders/compiled/backlot_tier2_deform.spv");
 
+/// Pre-compiled DirectX 12 SM 6.0 DXIL temporal velocity shader blob (`CSMainVelocity`, `numthreads(64,1,1)`).
+pub const TIER2_DEFORM_VELOCITY_DXIL_BYTES: &[u8] =
+    include_bytes!("../shaders/compiled/backlot_tier2_deform_velocity.dxil");
+
+/// Pre-compiled Vulkan 1.3 SPIR-V temporal velocity shader blob (`CSMainVelocity`, `numthreads(64,1,1)`).
+pub const TIER2_DEFORM_VELOCITY_SPIRV_BYTES: &[u8] =
+    include_bytes!("../shaders/compiled/backlot_tier2_deform_velocity.spv");
+
 /// Pre-compiled DirectX 12 SM 6.0 DXIL compute shader blob (`CSMainMaterialFeedback`, `numthreads(64,1,1)`).
 pub const TIER2_MATERIAL_FEEDBACK_DXIL_BYTES: &[u8] =
     include_bytes!("../shaders/compiled/backlot_tier2_material_feedback.dxil");
@@ -63,6 +71,12 @@ pub const NATIVE_DEFORM_MATERIAL_FEEDBACK_POD_BYTES: usize = 16;
 
 /// Exact byte size of [`NativeMaterialFeedbackDispatchParams`] matching HLSL `MaterialFeedbackDispatchParams`.
 pub const NATIVE_MATERIAL_FEEDBACK_DISPATCH_PARAMS_BYTES: usize = 64;
+
+/// Exact byte size of [`NativeDeformVelocityPod`] matching HLSL `RWStructuredBuffer<float4> g_dst_velocity`.
+pub const NATIVE_DEFORM_VELOCITY_POD_BYTES: usize = 16;
+
+/// Exact byte size of [`NativeDeformVelocityDispatchParams`] matching HLSL `cbuffer DeformVelocityDispatchParams`.
+pub const NATIVE_DEFORM_VELOCITY_DISPATCH_PARAMS_BYTES: usize = 48;
 
 /// Compute shader threadgroup width (`[numthreads(64, 1, 1)]`).
 pub const DEFORM_THREADGROUP_SIZE: u32 = 64;
@@ -496,6 +510,99 @@ impl NativeDeformDispatchParams {
     }
 }
 
+/// 16-byte per-vertex temporal displacement velocity output matching HLSL `float4`
+/// (`d_curr - d_prev` in `.xyz`, scalar magnitude in `.w`) for RAGE TAA/DLSS velocity injection.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct NativeDeformVelocityPod {
+    pub delta_world: [f32; 3], // offset 0..12
+    pub magnitude_m: f32,      // offset 12..16
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NativeDeformVelocityPod>() == NATIVE_DEFORM_VELOCITY_POD_BYTES);
+    assert!(core::mem::align_of::<NativeDeformVelocityPod>() == 16);
+    assert!(core::mem::offset_of!(NativeDeformVelocityPod, delta_world) == 0);
+    assert!(core::mem::offset_of!(NativeDeformVelocityPod, magnitude_m) == 12);
+};
+
+/// Exact 48-byte constant buffer matching HLSL `cbuffer DeformVelocityDispatchParams` (`CSMainVelocity`).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NativeDeformVelocityDispatchParams {
+    pub actor_slot: u32,            // offset 0..4
+    pub primitive_offset: u32,      // offset 4..8
+    pub primitive_count: u32,       // offset 8..12
+    pub prev_primitive_offset: u32, // offset 12..16
+    pub prev_primitive_count: u32,  // offset 16..20
+    pub vertex_count: u32,          // offset 20..24
+    pub region_mask_filter: u32,    // offset 24..28
+    pub max_displacement_m: f32,    // offset 28..32
+    pub normal_eps_m: f32,          // offset 32..36
+    pub flags: u32,                 // offset 36..40
+    pub _pad0: u32,                 // offset 40..44
+    pub _pad1: u32,                 // offset 44..48
+}
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<NativeDeformVelocityDispatchParams>()
+            == NATIVE_DEFORM_VELOCITY_DISPATCH_PARAMS_BYTES
+    );
+    assert!(core::mem::align_of::<NativeDeformVelocityDispatchParams>() == 16);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, actor_slot) == 0);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, primitive_offset) == 4);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, primitive_count) == 8);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, prev_primitive_offset) == 12);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, prev_primitive_count) == 16);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, vertex_count) == 20);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, region_mask_filter) == 24);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, max_displacement_m) == 28);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, normal_eps_m) == 32);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, flags) == 36);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, _pad0) == 40);
+    assert!(core::mem::offset_of!(NativeDeformVelocityDispatchParams, _pad1) == 44);
+};
+
+impl Default for NativeDeformVelocityDispatchParams {
+    fn default() -> Self {
+        Self {
+            actor_slot: 0,
+            primitive_offset: 0,
+            primitive_count: 0,
+            prev_primitive_offset: 0,
+            prev_primitive_count: 0,
+            vertex_count: 0,
+            region_mask_filter: 0xFFFF_FFFF,
+            max_displacement_m: DEFAULT_MAX_DISPLACEMENT_M,
+            normal_eps_m: DEFAULT_NORMAL_EPS_M,
+            flags: 0,
+            _pad0: 0,
+            _pad1: 0,
+        }
+    }
+}
+
+impl NativeDeformVelocityDispatchParams {
+    /// Serialize into the exact 48-byte constant buffer layout (pure safe Rust, LE).
+    pub fn to_bytes(&self) -> [u8; NATIVE_DEFORM_VELOCITY_DISPATCH_PARAMS_BYTES] {
+        let mut out = [0u8; NATIVE_DEFORM_VELOCITY_DISPATCH_PARAMS_BYTES];
+        write_u32_le(&mut out, 0, self.actor_slot);
+        write_u32_le(&mut out, 4, self.primitive_offset);
+        write_u32_le(&mut out, 8, self.primitive_count);
+        write_u32_le(&mut out, 12, self.prev_primitive_offset);
+        write_u32_le(&mut out, 16, self.prev_primitive_count);
+        write_u32_le(&mut out, 20, self.vertex_count);
+        write_u32_le(&mut out, 24, self.region_mask_filter);
+        write_f32_le(&mut out, 28, self.max_displacement_m);
+        write_f32_le(&mut out, 32, self.normal_eps_m);
+        write_u32_le(&mut out, 36, self.flags);
+        write_u32_le(&mut out, 40, self._pad0);
+        write_u32_le(&mut out, 44, self._pad1);
+        out
+    }
+}
+
 /// Active graphics backend executing Tier 2 vertex deformation compute dispatches.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -547,13 +654,23 @@ pub struct Tier2BudgetTelemetry {
     pub within_budget: bool,
 }
 
-/// Reusable, fixed-capacity per-frame deformation snapshot published tear-free across threads.
+/// Reusable, fixed-capacity double-buffered per-frame deformation snapshot published tear-free
+/// across threads (`curr` + `prev` primitives for TAA/DLSS temporal velocity compensation).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tier2DeformSnapshot {
     pub tick: TickId,
     pub backend: Tier2GraphicsBackend,
     pub actors: Vec<Tier2ActorBinding>,
     pub primitives: Vec<NativeDeformFieldPod>,
+    /// Previous tick identifier used for TAA/DLSS `d_curr - d_prev` velocity synthesis.
+    #[serde(default)]
+    pub prev_tick: TickId,
+    /// Previous tick actor primitive slices indexed by `actor_slot` / `actor_entity_ptr` / `actor`.
+    #[serde(default)]
+    pub prev_actors: Vec<Tier2ActorBinding>,
+    /// Contiguous previous-tick deformation primitives for temporal velocity compute (`CSMainVelocity`).
+    #[serde(default)]
+    pub prev_primitives: Vec<NativeDeformFieldPod>,
     pub telemetry: Tier2BudgetTelemetry,
 }
 
@@ -572,6 +689,9 @@ impl Tier2DeformSnapshot {
             backend: Tier2GraphicsBackend::None,
             actors: Vec::with_capacity(MAX_TIER2_ACTORS),
             primitives: Vec::with_capacity(MAX_TIER2_TOTAL_PRIMITIVES),
+            prev_tick: 0,
+            prev_actors: Vec::with_capacity(MAX_TIER2_ACTORS),
+            prev_primitives: Vec::with_capacity(MAX_TIER2_TOTAL_PRIMITIVES),
             telemetry: Tier2BudgetTelemetry {
                 within_budget: true,
                 ..Default::default()
@@ -579,16 +699,36 @@ impl Tier2DeformSnapshot {
         }
     }
 
-    /// Clear actors and primitives for `tick` while preserving pre-allocated vector capacity.
+    /// Clear current and previous buffers for `tick` while preserving pre-allocated vector capacity.
     pub fn clear_for_tick(&mut self, tick: TickId, backend: Tier2GraphicsBackend) {
         self.tick = tick;
         self.backend = backend;
         self.actors.clear();
         self.primitives.clear();
+        self.prev_tick = 0;
+        self.prev_actors.clear();
+        self.prev_primitives.clear();
         self.telemetry = Tier2BudgetTelemetry {
             within_budget: true,
             ..Default::default()
         };
+    }
+
+    /// Populate previous-frame primitives for temporal TAA/DLSS velocity computation without
+    /// allocating when backing capacity is already sized to `MAX_TIER2_*`.
+    pub fn set_previous_frame(
+        &mut self,
+        prev_tick: TickId,
+        prev_actors: &[Tier2ActorBinding],
+        prev_primitives: &[NativeDeformFieldPod],
+    ) {
+        self.prev_tick = prev_tick;
+        self.prev_actors.clear();
+        self.prev_actors
+            .extend_from_slice(&prev_actors[..prev_actors.len().min(MAX_TIER2_ACTORS)]);
+        self.prev_primitives.clear();
+        self.prev_primitives
+            .extend_from_slice(&prev_primitives[..prev_primitives.len().min(MAX_TIER2_TOTAL_PRIMITIVES)]);
     }
 
     /// Copy `src` into `self` reusing backing allocations cleanly (zero heap allocation when
@@ -602,6 +742,14 @@ impl Tier2DeformSnapshot {
         self.primitives.clear();
         self.primitives.extend_from_slice(
             &src.primitives[..src.primitives.len().min(MAX_TIER2_TOTAL_PRIMITIVES)],
+        );
+        self.prev_tick = src.prev_tick;
+        self.prev_actors.clear();
+        self.prev_actors
+            .extend_from_slice(&src.prev_actors[..src.prev_actors.len().min(MAX_TIER2_ACTORS)]);
+        self.prev_primitives.clear();
+        self.prev_primitives.extend_from_slice(
+            &src.prev_primitives[..src.prev_primitives.len().min(MAX_TIER2_TOTAL_PRIMITIVES)],
         );
         self.telemetry = src.telemetry;
     }
@@ -679,6 +827,40 @@ impl Tier2DeformSnapshot {
         self.actors
             .iter()
             .find(|a| a.vertex_buffer_hash == vertex_buffer_hash)
+    }
+
+    /// Look up a previous-frame actor binding by RAGE entity pointer (`actor_entity_ptr != 0`).
+    pub fn find_prev_actor_by_entity_ptr(
+        &self,
+        actor_entity_ptr: u64,
+    ) -> Option<&Tier2ActorBinding> {
+        if actor_entity_ptr == 0 {
+            return None;
+        }
+        self.prev_actors
+            .iter()
+            .find(|a| a.actor_entity_ptr == actor_entity_ptr)
+    }
+
+    /// Look up a previous-frame actor binding by `EntityHandle`.
+    pub fn find_prev_actor_by_handle(&self, actor: EntityHandle) -> Option<&Tier2ActorBinding> {
+        if !actor.is_valid() {
+            return None;
+        }
+        self.prev_actors.iter().find(|a| a.actor == actor)
+    }
+
+    /// Borrow the contiguous previous-frame primitive slice owned by `prev_binding`.
+    pub fn prev_primitives_for_binding(&self, prev_binding: &Tier2ActorBinding) -> &[NativeDeformFieldPod] {
+        let start = prev_binding.primitive_offset as usize;
+        let end = start
+            .saturating_add(prev_binding.primitive_count as usize)
+            .min(self.prev_primitives.len());
+        if start <= end {
+            &self.prev_primitives[start..end]
+        } else {
+            &[]
+        }
     }
 }
 
@@ -896,6 +1078,8 @@ pub struct RageSkinningHookContract {
     pub target_backend: Tier2GraphicsBackend,
     pub dx12_shader_ready: bool,
     pub vulkan_shader_ready: bool,
+    pub dx12_velocity_shader_ready: bool,
+    pub vulkan_velocity_shader_ready: bool,
     pub max_active_actors: usize,
     pub max_primitives_per_actor: usize,
     pub threadgroup_size: u32,
@@ -916,20 +1100,28 @@ impl RageSkinningHookContract {
             target_backend,
             dx12_shader_ready: validate_dxil_blob(TIER2_DEFORM_DXIL_BYTES).is_ok(),
             vulkan_shader_ready: validate_spirv_blob(TIER2_DEFORM_SPIRV_BYTES).is_ok(),
+            dx12_velocity_shader_ready: validate_dxil_blob(TIER2_DEFORM_VELOCITY_DXIL_BYTES)
+                .is_ok(),
+            vulkan_velocity_shader_ready: validate_spirv_blob(TIER2_DEFORM_VELOCITY_SPIRV_BYTES)
+                .is_ok(),
             max_active_actors: MAX_TIER2_ACTORS,
             max_primitives_per_actor: MAX_TIER2_PRIMITIVES_PER_ACTOR,
             threadgroup_size: DEFORM_THREADGROUP_SIZE,
             target_gpu_budget_us: TARGET_GPU_BUDGET_US,
-            hook_stage_label: "post_rage_skinning_pre_draw".to_string(),
+            hook_stage_label: "inline_cmdlist_gbuffer_and_shadow_pre_draw".to_string(),
         }
     }
 
-    /// Returns `true` when the selected backend's pre-compiled shader blob is validated and ready.
+    /// Returns `true` when the selected backend's pre-compiled shader blobs are validated and ready.
     #[inline]
     pub fn is_backend_ready(&self) -> bool {
         match self.target_backend {
-            Tier2GraphicsBackend::DirectX12 => self.dx12_shader_ready,
-            Tier2GraphicsBackend::Vulkan => self.vulkan_shader_ready,
+            Tier2GraphicsBackend::DirectX12 => {
+                self.dx12_shader_ready && self.dx12_velocity_shader_ready
+            }
+            Tier2GraphicsBackend::Vulkan => {
+                self.vulkan_shader_ready && self.vulkan_velocity_shader_ready
+            }
             Tier2GraphicsBackend::CpuReference => true,
             Tier2GraphicsBackend::None => false,
         }
@@ -1022,6 +1214,184 @@ impl RageSkinningHookContract {
             within_budget: estimated_gpu_us <= self.target_gpu_budget_us,
             pipeline_ready: self.is_backend_ready(),
         }
+    }
+}
+
+/// Native RAGE rendering pass encountering a skinned ped draw call on its graphics command list.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RageRenderPassKind {
+    #[default]
+    Unknown = 0,
+    ShadowCascade = 1,
+    GBufferOpaque = 2,
+    GBufferAlpha = 3,
+}
+
+/// Per-actor ring-buffered transient UAV vertex buffer slot state so shared quantized RAGE
+/// archetype `grmGeometry` vertex buffers are never mutated in place across NPC clones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransientVbSlotState {
+    pub actor_slot: u32,
+    pub actor_entity_ptr: u64,
+    pub vertex_buffer_hash: u64,
+    pub last_dispatched_tick: TickId,
+    pub vertex_count: u32,
+    pub transient_vb_slot: u32,
+}
+
+/// Concrete inline compute + transient-VB rebind item emitted on the first RAGE draw pass for
+/// an active scene ped on a given tick.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ActorDeformVelocityDispatchItem {
+    pub actor: EntityHandle,
+    pub actor_slot: u32,
+    pub transient_vb_slot: u32,
+    pub actor_entity_ptr: u64,
+    pub vertex_buffer_hash: u64,
+    pub vertex_count: u32,
+    pub dispatch_groups_x: u32,
+    pub pass_kind: RageRenderPassKind,
+    pub params: NativeDeformVelocityDispatchParams,
+}
+
+/// Per-draw decision produced on the RAGE graphics command-list hook (`IASetVertexBuffers` /
+/// `DrawIndexedInstanced`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum GBufferDeformDecision {
+    /// Background NPC not participating in an active Backlot scene: $O(1)$ skip with zero overhead.
+    SkipBackgroundPed,
+    /// First pass (e.g. `ShadowCascade` or `GBufferOpaque`) on `tick`: dispatch `CSMainVelocity`
+    /// into this actor's transient UAV VB + velocity buffer, then rebind `IASetVertexBuffers`.
+    DispatchComputeAndRebind(ActorDeformVelocityDispatchItem),
+    /// Subsequent pass on the same `tick` (e.g. `GBufferOpaque` after `ShadowCascade`): reuse the
+    /// already-deformed transient UAV VB with zero redundant compute dispatch.
+    ReuseTransientVb {
+        actor_slot: u32,
+        transient_vb_slot: u32,
+        vertex_buffer_hash: u64,
+    },
+}
+
+/// Fixed-capacity (`8`-slot) render-thread cache coordinating shadow-cascade and G-buffer reuse of
+/// transient deformed UAV vertex buffers per `CPed*`.
+#[derive(Debug, Clone, Default)]
+pub struct NativeGBufferDeformCache {
+    slots: [Option<TransientVbSlotState>; MAX_TIER2_ACTORS],
+}
+
+impl NativeGBufferDeformCache {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; MAX_TIER2_ACTORS],
+        }
+    }
+
+    /// Clear all cached per-actor transient VB states (e.g. on device reset or swapchain resize).
+    pub fn reset(&mut self) {
+        self.slots = [None; MAX_TIER2_ACTORS];
+    }
+
+    /// Return the current transient slot state for `actor_slot` if populated.
+    #[inline]
+    pub fn slot_state(&self, actor_slot: u32) -> Option<TransientVbSlotState> {
+        self.slots.get(actor_slot as usize).and_then(|s| *s)
+    }
+
+    /// Evaluate an intercepted RAGE ped draw (`candidate`) in `pass_kind` against `snapshot`.
+    pub fn evaluate_draw(
+        &mut self,
+        pass_kind: RageRenderPassKind,
+        candidate: &SkinningBufferCandidate,
+        snapshot: &Tier2DeformSnapshot,
+    ) -> GBufferDeformDecision {
+        if candidate.vertex_count == 0 {
+            return GBufferDeformDecision::SkipBackgroundPed;
+        }
+        let binding = snapshot
+            .find_actor_by_entity_ptr(candidate.actor_entity_ptr)
+            .or_else(|| snapshot.find_actor_by_vertex_buffer_hash(candidate.vertex_buffer_hash));
+        let Some(actor_binding) = binding else {
+            return GBufferDeformDecision::SkipBackgroundPed;
+        };
+        let slot_idx = actor_binding.actor_slot as usize;
+        if slot_idx >= MAX_TIER2_ACTORS {
+            return GBufferDeformDecision::SkipBackgroundPed;
+        }
+
+        let prev_binding = snapshot
+            .find_prev_actor_by_entity_ptr(actor_binding.actor_entity_ptr)
+            .or_else(|| snapshot.find_prev_actor_by_handle(actor_binding.actor))
+            .copied()
+            .unwrap_or_default();
+
+        let curr_count = actor_binding
+            .primitive_count
+            .min(MAX_TIER2_PRIMITIVES_PER_ACTOR as u32);
+        let prev_count = prev_binding
+            .primitive_count
+            .min(MAX_TIER2_PRIMITIVES_PER_ACTOR as u32);
+        if curr_count == 0 && prev_count == 0 {
+            return GBufferDeformDecision::SkipBackgroundPed;
+        }
+
+        if let Some(existing) = self.slots[slot_idx] {
+            if existing.last_dispatched_tick == snapshot.tick
+                && existing.actor_entity_ptr == candidate.actor_entity_ptr
+                && existing.vertex_buffer_hash == candidate.vertex_buffer_hash
+                && existing.vertex_count == candidate.vertex_count
+            {
+                return GBufferDeformDecision::ReuseTransientVb {
+                    actor_slot: actor_binding.actor_slot,
+                    transient_vb_slot: existing.transient_vb_slot,
+                    vertex_buffer_hash: candidate.vertex_buffer_hash,
+                };
+            }
+        }
+
+        let transient_vb_slot = actor_binding.actor_slot;
+        let state = TransientVbSlotState {
+            actor_slot: actor_binding.actor_slot,
+            actor_entity_ptr: candidate.actor_entity_ptr,
+            vertex_buffer_hash: candidate.vertex_buffer_hash,
+            last_dispatched_tick: snapshot.tick,
+            vertex_count: candidate.vertex_count,
+            transient_vb_slot,
+        };
+        self.slots[slot_idx] = Some(state);
+
+        let region_filter = if candidate.region_mask_filter == 0 {
+            0xFFFF_FFFF
+        } else {
+            candidate.region_mask_filter
+        };
+        let params = NativeDeformVelocityDispatchParams {
+            actor_slot: actor_binding.actor_slot,
+            primitive_offset: actor_binding.primitive_offset,
+            primitive_count: curr_count,
+            prev_primitive_offset: prev_binding.primitive_offset,
+            prev_primitive_count: prev_count,
+            vertex_count: candidate.vertex_count,
+            region_mask_filter: region_filter,
+            max_displacement_m: DEFAULT_MAX_DISPLACEMENT_M,
+            normal_eps_m: DEFAULT_NORMAL_EPS_M,
+            flags: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+
+        GBufferDeformDecision::DispatchComputeAndRebind(ActorDeformVelocityDispatchItem {
+            actor: actor_binding.actor,
+            actor_slot: actor_binding.actor_slot,
+            transient_vb_slot,
+            actor_entity_ptr: candidate.actor_entity_ptr,
+            vertex_buffer_hash: candidate.vertex_buffer_hash,
+            vertex_count: candidate.vertex_count,
+            dispatch_groups_x: candidate.vertex_count.div_ceil(DEFORM_THREADGROUP_SIZE),
+            pass_kind,
+            params,
+        })
     }
 }
 
@@ -1139,12 +1509,50 @@ impl CustomMeshFramePacket {
     }
 }
 
+/// Policy controlling whether the post-`Present` 3D mesh pass renders only debug cutaway
+/// inspections or all custom body packets (VS2 demotes post-Present meshes to debug-only).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PostPresentMeshPolicy {
+    /// Shipping default (VS2): only draw post-Present 3D meshes carrying `CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE`.
+    #[default]
+    DebugCutawayOnly = 0,
+    /// Explicit developer diagnostic mode allowing non-cutaway custom bodies in the post-Present pass.
+    ForceAllCustomBodies = 1,
+}
+
+impl PostPresentMeshPolicy {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::ForceAllCustomBodies,
+            _ => Self::DebugCutawayOnly,
+        }
+    }
+}
+
+/// Returns `true` when an actor entry with `actor_flags` is permitted in the post-`Present`
+/// overlay pass under `policy`.
+#[inline]
+pub const fn should_draw_post_present_actor(
+    policy: PostPresentMeshPolicy,
+    actor_flags: u32,
+) -> bool {
+    match policy {
+        PostPresentMeshPolicy::DebugCutawayOnly => {
+            (actor_flags & CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE) != 0
+        }
+        PostPresentMeshPolicy::ForceAllCustomBodies => true,
+    }
+}
+
 /// Wait-free, SEH-safe SPMC mailbox transferring [`CustomMeshFramePacket`] snapshots from the
-/// simulation thread to the DX12 `Present` renderer without blocking or dropping frames.
+/// simulation thread to the DX12 `Present` debug cutaway renderer without blocking or dropping frames.
 #[derive(Debug)]
 pub struct CustomMeshQueue {
     snapshots: SpmcSnapshotRing<CustomMeshFramePacket, 4>,
     gpu_compute_active: AtomicBool,
+    post_present_policy: AtomicU8,
     custom_draws_completed: AtomicU64,
     last_consumed_tick: AtomicU64,
     last_actor_count: AtomicU32,
@@ -1159,17 +1567,29 @@ impl Default for CustomMeshQueue {
 }
 
 impl CustomMeshQueue {
-    /// Construct a new lock-free [`CustomMeshQueue`] with 4 pre-allocated SPMC snapshot slots.
+    /// Construct a new lock-free [`CustomMeshQueue`] with 4 pre-allocated SPMC snapshot slots
+    /// defaulting to [`PostPresentMeshPolicy::DebugCutawayOnly`].
     pub fn new() -> Self {
         Self {
             snapshots: SpmcSnapshotRing::new(CustomMeshFramePacket::with_fixed_capacity),
             gpu_compute_active: AtomicBool::new(false),
+            post_present_policy: AtomicU8::new(PostPresentMeshPolicy::DebugCutawayOnly as u8),
             custom_draws_completed: AtomicU64::new(0),
             last_consumed_tick: AtomicU64::new(0),
             last_actor_count: AtomicU32::new(0),
             last_vertex_count: AtomicU32::new(0),
             last_index_count: AtomicU32::new(0),
         }
+    }
+
+    #[inline]
+    pub fn post_present_mesh_policy(&self) -> PostPresentMeshPolicy {
+        PostPresentMeshPolicy::from_u8(self.post_present_policy.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn set_post_present_mesh_policy(&self, policy: PostPresentMeshPolicy) {
+        self.post_present_policy.store(policy as u8, Ordering::Release);
     }
 
     /// Returns `true` once at least one custom mesh packet has been published.
@@ -1472,9 +1892,15 @@ fn cpu_evaluate_total_displacement(
     }
 
     let disp_len_sq = total_disp.length_squared();
-    let max_disp_sq = max_disp_m * max_disp_m;
-    if disp_len_sq > max_disp_sq && disp_len_sq > 1e-12 {
-        total_disp *= max_disp_m / disp_len_sq.sqrt();
+    let knee = 0.75 * max_disp_m;
+    if disp_len_sq > knee * knee && disp_len_sq > 1e-12 {
+        let disp_len = disp_len_sq.sqrt();
+        let headroom = 0.25 * max_disp_m;
+        if headroom > 1e-6 {
+            let u = ((disp_len - knee) / headroom).min(10.0);
+            let sat_len = knee + headroom * u.tanh();
+            total_disp *= sat_len / disp_len;
+        }
     }
     if !total_disp.is_finite() {
         return (Vec3::ZERO, touched);
@@ -1562,7 +1988,7 @@ pub fn apply_tier2_deform_cpu_fallback(
         let e2 = t2 * eps_m + (d2 - d0);
         let raw_n = e1.cross(e2);
         let raw_n_sq = raw_n.length_squared();
-        if raw_n.is_finite() && raw_n_sq > 1e-14 && raw_n.dot(unit_n) > 0.0 {
+        if raw_n.is_finite() && raw_n_sq > 1e-14 {
             out_normal = raw_n / raw_n_sq.sqrt();
         }
 
@@ -2000,5 +2426,119 @@ mod tests {
             .expect("material feedback SPIR-V blob must be a valid Vulkan 1.3 SPIR-V module");
         assert_eq!(spv_info.version_major, 1);
         assert!(spv_info.id_bound > 10);
+
+        let vel_dxil = validate_dxil_blob(TIER2_DEFORM_VELOCITY_DXIL_BYTES)
+            .expect("temporal velocity DXIL blob must be a valid DXBC container");
+        assert!(vel_dxil.has_dxil_part);
+        assert!(vel_dxil.byte_len > 1024);
+
+        let vel_spv = validate_spirv_blob(TIER2_DEFORM_VELOCITY_SPIRV_BYTES)
+            .expect("temporal velocity SPIR-V blob must be a valid Vulkan 1.3 SPIR-V module");
+        assert_eq!(vel_spv.version_major, 1);
+        assert!(vel_spv.id_bound > 10);
+    }
+
+    #[test]
+    fn vs2_gbuffer_cache_temporal_velocity_and_post_present_debug_policy() {
+        let mut snap = Tier2DeformSnapshot::with_fixed_capacity();
+        snap.clear_for_tick(10, Tier2GraphicsBackend::DirectX12);
+
+        let ped_a = EntityHandle::new(501, 1);
+        let prev_prims = [NativeDeformFieldPod {
+            strength_m: 0.012,
+            ..Default::default()
+        }];
+        let prev_actor = Tier2ActorBinding {
+            actor: ped_a,
+            actor_slot: 0,
+            actor_entity_ptr: 0xDEAD_BEEF_0010,
+            vertex_buffer_hash: 0xABCD_1111,
+            primitive_offset: 0,
+            primitive_count: 1,
+            tier1_region_mask: 0,
+        };
+        snap.set_previous_frame(9, &[prev_actor], &prev_prims);
+
+        let slot = snap
+            .push_actor_primitives(
+                Tier2ActorBinding {
+                    actor: ped_a,
+                    actor_entity_ptr: 0xDEAD_BEEF_0010,
+                    vertex_buffer_hash: 0xABCD_1111,
+                    ..Default::default()
+                },
+                &[
+                    NativeDeformFieldPod {
+                        strength_m: 0.022,
+                        ..Default::default()
+                    },
+                    NativeDeformFieldPod {
+                        strength_m: 0.014,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(slot, 0);
+
+        let mut cache = NativeGBufferDeformCache::new();
+        // Background ped not in snapshot -> O(1) skip.
+        let bg_cand = SkinningBufferCandidate {
+            actor_entity_ptr: 0xDEAD_BEEF_9999,
+            vertex_buffer_hash: 0x9999,
+            vertex_count: 14_000,
+            region_mask_filter: 0xFFFF_FFFF,
+        };
+        assert_eq!(
+            cache.evaluate_draw(RageRenderPassKind::ShadowCascade, &bg_cand, &snap),
+            GBufferDeformDecision::SkipBackgroundPed
+        );
+
+        // Active scene ped in ShadowCascade -> dispatches CSMainVelocity with both curr & prev slices.
+        let cand_a = SkinningBufferCandidate {
+            actor_entity_ptr: 0xDEAD_BEEF_0010,
+            vertex_buffer_hash: 0xABCD_1111,
+            vertex_count: 14_000,
+            region_mask_filter: 0xFFFF_FFFF,
+        };
+        match cache.evaluate_draw(RageRenderPassKind::ShadowCascade, &cand_a, &snap) {
+            GBufferDeformDecision::DispatchComputeAndRebind(item) => {
+                assert_eq!(item.actor_slot, 0);
+                assert_eq!(item.transient_vb_slot, 0);
+                assert_eq!(item.params.primitive_count, 2);
+                assert_eq!(item.params.prev_primitive_count, 1);
+                assert_eq!(item.params.vertex_count, 14_000);
+            }
+            other => panic!("expected ShadowCascade compute dispatch, got {other:?}"),
+        }
+
+        // Same tick in GBufferOpaque -> reuses the already-deformed transient UAV VB!
+        assert_eq!(
+            cache.evaluate_draw(RageRenderPassKind::GBufferOpaque, &cand_a, &snap),
+            GBufferDeformDecision::ReuseTransientVb {
+                actor_slot: 0,
+                transient_vb_slot: 0,
+                vertex_buffer_hash: 0xABCD_1111,
+            }
+        );
+
+        // VS2 post-Present policy defaults strictly to DebugCutawayOnly.
+        let cmq = CustomMeshQueue::new();
+        assert_eq!(
+            cmq.post_present_mesh_policy(),
+            PostPresentMeshPolicy::DebugCutawayOnly
+        );
+        assert!(!should_draw_post_present_actor(
+            PostPresentMeshPolicy::DebugCutawayOnly,
+            0
+        ));
+        assert!(should_draw_post_present_actor(
+            PostPresentMeshPolicy::DebugCutawayOnly,
+            CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE
+        ));
+        assert!(should_draw_post_present_actor(
+            PostPresentMeshPolicy::ForceAllCustomBodies,
+            0
+        ));
     }
 }

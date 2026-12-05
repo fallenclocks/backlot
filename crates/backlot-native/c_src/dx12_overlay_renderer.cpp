@@ -338,6 +338,17 @@ void wait_for_fence_value_locked(uint64_t target) {
     }
 }
 
+bool is_fence_slot_ready_locked(uint64_t target) {
+    if (target == 0 || g_state.fence == nullptr) {
+        return true;
+    }
+    uint64_t completed = g_state.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        return false;
+    }
+    return completed >= target;
+}
+
 void wait_for_all_frames_locked() {
     uint64_t max_val = g_state.capture_fence_value;
     for (uint32_t i = 0; i < kOverlayFrameCount; ++i) {
@@ -1315,6 +1326,28 @@ extern "C" int backlot_dx12_is_direct_queue(void* command_queue) {
     return desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT ? 1 : 0;
 }
 
+extern "C" int backlot_dx12_queue_matches_swapchain(
+    void* swap_chain_raw,
+    void* command_queue_raw) {
+    if (swap_chain_raw == nullptr || command_queue_raw == nullptr) {
+        return 0;
+    }
+    auto* queue = reinterpret_cast<ID3D12CommandQueue*>(command_queue_raw);
+    if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return 0;
+    }
+    IDXGISwapChain3* sc3 = nullptr;
+    ID3D12Device* sc_dev = nullptr;
+    DXGI_SWAP_CHAIN_DESC sc_desc;
+    if (!validate_swapchain_and_queue(
+            swap_chain_raw, command_queue_raw, &sc3, &sc_dev, &sc_desc)) {
+        return 0;
+    }
+    sc_dev->Release();
+    sc3->Release();
+    return 1;
+}
+
 extern "C" void backlot_dx12_on_resize_buffers(void) {
     AcquireSRWLockExclusive(&g_lock);
     // Drain all in-flight overlay, custom-mesh & capture frames BEFORE releasing RTV/DSV buffers.
@@ -1398,9 +1431,9 @@ extern "C" int backlot_dx12_render_custom_meshes(
         uint32_t slot_idx = g_state.mesh_frame_cursor % kOverlayFrameCount;
         CustomMeshFrameSlot& slot = g_state.mesh_frames[slot_idx];
 
-        wait_for_fence_value_locked(slot.fence_value);
-
-        uint32_t vb_req = vertex_count * static_cast<uint32_t>(sizeof(DeformVertexPodC));
+        // Non-blocking in Present: skip debug cutaway draw if all ring slots remain GPU-busy.
+        if (is_fence_slot_ready_locked(slot.fence_value)) {
+            uint32_t vb_req = vertex_count * static_cast<uint32_t>(sizeof(DeformVertexPodC));
         uint32_t ib_req = index_count * static_cast<uint32_t>(sizeof(uint32_t));
         bool have_fields = (deform_fields != nullptr && deform_field_count > 0);
         uint32_t fields_req =
@@ -1729,6 +1762,7 @@ extern "C" int backlot_dx12_render_custom_meshes(
                 }
             }
         }
+        }
     }
 
     if (out_gpu_compute_active != nullptr) {
@@ -1862,25 +1896,25 @@ extern "C" int backlot_dx12_render_overlay(
         uint32_t slot_idx = g_state.frame_cursor % kOverlayFrameCount;
         OverlayFrameSlot& slot = g_state.frames[slot_idx];
 
-        // Only wait when this ring slot's prior GPU submission has not yet completed.
-        wait_for_fence_value_locked(slot.fence_value);
+        // Non-blocking in Present: never stall the game swapchain on overlay WaitForSingleObject.
+        bool frame_ready = is_fence_slot_ready_locked(slot.fence_value);
 
         uint32_t vb_req = vertex_count * static_cast<uint32_t>(sizeof(OverlayGpuVertex));
         uint32_t ib_req = index_count * static_cast<uint32_t>(sizeof(uint32_t));
-        if (vb_req > slot.vb_bytes) {
+        if (frame_ready && vb_req > slot.vb_bytes) {
             safe_release(slot.vb);
             uint32_t alloc_vb = vb_req < 65536 ? 65536 : vb_req;
             slot.vb = create_upload_buffer_locked(alloc_vb);
             slot.vb_bytes = slot.vb != nullptr ? alloc_vb : 0;
         }
-        if (ib_req > slot.ib_bytes) {
+        if (frame_ready && ib_req > slot.ib_bytes) {
             safe_release(slot.ib);
             uint32_t alloc_ib = ib_req < 65536 ? 65536 : ib_req;
             slot.ib = create_upload_buffer_locked(alloc_ib);
             slot.ib_bytes = slot.ib != nullptr ? alloc_ib : 0;
         }
 
-        if (slot.vb != nullptr && slot.ib != nullptr && slot.cmd_alloc != nullptr) {
+        if (frame_ready && slot.vb != nullptr && slot.ib != nullptr && slot.cmd_alloc != nullptr) {
             void* vb_map = nullptr;
             void* ib_map = nullptr;
             D3D12_RANGE empty_range = {0, 0};

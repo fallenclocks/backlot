@@ -129,17 +129,22 @@ pub use scripthook_rdr2::ScriptHookRdr2Exports;
 pub use seh::{is_seh_guard_active_on_current_thread, seh_probe_read_u64, try_seh, SehFault};
 pub use tier2_deform::{
     apply_tier2_deform_cpu_fallback, global_custom_mesh_queue, global_deform_queue,
-    validate_dxil_blob, validate_spirv_blob, ActorDeformDispatchItem, CustomMeshActorDraw,
+    should_draw_post_present_actor, validate_dxil_blob, validate_spirv_blob,
+    ActorDeformDispatchItem, ActorDeformVelocityDispatchItem, CustomMeshActorDraw,
     CustomMeshFramePacket, CustomMeshQueue, DeformDispatchPlan, DxilBlobInfo,
-    NativeDeformDispatchParams, NativeDeformFieldPod, NativeDeformVertexPod,
-    RageSkinningHookContract, ShaderBlobError, SkinningBufferCandidate, SpirvBlobInfo,
-    Tier2ActorBinding, Tier2BudgetTelemetry, Tier2DeformQueue, Tier2DeformSnapshot,
-    Tier2GraphicsBackend, CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE, DEFAULT_MAX_DISPLACEMENT_M,
+    GBufferDeformDecision, NativeDeformDispatchParams, NativeDeformFieldPod,
+    NativeDeformVelocityDispatchParams, NativeDeformVelocityPod, NativeDeformVertexPod,
+    NativeGBufferDeformCache, PostPresentMeshPolicy, RageRenderPassKind, RageSkinningHookContract,
+    ShaderBlobError, SkinningBufferCandidate, SpirvBlobInfo, Tier2ActorBinding,
+    Tier2BudgetTelemetry, Tier2DeformQueue, Tier2DeformSnapshot, Tier2GraphicsBackend,
+    TransientVbSlotState, CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE, DEFAULT_MAX_DISPLACEMENT_M,
     DEFAULT_NORMAL_EPS_M, DEFORM_THREADGROUP_SIZE, DXIL_CONTAINER_MAGIC, MAX_TIER2_ACTORS,
     MAX_TIER2_PRIMITIVES_PER_ACTOR, MAX_TIER2_TOTAL_PRIMITIVES,
     NATIVE_DEFORM_DISPATCH_PARAMS_BYTES, NATIVE_DEFORM_FIELD_POD_BYTES,
+    NATIVE_DEFORM_VELOCITY_DISPATCH_PARAMS_BYTES, NATIVE_DEFORM_VELOCITY_POD_BYTES,
     NATIVE_DEFORM_VERTEX_POD_BYTES, SPIRV_MAGIC_LE, SPIRV_MAGIC_U32, TARGET_GPU_BUDGET_US,
-    TIER2_DEFORM_DXIL_BYTES, TIER2_DEFORM_SPIRV_BYTES,
+    TIER2_DEFORM_DXIL_BYTES, TIER2_DEFORM_SPIRV_BYTES, TIER2_DEFORM_VELOCITY_DXIL_BYTES,
+    TIER2_DEFORM_VELOCITY_SPIRV_BYTES,
 };
 pub use triple_buffer::{SpmcReadGuard, SpmcSlotLease, SpmcSnapshotRing, TripleBuffer};
 pub use vulkan_overlay::{
@@ -964,6 +969,10 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
             StreamResourceKind::AnimDict => self.anim_dict_status(hash),
             StreamResourceKind::Model | StreamResourceKind::PtfxAsset => AnimDictStatus::Unloaded,
         }
+    }
+
+    fn resolve_actor_native_binding(&self, _actor: EntityHandle) -> Option<(u64, u64)> {
+        None
     }
 
     fn register_anim_names(
@@ -2966,6 +2975,7 @@ fn live_retarget_obj_rot(rest_root_to_live_root: glam::Quat, b: &LiveRestBone) -
 
 #[derive(Debug, Clone)]
 struct CachedLiveSkeleton {
+    entity_ptr: u64,
     cr_skeleton_ptr: usize,
     total_bones: u32,
     skel_scale: f32,
@@ -3466,6 +3476,7 @@ fn build_cached_live_skeleton_from_snapshot(
     }
 
     CachedLiveSkeleton {
+        entity_ptr: snap.entity_ptr as u64,
         cr_skeleton_ptr: snap.cr_skeleton_ptr,
         total_bones: snap.total_bones,
         skel_scale: snap.skel_scale,
@@ -9118,6 +9129,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
     }
 
+    fn resolve_actor_native_binding(&self, actor: EntityHandle) -> Option<(u64, u64)> {
+        let ped_id = i32::try_from(actor.raw).ok()?;
+        let cached = self.live_skeleton_cache.get(&ped_id)?;
+        (cached.entity_ptr != 0).then_some((cached.entity_ptr, cached.skeleton_sig_hash))
+    }
+
     fn register_anim_names(
         &mut self,
         dict_names: &[(AnimDictHash, String)],
@@ -11348,6 +11365,13 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         }
     }
 
+    fn resolve_actor_native_binding(&self, actor: EntityHandle) -> Option<(u64, u64)> {
+        if !self.check_fiber_affinity() {
+            return None;
+        }
+        self.ops.resolve_actor_native_binding(actor)
+    }
+
     fn drain_inbound_events(&mut self) -> Vec<InterceptedGameEvent> {
         if !self.enforce_fiber_affinity() {
             return Vec::new();
@@ -13391,6 +13415,7 @@ mod tests {
         ops.live_skeleton_cache.insert(
             42,
             CachedLiveSkeleton {
+                entity_ptr: 0x0000_0123_4567_0000,
                 cr_skeleton_ptr: 0x0000_0123_4567_8900,
                 total_bones: 120,
                 skel_scale: 1.0,

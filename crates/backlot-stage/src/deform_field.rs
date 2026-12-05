@@ -1510,6 +1510,24 @@ fn evaluate_single_primitive_cpu(
     evaluate_single_primitive(raw_prim, pos, normal, range_pad)
 }
 
+/// Smooth $C^2$ radial displacement saturation above 75% of `max_disp_m`, avoiding any
+/// $C^0$ kink ring where tangent finite-difference normals would collapse to zero.
+#[inline]
+pub fn smooth_saturate_displacement(total_disp: Vec3, max_disp_m: f32) -> Vec3 {
+    let disp_len_sq = total_disp.length_squared();
+    let knee = 0.75 * max_disp_m;
+    if disp_len_sq > knee * knee && disp_len_sq > 1e-12 {
+        let disp_len = disp_len_sq.sqrt();
+        let headroom = 0.25 * max_disp_m;
+        if headroom > 1e-6 {
+            let u = ((disp_len - knee) / headroom).min(10.0);
+            let sat_len = knee + headroom * u.tanh();
+            return total_disp * (sat_len / disp_len);
+        }
+    }
+    total_disp
+}
+
 pub(crate) fn evaluate_total_displacement_cpu(
     pos: Vec3,
     unit_normal: Vec3,
@@ -1537,11 +1555,7 @@ pub(crate) fn evaluate_total_displacement_cpu(
         }
     }
 
-    let disp_len_sq = total_disp.length_squared();
-    let max_sq = MAX_VERTEX_DISPLACEMENT_M * MAX_VERTEX_DISPLACEMENT_M;
-    if disp_len_sq > max_sq && disp_len_sq > 1e-12 {
-        total_disp *= MAX_VERTEX_DISPLACEMENT_M / disp_len_sq.sqrt();
-    }
+    total_disp = smooth_saturate_displacement(total_disp, MAX_VERTEX_DISPLACEMENT_M);
     if !total_disp.is_finite() {
         return (Vec3::ZERO, touched);
     }
@@ -1618,11 +1632,48 @@ pub fn evaluate_deform_vertex_cpu_filtered(
     let e2 = t2 * DEFORM_NORMAL_EPS_M + (d2 - d0);
     let raw_n = e1.cross(e2);
     let raw_n_sq = raw_n.length_squared();
-    if raw_n.is_finite() && raw_n_sq > 1e-14 && raw_n.dot(unit_n) > 0.0 {
+    if raw_n.is_finite() && raw_n_sq > 1e-14 {
         out_normal = raw_n / raw_n_sq.sqrt();
     }
 
     (out_pos, out_normal)
+}
+
+/// Evaluate current deformed `(pos, normal)` plus temporal soft-tissue velocity delta
+/// `d_curr - d_prev` (meters/frame) matching HLSL `CSMainVelocity` for RAGE G-buffer TAA/DLSS
+/// motion-vector compensation.
+pub fn evaluate_deform_vertex_velocity_cpu(
+    pos: Vec3,
+    normal: Vec3,
+    curr_primitives: &[DeformFieldPod],
+    prev_primitives: &[DeformFieldPod],
+    actor_slot_filter: Option<u32>,
+    region_mask_filter: u32,
+) -> (Vec3, Vec3, Vec3) {
+    let safe_pos = sanitize_vec3_clamped(pos, Vec3::ZERO, 1_000_000.0);
+    let unit_n = safe_normalize_vec3(normal, Vec3::Z);
+    let (out_pos, out_normal) = evaluate_deform_vertex_cpu_filtered(
+        safe_pos,
+        unit_n,
+        curr_primitives,
+        actor_slot_filter,
+        region_mask_filter,
+    );
+    let d_curr = out_pos - safe_pos;
+    let d_prev = if prev_primitives.is_empty() {
+        Vec3::ZERO
+    } else {
+        evaluate_total_displacement_cpu(
+            safe_pos,
+            unit_n,
+            prev_primitives,
+            actor_slot_filter,
+            region_mask_filter,
+            DEFORM_NORMAL_EPS_M * 2.0,
+        )
+        .0
+    };
+    (out_pos, out_normal, d_curr - d_prev)
 }
 
 /// Evaluate Tier 2 CPU mesh deformation across a paired `(positions, normals)` vertex buffer.
@@ -2458,5 +2509,101 @@ mod tests {
             MAX_DEFORM_PRIMITIVES_PER_ACTOR
         );
         assert!(buf.dropped_primitive_count > 0);
+    }
+
+    #[test]
+    fn vs2_c2_saturation_rolled_normals_and_temporal_velocity_delta() {
+        // 1. C2 saturation: stacking 2 indents (~0.072m raw) exceeds 75% knee (0.04875m) cleanly
+        // and stays strictly monotonic below MAX_VERTEX_DISPLACEMENT_M (0.065m).
+        let prim_a = DeformFieldPod::new(
+            DeformPrimitiveKind::Indent,
+            [0.0, 0.0, 0.0],
+            0.20,
+            [0.0, 0.0, 1.0],
+            0.036,
+            [0.0; 3],
+            2.0,
+            0,
+            DEFORM_REGION_ALL,
+            0,
+        );
+        let prim_b = DeformFieldPod::new(
+            DeformPrimitiveKind::Indent,
+            [0.0, 0.0, 0.0],
+            0.20,
+            [0.0, 0.0, 1.0],
+            0.036,
+            [0.0; 3],
+            2.0,
+            0,
+            DEFORM_REGION_ALL,
+            0,
+        );
+        let (p_sat, _) = evaluate_deform_vertex_cpu(Vec3::ZERO, Vec3::Z, &[prim_a, prim_b]);
+        assert!(
+            p_sat.z > 0.75 * MAX_VERTEX_DISPLACEMENT_M && p_sat.z < MAX_VERTEX_DISPLACEMENT_M,
+            "raw 72mm must smoothly saturate between 48.75mm knee and 65mm asymptote, got {}",
+            p_sat.z
+        );
+
+        // 2. Rolled-rim normal continuity beyond 90 degrees (dot(raw_n, unit_n) < 0).
+        let rim = DeformFieldPod::new(
+            DeformPrimitiveKind::RadialStretch,
+            [0.0, 0.0, 0.0],
+            0.030,
+            [0.0, 0.0, 1.0],
+            0.045,
+            [0.005, 0.0, 0.0],
+            2.0,
+            0,
+            DEFORM_REGION_ALL,
+            0,
+        );
+        let (_, n_roll) = evaluate_deform_vertex_cpu(
+            Vec3::new(0.014, 0.0, 0.0),
+            Vec3::new(0.95, 0.0, 0.312).normalize(),
+            &[rim],
+        );
+        assert!(n_roll.is_finite() && (n_roll.length() - 1.0).abs() < 1e-4);
+
+        // 3. Temporal velocity delta (d_curr - d_prev) for TAA/DLSS motion vectors.
+        let prev = DeformFieldPod::new(
+            DeformPrimitiveKind::Indent,
+            [0.0, 0.0, 0.0],
+            0.12,
+            [0.0, 1.0, 0.0],
+            0.015,
+            [0.0; 3],
+            2.0,
+            0,
+            DEFORM_REGION_ALL,
+            0,
+        );
+        let curr = DeformFieldPod::new(
+            DeformPrimitiveKind::Indent,
+            [0.0, 0.0, 0.0],
+            0.12,
+            [0.0, 1.0, 0.0],
+            0.025,
+            [0.0; 3],
+            2.0,
+            0,
+            DEFORM_REGION_ALL,
+            0,
+        );
+        let (_, _, vel_grow) =
+            evaluate_deform_vertex_velocity_cpu(Vec3::ZERO, Vec3::Y, &[curr], &[prev], None, 0);
+        assert!(
+            (vel_grow.y - 0.010).abs() < 1e-4,
+            "growing indent must yield +10mm Y velocity delta, got {:?}",
+            vel_grow
+        );
+        let (_, _, vel_release) =
+            evaluate_deform_vertex_velocity_cpu(Vec3::ZERO, Vec3::Y, &[], &[curr], None, 0);
+        assert!(
+            (vel_release.y + 0.025).abs() < 1e-4,
+            "releasing back to rest must yield -25mm Y velocity delta, got {:?}",
+            vel_release
+        );
     }
 }
