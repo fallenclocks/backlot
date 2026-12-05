@@ -144,6 +144,8 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--actors"
             | "--scene-id"
             | "--call"
+            | "--dict"
+            | "--clip"
             | "--timeout-sec" => {
                 i += 2;
             }
@@ -171,8 +173,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live compose start --clip-id duet --fps 30`.".into()),
+            message: "usage: backlot-cli live <status|smoke|screenshot|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live smoke`, `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live compose start --clip-id duet --fps 30`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -180,6 +182,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
 
     match sub {
         "status" => cmd_live_status(port, timeout, format),
+        "smoke" => cmd_live_smoke(port, args, timeout, format),
+        "screenshot" => cmd_live_screenshot(port, args, timeout, format),
         "trace" => cmd_live_trace(port, parse_limit(args, 32), timeout, format),
         "call-native" | "native" => cmd_live_call_native(port, &positional[1..], timeout, format),
         "call-native-batch" | "native-batch" => {
@@ -212,7 +216,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
+                hint: Some("Valid subcommands: status, smoke, screenshot, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -306,6 +310,362 @@ fn cmd_live_status(port: u16, timeout: Duration, format: OutputFormat) -> ExitCo
         }
     }
     ExitCode::SUCCESS
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct SmokeCheckResult {
+    name: &'static str,
+    passed: bool,
+    elapsed_ms: u64,
+    detail: String,
+}
+
+fn call_native_smoke(
+    port: u16,
+    name: &str,
+    args: Vec<LiveNativeArg>,
+    timeout: Duration,
+) -> Result<backlot_bridge::LiveNativeCallResult, String> {
+    match send_ipc_request(
+        port,
+        &StudioIpcRequest::CallNative {
+            name_or_hash: name.to_string(),
+            args,
+        },
+        timeout,
+    ) {
+        Ok(StudioIpcResponse::NativeCallResult(res)) => Ok(res),
+        Ok(StudioIpcResponse::Error { message }) => Err(format!("IPC error on {name}: {message}")),
+        Ok(other) => Err(format!("unexpected IPC response on {name}: {other:?}")),
+        Err(err) => Err(format!("IPC transport failed on {name}: {err}")),
+    }
+}
+
+fn cmd_live_smoke(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let dict = parse_str_flag(args, "--dict")
+        .unwrap_or_else(|| "mech_loco_m@generic@idle@unarmed@idle_variations".to_string());
+    let clip = parse_str_flag(args, "--clip").unwrap_or_else(|| "idle_a".to_string());
+    let timeout_sec = parse_u32_flag(args, "--timeout-sec", 3).max(1);
+    let budget_ms = u64::from(timeout_sec) * 1000;
+    let suite_start = std::time::Instant::now();
+    let mut checks = Vec::with_capacity(5);
+
+    // 1. DirectRage script fiber active + valid player ped + finite camera pose.
+    let t0 = std::time::Instant::now();
+    let mut player_ped_raw: u32 = 0;
+    let mut cam_anchor = [0.0f32, 0.0f32, 10.0f32];
+    let (session_ok, session_detail) = match send_ipc_request(port, &StudioIpcRequest::GetStatus, timeout) {
+        Ok(StudioIpcResponse::Status(st)) => {
+            match send_ipc_request(port, &StudioIpcRequest::GetLiveSnapshot, timeout) {
+                Ok(StudioIpcResponse::LiveSnapshot(snap)) => {
+                    player_ped_raw = snap.player_handle_raw;
+                    let cam_finite = snap
+                        .camera_pos
+                        .is_some_and(|p| p.iter().all(|v| v.is_finite()));
+                    if let Some(p) = snap.camera_pos {
+                        if p.iter().all(|v| v.is_finite()) {
+                            cam_anchor = [p[0], p[1], p[2] + 0.5];
+                        }
+                    }
+                    let ok = st.attached && st.single_player_safe && player_ped_raw != 0 && cam_finite;
+                    let detail = format!(
+                        "attached={} sp_safe={} tick={} player_ped={} cam_pos={:?}",
+                        st.attached, st.single_player_safe, st.tick, player_ped_raw, snap.camera_pos
+                    );
+                    (ok, detail)
+                }
+                Ok(other) => (false, format!("unexpected snapshot response: {other:?}")),
+                Err(err) => (false, format!("snapshot failed: {err}")),
+            }
+        }
+        Ok(StudioIpcResponse::Error { message }) => (false, format!("status IPC error: {message}")),
+        Ok(other) => (false, format!("unexpected status response: {other:?}")),
+        Err(err) => (false, format!("failed to connect to 127.0.0.1:{port}: {err}")),
+    };
+    checks.push(SmokeCheckResult {
+        name: "session_and_camera",
+        passed: session_ok,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        detail: session_detail,
+    });
+
+    // 2. Animation dict stream + TASK_PLAY_ANIM + IS_ENTITY_PLAYING_ANIM + clean STOP_ANIM_TASK.
+    let t1 = std::time::Instant::now();
+    let (anim_ok, anim_detail) = if player_ped_raw == 0 {
+        (false, "skipped: no valid player ped handle".to_string())
+    } else {
+        let ped_arg = LiveNativeArg::Int(i64::from(player_ped_raw));
+        let mut played = false;
+        let mut run = || -> Result<String, String> {
+            let req = call_native_smoke(
+                port,
+                "REQUEST_ANIM_DICT",
+                vec![LiveNativeArg::Str(dict.clone())],
+                timeout,
+            )?;
+            if !req.ok {
+                return Err(req.error.unwrap_or_else(|| "REQUEST_ANIM_DICT failed".into()));
+            }
+            let mut loaded = false;
+            for attempt in 0..8 {
+                let has = call_native_smoke(
+                    port,
+                    "HAS_ANIM_DICT_LOADED",
+                    vec![LiveNativeArg::Str(dict.clone())],
+                    timeout,
+                )?;
+                if has.ok && (has.ret_bool || has.ret_i32 != 0) {
+                    loaded = true;
+                    break;
+                }
+                if attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            if !loaded {
+                return Err(format!("HAS_ANIM_DICT_LOADED remained false for `{dict}`"));
+            }
+            let play = call_native_smoke(
+                port,
+                "TASK_PLAY_ANIM",
+                vec![
+                    ped_arg.clone(),
+                    LiveNativeArg::Str(dict.clone()),
+                    LiveNativeArg::Str(clip.clone()),
+                    LiveNativeArg::Float(8.0),
+                    LiveNativeArg::Float(-8.0),
+                    LiveNativeArg::Int(1500),
+                    LiveNativeArg::Int(1),
+                    LiveNativeArg::Float(0.0),
+                    LiveNativeArg::Bool(false),
+                    LiveNativeArg::Int(0),
+                    LiveNativeArg::Bool(false),
+                    LiveNativeArg::Int(0),
+                    LiveNativeArg::Bool(false),
+                ],
+                timeout,
+            )?;
+            if !play.ok {
+                return Err(play.error.unwrap_or_else(|| "TASK_PLAY_ANIM failed".into()));
+            }
+            played = true;
+            let playing = call_native_smoke(
+                port,
+                "IS_ENTITY_PLAYING_ANIM",
+                vec![
+                    ped_arg.clone(),
+                    LiveNativeArg::Str(dict.clone()),
+                    LiveNativeArg::Str(clip.clone()),
+                    LiveNativeArg::Int(3),
+                ],
+                timeout,
+            )?;
+            if !(playing.ok && (playing.ret_bool || playing.ret_i32 != 0)) {
+                return Err(format!(
+                    "IS_ENTITY_PLAYING_ANIM returned false for `{dict}` / `{clip}`"
+                ));
+            }
+            Ok(format!("ped={player_ped_raw} dict=`{dict}` clip=`{clip}` played+stopped"))
+        };
+        let res = run();
+        let stop_res = if played {
+            call_native_smoke(
+                port,
+                "STOP_ANIM_TASK",
+                vec![
+                    ped_arg,
+                    LiveNativeArg::Str(dict.clone()),
+                    LiveNativeArg::Str(clip.clone()),
+                    LiveNativeArg::Float(-4.0),
+                ],
+                timeout,
+            )
+        } else {
+            Ok(backlot_bridge::LiveNativeCallResult {
+                ok: false,
+                ..Default::default()
+            })
+        };
+        match res {
+            Ok(msg) if stop_res.as_ref().is_ok_and(|s| s.ok) => (true, msg),
+            Ok(_) => (
+                false,
+                format!(
+                    "STOP_ANIM_TASK failed: {:?}",
+                    stop_res.map(|s| s.error)
+                ),
+            ),
+            Err(err) => (false, err),
+        }
+    };
+    checks.push(SmokeCheckResult {
+        name: "anim_stream_play_stop",
+        passed: anim_ok,
+        elapsed_ms: t1.elapsed().as_millis() as u64,
+        detail: anim_detail,
+    });
+
+    // 3. Scripted camera create / DOES_CAM_EXIST / DESTROY_CAM / verify destroyed.
+    let t2 = std::time::Instant::now();
+    let (cam_ok, cam_detail) = if !session_ok {
+        (false, "skipped: live session unavailable".to_string())
+    } else {
+        let run = || -> Result<String, String> {
+            let created = call_native_smoke(
+                port,
+                "CREATE_CAM_WITH_PARAMS",
+                vec![
+                    LiveNativeArg::Str("DEFAULT_SCRIPTED_CAMERA".into()),
+                    LiveNativeArg::Float(cam_anchor[0]),
+                    LiveNativeArg::Float(cam_anchor[1]),
+                    LiveNativeArg::Float(cam_anchor[2]),
+                    LiveNativeArg::Float(0.0),
+                    LiveNativeArg::Float(0.0),
+                    LiveNativeArg::Float(0.0),
+                    LiveNativeArg::Float(50.0),
+                    LiveNativeArg::Bool(false),
+                    LiveNativeArg::Int(2),
+                ],
+                timeout,
+            )?;
+            let cam_id = created.ret_i32;
+            if !created.ok || cam_id <= 0 {
+                return Err(format!("CREATE_CAM_WITH_PARAMS returned invalid handle {cam_id}"));
+            }
+            let exists_before = call_native_smoke(
+                port,
+                "DOES_CAM_EXIST",
+                vec![LiveNativeArg::Int(i64::from(cam_id))],
+                timeout,
+            );
+            let destroy = call_native_smoke(
+                port,
+                "DESTROY_CAM",
+                vec![LiveNativeArg::Int(i64::from(cam_id)), LiveNativeArg::Bool(false)],
+                timeout,
+            );
+            let exists_after = call_native_smoke(
+                port,
+                "DOES_CAM_EXIST",
+                vec![LiveNativeArg::Int(i64::from(cam_id))],
+                timeout,
+            );
+            let before_ok = exists_before
+                .map(|r| r.ok && (r.ret_bool || r.ret_i32 != 0))
+                .unwrap_or(false);
+            let destroy_ok = destroy.map(|r| r.ok).unwrap_or(false);
+            let after_ok = exists_after
+                .map(|r| r.ok && !r.ret_bool && r.ret_i32 == 0)
+                .unwrap_or(false);
+            if before_ok && destroy_ok && after_ok {
+                Ok(format!("cam={cam_id} created->exists->destroyed"))
+            } else {
+                Err(format!(
+                    "cam={cam_id} before_ok={before_ok} destroy_ok={destroy_ok} after_cleared={after_ok}"
+                ))
+            }
+        };
+        match run() {
+            Ok(msg) => (true, msg),
+            Err(err) => (false, err),
+        }
+    };
+    checks.push(SmokeCheckResult {
+        name: "scripted_camera_lifecycle",
+        passed: cam_ok,
+        elapsed_ms: t2.elapsed().as_millis() as u64,
+        detail: cam_detail,
+    });
+
+    // 4. Zero unexpected plugin load / script runtime error logs.
+    let t3 = std::time::Instant::now();
+    let (logs_ok, logs_detail) = if !session_ok {
+        (false, "skipped: live session unavailable".to_string())
+    } else {
+        match send_ipc_request(
+            port,
+            &StudioIpcRequest::GetLiveLogs {
+                after_seq: 0,
+                min_level: Some("ERROR".into()),
+                limit: 64,
+            },
+            timeout,
+        ) {
+            Ok(StudioIpcResponse::LiveLogs { entries, .. }) => {
+                if entries.is_empty() {
+                    (true, "0 error log entries".to_string())
+                } else {
+                    (
+                        false,
+                        format!(
+                            "{} error log(s); first: [{}] {}",
+                            entries.len(),
+                            entries[0].target,
+                            entries[0].msg
+                        ),
+                    )
+                }
+            }
+            Ok(StudioIpcResponse::Error { message }) => (false, format!("IPC error: {message}")),
+            Ok(other) => (false, format!("unexpected log response: {other:?}")),
+            Err(err) => (false, format!("GetLiveLogs failed: {err}")),
+        }
+    };
+    checks.push(SmokeCheckResult {
+        name: "plugin_load_errors",
+        passed: logs_ok,
+        elapsed_ms: t3.elapsed().as_millis() as u64,
+        detail: logs_detail,
+    });
+
+    // 5. Total runtime within latency budget (< timeout_sec).
+    let total_elapsed_ms = suite_start.elapsed().as_millis() as u64;
+    let budget_ok = total_elapsed_ms < budget_ms;
+    checks.push(SmokeCheckResult {
+        name: "latency_budget",
+        passed: budget_ok,
+        elapsed_ms: total_elapsed_ms,
+        detail: format!("{total_elapsed_ms}ms / {budget_ms}ms limit"),
+    });
+
+    let all_ok = checks.iter().all(|c| c.passed);
+    if matches!(format, OutputFormat::Json) {
+        let payload = serde_json::json!({
+            "ok": all_ok,
+            "elapsed_ms": total_elapsed_ms,
+            "timeout_ms": budget_ms,
+            "checks": checks,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!(
+            "Backlot Live Smoke (127.0.0.1:{port}) — {}",
+            if all_ok { "PASS" } else { "FAIL" }
+        );
+        for c in &checks {
+            println!(
+                "  [{}] {:<26} {:>4}ms  {}",
+                if c.passed { "PASS" } else { "FAIL" },
+                c.name,
+                c.elapsed_ms,
+                c.detail
+            );
+        }
+    }
+
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn cmd_live_trace(port: u16, limit: usize, timeout: Duration, format: OutputFormat) -> ExitCode {
@@ -841,17 +1201,31 @@ fn render_capture_status(
     }
 }
 
-fn cmd_live_capture(
+struct FrameCaptureRequest<'a> {
     port: u16,
-    args: &[String],
+    out_dir_raw: &'a str,
+    frame_count: u32,
+    fps: u32,
+    max_width: u32,
+    timeout_sec: u32,
+    no_wait: bool,
     timeout: Duration,
     format: OutputFormat,
-) -> ExitCode {
-    let Some(out_dir_raw) = parse_str_flag(args, "--out-dir") else {
-        eprintln!("usage: backlot-cli live capture --out-dir <DIR> [--frames 60] [--fps 15] [--max-width 960] [--timeout-sec 20] [--no-wait] [--port 7879] [--format human|json]");
-        return ExitCode::FAILURE;
-    };
-    let out_dir = std::path::PathBuf::from(&out_dir_raw);
+}
+
+fn run_frame_capture(req: FrameCaptureRequest<'_>) -> ExitCode {
+    let FrameCaptureRequest {
+        port,
+        out_dir_raw,
+        frame_count,
+        fps,
+        max_width,
+        timeout_sec,
+        no_wait,
+        timeout,
+        format,
+    } = req;
+    let out_dir = std::path::PathBuf::from(out_dir_raw);
     let abs_out_dir = if out_dir.is_absolute() {
         out_dir
     } else {
@@ -859,11 +1233,6 @@ fn cmd_live_capture(
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join(out_dir)
     };
-    let frame_count = parse_u32_flag(args, "--frames", 60);
-    let fps = parse_u32_flag(args, "--fps", 15);
-    let max_width = parse_u32_flag(args, "--max-width", 960);
-    let timeout_sec = parse_u32_flag(args, "--timeout-sec", 20).max(2);
-    let no_wait = args.iter().any(|a| a == "--no-wait");
 
     let start_resp = send_ipc_request(
         port,
@@ -932,6 +1301,58 @@ fn cmd_live_capture(
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn cmd_live_capture(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(out_dir_raw) = parse_str_flag(args, "--out-dir") else {
+        eprintln!("usage: backlot-cli live capture --out-dir <DIR> [--frames 60] [--fps 15] [--max-width 960] [--timeout-sec 20] [--no-wait] [--port 7879] [--format human|json]");
+        return ExitCode::FAILURE;
+    };
+    let frame_count = parse_u32_flag(args, "--frames", 60);
+    let fps = parse_u32_flag(args, "--fps", 15);
+    let max_width = parse_u32_flag(args, "--max-width", 960);
+    let timeout_sec = parse_u32_flag(args, "--timeout-sec", 20).max(2);
+    let no_wait = args.iter().any(|a| a == "--no-wait");
+    run_frame_capture(FrameCaptureRequest {
+        port,
+        out_dir_raw: &out_dir_raw,
+        frame_count,
+        fps,
+        max_width,
+        timeout_sec,
+        no_wait,
+        timeout,
+        format,
+    })
+}
+
+fn cmd_live_screenshot(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let out_dir_raw =
+        parse_str_flag(args, "--out-dir").unwrap_or_else(|| "target/live-screenshots".to_string());
+    let max_width = parse_u32_flag(args, "--max-width", 1280);
+    let timeout_sec = parse_u32_flag(args, "--timeout-sec", 10).max(2);
+    let no_wait = args.iter().any(|a| a == "--no-wait");
+    run_frame_capture(FrameCaptureRequest {
+        port,
+        out_dir_raw: &out_dir_raw,
+        frame_count: 1,
+        fps: 15,
+        max_width,
+        timeout_sec,
+        no_wait,
+        timeout,
+        format,
+    })
 }
 
 fn cmd_live_capture_status(port: u16, timeout: Duration, format: OutputFormat) -> ExitCode {
@@ -2056,5 +2477,274 @@ mod tests {
                 cutaway_mode: false,
             }
         );
+    }
+
+    #[test]
+    fn live_smoke_passes_against_mock_ipc_server() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ops_srv = Arc::clone(&seen_ops);
+        let cam_alive = Arc::new(AtomicBool::new(false));
+        let cam_alive_srv = Arc::clone(&cam_alive);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: StudioIpcRequest = backlot_bridge::decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::GetStatus => {
+                        StudioIpcResponse::Status(backlot_bridge::LiveSessionStatus {
+                            attached: true,
+                            single_player_safe: true,
+                            game_build: "1491.50".into(),
+                            tick: 420,
+                            active_scenes: 0,
+                            loaded_packs: 1,
+                            loaded_plugins: 1,
+                        })
+                    }
+                    StudioIpcRequest::GetLiveSnapshot => {
+                        StudioIpcResponse::LiveSnapshot(backlot_bridge::LiveWorldSummary {
+                            tick: 420,
+                            player_handle_raw: 263_426,
+                            camera_pos: Some([1.0, 2.0, 3.0]),
+                            camera_fov_deg: 50.0,
+                            ..Default::default()
+                        })
+                    }
+                    StudioIpcRequest::GetLiveLogs { .. } => StudioIpcResponse::LiveLogs {
+                        entries: Vec::new(),
+                        latest_seq: 10,
+                    },
+                    StudioIpcRequest::CallNative { name_or_hash, .. } => {
+                        seen_ops_srv.lock().unwrap().push(name_or_hash.clone());
+                        let mut res = backlot_bridge::LiveNativeCallResult {
+                            ok: true,
+                            native_name: name_or_hash.clone(),
+                            ..Default::default()
+                        };
+                        match name_or_hash.as_str() {
+                            "HAS_ANIM_DICT_LOADED" | "IS_ENTITY_PLAYING_ANIM" => {
+                                res.ret_bool = true;
+                                res.ret_i32 = 1;
+                            }
+                            "CREATE_CAM_WITH_PARAMS" => {
+                                cam_alive_srv.store(true, Ordering::SeqCst);
+                                res.ret_i32 = 777;
+                            }
+                            "DOES_CAM_EXIST" => {
+                                let alive = cam_alive_srv.load(Ordering::SeqCst);
+                                res.ret_bool = alive;
+                                res.ret_i32 = i32::from(alive);
+                            }
+                            "DESTROY_CAM" => {
+                                cam_alive_srv.store(false, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                        StudioIpcResponse::NativeCallResult(res)
+                    }
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected request: {other:?}"),
+                    },
+                };
+                let mut out = stream;
+                out.write_all(&backlot_bridge::encode_ipc_line(&resp).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let args: Vec<String> = ["smoke", "--timeout-sec", "3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let code = cmd_live_smoke(port, &args, Duration::from_secs(2), OutputFormat::Json);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let ops = seen_ops.lock().unwrap();
+        assert!(ops.contains(&"STOP_ANIM_TASK".to_string()));
+        assert!(ops.contains(&"DESTROY_CAM".to_string()));
+    }
+
+    #[test]
+    fn live_smoke_fails_when_camera_or_plugin_logs_fail() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: StudioIpcRequest = backlot_bridge::decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::GetStatus => {
+                        StudioIpcResponse::Status(backlot_bridge::LiveSessionStatus {
+                            attached: true,
+                            single_player_safe: true,
+                            game_build: "1491.50".into(),
+                            tick: 420,
+                            active_scenes: 0,
+                            loaded_packs: 1,
+                            loaded_plugins: 1,
+                        })
+                    }
+                    StudioIpcRequest::GetLiveSnapshot => {
+                        StudioIpcResponse::LiveSnapshot(backlot_bridge::LiveWorldSummary {
+                            tick: 420,
+                            player_handle_raw: 263_426,
+                            camera_pos: Some([1.0, 2.0, 3.0]),
+                            ..Default::default()
+                        })
+                    }
+                    StudioIpcRequest::GetLiveLogs { .. } => StudioIpcResponse::LiveLogs {
+                        entries: vec![backlot_bridge::LiveLogEntry {
+                            seq: 1,
+                            ts_ms: 100,
+                            level: "ERROR".into(),
+                            target: "lua".into(),
+                            msg: "plugin_load failed".into(),
+                        }],
+                        latest_seq: 1,
+                    },
+                    StudioIpcRequest::CallNative { name_or_hash, .. } => {
+                        let mut res = backlot_bridge::LiveNativeCallResult {
+                            ok: true,
+                            native_name: name_or_hash.clone(),
+                            ..Default::default()
+                        };
+                        match name_or_hash.as_str() {
+                            "HAS_ANIM_DICT_LOADED" | "IS_ENTITY_PLAYING_ANIM" => {
+                                res.ret_bool = true;
+                                res.ret_i32 = 1;
+                            }
+                            "CREATE_CAM_WITH_PARAMS" => res.ret_i32 = 55,
+                            "DOES_CAM_EXIST" => {
+                                res.ret_bool = false;
+                                res.ret_i32 = 0;
+                            }
+                            _ => {}
+                        }
+                        StudioIpcResponse::NativeCallResult(res)
+                    }
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected request: {other:?}"),
+                    },
+                };
+                let mut out = stream;
+                out.write_all(&backlot_bridge::encode_ipc_line(&resp).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let args: Vec<String> = ["smoke"].iter().map(|s| s.to_string()).collect();
+        let code = cmd_live_smoke(port, &args, Duration::from_secs(2), OutputFormat::Human);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn live_screenshot_requests_single_frame_capture_over_mock_ipc() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_frames = Arc::new(AtomicU32::new(0));
+        let seen_frames_srv = Arc::clone(&seen_frames);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let stream = stream.unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: StudioIpcRequest = backlot_bridge::decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::StartFrameCapture {
+                        frame_count,
+                        out_dir,
+                        ..
+                    } => {
+                        seen_frames_srv.store(frame_count, Ordering::SeqCst);
+                        StudioIpcResponse::FrameCaptureStatus(
+                            backlot_bridge::LiveFrameCaptureStatus {
+                                active: false,
+                                done: true,
+                                out_dir,
+                                target_frames: frame_count,
+                                captured_frames: frame_count,
+                                written_frames: frame_count,
+                                dropped_frames: 0,
+                                width: 1280,
+                                height: 720,
+                                backend: "dx12".into(),
+                                error: None,
+                                ..Default::default()
+                            },
+                        )
+                    }
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected request: {other:?}"),
+                    },
+                };
+                let mut out = stream;
+                out.write_all(&backlot_bridge::encode_ipc_line(&resp).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let args: Vec<String> = ["screenshot", "--out-dir", "target/test-shot"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let code = cmd_live_screenshot(port, &args, Duration::from_secs(2), OutputFormat::Json);
+        server.join().unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(seen_frames.load(Ordering::SeqCst), 1);
     }
 }
