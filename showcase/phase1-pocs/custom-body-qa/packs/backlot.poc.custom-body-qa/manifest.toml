@@ -1,0 +1,419 @@
+#:schema ../../schemas/manifest.schema.json
+schema_version = 1
+
+[pack]
+id = "backlot.poc.custom-body-qa"
+name = "Backlot Custom 3-Orifice Body & Morph QA"
+version = "0.1.0"
+authors = ["Backlot Team"]
+content_rating = "mature"
+categories = ["qa", "custom_body"]
+
+[assets]
+props = ["p_bottlemedicine01x"]
+
+[bone_masks.full_body_locomotion]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.tonic_vial_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+offset_local = [-0.1159, -0.1576, -0.0360]
+rotation_deg = [0.0, 0.0, 165.0]
+kind = "point"
+entry_radius_m = 0.010
+segment_radii_m = [0.022, 0.014, 0.010]
+compliance = 0.0
+
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.mouth_center"
+offset_local = [0.0, -0.0950, 0.0460]
+rotation_deg = [0.0, 0.0, 0.0]
+proxy_part = "head"
+kind = "corridor"
+entry_radius_m = 0.025
+min_depth_m = 0.015
+max_depth_m = 0.120
+compliance = 0.0
+hold_aim_angle_deg = 32.0
+approach_angle_deg = 120.0
+sdf_path = "sdfs/head_oral.bsdf"
+
+[sockets.mouth_entry.biomechanics]
+firmness = 0.42
+friction = 0.30
+responsiveness = 0.65
+
+[[sockets.mouth_entry.depth_waypoints]]
+depth_m = 0.0
+offset_local = [0.0, -0.0950, 0.0460]
+radius_m = 0.025
+
+[[sockets.mouth_entry.depth_waypoints]]
+depth_m = 0.065
+offset_local = [0.0, -0.0300, 0.0420]
+corner_smoothing = 1.0
+radius_m = 0.022
+
+[[sockets.mouth_entry.depth_waypoints]]
+depth_m = 0.115
+offset_local = [0.0, -0.0250, 0.0550]
+corner_smoothing = 0.75
+radius_m = 0.019
+
+[sockets.pelvis_probe]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.1050, -0.0020]
+rotation_deg = [0.0, 0.0, 0.0]
+proxy_part = "pelvis"
+kind = "chain"
+chain_bones = ["AUX_genital_01", "AUX_genital_02", "AUX_genital_03"]
+entry_radius_m = 0.022
+segment_radii_m = [0.022, 0.020, 0.017]
+segment_lengths_m = [0.0484, 0.0474, 0.0464]
+max_bend_per_joint_deg = 22.0
+compliance = 0.35
+
+[sockets.pelvis_probe_anal]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.1050, -0.0020]
+rotation_deg = [0.0, 0.0, 0.0]
+proxy_part = "pelvis"
+kind = "chain"
+chain_bones = ["AUX_genital_01", "AUX_genital_02", "AUX_genital_03"]
+entry_radius_m = 0.017
+segment_radii_m = [0.020, 0.018, 0.016]
+segment_lengths_m = [0.0484, 0.0474, 0.0464]
+max_bend_per_joint_deg = 22.0
+compliance = 0.0
+
+[sockets.vaginal_entry]
+parent_bone = "SKEL_Pelvis"
+anchor_landmark = "pelvis.corridor_entry"
+offset_local = [0.0, -0.0720, -0.0295]
+rotation_deg = [47.1, 0.0, 0.0]
+proxy_part = "pelvis"
+kind = "corridor"
+entry_radius_m = 0.024
+min_depth_m = 0.015
+max_depth_m = 0.125
+compliance = 0.0
+hold_aim_angle_deg = 34.0
+approach_angle_deg = 120.0
+sdf_path = "sdfs/vaginal_corridor.bsdf"
+
+[sockets.vaginal_entry.biomechanics]
+firmness = 0.48
+friction = 0.35
+responsiveness = 0.62
+
+[[sockets.vaginal_entry.depth_waypoints]]
+depth_m = 0.0
+offset_local = [0.0, -0.0720, -0.0295]
+radius_m = 0.024
+
+[[sockets.vaginal_entry.depth_waypoints]]
+depth_m = 0.055
+offset_local = [0.0, -0.0340, 0.0070]
+corner_smoothing = 1.0
+radius_m = 0.021
+
+[[sockets.vaginal_entry.depth_waypoints]]
+depth_m = 0.115
+offset_local = [0.0, 0.0060, 0.0520]
+corner_smoothing = 0.75
+radius_m = 0.019
+
+[sockets.anal_entry]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, 0.0785, -0.0458]
+rotation_deg = [-1.8, 0.0, 180.0]
+proxy_part = "pelvis"
+kind = "corridor"
+entry_radius_m = 0.017
+min_depth_m = 0.012
+max_depth_m = 0.105
+compliance = 0.0
+hold_aim_angle_deg = 32.0
+approach_angle_deg = 22.0
+sdf_path = "sdfs/anal_corridor.bsdf"
+
+[sockets.anal_entry.biomechanics]
+firmness = 0.62
+friction = 0.42
+responsiveness = 0.54
+
+[[sockets.anal_entry.depth_waypoints]]
+depth_m = 0.0
+offset_local = [0.0, 0.0785, -0.0458]
+radius_m = 0.017
+
+[[sockets.anal_entry.depth_waypoints]]
+depth_m = 0.045
+offset_local = [0.0, 0.0350, -0.0444]
+corner_smoothing = 1.0
+radius_m = 0.017
+
+[[sockets.anal_entry.depth_waypoints]]
+depth_m = 0.085
+offset_local = [0.0, -0.0010, -0.0432]
+corner_smoothing = 0.75
+radius_m = 0.016
+
+# ---------------------------------------------------------------------------
+# Scene 1: Oral Insertion QA (`tonic_vial_tip` -> `mouth_entry`)
+# ---------------------------------------------------------------------------
+[[scenes]]
+id = "oral_insertion_qa"
+display_name = "Custom Body QA: Oral Insertion"
+entry_node = "loop"
+categories = ["qa"]
+visibility_tags = ["qa", "custom_body", "oral"]
+allowed_anchors = ["open_ground"]
+
+[scenes.trigger]
+mode = "radial"
+radial_category = "social"
+max_distance_m = 8.0
+require_idle = false
+cooldown_sec = 0.5
+
+[scenes.approach]
+capture_radius_m = 1.25
+move_speed = "walk"
+max_slope_deg = 15.0
+warp_duration_sec = 0.50
+pair_align_facing = true
+pair_separation_m = 0.645
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+
+[[scenes.roles]]
+slot = "target"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 60.0
+
+[[scenes.nodes]]
+id = "loop"
+duration_sec = 3.0
+looping = true
+posture_in = "standing"
+posture_out = "standing"
+
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "tonic_vial_tip"
+  target_bone = "mouth_entry"
+  max_cone_deg = 38.0
+  min_depth_m = 0.0
+  max_depth_m = 0.065
+
+  [[scenes.nodes.contact_rules]]
+  part_a = "head"
+  part_b = "r_hand"
+  mode = "allow_overlap"
+  max_depth_mm = 35.0
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "backlot@poc@custom_body_qa"
+  anim_clip = "oral_initiator"
+  bclip_path = "clips/oral_initiator.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 1.40
+  blend_out_sec = 0.45
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "backlot@poc@custom_body_qa"
+  anim_clip = "oral_target"
+  bclip_path = "clips/oral_target.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 1.40
+  blend_out_sec = 0.45
+
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.0
+  kind = "prop_attach"
+  role = "initiator"
+  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand", offset = [-0.0877, -0.0523, -0.0360], rot_deg = [90.0, -15.0, -180.0] }
+
+# ---------------------------------------------------------------------------
+# Scene 2: Vaginal Insertion QA (`pelvis_probe` -> `vaginal_entry`)
+# ---------------------------------------------------------------------------
+[[scenes]]
+id = "vaginal_insertion_qa"
+display_name = "Custom Body QA: Vaginal Insertion"
+entry_node = "loop"
+categories = ["qa"]
+visibility_tags = ["qa", "custom_body", "vaginal"]
+allowed_anchors = ["open_ground"]
+
+[scenes.trigger]
+mode = "radial"
+radial_category = "social"
+max_distance_m = 8.0
+require_idle = false
+cooldown_sec = 0.5
+
+[scenes.approach]
+capture_radius_m = 1.25
+move_speed = "walk"
+max_slope_deg = 15.0
+warp_duration_sec = 0.50
+pair_align_facing = true
+pair_separation_m = 0.580
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 70.0
+
+[[scenes.roles]]
+slot = "target"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = true
+max_knee_flex_deg = 70.0
+
+[[scenes.nodes]]
+id = "loop"
+duration_sec = 3.0
+looping = true
+posture_in = "standing"
+posture_out = "standing"
+
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "pelvis_probe"
+  target_bone = "vaginal_entry"
+  max_cone_deg = 42.0
+  min_depth_m = 0.0
+  max_depth_m = 0.115
+
+  [[scenes.nodes.contact_rules]]
+  part_a = "pelvis"
+  part_b = "pelvis"
+  mode = "allow_overlap"
+  max_depth_mm = 40.0
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "backlot@poc@custom_body_qa"
+  anim_clip = "vaginal_initiator"
+  bclip_path = "clips/vaginal_initiator.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 1.40
+  blend_out_sec = 0.45
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "backlot@poc@custom_body_qa"
+  anim_clip = "vaginal_target"
+  bclip_path = "clips/vaginal_target.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 1.40
+  blend_out_sec = 0.45
+
+# ---------------------------------------------------------------------------
+# Scene 3: Anal Insertion QA (`pelvis_probe` -> `anal_entry` posterior)
+# ---------------------------------------------------------------------------
+[[scenes]]
+id = "anal_insertion_qa"
+display_name = "Custom Body QA: Anal Insertion"
+entry_node = "loop"
+categories = ["qa"]
+visibility_tags = ["qa", "custom_body", "anal"]
+allowed_anchors = ["open_ground"]
+
+[scenes.trigger]
+mode = "radial"
+radial_category = "social"
+max_distance_m = 8.0
+require_idle = false
+cooldown_sec = 0.5
+
+[scenes.approach]
+capture_radius_m = 1.25
+move_speed = "walk"
+max_slope_deg = 15.0
+warp_duration_sec = 0.50
+pair_align_facing = true
+pair_separation_m = 0.640
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = false
+max_knee_flex_deg = 90.0
+
+[[scenes.roles]]
+slot = "target"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = false
+max_knee_flex_deg = 90.0
+
+[[scenes.nodes]]
+id = "loop"
+duration_sec = 4.8
+looping = false
+posture_in = "standing"
+posture_out = "standing"
+
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "pelvis_probe_anal"
+  target_bone = "anal_entry"
+  max_cone_deg = 32.0
+  min_depth_m = 0.0
+  max_depth_m = 0.090
+
+  [[scenes.nodes.contact_rules]]
+  part_a = "pelvis"
+  part_b = "pelvis"
+  mode = "allow_overlap"
+  max_depth_mm = 35.0
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "backlot@poc@custom_body_qa"
+  anim_clip = "anal_initiator"
+  bclip_path = "clips/anal_initiator.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.70
+  blend_out_sec = 0.0
+
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "backlot@poc@custom_body_qa"
+  anim_clip = "anal_target"
+  bclip_path = "clips/anal_target.bclip"
+  bone_mask = "full_body_locomotion"
+  blend_in_sec = 0.70
+  blend_out_sec = 0.0

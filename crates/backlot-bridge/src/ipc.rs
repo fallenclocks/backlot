@@ -463,6 +463,28 @@ pub enum StudioIpcRequest {
         #[serde(default)]
         prop_models: Vec<String>,
     },
+    /// Attach, update, or clear a custom `.bmesh` body mesh and cutaway visualization on a live actor.
+    SetActorCustomBody {
+        actor_handle: u64,
+        #[serde(default)]
+        bmesh_path: Option<String>,
+        #[serde(default)]
+        hide_vanilla: bool,
+        #[serde(default)]
+        cutaway_mode: bool,
+    },
+    /// Directly start a loaded scene by ID (bare or `pack:scene`), auto-binding `[player, nearest_npc]`
+    /// when `actor_handles` is omitted.
+    StartScene {
+        scene_id: String,
+        #[serde(default)]
+        actor_handles: Vec<u32>,
+    },
+    /// Stop an active scene instance by ID, or stop all active scenes when `scene_id` is omitted.
+    StopScene {
+        #[serde(default)]
+        scene_id: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -513,6 +535,15 @@ pub enum StudioIpcResponse {
     SkeletonInspect(Box<LiveSkeletonInspectResult>),
     FrameCaptureStatus(LiveFrameCaptureStatus),
     RigCalibration(Box<RigCalibration>),
+    CustomBodyStatus {
+        ok: bool,
+        actor_handle: u64,
+        active: bool,
+        vertex_count: u32,
+        morph_count: u16,
+        gpu_compute_active: bool,
+        message: String,
+    },
 }
 
 pub fn encode_ipc_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {
@@ -572,6 +603,18 @@ mod tests {
             StudioIpcRequest::ExportRigCalibration {
                 actor_raw: 67074,
                 prop_models: vec!["p_bottlemedicine01x".into()],
+            },
+            StudioIpcRequest::SetActorCustomBody {
+                actor_handle: 67074,
+                bmesh_path: Some("C:/meshes/body.bmesh".into()),
+                hide_vanilla: true,
+                cutaway_mode: true,
+            },
+            StudioIpcRequest::SetActorCustomBody {
+                actor_handle: 67074,
+                bmesh_path: None,
+                hide_vanilla: false,
+                cutaway_mode: false,
             },
         ];
         for req in reqs {
@@ -673,11 +716,51 @@ mod tests {
                 error: None,
             }),
             StudioIpcResponse::RigCalibration(Box::default()),
+            StudioIpcResponse::CustomBodyStatus {
+                ok: true,
+                actor_handle: 67074,
+                active: true,
+                vertex_count: 14_200,
+                morph_count: 12,
+                gpu_compute_active: true,
+                message: "loaded custom body".into(),
+            },
         ];
         for resp in resps {
             let line = String::from_utf8(encode_ipc_line(&resp).unwrap()).unwrap();
             let decoded: StudioIpcResponse = decode_ipc_line(&line).unwrap();
             assert_eq!(decoded, resp);
         }
+
+        let tagged_req: StudioIpcRequest = decode_ipc_line(
+            r#"{"op":"set_actor_custom_body","actor_handle":42,"bmesh_path":"a.bmesh","hide_vanilla":true,"cutaway_mode":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tagged_req,
+            StudioIpcRequest::SetActorCustomBody {
+                actor_handle: 42,
+                bmesh_path: Some("a.bmesh".into()),
+                hide_vanilla: true,
+                cutaway_mode: false,
+            }
+        );
+
+        let tagged_resp: StudioIpcResponse = decode_ipc_line(
+            r#"{"kind":"custom_body_status","ok":true,"actor_handle":42,"active":true,"vertex_count":100,"morph_count":4,"gpu_compute_active":true,"message":"ok"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tagged_resp,
+            StudioIpcResponse::CustomBodyStatus {
+                ok: true,
+                actor_handle: 42,
+                active: true,
+                vertex_count: 100,
+                morph_count: 4,
+                gpu_compute_active: true,
+                message: "ok".into(),
+            }
+        );
     }
 }

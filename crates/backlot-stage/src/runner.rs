@@ -12,9 +12,9 @@ use backlot_bridge::{
         SKEL_SPINE3,
     },
     hash_canonical_str, joaat, limb_chain_bone_ids, resolve_bone_id, ActorSnapshot,
-    ActorStateFlags, AnatomyIdentityKey, BonePoseOverride, EntityHandle, GarmentActionKind,
-    GraspArchetype, InternedId, LimbSlot, PropGeometry, SceneCommand, SceneInstanceId,
-    SkeletonMetrics, TransformPod, WearableFlags, WorldProbeHit, WorldSnapshot,
+    ActorStateFlags, AnatomyIdentityKey, AttachedPropSnapshot, BonePoseOverride, EntityHandle,
+    GarmentActionKind, GraspArchetype, InternedId, LimbSlot, PropGeometry, SceneCommand,
+    SceneInstanceId, SkeletonMetrics, TransformPod, WearableFlags, WorldProbeHit, WorldSnapshot,
 };
 use glam::{EulerRot, Quat, Vec3};
 
@@ -23,6 +23,9 @@ use crate::{
     bclip::{
         compute_clip_blend_weight, filter_pose_overrides_by_mask, resolve_bone_mask,
         scale_pelvis_translation_for_metrics, smootherstep01, BclipFlags, BclipLibrary,
+    },
+    body_mesh::{
+        solve_body_morph_weights, BodyMorphViscoelasticFilter, BodyMorphWeights, MorphOrificeRegion,
     },
     body_profile::{
         BodyProfileRegistry, DirectionalBodyMetricsMm, GarmentRefitMode, ResolvedBodyProfile,
@@ -40,10 +43,10 @@ use crate::{
     contact_synth::{synthesize_body_contact_into, ContactSynthInput, ContactSynthOutput},
     corridor::{
         resolve_semantic_landmark_with_profile, select_best_corridor,
-        solve_corridor_contact_with_funnel, ChainProbeGeometry, CorridorCandidate,
+        solve_corridor_contact_tapered, ChainProbeGeometry, CorridorCandidate,
         CorridorConeHysteresisConfig, CorridorContactTelemetry, CorridorExtendedOptions,
         CorridorFunnelConfig, CorridorGeometry, CorridorHysteresisState, CorridorSelectionConfig,
-        CorridorSolveInput, HandGripConformingConfig,
+        CorridorSolveInput, HandGripConformingConfig, TaperedProbeSpec,
     },
     deform_field::{
         deform_region_mask_for_corridor_region, emit_corridor_deform_fields, ActorDeformBuffer,
@@ -60,11 +63,12 @@ use crate::{
     garment::{
         standard_garment_socket, GarmentRegistry, GarmentSlot, GarmentState, GarmentVariantSpec,
     },
-    grasp::{synthesize_grasp_at_pose, GraspRequest},
+    grasp::{synthesize_grasp_calibrated, GraspRequest},
     grounding::{
         compute_obstacle_avoidance_pole_bias, root_snap_needs_cloth_reset,
         should_disable_native_leg_ik, solve_kneeling_terrain_adaptation,
-        solve_obstacle_free_paired_staging, ActorGroundingState, FootLockCache,
+        solve_obstacle_free_paired_staging, solve_paired_slope_placement, ActorGroundingState,
+        FootLockCache,
     },
     ik::{
         compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
@@ -79,7 +83,7 @@ use crate::{
         ActionWindowKind, BoneMaskMode, ClipSpec, ConditionKind, ConditionSpec, ContactAnchorKind,
         ContactAnchorSpec, ContactRuleMode, ContactRuleSpec, EdgeSpec, EdgeTrigger, IkLimb,
         IkPinSpec, IkTargetKind, KeyframeKind, KeyframeSpec, NodeSpec, PartialOverrideSpec,
-        PostureState, SceneSpec, WantedEscalation, DEFAULT_INTENSITY_RATE_RANGE,
+        PostureState, SceneSpec, SocketSpec, WantedEscalation, DEFAULT_INTENSITY_RATE_RANGE,
     },
     micro_life::{
         AffectState, FullChainBreathingState, GazeArbiter, PartnerAffectSignals,
@@ -670,6 +674,8 @@ pub struct SceneRunner {
     body_profiles: BodyProfileRegistry,
     synced_profile_gen: u64,
     active_deform_buffer: ActorDeformBuffer,
+    active_morph_weights: BTreeMap<EntityHandle, BodyMorphWeights>,
+    morph_filters: BTreeMap<EntityHandle, BodyMorphViscoelasticFilter>,
     body_swap_planner: BodySwapPlanner,
     foot_lock_cache: FootLockCache,
     fired_bclip_markers: Vec<FiredBclipMarker>,
@@ -1202,6 +1208,8 @@ impl SceneRunner {
             body_profiles: BodyProfileRegistry::default(),
             synced_profile_gen: 0,
             active_deform_buffer: ActorDeformBuffer::with_default_capacity(),
+            active_morph_weights: BTreeMap::new(),
+            morph_filters: BTreeMap::new(),
             body_swap_planner: BodySwapPlanner::new(),
             foot_lock_cache: FootLockCache::default(),
             fired_bclip_markers: Vec::new(),
@@ -1366,6 +1374,11 @@ impl SceneRunner {
     /// Borrow the per-tick Tier 2 deformation field buffer populated during active scene ticks.
     pub fn active_deform_buffer(&self) -> &ActorDeformBuffer {
         &self.active_deform_buffer
+    }
+
+    /// Borrow per-actor 15-channel custom-body corrective morph weights solved during active ticks.
+    pub fn active_morph_weights(&self) -> &BTreeMap<EntityHandle, BodyMorphWeights> {
+        &self.active_morph_weights
     }
 
     /// Borrow the runner's shared-base-body Tier 1 NPC component-swap planner.
@@ -1900,6 +1913,7 @@ impl SceneRunner {
             world,
             &self.body_swap_planner,
             &mut self.active_deform_buffer,
+            &mut self.active_morph_weights,
             &mut scene.active_pelvis_offsets,
             &mut scene.active_effectors,
             &mut scene.active_bclips,
@@ -2329,8 +2343,9 @@ impl SceneRunner {
         } else {
             world.delta_sec * self.playback_rate
         };
-        // Reset per-tick Tier 2 deformation field buffer before advancing active scenes.
+        // Reset per-tick Tier 2 deformation field buffer and custom morph weights before advancing scenes.
         self.active_deform_buffer.clear_for_tick(world.tick);
+        self.active_morph_weights.clear();
         // Advance detached post-scene engine blend-outs before ticking active scenes so
         // stopped scenes smoothly melt back into the native engine animation graph even when
         // `self.active` is empty.
@@ -2342,6 +2357,7 @@ impl SceneRunner {
         let body_profiles = &mut self.body_profiles;
         let synced_profile_gen = &mut self.synced_profile_gen;
         let active_deform_buffer = &mut self.active_deform_buffer;
+        let active_morph_weights = &mut self.active_morph_weights;
         let body_swap_planner = &self.body_swap_planner;
         let foot_lock_cache = &mut self.foot_lock_cache;
         let fired_bclip_markers = &mut self.fired_bclip_markers;
@@ -2911,6 +2927,7 @@ impl SceneRunner {
                 world,
                 body_swap_planner,
                 active_deform_buffer,
+                active_morph_weights,
                 &mut scene.active_pelvis_offsets,
                 &mut scene.active_effectors,
                 &mut scene.active_bclips,
@@ -3091,6 +3108,34 @@ impl SceneRunner {
         for (id, aborted) in finished {
             self.end_scene_internal(manager, id, aborted, !aborted, Some(world), out_cmds);
         }
+
+        // Step viscoelastic orifice morph filters (fast opening tau = 45 ms, slower tissue rebound
+        // tau = 220 ms) for all active and withdrawing/rebounding actors.
+        let mut morph_actors: Vec<EntityHandle> = self
+            .morph_filters
+            .keys()
+            .copied()
+            .chain(self.active_morph_weights.keys().copied())
+            .collect();
+        morph_actors.sort_unstable_by_key(|h| (h.raw, h.gen));
+        morph_actors.dedup();
+        for actor_h in morph_actors {
+            let had_target = self.active_morph_weights.contains_key(&actor_h);
+            let raw_target = self
+                .active_morph_weights
+                .get(&actor_h)
+                .copied()
+                .unwrap_or_default();
+            let filter = self.morph_filters.entry(actor_h).or_default();
+            let filtered = filter.step(raw_target, effective_delta_sec);
+            if filter.is_settled_zero() && !had_target {
+                self.morph_filters.remove(&actor_h);
+                self.active_morph_weights.remove(&actor_h);
+            } else {
+                self.active_morph_weights.insert(actor_h, filtered);
+            }
+        }
+
         manager.gc_retired();
     }
 
@@ -4460,16 +4505,62 @@ impl SceneRunner {
                         (combined_pelvis_delta[2] + ks.pelvis_offset_z_m).clamp(-0.35, 0.35);
                 }
                 if (actor_probes.is_some() || kneel_sol.is_some())
-                    && !active_pelvis_offsets.contains(&actor_h)
                     && combined_pelvis_delta[2].abs() > 0.001
                 {
-                    active_pelvis_offsets.insert(actor_h);
-                    last_emitted_pelvis_offsets.insert(actor_h, (combined_pelvis_delta, 1.0));
-                    out_cmds.push(SceneCommand::SetPelvisOffset {
-                        actor: actor_h,
-                        delta_world: combined_pelvis_delta,
-                        weight: 1.0,
-                    });
+                    if active_pelvis_offsets.contains(&actor_h) {
+                        let existing_this_tick = out_cmds.iter().rev().find_map(|c| match c {
+                            SceneCommand::SetPelvisOffset {
+                                actor,
+                                delta_world,
+                                weight,
+                            } if *actor == actor_h => Some((*delta_world, *weight)),
+                            _ => None,
+                        });
+                        let (prev_delta, prev_w) = existing_this_tick.unwrap_or_else(|| {
+                            last_emitted_pelvis_offsets
+                                .get(&actor_h)
+                                .copied()
+                                .unwrap_or(([0.0; 3], 1.0))
+                        });
+                        let merged = [
+                            prev_delta[0] + combined_pelvis_delta[0],
+                            prev_delta[1] + combined_pelvis_delta[1],
+                            (prev_delta[2] + combined_pelvis_delta[2]).clamp(-0.35, 0.35),
+                        ];
+                        let merged_w = prev_w.max(1.0);
+                        last_emitted_pelvis_offsets.insert(actor_h, (merged, merged_w));
+                        let mut updated = false;
+                        for cmd in out_cmds.iter_mut().rev() {
+                            if let SceneCommand::SetPelvisOffset {
+                                actor,
+                                delta_world,
+                                weight,
+                            } = cmd
+                            {
+                                if *actor == actor_h {
+                                    *delta_world = merged;
+                                    *weight = merged_w;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !updated {
+                            out_cmds.push(SceneCommand::SetPelvisOffset {
+                                actor: actor_h,
+                                delta_world: merged,
+                                weight: merged_w,
+                            });
+                        }
+                    } else {
+                        active_pelvis_offsets.insert(actor_h);
+                        last_emitted_pelvis_offsets.insert(actor_h, (combined_pelvis_delta, 1.0));
+                        out_cmds.push(SceneCommand::SetPelvisOffset {
+                            actor: actor_h,
+                            delta_world: combined_pelvis_delta,
+                            weight: 1.0,
+                        });
+                    }
                 }
             }
 
@@ -6336,6 +6427,33 @@ impl SceneRunner {
         mask
     }
 
+    fn scale_probe_segment_radii(
+        probe_socket: Option<&SocketSpec>,
+        measured_prop: Option<&AttachedPropSnapshot>,
+    ) -> Vec<f32> {
+        let mut radii: Vec<f32> = probe_socket
+            .map(|s| s.segment_radii_m.clone())
+            .unwrap_or_default();
+        if let Some(measured) = measured_prop {
+            if !radii.is_empty() {
+                let authored_max = radii
+                    .iter()
+                    .copied()
+                    .filter(|r| r.is_finite() && *r > 1e-4)
+                    .fold(0.0_f32, f32::max);
+                if authored_max > 1e-4 {
+                    let prop_scale = (measured.radius_m / authored_max).clamp(0.4, 2.5);
+                    for r in &mut radii {
+                        if r.is_finite() && *r > 0.0 {
+                            *r *= prop_scale;
+                        }
+                    }
+                }
+            }
+        }
+        radii
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_node_corridors(
         spec: &SceneSpec,
@@ -6354,6 +6472,7 @@ impl SceneRunner {
         world: &WorldSnapshot,
         body_swap_planner: &BodySwapPlanner,
         active_deform_buffer: &mut ActorDeformBuffer,
+        active_morph_weights: &mut BTreeMap<EntityHandle, BodyMorphWeights>,
         active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
         active_effectors: &mut BTreeSet<(EntityHandle, u16)>,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
@@ -6521,7 +6640,8 @@ impl SceneRunner {
                             || rot_deg.iter().any(|a| a.is_finite() && a.abs() > 1e-3)))
                     .then_some((off, q))
                 });
-                let grasp_out = synthesize_grasp_at_pose(
+                let grasp_radii = Self::scale_probe_segment_radii(probe_socket, measured_prop);
+                let grasp_out = synthesize_grasp_calibrated(
                     &GraspRequest {
                         side,
                         archetype,
@@ -6531,6 +6651,8 @@ impl SceneRunner {
                         has_four_phalanx_fingers,
                     },
                     explicit_prop_pose_in_hand,
+                    &grasp_radii,
+                    None,
                 );
                 if !grasp_out.finger_overrides.is_empty() {
                     let (src_blend_in, src_blend_out) = node
@@ -6721,27 +6843,7 @@ impl SceneRunner {
                 corridor,
             ) = build_corridor_frame(dst_name);
 
-            let mut probe_segment_radii_m: Vec<f32> = probe_socket
-                .map(|s| s.segment_radii_m.clone())
-                .unwrap_or_default();
-
-            if let Some(measured) = measured_prop {
-                if !probe_segment_radii_m.is_empty() {
-                    let authored_max = probe_segment_radii_m
-                        .iter()
-                        .copied()
-                        .filter(|r| r.is_finite() && *r > 1e-4)
-                        .fold(0.0_f32, f32::max);
-                    if authored_max > 1e-4 {
-                        let prop_scale = (measured.radius_m / authored_max).clamp(0.4, 2.5);
-                        for r in &mut probe_segment_radii_m {
-                            if r.is_finite() && *r > 0.0 {
-                                *r *= prop_scale;
-                            }
-                        }
-                    }
-                }
-            }
+            let probe_segment_radii_m = Self::scale_probe_segment_radii(probe_socket, measured_prop);
 
             let chain = probe_socket.and_then(|s| {
                 if s.chain_bones.is_empty() {
@@ -6777,7 +6879,7 @@ impl SceneRunner {
 
             let raw_waypoints = corridor_socket.map_or(&[][..], |s| s.depth_waypoints.as_slice());
             let corridor_inv_rot = corridor_rot.inverse();
-            let resolved_waypoints: Vec<crate::corridor::DepthWaypoint> = raw_waypoints
+            let mut resolved_waypoints: Vec<crate::corridor::DepthWaypoint> = raw_waypoints
                 .iter()
                 .map(|wp| {
                     let mut rwp = wp.clone();
@@ -6804,6 +6906,24 @@ impl SceneRunner {
                     rwp
                 })
                 .collect();
+            let mut prev_resolved_pos = Vec3::ZERO;
+            let mut cum_arc_s = 0.0_f32;
+            let mut had_pre_resolved = false;
+            for rwp in &mut resolved_waypoints {
+                if rwp.pre_resolved_corridor_local {
+                    let p = Vec3::from_array(rwp.offset_local);
+                    if p.is_finite() {
+                        if !had_pre_resolved {
+                            cum_arc_s = p.length();
+                            had_pre_resolved = true;
+                        } else {
+                            cum_arc_s += (p - prev_resolved_pos).length();
+                        }
+                        rwp.depth_m = cum_arc_s;
+                        prev_resolved_pos = p;
+                    }
+                }
+            }
             let hysteresis_cfg = corridor_socket.and_then(|s| {
                 if s.hold_aim_angle_deg.is_some() || s.approach_angle_deg.is_some() {
                     let hold_deg = s
@@ -6850,7 +6970,7 @@ impl SceneRunner {
                     .contains(backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE)
                     && hyst_state.last_applied_axial_assist_m.is_finite()
                 {
-                    hyst_state.last_applied_axial_assist_m.clamp(0.0, 0.18)
+                    hyst_state.last_applied_axial_assist_m.clamp(0.0, 0.30)
                 } else {
                     0.0
                 };
@@ -6897,9 +7017,9 @@ impl SceneRunner {
                         .max(0.0);
                 let slope_z_delta_m = (dst_actor.root.position[2] - src_actor.root.position[2])
                     .abs()
-                    .min(0.20);
+                    .min(0.35);
                 let max_reach_assist_m =
-                    (torso_pad_m + 0.065 + 0.35 * slope_z_delta_m).clamp(0.065, 0.15)
+                    (torso_pad_m + 0.065 + 0.55 * slope_z_delta_m).clamp(0.065, 0.28)
                         * reach_headroom_scale;
 
                 let outer_ramp_m = 0.10_f32;
@@ -6962,12 +7082,42 @@ impl SceneRunner {
                     cfg.entry_radius_z_m = lm_radii[1];
                 }
             }
-            let ext_out = solve_corridor_contact_with_funnel(
+            let tip_to_base_radii: Vec<f32> =
+                probe_segment_radii_m.iter().copied().rev().collect();
+            let probe_length_m = measured_prop
+                .map(|p| {
+                    (2.0 * p.bounds_half_extents[2].max(p.bounds_half_extents[1])).clamp(0.05, 0.60)
+                })
+                .or_else(|| {
+                    solve_input.chain.as_ref().map(|c| {
+                        c.segment_lengths_m
+                            .iter()
+                            .copied()
+                            .sum::<f32>()
+                            .clamp(0.05, 0.60)
+                    })
+                })
+                .unwrap_or(0.218);
+            let taper_spec = (!tip_to_base_radii.is_empty()).then_some(TaperedProbeSpec {
+                segment_radii_tip_to_base_m: &tip_to_base_radii,
+                probe_length_m,
+                max_safe_dilation_m: None,
+            });
+            let taper_out = solve_corridor_contact_tapered(
                 &solve_input,
                 &ext_opts,
+                taper_spec.as_ref(),
                 funnel_cfg.as_ref(),
                 Some(hyst_state),
             );
+            let ext_out = taper_out.base;
+            let eff_rim_radius_m = if taper_out.rim_radius_at_entry_m.is_finite()
+                && taper_out.rim_radius_at_entry_m > 1e-5
+            {
+                taper_out.rim_radius_at_entry_m
+            } else {
+                probe_radius_m
+            };
 
             let dst_bone_name = resolved_dst_bone.as_deref().unwrap_or(dst_name);
             let region = classify_corridor_body_region(
@@ -7027,11 +7177,50 @@ impl SceneRunner {
                         corridor_world,
                         telemetry: &ext_out.base.telemetry,
                         approach_weight: ext_out.approach_weight,
-                        probe_radius_m,
+                        probe_radius_m: eff_rim_radius_m,
                         dt: world.delta_sec,
                     },
                 )
             });
+
+            if let Some(preset) = soft_preset {
+                let resolved_p = soft_out
+                    .as_ref()
+                    .map(|so| so.resolved_preset)
+                    .unwrap_or(preset);
+                let morph_region = match resolved_p {
+                    SoftTissueRegionPreset::Oral => Some(MorphOrificeRegion::Oral),
+                    SoftTissueRegionPreset::PelvicVaginal => Some(MorphOrificeRegion::Vaginal),
+                    SoftTissueRegionPreset::PelvicAnal | SoftTissueRegionPreset::GluteCleft => {
+                        Some(MorphOrificeRegion::Anal)
+                    }
+                    _ => None,
+                };
+                if let Some(m_region) = morph_region {
+                    let rest_r = corridor_socket
+                        .and_then(|s| s.entry_radius_m)
+                        .unwrap_or(0.014)
+                        .clamp(0.004, 0.060);
+                    let max_safe_r = (rest_r * 1.45).max(rest_r + 0.008);
+                    let w = solve_body_morph_weights(
+                        m_region,
+                        eff_rim_radius_m,
+                        rest_r,
+                        max_safe_r,
+                        ext_out.base.telemetry.depth_m,
+                        taper_out
+                            .effective_max_depth_m
+                            .max(solve_input.corridor.max_depth_m),
+                        ext_out.base.telemetry.smoothed_axial_vel_mps,
+                        ext_out.base.telemetry.normalized_depth,
+                        ext_out.base.telemetry.radial_offset_m[0],
+                    );
+                    active_morph_weights
+                        .entry(dst_h)
+                        .and_modify(|existing| *existing = existing.merged_max(w))
+                        .or_insert(w);
+                }
+            }
 
             if let Some(actor_slot) = active_deform_buffer.register_actor(dst_h, tier1_mask) {
                 emit_corridor_deform_fields(
@@ -7040,7 +7229,7 @@ impl SceneRunner {
                     &solve_input.corridor,
                     &resolved_waypoints,
                     &ext_out,
-                    probe_radius_m,
+                    eff_rim_radius_m,
                     region_mask,
                     actor_slot,
                     tier1_coverage,
@@ -7231,7 +7420,73 @@ impl SceneRunner {
             } else {
                 1.0
             };
-            let raw_eff_w = (clip_w * ext_out.approach_weight * align_gate).clamp(0.0, 1.0);
+            let corridor_inward_world = (corridor_rot * Vec3::Y).normalize_or(Vec3::Y);
+            let target_entry_depth =
+                (0.35 * solve_input.corridor.max_depth_m).clamp(0.015, 0.030);
+            let entry_reach_anchor = corridor_pos + corridor_inward_world * target_entry_depth;
+            let raw_local = corridor_inv_rot * (probe_tip_pos - corridor_pos);
+            let raw_local_y = if raw_local.y.is_finite() {
+                raw_local.y
+            } else {
+                -1.0
+            };
+            let raw_local_r = if raw_local.x.is_finite() && raw_local.z.is_finite() {
+                raw_local.x.hypot(raw_local.z)
+            } else {
+                10.0
+            };
+            // Axial gate: full capture from -0.14 m through max_depth + 0.15 m; zeroed by -0.24 m
+            // so intentional axial withdrawals (-0.28 m / -0.60 m) never trigger suction or head-aim lock.
+            let axial_front_w = smootherstep01(((raw_local_y + 0.24) / 0.10).clamp(0.0, 1.0));
+            let max_d_cap = solve_input.corridor.max_depth_m.max(0.08) + 0.15;
+            let axial_back_w =
+                1.0 - smootherstep01(((raw_local_y - max_d_cap) / 0.15).clamp(0.0, 1.0));
+            let axial_capture_w = axial_front_w * axial_back_w;
+            // Radial/vertical gate: engages ONLY when radially/vertically misaligned by slope or
+            // actor height mismatch (`r > 3.5 cm`, full capture by `8 cm`, tapering to 0 by 70 cm).
+            // Radially centered axial withdrawals (`r <= 3.5 cm`) use `ext_out.approach_weight`
+            // directly so withdrawal never latches back into the corridor.
+            let radial_misaligned_w = smootherstep01(((raw_local_r - 0.035) / 0.045).clamp(0.0, 1.0));
+            let radial_outer_w =
+                1.0 - smootherstep01(((raw_local_r - 0.45) / 0.25).clamp(0.0, 1.0));
+            let radial_capture_w = radial_misaligned_w * radial_outer_w;
+            let hemi_dot = (probe_base_pos - corridor_pos)
+                .try_normalize()
+                .map_or(1.0, |d| d.dot(-corridor_inward_world));
+            let capture_hemi_w = smootherstep01(((hemi_dot + 0.55) / 0.45).clamp(0.0, 1.0));
+            let reach_gate = if source_bone_id == SKEL_L_HAND || source_bone_id == SKEL_R_HAND {
+                let upper_arm_name = if source_bone_id == SKEL_L_HAND {
+                    "SKEL_L_UpperArm"
+                } else {
+                    "SKEL_R_UpperArm"
+                };
+                let shoulder_pos = lookup_actor_bone_world_pos(world, src_actor, upper_arm_name);
+                let arm_reach_m = ((src_actor
+                    .skeleton
+                    .arm_span_mm
+                    .saturating_sub(src_actor.skeleton.shoulder_width_mm)
+                    as f32)
+                    * 0.5
+                    / 1000.0)
+                    .clamp(0.35, 1.0);
+                let wrist_at_entry_dist = shoulder_pos.distance(
+                    entry_reach_anchor - probe_parent_rot * Vec3::from_array(source_offset_local),
+                );
+                ((1.65 * arm_reach_m - wrist_at_entry_dist) / 0.25).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let is_limb_or_head_effector = matches!(
+                source_bone_id,
+                SKEL_L_HAND | SKEL_R_HAND | SKEL_L_FOOT | SKEL_R_FOOT | SKEL_HEAD | SKEL_NECK_1
+            );
+            let contact_capture_w = if is_limb_or_head_effector {
+                (axial_capture_w * radial_capture_w * capture_hemi_w * reach_gate).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let eff_guide_w = ext_out.approach_weight.max(contact_capture_w);
+            let raw_eff_w = (clip_w * eff_guide_w * align_gate).clamp(0.0, 1.0);
             let eff_w = if blend_in > 1e-4 && world.delta_sec.is_finite() && world.delta_sec > 1e-6
             {
                 let tau = (blend_in * 0.28).clamp(0.12, 0.28);
@@ -7245,21 +7500,17 @@ impl SceneRunner {
                 raw_eff_w
             };
 
-            let full_pos_corr = if ext_out.approach_weight > 1e-3 {
-                let corr = out.probe_position_correction_world / ext_out.approach_weight;
-                if corr.is_finite() {
-                    hyst_state.last_full_pos_corr_world = corr.to_array();
-                    corr
-                } else {
-                    Vec3::ZERO
-                }
-            } else if eff_w > 1e-4 {
-                let prev = Vec3::from_array(hyst_state.last_full_pos_corr_world);
-                if prev.is_finite() { prev } else { Vec3::ZERO }
+            let solver_tip_target = assisted_probe_tip_pos + out.probe_position_correction_world;
+            let desired_depth = if raw_local_y.is_finite() && raw_local_y > 0.0 {
+                raw_local_y.clamp(
+                    target_entry_depth,
+                    solve_input.corridor.max_depth_m.max(target_entry_depth),
+                )
             } else {
-                hyst_state.last_full_pos_corr_world = [0.0; 3];
-                Vec3::ZERO
+                target_entry_depth
             };
+            let contact_entry_target = corridor_pos + corridor_inward_world * desired_depth;
+            hyst_state.last_full_pos_corr_world = [0.0; 3];
 
             let dt_eff = if world.delta_sec.is_finite() && world.delta_sec > 1e-6 {
                 world.delta_sec.clamp(1.0 / 240.0, 0.25)
@@ -7270,8 +7521,20 @@ impl SceneRunner {
             if eff_w > 1e-4 {
                 active_effectors.insert((src_h, source_bone_id));
                 emitted_corridor_effectors.insert((src_h, source_bone_id));
-                let raw_target_tip_pos = assisted_probe_tip_pos + full_pos_corr;
-                let pos_alpha = 1.0 - (-dt_eff / 0.025).exp();
+                let full_solve_w = 1.0
+                    - contact_capture_w
+                        * (1.0 - smootherstep01(((ext_out.approach_weight - 0.85) / 0.15).clamp(0.0, 1.0)));
+                let raw_target_tip_pos = if solver_tip_target.is_finite() {
+                    contact_entry_target.lerp(solver_tip_target, full_solve_w)
+                } else {
+                    contact_entry_target
+                };
+                let tau_pos = if out.telemetry.normalized_depth > 0.05 {
+                    0.015
+                } else {
+                    0.025
+                };
+                let pos_alpha = 1.0 - (-dt_eff / tau_pos).exp();
                 let target_tip_pos = match hyst_state.smoothed_target_tip_world {
                     Some(prev_arr) => {
                         let prev = Vec3::from_array(prev_arr);
@@ -7591,7 +7854,15 @@ impl SceneRunner {
                 _ => None,
             };
 
-            if let (Some(profile), true) = (coop_profile, eff_w > 1e-4) {
+            let coop_blocked = match region {
+                CorridorBodyRegion::HeadFace => {
+                    active_effectors.contains(&(dst_h, SKEL_HEAD))
+                        || active_effectors.contains(&(dst_h, SKEL_NECK_1))
+                }
+                _ => false,
+            };
+
+            if let (Some(profile), true, false) = (coop_profile, eff_w > 1e-4, coop_blocked) {
                 let CoopAimProfile {
                     clip_key,
                     mask_key,
@@ -8362,9 +8633,45 @@ impl SceneRunner {
                 stage_origin_init.y + eff_uy * (0.5 * desired_sep),
                 targ_dest.z,
             );
+            let mut n_sum = Vec3::ZERO;
+            let mut gz_a = init_start_pos.z;
+            let mut gz_b = targ_start_pos.z;
+            for t in &world.world_perception.actor_terrain {
+                let n = Vec3::from_array(t.avg_normal);
+                if n.is_finite() && n.length_squared() > 1e-6 {
+                    n_sum += n.normalize();
+                }
+                let foot_z = [t.pelvis, t.left_foot, t.right_foot]
+                    .into_iter()
+                    .find(|s| s.valid && s.ground_z.is_finite())
+                    .map(|s| s.ground_z);
+                if t.actor == init_h {
+                    if let Some(z) = foot_z {
+                        gz_a = z;
+                    }
+                } else if t.actor == targ_h {
+                    if let Some(z) = foot_z {
+                        gz_b = z;
+                    }
+                }
+            }
+            let avg_n = if n_sum.length_squared() > 1e-6 {
+                n_sum.normalize()
+            } else {
+                Vec3::Z
+            };
+            let slope_staged = solve_paired_slope_placement(
+                pair_midpoint,
+                avg_n,
+                gz_a,
+                gz_b,
+                desired_sep,
+                true,
+                init_yaw,
+            );
             let staged = solve_obstacle_free_paired_staging(
                 pair_midpoint,
-                init_yaw,
+                slope_staged.resolved_yaw_rad,
                 desired_sep,
                 0.30,
                 &world.world_perception,
@@ -8372,17 +8679,24 @@ impl SceneRunner {
             init_rot = Quat::from_rotation_z(staged.resolved_yaw_rad).normalize();
             targ_rot =
                 Quat::from_rotation_z(staged.resolved_yaw_rad + std::f32::consts::PI).normalize();
-            let adapted_init_z = if (staged.pos_a[2] - init_start_pos.z).abs() <= 0.35 {
+            let mut adapted_init_z = if (staged.pos_a[2] - init_start_pos.z).abs() <= 0.35 {
                 staged.pos_a[2]
             } else {
                 init_start_pos.z
             };
-            init_dest = Vec3::new(staged.pos_a[0], staged.pos_a[1], adapted_init_z);
-            let adapted_targ_z = if (staged.pos_b[2] - init_start_pos.z).abs() <= 0.35 {
+            let mut adapted_targ_z = if (staged.pos_b[2] - targ_start_pos.z).abs() <= 0.35 {
                 staged.pos_b[2]
             } else {
-                targ_z
+                targ_start_pos.z
             };
+            // When obstacles prevent pure contour-line placement on a slope, split the remaining
+            // elevation delta across the shared scene contact plane (capped to ±0.10 m).
+            if (adapted_init_z - adapted_targ_z).abs() > 0.05 {
+                let shared_z = 0.5 * (adapted_init_z + adapted_targ_z);
+                adapted_init_z += (shared_z - adapted_init_z).clamp(-0.10, 0.10);
+                adapted_targ_z += (shared_z - adapted_targ_z).clamp(-0.10, 0.10);
+            }
+            init_dest = Vec3::new(staged.pos_a[0], staged.pos_a[1], adapted_init_z);
             targ_dest = Vec3::new(staged.pos_b[0], staged.pos_b[1], adapted_targ_z);
         }
 
@@ -11823,5 +12137,225 @@ looping = true
             tail_jitter < 0.25,
             "expected settled cooperative head aim with zero Nyquist jitter (<0.25 deg/tick), got {tail_jitter:.3}: {head_angles_deg:?}"
         );
+    }
+
+    #[test]
+    fn downhill_slope_and_height_mismatch_keep_six_dof_effector_active_and_sum_pelvis_drop() {
+        use backlot_bridge::{GameBridge, MockBridge, ProbeEntityKind, StampedCommand, TickId, WorldProbeHit};
+        use crate::WillingnessResult;
+
+        struct SlopeCtx;
+        impl ActorContextView for SlopeCtx {
+            fn tick(&self) -> TickId { 1 }
+            fn core_meter(&self, _: EntityHandle, _: CoreMeter) -> Option<f32> { Some(0.5) }
+            fn custom_meter(&self, _: EntityHandle, _: InternedId) -> Option<f32> { None }
+            fn has_status_tag(&self, _: EntityHandle, _: InternedId) -> bool { false }
+            fn relationship(&self, _: EntityHandle, _: EntityHandle, _: RelMetric) -> f32 { 0.5 }
+            fn evaluate_willingness(
+                &self,
+                _: EntityHandle,
+                _: &[EntityHandle],
+                _: &[InternedId],
+            ) -> WillingnessResult {
+                WillingnessResult { accepted: true, score: 1.0, reason_tag: 0 }
+            }
+        }
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.vs1-slope"
+name = "VS1 Slope & Height Invariance"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[sockets.bottle_tip]
+parent_bone = "SKEL_R_Hand"
+offset_local = [0.0, 0.14, 0.0]
+kind = "point"
+entry_radius_m = 0.014
+
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, -0.07, -0.02]
+kind = "corridor"
+entry_radius_m = 0.032
+min_depth_m = 0.0
+max_depth_m = 0.12
+
+[[scenes]]
+id = "slope_feed"
+display_name = "Slope Feed"
+entry_node = "engage"
+[scenes.approach]
+capture_radius_m = 2.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "engage"
+duration_sec = 2.0
+looping = true
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "bottle_tip"
+  target_bone = "mouth_entry"
+  max_cone_deg = 25.0
+  min_depth_m = 0.0
+  max_depth_m = 0.12
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+"#,
+        )
+        .expect("parse slope_feed");
+
+        for (scale_label, init_scale, targ_scale, z_drop) in [
+            ("tall_init_on_21cm_slope", 1.12_f32, 0.88_f32, -0.21_f32),
+            ("short_init_on_25cm_slope", 0.86_f32, 1.14_f32, -0.25_f32),
+        ] {
+            let mut init_cmds = Vec::new();
+            let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut init_cmds);
+            let mut runner = SceneRunner::new(4);
+            let mut bridge = MockBridge::new(1.0 / 60.0);
+
+            let mut skel_init = SkeletonMetrics::preset_average();
+            skel_init.pelvis_height_mm = (skel_init.pelvis_height_mm as f32 * init_scale) as u16;
+            skel_init.shoulder_height_mm = (skel_init.shoulder_height_mm as f32 * init_scale) as u16;
+            skel_init.arm_span_mm = (skel_init.arm_span_mm as f32 * init_scale) as u16;
+            let mut skel_targ = SkeletonMetrics::preset_average();
+            skel_targ.pelvis_height_mm = (skel_targ.pelvis_height_mm as f32 * targ_scale) as u16;
+            skel_targ.shoulder_height_mm = (skel_targ.shoulder_height_mm as f32 * targ_scale) as u16;
+
+            let init_root = TransformPod::IDENTITY;
+            let targ_root = TransformPod::from_glam(
+                Vec3::new(0.0, -0.52, z_drop),
+                Quat::from_rotation_z(std::f32::consts::PI),
+            );
+            let h_init = bridge.spawn_actor(1, init_root, skel_init, false);
+            let h_targ = bridge.spawn_actor(2, targ_root, skel_targ, false);
+            let mut init_bones = default_biped_bones(init_root, skel_init);
+            let shoulder_z = init_bones
+                .iter()
+                .find_map(|&(bid, tf)| (bid == SKEL_R_UPPER_ARM).then_some(tf.position_vec3().z))
+                .unwrap_or(1.30);
+            // Put initiator right hand at raised feeding height & contact approach depth (-0.10 m)
+            // pointing toward `-Y` while displaced by the 21-25 cm slope + height mismatch.
+            for (bid, tf) in &mut init_bones {
+                if *bid == SKEL_R_HAND {
+                    *tf = TransformPod::from_glam(
+                        Vec3::new(0.0, -0.21, shoulder_z),
+                        Quat::from_rotation_z(std::f32::consts::PI),
+                    );
+                }
+            }
+            let targ_bones = default_biped_bones(targ_root, skel_targ);
+            bridge.set_actor_bones(h_init, init_bones);
+            bridge.set_actor_bones(h_targ, targ_bones.clone());
+            // Terrain sample drops initiator feet by -0.05 m (L0 terrain pelvis compensation).
+            let foot_hit = |x: f32| WorldProbeHit {
+                position: [x, 0.0, -0.05],
+                normal: [0.0, 0.0, 1.0],
+                distance: 0.05,
+                hit_entity: None,
+                entity_kind: ProbeEntityKind::default(),
+                entity_transform: None,
+                material_hash: 0,
+            };
+            let mut ground_probes = BTreeMap::new();
+            ground_probes.insert(
+                h_init,
+                [None, None, Some(foot_hit(-0.10)), Some(foot_hit(0.10))],
+            );
+
+            let head_tf = targ_bones
+                .iter()
+                .find_map(|&(id, tf)| (id == SKEL_HEAD).then_some(tf))
+                .unwrap();
+            let mouth_entry_pos =
+                head_tf.position_vec3() + head_tf.rotation_quat() * Vec3::new(0.0, -0.07, -0.02);
+            let mouth_inward = head_tf.rotation_quat() * Vec3::Y;
+            let expected_target =
+                mouth_entry_pos + mouth_inward * (0.35_f32 * 0.12).clamp(0.015, 0.030);
+
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), h_init);
+            roles.insert("target".into(), h_targ);
+            runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("acme.vs1-slope:slope_feed"),
+                    roles,
+                    None,
+                    &mut init_cmds,
+                )
+                .expect("start scene");
+            let stamped: Vec<_> = init_cmds
+                .into_iter()
+                .map(|command| StampedCommand { issued_tick: 0, command })
+                .collect();
+            bridge.execute_commands(0, &stamped);
+
+            let mut world = WorldSnapshot::with_capacity(2, 48, 2, 1);
+            bridge.capture_snapshot(1, &mut world);
+            world.delta_sec = 1.0 / 60.0;
+            let mut cmds = Vec::new();
+            runner.tick_with_ground_probes(
+                &world,
+                &mut manager,
+                &SlopeCtx,
+                None,
+                None,
+                Some(&ground_probes),
+                &mut cmds,
+            );
+
+            let eff = cmds.iter().find_map(|c| match c {
+                SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    target_world,
+                    position_weight,
+                    ..
+                } if *actor == h_init && *source_bone_id == SKEL_R_HAND => {
+                    Some((*target_world, *position_weight))
+                }
+                _ => None,
+            });
+            let (tw, pw) = eff.unwrap_or_else(|| {
+                panic!("{scale_label}: SetSixDofEffector must stay active outside 15cm funnel!")
+            });
+            assert!(
+                pw > 0.5,
+                "{scale_label}: expected continuous 6-DoF effector weight > 0.5 on slope, got {pw:.3}"
+            );
+            let tip_err_mm = Vec3::from_array(tw).distance(expected_target) * 1000.0;
+            assert!(
+                tip_err_mm <= 20.0,
+                "{scale_label}: expected effector target within 20 mm of mouth entry, got {tip_err_mm:.2} mm"
+            );
+
+            // Verify L0 terrain pelvis drop isn't discarded when L2 emits a pelvis offset.
+            let has_pelvis_drop = cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetPelvisOffset { actor, delta_world, .. }
+                    if *actor == h_init && delta_world[2] < -0.02
+            ));
+            assert!(
+                has_pelvis_drop,
+                "{scale_label}: expected summed L0 terrain pelvis drop on {h_init:?}: {cmds:?}"
+            );
+        }
     }
 }

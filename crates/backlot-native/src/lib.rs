@@ -128,13 +128,16 @@ pub use rdr2_natives::joaat;
 pub use scripthook_rdr2::ScriptHookRdr2Exports;
 pub use seh::{is_seh_guard_active_on_current_thread, seh_probe_read_u64, try_seh, SehFault};
 pub use tier2_deform::{
-    global_deform_queue, validate_dxil_blob, validate_spirv_blob, ActorDeformDispatchItem,
-    DeformDispatchPlan, DxilBlobInfo, NativeDeformDispatchParams, NativeDeformFieldPod,
-    NativeDeformVertexPod, RageSkinningHookContract, ShaderBlobError, SkinningBufferCandidate,
-    SpirvBlobInfo, Tier2ActorBinding, Tier2BudgetTelemetry, Tier2DeformQueue, Tier2DeformSnapshot,
-    Tier2GraphicsBackend, DEFAULT_MAX_DISPLACEMENT_M, DEFAULT_NORMAL_EPS_M, DEFORM_THREADGROUP_SIZE,
-    DXIL_CONTAINER_MAGIC, MAX_TIER2_ACTORS, MAX_TIER2_PRIMITIVES_PER_ACTOR,
-    MAX_TIER2_TOTAL_PRIMITIVES, NATIVE_DEFORM_DISPATCH_PARAMS_BYTES, NATIVE_DEFORM_FIELD_POD_BYTES,
+    apply_tier2_deform_cpu_fallback, global_custom_mesh_queue, global_deform_queue,
+    validate_dxil_blob, validate_spirv_blob, ActorDeformDispatchItem, CustomMeshActorDraw,
+    CustomMeshFramePacket, CustomMeshQueue, DeformDispatchPlan, DxilBlobInfo,
+    NativeDeformDispatchParams, NativeDeformFieldPod, NativeDeformVertexPod,
+    RageSkinningHookContract, ShaderBlobError, SkinningBufferCandidate, SpirvBlobInfo,
+    Tier2ActorBinding, Tier2BudgetTelemetry, Tier2DeformQueue, Tier2DeformSnapshot,
+    Tier2GraphicsBackend, CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE, DEFAULT_MAX_DISPLACEMENT_M,
+    DEFAULT_NORMAL_EPS_M, DEFORM_THREADGROUP_SIZE, DXIL_CONTAINER_MAGIC, MAX_TIER2_ACTORS,
+    MAX_TIER2_PRIMITIVES_PER_ACTOR, MAX_TIER2_TOTAL_PRIMITIVES,
+    NATIVE_DEFORM_DISPATCH_PARAMS_BYTES, NATIVE_DEFORM_FIELD_POD_BYTES,
     NATIVE_DEFORM_VERTEX_POD_BYTES, SPIRV_MAGIC_LE, SPIRV_MAGIC_U32, TARGET_GPU_BUDGET_US,
     TIER2_DEFORM_DXIL_BYTES, TIER2_DEFORM_SPIRV_BYTES,
 };

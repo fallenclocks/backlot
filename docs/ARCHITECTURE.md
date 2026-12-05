@@ -10,6 +10,27 @@
   - [`custom-body-framework-guide.md`](custom-body-framework-guide.md) — Zero-fork developer guide for third-party body-mod and animation framework authors.
 - **License & Policy:** Clean-room, open-source (`MIT OR Apache-2.0`), **strictly single-player only** (fail-closed Online & anti-cheat gate; zero Rockstar copyrighted binaries, keys, or assets shipped).
 
+### Active Vertical Slice Epics (Core RAGE Integration Pivot)
+
+> **Rendering Policy Update:** Post-Present DX12 3D custom-mesh rendering (`crates/backlot-native/c_src/dx12_overlay_renderer.cpp`) is **demoted strictly to a debug/cutaway QA visualizer** (HUD, wireframe corridors, anatomy verification). Shipping character meshes, clothes, and soft-tissue deformation run natively inside RAGE's G-buffer and `fiDevice` VFS (`VS2` & `VS3`).
+
+| Slice | GitHub Epic | Core Focus & Exit Criteria |
+| :---: | :--- | :--- |
+| **VS1** | [#19 — Slope- & Height-Invariant Alignment, Relative 6-DoF IK & Penetration Response](https://github.com/fallenclocks/backlot/issues/19) | Contour-line placement + shared scene contact frame + differential leg slope/stair IK + relative contact-space 6-DoF IK (zero `approach_weight == 0` dead-zone) + continuous orifice/penetration response + Dual-Quaternion Skinning (`DQS`) |
+| **VS2** | [#20 — Native RAGE G-Buffer GPU Soft-Tissue Deformation](https://github.com/fallenclocks/backlot/issues/20) | Dispatch `backlot_tier2_deform.hlsl` directly inside RAGE's native skinning / G-buffer pass so vanilla and custom characters retain full scene depth, shadows, PBR skin shaders, and weather wetness |
+| **VS3** | [#21 — Live `fiDevice` VFS, Clothes-Over-Body Layering & Dynamic Anatomy Grafting](https://github.com/fallenclocks/backlot/issues/21) | Live `fiDevice` asset streaming, `GarmentActionKind` wardrobe layering, dynamic `crSkeleton` + `lowr`/`uppr` NPC surface probing, skin-matched modular `.ydd` grafting, and GTA VI native zero-graft binding |
+| **VS4** | [#22 — Composable RAGE World, Physics (Euphoria) & Event Primitives SDK](https://github.com/fallenclocks/backlot/issues/22) | Neutral low-level `CFragInstNM` / `CEvent` / `CWanted` / weather / interior primitives exposed via C-ABI + Lua 5.4 `host.*` so third-party developers compose custom reactions on top of Backlot without bloating the animation core |
+
+#### Next-Gen Tiered Future Epics (Execution Order: `VS1–VS4` -> `T1A–T1B` -> `T2A–T2B` -> `T3`)
+
+| Tier | GitHub Epic | Scope & Native-Body Compatibility |
+| :---: | :--- | :--- |
+| **T1A** | [#23 — Interaction-Mesh Spatial Topology Retargeting & Geometry-First Affordances](https://github.com/fallenclocks/backlot/issues/23) | ~15–30 node Laplacian Interaction Mesh + `< 0.2 ms` Havok surface primitive scan (Wall/Cylinder/Ledge/Seat/Prone/Slope/Vehicle) so 1 `.bclip` adapts to any body size, pipe/tree radius, or ledge with **100% native vanilla bodies** |
+| **T1B** | [#24 — Contact-Preserving Auto-Transitions & Anti-Looping Procedural Life Engine](https://github.com/fallenclocks/backlot/issues/24) | Collision-free transition arcs keeping shared contacts anchored + breath-coupled tempo drift, weight shifts, re-grips, and exertion tremors on **100% native vanilla bodies** |
+| **T2A** | [#25 — Biomechanical Tension-to-Shader Micro-Material Feedback](https://github.com/fallenclocks/backlot/issues/25) | Per-vertex strain in VS2 `backlot_tier2_deform.hlsl` driving G-buffer micro-wrinkle normals, subsurface flush/blanching, and localized moisture sheen under Rockstar lighting (**100% native & custom**) |
+| **T2B** | [#26 — Live Physics-Coupled Direct Touch & Bidirectional Momentum Transfer](https://github.com/fallenclocks/backlot/issues/26) | Interactive mid-scene grabbing/pulling via DLS IK + Euphoria balance, inter-actor momentum coupling into springs/cloth/hair, and RAGE rope/XPBD tethers (**100% native**) |
+| **T3** | [#27 — Zero-Friction Creator Ecosystem & Nexus/MO2 Readiness](https://github.com/fallenclocks/backlot/issues/27) | *Last phase (after core proven live):* In-game Pose/Spline Composer, contact-aware `import-motion` (BVH/FBX/SMPL), and Nexus Mods / MO2 / Vortex USVFS-clean deterministic layering |
+
 ---
 
 ## 1. North Star & Why Skyrim / Cyberpunk 2077 Scaled Past GTA V / RDR2

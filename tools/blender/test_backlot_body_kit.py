@@ -227,26 +227,64 @@ class TestGeodesicWeightsAndMannequin(unittest.TestCase):
         weights = kit.compute_vertex_weights(verts, capsules, max_influences=4)
         w_maps = [dict(infls) for infls in weights]
 
-        # 1. Real dark matte interior cavity faces (`material_index == 1`) exist for BOTH oral & pelvis
-        oral_cav_faces = [f for f, m in zip(faces, mats) if m == 1 and verts[f[0]][2] > 1.50]
-        pel_cav_faces = [f for f, m in zip(faces, mats) if m == 1 and verts[f[0]][2] < 1.10]
+        # 1. Distinct anatomical material IDs (`0..7`) exist for skin, all 3 orifices (rim + canal), and limbs
+        mat_counts = {m: sum(1 for fm in mats if fm == m) for m in range(kit.BMESH_MATERIAL_COUNT)}
+        for m_id in range(kit.BMESH_MATERIAL_COUNT):
+            self.assertGreater(mat_counts[m_id], 0, f"missing faces for material_id={m_id}")
+
+        oral_cav_faces = [
+            f
+            for f, m in zip(faces, mats)
+            if m in (kit.MAT_ORAL_LIP, kit.MAT_ORAL_MUCOSA) and verts[f[0]][2] > 1.50
+        ]
+        vag_cav_faces = [
+            f
+            for f, m in zip(faces, mats)
+            if m in (kit.MAT_VAGINAL_RIM, kit.MAT_VAGINAL_CANAL) and verts[f[0]][2] < 1.10
+        ]
+        anal_cav_faces = [
+            f
+            for f, m in zip(faces, mats)
+            if m in (kit.MAT_ANAL_RIM, kit.MAT_ANAL_CANAL) and verts[f[0]][2] < 1.10
+        ]
         self.assertGreaterEqual(len(oral_cav_faces), 180)
-        self.assertGreaterEqual(len(pel_cav_faces), 120)
+        self.assertGreaterEqual(len(vag_cav_faces), 120)
+        self.assertGreaterEqual(len(anal_cav_faces), 120)
 
         # Oral cavity extends inward along +Y >= 10 cm from mouth entry y ~ -0.105
         oral_cav_verts = {idx for f in oral_cav_faces for idx in f}
         self.assertGreater(max(verts[i][1] for i in oral_cav_verts), -0.005)
         self.assertLess(min(verts[i][1] for i in oral_cav_verts), -0.095)
 
-        # Pelvic canal extends inward along (0, 0.915, 0.404) >= 11 cm from entry y ~ -0.072
-        pel_cav_verts = {idx for f in pel_cav_faces for idx in f}
-        self.assertGreater(max(verts[i][1] for i in pel_cav_verts), 0.040)
-        self.assertLess(min(verts[i][1] for i in pel_cav_verts), -0.055)
+        # Anterior vaginal canal extends inward along +Y/+Z from entry y ~ -0.077
+        vag_cav_verts = {idx for f in vag_cav_faces for idx in f}
+        self.assertGreater(max(verts[i][1] for i in vag_cav_verts), 0.005)
+        self.assertLess(min(verts[i][1] for i in vag_cav_verts), -0.055)
 
-        # Initiator has oral cavity interior faces but zero pelvic canal interior faces
+        # Posterior anal canal extends inward from gluteal cleft y ~ +0.087 toward y ~ -0.003
+        anal_cav_verts = {idx for f in anal_cav_faces for idx in f}
+        self.assertGreater(max(verts[i][1] for i in anal_cav_verts), 0.070)
+        self.assertLess(min(verts[i][1] for i in anal_cav_verts), 0.005)
+
+        # Initiator has oral cavity interior faces + probe, and zero vaginal/anal canal faces
         init_v, init_f, init_m = kit.generate_mannequin_mesh_with_materials(variant="initiator")
-        self.assertGreaterEqual(sum(1 for f, m in zip(init_f, init_m) if m == 1 and init_v[f[0]][2] > 1.50), 180)
-        self.assertEqual(sum(1 for f, m in zip(init_f, init_m) if m == 1 and init_v[f[0]][2] < 1.10), 0)
+        self.assertGreaterEqual(
+            sum(
+                1
+                for f, m in zip(init_f, init_m)
+                if m in (kit.MAT_ORAL_LIP, kit.MAT_ORAL_MUCOSA) and init_v[f[0]][2] > 1.50
+            ),
+            180,
+        )
+        self.assertEqual(
+            sum(
+                1
+                for f, m in zip(init_f, init_m)
+                if m in (kit.MAT_VAGINAL_RIM, kit.MAT_VAGINAL_CANAL, kit.MAT_ANAL_RIM, kit.MAT_ANAL_CANAL)
+                and init_v[f[0]][2] < 1.10
+            ),
+            0,
+        )
 
         # 2. Sculpted nose tip protrudes cleanly above mouth and has ZERO `FACIAL_jaw` pull
         nose_verts = [
@@ -273,7 +311,7 @@ class TestGeodesicWeightsAndMannequin(unittest.TestCase):
             self.assertEqual(w_maps[idx].get("FACIAL_lipUpper", 0.0), 0.0)
 
         # 4. Internal pelvic canal & central orifice rim have ZERO thigh-bone bleed
-        for idx in pel_cav_verts:
+        for idx in vag_cav_verts:
             if abs(verts[idx][0]) <= 0.025:
                 self.assertEqual(w_maps[idx].get("SKEL_L_Thigh", 0.0), 0.0)
                 self.assertEqual(w_maps[idx].get("SKEL_R_Thigh", 0.0), 0.0)
@@ -529,6 +567,142 @@ class TestUniversalCustomAnatomyAuthoring(unittest.TestCase):
             kit.build_custom_landmark_spec(name="bad space.id")
         with self.assertRaises(ValueError):
             kit.build_soft_tissue_profile_spec(name="x", preset="unknown_preset")
+
+
+class TestBmeshAndMorphKit(unittest.TestCase):
+    def test_all_15_morph_targets_have_clean_directional_deltas_and_septum_clearance(self) -> None:
+        verts, faces, face_mats, morphs = kit.generate_mannequin_with_morphs(variant="dual")
+        self.assertEqual(tuple(morphs.keys()), kit.MORPH_CHANNELS)
+        self.assertEqual(len(morphs), 15)
+
+        vag_canal_idx = {
+            vi for f, m in zip(faces, face_mats) if m == kit.MAT_VAGINAL_CANAL for vi in f
+        }
+        anal_canal_idx = {
+            vi for f, m in zip(faces, face_mats) if m == kit.MAT_ANAL_CANAL for vi in f
+        }
+        self.assertGreater(len(vag_canal_idx), 32)
+        self.assertGreater(len(anal_canal_idx), 32)
+
+        def _min_septum(v_list: list) -> float:
+            best = 1e9
+            for vi in vag_canal_idx:
+                vx, vy, vz = v_list[vi]
+                for ai in anal_canal_idx:
+                    ax, ay, az = v_list[ai]
+                    d = ((vx - ax) ** 2 + (vy - ay) ** 2 + (vz - az) ** 2) ** 0.5
+                    if d < best:
+                        best = d
+            return best
+
+        # Minimum rectovaginal septum clearance at rest >= 15 mm
+        rest_septum = _min_septum(verts)
+        self.assertGreaterEqual(rest_septum, 0.015, f"rest septum too thin: {rest_septum:.4f}m")
+
+        for mname in kit.MORPH_CHANNELS:
+            deltas = morphs[mname]
+            self.assertGreater(len(deltas), 10, f"morph `{mname}` must move >= 10 vertices")
+            max_disp = 0.0
+            for vi, dpos, dnorm in deltas:
+                self.assertTrue(0 <= vi < len(verts))
+                self.assertTrue(all(abs(c) < 0.20 for c in dpos))
+                self.assertTrue(all(abs(c) < 2.5 for c in dnorm))
+                max_disp = max(max_disp, (dpos[0] ** 2 + dpos[1] ** 2 + dpos[2] ** 2) ** 0.5)
+            self.assertGreater(max_disp, 0.002, f"morph `{mname}` peak displacement too tiny: {max_disp}")
+
+        # Verify cheek symmetry (+X left, -X right) and lower belly bulge (-Y anterior)
+        l_dx = [dpos[0] for _vi, dpos, _dn in morphs["cheek_bulge_l"]]
+        r_dx = [dpos[0] for _vi, dpos, _dn in morphs["cheek_bulge_r"]]
+        self.assertGreater(max(l_dx), 0.004)
+        self.assertLess(min(r_dx), -0.004)
+        belly_dy = [dpos[1] for _vi, dpos, _dn in morphs["belly_bulge"]]
+        self.assertLess(min(belly_dy), -0.006)
+
+        # Simultaneous max vaginal + anal dilation preserves positive rectovaginal septum (>= 10 mm)
+        deformed = [list(v) for v in verts]
+        for key in ("vaginal_dilate", "vaginal_labia_spread", "anal_dilate"):
+            for vi, dpos, _dn in morphs[key]:
+                deformed[vi][0] += dpos[0]
+                deformed[vi][1] += dpos[1]
+                deformed[vi][2] += dpos[2]
+        dilated_septum = _min_septum([tuple(p) for p in deformed])
+        self.assertGreaterEqual(dilated_septum, 0.010, f"dilated septum collapse: {dilated_septum:.4f}m")
+
+    def test_bmesh_v1_binary_roundtrip_and_corruption_guards(self) -> None:
+        raw, meta = kit.build_pure_bmesh_from_mannequin(variant="dual", include_orifice_bones=True)
+        self.assertEqual(raw[:4], b"BMES")
+        self.assertEqual(meta["bone_count"], 54)
+        self.assertEqual(meta["morph_count"], 15)
+        self.assertEqual(meta["material_count"], 8)
+
+        decoded = kit.decode_bmesh_bytes(raw)
+        self.assertEqual(decoded["version"], 1)
+        self.assertEqual(decoded["vertex_count"], meta["vertex_count"])
+        self.assertEqual(decoded["index_count"], meta["triangle_count"] * 3)
+        self.assertEqual(decoded["bone_count"], 54)
+        self.assertEqual(decoded["morph_count"], 15)
+        self.assertEqual([m[0] for m in decoded["morphs"]], list(kit.MORPH_CHANNELS))
+        # Unique resolved u16 bone IDs across all 54 palette entries
+        bone_ids = [bid for bid, _inv in decoded["bones"]]
+        self.assertEqual(len(set(bone_ids)), 54)
+
+        # Every vertex has valid 4-bone normalized weights, non-zero region mask, and valid material 0..7
+        for v in decoded["vertices"]:
+            self.assertAlmostEqual(sum(v["bone_weights"]), 1.0, places=4)
+            self.assertNotEqual(v["region_mask"], 0)
+            self.assertTrue(0 <= v["material_id"] < 8)
+            nx, ny, nz = v["normal"]
+            self.assertAlmostEqual((nx * nx + ny * ny + nz * nz) ** 0.5, 1.0, places=3)
+
+        # Tamper detection: magic, checksum, trailing byte
+        with self.assertRaises(ValueError):
+            kit.decode_bmesh_bytes(b"NOPE" + raw[4:])
+        tampered = bytearray(raw)
+        tampered[-1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            kit.decode_bmesh_bytes(bytes(tampered))
+        with self.assertRaises(ValueError):
+            kit.decode_bmesh_bytes(raw + b"\x00")
+
+    def test_3orifice_bsdfs_and_cli_build_test_pack_with_skip_blend(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="backlot_3orifice_cli_") as tmp:
+            out_dir = Path(tmp) / "pack"
+            rc = kit.main(
+                [
+                    "backlot_body_kit.py",
+                    "--build-test-pack",
+                    str(out_dir),
+                    "--body-id",
+                    "backlot.test.3orifice",
+                    "--variant",
+                    "dual",
+                    "--skip-blend",
+                    "--include-orifice-bones",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((out_dir / "body.bmesh").is_file())
+            self.assertTrue((out_dir / "body_profile.toml").is_file())
+            for bsdf_name in ("head_oral.bsdf", "vaginal_corridor.bsdf", "anal_corridor.bsdf", "pelvis_corridor.bsdf"):
+                bsdf_path = out_dir / "sdfs" / bsdf_name
+                self.assertTrue(bsdf_path.is_file(), f"missing {bsdf_name}")
+                dec_sdf = kit.decode_bsdf_bytes(bsdf_path.read_bytes())
+                self.assertEqual(dec_sdf["dims"], (16, 16, 16))
+                # Interior lumen must contain positive open-air distances and solid tissue negative distances
+                self.assertGreater(max(dec_sdf["voxels"]), 0)
+                self.assertLess(min(dec_sdf["voxels"]), 0)
+
+            dec_bmesh = kit.decode_bmesh_bytes((out_dir / "body.bmesh").read_bytes())
+            self.assertEqual(dec_bmesh["bone_count"], 54)
+            self.assertEqual(dec_bmesh["morph_count"], 15)
+
+            parsed = tomllib.loads((out_dir / "body_profile.toml").read_text(encoding="utf-8"))
+            self.assertIn("mouth_entry", parsed["sockets"])
+            self.assertIn("vaginal_entry", parsed["sockets"])
+            self.assertIn("anal_entry", parsed["sockets"])
+            self.assertEqual(parsed["sdf_overrides"]["mouth_entry"], "sdfs/head_oral.bsdf")
+            self.assertEqual(parsed["sdf_overrides"]["vaginal_entry"], "sdfs/vaginal_corridor.bsdf")
+            self.assertEqual(parsed["sdf_overrides"]["anal_entry"], "sdfs/anal_corridor.bsdf")
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ use backlot_audio::{
 };
 use backlot_bridge::{
     bone_id_to_name,
-    bones::SKEL_HEAD,
+    bones::{SKEL_HEAD, SKEL_PELVIS, SKEL_ROOT},
     canonical_bone_children, command_queue_pair, hash_canonical_str,
     ipc::{
         LiveBootSelfTestSummary, LiveCorridorTelemetryEntry, LiveLayerTraceEntry, LiveLeaseEntry,
@@ -60,8 +60,8 @@ use backlot_bridge::{
     CommandConsumer, CommandProducer, DumpKind, EconomyCommand, EntityHandle, GameBridge,
     InternedId, LiveActorSummary, LivePluginProfileEntry, LiveWorldSummary, NativeCommand,
     PedCommand, SceneCommand, SceneInstanceId, SnapshotReader, SnapshotWriter,
-    StampedCommand, TickId, TransformPod, VehicleCommand, WearableFlags, WorldProbeHit,
-    WorldProbeRequest, WorldSnapshot, RAGE9_BIPED_V1_BONES,
+    StampedCommand, StudioIpcResponse, TickId, TransformPod, VehicleCommand, WearableFlags,
+    WorldProbeHit, WorldProbeRequest, WorldSnapshot, RAGE9_BIPED_V1_BONES,
 };
 #[cfg(feature = "menu")]
 use backlot_bridge::{
@@ -113,10 +113,11 @@ use backlot_sdk::{
 };
 use backlot_stage::{
     apply_user_overrides, build_foot_ground_probes, evaluate_actor_distributions,
-    load_body_profile_from_file, load_packs_quarantined, load_user_overrides, ActorContextView,
-    AffectState, AlignmentNudgeStore, BclipLibrary, BclipMarkerKind, BodyProfileRegistry,
-    BodyProfileSpec, ConditionalLayerRunner, ConsequenceProposal, ConsequenceRegistry, CoreMeter,
-    DirectClipOptions, DirectClipPlayer, EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode,
+    load_body_profile_from_file, load_packs_quarantined, load_user_overrides,
+    skin_and_morph_bmesh_from_pods, ActorContextView, AffectState, AlignmentNudgeStore,
+    BclipLibrary, BclipMarkerKind, BodyMeshAsset, BodyProfileRegistry, BodyProfileSpec,
+    ConditionalLayerRunner, ConsequenceProposal, ConsequenceRegistry, CoreMeter, DirectClipOptions,
+    DirectClipPlayer, EmergencyReleaseMask, EntityLeaseRegistry, EntryMatchMode,
     FirstPersonCameraOutput, FirstPersonStabilizer, FirstPersonStabilizerConfig, FoleyParams,
     FullChainBreathingState, GarmentSlot, GarmentState, LeaseScope, LocalSdfGrid, LocalSdfLibrary,
     ManifestManager, NudgeKey, PackDirWatcher, PackManifest, PartnerAffectSignals,
@@ -1231,6 +1232,9 @@ struct DrainedIpcDevtools {
     native_calls: Vec<ipc_server::PendingNativeCall>,
     skeleton_inspects: Vec<ipc_server::PendingSkeletonInspect>,
     rig_calibrations: Vec<ipc_server::PendingRigCalibration>,
+    custom_bodies: Vec<ipc_server::PendingCustomBodySet>,
+    scene_starts: Vec<ipc_server::PendingSceneStart>,
+    scene_stops: Vec<ipc_server::PendingSceneStop>,
     injected_keys: Vec<u32>,
 }
 
@@ -1243,6 +1247,9 @@ impl DrainedIpcDevtools {
             native_calls: std::mem::take(&mut guard.pending_native_calls),
             skeleton_inspects: std::mem::take(&mut guard.pending_skeleton_inspects),
             rig_calibrations: std::mem::take(&mut guard.pending_rig_calibrations),
+            custom_bodies: std::mem::take(&mut guard.pending_custom_bodies),
+            scene_starts: std::mem::take(&mut guard.pending_scene_starts),
+            scene_stops: std::mem::take(&mut guard.pending_scene_stops),
             injected_keys: std::mem::take(&mut guard.pending_injected_keys),
         }
     }
@@ -1254,8 +1261,18 @@ impl DrainedIpcDevtools {
             && self.native_calls.is_empty()
             && self.skeleton_inspects.is_empty()
             && self.rig_calibrations.is_empty()
+            && self.custom_bodies.is_empty()
+            && self.scene_starts.is_empty()
+            && self.scene_stops.is_empty()
             && self.injected_keys.is_empty()
     }
+}
+
+#[derive(Debug, Clone)]
+struct LiveCustomBodyEntry {
+    asset: Arc<BodyMeshAsset>,
+    hide_vanilla: bool,
+    cutaway_mode: bool,
 }
 
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
@@ -1416,10 +1433,33 @@ pub struct RuntimeHost<B: GameBridge> {
     worker_shared: Arc<CastWorkerShared>,
     worker_handle: Option<JoinHandle<()>>,
     loaded_plugins: Vec<LoadedPluginSet>,
+    active_custom_bodies: BTreeMap<EntityHandle, LiveCustomBodyEntry>,
+    last_custom_mesh_nonempty: bool,
 }
 
 impl<B: GameBridge> Drop for RuntimeHost<B> {
     fn drop(&mut self) {
+        let to_restore: Vec<EntityHandle> = self
+            .active_custom_bodies
+            .iter()
+            .filter_map(|(&h, e)| e.hide_vanilla.then_some(h))
+            .collect();
+        for actor in to_restore {
+            self.set_actor_native_visibility(actor, true);
+        }
+        if !self.active_custom_bodies.is_empty() {
+            self.active_custom_bodies.clear();
+            let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
+                dst.clear_for_tick(
+                    self.last_tick,
+                    [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    [0.0; 3],
+                );
+            });
+        }
         {
             let mut ctrl = match self.worker_shared.control.lock() {
                 Ok(g) => g,
@@ -1649,6 +1689,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             worker_shared,
             worker_handle: Some(worker_handle),
             loaded_plugins: Vec::new(),
+            active_custom_bodies: BTreeMap::new(),
+            last_custom_mesh_nonempty: false,
         };
         if !initial_packs.is_empty() {
             host.index_pack_audio_cues(initial_packs);
@@ -1665,6 +1707,346 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// Return the most recently evaluated [`FoleyParams`] from `AffectState` + breathing.
     pub fn last_foley_params(&self) -> FoleyParams {
         self.last_foley_params
+    }
+
+    fn set_actor_native_visibility(&mut self, actor: EntityHandle, visible: bool) {
+        if actor.raw == 0 {
+            return;
+        }
+        let _ = self.bridge.invoke_live_native(
+            "SET_ENTITY_VISIBLE",
+            &[
+                backlot_bridge::ipc::LiveNativeArg::Int(i64::from(actor.raw)),
+                backlot_bridge::ipc::LiveNativeArg::Bool(visible),
+            ],
+        );
+    }
+
+    fn resolve_custom_body_actor(&self, actor_handle_req: u64) -> Option<EntityHandle> {
+        let player_h = self.main_snapshot.player_handle;
+        if actor_handle_req == 1 {
+            return if player_h.is_valid() {
+                Some(player_h)
+            } else {
+                self.main_snapshot.actors.first().map(|a| a.handle)
+            };
+        }
+        if actor_handle_req == 0 {
+            if let Some(target_h) = self.main_snapshot.lock_on_target.filter(|h| h.is_valid()) {
+                if let Some(found) = self
+                    .main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == target_h)
+                {
+                    return Some(found.handle);
+                }
+            }
+            let player_pos = self
+                .main_snapshot
+                .actors
+                .iter()
+                .find(|a| a.handle == player_h)
+                .map(|a| a.root.position)
+                .unwrap_or([0.0; 3]);
+            if let Some(nearest) = self
+                .main_snapshot
+                .actors
+                .iter()
+                .filter(|a| a.handle != player_h)
+                .min_by(|a, b| {
+                    let da = (a.root.position[0] - player_pos[0]).hypot(a.root.position[1] - player_pos[1]);
+                    let db = (b.root.position[0] - player_pos[0]).hypot(b.root.position[1] - player_pos[1]);
+                    da.total_cmp(&db)
+                })
+            {
+                return Some(nearest.handle);
+            }
+            return if player_h.is_valid() {
+                Some(player_h)
+            } else {
+                self.main_snapshot.actors.first().map(|a| a.handle)
+            };
+        }
+        if let Some(found) = self.main_snapshot.actors.iter().find(|a| {
+            u64::from(a.handle.raw) == actor_handle_req
+                || pack_opaque_handle(a.handle.raw, a.handle.gen) == actor_handle_req
+        }) {
+            return Some(found.handle);
+        }
+        Some(EntityHandle::new(actor_handle_req as u32, 1))
+    }
+
+    fn resolve_bmesh_path(&self, raw: &str) -> std::path::PathBuf {
+        let trimmed = raw.trim();
+        let direct = std::path::PathBuf::from(trimmed);
+        if direct.is_file() {
+            return direct;
+        }
+        if direct.is_dir() {
+            let nested = direct.join("body.bmesh");
+            if nested.is_file() {
+                return nested;
+            }
+        }
+        for dir in self.pack_root_dirs.values() {
+            let cand = dir.join(trimmed);
+            if cand.is_file() {
+                return cand;
+            }
+            let b = dir.join("body.bmesh");
+            if dir.file_name().and_then(|n| n.to_str()) == Some(trimmed) && b.is_file() {
+                return b;
+            }
+            if let Some(parent) = dir.parent() {
+                let pc = parent.join(trimmed);
+                if pc.is_file() {
+                    return pc;
+                }
+            }
+        }
+        if let Some(paths) = &self.last_backlot_paths {
+            let p1 = paths.packs_dir.join(trimmed);
+            if p1.is_file() {
+                return p1;
+            }
+            let p2 = paths.packs_dir.join(trimmed).join("body.bmesh");
+            if p2.is_file() {
+                return p2;
+            }
+        }
+        direct
+    }
+
+    /// Load/bind or clear a live `.bmesh` custom body mesh for `actor_handle` and update vanilla visibility.
+    pub fn apply_custom_body_request(
+        &mut self,
+        actor_handle: u64,
+        bmesh_path: Option<String>,
+        hide_vanilla: bool,
+        cutaway_mode: bool,
+    ) -> StudioIpcResponse {
+        let gpu_compute_active = backlot_native::global_custom_mesh_queue().is_gpu_compute_active();
+        let Some(actor_h) = self.resolve_custom_body_actor(actor_handle) else {
+            return StudioIpcResponse::CustomBodyStatus {
+                ok: false,
+                actor_handle,
+                active: false,
+                vertex_count: 0,
+                morph_count: 0,
+                gpu_compute_active,
+                message: "no matching live actor found".into(),
+            };
+        };
+
+        let Some(raw_path) = bmesh_path else {
+            let removed = self.active_custom_bodies.remove(&actor_h);
+            if removed.as_ref().is_some_and(|e| e.hide_vanilla) {
+                self.set_actor_native_visibility(actor_h, true);
+            }
+            if self.active_custom_bodies.is_empty() {
+                let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
+                    dst.clear_for_tick(
+                        self.last_tick,
+                        [
+                            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                            0.0, 1.0,
+                        ],
+                        [0.0; 3],
+                    );
+                });
+                self.last_custom_mesh_nonempty = false;
+            }
+            return StudioIpcResponse::CustomBodyStatus {
+                ok: true,
+                actor_handle: u64::from(actor_h.raw),
+                active: false,
+                vertex_count: 0,
+                morph_count: 0,
+                gpu_compute_active,
+                message: if removed.is_some() {
+                    format!("cleared custom body for actor {} and restored vanilla visibility", actor_h.raw)
+                } else {
+                    format!("actor {} had no active custom body", actor_h.raw)
+                },
+            };
+        };
+
+        let resolved = self.resolve_bmesh_path(&raw_path);
+        let asset = match BodyMeshAsset::load_from_file(&resolved) {
+            Ok(a) => a,
+            Err(err) => {
+                return StudioIpcResponse::CustomBodyStatus {
+                    ok: false,
+                    actor_handle: u64::from(actor_h.raw),
+                    active: self.active_custom_bodies.contains_key(&actor_h),
+                    vertex_count: 0,
+                    morph_count: 0,
+                    gpu_compute_active,
+                    message: format!("failed to load `{}`: {err}", resolved.display()),
+                };
+            }
+        };
+
+        let vertex_count = asset.vertices.len() as u32;
+        let morph_count = asset.morphs.len() as u16;
+        let resolved_str = resolved.display().to_string();
+        self.set_actor_native_visibility(actor_h, !hide_vanilla);
+        self.active_custom_bodies.insert(
+            actor_h,
+            LiveCustomBodyEntry {
+                asset: Arc::new(asset),
+                hide_vanilla,
+                cutaway_mode,
+            },
+        );
+        self.publish_custom_meshes(self.last_tick);
+
+        StudioIpcResponse::CustomBodyStatus {
+            ok: true,
+            actor_handle: u64::from(actor_h.raw),
+            active: true,
+            vertex_count,
+            morph_count,
+            gpu_compute_active: backlot_native::global_custom_mesh_queue().is_gpu_compute_active(),
+            message: format!(
+                "bound custom body `{}` to actor {} (hide_vanilla={}, cutaway={})",
+                resolved_str, actor_h.raw, hide_vanilla, cutaway_mode
+            ),
+        }
+    }
+
+    fn publish_custom_meshes(&mut self, tick: TickId) {
+        if !self.main_snapshot.actors.is_empty() && !self.active_custom_bodies.is_empty() {
+            let stale: Vec<EntityHandle> = self
+                .active_custom_bodies
+                .keys()
+                .copied()
+                .filter(|h| !self.main_snapshot.actors.iter().any(|a| a.handle == *h))
+                .collect();
+            for h in stale {
+                if let Some(entry) = self.active_custom_bodies.remove(&h) {
+                    if entry.hide_vanilla {
+                        self.set_actor_native_visibility(h, true);
+                    }
+                }
+            }
+        }
+
+        if self.active_custom_bodies.is_empty() {
+            if self.last_custom_mesh_nonempty {
+                let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
+                    dst.clear_for_tick(
+                        tick,
+                        [
+                            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                            0.0, 1.0,
+                        ],
+                        [0.0; 3],
+                    );
+                });
+                self.last_custom_mesh_nonempty = false;
+            }
+            return;
+        }
+
+        let (vw, vh) = backlot_native::global_overlay_queue().viewport_size();
+        let Some((cam_proj, cam_eye)) =
+            camera_projection_from_snapshot(&self.main_snapshot, vw, vh)
+        else {
+            return;
+        };
+        let view_proj = cam_proj.view_proj.to_cols_array();
+        let deform_buf = self.runner.active_deform_buffer();
+        let morph_map = self.runner.active_morph_weights();
+        let mut bone_tfs_scratch: Vec<(u16, TransformPod)> = Vec::with_capacity(64);
+        let mut drew_any = false;
+
+        let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
+            dst.clear_for_tick(tick, view_proj, cam_eye);
+            for (draw_slot, (&actor_h, entry)) in self
+                .active_custom_bodies
+                .iter()
+                .take(backlot_native::MAX_TIER2_ACTORS)
+                .enumerate()
+            {
+                let Some(actor_snap) = self
+                    .main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == actor_h)
+                else {
+                    continue;
+                };
+                bone_tfs_scratch.clear();
+                bone_tfs_scratch.push((SKEL_ROOT, actor_snap.root));
+                bone_tfs_scratch.extend_from_slice(self.main_snapshot.bones_for(actor_snap));
+
+                let weights = morph_map.get(&actor_h).copied().unwrap_or_default();
+                let skinned = skin_and_morph_bmesh_from_pods(&entry.asset, &bone_tfs_scratch, &weights);
+                if skinned.is_empty() || entry.asset.indices.is_empty() {
+                    continue;
+                }
+
+                let base_v_off = dst.vertices.len() as u32;
+                let base_i_off = dst.indices.len() as u32;
+                dst.vertices.reserve(skinned.len());
+                for v in &skinned {
+                    dst.vertices.push(backlot_native::NativeDeformVertexPod::with_region_and_material(
+                        v.pos,
+                        v.normal,
+                        v.region_mask,
+                        v.material_id,
+                    ));
+                }
+                dst.indices.reserve(entry.asset.indices.len());
+                for &idx in &entry.asset.indices {
+                    dst.indices.push(base_v_off + idx);
+                }
+
+                let (cutaway_plane, flags) = if entry.cutaway_mode {
+                    let axis = vec3_normalize_or(
+                        quat_rotate_vec3(actor_snap.root.rotation, [1.0, 0.0, 0.0]),
+                        [1.0, 0.0, 0.0],
+                    );
+                    let pelvis_pos = bone_tfs_scratch
+                        .iter()
+                        .find_map(|&(id, tf)| (id == SKEL_PELVIS).then_some(tf.position))
+                        .unwrap_or(actor_snap.root.position);
+                    let d = vec3_dot(axis, pelvis_pos);
+                    (
+                        [axis[0], axis[1], axis[2], d],
+                        backlot_native::CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE,
+                    )
+                } else {
+                    ([0.0; 4], 0)
+                };
+
+                dst.actors.push(backlot_native::CustomMeshActorDraw {
+                    actor_slot: draw_slot as u32,
+                    vertex_offset: base_v_off,
+                    vertex_count: skinned.len() as u32,
+                    index_offset: base_i_off,
+                    index_count: entry.asset.indices.len() as u32,
+                    cutaway_plane,
+                    flags,
+                });
+
+                if let Some(src_entry) = deform_buf.actors.iter().find(|e| e.actor_id == actor_h) {
+                    for pod in deform_buf
+                        .iter_primitives_for_slot(src_entry.actor_slot)
+                        .take(backlot_native::MAX_TIER2_PRIMITIVES_PER_ACTOR)
+                    {
+                        let mut npod =
+                            backlot_native::NativeDeformFieldPod::from_bytes(&pod.to_bytes());
+                        npod.actor_slot = draw_slot as u32;
+                        dst.deform_fields.push(npod);
+                    }
+                }
+                drew_any = true;
+            }
+        });
+        self.last_custom_mesh_nonempty = drew_any;
     }
 
     /// Return the most recent [`VoiceParamUpdate`] dispatched to [`AudioEngine::set_foley_params`].
@@ -3213,6 +3595,22 @@ impl<B: GameBridge> RuntimeHost<B> {
         for (actor_raw, prop_models, tx) in batch.rig_calibrations {
             let result = self.bridge.export_rig_calibration(actor_raw, &prop_models);
             let _ = tx.send(result);
+            applied += 1;
+        }
+        for (actor_handle, bmesh_path, hide_vanilla, cutaway_mode, tx) in batch.custom_bodies {
+            let resp =
+                self.apply_custom_body_request(actor_handle, bmesh_path, hide_vanilla, cutaway_mode);
+            let _ = tx.send(resp);
+            applied += 1;
+        }
+        for (scene_id, actor_handles, tx) in batch.scene_starts {
+            let resp = self.apply_start_scene_ipc(&scene_id, &actor_handles);
+            let _ = tx.send(resp);
+            applied += 1;
+        }
+        for (scene_id, tx) in batch.scene_stops {
+            let resp = self.apply_stop_scene_ipc(scene_id);
+            let _ = tx.send(resp);
             applied += 1;
         }
         for vk in batch.injected_keys {
@@ -5859,6 +6257,121 @@ impl<B: GameBridge> RuntimeHost<B> {
         Ok(env)
     }
 
+    /// Start a loaded scene directly over Studio IPC, resolving bare or `pack:scene` IDs and
+    /// auto-binding `[player, focused_or_nearest_npc]` when `actor_handles` is empty.
+    pub fn apply_start_scene_ipc(
+        &mut self,
+        scene_id: &str,
+        actor_handles: &[u32],
+    ) -> StudioIpcResponse {
+        let trimmed = scene_id.trim();
+        if trimmed.is_empty() {
+            return StudioIpcResponse::ActionAck {
+                ok: false,
+                message: "StartScene requires a non-empty scene_id".into(),
+            };
+        }
+        let resolved = {
+            let snap = self.manifests.current();
+            let direct_hash = hash_canonical_str(trimmed);
+            snap.scenes
+                .get(&direct_hash)
+                .map(|s| (direct_hash, s.roles.iter().map(|r| r.slot.clone()).collect::<Vec<_>>()))
+                .or_else(|| {
+                    snap.scenes
+                        .iter()
+                        .find(|(_, s)| {
+                            s.id.eq_ignore_ascii_case(trimmed)
+                                || s.id.ends_with(&format!(":{trimmed}"))
+                        })
+                        .map(|(&h, s)| (h, s.roles.iter().map(|r| r.slot.clone()).collect::<Vec<_>>()))
+                })
+        };
+        let Some((scene_hash, role_slots)) = resolved else {
+            return StudioIpcResponse::ActionAck {
+                ok: false,
+                message: format!("scene `{trimmed}` not found in loaded manifests"),
+            };
+        };
+        let mut role_bindings = BTreeMap::new();
+        if actor_handles.is_empty() {
+            if let Some(slot0) = role_slots.first() {
+                if let Some(p) = self.resolve_custom_body_actor(1) {
+                    role_bindings.insert(slot0.clone(), p);
+                }
+            }
+            if let Some(slot1) = role_slots.get(1) {
+                if let Some(t) = self.resolve_custom_body_actor(0) {
+                    if !role_bindings.values().any(|&h| h == t) {
+                        role_bindings.insert(slot1.clone(), t);
+                    }
+                }
+            }
+        } else {
+            for (slot, &raw_h) in role_slots.iter().zip(actor_handles.iter()) {
+                let h = match raw_h {
+                    0 => self.resolve_custom_body_actor(0),
+                    1 => self.resolve_custom_body_actor(1),
+                    other => self.resolve_custom_body_actor(u64::from(other)),
+                };
+                if let Some(actor_h) = h {
+                    role_bindings.insert(slot.clone(), actor_h);
+                }
+            }
+        }
+        if role_bindings.len() < role_slots.len() {
+            return StudioIpcResponse::ActionAck {
+                ok: false,
+                message: format!(
+                    "insufficient actors to bind scene `{trimmed}`: bound {}/{} roles",
+                    role_bindings.len(),
+                    role_slots.len()
+                ),
+            };
+        }
+        match self.start_scene(scene_hash, role_bindings.clone(), None) {
+            Some(sid) => StudioIpcResponse::ActionAck {
+                ok: true,
+                message: format!("started scene `{trimmed}` (instance={sid}, roles={role_bindings:?})"),
+            },
+            None => StudioIpcResponse::ActionAck {
+                ok: false,
+                message: format!("runner rejected start_scene for `{trimmed}`"),
+            },
+        }
+    }
+
+    /// Stop one active scene by instance ID, or stop all active scenes when `scene_id` is `None`.
+    pub fn apply_stop_scene_ipc(&mut self, scene_id: Option<u64>) -> StudioIpcResponse {
+        match scene_id {
+            Some(sid) => {
+                let ok = self.abort_scene(sid);
+                StudioIpcResponse::ActionAck {
+                    ok,
+                    message: if ok {
+                        format!("stopped scene instance {sid}")
+                    } else {
+                        format!("scene instance {sid} is not active")
+                    },
+                }
+            }
+            None => {
+                self.runner.active_scene_ids(&mut self.active_scene_ids_scratch);
+                let sids = self.active_scene_ids_scratch.clone();
+                let mut count = 0usize;
+                for sid in sids {
+                    if self.abort_scene(sid) {
+                        count += 1;
+                    }
+                }
+                StudioIpcResponse::ActionAck {
+                    ok: true,
+                    message: format!("stopped {count} active scene(s)"),
+                }
+            }
+        }
+    }
+
     pub fn start_scene(
         &mut self,
         scene_hash: InternedId,
@@ -8017,6 +8530,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     });
                 }
             }
+            self.publish_custom_meshes(tick);
             for marker in self.runner.drain_bclip_markers() {
                 if marker.kind == BclipMarkerKind::AudioCue && !marker.name.is_empty() {
                     self.audio_cue_names
@@ -9845,52 +10359,53 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         if !should_project {
             return None;
         }
-        if let Some(listener) = self.host.main_snapshot.listener_transform {
-            let [qx, qy, qz, qw] = listener.rotation;
-            let fwd = [
-                2.0 * (qx * qy - qw * qz),
-                1.0 - 2.0 * (qx * qx + qz * qz),
-                2.0 * (qy * qz + qw * qx),
-            ];
-            let up = [
-                2.0 * (qx * qz + qw * qy),
-                2.0 * (qy * qz - qw * qx),
-                1.0 - 2.0 * (qx * qx + qy * qy),
-            ];
-            let fov = if self.host.main_snapshot.camera_fov_deg >= 10.0 {
-                self.host.main_snapshot.camera_fov_deg
-            } else {
-                50.0
-            };
-            return Some(backlot_native::CameraProjection::from_pose(
-                listener.position,
-                fwd,
-                up,
-                fov,
-                vw,
-                vh,
-            ));
-        }
-        let player = self
-            .host
-            .main_snapshot
-            .actors
-            .iter()
-            .find(|a| a.handle == self.host.main_snapshot.player_handle)
-            .or_else(|| self.host.main_snapshot.actors.first())?;
-        let pos = player.root.position;
-        let eye = [pos[0], pos[1] - 3.5, pos[2] + 1.6];
-        let target = [pos[0], pos[1], pos[2] + 1.0];
-        let fwd = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
-        Some(backlot_native::CameraProjection::from_pose(
-            eye,
-            fwd,
-            [0.0, 0.0, 1.0],
-            60.0,
-            vw,
-            vh,
-        ))
+        camera_projection_from_snapshot(&self.host.main_snapshot, vw, vh).map(|(p, _)| p)
     }
+}
+
+fn camera_projection_from_snapshot(
+    snapshot: &WorldSnapshot,
+    vw: u32,
+    vh: u32,
+) -> Option<(backlot_native::CameraProjection, [f32; 3])> {
+    if let Some(listener) = snapshot.listener_transform {
+        let [qx, qy, qz, qw] = listener.rotation;
+        let fwd = [
+            2.0 * (qx * qy - qw * qz),
+            1.0 - 2.0 * (qx * qx + qz * qz),
+            2.0 * (qy * qz + qw * qx),
+        ];
+        let up = [
+            2.0 * (qx * qz + qw * qy),
+            2.0 * (qy * qz - qw * qx),
+            1.0 - 2.0 * (qx * qx + qy * qy),
+        ];
+        let fov = if snapshot.camera_fov_deg >= 10.0 {
+            snapshot.camera_fov_deg
+        } else {
+            50.0
+        };
+        return Some((
+            backlot_native::CameraProjection::from_pose(listener.position, fwd, up, fov, vw, vh),
+            listener.position,
+        ));
+    }
+    let player = snapshot
+        .actors
+        .iter()
+        .find(|a| a.handle == snapshot.player_handle)
+        .or_else(|| snapshot.actors.first())?;
+    let pos = player.root.position;
+    let eye = [pos[0], pos[1] - 3.5, pos[2] + 1.6];
+    let target = [pos[0], pos[1], pos[2] + 1.0];
+    let fwd = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+    Some((
+        backlot_native::CameraProjection::from_pose(eye, fwd, [0.0, 0.0, 1.0], 60.0, vw, vh),
+        eye,
+    ))
+}
+
+impl<B: GameBridge> LiveBootstrapSession<B> {
 
     /// Returns `true` when the continuous anti-cheat or Online network session gate tripped.
     pub fn is_halted_by_safety_gate(&self) -> bool {
@@ -17212,5 +17727,74 @@ bone_mask = "full"
         q.set_viewport_size(1920, 1080);
         session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn custom_body_ipc_loads_bmesh_skins_morphs_and_clears_cleanly() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_actor = bridge.spawn_actor(42, TransformPod::IDENTITY, skel, false);
+        bridge.set_actor_bones(h_actor, default_biped_bones(TransformPod::IDENTITY, skel));
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.main_snapshot = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        host.bridge.capture_snapshot(1, &mut host.main_snapshot);
+
+        // Save the generated 3-orifice `.bmesh` from custom-body-qa (or construct a compact valid asset).
+        let repo_bmesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs/custom-body-qa/packs/backlot.poc.custom-body-qa/body.bmesh");
+        assert!(
+            repo_bmesh.is_file(),
+            "expected custom-body-qa body.bmesh at {}",
+            repo_bmesh.display()
+        );
+
+        let resp_bind = host.apply_custom_body_request(
+            u64::from(h_actor.raw),
+            Some(repo_bmesh.to_string_lossy().into_owned()),
+            true,
+            true,
+        );
+        match resp_bind {
+            StudioIpcResponse::CustomBodyStatus {
+                ok,
+                actor_handle,
+                active,
+                vertex_count,
+                morph_count,
+                ..
+            } => {
+                assert!(ok && active);
+                assert_eq!(actor_handle, u64::from(h_actor.raw));
+                assert!(vertex_count > 100);
+                assert_eq!(morph_count, 15);
+            }
+            other => panic!("unexpected bind response: {other:?}"),
+        }
+
+        // Verify custom mesh queue received non-empty vertices, indices, and cutaway flag.
+        let custom_q = backlot_native::global_custom_mesh_queue();
+        let guard = custom_q.acquire_packet();
+        assert_eq!(guard.actors.len(), 1);
+        assert!(guard.vertices.len() > 100);
+        assert!(!guard.indices.is_empty());
+        assert_eq!(
+            guard.actors[0].flags & backlot_native::CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE,
+            backlot_native::CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE
+        );
+        drop(guard);
+
+        // Clear and confirm empty packet clears custom draws cleanly.
+        let resp_clear = host.apply_custom_body_request(u64::from(h_actor.raw), None, false, false);
+        assert!(matches!(
+            resp_clear,
+            StudioIpcResponse::CustomBodyStatus {
+                ok: true,
+                active: false,
+                ..
+            }
+        ));
+        let guard_after = custom_q.acquire_packet();
+        assert!(guard_after.actors.is_empty());
     }
 }

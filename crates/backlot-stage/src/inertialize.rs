@@ -54,6 +54,10 @@ pub struct InertializeBoneState {
     pub dead_blend_active: bool,
     /// Velocity-safe half-life (seconds) computed for the active dead-blend transition.
     pub dead_blend_half_life_sec: f32,
+    /// `true` when this bone dropped out of the active target pose and is releasing via weight decay.
+    pub dropped: bool,
+    /// Remaining override weight (`1.0 -> 0.0`) while `dropped == true`.
+    pub drop_weight: f32,
 }
 
 impl Default for InertializeBoneState {
@@ -70,6 +74,8 @@ impl Default for InertializeBoneState {
             has_last_pos: false,
             dead_blend_active: false,
             dead_blend_half_life_sec: 0.0,
+            dropped: false,
+            drop_weight: 1.0,
         }
     }
 }
@@ -383,6 +389,8 @@ impl ActorInertializer {
                     has_last_pos,
                     dead_blend_active,
                     dead_blend_half_life_sec,
+                    dropped: false,
+                    drop_weight: 1.0,
                 },
             );
         }
@@ -629,6 +637,8 @@ impl ActorInertializer {
             let target_rot = target_rot_opt.unwrap_or(Quat::IDENTITY);
             let existed = self.states.contains_key(&ov.bone_id);
             let state = self.states.entry(ov.bone_id).or_default();
+            state.dropped = false;
+            state.drop_weight = 1.0;
 
             // Runtime loop-seam discontinuity guard: if an already-tracked bone's target jumps
             // by > 90 deg in a single frame without an explicit `capture_transition`, engage
@@ -764,53 +774,36 @@ impl ActorInertializer {
 
             for bone_id in extra_ids {
                 if let Some(state) = self.states.get_mut(&bone_id) {
-                    // Do not decay dropped bones' translation toward `[0, 0, 0]`.
+                    // Hold dropped bones at their last pose and smoothly decay override weight
+                    // to `0.0` so partial layers hand back cleanly instead of snapping to identity.
+                    state.dropped = true;
                     state.pos_offset = Vec3::ZERO;
                     state.pos_vel = Vec3::ZERO;
+                    state.rot_offset = Vec3::ZERO;
+                    state.rot_vel = Vec3::ZERO;
                     let rot_half_life = if state.dead_blend_active {
                         self.half_life_sec.max(state.dead_blend_half_life_sec)
                     } else {
                         self.half_life_sec
                     };
-                    let (mut new_rot_off, mut new_rot_vel) = damper_exact_vec3(
-                        state.rot_offset,
-                        state.rot_vel,
-                        rot_half_life,
-                        safe_dt,
-                    );
-                    let mut out_rot = scaled_axis_to_quat(new_rot_off);
-                    if state.dead_blend_active && safe_dt > 1e-6 {
-                        let max_step_rad = self.max_angular_vel_rad_per_sec * safe_dt;
-                        let step_angle = state.last_rot.angle_between(out_rot);
-                        if step_angle.is_finite() && step_angle > max_step_rad + 1e-6 {
-                            let frac = (max_step_rad / step_angle).clamp(0.0, 1.0);
-                            let mut dst = out_rot;
-                            if state.last_rot.dot(dst) < 0.0 {
-                                dst = -dst;
-                            }
-                            out_rot = sanitize_quat(state.last_rot.slerp(dst, frac));
-                            new_rot_off = sanitize_vec3(quat_to_scaled_axis(out_rot));
-                            new_rot_vel = clamp_dead_blend_vel_monotone(
-                                new_rot_off,
-                                new_rot_vel,
-                                rot_half_life,
-                                self.max_angular_vel_rad_per_sec,
-                            );
-                        }
+                    if safe_dt > 0.0 {
+                        let decay_tau = (rot_half_life / std::f32::consts::LN_2).max(0.02);
+                        state.drop_weight =
+                            (state.drop_weight * (-safe_dt / decay_tau).exp()).clamp(0.0, 1.0);
                     }
-                    state.rot_offset = new_rot_off;
-                    state.rot_vel = new_rot_vel;
-
+                    let out_rot = sanitize_quat(state.last_rot);
                     update_bone_velocity(state, None, out_rot, safe_dt, true);
 
-                    if !is_state_converged(state) {
+                    if state.drop_weight > 1e-3 {
                         out.push(BonePoseOverride {
                             bone_id,
                             local_translation: None,
                             local_rotation: Some(out_rot.to_array()),
                             local_scale: None,
-                            weight: 1.0,
+                            weight: state.drop_weight,
                         });
+                    } else {
+                        state.drop_weight = 0.0;
                     }
                 }
             }
@@ -959,7 +952,8 @@ fn update_bone_velocity(
 }
 
 fn is_state_converged(state: &InertializeBoneState) -> bool {
-    state.pos_offset.length() < CONVERGENCE_EPS
+    (!state.dropped || state.drop_weight <= 1e-3)
+        && state.pos_offset.length() < CONVERGENCE_EPS
         && state.pos_vel.length() < CONVERGENCE_EPS
         && state.rot_offset.length() < CONVERGENCE_EPS
         && state.rot_vel.length() < CONVERGENCE_EPS
@@ -1425,11 +1419,49 @@ mod tests {
             );
             seam_prev_rot = cur_rot;
         }
-        assert!(
-            seam_prev_rot.angle_between(target_rot).to_degrees() < 0.25,
-            "loop-seam 165 deg jump must converge smoothly"
-        );
+        assert!(seam_prev_rot.angle_between(target_rot).to_degrees() < 0.25);
         assert!(seam_peak_vel <= max_w + 1e-2);
         assert!(!seam_init.is_active());
+    }
+
+    #[test]
+    fn dropped_bone_holds_last_rotation_and_decays_weight_to_zero() {
+        let mut init = ActorInertializer::with_config(InertializeConfig {
+            half_life_sec: 0.06,
+            max_angular_vel_rad_per_sec: DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC,
+        });
+        let q90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let q_target = Quat::from_rotation_z(80.0_f32.to_radians());
+        let prev_pose = vec![make_override(SKEL_HEAD, None, q90)];
+        let target_pose = vec![make_override(SKEL_HEAD, None, q_target)];
+        init.capture_transition(&prev_pose, &target_pose, 0.06);
+
+        let dt = 1.0 / 60.0;
+        init.apply_and_advance(&target_pose, dt);
+        assert!(init.is_active());
+
+        let mut weights = Vec::new();
+        for frame in 0..45 {
+            // Drop SKEL_HEAD completely from the incoming target pose (partial clip handback).
+            let out = init.apply_and_advance(&[], dt);
+            if let Some(ov) = out.iter().find(|o| o.bone_id == SKEL_HEAD) {
+                let r = Quat::from_array(ov.local_rotation.unwrap()).normalize();
+                let drift_from_q90_deg = r.angle_between(q90).to_degrees();
+                assert!(
+                    drift_from_q90_deg < 12.0,
+                    "frame {frame}: dropped bone must hold last pose instead of snapping to identity (drift={drift_from_q90_deg:.2} deg)"
+                );
+                weights.push(ov.weight);
+            }
+        }
+        assert!(weights.len() >= 5, "dropped bone should fade out smoothly over several ticks");
+        assert!(
+            weights.windows(2).all(|w| w[1] < w[0]),
+            "dropped bone override weight must decay strictly monotonically: {weights:?}"
+        );
+        for _ in 0..60 {
+            init.apply_and_advance(&[], dt);
+        }
+        assert!(!init.is_active(), "inertializer must deactivate once dropped weight decays below eps");
     }
 }

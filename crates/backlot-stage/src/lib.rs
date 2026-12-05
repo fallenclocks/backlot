@@ -6,6 +6,7 @@ pub mod anim_layer;
 #[cfg(any(test, feature = "mock"))]
 pub mod audit;
 pub mod bclip;
+pub mod body_mesh;
 pub mod body_profile;
 pub mod body_proxy;
 pub mod body_swap;
@@ -70,6 +71,7 @@ pub use bclip::{
     BclipMarker, BclipMarkerKind, BclipTrack, RootMotionSample, SampledClipPose, BCLIP_VERSION,
     MAX_BCLIP_BONES, MAX_BCLIP_BYTES, MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
 };
+pub use body_mesh::*;
 pub use body_profile::{
     classify_aux_bone_role, load_body_profile_from_file, parse_body_profile_toml,
     BodyMetricsDeltaMm, BodyMetricsMmSpec, BodyProfileError, BodyProfileMatch, BodyProfileMeta,
@@ -107,17 +109,19 @@ pub use contact_driver::{
 };
 pub use contact_synth::*;
 pub use corridor::{
-    eval_cubic_hermite, eval_elliptical_funnel_radii, eval_elliptical_radial_norm,
-    eval_entry_yield_gate, eval_keep_out_deflection, eval_pre_entry_funnel_weight_with_depth,
-    resolve_semantic_landmark_with_profile, sample_corridor_hermite_spline,
-    sample_corridor_hermite_spline_at_depth, select_best_corridor, solve_corridor_contact,
+    compute_tapered_shoulder_stop_depth, eval_cubic_hermite, eval_elliptical_funnel_radii,
+    eval_elliptical_radial_norm, eval_entry_yield_gate, eval_keep_out_deflection,
+    eval_pre_entry_funnel_weight_with_depth, resolve_semantic_landmark_with_profile,
+    sample_corridor_hermite_spline, sample_corridor_hermite_spline_at_depth,
+    sample_tapered_probe_radius_at_station, select_best_corridor, solve_corridor_contact,
     solve_corridor_contact_extended, solve_corridor_contact_scaled,
-    solve_corridor_contact_with_funnel, ChainProbeGeometry, CorridorBiomechanics,
-    CorridorCandidate, CorridorConeHysteresisConfig, CorridorContactTelemetry,
-    CorridorExtendedOptions, CorridorExtendedOutput, CorridorFunnelConfig, CorridorGeometry,
-    CorridorHysteresisState, CorridorSelectionConfig, CorridorSelectionResult, CorridorSolveInput,
-    CorridorSolveOutput, DepthWaypoint, DerivedCorridorTuning, HandGripConformingConfig,
-    HandGripConformingOutput,
+    solve_corridor_contact_tapered, solve_corridor_contact_with_funnel, ChainProbeGeometry,
+    CorridorBiomechanics, CorridorCandidate, CorridorConeHysteresisConfig,
+    CorridorContactTelemetry, CorridorExtendedOptions, CorridorExtendedOutput,
+    CorridorFunnelConfig, CorridorGeometry, CorridorHysteresisState, CorridorSelectionConfig,
+    CorridorSelectionResult, CorridorSolveInput, CorridorSolveOutput, DepthWaypoint,
+    DerivedCorridorTuning, HandGripConformingConfig, HandGripConformingOutput,
+    TaperedCorridorOutput, TaperedProbeSpec,
 };
 pub use deform_field::{
     deform_falloff_c2, deform_mesh_vertices_cpu, deform_mesh_vertices_cpu_into,

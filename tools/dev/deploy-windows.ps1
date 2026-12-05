@@ -65,7 +65,8 @@ if ($IncludePocs) {
         "freecam\packs\backlot.poc.freecam",
         "floss-emote\packs\backlot.poc.floss",
         "tonic-care\packs\backlot.poc.tonic-care",
-        "corridor-qa\packs\backlot.poc.corridor-qa"
+        "corridor-qa\packs\backlot.poc.corridor-qa",
+        "custom-body-qa\packs\backlot.poc.custom-body-qa"
     )) {
         $full = Join-Path $PocRoot $packSrc
         if (Test-Path $full) {

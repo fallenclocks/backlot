@@ -41,6 +41,29 @@ pub type PendingRigCalibration = (
     std::sync::mpsc::SyncSender<Result<backlot_bridge::RigCalibration, String>>,
 );
 
+/// Queued `SetActorCustomBody` request `(actor_handle, bmesh_path, hide_vanilla, cutaway_mode, reply)`
+/// drained on the live runtime tick.
+pub type PendingCustomBodySet = (
+    u64,
+    Option<String>,
+    bool,
+    bool,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
+/// Queued `StartScene` request `(scene_id, actor_handles, reply)`.
+pub type PendingSceneStart = (
+    String,
+    Vec<u32>,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
+/// Queued `StopScene` request `(scene_id, reply)`.
+pub type PendingSceneStop = (
+    Option<u64>,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
 /// Per-connection socket read/write timeout (accepted sockets are forced back to blocking mode).
 pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -64,6 +87,9 @@ pub struct LiveIpcState {
     pub pending_native_calls: Vec<PendingNativeCall>,
     pub pending_skeleton_inspects: Vec<PendingSkeletonInspect>,
     pub pending_rig_calibrations: Vec<PendingRigCalibration>,
+    pub pending_custom_bodies: Vec<PendingCustomBodySet>,
+    pub pending_scene_starts: Vec<PendingSceneStart>,
+    pub pending_scene_stops: Vec<PendingSceneStop>,
     pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
@@ -429,7 +455,7 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             StudioIpcResponse::NativeCallBatchResult { results }
         }
         StudioIpcRequest::GetNativeTrace { limit } => {
-            let max_entries = if limit == 0 { 64 } else { limit.clamp(1, 128) };
+            let max_entries = if limit == 0 { 64 } else { limit.clamp(1, 256) };
             let skip = guard.native_traces.len().saturating_sub(max_entries);
             let entries = guard.native_traces.iter().skip(skip).cloned().collect();
             StudioIpcResponse::NativeTrace { entries }
@@ -493,6 +519,55 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 Err(_) => StudioIpcResponse::Error {
                     message: "timed out waiting for live script fiber to export rig calibration"
                         .into(),
+                },
+            }
+        }
+        StudioIpcRequest::SetActorCustomBody {
+            actor_handle,
+            bmesh_path,
+            hide_vanilla,
+            cutaway_mode,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard.pending_custom_bodies.push((
+                actor_handle,
+                bmesh_path,
+                hide_vanilla,
+                cutaway_mode,
+                tx,
+            ));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live runtime to apply custom body mesh".into(),
+                },
+            }
+        }
+        StudioIpcRequest::StartScene {
+            scene_id,
+            actor_handles,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard
+                .pending_scene_starts
+                .push((scene_id, actor_handles, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live runtime to start scene".into(),
+                },
+            }
+        }
+        StudioIpcRequest::StopScene { scene_id } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard.pending_scene_stops.push((scene_id, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live runtime to stop scene".into(),
                 },
             }
         }

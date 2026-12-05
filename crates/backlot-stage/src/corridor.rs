@@ -883,6 +883,96 @@ pub struct CorridorExtendedOutput {
     pub hand_grip: HandGripConformingOutput,
 }
 
+/// Tapered probe cross-section specification ordered from distal tip (`s = 0`)
+/// to proximal base (`s = probe_length_m`) for dynamic entry-rim radius tracking
+/// and hard axial shoulder-stop clamping.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TaperedProbeSpec<'a> {
+    pub segment_radii_tip_to_base_m: &'a [f32],
+    pub probe_length_m: f32,
+    pub max_safe_dilation_m: Option<f32>,
+}
+
+/// Output from [`solve_corridor_contact_tapered`], bundling [`CorridorExtendedOutput`]
+/// with the active entry-rim radius, shoulder-stop engagement flag, and effective depth cap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaperedCorridorOutput {
+    pub base: CorridorExtendedOutput,
+    pub rim_radius_at_entry_m: f32,
+    pub shoulder_stop_engaged: bool,
+    pub effective_max_depth_m: f32,
+}
+
+/// Sample piecewise-linear tapered probe radius (meters) at axial distance `station_from_tip_m`
+/// along `[0, probe_length_m]`, where `radii_tip_to_base` runs from tip (`index 0`) to base (`last`).
+///
+/// Returns `None` when `radii_tip_to_base` is empty, `station_from_tip_m` is non-finite, or
+/// a multi-station profile has non-positive/non-finite `probe_length_m`.
+pub fn sample_tapered_probe_radius_at_station(
+    radii_tip_to_base: &[f32],
+    probe_length_m: f32,
+    station_from_tip_m: f32,
+) -> Option<f32> {
+    if radii_tip_to_base.is_empty() || !station_from_tip_m.is_finite() {
+        return None;
+    }
+    if radii_tip_to_base.len() == 1 {
+        let r = radii_tip_to_base[0];
+        return (r.is_finite() && r >= 0.0).then_some(r);
+    }
+    if !probe_length_m.is_finite() || probe_length_m <= 1e-6 {
+        return None;
+    }
+    let u = (station_from_tip_m / probe_length_m).clamp(0.0, 1.0);
+    let max_idx = (radii_tip_to_base.len() - 1) as f32;
+    let idx_f = (u * max_idx).clamp(0.0, max_idx);
+    let i0 = (idx_f.floor() as usize).min(radii_tip_to_base.len() - 1);
+    let i1 = (i0 + 1).min(radii_tip_to_base.len() - 1);
+    let frac = (idx_f - i0 as f32).clamp(0.0, 1.0);
+    let r0 = sanitize_non_neg(radii_tip_to_base[i0], 0.0);
+    let r1 = sanitize_non_neg(radii_tip_to_base[i1], 0.0);
+    Some(r0 + (r1 - r0) * frac)
+}
+
+/// Find the smallest axial station `s in [0, probe_length_m]` where linear interpolation of
+/// `radii_tip_to_base` crosses above `max_safe_dilation_m`.
+///
+/// Returns `Some(0.0)` if the probe is already wider than `max_safe_dilation_m` at the tip
+/// (or begins increasing past it at `s = 0`), and `None` if it never exceeds `max_safe_dilation_m`.
+pub fn compute_tapered_shoulder_stop_depth(
+    radii_tip_to_base: &[f32],
+    probe_length_m: f32,
+    max_safe_dilation_m: f32,
+) -> Option<f32> {
+    if radii_tip_to_base.is_empty() || !max_safe_dilation_m.is_finite() {
+        return None;
+    }
+    let safe_limit = max_safe_dilation_m.max(0.0);
+    let r_tip = sanitize_non_neg(radii_tip_to_base[0], 0.0);
+    if r_tip > safe_limit {
+        return Some(0.0);
+    }
+    let n = radii_tip_to_base.len();
+    if n == 1 || !probe_length_m.is_finite() || probe_length_m <= 1e-6 {
+        return None;
+    }
+    let seg_len = probe_length_m / (n - 1) as f32;
+    for i in 0..(n - 1) {
+        let r0 = sanitize_non_neg(radii_tip_to_base[i], 0.0);
+        let r1 = sanitize_non_neg(radii_tip_to_base[i + 1], 0.0);
+        let s0 = i as f32 * seg_len;
+        if r0 > safe_limit {
+            return Some(s0.clamp(0.0, probe_length_m));
+        }
+        if r0 <= safe_limit && r1 > safe_limit {
+            let span = (r1 - r0).max(1e-8);
+            let frac = ((safe_limit - r0) / span).clamp(0.0, 1.0);
+            return Some((s0 + frac * seg_len).clamp(0.0, probe_length_m));
+        }
+    }
+    None
+}
+
 /// Evaluate a 2-point Cubic Hermite spline segment `(p0, m0) -> (p1, m1)` at `t in [0, 1]`,
 /// returning `(position, unit_tangent)`.
 pub fn eval_cubic_hermite(p0: Vec3, m0: Vec3, p1: Vec3, m1: Vec3, t: f32) -> (Vec3, Vec3) {
@@ -1183,7 +1273,11 @@ type CorridorKnot = (f32, Vec3, Option<Vec3>, f32);
 
 fn build_corridor_knots(waypoints: &[DepthWaypoint], depth_span: f32) -> Vec<CorridorKnot> {
     let mut knots: Vec<CorridorKnot> = Vec::with_capacity(waypoints.len() + 1);
+    let mut all_pre_resolved = !waypoints.is_empty();
     for wp in waypoints {
+        if !wp.pre_resolved_corridor_local {
+            all_pre_resolved = false;
+        }
         let d = if wp.depth_m.is_finite() {
             wp.depth_m.max(0.0)
         } else {
@@ -1206,7 +1300,31 @@ fn build_corridor_knots(waypoints: &[DepthWaypoint], depth_span: f32) -> Vec<Cor
             .unwrap_or(1.0);
         knots.push((d, pos, tang, smoothing));
     }
-    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if all_pre_resolved {
+        // Pre-resolved waypoints follow anatomical spline order (including >= 60 deg bends where
+        // `-y` or lateral curves turn sharply). Keep strictly increasing caller `depth_m`, and
+        // advance only non-monotonic/reversing segments by cumulative Euclidean chord length.
+        let mut prev_pos = Vec3::ZERO;
+        let mut prev_s = 0.0_f32;
+        for (idx, k) in knots.iter_mut().enumerate() {
+            let s = if idx == 0 || k.0 > prev_s + 1e-5 {
+                k.0
+            } else {
+                prev_s + (k.1 - prev_pos).length().max(1e-4)
+            };
+            k.0 = s;
+            prev_s = s;
+            prev_pos = k.1;
+        }
+    } else {
+        knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for i in 1..knots.len() {
+            if knots[i].0 <= knots[i - 1].0 + 1e-5 {
+                let seg = (knots[i].1 - knots[i - 1].1).length().max(1e-4);
+                knots[i].0 = knots[i - 1].0 + seg;
+            }
+        }
+    }
     if knots[0].0 > 1e-4 {
         knots.insert(0, (0.0, Vec3::ZERO, Some(Vec3::Y), 1.0));
     }
@@ -1782,8 +1900,100 @@ pub fn solve_corridor_contact_with_funnel(
     input: &CorridorSolveInput,
     opts: &CorridorExtendedOptions<'_>,
     funnel: Option<&CorridorFunnelConfig>,
-    mut state: Option<&mut CorridorHysteresisState>,
+    state: Option<&mut CorridorHysteresisState>,
 ) -> CorridorExtendedOutput {
+    solve_corridor_contact_inner(input, opts, None, funnel, state).0
+}
+
+/// Full corridor contact solver with optional tapered probe cross-section (`TaperedProbeSpec`),
+/// automatic axial shoulder-stop clamping at `max_safe_dilation_m`, and entry-rim radius tracking.
+pub fn solve_corridor_contact_tapered(
+    input: &CorridorSolveInput,
+    opts: &CorridorExtendedOptions<'_>,
+    taper: Option<&TaperedProbeSpec<'_>>,
+    funnel: Option<&CorridorFunnelConfig>,
+    hyst: Option<&mut CorridorHysteresisState>,
+) -> TaperedCorridorOutput {
+    let active_taper = taper.filter(|t| !t.segment_radii_tip_to_base_m.is_empty());
+    let raw_scale = if opts.parent_scale.is_finite() && opts.parent_scale > 0.0 {
+        opts.parent_scale
+    } else {
+        1.0
+    };
+    let scale = raw_scale.clamp(0.25, 4.0);
+
+    let mut effective_input = input.clone();
+    let mut stop_depth: Option<f32> = None;
+    let raw_min_depth = if input.corridor.min_depth_m.is_finite() {
+        input.corridor.min_depth_m * scale
+    } else {
+        0.0
+    };
+    let raw_max_depth = if input.corridor.max_depth_m.is_finite() {
+        (input.corridor.max_depth_m * scale).max(raw_min_depth)
+    } else {
+        raw_min_depth
+    };
+
+    if let Some(t) = active_taper {
+        let entry_r_scaled = if input.corridor.entry_radius_m.is_finite() {
+            (input.corridor.entry_radius_m * scale).max(1e-4)
+        } else {
+            1e-4 * scale
+        };
+        let max_safe = t
+            .max_safe_dilation_m
+            .filter(|v| v.is_finite())
+            .unwrap_or(entry_r_scaled * 1.45);
+        stop_depth = compute_tapered_shoulder_stop_depth(
+            t.segment_radii_tip_to_base_m,
+            t.probe_length_m,
+            max_safe,
+        );
+        if let Some(sd) = stop_depth {
+            let clamped_unscaled = (raw_max_depth.min(sd).max(0.0)) / scale;
+            effective_input.corridor.max_depth_m = clamped_unscaled;
+            if effective_input.corridor.min_depth_m.is_finite() {
+                effective_input.corridor.min_depth_m =
+                    effective_input.corridor.min_depth_m.min(clamped_unscaled);
+            }
+        }
+    }
+
+    let (base, effective_max_depth_m) =
+        solve_corridor_contact_inner(&effective_input, opts, active_taper, funnel, hyst);
+
+    let rim_radius_at_entry_m = if let Some(t) = active_taper {
+        let station = base.base.telemetry.depth_m.clamp(0.0, effective_max_depth_m);
+        sample_tapered_probe_radius_at_station(
+            t.segment_radii_tip_to_base_m,
+            t.probe_length_m,
+            station,
+        )
+        .unwrap_or_else(|| sanitize_non_neg(input.probe_radius_m, 0.0))
+    } else {
+        sanitize_non_neg(input.probe_radius_m, 0.0)
+    };
+
+    let shoulder_limited = stop_depth.is_some_and(|sd| sd <= raw_max_depth + 1e-5);
+    let shoulder_stop_engaged =
+        shoulder_limited && base.base.telemetry.depth_m >= effective_max_depth_m - 0.002;
+
+    TaperedCorridorOutput {
+        base,
+        rim_radius_at_entry_m,
+        shoulder_stop_engaged,
+        effective_max_depth_m,
+    }
+}
+
+fn solve_corridor_contact_inner(
+    input: &CorridorSolveInput,
+    opts: &CorridorExtendedOptions<'_>,
+    taper: Option<&TaperedProbeSpec<'_>>,
+    funnel: Option<&CorridorFunnelConfig>,
+    mut state: Option<&mut CorridorHysteresisState>,
+) -> (CorridorExtendedOutput, f32) {
     let active_funnel = funnel.filter(|f| !f.is_legacy_isotropic());
     let raw_scale = if opts.parent_scale.is_finite() && opts.parent_scale > 0.0 {
         opts.parent_scale
@@ -2059,12 +2269,38 @@ pub fn solve_corridor_contact_with_funnel(
         interpolate_corridor_radius(opts.waypoints, entry_r_mean, clamped_depth_m.max(0.0), scale);
 
     let radius_depth_u = if depth_m < 0.0 { 0.0 } else { normalized_depth };
-    let effective_probe_radius_m = interpolate_probe_radius(
-        opts.probe_segment_radii_m,
-        input.chain.as_ref(),
-        radius_depth_u,
-        probe_radius,
-    );
+    let effective_probe_radius_m = if opts.probe_segment_radii_m.is_empty() {
+        if let Some(t) = taper.filter(|t| !t.segment_radii_tip_to_base_m.is_empty()) {
+            let station = depth_m.clamp(0.0, max_depth);
+            sample_tapered_probe_radius_at_station(
+                t.segment_radii_tip_to_base_m,
+                t.probe_length_m,
+                station,
+            )
+            .unwrap_or_else(|| {
+                interpolate_probe_radius(
+                    opts.probe_segment_radii_m,
+                    input.chain.as_ref(),
+                    radius_depth_u,
+                    probe_radius,
+                )
+            })
+        } else {
+            interpolate_probe_radius(
+                opts.probe_segment_radii_m,
+                input.chain.as_ref(),
+                radius_depth_u,
+                probe_radius,
+            )
+        }
+    } else {
+        interpolate_probe_radius(
+            opts.probe_segment_radii_m,
+            input.chain.as_ref(),
+            radius_depth_u,
+            probe_radius,
+        )
+    };
     let radial_strain = if entry_contact {
         (effective_probe_radius_m / effective_corridor_radius) * yield_gate
     } else {
@@ -2378,13 +2614,16 @@ pub fn solve_corridor_contact_with_funnel(
         },
     };
 
-    CorridorExtendedOutput {
-        base,
-        approach_weight,
-        cone_locked,
-        effective_cone_limit_deg,
-        hand_grip,
-    }
+    (
+        CorridorExtendedOutput {
+            base,
+            approach_weight,
+            cone_locked,
+            effective_cone_limit_deg,
+            hand_grip,
+        },
+        max_depth,
+    )
 }
 
 #[cfg(test)]
@@ -3966,5 +4205,148 @@ default_opening_radii_m = [0.012, 0.026]
             residual_deg < 12.0,
             "interior coaxial steering must reduce 35 deg tilt below 12 deg, got {residual_deg:.2} deg"
         );
+    }
+
+    #[test]
+    fn tapered_probe_sampling_shoulder_stop_depth_and_entry_rim_clamping() {
+        let radii = [0.010_f32, 0.014, 0.034, 0.034];
+        let len = 0.218_f32;
+
+        // 1. Piecewise-linear station sampling & edge cases.
+        assert_eq!(sample_tapered_probe_radius_at_station(&[], len, 0.05), None);
+        assert_eq!(sample_tapered_probe_radius_at_station(&[0.018], len, 0.05), Some(0.018));
+        assert_eq!(sample_tapered_probe_radius_at_station(&radii, 0.0, 0.05), None);
+        assert!((sample_tapered_probe_radius_at_station(&radii, len, -0.02).unwrap() - 0.010).abs() < 1e-6);
+        assert!((sample_tapered_probe_radius_at_station(&radii, len, 0.0).unwrap() - 0.010).abs() < 1e-6);
+        let s1 = len / 3.0;
+        let s2 = 2.0 * len / 3.0;
+        assert!((sample_tapered_probe_radius_at_station(&radii, len, s1).unwrap() - 0.014).abs() < 1e-6);
+        assert!((sample_tapered_probe_radius_at_station(&radii, len, s2).unwrap() - 0.034).abs() < 1e-6);
+        assert!((sample_tapered_probe_radius_at_station(&radii, len, 0.50).unwrap() - 0.034).abs() < 1e-6);
+
+        // 2. Exact linear shoulder-stop crossing (`0.014 -> 0.034` crossing `0.026` at frac = 0.6).
+        let stop = compute_tapered_shoulder_stop_depth(&radii, len, 0.026)
+            .expect("bottle shoulder must cross 26 mm limit");
+        let expected_stop = s1 + 0.6 * (s2 - s1);
+        assert!(
+            (stop - expected_stop).abs() < 1e-5,
+            "expected exact linear stop depth {expected_stop:.6}, got {stop:.6}"
+        );
+        assert!((sample_tapered_probe_radius_at_station(&radii, len, stop).unwrap() - 0.026).abs() < 1e-5);
+
+        // Tip already wider -> Some(0.0); never exceeds -> None.
+        assert_eq!(compute_tapered_shoulder_stop_depth(&radii, len, 0.008), Some(0.0));
+        assert_eq!(compute_tapered_shoulder_stop_depth(&radii, len, 0.040), None);
+        assert_eq!(compute_tapered_shoulder_stop_depth(&[0.010, 0.026, 0.026], len, 0.026), None);
+        assert!(compute_tapered_shoulder_stop_depth(&[0.010, 0.026, 0.034], len, 0.026).is_some());
+
+        // 3. `solve_corridor_contact_tapered`: fallback when `taper` is None/empty.
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.020;
+        input.corridor.min_depth_m = 0.0;
+        input.corridor.max_depth_m = 0.160;
+        input.probe_radius_m = 0.015;
+        input.probe_tip_world = Vec3::new(0.0, 0.04, 0.0);
+        let opts = CorridorExtendedOptions {
+            parent_scale: 1.0,
+            ..Default::default()
+        };
+        let no_taper = solve_corridor_contact_tapered(&input, &opts, None, None, None);
+        assert!((no_taper.rim_radius_at_entry_m - 0.015).abs() < 1e-6);
+        assert!(!no_taper.shoulder_stop_engaged);
+        assert!((no_taper.effective_max_depth_m - 0.160).abs() < 1e-6);
+
+        // 4. Oral corridor (`entry_radius = 0.020`, `max_safe_dilation = 0.026`) admits narrow tip/neck
+        //    cleanly (`0.010 -> 0.014 -> ~0.026 m`) and engages hard shoulder-stop before 34 mm barrel!
+        let taper_spec = TaperedProbeSpec {
+            segment_radii_tip_to_base_m: &radii,
+            probe_length_m: len,
+            max_safe_dilation_m: Some(0.026),
+        };
+        input.probe_tip_world = Vec3::new(0.0, 0.0, 0.0);
+        let at_tip = solve_corridor_contact_tapered(&input, &opts, Some(&taper_spec), None, None);
+        assert!((at_tip.rim_radius_at_entry_m - 0.010).abs() < 1e-5);
+        assert!(!at_tip.shoulder_stop_engaged);
+
+        input.probe_tip_world = Vec3::new(0.0, s1, 0.0);
+        let at_neck = solve_corridor_contact_tapered(&input, &opts, Some(&taper_spec), None, None);
+        assert!((at_neck.rim_radius_at_entry_m - 0.014).abs() < 1e-5);
+        assert!(!at_neck.shoulder_stop_engaged);
+        assert!(at_neck.base.base.probe_position_correction_world.y.abs() < 1e-6);
+
+        // Push past shoulder stop (`depth = 0.15 > stop`): clamped to `stop`, engaged == true,
+        // rim_radius_at_entry_m <= 0.026 (never dilates to 34 mm barrel!).
+        input.probe_tip_world = Vec3::new(0.0, 0.150, 0.0);
+        let at_barrel = solve_corridor_contact_tapered(&input, &opts, Some(&taper_spec), None, None);
+        assert!(at_barrel.shoulder_stop_engaged);
+        assert!((at_barrel.effective_max_depth_m - stop).abs() < 1e-5);
+        assert!(at_barrel.base.base.clamped_depth_m <= stop + 1e-6);
+        assert!((at_barrel.rim_radius_at_entry_m - 0.026).abs() < 1e-5);
+        assert!(at_barrel.base.base.probe_position_correction_world.y < -0.02);
+
+        // 5. Default max_safe fallback (`entry_radius * 1.45 = 0.029`) also stops before 34 mm barrel.
+        let default_safe_spec = TaperedProbeSpec {
+            segment_radii_tip_to_base_m: &radii,
+            probe_length_m: len,
+            max_safe_dilation_m: None,
+        };
+        let at_default_stop =
+            solve_corridor_contact_tapered(&input, &opts, Some(&default_safe_spec), None, None);
+        assert!(at_default_stop.shoulder_stop_engaged);
+        assert!((at_default_stop.rim_radius_at_entry_m - 0.029).abs() < 1e-4);
+    }
+
+    #[test]
+    fn curved_90_deg_pre_resolved_waypoints_preserve_monotonic_arc_length() {
+        let wps = vec![
+            DepthWaypoint {
+                bone: None,
+                depth_m: 0.04,
+                offset_local: [0.0, 0.04, 0.0],
+                radius_m: None,
+                tangent_local: Some([0.0, 1.0, 0.0]),
+                corner_smoothing: Some(1.0),
+                pre_resolved_corridor_local: true,
+            },
+            DepthWaypoint {
+                bone: None,
+                depth_m: 0.08,
+                offset_local: [0.035, 0.065, 0.0],
+                radius_m: None,
+                tangent_local: Some([
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                ]),
+                corner_smoothing: Some(1.0),
+                pre_resolved_corridor_local: true,
+            },
+            DepthWaypoint {
+                bone: None,
+                // Sharp >=90 deg bend where raw `y` decreases while true spline arc length increases!
+                depth_m: 0.05,
+                offset_local: [0.075, 0.050, 0.0],
+                radius_m: None,
+                tangent_local: Some([1.0, -0.35, 0.0]),
+                corner_smoothing: Some(1.0),
+                pre_resolved_corridor_local: true,
+            },
+        ];
+
+        let knots = build_corridor_knots(&wps, 0.16);
+        assert_eq!(knots.len(), 4);
+        for pair in knots.windows(2) {
+            assert!(
+                pair[1].0 > pair[0].0,
+                "knots must keep strict monotonic arc length s: {:?} -> {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        // Final knot must stay near x = 0.075 rather than being sorted ahead of knot 2.
+        assert!((knots.last().unwrap().1.x - 0.075).abs() < 1e-5);
+        let total_s = knots.last().unwrap().0;
+        let (p_mid, t_mid) = eval_corridor_knots_at_depth(&knots, total_s * 0.55);
+        assert!(p_mid.x > 0.01 && t_mid.is_finite() && t_mid.length() > 0.99);
     }
 }

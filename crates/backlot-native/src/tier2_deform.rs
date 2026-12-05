@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use backlot_bridge::{EntityHandle, TickId};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -296,6 +297,36 @@ const _: () = {
     assert!(core::mem::offset_of!(NativeDeformVertexPod, normal) == 16);
     assert!(core::mem::offset_of!(NativeDeformVertexPod, pad1) == 28);
 };
+
+impl NativeDeformVertexPod {
+    /// Construct a 32-byte GPU vertex storing `region_mask` in `pad0` and `material_id` in `pad1`.
+    #[inline]
+    pub const fn with_region_and_material(
+        pos: [f32; 3],
+        normal: [f32; 3],
+        region_mask: u32,
+        material_id: u32,
+    ) -> Self {
+        Self {
+            pos,
+            pad0: f32::from_bits(region_mask),
+            normal,
+            pad1: f32::from_bits(material_id),
+        }
+    }
+
+    /// Decode the bit-packed anatomical `region_mask` from `pad0`.
+    #[inline]
+    pub const fn region_mask(&self) -> u32 {
+        self.pad0.to_bits()
+    }
+
+    /// Decode the bit-packed `material_id` from `pad1`.
+    #[inline]
+    pub const fn material_id(&self) -> u32 {
+        self.pad1.to_bits()
+    }
+}
 
 /// Exact 32-byte constant buffer matching HLSL `cbuffer DeformDispatchParams`.
 #[repr(C, align(16))]
@@ -886,6 +917,552 @@ impl RageSkinningHookContract {
     }
 }
 
+/// Exact byte size of [`CustomMeshActorDraw`] shared between Rust and C++ DX12 renderer.
+pub const CUSTOM_MESH_ACTOR_DRAW_BYTES: usize = 40;
+
+/// Bit 0 of [`CustomMeshActorDraw::flags`]: enable cross-section cutaway plane clipping.
+pub const CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE: u32 = 1 << 0;
+
+/// Deformation primitive kind discriminants matching `backlot_tier2_deform.hlsl`.
+pub const DEFORM_KIND_INDENT: u32 = 0;
+pub const DEFORM_KIND_CORRIDOR_BULGE: u32 = 1;
+pub const DEFORM_KIND_SURFACE_DRAG: u32 = 2;
+pub const DEFORM_KIND_SQUASH_VOLUME: u32 = 3;
+pub const DEFORM_KIND_RADIAL_STRETCH: u32 = 4;
+
+/// Primitive flag bits matching `backlot_tier2_deform.hlsl`.
+pub const DEFORM_FLAG_VOLUME_PRESERVE: u32 = 1 << 0;
+pub const DEFORM_FLAG_MICRO_SURFACE_ONLY: u32 = 1 << 1;
+pub const DEFORM_FLAG_ANISOTROPIC_ELLIPSE: u32 = 1 << 2;
+
+/// Minimum non-degenerate primitive falloff radius in meters matching HLSL `MIN_DEFORM_RADIUS_M`.
+pub const MIN_DEFORM_RADIUS_M: f32 = 1e-4;
+
+/// Per-actor custom mesh draw slice and cutaway plane configuration inside [`CustomMeshFramePacket`].
+///
+/// Indices for each actor in [`CustomMeshFramePacket::indices`] are 0-based relative to
+/// `vertex_offset` (`DrawIndexedInstanced` uses `BaseVertexLocation = vertex_offset`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CustomMeshActorDraw {
+    pub actor_slot: u32,
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+    pub index_offset: u32,
+    pub index_count: u32,
+    pub cutaway_plane: [f32; 4],
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CustomMeshActorDraw>() == CUSTOM_MESH_ACTOR_DRAW_BYTES);
+    assert!(core::mem::size_of::<NativeDeformVertexPod>() == NATIVE_DEFORM_VERTEX_POD_BYTES);
+    assert!(core::mem::size_of::<NativeDeformFieldPod>() == NATIVE_DEFORM_FIELD_POD_BYTES);
+    assert!(core::mem::offset_of!(CustomMeshActorDraw, actor_slot) == 0);
+    assert!(core::mem::offset_of!(CustomMeshActorDraw, vertex_offset) == 4);
+    assert!(core::mem::offset_of!(CustomMeshActorDraw, vertex_count) == 8);
+    assert!(core::mem::offset_of!(CustomMeshActorDraw, index_offset) == 12);
+    assert!(core::mem::offset_of!(CustomMeshActorDraw, index_count) == 16);
+    assert!(core::mem::offset_of!(CustomMeshActorDraw, cutaway_plane) == 20);
+    assert!(core::mem::offset_of!(CustomMeshActorDraw, flags) == 36);
+};
+
+/// Tear-free per-frame 3D custom body mesh + Tier 2 GPU deformation packet published to DX12 `Present`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomMeshFramePacket {
+    pub tick: u64,
+    pub view_proj: [f32; 16],
+    pub cam_pos: [f32; 3],
+    pub vertices: Vec<NativeDeformVertexPod>,
+    pub indices: Vec<u32>,
+    pub actors: Vec<CustomMeshActorDraw>,
+    pub deform_fields: Vec<NativeDeformFieldPod>,
+}
+
+impl Default for CustomMeshFramePacket {
+    fn default() -> Self {
+        Self::with_fixed_capacity()
+    }
+}
+
+impl CustomMeshFramePacket {
+    /// Construct a pre-sized custom mesh packet minimizing steady-state SPMC ring allocations.
+    pub fn with_fixed_capacity() -> Self {
+        Self {
+            tick: 0,
+            view_proj: [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            cam_pos: [0.0, 0.0, 0.0],
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            actors: Vec::with_capacity(MAX_TIER2_ACTORS),
+            deform_fields: Vec::with_capacity(MAX_TIER2_TOTAL_PRIMITIVES),
+        }
+    }
+
+    /// Reset all buffers for `tick` while retaining backing `Vec` allocations.
+    pub fn clear_for_tick(&mut self, tick: u64, view_proj: [f32; 16], cam_pos: [f32; 3]) {
+        self.tick = tick;
+        self.view_proj = view_proj;
+        self.cam_pos = cam_pos;
+        self.vertices.clear();
+        self.indices.clear();
+        self.actors.clear();
+        self.deform_fields.clear();
+    }
+
+    /// Copy `src` into `self` reusing backing `Vec` allocations cleanly.
+    pub fn copy_from_reusing_capacity(&mut self, src: &Self) {
+        self.tick = src.tick;
+        self.view_proj = src.view_proj;
+        self.cam_pos = src.cam_pos;
+        self.vertices.clear();
+        self.vertices.extend_from_slice(&src.vertices);
+        self.indices.clear();
+        self.indices.extend_from_slice(&src.indices);
+        self.actors.clear();
+        self.actors.extend_from_slice(&src.actors);
+        self.deform_fields.clear();
+        self.deform_fields.extend_from_slice(&src.deform_fields);
+    }
+}
+
+/// Wait-free, SEH-safe SPMC mailbox transferring [`CustomMeshFramePacket`] snapshots from the
+/// simulation thread to the DX12 `Present` renderer without blocking or dropping frames.
+#[derive(Debug)]
+pub struct CustomMeshQueue {
+    snapshots: SpmcSnapshotRing<CustomMeshFramePacket, 4>,
+    gpu_compute_active: AtomicBool,
+    custom_draws_completed: AtomicU64,
+    last_consumed_tick: AtomicU64,
+    last_actor_count: AtomicU32,
+    last_vertex_count: AtomicU32,
+    last_index_count: AtomicU32,
+}
+
+impl Default for CustomMeshQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CustomMeshQueue {
+    /// Construct a new lock-free [`CustomMeshQueue`] with 4 pre-allocated SPMC snapshot slots.
+    pub fn new() -> Self {
+        Self {
+            snapshots: SpmcSnapshotRing::new(CustomMeshFramePacket::with_fixed_capacity),
+            gpu_compute_active: AtomicBool::new(false),
+            custom_draws_completed: AtomicU64::new(0),
+            last_consumed_tick: AtomicU64::new(0),
+            last_actor_count: AtomicU32::new(0),
+            last_vertex_count: AtomicU32::new(0),
+            last_index_count: AtomicU32::new(0),
+        }
+    }
+
+    /// Returns `true` once at least one custom mesh packet has been published.
+    #[inline]
+    pub fn has_published(&self) -> bool {
+        self.snapshots.has_published()
+    }
+
+    /// Copy `src` into a free SPMC ring slot without dropping frames.
+    pub fn publish_packet(&self, src: &CustomMeshFramePacket) -> bool {
+        self.snapshots.publish_with(|dst| {
+            dst.copy_from_reusing_capacity(src);
+        })
+    }
+
+    /// Populate a free SPMC ring slot directly in place and publish atomically.
+    pub fn publish_with(&self, f: impl FnOnce(&mut CustomMeshFramePacket)) -> bool {
+        self.snapshots.publish_with(f)
+    }
+
+    /// Acquire a wait-free RAII reader pin on the latest published packet.
+    ///
+    /// Always acquire and drop this guard **outside** any `seh::try_seh` block so an SEH fault
+    /// inside raw DX12 code can never skip `Drop` or leak a reader count.
+    #[inline]
+    pub fn acquire_packet(&self) -> SpmcReadGuard<'_, CustomMeshFramePacket, 4> {
+        self.snapshots.acquire_slot()
+    }
+
+    /// Read the latest published custom mesh packet without blocking.
+    pub fn consume_latest<R>(&self, f: impl FnOnce(&CustomMeshFramePacket, bool) -> R) -> Option<R> {
+        self.snapshots.consume_latest(|pkt, fresh| {
+            self.last_consumed_tick.store(pkt.tick, Ordering::Release);
+            self.last_actor_count
+                .store(pkt.actors.len() as u32, Ordering::Release);
+            f(pkt, fresh)
+        })
+    }
+
+    /// Record completed DX12 custom mesh render telemetry from `Present`.
+    pub fn record_gpu_draw(
+        &self,
+        tick: u64,
+        actor_count: u32,
+        vertex_count: u32,
+        index_count: u32,
+        gpu_compute_active: bool,
+    ) {
+        self.custom_draws_completed.fetch_add(1, Ordering::Relaxed);
+        self.last_consumed_tick.store(tick, Ordering::Release);
+        self.last_actor_count.store(actor_count, Ordering::Release);
+        self.last_vertex_count
+            .store(vertex_count, Ordering::Release);
+        self.last_index_count.store(index_count, Ordering::Release);
+        self.gpu_compute_active
+            .store(gpu_compute_active, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_gpu_compute_active(&self, active: bool) {
+        self.gpu_compute_active.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_gpu_compute_active(&self) -> bool {
+        self.gpu_compute_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_readers_total(&self) -> u32 {
+        self.snapshots.active_readers_total()
+    }
+
+    #[inline]
+    pub fn custom_draws_completed(&self) -> u64 {
+        self.custom_draws_completed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_consumed_tick(&self) -> u64 {
+        self.last_consumed_tick.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_actor_count(&self) -> u32 {
+        self.last_actor_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_vertex_count(&self) -> u32 {
+        self.last_vertex_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_index_count(&self) -> u32 {
+        self.last_index_count.load(Ordering::Acquire)
+    }
+}
+
+static GLOBAL_CUSTOM_MESH_QUEUE: OnceLock<CustomMeshQueue> = OnceLock::new();
+
+/// Process-wide wait-free 3D custom body mesh + Tier 2 deform mailbox shared between the
+/// simulation thread and DX12 `Present`.
+pub fn global_custom_mesh_queue() -> &'static CustomMeshQueue {
+    GLOBAL_CUSTOM_MESH_QUEUE.get_or_init(CustomMeshQueue::new)
+}
+
+#[inline]
+fn cpu_safe_normalize_fallback(v: Vec3, fallback: Vec3) -> Vec3 {
+    let len_sq = v.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-10 {
+        v / len_sq.sqrt()
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn cpu_deform_falloff_c2(dist_norm: f32, falloff_pow: f32) -> f32 {
+    if !dist_norm.is_finite() || dist_norm >= 1.0 {
+        return 0.0;
+    }
+    let t = dist_norm.max(0.0);
+    let u = 1.0 - t;
+    let p = if falloff_pow.is_finite() {
+        falloff_pow.clamp(0.5, 8.0)
+    } else {
+        2.0
+    };
+    let k = p + 2.0;
+    u.powf(k) * (1.0 + k * t)
+}
+
+#[inline]
+fn cpu_compute_radial_dir(rel: Vec3, axis: Vec3, normal: Vec3) -> Vec3 {
+    let axial = rel.dot(axis);
+    let radial_vec = rel - axis * axial;
+    let radial_len_sq = radial_vec.length_squared();
+    if radial_len_sq > 1e-10 {
+        return radial_vec / radial_len_sq.sqrt();
+    }
+    let n_perp = normal - axis * normal.dot(axis);
+    let n_perp_sq = n_perp.length_squared();
+    if n_perp_sq > 1e-10 {
+        return n_perp / n_perp_sq.sqrt();
+    }
+    Vec3::ZERO
+}
+
+fn cpu_evaluate_single_primitive(
+    prim: &NativeDeformFieldPod,
+    pos: Vec3,
+    normal: Vec3,
+    max_disp_m: f32,
+    range_pad: f32,
+) -> (Vec3, bool) {
+    let radius = if prim.radius_m.is_finite() {
+        prim.radius_m.clamp(MIN_DEFORM_RADIUS_M, 2.0)
+    } else {
+        MIN_DEFORM_RADIUS_M
+    };
+    let strength = if prim.strength_m.is_finite() {
+        prim.strength_m.clamp(-max_disp_m, max_disp_m)
+    } else {
+        0.0
+    };
+    if strength.abs() < 1e-7 {
+        return (Vec3::ZERO, false);
+    }
+
+    let is_aniso_stretch = prim.kind == DEFORM_KIND_RADIAL_STRETCH
+        && (prim.flags & DEFORM_FLAG_ANISOTROPIC_ELLIPSE) != 0;
+    let rx_ratio = if is_aniso_stretch && prim.aux_vec[1] > 1e-4 {
+        prim.aux_vec[1].clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let rz_ratio = if is_aniso_stretch && prim.aux_vec[2] > 1e-4 {
+        prim.aux_vec[2].clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let bound_radius = if is_aniso_stretch {
+        radius * rx_ratio.max(rz_ratio).max(1.0)
+    } else {
+        radius
+    };
+
+    let center = Vec3::from_array(prim.center_world);
+    let rel = pos - center;
+    let dist_sq = rel.length_squared();
+    let padded_r = bound_radius + range_pad;
+    if !dist_sq.is_finite() || dist_sq >= padded_r * padded_r {
+        return (Vec3::ZERO, false);
+    }
+
+    let dist = dist_sq.sqrt();
+    if !is_aniso_stretch && dist >= radius {
+        return (Vec3::ZERO, true);
+    }
+
+    let t = dist / radius;
+    let axis = cpu_safe_normalize_fallback(Vec3::from_array(prim.axis_world), Vec3::Y);
+    let w = cpu_deform_falloff_c2(t, prim.falloff_pow);
+
+    let disp = match prim.kind {
+        DEFORM_KIND_INDENT => {
+            let mut d = axis * (strength * w);
+            if (prim.flags & DEFORM_FLAG_VOLUME_PRESERVE) != 0 {
+                let ring_w = 4.0 * t * (1.0 - t) * w;
+                let radial_dir = cpu_compute_radial_dir(rel, axis, normal);
+                d += radial_dir * (strength.abs() * 0.35 * ring_w);
+            }
+            d
+        }
+        DEFORM_KIND_CORRIDOR_BULGE => {
+            let radial_dir = cpu_compute_radial_dir(rel, axis, normal);
+            radial_dir * (strength * w)
+        }
+        DEFORM_KIND_SURFACE_DRAG => {
+            let drag_dir = cpu_safe_normalize_fallback(Vec3::from_array(prim.aux_vec), axis);
+            drag_dir * (strength * w)
+        }
+        DEFORM_KIND_SQUASH_VOLUME => {
+            let radial_dir = cpu_compute_radial_dir(rel, axis, normal);
+            let axial_norm = (rel.dot(axis) / radius).clamp(-1.0, 1.0);
+            let radial_disp = radial_dir * (strength * w);
+            let axial_disp = axis * (-0.5 * strength * w * axial_norm);
+            radial_disp + axial_disp
+        }
+        DEFORM_KIND_RADIAL_STRETCH => {
+            let inner_r = prim.aux_vec[0].clamp(0.0, radius * 0.85);
+            let radial_dir = cpu_compute_radial_dir(rel, axis, normal);
+            if is_aniso_stretch {
+                let up_hint = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                let t1 = cpu_safe_normalize_fallback(axis.cross(up_hint), Vec3::X);
+                let t2 = cpu_safe_normalize_fallback(t1.cross(axis), Vec3::Z);
+
+                let axial = rel.dot(axis);
+                let u_ell = rel.dot(t1) / rx_ratio;
+                let v_ell = rel.dot(t2) / rz_ratio;
+                let eff_dist = (u_ell * u_ell + v_ell * v_ell + axial * axial).sqrt();
+                if !eff_dist.is_finite() || eff_dist >= radius {
+                    return (Vec3::ZERO, true);
+                }
+
+                let w_stretch = if inner_r > 1e-5 {
+                    if eff_dist <= inner_r {
+                        1.0
+                    } else {
+                        let ring_t =
+                            (eff_dist - inner_r) / (radius - inner_r).max(MIN_DEFORM_RADIUS_M);
+                        cpu_deform_falloff_c2(ring_t, prim.falloff_pow)
+                    }
+                } else {
+                    cpu_deform_falloff_c2(eff_dist / radius, prim.falloff_pow)
+                };
+
+                let ru = radial_dir.dot(t1);
+                let rv = radial_dir.dot(t2);
+                let aniso_dir = t1 * (ru * rx_ratio) + t2 * (rv * rz_ratio);
+                aniso_dir * (strength * w_stretch)
+            } else {
+                let w_stretch = if inner_r > 1e-5 {
+                    if dist <= inner_r {
+                        1.0
+                    } else {
+                        let ring_t = (dist - inner_r) / (radius - inner_r).max(MIN_DEFORM_RADIUS_M);
+                        cpu_deform_falloff_c2(ring_t, prim.falloff_pow)
+                    }
+                } else {
+                    w
+                };
+                radial_dir * (strength * w_stretch)
+            }
+        }
+        _ => Vec3::ZERO,
+    };
+
+    (if disp.is_finite() { disp } else { Vec3::ZERO }, true)
+}
+
+fn cpu_evaluate_total_displacement(
+    pos: Vec3,
+    unit_normal: Vec3,
+    actor_fields: &[&NativeDeformFieldPod],
+    max_disp_m: f32,
+    range_pad: f32,
+) -> (Vec3, bool) {
+    let mut total_disp = Vec3::ZERO;
+    let mut touched = false;
+
+    for prim in actor_fields {
+        let (d, hit) =
+            cpu_evaluate_single_primitive(prim, pos, unit_normal, max_disp_m, range_pad);
+        total_disp += d;
+        if hit {
+            touched = true;
+        }
+    }
+
+    let disp_len_sq = total_disp.length_squared();
+    let max_disp_sq = max_disp_m * max_disp_m;
+    if disp_len_sq > max_disp_sq && disp_len_sq > 1e-12 {
+        total_disp *= max_disp_m / disp_len_sq.sqrt();
+    }
+    if !total_disp.is_finite() {
+        return (Vec3::ZERO, touched);
+    }
+    (total_disp, touched)
+}
+
+/// CPU reference Tier 2 vertex deformation fallback matching `backlot_tier2_deform.hlsl` kernels
+/// (`Indent`, `CorridorBulge`, `SurfaceDrag`, `SquashVolume`, `RadialStretch`) and tangent-frame
+/// finite-difference normal recomputation.
+///
+/// Deforms `verts[actor_draw.vertex_offset .. actor_draw.vertex_offset + actor_draw.vertex_count]`
+/// using up to [`MAX_TIER2_PRIMITIVES_PER_ACTOR`] (`24`) primitives from `fields` whose
+/// `actor_slot` matches `actor_draw.actor_slot`, preserving `pad0` (`region_mask`) and `pad1`
+/// (`material_id`) bit-for-bit.
+pub fn apply_tier2_deform_cpu_fallback(
+    verts: &mut [NativeDeformVertexPod],
+    fields: &[NativeDeformFieldPod],
+    actor_draw: &CustomMeshActorDraw,
+) {
+    if actor_draw.vertex_count == 0 || fields.is_empty() {
+        return;
+    }
+    let start = actor_draw.vertex_offset as usize;
+    let end = start.saturating_add(actor_draw.vertex_count as usize);
+    let Some(actor_verts) = verts.get_mut(start..end) else {
+        return;
+    };
+
+    let mut actor_fields: [&NativeDeformFieldPod; MAX_TIER2_PRIMITIVES_PER_ACTOR] =
+        [&fields[0]; MAX_TIER2_PRIMITIVES_PER_ACTOR];
+    let mut field_count = 0usize;
+    for f in fields {
+        if f.actor_slot == actor_draw.actor_slot {
+            actor_fields[field_count] = f;
+            field_count += 1;
+            if field_count >= MAX_TIER2_PRIMITIVES_PER_ACTOR {
+                break;
+            }
+        }
+    }
+    if field_count == 0 {
+        return;
+    }
+    let active_fields = &actor_fields[..field_count];
+
+    let max_disp_m = DEFAULT_MAX_DISPLACEMENT_M;
+    let eps_m = DEFAULT_NORMAL_EPS_M;
+
+    for v in actor_verts.iter_mut() {
+        let pos = Vec3::from_array(v.pos);
+        if !pos.is_finite() {
+            continue;
+        }
+        let unit_n = cpu_safe_normalize_fallback(Vec3::from_array(v.normal), Vec3::Z);
+        let (d0, touched) =
+            cpu_evaluate_total_displacement(pos, unit_n, active_fields, max_disp_m, eps_m * 2.0);
+        if !touched {
+            continue;
+        }
+
+        let out_pos = pos + d0;
+        let mut out_normal = unit_n;
+
+        let up_hint = if unit_n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let t1 = cpu_safe_normalize_fallback(up_hint.cross(unit_n), Vec3::X);
+        let t2 = unit_n.cross(t1);
+
+        let (d1, _) = cpu_evaluate_total_displacement(
+            pos + t1 * eps_m,
+            unit_n,
+            active_fields,
+            max_disp_m,
+            0.0,
+        );
+        let (d2, _) = cpu_evaluate_total_displacement(
+            pos + t2 * eps_m,
+            unit_n,
+            active_fields,
+            max_disp_m,
+            0.0,
+        );
+
+        let e1 = t1 * eps_m + (d1 - d0);
+        let e2 = t2 * eps_m + (d2 - d0);
+        let raw_n = e1.cross(e2);
+        let raw_n_sq = raw_n.length_squared();
+        if raw_n.is_finite() && raw_n_sq > 1e-14 && raw_n.dot(unit_n) > 0.0 {
+            out_normal = raw_n / raw_n_sq.sqrt();
+        }
+
+        v.pos = out_pos.to_array();
+        v.normal = out_normal.to_array();
+    }
+}
+
 #[inline]
 fn write_f32_le(dst: &mut [u8], off: usize, val: f32) {
     dst[off..off + 4].copy_from_slice(&val.to_le_bytes());
@@ -1111,5 +1688,196 @@ mod tests {
             "8-actor dispatch must remain within <100us budget, got {}us",
             plan.estimated_gpu_us
         );
+    }
+
+    #[test]
+    fn custom_mesh_actor_draw_and_queue_publish_consume_tear_free() {
+        assert_eq!(core::mem::size_of::<CustomMeshActorDraw>(), 40);
+        assert_eq!(core::mem::size_of::<NativeDeformVertexPod>(), 32);
+        assert_eq!(core::mem::size_of::<NativeDeformFieldPod>(), 64);
+
+        let v = NativeDeformVertexPod::with_region_and_material(
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 1.0],
+            0x0000_0008,
+            4,
+        );
+        assert_eq!(v.region_mask(), 0x0000_0008);
+        assert_eq!(v.material_id(), 4);
+
+        let queue = CustomMeshQueue::new();
+        assert!(!queue.has_published());
+
+        let mut pkt = CustomMeshFramePacket::with_fixed_capacity();
+        pkt.clear_for_tick(
+            55,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            [0.0, -2.0, 1.5],
+        );
+        pkt.vertices.push(v);
+        pkt.vertices.push(NativeDeformVertexPod::with_region_and_material(
+            [1.1, 2.0, 3.0],
+            [0.0, 0.0, 1.0],
+            0x0000_0008,
+            3,
+        ));
+        pkt.vertices.push(NativeDeformVertexPod::with_region_and_material(
+            [1.0, 2.1, 3.0],
+            [0.0, 0.0, 1.0],
+            0x0000_0008,
+            0,
+        ));
+        pkt.indices.extend_from_slice(&[0, 1, 2]);
+        pkt.actors.push(CustomMeshActorDraw {
+            actor_slot: 0,
+            vertex_offset: 0,
+            vertex_count: 3,
+            index_offset: 0,
+            index_count: 3,
+            cutaway_plane: [1.0, 0.0, 0.0, 1.05],
+            flags: CUSTOM_MESH_FLAG_CUTAWAY_ACTIVE,
+        });
+        pkt.deform_fields.push(NativeDeformFieldPod::default());
+
+        assert!(queue.publish_packet(&pkt));
+        assert!(queue.has_published());
+
+        let guard = queue.acquire_packet();
+        assert_eq!(guard.tick, 55);
+        assert_eq!(guard.actors.len(), 1);
+        assert_eq!(guard.vertices.len(), 3);
+        assert_eq!(guard.indices.len(), 3);
+        assert_eq!(queue.active_readers_total(), 1);
+        drop(guard);
+        assert_eq!(queue.active_readers_total(), 0);
+
+        queue.record_gpu_draw(55, 1, 3, 3, true);
+        assert!(queue.is_gpu_compute_active());
+        assert_eq!(queue.custom_draws_completed(), 1);
+        assert_eq!(queue.last_vertex_count(), 3);
+
+        let g = global_custom_mesh_queue();
+        let _ = g.has_published();
+    }
+
+    #[test]
+    fn cpu_fallback_matches_hlsl_kernels_and_preserves_metadata() {
+        let base_v0 = NativeDeformVertexPod::with_region_and_material(
+            [0.02, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0x0000_000A,
+            4,
+        );
+        let base_v1 = NativeDeformVertexPod::with_region_and_material(
+            [5.0, 5.0, 5.0],
+            [0.0, 0.0, 1.0],
+            0x0000_0001,
+            1,
+        );
+
+        let draw0 = CustomMeshActorDraw {
+            actor_slot: 1,
+            vertex_offset: 1,
+            vertex_count: 1,
+            index_offset: 0,
+            index_count: 0,
+            cutaway_plane: [0.0; 4],
+            flags: 0,
+        };
+
+        // Actor slot 0 field must not affect actor_slot 1; vertex 0 outside slice stays untouched.
+        let mut verts = vec![base_v1, base_v0];
+        let fields = vec![
+            NativeDeformFieldPod {
+                center_world: [0.0, 0.0, 0.0],
+                radius_m: 0.10,
+                axis_world: [0.0, 0.0, 1.0],
+                strength_m: -0.020,
+                aux_vec: [0.0; 3],
+                falloff_pow: 2.0,
+                kind: DEFORM_KIND_INDENT,
+                actor_slot: 0,
+                region_mask: 0xFFFF_FFFF,
+                flags: 0,
+            },
+            NativeDeformFieldPod {
+                center_world: [0.0, 0.0, 0.0],
+                radius_m: 0.10,
+                axis_world: [0.0, 0.0, 1.0],
+                strength_m: -0.020,
+                aux_vec: [0.0; 3],
+                falloff_pow: 2.0,
+                kind: DEFORM_KIND_INDENT,
+                actor_slot: 1,
+                region_mask: 0xFFFF_FFFF,
+                flags: DEFORM_FLAG_VOLUME_PRESERVE,
+            },
+            NativeDeformFieldPod {
+                center_world: [0.0, 0.0, 0.0],
+                radius_m: 0.10,
+                axis_world: [0.0, 0.0, 1.0],
+                strength_m: 0.012,
+                aux_vec: [0.0; 3],
+                falloff_pow: 2.0,
+                kind: DEFORM_KIND_CORRIDOR_BULGE,
+                actor_slot: 1,
+                region_mask: 0xFFFF_FFFF,
+                flags: 0,
+            },
+            NativeDeformFieldPod {
+                center_world: [0.0, 0.0, 0.0],
+                radius_m: 0.10,
+                axis_world: [0.0, 0.0, 1.0],
+                strength_m: 0.008,
+                aux_vec: [0.0, 1.0, 0.0],
+                falloff_pow: 2.0,
+                kind: DEFORM_KIND_SURFACE_DRAG,
+                actor_slot: 1,
+                region_mask: 0xFFFF_FFFF,
+                flags: 0,
+            },
+            NativeDeformFieldPod {
+                center_world: [0.0, 0.0, 0.0],
+                radius_m: 0.10,
+                axis_world: [0.0, 0.0, 1.0],
+                strength_m: 0.006,
+                aux_vec: [0.0; 3],
+                falloff_pow: 2.0,
+                kind: DEFORM_KIND_SQUASH_VOLUME,
+                actor_slot: 1,
+                region_mask: 0xFFFF_FFFF,
+                flags: 0,
+            },
+            NativeDeformFieldPod {
+                center_world: [0.0, 0.0, 0.0],
+                radius_m: 0.10,
+                axis_world: [0.0, 0.0, 1.0],
+                strength_m: 0.010,
+                aux_vec: [0.005, 1.2, 0.8],
+                falloff_pow: 2.0,
+                kind: DEFORM_KIND_RADIAL_STRETCH,
+                actor_slot: 1,
+                region_mask: 0xFFFF_FFFF,
+                flags: DEFORM_FLAG_ANISOTROPIC_ELLIPSE,
+            },
+        ];
+
+        apply_tier2_deform_cpu_fallback(&mut verts, &fields, &draw0);
+
+        // Vertex 0 was outside `draw0` slice.
+        assert_eq!(verts[0], base_v1);
+        // Vertex 1 was deformed, clamped <= MAX_DISP, normal normalized, metadata preserved bit-for-bit.
+        let disp = Vec3::from_array(verts[1].pos) - Vec3::from_array(base_v0.pos);
+        assert!(disp.length() > 1e-4);
+        assert!(disp.length() <= DEFAULT_MAX_DISPLACEMENT_M + 1e-5);
+        assert!(verts[1].pos[0] > base_v0.pos[0], "radial bulge/stretch pushes +X");
+        assert!(verts[1].pos[1] > base_v0.pos[1], "surface drag pushes +Y");
+        assert!(verts[1].pos[2] < base_v0.pos[2], "indent pushes -Z");
+        let n_len = Vec3::from_array(verts[1].normal).length();
+        assert!((n_len - 1.0).abs() < 1e-4, "normal stays unit length, got {n_len}");
+        assert_eq!(verts[1].region_mask(), 0x0000_000A);
+        assert_eq!(verts[1].material_id(), 4);
     }
 }

@@ -140,11 +140,14 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--max-width"
             | "--out"
             | "--props"
+            | "--bmesh"
+            | "--actors"
+            | "--scene-id"
             | "--call"
             | "--timeout-sec" => {
                 i += 2;
             }
-            "--no-color" | "--all" | "--no-wait" => {
+            "--no-color" | "--all" | "--no-wait" | "--hide-vanilla" | "--cutaway" | "--clear" => {
                 i += 1;
             }
             token => {
@@ -168,8 +171,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live skeleton`, `backlot-cli live capture --out-dir ./frames --frames 60 --fps 15`.".into()),
+            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live custom-body --actor target --bmesh body.bmesh --hide-vanilla`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -191,6 +194,11 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
         "export-rig-calibration" | "rig-calibration" => {
             cmd_live_export_rig_calibration(port, args, RIG_CALIBRATION_TIMEOUT, format)
         }
+        "custom-body" | "custom_body" => cmd_live_custom_body(port, args, timeout, format),
+        "start-scene" | "start_scene" => {
+            cmd_live_start_scene(port, args, &positional[1..], timeout, format)
+        }
+        "stop-scene" | "stop_scene" => cmd_live_stop_scene(port, args, timeout, format),
         other => {
             let mut report = DiagnosticReport::new("live");
             report.push(Diagnostic {
@@ -199,7 +207,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration.".into()),
+                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -1099,6 +1107,190 @@ fn cmd_live_export_rig_calibration(
     ExitCode::SUCCESS
 }
 
+fn parse_custom_body_request(args: &[String]) -> Result<StudioIpcRequest, String> {
+    let clear = args.iter().any(|a| a == "--clear");
+    let hide_vanilla = args.iter().any(|a| a == "--hide-vanilla");
+    let cutaway_mode = args.iter().any(|a| a == "--cutaway");
+    let bmesh_path = if clear {
+        None
+    } else {
+        let raw = parse_str_flag(args, "--bmesh").ok_or_else(|| {
+            "missing `--bmesh <path>` (or pass `--clear` to restore vanilla actor)".to_string()
+        })?;
+        Some(raw)
+    };
+    let actor_handle = match parse_str_flag(args, "--actor").as_deref() {
+        None | Some("target") | Some("npc") | Some("0") => 0,
+        Some("player") => 1,
+        Some(raw) => parse_int_literal(raw)
+            .map(|v| v as u64)
+            .map_err(|e| format!("invalid `--actor` value `{raw}`: {e}"))?,
+    };
+    Ok(StudioIpcRequest::SetActorCustomBody {
+        actor_handle,
+        bmesh_path,
+        hide_vanilla,
+        cutaway_mode,
+    })
+}
+
+fn cmd_live_custom_body(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let req = match parse_custom_body_request(args) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("usage: backlot-cli live custom-body [--actor <raw|target|player>] (--bmesh <path> | --clear) [--hide-vanilla] [--cutaway] [--port 7879] [--format human|json]\nerror: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match send_ipc_request(port, &req, timeout) {
+        Ok(StudioIpcResponse::CustomBodyStatus {
+            ok,
+            actor_handle,
+            active,
+            vertex_count,
+            morph_count,
+            gpu_compute_active,
+            message,
+        }) => {
+            if matches!(format, OutputFormat::Json) {
+                let payload = serde_json::json!({
+                    "ok": ok,
+                    "actor_handle": actor_handle,
+                    "active": active,
+                    "vertex_count": vertex_count,
+                    "morph_count": morph_count,
+                    "gpu_compute_active": gpu_compute_active,
+                    "message": message,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "CustomBody actor={} active={} verts={} morphs={} gpu_compute={} | {}",
+                    actor_handle, active, vertex_count, morph_count, gpu_compute_active, message
+                );
+            }
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Ok(StudioIpcResponse::Error { message }) => {
+            eprintln!("custom-body failed: {message}");
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("unexpected IPC response: {other:?}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("failed to reach Backlot IPC on 127.0.0.1:{port}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn send_ipc_action_ack(
+    port: u16,
+    req: &StudioIpcRequest,
+    timeout: Duration,
+    format: OutputFormat,
+    op_label: &str,
+) -> ExitCode {
+    match send_ipc_request(port, req, timeout) {
+        Ok(StudioIpcResponse::ActionAck { ok, message }) => {
+            if matches!(format, OutputFormat::Json) {
+                println!("{}", serde_json::json!({ "ok": ok, "message": message }));
+            } else {
+                println!("{message}");
+            }
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Ok(StudioIpcResponse::Error { message }) => {
+            eprintln!("{op_label} failed: {message}");
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("unexpected IPC response: {other:?}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("failed to reach Backlot IPC on 127.0.0.1:{port}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_live_start_scene(
+    port: u16,
+    args: &[String],
+    tail: &[&str],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(&scene_id) = tail.first() else {
+        eprintln!("usage: backlot-cli live start-scene <scene_id> [--actors <h1,h2>] [--port 7879] [--format human|json]");
+        return ExitCode::FAILURE;
+    };
+    let mut actor_handles = Vec::new();
+    if let Some(raw) = parse_str_flag(args, "--actors") {
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match tok.to_ascii_lowercase().as_str() {
+                "player" => actor_handles.push(1),
+                "target" | "npc" => actor_handles.push(0),
+                _ => match parse_int_literal(tok) {
+                    Ok(v) if v >= 0 && v <= i64::from(u32::MAX) => actor_handles.push(v as u32),
+                    Ok(_) => {
+                        eprintln!("actor handle `{tok}` out of u32 range");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("invalid `--actors` token `{tok}`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            }
+        }
+    }
+    let req = StudioIpcRequest::StartScene {
+        scene_id: scene_id.to_string(),
+        actor_handles,
+    };
+    send_ipc_action_ack(port, &req, timeout, format, "start-scene")
+}
+
+fn cmd_live_stop_scene(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let scene_id = match parse_str_flag(args, "--scene-id") {
+        Some(raw) => match parse_u64_hex_or_dec(&raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("invalid `--scene-id`: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let req = StudioIpcRequest::StopScene { scene_id };
+    send_ipc_action_ack(port, &req, timeout, format, "stop-scene")
+}
+
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
     let t = raw.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -1503,5 +1695,47 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
         assert_eq!(written, calib);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_body_cli_parses_flags_and_roundtrips_ipc() {
+        let args_set: Vec<String> = [
+            "custom-body",
+            "--actor",
+            "218882",
+            "--bmesh",
+            "showcase/phase1-pocs/custom-body-qa/packs/backlot.poc.custom-body-qa/body.bmesh",
+            "--hide-vanilla",
+            "--cutaway",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(strip_flags(&args_set), vec!["custom-body"]);
+        assert_eq!(
+            parse_custom_body_request(&args_set).unwrap(),
+            StudioIpcRequest::SetActorCustomBody {
+                actor_handle: 218882,
+                bmesh_path: Some(
+                    "showcase/phase1-pocs/custom-body-qa/packs/backlot.poc.custom-body-qa/body.bmesh".into()
+                ),
+                hide_vanilla: true,
+                cutaway_mode: true,
+            }
+        );
+
+        let args_clear: Vec<String> = ["custom-body", "--actor", "target", "--clear"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            parse_custom_body_request(&args_clear).unwrap(),
+            StudioIpcRequest::SetActorCustomBody {
+                actor_handle: 0,
+                bmesh_path: None,
+                hide_vanilla: false,
+                cutaway_mode: false,
+            }
+        );
     }
 }

@@ -2447,38 +2447,36 @@ fn safe_from_rotation_arc(from: Vec3, to: Vec3) -> Option<Quat> {
 ///
 /// Callers with an FK rebuilder (`crSkeleton::Update`) should rebuild `object_transforms` before
 /// running [`apply_live_two_bone_ik_pins`] so hip origins reflect the shifted pelvis.
-pub fn apply_live_pelvis_offset(
+fn apply_live_pelvis_offset_inner(
     local_transforms: &mut [RageTransformV],
     object_transforms: &[RageTransformV],
     parent_matrix: &RageMat34V,
     pelvis_idx: u16,
     pelvis_parent_idx: i16,
     pelvis_offset_world: Option<([f32; 3], f32)>,
-) -> bool {
-    let Some((delta_arr, weight)) = pelvis_offset_world else {
-        return false;
-    };
+) -> Option<Vec3> {
+    let (delta_arr, weight) = pelvis_offset_world?;
     if !weight.is_finite() || weight <= 1e-4 || !rage_mat34v_is_valid(parent_matrix) {
-        return false;
+        return None;
     }
     let idx = pelvis_idx as usize;
     if idx >= local_transforms.len() {
-        return false;
+        return None;
     }
     let delta_world = Vec3::from_array(delta_arr);
     if !delta_world.is_finite() {
-        return false;
+        return None;
     }
     let w = weight.clamp(0.0, 1.0);
     let scaled_world = delta_world * w;
     if !scaled_world.is_finite() || scaled_world.length_squared() <= 1e-10 {
-        return false;
+        return None;
     }
 
     let mut obj_delta = world_delta_to_entity_object(parent_matrix, scaled_world);
     let len = obj_delta.length();
     if !obj_delta.is_finite() || !len.is_finite() || len <= 1e-6 {
-        return false;
+        return None;
     }
     if len > MAX_SAFE_BONE_TRANSLATION_DELTA_M {
         obj_delta *= MAX_SAFE_BONE_TRANSLATION_DELTA_M / len;
@@ -2514,16 +2512,35 @@ pub fn apply_live_pelvis_offset(
 
     let cur_t = local_transforms[idx].translation_vec3();
     if !local_delta.is_finite() || !cur_t.is_finite() {
-        return false;
+        return None;
     }
     let next_t = cur_t + local_delta;
     if !next_t.is_finite() {
-        return false;
+        return None;
     }
     local_transforms[idx].translation[0] = next_t.x;
     local_transforms[idx].translation[1] = next_t.y;
     local_transforms[idx].translation[2] = next_t.z;
-    true
+    Some(obj_delta)
+}
+
+pub fn apply_live_pelvis_offset(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    pelvis_idx: u16,
+    pelvis_parent_idx: i16,
+    pelvis_offset_world: Option<([f32; 3], f32)>,
+) -> bool {
+    apply_live_pelvis_offset_inner(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        pelvis_idx,
+        pelvis_parent_idx,
+        pelvis_offset_world,
+    )
+    .is_some()
 }
 
 /// Zero-allocation Stage-2 analytic 2-bone IK solver directly on a live `RageTransformV` skeleton.
@@ -2540,6 +2557,22 @@ pub fn apply_live_two_bone_ik_pins(
     object_transforms: &[RageTransformV],
     parent_matrix: &RageMat34V,
     pins: &[Option<LiveTwoBoneIkPin>; 4],
+) -> usize {
+    apply_live_two_bone_ik_pins_with_pelvis_delta(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        pins,
+        Vec3::ZERO,
+    )
+}
+
+fn apply_live_two_bone_ik_pins_with_pelvis_delta(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    pins: &[Option<LiveTwoBoneIkPin>; 4],
+    pelvis_delta_obj: Vec3,
 ) -> usize {
     if !rage_mat34v_is_valid(parent_matrix) {
         return 0;
@@ -2576,9 +2609,9 @@ pub fn apply_live_two_bone_ik_pins(
 
         let target_obj = world_to_entity_object(parent_matrix, target_world);
         let pole_obj = world_to_entity_object(parent_matrix, pole_world);
-        let upper_pos = object_transforms[upper_idx].translation_vec3();
-        let mid_pos = object_transforms[mid_idx].translation_vec3();
-        let end_pos = object_transforms[end_idx].translation_vec3();
+        let upper_pos = object_transforms[upper_idx].translation_vec3() + pelvis_delta_obj;
+        let mid_pos = object_transforms[mid_idx].translation_vec3() + pelvis_delta_obj;
+        let end_pos = object_transforms[end_idx].translation_vec3() + pelvis_delta_obj;
         if !target_obj.is_finite()
             || !pole_obj.is_finite()
             || !upper_pos.is_finite()
@@ -2987,16 +3020,16 @@ pub fn apply_live_six_dof_effectors(
             target_world
         };
 
-        let mut mid_obj_updated = st.mid_rot;
         let mut touched = false;
 
         if pos_w > 1e-4 {
-            let target_obj = world_to_entity_object(parent_matrix, end_target_world);
-            if target_obj.is_finite()
+            let init_target_obj = world_to_entity_object(parent_matrix, end_target_world);
+            if init_target_obj.is_finite()
                 && st.upper_pos.is_finite()
                 && st.mid_pos.is_finite()
                 && st.end_pos.is_finite()
             {
+                let eff_init_target_obj = st.end_pos.lerp(init_target_obj, pos_w);
                 // --- Upstream reach sharing (clavicle first, then spine3). ---
                 let share = if eff.spine_reach_share.is_finite() {
                     eff.spine_reach_share.clamp(0.0, 1.0)
@@ -3006,7 +3039,7 @@ pub fn apply_live_six_dof_effectors(
                 let l1_pre = (st.mid_pos - st.upper_pos).length();
                 let l2_pre = (st.end_pos - st.mid_pos).length();
                 let comfort_reach = 0.94 * (l1_pre + l2_pre);
-                let raw_dist_pre = (target_obj - st.upper_pos).length();
+                let raw_dist_pre = (eff_init_target_obj - st.upper_pos).length();
                 if share > 1e-4
                     && comfort_reach.is_finite()
                     && raw_dist_pre.is_finite()
@@ -3018,7 +3051,7 @@ pub fn apply_live_six_dof_effectors(
                         if let Some(q_c_full) = solve_upstream_reach_swing(
                             st.clav_pos,
                             st.upper_pos,
-                            target_obj,
+                            eff_init_target_obj,
                             goal_dist,
                             SIX_DOF_MAX_CLAVICLE_SWING_DEG.to_radians(),
                         ) {
@@ -3037,14 +3070,14 @@ pub fn apply_live_six_dof_effectors(
                         }
                     }
                     if let Some(s) = spine_idx {
-                        let remaining = (target_obj - st.upper_pos).length();
+                        let remaining = (eff_init_target_obj - st.upper_pos).length();
                         if spine_applied.is_none() && remaining > goal_dist + 1e-4 {
                             let s_pos = object_transforms[s].translation_vec3();
                             let s_rot = object_transforms[s].rotation_quat();
                             if let Some(q_s_full) = solve_upstream_reach_swing(
                                 s_pos,
                                 st.upper_pos,
-                                target_obj,
+                                eff_init_target_obj,
                                 goal_dist,
                                 SIX_DOF_MAX_SPINE_SWING_DEG.to_radians(),
                             ) {
@@ -3062,154 +3095,233 @@ pub fn apply_live_six_dof_effectors(
                         }
                     }
                 }
+            }
+        }
 
-                // --- Analytic 2-bone IK with ergonomic elbow clamp. ---
-                let upper_pos = st.upper_pos;
-                let mid_pos = st.mid_pos;
-                let end_pos = st.end_pos;
-                let v_upper_orig = mid_pos - upper_pos;
-                let v_lower_orig = end_pos - mid_pos;
-                let l1 = v_upper_orig.length();
-                let l2 = v_lower_orig.length();
-                let to_target = target_obj - upper_pos;
-                let raw_dist = to_target.length();
-                if l1.is_finite()
-                    && l2.is_finite()
-                    && l1 > 0.05
-                    && l2 > 0.05
-                    && to_target.is_finite()
-                    && raw_dist.is_finite()
+        let st_pre_2bone = st;
+        let orig_upper_local = local_transforms[upper_idx].rotation_quat();
+        let orig_mid_local = local_transforms[mid_idx].rotation_quat();
+        let orig_end_local = local_transforms[end_idx].rotation_quat();
+        let mut iter_end_target_world = end_target_world;
+        let mut prev_secant: Option<(Vec3, Vec3)> = None;
+
+        for iter in 0..8 {
+            if iter >= 1 {
+                st = st_pre_2bone;
+                write_local_rot(&mut local_transforms[upper_idx], orig_upper_local);
+                write_local_rot(&mut local_transforms[mid_idx], orig_mid_local);
+                write_local_rot(&mut local_transforms[end_idx], orig_end_local);
+            }
+            let mut mid_obj_updated = st.mid_rot;
+
+            if pos_w > 1e-4 {
+                let target_obj = world_to_entity_object(parent_matrix, iter_end_target_world);
+                if target_obj.is_finite()
+                    && st.upper_pos.is_finite()
+                    && st.mid_pos.is_finite()
+                    && st.end_pos.is_finite()
                 {
-                    let mut clamped_dist = soft_stretch_ik_reach(raw_dist, l1, l2);
-                    if eff.min_elbow_interior_deg.is_finite() && eff.min_elbow_interior_deg > 0.0 {
-                        let cos_min = eff.min_elbow_interior_deg.min(170.0).to_radians().cos();
-                        let d_min_sq = l1 * l1 + l2 * l2 - 2.0 * l1 * l2 * cos_min;
-                        if d_min_sq.is_finite() && d_min_sq > 0.0 {
-                            let max_reach = 0.992 * (l1 + l2);
-                            clamped_dist = clamped_dist.max(d_min_sq.sqrt().min(max_reach));
+                    // Pre-blend end-effector position in object space before solving the 2-bone
+                    // triangle so partial weights interpolate linearly with zero arc distortion.
+                    let eff_target_obj = st.end_pos.lerp(target_obj, pos_w);
+                    // --- Analytic 2-bone IK with ergonomic elbow clamp. ---
+                    let upper_pos = st.upper_pos;
+                    let mid_pos = st.mid_pos;
+                    let end_pos = st.end_pos;
+                    let v_upper_orig = mid_pos - upper_pos;
+                    let v_lower_orig = end_pos - mid_pos;
+                    let l1 = v_upper_orig.length();
+                    let l2 = v_lower_orig.length();
+                    let to_target = eff_target_obj - upper_pos;
+                    let raw_dist = to_target.length();
+                    if l1.is_finite()
+                        && l2.is_finite()
+                        && l1 > 0.05
+                        && l2 > 0.05
+                        && to_target.is_finite()
+                        && raw_dist.is_finite()
+                    {
+                        let mut clamped_dist = soft_stretch_ik_reach(raw_dist, l1, l2);
+                        if eff.min_elbow_interior_deg.is_finite() && eff.min_elbow_interior_deg > 0.0 {
+                            let cos_min = eff.min_elbow_interior_deg.min(170.0).to_radians().cos();
+                            let d_min_sq = l1 * l1 + l2 * l2 - 2.0 * l1 * l2 * cos_min;
+                            if d_min_sq.is_finite() && d_min_sq > 0.0 {
+                                let max_reach = 0.992 * (l1 + l2);
+                                clamped_dist = clamped_dist.max(d_min_sq.sqrt().min(max_reach));
+                            }
                         }
-                    }
-                    let dir = if raw_dist > 1e-5 {
-                        to_target / raw_dist
-                    } else {
-                        Vec3::NEG_Z
-                    };
-                    let fallback_hint = if eff.is_leg {
-                        Vec3::Y
-                    } else {
-                        let side = if upper_pos.x >= 0.0 { 1.0 } else { -1.0 };
-                        Vec3::new(side, -0.35, -0.65).normalize()
-                    };
-                    let hint_axis = {
-                        let proj = fallback_hint - dir * fallback_hint.dot(dir);
-                        if proj.is_finite() && proj.length_squared() > 1e-6 {
-                            proj.normalize()
+                        let dir = if raw_dist > 1e-5 {
+                            to_target / raw_dist
                         } else {
-                            let alt = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
-                            dir.cross(alt).normalize_or(Vec3::X)
+                            Vec3::NEG_Z
+                        };
+                        let fallback_hint = if eff.is_leg {
+                            Vec3::Y
+                        } else {
+                            let side = if upper_pos.x >= 0.0 { 1.0 } else { -1.0 };
+                            Vec3::new(side, -0.35, -0.65).normalize()
+                        };
+                        let hint_axis = {
+                            let proj = fallback_hint - dir * fallback_hint.dot(dir);
+                            if proj.is_finite() && proj.length_squared() > 1e-6 {
+                                proj.normalize()
+                            } else {
+                                let alt = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                                dir.cross(alt).normalize_or(Vec3::X)
+                            }
+                        };
+                        // Preserve the limb's current animated bend plane so elbows/knees never flip;
+                        // fall back smoothly to a natural outward/downward hint when nearly straight.
+                        let cur_bend = v_upper_orig - dir * v_upper_orig.dot(dir);
+                        let mut bend_axis =
+                            if cur_bend.is_finite() && cur_bend.length_squared() > 1e-5 {
+                                cur_bend.normalize()
+                            } else {
+                                hint_axis
+                            };
+                        // Ergonomic elbow-up guard: smoothly bias arm poles pointing > ~37 deg upward
+                        // back toward the natural outward/downward hint.
+                        if !eff.is_leg && bend_axis.z > 0.6 {
+                            let t = ((bend_axis.z - 0.6) / 0.4).clamp(0.0, 1.0);
+                            let s = t * t * (3.0 - 2.0 * t);
+                            let blended = bend_axis.lerp(hint_axis, s);
+                            let proj = blended - dir * blended.dot(dir);
+                            if proj.is_finite() && proj.length_squared() > 1e-6 {
+                                bend_axis = proj.normalize();
+                            }
                         }
-                    };
-                    // Preserve the limb's current animated bend plane so elbows/knees never flip;
-                    // fall back smoothly to a natural outward/downward hint when nearly straight.
-                    let cur_bend = v_upper_orig - dir * v_upper_orig.dot(dir);
-                    let mut bend_axis = if cur_bend.is_finite() && cur_bend.length_squared() > 1e-5 {
-                        cur_bend.normalize()
-                    } else {
-                        hint_axis
-                    };
-                    // Ergonomic elbow-up guard: smoothly bias arm poles pointing > ~37 deg upward
-                    // back toward the natural outward/downward hint.
-                    if !eff.is_leg && bend_axis.z > 0.6 {
-                        let t = ((bend_axis.z - 0.6) / 0.4).clamp(0.0, 1.0);
-                        let s = t * t * (3.0 - 2.0 * t);
-                        let blended = bend_axis.lerp(hint_axis, s);
-                        let proj = blended - dir * blended.dot(dir);
-                        if proj.is_finite() && proj.length_squared() > 1e-6 {
-                            bend_axis = proj.normalize();
-                        }
-                    }
-                    let denom_alpha = 2.0 * l1 * clamped_dist;
-                    if denom_alpha.is_finite() && denom_alpha > 1e-6 {
-                        let cos_alpha = ((l1 * l1 + clamped_dist * clamped_dist - l2 * l2)
-                            / denom_alpha)
-                            .clamp(-1.0, 1.0);
-                        let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
-                        let new_mid_pos =
-                            upper_pos + dir * (l1 * cos_alpha) + bend_axis * (l1 * sin_alpha);
-                        let new_end_pos = upper_pos + dir * clamped_dist;
-                        if let Some(q_upper_obj) =
-                            safe_from_rotation_arc(v_upper_orig, new_mid_pos - upper_pos)
-                        {
-                            let q_upper_obj_w = Quat::IDENTITY.slerp(q_upper_obj, pos_w).normalize();
-                            let upper_parent_obj = st.upper_parent_rot;
-                            let upper_local_delta = (upper_parent_obj.conjugate()
-                                * q_upper_obj_w
-                                * upper_parent_obj)
-                                .normalize();
-                            let next_upper_local = (upper_local_delta
-                                * local_transforms[upper_idx].rotation_quat())
-                            .normalize();
-                            let v_lower_after_upper = q_upper_obj_w.mul_vec3(v_lower_orig);
-                            if let Some(q_mid_obj) =
-                                safe_from_rotation_arc(v_lower_after_upper, new_end_pos - new_mid_pos)
+                        let denom_alpha = 2.0 * l1 * clamped_dist;
+                        if denom_alpha.is_finite() && denom_alpha > 1e-6 {
+                            let cos_alpha = ((l1 * l1 + clamped_dist * clamped_dist - l2 * l2)
+                                / denom_alpha)
+                                .clamp(-1.0, 1.0);
+                            let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+                            let new_mid_pos =
+                                upper_pos + dir * (l1 * cos_alpha) + bend_axis * (l1 * sin_alpha);
+                            let new_end_pos = upper_pos + dir * clamped_dist;
+                            if let Some(q_upper_obj) =
+                                safe_from_rotation_arc(v_upper_orig, new_mid_pos - upper_pos)
                             {
-                                let q_mid_obj_w = Quat::IDENTITY.slerp(q_mid_obj, pos_w).normalize();
-                                let upper_obj_updated = (q_upper_obj_w * st.upper_rot).normalize();
-                                let mid_local_delta = (upper_obj_updated.conjugate()
-                                    * q_mid_obj_w
-                                    * upper_obj_updated)
+                                let upper_parent_obj = st.upper_parent_rot;
+                                let upper_local_delta = (upper_parent_obj.conjugate()
+                                    * q_upper_obj
+                                    * upper_parent_obj)
                                     .normalize();
-                                let next_mid_local = (mid_local_delta
-                                    * local_transforms[mid_idx].rotation_quat())
+                                let next_upper_local = (upper_local_delta
+                                    * local_transforms[upper_idx].rotation_quat())
                                 .normalize();
-                                if next_upper_local.is_finite() && next_mid_local.is_finite() {
-                                    write_local_rot(&mut local_transforms[upper_idx], next_upper_local);
-                                    write_local_rot(&mut local_transforms[mid_idx], next_mid_local);
-                                    let q_total = (q_mid_obj_w * q_upper_obj_w).normalize();
-                                    mid_obj_updated = (q_total * st.mid_rot).normalize();
-                                    touched = true;
+                                let v_lower_after_upper = q_upper_obj.mul_vec3(v_lower_orig);
+                                if let Some(q_mid_obj) = safe_from_rotation_arc(
+                                    v_lower_after_upper,
+                                    new_end_pos - new_mid_pos,
+                                ) {
+                                    let upper_obj_updated = (q_upper_obj * st.upper_rot).normalize();
+                                    let mid_local_delta = (upper_obj_updated.conjugate()
+                                        * q_mid_obj
+                                        * upper_obj_updated)
+                                        .normalize();
+                                    let next_mid_local = (mid_local_delta
+                                        * local_transforms[mid_idx].rotation_quat())
+                                    .normalize();
+                                    if next_upper_local.is_finite() && next_mid_local.is_finite() {
+                                        write_local_rot(
+                                            &mut local_transforms[upper_idx],
+                                            next_upper_local,
+                                        );
+                                        write_local_rot(
+                                            &mut local_transforms[mid_idx],
+                                            next_mid_local,
+                                        );
+                                        let q_total = (q_mid_obj * q_upper_obj).normalize();
+                                        mid_obj_updated = (q_total * st.mid_rot).normalize();
+                                        touched = true;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        if ori_w > 1e-4 {
-            if let Some(target_end_canon) = desired_end_canon_world {
-                // Exact inverse of `live_object_rot_to_canonical_world_rot`.
-                let delta_canon = (canon_root_q.conjugate() * target_end_canon).normalize();
-                let delta_rage = Quat::from_xyzw(
-                    -delta_canon.x,
-                    -delta_canon.y,
-                    delta_canon.z,
-                    delta_canon.w,
-                );
-                let target_live_obj = (delta_rage * live_rest_q).normalize();
-                let mut target_end_local =
-                    (mid_obj_updated.conjugate() * target_live_obj).normalize();
-                // Ergonomic wrist clamp around the virtual T-pose neutral wrist.
-                if eff.max_wrist_deviation_deg.is_finite() && eff.max_wrist_deviation_deg > 0.0 {
-                    let mut neutral = quat_from_arr_or_identity(eff.end_neutral_local_rot);
-                    if neutral.dot(target_end_local) < 0.0 {
-                        neutral = -neutral;
+            let mut wrist_was_clamped = false;
+            if ori_w > 1e-4 {
+                if let Some(target_end_canon) = desired_end_canon_world {
+                    // Exact inverse of `live_object_rot_to_canonical_world_rot`.
+                    let delta_canon = (canon_root_q.conjugate() * target_end_canon).normalize();
+                    let delta_rage = Quat::from_xyzw(
+                        -delta_canon.x,
+                        -delta_canon.y,
+                        delta_canon.z,
+                        delta_canon.w,
+                    );
+                    let target_live_obj = (delta_rage * live_rest_q).normalize();
+                    let mut target_end_local =
+                        (mid_obj_updated.conjugate() * target_live_obj).normalize();
+                    // Ergonomic wrist clamp around the virtual T-pose neutral wrist.
+                    if eff.max_wrist_deviation_deg.is_finite() && eff.max_wrist_deviation_deg > 0.0 {
+                        let mut neutral = quat_from_arr_or_identity(eff.end_neutral_local_rot);
+                        if neutral.dot(target_end_local) < 0.0 {
+                            neutral = -neutral;
+                        }
+                        let dev = neutral.angle_between(target_end_local);
+                        let max_dev = eff.max_wrist_deviation_deg.min(180.0).to_radians();
+                        if dev.is_finite() && dev > max_dev && dev > 1e-6 {
+                            target_end_local =
+                                neutral.slerp(target_end_local, max_dev / dev).normalize();
+                            wrist_was_clamped = true;
+                        }
                     }
-                    let dev = neutral.angle_between(target_end_local);
-                    let max_dev = eff.max_wrist_deviation_deg.min(180.0).to_radians();
-                    if dev.is_finite() && dev > max_dev && dev > 1e-6 {
-                        target_end_local = neutral.slerp(target_end_local, max_dev / dev).normalize();
+                    let cur_end_local = local_transforms[end_idx].rotation_quat();
+                    if cur_end_local.dot(target_end_local) < 0.0 {
+                        target_end_local = -target_end_local;
                     }
-                }
-                let cur_end_local = local_transforms[end_idx].rotation_quat();
-                if cur_end_local.dot(target_end_local) < 0.0 {
-                    target_end_local = -target_end_local;
-                }
-                let next_end_local = cur_end_local.slerp(target_end_local, ori_w).normalize();
-                if write_local_rot(&mut local_transforms[end_idx], next_end_local) {
-                    touched = true;
+                    let next_end_local = cur_end_local.slerp(target_end_local, ori_w).normalize();
+                    if write_local_rot(&mut local_transforms[end_idx], next_end_local) {
+                        touched = true;
+                    }
+                    if iter < 7
+                        && wrist_was_clamped
+                        && pos_w > 1e-4
+                        && src_off.is_finite()
+                        && src_off.length_squared() > 1e-10
+                    {
+                        let actual_end_live_obj = (mid_obj_updated * next_end_local).normalize();
+                        let actual_delta_rage =
+                            (actual_end_live_obj * live_rest_q.conjugate()).normalize();
+                        let actual_delta_canon = Quat::from_xyzw(
+                            -actual_delta_rage.x,
+                            -actual_delta_rage.y,
+                            actual_delta_rage.z,
+                            actual_delta_rage.w,
+                        );
+                        let actual_end_canon_world = (canon_root_q * actual_delta_canon).normalize();
+                        let resolved_end_target =
+                            target_world - actual_end_canon_world.mul_vec3(src_off);
+                        let residual = resolved_end_target - iter_end_target_world;
+                        let step_delta = residual.length();
+                        if step_delta > 0.0005 {
+                            // Barzilai-Borwein secant acceleration overcomes high spectral radius
+                            // when a rigid clamped prop length (`|src_off|`) approaches forearm `L2`.
+                            let gain = if let Some((prev_x, prev_r)) = prev_secant {
+                                let dx = iter_end_target_world - prev_x;
+                                let dr = residual - prev_r;
+                                let dr_sq = dr.length_squared();
+                                if dr_sq > 1e-9 {
+                                    (-dx.dot(dr) / dr_sq).clamp(0.45, 6.0)
+                                } else {
+                                    1.0
+                                }
+                            } else {
+                                1.0
+                            };
+                            prev_secant = Some((iter_end_target_world, residual));
+                            iter_end_target_world += residual * gain;
+                            continue;
+                        }
+                    }
                 }
             }
+            break;
         }
 
         if touched {
@@ -3237,7 +3349,7 @@ pub fn apply_live_pelvis_offset_and_ik(
     pins: &[Option<LiveTwoBoneIkPin>; 4],
 ) -> usize {
     let mut ops = 0usize;
-    if apply_live_pelvis_offset(
+    let pelvis_delta_obj = if let Some(delta_obj) = apply_live_pelvis_offset_inner(
         local_transforms,
         object_transforms,
         parent_matrix,
@@ -3246,8 +3358,17 @@ pub fn apply_live_pelvis_offset_and_ik(
         pelvis_offset_world,
     ) {
         ops += 1;
-    }
-    ops += apply_live_two_bone_ik_pins(local_transforms, object_transforms, parent_matrix, pins);
+        delta_obj
+    } else {
+        Vec3::ZERO
+    };
+    ops += apply_live_two_bone_ik_pins_with_pelvis_delta(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        pins,
+        pelvis_delta_obj,
+    );
     ops
 }
 
@@ -7480,6 +7601,107 @@ mod tests {
         assert!(
             interior_deg >= SIX_DOF_DEFAULT_MIN_ELBOW_INTERIOR_DEG - 0.5,
             "elbow interior angle must stay >= 25 deg, got {interior_deg:.2} deg"
+        );
+    }
+
+    #[test]
+    fn wrist_clamp_lever_arm_resolve_keeps_prop_tip_on_target_and_pelvis_ik_propagates_hips() {
+        // 1) Wrist clamp lever-arm 2-iter Gauss-Seidel re-solve:
+        //    0.20 m bottle offset on hand + 30 deg max_wrist_deviation_deg with 75 deg requested tilt.
+        let parents: [i16; 6] = [-1, 0, 1, 2, 3, 4];
+        let mut locals = [RageTransformV::IDENTITY; 6];
+        locals[1].translation = [0.0, 0.0, 1.32, 0.0];
+        locals[2].translation = [0.04, 0.0, 0.06, 0.0];
+        locals[3].translation = [0.14, 0.0, 0.0, 0.0];
+        locals[4].translation = [0.26, 0.08, -0.06, 0.0];
+        locals[5].translation = [0.15, 0.16, -0.04, 0.0];
+        let objs = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::IDENTITY;
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+        let bottle_off = [0.0, 0.20, 0.0];
+        // Comfortably inside L1+L2 (= 0.50 m) from shoulder objs[3] = (0.18, 0.0, 1.38).
+        let target_world = objs[3].translation_vec3() + Vec3::new(0.14, 0.24, -0.02);
+        let target_rot = (rz_pi * Quat::from_rotation_x(75.0_f32.to_radians())).normalize();
+
+        let eff = LiveSixDofEffector {
+            upper_parent_idx: 2,
+            upper_idx: 3,
+            mid_idx: 4,
+            end_idx: 5,
+            source_offset_local: bottle_off,
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: target_world.to_array(),
+            target_rot_canon_world: Some(target_rot.to_array()),
+            end_live_rest_obj_rot: Quat::IDENTITY.to_array(),
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            end_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
+            max_wrist_deviation_deg: 30.0,
+            ..LiveSixDofEffector::default()
+        };
+        assert_eq!(
+            apply_live_six_dof_effectors(&mut locals, &objs, &pm, &[Some(eff), None, None, None]),
+            1
+        );
+        let solved_objs = rebuild_sqt_objects(&parents, &locals);
+        let hand_canon_world = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            solved_objs[5].rotation_quat(),
+            Quat::IDENTITY.to_array(),
+            rz_pi,
+        );
+        let tip_world = solved_objs[5].translation_vec3()
+            + hand_canon_world.mul_vec3(Vec3::from_array(bottle_off));
+        let tip_err_mm = (tip_world - target_world).length() * 1000.0;
+        let reach_dist = (solved_objs[5].translation_vec3() - objs[3].translation_vec3()).length();
+        let l1_dbg = (objs[4].translation_vec3() - objs[3].translation_vec3()).length();
+        let l2_dbg = (objs[5].translation_vec3() - objs[4].translation_vec3()).length();
+        let target_wrist_at_solved =
+            target_world - hand_canon_world.mul_vec3(Vec3::from_array(bottle_off));
+        let req_reach_dist = (target_wrist_at_solved - objs[3].translation_vec3()).length();
+        assert!(
+            tip_err_mm < 3.0,
+            "2-iter lever-arm re-solve must keep 20cm bottle tip < 3 mm on target, got {tip_err_mm:.3} mm (reach={reach_dist:.4}, req_reach={req_reach_dist:.4}, l1+l2={:.4}, solved_hand={:?}, target_wrist={:?})",
+            l1_dbg + l2_dbg,
+            solved_objs[5].translation_vec3(),
+            target_wrist_at_solved,
+        );
+
+        // 2) Pelvis drop + leg IK propagation: shifting pelvis -0.15 m downward must propagate
+        //    into hip origins so foot lands accurately on the floor target.
+        let leg_parents: [i16; 5] = [-1, 0, 1, 2, 3]; // 0=root, 1=pelvis, 2=thigh, 3=calf, 4=foot
+        let mut leg_locals = [RageTransformV::IDENTITY; 5];
+        leg_locals[1].translation = [0.0, 0.0, 0.92, 0.0];
+        leg_locals[2].translation = [-0.10, 0.0, -0.04, 0.0];
+        leg_locals[3].translation = [0.0, -0.02, -0.43, 0.0];
+        leg_locals[4].translation = [0.0, 0.02, -0.43, 0.0];
+        let leg_objs = rebuild_sqt_objects(&leg_parents, &leg_locals);
+        let foot_pin_target = leg_objs[4].translation_vec3();
+        let knee_pole = leg_objs[3].translation_vec3() + Vec3::new(0.0, -0.30, 0.0);
+        let leg_pin = LiveTwoBoneIkPin {
+            upper_parent_idx: 1,
+            upper_idx: 2,
+            mid_idx: 3,
+            end_idx: 4,
+            target_world: foot_pin_target.to_array(),
+            pole_world: knee_pole.to_array(),
+            weight: 1.0,
+            keep_end_level: false,
+        };
+        let ops = apply_live_pelvis_offset_and_ik(
+            &mut leg_locals,
+            &leg_objs,
+            &pm,
+            1,
+            0,
+            Some(([0.0, 0.0, -0.15], 1.0)),
+            &[Some(leg_pin), None, None, None],
+        );
+        assert_eq!(ops, 2);
+        let solved_legs = rebuild_sqt_objects(&leg_parents, &leg_locals);
+        let foot_err_mm = (solved_legs[4].translation_vec3() - foot_pin_target).length() * 1000.0;
+        assert!(
+            foot_err_mm < 5.0,
+            "pelvis drop + propagated leg IK must plant foot within 5 mm of floor, got {foot_err_mm:.2} mm"
         );
     }
 }

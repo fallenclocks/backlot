@@ -86,6 +86,64 @@ FNV1A_MASK = 0xFFFFFFFFFFFFFFFF
 assert BSDF_HEADER_STRUCT.size == BSDF_HEADER_BYTES
 
 # ---------------------------------------------------------------------------
+# Binary `.bmesh` v1 & Semantic Morph Constants (matches crates/backlot-stage/src/body_mesh.rs)
+# ---------------------------------------------------------------------------
+BMESH_MAGIC = b"BMES"
+BMESH_VERSION = 1
+BMESH_HEADER_STRUCT = struct.Struct("<4sHHIIHHHH")  # 24 bytes
+BMESH_HEADER_BYTES = 24
+BMESH_BONE_STRUCT = struct.Struct("<HH16f")  # 68 bytes
+BMESH_BONE_ENTRY_BYTES = 68
+BMESH_VERTEX_STRUCT = struct.Struct("<3f3f2f4H4fIB3s")  # 64 bytes
+BMESH_VERTEX_BYTES = 64
+BMESH_INDEX_STRUCT = struct.Struct("<I")
+BMESH_MORPH_HEADER_STRUCT = struct.Struct("<HI")  # name_len: u16, delta_count: u32
+BMESH_MORPH_DELTA_STRUCT = struct.Struct("<I3f3f")  # 28 bytes
+BMESH_MORPH_DELTA_BYTES = 28
+BMESH_TRAILER_BYTES = 8
+MAX_MORPH_NAME_BYTES = 128
+
+assert BMESH_HEADER_STRUCT.size == BMESH_HEADER_BYTES
+assert BMESH_BONE_STRUCT.size == BMESH_BONE_ENTRY_BYTES
+assert BMESH_VERTEX_STRUCT.size == BMESH_VERTEX_BYTES
+assert BMESH_MORPH_DELTA_STRUCT.size == BMESH_MORPH_DELTA_BYTES
+
+DEFORM_REGION_HEAD_FACE = 1 << 0
+DEFORM_REGION_TORSO_CHEST = 1 << 1
+DEFORM_REGION_BELLY = 1 << 2
+DEFORM_REGION_PELVIS_LOWER = 1 << 3
+DEFORM_REGION_LIMB = 1 << 4
+DEFORM_REGION_ALL = 0xFFFFFFFF
+
+MAT_SKIN = 0
+MAT_ORAL_LIP = 1
+MAT_ORAL_MUCOSA = 2
+MAT_VAGINAL_RIM = 3
+MAT_VAGINAL_CANAL = 4
+MAT_ANAL_RIM = 5
+MAT_ANAL_CANAL = 6
+MAT_LIMBS = 7
+BMESH_MATERIAL_COUNT = 8
+
+MORPH_CHANNELS: Tuple[str, ...] = (
+    "oral_open_jaw",
+    "oral_dilate",
+    "oral_lip_seal_o",
+    "oral_drag_in",
+    "oral_evert_out",
+    "cheek_bulge_l",
+    "cheek_bulge_r",
+    "vaginal_dilate",
+    "vaginal_labia_spread",
+    "vaginal_drag_in",
+    "vaginal_evert_out",
+    "belly_bulge",
+    "anal_dilate",
+    "anal_drag_in",
+    "anal_evert_out",
+)
+
+# ---------------------------------------------------------------------------
 # Canonical `rage9_biped_v1` 22-Bone Core Skeleton (matches create_starter_rig.py & bones.rs)
 # ---------------------------------------------------------------------------
 RAGE9_BIPED_V1_BONE_IDS: Dict[str, int] = {
@@ -114,6 +172,113 @@ RAGE9_BIPED_V1_BONE_IDS: Dict[str, int] = {
 }
 
 _CANONICAL_BIPED_ID_SET = frozenset(RAGE9_BIPED_V1_BONE_IDS.values())
+
+RAGE9_BIPED_V1_EXTENDED_BONE_IDS: Dict[str, int] = {
+    **RAGE9_BIPED_V1_BONE_IDS,
+    "PH_L_Hand": 60309,
+    "PH_R_Hand": 28422,
+    "SKEL_L_Finger00": 26610,
+    "SKEL_L_Finger01": 4089,
+    "SKEL_L_Finger02": 4090,
+    "SKEL_L_Finger10": 26611,
+    "SKEL_L_Finger11": 4169,
+    "SKEL_L_Finger12": 4170,
+    "SKEL_L_Finger13": 4171,
+    "SKEL_L_Finger20": 26612,
+    "SKEL_L_Finger21": 4185,
+    "SKEL_L_Finger22": 4186,
+    "SKEL_L_Finger23": 4187,
+    "SKEL_L_Finger30": 26613,
+    "SKEL_L_Finger31": 4137,
+    "SKEL_L_Finger32": 4138,
+    "SKEL_L_Finger33": 4139,
+    "SKEL_L_Finger40": 26614,
+    "SKEL_L_Finger41": 4153,
+    "SKEL_L_Finger42": 4154,
+    "SKEL_L_Finger43": 4155,
+    "SKEL_R_Finger00": 58866,
+    "SKEL_R_Finger01": 64016,
+    "SKEL_R_Finger02": 64017,
+    "SKEL_R_Finger10": 58867,
+    "SKEL_R_Finger11": 64096,
+    "SKEL_R_Finger12": 64097,
+    "SKEL_R_Finger13": 64098,
+    "SKEL_R_Finger20": 58868,
+    "SKEL_R_Finger21": 64112,
+    "SKEL_R_Finger22": 64113,
+    "SKEL_R_Finger23": 64114,
+    "SKEL_R_Finger30": 58869,
+    "SKEL_R_Finger31": 64064,
+    "SKEL_R_Finger32": 64065,
+    "SKEL_R_Finger33": 64066,
+    "SKEL_R_Finger40": 58870,
+    "SKEL_R_Finger41": 64080,
+    "SKEL_R_Finger42": 64081,
+    "SKEL_R_Finger43": 64082,
+}
+
+_CANONICAL_EXTENDED_ID_SET = frozenset(RAGE9_BIPED_V1_EXTENDED_BONE_IDS.values())
+
+
+def resolve_bmesh_bone_id(bone_name: str, used_ids: Optional[Set[int]] = None) -> int:
+    """Resolve a bone name to its canonical u16 ID, matching `crates/backlot-bridge/src/bones.rs::resolve_bone_id`."""
+    canonical = RAGE9_BIPED_V1_EXTENDED_BONE_IDS.get(bone_name)
+    if canonical is not None:
+        if used_ids is not None:
+            used_ids.add(canonical)
+        return canonical
+
+    h = FNV1A_OFFSET_BASIS
+    for byte in bone_name.encode("utf-8"):
+        h ^= byte
+        h = (h * FNV1A_PRIME) & FNV1A_MASK
+    cand = ((h >> 48) ^ (h >> 32) ^ (h >> 16) ^ h) & 0xFFFF
+    blocked = _CANONICAL_EXTENDED_ID_SET | (used_ids if used_ids is not None else set())
+    for _ in range(0x10000):
+        if cand != 0 and cand not in blocked:
+            if used_ids is not None:
+                used_ids.add(cand)
+            return cand
+        cand = (cand + 1) & 0xFFFF
+    raise ValueError(f"exhausted u16 bone_id space resolving `{bone_name}`")
+
+
+def deform_region_mask_for_bone(bone_name: str) -> int:
+    """Map a bone name to the `DEFORM_REGION_*` bitmask matching `crates/backlot-stage/src/deform_field.rs`."""
+    low = bone_name.strip().lower()
+    if low in ("skel_head", "skel_neck_1") or low.startswith("facial_"):
+        return DEFORM_REGION_HEAD_FACE
+    if (
+        low in ("skel_spine1", "skel_spine2", "skel_spine3", "skel_l_clavicle", "skel_r_clavicle")
+        or "chest" in low
+        or "breast" in low
+    ):
+        return DEFORM_REGION_TORSO_CHEST
+    if low == "skel_spine0" or "belly" in low:
+        return DEFORM_REGION_BELLY
+    if (
+        low == "skel_pelvis"
+        or "pelvis" in low
+        or "labia" in low
+        or "sphincter" in low
+        or "perineum" in low
+        or "glute" in low
+        or "butt" in low
+        or "probe" in low
+    ):
+        return DEFORM_REGION_PELVIS_LOWER
+    if (
+        "_upperarm" in low
+        or "_forearm" in low
+        or "_hand" in low
+        or "_finger" in low
+        or "_thigh" in low
+        or "_calf" in low
+        or "_foot" in low
+        or low.startswith("ph_")
+    ):
+        return DEFORM_REGION_LIMB
+    return DEFORM_REGION_TORSO_CHEST | DEFORM_REGION_PELVIS_LOWER
 
 # (bone_name, parent_name, head_xyz, tail_xyz, use_connect)
 RAGE9_BIPED_V1_SPEC: Tuple[
@@ -412,26 +577,26 @@ TIER1_HELPER_BONE_SPEC: Tuple[HelperBoneSpec, ...] = (
     HelperBoneSpec(
         name="AUX_pelvis_canal_01",
         parent="SKEL_Pelvis",
-        head=(0.0, -0.040, 0.922),
-        tail=(0.0, -0.002, 0.942),
+        head=(0.0, -0.052, 0.936),
+        tail=(0.0, -0.022, 0.970),
         use_connect=False,
         role="@role:aux.pelvis_canal_01",
         region="pelvis_corridor",
-        radius_m=0.018,
-        falloff_m=0.048,
-        strength=1.80,
+        radius_m=0.020,
+        falloff_m=0.055,
+        strength=1.90,
     ),
     HelperBoneSpec(
         name="AUX_pelvis_canal_02",
         parent="AUX_pelvis_canal_01",
-        head=(0.0, -0.002, 0.942),
-        tail=(0.0, 0.036, 0.964),
+        head=(0.0, -0.022, 0.970),
+        tail=(0.0, 0.010, 1.006),
         use_connect=True,
         role="@role:aux.pelvis_canal_02",
         region="pelvis_corridor",
-        radius_m=0.018,
-        falloff_m=0.048,
-        strength=1.80,
+        radius_m=0.020,
+        falloff_m=0.055,
+        strength=1.90,
     ),
     # --- Multi-bone flexible probe chain (3 segments matching ChainProbeGeometry / AUX_ROLE_GENITAL_CHAIN) ---
     HelperBoneSpec(
@@ -801,6 +966,14 @@ _TEMPLATE_PELVIC_INWARD: Vec3 = (0.0, 0.915, 0.404)
 _TEMPLATE_PELVIC_PITCH_DEG: float = 22.0
 _TEMPLATE_ORAL_CENTER_LOCAL: Vec3 = (0.0, -0.045, 0.045)
 _TEMPLATE_PELVIC_CENTER_LOCAL: Vec3 = (0.0, -0.018, -0.010)
+_TEMPLATE_VAGINAL_ENTRY_LOCAL: Vec3 = (0.0, -0.072, -0.0295)
+_TEMPLATE_VAGINAL_INWARD: Vec3 = (0.0, 0.680, 0.733)
+_TEMPLATE_VAGINAL_PITCH_DEG: float = 47.1
+_TEMPLATE_VAGINAL_CENTER_LOCAL: Vec3 = (0.0, -0.030, 0.014)
+_TEMPLATE_ANAL_ENTRY_LOCAL: Vec3 = (0.0, 0.0785, -0.0458)
+_TEMPLATE_ANAL_INWARD: Vec3 = (0.0, -0.999, 0.032)
+_TEMPLATE_ANAL_PITCH_DEG: float = -1.8
+_TEMPLATE_ANAL_CENTER_LOCAL: Vec3 = (0.0, 0.038, -0.044)
 _MOUTH_LANDMARK_ID = "face.mouth_center"
 _CORRIDOR_LANDMARK_ID = "pelvis.corridor_entry"
 # Leaf bones whose calibrated tail is extrapolated (no child bone): keep their template length when warping.
@@ -1107,6 +1280,7 @@ _CORE_CAPSULE_TUNING: Dict[str, Tuple[float, float, float, Optional[str], str]] 
 def build_default_bone_capsules(
     bone_segments: Optional[Dict[str, Tuple[Vec3, Vec3]]] = None,
     include_probe_chain: bool = True,
+    include_orifice_bones: bool = False,
 ) -> List[BoneCapsule]:
     """Build smooth-falloff [`BoneCapsule`] descriptors for all deform bones (excluding `SKEL_ROOT`)."""
     capsules: List[BoneCapsule] = []
@@ -1152,6 +1326,25 @@ def build_default_bone_capsules(
                 region=hb.region,
             )
         )
+
+    if include_orifice_bones:
+        for hb in ORIFICE_HELPER_BONE_SPEC:
+            if bone_segments is not None and hb.name not in segs:
+                continue
+            h, t = segs.get(hb.name, (hb.head, hb.tail))
+            capsules.append(
+                BoneCapsule(
+                    name=hb.name,
+                    head=h,
+                    tail=t,
+                    radius_m=hb.radius_m,
+                    falloff_m=hb.falloff_m,
+                    strength=hb.strength,
+                    is_helper=True,
+                    side=hb.side,
+                    region=hb.region,
+                )
+            )
 
     # Also include any custom user bones present in `bone_segments` that aren't in the defaults.
     known = {c.name for c in capsules} | {"SKEL_ROOT"}
@@ -1331,12 +1524,29 @@ def compute_vertex_weights(
                     gate *= 1.0 - _smoothstep(-0.042, -0.020, vy)
                     gate *= 1.0 - _smoothstep(0.018, 0.036, abs(vz - orif_mid_z))
                 elif cname in ("AUX_pelvis_canal_01", "AUX_pelvis_canal_02"):
-                    # Strictly internal pelvic canal lumen walls (never drags exterior skin/thighs/glutes)
-                    if abs(vx) > 0.044 or vy < -0.064 or vy > 0.068:
+                    # Strictly internal vaginal pelvic canal lumen walls (never drags exterior skin/thighs/glutes or anal canal)
+                    if abs(vx) > 0.046 or vy < -0.072 or vy > 0.055:
                         continue
-                    gate *= 1.0 - _smoothstep(0.026, 0.044, abs(vx))
-                    gate *= _smoothstep(-0.064, -0.048, vy)
-                    gate *= 1.0 - _smoothstep(0.048, 0.068, vy)
+                    if vz < orif_mid_z - 0.010 + max(0.0, vy + 0.068) * 0.45:
+                        continue
+                    gate *= 1.0 - _smoothstep(0.026, 0.046, abs(vx))
+                    gate *= _smoothstep(-0.072, -0.050, vy)
+                    gate *= 1.0 - _smoothstep(0.032, 0.055, vy)
+            elif cap.region == "pelvis_orifice":
+                if cname == "AUX_SPHINCTER_RING":
+                    if vy < -0.025 or vz > orif_mid_z + 0.024 or abs(vx) > 0.045:
+                        continue
+                    gate *= _smoothstep(-0.025, 0.010, vy)
+                    gate *= 1.0 - _smoothstep(0.026, 0.045, abs(vx))
+                elif cname == "AUX_PERINEUM":
+                    if vy < -0.060 or vy > 0.060 or vz > orif_mid_z - 0.005 or abs(vx) > 0.042:
+                        continue
+                    gate *= 1.0 - _smoothstep(0.024, 0.042, abs(vx))
+                elif cname in ("AUX_LABIA_L", "AUX_LABIA_R", "AUX_PELVIS_RING_L", "AUX_PELVIS_RING_R", "AUX_PELVIS_RING_TOP", "AUX_PELVIS_RING_BOT"):
+                    if vy > -0.025 or abs(vx) > 0.058 or abs(vz - orif_mid_z) > 0.042:
+                        continue
+                    gate *= 1.0 - _smoothstep(-0.045, -0.025, vy)
+                    gate *= 1.0 - _smoothstep(0.036, 0.058, abs(vx))
             elif cap.region == "facial_oral":
                 # Keep facial helpers strictly above lower neck (`z >= 1.50`)
                 if vz < 1.50:
@@ -1822,28 +2032,420 @@ def _smooth_vertex_subset(
                 verts[idx] = pos
 
 
-def generate_mannequin_mesh_with_materials(
+def _compute_smooth_vertex_normals(
+    verts: Sequence[Vec3],
+    faces: Sequence[Tuple[int, ...]],
+) -> List[Vec3]:
+    """Compute smooth area-weighted vertex normals in z_up_rh space."""
+    nx = [0.0] * len(verts)
+    ny = [0.0] * len(verts)
+    nz = [0.0] * len(verts)
+    for f in faces:
+        n = len(f)
+        if n < 3:
+            continue
+        if n == 3:
+            v0, v1, v2 = verts[f[0]], verts[f[1]], verts[f[2]]
+            e1 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+            e2 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+            fn = _v_cross(e1, e2)
+        elif n == 4:
+            v0, v1, v2, v3 = verts[f[0]], verts[f[1]], verts[f[2]], verts[f[3]]
+            d1 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+            d2 = (v3[0] - v1[0], v3[1] - v1[1], v3[2] - v1[2])
+            fn = _v_cross(d1, d2)
+        else:
+            v0 = verts[f[0]]
+            fn = (0.0, 0.0, 0.0)
+            for k in range(1, n - 1):
+                v1, v2 = verts[f[k]], verts[f[k + 1]]
+                e1 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+                e2 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+                c = _v_cross(e1, e2)
+                fn = (fn[0] + c[0], fn[1] + c[1], fn[2] + c[2])
+        for idx in f:
+            nx[idx] += fn[0]
+            ny[idx] += fn[1]
+            nz[idx] += fn[2]
+
+    out: List[Vec3] = []
+    for x, y, z in zip(nx, ny, nz):
+        l = math.sqrt(x * x + y * y + z * z)
+        if l > 1e-10 and math.isfinite(l):
+            inv = 1.0 / l
+            out.append((x * inv, y * inv, z * inv))
+        else:
+            out.append((0.0, 0.0, 1.0))
+    return out
+
+
+def _triangulate_faces(faces: Sequence[Tuple[int, ...]]) -> List[int]:
+    """Convert polygon face list into a flat triangle index buffer."""
+    indices: List[int] = []
+    for f in faces:
+        n = len(f)
+        if n < 3:
+            continue
+        a = f[0]
+        for k in range(1, n - 1):
+            indices.append(a)
+            indices.append(f[k])
+            indices.append(f[k + 1])
+    return indices
+
+
+def _compute_morph_targets_from_topology(
+    verts: Sequence[Vec3],
+    faces: Sequence[Tuple[int, ...]],
+    topo: Dict[str, Any],
+) -> Dict[str, List[Tuple[int, Vec3, Vec3]]]:
+    """Procedurally compute all 15 sparse corrective morph targets on the 3-orifice manifold."""
+    rest_normals = _compute_smooth_vertex_normals(verts, faces)
+    n_verts = len(verts)
+
+    def _mean_pt(idxs: Sequence[int]) -> Vec3:
+        if not idxs:
+            return (0.0, 0.0, 0.0)
+        inv = 1.0 / float(len(idxs))
+        return (
+            sum(verts[i][0] for i in idxs) * inv,
+            sum(verts[i][1] for i in idxs) * inv,
+            sum(verts[i][2] for i in idxs) * inv,
+        )
+
+    def _unit(v: Vec3, fb: Vec3) -> Vec3:
+        l = _v_len(v)
+        return _v_scale(v, 1.0 / l) if l > 1e-8 else fb
+
+    oral_rim_rings: List[List[int]] = topo.get("oral_rim_rings", [])
+    oral_canal_rings: List[List[int]] = topo.get("oral_canal_rings", [])
+    mouth_phis: List[float] = topo.get("mouth_phis", [])
+    vag_rim_rings: List[List[int]] = topo.get("vag_rim_rings", [])
+    vag_canal_rings: List[List[int]] = topo.get("vag_canal_rings", [])
+    vag_phis: List[float] = topo.get("vag_phis", [])
+    anal_rim_rings: List[List[int]] = topo.get("anal_rim_rings", [])
+    anal_canal_rings: List[List[int]] = topo.get("anal_canal_rings", [])
+    anal_phis: List[float] = topo.get("anal_phis", [])
+
+    oral_set = {i for r in oral_rim_rings + oral_canal_rings for i in r}
+    vag_set = {i for r in vag_rim_rings + vag_canal_rings for i in r}
+    anal_set = {i for r in anal_rim_rings + anal_canal_rings for i in r}
+    all_orifice_set = oral_set | vag_set | anal_set
+
+    mouth_center = _mean_pt(oral_rim_rings[1] if len(oral_rim_rings) > 1 else (oral_rim_rings[0] if oral_rim_rings else []))
+    if not oral_rim_rings:
+        mouth_center = (0.0, -0.104, 1.656)
+    jaw_pivot = (0.0, mouth_center[1] + 0.072, mouth_center[2] - 0.008)
+
+    dpos_by_name: Dict[str, Dict[int, Vec3]] = {ch: {} for ch in MORPH_CHANNELS}
+
+    def _add(mname: str, idx: int, dp: Vec3) -> None:
+        if dp[0] == 0.0 and dp[1] == 0.0 and dp[2] == 0.0:
+            return
+        cur = dpos_by_name[mname].get(idx)
+        if cur is None:
+            dpos_by_name[mname][idx] = dp
+        else:
+            dpos_by_name[mname][idx] = (cur[0] + dp[0], cur[1] + dp[1], cur[2] + dp[2])
+
+    # --- 1..7: Oral & Cheek Morphs ---
+    if oral_rim_rings and mouth_phis:
+        # 1. oral_open_jaw: smooth TMJ rotation around +X of lower jaw, chin, lower lip & lower oral floor
+        jaw_ang = math.radians(18.5)
+        cj, sj = math.cos(jaw_ang), math.sin(jaw_ang)
+        oral_lower_lip_map: Dict[int, float] = {}
+        for r_idx, ring in enumerate(oral_rim_rings):
+            ring_w = (0.72, 0.90, 1.00, 1.00)[min(r_idx, 3)]
+            for v_i, phi in zip(ring, mouth_phis):
+                sp = math.sin(phi)
+                if sp < -0.02:
+                    oral_lower_lip_map[v_i] = max(oral_lower_lip_map.get(v_i, 0.0), ring_w * ((-sp) ** 0.75))
+                elif r_idx >= 1 and abs(sp) <= 0.15:
+                    oral_lower_lip_map[v_i] = max(oral_lower_lip_map.get(v_i, 0.0), ring_w * 0.15)
+        for c_idx, ring in enumerate(oral_canal_rings[:6]):
+            taper = 1.0 - (c_idx / 6.0)
+            for v_i, phi in zip(ring, mouth_phis):
+                sp = math.sin(phi)
+                if sp < -0.05:
+                    oral_lower_lip_map[v_i] = max(oral_lower_lip_map.get(v_i, 0.0), taper * ((-sp) ** 0.8))
+
+        mz = mouth_center[2]
+        my = mouth_center[1]
+        for idx, (vx, vy, vz) in enumerate(verts):
+            if vz < mz - 0.082 or vz > mz + 0.015 or vy > jaw_pivot[1] + 0.024:
+                continue
+            w_lip = oral_lower_lip_map.get(idx)
+            if w_lip is not None:
+                w = w_lip
+            elif idx in oral_set:
+                continue
+            else:
+                w = (
+                    (1.0 - _smoothstep(mz - 0.008, mz + 0.003, vz))
+                    * _smoothstep(mz - 0.078, mz - 0.050, vz)
+                    * (1.0 - _smoothstep(jaw_pivot[1] - 0.002, jaw_pivot[1] + 0.024, vy))
+                )
+            if w <= 1e-4:
+                continue
+            rx = vx - jaw_pivot[0]
+            ry = vy - jaw_pivot[1]
+            rz = vz - jaw_pivot[2]
+            ny = ry * cj - rz * sj + jaw_pivot[1]
+            nz = ry * sj + rz * cj + jaw_pivot[2]
+            _add("oral_open_jaw", idx, (0.0, (ny - vy) * w, (nz - vz) * w))
+
+        # 2. oral_dilate: radial expansion around mouth centerline + smooth perioral blend
+        rim_weights_o = (0.45, 0.78, 0.95, 1.00)
+        for r_idx, ring in enumerate(oral_rim_rings):
+            rw = rim_weights_o[min(r_idx, 3)]
+            for v_i, phi in zip(ring, mouth_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("oral_dilate", v_i, (0.011 * rw * cp, 0.0, 0.014 * rw * sp))
+        for c_idx, ring in enumerate(oral_canal_rings[:6]):
+            rw = 0.90 * (1.0 - c_idx / 6.5)
+            for v_i, phi in zip(ring, mouth_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("oral_dilate", v_i, (0.010 * rw * cp, 0.0, 0.012 * rw * sp))
+        for idx, (vx, vy, vz) in enumerate(verts):
+            if idx in oral_set or vz < mz - 0.032 or vz > mz + 0.022 or vy > my + 0.035:
+                continue
+            dx = vx - mouth_center[0]
+            dz = vz - mz
+            d_perp = math.hypot(dx / 1.2, dz)
+            if 0.005 < d_perp < 0.036:
+                kw = wendland_c2(max(0.0, (d_perp - 0.012) / 0.024)) * 0.55
+                if kw > 1e-4:
+                    inv = 1.0 / d_perp
+                    _add("oral_dilate", idx, (0.008 * kw * dx * inv, 0.0, 0.010 * kw * dz * inv))
+
+        # 3. oral_lip_seal_o: purse corners inward and project vermilion forward into an O-seal cuff
+        seal_weights = (0.45, 0.80, 1.00, 0.85)
+        for r_idx, ring in enumerate(oral_rim_rings):
+            rw = seal_weights[min(r_idx, 3)]
+            for v_i, phi in zip(ring, mouth_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add(
+                    "oral_lip_seal_o",
+                    v_i,
+                    (-0.0045 * rw * cp, -0.0065 * rw, 0.0032 * rw * sp),
+                )
+
+        # 4. oral_drag_in (+Y inward) & 5. oral_evert_out (-Y outward + radial flare)
+        drag_w_o = (0.45, 0.85, 1.00, 0.78)
+        for r_idx, ring in enumerate(oral_rim_rings):
+            rw = drag_w_o[min(r_idx, 3)]
+            for v_i, phi in zip(ring, mouth_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("oral_drag_in", v_i, (-0.0012 * rw * cp, 0.0072 * rw, -0.0012 * rw * sp))
+                _add("oral_evert_out", v_i, (0.0032 * rw * cp, -0.0072 * rw, 0.0032 * rw * sp))
+        for c_idx, ring in enumerate(oral_canal_rings[:4]):
+            cw_in = (0.55, 0.38, 0.22, 0.10)[c_idx]
+            for v_i, phi in zip(ring, mouth_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("oral_drag_in", v_i, (0.0, 0.0072 * cw_in, 0.0))
+                _add("oral_evert_out", v_i, (0.0015 * cw_in * cp, -0.0072 * cw_in, 0.0015 * cw_in * sp))
+
+        # 6. cheek_bulge_l (+X) & 7. cheek_bulge_r (-X)
+        cheek_l_center = (mouth_center[0] + 0.048, mouth_center[1] + 0.032, mz - 0.002)
+        cheek_r_center = (mouth_center[0] - 0.048, mouth_center[1] + 0.032, mz - 0.002)
+        for idx, v in enumerate(verts):
+            if idx in oral_set or v[1] > mouth_center[1] + 0.090 or v[2] < mz - 0.045 or v[2] > mz + 0.048:
+                continue
+            if v[0] > 0.005:
+                dl = _v_len(_v_sub(v, cheek_l_center))
+                if dl < 0.038:
+                    kw = wendland_c2(dl / 0.038) * _side_gate(v[0], "l", margin=0.010)
+                    _add("cheek_bulge_l", idx, (0.0092 * kw, -0.0058 * kw, -0.0008 * kw))
+            elif v[0] < -0.005:
+                dr = _v_len(_v_sub(v, cheek_r_center))
+                if dr < 0.038:
+                    kw = wendland_c2(dr / 0.038) * _side_gate(v[0], "r", margin=0.010)
+                    _add("cheek_bulge_r", idx, (-0.0092 * kw, -0.0058 * kw, -0.0008 * kw))
+
+    # --- 8..12: Vaginal & Belly Bulge Morphs ---
+    if vag_rim_rings and vag_phis:
+        vag_entry = _mean_pt(vag_rim_rings[0])
+        vag_deep = _mean_pt(vag_canal_rings[-1]) if vag_canal_rings else _v_add(vag_entry, (0.0, 0.072, 0.069))
+        vag_ax = _unit(_v_sub(vag_deep, vag_entry), (0.0, 0.72, 0.69))
+        vag_up = _unit((0.0, -vag_ax[2], vag_ax[1]), (0.0, -0.69, 0.72))
+
+        rim_w_v = (0.45, 0.82, 0.96, 1.00)
+        for r_idx, ring in enumerate(vag_rim_rings):
+            rw = rim_w_v[min(r_idx, 3)]
+            for v_i, phi in zip(ring, vag_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add(
+                    "vaginal_dilate",
+                    v_i,
+                    (0.013 * rw * cp, 0.0105 * rw * sp * vag_up[1], 0.0105 * rw * sp * vag_up[2]),
+                )
+        for c_idx, ring in enumerate(vag_canal_rings):
+            taper = 1.0 - 0.45 * (c_idx / max(len(vag_canal_rings) - 1, 1))
+            for v_i, phi in zip(ring, vag_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add(
+                    "vaginal_dilate",
+                    v_i,
+                    (
+                        0.011 * taper * cp,
+                        0.0095 * taper * sp * vag_up[1],
+                        0.0095 * taper * sp * vag_up[2],
+                    ),
+                )
+        for idx, v in enumerate(verts):
+            if idx in all_orifice_set or abs(v[0]) > 0.054 or v[1] > vag_entry[1] + 0.036:
+                continue
+            d = _v_len(_v_sub(v, vag_entry))
+            if 0.005 < d < 0.042:
+                kw = wendland_c2(max(0.0, (d - 0.012) / 0.030)) * 0.50
+                if kw > 1e-4:
+                    rel = _v_sub(v, vag_entry)
+                    ax_p = _v_dot(rel, vag_ax)
+                    perp = _unit(_v_sub(rel, _v_scale(vag_ax, ax_p)), (1.0, 0.0, 0.0))
+                    _add("vaginal_dilate", idx, _v_scale(perp, 0.0075 * kw))
+
+        # 9. vaginal_labia_spread
+        lab_w = (0.55, 0.95, 1.00, 0.78)
+        for r_idx, ring in enumerate(vag_rim_rings):
+            rw = lab_w[min(r_idx, 3)]
+            for v_i, phi in zip(ring, vag_phis):
+                cp = math.cos(phi)
+                _add("vaginal_labia_spread", v_i, (0.0115 * rw * cp, -0.0035 * rw * abs(cp), 0.0))
+        for idx, v in enumerate(verts):
+            if idx in all_orifice_set or abs(v[0]) < 0.004 or abs(v[0]) > 0.052 or v[1] > vag_entry[1] + 0.036:
+                continue
+            d = _v_len(_v_sub(v, vag_entry))
+            if d < 0.044:
+                kw = wendland_c2(d / 0.044)
+                _add("vaginal_labia_spread", idx, (math.copysign(0.0075 * kw, v[0]), -0.0020 * kw, 0.0))
+
+        # 10. vaginal_drag_in & 11. vaginal_evert_out
+        for r_idx, ring in enumerate(vag_rim_rings):
+            rw = (0.45, 0.85, 1.00, 0.75)[min(r_idx, 3)]
+            for v_i, phi in zip(ring, vag_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("vaginal_drag_in", v_i, _v_scale(vag_ax, 0.0085 * rw))
+                ev = _v_add(
+                    _v_scale(vag_ax, -0.0085 * rw),
+                    (0.0030 * rw * cp, 0.0030 * rw * sp * vag_up[1], 0.0030 * rw * sp * vag_up[2]),
+                )
+                _add("vaginal_evert_out", v_i, ev)
+        for c_idx, ring in enumerate(vag_canal_rings[:4]):
+            cw_in = (0.55, 0.38, 0.22, 0.10)[c_idx]
+            for v_i, phi in zip(ring, vag_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("vaginal_drag_in", v_i, _v_scale(vag_ax, 0.0085 * cw_in))
+                ev = _v_add(
+                    _v_scale(vag_ax, -0.0085 * cw_in),
+                    (0.0015 * cw_in * cp, 0.0015 * cw_in * sp * vag_up[1], 0.0015 * cw_in * sp * vag_up[2]),
+                )
+                _add("vaginal_evert_out", v_i, ev)
+
+        # 12. belly_bulge (anterior lower abdomen above pubic symphysis)
+        belly_center = (0.0, vag_entry[1] - 0.032, vag_entry[2] + 0.160)
+        for idx, (vx, vy, vz) in enumerate(verts):
+            if idx in all_orifice_set or vy > vag_entry[1] + 0.045:
+                continue
+            if vz < vag_entry[2] + 0.048 or vz > vag_entry[2] + 0.320 or abs(vx) > 0.145:
+                continue
+            rn = math.sqrt(
+                (vx / 0.125) ** 2
+                + ((vy - belly_center[1]) / 0.085) ** 2
+                + ((vz - belly_center[2]) / 0.135) ** 2
+            )
+            if rn < 1.0:
+                kw = wendland_c2(rn)
+                _add("belly_bulge", idx, (0.0, -0.0165 * kw, 0.0022 * kw))
+
+    # --- 13..15: Anal Morphs ---
+    if anal_rim_rings and anal_phis:
+        anal_entry = _mean_pt(anal_rim_rings[0])
+        anal_deep = _mean_pt(anal_canal_rings[-1]) if anal_canal_rings else _v_add(anal_entry, (0.0, -0.10, 0.006))
+        anal_ax = _unit(_v_sub(anal_deep, anal_entry), (0.0, -0.998, 0.06))
+        anal_up = _unit((0.0, anal_ax[2], -anal_ax[1]), (0.0, 0.06, 0.998))
+
+        rim_w_a = (0.45, 0.82, 0.96, 1.00)
+        for r_idx, ring in enumerate(anal_rim_rings):
+            rw = rim_w_a[min(r_idx, 3)]
+            for v_i, phi in zip(ring, anal_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add(
+                    "anal_dilate",
+                    v_i,
+                    (0.012 * rw * cp, 0.0115 * rw * sp * anal_up[1], 0.0115 * rw * sp * anal_up[2]),
+                )
+        for c_idx, ring in enumerate(anal_canal_rings):
+            taper = 1.0 - 0.45 * (c_idx / max(len(anal_canal_rings) - 1, 1))
+            for v_i, phi in zip(ring, anal_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add(
+                    "anal_dilate",
+                    v_i,
+                    (
+                        0.0105 * taper * cp,
+                        0.0090 * taper * sp * anal_up[1],
+                        0.0090 * taper * sp * anal_up[2],
+                    ),
+                )
+        for idx, v in enumerate(verts):
+            if idx in all_orifice_set or abs(v[0]) > 0.056 or v[1] < anal_entry[1] - 0.036:
+                continue
+            d = _v_len(_v_sub(v, anal_entry))
+            if 0.004 < d < 0.044:
+                kw = wendland_c2(max(0.0, (d - 0.010) / 0.034)) * 0.55
+                if kw > 1e-4:
+                    side_part = math.copysign(0.0060 * kw, v[0]) if abs(v[0]) > 0.003 else 0.0
+                    _add("anal_dilate", idx, (side_part, 0.0, (v[2] - anal_entry[2]) * 0.15 * kw))
+
+        for r_idx, ring in enumerate(anal_rim_rings):
+            rw = (0.45, 0.85, 1.00, 0.75)[min(r_idx, 3)]
+            for v_i, phi in zip(ring, anal_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("anal_drag_in", v_i, _v_scale(anal_ax, 0.0080 * rw))
+                ev = _v_add(
+                    _v_scale(anal_ax, -0.0080 * rw),
+                    (0.0030 * rw * cp, 0.0030 * rw * sp * anal_up[1], 0.0030 * rw * sp * anal_up[2]),
+                )
+                _add("anal_evert_out", v_i, ev)
+        for c_idx, ring in enumerate(anal_canal_rings[:4]):
+            cw_in = (0.52, 0.34, 0.18, 0.08)[c_idx]
+            for v_i, phi in zip(ring, anal_phis):
+                cp, sp = math.cos(phi), math.sin(phi)
+                _add("anal_drag_in", v_i, _v_scale(anal_ax, 0.0080 * cw_in))
+                ev = _v_add(
+                    _v_scale(anal_ax, -0.0080 * cw_in),
+                    (0.0014 * cw_in * cp, 0.0014 * cw_in * sp * anal_up[1], 0.0014 * cw_in * sp * anal_up[2]),
+                )
+                _add("anal_evert_out", v_i, ev)
+
+    # Convert displacement maps -> exact `(vert_idx, dpos, dnorm)` sparse deltas via face normal recomputation.
+    morphs: Dict[str, List[Tuple[int, Vec3, Vec3]]] = {}
+    for ch in MORPH_CHANNELS:
+        dmap = dpos_by_name[ch]
+        active = {i: dp for i, dp in dmap.items() if 0 <= i < n_verts and _v_len(dp) > 1e-5}
+        if not active:
+            morphs[ch] = []
+            continue
+        morphed_verts = [
+            _v_add(verts[i], active[i]) if i in active else verts[i]
+            for i in range(n_verts)
+        ]
+        morphed_normals = _compute_smooth_vertex_normals(morphed_verts, faces)
+        deltas: List[Tuple[int, Vec3, Vec3]] = []
+        for idx in sorted(active.keys()):
+            dp = active[idx]
+            dn = _v_sub(morphed_normals[idx], rest_normals[idx])
+            deltas.append((idx, dp, dn))
+        morphs[ch] = deltas
+
+    return morphs
+
+
+def _build_mannequin_geometry(
     variant: str = "receiver",
     include_probe: Optional[bool] = None,
-) -> Tuple[List[Vec3], List[Tuple[int, ...]], List[int]]:
-    """Generate a watertight, seamlessly sculpted anatomical mannequin mesh + per-face material IDs.
-
-    Material slots:
-    - `0`: exterior matte studio clay skin,
-    - `1`: dark matte recessed cavity interior (oral cavity & internal pelvic canal).
-
-    Geometry architecture:
-    - ONE continuous watertight pelvis -> torso -> neck -> sculpted head loft (zero head-neck gap!),
-    - Sculpted facial landmarks (brow ridge, orbital hollows, refined nose bridge/tip/alae, cheekbones,
-      philtrum, defined chin & jawline, subtle ear contour, full sculpted upper/lower vermilion lips),
-    - Real topologically stitched openable recessed oral cavity & pharynx tunnel (`~11.5 cm` deep),
-    - Smooth natural torso proportions (no muffin-top steps, smooth bilateral chest & glutes),
-    - Real topologically stitched recessed pelvic corridor opening & curved `~13 cm` internal canal
-      for `variant in ("receiver", "dual")`,
-    - Topologically stitched arms (with deltoid transition & sculpted mitten hands with thumb) and
-      topologically bridged legs (perineal crotch bridge -> smooth thigh transition -> knees ->
-      calves -> flat-sole anatomical feet resting cleanly at `Z = 0.0`).
-    """
+) -> Tuple[List[Vec3], List[Tuple[int, ...]], List[int], Dict[str, Any]]:
+    """Internal builder returning `(verts, faces, face_mats, orifice_topology_info)`."""
     var = str(variant or "receiver").strip().lower()
     has_probe = (var in ("initiator", "dual")) if include_probe is None else bool(include_probe)
     has_pelvic_corridor = var in ("receiver", "dual")
@@ -1852,23 +2454,12 @@ def generate_mannequin_mesh_with_materials(
     faces: List[Tuple[int, ...]] = []
     face_mats: List[int] = []
 
-    # -----------------------------------------------------------------------
-    # 1. ONE Continuous Pelvis -> Torso -> Neck -> Sculpted Head Loft
-    # -----------------------------------------------------------------------
-    # n_ang = 56 (divisible by 4):
-    #   s = 0  -> exact front (-Y), s = 14 -> exact left (+X),
-    #   s = 28 -> exact back (+Y),  s = 42 -> exact right (-X).
-    # Symmetric sin(2*delta) angular warp concentrates +36% resolution across the face,
-    # oral cavity, anterior chest/belly, pelvic corridor, and posterior spine/glute cleft
-    # while keeping s=0, 14, 28, 42 pinned to exact cardinal axes.
     n_ang = 56
     ang_deltas: List[float] = []
     for s in range(n_ang):
         d = 2.0 * math.pi * s / float(n_ang)
         ang_deltas.append(d - 0.18 * math.sin(2.0 * d))
 
-    # Control profile knots along Z (monotone PCHIP interpolation -> C1 smooth, zero muffin-top!).
-    # Outer hip `rx` smoothly meets upper-thigh outer radius `0.178 m` at `z = 0.880` (ZERO hip notch!).
     prof_z = (
         0.880, 0.896, 0.916, 0.936, 0.968, 1.020, 1.095, 1.175,
         1.255, 1.340, 1.410, 1.465, 1.500, 1.525, 1.555, 1.588,
@@ -1901,19 +2492,12 @@ def generate_mannequin_mesh_with_materials(
     )
 
     z_levels: List[float] = [
-        # Pelvis base & pelvic corridor rings
         0.880, 0.896, 0.916, 0.936, 0.956, 0.980, 1.010,
-        # Abdomen & smooth natural waist
         1.045, 1.085, 1.125, 1.165, 1.205, 1.245, 1.285,
-        # Ribcage, chest & shoulder socket rings
         1.325, 1.360, 1.388, 1.412, 1.434, 1.456, 1.476, 1.495,
-        # Trapezius & continuous tapered neck
         1.512, 1.528, 1.546, 1.564, 1.580, 1.594,
-        # Submental / under-chin & jawline transition
         1.604, 1.613, 1.622, 1.633,
-        # Mouth window rings (FACIAL_lipLower / SOCKET_oral_cavity / FACIAL_lipUpper)
         1.644, 1.656, 1.668,
-        # Philtrum, refined multi-ring nose tip/bridge, eye sockets, brow, forehead & cranium crown
         1.677, 1.683, 1.688, 1.693, 1.699, 1.706, 1.715, 1.726,
         1.738, 1.752, 1.768, 1.784, 1.798, 1.810,
     ]
@@ -1932,82 +2516,68 @@ def generate_mannequin_mesh_with_materials(
         ry_ant = _pchip_eval(prof_z, prof_ry_ant, z)
         ry_post = _pchip_eval(prof_z, prof_ry_post, z)
         yc = _pchip_eval(prof_z, prof_yc, z)
-
-        # Subtle anatomical superellipse broadening on ribcage & pelvis (0 on neck/head)
         box_f = 0.055 * (1.0 - _smoothstep(1.45, 1.53, z)) * _smoothstep(0.88, 0.96, z)
 
         row_indices: List[int] = []
         for s in range(n_ang):
             w_d = ang_deltas[s]
-            sw = math.sin(w_d)  # +1 at Left (+X), -1 at Right (-X)
-            cw = math.cos(w_d)  # +1 at Front (-Y), -1 at Back (+Y)
-
-            # Mild superellipse squareness at front-side corners for natural torso fullness
+            sw = math.sin(w_d)
+            cw = math.cos(w_d)
             sq = 1.0 + box_f * (sw * sw * cw * cw) * 4.0
             x = rx * sw * sq
             ry_local = ry_ant if cw >= 0.0 else ry_post
             y = yc - ry_local * cw * sq
 
-            # --- Torso & Pelvis Sculpted Soft-Tissue Relief ---
             if z < 1.595:
                 if cw > 0.0:
-                    # Smooth anterior-lateral thigh root continuity at `z = 0.880..0.945` so front
-                    # of hips flows seamlessly into quadriceps while midline curves back smoothly.
                     if z < 0.955:
                         hip_low = 1.0 - _smoothstep(0.880, 0.955, z)
                         quad_root = _gauss(abs(x), 0.102, 0.052)
                         mid_recess = _gauss(x, 0.0, 0.036)
                         y -= (0.015 * quad_root - 0.008 * mid_recess) * hip_low * cw
 
-                    # Bilateral natural chest fullness over `AUX_chest_L` / `AUX_chest_R` (`chest_anterior ~ 135 mm`)
                     chest_z = _gauss(z, 1.384, 0.044)
                     chest_lr = _gauss(abs(x), 0.080, 0.042)
                     y -= 0.029 * chest_z * chest_lr * cw
 
-                    # Gentle smooth anterior abdomen contour (no muffin-top!)
                     belly_z = _gauss(z, 1.165, 0.078)
                     belly_x = _gauss(x, 0.0, 0.088)
                     y -= 0.008 * belly_z * belly_x * cw
 
-                    # Subtle suprapubic / anterior pelvis mound over `AUX_pelvis_anterior`
                     mons_z = _gauss(z, 0.978, 0.036)
                     mons_x = _gauss(x, 0.0, 0.064)
                     y -= 0.006 * mons_z * mons_x * cw
 
-                    # Subtle clavicle ridge near `z = 1.485`
                     clav_z = _gauss(z, 1.484, 0.011)
                     clav_x = _gauss(abs(x), 0.082, 0.045)
                     y -= 0.004 * clav_z * clav_x * cw
 
-                    # Anterior throat contour over `FACIAL_throatBulge`
                     throat_z = _gauss(z, 1.566, 0.022)
                     throat_x = _gauss(x, 0.0, 0.026)
                     y -= 0.005 * throat_z * throat_x * cw
                 else:
                     post_w = -cw
-                    # Smooth bilateral glute fullness (`AUX_glute_L` / `AUX_glute_R`) blending gently downward
                     glute_z = _gauss(z, 0.946, 0.058)
                     glute_lr = _gauss(abs(x), 0.078, 0.048)
                     y += 0.020 * glute_z * glute_lr * post_w
 
-                    # Subtle intergluteal & lumbar spinal furrow along posterior midline
+                    # Intergluteal cleft & lower perineal-anal recess cleanly between bilateral glutes
                     cleft_z = _gauss(z, 0.935, 0.052)
                     cleft_x = _gauss(x, 0.0, 0.022)
                     y -= 0.010 * cleft_z * cleft_x * post_w
+                    cleft_deep_z = _gauss(z, 0.912, 0.028)
+                    cleft_deep_x = _gauss(x, 0.0, 0.028)
+                    y -= 0.026 * cleft_deep_z * cleft_deep_x * post_w
 
                     spine_z = _smoothstep(1.00, 1.08, z) * (1.0 - _smoothstep(1.40, 1.50, z))
                     spine_x = _gauss(x, 0.0, 0.024)
                     y -= 0.006 * spine_z * spine_x * post_w
 
-            # --- Sculpted Head & Facial Landmarks (`z >= 1.595`) ---
             if z >= 1.595:
                 head_blend = _smoothstep(1.595, 1.615, z)
-
-                # Taper anterior lower jaw cleanly into a sculpted chin silhouette
                 if z < 1.680 and cw > 0.0:
                     chin_z = 1.0 - _smoothstep(1.612, 1.675, z)
                     x *= 1.0 - 0.22 * chin_z * (cw ** 1.4) * head_blend
-                    # Defined lateral mandibular angle (gonion) on side-jaw
                     jaw_ang_z = _gauss(z, 1.638, 0.016)
                     jaw_ang_a = _gauss(abs(sw), 0.85, 0.18) * _smoothstep(-0.15, 0.35, cw)
                     x += math.copysign(0.0045 * jaw_ang_z * jaw_ang_a * head_blend, x)
@@ -2016,49 +2586,39 @@ def generate_mannequin_mesh_with_materials(
                     ax = abs(x)
                     front_w = cw ** 1.2
 
-                    # 1. Sculpted chin prominence (mentum) & soft labiomental sulcus
                     chin_p = _gauss(z, 1.622, 0.011) * _gauss(x, 0.0, 0.020)
                     sulcus = _gauss(z, 1.635, 0.0065) * _gauss(x, 0.0, 0.022)
                     y -= (0.0055 * chin_p - 0.0026 * sulcus) * front_w * head_blend
 
-                    # 2. Cheekbones (zygomatic arch) & smooth buccal cheeks (`FACIAL_cheekL/R`)
                     zygo = _gauss(z, 1.698, 0.015) * _gauss(ax, 0.048, 0.018)
                     cheek_soft = _gauss(z, 1.662, 0.020) * _gauss(ax, 0.050, 0.019)
                     y -= (0.0055 * zygo + 0.0045 * cheek_soft) * front_w * head_blend
 
-                    # 3. Philtrum ridges & subtle central groove between upper lip and nose base
                     phil_z = _gauss(z, 1.675, 0.0055)
                     phil_groove = _gauss(x, 0.0, 0.004)
                     phil_ridge = _gauss(ax, 0.008, 0.004)
                     y -= (0.0016 * phil_ridge - 0.0016 * phil_groove) * phil_z * front_w
 
-                    # 4. Refined sculpted nose bridge, smoothly rounded tip (`z ~ 1.693`), and nostril wings
-                    # Strictly above upper lip (`z >= 1.678`) -> ZERO nose/lip clipping!
                     if 1.677 <= z <= 1.742 and ax < 0.032:
-                        # Smoothly rounded anatomical nose tip + straight nasal dorsum into nasion
                         nose_rise = _smoothstep(1.678, 1.691, z)
                         nose_tip_round = 1.0 - 0.56 * _smoothstep(1.693, 1.728, z)
                         nose_top = 1.0 - _smoothstep(1.724, 1.740, z)
                         nose_h = 0.0150 * nose_rise * nose_tip_round * nose_top
                         bridge_sig = 0.0108 - 0.0026 * _smoothstep(1.692, 1.724, z)
                         nose_profile = nose_h * _gauss(x, 0.0, bridge_sig)
-                        # Soft nostril alae flanking the lower nose base
                         alae = 0.0052 * _gauss(z, 1.688, 0.0055) * _gauss(ax, 0.0120, 0.0058)
                         y -= (nose_profile + alae) * (cw ** 1.5)
 
-                    # 5. Clean orbital hollows (eye sockets) + subtle closed-lid contour
                     if 1.698 <= z <= 1.742 and 0.007 <= ax <= 0.056:
                         orbit = _gauss(z, 1.716, 0.0095) * _gauss(ax, 0.029, 0.0135)
                         eyelid = _gauss(z, 1.714, 0.0055) * _gauss(ax, 0.029, 0.0085)
                         y += (0.0088 * orbit - 0.0036 * eyelid) * front_w
 
-                    # 6. Refined brow ridge (superciliary arch) & glabella
                     if 1.724 <= z <= 1.758:
                         brow_z = _gauss(z, 1.738, 0.0085)
                         brow_x = _gauss(ax, 0.024, 0.024)
                         y -= 0.0056 * brow_z * brow_x * front_w
 
-                # 7. Subtle stylized ear contour on left/right temporal sides (`z ~ 1.696`)
                 if 1.662 <= z <= 1.732 and abs(sw) > 0.78:
                     ear_z = _gauss(z, 1.696, 0.019)
                     ear_y = _gauss(y - (-0.005), 0.0, 0.012)
@@ -2068,49 +2628,45 @@ def generate_mannequin_mesh_with_materials(
             verts.append((x, y, z))
         grid.append(row_indices)
 
-    # -----------------------------------------------------------------------
-    # 2. Shape Mouth & Pelvic Window Boundary Loops Smoothly (With Feathered Borders)
-    # -----------------------------------------------------------------------
+    # 2. Shape Mouth, Anterior Vaginal, & Posterior Anal Boundary Loops
     mouth_s_half = 4
-    mouth_s_start = (n_ang - mouth_s_half) % n_ang  # s = -4 .. +4 (W = 8, H = 2 -> P = 20)
+    mouth_s_start = (n_ang - mouth_s_half) % n_ang
     mouth_width = 2 * mouth_s_half
     mouth_loop = _extract_grid_window_loop(
         grid, n_ang, r_mouth_lo, r_mouth_hi, mouth_s_start, mouth_width
     )
-    # Blend the 20 outer-vermilion border vertices gently from the natural face surface so
-    # there are ZERO harsh vertical corner creases beside the lips.
     for k in range(-mouth_s_half, mouth_s_half + 1):
         s_idx = k % n_ang
-        u = k / float(mouth_s_half)  # -1 .. +1
+        u = k / float(mouth_s_half)
         almond = max(0.28, 1.0 - 0.70 * u * u)
         x_lip = 0.0265 * u
-
         vx_lo, vy_lo, _ = verts[grid[r_mouth_lo][s_idx]]
         vx_hi, vy_hi, _ = verts[grid[r_mouth_hi][s_idx]]
-        # Keep natural facial curvature in Y, adding only a subtle raised vermilion pillow
         y_lo = vy_lo - 0.0022 * (1.0 - 0.75 * u * u)
         y_hi = vy_hi - 0.0026 * (1.0 - 0.75 * u * u)
         z_lo = 1.6560 - 0.0122 * almond
         cupid = 1.0 - 0.13 * _gauss(u, 0.0, 0.25) + 0.09 * _gauss(abs(u), 0.30, 0.22)
         z_hi = 1.6560 + 0.0124 * cupid * almond
-
         verts[grid[r_mouth_lo][s_idx]] = (0.35 * vx_lo + 0.65 * x_lip, y_lo, z_lo)
         verts[grid[r_mouth_hi][s_idx]] = (0.35 * vx_hi + 0.65 * x_lip, y_hi, z_hi)
-
-    # Pin exact left/right oral commissure corners seamlessly onto the cheek surface
     for s_sign, s_idx in ((1.0, mouth_s_half % n_ang), (-1.0, (-mouth_s_half) % n_ang)):
         vx_c, vy_c, _ = verts[grid[r_mouth_mid][s_idx]]
         verts[grid[r_mouth_mid][s_idx]] = (0.5 * vx_c + 0.5 * (s_sign * 0.0265), vy_c + 0.0025, 1.6560)
 
     pel_s_half = 3
-    pel_s_start = (n_ang - pel_s_half) % n_ang  # s = -3 .. +3 (W = 6, H = 2 -> P = 16)
+    pel_s_start = (n_ang - pel_s_half) % n_ang
     pel_width = 2 * pel_s_half
     pel_loop: List[int] = []
+
+    anal_s_half = 3
+    anal_s_start = 28 - anal_s_half  # s = 25 .. 31 centered at exact back s = 28 (+Y)
+    anal_width = 2 * anal_s_half
+    anal_loop: List[int] = []
+
     if has_pelvic_corridor:
         pel_loop = _extract_grid_window_loop(
             grid, n_ang, r_pel_lo, r_pel_hi, pel_s_start, pel_width
         )
-        # Keep pelvic outer boundary flush with the natural curved pelvis surface (`ZERO corner kinks`)
         for k in range(-pel_s_half, pel_s_half + 1):
             s_idx = k % n_ang
             u = k / float(pel_s_half)
@@ -2126,16 +2682,32 @@ def generate_mannequin_mesh_with_materials(
             vx_m, vy_m, _ = verts[grid[r_pel_mid][s_idx]]
             verts[grid[r_pel_mid][s_idx]] = (0.45 * vx_m + 0.55 * (s_sign * 0.0300), vy_m, 0.9160)
 
-    # Shoulder socket windows (`W = 6, H = 4 -> P = 20` on Left `+X` at s=14 and Right `-X` at s=42)
+        anal_loop = _extract_grid_window_loop(
+            grid, n_ang, r_pel_lo, r_pel_hi, anal_s_start, anal_width
+        )
+        for k in range(-anal_s_half, anal_s_half + 1):
+            s_idx = 28 + k
+            u = k / float(anal_s_half)
+            oval = max(0.45, 1.0 - 0.52 * u * u)
+            vx_lo, vy_lo, _ = verts[grid[r_pel_lo][s_idx]]
+            vx_hi, vy_hi, _ = verts[grid[r_pel_hi][s_idx]]
+            # Note: around s = 28 (+Y), increasing s moves from +X (left) to -X (right)
+            x_t = -0.0245 * u
+            z_lo = 0.9080 - 0.0155 * oval
+            z_hi = 0.9080 + 0.0155 * oval
+            verts[grid[r_pel_lo][s_idx]] = (0.45 * vx_lo + 0.55 * x_t, vy_lo - 0.0020 * (1.0 - u * u), z_lo)
+            verts[grid[r_pel_hi][s_idx]] = (0.45 * vx_hi + 0.55 * x_t, vy_hi - 0.0020 * (1.0 - u * u), z_hi)
+        for s_sign, s_idx in ((1.0, 28 - anal_s_half), (-1.0, 28 + anal_s_half)):
+            vx_m, vy_m, _ = verts[grid[r_pel_mid][s_idx]]
+            verts[grid[r_pel_mid][s_idx]] = (0.45 * vx_m + 0.55 * (s_sign * 0.0250), vy_m, 0.9080)
+
     arm_w = 6
-    arm_l_s0 = 14 - (arm_w // 2)  # 11 .. 17
-    arm_r_s0 = 42 - (arm_w // 2)  # 39 .. 45
+    arm_l_s0 = 14 - (arm_w // 2)
+    arm_r_s0 = 42 - (arm_w // 2)
     arm_l_loop = _extract_grid_window_loop(grid, n_ang, r_arm_lo, r_arm_hi, arm_l_s0, arm_w)
     arm_r_loop = _extract_grid_window_loop(grid, n_ang, r_arm_lo, r_arm_hi, arm_r_s0, arm_w)
 
-    # -----------------------------------------------------------------------
-    # 3. Emit Torso-Neck-Head Exterior Quads (Skipping Cut Windows) + Crown Cap
-    # -----------------------------------------------------------------------
+    # 3. Torso-Neck-Head Exterior Quads (Skipping Cut Windows) + Crown Cap (`MAT_SKIN = 0`)
     skipped_quads = set()
     for r in range(r_mouth_lo, r_mouth_hi):
         for k in range(mouth_width):
@@ -2144,6 +2716,8 @@ def generate_mannequin_mesh_with_materials(
         for r in range(r_pel_lo, r_pel_hi):
             for k in range(pel_width):
                 skipped_quads.add((r, (pel_s_start + k) % n_ang))
+            for k in range(anal_width):
+                skipped_quads.add((r, (anal_s_start + k) % n_ang))
     for r in range(r_arm_lo, r_arm_hi):
         for k in range(arm_w):
             skipped_quads.add((r, (arm_l_s0 + k) % n_ang))
@@ -2158,31 +2732,23 @@ def generate_mannequin_mesh_with_materials(
                 continue
             sn = (s + 1) % n_ang
             faces.append((row0[s], row0[sn], row1[sn], row1[s]))
-            face_mats.append(0)
+            face_mats.append(MAT_SKIN)
 
-    # Smooth crown pole cap (`z = 1.818`)
     crown_idx = len(verts)
     verts.append((0.0, 0.0, 1.818))
     top_row = grid[-1]
     for s in range(n_ang):
         sn = (s + 1) % n_ang
         faces.append((crown_idx, top_row[s], top_row[sn]))
-        face_mats.append(0)
+        face_mats.append(MAT_SKIN)
 
-    # -----------------------------------------------------------------------
-    # 4. Sculpted Upper/Lower Lips + Real Recessed Openable Oral Cavity Tunnel
-    # -----------------------------------------------------------------------
-    # Parameterize the 20 mouth boundary vertices cleanly around `phi in [-pi, +pi)`:
-    #   i=9 -> phi=0 (+X left corner), i=14 -> +pi/2 (upper lip center),
-    #   i=19 -> +pi (-X right corner), i=4 -> -pi/2 (lower lip center).
+    # 4. Oral Orifice: Concentric Lip Rings (`MAT_ORAL_LIP = 1`) + Interior Mucosa (`MAT_ORAL_MUCOSA = 2`)
     p_mouth = len(mouth_loop)
     mouth_phis = [(i - 9) * (2.0 * math.pi / float(p_mouth)) for i in range(p_mouth)]
-
     oral_ring_coords: List[List[Vec3]] = []
     oral_ring_mats: List[int] = []
     mouth_border_pts = [verts[idx] for idx in mouth_loop]
 
-    # Ring L1a: Outer vermilion pillow rise anchored smoothly to face corners (`mat = 0` exterior clay)
     ring_l1a: List[Vec3] = []
     for i, phi in enumerate(mouth_phis):
         cp, sp = math.cos(phi), math.sin(phi)
@@ -2198,9 +2764,8 @@ def generate_mannequin_mesh_with_materials(
             y = by - 0.0040 * (lip_mid ** 1.1) + 0.0012 * (1.0 - lip_mid)
         ring_l1a.append((x, y, z))
     oral_ring_coords.append(ring_l1a)
-    oral_ring_mats.append(0)
+    oral_ring_mats.append(MAT_ORAL_LIP)
 
-    # Ring L1b: Full rounded vermilion lip crest rolling inward (`mat = 0` exterior clay)
     ring_l1b: List[Vec3] = []
     for i, phi in enumerate(mouth_phis):
         cp, sp = math.cos(phi), math.sin(phi)
@@ -2216,9 +2781,8 @@ def generate_mannequin_mesh_with_materials(
             y = by - 0.0034 * (lip_mid ** 1.2) + 0.0028 * (1.0 - lip_mid)
         ring_l1b.append((x, y, z))
     oral_ring_coords.append(ring_l1b)
-    oral_ring_mats.append(0)
+    oral_ring_mats.append(MAT_ORAL_LIP)
 
-    # Ring L2: Parted inner lip contact margin (`~4.8 mm` clean dark slit at rest, `mat = 0` outer lip roll)
     ring_l2: List[Vec3] = []
     for i, phi in enumerate(mouth_phis):
         cp, sp = math.cos(phi), math.sin(phi)
@@ -2229,15 +2793,14 @@ def generate_mannequin_mesh_with_materials(
         y = by + 0.0022 * lip_mid + 0.0048 * (1.0 - lip_mid)
         ring_l2.append((x, y, z))
     oral_ring_coords.append(ring_l2)
-    oral_ring_mats.append(0)
+    oral_ring_mats.append(MAT_ORAL_LIP)
 
-    # Rings L3..L12: Real recessed dark matte oral cavity -> oropharynx -> upper throat (`~11.5 cm` deep, `mat = 1`)
     oral_stations: Tuple[Tuple[float, float, float, float], ...] = (
         (-0.0960, 1.6558, 0.0232, 0.0092),
         (-0.0850, 1.6554, 0.0242, 0.0135),
         (-0.0710, 1.6548, 0.0248, 0.0154),
         (-0.0550, 1.6536, 0.0242, 0.0158),
-        (-0.0390, 1.6512, 0.0232, 0.0154),  # matches oral depth waypoint 2 (0, -0.040, 1.652)
+        (-0.0390, 1.6512, 0.0232, 0.0154),
         (-0.0230, 1.6462, 0.0218, 0.0148),
         (-0.0110, 1.6378, 0.0204, 0.0142),
         (-0.0030, 1.6258, 0.0188, 0.0136),
@@ -2260,8 +2823,9 @@ def generate_mannequin_mesh_with_materials(
             cp, sp = math.cos(phi), math.sin(phi)
             ring_in.append((rx_o * cp, cy + rz_o * sp * ny, cz + rz_o * sp * nz))
         oral_ring_coords.append(ring_in)
-        oral_ring_mats.append(1)
+        oral_ring_mats.append(MAT_ORAL_MUCOSA)
 
+    oral_v_start = len(verts)
     _append_extruded_loop(
         verts,
         faces,
@@ -2270,35 +2834,48 @@ def generate_mannequin_mesh_with_materials(
         ring_coords=oral_ring_coords,
         ring_mat_indices=oral_ring_mats,
         cap_center=(0.0, 0.0030, 1.5900),
-        cap_mat=1,
+        cap_mat=MAT_ORAL_MUCOSA,
         reverse_winding=False,
     )
+    oral_rim_rings: List[List[int]] = [mouth_loop] + [
+        list(range(oral_v_start + r_i * p_mouth, oral_v_start + (r_i + 1) * p_mouth))
+        for r_i in range(3)
+    ]
+    oral_canal_rings: List[List[int]] = [
+        list(range(oral_v_start + (3 + c_i) * p_mouth, oral_v_start + (4 + c_i) * p_mouth))
+        for c_i in range(len(oral_stations))
+    ]
 
-    # -----------------------------------------------------------------------
-    # 5. Real Recessed Pelvic Corridor Opening & Curved Internal Canal (`receiver` / `dual`)
-    # -----------------------------------------------------------------------
+    # 5. Vaginal & Anal Recessed Orifices (`receiver` / `dual`)
     pel_bevel_vert_ids: List[int] = []
-    if has_pelvic_corridor:
-        p_pel = len(pel_loop)  # 16 vertices
-        pel_phis = [(i - 7) * (2.0 * math.pi / float(p_pel)) for i in range(p_pel)]
+    anal_bevel_vert_ids: List[int] = []
+    vag_rim_rings: List[List[int]] = []
+    vag_canal_rings: List[List[int]] = []
+    vag_phis: List[float] = []
+    anal_rim_rings: List[List[int]] = []
+    anal_canal_rings: List[List[int]] = []
+    anal_phis: List[float] = []
 
+    if has_pelvic_corridor:
+        # 5A. Anterior Vaginal Rim (`MAT_VAGINAL_RIM = 3`) + Internal Canal (`MAT_VAGINAL_CANAL = 4`)
+        p_pel = len(pel_loop)  # 16 vertices
+        vag_phis = [(i - 7) * (2.0 * math.pi / float(p_pel)) for i in range(p_pel)]
         pel_ring_coords: List[List[Vec3]] = []
         pel_ring_mats: List[int] = []
 
-        # Smooth stylized vertical-oval recessed bevel (`mat = 0`) transitioning cleanly into the
-        # dark matte `~13 cm` internal pelvic canal (`mat = 1`) along `(0, 0.915, 0.404)`.
+        # Steeper anatomical vaginal axis (~47 deg upward/inward) leaving >= 22 mm septum above anal canal
         pel_stations: Tuple[Tuple[float, float, float, float, int], ...] = (
-            (-0.0755, 0.9160, 0.0195, 0.0175, 0),  # Smooth rolled outer bevel (`mat = 0`)
-            (-0.0700, 0.9175, 0.0140, 0.0155, 0),  # Soft recessed anatomical rim (`mat = 0`)
-            (-0.0615, 0.9205, 0.0145, 0.0150, 1),  # Dark vestibule opening (`mat = 1`)
-            (-0.0500, 0.9245, 0.0185, 0.0178, 1),
-            (-0.0375, 0.9290, 0.0205, 0.0198, 1),  # AUX_pelvis_canal_01 entry
-            (-0.0230, 0.9350, 0.0210, 0.0202, 1),
-            (-0.0075, 0.9415, 0.0208, 0.0200, 1),
-            (0.0080, 0.9490, 0.0200, 0.0194, 1),  # AUX_pelvis_canal_01 -> 02 junction
-            (0.0230, 0.9565, 0.0192, 0.0185, 1),
-            (0.0365, 0.9635, 0.0180, 0.0174, 1),  # AUX_pelvis_canal_02 tail
-            (0.0475, 0.9695, 0.0150, 0.0145, 1),
+            (-0.0770, 0.9180, 0.0205, 0.0205, MAT_VAGINAL_RIM),   # Outer vestibule bevel
+            (-0.0720, 0.9205, 0.0145, 0.0185, MAT_VAGINAL_RIM),   # Labial rim crest
+            (-0.0650, 0.9245, 0.0115, 0.0160, MAT_VAGINAL_RIM),   # Inner introitus margin
+            (-0.0560, 0.9330, 0.0160, 0.0170, MAT_VAGINAL_CANAL), # Canal entry
+            (-0.0450, 0.9445, 0.0190, 0.0190, MAT_VAGINAL_CANAL), # AUX_pelvis_canal_01
+            (-0.0340, 0.9570, 0.0200, 0.0195, MAT_VAGINAL_CANAL),
+            (-0.0220, 0.9700, 0.0200, 0.0195, MAT_VAGINAL_CANAL),
+            (-0.0110, 0.9825, 0.0195, 0.0190, MAT_VAGINAL_CANAL), # AUX_pelvis_canal_01 -> 02
+            (-0.0015, 0.9935, 0.0185, 0.0180, MAT_VAGINAL_CANAL),
+            (0.0055, 1.0020, 0.0172, 0.0168, MAT_VAGINAL_CANAL),  # AUX_pelvis_canal_02 tail
+            (0.0105, 1.0085, 0.0142, 0.0138, MAT_VAGINAL_CANAL),
         )
         for idx_st, (cy, cz, rx_p, rz_p, m_idx) in enumerate(pel_stations):
             if idx_st == 0:
@@ -2312,7 +2889,7 @@ def generate_mannequin_mesh_with_materials(
             ty, tz = dy / tl, dz / tl
             ny, nz = -tz, ty
             ring_p: List[Vec3] = []
-            for phi in pel_phis:
+            for phi in vag_phis:
                 cp, sp = math.cos(phi), math.sin(phi)
                 ring_p.append((rx_p * cp, cy + rz_p * sp * ny, cz + rz_p * sp * nz))
             pel_ring_coords.append(ring_p)
@@ -2326,35 +2903,101 @@ def generate_mannequin_mesh_with_materials(
             start_loop=pel_loop,
             ring_coords=pel_ring_coords,
             ring_mat_indices=pel_ring_mats,
-            cap_center=(0.0, 0.0535, 0.9725),
-            cap_mat=1,
+            cap_center=(0.0, 0.0145, 1.0135),
+            cap_mat=MAT_VAGINAL_CANAL,
             reverse_winding=False,
         )
         pel_bevel_vert_ids = list(range(pel_v_start, pel_v_start + p_pel))
+        vag_rim_rings = [pel_loop] + [
+            list(range(pel_v_start + r_i * p_pel, pel_v_start + (r_i + 1) * p_pel))
+            for r_i in range(3)
+        ]
+        vag_canal_rings = [
+            list(range(pel_v_start + (3 + c_i) * p_pel, pel_v_start + (4 + c_i) * p_pel))
+            for c_i in range(len(pel_stations) - 3)
+        ]
 
-    # -----------------------------------------------------------------------
-    # 6. Topologically Stitched Left & Right Arms + Sculpted Mitten Hands
-    # -----------------------------------------------------------------------
+        # 5B. Posterior Anal Sphincter Rim (`MAT_ANAL_RIM = 5`) + Internal Canal (`MAT_ANAL_CANAL = 6`)
+        p_anal = len(anal_loop)  # 16 vertices
+        # Around s = 28 (+Y), i=7 is at s=28-3=25 (+X left), i=15 is at s=31 (-X right),
+        # i=11 is top (r_pel_hi -> +Z), i=3 is bottom (r_pel_lo -> -Z).
+        anal_phis = [(i - 7) * (2.0 * math.pi / float(p_anal)) for i in range(p_anal)]
+        anal_ring_coords: List[List[Vec3]] = []
+        anal_ring_mats: List[int] = []
+
+        anal_stations: Tuple[Tuple[float, float, float, float, int], ...] = (
+            (0.0870, 0.9040, 0.0170, 0.0155, MAT_ANAL_RIM),   # Outer cleft bevel
+            (0.0785, 0.9042, 0.0120, 0.0115, MAT_ANAL_RIM),   # Rolled sphincter rim
+            (0.0695, 0.9045, 0.0085, 0.0085, MAT_ANAL_RIM),   # Closed sphincter pinch
+            (0.0595, 0.9048, 0.0110, 0.0110, MAT_ANAL_CANAL), # Anal canal entry
+            (0.0475, 0.9052, 0.0145, 0.0145, MAT_ANAL_CANAL),
+            (0.0350, 0.9056, 0.0165, 0.0165, MAT_ANAL_CANAL),
+            (0.0225, 0.9060, 0.0172, 0.0172, MAT_ANAL_CANAL),
+            (0.0110, 0.9064, 0.0160, 0.0160, MAT_ANAL_CANAL),
+            (0.0020, 0.9068, 0.0135, 0.0135, MAT_ANAL_CANAL),
+        )
+        for idx_st, (cy, cz, rx_a, rz_a, m_idx) in enumerate(anal_stations):
+            if idx_st == 0:
+                dy, dz = anal_stations[1][0] - cy, anal_stations[1][1] - cz
+            elif idx_st == len(anal_stations) - 1:
+                dy, dz = cy - anal_stations[-2][0], cz - anal_stations[-2][1]
+            else:
+                dy = anal_stations[idx_st + 1][0] - anal_stations[idx_st - 1][0]
+                dz = anal_stations[idx_st + 1][1] - anal_stations[idx_st - 1][1]
+            tl = max(math.hypot(dy, dz), 1e-8)
+            ty, tz = dy / tl, dz / tl  # inward direction (~(0, -1, 0))
+            # Perpendicular up axis (~(0, 0, +1)): (-tz, ty) would point -Z when ty=-1! So use (tz, -ty).
+            ny, nz = tz, -ty
+            ring_a: List[Vec3] = []
+            for phi in anal_phis:
+                cp, sp = math.cos(phi), math.sin(phi)
+                ring_a.append((rx_a * cp, cy + rz_a * sp * ny, cz + rz_a * sp * nz))
+            anal_ring_coords.append(ring_a)
+            anal_ring_mats.append(m_idx)
+
+        anal_v_start = len(verts)
+        _append_extruded_loop(
+            verts,
+            faces,
+            face_mats,
+            start_loop=anal_loop,
+            ring_coords=anal_ring_coords,
+            ring_mat_indices=anal_ring_mats,
+            cap_center=(0.0, -0.0030, 0.9070),
+            cap_mat=MAT_ANAL_CANAL,
+            reverse_winding=False,
+        )
+        anal_bevel_vert_ids = list(range(anal_v_start, anal_v_start + p_anal))
+        anal_rim_rings = [anal_loop] + [
+            list(range(anal_v_start + r_i * p_anal, anal_v_start + (r_i + 1) * p_anal))
+            for r_i in range(3)
+        ]
+        anal_canal_rings = [
+            list(range(anal_v_start + (3 + c_i) * p_anal, anal_v_start + (4 + c_i) * p_anal))
+            for c_i in range(len(anal_stations) - 3)
+        ]
+
+    # 6. Topologically Stitched Left & Right Arms + Sculpted Mitten Hands (`MAT_LIMBS = 7`)
     arm_stations: Tuple[Tuple[float, float, float, float, float, float, float], ...] = (
-        (0.184, 0.000, 1.466, 0.052, 0.051, 0.38, 0.00),  # Smooth deltoid collar 1
-        (0.205, 0.000, 1.464, 0.050, 0.050, 0.78, 0.00),  # Deltoid cap
-        (0.245, 0.000, 1.458, 0.047, 0.048, 1.00, 0.00),  # Upper arm proximal
-        (0.305, 0.000, 1.450, 0.045, 0.047, 1.00, 0.00),  # Bicep / tricep mid
-        (0.375, 0.000, 1.440, 0.042, 0.043, 1.00, 0.00),  # Distal upper arm
-        (0.440, 0.000, 1.430, 0.039, 0.040, 1.00, 0.00),  # Elbow joint (`SKEL_*_Forearm`)
-        (0.505, -0.006, 1.422, 0.041, 0.040, 1.00, 0.00),  # Proximal forearm muscle
-        (0.575, -0.012, 1.412, 0.035, 0.033, 1.00, 0.00),  # Mid forearm taper
-        (0.635, -0.017, 1.404, 0.030, 0.025, 1.00, 0.00),  # Distal forearm
-        (0.680, -0.020, 1.400, 0.029, 0.021, 1.00, 0.00),  # Wrist (`SKEL_*_Hand`)
-        (0.715, -0.022, 1.398, 0.038, 0.016, 1.00, 0.65),  # Proximal palm + thumb root
-        (0.750, -0.024, 1.395, 0.042, 0.014, 1.00, 1.00),  # Wide palm + thumb peak
-        (0.778, -0.022, 1.391, 0.038, 0.012, 1.00, 0.35),  # Knuckles / finger base
-        (0.805, -0.020, 1.384, 0.031, 0.010, 1.00, 0.00),  # Relaxed curved mid-fingers
-        (0.826, -0.019, 1.377, 0.021, 0.007, 1.00, 0.00),  # Fingertip taper
+        (0.184, 0.000, 1.466, 0.052, 0.051, 0.38, 0.00),
+        (0.205, 0.000, 1.464, 0.050, 0.050, 0.78, 0.00),
+        (0.245, 0.000, 1.458, 0.047, 0.048, 1.00, 0.00),
+        (0.305, 0.000, 1.450, 0.045, 0.047, 1.00, 0.00),
+        (0.375, 0.000, 1.440, 0.042, 0.043, 1.00, 0.00),
+        (0.440, 0.000, 1.430, 0.039, 0.040, 1.00, 0.00),
+        (0.505, -0.006, 1.422, 0.041, 0.040, 1.00, 0.00),
+        (0.575, -0.012, 1.412, 0.035, 0.033, 1.00, 0.00),
+        (0.635, -0.017, 1.404, 0.030, 0.025, 1.00, 0.00),
+        (0.680, -0.020, 1.400, 0.029, 0.021, 1.00, 0.00),
+        (0.715, -0.022, 1.398, 0.038, 0.016, 1.00, 0.65),
+        (0.750, -0.024, 1.395, 0.042, 0.014, 1.00, 1.00),
+        (0.778, -0.022, 1.391, 0.038, 0.012, 1.00, 0.35),
+        (0.805, -0.020, 1.384, 0.031, 0.010, 1.00, 0.00),
+        (0.826, -0.019, 1.377, 0.021, 0.007, 1.00, 0.00),
     )
     shoulder_collar_verts: List[int] = []
     for sign, start_loop in ((1.0, arm_l_loop), (-1.0, arm_r_loop)):
-        p_arm = len(start_loop)  # 20 vertices
+        p_arm = len(start_loop)
         socket_pts = [verts[idx] for idx in start_loop]
         arm_rings: List[List[Vec3]] = []
         for x_abs, cy, cz, ry, rz, blend, thumb_w in arm_stations:
@@ -2393,17 +3036,15 @@ def generate_mannequin_mesh_with_materials(
             face_mats,
             start_loop=start_loop,
             ring_coords=arm_rings,
-            ring_mat_indices=[0] * len(arm_rings),
+            ring_mat_indices=[MAT_LIMBS] * len(arm_rings),
             cap_center=(sign * 0.836, -0.018, 1.373),
-            cap_mat=0,
+            cap_mat=MAT_LIMBS,
             reverse_winding=False,
         )
         shoulder_collar_verts.extend(start_loop)
         shoulder_collar_verts.extend(range(arm_v_start, arm_v_start + p_arm))
 
-    # -----------------------------------------------------------------------
-    # 7. Seamless Perineal Crotch Bridge -> Stitched Left & Right Legs + Flat Feet (Z = 0.0)
-    # -----------------------------------------------------------------------
+    # 7. Seamless Perineal Crotch Bridge (`MAT_SKIN = 0`) -> Stitched Legs & Flat Feet (`MAT_LIMBS = 7`)
     hip_row = grid[0]
     p_front_c, p_front_l = verts[hip_row[0]], verts[hip_row[1]]
     p_back_c, p_back_l = verts[hip_row[28]], verts[hip_row[27]]
@@ -2411,7 +3052,6 @@ def generate_mannequin_mesh_with_materials(
     bridge_rows: List[Tuple[int, int, int]] = [(hip_row[n_ang - 1], hip_row[0], hip_row[1])]
     bridge_inner_verts: List[int] = []
     for frac in (0.25, 0.50, 0.75):
-        # Smooth gently rounded perineal arch (`z` dips smoothly to `0.862` at mid-crotch)
         arch_z = 0.880 - 0.018 * math.sin(frac * math.pi)
         y_mid = p_front_c[1] * (1.0 - frac) + p_back_c[1] * frac
         x_side = 0.0180 + 0.0025 * math.sin(frac * math.pi)
@@ -2430,9 +3070,9 @@ def generate_mannequin_mesh_with_materials(
     for b in range(len(bridge_rows) - 1):
         r0_b, r1_b = bridge_rows[b], bridge_rows[b + 1]
         faces.append((r0_b[0], r1_b[0], r1_b[1], r0_b[1]))
-        face_mats.append(0)
+        face_mats.append(MAT_SKIN)
         faces.append((r0_b[1], r1_b[1], r1_b[2], r0_b[2]))
-        face_mats.append(0)
+        face_mats.append(MAT_SKIN)
 
     leg_l_start: List[int] = [hip_row[s] for s in range(1, 28)] + [
         bridge_rows[3][2],
@@ -2444,7 +3084,7 @@ def generate_mannequin_mesh_with_materials(
         bridge_rows[2][0],
         bridge_rows[3][0],
     ]
-    n_leg = len(leg_l_start)  # 30 vertices
+    n_leg = len(leg_l_start)
 
     l_pts0 = [verts[idx] for idx in leg_l_start]
     raw_th = [math.atan2(p[1] - 0.0, p[0] - 0.102) for p in l_pts0]
@@ -2456,28 +3096,26 @@ def generate_mannequin_mesh_with_materials(
         th_unwrapped.append(a)
     th_uniform = [th_unwrapped[0] + 2.0 * math.pi * (k / float(n_leg)) for k in range(n_leg)]
 
-    # Smooth hip-to-thigh silhouette (`cx + rx = 0.178 m` matching `prof_rx` at hip -> ZERO hip notch!)
     leg_stations: Tuple[Tuple[float, float, float, float, float, float, float, float, float, bool], ...] = (
-        (0.101, 0.006, 0.860, 0.077, 0.076, 0.096, 0.00, 0.32, 0.18, False),  # Smooth groin collar 1
-        (0.102, 0.004, 0.832, 0.077, 0.077, 0.091, 0.00, 0.68, 0.48, False),  # Smooth groin collar 2
-        (0.102, 0.001, 0.795, 0.076, 0.076, 0.084, 0.00, 0.94, 0.78, False),  # Upper thigh
+        (0.101, 0.006, 0.860, 0.077, 0.076, 0.096, 0.00, 0.32, 0.18, False),
+        (0.102, 0.004, 0.832, 0.077, 0.077, 0.091, 0.00, 0.68, 0.48, False),
+        (0.102, 0.001, 0.795, 0.076, 0.076, 0.084, 0.00, 0.94, 0.78, False),
         (0.102, -0.002, 0.742, 0.073, 0.074, 0.076, 0.00, 1.00, 0.95, False),
         (0.101, -0.005, 0.680, 0.067, 0.069, 0.069, 0.00, 1.00, 1.00, False),
         (0.101, -0.008, 0.600, 0.059, 0.061, 0.059, 0.00, 1.00, 1.00, False),
-        (0.100, -0.010, 0.500, 0.052, 0.054, 0.050, 0.00, 1.00, 1.00, False),  # Knee (`SKEL_*_Calf`)
+        (0.100, -0.010, 0.500, 0.052, 0.054, 0.050, 0.00, 1.00, 1.00, False),
         (0.100, -0.004, 0.425, 0.049, 0.048, 0.052, 0.00, 1.00, 1.00, False),
-        (0.100, 0.005, 0.345, 0.052, 0.045, 0.060, 0.00, 1.00, 1.00, False),  # Sculpted gastrocnemius calf
+        (0.100, 0.005, 0.345, 0.052, 0.045, 0.060, 0.00, 1.00, 1.00, False),
         (0.100, 0.008, 0.250, 0.044, 0.042, 0.051, 0.00, 1.00, 1.00, False),
-        (0.100, 0.009, 0.160, 0.036, 0.038, 0.042, 0.00, 1.00, 1.00, False),  # Lower shin / Achilles
-        (0.100, 0.010, 0.088, 0.035, 0.040, 0.040, 0.00, 1.00, 1.00, False),  # Ankle (`SKEL_*_Foot`)
-        # Smooth anatomical heel-to-forefoot bend resting FLAT on `Z = 0.0`
+        (0.100, 0.009, 0.160, 0.036, 0.038, 0.042, 0.00, 1.00, 1.00, False),
+        (0.100, 0.010, 0.088, 0.035, 0.040, 0.040, 0.00, 1.00, 1.00, False),
         (0.100, 0.012, 0.056, 0.036, 0.038, 0.042, 0.36, 1.00, 1.00, True),
         (0.100, -0.008, 0.036, 0.037, 0.034, 0.038, 0.90, 1.00, 1.00, True),
-        (0.100, -0.045, 0.030, 0.039, 0.030, 0.032, 1.38, 1.00, 1.00, True),  # Instep / arch
-        (0.100, -0.092, 0.024, 0.043, 0.024, 0.025, 1.5708, 1.00, 1.00, True),  # Metatarsal / forefoot
-        (0.100, -0.130, 0.019, 0.042, 0.019, 0.020, 1.5708, 1.00, 1.00, True),  # Ball of foot
-        (0.100, -0.154, 0.015, 0.033, 0.015, 0.016, 1.5708, 1.00, 1.00, True),  # Toe box
-        (0.100, -0.166, 0.012, 0.019, 0.011, 0.012, 1.5708, 1.00, 1.00, True),  # Rounded toe front
+        (0.100, -0.045, 0.030, 0.039, 0.030, 0.032, 1.38, 1.00, 1.00, True),
+        (0.100, -0.092, 0.024, 0.043, 0.024, 0.025, 1.5708, 1.00, 1.00, True),
+        (0.100, -0.130, 0.019, 0.042, 0.019, 0.020, 1.5708, 1.00, 1.00, True),
+        (0.100, -0.154, 0.015, 0.033, 0.015, 0.016, 1.5708, 1.00, 1.00, True),
+        (0.100, -0.166, 0.012, 0.019, 0.011, 0.012, 1.5708, 1.00, 1.00, True),
     )
 
     left_leg_rings: List[List[Vec3]] = []
@@ -2520,9 +3158,9 @@ def generate_mannequin_mesh_with_materials(
         face_mats,
         start_loop=leg_l_start,
         ring_coords=left_leg_rings,
-        ring_mat_indices=[0] * len(left_leg_rings),
+        ring_mat_indices=[MAT_LIMBS] * len(left_leg_rings),
         cap_center=(0.100, -0.171, 0.010),
-        cap_mat=0,
+        cap_mat=MAT_LIMBS,
         reverse_winding=True,
     )
     leg_r_vstart = len(verts)
@@ -2532,16 +3170,13 @@ def generate_mannequin_mesh_with_materials(
         face_mats,
         start_loop=leg_r_start,
         ring_coords=right_leg_rings,
-        ring_mat_indices=[0] * len(right_leg_rings),
+        ring_mat_indices=[MAT_LIMBS] * len(right_leg_rings),
         cap_center=(-0.100, -0.171, 0.010),
-        cap_mat=0,
+        cap_mat=MAT_LIMBS,
         reverse_winding=True,
     )
 
-    # -----------------------------------------------------------------------
-    # 7b. Targeted Shrink-Free Taubin Smoothing on Seam Collars (ZERO Creases!)
-    # -----------------------------------------------------------------------
-    # 1. Hip-to-thigh & perineal crotch transition collar
+    # 7b. Targeted Shrink-Free Taubin Smoothing on Seam Collars
     hip_smooth_set: List[int] = (
         list(hip_row)
         + bridge_inner_verts
@@ -2550,7 +3185,6 @@ def generate_mannequin_mesh_with_materials(
     )
     _smooth_vertex_subset(verts, faces, hip_smooth_set, iterations=4, lam=0.45, mu=-0.36)
 
-    # 2. Shoulder-to-deltoid transition collar + 1-ring border
     shoulder_smooth_set = list(shoulder_collar_verts)
     for r in range(max(0, r_arm_lo - 1), min(n_rows, r_arm_hi + 2)):
         for s_off in (-1, arm_w + 1):
@@ -2558,14 +3192,12 @@ def generate_mannequin_mesh_with_materials(
             shoulder_smooth_set.append(grid[r][(arm_r_s0 + s_off) % n_ang])
     _smooth_vertex_subset(verts, faces, shoulder_smooth_set, iterations=3, lam=0.40, mu=-0.32)
 
-    # 3. 1-ring border around mouth corners (erases vertical corner creases while keeping crisp lips!)
     mouth_surround: List[int] = []
     for r in (r_mouth_lo - 1, r_mouth_lo, r_mouth_mid, r_mouth_hi, r_mouth_hi + 1):
         for k in (-mouth_s_half - 1, -mouth_s_half, mouth_s_half, mouth_s_half + 1):
             mouth_surround.append(grid[r][k % n_ang])
     _smooth_vertex_subset(verts, faces, mouth_surround, iterations=3, lam=0.38, mu=-0.30)
 
-    # 4. Outer bevel & 1-ring around pelvic opening (erases corner shading triangles completely!)
     if has_pelvic_corridor:
         pel_surround: List[int] = list(pel_loop) + pel_bevel_vert_ids
         for r in (0, r_pel_lo, r_pel_mid, r_pel_hi, r_pel_hi + 1):
@@ -2573,9 +3205,13 @@ def generate_mannequin_mesh_with_materials(
                 pel_surround.append(grid[r][k % n_ang])
         _smooth_vertex_subset(verts, faces, pel_surround, iterations=3, lam=0.42, mu=-0.34)
 
-    # -----------------------------------------------------------------------
-    # 8. Optional 3-Segment Articulated Probe (`AUX_genital_01/02/03`, `mat = 0`)
-    # -----------------------------------------------------------------------
+        anal_surround: List[int] = list(anal_loop) + anal_bevel_vert_ids
+        for r in (0, r_pel_lo, r_pel_mid, r_pel_hi, r_pel_hi + 1):
+            for k in (-anal_s_half - 2, -anal_s_half - 1, anal_s_half + 1, anal_s_half + 2):
+                anal_surround.append(grid[r][(28 + k) % n_ang])
+        _smooth_vertex_subset(verts, faces, anal_surround, iterations=3, lam=0.42, mu=-0.34)
+
+    # 8. Optional 3-Segment Articulated Probe (`AUX_genital_01/02/03`)
     if has_probe:
         probe_face_start = len(faces)
         _add_capsule_limb(
@@ -2590,15 +3226,67 @@ def generate_mannequin_mesh_with_materials(
             radial_segs=16,
             subdivs_per_seg=4,
         )
-        face_mats.extend([0] * (len(faces) - probe_face_start))
+        face_mats.extend([MAT_SKIN] * (len(faces) - probe_face_start))
 
-    # Compact away any unreferenced vertices inside cut window interiors so zero orphan verts exist.
+    # Compact away unreferenced vertices inside cut window interiors and remap orifice ring indices.
     used_indices = sorted({idx for f in faces for idx in f})
     remap = {old_idx: new_idx for new_idx, old_idx in enumerate(used_indices)}
     compact_verts = [verts[idx] for idx in used_indices]
     compact_faces = [tuple(remap[idx] for idx in f) for f in faces]
 
-    return (compact_verts, compact_faces, face_mats)
+    def _remap_rings(rings: Sequence[Sequence[int]]) -> List[List[int]]:
+        return [[remap[idx] for idx in r if idx in remap] for r in rings]
+
+    topo = {
+        "oral_rim_rings": _remap_rings(oral_rim_rings),
+        "oral_canal_rings": _remap_rings(oral_canal_rings),
+        "mouth_phis": mouth_phis,
+        "vag_rim_rings": _remap_rings(vag_rim_rings),
+        "vag_canal_rings": _remap_rings(vag_canal_rings),
+        "vag_phis": vag_phis,
+        "anal_rim_rings": _remap_rings(anal_rim_rings),
+        "anal_canal_rings": _remap_rings(anal_canal_rings),
+        "anal_phis": anal_phis,
+    }
+    return (compact_verts, compact_faces, face_mats, topo)
+
+
+def generate_mannequin_with_morphs(
+    variant: str = "receiver",
+    include_probe: Optional[bool] = None,
+    calibration: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Vec3], List[Tuple[int, ...]], List[int], Dict[str, List[Tuple[int, Vec3, Vec3]]]]:
+    """Generate the 3-orifice watertight anatomical mannequin mesh + materials + all 15 sparse morphs."""
+    verts, faces, face_mats, topo = _build_mannequin_geometry(
+        variant=variant, include_probe=include_probe
+    )
+    if calibration is not None:
+        inc_p = (str(variant or "receiver").strip().lower() in ("initiator", "dual")) if include_probe is None else bool(include_probe)
+        verts = calibrate_template_mesh(verts, calibration, include_probe_chain=inc_p)
+    morphs = _compute_morph_targets_from_topology(verts, faces, topo)
+    return (verts, faces, face_mats, morphs)
+
+
+def generate_mannequin_mesh_with_materials(
+    variant: str = "receiver",
+    include_probe: Optional[bool] = None,
+) -> Tuple[List[Vec3], List[Tuple[int, ...]], List[int]]:
+    """Generate a watertight, seamlessly sculpted 3-orifice anatomical mannequin mesh + per-face material IDs.
+
+    Material slots (`0..7`):
+    - `0`: exterior matte studio clay skin,
+    - `1`: oral lip ring vermilion,
+    - `2`: oral interior mucosa,
+    - `3`: anterior vaginal rim,
+    - `4`: vaginal internal canal,
+    - `5`: posterior anal sphincter rim,
+    - `6`: anal internal canal,
+    - `7`: limbs (arms, hands, legs, feet).
+    """
+    verts, faces, face_mats, _topo = _build_mannequin_geometry(
+        variant=variant, include_probe=include_probe
+    )
+    return (verts, faces, face_mats)
 
 
 def generate_mannequin_mesh_data(
@@ -2791,7 +3479,7 @@ def _analytical_corridor_sdf(
 
 
 def corridor_frames(calibration: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
-    """Oral / pelvic corridor frames in parent-bone-local space (`entry`, unit `inward`, `pitch_deg`).
+    """Oral, vaginal, pelvic, and anal corridor frames in parent-bone-local space (`entry`, unit `inward`, `pitch_deg`).
 
     Uses the template defaults unless a live rig calibration supplies `face.mouth_center` /
     `pelvis.corridor_entry` landmarks (engine-true entry + inward axis).
@@ -2799,7 +3487,12 @@ def corridor_frames(calibration: Optional[Dict[str, Any]] = None) -> Dict[str, D
     oral_entry, oral_inward = _TEMPLATE_ORAL_ENTRY_LOCAL, _TEMPLATE_ORAL_INWARD
     pel_entry, pel_inward = _TEMPLATE_PELVIC_ENTRY_LOCAL, _TEMPLATE_PELVIC_INWARD
     pel_pitch = _TEMPLATE_PELVIC_PITCH_DEG
+    vag_entry, vag_inward = _TEMPLATE_VAGINAL_ENTRY_LOCAL, _TEMPLATE_VAGINAL_INWARD
+    vag_pitch = _TEMPLATE_VAGINAL_PITCH_DEG
+    anal_entry, anal_inward = _TEMPLATE_ANAL_ENTRY_LOCAL, _TEMPLATE_ANAL_INWARD
+    anal_pitch = _TEMPLATE_ANAL_PITCH_DEG
     oral_center, pel_center = _TEMPLATE_ORAL_CENTER_LOCAL, _TEMPLATE_PELVIC_CENTER_LOCAL
+    vag_center, anal_center = _TEMPLATE_VAGINAL_CENTER_LOCAL, _TEMPLATE_ANAL_CENTER_LOCAL
 
     def _unit(v: Vec3) -> Vec3:
         n = max(_v_len(v), 1e-6)
@@ -2809,6 +3502,7 @@ def corridor_frames(calibration: Optional[Dict[str, Any]] = None) -> Dict[str, D
         # Keep the template's entry->grid-center distance, re-aimed along the engine-true inward axis.
         oral_reach = _v_len(_v_sub(_TEMPLATE_ORAL_CENTER_LOCAL, _TEMPLATE_ORAL_ENTRY_LOCAL))
         pel_reach = _v_len(_v_sub(_TEMPLATE_PELVIC_CENTER_LOCAL, _TEMPLATE_PELVIC_ENTRY_LOCAL))
+        vag_reach = _v_len(_v_sub(_TEMPLATE_VAGINAL_CENTER_LOCAL, _TEMPLATE_VAGINAL_ENTRY_LOCAL))
         oral = _calibrated_corridor_frame(calibration, _MOUTH_LANDMARK_ID)
         if oral is not None:
             oral_entry, oral_inward = oral[0], _unit(oral[1])
@@ -2818,10 +3512,68 @@ def corridor_frames(calibration: Optional[Dict[str, Any]] = None) -> Dict[str, D
             pel_entry, pel_inward = pel[0], _unit(pel[1])
             pel_center = _v_add(pel_entry, _v_scale(pel_inward, pel_reach))
             pel_pitch = round(math.degrees(math.atan2(pel_inward[2], max(abs(pel_inward[1]), 1e-6))), 1)
+            vag_entry, vag_inward = pel_entry, pel_inward
+            vag_center = _v_add(vag_entry, _v_scale(vag_inward, vag_reach))
+            vag_pitch = pel_pitch
+        anal = _calibrated_corridor_frame(calibration, "pelvis.anal_entry")
+        if anal is not None:
+            anal_reach = _v_len(_v_sub(_TEMPLATE_ANAL_CENTER_LOCAL, _TEMPLATE_ANAL_ENTRY_LOCAL))
+            anal_entry, anal_inward = anal[0], _unit(anal[1])
+            anal_center = _v_add(anal_entry, _v_scale(anal_inward, anal_reach))
+            anal_pitch = round(math.degrees(math.atan2(anal_inward[2], max(abs(anal_inward[1]), 1e-6))), 1)
 
     return {
         "oral": {"entry": oral_entry, "inward": oral_inward, "center": oral_center, "pitch_deg": 0.0},
         "pelvic": {"entry": pel_entry, "inward": pel_inward, "center": pel_center, "pitch_deg": pel_pitch},
+        "vaginal": {"entry": vag_entry, "inward": vag_inward, "center": vag_center, "pitch_deg": vag_pitch},
+        "anal": {"entry": anal_entry, "inward": anal_inward, "center": anal_center, "pitch_deg": anal_pitch},
+    }
+
+
+def _bake_corridor_bsdf_entry(
+    out_path: Path,
+    rel_path: str,
+    parent_bone: str,
+    dims: Tuple[int, int, int],
+    voxel_size_mm: float,
+    entry_local: Vec3,
+    inward_dir: Vec3,
+    center_local: Vec3,
+    depth_m: float,
+    entry_radius_m: float,
+    canal_radius_m: float,
+) -> Dict[str, Any]:
+    dx, dy, dz = dims
+    half_x = 0.5 * (dx - 1) * voxel_size_mm * 0.001
+    half_y = 0.5 * (dy - 1) * voxel_size_mm * 0.001
+    half_z = 0.5 * (dz - 1) * voxel_size_mm * 0.001
+    origin = (center_local[0] - half_x, center_local[1] - half_y, center_local[2] - half_z)
+    parent_bone_id = RAGE9_BIPED_V1_BONE_IDS[parent_bone]
+    raw = bake_bsdf_bytes(
+        dims=dims,
+        voxel_size_mm=voxel_size_mm,
+        origin_local=origin,
+        parent_bone_id=parent_bone_id,
+        sdf_fn=lambda p: _analytical_corridor_sdf(
+            pos_local=p,
+            entry_local=entry_local,
+            inward_dir=inward_dir,
+            depth_m=depth_m,
+            entry_radius_m=entry_radius_m,
+            canal_radius_m=canal_radius_m,
+        ),
+    )
+    out_path.write_bytes(raw)
+    return {
+        "rel_path": rel_path,
+        "abs_path": str(out_path),
+        "bytes": len(raw),
+        "parent_bone": parent_bone,
+        "parent_bone_id": parent_bone_id,
+        "dims": list(dims),
+        "voxel_size_mm": voxel_size_mm,
+        "entry_local": list(entry_local),
+        "checksum_hex": f"0x{decode_bsdf_bytes(raw)['checksum']:016x}",
     }
 
 
@@ -2831,88 +3583,412 @@ def bake_standard_corridor_bsdfs(
     voxel_size_mm: float = 8.0,
     calibration: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Bake `head_oral.bsdf` (parent `SKEL_Head`) and `pelvis_corridor.bsdf` (parent `SKEL_Pelvis`).
+    """Bake 3 canonical orifice `.bsdf` grids (`head_oral`, `vaginal_corridor`, `anal_corridor`)
+    plus backward-compatible `pelvis_corridor.bsdf`.
 
     With `calibration`, corridor entries/axes come from the live `face.mouth_center` /
     `pelvis.corridor_entry` landmarks so the SDFs align with the engine skeleton.
     """
     out_sdfs_dir.mkdir(parents=True, exist_ok=True)
-    dx, dy, dz = dims
-    half_x = 0.5 * (dx - 1) * voxel_size_mm * 0.001
-    half_y = 0.5 * (dy - 1) * voxel_size_mm * 0.001
-    half_z = 0.5 * (dz - 1) * voxel_size_mm * 0.001
     frames = corridor_frames(calibration)
 
-    # Oral cavity in `SKEL_Head` local space; grid centered halfway down the cavity.
-    oral_entry: Vec3 = frames["oral"]["entry"]
-    oral_inward: Vec3 = frames["oral"]["inward"]
-    oral_depth = 0.11
-    oral_center: Vec3 = frames["oral"]["center"]
-    oral_origin = (oral_center[0] - half_x, oral_center[1] - half_y, oral_center[2] - half_z)
-    oral_bytes = bake_bsdf_bytes(
-        dims=dims,
-        voxel_size_mm=voxel_size_mm,
-        origin_local=oral_origin,
-        parent_bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Head"],
-        sdf_fn=lambda p: _analytical_corridor_sdf(
-            pos_local=p,
-            entry_local=oral_entry,
-            inward_dir=oral_inward,
-            depth_m=oral_depth,
-            entry_radius_m=0.025,
-            canal_radius_m=0.019,
-        ),
+    specs = (
+        ("head_oral", "sdfs/head_oral.bsdf", "SKEL_Head", frames["oral"], 0.110, 0.025, 0.019),
+        ("pelvis_corridor", "sdfs/pelvis_corridor.bsdf", "SKEL_Pelvis", frames["pelvic"], 0.120, 0.024, 0.020),
+        ("vaginal_corridor", "sdfs/vaginal_corridor.bsdf", "SKEL_Pelvis", frames["vaginal"], 0.115, 0.024, 0.019),
+        ("anal_corridor", "sdfs/anal_corridor.bsdf", "SKEL_Pelvis", frames["anal"], 0.082, 0.017, 0.016),
     )
-    oral_path = out_sdfs_dir / "head_oral.bsdf"
-    oral_path.write_bytes(oral_bytes)
+    report: Dict[str, Dict[str, Any]] = {}
+    for key, rel, pbone, fr, depth_m, r_entry, r_canal in specs:
+        report[key] = _bake_corridor_bsdf_entry(
+            out_path=out_sdfs_dir / Path(rel).name,
+            rel_path=rel,
+            parent_bone=pbone,
+            dims=dims,
+            voxel_size_mm=voxel_size_mm,
+            entry_local=fr["entry"],
+            inward_dir=fr["inward"],
+            center_local=fr["center"],
+            depth_m=depth_m,
+            entry_radius_m=r_entry,
+            canal_radius_m=r_canal,
+        )
+    return report
 
-    # Pelvic corridor in `SKEL_Pelvis` local space.
-    pel_entry: Vec3 = frames["pelvic"]["entry"]
-    pel_inward: Vec3 = frames["pelvic"]["inward"]
-    pel_depth = 0.12
-    pel_center: Vec3 = frames["pelvic"]["center"]
-    pel_origin = (pel_center[0] - half_x, pel_center[1] - half_y, pel_center[2] - half_z)
-    pel_bytes = bake_bsdf_bytes(
-        dims=dims,
-        voxel_size_mm=voxel_size_mm,
-        origin_local=pel_origin,
-        parent_bone_id=RAGE9_BIPED_V1_BONE_IDS["SKEL_Pelvis"],
-        sdf_fn=lambda p: _analytical_corridor_sdf(
-            pos_local=p,
-            entry_local=pel_entry,
-            inward_dir=pel_inward,
-            depth_m=pel_depth,
-            entry_radius_m=0.024,
-            canal_radius_m=0.020,
-        ),
+
+# ---------------------------------------------------------------------------
+# Binary `.bmesh` v1 Encoder / Decoder (exact Rust `body_mesh.rs` ABI parity)
+# ---------------------------------------------------------------------------
+def _translation_inv_bind_col_major(head: Vec3) -> Tuple[float, ...]:
+    """Column-major 4x4 inverse bind matrix for a rest bone at `head` with identity rotation."""
+    return (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        -float(head[0]), -float(head[1]), -float(head[2]), 1.0,
     )
-    pel_path = out_sdfs_dir / "pelvis_corridor.bsdf"
-    pel_path.write_bytes(pel_bytes)
+
+
+def export_bmesh_bytes(
+    bone_palette: Sequence[Tuple[int, Sequence[float]]],
+    vertices: Sequence[Dict[str, Any]],
+    indices: Sequence[int],
+    morph_targets: Sequence[Tuple[str, Sequence[Tuple[int, Vec3, Vec3]]]] = (),
+    material_count: Optional[int] = None,
+    flags: int = 0,
+) -> bytes:
+    """Serialize skinned mesh + sparse morph targets to canonical `.bmesh` v1 binary bytes."""
+    v_count = len(vertices)
+    i_count = len(indices)
+    b_count = len(bone_palette)
+    m_count = len(morph_targets)
+    if i_count % 3 != 0:
+        raise ValueError(f"triangle index_count {i_count} must be divisible by 3")
+    if b_count == 0 or b_count > 512:
+        raise ValueError(f"bone_count {b_count} must be in 1..=512")
+
+    max_mat = max((int(v.get("material_id", 0)) for v in vertices), default=0)
+    eff_mat_count = max(int(material_count) if material_count is not None else BMESH_MATERIAL_COUNT, max_mat + 1)
+    if eff_mat_count < 1 or eff_mat_count > 256:
+        raise ValueError(f"material_count {eff_mat_count} out of 1..=256")
+
+    buf = bytearray()
+    buf.extend(
+        BMESH_HEADER_STRUCT.pack(
+            BMESH_MAGIC,
+            BMESH_VERSION,
+            int(flags) & 0xFFFF,
+            v_count,
+            i_count,
+            b_count,
+            m_count,
+            eff_mat_count,
+            0,  # reserved u16
+        )
+    )
+
+    for bone_id, inv_bind in bone_palette:
+        if len(inv_bind) != 16 or not all(math.isfinite(float(x)) for x in inv_bind):
+            raise ValueError(f"invalid 4x4 inv_bind matrix for bone_id={bone_id}")
+        buf.extend(BMESH_BONE_STRUCT.pack(int(bone_id) & 0xFFFF, 0, *(float(x) for x in inv_bind)))
+
+    for vi, v in enumerate(vertices):
+        pos = v["pos"]
+        nrm = v["normal"]
+        uv = v["uv"]
+        bids = v["bone_ids"]
+        bwts = v["bone_weights"]
+        rmask = int(v["region_mask"]) & 0xFFFFFFFF
+        mat_id = int(v["material_id"])
+        if not all(math.isfinite(float(c)) for c in (*pos, *nrm, *uv, *bwts)):
+            raise ValueError(f"non-finite float in vertex {vi}")
+        if not all(0 <= int(bi) < b_count for bi in bids):
+            raise ValueError(f"vertex {vi} bone palette index out of bounds {bids} >= {b_count}")
+        if mat_id < 0 or mat_id >= eff_mat_count:
+            raise ValueError(f"vertex {vi} material_id {mat_id} >= material_count {eff_mat_count}")
+        buf.extend(
+            BMESH_VERTEX_STRUCT.pack(
+                float(pos[0]), float(pos[1]), float(pos[2]),
+                float(nrm[0]), float(nrm[1]), float(nrm[2]),
+                float(uv[0]), float(uv[1]),
+                int(bids[0]), int(bids[1]), int(bids[2]), int(bids[3]),
+                float(bwts[0]), float(bwts[1]), float(bwts[2]), float(bwts[3]),
+                rmask,
+                mat_id,
+                b"\x00\x00\x00",
+            )
+        )
+
+    for tri_idx in indices:
+        ti = int(tri_idx)
+        if ti < 0 or ti >= v_count:
+            raise ValueError(f"triangle index {ti} out of bounds for vertex_count={v_count}")
+        buf.extend(BMESH_INDEX_STRUCT.pack(ti))
+
+    for mname, deltas in morph_targets:
+        name_bytes = str(mname).encode("utf-8")
+        if not name_bytes or len(name_bytes) > MAX_MORPH_NAME_BYTES:
+            raise ValueError(f"invalid morph name `{mname}` (len={len(name_bytes)})")
+        buf.extend(BMESH_MORPH_HEADER_STRUCT.pack(len(name_bytes), len(deltas)))
+        buf.extend(name_bytes)
+        for dv_idx, dpos, dnorm in deltas:
+            dvi = int(dv_idx)
+            if dvi < 0 or dvi >= v_count:
+                raise ValueError(f"morph `{mname}` vertex index {dvi} >= vertex_count {v_count}")
+            if not all(math.isfinite(float(c)) for c in (*dpos, *dnorm)):
+                raise ValueError(f"morph `{mname}` non-finite delta at vertex {dvi}")
+            buf.extend(
+                BMESH_MORPH_DELTA_STRUCT.pack(
+                    dvi,
+                    float(dpos[0]), float(dpos[1]), float(dpos[2]),
+                    float(dnorm[0]), float(dnorm[1]), float(dnorm[2]),
+                )
+            )
+
+    checksum = fnv1a_64(bytes(buf))
+    buf.extend(struct.pack("<Q", checksum))
+    return bytes(buf)
+
+
+def decode_bmesh_bytes(raw: bytes) -> Dict[str, Any]:
+    """Decode and strictly validate a `.bmesh` v1 binary buffer (checksum, bounds, finite floats)."""
+    min_bytes = BMESH_HEADER_BYTES + BMESH_TRAILER_BYTES
+    if len(raw) < min_bytes:
+        raise ValueError(f".bmesh too short ({len(raw)} < {min_bytes} bytes)")
+
+    payload = raw[:-BMESH_TRAILER_BYTES]
+    stored_crc = struct.unpack_from("<Q", raw, len(raw) - BMESH_TRAILER_BYTES)[0]
+    actual_crc = fnv1a_64(payload)
+    if stored_crc != actual_crc:
+        raise ValueError(f".bmesh checksum mismatch: expected 0x{actual_crc:016x}, got 0x{stored_crc:016x}")
+
+    magic, version, flags, v_count, i_count, b_count, m_count, mat_count, reserved = BMESH_HEADER_STRUCT.unpack_from(
+        payload, 0
+    )
+    if magic != BMESH_MAGIC:
+        raise ValueError(f"invalid .bmesh magic {magic!r}")
+    if version != BMESH_VERSION:
+        raise ValueError(f"unsupported .bmesh version {version}")
+    if reserved != 0:
+        raise ValueError(f"non-zero .bmesh reserved header field {reserved}")
+    if i_count % 3 != 0:
+        raise ValueError(f"index_count {i_count} not divisible by 3")
+    if mat_count < 1 or mat_count > 256:
+        raise ValueError(f"material_count {mat_count} out of range")
+
+    cursor = BMESH_HEADER_BYTES
+    bones: List[Tuple[int, Tuple[float, ...]]] = []
+    for _ in range(b_count):
+        if cursor + BMESH_BONE_ENTRY_BYTES > len(payload):
+            raise ValueError("truncated .bmesh bone palette")
+        vals = BMESH_BONE_STRUCT.unpack_from(payload, cursor)
+        cursor += BMESH_BONE_ENTRY_BYTES
+        inv_bind = tuple(vals[2:])
+        if not all(math.isfinite(x) for x in inv_bind):
+            raise ValueError("non-finite inv_bind matrix in .bmesh")
+        bones.append((int(vals[0]), inv_bind))
+
+    vertices: List[Dict[str, Any]] = []
+    for vi in range(v_count):
+        if cursor + BMESH_VERTEX_BYTES > len(payload):
+            raise ValueError("truncated .bmesh vertex table")
+        u = BMESH_VERTEX_STRUCT.unpack_from(payload, cursor)
+        cursor += BMESH_VERTEX_BYTES
+        floats = u[0:8] + u[12:16]
+        if not all(math.isfinite(x) for x in floats):
+            raise ValueError(f"non-finite float in vertex {vi}")
+        bids = (int(u[8]), int(u[9]), int(u[10]), int(u[11]))
+        if not all(0 <= bi < b_count for bi in bids):
+            raise ValueError(f"palette index out of range in vertex {vi}: {bids}")
+        mat_id = int(u[17])
+        if mat_id >= mat_count:
+            raise ValueError(f"material_id {mat_id} >= material_count {mat_count} in vertex {vi}")
+        vertices.append(
+            {
+                "pos": (float(u[0]), float(u[1]), float(u[2])),
+                "normal": (float(u[3]), float(u[4]), float(u[5])),
+                "uv": (float(u[6]), float(u[7])),
+                "bone_ids": bids,
+                "bone_weights": (float(u[12]), float(u[13]), float(u[14]), float(u[15])),
+                "region_mask": int(u[16]),
+                "material_id": mat_id,
+            }
+        )
+
+    if cursor + i_count * 4 > len(payload):
+        raise ValueError("truncated .bmesh index buffer")
+    indices = list(struct.unpack_from(f"<{i_count}I", payload, cursor)) if i_count > 0 else []
+    cursor += i_count * 4
+    if any(idx >= v_count for idx in indices):
+        raise ValueError("triangle index out of bounds in .bmesh")
+
+    morphs: List[Tuple[str, List[Tuple[int, Vec3, Vec3]]]] = []
+    for _ in range(m_count):
+        if cursor + 6 > len(payload):
+            raise ValueError("truncated .bmesh morph header")
+        nlen, dcount = BMESH_MORPH_HEADER_STRUCT.unpack_from(payload, cursor)
+        cursor += 6
+        if nlen == 0 or nlen > MAX_MORPH_NAME_BYTES or cursor + nlen > len(payload):
+            raise ValueError("invalid .bmesh morph name length")
+        mname = payload[cursor : cursor + nlen].decode("utf-8")
+        cursor += nlen
+        if cursor + dcount * BMESH_MORPH_DELTA_BYTES > len(payload):
+            raise ValueError(f"truncated deltas for morph `{mname}`")
+        deltas: List[Tuple[int, Vec3, Vec3]] = []
+        for _ in range(dcount):
+            dvi, dx, dy, dz, nx, ny, nz = BMESH_MORPH_DELTA_STRUCT.unpack_from(payload, cursor)
+            cursor += BMESH_MORPH_DELTA_BYTES
+            if dvi >= v_count:
+                raise ValueError(f"morph `{mname}` delta index {dvi} out of bounds")
+            if not all(math.isfinite(c) for c in (dx, dy, dz, nx, ny, nz)):
+                raise ValueError(f"morph `{mname}` non-finite delta")
+            deltas.append((int(dvi), (dx, dy, dz), (nx, ny, nz)))
+        morphs.append((mname, deltas))
+
+    if cursor != len(payload):
+        raise ValueError(f"unexpected trailing bytes in .bmesh payload: {len(payload) - cursor}")
 
     return {
-        "head_oral": {
-            "rel_path": "sdfs/head_oral.bsdf",
-            "abs_path": str(oral_path),
-            "bytes": len(oral_bytes),
-            "parent_bone": "SKEL_Head",
-            "parent_bone_id": RAGE9_BIPED_V1_BONE_IDS["SKEL_Head"],
-            "dims": list(dims),
-            "voxel_size_mm": voxel_size_mm,
-            "entry_local": list(oral_entry),
-            "checksum_hex": f"0x{decode_bsdf_bytes(oral_bytes)['checksum']:016x}",
-        },
-        "pelvis_corridor": {
-            "rel_path": "sdfs/pelvis_corridor.bsdf",
-            "abs_path": str(pel_path),
-            "bytes": len(pel_bytes),
-            "parent_bone": "SKEL_Pelvis",
-            "parent_bone_id": RAGE9_BIPED_V1_BONE_IDS["SKEL_Pelvis"],
-            "dims": list(dims),
-            "voxel_size_mm": voxel_size_mm,
-            "entry_local": list(pel_entry),
-            "checksum_hex": f"0x{decode_bsdf_bytes(pel_bytes)['checksum']:016x}",
-        },
+        "version": int(version),
+        "flags": int(flags),
+        "vertex_count": int(v_count),
+        "index_count": int(i_count),
+        "bone_count": int(b_count),
+        "morph_count": int(m_count),
+        "material_count": int(mat_count),
+        "bones": bones,
+        "vertices": vertices,
+        "indices": indices,
+        "morphs": morphs,
+        "checksum": int(stored_crc),
     }
+
+
+def _build_mannequin_uvs(verts: Sequence[Vec3]) -> List[Tuple[float, float]]:
+    """Deterministic cylindrical/planar UV projection in `[0, 1]^2` for mannequin vertices."""
+    uvs: List[Tuple[float, float]] = []
+    for x, y, z in verts:
+        u = 0.5 + math.atan2(x, -y) / (2.0 * math.pi)
+        v = max(0.0, min(1.0, z / 1.85))
+        uvs.append((u, v))
+    return uvs
+
+
+def _derive_per_vertex_materials(
+    vertex_count: int,
+    faces: Sequence[Tuple[int, ...]],
+    face_mats: Sequence[int],
+) -> List[int]:
+    """Assign each vertex the highest-priority anatomical material among its incident polygons.
+
+    `MAT_SKIN = 0`, `MAT_ORAL_LIP = 1`, `MAT_ORAL_MUCOSA = 2`, `MAT_VAGINAL_RIM = 3`,
+    `MAT_VAGINAL_CANAL = 4`, `MAT_ANAL_RIM = 5`, `MAT_ANAL_CANAL = 6`, `MAT_LIMBS = 7`.
+    Wait: keep `MAT_SKIN = 0` > nothing, and keep `MAT_LIMBS = 7` lower priority than orifice
+    mucosa/rims when vertices share a torso collar edge (`bridge_rows` / leg root), by weighting
+    orifice materials (`1..6`) > skin (`0`), and `MAT_LIMBS (7)` only when all incident faces are limbs
+    or via explicit precedence.
+    """
+    priority = {0: 0, 7: 1, 1: 2, 3: 3, 5: 4, 2: 5, 4: 6, 6: 7}
+    v_mats = [0] * vertex_count
+    v_prio = [-1] * vertex_count
+    for f, m in zip(faces, face_mats):
+        pm = priority.get(int(m), 0)
+        for vi in f:
+            if pm > v_prio[vi]:
+                v_prio[vi] = pm
+                v_mats[vi] = int(m)
+    return v_mats
+
+
+def build_pure_bmesh_from_mannequin(
+    variant: str = "dual",
+    calibration: Optional[Dict[str, Any]] = None,
+    bone_segments: Optional[Dict[str, Tuple[Vec3, Vec3]]] = None,
+    include_orifice_bones: bool = False,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """Build `.bmesh` v1 bytes + metadata directly from the pure-Python 3-orifice mannequin generator."""
+    include_probe = variant in ("initiator", "dual")
+    verts, faces, face_mats, morph_dict = generate_mannequin_with_morphs(
+        variant=variant, include_probe=include_probe, calibration=calibration
+    )
+    flat_indices = _triangulate_faces(faces)
+    normals = _compute_smooth_vertex_normals(verts, faces)
+    uvs = _build_mannequin_uvs(verts)
+    v_mats = _derive_per_vertex_materials(len(verts), faces, face_mats)
+
+    effective_segments = bone_segments
+    if effective_segments is None and calibration is not None:
+        effective_segments = calibrated_tier1_layout(calibration, include_probe_chain=include_probe)["segments"]
+
+    capsules = build_default_bone_capsules(
+        bone_segments=effective_segments,
+        include_probe_chain=include_probe,
+        include_orifice_bones=include_orifice_bones,
+    )
+    weights = compute_vertex_weights(verts, capsules, max_influences=4)
+
+    bone_heads = (
+        {k: v[0] for k, v in effective_segments.items()}
+        if effective_segments is not None
+        else {
+            spec[0]: spec[2]
+            for spec in get_tier1_bone_specs(
+                include_probe_chain=include_probe,
+                calibration=calibration,
+                include_orifice_bones=include_orifice_bones,
+            )
+        }
+    )
+    if include_orifice_bones:
+        for spec in get_orifice_helper_bone_specs(calibration=calibration):
+            bone_heads.setdefault(spec[0], spec[2])
+
+    ordered_bones = sorted(bone_heads.keys())
+    bone_name_to_idx: Dict[str, int] = {}
+    bone_palette: List[Tuple[int, Tuple[float, ...]]] = []
+    used_ids: Set[int] = set()
+    for bname in ordered_bones:
+        bid = resolve_bmesh_bone_id(bname, used_ids=used_ids)
+        bone_name_to_idx[bname] = len(bone_palette)
+        bone_palette.append((bid, _translation_inv_bind_col_major(bone_heads[bname])))
+
+    fallback_idx = bone_name_to_idx.get("SKEL_Pelvis", 0)
+    bmesh_verts: List[Dict[str, Any]] = []
+    for vi, (pos, nrm, uv, mat_id) in enumerate(zip(verts, normals, uvs, v_mats)):
+        infs = [(bone_name_to_idx[bn], float(w)) for bn, w in weights[vi] if bn in bone_name_to_idx and w > 0.0]
+        if not infs:
+            infs = [(fallback_idx, 1.0)]
+        infs.sort(key=lambda item: (-item[1], item[0]))
+        infs = infs[:4]
+        wsum = sum(w for _, w in infs)
+        if wsum <= 1e-8:
+            infs = [(fallback_idx, 1.0)]
+            wsum = 1.0
+        bids = [infs[k][0] if k < len(infs) else 0 for k in range(4)]
+        bwts = [infs[k][1] / wsum if k < len(infs) else 0.0 for k in range(4)]
+
+        rmask = 0
+        for bn, w in weights[vi]:
+            if w > 0.05:
+                rmask |= deform_region_mask_for_bone(bn)
+        if rmask == 0:
+            rmask = DEFORM_REGION_PELVIS_LOWER
+        if mat_id in (MAT_ORAL_LIP, MAT_ORAL_MUCOSA):
+            rmask |= DEFORM_REGION_HEAD_FACE
+        elif mat_id in (MAT_VAGINAL_RIM, MAT_VAGINAL_CANAL, MAT_ANAL_RIM, MAT_ANAL_CANAL):
+            rmask |= DEFORM_REGION_PELVIS_LOWER
+        elif mat_id == MAT_LIMBS:
+            rmask |= DEFORM_REGION_LIMB
+
+        bmesh_verts.append(
+            {
+                "pos": pos,
+                "normal": nrm,
+                "uv": uv,
+                "bone_ids": bids,
+                "bone_weights": bwts,
+                "region_mask": rmask,
+                "material_id": mat_id,
+            }
+        )
+
+    ordered_morphs = [(mname, morph_dict[mname]) for mname in MORPH_CHANNELS if mname in morph_dict]
+    raw = export_bmesh_bytes(
+        bone_palette=bone_palette,
+        vertices=bmesh_verts,
+        indices=flat_indices,
+        morph_targets=ordered_morphs,
+        material_count=BMESH_MATERIAL_COUNT,
+    )
+    meta = {
+        "vertex_count": len(bmesh_verts),
+        "triangle_count": len(flat_indices) // 3,
+        "bone_count": len(bone_palette),
+        "morph_count": len(ordered_morphs),
+        "material_count": BMESH_MATERIAL_COUNT,
+        "checksum_hex": f"0x{fnv1a_64(raw[:-BMESH_TRAILER_BYTES]):016x}",
+    }
+    return (raw, meta)
 
 
 # ---------------------------------------------------------------------------
@@ -3452,6 +4528,10 @@ def serialize_tier1_body_profile_toml(
     oral_entry: Vec3 = frames["oral"]["entry"]
     pel_entry: Vec3 = frames["pelvic"]["entry"]
     pel_pitch_deg: float = float(frames["pelvic"]["pitch_deg"])
+    vag_entry: Vec3 = frames["vaginal"]["entry"]
+    vag_pitch_deg: float = float(frames["vaginal"]["pitch_deg"])
+    anal_entry: Vec3 = frames["anal"]["entry"]
+    anal_pitch_deg: float = float(frames["anal"]["pitch_deg"])
 
     def _rel(template_pt: Vec3, template_entry: Vec3, entry: Vec3) -> Vec3:
         """Move a template waypoint rigidly with its corridor entry (identity for the template defaults)."""
@@ -3639,6 +4719,137 @@ def serialize_tier1_body_profile_toml(
         ]
     )
 
+    # [sockets.mouth_entry] (canonical 3-orifice alias mapped to head_oral.bsdf)
+    lines.extend(
+        [
+            "",
+            "[sockets.mouth_entry]",
+            'parent_bone = "SKEL_Head"',
+            f"offset_local = {_toml_float_list(oral_entry)}",
+            f"rotation_deg = {_toml_float_list((0.0, 0.0, 0.0))}",
+            'proxy_part = "head"',
+            'kind = "corridor"',
+            "entry_radius_m = 0.025",
+            "min_depth_m = 0.015",
+            "max_depth_m = 0.120",
+            f"curve_bend_deg = {_toml_float_list((12.0, 0.0))}",
+            "hold_aim_angle_deg = 32.0",
+            "approach_angle_deg = 120.0",
+            'sdf_path = "sdfs/head_oral.bsdf"',
+            "",
+            "[sockets.mouth_entry.biomechanics]",
+            "firmness = 0.42",
+            "friction = 0.30",
+            "responsiveness = 0.65",
+            "",
+            "[[sockets.mouth_entry.depth_waypoints]]",
+            "depth_m = 0.0",
+            'bone = "SKEL_Head"',
+            f"offset_local = {_toml_float_list(oral_entry)}",
+            "radius_m = 0.025",
+            "",
+            "[[sockets.mouth_entry.depth_waypoints]]",
+            "depth_m = 0.065",
+            'bone = "SKEL_Head"',
+            f"offset_local = {_toml_float_list(oral_mid)}",
+            "radius_m = 0.022",
+            "",
+            "[[sockets.mouth_entry.depth_waypoints]]",
+            "depth_m = 0.115",
+            'bone = "SKEL_Neck_1"',
+            f"offset_local = {_toml_float_list(oral_deep)}",
+            "radius_m = 0.019",
+        ]
+    )
+
+    # [sockets.vaginal_entry]
+    lines.extend(
+        [
+            "",
+            "[sockets.vaginal_entry]",
+            'parent_bone = "SKEL_Pelvis"',
+            f"offset_local = {_toml_float_list(vag_entry)}",
+            f"rotation_deg = {_toml_float_list((vag_pitch_deg, 0.0, 0.0))}",
+            'proxy_part = "pelvis"',
+            'kind = "corridor"',
+            "entry_radius_m = 0.024",
+            "min_depth_m = 0.015",
+            "max_depth_m = 0.125",
+            f"curve_bend_deg = {_toml_float_list((10.0, 0.0))}",
+            "hold_aim_angle_deg = 34.0",
+            "approach_angle_deg = 120.0",
+            'sdf_path = "sdfs/vaginal_corridor.bsdf"',
+            "",
+            "[sockets.vaginal_entry.biomechanics]",
+            "firmness = 0.48",
+            "friction = 0.35",
+            "responsiveness = 0.62",
+            "",
+            "[[sockets.vaginal_entry.depth_waypoints]]",
+            "depth_m = 0.0",
+            'bone = "SKEL_Pelvis"',
+            f"offset_local = {_toml_float_list(vag_entry)}",
+            "radius_m = 0.024",
+            "",
+            "[[sockets.vaginal_entry.depth_waypoints]]",
+            "depth_m = 0.055",
+            'bone = "AUX_pelvis_canal_01"',
+            f"offset_local = {_toml_float_list((0.0, 0.0, 0.0))}",
+            "radius_m = 0.021",
+            "",
+            "[[sockets.vaginal_entry.depth_waypoints]]",
+            "depth_m = 0.115",
+            'bone = "AUX_pelvis_canal_02"',
+            f"offset_local = {_toml_float_list((0.0, 0.0, 0.0))}",
+            "radius_m = 0.019",
+        ]
+    )
+
+    # [sockets.anal_entry] (posterior corridor: +Y outward, -Y inward)
+    anal_mid = _v_add(anal_entry, (0.0, -0.045, 0.002))
+    anal_deep = _v_add(anal_entry, (0.0, -0.090, 0.004))
+    lines.extend(
+        [
+            "",
+            "[sockets.anal_entry]",
+            'parent_bone = "SKEL_Pelvis"',
+            f"offset_local = {_toml_float_list(anal_entry)}",
+            f"rotation_deg = {_toml_float_list((anal_pitch_deg, 0.0, 180.0))}",
+            'proxy_part = "pelvis"',
+            'kind = "corridor"',
+            "entry_radius_m = 0.017",
+            "min_depth_m = 0.012",
+            "max_depth_m = 0.105",
+            f"curve_bend_deg = {_toml_float_list((8.0, 0.0))}",
+            "hold_aim_angle_deg = 30.0",
+            "approach_angle_deg = 110.0",
+            'sdf_path = "sdfs/anal_corridor.bsdf"',
+            "",
+            "[sockets.anal_entry.biomechanics]",
+            "firmness = 0.62",
+            "friction = 0.42",
+            "responsiveness = 0.54",
+            "",
+            "[[sockets.anal_entry.depth_waypoints]]",
+            "depth_m = 0.0",
+            'bone = "SKEL_Pelvis"',
+            f"offset_local = {_toml_float_list(anal_entry)}",
+            "radius_m = 0.017",
+            "",
+            "[[sockets.anal_entry.depth_waypoints]]",
+            "depth_m = 0.045",
+            'bone = "SKEL_Pelvis"',
+            f"offset_local = {_toml_float_list(anal_mid)}",
+            "radius_m = 0.017",
+            "",
+            "[[sockets.anal_entry.depth_waypoints]]",
+            "depth_m = 0.090",
+            'bone = "SKEL_Pelvis"',
+            f"offset_local = {_toml_float_list(anal_deep)}",
+            "radius_m = 0.016",
+        ]
+    )
+
     # [sockets.pelvic_probe]
     if include_probe_socket:
         lines.extend(
@@ -3697,7 +4908,12 @@ def serialize_tier1_body_profile_toml(
             "",
             "[sdf_overrides]",
             'oral_cavity = "sdfs/head_oral.bsdf"',
+            'mouth_entry = "sdfs/head_oral.bsdf"',
             'pelvic_corridor = "sdfs/pelvis_corridor.bsdf"',
+            'vaginal_entry = "sdfs/vaginal_corridor.bsdf"',
+            'vaginal_corridor = "sdfs/vaginal_corridor.bsdf"',
+            'anal_entry = "sdfs/anal_corridor.bsdf"',
+            'anal_corridor = "sdfs/anal_corridor.bsdf"',
         ]
     )
 
@@ -3788,8 +5004,10 @@ def export_body_pack_pure(
     custom_landmarks: Optional[Dict[str, Any]] = None,
     soft_tissue_profiles: Optional[Dict[str, Any]] = None,
     include_orifice_bones: bool = False,
+    bmesh_bytes: Optional[bytes] = None,
+    bmesh_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Pure-Python 1-click body pack exporter (metrics + weight audit + `.bsdf` grids + `body_profile.toml`)."""
+    """Pure-Python 1-click body pack exporter (metrics + weight audit + `.bmesh` + `.bsdf` grids + `body_profile.toml`)."""
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     include_probe = variant in ("initiator", "dual")
@@ -3805,9 +5023,15 @@ def export_body_pack_pure(
     if effective_segments is None and calibration is not None:
         effective_segments = calibrated_tier1_layout(calibration, include_probe_chain=include_probe)["segments"]
 
-    capsules = build_default_bone_capsules(bone_segments=effective_segments, include_probe_chain=include_probe)
+    capsules = build_default_bone_capsules(
+        bone_segments=effective_segments,
+        include_probe_chain=include_probe,
+        include_orifice_bones=include_orifice_bones,
+    )
     weights = compute_vertex_weights(verts, capsules, max_influences=4)
     expected_aux = [hb.name for hb in TIER1_HELPER_BONE_SPEC if (not hb.probe_only or include_probe)]
+    if include_orifice_bones:
+        expected_aux.extend(hb.name for hb in ORIFICE_HELPER_BONE_SPEC)
     weight_audit = audit_vertex_weights(weights, expected_aux_bones=expected_aux, max_influences=4)
 
     bone_heads = (
@@ -3816,7 +5040,9 @@ def export_body_pack_pure(
         else {
             spec[0]: spec[2]
             for spec in get_tier1_bone_specs(
-                include_probe_chain=include_probe, include_orifice_bones=include_orifice_bones
+                include_probe_chain=include_probe,
+                calibration=calibration,
+                include_orifice_bones=include_orifice_bones,
             )
         }
     )
@@ -3827,6 +5053,29 @@ def export_body_pack_pure(
     bsdf_info = bake_standard_corridor_bsdfs(
         out_dir / "sdfs", dims=bsdf_dims, voxel_size_mm=bsdf_voxel_size_mm, calibration=calibration
     )
+
+    if bmesh_bytes is None and vertices is None:
+        bmesh_bytes, bmesh_meta = build_pure_bmesh_from_mannequin(
+            variant=variant,
+            calibration=calibration,
+            bone_segments=effective_segments,
+            include_orifice_bones=include_orifice_bones,
+        )
+
+    bmesh_path: Optional[Path] = None
+    if bmesh_bytes is not None:
+        bmesh_path = out_dir / "body.bmesh"
+        bmesh_path.write_bytes(bmesh_bytes)
+        if bmesh_meta is None:
+            decoded_bm = decode_bmesh_bytes(bmesh_bytes)
+            bmesh_meta = {
+                "vertex_count": decoded_bm["vertex_count"],
+                "triangle_count": decoded_bm["index_count"] // 3,
+                "bone_count": decoded_bm["bone_count"],
+                "morph_count": decoded_bm["morph_count"],
+                "material_count": decoded_bm["material_count"],
+                "checksum_hex": f"0x{decoded_bm['checksum']:016x}",
+            }
 
     toml_text = serialize_tier1_body_profile_toml(
         body_id=body_id,
@@ -3850,6 +5099,14 @@ def export_body_pack_pure(
         "bsdfs": bsdf_info,
         "bone_count": len(bone_heads),
     }
+    if bmesh_path is not None and bmesh_meta is not None:
+        report["bmesh_path"] = str(bmesh_path)
+        report["bmesh"] = {
+            "rel_path": "body.bmesh",
+            "abs_path": str(bmesh_path),
+            "bytes": len(bmesh_bytes),
+            **bmesh_meta,
+        }
     if calibration is not None:
         report["calibration_profile"] = str(calibration.get("engine_profile", "unknown"))
     report_path = out_dir / "body_kit_report.json"
@@ -3958,7 +5215,12 @@ def bind_mesh_to_tier1_rig(
         t = arm_mat @ b.tail_local
         bone_segments[b.name] = ((float(h.x), float(h.y), float(h.z)), (float(t.x), float(t.y), float(t.z)))
 
-    capsules = build_default_bone_capsules(bone_segments=bone_segments, include_probe_chain=include_probe)
+    include_orifice = any(b.name in ORIFICE_HELPER_BONE_MAP for b in arm_obj.data.bones)
+    capsules = build_default_bone_capsules(
+        bone_segments=bone_segments,
+        include_probe_chain=include_probe,
+        include_orifice_bones=include_orifice,
+    )
     weights = compute_vertex_weights(world_verts, capsules, max_influences=max_influences)
 
     # Clear existing vertex groups and rebuild cleanly for all deform bones
@@ -3987,6 +5249,18 @@ def bind_mesh_to_tier1_rig(
     return audit_vertex_weights(weights, expected_aux_bones=expected_aux, max_influences=max_influences)
 
 
+_BLENDER_MATERIAL_SPECS: Tuple[Tuple[str, Tuple[float, float, float, float], float, float], ...] = (
+    ("Skin", (0.74, 0.63, 0.56, 1.0), 0.55, 0.35),
+    ("OralLip", (0.58, 0.27, 0.26, 1.0), 0.42, 0.30),
+    ("OralMucosa", (0.26, 0.09, 0.10, 1.0), 0.78, 0.20),
+    ("VaginalRim", (0.56, 0.26, 0.27, 1.0), 0.45, 0.28),
+    ("VaginalCanal", (0.24, 0.08, 0.10, 1.0), 0.80, 0.18),
+    ("AnalRim", (0.48, 0.25, 0.23, 1.0), 0.50, 0.25),
+    ("AnalCanal", (0.20, 0.08, 0.08, 1.0), 0.85, 0.15),
+    ("Limbs", (0.70, 0.60, 0.54, 1.0), 0.58, 0.32),
+)
+
+
 def build_tier1_test_mannequin(
     name: str = "Backlot_Tier1_Mannequin",
     variant: str = "dual",
@@ -3994,38 +5268,27 @@ def build_tier1_test_mannequin(
     bind_weights: bool = True,
     calibration: Optional[Dict[str, Any]] = None,
 ) -> Tuple[object, Optional[Dict[str, Any]]]:
-    """Build a watertight sculpted anatomical Tier 1 mannequin mesh in Blender (optionally bound to `arm_obj`).
-
-    When `calibration` is provided, the mannequin vertices are smoothly warped onto the calibrated skeleton and
-    oral/pelvic landmarks before binding so corridors align cleanly to any engine's `rig_calibration.json`.
-
-    Assigns two material slots right out of the box:
-    - Slot 0 (`<name>_Clay`): neutral warm matte studio clay `(0.74, 0.63, 0.56, 1.0)` for exterior skin.
-    - Slot 1 (`<name>_CavityInterior`): dark matte cavity interior `(0.14, 0.08, 0.08, 1.0)` for recessed
-      oral cavity & internal pelvic canal walls so anatomical openings read crisply in renders.
+    """Build a watertight 3-orifice anatomical Tier 1 mannequin in Blender with 8 materials,
+    UVs, 15 semantic Shape Keys (`MORPH_CHANNELS`), and optional rig skinning.
     """
     if not HAS_BPY:
         raise RuntimeError("build_tier1_test_mannequin() requires Blender (bpy unavailable)")
 
     include_probe = variant in ("initiator", "dual")
-    verts, faces, face_mats = generate_mannequin_mesh_with_materials(
-        variant=variant, include_probe=include_probe
+    verts, faces, face_mats, morphs = generate_mannequin_with_morphs(
+        variant=variant, include_probe=include_probe, calibration=calibration
     )
-    if calibration is not None:
-        verts = calibrate_template_mesh(verts, calibration, include_probe_chain=include_probe)
 
     mesh_data = bpy.data.meshes.new(f"{name}_Mesh")
     mesh_data.from_pydata(verts, [], faces)
     mesh_data.update()
 
-    # Assign per-polygon material slots (0 = exterior clay, 1 = dark recessed cavity interior)
-    # and unified smooth shading before validating consistent outward normals.
     n_polys = len(mesh_data.polygons)
     if n_polys == len(face_mats) and n_polys > 0:
         mesh_data.polygons.foreach_set("material_index", face_mats)
         mesh_data.polygons.foreach_set("use_smooth", [True] * n_polys)
 
-    # Recalculate clean outward normals on watertight manifold via bmesh (preserves material_index)
+    # Recalculate clean outward normals on watertight manifold via bmesh (preserves topology & material_index)
     bm = bmesh.new()
     bm.from_mesh(mesh_data)
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
@@ -4033,6 +5296,14 @@ def build_tier1_test_mannequin(
         f.smooth = True
     bm.to_mesh(mesh_data)
     bm.free()
+
+    # Deterministic UV map
+    uvs = _build_mannequin_uvs(verts)
+    uv_layer = mesh_data.uv_layers.new(name="UVMap")
+    for poly in mesh_data.polygons:
+        for loop_idx in poly.loop_indices:
+            vi = mesh_data.loops[loop_idx].vertex_index
+            uv_layer.data[loop_idx].uv = uvs[vi]
     mesh_data.update()
 
     mesh_obj = bpy.data.objects.new(name, mesh_data)
@@ -4040,28 +5311,30 @@ def build_tier1_test_mannequin(
     if calibration is not None:
         mesh_obj["backlot_calibration_profile"] = str(calibration.get("engine_profile", "unknown"))
 
-    # Slot 0: Neutral matte studio clay shader so visual deformation QA renders cleanly
-    mat_clay = bpy.data.materials.new(name=f"{name}_Clay")
-    if getattr(mat_clay, "node_tree", None) is None:
-        mat_clay.use_nodes = True
-    bsdf_clay = mat_clay.node_tree.nodes.get("Principled BSDF") if mat_clay.node_tree is not None else None
-    if bsdf_clay is not None:
-        bsdf_clay.inputs["Base Color"].default_value = (0.74, 0.63, 0.56, 1.0)
-        bsdf_clay.inputs["Roughness"].default_value = 0.55
-    mesh_obj.data.materials.append(mat_clay)
+    for suffix, color, rough, spec in _BLENDER_MATERIAL_SPECS:
+        mat = bpy.data.materials.new(name=f"{name}_{suffix}")
+        if getattr(mat, "node_tree", None) is None:
+            mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF") if mat.node_tree is not None else None
+        if bsdf is not None:
+            bsdf.inputs["Base Color"].default_value = color
+            bsdf.inputs["Roughness"].default_value = rough
+            spec_inp = bsdf.inputs.get("Specular IOR Level") or bsdf.inputs.get("Specular")
+            if spec_inp is not None:
+                spec_inp.default_value = spec
+        mesh_obj.data.materials.append(mat)
 
-    # Slot 1: Dark matte interior cavity shader for oral cavity & recessed pelvic canal contrast
-    mat_cav = bpy.data.materials.new(name=f"{name}_CavityInterior")
-    if getattr(mat_cav, "node_tree", None) is None:
-        mat_cav.use_nodes = True
-    bsdf_cav = mat_cav.node_tree.nodes.get("Principled BSDF") if mat_cav.node_tree is not None else None
-    if bsdf_cav is not None:
-        bsdf_cav.inputs["Base Color"].default_value = (0.14, 0.08, 0.08, 1.0)
-        bsdf_cav.inputs["Roughness"].default_value = 0.85
-        spec_inp = bsdf_cav.inputs.get("Specular IOR Level") or bsdf_cav.inputs.get("Specular")
-        if spec_inp is not None:
-            spec_inp.default_value = 0.15
-    mesh_obj.data.materials.append(mat_cav)
+    # Add Basis + all 15 semantic corrective Shape Keys (`MORPH_CHANNELS`)
+    mesh_obj.shape_key_add(name="Basis", from_mix=False)
+    for mname in MORPH_CHANNELS:
+        kb = mesh_obj.shape_key_add(name=mname, from_mix=False)
+        deformed_flat: List[float] = [c for p in verts for c in p]
+        for vi, dpos, _dnorm in morphs.get(mname, ()):
+            base = vi * 3
+            deformed_flat[base] += dpos[0]
+            deformed_flat[base + 1] += dpos[1]
+            deformed_flat[base + 2] += dpos[2]
+        kb.data.foreach_set("co", deformed_flat)
 
     audit = None
     if bind_weights and arm_obj is not None:
@@ -4197,6 +5470,219 @@ def collect_scene_soft_tissue_profiles(
     return out
 
 
+def _mat4_to_col_major(m: Any) -> Tuple[float, ...]:
+    """Convert a Blender `mathutils.Matrix` (4x4, row-indexed `m[row][col]`) to 16 column-major floats."""
+    return tuple(float(m[r][c]) for c in range(4) for r in range(4))
+
+
+def export_blender_mesh_to_bmesh_bytes(
+    mesh_obj: object,
+    arm_obj: object,
+    include_non_canonical_morphs: bool = True,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """Export ANY artist-authored Blender Mesh (`Shape Keys`, `Vertex Groups`, `Materials`, `UVs`) +
+    `Armature` into a canonical `.bmesh` v1 binary buffer with exact `body_mesh.rs` ABI parity.
+    """
+    if not HAS_BPY:
+        raise RuntimeError("export_blender_mesh_to_bmesh_bytes() requires Blender (bpy unavailable)")
+    if mesh_obj is None or getattr(mesh_obj, "type", None) != "MESH":
+        raise ValueError("export_blender_mesh_to_bmesh_bytes() requires a MESH object")
+    if arm_obj is None or getattr(arm_obj, "type", None) != "ARMATURE":
+        raise ValueError("export_blender_mesh_to_bmesh_bytes() requires an ARMATURE object")
+
+    bpy.context.view_layer.update()
+    mesh_data = mesh_obj.data
+    mesh_mat = mesh_obj.matrix_world
+    arm_mat = arm_obj.matrix_world
+    v_count = len(mesh_data.vertices)
+    if v_count == 0:
+        raise ValueError(f"mesh `{mesh_obj.name}` has 0 vertices")
+
+    shape_keys = getattr(mesh_data, "shape_keys", None)
+    key_blocks = list(shape_keys.key_blocks) if (shape_keys is not None and len(shape_keys.key_blocks) > 0) else []
+    if key_blocks:
+        basis_pts = [mesh_mat @ p.co for p in key_blocks[0].data]
+    else:
+        basis_pts = [mesh_mat @ v.co for v in mesh_data.vertices]
+    basis_verts: List[Vec3] = [(float(p.x), float(p.y), float(p.z)) for p in basis_pts]
+
+    mesh_data.calc_loop_triangles()
+    tris: List[Tuple[int, int, int]] = [tuple(int(i) for i in lt.vertices) for lt in mesh_data.loop_triangles]
+    basis_normals = _compute_smooth_vertex_normals(basis_verts, tris)
+
+    # Extract per-vertex UV (first encountered loop) or deterministic cylindrical fallback
+    uvs: List[Tuple[float, float]] = _build_mannequin_uvs(basis_verts)
+    active_uv = mesh_data.uv_layers.active
+    if active_uv is not None and len(active_uv.data) == len(mesh_data.loops):
+        seen_uv = [False] * v_count
+        uv_data = active_uv.data
+        for poly in mesh_data.polygons:
+            for li in poly.loop_indices:
+                vi = mesh_data.loops[li].vertex_index
+                if not seen_uv[vi]:
+                    uv = uv_data[li].uv
+                    u_f = float(uv[0]) if math.isfinite(float(uv[0])) else 0.0
+                    v_f = float(uv[1]) if math.isfinite(float(uv[1])) else 0.0
+                    uvs[vi] = (u_f, v_f)
+                    seen_uv[vi] = True
+
+    # Material IDs per vertex from incident polygons
+    poly_verts = [tuple(int(i) for i in p.vertices) for p in mesh_data.polygons]
+    poly_mats = [int(p.material_index) for p in mesh_data.polygons]
+    mat_count = max(len(mesh_data.materials), max(poly_mats, default=0) + 1, 1)
+    v_mats = [min(m, mat_count - 1) for m in _derive_per_vertex_materials(v_count, poly_verts, poly_mats)]
+
+    # Bone palette sorted deterministically by name, using identity-rotation translation
+    # inverse bind matrices `(T(head_world))^-1` matching `build_pure_bmesh_from_mannequin()`
+    # and runtime canonical world bone deltas (`Quat::IDENTITY` at rest).
+    arm_bones = sorted(arm_obj.data.bones, key=lambda b: b.name)
+    if not arm_bones:
+        raise ValueError(f"armature `{arm_obj.name}` has 0 bones")
+    bone_name_to_idx: Dict[str, int] = {}
+    bone_heads: List[Vec3] = []
+    bone_palette: List[Tuple[int, Tuple[float, ...]]] = []
+    used_ids: Set[int] = set()
+    for b in arm_bones:
+        bid = resolve_bmesh_bone_id(b.name, used_ids=used_ids)
+        head_world = arm_mat @ b.head_local
+        head_tuple = (float(head_world.x), float(head_world.y), float(head_world.z))
+        bone_name_to_idx[b.name] = len(bone_palette)
+        bone_heads.append(head_tuple)
+        bone_palette.append((bid, _translation_inv_bind_col_major(head_tuple)))
+
+    # Map Vertex Groups -> top 4 normalized `(palette_idx, weight)` per vertex
+    vg_names = {vg.index: vg.name for vg in mesh_obj.vertex_groups}
+    bmesh_verts: List[Dict[str, Any]] = []
+    for vi, v in enumerate(mesh_data.vertices):
+        infs: List[Tuple[int, float, str]] = []
+        for g in v.groups:
+            gname = vg_names.get(g.group)
+            if gname is not None and gname in bone_name_to_idx and float(g.weight) > 0.0:
+                infs.append((bone_name_to_idx[gname], float(g.weight), gname))
+        if not infs:
+            px, py, pz = basis_verts[vi]
+            best_bi = min(
+                range(len(bone_heads)),
+                key=lambda bi: (px - bone_heads[bi][0]) ** 2 + (py - bone_heads[bi][1]) ** 2 + (pz - bone_heads[bi][2]) ** 2,
+            )
+            infs = [(best_bi, 1.0, arm_bones[best_bi].name)]
+        infs.sort(key=lambda item: (-item[1], item[0]))
+        infs = infs[:4]
+        wsum = sum(item[1] for item in infs)
+        if wsum <= 1e-8:
+            infs = [(0, 1.0, arm_bones[0].name)]
+            wsum = 1.0
+        bids = [infs[k][0] if k < len(infs) else 0 for k in range(4)]
+        bwts = [infs[k][1] / wsum if k < len(infs) else 0.0 for k in range(4)]
+        rmask = 0
+        for _bi, w, bname in infs:
+            if w > 0.05:
+                rmask |= deform_region_mask_for_bone(bname)
+        if rmask == 0:
+            rmask = DEFORM_REGION_PELVIS_LOWER
+        mat_id = v_mats[vi]
+        if mat_id in (MAT_ORAL_LIP, MAT_ORAL_MUCOSA, 8, 9, 10):
+            rmask |= DEFORM_REGION_HEAD_FACE
+        elif mat_id in (MAT_VAGINAL_RIM, MAT_VAGINAL_CANAL, MAT_ANAL_RIM, MAT_ANAL_CANAL):
+            rmask |= DEFORM_REGION_PELVIS_LOWER
+        elif mat_id == MAT_LIMBS:
+            rmask |= DEFORM_REGION_LIMB
+        bmesh_verts.append(
+            {
+                "pos": basis_verts[vi],
+                "normal": basis_normals[vi],
+                "uv": uvs[vi],
+                "bone_ids": bids,
+                "bone_weights": bwts,
+                "region_mask": rmask,
+                "material_id": mat_id,
+            }
+        )
+
+    # Extract all non-Basis Shape Keys cleanly with sparse `(vert_idx, dpos, dnorm)`
+    vert_to_tris: List[List[int]] = [[] for _ in range(v_count)]
+    for t_idx, (a, b, c) in enumerate(tris):
+        vert_to_tris[a].append(t_idx)
+        vert_to_tris[b].append(t_idx)
+        vert_to_tris[c].append(t_idx)
+
+    morph_targets: List[Tuple[str, List[Tuple[int, Vec3, Vec3]]]] = []
+    for kb in key_blocks[1:]:
+        mname = str(kb.name).strip()
+        if not mname:
+            continue
+        if (not include_non_canonical_morphs) and (mname not in MORPH_CHANNELS):
+            continue
+        moved: List[Tuple[int, Vec3]] = []
+        affected_tris: Set[int] = set()
+        deformed_positions: Dict[int, Vec3] = {}
+        for vi in range(v_count):
+            wp = mesh_mat @ kb.data[vi].co
+            bp = basis_verts[vi]
+            dx, dy, dz = float(wp.x) - bp[0], float(wp.y) - bp[1], float(wp.z) - bp[2]
+            if (dx * dx + dy * dy + dz * dz) > 1e-12:
+                moved.append((vi, (dx, dy, dz)))
+                deformed_positions[vi] = (float(wp.x), float(wp.y), float(wp.z))
+                affected_tris.update(vert_to_tris[vi])
+
+        if not moved:
+            continue
+
+        # Local smooth normal delta over vertices sharing triangles with moved vertices
+        dirty_verts: Set[int] = set()
+        for t_idx in affected_tris:
+            dirty_verts.update(tris[t_idx])
+        acc_norm: Dict[int, List[float]] = {vi: [0.0, 0.0, 0.0] for vi in dirty_verts}
+        for t_idx in affected_tris:
+            ia, ib, ic = tris[t_idx]
+            pa = deformed_positions.get(ia, basis_verts[ia])
+            pb = deformed_positions.get(ib, basis_verts[ib])
+            pc = deformed_positions.get(ic, basis_verts[ic])
+            abx, aby, abz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            acx, acy, acz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+            fnx = aby * acz - abz * acy
+            fny = abz * acx - abx * acz
+            fnz = abx * acy - aby * acx
+            for vi in (ia, ib, ic):
+                acc = acc_norm[vi]
+                acc[0] += fnx
+                acc[1] += fny
+                acc[2] += fnz
+
+        deltas: List[Tuple[int, Vec3, Vec3]] = []
+        for vi, dpos in moved:
+            acc = acc_norm.get(vi)
+            if acc is not None:
+                ln = math.sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2])
+                if ln > 1e-12:
+                    bn = basis_normals[vi]
+                    dnorm = (acc[0] / ln - bn[0], acc[1] / ln - bn[1], acc[2] / ln - bn[2])
+                else:
+                    dnorm = (0.0, 0.0, 0.0)
+            else:
+                dnorm = (0.0, 0.0, 0.0)
+            deltas.append((vi, dpos, dnorm))
+        morph_targets.append((mname, deltas))
+
+    flat_indices = [idx for tri in tris for idx in tri]
+    raw = export_bmesh_bytes(
+        bone_palette=bone_palette,
+        vertices=bmesh_verts,
+        indices=flat_indices,
+        morph_targets=morph_targets,
+        material_count=mat_count,
+    )
+    meta = {
+        "vertex_count": len(bmesh_verts),
+        "triangle_count": len(tris),
+        "bone_count": len(bone_palette),
+        "morph_count": len(morph_targets),
+        "material_count": mat_count,
+        "checksum_hex": f"0x{fnv1a_64(raw[:-BMESH_TRAILER_BYTES]):016x}",
+    }
+    return (raw, meta)
+
+
 def export_body_pack(
     out_dir: Path,
     mesh_obj: Optional[object] = None,
@@ -4209,6 +5695,7 @@ def export_body_pack(
     calibration: Optional[Dict[str, Any]] = None,
     custom_landmarks: Optional[Dict[str, Any]] = None,
     soft_tissue_profiles: Optional[Dict[str, Any]] = None,
+    include_orifice_bones: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """1-click Body Pack exporter usable both inside Blender (from live objects) and headless."""
     if HAS_BPY and mesh_obj is not None and arm_obj is not None:
@@ -4224,6 +5711,12 @@ def export_body_pack(
             h = arm_mat @ b.head_local
             t = arm_mat @ b.tail_local
             bone_segments[b.name] = ((float(h.x), float(h.y), float(h.z)), (float(t.x), float(t.y), float(t.z)))
+        has_orifice = (
+            any(b.name in ORIFICE_HELPER_BONE_MAP for b in arm_obj.data.bones)
+            if include_orifice_bones is None
+            else bool(include_orifice_bones)
+        )
+        bmesh_bytes, bmesh_meta = export_blender_mesh_to_bmesh_bytes(mesh_obj, arm_obj)
         merged_landmarks = dict(collect_scene_custom_landmarks(bpy.context.scene, arm_obj=arm_obj))
         if custom_landmarks:
             merged_landmarks.update(custom_landmarks)
@@ -4242,6 +5735,9 @@ def export_body_pack(
             calibration=calibration,
             custom_landmarks=merged_landmarks or None,
             soft_tissue_profiles=merged_st or None,
+            include_orifice_bones=has_orifice,
+            bmesh_bytes=bmesh_bytes,
+            bmesh_meta=bmesh_meta,
         )
     return export_body_pack_pure(
         out_dir=out_dir,
@@ -4253,6 +5749,7 @@ def export_body_pack(
         calibration=calibration,
         custom_landmarks=custom_landmarks,
         soft_tissue_profiles=soft_tissue_profiles,
+        include_orifice_bones=bool(include_orifice_bones),
     )
 
 
@@ -4584,6 +6081,16 @@ def _parse_cli_args(argv: List[str]) -> argparse.Namespace:
         default=None,
         help="Optional path to a live rig_calibration.json to align the Tier 1 rig, mannequin, and .bsdf corridors",
     )
+    parser.add_argument(
+        "--skip-blend",
+        action="store_true",
+        help="Run pure-Python export path even when invoked inside Blender",
+    )
+    parser.add_argument(
+        "--include-orifice-bones",
+        action="store_true",
+        help="Include AUX_PELVIS_RING_*, AUX_LABIA_*, AUX_SPHINCTER_RING, and AUX_PERINEUM helper bones",
+    )
     return parser.parse_args(script_args)
 
 
@@ -4596,13 +6103,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         else None
     )
 
-    if HAS_BPY:
+    if HAS_BPY and not args.skip_blend:
         include_probe = args.variant in ("initiator", "dual")
         arm_obj = build_tier1_rig(
             include_probe_chain=include_probe,
             clear_scene=True,
             calibration=calibration,
         )
+        if args.include_orifice_bones:
+            add_orifice_helper_bones(arm_obj, calibration=calibration)
         mesh_obj, audit = build_tier1_test_mannequin(
             variant=args.variant,
             arm_obj=arm_obj,
@@ -4617,6 +6126,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             name=args.name,
             variant=args.variant,
             calibration=calibration,
+            include_orifice_bones=bool(args.include_orifice_bones),
         )
         report["blender_version"] = list(bpy.app.version)
         report["blender_live_weight_audit"] = audit
@@ -4634,6 +6144,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             name=args.name,
             variant=args.variant,
             calibration=calibration,
+            include_orifice_bones=bool(args.include_orifice_bones),
         )
 
     wa = report["weight_audit"]

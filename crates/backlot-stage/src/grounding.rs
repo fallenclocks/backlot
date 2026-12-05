@@ -763,22 +763,21 @@ pub fn resolve_dual_foot_probe(
             let top = if zb >= zh { ball } else { heel };
             let is_stair_step = dz > STAIR_STEP_DECOUPLE_DELTA_Z_M;
 
-            let normal = if is_stair_step {
-                // Stair tread decoupling: force flat horizontal tread normal so stair nose never
-                // tilts ankle wildly or triggers slope rejection.
-                Vec3::Z
-            } else {
-                let nh = sanitize_ground_normal(heel.normal);
-                let nb = sanitize_ground_normal(ball.normal);
-                let nh_ok = slope_deg(nh) <= max_slope;
-                let nb_ok = slope_deg(nb) <= max_slope;
-                match (nh_ok, nb_ok) {
-                    (true, true) => (nh + nb).normalize_or(Vec3::Z),
-                    (true, false) => nh,
-                    (false, true) => nb,
-                    (false, false) => Vec3::Z,
-                }
+            let nh = sanitize_ground_normal(heel.normal);
+            let nb = sanitize_ground_normal(ball.normal);
+            let nh_ok = slope_deg(nh) <= max_slope;
+            let nb_ok = slope_deg(nb) <= max_slope;
+            let slope_normal = match (nh_ok, nb_ok) {
+                (true, true) => (nh + nb).normalize_or(Vec3::Z),
+                (true, false) => nh,
+                (false, true) => nb,
+                (false, false) => Vec3::Z,
             };
+            // Smoothly blend toward horizontal stair tread normal across `dz in [0.04, 0.10] m`
+            // so stair noses do not induce a sudden cliff jump in ankle orientation.
+            let stair_u = ((dz - 0.04) / 0.06).clamp(0.0, 1.0);
+            let stair_s = stair_u * stair_u * (3.0 - 2.0 * stair_u);
+            let normal = slope_normal.lerp(Vec3::Z, stair_s).normalize_or(Vec3::Z);
 
             Some(ResolvedFootGround {
                 contact_z: zh.max(zb),

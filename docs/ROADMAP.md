@@ -10,6 +10,25 @@
 
 ---
 
+## Active Vertical Slice Epics (Core RAGE Pivot)
+
+> Post-Present DX12 custom-mesh rendering is demoted strictly to debug/cutaway QA visualization; shipping characters, wardrobe layering, and soft-tissue deformation move natively into RAGE's G-buffer and `fiDevice` VFS (`VS2`–`VS3`), while world/law/physics behaviors stay cleanly decoupled as composable developer primitives (`VS4`). See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
+
+- [ ] **VS1 ([#19](https://github.com/fallenclocks/backlot/issues/19)) — Slope- & Height-Invariant World Alignment, Relative Contact-Space 6-DoF IK & Orifice Penetration Response:** Contour-line stage placement, shared scene contact frame + differential leg IK, goal-driven relative contact-space 6-DoF IK (removing `approach_weight == 0` dead-zones), continuous orifice/penetration mesh response, Dual-Quaternion Skinning (`DQS`), direct IPC scene controls, and `±25 cm` slope / `0.85x–1.15x` height QA gates.
+- [ ] **VS2 ([#20](https://github.com/fallenclocks/backlot/issues/20)) — Native RAGE G-Buffer GPU Soft-Tissue Deformation:** Intercept RAGE's DX12 ped skinning / G-buffer submission to run `backlot_tier2_deform.hlsl` directly on native character meshes with full game depth occlusion, shadows, and PBR lighting (`docs/native-deformation-and-rendering.md`).
+- [ ] **VS3 ([#21](https://github.com/fallenclocks/backlot/issues/21)) — Live `fiDevice` VFS, Clothes-Over-Body Layering & Dynamic NPC Modular Anatomy Grafting:** Live `fiDevice` `.ydd`/`.yft`/`.ytd` streaming, `GarmentActionKind` wardrobe layering, dynamic `lowr`/`uppr` NPC surface probing, skin-matched modular grafts, and GTA VI native zero-graft binding.
+- [ ] **VS4 ([#22](https://github.com/fallenclocks/backlot/issues/22)) — Composable RAGE World, Physics (Euphoria) & Event Primitives SDK:** Platform primitives (`CFragInstNM`, `CEvent`/`CShockingEvents`, `CWanted`, weather/lighting/interior queries, and scene handoff hooks) exposed via C-ABI + Lua 5.4 `host.*` so modders compose custom reactions cleanly (`docs/rage-world-primitives-sdk.md`).
+
+### Next-Gen Tiered Future Epics (Execution Order: `VS1–VS4` -> `T1A–T1B` -> `T2A–T2B` -> `T3`)
+
+- [ ] **T1A ([#23](https://github.com/fallenclocks/backlot/issues/23)) — Interaction-Mesh Retargeting & Geometry-First Environmental Affordances:** ~15–30 node Laplacian spatial topology graph + `< 0.2 ms` Havok raycast primitive scanner (`Wall`, `Cylinder`, `Ledge`, `Seat`, `Prone`, `Slope`, `Vehicle`) so one `.bclip` fits any body build and any prop/tree/pipe radius on **100% native vanilla bodies**.
+- [ ] **T1B ([#24](https://github.com/fallenclocks/backlot/issues/24)) — Contact-Preserving Auto-Transitions & Anti-Looping Procedural Life Engine:** Collision-free limb relocation arcs keeping shared contacts anchored + non-periodic breathing tempo drift, weight shifts, re-grips, and exertion tremors on **100% native vanilla bodies**.
+- [ ] **T2A ([#25](https://github.com/fallenclocks/backlot/issues/25)) — Biomechanical Tension-to-Shader Micro-Material Feedback:** Strain-driven G-buffer micro-wrinkle normals, subsurface flush/blanching, and localized moisture roughness inside VS2's native GPU deformer (**100% native & custom**).
+- [ ] **T2B ([#26](https://github.com/fallenclocks/backlot/issues/26)) — Live Physics-Coupled Direct Touch & Bidirectional Momentum Transfer:** Interactive mid-scene grabbing/pulling + inter-actor spring/cloth/hair/Euphoria momentum transfer + RAGE rope/XPBD tethers (**100% native**).
+- [ ] **T3 ([#27](https://github.com/fallenclocks/backlot/issues/27)) — Zero-Friction Creator Ecosystem & Nexus/MO2 Readiness:** *(After VS1–VS4 & Tier 1/2 core proven live)* In-game Live Pose/Spline Composer, `import-motion` contact-aware retargeter, and USVFS/Nexus/MO2/Vortex load-order hardening.
+
+---
+
 ## Locked Architectural & Product Decisions
 
 - **Identity:** Open-source (`MIT OR Apache-2.0`), single-player modding platform for Grand Theft Auto VI (RAGE 9, Windows `x86_64`) launching with a flagship Living-World showcase built strictly on Backlot's own public SDK and pack format.

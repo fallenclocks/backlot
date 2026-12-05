@@ -4329,3 +4329,179 @@ drawable_id = 15
         "scene teardown must emit exact pre-scene SwapVariation restoration command"
     );
 }
+
+// =================================================================================================
+// 16. Tapered Bottle Oral Entry-Rim Dilation & Hard Axial Shoulder-Stop Clamping
+// =================================================================================================
+#[test]
+fn tapered_bottle_oral_corridor_tracks_entry_rim_and_engages_shoulder_stop_before_barrel_clips() {
+    use backlot_stage::corridor::{
+        compute_tapered_shoulder_stop_depth, solve_corridor_contact_tapered, TaperedProbeSpec,
+    };
+
+    let radii_tip_to_base = [0.010_f32, 0.014, 0.034, 0.034];
+    let bottle_len_m = 0.218_f32;
+    let entry_radius_m = 0.020_f32;
+    let max_safe_dilation_m = 0.026_f32;
+
+    let expected_stop_depth = compute_tapered_shoulder_stop_depth(
+        &radii_tip_to_base,
+        bottle_len_m,
+        max_safe_dilation_m,
+    )
+    .expect("bottle shoulder must cross 26 mm safe oral dilation");
+    // Stations on 0.218 m: [0.0, 0.07267, 0.14533, 0.218]; 0.014 -> 0.034 crosses 0.026 at 60%.
+    assert!(
+        (expected_stop_depth - 0.116267).abs() < 1e-4,
+        "unexpected shoulder-stop depth {expected_stop_depth:.6}"
+    );
+
+    let taper = TaperedProbeSpec {
+        segment_radii_tip_to_base_m: &radii_tip_to_base,
+        probe_length_m: bottle_len_m,
+        max_safe_dilation_m: Some(max_safe_dilation_m),
+    };
+
+    let corridor = CorridorGeometry {
+        entry_radius_m,
+        min_depth_m: 0.0,
+        max_depth_m: 0.160,
+        curve_bend_deg: [0.0, 0.0],
+        max_cone_deg: 25.0,
+    };
+    let opts = CorridorExtendedOptions {
+        biomechanics: Some(CorridorBiomechanics {
+            firmness: 0.45,
+            friction: 0.30,
+            responsiveness: 0.75,
+        }),
+        parent_scale: 1.0,
+        ..Default::default()
+    };
+
+    let mut hyst = CorridorHysteresisState::default();
+    let mut tip_y = -0.04_f32;
+    let mut prev_depth: Option<f32> = None;
+    let mut rim_at_entry = None;
+    let mut rim_at_neck = None;
+    let mut max_observed_rim = 0.0_f32;
+    let mut max_clamped_depth = 0.0_f32;
+    let mut saw_shoulder_stop = false;
+
+    // Simulate 60 Hz inward insertion driving past the shoulder into the 34 mm barrel (`0.15 m`).
+    for step in 0..80 {
+        let commanded_y = (-0.04 + step as f32 * 0.0025).min(0.155);
+        // Apply previous frame's shoulder-stop/axial correction as IK feedback would, while
+        // trying to advance inward each frame.
+        tip_y = (tip_y + 0.0025).min(commanded_y);
+
+        let input = CorridorSolveInput {
+            corridor_world: TransformPod::IDENTITY,
+            corridor: corridor.clone(),
+            probe_base_world: TransformPod::from_glam(
+                Vec3::new(0.0, tip_y - bottle_len_m, 0.0),
+                Quat::IDENTITY,
+            ),
+            probe_tip_world: Vec3::new(0.0, tip_y, 0.0),
+            probe_radius_m: 0.034,
+            chain: None,
+            prev_depth_m: prev_depth,
+            dt: 1.0 / 60.0,
+            probe_yield: 1.0,
+            corridor_yield: 0.0,
+        };
+        let out = solve_corridor_contact_tapered(&input, &opts, Some(&taper), None, Some(&mut hyst));
+        assert_telemetry_finite(&out.base.base.telemetry, "tapered_bottle_step");
+
+        let d = out.base.base.telemetry.depth_m;
+        if (d - 0.002).abs() < 0.003 && rim_at_entry.is_none() {
+            rim_at_entry = Some(out.rim_radius_at_entry_m);
+        }
+        if (d - bottle_len_m / 3.0).abs() < 0.003 {
+            rim_at_neck = Some(out.rim_radius_at_entry_m);
+        }
+        max_observed_rim = max_observed_rim.max(out.rim_radius_at_entry_m);
+        max_clamped_depth = max_clamped_depth.max(out.base.base.clamped_depth_m);
+        if out.shoulder_stop_engaged {
+            saw_shoulder_stop = true;
+            assert!(
+                out.base.base.clamped_depth_m <= expected_stop_depth + 1e-5,
+                "shoulder stop must clamp depth <= {expected_stop_depth:.4}, got {:.4}",
+                out.base.base.clamped_depth_m
+            );
+        }
+
+        // Apply solver position correction (hard shoulder-stop prevents advancing into 34 mm barrel).
+        tip_y += out.base.base.probe_position_correction_world.y;
+        prev_depth = Some(d);
+    }
+
+    let r_entry = rim_at_entry.expect("must sample tip entry rim near d=0");
+    let r_neck = rim_at_neck.expect("must sample neck rim near d=len/3");
+    assert!(
+        (0.0099..=0.0115).contains(&r_entry),
+        "tip entry rim must start near 0.010 m, got {r_entry:.5}"
+    );
+    assert!(
+        (r_neck - 0.014).abs() < 0.001,
+        "neck rim must track ~0.014 m, got {r_neck:.5}"
+    );
+    assert!(
+        (max_observed_rim - max_safe_dilation_m).abs() < 0.0015,
+        "rim radius must peak near max_safe_dilation=0.026 m without admitting 34 mm barrel, got {max_observed_rim:.5}"
+    );
+    assert!(saw_shoulder_stop, "hard axial shoulder-stop must engage before 34 mm barrel");
+    assert!(
+        max_clamped_depth <= expected_stop_depth + 1e-4,
+        "bottle tip depth {max_clamped_depth:.5} exceeded shoulder stop {expected_stop_depth:.5}"
+    );
+    assert!(
+        tip_y <= expected_stop_depth + 0.002,
+        "closed-loop bottle tip y={tip_y:.5} clipped past shoulder stop {expected_stop_depth:.5}"
+    );
+
+    // Also verify authored max_depth = 0.080 m stops cleanly when shoulder-stop sits within 0.080 m
+    // (e.g., 0.120 m tapered neck/shoulder section where 34 mm barrel begins at 0.080 m).
+    let neck_section_taper = TaperedProbeSpec {
+        segment_radii_tip_to_base_m: &[0.010, 0.014, 0.034, 0.034],
+        probe_length_m: 0.120,
+        max_safe_dilation_m: Some(0.026),
+    };
+    let short_corridor = CorridorGeometry {
+        entry_radius_m: 0.020,
+        min_depth_m: 0.0,
+        max_depth_m: 0.080,
+        curve_bend_deg: [0.0, 0.0],
+        max_cone_deg: 25.0,
+    };
+    let stop_short = compute_tapered_shoulder_stop_depth(
+        neck_section_taper.segment_radii_tip_to_base_m,
+        neck_section_taper.probe_length_m,
+        0.026,
+    )
+    .unwrap();
+    assert!((stop_short - 0.064).abs() < 1e-5);
+    let overshoot_input = CorridorSolveInput {
+        corridor_world: TransformPod::IDENTITY,
+        corridor: short_corridor,
+        probe_base_world: TransformPod::from_glam(Vec3::new(0.0, -0.04, 0.0), Quat::IDENTITY),
+        probe_tip_world: Vec3::new(0.0, 0.080, 0.0),
+        probe_radius_m: 0.034,
+        chain: None,
+        prev_depth_m: Some(0.060),
+        dt: 1.0 / 60.0,
+        probe_yield: 1.0,
+        corridor_yield: 0.0,
+    };
+    let clamped_out = solve_corridor_contact_tapered(
+        &overshoot_input,
+        &CorridorExtendedOptions::default(),
+        Some(&neck_section_taper),
+        None,
+        None,
+    );
+    assert!(clamped_out.shoulder_stop_engaged);
+    assert!((clamped_out.effective_max_depth_m - stop_short).abs() < 1e-5);
+    assert!((clamped_out.base.base.clamped_depth_m - stop_short).abs() < 1e-5);
+    assert!((clamped_out.rim_radius_at_entry_m - 0.026).abs() < 1e-5);
+}

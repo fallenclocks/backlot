@@ -1364,8 +1364,17 @@ pub mod win32_dx12 {
     static SUBCLASSED_HWND: AtomicUsize = AtomicUsize::new(0);
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static COMPUTE_PSO_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
     static INSTALLED_PATCHES: OnceLock<std::sync::Mutex<Vec<DetourPatch>>> = OnceLock::new();
     static FONT_ATLAS_CACHE: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
+    static CUSTOM_MESH_SCRATCH: OnceLock<std::sync::Mutex<CustomMeshScratch>> = OnceLock::new();
+
+    #[derive(Default)]
+    struct CustomMeshScratch {
+        packed_fields: Vec<crate::tier2_deform::NativeDeformFieldPod>,
+        actor_prim_ranges: Vec<u32>,
+        cpu_deformed_verts: Vec<crate::tier2_deform::NativeDeformVertexPod>,
+    }
 
     type FnExecuteCommandLists =
         unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
@@ -1374,6 +1383,33 @@ pub mod win32_dx12 {
         fn backlot_dx12_is_direct_queue(command_queue: *mut c_void) -> i32;
         fn backlot_dx12_on_resize_buffers();
         fn backlot_dx12_shutdown();
+        fn backlot_dx12_render_custom_meshes(
+            swap_chain: *mut c_void,
+            command_queue: *mut c_void,
+            orig_exec_fn: *mut c_void,
+            view_proj_16: *const f32,
+            cam_pos_3: *const f32,
+            vertices: *const c_void,
+            vertex_count: u32,
+            indices: *const u32,
+            index_count: u32,
+            actors: *const crate::tier2_deform::CustomMeshActorDraw,
+            actor_count: u32,
+            deform_fields: *const c_void,
+            deform_field_count: u32,
+            actor_prim_ranges: *const u32,
+            tier2_dxil_bytes: *const u8,
+            tier2_dxil_len: u32,
+            viewport_w: u32,
+            viewport_h: u32,
+            out_gpu_compute_active: *mut u32,
+        ) -> i32;
+        fn backlot_dx12_selftest_pipelines(
+            tier2_dxil_bytes: *const u8,
+            tier2_dxil_len: u32,
+            out_compute_ok: *mut u32,
+            out_graphics_ok: *mut u32,
+        ) -> i32;
         fn backlot_dx12_render_overlay(
             swap_chain: *mut c_void,
             command_queue: *mut c_void,
@@ -1388,6 +1424,27 @@ pub mod win32_dx12 {
             viewport_w: u32,
             viewport_h: u32,
         ) -> i32;
+    }
+
+    /// Verify dynamically on a real D3D12 device that both the Tier 2 compute PSO
+    /// (`TIER2_DEFORM_DXIL_BYTES`) and 3D custom-body lit graphics PSO (`D32_FLOAT`) compile and create cleanly.
+    pub fn selftest_dx12_custom_mesh_pipelines() -> Option<(bool, bool)> {
+        let mut compute_ok = 0u32;
+        let mut graphics_ok = 0u32;
+        let dxil = crate::tier2_deform::TIER2_DEFORM_DXIL_BYTES;
+        let ok = unsafe {
+            backlot_dx12_selftest_pipelines(
+                dxil.as_ptr(),
+                dxil.len() as u32,
+                &mut compute_ok,
+                &mut graphics_ok,
+            )
+        };
+        if ok != 0 {
+            Some((compute_ok != 0, graphics_ok != 0))
+        } else {
+            None
+        }
     }
 
     fn cached_font_atlas() -> &'static (u32, u32, Vec<u8>) {
@@ -1600,6 +1657,125 @@ pub mod win32_dx12 {
         }
     }
 
+    unsafe fn render_custom_meshes_from_packet(
+        swap_chain: *mut c_void,
+        queue: *mut c_void,
+        orig_exec: *mut c_void,
+        custom_q: &crate::tier2_deform::CustomMeshQueue,
+        packet: &crate::tier2_deform::CustomMeshFramePacket,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) {
+        let scratch_lock =
+            CUSTOM_MESH_SCRATCH.get_or_init(|| std::sync::Mutex::new(CustomMeshScratch::default()));
+        let mut scratch = match scratch_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        scratch.packed_fields.clear();
+        scratch.actor_prim_ranges.clear();
+
+        for actor in &packet.actors {
+            let off = scratch.packed_fields.len() as u32;
+            let mut cnt = 0u32;
+            for f in &packet.deform_fields {
+                if f.actor_slot == actor.actor_slot {
+                    scratch.packed_fields.push(*f);
+                    cnt += 1;
+                    if cnt >= crate::tier2_deform::MAX_TIER2_PRIMITIVES_PER_ACTOR as u32 {
+                        break;
+                    }
+                }
+            }
+            scratch.actor_prim_ranges.push(off);
+            scratch.actor_prim_ranges.push(cnt);
+        }
+
+        let use_cpu_fallback =
+            COMPUTE_PSO_UNAVAILABLE.load(Ordering::Acquire) && !scratch.packed_fields.is_empty();
+        let (v_ptr, fields_ptr, field_count) = if use_cpu_fallback {
+            let scratch_ref = &mut *scratch;
+            scratch_ref.cpu_deformed_verts.clear();
+            scratch_ref.cpu_deformed_verts.extend_from_slice(&packet.vertices);
+            for actor in &packet.actors {
+                crate::tier2_deform::apply_tier2_deform_cpu_fallback(
+                    &mut scratch_ref.cpu_deformed_verts,
+                    &scratch_ref.packed_fields,
+                    actor,
+                );
+            }
+            (
+                scratch_ref.cpu_deformed_verts.as_ptr().cast::<c_void>(),
+                core::ptr::null(),
+                0u32,
+            )
+        } else {
+            let f_ptr = if scratch.packed_fields.is_empty() {
+                core::ptr::null()
+            } else {
+                scratch.packed_fields.as_ptr().cast::<c_void>()
+            };
+            (
+                packet.vertices.as_ptr().cast::<c_void>(),
+                f_ptr,
+                scratch.packed_fields.len() as u32,
+            )
+        };
+
+        let ranges_ptr = if scratch.actor_prim_ranges.is_empty() {
+            core::ptr::null()
+        } else {
+            scratch.actor_prim_ranges.as_ptr()
+        };
+        let dxil = crate::tier2_deform::TIER2_DEFORM_DXIL_BYTES;
+        let v_count = packet.vertices.len() as u32;
+        let i_ptr = packet.indices.as_ptr();
+        let i_count = packet.indices.len() as u32;
+        let a_ptr = packet.actors.as_ptr();
+        let a_count = packet.actors.len() as u32;
+        let vp_ptr = packet.view_proj.as_ptr();
+        let cam_ptr = packet.cam_pos.as_ptr();
+        let dxil_ptr = dxil.as_ptr();
+        let dxil_len = dxil.len() as u32;
+        let mut gpu_compute_active = 0u32;
+
+        // `scratch` MutexGuard and caller's `SpmcReadGuard` stay strictly outside `try_seh`.
+        let render_res = try_seh(|| unsafe {
+            backlot_dx12_render_custom_meshes(
+                swap_chain,
+                queue,
+                orig_exec,
+                vp_ptr,
+                cam_ptr,
+                v_ptr,
+                v_count,
+                i_ptr,
+                i_count,
+                a_ptr,
+                a_count,
+                fields_ptr,
+                field_count,
+                ranges_ptr,
+                dxil_ptr,
+                dxil_len,
+                viewport_w,
+                viewport_h,
+                &mut gpu_compute_active,
+            )
+        });
+        drop(scratch);
+
+        if let Ok(ok) = render_res {
+            if ok != 0 {
+                let compute_on = gpu_compute_active != 0;
+                if !compute_on && !packet.deform_fields.is_empty() {
+                    COMPUTE_PSO_UNAVAILABLE.store(true, Ordering::Release);
+                }
+                custom_q.record_gpu_draw(packet.tick, a_count, v_count, i_count, compute_on);
+            }
+        }
+    }
+
     unsafe extern "system" fn hooked_present(
         swap_chain: *mut c_void,
         sync_interval: u32,
@@ -1614,13 +1790,40 @@ pub mod win32_dx12 {
         });
 
         let q = global_overlay_queue();
-        // Acquire SPMC draw-list snapshot and tessellate STRICTLY OUTSIDE `try_seh` so an SEH
+        let queue = CAPTURED_DIRECT_QUEUE.load(Ordering::Acquire) as *mut c_void;
+        let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
+
+        // 1. Render 3D custom bodies + Tier 2 GPU compute deform BEFORE 2D HUD and BEFORE capture readback.
+        let custom_q = crate::tier2_deform::global_custom_mesh_queue();
+        if custom_q.has_published()
+            && !swap_chain.is_null()
+            && !queue.is_null()
+            && !orig_exec.is_null()
+        {
+            let custom_guard = custom_q.acquire_packet();
+            if !custom_guard.actors.is_empty()
+                && !custom_guard.vertices.is_empty()
+                && !custom_guard.indices.is_empty()
+            {
+                let (vp_w, vp_h) = q.viewport_size();
+                render_custom_meshes_from_packet(
+                    swap_chain,
+                    queue,
+                    orig_exec,
+                    custom_q,
+                    &custom_guard,
+                    vp_w,
+                    vp_h,
+                );
+            }
+            drop(custom_guard);
+        }
+
+        // 2. Acquire SPMC draw-list snapshot and tessellate STRICTLY OUTSIDE `try_seh` so an SEH
         // fault inside DX12 / driver code NEVER skips Rust `Drop` on the reader guard or `Vec`s!
         let guard = q.acquire_draw_list();
         q.record_present_consumed(&guard);
 
-        let queue = CAPTURED_DIRECT_QUEUE.load(Ordering::Acquire) as *mut c_void;
-        let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
         if !swap_chain.is_null()
             && !queue.is_null()
             && !orig_exec.is_null()
@@ -1947,6 +2150,7 @@ pub mod win32_dx12 {
             }
             let _ = crate::frame_capture::stop_frame_capture();
             backlot_dx12_shutdown();
+            COMPUTE_PSO_UNAVAILABLE.store(false, Ordering::Release);
             CAPTURED_DIRECT_QUEUE.store(0, Ordering::Release);
             ORIG_EXECUTE_LISTS_ADDR.store(0, Ordering::Release);
             ORIG_PRESENT_ADDR.store(0, Ordering::Release);
@@ -2308,6 +2512,21 @@ mod tests {
         assert!(avail.dxgi_loaded_or_found);
         assert!(avail.has_d3d12_create_device);
         assert!(avail.has_create_dxgi_factory1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_dx12_custom_mesh_and_compute_pipelines_compile_and_create() {
+        if let Some((compute_ok, graphics_ok)) = win32_dx12::selftest_dx12_custom_mesh_pipelines() {
+            assert!(
+                compute_ok,
+                "CreateComputePipelineState must accept TIER2_DEFORM_DXIL_BYTES with matching Compute Root Signature"
+            );
+            assert!(
+                graphics_ok,
+                "CreateGraphicsPipelineState must accept 3D custom mesh HLSL + D32_FLOAT depth format"
+            );
+        }
     }
 
     #[test]
