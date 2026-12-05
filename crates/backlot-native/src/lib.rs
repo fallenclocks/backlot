@@ -8811,8 +8811,63 @@ impl Rage9NativeOps for Win32Rage9Ops {
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
 
+        /// Hard per-tick native probe budget protecting RAGE's ~32-64 `CShapeTestManager` slots.
+        const MAX_NATIVE_PROBES_PER_TICK: usize = 16;
+
+        let run_sync_los_ray = |start: [f32; 3], end: [f32; 3], flags: i32, ignore_ent: i32| -> i32 {
+            self.call_native_readonly(
+                rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+                &[
+                    arg_f32(start[0]),
+                    arg_f32(start[1]),
+                    arg_f32(start[2]),
+                    arg_f32(end[0]),
+                    arg_f32(end[1]),
+                    arg_f32(end[2]),
+                    arg_i32(flags),
+                    arg_i32(ignore_ent),
+                    arg_i32(7),
+                ],
+            )
+            .map(|r| r[0] as i32)
+            .unwrap_or(0)
+        };
+
+        type ShapeTestSample = (i32, i32, [f32; 3], [f32; 3], i32);
+        let poll_shape_test = |sh_handle: i32| -> Option<ShapeTestSample> {
+            if sh_handle == 0 {
+                return None;
+            }
+            let mut hit_slot: u64 = 0;
+            let mut end_coords = ScrVector3::default();
+            let mut surface_normal = ScrVector3::default();
+            let mut entity_hit_slot: u64 = 0;
+            let ret = self.call_native_readonly(
+                rdr2_natives::GET_SHAPE_TEST_RESULT,
+                &[
+                    arg_i32(sh_handle),
+                    (&raw mut hit_slot) as usize as u64,
+                    (&raw mut end_coords) as usize as u64,
+                    (&raw mut surface_normal) as usize as u64,
+                    (&raw mut entity_hit_slot) as usize as u64,
+                ],
+            )?;
+            Some((
+                ret[0] as i32,
+                hit_slot as i32,
+                [end_coords.x, end_coords.y, end_coords.z],
+                [surface_normal.x, surface_normal.y, surface_normal.z],
+                entity_hit_slot as i32,
+            ))
+        };
+
         let mut out = Vec::with_capacity(requests.len());
+        let mut executed_probes = 0usize;
         for req in requests {
+            if executed_probes >= MAX_NATIVE_PROBES_PER_TICK {
+                out.push(None);
+                continue;
+            }
             if !req.start.iter().all(|v| v.is_finite()) || !req.end.iter().all(|v| v.is_finite()) {
                 out.push(None);
                 continue;
@@ -8826,6 +8881,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 continue;
             }
 
+            executed_probes += 1;
             let raw_mask = req.mask.bits() & 0x7FFF_FFFF;
             let flags = if raw_mask == 0 {
                 WorldProbeMask::GROUND_DEFAULT.bits() as i32
@@ -8840,23 +8896,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 .unwrap_or(0);
 
             let sh_handle = match req.shape {
-                WorldProbeShape::Ray => self
-                    .call_native_readonly(
-                        rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
-                        &[
-                            arg_f32(req.start[0]),
-                            arg_f32(req.start[1]),
-                            arg_f32(req.start[2]),
-                            arg_f32(req.end[0]),
-                            arg_f32(req.end[1]),
-                            arg_f32(req.end[2]),
-                            arg_i32(flags),
-                            arg_i32(ignore_ent),
-                            arg_i32(7),
-                        ],
-                    )
-                    .map(|r| r[0] as i32)
-                    .unwrap_or(0),
+                WorldProbeShape::Ray => run_sync_los_ray(req.start, req.end, flags, ignore_ent),
                 WorldProbeShape::SweptSphere { radius_m } => {
                     if !radius_m.is_finite() || radius_m <= 0.0 {
                         out.push(None);
@@ -8882,36 +8922,74 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 }
             };
 
-            if sh_handle == 0 {
-                out.push(None);
-                continue;
-            }
-
-            let mut hit_slot: u64 = 0;
-            let mut end_coords = ScrVector3::default();
-            let mut surface_normal = ScrVector3::default();
-            let mut entity_hit_slot: u64 = 0;
-            let Some(ret) = self.call_native_readonly(
-                rdr2_natives::GET_SHAPE_TEST_RESULT,
-                &[
-                    arg_i32(sh_handle),
-                    (&raw mut hit_slot) as usize as u64,
-                    (&raw mut end_coords) as usize as u64,
-                    (&raw mut surface_normal) as usize as u64,
-                    (&raw mut entity_hit_slot) as usize as u64,
-                ],
-            ) else {
+            let Some((mut status, mut hit, mut hit_pos, mut raw_n, mut entity_hit)) =
+                poll_shape_test(sh_handle)
+            else {
                 out.push(None);
                 continue;
             };
-            let status = ret[0] as i32;
-            let hit = hit_slot as i32;
+
+            // RAGE's async `START_SHAPE_TEST_SWEPT_SPHERE` often returns `status == 1` (pending)
+            // on the issuing tick; fall back to a synchronous LOS ray so world queries never
+            // silently drop surface/terrain hits.
+            if status == 1 && matches!(req.shape, WorldProbeShape::SweptSphere { .. }) {
+                if let Some((s2, h2, p2, n2, e2)) =
+                    poll_shape_test(run_sync_los_ray(req.start, req.end, flags, ignore_ent))
+                {
+                    status = s2;
+                    hit = h2;
+                    hit_pos = p2;
+                    raw_n = n2;
+                    entity_hit = e2;
+                }
+            }
+
             if status != 2 || hit == 0 {
                 out.push(None);
                 continue;
             }
-            let hit_pos = [end_coords.x, end_coords.y, end_coords.z];
-            let raw_n = [surface_normal.x, surface_normal.y, surface_normal.z];
+
+            // Multi-actor ignore continuation: RAGE shape tests accept only 1 ignore entity ID,
+            // so if a ray clips a secondary ignored partner, advance past them by 5 cm and re-cast.
+            if entity_hit != 0
+                && req
+                    .ignore
+                    .iter()
+                    .any(|&h| Self::resolve_entity_id(h) == entity_hit)
+            {
+                let inv_len = 1.0 / seg_len;
+                let dir = [seg_dx * inv_len, seg_dy * inv_len, seg_dz * inv_len];
+                let adv = [
+                    hit_pos[0] + dir[0] * 0.05,
+                    hit_pos[1] + dir[1] * 0.05,
+                    hit_pos[2] + dir[2] * 0.05,
+                ];
+                let rem_dot = (req.end[0] - adv[0]) * dir[0]
+                    + (req.end[1] - adv[1]) * dir[1]
+                    + (req.end[2] - adv[2]) * dir[2];
+                if rem_dot > 0.02 {
+                    if let Some((s2, h2, p2, n2, e2)) =
+                        poll_shape_test(run_sync_los_ray(adv, req.end, flags, entity_hit))
+                    {
+                        status = s2;
+                        hit = h2;
+                        hit_pos = p2;
+                        raw_n = n2;
+                        entity_hit = e2;
+                    }
+                }
+                if status != 2
+                    || hit == 0
+                    || (entity_hit != 0
+                        && req
+                            .ignore
+                            .iter()
+                            .any(|&h| Self::resolve_entity_id(h) == entity_hit))
+                {
+                    out.push(None);
+                    continue;
+                }
+            }
             if !hit_pos.iter().all(|v| v.is_finite()) || !raw_n.iter().all(|v| v.is_finite()) {
                 out.push(None);
                 continue;
@@ -8931,7 +9009,6 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 continue;
             }
 
-            let entity_hit = entity_hit_slot as i32;
             let (hit_entity, entity_kind, entity_transform) = if entity_hit == 0 {
                 (None, ProbeEntityKind::StaticWorld, None)
             } else {

@@ -12,7 +12,12 @@ use backlot_bridge::{
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{ActionWindowKind, PostureState};
+use crate::{
+    interaction_mesh::{
+        fit_surface_primitive_ransac, FittedSurfacePrimitive, SurfaceProbeSample,
+    },
+    manifest::{ActionWindowKind, PostureState},
+};
 
 /// Minimum flat wall / bench span (meters) accepted by Level 1 affordances.
 pub const AFFORDANCE_MIN_SPAN_M: f32 = 0.60;
@@ -437,6 +442,21 @@ pub fn classify_wall_or_tree_cross_probes(
         }
 
         // Cylindrical tree trunk test from curved flanking normals:
+        // First reject 90-deg box corners explicitly via RANSAC normal clustering before applying
+        // the 2-point chord heuristic.
+        let ransac_samples: Vec<SurfaceProbeSample> = [h_up, h_dn, h_l, h_r]
+            .into_iter()
+            .map(|h| SurfaceProbeSample {
+                position: h.position,
+                normal: h.normal,
+            })
+            .collect();
+        if matches!(
+            fit_surface_primitive_ransac(&ransac_samples),
+            FittedSurfacePrimitive::BoxCorner { .. }
+        ) {
+            return None;
+        }
         // On a cylinder of radius R, two points at chord distance `c` with normal angle `theta`
         // satisfy `2 * R * sin(theta / 2) = c` => `D = c / sin(theta / 2)`.
         let lr_angle_rad = n_l.dot(n_r).clamp(-1.0, 1.0).acos();
@@ -485,6 +505,74 @@ pub fn classify_wall_or_tree_cross_probes(
     }
 
     None
+}
+
+/// Geometry-first RANSAC surface classifier accepting an arbitrary cluster of 3D [`WorldProbeHit`]s.
+///
+/// Supports thin cylindrical props down to `3 cm` diameter (`4 cm` pipes) up to `3 m` trees, flat walls,
+/// and explicitly rejects `90°` box corners so rectangular pillars never masquerade as `TreeLean`.
+pub fn classify_surface_probes_ransac(hits: &[WorldProbeHit]) -> Option<GeometryFallbackHit> {
+    if hits.len() < 4 {
+        return None;
+    }
+    let samples: Vec<SurfaceProbeSample> = hits
+        .iter()
+        .map(|h| SurfaceProbeSample {
+            position: h.position,
+            normal: h.normal,
+        })
+        .collect();
+    let entity = hits.iter().find_map(|h| h.hit_entity);
+    match fit_surface_primitive_ransac(&samples) {
+        FittedSurfacePrimitive::Plane {
+            origin,
+            normal,
+            ..
+        } => {
+            let n = clean_normal(normal)?;
+            if n.z.abs() >= VERTICAL_SURFACE_MAX_ABS_NZ {
+                return None;
+            }
+            Some(GeometryFallbackHit {
+                tier: AffordanceTier::GeometryWall,
+                kind: AffordanceKind::WallLean,
+                center_pos: Vec3::from_array(origin),
+                surface_normal: n,
+                span_m: AFFORDANCE_MIN_SPAN_M,
+                estimated_diameter_m: None,
+                hit_entity: entity,
+            })
+        }
+        FittedSurfacePrimitive::Cylinder {
+            axis_origin,
+            radius_m,
+            ..
+        } => {
+            let diam = radius_m * 2.0;
+            if diam < 0.03 {
+                return None;
+            }
+            let c = Vec3::from_array(axis_origin);
+            let centroid = hits
+                .iter()
+                .map(|h| Vec3::from_array(h.position))
+                .fold(Vec3::ZERO, |a, b| a + b)
+                / (hits.len() as f32);
+            let radial_n = Vec3::new(centroid.x - c.x, centroid.y - c.y, 0.0)
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            Some(GeometryFallbackHit {
+                tier: AffordanceTier::GeometryTree,
+                kind: AffordanceKind::TreeLean,
+                center_pos: c + radial_n * radius_m,
+                surface_normal: radial_n,
+                span_m: diam,
+                estimated_diameter_m: Some(diam),
+                hit_entity: entity,
+            })
+        }
+        FittedSurfacePrimitive::BoxCorner { .. } | FittedSurfacePrimitive::None => None,
+    }
 }
 
 /// Evaluation context enforcing all 5 Intent-Safe Anti-Hijack Heuristics for Level 1 affordances.
@@ -1532,5 +1620,44 @@ span_m = 0.65
         .expect("must skip blocked chair and snap to clear chair #32");
         assert_eq!(picked.affordance_id, 32);
         assert!(picked.obstacle_clearance_m >= PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M);
+    }
+
+    #[test]
+    fn cross_probes_reject_90deg_box_corners_and_ransac_classifies_4cm_pipe_tree_and_wall() {
+        let hit = |pos: [f32; 3], norm: [f32; 3]| WorldProbeHit {
+            position: pos,
+            normal: norm,
+            distance: 0.5,
+            hit_entity: None,
+            entity_kind: backlot_bridge::ProbeEntityKind::StaticWorld,
+            entity_transform: None,
+            material_hash: 0,
+        };
+        // A 90-degree building corner where left hits `-Y` face and right hits `+X` face:
+        // must NOT trigger TreeLean!
+        let corner_cross = [
+            Some(hit([0.0, 0.30, 1.40], [0.0, -1.0, 0.0])),
+            Some(hit([0.0, 0.30, 0.75], [0.0, -1.0, 0.0])),
+            Some(hit([-0.22, 0.30, 1.08], [0.0, -1.0, 0.0])),
+            Some(hit([0.22, 0.52, 1.08], [1.0, 0.0, 0.0])),
+        ];
+        assert!(
+            classify_wall_or_tree_cross_probes(&corner_cross, None).is_none(),
+            "90-deg box corner must not classify as TreeLean"
+        );
+
+        // RANSAC probe cluster on a thin 4 cm pipe (`r = 0.020 m`):
+        let pipe_center = Vec3::new(1.0, 2.0, 1.0);
+        let pipe_hits: Vec<WorldProbeHit> = [-70.0_f32, -35.0, 0.0, 35.0, 70.0]
+            .into_iter()
+            .map(|deg| {
+                let rad = deg.to_radians();
+                let n = Vec3::new(rad.sin(), rad.cos(), 0.0).normalize();
+                hit((pipe_center + n * 0.020).to_array(), n.to_array())
+            })
+            .collect();
+        let res = classify_surface_probes_ransac(&pipe_hits).expect("pipe must classify");
+        assert_eq!(res.kind, AffordanceKind::TreeLean);
+        assert!((res.estimated_diameter_m.unwrap() - 0.040).abs() < 0.004);
     }
 }

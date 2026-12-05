@@ -77,6 +77,7 @@ use crate::{
         PrioritizedWholeBodyIkConfig,
     },
     inertialize::ActorInertializer,
+    interaction_mesh::refine_limb_pin_with_interaction_mesh,
     lease::EntityLeaseRegistry,
     local_sdf::LocalSdfLibrary,
     manifest::{
@@ -5944,11 +5945,25 @@ impl SceneRunner {
                             &partner_ellipsoids,
                         );
                         if !world.world_perception.obstacles.is_empty() {
-                            torso_cleared_pole = compute_obstacle_avoidance_pole_bias(
+                            let bias_pole = compute_obstacle_avoidance_pole_bias(
                                 upper_world,
                                 Vec3::from_array(target_world),
                                 torso_cleared_pole,
                                 &world.world_perception.obstacles,
+                            );
+                            let chest_world = find_src_pos(SKEL_SPINE3)
+                                .unwrap_or(upper_world + Vec3::new(0.0, 0.0, 0.05));
+                            torso_cleared_pole = Vec3::from_array(
+                                refine_limb_pin_with_interaction_mesh(
+                                    chest_world,
+                                    upper_world,
+                                    bias_pole,
+                                    Vec3::from_array(target_world),
+                                    upper_len,
+                                    lower_len,
+                                    limb_radius_m,
+                                    &world.world_perception.obstacles,
+                                ),
                             );
                         }
                         torso_cleared_pole.to_array()

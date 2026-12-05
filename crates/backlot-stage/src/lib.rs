@@ -24,6 +24,7 @@ pub mod grasp;
 pub mod grounding;
 pub mod ik;
 pub mod inertialize;
+pub mod interaction_mesh;
 pub mod lease;
 pub mod linter;
 pub mod local_sdf;
@@ -45,14 +46,14 @@ use backlot_bridge::{EntityHandle, InternedId, TickId};
 use serde::{Deserialize, Serialize};
 
 pub use affordance::{
-    build_wall_tree_cross_probes, classify_wall_or_tree_cross_probes,
-    resolve_perceived_affordance_staging, resolve_vehicle_bone_anchor, AffordanceKind,
-    AffordanceScanContext, AffordanceScanner, AffordanceTier, AnchorModelCatalog,
-    AnchorModelEntry, ContactPriorityLevel, GeometryFallbackHit, PerceivedAffordanceSnap,
-    ResolvedAffordance, ScenarioPointCandidate, VehicleAnchorBone, WorldPropCandidate,
-    AFFORDANCE_MAX_HAND_SPEED_MPS, AFFORDANCE_MAX_PULL_M, AFFORDANCE_MAX_TORSO_TWIST_DEG,
-    AFFORDANCE_MAX_YAW_SPEED_DEG_S, AFFORDANCE_MIN_DWELL_SEC, AFFORDANCE_MIN_SPAN_M,
-    LAMPPOST_MAX_DIAMETER_M, PERCEIVED_AFFORDANCE_MAX_SEARCH_M,
+    build_wall_tree_cross_probes, classify_surface_probes_ransac,
+    classify_wall_or_tree_cross_probes, resolve_perceived_affordance_staging,
+    resolve_vehicle_bone_anchor, AffordanceKind, AffordanceScanContext, AffordanceScanner,
+    AffordanceTier, AnchorModelCatalog, AnchorModelEntry, ContactPriorityLevel,
+    GeometryFallbackHit, PerceivedAffordanceSnap, ResolvedAffordance, ScenarioPointCandidate,
+    VehicleAnchorBone, WorldPropCandidate, AFFORDANCE_MAX_HAND_SPEED_MPS, AFFORDANCE_MAX_PULL_M,
+    AFFORDANCE_MAX_TORSO_TWIST_DEG, AFFORDANCE_MAX_YAW_SPEED_DEG_S, AFFORDANCE_MIN_DWELL_SEC,
+    AFFORDANCE_MIN_SPAN_M, LAMPPOST_MAX_DIAMETER_M, PERCEIVED_AFFORDANCE_MAX_SEARCH_M,
     PERCEIVED_AFFORDANCE_MIN_CLEARANCE_M, PERCEIVED_AFFORDANCE_MIN_FREE_DEPTH_M,
     TREE_MIN_DIAMETER_M, VERTICAL_SURFACE_MAX_ABS_NZ, WALL_MAX_NORMAL_SPREAD_DEG,
 };
@@ -185,6 +186,12 @@ pub use ik::{
 pub use inertialize::{
     damper_exact, damper_exact_vec3, ActorInertializer, InertializeBoneState, InertializeConfig,
     DEAD_BLEND_JUMP_THRESHOLD_RAD, DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC,
+};
+pub use interaction_mesh::{
+    fit_surface_primitive_ransac, refine_limb_pin_with_interaction_mesh, signed_tet_volume,
+    solve_interaction_mesh, BoneLengthConstraint, FittedSurfacePrimitive, InteractionEdge,
+    InteractionMeshSolveResult, InteractionMeshSolverConfig, InteractionMeshSpec,
+    InteractionNode, SurfaceObstacleBarrier, SurfaceProbeSample, TetVolumeCell,
 };
 pub use linter::{
     lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
