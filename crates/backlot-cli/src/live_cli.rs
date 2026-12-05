@@ -171,8 +171,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live custom-body --actor target --bmesh body.bmesh --hide-vanilla`.".into()),
+            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live direct-touch grab --actor player --bone SKEL_R_Hand --target 0.3,-0.4,1.2`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -199,6 +199,10 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             cmd_live_start_scene(port, args, &positional[1..], timeout, format)
         }
         "stop-scene" | "stop_scene" => cmd_live_stop_scene(port, args, timeout, format),
+        "direct-touch" | "direct_touch" => {
+            cmd_live_direct_touch(port, args, &positional[1..], timeout, format)
+        }
+        "tether" => cmd_live_tether(port, args, &positional[1..], timeout, format),
         other => {
             let mut report = DiagnosticReport::new("live");
             report.push(Diagnostic {
@@ -207,7 +211,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene.".into()),
+                hint: Some("Valid subcommands: status, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -1233,6 +1237,43 @@ fn send_ipc_action_ack(
     }
 }
 
+fn parse_actor_handle_token(tok: &str) -> Result<u32, String> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "player" => Ok(1),
+        "target" | "npc" => Ok(0),
+        _ => match parse_int_literal(tok) {
+            Ok(v) if v >= 0 && v <= i64::from(u32::MAX) => Ok(v as u32),
+            Ok(_) => Err(format!("actor handle `{tok}` out of u32 range")),
+            Err(e) => Err(format!("invalid actor token `{tok}`: {e}")),
+        },
+    }
+}
+
+fn parse_optional_scene_id(args: &[String]) -> Result<Option<u64>, String> {
+    match parse_str_flag(args, "--scene-id") {
+        Some(raw) => parse_u64_hex_or_dec(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn parse_vec3_csv(raw: &str) -> Result<[f32; 3], String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!("expected x,y,z triplet, got `{raw}`"));
+    }
+    let mut out = [0.0_f32; 3];
+    for (i, p) in parts.iter().enumerate() {
+        let v: f32 = p
+            .parse()
+            .map_err(|_| format!("invalid float `{p}` in `{raw}`"))?;
+        if !v.is_finite() {
+            return Err(format!("non-finite float `{p}` in `{raw}`"));
+        }
+        out[i] = v;
+    }
+    Ok(out)
+}
+
 fn cmd_live_start_scene(
     port: u16,
     args: &[String],
@@ -1247,20 +1288,12 @@ fn cmd_live_start_scene(
     let mut actor_handles = Vec::new();
     if let Some(raw) = parse_str_flag(args, "--actors") {
         for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            match tok.to_ascii_lowercase().as_str() {
-                "player" => actor_handles.push(1),
-                "target" | "npc" => actor_handles.push(0),
-                _ => match parse_int_literal(tok) {
-                    Ok(v) if v >= 0 && v <= i64::from(u32::MAX) => actor_handles.push(v as u32),
-                    Ok(_) => {
-                        eprintln!("actor handle `{tok}` out of u32 range");
-                        return ExitCode::FAILURE;
-                    }
-                    Err(e) => {
-                        eprintln!("invalid `--actors` token `{tok}`: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                },
+            match parse_actor_handle_token(tok) {
+                Ok(h) => actor_handles.push(h),
+                Err(e) => {
+                    eprintln!("invalid `--actors`: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
     }
@@ -1277,18 +1310,231 @@ fn cmd_live_stop_scene(
     timeout: Duration,
     format: OutputFormat,
 ) -> ExitCode {
-    let scene_id = match parse_str_flag(args, "--scene-id") {
-        Some(raw) => match parse_u64_hex_or_dec(&raw) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                eprintln!("invalid `--scene-id`: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
+    let scene_id = match parse_optional_scene_id(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid `--scene-id`: {e}");
+            return ExitCode::FAILURE;
+        }
     };
     let req = StudioIpcRequest::StopScene { scene_id };
     send_ipc_action_ack(port, &req, timeout, format, "stop-scene")
+}
+
+fn cmd_live_direct_touch(
+    port: u16,
+    args: &[String],
+    tail: &[&str],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(&action) = tail.first() else {
+        eprintln!("usage: backlot-cli live direct-touch <grab|release|impulse> --bone <name> [--actor <player|target|id>] [--target <x,y,z>] [--impulse <ix,iy,iz>] [--stiffness <f>] [--scene-id <id>]");
+        return ExitCode::FAILURE;
+    };
+    let scene_id = match parse_optional_scene_id(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid `--scene-id`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let actor_handle = match parse_str_flag(args, "--actor") {
+        Some(raw) => match parse_actor_handle_token(&raw) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("invalid `--actor`: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 1,
+    };
+    let Some(bone_name) = parse_str_flag(args, "--bone").filter(|b| !b.trim().is_empty()) else {
+        eprintln!("missing `--bone <name>` (e.g. SKEL_R_Hand)");
+        return ExitCode::FAILURE;
+    };
+
+    match action.to_ascii_lowercase().as_str() {
+        "grab" => {
+            let Some(raw_t) = parse_str_flag(args, "--target") else {
+                eprintln!("grab requires `--target x,y,z`");
+                return ExitCode::FAILURE;
+            };
+            let target_world = match parse_vec3_csv(&raw_t) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("invalid `--target`: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let stiffness_scale = match parse_str_flag(args, "--stiffness") {
+                Some(raw_s) => match raw_s.trim().parse::<f32>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+                    _ => {
+                        eprintln!("invalid `--stiffness`: {raw_s}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let req = StudioIpcRequest::DirectTouchGrab {
+                scene_id,
+                actor_handle,
+                bone_name,
+                target_world,
+                stiffness_scale,
+                release: false,
+            };
+            send_ipc_action_ack(port, &req, timeout, format, "direct-touch grab")
+        }
+        "release" => {
+            let req = StudioIpcRequest::DirectTouchGrab {
+                scene_id,
+                actor_handle,
+                bone_name,
+                target_world: [0.0; 3],
+                stiffness_scale: None,
+                release: true,
+            };
+            send_ipc_action_ack(port, &req, timeout, format, "direct-touch release")
+        }
+        "impulse" => {
+            let Some(raw_i) = parse_str_flag(args, "--impulse") else {
+                eprintln!("impulse requires `--impulse ix,iy,iz`");
+                return ExitCode::FAILURE;
+            };
+            let impulse_ns = match parse_vec3_csv(&raw_i) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("invalid `--impulse`: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let req = StudioIpcRequest::DirectTouchImpulse {
+                scene_id,
+                actor_handle,
+                bone_name,
+                impulse_ns,
+            };
+            send_ipc_action_ack(port, &req, timeout, format, "direct-touch impulse")
+        }
+        other => {
+            eprintln!("unknown direct-touch action `{other}` (expected grab|release|impulse)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_live_tether(
+    port: u16,
+    args: &[String],
+    tail: &[&str],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(&action) = tail.first() else {
+        eprintln!("usage: backlot-cli live tether <set|remove> --id <u64> [--actor <player|target|id> --bone <name> --anchor <x,y,z> --length <m>] [--compliance <f>] [--scene-id <id>]");
+        return ExitCode::FAILURE;
+    };
+    let scene_id = match parse_optional_scene_id(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid `--scene-id`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(raw_id) = parse_str_flag(args, "--id") else {
+        eprintln!("tether requires `--id <u64>`");
+        return ExitCode::FAILURE;
+    };
+    let tether_id = match parse_u64_hex_or_dec(&raw_id) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid `--id`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match action.to_ascii_lowercase().as_str() {
+        "remove" => {
+            let req = StudioIpcRequest::XpbdTether {
+                scene_id,
+                tether_id,
+                actor_handle: 0,
+                bone_name: String::new(),
+                anchor_world: [0.0; 3],
+                max_length_m: 0.0,
+                compliance: 0.0,
+                remove: true,
+            };
+            send_ipc_action_ack(port, &req, timeout, format, "tether remove")
+        }
+        "set" => {
+            let actor_handle = match parse_str_flag(args, "--actor") {
+                Some(raw) => match parse_actor_handle_token(&raw) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("invalid `--actor`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 1,
+            };
+            let Some(bone_name) =
+                parse_str_flag(args, "--bone").filter(|b| !b.trim().is_empty())
+            else {
+                eprintln!("tether set requires `--bone <name>`");
+                return ExitCode::FAILURE;
+            };
+            let Some(raw_anchor) = parse_str_flag(args, "--anchor") else {
+                eprintln!("tether set requires `--anchor x,y,z`");
+                return ExitCode::FAILURE;
+            };
+            let anchor_world = match parse_vec3_csv(&raw_anchor) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("invalid `--anchor`: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(raw_len) = parse_str_flag(args, "--length") else {
+                eprintln!("tether set requires `--length <meters>`");
+                return ExitCode::FAILURE;
+            };
+            let max_length_m = match raw_len.trim().parse::<f32>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => v,
+                _ => {
+                    eprintln!("invalid `--length`: {raw_len}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let compliance = match parse_str_flag(args, "--compliance") {
+                Some(raw_c) => match raw_c.trim().parse::<f32>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => v,
+                    _ => {
+                        eprintln!("invalid `--compliance`: {raw_c}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 0.0,
+            };
+            let req = StudioIpcRequest::XpbdTether {
+                scene_id,
+                tether_id,
+                actor_handle,
+                bone_name,
+                anchor_world,
+                max_length_m,
+                compliance,
+                remove: false,
+            };
+            send_ipc_action_ack(port, &req, timeout, format, "tether set")
+        }
+        other => {
+            eprintln!("unknown tether action `{other}` (expected set|remove)");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {

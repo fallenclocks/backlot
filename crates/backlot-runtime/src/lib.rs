@@ -121,7 +121,8 @@ use backlot_stage::{
     FirstPersonCameraOutput, FirstPersonStabilizer, FirstPersonStabilizerConfig, FoleyParams,
     FullChainBreathingState, GarmentSlot, GarmentState, LeaseScope, LocalSdfGrid, LocalSdfLibrary,
     ManifestManager, NudgeKey, PackDirWatcher, PackManifest, PartnerAffectSignals,
-    PhaseWarpProfile, QuarantinedPack, SceneRunner, TriggerMode, UserOverrides,
+    PhaseWarpProfile, QuarantinedPack, SceneRunner, TetherEndpoint, TriggerMode, UserOverrides,
+    XpbdTetherConstraint,
 };
 use backlot_stage::manifest::KeyframeKind;
 use backlot_vfs::{
@@ -1235,6 +1236,9 @@ struct DrainedIpcDevtools {
     custom_bodies: Vec<ipc_server::PendingCustomBodySet>,
     scene_starts: Vec<ipc_server::PendingSceneStart>,
     scene_stops: Vec<ipc_server::PendingSceneStop>,
+    direct_touch_grabs: Vec<ipc_server::PendingDirectTouchGrab>,
+    direct_touch_impulses: Vec<ipc_server::PendingDirectTouchImpulse>,
+    xpbd_tethers: Vec<ipc_server::PendingXpbdTether>,
     injected_keys: Vec<u32>,
 }
 
@@ -1250,6 +1254,9 @@ impl DrainedIpcDevtools {
             custom_bodies: std::mem::take(&mut guard.pending_custom_bodies),
             scene_starts: std::mem::take(&mut guard.pending_scene_starts),
             scene_stops: std::mem::take(&mut guard.pending_scene_stops),
+            direct_touch_grabs: std::mem::take(&mut guard.pending_direct_touch_grabs),
+            direct_touch_impulses: std::mem::take(&mut guard.pending_direct_touch_impulses),
+            xpbd_tethers: std::mem::take(&mut guard.pending_xpbd_tethers),
             injected_keys: std::mem::take(&mut guard.pending_injected_keys),
         }
     }
@@ -1264,6 +1271,9 @@ impl DrainedIpcDevtools {
             && self.custom_bodies.is_empty()
             && self.scene_starts.is_empty()
             && self.scene_stops.is_empty()
+            && self.direct_touch_grabs.is_empty()
+            && self.direct_touch_impulses.is_empty()
+            && self.xpbd_tethers.is_empty()
             && self.injected_keys.is_empty()
     }
 }
@@ -3611,6 +3621,55 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         for (scene_id, tx) in batch.scene_stops {
             let resp = self.apply_stop_scene_ipc(scene_id);
+            let _ = tx.send(resp);
+            applied += 1;
+        }
+        for (scene_id, actor_handle, bone_name, target_world, stiffness_scale, release, tx) in
+            batch.direct_touch_grabs
+        {
+            let resp = self.apply_direct_touch_grab_ipc(
+                scene_id,
+                actor_handle,
+                &bone_name,
+                target_world,
+                stiffness_scale,
+                release,
+            );
+            let _ = tx.send(resp);
+            applied += 1;
+        }
+        for (scene_id, actor_handle, bone_name, impulse_ns, tx) in batch.direct_touch_impulses {
+            let resp = self.apply_direct_touch_impulse_ipc(
+                scene_id,
+                actor_handle,
+                &bone_name,
+                impulse_ns,
+            );
+            let _ = tx.send(resp);
+            applied += 1;
+        }
+        for (
+            scene_id,
+            tether_id,
+            actor_handle,
+            bone_name,
+            anchor_world,
+            max_length_m,
+            compliance,
+            remove,
+            tx,
+        ) in batch.xpbd_tethers
+        {
+            let resp = self.apply_xpbd_tether_ipc(
+                scene_id,
+                tether_id,
+                actor_handle,
+                &bone_name,
+                anchor_world,
+                max_length_m,
+                compliance,
+                remove,
+            );
             let _ = tx.send(resp);
             applied += 1;
         }
@@ -6373,6 +6432,177 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    fn resolve_ipc_scene_id(&mut self, scene_id: Option<u64>) -> Result<SceneInstanceId, String> {
+        if let Some(sid) = scene_id {
+            if self.runner.scene_phase(sid).is_some() {
+                return Ok(sid);
+            }
+            return Err(format!("scene instance {sid} is not active"));
+        }
+        self.runner.active_scene_ids(&mut self.active_scene_ids_scratch);
+        self.active_scene_ids_scratch
+            .first()
+            .copied()
+            .ok_or_else(|| "no active scene running".to_string())
+    }
+
+    fn resolve_ipc_actor_for_touch(&self, actor_handle: u32) -> Result<EntityHandle, String> {
+        let req = match actor_handle {
+            0 => 0u64,
+            1 => 1u64,
+            other => u64::from(other),
+        };
+        self.resolve_custom_body_actor(req)
+            .ok_or_else(|| format!("actor handle {actor_handle} could not be resolved"))
+    }
+
+    /// Apply a Direct Touch grab/update/release request received over IPC.
+    pub fn apply_direct_touch_grab_ipc(
+        &mut self,
+        scene_id: Option<u64>,
+        actor_handle: u32,
+        bone_name: &str,
+        target_world: [f32; 3],
+        stiffness_scale: Option<f32>,
+        release: bool,
+    ) -> StudioIpcResponse {
+        let sid = match self.resolve_ipc_scene_id(scene_id) {
+            Ok(s) => s,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        let actor = match self.resolve_ipc_actor_for_touch(actor_handle) {
+            Ok(a) => a,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        if bone_name.trim().is_empty() {
+            return StudioIpcResponse::ActionAck {
+                ok: false,
+                message: "direct-touch requires non-empty bone_name".into(),
+            };
+        }
+        let bone_id = resolve_bone_id(bone_name);
+        if release {
+            let ok = self.runner.release_direct_touch_grab(sid, actor, bone_id);
+            return StudioIpcResponse::ActionAck {
+                ok,
+                message: if ok {
+                    format!("released direct-touch grab on {actor:?} bone `{bone_name}`")
+                } else {
+                    format!("no active grab on {actor:?} bone `{bone_name}`")
+                },
+            };
+        }
+        let ok = self.runner.set_direct_touch_grab(
+            sid,
+            actor,
+            bone_id,
+            target_world,
+            stiffness_scale.unwrap_or(1.0),
+        );
+        StudioIpcResponse::ActionAck {
+            ok,
+            message: format!("direct-touch grab active on {actor:?} bone `{bone_name}` -> {target_world:?}"),
+        }
+    }
+
+    /// Apply a Direct Touch impulse injection request received over IPC.
+    pub fn apply_direct_touch_impulse_ipc(
+        &mut self,
+        scene_id: Option<u64>,
+        actor_handle: u32,
+        bone_name: &str,
+        impulse_ns: [f32; 3],
+    ) -> StudioIpcResponse {
+        let sid = match self.resolve_ipc_scene_id(scene_id) {
+            Ok(s) => s,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        let actor = match self.resolve_ipc_actor_for_touch(actor_handle) {
+            Ok(a) => a,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        if bone_name.trim().is_empty() {
+            return StudioIpcResponse::ActionAck {
+                ok: false,
+                message: "direct-touch impulse requires non-empty bone_name".into(),
+            };
+        }
+        let ok = self.runner.inject_direct_touch_impulse(
+            sid,
+            actor,
+            resolve_bone_id(bone_name),
+            impulse_ns,
+        );
+        StudioIpcResponse::ActionAck {
+            ok,
+            message: if ok {
+                format!("injected impulse {impulse_ns:?} N*s on {actor:?} `{bone_name}`")
+            } else {
+                "ignored zero/invalid impulse".into()
+            },
+        }
+    }
+
+    /// Apply an XPBD tether upsert/remove request received over IPC.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_xpbd_tether_ipc(
+        &mut self,
+        scene_id: Option<u64>,
+        tether_id: u64,
+        actor_handle: u32,
+        bone_name: &str,
+        anchor_world: [f32; 3],
+        max_length_m: f32,
+        compliance: f32,
+        remove: bool,
+    ) -> StudioIpcResponse {
+        let sid = match self.resolve_ipc_scene_id(scene_id) {
+            Ok(s) => s,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        if remove {
+            let ok = self.runner.remove_xpbd_tether(sid, tether_id);
+            return StudioIpcResponse::ActionAck {
+                ok,
+                message: if ok {
+                    format!("removed XPBD tether {tether_id} from scene {sid}")
+                } else {
+                    format!("XPBD tether {tether_id} not found in scene {sid}")
+                },
+            };
+        }
+        let actor = match self.resolve_ipc_actor_for_touch(actor_handle) {
+            Ok(a) => a,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        if bone_name.trim().is_empty() {
+            return StudioIpcResponse::ActionAck {
+                ok: false,
+                message: "XPBD tether requires non-empty bone_name".into(),
+            };
+        }
+        let ok = self.runner.upsert_xpbd_tether(
+            sid,
+            XpbdTetherConstraint {
+                id: tether_id,
+                endpoint_a: TetherEndpoint::world_point(anchor_world),
+                endpoint_b: TetherEndpoint::ActorBone {
+                    actor,
+                    bone_id: resolve_bone_id(bone_name),
+                    inv_mass: 1.0,
+                },
+                max_length_m: max_length_m.max(0.0),
+                compliance: compliance.max(0.0),
+                unilateral_slack: true,
+                visual_rope_slot: None,
+            },
+        );
+        StudioIpcResponse::ActionAck {
+            ok,
+            message: format!("upserted XPBD tether {tether_id} on {actor:?} `{bone_name}` (L={max_length_m:.2}m)"),
+        }
+    }
+
     pub fn start_scene(
         &mut self,
         scene_hash: InternedId,
@@ -7544,6 +7774,87 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 DeferredPluginAction::SetSpringBoneScale { scene, scale } => {
                     let _ = self.runner.set_spring_bone_scale(scene, scale);
+                }
+                DeferredPluginAction::DirectTouchGrab {
+                    scene_id,
+                    actor,
+                    bone_name,
+                    target_world,
+                    stiffness_scale,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor);
+                    let actor_h = EntityHandle::new(raw, gen);
+                    let _ = self.runner.set_direct_touch_grab(
+                        scene_id,
+                        actor_h,
+                        resolve_bone_id(&bone_name),
+                        target_world,
+                        stiffness_scale,
+                    );
+                }
+                DeferredPluginAction::DirectTouchRelease {
+                    scene_id,
+                    actor,
+                    bone_name,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor);
+                    let actor_h = EntityHandle::new(raw, gen);
+                    let _ = self.runner.release_direct_touch_grab(
+                        scene_id,
+                        actor_h,
+                        resolve_bone_id(&bone_name),
+                    );
+                }
+                DeferredPluginAction::DirectTouchImpulse {
+                    scene_id,
+                    actor,
+                    bone_name,
+                    impulse_ns,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor);
+                    let actor_h = EntityHandle::new(raw, gen);
+                    let _ = self.runner.inject_direct_touch_impulse(
+                        scene_id,
+                        actor_h,
+                        resolve_bone_id(&bone_name),
+                        impulse_ns,
+                    );
+                }
+                DeferredPluginAction::UpsertXpbdTether {
+                    scene_id,
+                    tether_id,
+                    actor,
+                    bone_name,
+                    anchor_world,
+                    max_length_m,
+                    compliance,
+                    unilateral_slack,
+                    visual_rope_slot,
+                } => {
+                    let (raw, gen) = unpack_opaque_handle(actor);
+                    let actor_h = EntityHandle::new(raw, gen);
+                    let _ = self.runner.upsert_xpbd_tether(
+                        scene_id,
+                        XpbdTetherConstraint {
+                            id: tether_id,
+                            endpoint_a: TetherEndpoint::world_point(anchor_world),
+                            endpoint_b: TetherEndpoint::ActorBone {
+                                actor: actor_h,
+                                bone_id: resolve_bone_id(&bone_name),
+                                inv_mass: 1.0,
+                            },
+                            max_length_m,
+                            compliance,
+                            unilateral_slack,
+                            visual_rope_slot,
+                        },
+                    );
+                }
+                DeferredPluginAction::RemoveXpbdTether {
+                    scene_id,
+                    tether_id,
+                } => {
+                    let _ = self.runner.remove_xpbd_tether(scene_id, tether_id);
                 }
                 DeferredPluginAction::SetGarmentState { actor, slot, state } => {
                     self.garment_states.insert((actor, slot), state);
@@ -17797,5 +18108,100 @@ bone_mask = "full"
         ));
         let guard_after = custom_q.acquire_packet();
         assert!(guard_after.actors.is_empty());
+    }
+
+    #[test]
+    fn epic26_direct_touch_and_tether_work_via_lua_host_and_ipc() {
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.epic26_runtime"
+name = "Epic 26 Runtime"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "solo"
+display_name = "Solo"
+entry_node = "hold"
+
+[[scenes.roles]]
+slot = "actor"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "actor"
+  anim_dict = "t@epic26_rt"
+  anim_clip = "hold"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+"#,
+        )
+        .unwrap();
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let h_player = bridge.spawn_actor(
+            10,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        bridge.set_actor_bones(
+            h_player,
+            default_biped_bones(TransformPod::IDENTITY, SkeletonMetrics::preset_average()),
+        );
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        assert!(host.guarded_tick(1));
+
+        let start_resp = host.apply_start_scene_ipc("test.epic26_runtime:solo", &[1]);
+        assert!(matches!(start_resp, StudioIpcResponse::ActionAck { ok: true, .. }));
+
+        // Advance past approach into Playing.
+        assert!(host.guarded_tick(2));
+        assert!(host.guarded_tick(3));
+
+        // IPC direct-touch grab + XPBD tether drive active scene cleanly.
+        let grab_resp = host.apply_direct_touch_grab_ipc(
+            None,
+            1,
+            "SKEL_R_Hand",
+            [0.35, -0.45, 1.25],
+            Some(1.1),
+            false,
+        );
+        assert!(matches!(grab_resp, StudioIpcResponse::ActionAck { ok: true, .. }));
+
+        let tether_resp = host.apply_xpbd_tether_ipc(
+            None,
+            42,
+            1,
+            "SKEL_L_Hand",
+            [0.0, -1.0, 1.2],
+            0.35,
+            0.0,
+            false,
+        );
+        assert!(matches!(tether_resp, StudioIpcResponse::ActionAck { ok: true, .. }));
+
+        assert!(host.guarded_tick(4));
+
+        let effs = host.bridge.actor_six_dof_effectors(h_player).unwrap();
+        assert!(
+            effs.contains_key(&resolve_bone_id("SKEL_R_Hand")),
+            "expected Direct Touch 6-DoF effector on SKEL_R_Hand via IPC: {effs:?}"
+        );
+        assert!(
+            effs.contains_key(&resolve_bone_id("SKEL_L_Hand")),
+            "expected XPBD tether 6-DoF effector on SKEL_L_Hand via IPC: {effs:?}"
+        );
     }
 }

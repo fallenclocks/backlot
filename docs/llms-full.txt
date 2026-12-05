@@ -119,6 +119,11 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.queue_trigger_scene(scene_id, actor_or_actor_array, anchor?) -> boolean`
 - `host.queue_abort_scene(scene_handle) -> boolean`
 - `host.set_scene_intensity(scene_handle, intensity) -> boolean`
+- `host.direct_touch_grab(scene_handle, actor_handle, bone_name, x, y, z, stiffness_scale?) -> boolean`
+- `host.direct_touch_release(scene_handle, actor_handle, bone_name) -> boolean`
+- `host.direct_touch_impulse(scene_handle, actor_handle, bone_name, ix, iy, iz) -> boolean`
+- `host.upsert_tether(scene_handle, tether_id, actor_handle, bone_name, ax, ay, az, max_length_m, compliance?, unilateral_slack?, visual_rope_slot?) -> boolean`
+- `host.remove_tether(scene_handle, tether_id) -> boolean`
 - `host.submit_scene_input(scene_handle, role, action) -> boolean`
 - `host.jump_to_node(scene_handle, node_id, opts?) -> boolean` *(optional `opts = { match_mode = "none" | "best_pose" | "match_phase" }`)*
 - `host.set_scene_phase_warp(scene_handle, profile) -> boolean` *(`profile`: `"linear" | "snap_apex" | "heavy_impact" | "beat_synced"` or `0..3`)*

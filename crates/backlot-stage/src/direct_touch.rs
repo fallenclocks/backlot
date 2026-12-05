@@ -281,6 +281,14 @@ pub enum TetherEndpoint {
     },
 }
 
+impl TetherEndpoint {
+    /// Construct a fixed world anchor from `[x, y, z]`.
+    #[inline]
+    pub const fn world_point(xyz: [f32; 3]) -> Self {
+        Self::WorldPoint(Vec3::new(xyz[0], xyz[1], xyz[2]))
+    }
+}
+
 /// XPBD distance tether constraint solved inside Backlot (decoupled from RAGE `ADD_ROPE` visual slot limits).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct XpbdTetherConstraint {

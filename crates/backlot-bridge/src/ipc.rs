@@ -485,6 +485,45 @@ pub enum StudioIpcRequest {
         #[serde(default)]
         scene_id: Option<u64>,
     },
+    /// Activate, update, or release a physics-coupled Direct Touch spring grab on an actor bone.
+    DirectTouchGrab {
+        #[serde(default)]
+        scene_id: Option<u64>,
+        actor_handle: u32,
+        bone_name: String,
+        #[serde(default)]
+        target_world: [f32; 3],
+        #[serde(default)]
+        stiffness_scale: Option<f32>,
+        #[serde(default)]
+        release: bool,
+    },
+    /// Inject a bounded linear impulse (`N*s`) via Direct Touch admittance ODE.
+    DirectTouchImpulse {
+        #[serde(default)]
+        scene_id: Option<u64>,
+        actor_handle: u32,
+        bone_name: String,
+        impulse_ns: [f32; 3],
+    },
+    /// Create, update, or remove an XPBD distance tether binding an actor bone to a world anchor.
+    XpbdTether {
+        #[serde(default)]
+        scene_id: Option<u64>,
+        tether_id: u64,
+        #[serde(default)]
+        actor_handle: u32,
+        #[serde(default)]
+        bone_name: String,
+        #[serde(default)]
+        anchor_world: [f32; 3],
+        #[serde(default)]
+        max_length_m: f32,
+        #[serde(default)]
+        compliance: f32,
+        #[serde(default)]
+        remove: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -65,6 +65,39 @@ pub enum DeferredPluginAction {
         scene: SceneInstanceId,
         scale: f32,
     },
+    DirectTouchGrab {
+        scene_id: SceneInstanceId,
+        actor: u64,
+        bone_name: String,
+        target_world: [f32; 3],
+        stiffness_scale: f32,
+    },
+    DirectTouchRelease {
+        scene_id: SceneInstanceId,
+        actor: u64,
+        bone_name: String,
+    },
+    DirectTouchImpulse {
+        scene_id: SceneInstanceId,
+        actor: u64,
+        bone_name: String,
+        impulse_ns: [f32; 3],
+    },
+    UpsertXpbdTether {
+        scene_id: SceneInstanceId,
+        tether_id: u64,
+        actor: u64,
+        bone_name: String,
+        anchor_world: [f32; 3],
+        max_length_m: f32,
+        compliance: f32,
+        unilateral_slack: bool,
+        visual_rope_slot: Option<u32>,
+    },
+    RemoveXpbdTether {
+        scene_id: SceneInstanceId,
+        tether_id: u64,
+    },
     SetGarmentState {
         actor: EntityHandle,
         slot: u8,
@@ -540,6 +573,72 @@ impl HookDispatchContext {
             }
             DeferredPluginAction::SetSpringBoneScale { scene, scale } => {
                 if !self.valid_scenes.contains(scene) || !scale.is_finite() || *scale < 0.0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::DirectTouchGrab {
+                scene_id,
+                actor,
+                bone_name,
+                target_world,
+                stiffness_scale,
+            } => {
+                if !self.valid_scenes.contains(scene_id)
+                    || *actor == 0
+                    || bone_name.is_empty()
+                    || !target_world.iter().all(|v| v.is_finite())
+                    || !stiffness_scale.is_finite()
+                    || *stiffness_scale <= 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::DirectTouchRelease {
+                scene_id,
+                actor,
+                bone_name,
+            } => {
+                if !self.valid_scenes.contains(scene_id) || *actor == 0 || bone_name.is_empty() {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::DirectTouchImpulse {
+                scene_id,
+                actor,
+                bone_name,
+                impulse_ns,
+            } => {
+                if !self.valid_scenes.contains(scene_id)
+                    || *actor == 0
+                    || bone_name.is_empty()
+                    || !impulse_ns.iter().all(|v| v.is_finite())
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::UpsertXpbdTether {
+                scene_id,
+                actor,
+                bone_name,
+                anchor_world,
+                max_length_m,
+                compliance,
+                ..
+            } => {
+                if !self.valid_scenes.contains(scene_id)
+                    || *actor == 0
+                    || bone_name.is_empty()
+                    || !anchor_world.iter().all(|v| v.is_finite())
+                    || !max_length_m.is_finite()
+                    || *max_length_m < 0.0
+                    || !compliance.is_finite()
+                    || *compliance < 0.0
+                {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
+            DeferredPluginAction::RemoveXpbdTether { scene_id, .. } => {
+                if !self.valid_scenes.contains(scene_id) {
                     return SdkStatus::InvalidHandle;
                 }
             }

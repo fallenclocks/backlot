@@ -367,6 +367,55 @@ function host.query_scenes(filter) end
 ---@return boolean
 function host.set_scene_intensity(scene_handle, intensity) end
 
+--- Activates or updates a physics-coupled Direct Touch spring grab on a bone (`bone_name`) inside an active scene.
+---@param scene_handle SceneHandle
+---@param actor_handle ActorHandle
+---@param bone_name string Target bone name (e.g., `"SKEL_R_Hand"`).
+---@param x number World target X (meters).
+---@param y number World target Y (meters).
+---@param z number World target Z (meters).
+---@param stiffness_scale? number Optional stiffness multiplier (`> 0.0`, default `1.0`).
+---@return boolean
+function host.direct_touch_grab(scene_handle, actor_handle, bone_name, x, y, z, stiffness_scale) end
+
+--- Releases an active Direct Touch grab handle so the bone damps smoothly back to rest pose.
+---@param scene_handle SceneHandle
+---@param actor_handle ActorHandle
+---@param bone_name string Target bone name (e.g., `"SKEL_R_Hand"`).
+---@return boolean
+function host.direct_touch_release(scene_handle, actor_handle, bone_name) end
+
+--- Injects a bounded linear impulse (`N*s`) onto an actor bone via the Direct Touch admittance solver.
+---@param scene_handle SceneHandle
+---@param actor_handle ActorHandle
+---@param bone_name string Target bone name (e.g., `"SKEL_R_Hand"`).
+---@param ix number World impulse X (N*s).
+---@param iy number World impulse Y (N*s).
+---@param iz number World impulse Z (N*s).
+---@return boolean
+function host.direct_touch_impulse(scene_handle, actor_handle, bone_name, ix, iy, iz) end
+
+--- Creates or updates an XPBD distance tether binding an actor bone to a world anchor inside an active scene.
+---@param scene_handle SceneHandle
+---@param tether_id integer Caller-assigned tether identifier (`>= 0`).
+---@param actor_handle ActorHandle
+---@param bone_name string Bound bone name (e.g., `"SKEL_L_Hand"`).
+---@param ax number World anchor X (meters).
+---@param ay number World anchor Y (meters).
+---@param az number World anchor Z (meters).
+---@param max_length_m number Maximum tether length in meters (`>= 0.0`).
+---@param compliance? number Optional XPBD compliance (`>= 0.0`, default `0.0`).
+---@param unilateral_slack? boolean Optional unilateral slack toggle (default `true`).
+---@param visual_rope_slot? integer Optional RAGE rope visual slot.
+---@return boolean
+function host.upsert_tether(scene_handle, tether_id, actor_handle, bone_name, ax, ay, az, max_length_m, compliance, unilateral_slack, visual_rope_slot) end
+
+--- Removes an active XPBD tether constraint by `tether_id`.
+---@param scene_handle SceneHandle
+---@param tether_id integer Tether identifier (`>= 0`).
+---@return boolean
+function host.remove_tether(scene_handle, tether_id) end
+
 --- Submits a named branch/window input action for `role` inside an active scene.
 ---@param scene_handle SceneHandle
 ---@param role string Role slot name (e.g., `"initiator"`, `"target"`).

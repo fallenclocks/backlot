@@ -1423,6 +1423,208 @@ impl LuaPluginSandbox {
             })?,
         )?;
 
+        let st_dt_grab = Arc::clone(&staged_triggers);
+        host.set(
+            "direct_touch_grab",
+            lua.create_function(
+                move |_,
+                      (scene_handle, actor_handle, bone_name, x, y, z, stiffness_opt): (
+                    i64,
+                    i64,
+                    String,
+                    f32,
+                    f32,
+                    f32,
+                    Option<f32>,
+                )| {
+                    if scene_handle == 0
+                        || actor_handle == 0
+                        || bone_name.is_empty()
+                        || !x.is_finite()
+                        || !y.is_finite()
+                        || !z.is_finite()
+                    {
+                        return Ok(false);
+                    }
+                    let stiffness_scale = stiffness_opt.unwrap_or(1.0);
+                    if !stiffness_scale.is_finite() || stiffness_scale <= 0.0 {
+                        return Ok(false);
+                    }
+                    validate_key_len(&bone_name, "bone_name")?;
+                    let mut guard = st_dt_grab.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::DirectTouchGrab {
+                        scene_id: scene_handle as u64,
+                        actor: actor_handle as u64,
+                        bone_name,
+                        target_world: [x, y, z],
+                        stiffness_scale,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_dt_rel = Arc::clone(&staged_triggers);
+        host.set(
+            "direct_touch_release",
+            lua.create_function(move |_, (scene_handle, actor_handle, bone_name): (i64, i64, String)| {
+                if scene_handle == 0 || actor_handle == 0 || bone_name.is_empty() {
+                    return Ok(false);
+                }
+                validate_key_len(&bone_name, "bone_name")?;
+                let mut guard = st_dt_rel.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::DirectTouchRelease {
+                    scene_id: scene_handle as u64,
+                    actor: actor_handle as u64,
+                    bone_name,
+                });
+                Ok(true)
+            })?,
+        )?;
+
+        let st_dt_imp = Arc::clone(&staged_triggers);
+        host.set(
+            "direct_touch_impulse",
+            lua.create_function(
+                move |_, (scene_handle, actor_handle, bone_name, ix, iy, iz): (i64, i64, String, f32, f32, f32)| {
+                    if scene_handle == 0
+                        || actor_handle == 0
+                        || bone_name.is_empty()
+                        || !ix.is_finite()
+                        || !iy.is_finite()
+                        || !iz.is_finite()
+                    {
+                        return Ok(false);
+                    }
+                    validate_key_len(&bone_name, "bone_name")?;
+                    let mut guard = st_dt_imp.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::DirectTouchImpulse {
+                        scene_id: scene_handle as u64,
+                        actor: actor_handle as u64,
+                        bone_name,
+                        impulse_ns: [ix, iy, iz],
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_tether_up = Arc::clone(&staged_triggers);
+        type UpsertTetherLuaArgs = (
+            i64,
+            i64,
+            i64,
+            String,
+            f32,
+            f32,
+            f32,
+            f32,
+            Option<f32>,
+            Option<bool>,
+            Option<u32>,
+        );
+        host.set(
+            "upsert_tether",
+            lua.create_function(
+                move |_,
+                      (
+                    scene_handle,
+                    tether_id,
+                    actor_handle,
+                    bone_name,
+                    ax,
+                    ay,
+                    az,
+                    max_length_m,
+                    compliance_opt,
+                    unilateral_opt,
+                    rope_slot_opt,
+                ): UpsertTetherLuaArgs| {
+                    if scene_handle == 0
+                        || tether_id < 0
+                        || actor_handle == 0
+                        || bone_name.is_empty()
+                        || !ax.is_finite()
+                        || !ay.is_finite()
+                        || !az.is_finite()
+                        || !max_length_m.is_finite()
+                        || max_length_m < 0.0
+                    {
+                        return Ok(false);
+                    }
+                    let compliance = compliance_opt.unwrap_or(0.0);
+                    if !compliance.is_finite() || compliance < 0.0 {
+                        return Ok(false);
+                    }
+                    validate_key_len(&bone_name, "bone_name")?;
+                    let mut guard = st_tether_up.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                    })?;
+                    if guard.len() >= MAX_STAGED_ACTIONS {
+                        return Err(mlua::Error::RuntimeError(
+                            "staged action limit exceeded".into(),
+                        ));
+                    }
+                    guard.push(DeferredPluginAction::UpsertXpbdTether {
+                        scene_id: scene_handle as u64,
+                        tether_id: tether_id as u64,
+                        actor: actor_handle as u64,
+                        bone_name,
+                        anchor_world: [ax, ay, az],
+                        max_length_m,
+                        compliance,
+                        unilateral_slack: unilateral_opt.unwrap_or(true),
+                        visual_rope_slot: rope_slot_opt,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+
+        let st_tether_rm = Arc::clone(&staged_triggers);
+        host.set(
+            "remove_tether",
+            lua.create_function(move |_, (scene_handle, tether_id): (i64, i64)| {
+                if scene_handle == 0 || tether_id < 0 {
+                    return Ok(false);
+                }
+                let mut guard = st_tether_rm.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
+                })?;
+                if guard.len() >= MAX_STAGED_ACTIONS {
+                    return Err(mlua::Error::RuntimeError(
+                        "staged action limit exceeded".into(),
+                    ));
+                }
+                guard.push(DeferredPluginAction::RemoveXpbdTether {
+                    scene_id: scene_handle as u64,
+                    tether_id: tether_id as u64,
+                });
+                Ok(true)
+            })?,
+        )?;
+
         let st_input = Arc::clone(&staged_triggers);
         host.set(
             "submit_scene_input",
@@ -4379,5 +4581,46 @@ mod tests {
         assert!(ctx_err.contains("boom_at_line_5"), "err={ctx_err}");
         let sb_err = sb.last_error().expect("sandbox last_error preserved");
         assert!(sb_err.contains("boom_at_line_5"), "sb_err={sb_err}");
+    }
+
+    #[test]
+    fn host_direct_touch_and_tether_stage_actions_and_reject_invalid_inputs() {
+        let sb = LuaPluginSandbox::new("epic26_touch", DEFAULT_LUA_MEMORY_BYTES, 10_000).unwrap();
+        sb.load_script(
+            r#"
+            function on_tick_1hz(ev)
+                local ok1 = host.direct_touch_grab(ev.scene_handle, ev.actor_handle, "SKEL_R_Hand", 1.0, -2.0, 1.5, 1.2)
+                local ok2 = host.direct_touch_impulse(ev.scene_handle, ev.actor_handle, "SKEL_R_Hand", 0.0, 22.0, 0.0)
+                local ok3 = host.upsert_tether(ev.scene_handle, 9, ev.actor_handle, "SKEL_L_Hand", 0.0, 0.0, 1.2, 0.4, 0.0, true, 2)
+                local ok4 = host.direct_touch_release(ev.scene_handle, ev.actor_handle, "SKEL_R_Hand")
+                local ok5 = host.remove_tether(ev.scene_handle, 9)
+                local bad1 = host.direct_touch_grab(ev.scene_handle, ev.actor_handle, "", 0.0, 0.0, 0.0)
+                local bad2 = host.direct_touch_impulse(ev.scene_handle, ev.actor_handle, "SKEL_R_Hand", 0.0/0.0, 0.0, 0.0)
+                assert(ok1 and ok2 and ok3 and ok4 and ok5)
+                assert(not bad1 and not bad2)
+                return "handled"
+            end
+            "#,
+        )
+        .unwrap();
+
+        let actor = crate::abi::pack_opaque_handle(4, 1);
+        let mut ctx = HookDispatchContext::with_query_state(vec![55], HookQueryState::default());
+        let ev = HookEvent::new(HookKind::OnTick1Hz, 1, 55, actor, 0);
+        assert_eq!(sb.invoke_hook(&ev, &mut ctx), Ok(HookResult::Handled));
+        let actions = ctx.drain_actions();
+        assert_eq!(actions.len(), 5);
+        assert!(matches!(
+            &actions[0],
+            DeferredPluginAction::DirectTouchGrab { scene_id: 55, bone_name, .. } if bone_name == "SKEL_R_Hand"
+        ));
+        assert!(matches!(
+            &actions[2],
+            DeferredPluginAction::UpsertXpbdTether { scene_id: 55, tether_id: 9, visual_rope_slot: Some(2), .. }
+        ));
+        assert!(matches!(
+            &actions[4],
+            DeferredPluginAction::RemoveXpbdTether { scene_id: 55, tether_id: 9 }
+        ));
     }
 }

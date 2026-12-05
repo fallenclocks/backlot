@@ -64,6 +64,39 @@ pub type PendingSceneStop = (
     std::sync::mpsc::SyncSender<StudioIpcResponse>,
 );
 
+/// Queued `DirectTouchGrab` request `(scene_id, actor_handle, bone_name, target_world, stiffness_scale, release, reply)`.
+pub type PendingDirectTouchGrab = (
+    Option<u64>,
+    u32,
+    String,
+    [f32; 3],
+    Option<f32>,
+    bool,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
+/// Queued `DirectTouchImpulse` request `(scene_id, actor_handle, bone_name, impulse_ns, reply)`.
+pub type PendingDirectTouchImpulse = (
+    Option<u64>,
+    u32,
+    String,
+    [f32; 3],
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
+/// Queued `XpbdTether` request `(scene_id, tether_id, actor_handle, bone_name, anchor_world, max_length_m, compliance, remove, reply)`.
+pub type PendingXpbdTether = (
+    Option<u64>,
+    u64,
+    u32,
+    String,
+    [f32; 3],
+    f32,
+    f32,
+    bool,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
 /// Per-connection socket read/write timeout (accepted sockets are forced back to blocking mode).
 pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -90,6 +123,9 @@ pub struct LiveIpcState {
     pub pending_custom_bodies: Vec<PendingCustomBodySet>,
     pub pending_scene_starts: Vec<PendingSceneStart>,
     pub pending_scene_stops: Vec<PendingSceneStop>,
+    pub pending_direct_touch_grabs: Vec<PendingDirectTouchGrab>,
+    pub pending_direct_touch_impulses: Vec<PendingDirectTouchImpulse>,
+    pub pending_xpbd_tethers: Vec<PendingXpbdTether>,
     pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
@@ -568,6 +604,84 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 Ok(resp) => resp,
                 Err(_) => StudioIpcResponse::Error {
                     message: "timed out waiting for live runtime to stop scene".into(),
+                },
+            }
+        }
+        StudioIpcRequest::DirectTouchGrab {
+            scene_id,
+            actor_handle,
+            bone_name,
+            target_world,
+            stiffness_scale,
+            release,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard.pending_direct_touch_grabs.push((
+                scene_id,
+                actor_handle,
+                bone_name,
+                target_world,
+                stiffness_scale,
+                release,
+                tx,
+            ));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live runtime to apply direct-touch grab".into(),
+                },
+            }
+        }
+        StudioIpcRequest::DirectTouchImpulse {
+            scene_id,
+            actor_handle,
+            bone_name,
+            impulse_ns,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard.pending_direct_touch_impulses.push((
+                scene_id,
+                actor_handle,
+                bone_name,
+                impulse_ns,
+                tx,
+            ));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live runtime to inject direct-touch impulse".into(),
+                },
+            }
+        }
+        StudioIpcRequest::XpbdTether {
+            scene_id,
+            tether_id,
+            actor_handle,
+            bone_name,
+            anchor_world,
+            max_length_m,
+            compliance,
+            remove,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard.pending_xpbd_tethers.push((
+                scene_id,
+                tether_id,
+                actor_handle,
+                bone_name,
+                anchor_world,
+                max_length_m,
+                compliance,
+                remove,
+                tx,
+            ));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live runtime to update XPBD tether".into(),
                 },
             }
         }
