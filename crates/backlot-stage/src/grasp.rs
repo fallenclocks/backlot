@@ -91,7 +91,7 @@ const DIGIT_SPECS: [DigitSpec; 5] = [
             Vec3::ZERO,
         ],
         phalanx_radii_m: [0.010, 0.009, 0.008, 0.0],
-        max_curl_deg: 145.0,
+        max_curl_deg: 95.0,
         rest_splay_deg: 0.0,
         bone_ids_l: [SKEL_L_FINGER00, SKEL_L_FINGER01, SKEL_L_FINGER02, 0],
         bone_ids_r: [SKEL_R_FINGER00, SKEL_R_FINGER01, SKEL_R_FINGER02, 0],
@@ -311,20 +311,31 @@ fn build_digit_synergy_prior(
     };
 
     if digit_idx == 0 {
-        // Thumb CMC opposition: open palmarly/proximally around the proximal side of the prop
-        // (`+Y` rotation on Left / `-Y` on Right swings the thumb metacarpal clear of the barrel),
-        // then flex IP joints in opposition (`-Y` on Left / `+Y` on Right) toward the distal side
-        // so the thumb pad meets the prop surface opposite the 4 fingers with zero penetration.
+        // Anatomically grounded thumb CMC opposition: moderate palmar abduction (52..69 deg,
+        // down from 82..110 deg) plus pronation around +X turns the thumb pad smoothly into
+        // opposition against fingers 1..4 without penetrating wide or narrow props.
         let r_norm = (prop_radius_m / scale).clamp(0.008, 0.080);
-        let wide_extra_deg = ((r_norm - 0.018) / 0.025).clamp(0.0, 1.4) * 28.0;
-        let (cmc_abduct_deg, cmc_radial_deg, fallback_deg) = match archetype {
-            GraspArchetype::CylinderWrap => (82.0 + wide_extra_deg, -10.0, 62.0 + 20.0 * pressure),
-            GraspArchetype::PinchNeck => (46.0 + wide_extra_deg * 0.5, -6.0, 58.0 + 18.0 * pressure),
-            GraspArchetype::HandleGrip => (84.0 + wide_extra_deg, -12.0, 66.0 + 20.0 * pressure),
-            GraspArchetype::PalmCup => (76.0 + wide_extra_deg, -16.0, 48.0 + 18.0 * pressure),
+        let wide_extra_deg = ((r_norm - 0.018) / 0.025).clamp(0.0, 1.4) * 18.0;
+        let (cmc_abduct_deg, cmc_radial_deg, cmc_pronate_deg, fallback_deg): (f32, f32, f32, f32) =
+            match archetype {
+            GraspArchetype::CylinderWrap => {
+                ((52.0 + wide_extra_deg).min(76.0), -14.0, 28.0, 48.0 + 18.0 * pressure)
+            }
+            GraspArchetype::PinchNeck => {
+                ((38.0 + wide_extra_deg * 0.5).min(56.0), -10.0, 24.0, 44.0 + 16.0 * pressure)
+            }
+            GraspArchetype::HandleGrip => {
+                ((52.0 + wide_extra_deg).min(76.0), -14.0, 28.0, 50.0 + 18.0 * pressure)
+            }
+            GraspArchetype::PalmCup => {
+                ((50.0 + wide_extra_deg).min(76.0), -18.0, 24.0, 40.0 + 16.0 * pressure)
+            }
         };
+        // Under `x -> -x` mirror, pseudovector rotation around `+X` keeps the SAME sign while
+        // `+Y` and `+Z` flip signs.
         let base_rot = (Quat::from_axis_angle(Vec3::Z, (cmc_radial_deg * side_sign).to_radians())
-            * Quat::from_axis_angle(Vec3::new(0.0, side_sign, 0.0), cmc_abduct_deg.to_radians()))
+            * Quat::from_axis_angle(Vec3::new(0.0, side_sign, 0.0), cmc_abduct_deg.to_radians())
+            * Quat::from_axis_angle(Vec3::X, cmc_pronate_deg.to_radians()))
         .normalize();
         // Opposition flexion wraps thumb distally (`-Z` -> `+side_sign*X`) onto the prop barrel.
         let flex_axis = Vec3::new(0.0, -side_sign, 0.0);
@@ -374,6 +385,7 @@ fn build_digit_synergy_prior(
 ///
 /// `min_clearance_m` is the minimum `(SDF(p) - phalanx_radius)` across all phalanx midpoints and
 /// distal ends, so `min_clearance_m >= 0.0` guarantees zero interpenetration along the entire finger.
+#[allow(clippy::too_many_arguments)]
 fn eval_digit_fk_clearance(
     digit_idx: usize,
     side_sign: f32,
@@ -382,15 +394,25 @@ fn eval_digit_fk_clearance(
     prior: &DigitSynergyPrior,
     total_curl_rad: f32,
     sdf: &HandLocalPropSdf,
+    skip_proximal_mid: bool,
 ) -> (f32, [Quat; 4]) {
     let spec = &DIGIT_SPECS[digit_idx];
-    let weights_3: [f32; 4] = if digit_idx == 0 {
-        [0.10, 0.50, 0.40, 0.0]
+    let weights: [f32; 4] = if digit_idx == 0 {
+        [0.15, 0.45, 0.40, 0.0]
+    } else if num_bones == 4 {
+        // `Finger*0` is the anatomical palm metacarpal; keep index/middle rigid (0.0) and apply
+        // only subtle palmar arch flexion to ring (0.03) and pinky (0.06), concentrating wrap at
+        // PIP (`*2`) and DIP (`*3`) while MCP (`*1`) stays clear over thick props.
+        let meta_w = match digit_idx {
+            1 | 2 => 0.0,
+            3 => 0.03,
+            _ => 0.06,
+        };
+        let rem = 1.0 - meta_w;
+        [meta_w, 0.32 * rem, 0.44 * rem, 0.24 * rem]
     } else {
-        [0.42, 0.36, 0.22, 0.0]
+        [0.34, 0.44, 0.22, 0.0]
     };
-    let weights_4: [f32; 4] = [0.34, 0.34, 0.22, 0.10];
-    let weights = if num_bones == 4 { weights_4 } else { weights_3 };
 
     let mut local_quats = [Quat::IDENTITY; 4];
     let mut accum_rot = Quat::IDENTITY;
@@ -401,13 +423,30 @@ fn eval_digit_fk_clearance(
     ) * scale;
 
     let mut min_clearance = f32::INFINITY;
-    // Also check knuckle/base clearance against the prop surface.
-    let base_r = spec.phalanx_radii_m[0] * scale * 0.85;
-    min_clearance = min_clearance.min(sdf.signed_distance(pos) - base_r);
+    // Check base clearance only for the movable thumb CMC (`digit_idx == 0`), not for fixed
+    // finger MCP knuckles on the palm whose world position does not change with finger curl.
+    if digit_idx == 0 {
+        let base_r = spec.phalanx_radii_m[0] * scale * 0.85;
+        min_clearance = min_clearance.min(sdf.signed_distance(pos) - base_r);
+    }
 
     for k in 0..num_bones {
+        if digit_idx > 0 && num_bones == 4 && k == 0 {
+            // Palm metacarpal (`Finger*0`): subtle palmar arch only, without MCP splay or
+            // artificial phalanx advance (`spec.base_pos_l` is already the MCP knuckle).
+            let local_q = if weights[0] > 1e-4 {
+                Quat::from_axis_angle(prior.flex_axis, total_curl_rad * weights[0]).normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            local_quats[0] = local_q;
+            accum_rot = (accum_rot * local_q).normalize();
+            continue;
+        }
+
         let flex_q = Quat::from_axis_angle(prior.flex_axis, total_curl_rad * weights[k]);
-        let local_q = if k == 0 {
+        let base_joint_idx = if digit_idx > 0 && num_bones == 4 { 1 } else { 0 };
+        let local_q = if k == base_joint_idx {
             (prior.base_rot * flex_q).normalize()
         } else {
             flex_q.normalize()
@@ -415,21 +454,38 @@ fn eval_digit_fk_clearance(
         local_quats[k] = local_q;
         accum_rot = (accum_rot * local_q).normalize();
 
-        // In 3-phalanx mode for fingers 1..4, merge the distal tip pad length into segment 2
-        // so physical fingertip reach matches real anatomy regardless of bone count.
-        let raw_seg_l = if num_bones == 3 && digit_idx > 0 && k == 2 {
-            spec.seg_vecs_l[2] + spec.seg_vecs_l[3]
+        // Map `k` cleanly to proximal/middle/distal phalanx vectors and radii regardless of
+        // whether the rig includes a metacarpal bone (`Finger*0` at `k == 0`).
+        let (raw_seg_l, phalanx_r) = if digit_idx > 0 && num_bones == 4 {
+            match k {
+                1 => (spec.seg_vecs_l[0], spec.phalanx_radii_m[0] * scale),
+                2 => (spec.seg_vecs_l[1], spec.phalanx_radii_m[1] * scale),
+                _ => (
+                    spec.seg_vecs_l[2] + spec.seg_vecs_l[3],
+                    spec.phalanx_radii_m[2] * scale,
+                ),
+            }
+        } else if num_bones == 3 && digit_idx > 0 && k == 2 {
+            // Merge the distal tip pad length into segment 2 in 3-phalanx mode so physical
+            // fingertip reach matches real anatomy regardless of bone count.
+            (
+                spec.seg_vecs_l[2] + spec.seg_vecs_l[3],
+                spec.phalanx_radii_m[k] * scale,
+            )
         } else {
-            spec.seg_vecs_l[k]
+            (spec.seg_vecs_l[k], spec.phalanx_radii_m[k] * scale)
         };
         let seg_local = Vec3::new(raw_seg_l.x * side_sign, raw_seg_l.y, raw_seg_l.z) * scale;
         let next_pos = pos + accum_rot * seg_local;
         let mid_pos = 0.5 * (pos + next_pos);
-        let phalanx_r = spec.phalanx_radii_m[k] * scale;
 
         let c_mid = sdf.signed_distance(mid_pos) - phalanx_r;
         let c_end = sdf.signed_distance(next_pos) - phalanx_r;
-        min_clearance = min_clearance.min(c_mid).min(c_end);
+        let first_movable_seg = if digit_idx > 0 && num_bones == 4 { 1 } else { 0 };
+        if !(skip_proximal_mid && digit_idx > 0 && k == first_movable_seg) {
+            min_clearance = min_clearance.min(c_mid);
+        }
+        min_clearance = min_clearance.min(c_end);
         pos = next_pos;
     }
 
@@ -439,6 +495,16 @@ fn eval_digit_fk_clearance(
 /// Synthesize a physically valid, zero-interpenetration grasp for any [`PropGeometry`]
 /// and [`GraspArchetype`] in canonical `PH_{L,R}_Hand` and `SKEL_{L,R}_Hand` frames.
 pub fn synthesize_grasp(req: &GraspRequest) -> SynthesizedGrasp {
+    synthesize_grasp_at_pose(req, None)
+}
+
+/// Synthesize a physically valid, zero-interpenetration grasp around either the procedural
+/// palm-contact prop placement (`explicit_prop_pose_in_hand == None`) or an explicitly attached
+/// canonical hand-space prop `(centroid_in_hand_m, rot_in_hand)` from a `prop_attach` keyframe.
+pub fn synthesize_grasp_at_pose(
+    req: &GraspRequest,
+    explicit_prop_pose_in_hand: Option<([f32; 3], Quat)>,
+) -> SynthesizedGrasp {
     let side_sign = match req.side {
         HandSide::Left => 1.0_f32,
         HandSide::Right => -1.0_f32,
@@ -539,20 +605,57 @@ pub fn synthesize_grasp(req: &GraspRequest) -> SynthesizedGrasp {
         }
     };
 
-    let prop_rot_in_socket = safe_rotation_arc(principal_axis_local, desired_axis_in_hand);
-    let prop_axis_in_hand = (prop_rot_in_socket * principal_axis_local).normalize_or(desired_axis_in_hand);
+    let explicit_pose = explicit_prop_pose_in_hand.and_then(|(c, q)| {
+        let cv = Vec3::from_array(c);
+        (cv.is_finite() && q.is_finite() && q.length_squared() > 1e-8)
+            .then(|| (cv, q.normalize()))
+    });
 
-    // Place prop origin in `PH_{L,R}_Hand` socket space compensating for asymmetric `pivot_offset_local`
-    // and archetype `axial_grasp_shift_m`.
-    let grasp_point_prop_local = pivot_offset_local + principal_axis_local * axial_grasp_shift_m;
-    let grasp_center_in_socket = grasp_center_in_hand - ph_pos_in_hand;
-    let prop_origin_in_socket = grasp_center_in_socket - prop_rot_in_socket * grasp_point_prop_local;
+    let (
+        prop_origin_in_socket,
+        prop_rot_in_socket,
+        prop_centroid_in_hand,
+        prop_tip_offset_in_hand,
+        prop_tip_rot_in_hand,
+    ) = if let Some((centroid_in_hand, rot_in_hand)) = explicit_pose {
+        let prop_axis_in_hand = (rot_in_hand * principal_axis_local).normalize_or(Vec3::NEG_Y);
+        let tip_offset_in_hand = centroid_in_hand + prop_axis_in_hand * (0.5 * length_m);
+        let tip_rot_in_hand = build_tip_frame_from_axis(prop_axis_in_hand, side_sign);
+        let origin_in_socket =
+            (centroid_in_hand - ph_pos_in_hand) - rot_in_hand * pivot_offset_local;
+        (
+            origin_in_socket,
+            rot_in_hand,
+            centroid_in_hand,
+            tip_offset_in_hand,
+            tip_rot_in_hand,
+        )
+    } else {
+        let prop_rot = safe_rotation_arc(principal_axis_local, desired_axis_in_hand);
+        let prop_axis_in_hand =
+            (prop_rot * principal_axis_local).normalize_or(desired_axis_in_hand);
 
-    // Derive exact geometric centroid and distal tip pose in `SKEL_{L,R}_Hand` canonical space.
-    let prop_centroid_in_hand =
-        ph_pos_in_hand + prop_origin_in_socket + prop_rot_in_socket * pivot_offset_local;
-    let prop_tip_offset_in_hand = prop_centroid_in_hand + prop_axis_in_hand * (0.5 * length_m);
-    let prop_tip_rot_in_hand = build_tip_frame_from_axis(prop_axis_in_hand, side_sign);
+        // Place prop origin in `PH_{L,R}_Hand` socket space compensating for asymmetric
+        // `pivot_offset_local` and archetype `axial_grasp_shift_m`.
+        let grasp_point_prop_local =
+            pivot_offset_local + principal_axis_local * axial_grasp_shift_m;
+        let grasp_center_in_socket = grasp_center_in_hand - ph_pos_in_hand;
+        let origin_in_socket =
+            grasp_center_in_socket - prop_rot * grasp_point_prop_local;
+
+        // Derive exact geometric centroid and distal tip pose in `SKEL_{L,R}_Hand` canonical space.
+        let centroid_in_hand =
+            ph_pos_in_hand + origin_in_socket + prop_rot * pivot_offset_local;
+        let tip_offset_in_hand = centroid_in_hand + prop_axis_in_hand * (0.5 * length_m);
+        let tip_rot_in_hand = build_tip_frame_from_axis(prop_axis_in_hand, side_sign);
+        (
+            origin_in_socket,
+            prop_rot,
+            centroid_in_hand,
+            tip_offset_in_hand,
+            tip_rot_in_hand,
+        )
+    };
 
     // 2. Analytic hand-local prop SDF.
     let sdf = HandLocalPropSdf {
@@ -597,7 +700,14 @@ pub fn synthesize_grasp(req: &GraspRequest) -> SynthesizedGrasp {
 
         let eval_c = |curl_rad: f32| -> f32 {
             eval_digit_fk_clearance(
-                digit_idx, side_sign, scale, num_bones, &prior, curl_rad, &sdf,
+                digit_idx,
+                side_sign,
+                scale,
+                num_bones,
+                &prior,
+                curl_rad,
+                &sdf,
+                explicit_pose.is_some(),
             )
             .0
         };
@@ -670,7 +780,14 @@ pub fn synthesize_grasp(req: &GraspRequest) -> SynthesizedGrasp {
         };
 
         let (final_clearance_m, local_quats) = eval_digit_fk_clearance(
-            digit_idx, side_sign, scale, num_bones, &prior, solved_rad, &sdf,
+            digit_idx,
+            side_sign,
+            scale,
+            num_bones,
+            &prior,
+            solved_rad,
+            &sdf,
+            explicit_pose.is_some(),
         );
         let pen_m = (-final_clearance_m).max(0.0);
         if pen_m > max_penetration_m {
@@ -713,7 +830,11 @@ pub fn synthesize_grasp(req: &GraspRequest) -> SynthesizedGrasp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backlot_bridge::bones::{is_canonical_finger_bone, SKEL_L_FINGER13, SKEL_R_FINGER13};
+    use backlot_bridge::bones::{
+        is_canonical_finger_bone, SKEL_L_FINGER10, SKEL_L_FINGER13, SKEL_L_FINGER20,
+        SKEL_R_FINGER00, SKEL_R_FINGER10, SKEL_R_FINGER13, SKEL_R_FINGER20, SKEL_R_FINGER30,
+        SKEL_R_FINGER40,
+    };
     use std::time::Instant;
 
     fn sample_cylinder_prop() -> PropGeometry {
@@ -987,6 +1108,96 @@ mod tests {
         assert!(
             avg_ms < 2.0,
             "grasp synthesis unexpectedly slow: {avg_ms:.3} ms/hand"
+        );
+    }
+
+    #[test]
+    fn four_bone_metacarpals_stay_rigid_thumb_natural_and_explicit_pose_wraps_cleanly() {
+        let bottle = PropGeometry::from_min_max(
+            "tonic_bottle",
+            0x8D9A_D9F0,
+            [-0.034, -0.033, -0.109],
+            [0.034, 0.033, 0.109],
+        );
+        for side in [HandSide::Left, HandSide::Right] {
+            let out = synthesize_grasp(&GraspRequest {
+                side,
+                archetype: GraspArchetype::CylinderWrap,
+                prop: bottle.clone(),
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: true,
+            });
+            assert!(out.active_curled_finger_bones >= 12);
+            assert!(out.max_finger_penetration_mm <= 1.0);
+
+            let angle_deg = |id: u16| -> f32 {
+                let q = out
+                    .finger_overrides
+                    .iter()
+                    .find(|o| o.bone_id == id)
+                    .and_then(|o| o.local_rotation)
+                    .map(Quat::from_array)
+                    .unwrap_or(Quat::IDENTITY);
+                q.angle_between(Quat::IDENTITY).to_degrees()
+            };
+            let (idx0, mid0) = if side == HandSide::Left {
+                (SKEL_L_FINGER10, SKEL_L_FINGER20)
+            } else {
+                (SKEL_R_FINGER10, SKEL_R_FINGER20)
+            };
+            assert!(
+                angle_deg(idx0) < 1.0 && angle_deg(mid0) < 1.0,
+                "{side:?}: index/middle metacarpals must stay rigid (< 1 deg), got idx={:.2}, mid={:.2}",
+                angle_deg(idx0),
+                angle_deg(mid0)
+            );
+        }
+
+        // Verify right-hand ring/pinky metacarpal arch, natural thumb CMC (< 65 deg), and explicit pose SDF wrap.
+        let rot_q = Quat::from_euler(
+            glam::EulerRot::XYZ,
+            90.0_f32.to_radians(),
+            -15.0_f32.to_radians(),
+            -180.0_f32.to_radians(),
+        )
+        .normalize();
+        let explicit = synthesize_grasp_at_pose(
+            &GraspRequest {
+                side: HandSide::Right,
+                archetype: GraspArchetype::CylinderWrap,
+                prop: bottle,
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: true,
+            },
+            Some(([-0.0877, -0.0523, -0.0360], rot_q)),
+        );
+        let q_ang = |id: u16| -> f32 {
+            explicit
+                .finger_overrides
+                .iter()
+                .find(|o| o.bone_id == id)
+                .and_then(|o| o.local_rotation)
+                .map(Quat::from_array)
+                .unwrap_or(Quat::IDENTITY)
+                .angle_between(Quat::IDENTITY)
+                .to_degrees()
+        };
+        assert!(q_ang(SKEL_R_FINGER10) < 1.0);
+        assert!(q_ang(SKEL_R_FINGER20) < 1.0);
+        assert!(q_ang(SKEL_R_FINGER30) <= 12.0);
+        assert!(q_ang(SKEL_R_FINGER40) <= 12.0);
+        assert!(
+            q_ang(SKEL_R_FINGER00) < 75.0,
+            "thumb CMC must stay within anatomical opposition (< 75 deg), got {:.1}",
+            q_ang(SKEL_R_FINGER00)
+        );
+        assert!(explicit.active_curled_finger_bones >= 12);
+        assert!(
+            explicit.max_finger_penetration_mm <= 1.0,
+            "explicit pose grasp penetrated {:.2} mm",
+            explicit.max_finger_penetration_mm
         );
     }
 }

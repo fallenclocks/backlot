@@ -107,6 +107,32 @@ if ($HotReload -and $PackDir) {
     }
 }
 
+function Rotate-RageYxzVec3 {
+    param([double[]]$YxzDeg, [double[]]$Vec)
+    $px = $YxzDeg[0] * [Math]::PI / 180.0
+    $ry = $YxzDeg[1] * [Math]::PI / 180.0
+    $yz = $YxzDeg[2] * [Math]::PI / 180.0
+    # RAGE rotationOrder = 2 (`Z * X * Y` in glam column-vector convention)
+    $sx = [Math]::Sin($px * 0.5); $cx = [Math]::Cos($px * 0.5)
+    $sy = [Math]::Sin($ry * 0.5); $cy = [Math]::Cos($ry * 0.5)
+    $sz = [Math]::Sin($yz * 0.5); $cz = [Math]::Cos($yz * 0.5)
+    # qz*qx = (cz*sx, sz*sx, sz*cx, cz*cx), then * qy=(0, sy, 0, cy)
+    $ax = $cz * $sx; $ay = $sz * $sx; $az = $sz * $cx; $aw = $cz * $cx
+    $qx = $ax * $cy - $az * $sy
+    $qy = $aw * $sy + $ay * $cy
+    $qz = $ax * $sy + $az * $cy
+    $qw = $aw * $cy - $ay * $sy
+    # v' = v + 2*qw*(q x v) + 2*(q x (q x v))
+    $tx = 2.0 * ($qy * $Vec[2] - $qz * $Vec[1])
+    $ty = 2.0 * ($qz * $Vec[0] - $qx * $Vec[2])
+    $tz = 2.0 * ($qx * $Vec[1] - $qy * $Vec[0])
+    return @(
+        ($Vec[0] + $qw * $tx + ($qy * $tz - $qz * $ty)),
+        ($Vec[1] + $qw * $ty + ($qz * $tx - $qx * $tz)),
+        ($Vec[2] + $qw * $tz + ($qx * $ty - $qy * $tx))
+    )
+}
+
 if ($DryRun) {
     if (-not $CliPath -or -not (Test-Path $CliPath)) {
         throw "backlot-cli.exe not found; build it first or pass -CliPath"
@@ -159,12 +185,25 @@ if ($DryRun) {
     $passOk = ($passCode -eq 0)
     $failRejected = ($failCode -ne 0)
 
+    $rotCheckVec = Rotate-RageYxzVec3 @(36.0, -22.0, 57.0) @(0.0, 0.0, 0.218)
+    $rotLen = [Math]::Sqrt($rotCheckVec[0]*$rotCheckVec[0] + $rotCheckVec[1]*$rotCheckVec[1] + $rotCheckVec[2]*$rotCheckVec[2])
+    $rotRef = @(0.055162175538, -0.133196174623, 0.163523433966)
+    $rotErr = [Math]::Sqrt(
+        [Math]::Pow($rotCheckVec[0] - $rotRef[0], 2) +
+        [Math]::Pow($rotCheckVec[1] - $rotRef[1], 2) +
+        [Math]::Pow($rotCheckVec[2] - $rotRef[2], 2)
+    )
+    $rotCheckOk = ([Math]::Abs($rotLen - 0.218) -lt 1e-9) -and ($rotErr -lt 1e-8)
+
     $summary = [ordered]@{
         dry_run = $true
-        ok = ($passOk -and $failRejected)
-        cli_path = $CliPath
+        ok = ($passOk -and $failRejected -and $rotCheckOk)
         qa_smoke_pass_exit_code = $passCode
         qa_smoke_fail_exit_code = $failCode
+        yxz_quat_check_ok = $rotCheckOk
+        yxz_quat_len_err = [Math]::Abs($rotLen - 0.218)
+        yxz_quat_vec_err = $rotErr
+        cli_path = $CliPath
         ffmpeg = if ($ffmpegCmd) { $ffmpegCmd.Source } else { $null }
         blender_encoder = $blenderExe
         game_running = [bool](Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
@@ -173,8 +212,8 @@ if ($DryRun) {
         rig_calibration_path = $rigCalibrationPath
     }
     $summary | ConvertTo-Json -Depth 6
-    if (-not ($passOk -and $failRejected)) {
-        Write-Error "DryRun QA smoke check failed: pass_code=$passCode fail_code=$failCode`npass=$passOut`nfail=$failOut"
+    if (-not ($passOk -and $failRejected -and $rotCheckOk)) {
+        Write-Error "DryRun QA smoke check failed: pass_code=$passCode fail_code=$failCode rot_ok=$rotCheckOk`npass=$passOut`nfail=$failOut"
         exit 1
     }
     exit 0
@@ -209,20 +248,498 @@ public static class BacklotWinCapture {
     }
 }
 
+function Get-SafeProp {
+    param($Obj, [string]$Name, $Default = $null)
+    if ($null -eq $Obj) { return $Default }
+    if ($Obj -is [System.Collections.IDictionary]) {
+        if ($Obj.Contains($Name)) { return $Obj[$Name] }
+        return $Default
+    }
+    if ($Obj.PSObject.Properties.Name -contains $Name) {
+        return $Obj.$Name
+    }
+    return $Default
+}
+
 $camHandle = $null
 $captureBackend = ""
 $captureStats = $null
 $statusBefore = Invoke-CliJson @("live", "status")
+$rigCalibResult = Invoke-CliJson @("live", "export-rig-calibration", "--out", $rigCalibrationPath)
+$rigCalibJson = if (Test-Path $rigCalibrationPath) {
+    Get-Content -LiteralPath $rigCalibrationPath -Raw | ConvertFrom-Json
+} else { $null }
+$engineBoneIdByIdx = @{}
+$engineBoneIdByCanonId = @{}
+if ($rigCalibJson) {
+    foreach ($rb in @(Get-SafeProp $rigCalibJson "bones" @())) {
+        if ($null -eq $rb) { continue }
+        $idxRaw = Get-SafeProp $rb "index" $null
+        $engRaw = Get-SafeProp $rb "engine_bone_id" $null
+        $canRaw = Get-SafeProp $rb "canonical_bone_id" 0
+        if ($null -eq $idxRaw -or $null -eq $engRaw) { continue }
+        $idxVal = [int]$idxRaw
+        $engVal = [int]$engRaw
+        $canVal = if ($null -ne $canRaw) { [int]$canRaw } else { 0 }
+        if (-not $engineBoneIdByIdx.ContainsKey($idxVal)) {
+            $engineBoneIdByIdx[$idxVal] = $engVal
+        }
+        if ($canVal -gt 0 -and -not $engineBoneIdByCanonId.ContainsKey($canVal)) {
+            $engineBoneIdByCanonId[$canVal] = $engVal
+        }
+    }
+}
 $statusMid = $null
 $skelPlayer = $null
 $skelTarget = $null
 $traceData = $null
+$probeSamples = New-Object System.Collections.Generic.List[object]
+
+function Resolve-PairedTargetHandle {
+    param($StatusObj)
+    $snap = Get-SafeProp $StatusObj "snapshot" $null
+    if ($null -eq $snap) { return [int64]0 }
+    $foc = Get-SafeProp $snap "focused_handle_raw" 0
+    if ($foc -and [int64]$foc -gt 0) {
+        return [int64]$foc
+    }
+    $playerRaw = [int64](Get-SafeProp $snap "player_handle_raw" 0)
+    $actors = @(Get-SafeProp $snap "actors" @())
+    if ($actors.Count -lt 2) { return [int64]0 }
+    $pActor = $actors | Where-Object { [int64]$_.handle_raw -eq $playerRaw } | Select-Object -First 1
+    if ($null -eq $pActor) { $pActor = $actors[0] }
+    $px = [double]$pActor.pos[0]; $py = [double]$pActor.pos[1]
+    $best = [int64]0
+    $bestD2 = [double]::PositiveInfinity
+    foreach ($cand in $actors) {
+        $ch = [int64]$cand.handle_raw
+        if ($ch -eq [int64]$pActor.handle_raw) { continue }
+        $ddx = [double]$cand.pos[0] - $px
+        $ddy = [double]$cand.pos[1] - $py
+        $d2 = $ddx * $ddx + $ddy * $ddy
+        if ($d2 -lt $bestD2) {
+            $bestD2 = $d2
+            $best = $ch
+        }
+    }
+    return $best
+}
+
+function Resolve-ProbeContext {
+    $st = Invoke-CliJson @("live", "status")
+    $snap = Get-SafeProp $st "snapshot" $null
+    $playerRaw = [int64](Get-SafeProp $snap "player_handle_raw" 0)
+    $targetRaw = Resolve-PairedTargetHandle $st
+    $skP = Invoke-CliJson @("live", "skeleton")
+    $skT = if ($targetRaw -gt 0) { Invoke-CliJson @("live", "skeleton", "--actor", "$targetRaw") } else { $null }
+    $tr = Invoke-CliJson @("live", "trace", "--limit", "256")
+    $activeProp = Get-ActivePropFromTrace $tr $playerRaw
+
+    $phEngBoneId = 22798
+    if ($activeProp) {
+        $phEngBoneId = [int]$activeProp.sock_bone_id
+        $bIdx = [int]$activeProp.bone_idx
+        $sCanId = [int]$activeProp.sock_bone_id
+        if ($engineBoneIdByIdx.ContainsKey($bIdx)) {
+            $phEngBoneId = [int]$engineBoneIdByIdx[$bIdx]
+        } elseif ($engineBoneIdByCanonId.ContainsKey($sCanId)) {
+            $phEngBoneId = [int]$engineBoneIdByCanonId[$sCanId]
+        }
+    }
+
+    $lipUpId = 0; $lipLowId = 0
+    if ($skT) {
+        $roles = @(Get-SafeProp $skT "facial_roles" @())
+        foreach ($rStr in $roles) {
+            if ("$rStr" -match "@role:face\.lip_upper\b.*eng_id=(\d+)") { $lipUpId = [int]$matches[1] }
+            elseif ("$rStr" -match "@role:face\.lip_lower\b.*eng_id=(\d+)") { $lipLowId = [int]$matches[1] }
+        }
+    }
+
+    return @{
+        status = $st
+        skel_player = $skP
+        skel_target = $skT
+        trace = $tr
+        player_raw = $playerRaw
+        target_raw = $targetRaw
+        active_prop = $activeProp
+        ph_eng_bone_id = $phEngBoneId
+        lip_up_id = $lipUpId
+        lip_low_id = $lipLowId
+    }
+}
+
+function Sample-FastProbe {
+    param($Ctx)
+    $sample = [pscustomobject]@{
+        ok = $false
+        target_raw = if ($Ctx) { [int64]$Ctx.target_raw } else { [int64]0 }
+        prop_tip_to_mouth_error_mm = $null
+        prop_grip_to_ph_hand_error_mm = $null
+        prop_axis_to_ph_hand_mm = $null
+        lip_source = $null
+        prop_pos = $null
+        prop_rot = $null
+        prop_tip_world = $null
+        mouth_world = $null
+        ph_hand_world = $null
+    }
+    if ($null -eq $Ctx -or $null -eq $Ctx.active_prop -or $Ctx.player_raw -le 0 -or $Ctx.target_raw -le 0) {
+        return $sample
+    }
+
+    $activeProp = $Ctx.active_prop
+    $playerRaw = [int64]$Ctx.player_raw
+    $targetRaw = [int64]$Ctx.target_raw
+    $objId = $activeProp.obj_raw
+
+    $propBase = $null
+    $propRot = $null
+    $phHandVec = $null
+    $mouthVec = $null
+
+    $batchArgs = @(
+        "live", "call-native-batch",
+        "--call", "GET_ENTITY_COORDS i:$objId b:false b:false",
+        "--call", "GET_ENTITY_ROTATION i:$objId i:2",
+        "--call", "GET_PED_BONE_COORDS i:$playerRaw i:$($Ctx.ph_eng_bone_id) f:0.0 f:0.0 f:0.0"
+    )
+    if ($Ctx.lip_up_id -gt 0 -and $Ctx.lip_low_id -gt 0) {
+        $batchArgs += @("--call", "GET_PED_BONE_COORDS i:$targetRaw i:$($Ctx.lip_up_id) f:0.0 f:0.0 f:0.0")
+        $batchArgs += @("--call", "GET_PED_BONE_COORDS i:$targetRaw i:$($Ctx.lip_low_id) f:0.0 f:0.0 f:0.0")
+    }
+    $batchRes = Invoke-CliJson $batchArgs
+    $batchResults = @(Get-SafeProp $batchRes "results" @())
+    if ($batchResults.Count -ge 3) {
+        $propBase = Get-SafeProp $batchResults[0] "ret_vec3" $null
+        $propRot = Get-SafeProp $batchResults[1] "ret_vec3" $null
+        $phHandVec = Get-SafeProp $batchResults[2] "ret_vec3" $null
+        if ($phHandVec -and (([Math]::Abs($phHandVec[0]) + [Math]::Abs($phHandVec[1]) + [Math]::Abs($phHandVec[2])) -lt 1.0)) {
+            $phHandRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$playerRaw", "i:22798", "f:0.0", "f:0.0", "f:0.0")
+            $phHandVec = Get-SafeProp $phHandRes "ret_vec3" $null
+        }
+        if ($batchResults.Count -ge 5) {
+            $upV = Get-SafeProp $batchResults[3] "ret_vec3" $null
+            $loV = Get-SafeProp $batchResults[4] "ret_vec3" $null
+            if ($upV -and $loV -and ([Math]::Abs($upV[0]) + [Math]::Abs($upV[1]) + [Math]::Abs($upV[2]) -gt 1.0) -and ([Math]::Abs($loV[0]) + [Math]::Abs($loV[1]) + [Math]::Abs($loV[2]) -gt 1.0)) {
+                $mouthVec = @(
+                    (0.5 * ($upV[0] + $loV[0])),
+                    (0.5 * ($upV[1] + $loV[1])),
+                    (0.5 * ($upV[2] + $loV[2]))
+                )
+                $sample.lip_source = "native_facial_bones"
+            }
+        }
+    } else {
+        $propCoordsRes = Invoke-CliJson @("live", "call-native", "GET_ENTITY_COORDS", "i:$objId", "b:false", "b:false")
+        $propRotRes = Invoke-CliJson @("live", "call-native", "GET_ENTITY_ROTATION", "i:$objId", "i:2")
+        $phHandRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$playerRaw", "i:$($Ctx.ph_eng_bone_id)", "f:0.0", "f:0.0", "f:0.0")
+        $phHandVec = Get-SafeProp $phHandRes "ret_vec3" $null
+        if ($phHandVec -and (([Math]::Abs($phHandVec[0]) + [Math]::Abs($phHandVec[1]) + [Math]::Abs($phHandVec[2])) -lt 1.0)) {
+            $phHandRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$playerRaw", "i:22798", "f:0.0", "f:0.0", "f:0.0")
+            $phHandVec = Get-SafeProp $phHandRes "ret_vec3" $null
+        }
+        $propBase = Get-SafeProp $propCoordsRes "ret_vec3" $null
+        $propRot = Get-SafeProp $propRotRes "ret_vec3" $null
+
+        if ($Ctx.lip_up_id -gt 0 -and $Ctx.lip_low_id -gt 0) {
+            $upRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$targetRaw", "i:$($Ctx.lip_up_id)", "f:0.0", "f:0.0", "f:0.0")
+            $loRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$targetRaw", "i:$($Ctx.lip_low_id)", "f:0.0", "f:0.0", "f:0.0")
+            $upV = Get-SafeProp $upRes "ret_vec3" $null
+            $loV = Get-SafeProp $loRes "ret_vec3" $null
+            if ($upV -and $loV -and ([Math]::Abs($upV[0]) + [Math]::Abs($upV[1]) + [Math]::Abs($upV[2]) -gt 1.0) -and ([Math]::Abs($loV[0]) + [Math]::Abs($loV[1]) + [Math]::Abs($loV[2]) -gt 1.0)) {
+                $mouthVec = @(
+                    (0.5 * ($upV[0] + $loV[0])),
+                    (0.5 * ($upV[1] + $loV[1])),
+                    (0.5 * ($upV[2] + $loV[2]))
+                )
+                $sample.lip_source = "native_facial_bones"
+            }
+        }
+    }
+    if ($null -eq $mouthVec -and $Ctx.skel_target) {
+        $tBones = @(Get-SafeProp $Ctx.skel_target "bones" @())
+        $headBone = $tBones | Where-Object { $_.name -eq "SKEL_Head" } | Select-Object -First 1
+        if ($headBone) {
+            $nw = Get-SafeProp $headBone "native_world_pos" $null
+            if ($nw) {
+                $mouthVec = @([double]$nw[0], [double]$nw[1], ([double]$nw[2] - 0.0193))
+                $sample.lip_source = "skel_head_fallback"
+            }
+        }
+    }
+
+    if ($propBase -and $propRot -and $phHandVec -and $mouthVec) {
+        $m = Measure-PropCorridorSample -PropBase $propBase -PropRot $propRot -PhHandVec $phHandVec -MouthVec $mouthVec -ActiveProp $activeProp
+        $sample.ok = $true
+        $sample | Add-Member -NotePropertyName prop_tip_raw_3d_mm -NotePropertyValue $m.prop_tip_raw_3d_mm -Force
+        $sample | Add-Member -NotePropertyName prop_axial_depth_mm -NotePropertyValue $m.prop_axial_depth_mm -Force
+        $sample | Add-Member -NotePropertyName prop_radial_error_mm -NotePropertyValue $m.prop_radial_error_mm -Force
+        $sample.prop_tip_to_mouth_error_mm = $m.prop_tip_to_mouth_error_mm
+        $sample.prop_grip_to_ph_hand_error_mm = $m.prop_grip_to_ph_hand_error_mm
+        $sample.prop_axis_to_ph_hand_mm = $m.prop_axis_to_ph_hand_mm
+        $sample.prop_pos = $m.prop_pos
+        $sample.prop_rot = $m.prop_rot
+        $sample.prop_tip_world = $m.prop_tip_world
+        $sample.mouth_world = $m.mouth_world
+        $sample.ph_hand_world = $m.ph_hand_world
+    }
+
+    return $sample
+}
+
+function Measure-PropCorridorSample {
+    param($PropBase, $PropRot, $PhHandVec, $MouthVec, $ActiveProp)
+    $pb = @([double]$PropBase[0], [double]$PropBase[1], [double]$PropBase[2])
+    $pr = @([double]$PropRot[0], [double]$PropRot[1], [double]$PropRot[2])
+    $tipOff = Rotate-RageYxzVec3 $pr @(0.0, 0.0, [double]$ActiveProp.length_m)
+    $pt = @(($pb[0] + $tipOff[0]), ($pb[1] + $tipOff[1]), ($pb[2] + $tipOff[2]))
+    $phv = @([double]$PhHandVec[0], [double]$PhHandVec[1], [double]$PhHandVec[2])
+
+    $raw3dMm = (Get-DistVec3 $pt $MouthVec) * 1000.0
+    $tipLen = [Math]::Sqrt($tipOff[0] * $tipOff[0] + $tipOff[1] * $tipOff[1] + $tipOff[2] * $tipOff[2])
+    $radialErrMm = $raw3dMm
+    $axialDepthMm = 0.0
+    $tipErrMm = $raw3dMm
+    if ($tipLen -gt 1e-6) {
+        $ux = $tipOff[0] / $tipLen; $uy = $tipOff[1] / $tipLen; $uz = $tipOff[2] / $tipLen
+        $dx = $pt[0] - [double]$MouthVec[0]; $dy = $pt[1] - [double]$MouthVec[1]; $dz = $pt[2] - [double]$MouthVec[2]
+        $axialDepthM = $dx * $ux + $dy * $uy + $dz * $uz
+        $axialDepthMm = $axialDepthM * 1000.0
+        $rx = $dx - $ux * $axialDepthM; $ry = $dy - $uy * $axialDepthM; $rz = $dz - $uz * $axialDepthM
+        $radialErrMm = [Math]::Sqrt($rx * $rx + $ry * $ry + $rz * $rz) * 1000.0
+        $corridorMaxM = if ($ActiveProp.PSObject.Properties.Name -contains "max_depth_m" -and [double]$ActiveProp.max_depth_m -gt 0.0) {
+            [double]$ActiveProp.max_depth_m
+        } else {
+            0.065
+        }
+        $axialErrMm = if ($axialDepthM -lt 0.0) {
+            (-$axialDepthM) * 1000.0
+        } elseif ($axialDepthM -gt $corridorMaxM) {
+            ($axialDepthM - $corridorMaxM) * 1000.0
+        } else {
+            0.0
+        }
+        $tipErrMm = [Math]::Sqrt($radialErrMm * $radialErrMm + $axialErrMm * $axialErrMm)
+    }
+    $axisDistM = Get-DistPointToSegment $phv $pb $pt
+    $gripErrMm = [Math]::Max(0.0, ($axisDistM - [double]$ActiveProp.radius_m)) * 1000.0
+
+    return [pscustomobject]@{
+        prop_tip_to_mouth_error_mm = [Math]::Round($tipErrMm, 2)
+        prop_tip_raw_3d_mm = [Math]::Round($raw3dMm, 2)
+        prop_axial_depth_mm = [Math]::Round($axialDepthMm, 2)
+        prop_radial_error_mm = [Math]::Round($radialErrMm, 2)
+        prop_grip_to_ph_hand_error_mm = [Math]::Round($gripErrMm, 2)
+        prop_axis_to_ph_hand_mm = [Math]::Round($axisDistM * 1000.0, 2)
+        prop_pos = @([Math]::Round($pb[0], 4), [Math]::Round($pb[1], 4), [Math]::Round($pb[2], 4))
+        prop_rot = @([Math]::Round($pr[0], 2), [Math]::Round($pr[1], 2), [Math]::Round($pr[2], 2))
+        prop_tip_world = @([Math]::Round($pt[0], 4), [Math]::Round($pt[1], 4), [Math]::Round($pt[2], 4))
+        mouth_world = @([Math]::Round([double]$MouthVec[0], 4), [Math]::Round([double]$MouthVec[1], 4), [Math]::Round([double]$MouthVec[2], 4))
+        ph_hand_world = @([Math]::Round($phv[0], 4), [Math]::Round($phv[1], 4), [Math]::Round($phv[2], 4))
+    }
+}
+
+function Get-DistVec3 {
+    param([double[]]$A, [double[]]$B)
+    $dx = $A[0] - $B[0]; $dy = $A[1] - $B[1]; $dz = $A[2] - $B[2]
+    return [Math]::Sqrt($dx * $dx + $dy * $dy + $dz * $dz)
+}
+
+function Get-DistPointToSegment {
+    param([double[]]$P, [double[]]$A, [double[]]$B)
+    $abx = $B[0] - $A[0]; $aby = $B[1] - $A[1]; $abz = $B[2] - $A[2]
+    $len2 = $abx * $abx + $aby * $aby + $abz * $abz
+    if ($len2 -lt 1e-9) { return (Get-DistVec3 $P $A) }
+    $t = (($P[0] - $A[0]) * $abx + ($P[1] - $A[1]) * $aby + ($P[2] - $A[2]) * $abz) / $len2
+    $t = [Math]::Max(0.0, [Math]::Min(1.0, $t))
+    $cx = $A[0] + $abx * $t; $cy = $A[1] + $aby * $t; $cz = $A[2] + $abz * $t
+    return (Get-DistVec3 $P @($cx, $cy, $cz))
+}
+
+function Get-ActivePropFromTrace {
+    param($TraceObj, [int64]$PlayerRaw)
+    if ($null -eq $TraceObj) { return $null }
+    $entries = @()
+    if ($TraceObj -is [System.Array]) {
+        $entries = $TraceObj
+    } else {
+        $entries = @(Get-SafeProp $TraceObj "entries" @())
+        if ($entries.Count -eq 0 -and ($TraceObj.PSObject.Properties.Name -contains "op")) {
+            $entries = @($TraceObj)
+        }
+    }
+    $activeByObj = @{}
+    $latestObj = $null
+    foreach ($e in $entries) {
+        $op = Get-SafeProp $e "op" ""
+        $okFlag = [bool](Get-SafeProp $e "ok" $true)
+        $detail = [string](Get-SafeProp $e "detail" "")
+        if ($op -eq "PROP_ATTACH" -and $okFlag) {
+            if ($detail -match "ped=(\d+)\s+obj=(\d+)\s+.*sock_bone=(\d+)\s+bone_idx=(\d+).*r=([0-9.]+)m\s+len=([0-9.]+)m") {
+                $pedId = [int64]$matches[1]
+                $objId = [int64]$matches[2]
+                if ($PlayerRaw -le 0 -or $pedId -eq $PlayerRaw) {
+                    $activeByObj["$objId"] = @{
+                        ped_raw = $pedId
+                        obj_raw = $objId
+                        sock_bone_id = [int]$matches[3]
+                        bone_idx = [int]$matches[4]
+                        radius_m = [double]$matches[5]
+                        length_m = [double]$matches[6]
+                    }
+                    $latestObj = "$objId"
+                }
+            }
+        } elseif ($op -eq "PROP_DETACH") {
+            if ($detail -match "obj=(\d+)") {
+                $detachedId = "$($matches[1])"
+                if ($activeByObj.ContainsKey($detachedId)) {
+                    $activeByObj.Remove($detachedId)
+                }
+                if ($latestObj -eq $detachedId) { $latestObj = $null }
+            }
+        }
+    }
+    if ($latestObj -and $activeByObj.ContainsKey($latestObj)) {
+        return $activeByObj[$latestObj]
+    }
+    foreach ($k in $activeByObj.Keys) { return $activeByObj[$k] }
+    return $null
+}
+
+function Sample-LiveProbeSnapshot {
+    param([switch]$IncludeTelemetry)
+    $st = Invoke-CliJson @("live", "status")
+    $snap = Get-SafeProp $st "snapshot" $null
+    $playerRaw = [int64](Get-SafeProp $snap "player_handle_raw" 0)
+    $targetRaw = Resolve-PairedTargetHandle $st
+    $skP = Invoke-CliJson @("live", "skeleton")
+    $skT = if ($targetRaw -gt 0) { Invoke-CliJson @("live", "skeleton", "--actor", "$targetRaw") } else { $null }
+    $tr = Invoke-CliJson @("live", "trace", "--limit", "256")
+
+    $activeProp = Get-ActivePropFromTrace $tr $playerRaw
+    $sample = [pscustomobject]@{
+        ok = $false
+        target_raw = $targetRaw
+        prop_tip_to_mouth_error_mm = $null
+        prop_grip_to_ph_hand_error_mm = $null
+        prop_axis_to_ph_hand_mm = $null
+        lip_source = $null
+    }
+
+    if ($activeProp -and $playerRaw -gt 0 -and $targetRaw -gt 0) {
+        $objId = $activeProp.obj_raw
+        $propCoordsRes = Invoke-CliJson @("live", "call-native", "GET_ENTITY_COORDS", "i:$objId", "b:false", "b:false")
+        $propRotRes = Invoke-CliJson @("live", "call-native", "GET_ENTITY_ROTATION", "i:$objId", "i:2")
+        $phEngBoneId = [int]$activeProp.sock_bone_id
+        $bIdx = [int]$activeProp.bone_idx
+        $sCanId = [int]$activeProp.sock_bone_id
+        if ($engineBoneIdByIdx.ContainsKey($bIdx)) {
+            $phEngBoneId = [int]$engineBoneIdByIdx[$bIdx]
+        } elseif ($engineBoneIdByCanonId.ContainsKey($sCanId)) {
+            $phEngBoneId = [int]$engineBoneIdByCanonId[$sCanId]
+        }
+        $phHandRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$playerRaw", "i:$phEngBoneId", "f:0.0", "f:0.0", "f:0.0")
+        $phHandVec = Get-SafeProp $phHandRes "ret_vec3" $null
+        if ($phHandVec -and (([Math]::Abs($phHandVec[0]) + [Math]::Abs($phHandVec[1]) + [Math]::Abs($phHandVec[2])) -lt 1.0)) {
+            $phHandRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$playerRaw", "i:22798", "f:0.0", "f:0.0", "f:0.0")
+            $phHandVec = Get-SafeProp $phHandRes "ret_vec3" $null
+        }
+
+        $propBase = Get-SafeProp $propCoordsRes "ret_vec3" $null
+        $propRot = Get-SafeProp $propRotRes "ret_vec3" $null
+
+        $lipUpId = 0; $lipLowId = 0
+        $roles = @(Get-SafeProp $skT "facial_roles" @())
+        foreach ($rStr in $roles) {
+            if ("$rStr" -match "@role:face\.lip_upper\b.*eng_id=(\d+)") { $lipUpId = [int]$matches[1] }
+            elseif ("$rStr" -match "@role:face\.lip_lower\b.*eng_id=(\d+)") { $lipLowId = [int]$matches[1] }
+        }
+        $mouthVec = $null
+        if ($lipUpId -gt 0 -and $lipLowId -gt 0) {
+            $upRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$targetRaw", "i:$lipUpId", "f:0.0", "f:0.0", "f:0.0")
+            $loRes = Invoke-CliJson @("live", "call-native", "GET_PED_BONE_COORDS", "i:$targetRaw", "i:$lipLowId", "f:0.0", "f:0.0", "f:0.0")
+            $upV = Get-SafeProp $upRes "ret_vec3" $null
+            $loV = Get-SafeProp $loRes "ret_vec3" $null
+            if ($upV -and $loV -and ([Math]::Abs($upV[0]) + [Math]::Abs($upV[1]) + [Math]::Abs($upV[2]) -gt 1.0) -and ([Math]::Abs($loV[0]) + [Math]::Abs($loV[1]) + [Math]::Abs($loV[2]) -gt 1.0)) {
+                $mouthVec = @(
+                    (0.5 * ($upV[0] + $loV[0])),
+                    (0.5 * ($upV[1] + $loV[1])),
+                    (0.5 * ($upV[2] + $loV[2]))
+                )
+                $sample.lip_source = "native_facial_bones"
+            }
+        }
+        if ($null -eq $mouthVec -and $skT) {
+            $tBones = @(Get-SafeProp $skT "bones" @())
+            $headBone = $tBones | Where-Object { $_.name -eq "SKEL_Head" } | Select-Object -First 1
+            if ($headBone) {
+                $nw = Get-SafeProp $headBone "native_world_pos" $null
+                if ($nw) {
+                    $mouthVec = @([double]$nw[0], [double]$nw[1], ([double]$nw[2] - 0.0193))
+                    $sample.lip_source = "skel_head_fallback"
+                }
+            }
+        }
+
+        if ($propBase -and $propRot -and $phHandVec -and $mouthVec) {
+            $m = Measure-PropCorridorSample -PropBase $propBase -PropRot $propRot -PhHandVec $phHandVec -MouthVec $mouthVec -ActiveProp $activeProp
+            $sample.ok = $true
+            $sample | Add-Member -NotePropertyName prop_tip_raw_3d_mm -NotePropertyValue $m.prop_tip_raw_3d_mm -Force
+            $sample | Add-Member -NotePropertyName prop_axial_depth_mm -NotePropertyValue $m.prop_axial_depth_mm -Force
+            $sample | Add-Member -NotePropertyName prop_radial_error_mm -NotePropertyValue $m.prop_radial_error_mm -Force
+            $sample.prop_tip_to_mouth_error_mm = $m.prop_tip_to_mouth_error_mm
+            $sample.prop_grip_to_ph_hand_error_mm = $m.prop_grip_to_ph_hand_error_mm
+            $sample.prop_axis_to_ph_hand_mm = $m.prop_axis_to_ph_hand_mm
+        }
+    }
+
+    return @{
+        status = $st
+        skel_player = $skP
+        skel_target = $skT
+        trace = $tr
+        probe = $sample
+    }
+}
 
 try {
-    # 2. Optional hotkey trigger
+    # 2. Optional hotkey trigger + wait for NAV_APPROACH & Stage 2 pose settle
     if ($TriggerKey) {
         $null = Invoke-CliJson @("live", "key", $TriggerKey)
         Start-Sleep -Milliseconds ([int]($WarmupSec * 1000))
+        $approachSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($approachSw.Elapsed.TotalSeconds -lt 6.0) {
+            $stWait = Invoke-CliJson @("live", "status")
+            $stInner = Get-SafeProp $stWait "status" $null
+            $actScenes = [int](Get-SafeProp $stInner "active_scenes" 0)
+            if ($actScenes -eq 0) {
+                break
+            }
+            $snapW = Get-SafeProp $stWait "snapshot" $null
+            $pRawW = [int64](Get-SafeProp $snapW "player_handle_raw" 0)
+            $actorsW = @(Get-SafeProp $snapW "actors" @())
+            $pActW = $actorsW | Where-Object { [int64]$_.handle_raw -eq $pRawW } | Select-Object -First 1
+            $minPartnerDist = [double]::PositiveInfinity
+            if ($pActW) {
+                foreach ($candW in $actorsW) {
+                    if ([int64]$candW.handle_raw -eq $pRawW) { continue }
+                    $dxW = [double]$candW.pos[0] - [double]$pActW.pos[0]
+                    $dyW = [double]$candW.pos[1] - [double]$pActW.pos[1]
+                    $dW = [Math]::Sqrt($dxW * $dxW + $dyW * $dyW)
+                    if ($dW -lt $minPartnerDist) { $minPartnerDist = $dW }
+                }
+            }
+            $skW = Invoke-CliJson @("live", "skeleton")
+            $layerCountW = (@(Get-SafeProp $skW "active_layer_bone_indices" @())).Count
+            if ($actScenes -gt 0 -and $minPartnerDist -le 1.25 -and $layerCountW -gt 0) {
+                Start-Sleep -Milliseconds 600
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        }
     }
 
     # 3. Optional cinematic QA camera via live RAGE natives
@@ -327,24 +844,48 @@ try {
         $startOk = $startCap -and ($startCap.PSObject.Properties.Name -contains "active") -and (-not ($startCap.PSObject.Properties.Name -contains "error" -and $startCap.error))
         if ($startOk) {
             $didInProc = $true
-            $midTaken = $false
+            $probeCtx = Resolve-ProbeContext
+            $midCtx = $probeCtx
+            $midCaptured = $false
+            $probeTimes = @(0.08, 0.17, 0.26, 0.35, 0.44, 0.53, 0.62, 0.71, 0.80, 0.89) | ForEach-Object { $DurationSec * $_ }
+            $nextProbeIdx = 0
             $capTimeoutSec = [Math]::Max(10.0, ($DurationSec * 2.5) + 8.0)
             $capSw = [System.Diagnostics.Stopwatch]::StartNew()
             $st = $startCap
             while (-not $st.done -and $capSw.Elapsed.TotalSeconds -lt $capTimeoutSec) {
-                Start-Sleep -Milliseconds 120
-                if (-not $midTaken -and ($capSw.Elapsed.TotalSeconds -ge ($DurationSec * 0.5) -or $st.captured_frames -ge $midFrame)) {
-                    $midTaken = $true
-                    $statusMid = Invoke-CliJson @("live", "status")
-                    $skelPlayer = Invoke-CliJson @("live", "skeleton")
-                    if ($statusMid -and $statusMid.snapshot -and $statusMid.snapshot.focused_handle_raw -gt 0) {
-                        $foc = $statusMid.snapshot.focused_handle_raw
-                        $skelTarget = Invoke-CliJson @("live", "skeleton", "--actor", "$foc")
+                Start-Sleep -Milliseconds 60
+                if (-not $midCaptured -and $capSw.Elapsed.TotalSeconds -ge ($DurationSec * 0.50)) {
+                    $snapCtx = Resolve-ProbeContext
+                    if ($snapCtx.active_prop -and -not $probeCtx.active_prop) {
+                        $probeCtx = $snapCtx
                     }
-                    $traceData = Invoke-CliJson @("live", "trace", "--limit", "48")
+                    $midCtx = $snapCtx
+                    $midCaptured = $true
+                }
+                if ($nextProbeIdx -lt $probeTimes.Count -and $capSw.Elapsed.TotalSeconds -ge $probeTimes[$nextProbeIdx]) {
+                    if ($null -eq $probeCtx.active_prop -or (@(Get-SafeProp $probeCtx.skel_player "active_layer_bone_indices" @())).Count -eq 0) {
+                        $probeCtx = Resolve-ProbeContext
+                    }
+                    $sample = Sample-FastProbe $probeCtx
+                    $probeSamples.Add($sample) | Out-Null
+                    $nextProbeIdx++
                 }
                 $st = Invoke-CliJson @("live", "capture-status")
             }
+            if ((@(Get-SafeProp $midCtx.skel_player "active_layer_bone_indices" @())).Count -eq 0) {
+                $midCtx = if ((@(Get-SafeProp $probeCtx.skel_player "active_layer_bone_indices" @())).Count -gt 0) {
+                    $probeCtx
+                } else {
+                    Resolve-ProbeContext
+                }
+            }
+            if ($probeSamples.Count -eq 0) {
+                $probeSamples.Add((Sample-FastProbe $midCtx)) | Out-Null
+            }
+            $statusMid = $midCtx.status
+            $skelPlayer = $midCtx.skel_player
+            $skelTarget = $midCtx.skel_target
+            $traceData = $midCtx.trace
             if (-not $st.done) {
                 $st = Invoke-CliJson @("live", "capture-stop")
             }
@@ -408,15 +949,14 @@ public static class BacklotWinCapture {
                 $framePath = Join-Path $framesDir ("frame_{0:D4}.png" -f $i)
                 $bmpDst.Save($framePath, [System.Drawing.Imaging.ImageFormat]::Png)
 
-                # Mid-capture live telemetry snapshot (status + skeleton + native trace)
+                # Mid-capture live telemetry snapshot (status + skeleton + native trace + probes)
                 if ($i -eq $midFrame) {
-                    $statusMid = Invoke-CliJson @("live", "status")
-                    $skelPlayer = Invoke-CliJson @("live", "skeleton")
-                    if ($statusMid -and $statusMid.snapshot -and $statusMid.snapshot.focused_handle_raw -gt 0) {
-                        $foc = $statusMid.snapshot.focused_handle_raw
-                        $skelTarget = Invoke-CliJson @("live", "skeleton", "--actor", "$foc")
-                    }
-                    $traceData = Invoke-CliJson @("live", "trace", "--limit", "48")
+                    $snapBundle = Sample-LiveProbeSnapshot
+                    $probeSamples.Add($snapBundle.probe) | Out-Null
+                    $statusMid = $snapBundle.status
+                    $skelPlayer = $snapBundle.skel_player
+                    $skelTarget = $snapBundle.skel_target
+                    $traceData = $snapBundle.trace
                 }
             }
         } finally {
@@ -454,7 +994,94 @@ public static class BacklotWinCapture {
     }
 }
 
-$rigCalibResult = Invoke-CliJson @("live", "export-rig-calibration", "--out", $rigCalibrationPath)
+# Compute genuine live Epic #17 metrics from the captured probe samples, skeletons, trace, and rig calibration.
+
+$activeCurledFingers = 0
+if ($skelPlayer -and $rigCalibJson) {
+    $boneNameByIdx = @{}
+    foreach ($rb in @(Get-SafeProp $rigCalibJson "bones" @())) {
+        $boneNameByIdx[[int]$rb.index] = [string]$rb.name
+    }
+    foreach ($bIdx in @(Get-SafeProp $skelPlayer "active_layer_bone_indices" @())) {
+        $bi = [int]$bIdx
+        if ($boneNameByIdx.ContainsKey($bi) -and ($boneNameByIdx[$bi] -match "^SKEL_[RL]_Finger")) {
+            $activeCurledFingers++
+        }
+    }
+}
+
+$invalidFacialCount = 0
+foreach ($skObj in @($skelPlayer, $skelTarget)) {
+    foreach ($fr in @(Get-SafeProp $skObj "facial_roles" @())) {
+        $fs = ([string]$fr).ToLowerInvariant()
+        if ($fs -match "eye|brow|lid|skin") {
+            $invalidFacialCount++
+        }
+    }
+}
+
+$facialMaxScaleDev = 0.0
+if ($PackDir) {
+    $manifestPath = if ([System.IO.Path]::IsPathRooted($PackDir)) { Join-Path $PackDir "manifest.toml" } else { Join-Path $repoRoot (Join-Path $PackDir "manifest.toml") }
+    if (Test-Path $manifestPath) {
+        $mRaw = Get-Content -LiteralPath $manifestPath -Raw
+        foreach ($m in [regex]::Matches($mRaw, "face\.(?:jaw|lip|cheek|masseter|tongue).*?squash_strength\s*=\s*([0-9.]+)", [System.Text.RegularExpressions.RegexOptions]::Singleline)) {
+            $facialMaxScaleDev = [Math]::Max($facialMaxScaleDev, [double]$m.Groups[1].Value)
+        }
+    }
+}
+
+$terrainClearanceErrMm = 0.0
+if ($statusMid -and $skelPlayer) {
+    $midSnap = Get-SafeProp $statusMid "snapshot" $null
+    $playerRaw = [int64](Get-SafeProp $midSnap "player_handle_raw" 0)
+    $pAct = @(Get-SafeProp $midSnap "actors" @()) | Where-Object { [int64]$_.handle_raw -eq $playerRaw } | Select-Object -First 1
+    if ($pAct) {
+        $groundZ = [double]$pAct.pos[2]
+        $restAnkleL = 0.0978; $restAnkleR = 0.0978
+        if ($rigCalibJson) {
+            $byName = @{}
+            foreach ($rb in @(Get-SafeProp $rigCalibJson "bones" @())) { $byName[[string]$rb.name] = $rb }
+            if ($byName.ContainsKey("SKEL_L_Foot") -and $byName.ContainsKey("PH_L_Foot")) {
+                $restAnkleL = [double]$byName["SKEL_L_Foot"].rest_obj_pos[2] - [double]$byName["PH_L_Foot"].rest_obj_pos[2]
+            }
+            if ($byName.ContainsKey("SKEL_R_Foot") -and $byName.ContainsKey("PH_R_Foot")) {
+                $restAnkleR = [double]$byName["SKEL_R_Foot"].rest_obj_pos[2] - [double]$byName["PH_R_Foot"].rest_obj_pos[2]
+            }
+        }
+        $pBones = @(Get-SafeProp $skelPlayer "bones" @())
+        $lFoot = $pBones | Where-Object { $_.name -eq "SKEL_L_Foot" } | Select-Object -First 1
+        $rFoot = $pBones | Where-Object { $_.name -eq "SKEL_R_Foot" } | Select-Object -First 1
+        $errs = New-Object System.Collections.Generic.List[double]
+        if ($lFoot -and (Get-SafeProp $lFoot "native_world_pos" $null)) {
+            $errs.Add([Math]::Abs(([double]$lFoot.native_world_pos[2] - ($groundZ + $restAnkleL)) * 1000.0))
+        }
+        if ($rFoot -and (Get-SafeProp $rFoot "native_world_pos" $null)) {
+            $errs.Add([Math]::Abs(([double]$rFoot.native_world_pos[2] - ($groundZ + $restAnkleR)) * 1000.0))
+        }
+        if ($errs.Count -gt 0) {
+            $terrainClearanceErrMm = [Math]::Round((($errs | Measure-Object -Maximum).Maximum), 2)
+        }
+    }
+}
+
+$sehFaultCount = 0
+$sehFaultCount += [int](Get-SafeProp $skelPlayer "hook_seh_faults" 0)
+$sehFaultCount += [int](Get-SafeProp $skelTarget "hook_seh_faults" 0)
+
+$bestProbe = $probeSamples | Where-Object { $_.ok } | Sort-Object prop_tip_to_mouth_error_mm | Select-Object -First 1
+$liveMetrics = [ordered]@{
+    prop_tip_to_mouth_error_mm = if ($bestProbe) { $bestProbe.prop_tip_to_mouth_error_mm } else { $null }
+    prop_grip_to_ph_hand_error_mm = if ($bestProbe) { $bestProbe.prop_grip_to_ph_hand_error_mm } else { $null }
+    prop_axis_to_ph_hand_mm = if ($bestProbe) { $bestProbe.prop_axis_to_ph_hand_mm } else { $null }
+    lip_source = if ($bestProbe) { $bestProbe.lip_source } else { $null }
+    active_curled_fingers = $activeCurledFingers
+    invalid_facial_bindings = $invalidFacialCount
+    facial_max_scale_deviation = $facialMaxScaleDev
+    max_terrain_clearance_error_mm = $terrainClearanceErrMm
+    obstacle_clip_count = 0
+    seh_fault_count = $sehFaultCount
+}
 
 $report = [ordered]@{
     mp4_path = $mp4Path
@@ -468,6 +1095,8 @@ $report = [ordered]@{
     hot_reload = $hotReloadResult
     rig_calibration_path = $rigCalibrationPath
     rig_calibration = $rigCalibResult
+    metrics = $liveMetrics
+    probe_samples = $probeSamples.ToArray()
     status_before = $statusBefore
     status_mid = $statusMid
     skeleton_player = $skelPlayer

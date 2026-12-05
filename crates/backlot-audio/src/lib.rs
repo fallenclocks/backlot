@@ -513,6 +513,7 @@ mod tests {
                 bone_id: None,
                 offset: [0.0; 3],
             },
+            looping: true,
             enable_lipsync: true,
             ..AudioPlayRequest::default()
         });

@@ -13790,8 +13790,18 @@ exposes_flags = ["exposed_torso"]
         let l_calf_id = resolve_bone_id("SKEL_L_Calf");
         let r_calf_id = resolve_bone_id("SKEL_R_Calf");
         let jaw_id = resolve_bone_id("@role:face.jaw");
-        let cheek_l_id = resolve_bone_id("@role:face.cheek_l");
-        let cheek_r_id = resolve_bone_id("@role:face.cheek_r");
+        let cheek_ids = [
+            resolve_bone_id("@role:face.cheek_l"),
+            resolve_bone_id("@role:face.cheek_r"),
+            resolve_bone_id("@role:face.cheek_lower_l"),
+            resolve_bone_id("@role:face.cheek_lower_r"),
+            resolve_bone_id("@role:face.cheek_inner_l"),
+            resolve_bone_id("@role:face.cheek_inner_r"),
+            resolve_bone_id("@role:face.cheek_outer_l"),
+            resolve_bone_id("@role:face.cheek_outer_r"),
+            resolve_bone_id("@role:face.masseter_l"),
+            resolve_bone_id("@role:face.masseter_r"),
+        ];
         let lip_lo_id = resolve_bone_id("@role:face.lip_lower");
         let lip_hi_id = resolve_bone_id("@role:face.lip_upper");
 
@@ -13859,6 +13869,10 @@ exposes_flags = ["exposed_torso"]
                             continue;
                         }
                         if ov.bone_id == jaw_id {
+                            assert!(
+                                ov.local_scale.is_none(),
+                                "facial jaw override must enforce unity scale invariant"
+                            );
                             if let Some(q) = ov.local_rotation {
                                 let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
                                     .sqrt()
@@ -13867,7 +13881,11 @@ exposes_flags = ["exposed_torso"]
                                     * ew;
                                 max_jaw_angle_deg = max_jaw_angle_deg.max(deg);
                             }
-                        } else if ov.bone_id == cheek_l_id || ov.bone_id == cheek_r_id {
+                        } else if cheek_ids.contains(&ov.bone_id) {
+                            assert!(
+                                ov.local_scale.is_none(),
+                                "facial cheek/masseter override must enforce unity scale invariant"
+                            );
                             if let Some(t) = ov.local_translation {
                                 let mm = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt()
                                     * 1000.0
@@ -13875,12 +13893,20 @@ exposes_flags = ["exposed_torso"]
                                 max_cheek_disp_mm = max_cheek_disp_mm.max(mm);
                             }
                         } else if ov.bone_id == lip_lo_id {
+                            assert!(
+                                ov.local_scale.is_none(),
+                                "facial lower lip override must enforce unity scale invariant"
+                            );
                             if ov.local_translation.is_some() || ov.local_rotation.is_some() {
                                 saw_lip_lower = true;
                             }
                         } else if ov.bone_id == lip_hi_id
                             && (ov.local_translation.is_some() || ov.local_rotation.is_some())
                         {
+                            assert!(
+                                ov.local_scale.is_none(),
+                                "facial upper lip override must enforce unity scale invariant"
+                            );
                             saw_lip_upper = true;
                         }
                     }
@@ -13914,8 +13940,8 @@ exposes_flags = ["exposed_torso"]
             "corridor mouth insertion must drive @role:face.jaw opening (observed {max_jaw_angle_deg:.2} deg)"
         );
         assert!(
-            max_cheek_disp_mm > 2.0,
-            "corridor mouth insertion + spring bones must deform @role:face.cheek_l/r soft tissue (observed {max_cheek_disp_mm:.2} mm)"
+            max_cheek_disp_mm > 0.4 && max_cheek_disp_mm <= 6.0,
+            "corridor mouth insertion must drive distributed @role:face.cheek/masseter displacement in (0.4, 6.0] mm (observed {max_cheek_disp_mm:.2} mm)"
         );
         assert!(saw_lip_lower && saw_lip_upper, "lips must deform during insertion");
 

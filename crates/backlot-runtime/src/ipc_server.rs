@@ -388,6 +388,46 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 },
             }
         }
+        StudioIpcRequest::CallNativeBatch { calls } => {
+            if calls.len() > 32 {
+                return StudioIpcResponse::Error {
+                    message: format!(
+                        "call_native_batch supports at most 32 calls (got {})",
+                        calls.len()
+                    ),
+                };
+            }
+            if calls.is_empty() {
+                return StudioIpcResponse::NativeCallBatchResult {
+                    results: Vec::new(),
+                };
+            }
+            let mut rxs = Vec::with_capacity(calls.len());
+            for call in &calls {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                guard
+                    .pending_native_calls
+                    .push((call.name_or_hash.clone(), call.args.clone(), tx));
+                rxs.push((call.name_or_hash.clone(), rx));
+            }
+            drop(guard);
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            let mut results = Vec::with_capacity(rxs.len());
+            for (name_or_hash, rx) in rxs {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(remaining) {
+                    Ok(result) => results.push(result),
+                    Err(_) => {
+                        return StudioIpcResponse::Error {
+                            message: format!(
+                                "timed out waiting for live script fiber batch call `{name_or_hash}`"
+                            ),
+                        };
+                    }
+                }
+            }
+            StudioIpcResponse::NativeCallBatchResult { results }
+        }
         StudioIpcRequest::GetNativeTrace { limit } => {
             let max_entries = if limit == 0 { 64 } else { limit.clamp(1, 128) };
             let skip = guard.native_traces.len().saturating_sub(max_entries);
@@ -922,5 +962,70 @@ mod tests {
             resp,
             StudioIpcResponse::Error { ref message } if message.contains("no live skeleton")
         ));
+    }
+
+    #[test]
+    fn ipc_call_native_batch_drains_atomically_in_one_tick_order() {
+        let mut server = StudioIpcServer::bind(0).expect("bind ephemeral localhost port");
+        let port = server.port();
+        let worker_state = Arc::clone(server.state());
+        let worker = thread::spawn(move || {
+            for _ in 0..400 {
+                let pending = std::mem::take(&mut worker_state.lock().unwrap().pending_native_calls);
+                if !pending.is_empty() {
+                    assert_eq!(
+                        pending.len(),
+                        3,
+                        "all 3 calls in CallNativeBatch must arrive atomically in one drain"
+                    );
+                    for (idx, (name, _args, tx)) in pending.into_iter().enumerate() {
+                        let _ = tx.send(backlot_bridge::LiveNativeCallResult {
+                            ok: true,
+                            native_name: name,
+                            native_hash_hex: format!("0x{idx:X}"),
+                            ret_i32: (idx as i32) + 10,
+                            ..Default::default()
+                        });
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let resp = send_ipc_request(
+            port,
+            &StudioIpcRequest::CallNativeBatch {
+                calls: vec![
+                    backlot_bridge::LiveNativeCallSpec {
+                        name_or_hash: "GET_ENTITY_COORDS".into(),
+                        args: vec![backlot_bridge::LiveNativeArg::Int(1)],
+                    },
+                    backlot_bridge::LiveNativeCallSpec {
+                        name_or_hash: "GET_ENTITY_ROTATION".into(),
+                        args: vec![backlot_bridge::LiveNativeArg::Int(1)],
+                    },
+                    backlot_bridge::LiveNativeCallSpec {
+                        name_or_hash: "GET_PED_BONE_COORDS".into(),
+                        args: vec![backlot_bridge::LiveNativeArg::Int(2)],
+                    },
+                ],
+            },
+            Duration::from_secs(5),
+        )
+        .expect("batch native IPC round-trip");
+        worker.join().unwrap();
+        server.stop();
+        match resp {
+            StudioIpcResponse::NativeCallBatchResult { results } => {
+                assert_eq!(results.len(), 3);
+                assert_eq!(results[0].native_name, "GET_ENTITY_COORDS");
+                assert_eq!(results[0].ret_i32, 10);
+                assert_eq!(results[1].native_name, "GET_ENTITY_ROTATION");
+                assert_eq!(results[1].ret_i32, 11);
+                assert_eq!(results[2].native_name, "GET_PED_BONE_COORDS");
+                assert_eq!(results[2].ret_i32, 12);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }

@@ -1146,6 +1146,10 @@ pub struct ActorGroundingState {
     /// Set to `true` once the active node's clip `blend_in_sec` latch ramp completes so looping
     /// nodes (`elapsed_sec` wrapping back to `0.0`) never unlatch on loop boundaries.
     pub blend_in_completed: bool,
+    /// Schmitt hysteresis latch preventing 1-frame kneeling flip-flop near pelvis/knee height thresholds.
+    pub kneeling_latched: bool,
+    /// Exponentially smoothed `[0, 1]` posture eligibility blend preventing sudden leg lock/unlock snaps.
+    pub posture_foot_lock_blend: Option<f32>,
 }
 
 impl ActorGroundingState {
@@ -1159,6 +1163,8 @@ impl ActorGroundingState {
         self.pelvis_spring.reset();
         self.prev_root_pos = None;
         self.blend_in_completed = false;
+        self.kneeling_latched = false;
+        self.posture_foot_lock_blend = None;
     }
 
     /// Solve Level 0 grounding for `actor` given optional precomputed `curve_alphas`
@@ -1353,27 +1359,52 @@ impl ActorGroundingState {
             (None, None) => None,
         }
         .filter(|v| v.is_finite());
-        let is_kneeling = posture == PostureState::Kneeling
-            || matches!(
-                (pelvis_above_ground, min_knee_above_ground),
-                (Some(pz), Some(kz)) if is_actor_kneeling_geometry(pz, kz, upper_leg, lower_leg)
-            );
+        let leg_len = (upper_leg + lower_leg).max(0.20);
+        let low_leg = lower_leg.max(0.10);
+        if posture == PostureState::Kneeling {
+            self.kneeling_latched = true;
+        } else if let (Some(pz), Some(kz)) = (pelvis_above_ground, min_knee_above_ground) {
+            if !self.kneeling_latched {
+                if pz <= 0.72 * leg_len && kz <= 0.30 * low_leg {
+                    self.kneeling_latched = true;
+                }
+            } else if pz >= 0.80 * leg_len || kz >= 0.42 * low_leg {
+                self.kneeling_latched = false;
+            }
+        } else {
+            self.kneeling_latched = false;
+        }
+        let is_kneeling = posture == PostureState::Kneeling || self.kneeling_latched;
 
         let min_foot_rel = ((lf_pos.z - heel_m) - root_pos.z)
             .min((rf_pos.z - heel_m) - root_pos.z)
             .min((lf_pos.z - heel_m) - ground_l.contact_z)
             .min((rf_pos.z - heel_m) - ground_r.contact_z);
-        let posture_eligible = !is_kneeling
+        let raw_posture_eligible = !is_kneeling
             && is_posture_foot_lock_eligible(Some(posture), min_foot_rel, spine_span);
+        let target_elig = if raw_posture_eligible { 1.0_f32 } else { 0.0_f32 };
+        let elig_blend = match self.posture_foot_lock_blend {
+            Some(prev) if dt.is_finite() && dt > 1e-6 => {
+                let alpha = 1.0 - (-dt / 0.10).exp();
+                (prev + (target_elig - prev) * alpha).clamp(0.0, 1.0)
+            }
+            _ => target_elig,
+        };
+        self.posture_foot_lock_blend = Some(elig_blend);
+        let posture_eligible = elig_blend >= 0.5;
 
         let (alpha_l, alpha_r) = match curve_alphas {
-            Some((al, ar)) if posture_eligible => (al.clamp(0.0, 1.0), ar.clamp(0.0, 1.0)),
-            Some(_) => (0.0, 0.0),
+            Some((al, ar)) => (
+                (al.clamp(0.0, 1.0) * elig_blend).clamp(0.0, 1.0),
+                (ar.clamp(0.0, 1.0) * elig_blend).clamp(0.0, 1.0),
+            ),
             None => (
                 self.live_l
-                    .step(lf_pos, ground_l.contact_z, heel_m, posture_eligible, dt),
+                    .step(lf_pos, ground_l.contact_z, heel_m, posture_eligible, dt)
+                    * elig_blend,
                 self.live_r
-                    .step(rf_pos, ground_r.contact_z, heel_m, posture_eligible, dt),
+                    .step(rf_pos, ground_r.contact_z, heel_m, posture_eligible, dt)
+                    * elig_blend,
             ),
         };
 
@@ -3931,5 +3962,97 @@ mod tests {
             "elbow must bow clear of wall face x=-0.50: {:?}",
             ik_wall.mid_joint
         );
+    }
+
+    #[test]
+    fn kneeling_hysteresis_and_blend_prevent_leg_spasm_near_threshold() {
+        let skel = SkeletonMetrics::preset_average();
+        let leg_len = ((skel.upper_leg_mm + skel.lower_leg_mm) as f32 / 1000.0).max(0.20);
+        let low_leg = (skel.lower_leg_mm as f32 / 1000.0).max(0.10);
+        let heel_m = skel.heel_offset_mm as f32 / 1000.0;
+
+        let mut actor = make_actor(EntityHandle::new(1, 1), TransformPod::IDENTITY, skel);
+        actor.flags.insert(backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+        let make_bones = |pz: f32, kz: f32| -> Vec<(u16, TransformPod)> {
+            vec![
+                (SKEL_PELVIS, TransformPod::from_glam(Vec3::new(0.0, 0.0, pz), Quat::IDENTITY)),
+                (SKEL_SPINE3, TransformPod::from_glam(Vec3::new(0.0, 0.0, pz + 0.45), Quat::IDENTITY)),
+                (SKEL_L_THIGH, TransformPod::from_glam(Vec3::new(-0.10, 0.0, pz), Quat::IDENTITY)),
+                (SKEL_R_THIGH, TransformPod::from_glam(Vec3::new(0.10, 0.0, pz), Quat::IDENTITY)),
+                (SKEL_L_CALF, TransformPod::from_glam(Vec3::new(-0.10, 0.0, kz), Quat::IDENTITY)),
+                (SKEL_R_CALF, TransformPod::from_glam(Vec3::new(0.10, 0.0, kz), Quat::IDENTITY)),
+                (SKEL_L_FOOT, TransformPod::from_glam(Vec3::new(-0.10, 0.0, heel_m), Quat::IDENTITY)),
+                (SKEL_R_FOOT, TransformPod::from_glam(Vec3::new(0.10, 0.0, heel_m), Quat::IDENTITY)),
+            ]
+        };
+
+        let mut state = ActorGroundingState::default();
+        let dt = 1.0 / 60.0;
+        // 1. Start in standing posture -> foot-lock fully active.
+        let s0 = state.solve(
+            &actor,
+            &make_bones(0.95 * leg_len, 1.05 * low_leg),
+            PostureState::Standing,
+            Some((1.0, 1.0)),
+            None,
+            None,
+            dt,
+        );
+        assert!(s0.alpha_l > 0.99 && !state.kneeling_latched);
+
+        // 2. Drop smoothly below latch threshold (0.68 * leg_len, 0.25 * low_leg):
+        // blend must ramp smoothly rather than snapping in 1 tick, then oscillate inside
+        // the hysteresis band [0.73..0.77 * leg_len] / [0.32..0.38 * low_leg] without flipping!
+        let mut weights = Vec::new();
+        for tick in 0..45 {
+            let (pz, kz) = if tick % 2 == 0 {
+                (0.68 * leg_len, 0.25 * low_leg)
+            } else {
+                // Inside hysteresis deadband: above entry threshold (0.72 / 0.30), below exit (0.80 / 0.42).
+                (0.76 * leg_len, 0.36 * low_leg)
+            };
+            let sol = state.solve(
+                &actor,
+                &make_bones(pz, kz),
+                PostureState::Standing,
+                Some((1.0, 1.0)),
+                None,
+                None,
+                dt,
+            );
+            assert!(
+                state.kneeling_latched,
+                "kneeling latch must stay engaged in hysteresis deadband on tick {tick}"
+            );
+            weights.push(sol.alpha_l);
+        }
+
+        let max_jump = weights.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
+        assert!(
+            max_jump < 0.20,
+            "foot lock must blend smoothly instead of 1-frame snap (max jump {max_jump:.3}): {weights:?}"
+        );
+        assert!(
+            *weights.last().unwrap() < 0.05,
+            "foot lock must decay smoothly toward 0 while latched kneeling: {weights:?}"
+        );
+        // Zero sign-reversal spasms once decayed:
+        assert!(
+            weights.windows(2).all(|w| w[1] <= w[0] + 1e-5),
+            "alpha_l must decay monotonically without oscillating in hysteresis band: {weights:?}"
+        );
+
+        // 3. Rise above exit thresholds (0.84 * leg_len, 0.50 * low_leg) -> unlatches smoothly.
+        let s_exit = state.solve(
+            &actor,
+            &make_bones(0.84 * leg_len, 0.50 * low_leg),
+            PostureState::Standing,
+            Some((1.0, 1.0)),
+            None,
+            None,
+            dt,
+        );
+        assert!(!state.kneeling_latched);
+        assert!(s_exit.alpha_l < 0.25, "recovery must blend smoothly rather than popping");
     }
 }

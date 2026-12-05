@@ -65,7 +65,8 @@ pub use intercept::{
 };
 pub use ipc::{
     decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveFrameCaptureStatus,
-    LiveLogEntry, LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry, LivePerfSummary,
+    LiveLogEntry, LiveNativeArg, LiveNativeCallResult, LiveNativeCallSpec, LiveNativeTraceEntry,
+    LivePerfSummary,
     LivePluginProfileEntry, LiveSessionStatus, LiveSkeletonBoneSample, LiveSkeletonInspectResult,
     LiveStreamDictEntry, LiveStreamingSnapshot, LiveStructDiffEntry, LiveWorldSummary,
     StudioIpcRequest, StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,

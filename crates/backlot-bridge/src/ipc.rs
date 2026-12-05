@@ -85,6 +85,14 @@ pub enum LiveNativeArg {
     Str(String),
 }
 
+/// Single entry inside [`StudioIpcRequest::CallNativeBatch`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveNativeCallSpec {
+    pub name_or_hash: String,
+    #[serde(default)]
+    pub args: Vec<LiveNativeArg>,
+}
+
 /// Decoded return value from a live script-fiber native invocation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -412,6 +420,11 @@ pub enum StudioIpcRequest {
         #[serde(default)]
         args: Vec<LiveNativeArg>,
     },
+    /// Invoke up to 32 resolved RAGE natives atomically in the exact same script-fiber tick.
+    CallNativeBatch {
+        #[serde(default)]
+        calls: Vec<LiveNativeCallSpec>,
+    },
     /// Fetch recent native / animation / camera trace entries from the live ring buffer.
     GetNativeTrace {
         #[serde(default)]
@@ -491,6 +504,9 @@ pub enum StudioIpcResponse {
     },
     StreamingStats(LiveStreamingSnapshot),
     NativeCallResult(LiveNativeCallResult),
+    NativeCallBatchResult {
+        results: Vec<LiveNativeCallResult>,
+    },
     NativeTrace {
         entries: Vec<LiveNativeTraceEntry>,
     },

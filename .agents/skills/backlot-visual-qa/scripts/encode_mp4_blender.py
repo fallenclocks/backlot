@@ -13,7 +13,9 @@ def main() -> None:
     args = argv[argv.index("--") + 1 :]
     if len(args) < 3:
         raise SystemExit("Expected 3 arguments: <frames_dir> <out_mp4> <fps>")
-    frames_dir, out_mp4, fps = args[0], args[1], int(float(args[2]))
+    frames_dir = os.path.abspath(args[0])
+    out_mp4 = os.path.abspath(args[1])
+    fps = int(float(args[2]))
 
     frames = sorted(glob.glob(os.path.join(frames_dir, "frame_*.png")))
     if not frames:

@@ -807,6 +807,9 @@ pub struct CorridorHysteresisState {
     /// Last non-zero unattenuated corridor position correction (world meters) held during
     /// smooth effector fade-out so `target_world` never jumps when `approach_weight` hits zero.
     pub last_full_pos_corr_world: [f32; 3],
+    /// Axial pre-entry reach assist (meters along inward axis) applied on the previous tick for
+    /// limb-mounted probes, subtracted from live post-IK bone positions so withdrawal never latches.
+    pub last_applied_axial_assist_m: f32,
     pub grip_follow_through_m: f32,
     pub grip_follow_through_vel: f32,
     pub prev_axial_vel_mps: f32,
@@ -822,6 +825,16 @@ pub struct CorridorHysteresisState {
     pub peak_inward_vel_mps: f32,
     /// Whether the active stroke was moving inward prior to peak reversal or bottom-out.
     pub stroke_was_inward: bool,
+    /// Exponentially smoothed world target position for the 6-DoF corridor effector.
+    pub smoothed_target_tip_world: Option<[f32; 3]>,
+    /// Exponentially smoothed world target rotation for the 6-DoF corridor effector.
+    pub smoothed_target_rot_world: Option<[f32; 4]>,
+    /// Previous smoothed additive local rotation applied to cooperative secondary bone (`Neck_1`/`Spine0`).
+    pub smoothed_coop_sec_rot: Option<[f32; 4]>,
+    /// Previous smoothed additive local rotation applied to cooperative primary bone (`Head`/`Pelvis`).
+    pub smoothed_coop_pri_rot: Option<[f32; 4]>,
+    /// Previous smoothed additive local rotation applied to whole-body spine lean (`SKEL_Spine2`).
+    pub smoothed_wb_spine2_rot: Option<[f32; 4]>,
 }
 
 impl CorridorHysteresisState {
@@ -1952,7 +1965,7 @@ pub fn solve_corridor_contact_with_funnel(
         approach_weight
     };
 
-    let (probe_target_rot_world, corridor_target_rot_world) = solve_cone_alignment(
+    let (mut probe_target_rot_world, corridor_target_rot_world) = solve_cone_alignment(
         probe_axis_world,
         corridor_inward_world,
         probe_base_rot,
@@ -1962,6 +1975,35 @@ pub fn solve_corridor_contact_with_funnel(
         input.corridor_yield,
         cone_weight,
     );
+
+    // Active interior coaxial alignment: beyond hard outer cone clamping, when stateful
+    // hysteresis tracking is enabled and the probe enters the near-cavity guide window
+    // (`depth_m > -0.03 * scale`), smoothly align `probe_target_rot_world` toward
+    // `corridor_inward_world` outside a gentle `5°` comfort deadzone so tilted props align coaxially.
+    if effective_hyst_cfg.is_some() && state.is_some() && cone_weight > 1e-4 && depth_m > -0.03 * scale
+    {
+        let rot_applied = probe_target_rot_world * probe_base_rot.inverse();
+        let current_probe_axis = (rot_applied * probe_axis_world).normalize_or(probe_axis_world);
+        let rem_rad = current_probe_axis
+            .dot(corridor_inward_world)
+            .clamp(-1.0, 1.0)
+            .acos();
+        let deadzone_rad = 5.0_f32.to_radians();
+        if rem_rad.is_finite() && rem_rad > deadzone_rad {
+            let cross = current_probe_axis.cross(corridor_inward_world);
+            if cross.length_squared() > 1e-8 {
+                let guide_u = ((depth_m + 0.03 * scale) / (0.045 * scale)).clamp(0.0, 1.0);
+                let guide_s = guide_u * guide_u * (3.0 - 2.0 * guide_u);
+                let guide_gain = (0.85 * guide_s * cone_weight).clamp(0.0, 1.0);
+                let (wa, _) = normalize_yield_weights(input.probe_yield, input.corridor_yield);
+                let steer_rad = (rem_rad - deadzone_rad) * guide_gain * wa;
+                if steer_rad > 1e-5 {
+                    let q_steer = Quat::from_axis_angle(cross.normalize(), steer_rad);
+                    probe_target_rot_world = (q_steer * probe_target_rot_world).normalize();
+                }
+            }
+        }
+    }
 
     // 5. Multi-Bone Cubic Hermite Spline Chain Conformance.
     let chain_bone_overrides = solve_chain_conformance(
@@ -2125,6 +2167,8 @@ pub fn solve_corridor_contact_with_funnel(
     let mut local_corr = if let Some(bio_raw) = opts.biomechanics {
         let bio = bio_raw.sanitized();
         let xpbd_k = compute_xpbd_radial_stiffness(bio.firmness, dt);
+        let cavity_u = ((depth_m + 0.025 * scale) / (0.035 * scale)).clamp(0.0, 1.0);
+        let cavity_s = cavity_u * cavity_u * (3.0 - 2.0 * cavity_u);
         let radial_corr_applied = if let Some(fcfg) = active_funnel {
             let f_depth = fcfg.resolved_funnel_depth_m(scale);
             let f_flare = fcfg.resolved_flare_ratio();
@@ -2134,10 +2178,13 @@ pub fn solve_corridor_contact_with_funnel(
             let ell_f = eval_elliptical_radial_norm(dx, dz, rx_f, rz_f);
             let wall_u = (ell_f - 1.0).clamp(0.0, 1.0);
             let wall_smooth = wall_u * wall_u * (3.0 - 2.0 * wall_u);
+            let blend_edge = wall_smooth.max(cavity_s);
             let ax_gain_x = (entry_r_mean / entry_rx).clamp(0.5, 1.8);
             let ax_gain_z = (entry_r_mean / entry_rz).clamp(0.5, 1.8);
-            let eff_kx = (xpbd_k * ax_gain_x + (1.0 - xpbd_k) * wall_smooth).clamp(0.05, 1.0);
-            let eff_kz = (xpbd_k * ax_gain_z + (1.0 - xpbd_k) * wall_smooth).clamp(0.05, 1.0);
+            let eff_kx =
+                ((xpbd_k * ax_gain_x).clamp(0.05, 1.0) + (1.0 - xpbd_k) * blend_edge).clamp(0.05, 1.0);
+            let eff_kz =
+                ((xpbd_k * ax_gain_z).clamp(0.05, 1.0) + (1.0 - xpbd_k) * blend_edge).clamp(0.05, 1.0);
             let w_common = funnel_w * hemi_weight;
             Vec3::new(
                 radial_corr_local.x * w_common * eff_kx,
@@ -2149,7 +2196,7 @@ pub fn solve_corridor_contact_with_funnel(
             let funnel_r = eval_pre_entry_funnel_radius(entry_radius, depth_m, scale);
             let wall_u = ((radial_dist - funnel_r) / entry_radius.max(1e-4)).clamp(0.0, 1.0);
             let wall_smooth = wall_u * wall_u * (3.0 - 2.0 * wall_u);
-            let effective_radial_k = xpbd_k + (1.0 - xpbd_k) * wall_smooth;
+            let effective_radial_k = (xpbd_k + (1.0 - xpbd_k) * wall_smooth.max(cavity_s)).clamp(0.05, 1.0);
             radial_corr_local * (funnel_w * hemi_weight * effective_radial_k)
         };
 
@@ -3864,5 +3911,60 @@ default_opening_radii_m = [0.012, 0.026]
         );
         assert_eq!(unknown.position_world, fb_pos);
         assert_eq!(unknown.rotation_world, fb_rot);
+    }
+
+    #[test]
+    fn cavity_radial_convergence_and_interior_coaxial_alignment_with_soft_firmness() {
+        let mut input = base_input();
+        input.corridor.entry_radius_m = 0.024;
+        input.corridor.min_depth_m = 0.0;
+        input.corridor.max_depth_m = 0.065;
+        input.corridor.max_cone_deg = 38.0;
+        input.probe_yield = 1.0;
+        input.corridor_yield = 0.0;
+        input.dt = 1.0 / 60.0;
+
+        // Probe enters cavity off-center by (15 mm, -24 mm) and tilted 35 deg inside 38 deg cone.
+        let tilt = 35.0_f32.to_radians();
+        let axis_tilted = Vec3::new(tilt.sin(), tilt.cos(), 0.0).normalize();
+        input.probe_base_world = TransformPod::from_glam(Vec3::new(0.015, -0.15, -0.024), Quat::IDENTITY);
+        input.probe_tip_world = Vec3::new(0.015, 0.020, -0.024);
+
+        let opts = CorridorExtendedOptions {
+            cone_hysteresis: Some(CorridorConeHysteresisConfig {
+                aim_angle_deg: 38.0,
+                hold_aim_angle_deg: 42.0,
+                approach_angle_deg: Some(120.0),
+            }),
+            biomechanics: Some(CorridorBiomechanics {
+                firmness: 0.25,
+                friction: 0.30,
+                responsiveness: 0.75,
+            }),
+            parent_scale: 1.0,
+            probe_axis_world: Some(axis_tilted),
+            ..Default::default()
+        };
+
+        let mut st = CorridorHysteresisState::default();
+        let mut tip = input.probe_tip_world;
+        let mut last_rot = Quat::IDENTITY;
+        for _ in 0..30 {
+            input.probe_tip_world = tip;
+            let out = solve_corridor_contact_with_funnel(&input, &opts, None, Some(&mut st));
+            tip += out.base.probe_position_correction_world;
+            last_rot = out.base.probe_target_rot_world;
+        }
+        let radial_err_mm = tip.x.hypot(tip.z) * 1000.0;
+        assert!(
+            radial_err_mm < 2.0,
+            "interior radial centering with softness=0.25 must converge < 2 mm, got {radial_err_mm:.2} mm"
+        );
+        let final_axis = (last_rot * axis_tilted).normalize();
+        let residual_deg = final_axis.dot(Vec3::Y).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            residual_deg < 12.0,
+            "interior coaxial steering must reduce 35 deg tilt below 12 deg, got {residual_deg:.2} deg"
+        );
     }
 }

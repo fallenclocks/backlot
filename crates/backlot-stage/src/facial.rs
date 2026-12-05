@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::corridor::CorridorContactTelemetry;
 
 /// Maximum anatomical jaw hinge rotation around local `+X` in degrees.
-pub const MAX_JAW_ROT_X_DEG: f32 = 38.0;
+pub const MAX_JAW_ROT_X_DEG: f32 = 22.0;
 
 /// Maximum axial lip skin drag displacement in millimeters (`<= 10 mm`).
 pub const MAX_LIP_AXIAL_DRAG_MM: f32 = 10.0;
@@ -88,11 +88,11 @@ pub struct AnatomicalFacialConfig {
 impl Default for AnatomicalFacialConfig {
     fn default() -> Self {
         Self {
-            max_jaw_rot_x_deg: MAX_JAW_ROT_X_DEG,
-            jaw_rest_clearance_m: 0.006,
-            jaw_full_open_radius_m: 0.038,
-            max_lip_parting_mm: 12.0,
-            max_lip_corner_widen_mm: 10.0,
+            max_jaw_rot_x_deg: 20.0,
+            jaw_rest_clearance_m: 0.002,
+            jaw_full_open_radius_m: 0.045,
+            max_lip_parting_mm: 9.0,
+            max_lip_corner_widen_mm: 7.5,
             max_lip_drag_mm: MAX_LIP_AXIAL_DRAG_MM,
             max_cheek_pushout_mm: MAX_CHEEK_PUSHOUT_MM,
             max_tongue_retract_mm: 11.0,
@@ -281,22 +281,24 @@ impl AnatomicalFacialSolver {
         let raw_drag_m =
             sanitize_finite(input.stroke_drag_m) + sanitize_finite(input.follow_through_m);
 
-        // 1. Jaw opening target: smooth C1 anticipation from probe radius + anticipated_radial_strain.
+        // 1. Jaw opening target: smooth concave TMJ hinge response that anticipates small
+        // probes gently without over-rotating `FACIAL_C_Jaw` into chin stretching (hard <= 22 deg).
         let radius_span = (cfg.jaw_full_open_radius_m - cfg.jaw_rest_clearance_m).max(0.005);
-        let radius_demand = ((probe_r - cfg.jaw_rest_clearance_m) / radius_span).clamp(0.0, 1.0);
+        let radius_demand =
+            ((probe_r - cfg.jaw_rest_clearance_m) / radius_span).clamp(0.0, 1.0).powf(0.58);
         let active_strain = if input.entry_contact {
             rad_strain.max(ant_strain)
         } else {
             ant_strain
         };
-        let strain_demand = (active_strain / 1.35).clamp(0.0, 1.0);
+        let strain_demand = (active_strain / 1.35).clamp(0.0, 1.0).powf(0.72);
         let open_gate = if input.entry_contact {
             1.0
         } else {
             smoothstep(0.0, 1.0, approach_w.max(ant_strain.clamp(0.0, 1.0)))
         };
         let combined_open =
-            (0.55 * radius_demand + 0.45 * strain_demand + 0.10 * depth_n).clamp(0.0, 1.0);
+            (0.55 * radius_demand + 0.38 * strain_demand + 0.10 * depth_n).clamp(0.0, 1.0);
         let target_jaw_deg =
             (cfg.max_jaw_rot_x_deg * combined_open * open_gate).clamp(0.0, MAX_JAW_ROT_X_DEG);
 
@@ -304,7 +306,7 @@ impl AnatomicalFacialSolver {
         let lip_engage = if input.entry_contact {
             (0.40 + 0.60 * depth_n).clamp(0.0, 1.0)
         } else {
-            (0.50 * open_gate).clamp(0.0, 0.55)
+            (0.52 * open_gate).clamp(0.0, 0.56)
         };
         let target_lip_parting_mm =
             (cfg.max_lip_parting_mm * combined_open * lip_engage).clamp(0.0, cfg.max_lip_parting_mm);
@@ -416,8 +418,9 @@ impl AnatomicalFacialSolver {
             None,
         ));
 
-        // Lower lip shares vertical opening with rigid jaw hinge (65% residual soft-tissue parting).
-        let lower_part_m = part_m * 0.65;
+        // Lower lip shares vertical opening with rigid jaw hinge (35% residual soft-tissue parting
+        // so lower lip never stacks with jaw rotation to over-stretch the chin).
+        let lower_part_m = part_m * 0.35;
         overrides.push(facial_override(
             ROLE_FACE_LIP_LOWER,
             Some(Vec3::new(0.0, drag_m + eversion_m, -lower_part_m)),
@@ -621,9 +624,26 @@ mod tests {
             ..AnatomicalFacialInput::default()
         };
         let approach_out = solver.solve(&approach_in, 1.0 / 60.0);
-        assert!(approach_out.jaw_rot_x_deg > 5.0 && approach_out.jaw_rot_x_deg <= 38.0);
+        assert!(approach_out.jaw_rot_x_deg > 5.0 && approach_out.jaw_rot_x_deg <= MAX_JAW_ROT_X_DEG);
 
-        // Extreme probe radius and strain must still clamp strictly <= 38 deg.
+        // 12 mm bottle cap opens anatomically (6..16 deg) rather than over-stretching the chin.
+        let bottle_cap_in = AnatomicalFacialInput {
+            effective_probe_radius_m: 0.012,
+            anticipated_radial_strain: 0.5,
+            radial_strain: 0.55,
+            normalized_depth: 0.4,
+            entry_contact: true,
+            approach_weight: 1.0,
+            ..AnatomicalFacialInput::default()
+        };
+        let bottle_cap_out = solver.solve(&bottle_cap_in, 1.0 / 60.0);
+        assert!(
+            (6.0..=16.0).contains(&bottle_cap_out.jaw_rot_x_deg),
+            "12 mm bottle cap must open naturally (6..16 deg), got {:.2}",
+            bottle_cap_out.jaw_rot_x_deg
+        );
+
+        // Extreme probe radius and strain must still clamp strictly <= 20 deg default (<= 22 deg hard cap).
         let extreme_in = AnatomicalFacialInput {
             effective_probe_radius_m: 0.15,
             anticipated_radial_strain: 5.0,
@@ -638,8 +658,9 @@ mod tests {
         };
         let extreme_out = solver.solve(&extreme_in, 1.0 / 60.0);
         assert!(
-            extreme_out.jaw_rot_x_deg <= 38.0 + 1e-4 && extreme_out.jaw_rot_x_deg >= 37.9,
-            "jaw angle must clamp to 38 deg, got {}",
+            extreme_out.jaw_rot_x_deg <= MAX_JAW_ROT_X_DEG + 1e-4
+                && extreme_out.jaw_rot_x_deg >= 19.5,
+            "jaw angle must clamp to AnatomicalFacialConfig::max_jaw_rot_x_deg (<= 22 deg), got {}",
             extreme_out.jaw_rot_x_deg
         );
         assert!(extreme_out.lip_axial_drag_mm.abs() <= 10.0 + 1e-4);

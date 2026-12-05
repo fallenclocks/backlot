@@ -1,8 +1,8 @@
 use std::{process::ExitCode, time::Duration};
 
 use backlot_bridge::{
-    write_file_atomic, LiveNativeArg, RigCalibration, StudioIpcRequest, StudioIpcResponse,
-    DEFAULT_STUDIO_IPC_PORT,
+    write_file_atomic, LiveNativeArg, LiveNativeCallSpec, RigCalibration, StudioIpcRequest,
+    StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT,
 };
 use backlot_runtime::send_ipc_request;
 
@@ -140,6 +140,7 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--max-width"
             | "--out"
             | "--props"
+            | "--call"
             | "--timeout-sec" => {
                 i += 2;
             }
@@ -167,7 +168,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|trace|call-native|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration> [args...] [--port 7879] [--format human|json]".into(),
+            message: "usage: backlot-cli live <status|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration> [args...] [--port 7879] [--format human|json]".into(),
             hint: Some("Examples: `backlot-cli live status`, `backlot-cli live skeleton`, `backlot-cli live capture --out-dir ./frames --frames 60 --fps 15`.".into()),
         });
         println!("{}", report.render(format));
@@ -178,6 +179,9 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
         "status" => cmd_live_status(port, timeout, format),
         "trace" => cmd_live_trace(port, parse_limit(args, 32), timeout, format),
         "call-native" | "native" => cmd_live_call_native(port, &positional[1..], timeout, format),
+        "call-native-batch" | "native-batch" => {
+            cmd_live_call_native_batch(port, args, timeout, format)
+        }
         "reload" => cmd_live_reload(port, timeout, format),
         "key" | "trigger-key" => cmd_live_key(port, &positional[1..], timeout, format),
         "skeleton" | "skel" => cmd_live_skeleton(port, args, timeout, format),
@@ -403,6 +407,92 @@ fn cmd_live_call_native(
         }
         Err(err) => {
             eprintln!("failed to call native over IPC on 127.0.0.1:{port}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_live_call_native_batch(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut raw_calls = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == "--call" {
+            raw_calls.push(args[i + 1].as_str());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if raw_calls.is_empty() || raw_calls.len() > 32 {
+        eprintln!("usage: backlot-cli live call-native-batch --call \"<NAME_OR_HASH> [args...]\" [--call ...] (1..32 calls)");
+        return ExitCode::FAILURE;
+    }
+    let mut calls = Vec::with_capacity(raw_calls.len());
+    for spec in raw_calls {
+        let mut tokens = spec.split_ascii_whitespace();
+        let Some(name_or_hash) = tokens.next() else {
+            eprintln!("empty --call specification");
+            return ExitCode::FAILURE;
+        };
+        let mut parsed_args = Vec::new();
+        for tok in tokens {
+            match parse_live_native_arg(tok) {
+                Ok(a) => parsed_args.push(a),
+                Err(e) => {
+                    eprintln!("invalid arg in --call `{spec}`: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        calls.push(LiveNativeCallSpec {
+            name_or_hash: name_or_hash.to_string(),
+            args: parsed_args,
+        });
+    }
+
+    match send_ipc_request(port, &StudioIpcRequest::CallNativeBatch { calls }, timeout) {
+        Ok(StudioIpcResponse::NativeCallBatchResult { results }) => {
+            if matches!(format, OutputFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "results": results }))
+                        .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                for (idx, res) in results.iter().enumerate() {
+                    println!(
+                        "[{idx}] {} ok={} i32={} f32={:.4} vec3=[{:.3}, {:.3}, {:.3}]",
+                        res.native_name,
+                        res.ok,
+                        res.ret_i32,
+                        res.ret_f32,
+                        res.ret_vec3[0],
+                        res.ret_vec3[1],
+                        res.ret_vec3[2]
+                    );
+                }
+            }
+            if results.iter().all(|r| r.ok) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Ok(StudioIpcResponse::Error { message }) => {
+            eprintln!("IPC error: {message}");
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("unexpected IPC response: {other:?}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("failed to call native batch over IPC on 127.0.0.1:{port}: {err}");
             ExitCode::FAILURE
         }
     }

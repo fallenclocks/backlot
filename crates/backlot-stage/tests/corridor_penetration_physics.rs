@@ -2980,13 +2980,18 @@ fn end_to_end_tonic_care_full_lifecycle_corridor_soft_tissue_and_clean_teardown(
     let mut max_depth_seen = f32::NEG_INFINITY;
     let mut min_radial_seen = f32::INFINITY;
     let mut max_strain_seen = 0.0_f32;
-    let mut target_facial_driver_batches = 0usize;
-    let mut target_spring_batches = 0usize;
+    let mut target_facial_jaw_batches = 0usize;
+    let mut target_facial_lip_batches = 0usize;
+    let mut target_facial_cheek_batches = 0usize;
+    let mut target_deform_field_ticks = 0usize;
     let mut saw_attach_prop = false;
 
-    let driver_clip_hash = hash_canonical_str("__backlot_reactive_drivers:clip");
-    let spring_clip_hash = hash_canonical_str("__backlot_spring_bones:clip");
+    let facial_clip_hash = hash_canonical_str("__backlot_anatomical_facial:clip");
     let jaw_id = resolve_bone_id("@role:face.jaw");
+    let lip_up_id = resolve_bone_id("@role:face.lip_upper");
+    let lip_lo_id = resolve_bone_id("@role:face.lip_lower");
+    let cheek_lo_l_id = resolve_bone_id("@role:face.cheek_lower_l");
+    let cheek_lo_r_id = resolve_bone_id("@role:face.cheek_lower_r");
     let bottle_hash = hash_canonical_str("p_bottlemedicine01x");
 
     // Allow up to 180 ticks for Stage 1 approach + 240 ticks (4.0s @ 60 Hz) of Playing.
@@ -3034,6 +3039,15 @@ fn end_to_end_tonic_care_full_lifecycle_corridor_soft_tissue_and_clean_teardown(
             }
         }
 
+        if runner
+            .active_deform_buffer()
+            .primitives_for_actor(h_targ)
+            .iter()
+            .any(|p| (p.region_mask & DEFORM_REGION_HEAD_FACE) != 0)
+        {
+            target_deform_field_ticks += 1;
+        }
+
         for cmd in &cmds {
             match cmd {
                 SceneCommand::AttachProp { actor, .. } if *actor == h_init => {
@@ -3050,15 +3064,28 @@ fn end_to_end_tonic_care_full_lifecycle_corridor_soft_tissue_and_clean_teardown(
                     for ov in overrides {
                         assert_override_finite(ov, &format!("tonic-care tick {tick}"));
                     }
-                    if *actor == h_targ
-                        && *clip_hash == driver_clip_hash
-                        && !overrides.is_empty()
-                        && overrides.iter().any(|o| o.bone_id == jaw_id)
-                    {
-                        target_facial_driver_batches += 1;
-                    }
-                    if *actor == h_targ && *clip_hash == spring_clip_hash && !overrides.is_empty() {
-                        target_spring_batches += 1;
+                    if *actor == h_targ && *clip_hash == facial_clip_hash && !overrides.is_empty() {
+                        for ov in overrides {
+                            assert!(
+                                ov.local_scale.is_none(),
+                                "WS4 anatomical facial override must preserve hard unity scale invariant"
+                            );
+                        }
+                        if overrides.iter().any(|o| o.bone_id == jaw_id) {
+                            target_facial_jaw_batches += 1;
+                        }
+                        if overrides
+                            .iter()
+                            .any(|o| o.bone_id == lip_up_id || o.bone_id == lip_lo_id)
+                        {
+                            target_facial_lip_batches += 1;
+                        }
+                        if overrides
+                            .iter()
+                            .any(|o| o.bone_id == cheek_lo_l_id || o.bone_id == cheek_lo_r_id)
+                        {
+                            target_facial_cheek_batches += 1;
+                        }
                     }
                 }
                 SceneCommand::SetSixDofEffector {
@@ -3131,12 +3158,20 @@ fn end_to_end_tonic_care_full_lifecycle_corridor_soft_tissue_and_clean_teardown(
         "tapered bottle radius must interpolate cleanly between cap (0.010m) and shoulder/body (0.022m): min={min_probe_r:.5}m, max={max_probe_r:.5}m"
     );
     assert!(
-        target_facial_driver_batches > 30,
-        "target facial ContactDriver overrides must emit actively throughout feeding, got {target_facial_driver_batches}"
+        target_facial_jaw_batches > 30,
+        "target @role:face.jaw overrides must emit actively throughout feeding, got {target_facial_jaw_batches}"
     );
     assert!(
-        target_spring_batches > 60,
-        "target soft-tissue spring bone overrides must emit actively, got {target_spring_batches}"
+        target_facial_lip_batches > 30,
+        "target @role:face.lip_upper/lower overrides must emit actively throughout feeding, got {target_facial_lip_batches}"
+    );
+    assert!(
+        target_facial_cheek_batches > 10,
+        "target distributed cheek overrides must emit actively throughout feeding, got {target_facial_cheek_batches}"
+    );
+    assert!(
+        target_deform_field_ticks > 30,
+        "target head/face Tier 2 DeformField primitives must emit actively, got {target_deform_field_ticks}"
     );
 
     // Clean graceful teardown via stop_scene_graceful + drain fading releases to completion!

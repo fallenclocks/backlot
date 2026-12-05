@@ -4307,7 +4307,7 @@ impl Win32Rage9Ops {
             attached_live_props: BTreeMap::new(),
             attached_prop_seq: 0,
             pending_anim_plays: Vec::new(),
-            native_trace: VecDeque::with_capacity(128),
+            native_trace: VecDeque::with_capacity(256),
             native_trace_seq: 0,
             last_trace_tick: 0,
         }
@@ -4365,7 +4365,7 @@ impl Win32Rage9Ops {
 
     fn record_native_trace(&mut self, op: &str, detail: String, ok: bool) {
         self.native_trace_seq = self.native_trace_seq.saturating_add(1);
-        if self.native_trace.len() >= 128 {
+        if self.native_trace.len() >= 256 {
             self.native_trace.pop_front();
         }
         self.native_trace.push_back(LiveNativeTraceEntry {
@@ -5762,11 +5762,16 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 let ret_f32 = f32::from_bits(ret[0] as u32);
                 let ret_bool = (ret[0] & 1) != 0;
                 let ret_vec3 = decode_vec3(ret);
-                self.record_native_trace(
-                    "CALL_NATIVE",
-                    format!("{name}(argc={}) -> i32={ret_i32} f32={ret_f32:.3} raw=0x{:x}", raw_args.len(), ret[0]),
-                    true,
-                );
+                if !matches!(
+                    name.as_str(),
+                    "GET_ENTITY_COORDS" | "GET_ENTITY_ROTATION" | "GET_PED_BONE_COORDS"
+                ) {
+                    self.record_native_trace(
+                        "CALL_NATIVE",
+                        format!("{name}(argc={}) -> i32={ret_i32} f32={ret_f32:.3} raw=0x{:x}", raw_args.len(), ret[0]),
+                        true,
+                    );
+                }
                 LiveNativeCallResult {
                     ok: true,
                     native_name: name,
@@ -5797,7 +5802,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn recent_native_traces(&self, limit: usize) -> Vec<LiveNativeTraceEntry> {
-        let cap = if limit == 0 { 64 } else { limit.min(128) };
+        let cap = if limit == 0 { 64 } else { limit.min(256) };
         let skip = self.native_trace.len().saturating_sub(cap);
         self.native_trace.iter().skip(skip).cloned().collect()
     }
