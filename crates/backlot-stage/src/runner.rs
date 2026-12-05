@@ -61,6 +61,10 @@ use crate::{
     direct_clip::{
         fire_crossed_bclip_markers, integrate_root_motion_delta, FiredBclipMarker,
     },
+    direct_touch::{
+        solve_xpbd_tethers, DirectTouchAdmittanceSolver, TetherEndpoint, TetherSolveTelemetry,
+        XpbdTetherConstraint,
+    },
     facial::is_facial_bone_name,
     first_person::{
         FirstPersonCameraOutput, FirstPersonStabilizer, FirstPersonStabilizerConfig,
@@ -652,6 +656,9 @@ pub struct ActiveScene {
     active_auto_transition: Option<ActiveAutoTransition>,
     material_feedback_states: BTreeMap<EntityHandle, ActorMaterialFeedbackState>,
     last_material_feedback: BTreeMap<EntityHandle, ActorMaterialFeedbackSample>,
+    direct_touch: DirectTouchAdmittanceSolver,
+    xpbd_tethers: Vec<XpbdTetherConstraint>,
+    last_tether_telemetry: Vec<TetherSolveTelemetry>,
 }
 
 /// Lightweight read-only summary of a currently active scene instance.
@@ -2022,6 +2029,88 @@ impl SceneRunner {
             .and_then(|scene| scene.last_material_feedback.get(&actor).copied())
     }
 
+    /// Activate or update a physics-coupled Direct Touch spring-grab target on `(actor, bone_id)`.
+    pub fn set_direct_touch_grab(
+        &mut self,
+        scene_id: SceneInstanceId,
+        actor: EntityHandle,
+        bone_id: u16,
+        target_world: [f32; 3],
+        stiffness_scale: f32,
+    ) -> bool {
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        scene
+            .direct_touch
+            .set_grab(actor, bone_id, Vec3::from_array(target_world), stiffness_scale);
+        true
+    }
+
+    /// Release an active Direct Touch grab handle so it damps smoothly back to rest pose.
+    pub fn release_direct_touch_grab(
+        &mut self,
+        scene_id: SceneInstanceId,
+        actor: EntityHandle,
+        bone_id: u16,
+    ) -> bool {
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        scene.direct_touch.release_grab(actor, bone_id)
+    }
+
+    /// Inject a one-shot linear impulse (`N*s`) into `(actor, bone_id)` via the Direct Touch admittance solver.
+    pub fn inject_direct_touch_impulse(
+        &mut self,
+        scene_id: SceneInstanceId,
+        actor: EntityHandle,
+        bone_id: u16,
+        impulse_ns: [f32; 3],
+    ) -> bool {
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        scene
+            .direct_touch
+            .inject_impulse(actor, bone_id, Vec3::from_array(impulse_ns))
+    }
+
+    /// Add or update an XPBD distance tether constraint for `scene_id`.
+    pub fn upsert_xpbd_tether(
+        &mut self,
+        scene_id: SceneInstanceId,
+        tether: XpbdTetherConstraint,
+    ) -> bool {
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        if let Some(existing) = scene.xpbd_tethers.iter_mut().find(|t| t.id == tether.id) {
+            *existing = tether;
+        } else {
+            scene.xpbd_tethers.push(tether);
+        }
+        true
+    }
+
+    /// Remove an active XPBD tether constraint by `tether_id`.
+    pub fn remove_xpbd_tether(&mut self, scene_id: SceneInstanceId, tether_id: u64) -> bool {
+        let Some(scene) = self.active.get_mut(&scene_id) else {
+            return false;
+        };
+        let before = scene.xpbd_tethers.len();
+        scene.xpbd_tethers.retain(|t| t.id != tether_id);
+        scene.xpbd_tethers.len() != before
+    }
+
+    /// Return the latest solved telemetry for all XPBD tethers in `scene_id`.
+    pub fn tether_telemetry(&self, scene_id: SceneInstanceId) -> &[TetherSolveTelemetry] {
+        self.active
+            .get(&scene_id)
+            .map(|scene| scene.last_tether_telemetry.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// Smoothly adjust live scene intensity (0.0..=1.0), scaling clip rate and facial expression weight.
     pub fn set_scene_intensity(
         &mut self,
@@ -2285,6 +2374,9 @@ impl SceneRunner {
                 active_auto_transition: None,
                 material_feedback_states: BTreeMap::new(),
                 last_material_feedback: BTreeMap::new(),
+                direct_touch: DirectTouchAdmittanceSolver::new(),
+                xpbd_tethers: Vec::new(),
+                last_tether_telemetry: Vec::new(),
             },
         );
 
@@ -2977,6 +3069,88 @@ impl SceneRunner {
                 &mut scene.com_pelvis_bias_xy,
                 out_cmds,
             );
+
+            if !scene.direct_touch.is_empty() || !scene.xpbd_tethers.is_empty() {
+                let mut rest_bones: BTreeMap<(EntityHandle, u16), Vec3> = BTreeMap::new();
+                for &actor_h in scene.role_bindings.values() {
+                    if let Some(a_snap) = world.actors.iter().find(|a| a.handle == actor_h) {
+                        for &(bid, tf) in world.bones_for(a_snap) {
+                            rest_bones.insert((actor_h, bid), tf.position_vec3());
+                        }
+                    }
+                }
+                let mut direct_touch_driven: BTreeSet<(EntityHandle, u16)> = BTreeSet::new();
+                if !scene.direct_touch.is_empty() {
+                    let dt_outs = scene.direct_touch.step(&rest_bones, effective_delta_sec);
+                    for out in dt_outs {
+                        rest_bones.insert((out.actor, out.bone_id), out.solved_pos);
+                        direct_touch_driven.insert((out.actor, out.bone_id));
+                        scene.active_effectors.insert((out.actor, out.bone_id));
+                        out_cmds.push(SceneCommand::SetSixDofEffector {
+                            actor: out.actor,
+                            source_bone_id: out.bone_id,
+                            source_offset_local: [0.0; 3],
+                            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+                            target_world: out.solved_pos.to_array(),
+                            target_rot: None,
+                            position_weight: out.weight,
+                            orientation_weight: 0.0,
+                            align_mode: EffectorAlignMode::PositionOnly.as_u8(),
+                        });
+                        if out.euphoria_handoff {
+                            scene.euphoria_actors.insert(out.actor);
+                            out_cmds.push(SceneCommand::SetEuphoriaStiffness {
+                                actor: out.actor,
+                                body_part_mask: 0xFFFF_FFFF,
+                                stiffness: 0.45,
+                                damping: 0.85,
+                            });
+                        }
+                    }
+                }
+                if !scene.xpbd_tethers.is_empty() {
+                    let tels = solve_xpbd_tethers(
+                        &scene.xpbd_tethers,
+                        &mut rest_bones,
+                        effective_delta_sec,
+                        6,
+                    );
+                    for (tether, tel) in scene.xpbd_tethers.iter().zip(tels.iter()) {
+                        if !tel.taut {
+                            continue;
+                        }
+                        for (ep, pt) in [
+                            (tether.endpoint_a, tel.point_a),
+                            (tether.endpoint_b, tel.point_b),
+                        ] {
+                            if let TetherEndpoint::ActorBone {
+                                actor,
+                                bone_id,
+                                inv_mass,
+                            } = ep
+                            {
+                                if inv_mass > 0.0 && !direct_touch_driven.contains(&(actor, bone_id)) {
+                                    scene.active_effectors.insert((actor, bone_id));
+                                    out_cmds.push(SceneCommand::SetSixDofEffector {
+                                        actor,
+                                        source_bone_id: bone_id,
+                                        source_offset_local: [0.0; 3],
+                                        source_rot_local: [0.0, 0.0, 0.0, 1.0],
+                                        target_world: pt.to_array(),
+                                        target_rot: None,
+                                        position_weight: 0.95,
+                                        orientation_weight: 0.0,
+                                        align_mode: EffectorAlignMode::PositionOnly.as_u8(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    scene.last_tether_telemetry = tels;
+                } else {
+                    scene.last_tether_telemetry.clear();
+                }
+            }
 
             // Level 0 Grounding (strict precedence: Level 2 explicit foot pins > Level 1 > Level 0)
             // + Native Ped IK arbitration (`SetPedIkControl`).
@@ -12616,5 +12790,128 @@ looping = true
                 "{scale_label}: expected summed L0 terrain pelvis drop on {h_init:?}: {cmds:?}"
             );
         }
+    }
+
+    #[test]
+    fn epic26_direct_touch_grab_and_xpbd_tether_drive_scene_runner_effectors() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+        let manifest = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.epic26"
+name = "Epic 26 Direct Touch QA"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "solo_hold"
+display_name = "Solo Hold"
+entry_node = "hold"
+
+[[scenes.roles]]
+slot = "actor"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 4.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "actor"
+  anim_dict = "t@epic26"
+  anim_clip = "hold"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+"#,
+        )
+        .expect("parse manifest");
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let actor_h = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+        bridge.set_actor_bones(actor_h, default_biped_bones(TransformPod::IDENTITY, skel));
+        let mut roles = BTreeMap::new();
+        roles.insert("actor".to_string(), actor_h);
+        let scene_id = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("test.epic26:solo_hold"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("start scene");
+        let stamped: Vec<_> = init_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &stamped);
+
+        let tree_anchor = Vec3::new(0.0, -1.0, 1.2);
+        assert!(runner.set_direct_touch_grab(
+            scene_id,
+            actor_h,
+            SKEL_R_HAND,
+            [0.35, -0.45, 1.25],
+            1.0,
+        ));
+        assert!(runner.upsert_xpbd_tether(
+            scene_id,
+            XpbdTetherConstraint {
+                id: 77,
+                endpoint_a: TetherEndpoint::WorldPoint(tree_anchor),
+                endpoint_b: TetherEndpoint::ActorBone {
+                    actor: actor_h,
+                    bone_id: SKEL_L_HAND,
+                    inv_mass: 1.0,
+                },
+                max_length_m: 0.35,
+                compliance: 0.0,
+                unilateral_slack: true,
+                visual_rope_slot: Some(1),
+            },
+        ));
+
+        let mut world = WorldSnapshot::with_capacity(1, 32, 0, 0);
+        let mut cmds = Vec::new();
+        for tick_idx in 1..=3 {
+            bridge.capture_snapshot(tick_idx, &mut world);
+            world.delta_sec = 1.0 / 60.0;
+            cmds.clear();
+            runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        }
+
+        let r_hand_eff = cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetSixDofEffector { actor, source_bone_id, position_weight, .. }
+                if *actor == actor_h && *source_bone_id == SKEL_R_HAND && *position_weight > 0.9
+        ));
+        let l_hand_tether_eff = cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetSixDofEffector { actor, source_bone_id, target_world, position_weight, .. }
+                if *actor == actor_h
+                    && *source_bone_id == SKEL_L_HAND
+                    && *position_weight > 0.9
+                    && Vec3::from_array(*target_world).distance(tree_anchor) <= 0.351
+        ));
+        assert!(r_hand_eff, "Direct Touch grab must emit 6-DoF effector on SKEL_R_HAND");
+        assert!(l_hand_tether_eff, "Taut XPBD tether must emit 6-DoF effector pulling SKEL_L_HAND within tether length");
+
+        let tel = runner.tether_telemetry(scene_id);
+        assert_eq!(tel.len(), 1);
+        assert!(tel[0].taut);
+        assert!(tel[0].distance_m <= 0.351);
+        assert!(runner.remove_xpbd_tether(scene_id, 77));
     }
 }

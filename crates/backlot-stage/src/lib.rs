@@ -17,6 +17,7 @@ pub mod contact_synth;
 pub mod corridor;
 pub mod deform_field;
 pub mod direct_clip;
+pub mod direct_touch;
 pub mod distribution;
 pub mod facial;
 pub mod first_person;
@@ -147,6 +148,12 @@ pub use deform_field::{
 };
 pub use direct_clip::{
     DirectClipOptions, DirectClipPlayer, FiredBclipMarker, DIRECT_CLIP_DEFAULT_MASK,
+};
+pub use direct_touch::{
+    compute_bidirectional_momentum_impulse, solve_xpbd_tethers, BidirectionalMomentumOutput,
+    DirectTouchAdmittanceOutput, DirectTouchAdmittanceSolver, DirectTouchConfig, DirectTouchGrab,
+    MomentumTransferInput, TetherEndpoint, TetherSolveTelemetry, XpbdTetherConstraint,
+    MAX_SAFE_IMPULSE_NS,
 };
 pub use distribution::{
     evaluate_actor_distributions, parse_actor_flag, EffectiveEntityTags, EntityTagProvenance,
