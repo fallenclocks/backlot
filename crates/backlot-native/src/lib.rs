@@ -8112,6 +8112,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             } else {
                 crate::cr_skeleton::SIX_DOF_DEFAULT_MIN_ELBOW_INTERIOR_DEG
             },
+            // Canonical hand space: digits point along `+X` on the left hand, `-X` on the right.
+            end_distal_axis_local: match limb {
+                LimbSlot::LeftHand => [1.0, 0.0, 0.0],
+                LimbSlot::RightHand => [-1.0, 0.0, 0.0],
+                LimbSlot::LeftFoot | LimbSlot::RightFoot => [0.0; 3],
+            },
         };
 
         let state = self

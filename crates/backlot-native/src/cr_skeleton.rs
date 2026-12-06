@@ -2279,6 +2279,11 @@ pub struct LiveSixDofEffector {
     pub max_wrist_deviation_deg: f32,
     /// Ergonomic minimum elbow/knee interior angle in degrees (`<= 0` disables).
     pub min_elbow_interior_deg: f32,
+    /// Unit axis in canonical `end_idx` local space pointing from the end joint toward the
+    /// digits (`+X` left hand, `-X` right hand). When set and an orientation target is active,
+    /// the elbow swivels about the shoulder-to-wrist line to keep the forearm within
+    /// [`SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG`] of this axis. Zero disables wrist relief.
+    pub end_distal_axis_local: [f32; 3],
 }
 
 impl Default for LiveSixDofEffector {
@@ -2302,6 +2307,7 @@ impl Default for LiveSixDofEffector {
             end_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
             max_wrist_deviation_deg: 0.0,
             min_elbow_interior_deg: 0.0,
+            end_distal_axis_local: [0.0; 3],
         }
     }
 }
@@ -2786,6 +2792,115 @@ pub const SIX_DOF_MAX_SPINE_SWING_DEG: f32 = 12.0;
 pub const SIX_DOF_DEFAULT_MAX_WRIST_DEVIATION_DEG: f32 = 85.0;
 /// Default ergonomic minimum elbow interior angle (deg) (max ~155 deg flexion).
 pub const SIX_DOF_DEFAULT_MIN_ELBOW_INTERIOR_DEG: f32 = 25.0;
+/// Angle (deg) between the forearm and the hand's distal axis that the wrist is allowed before
+/// the elbow starts swivelling to relieve it. Authored constant: roughly the comfortable mid
+/// range of wrist flexion and deviation, not a measured limit.
+pub const SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG: f32 = 22.0;
+/// Largest elbow swivel (deg) away from the animated bend plane that wrist relief may apply.
+pub const SIX_DOF_WRIST_RELIEF_MAX_SWIVEL_DEG: f32 = 80.0;
+
+fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Ergonomic elbow-up guard: smoothly biases arm bend axes pointing more than ~37 deg upward
+/// back toward the natural outward/downward `hint_axis`.
+fn guard_arm_bend_axis_elbow_up(bend_axis: Vec3, dir: Vec3, hint_axis: Vec3) -> Vec3 {
+    if bend_axis.z <= 0.6 {
+        return bend_axis;
+    }
+    let t = ((bend_axis.z - 0.6) / 0.4).clamp(0.0, 1.0);
+    let s = t * t * (3.0 - 2.0 * t);
+    let blended = bend_axis.lerp(hint_axis, s);
+    let proj = blended - dir * blended.dot(dir);
+    if proj.is_finite() && proj.length_squared() > 1e-6 {
+        proj.normalize()
+    } else {
+        bend_axis
+    }
+}
+
+/// Signed angle (rad) about `dir` that rotates the unit vector `from` onto `to`; both are
+/// perpendicular to `dir`.
+fn signed_angle_about(dir: Vec3, from: Vec3, to: Vec3) -> f32 {
+    dir.dot(from.cross(to)).atan2(from.dot(to))
+}
+
+/// Elbow swivel (rad, signed about `dir`) that relieves the wrist of a solved two-bone arm.
+///
+/// The elbow of a solved arm can sit anywhere on a circle around the shoulder-to-wrist line
+/// `dir`. The animated bend plane picks one point; if that leaves the forearm more than
+/// [`SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG`] away from the hand's `distal_obj` axis, this
+/// returns the smallest rotation toward the best point on the circle that brings the wrist
+/// back to the comfort angle. Returns `0` when the wrist is already comfortable, so authored
+/// elbows are kept. Fades out where the best point is ill-defined (hand axis along `dir`) or
+/// nearly opposite the animated elbow, so the result is continuous in its inputs.
+fn wrist_relief_swivel_rad(
+    dir: Vec3,
+    bend_axis: Vec3,
+    distal_obj: Vec3,
+    l1: f32,
+    clamped_dist: f32,
+    cos_alpha: f32,
+    sin_alpha: f32,
+) -> f32 {
+    if !(dir.is_finite() && bend_axis.is_finite() && distal_obj.is_finite())
+        || distal_obj.length_squared() < 0.25
+        || sin_alpha < 1e-3
+    {
+        return 0.0;
+    }
+    let distal = distal_obj.normalize();
+    // Forearm direction for an elbow at `bend`: wrist minus elbow.
+    let along = clamped_dist - l1 * cos_alpha;
+    let swing_at = |bend: Vec3| -> f32 {
+        let forearm = dir * along - bend * (l1 * sin_alpha);
+        let len = forearm.length();
+        if len > 1e-6 {
+            (forearm / len).dot(distal).clamp(-1.0, 1.0).acos()
+        } else {
+            0.0
+        }
+    };
+    let comfort = SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG.to_radians();
+    if swing_at(bend_axis) <= comfort {
+        return 0.0;
+    }
+    // The forearm aligns best with the hand when the elbow sits opposite the hand axis's
+    // component perpendicular to `dir`.
+    let perp = distal - dir * distal.dot(dir);
+    let perp_len = perp.length();
+    if perp_len < 0.15 {
+        return 0.0;
+    }
+    let ideal = -perp / perp_len;
+    let full = signed_angle_about(dir, bend_axis, ideal);
+    if !full.is_finite() {
+        return 0.0;
+    }
+    let bend_at = |t: f32| Quat::from_axis_angle(dir, full * t).mul_vec3(bend_axis);
+    let t = if swing_at(bend_at(1.0)) > comfort {
+        1.0
+    } else {
+        // Swing falls monotonically along the arc toward `ideal`: bisect for the comfort angle.
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..14 {
+            let mid = 0.5 * (lo + hi);
+            if swing_at(bend_at(mid)) > comfort {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
+    };
+    let fade_axis = smoothstep01(0.15, 0.35, perp_len);
+    let fade_opposite =
+        1.0 - smoothstep01(120.0_f32.to_radians(), 170.0_f32.to_radians(), full.abs());
+    let max_swivel = SIX_DOF_WRIST_RELIEF_MAX_SWIVEL_DEG.to_radians();
+    (full * t * fade_axis * fade_opposite).clamp(-max_swivel, max_swivel)
+}
 
 /// Mutable zero-allocation working copy of one 6-DoF chain's object-space state so upstream
 /// reach-sharing rotations (spine3 / clavicle) can be propagated analytically without rebuilding
@@ -3185,14 +3300,8 @@ pub fn apply_live_six_dof_effectors(
                             };
                         // Ergonomic elbow-up guard: smoothly bias arm poles pointing > ~37 deg upward
                         // back toward the natural outward/downward hint.
-                        if !eff.is_leg && bend_axis.z > 0.6 {
-                            let t = ((bend_axis.z - 0.6) / 0.4).clamp(0.0, 1.0);
-                            let s = t * t * (3.0 - 2.0 * t);
-                            let blended = bend_axis.lerp(hint_axis, s);
-                            let proj = blended - dir * blended.dot(dir);
-                            if proj.is_finite() && proj.length_squared() > 1e-6 {
-                                bend_axis = proj.normalize();
-                            }
+                        if !eff.is_leg {
+                            bend_axis = guard_arm_bend_axis_elbow_up(bend_axis, dir, hint_axis);
                         }
                         let denom_alpha = 2.0 * l1 * clamped_dist;
                         if denom_alpha.is_finite() && denom_alpha > 1e-6 {
@@ -3200,11 +3309,51 @@ pub fn apply_live_six_dof_effectors(
                                 / denom_alpha)
                                 .clamp(-1.0, 1.0);
                             let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+                            // Wrist relief: swivel the elbow about the shoulder-to-wrist line
+                            // when the animated bend plane would leave the wrist badly bent for
+                            // the hand orientation being solved. The whole arm turns with the
+                            // elbow, so the forearm's roll follows its hinge.
+                            let distal_local = Vec3::from_array(eff.end_distal_axis_local);
+                            let mut q_swivel = Quat::IDENTITY;
+                            if !eff.is_leg
+                                && ori_w > 1e-4
+                                && desired_end_canon_world.is_some()
+                                && distal_local.is_finite()
+                                && distal_local.length_squared() > 0.25
+                            {
+                                let distal_obj = pm_q
+                                    .conjugate()
+                                    .mul_vec3(eff_end_orient_canon.mul_vec3(distal_local));
+                                let swivel = wrist_relief_swivel_rad(
+                                    dir,
+                                    bend_axis,
+                                    distal_obj,
+                                    l1,
+                                    clamped_dist,
+                                    cos_alpha,
+                                    sin_alpha,
+                                ) * ori_w;
+                                if swivel.abs() > 1e-5 {
+                                    let relieved = guard_arm_bend_axis_elbow_up(
+                                        Quat::from_axis_angle(dir, swivel).mul_vec3(bend_axis),
+                                        dir,
+                                        hint_axis,
+                                    );
+                                    let applied = signed_angle_about(dir, bend_axis, relieved);
+                                    if applied.is_finite() {
+                                        q_swivel = Quat::from_axis_angle(dir, applied);
+                                        bend_axis = relieved;
+                                    }
+                                }
+                            }
                             let new_mid_pos =
                                 upper_pos + dir * (l1 * cos_alpha) + bend_axis * (l1 * sin_alpha);
                             let new_end_pos = upper_pos + dir * clamped_dist;
-                            if let Some(q_upper_obj) =
-                                safe_from_rotation_arc(v_upper_orig, new_mid_pos - upper_pos)
+                            if let Some(q_upper_obj) = safe_from_rotation_arc(
+                                q_swivel.mul_vec3(v_upper_orig),
+                                new_mid_pos - upper_pos,
+                            )
+                            .map(|q_arc| (q_arc * q_swivel).normalize())
                             {
                                 let upper_parent_obj = st.upper_parent_rot;
                                 let upper_local_delta = (upper_parent_obj.conjugate()
@@ -7173,6 +7322,180 @@ mod tests {
             ori_err_deg < 0.5,
             "6-DoF effector must match canonical hand orientation within 0.5 deg, got {ori_err_deg:.3} deg"
         );
+    }
+
+    /// Solves one arm (clavicle, upper arm, forearm, hand at composite indices 0..=3, entity at
+    /// the world origin) and returns `(elbow, wrist, forearm-to-hand-axis angle in degrees,
+    /// hand orientation error in degrees)`.
+    fn solve_wrist_relief_arm(
+        shoulder: Vec3,
+        elbow: Vec3,
+        wrist: Vec3,
+        wrist_target: Vec3,
+        hand_target_canon: Quat,
+        distal_axis_local: [f32; 3],
+        measure_axis_local: Vec3,
+    ) -> (Vec3, Vec3, f32, f32) {
+        let mut locals = [RageTransformV::IDENTITY; 4];
+        locals[0].translation = [shoulder.x, shoulder.y, shoulder.z, 0.0];
+        let fore = elbow - shoulder;
+        let hand = wrist - elbow;
+        locals[2].translation = [fore.x, fore.y, fore.z, 0.0];
+        locals[3].translation = [hand.x, hand.y, hand.z, 0.0];
+        let rebuild = |locs: &[RageTransformV; 4]| -> [RageTransformV; 4] {
+            let mut objs = [RageTransformV::IDENTITY; 4];
+            objs[0] = locs[0];
+            for i in 1..4 {
+                let p_rot = objs[i - 1].rotation_quat();
+                let p_pos = objs[i - 1].translation_vec3();
+                let o_rot = (p_rot * locs[i].rotation_quat()).normalize();
+                let o_pos = p_pos + p_rot.mul_vec3(locs[i].translation_vec3());
+                objs[i].rotation = [o_rot.x, o_rot.y, o_rot.z, o_rot.w];
+                objs[i].translation = [o_pos.x, o_pos.y, o_pos.z, 0.0];
+            }
+            objs
+        };
+        let before = rebuild(&locals);
+        let rest = DEFAULT_CANON_TO_REST_OBJ_ROT;
+        let eff = LiveSixDofEffector {
+            upper_parent_idx: 0,
+            upper_idx: 1,
+            mid_idx: 2,
+            end_idx: 3,
+            target_world: wrist_target.to_array(),
+            target_rot_canon_world: Some(hand_target_canon.to_array()),
+            end_live_rest_obj_rot: rest,
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            end_distal_axis_local: distal_axis_local,
+            ..LiveSixDofEffector::default()
+        };
+        assert_eq!(
+            apply_live_six_dof_effectors(
+                &mut locals,
+                &before,
+                &RageMat34V::IDENTITY,
+                &[None, Some(eff), None, None],
+            ),
+            1
+        );
+        let after = rebuild(&locals);
+        let canon_root_q = Quat::from_rotation_z(core::f32::consts::PI);
+        let hand_canon = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            after[3].rotation_quat(),
+            rest,
+            canon_root_q,
+        );
+        let elbow_after = after[2].translation_vec3();
+        let wrist_after = after[3].translation_vec3();
+        let forearm_dir = (wrist_after - elbow_after).normalize();
+        let swing_deg = forearm_dir
+            .angle_between(hand_canon.mul_vec3(measure_axis_local))
+            .to_degrees();
+        let ori_err_deg = hand_canon.angle_between(hand_target_canon).to_degrees();
+        (elbow_after, wrist_after, swing_deg, ori_err_deg)
+    }
+
+    #[test]
+    fn live_six_dof_effector_swivels_the_elbow_to_relieve_a_badly_bent_wrist() {
+        // Right arm holding a prop up to a partner's mouth: the clip leaves the elbow low, the
+        // corridor solve lifts the wrist 18 cm, and the hand must keep pointing across the body.
+        let shoulder = Vec3::new(-0.1985, 1.2148, 1.4418);
+        let elbow = Vec3::new(-0.3060, 1.1298, 1.1402);
+        let wrist = Vec3::new(-0.0625, 0.9262, 1.1797);
+        let wrist_target = Vec3::new(-0.0522, 0.8820, 1.3548);
+        let distal_dir = Vec3::new(0.915, -0.329, -0.233).normalize();
+        let hand_target = Quat::from_rotation_arc(Vec3::NEG_X, distal_dir);
+
+        let (elbow_plain, wrist_plain, swing_plain, ori_plain) = solve_wrist_relief_arm(
+            shoulder, elbow, wrist, wrist_target, hand_target, [0.0; 3], Vec3::NEG_X,
+        );
+        let (elbow_relief, wrist_relief, swing_relief, ori_relief) = solve_wrist_relief_arm(
+            shoulder, elbow, wrist, wrist_target, hand_target, [-1.0, 0.0, 0.0], Vec3::NEG_X,
+        );
+        // Without relief the wrist is bent far past comfort; with it, the elbow lifts and the
+        // wrist comes back to the comfort angle while the hand still lands exactly.
+        assert!(swing_plain > 45.0, "baseline wrist swing {swing_plain:.1} deg");
+        assert!(
+            swing_relief <= SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG + 1.0,
+            "relieved wrist swing {swing_relief:.1} deg"
+        );
+        assert!(
+            elbow_relief.z - elbow_plain.z > 0.08,
+            "elbow should lift: plain z={:.3} relieved z={:.3}",
+            elbow_plain.z,
+            elbow_relief.z
+        );
+        for (label, w, ori) in [("plain", wrist_plain, ori_plain), ("relief", wrist_relief, ori_relief)] {
+            assert!(
+                (w - wrist_target).length() < 0.002,
+                "{label}: wrist {:.2} mm off target",
+                (w - wrist_target).length() * 1000.0
+            );
+            assert!(ori < 0.5, "{label}: hand orientation {ori:.2} deg off target");
+        }
+        // Bone lengths are untouched.
+        assert!(((elbow_relief - shoulder).length() - (elbow - shoulder).length()).abs() < 1e-4);
+        assert!(((wrist_relief - elbow_relief).length() - (wrist - elbow).length()).abs() < 1e-4);
+
+        // A wrist that is already comfortable keeps the animated elbow exactly.
+        let comfy_dir = (wrist_plain - elbow_plain).normalize();
+        let comfy_target = Quat::from_rotation_arc(Vec3::NEG_X, comfy_dir);
+        let (elbow_a, _, swing_a, _) = solve_wrist_relief_arm(
+            shoulder, elbow, wrist, wrist_target, comfy_target, [0.0; 3], Vec3::NEG_X,
+        );
+        let (elbow_b, _, swing_b, _) = solve_wrist_relief_arm(
+            shoulder, elbow, wrist, wrist_target, comfy_target, [-1.0, 0.0, 0.0], Vec3::NEG_X,
+        );
+        assert!(swing_a < 1.0 && swing_b < 1.0);
+        assert!((elbow_a - elbow_b).length() < 1e-6);
+
+        // The left arm mirrors the right.
+        let mx = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+        let (elbow_left, _, swing_left, _) = solve_wrist_relief_arm(
+            mx(shoulder),
+            mx(elbow),
+            mx(wrist),
+            mx(wrist_target),
+            Quat::from_rotation_arc(Vec3::X, mx(distal_dir)),
+            [1.0, 0.0, 0.0],
+            Vec3::X,
+        );
+        assert!((elbow_left - mx(elbow_relief)).length() < 1e-3);
+        assert!((swing_left - swing_relief).abs() < 0.1);
+    }
+
+    #[test]
+    fn live_six_dof_wrist_relief_moves_the_elbow_continuously_as_the_target_moves() {
+        let shoulder = Vec3::new(-0.1985, 1.2148, 1.4418);
+        let elbow = Vec3::new(-0.3060, 1.1298, 1.1402);
+        let wrist = Vec3::new(-0.0625, 0.9262, 1.1797);
+        let distal_dir = Vec3::new(0.915, -0.329, -0.233).normalize();
+        let hand_target = Quat::from_rotation_arc(Vec3::NEG_X, distal_dir);
+        // Sweep the wrist target from the clip's own wrist up past the partner's mouth and the
+        // hand axis through a quarter turn; the elbow must never jump.
+        let mut prev: Option<Vec3> = None;
+        let mut max_step = 0.0_f32;
+        let mut relieved_any = false;
+        for i in 0..=240 {
+            let u = i as f32 / 240.0;
+            let target = wrist + Vec3::new(0.02, -0.06, 0.26) * u;
+            let hand = Quat::from_axis_angle(Vec3::Y, u * core::f32::consts::FRAC_PI_2) * hand_target;
+            let (e_plain, _, _, _) = solve_wrist_relief_arm(
+                shoulder, elbow, wrist, target, hand, [0.0; 3], Vec3::NEG_X,
+            );
+            let (e, w, _, _) = solve_wrist_relief_arm(
+                shoulder, elbow, wrist, target, hand, [-1.0, 0.0, 0.0], Vec3::NEG_X,
+            );
+            assert!((w - target).length() < 0.002);
+            relieved_any |= (e - e_plain).length() > 0.02;
+            if let Some(p) = prev {
+                max_step = max_step.max((e - p).length());
+            }
+            prev = Some(e);
+        }
+        assert!(relieved_any, "the sweep should pass through poses that need relief");
+        assert!(max_step < 0.012, "elbow jumped {:.1} mm between steps", max_step * 1000.0);
     }
 
     #[test]
