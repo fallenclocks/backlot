@@ -1156,6 +1156,7 @@ pub mod win32_dx12 {
         fn DestroyWindow(h_wnd: *mut c_void) -> i32;
         fn DefWindowProcA(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
         fn DefWindowProcW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn GetWindowLongPtrW(h_wnd: *mut c_void, n_index: i32) -> isize;
         fn SetWindowLongPtrW(h_wnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
         fn CallWindowProcW(
             lp_prev_wnd_func: isize,
@@ -1360,6 +1361,9 @@ pub mod win32_dx12 {
     static ORIG_PRESENT_ADDR: AtomicUsize = AtomicUsize::new(0);
     static ORIG_RESIZE_ADDR: AtomicUsize = AtomicUsize::new(0);
     static ORIG_EXECUTE_LISTS_ADDR: AtomicUsize = AtomicUsize::new(0);
+    /// Calls currently inside `hooked_present` / `hooked_resize_buffers` /
+    /// `hooked_execute_command_lists`. Uninstall waits on it before releasing overlay resources.
+    static IN_FLIGHT_HOOK_CALLS: detour::InFlightCalls = detour::InFlightCalls::new();
     static CAPTURED_DIRECT_QUEUE: AtomicUsize = AtomicUsize::new(0);
     static DIRECT_QUEUE_RING: [AtomicUsize; 8] = [
         AtomicUsize::new(0),
@@ -1390,6 +1394,9 @@ pub mod win32_dx12 {
 
     type FnExecuteCommandLists =
         unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+
+    /// How long uninstall waits for calls already inside a hook entry.
+    const UNINSTALL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
     extern "C" {
         fn backlot_dx12_is_direct_queue(command_queue: *mut c_void) -> i32;
@@ -1647,12 +1654,18 @@ pub mod win32_dx12 {
                 .compare_exchange(0, hwnd_val, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                let prev = SetWindowLongPtrW(
-                    desc.output_window,
-                    GWLP_WNDPROC,
-                    hooked_wnd_proc as *const () as usize as isize,
-                );
-                ORIG_WNDPROC.store(prev, Ordering::Release);
+                // Same rule as the detour trampolines: publish the game's window procedure
+                // BEFORE ours goes live, so a message dispatched in between is still forwarded
+                // to the game instead of falling through to `DefWindowProcW`.
+                let hooked = hooked_wnd_proc as *const () as usize as isize;
+                let current = GetWindowLongPtrW(desc.output_window, GWLP_WNDPROC);
+                if current != 0 && current != hooked {
+                    ORIG_WNDPROC.store(current, Ordering::Release);
+                }
+                let prev = SetWindowLongPtrW(desc.output_window, GWLP_WNDPROC, hooked);
+                if prev != 0 && prev != hooked {
+                    ORIG_WNDPROC.store(prev, Ordering::Release);
+                }
             }
         }
     }
@@ -1662,6 +1675,7 @@ pub mod win32_dx12 {
         num_command_lists: u32,
         command_lists: *const *mut c_void,
     ) {
+        let _in_flight = IN_FLIGHT_HOOK_CALLS.enter();
         let _ = crate::safety_gate::hook_entry_guard(|| {
             if !command_queue.is_null()
                 && unsafe { backlot_dx12_is_direct_queue(command_queue) } != 0
@@ -1687,6 +1701,8 @@ pub mod win32_dx12 {
                 );
             }
         });
+        // Never zero here: the slot is published before the jump is written and is not cleared
+        // on uninstall (`detour::publish_trampoline`).
         let tramp = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnExecuteCommandLists>(
@@ -1866,6 +1882,7 @@ pub mod win32_dx12 {
         sync_interval: u32,
         flags: u32,
     ) -> i32 {
+        let _in_flight = IN_FLIGHT_HOOK_CALLS.enter();
         // Gate check + panic guard around everything Backlot draws. Unless single-player is
         // proved this is a plain pass-through to the game's own Present.
         let _ = crate::safety_gate::hook_entry_guard(|| {
@@ -1965,6 +1982,7 @@ pub mod win32_dx12 {
             }
         });
 
+        // Never zero here: see `detour::publish_trampoline`.
         let tramp = ORIG_PRESENT_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnSwapChainPresent>(
@@ -1984,6 +2002,7 @@ pub mod win32_dx12 {
         new_format: u32,
         flags: u32,
     ) -> i32 {
+        let _in_flight = IN_FLIGHT_HOOK_CALLS.enter();
         // No gate check here on purpose: releasing Backlot's own back-buffer references must
         // happen even when the gate is closed, or the game's resize would fail. Panics are
         // still contained.
@@ -1994,6 +2013,7 @@ pub mod win32_dx12 {
                 global_overlay_queue().set_viewport_size(width, height);
             }
         });
+        // Never zero here: see `detour::publish_trampoline`.
         let tramp = ORIG_RESIZE_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnSwapChainResizeBuffers>(
@@ -2038,9 +2058,13 @@ pub mod win32_dx12 {
         if !detour::win32::finalize_trampoline_rx(tramp_ptr, patch.trampoline_bytes.len()) {
             return None;
         }
-        trampoline_slot.store(patch.trampoline_addr as usize, Ordering::Release);
+        // Publish the trampoline BEFORE the jump goes live: the entry is only reachable through
+        // the jump, so it can never observe an empty slot.
+        let previous = detour::publish_trampoline(trampoline_slot, patch.trampoline_addr as usize);
         if !detour::win32::write_code_patch(patch.target_addr, &patch.patch_bytes) {
-            trampoline_slot.store(0, Ordering::Release);
+            // The jump was never written, so the entry did not become reachable through this
+            // install. Put back what was there (zero, or an older still-valid trampoline).
+            detour::unpublish_trampoline(trampoline_slot, previous);
             return None;
         }
         Some(patch)
@@ -2230,26 +2254,43 @@ pub mod win32_dx12 {
     pub fn uninstall_dx12_present_hook() {
         unsafe {
             let hwnd = SUBCLASSED_HWND.swap(0, Ordering::AcqRel);
-            let orig_proc = ORIG_WNDPROC.swap(0, Ordering::AcqRel);
+            // `ORIG_WNDPROC` is read, not cleared: a message already inside `hooked_wnd_proc`
+            // must still be forwarded to the game's own window procedure.
+            let orig_proc = ORIG_WNDPROC.load(Ordering::Acquire);
             if hwnd != 0 && orig_proc != 0 {
                 let _ = SetWindowLongPtrW(hwnd as *mut c_void, GWLP_WNDPROC, orig_proc);
             }
+
+            // 1. Restore the original bytes first, so no new call can enter a hook entry. A
+            //    patch whose restore was refused stays recorded (and the hook stays marked
+            //    active) so a later uninstall can retry and a later install cannot stack a
+            //    second detour on top of it.
+            let mut restore_pending = false;
             if let Some(lock) = INSTALLED_PATCHES.get() {
                 if let Ok(mut patches) = lock.lock() {
-                    for patch in patches.drain(..) {
-                        let _ =
-                            detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes);
-                    }
+                    patches.retain(|patch| {
+                        !detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes)
+                    });
+                    restore_pending = !patches.is_empty();
                 }
             }
+
+            // 2. Let calls that are already inside an entry finish before releasing the
+            //    overlay resources they draw with. Bounded: a Present blocked in the driver
+            //    must not hang shutdown.
+            let _ = IN_FLIGHT_HOOK_CALLS.wait_until_drained(UNINSTALL_DRAIN_TIMEOUT);
+
             let _ = crate::frame_capture::stop_frame_capture();
             backlot_dx12_shutdown();
             COMPUTE_PSO_UNAVAILABLE.store(false, Ordering::Release);
             CAPTURED_DIRECT_QUEUE.store(0, Ordering::Release);
-            ORIG_EXECUTE_LISTS_ADDR.store(0, Ordering::Release);
-            ORIG_PRESENT_ADDR.store(0, Ordering::Release);
-            ORIG_RESIZE_ADDR.store(0, Ordering::Release);
-            HOOK_ACTIVE.store(false, Ordering::Release);
+            // 3. The `ORIG_*_ADDR` trampoline slots are deliberately NOT cleared and the
+            //    trampolines are not freed: a thread that took a detour jump just before the
+            //    restore, but has not been counted yet, still needs them to reach the game's
+            //    function (`detour::publish_trampoline`, rule 2).
+            if !restore_pending {
+                HOOK_ACTIVE.store(false, Ordering::Release);
+            }
             global_overlay_queue().set_hook_installed(false);
         }
     }

@@ -1816,8 +1816,11 @@ mod win32 {
             SKEL_TRANSFORMS_OFF.store(layout.skel_transforms_offset, Ordering::Release);
             SKEL_PARENT_MATRIX_OFF.store(layout.skel_parent_matrix_offset, Ordering::Release);
             SKEL_TOTAL_BONES_OFF.store(layout.skel_total_bones_offset, Ordering::Release);
-            ORIG_TRAMPOLINE_VA.store(upd_tramp, Ordering::Release);
-            ORIG_FAST_POSE_TRAMPOLINE_VA.store(fp_tramp, Ordering::Release);
+            // Publish both trampolines BEFORE either jump is written: an entry is only
+            // reachable through its jump, so it can never observe an empty slot
+            // (`detour::publish_trampoline`, rule 1).
+            let prev_upd_tramp = ORIG_TRAMPOLINE_VA.swap(upd_tramp, Ordering::AcqRel);
+            let prev_fp_tramp = ORIG_FAST_POSE_TRAMPOLINE_VA.swap(fp_tramp, Ordering::AcqRel);
             UPDATE_VA.store(update_va, Ordering::Release);
             HANDLE_TO_ENTITY_VA.store(handle_to_entity_va, Ordering::Release);
             WRITE_ENABLED.store(write_enabled, Ordering::Release);
@@ -1839,19 +1842,36 @@ mod win32 {
             let mut fp_patch = fp_jmp.to_vec();
             fp_patch.resize(fp_orig.len(), 0x90);
 
-            if !unsafe { detour::win32::write_code_patch(update_va, &upd_patch) } {
-                ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
-                ORIG_FAST_POSE_TRAMPOLINE_VA.store(0, Ordering::Release);
+            if let Err(e) = unsafe { detour::win32::write_code_patch_guarded(update_va, &upd_patch) }
+            {
+                // Neither jump was written, so neither entry became reachable through this
+                // install: put back what the slots held (zero, or older still-valid trampolines).
+                ORIG_TRAMPOLINE_VA.store(prev_upd_tramp, Ordering::Release);
+                ORIG_FAST_POSE_TRAMPOLINE_VA.store(prev_fp_tramp, Ordering::Release);
                 UPDATE_VA.store(0, Ordering::Release);
-                return Err(format!("write_code_patch failed for Update at 0x{update_va:x}"));
+                WRITE_ENABLED.store(false, Ordering::Release);
+                return Err(format!(
+                    "write_code_patch failed for Update at 0x{update_va:x}: {e}"
+                ));
             }
-            if !unsafe { detour::win32::write_code_patch(fast_pose_va, &fp_patch) } {
-                let _ = unsafe { detour::win32::write_code_patch(update_va, &upd_orig) };
-                ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
-                ORIG_FAST_POSE_TRAMPOLINE_VA.store(0, Ordering::Release);
+            if let Err(e) =
+                unsafe { detour::win32::write_code_patch_guarded(fast_pose_va, &fp_patch) }
+            {
+                // The Update jump is live. Take it out again first; its trampoline slot stays
+                // published because a call may already be inside the entry (rule 2). The
+                // FastPose jump was never written, so that slot goes back to its old value.
+                WRITE_ENABLED.store(false, Ordering::Release);
+                let update_restored =
+                    unsafe { detour::win32::write_code_patch(update_va, &upd_orig) };
+                ORIG_FAST_POSE_TRAMPOLINE_VA.store(prev_fp_tramp, Ordering::Release);
                 UPDATE_VA.store(0, Ordering::Release);
                 return Err(format!(
-                    "write_code_patch failed for FastPose at 0x{fast_pose_va:x}"
+                    "write_code_patch failed for FastPose at 0x{fast_pose_va:x}: {e}{}",
+                    if update_restored {
+                        ""
+                    } else {
+                        "; the Update detour could not be removed and stays as a pass-through"
+                    }
                 ));
             }
 
@@ -1893,14 +1913,17 @@ mod win32 {
                     crmt_node_expressions_task_detour_entry as *const () as usize as u64;
                 let (tramp, orig) =
                     Self::install_one(exprs_task_va, detour_va, "crmtNodeExpressions::Task")?;
-                ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(tramp, Ordering::Release);
+                // Published before the jump is written; put back if the jump is refused.
+                let previous = ORIG_EXPRS_TASK_TRAMPOLINE_VA.swap(tramp, Ordering::AcqRel);
                 let jmp = crate::encode_abs_jmp(detour_va);
                 let mut patch = jmp.to_vec();
                 patch.resize(orig.len(), 0x90);
-                if !unsafe { detour::win32::write_code_patch(exprs_task_va, &patch) } {
-                    ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
+                if let Err(e) =
+                    unsafe { detour::win32::write_code_patch_guarded(exprs_task_va, &patch) }
+                {
+                    ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(previous, Ordering::Release);
                     return Err(format!(
-                        "write_code_patch failed for crmtNodeExpressions::Task at 0x{exprs_task_va:x}"
+                        "write_code_patch failed for crmtNodeExpressions::Task at 0x{exprs_task_va:x}: {e}"
                     ));
                 }
                 self.exprs_task_target_va = exprs_task_va;
@@ -1913,14 +1936,17 @@ mod win32 {
                     crmt_node_expression_task_detour_entry as *const () as usize as u64;
                 let (tramp, orig) =
                     Self::install_one(expr_task_va, detour_va, "crmtNodeExpression::Task")?;
-                ORIG_EXPR_TASK_TRAMPOLINE_VA.store(tramp, Ordering::Release);
+                // Published before the jump is written; put back if the jump is refused.
+                let previous = ORIG_EXPR_TASK_TRAMPOLINE_VA.swap(tramp, Ordering::AcqRel);
                 let jmp = crate::encode_abs_jmp(detour_va);
                 let mut patch = jmp.to_vec();
                 patch.resize(orig.len(), 0x90);
-                if !unsafe { detour::win32::write_code_patch(expr_task_va, &patch) } {
-                    ORIG_EXPR_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
+                if let Err(e) =
+                    unsafe { detour::win32::write_code_patch_guarded(expr_task_va, &patch) }
+                {
+                    ORIG_EXPR_TASK_TRAMPOLINE_VA.store(previous, Ordering::Release);
                     return Err(format!(
-                        "write_code_patch failed for crmtNodeExpression::Task at 0x{expr_task_va:x}"
+                        "write_code_patch failed for crmtNodeExpression::Task at 0x{expr_task_va:x}: {e}"
                     ));
                 }
                 self.expr_task_target_va = expr_task_va;
@@ -1940,45 +1966,16 @@ mod win32 {
             PRE_EXPR_INSTALLED.store(false, Ordering::Release);
             INSTALLED.store(false, Ordering::Release);
 
-            if self.exprs_task_target_va != 0 && !self.exprs_task_original_bytes.is_empty() {
-                let _ = unsafe {
-                    detour::win32::write_code_patch(
-                        self.exprs_task_target_va,
-                        &self.exprs_task_original_bytes,
-                    )
-                };
-                self.exprs_task_target_va = 0;
-            }
-            if self.expr_task_target_va != 0 && !self.expr_task_original_bytes.is_empty() {
-                let _ = unsafe {
-                    detour::win32::write_code_patch(
-                        self.expr_task_target_va,
-                        &self.expr_task_original_bytes,
-                    )
-                };
-                self.expr_task_target_va = 0;
-            }
-            if self.fast_pose_target_va != 0 && !self.fast_pose_original_bytes.is_empty() {
-                let _ = unsafe {
-                    detour::win32::write_code_patch(
-                        self.fast_pose_target_va,
-                        &self.fast_pose_original_bytes,
-                    )
-                };
-                self.fast_pose_target_va = 0;
-            }
-            if self.update_target_va != 0 && !self.update_original_bytes.is_empty() {
-                let _ = unsafe {
-                    detour::win32::write_code_patch(
-                        self.update_target_va,
-                        &self.update_original_bytes,
-                    )
-                };
-                self.update_target_va = 0;
-            }
+            // 1. Restore the original bytes first, so no new call can enter a detour entry.
+            //    A target whose restore was refused keeps its VA: the detour is still live
+            //    there (as a pass-through, `WRITE_ENABLED` is off) and a later call may retry.
+            Self::restore_one(&mut self.exprs_task_target_va, &self.exprs_task_original_bytes);
+            Self::restore_one(&mut self.expr_task_target_va, &self.expr_task_original_bytes);
+            Self::restore_one(&mut self.fast_pose_target_va, &self.fast_pose_original_bytes);
+            Self::restore_one(&mut self.update_target_va, &self.update_original_bytes);
 
-            // Wait up to 50 ms for any in-flight worker detour invocations to exit cleanly before
-            // clearing `ACTIVE_QUEUE` and zeroing `ORIG_*_TRAMPOLINE_VA`.
+            // 2. Wait up to 50 ms for any in-flight worker detour invocations to exit cleanly
+            //    before clearing `ACTIVE_QUEUE`.
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
             let mut spins = 0u32;
             while IN_FLIGHT_DETOUR_CALLS.load(Ordering::Acquire) != 0 {
@@ -1999,12 +1996,23 @@ mod win32 {
                 }
             }
             CF_VERIFIED.store(false, Ordering::Release);
-            ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
-            ORIG_EXPR_TASK_TRAMPOLINE_VA.store(0, Ordering::Release);
-            ORIG_FAST_POSE_TRAMPOLINE_VA.store(0, Ordering::Release);
-            ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
+            // 3. The four `ORIG_*_TRAMPOLINE_VA` slots are deliberately NOT cleared and the
+            //    trampolines are not freed. `IN_FLIGHT_DETOUR_CALLS` cannot see a thread that
+            //    took a detour jump just before the restore but has not incremented it yet;
+            //    that thread still needs its slot to reach the game's function
+            //    (`detour::publish_trampoline`, rule 2).
             UPDATE_VA.store(0, Ordering::Release);
             HANDLE_TO_ENTITY_VA.store(0, Ordering::Release);
+        }
+
+        /// Restores one detoured prologue. Clears `target_va` only when the bytes were written.
+        fn restore_one(target_va: &mut u64, original_bytes: &[u8]) {
+            if *target_va == 0 || original_bytes.is_empty() {
+                return;
+            }
+            if unsafe { detour::win32::write_code_patch(*target_va, original_bytes) } {
+                *target_va = 0;
+            }
         }
     }
 }

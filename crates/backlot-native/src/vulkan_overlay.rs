@@ -468,6 +468,7 @@ pub mod win32_vulkan {
     type VkResult = i32;
 
     const VK_SUCCESS: VkResult = 0;
+    const VK_ERROR_INITIALIZATION_FAILED: VkResult = -3;
     const VK_ERROR_INCOMPATIBLE_DRIVER: VkResult = -9;
 
     const VK_STRUCTURE_TYPE_APPLICATION_INFO: i32 = 0;
@@ -670,6 +671,11 @@ pub mod win32_vulkan {
     static ORIG_QUEUE_PRESENT_ADDR: AtomicUsize = AtomicUsize::new(0);
     static ORIG_CREATE_SWAPCHAIN_ADDR: AtomicUsize = AtomicUsize::new(0);
     static ORIG_DESTROY_SWAPCHAIN_ADDR: AtomicUsize = AtomicUsize::new(0);
+    /// Calls currently inside one of the three `hooked_vk_*` entries. Uninstall waits on it
+    /// before clearing captured state and releasing the held driver modules.
+    static IN_FLIGHT_HOOK_CALLS: detour::InFlightCalls = detour::InFlightCalls::new();
+    /// How long uninstall waits for calls already inside a hook entry.
+    const UNINSTALL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
     static VK_GET_DEVICE_PROC_ADDR: AtomicUsize = AtomicUsize::new(0);
     static INSTALLED_VULKAN_PATCHES: OnceLock<Mutex<Vec<DetourPatch>>> = OnceLock::new();
     static HELD_VULKAN_MODULES: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
@@ -865,10 +871,18 @@ pub mod win32_vulkan {
             let _ = VirtualFree(tramp_ptr.cast::<c_void>(), 0, MEM_RELEASE);
             return None;
         }
-        trampoline_slot.store(patch.trampoline_addr as usize, Ordering::Release);
+        // Publish the trampoline BEFORE the jump goes live: the entry is only reachable through
+        // the jump, so it can never observe an empty slot.
+        let previous = detour::publish_trampoline(trampoline_slot, patch.trampoline_addr as usize);
         if !detour::win32::write_code_patch(patch.target_addr, &patch.patch_bytes) {
-            trampoline_slot.store(0, Ordering::Release);
-            let _ = VirtualFree(tramp_ptr.cast::<c_void>(), 0, MEM_RELEASE);
+            // The jump was never written, so the entry did not become reachable through this
+            // install. Put back what was there (zero, or an older still-valid trampoline).
+            detour::unpublish_trampoline(trampoline_slot, previous);
+            if previous == 0 {
+                // The entry has never been reachable, so no thread can have read the new
+                // address. After an earlier install it could have, and the page is leaked.
+                let _ = VirtualFree(tramp_ptr.cast::<c_void>(), 0, MEM_RELEASE);
+            }
             return None;
         }
         Some(patch)
@@ -880,9 +894,14 @@ pub mod win32_vulkan {
         allocator: *const c_void,
         out_swapchain: *mut VkSwapchainKHR,
     ) -> VkResult {
+        let _in_flight = IN_FLIGHT_HOOK_CALLS.enter();
+        // Never zero here: the slot is published before the jump is written and is not cleared
+        // on uninstall (`detour::publish_trampoline`). Should that invariant ever be broken,
+        // report failure: claiming success without creating a swapchain would hand the game
+        // an uninitialised handle.
         let tramp = ORIG_CREATE_SWAPCHAIN_ADDR.load(Ordering::Acquire);
         if tramp == 0 {
-            return VK_SUCCESS;
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         let orig =
             core::mem::transmute::<*const c_void, FnVkCreateSwapchainKHR>(tramp as *const c_void);
@@ -967,6 +986,7 @@ pub mod win32_vulkan {
         swapchain: VkSwapchainKHR,
         allocator: *const c_void,
     ) {
+        let _in_flight = IN_FLIGHT_HOOK_CALLS.enter();
         // No gate check on purpose: forgetting a swapchain the game is destroying is cleanup of
         // Backlot's own state and must always happen. Panics are still contained.
         let _ = std::panic::catch_unwind(|| {
@@ -974,6 +994,7 @@ pub mod win32_vulkan {
                 clear_captured_swapchain();
             }
         });
+        // Never zero here: see `detour::publish_trampoline`.
         let tramp = ORIG_DESTROY_SWAPCHAIN_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnVkDestroySwapchainKHR>(
@@ -987,6 +1008,7 @@ pub mod win32_vulkan {
         queue: VkQueue,
         present_info: *const VkPresentInfoKHR,
     ) -> VkResult {
+        let _in_flight = IN_FLIGHT_HOOK_CALLS.enter();
         // Gate check + panic guard around everything Backlot does at present time.
         let _ = crate::safety_gate::hook_entry_guard(|| {
             VULKAN_PRESENT_HOOKS_FIRED.fetch_add(1, Ordering::Relaxed);
@@ -1051,6 +1073,7 @@ pub mod win32_vulkan {
             }
         });
 
+        // Never zero here: see `detour::publish_trampoline`.
         let tramp = ORIG_QUEUE_PRESENT_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig =
@@ -1676,23 +1699,37 @@ pub mod win32_vulkan {
             return;
         }
         unsafe {
+            // 1. Restore the original bytes first, so no new call can enter a hook entry. A
+            //    patch whose restore was refused stays recorded for a later retry.
+            let mut restore_pending = false;
             if let Some(lock) = INSTALLED_VULKAN_PATCHES.get() {
                 if let Ok(mut patches) = lock.lock() {
-                    for patch in patches.drain(..) {
-                        let _ = detour::win32::write_code_patch(
-                            patch.target_addr,
-                            &patch.original_bytes,
-                        );
-                    }
+                    patches.retain(|patch| {
+                        !detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes)
+                    });
+                    restore_pending = !patches.is_empty();
                 }
             }
+
+            // 2. Let calls that are already inside an entry finish. Bounded: a present blocked
+            //    in the driver must not hang shutdown.
+            let _ = IN_FLIGHT_HOOK_CALLS.wait_until_drained(UNINSTALL_DRAIN_TIMEOUT);
+
             clear_captured_swapchain();
-            ORIG_QUEUE_PRESENT_ADDR.store(0, Ordering::Release);
-            ORIG_CREATE_SWAPCHAIN_ADDR.store(0, Ordering::Release);
-            ORIG_DESTROY_SWAPCHAIN_ADDR.store(0, Ordering::Release);
+            // 3. The `ORIG_*_ADDR` trampoline slots are deliberately NOT cleared and the
+            //    trampolines are not freed: a thread that took a detour jump just before the
+            //    restore, but has not been counted yet, still needs them to reach the driver's
+            //    function (`detour::publish_trampoline`, rule 2).
             VK_GET_DEVICE_PROC_ADDR.store(0, Ordering::Release);
             VULKAN_HOOK_INSTALLED.store(false, Ordering::Release);
             global_overlay_queue().set_hook_installed(false);
+            if restore_pending {
+                // A detour is still live in driver code: keep the hook marked active so a later
+                // install cannot stack a second detour on it, and keep the modules it lives in
+                // loaded.
+                HOOK_ACTIVE.store(true, Ordering::Release);
+                return;
+            }
             if let Some(mod_lock) = HELD_VULKAN_MODULES.get() {
                 if let Ok(mut mods) = mod_lock.lock() {
                     let drained: Vec<usize> = mods.drain(..).collect();

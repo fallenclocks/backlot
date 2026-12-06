@@ -230,20 +230,26 @@ mod win32 {
             }
 
             FIBER_ACTIVE.store(false, Ordering::Release);
-            ORIG_TRAMPOLINE_VA.store(trampoline_va, Ordering::Release);
+            // Publish the trampoline BEFORE the jump is written: the entry is only reachable
+            // through the jump, so it can never observe an empty slot
+            // (`detour::publish_trampoline`, rule 1).
+            let previous_trampoline = ORIG_TRAMPOLINE_VA.swap(trampoline_va, Ordering::AcqRel);
 
             let cell = FIBER_CALLBACK.get_or_init(|| Mutex::new(None));
             if let Ok(mut guard) = cell.lock() {
                 *guard = Some(on_fiber_tick);
             }
 
-            let patched = unsafe { detour::win32::write_code_patch(target_va, &patch.patch_bytes) };
-            if !patched {
-                ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
+            let patched =
+                unsafe { detour::win32::write_code_patch_guarded(target_va, &patch.patch_bytes) };
+            if let Err(e) = patched {
+                // The jump was never written, so the entry did not become reachable through
+                // this install: put back what the slot held (zero, or an older valid trampoline).
+                ORIG_TRAMPOLINE_VA.store(previous_trampoline, Ordering::Release);
                 if let Ok(mut guard) = cell.lock() {
                     *guard = None;
                 }
-                return Err(format!("write_code_patch failed at 0x{target_va:x}"));
+                return Err(format!("write_code_patch failed at 0x{target_va:x}: {e}"));
             }
 
             Ok(Self {
@@ -259,12 +265,16 @@ mod win32 {
 
         pub fn uninstall(&mut self) {
             FIBER_ACTIVE.store(false, Ordering::Release);
-            if self.target_va != 0 && !self.original_bytes.is_empty() {
-                let _ =
-                    unsafe { detour::win32::write_code_patch(self.target_va, &self.original_bytes) };
+            // 1. Restore the original bytes first, so no new call can enter the entry. If the
+            //    restore is refused the detour stays live as a pass-through and keeps its VA.
+            if self.target_va != 0
+                && !self.original_bytes.is_empty()
+                && unsafe { detour::win32::write_code_patch(self.target_va, &self.original_bytes) }
+            {
                 self.target_va = 0;
             }
-            // Wait up to 50 ms for any in-flight detour call to exit before zeroing trampoline VA.
+            // 2. Wait up to 50 ms for any in-flight detour call to exit before dropping the
+            //    callback.
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
             let mut spins = 0u32;
             while IN_FLIGHT_FIBER_CALLS.load(Ordering::Acquire) != 0 {
@@ -283,7 +293,11 @@ mod win32 {
                     *guard = None;
                 }
             }
-            ORIG_TRAMPOLINE_VA.store(0, Ordering::Release);
+            // 3. `ORIG_TRAMPOLINE_VA` is deliberately NOT cleared and the trampoline is not
+            //    freed: a thread that took the detour jump just before the restore, but has not
+            //    incremented `IN_FLIGHT_FIBER_CALLS` yet, still needs it to reach the game's
+            //    native (`detour::publish_trampoline`, rule 2). Callers also keep
+            //    `trampoline_va()` in their direct-native table.
         }
     }
 }

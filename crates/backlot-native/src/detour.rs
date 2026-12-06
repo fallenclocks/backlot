@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
 use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderError, DecoderOptions, Instruction, InstructionBlock, OpKind};
 use thiserror::Error;
 
@@ -12,6 +14,8 @@ pub enum DetourError {
     UnsupportedOpcode(u8, usize),
     #[error("RIP-relative relocation out of 32-bit range for instruction at offset {0}")]
     RelocationOutOfRange(usize),
+    #[error("target already starts with an absolute-jump detour (FF 25 00 00 00 00)")]
+    AlreadyDetoured,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +176,86 @@ pub fn retry_patch_attempts<T>(
     Err(PatchWriteError::ThreadsBusy { attempts: used })
 }
 
+/// Counts the calls currently executing inside a detour entry (or a family of entries that is
+/// installed and removed together).
+///
+/// Uninstall restores the original bytes first and then waits on this counter before it tears
+/// down state the entries use. The counter cannot see a thread that has already taken the
+/// detour jump but has not reached [`InFlightCalls::enter`] yet, so nothing an entry needs in
+/// order to reach the game's original function may depend on it: trampoline slots are never
+/// cleared and live trampolines are never freed (see [`publish_trampoline`]).
+#[derive(Debug, Default)]
+pub struct InFlightCalls(AtomicU32);
+
+impl InFlightCalls {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Marks the calling thread as inside the entry until the returned guard drops. Two atomic
+    /// operations, no allocation.
+    #[inline]
+    pub fn enter(&self) -> InFlightGuard<'_> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        InFlightGuard(&self.0)
+    }
+
+    pub fn current(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Waits until no call is in flight. Returns `false` if `timeout` passed first.
+    pub fn wait_until_drained(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut spins = 0u32;
+        while self.0.load(Ordering::Acquire) != 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            if spins < 64 {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        true
+    }
+}
+
+/// Leaves the entry counted by [`InFlightCalls::enter`] when dropped.
+#[derive(Debug)]
+pub struct InFlightGuard<'a>(&'a AtomicU32);
+
+impl Drop for InFlightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Stores `trampoline` in a detour entry's trampoline slot and returns the previous value.
+///
+/// Slot rules, which together make it impossible for an entry to run with a zero slot:
+/// 1. Publish before the jump is written into the target. An entry is only reachable through
+///    that jump, so it always finds the trampoline.
+/// 2. Never clear a slot whose jump has been live, and never free that trampoline. Uninstall
+///    restores the target bytes and leaves the slot pointing at the (still valid) trampoline,
+///    so a thread that took the jump just before the restore still reaches the original.
+/// 3. If the jump could not be written, put the previous value back with
+///    [`unpublish_trampoline`]; the entry never became reachable through this install.
+#[inline]
+pub fn publish_trampoline(slot: &AtomicUsize, trampoline: usize) -> usize {
+    slot.swap(trampoline, Ordering::AcqRel)
+}
+
+/// Undoes [`publish_trampoline`] after the jump could not be written (rule 3). `previous` is
+/// either `0` (the entry has never been reachable) or an older trampoline that is still valid.
+#[inline]
+pub fn unpublish_trampoline(slot: &AtomicUsize, previous: usize) {
+    slot.store(previous, Ordering::Release);
+}
+
 /// Emit a 14-byte x64 absolute jump `FF 25 00 00 00 00 <addr_le64>`.
 pub fn encode_abs_jmp(dest: u64) -> [u8; X64_ABS_JMP_LEN] {
     let mut out = [0u8; X64_ABS_JMP_LEN];
@@ -189,6 +273,13 @@ pub fn build_abs_jmp_detour(
     code_at_target: &[u8],
     trampoline_addr: u64,
 ) -> Result<DetourPatch, DetourError> {
+    // `FF 25 00 00 00 00 <addr>` is the jump this module writes (and a common form in other
+    // hooking tools). Its eight address bytes are data, not instructions, and our own jump
+    // would overwrite them, so the relocated copy would jump back into our hook forever. This
+    // also stops a second detour being stacked on one of ours whose removal was refused.
+    if code_at_target.len() >= 6 && code_at_target[..6] == [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00] {
+        return Err(DetourError::AlreadyDetoured);
+    }
     let insns = analyze_x64_prologue(code_at_target, X64_ABS_JMP_LEN)?;
     let stolen_len = insns.iter().map(|d| d.len).sum::<usize>();
     let original_bytes = code_at_target[..stolen_len].to_vec();
@@ -920,6 +1011,69 @@ mod tests {
         let none: Result<((), u32), _> =
             retry_patch_attempts(0, || panic!("must not run"), |_| panic!("must not run"));
         assert_eq!(none, Err(PatchWriteError::ThreadsBusy { attempts: 0 }));
+    }
+
+    #[test]
+    fn refuses_to_detour_a_target_that_already_starts_with_an_absolute_jump() {
+        let target = 0x7FF6_0000_1000u64;
+        let mut code = [0x90u8; 32];
+        code[..X64_ABS_JMP_LEN].copy_from_slice(&encode_abs_jmp(0x7FF6_1234_5678));
+        assert_eq!(
+            build_abs_jmp_detour(target, 0x7FF6_0000_9000, &code, 0x7FF6_0001_0000),
+            Err(DetourError::AlreadyDetoured)
+        );
+        // The same prologue with our own detour removed is accepted again.
+        let plain = [0x90u8; 32];
+        assert!(build_abs_jmp_detour(target, 0x7FF6_0000_9000, &plain, 0x7FF6_0001_0000).is_ok());
+    }
+
+    #[test]
+    fn in_flight_calls_count_nested_entries_and_report_drain() {
+        let calls = InFlightCalls::new();
+        assert_eq!(calls.current(), 0);
+        assert!(calls.wait_until_drained(std::time::Duration::ZERO));
+        {
+            let _outer = calls.enter();
+            let _inner = calls.enter();
+            assert_eq!(calls.current(), 2);
+            assert!(!calls.wait_until_drained(std::time::Duration::from_millis(5)));
+        }
+        assert_eq!(calls.current(), 0);
+        assert!(calls.wait_until_drained(std::time::Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn in_flight_drain_waits_for_a_call_on_another_thread() {
+        static CALLS: InFlightCalls = InFlightCalls::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _in_flight = CALLS.enter();
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv().unwrap();
+        assert!(!CALLS.wait_until_drained(std::time::Duration::from_millis(5)));
+        release_tx.send(()).unwrap();
+        assert!(CALLS.wait_until_drained(std::time::Duration::from_secs(30)));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn trampoline_slot_is_published_before_use_and_restored_on_failure() {
+        let slot = AtomicUsize::new(0);
+        // First install fails to write its jump: the entry was never reachable, back to zero.
+        assert_eq!(publish_trampoline(&slot, 0x1000), 0);
+        assert_eq!(slot.load(Ordering::Acquire), 0x1000);
+        unpublish_trampoline(&slot, 0);
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+        // A later install succeeds; uninstall leaves the slot alone. A second install that fails
+        // must put the older, still valid trampoline back rather than zero.
+        assert_eq!(publish_trampoline(&slot, 0x2000), 0);
+        let previous = publish_trampoline(&slot, 0x3000);
+        assert_eq!(previous, 0x2000);
+        unpublish_trampoline(&slot, previous);
+        assert_eq!(slot.load(Ordering::Acquire), 0x2000);
     }
 }
 
