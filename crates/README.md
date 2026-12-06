@@ -1,44 +1,84 @@
 # Backlot Workspace Crates (Acyclic DAG)
 
-Backlot is organized as a 12-crate acyclic Rust workspace with `unsafe_code = "deny"` at the workspace root (`unsafe` is isolated strictly to FFI/Win32 boundaries) and `panic = "unwind"` for FFI panic containment.
+Backlot is organized as a 15-crate acyclic Rust workspace with `unsafe_code = "deny"` at the workspace root (`unsafe` is isolated strictly to FFI/Win32 boundaries) and `panic = "unwind"` for FFI panic containment.
+
+## Dependency Tiers
+
+The dependency order is pinned by `TIERS` in [`backlot-cli/tests/workspace_layers.rs`](backlot-cli/tests/workspace_layers.rs). A crate may depend only on crates in strictly lower tiers (dev-dependencies included), so crates inside one tier never depend on each other. If the graph legitimately changes, update `TIERS` in the same change.
+
+| Tier | Crates |
+| :---: | :--- |
+| **T0** | `backlot-plugin-abi`, `backlot-menu`, `backlot-bridge`, `backlot-scan`, `backlot-loader` |
+| **T1** | `backlot-vfs`, `backlot-audio`, `backlot-sdk`, `backlot-menu-asi` |
+| **T2** | `backlot-native`, `backlot-stage` |
+| **T3** | `backlot-cast` |
+| **T4** | `backlot-runtime` |
+| **T5** | `backlot-asi`, `backlot-cli` |
+
+- `backlot-native` and `backlot-stage` are siblings in T2 and must never depend on each other, in either direction. `backlot-runtime` is the lowest crate that uses both.
+- The same test pins two external-dependency allowlists: `backlot-plugin-abi` may have no external dependency, and `backlot-menu` may have only `serde`.
+- The "4-layer architecture" in [`AGENTS.md`](../AGENTS.md) and [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md) groups the same crates by responsibility. It is not the dependency order; the "Layer" column below gives that grouping.
+
+Direct workspace dependencies (from each crate's `Cargo.toml`):
 
 ```mermaid
 flowchart TD
     ABI[backlot-plugin-abi] --> SDK[backlot-sdk]
     MENU[backlot-menu] --> SDK
     MENU --> MENUASI[backlot-menu-asi]
-    MENU --> ASI[backlot-asi]
-    BRIDGE[backlot-bridge] --> STAGE[backlot-stage]
-    BRIDGE --> CAST[backlot-cast]
-    BRIDGE --> NATIVE[backlot-native]
+    MENU --> RUNTIME[backlot-runtime]
+    BRIDGE[backlot-bridge] --> VFS[backlot-vfs]
+    BRIDGE --> AUDIO[backlot-audio]
     BRIDGE --> SDK
-    BRIDGE --> ASI
+    BRIDGE --> NATIVE[backlot-native]
+    BRIDGE --> STAGE[backlot-stage]
+    BRIDGE --> CAST[backlot-cast]
+    BRIDGE --> RUNTIME
+    BRIDGE --> ASI[backlot-asi]
     BRIDGE --> CLI[backlot-cli]
     SCAN[backlot-scan] --> NATIVE
-    SCAN --> ASI
+    SCAN --> RUNTIME
     SCAN --> CLI
-    STAGE --> CAST
-    STAGE --> ASI
-    STAGE --> CLI
-    CAST --> ASI
-    CAST --> CLI
-    NATIVE --> ASI
-    SDK --> ASI
+    VFS --> NATIVE
+    VFS --> STAGE
+    VFS --> RUNTIME
+    AUDIO --> STAGE
+    AUDIO --> RUNTIME
+    AUDIO --> CLI
+    SDK --> RUNTIME
     SDK --> CLI
+    ABI --> CLI
+    NATIVE --> RUNTIME
+    NATIVE --> ASI
+    NATIVE --> CLI
+    STAGE --> CAST
+    STAGE --> RUNTIME
+    STAGE --> CLI
+    CAST --> RUNTIME
+    CAST --> CLI
+    RUNTIME --> ASI
+    RUNTIME --> CLI
     LOADER[backlot-loader]
 ```
 
-| Crate | Role | Key Features / Notes |
-| :--- | :--- | :--- |
-| `backlot-plugin-abi` | Pure `#[repr(C)]` C-ABI `v0.11` contract | Zero external dependencies |
-| `backlot-menu` | `MenuHost`, `HotkeyRegistry`, `InputArbiter`, `NativeDatabindingMenuBackend`, `CreatorOverlayState` | `serde`-only |
-| `backlot-menu-asi` | Standalone `BacklotMenu.asi` (`cdylib`) | Exports `include/backlot_menu.h` (`get`/`set` items + `drain_action`) |
-| `backlot-loader` | Proxy DLL loader (`version.dll` / `dinput8.dll`) | Fail-closed single-player gate |
-| `backlot-bridge` | `WorldSnapshot`, `VehicleSnapshot`, `GameBridge`, IPC | `mock` feature for headless testing |
-| `backlot-scan` | PE32+/RTTI/AoB scanner, `iced-x86` `auto-sig`, 10-domain `dump-anchors`, `diff_struct_snapshots`, `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`) | Offline & live memory safe readers |
-| `backlot-native` | `Rage9Bridge`, `GameTargetProfile` (`gta6_default` + dev `rdr2_testbed`), `iced-x86` relocatable detours + W^X trampolines, `ScrNativeCallContext`, `BoneIdMap`, RAGE↔Backlot `basis`, `EventInterceptionPipeline`, `RuntimeSnifferLog`, dumpers | GTA VI (`rage9`) primary + isolated dev `rdr2_testbed` (zero RDR2 assumptions in core crates) |
-| `backlot-stage` | `manifest.toml`, `.bclip`, `.bsdf`, `SceneRunner`, inertialization, Multi-Chain 6-DoF IK, `[garment_states]`, `[[distributions]]`, `[[anim_layers]]`, `audit`, leases & consequences | Deterministic, zero-unsafe |
-| `backlot-cast` | 1Hz `ActorSim`, 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, custom meters, status tags, `GTASIM1` sidecars | Off-thread simulation |
-| `backlot-sdk` | C-ABI `v0.11` loader (`36` vtable functions, `27` hooks), hardened Lua 5.4 sandbox (`93` `host.*` APIs), latency profiler, `menu.toml`, `UiRegistry` | Circuit breaker & epoch guard |
-| `backlot-asi` | Production `.asi` `RuntimeHost`, lock-free VEH ring, Studio IPC (`:7879`) + struct-diff probe + domain dumps, auto-saved `menu_settings.json`, Windows `DllMain` | `default = ["menu"]` |
-| `backlot-cli` | Developer & creator CLI (`18` subcommands + Live Studio `:7878`) | `--format json` on all commands |
+## Crates
+
+Statuses for what each crate does in the running game are in [`docs/ROADMAP.md`](../docs/ROADMAP.md#status-labels). Nothing is live-verified yet.
+
+| Crate | Tier | Layer | Role | Notes |
+| :--- | :---: | :---: | :--- | :--- |
+| `backlot-plugin-abi` | T0 | 2 | Pure `#[repr(C)]` C-ABI `v0.11` contract (`36` vtable functions, `27` hook kinds) | Zero external dependencies |
+| `backlot-menu` | T0 | 3 | `MenuHost`, `HotkeyRegistry`, `InputArbiter`, `NativeDatabindingMenuBackend`, `CreatorOverlayState` | `serde`-only |
+| `backlot-bridge` | T0 | 1 | Engine-agnostic contracts: `WorldSnapshot`, `VehicleSnapshot`, typed domain commands, `GameBridge`, capability table, `SafetyGate`, Studio IPC protocol, `EventInterceptionPipeline` | `mock` feature (`MockBridge`) for headless testing |
+| `backlot-scan` | T0 | 0 | PE32+/RTTI/AoB scanner, `iced-x86` `auto-sig`, 10-domain `dump-anchors`, `diff_struct_snapshots`, `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`) | Offline PE dumps and live memory readers |
+| `backlot-loader` | T0 | 0 | Proxy DLL loader (`version.dll` / `dinput8.dll`) | `cdylib`. Its gate is a module and launch-flag blocklist; proving single-player is the job of the `SafetyGate` in the `.asi` |
+| `backlot-vfs` | T1 | 1 | Virtual mount tables, `BacklotFiDevice`, load-time `.meta`/`.ymt` delta patching, `PoolAdjustmentPlan` | Offline-only: no `fiDevice` hook installs it into the game yet |
+| `backlot-audio` | T1 | 1 | Off-thread 3D stereo mixer, WASAPI output sink, virtual radio, audio overrides, viseme lip-sync | |
+| `backlot-sdk` | T1 | 2 | C-ABI `v0.11` plugin loader, hardened Lua 5.4 sandbox (`93` `host.*` APIs), `RpcRegistry`, latency profiler, `menu.toml`, `UiRegistry` | Circuit breaker & epoch guard; `docs_parity` test |
+| `backlot-menu-asi` | T1 | 3 | Standalone `BacklotMenu.asi` exporting `include/backlot_menu.h` | `cdylib`. Exports the C menu API only; it installs no render or input hook |
+| `backlot-native` | T2 | 0 | `Rage9Bridge`, `Win32Rage9Ops` (ScriptHookRDR2 / DirectRage / stub fallback), `GameTargetProfile` (`gta6_default` + dev `rdr2_testbed`), `iced-x86` detours, `ScrNativeCallContext`, `crSkeleton` pose hook, DX12/Vulkan overlay, Tier 2 deform types, `rdr2_natives` | Must not depend on `backlot-stage` |
+| `backlot-stage` | T2 | 3 | `manifest.toml`, `.bclip`, `.bsdf`, `SceneRunner`, inertialization, Multi-Chain 6-DoF IK, soft-tissue and contact solvers, body meshes, `[garment_states]`, `[[distributions]]`, `[[anim_layers]]`, `audit`, leases & consequences | Deterministic; must not depend on `backlot-native`. `mock` feature |
+| `backlot-cast` | T3 | 3 | 1Hz `ActorSim`, 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, `QuestGraph`, custom meters, status tags, `GTASIM1` sidecars | Off-thread simulation |
+| `backlot-runtime` | T4 | 1 | Composition root: `RuntimeHost` tick loop, hook dispatch, `LiveBootstrapSession`, Studio IPC server (`:7879`), diagnostics and VEH crash handler, `menu_settings.json` | `default = ["menu"]` |
+| `backlot-asi` | T5 | entry | Thin Windows `Backlot.asi` shell: `DllMain`, script-fiber bootstrap, staged hook arming behind the safety gate | `cdylib`; `default = ["menu"]` |
+| `backlot-cli` | T5 | entry | Developer & creator CLI (`31` subcommands incl. `live smoke` / `live screenshot` / `live cycle`, + Live Studio `:7878`) | `live cycle` has not yet been run against the game |
