@@ -91,7 +91,12 @@ Procedural and artist-authored bodies assign up to 8 semantic material IDs so vi
 | `6` | `MAT_ANAL_CANAL` | Posterior horizontal-inward anal canal (`+Y -> -Y`) |
 | `7` | `MAT_LIMBS` | Arms, hands, legs, and feet |
 
-**Rectovaginal Septum Rule:** Anterior vaginal (`~47°` upward toward `Z=1.01 m`) and posterior anal (`~2°` horizontal around `Z=0.905 m`) canals MUST preserve a clean anatomical tissue septum (`>= 15 mm` at rest, `>= 10 mm` at simultaneous max `vaginal_dilate + anal_dilate = 1.0`) with zero self-intersection.
+**Rectovaginal Septum Rule:** Anterior vaginal (`~47°` upward toward `Z=1.01 m`) and posterior anal (`~2°` horizontal around `Z=0.905 m`) canals MUST preserve a clean anatomical tissue septum (`>= 20 mm` at rest, `>= 10 mm` at simultaneous max dilation) with zero self-intersection.
+
+- **Single source of truth:** `SEPTUM_MIN_REST_MM = 20.0` and `SEPTUM_MIN_DILATED_MM = 10.0` in `tools/blender/backlot_body_kit.py`. The studio builder (`build_studio_custom_bodies.py`) and `test_backlot_body_kit.py` both call `kit.measure_septum_clearance_mm` + `kit.assert_septum_clearance`; no other file carries its own number.
+- **What is measured:** the smallest vertex-to-vertex distance between the vaginal-canal and anal-canal vertex sets of the unposed mesh, once with every morph at `0.0` (rest) and once with `vaginal_dilate`, `vaginal_labia_spread`, and `anal_dilate` (`kit.SEPTUM_DILATION_MORPHS`) all at `1.0` (dilated).
+- **Provenance:** both minimums are authored constants with no recorded derivation. They are not scaled by body height, canal radius, probe radius, or `.bsdf` voxel size, and they are a regression guard on mesh geometry, not a proof of non-intersection.
+- **Fail closed:** a body that has both canals but whose septum cannot be measured (no canal vertices, or any of the three dilation morphs missing) fails with `kit.SeptumClearanceError` exactly like a body that is too thin. Only a body with no vaginal/anal canal pair skips the check.
 
 ---
 

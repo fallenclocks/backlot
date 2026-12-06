@@ -10,7 +10,8 @@ Blender Studio's official CC0 Human Base Meshes Bundle (`v1.4.1`):
 - Preserves 100% untouched artist face/mouth sculpts at rest; isolates the closed mouth bag
   via `BVHTree` `-Y` forward occlusion and drives jaw/lip morphs via corner-routed Dijkstra masks
 - Carves spike-free, closed-at-rest, non-intersecting parallel-ascending `vaginal` & `anal`
-  canals with verified `>= 20 mm` rest / `>= 10 mm` dilated rectovaginal septum clearance
+  canals whose rectovaginal septum clearance is verified at rest and at max dilation against
+  `kit.SEPTUM_MIN_REST_MM` / `kit.SEPTUM_MIN_DILATED_MM` (a missing measurement fails the build)
 - Authors all 15 canonical semantic corrective Shape Keys (`MORPH_CHANNELS`)
 - Binds smooth 4-bone-max normalized weights to the `rage9_biped_v1` + Tier 1 + orifice rig
 - Builds the `BacklotCustomBodyQA` inspection scene with balanced studio lighting & cameras
@@ -1151,29 +1152,31 @@ def _measure_septum_clearance_mm(
     vag_info: Optional[Dict[str, Any]],
     anal_info: Optional[Dict[str, Any]],
 ) -> Tuple[Optional[float], Optional[float]]:
-    """Measure minimum 3D septum distance (mm) between vaginal and anal canal vertices at rest & max dilation."""
+    """Measure minimum 3D septum distance (mm) between vaginal and anal canal vertices at rest & max dilation.
+
+    Collects the canal-ring vertices (second ring inward) and their dilation Shape Key deltas, then
+    delegates to `kit.measure_septum_clearance_mm`. Anything that cannot be measured comes back as
+    `None`; `kit.assert_septum_clearance` rejects `None`, so callers must not treat it as a pass.
+    """
     if vag_info is None or anal_info is None:
         return (None, None)
     vag_ids = [vi for ring in vag_info["canal_rings"][1:] for vi in ring]
     anal_ids = [vi for ring in anal_info["canal_rings"][1:] for vi in ring]
-    if not vag_ids or not anal_ids:
-        return (None, None)
+    canal_ids = vag_ids + anal_ids
 
-    rest_v = [v.co.copy() for v in mesh_obj.data.vertices]
-    rest_min = min((rest_v[vi] - rest_v[ai]).length for vi in vag_ids for ai in anal_ids) * 1000.0
+    verts = mesh_obj.data.vertices
+    rest_pts = {idx: tuple(verts[idx].co) for idx in canal_ids}
 
+    morph_deltas: Optional[Dict[str, List[Tuple[int, Tuple[float, ...]]]]] = None
     sk = getattr(mesh_obj.data, "shape_keys", None)
-    if sk is None:
-        return (round(rest_min, 2), None)
-    kb = sk.key_blocks
-    dil_v = [p.copy() for p in rest_v]
-    for kname in ("vaginal_dilate", "vaginal_labia_spread", "anal_dilate"):
-        if kname in kb:
-            kd = kb[kname].data
-            for idx in vag_ids + anal_ids:
-                dil_v[idx] += kd[idx].co - rest_v[idx]
-    dil_min = min((dil_v[vi] - dil_v[ai]).length for vi in vag_ids for ai in anal_ids) * 1000.0
-    return (round(rest_min, 2), round(dil_min, 2))
+    if sk is not None:
+        kb = sk.key_blocks
+        morph_deltas = {
+            kname: [(idx, tuple(kb[kname].data[idx].co - verts[idx].co)) for idx in canal_ids]
+            for kname in kit.SEPTUM_DILATION_MORPHS
+            if kname in kb
+        }
+    return kit.measure_septum_clearance_mm(rest_pts, vag_ids, anal_ids, morph_deltas)
 
 
 def _fit_armature_to_studio_mesh(
@@ -1386,11 +1389,16 @@ def build_studio_body(
 
     _author_15_shape_keys(body_obj, mouth_info=mouth_info, vag_info=vag_info, anal_info=anal_info)
 
-    rest_sep_mm, dil_sep_mm = _measure_septum_clearance_mm(body_obj, vag_info=vag_info, anal_info=anal_info)
-    if rest_sep_mm is not None and rest_sep_mm < 20.0:
-        raise RuntimeError(f"{name} rest rectovaginal septum too thin: {rest_sep_mm:.2f} mm")
-    if dil_sep_mm is not None and dil_sep_mm < 10.0:
-        raise RuntimeError(f"{name} dilated rectovaginal septum too thin: {dil_sep_mm:.2f} mm")
+    # A body with both canals must have a measurable septum that meets the contract minimums
+    # (`kit.SEPTUM_MIN_REST_MM` / `kit.SEPTUM_MIN_DILATED_MM`); a missing measurement is an error.
+    # A body with no canal pair (the male initiator) has no septum, so there is nothing to check.
+    rest_sep_mm: Optional[float] = None
+    dil_sep_mm: Optional[float] = None
+    if vag_info is not None and anal_info is not None:
+        rest_raw_mm, dil_raw_mm = _measure_septum_clearance_mm(body_obj, vag_info=vag_info, anal_info=anal_info)
+        kit.assert_septum_clearance(name, rest_raw_mm, dil_raw_mm)
+        rest_sep_mm = round(rest_raw_mm, 2)
+        dil_sep_mm = round(dil_raw_mm, 2)
 
     arm_obj = _fit_armature_to_studio_mesh(
         name=f"Armature_{name}",

@@ -575,29 +575,19 @@ class TestBmeshAndMorphKit(unittest.TestCase):
         self.assertEqual(tuple(morphs.keys()), kit.MORPH_CHANNELS)
         self.assertEqual(len(morphs), 15)
 
-        vag_canal_idx = {
-            vi for f, m in zip(faces, face_mats) if m == kit.MAT_VAGINAL_CANAL for vi in f
-        }
-        anal_canal_idx = {
-            vi for f, m in zip(faces, face_mats) if m == kit.MAT_ANAL_CANAL for vi in f
-        }
+        vag_canal_idx, anal_canal_idx = kit.septum_canal_vertex_ids(faces, face_mats)
         self.assertGreater(len(vag_canal_idx), 32)
         self.assertGreater(len(anal_canal_idx), 32)
 
-        def _min_septum(v_list: list) -> float:
-            best = 1e9
-            for vi in vag_canal_idx:
-                vx, vy, vz = v_list[vi]
-                for ai in anal_canal_idx:
-                    ax, ay, az = v_list[ai]
-                    d = ((vx - ax) ** 2 + (vy - ay) ** 2 + (vz - az) ** 2) ** 0.5
-                    if d < best:
-                        best = d
-            return best
-
-        # Minimum rectovaginal septum clearance at rest >= 15 mm
-        rest_septum = _min_septum(verts)
-        self.assertGreaterEqual(rest_septum, 0.015, f"rest septum too thin: {rest_septum:.4f}m")
+        # Rectovaginal septum clearance at rest and at simultaneous max vaginal + anal dilation,
+        # measured and judged by the same kit functions and constants the studio builder uses.
+        rest_septum_mm, dilated_septum_mm = kit.measure_septum_clearance_mm(
+            verts, vag_canal_idx, anal_canal_idx, morphs
+        )
+        kit.assert_septum_clearance("dual mannequin", rest_septum_mm, dilated_septum_mm)
+        self.assertGreaterEqual(rest_septum_mm, kit.SEPTUM_MIN_REST_MM)
+        self.assertGreaterEqual(dilated_septum_mm, kit.SEPTUM_MIN_DILATED_MM)
+        self.assertLess(dilated_septum_mm, rest_septum_mm, "dilation must narrow the septum")
 
         for mname in kit.MORPH_CHANNELS:
             deltas = morphs[mname]
@@ -618,15 +608,33 @@ class TestBmeshAndMorphKit(unittest.TestCase):
         belly_dy = [dpos[1] for _vi, dpos, _dn in morphs["belly_bulge"]]
         self.assertLess(min(belly_dy), -0.006)
 
-        # Simultaneous max vaginal + anal dilation preserves positive rectovaginal septum (>= 10 mm)
-        deformed = [list(v) for v in verts]
-        for key in ("vaginal_dilate", "vaginal_labia_spread", "anal_dilate"):
-            for vi, dpos, _dn in morphs[key]:
-                deformed[vi][0] += dpos[0]
-                deformed[vi][1] += dpos[1]
-                deformed[vi][2] += dpos[2]
-        dilated_septum = _min_septum([tuple(p) for p in deformed])
-        self.assertGreaterEqual(dilated_septum, 0.010, f"dilated septum collapse: {dilated_septum:.4f}m")
+    def test_septum_clearance_check_fails_closed(self) -> None:
+        # Two parallel "canals" 30 mm apart; the dilation morphs close the gap to 12 mm.
+        positions = [(0.0, -0.015, 1.0), (0.0, 0.015, 1.0)]
+        dilate = {
+            "vaginal_dilate": [(0, (0.0, 0.006, 0.0), (0.0, 0.0, 0.0))],
+            "vaginal_labia_spread": [(0, (0.0, 0.002, 0.0), (0.0, 0.0, 0.0))],
+            "anal_dilate": [(1, (0.0, -0.010, 0.0), (0.0, 0.0, 0.0))],
+        }
+        rest_mm, dilated_mm = kit.measure_septum_clearance_mm(positions, [0], [1], dilate)
+        self.assertAlmostEqual(rest_mm, 30.0, places=6)
+        self.assertAlmostEqual(dilated_mm, 12.0, places=6)
+        kit.assert_septum_clearance("synthetic", rest_mm, dilated_mm)
+
+        # Below either contract minimum is rejected.
+        with self.assertRaises(kit.SeptumClearanceError):
+            kit.assert_septum_clearance("thin rest", kit.SEPTUM_MIN_REST_MM - 0.01, dilated_mm)
+        with self.assertRaises(kit.SeptumClearanceError):
+            kit.assert_septum_clearance("thin dilated", rest_mm, kit.SEPTUM_MIN_DILATED_MM - 0.01)
+
+        # A measurement that could not be taken is `None`, and `None` never passes.
+        self.assertEqual(kit.measure_septum_clearance_mm(positions, [], [1], dilate), (None, None))
+        self.assertEqual(kit.measure_septum_clearance_mm(positions, [0], [1], None), (rest_mm, None))
+        partial = {k: v for k, v in dilate.items() if k != "anal_dilate"}
+        self.assertEqual(kit.measure_septum_clearance_mm(positions, [0], [1], partial), (rest_mm, None))
+        for rest_arg, dilated_arg in ((None, None), (rest_mm, None), (None, dilated_mm), (float("nan"), dilated_mm)):
+            with self.assertRaises(kit.SeptumClearanceError):
+                kit.assert_septum_clearance("unmeasured", rest_arg, dilated_arg)
 
     def test_bmesh_v1_binary_roundtrip_and_corruption_guards(self) -> None:
         raw, meta = kit.build_pure_bmesh_from_mannequin(variant="dual", include_orifice_bones=True)

@@ -144,6 +144,22 @@ MORPH_CHANNELS: Tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
+# Rectovaginal Septum Clearance (docs/CUSTOM_BODY_AND_MORPH_CONTRACT.md section 4)
+# ---------------------------------------------------------------------------
+# The septum is the tissue wall between the vaginal and anal canals. Its clearance is the
+# smallest vertex-to-vertex distance between the two canal surfaces of the unposed mesh,
+# measured with every morph at 0.0 (rest) and again with every morph in
+# `SEPTUM_DILATION_MORPHS` at 1.0 (see `measure_septum_clearance_mm`).
+#
+# Provenance: the two minimums below are authored constants, NOT derived values. They arrived
+# with the custom-body pipeline without a recorded derivation and do not depend on body size,
+# canal radii, probe radii or `.bsdf` voxel size. They are the single source of truth for the
+# studio builder, this kit's tests and the contract doc; change them here and nowhere else.
+SEPTUM_MIN_REST_MM = 20.0
+SEPTUM_MIN_DILATED_MM = 10.0
+SEPTUM_DILATION_MORPHS: Tuple[str, ...] = ("vaginal_dilate", "vaginal_labia_spread", "anal_dilate")
+
+# ---------------------------------------------------------------------------
 # Canonical `rage9_biped_v1` 22-Bone Core Skeleton (matches create_starter_rig.py & bones.rs)
 # ---------------------------------------------------------------------------
 RAGE9_BIPED_V1_BONE_IDS: Dict[str, int] = {
@@ -2863,7 +2879,8 @@ def _build_mannequin_geometry(
         pel_ring_coords: List[List[Vec3]] = []
         pel_ring_mats: List[int] = []
 
-        # Steeper anatomical vaginal axis (~47 deg upward/inward) leaving >= 22 mm septum above anal canal
+        # Steeper anatomical vaginal axis (~47 deg upward/inward) keeps the septum above the anal canal
+        # clear of `SEPTUM_MIN_REST_MM` / `SEPTUM_MIN_DILATED_MM` (enforced by test_backlot_body_kit.py)
         pel_stations: Tuple[Tuple[float, float, float, float, int], ...] = (
             (-0.0770, 0.9180, 0.0205, 0.0205, MAT_VAGINAL_RIM),   # Outer vestibule bevel
             (-0.0720, 0.9205, 0.0145, 0.0185, MAT_VAGINAL_RIM),   # Labial rim crest
@@ -3305,6 +3322,96 @@ def generate_mannequin_mesh_data(
         variant=variant, include_probe=include_probe
     )
     return (verts, faces)
+
+
+# ---------------------------------------------------------------------------
+# Rectovaginal Septum Clearance Measurement & Fail-Closed Check
+# ---------------------------------------------------------------------------
+class SeptumClearanceError(RuntimeError):
+    """The rectovaginal septum is thinner than the contract minimum, or could not be measured."""
+
+
+def septum_canal_vertex_ids(
+    faces: Sequence[Sequence[int]],
+    face_mats: Sequence[int],
+) -> Tuple[List[int], List[int]]:
+    """Sorted vertex ids of the vaginal and anal canal surfaces, taken from per-face material ids."""
+    vag_ids = {vi for f, m in zip(faces, face_mats) if m == MAT_VAGINAL_CANAL for vi in f}
+    anal_ids = {vi for f, m in zip(faces, face_mats) if m == MAT_ANAL_CANAL for vi in f}
+    return (sorted(vag_ids), sorted(anal_ids))
+
+
+def measure_septum_clearance_mm(
+    positions: Any,
+    vag_ids: Sequence[int],
+    anal_ids: Sequence[int],
+    morph_deltas: Optional[Any] = None,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Measure the rectovaginal septum as `(rest_mm, dilated_mm)`.
+
+    Each value is the smallest distance between any vaginal canal vertex and any anal canal
+    vertex of the unposed mesh: `rest_mm` with all morphs at `0.0`, `dilated_mm` with every morph
+    in `SEPTUM_DILATION_MORPHS` at `1.0` simultaneously.
+
+    - `positions`: rest positions in meters, indexable by vertex id (list or dict).
+    - `morph_deltas`: morph name -> iterable of `(vertex_id, (dx, dy, dz), ...)` entries.
+
+    A value that cannot be measured is returned as `None` (never as a passing number):
+    `(None, None)` when either canal has no vertices, and `dilated_mm = None` when
+    `morph_deltas` is missing any of `SEPTUM_DILATION_MORPHS`. `assert_septum_clearance` treats
+    `None` as a failure.
+    """
+    if not vag_ids or not anal_ids:
+        return (None, None)
+
+    def _min_distance_mm(pos: Any) -> float:
+        anal_pts = [pos[ai] for ai in anal_ids]
+        best = min(math.dist(pos[vi], a) for vi in vag_ids for a in anal_pts)
+        return best * 1000.0
+
+    rest_pos = {i: tuple(float(c) for c in positions[i]) for i in (*vag_ids, *anal_ids)}
+    rest_mm = _min_distance_mm(rest_pos)
+
+    if morph_deltas is None or any(name not in morph_deltas for name in SEPTUM_DILATION_MORPHS):
+        return (rest_mm, None)
+    dilated_pos = {i: list(p) for i, p in rest_pos.items()}
+    for name in SEPTUM_DILATION_MORPHS:
+        for entry in morph_deltas[name]:
+            target = dilated_pos.get(entry[0])
+            if target is not None:
+                dpos = entry[1]
+                target[0] += float(dpos[0])
+                target[1] += float(dpos[1])
+                target[2] += float(dpos[2])
+    return (rest_mm, _min_distance_mm(dilated_pos))
+
+
+def assert_septum_clearance(
+    label: str,
+    rest_mm: Optional[float],
+    dilated_mm: Optional[float],
+) -> None:
+    """Raise `SeptumClearanceError` unless both septum measurements meet the contract minimums.
+
+    Fails closed: a missing (`None`) or non-finite measurement is an error, not a skip. Call this
+    only for bodies that have both canals; a body without them has no septum to check.
+    """
+    checks = (
+        ("rest", rest_mm, SEPTUM_MIN_REST_MM),
+        ("dilated", dilated_mm, SEPTUM_MIN_DILATED_MM),
+    )
+    for pose, measured_mm, minimum_mm in checks:
+        if measured_mm is None or not math.isfinite(measured_mm):
+            raise SeptumClearanceError(
+                f"{label} {pose} rectovaginal septum could not be measured "
+                f"(canal vertices or dilation morphs {SEPTUM_DILATION_MORPHS} missing); "
+                f"the check requires >= {minimum_mm:.1f} mm and does not pass unmeasured bodies"
+            )
+        if measured_mm < minimum_mm:
+            raise SeptumClearanceError(
+                f"{label} {pose} rectovaginal septum too thin: "
+                f"{measured_mm:.2f} mm < {minimum_mm:.1f} mm"
+            )
 
 
 # ---------------------------------------------------------------------------
