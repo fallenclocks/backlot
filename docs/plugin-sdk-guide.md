@@ -115,6 +115,7 @@ A request the live backend cannot perform used to succeed and do nothing. Since 
 - **The answer is live.** It follows the game's state and can change between hooks (the safety gate confirms after load; after a safety trip nothing is supported again). Ask from a hook. In `plugin_init`, and anywhere outside a hook, nothing is supported yet.
 - **Offline harnesses.** `backlot-cli conformance` and unit harnesses that publish no backend state answer `GTA_SDK_OK` for every known id, so a plugin's happy path stays testable offline.
 - **Functions that return `GTA_SDK_UNSUPPORTED` since v0.11:** `set_garment_state` (needs `garment_state`) and `play_clip` (needs `skeleton_pose` or `game_commands`, see its row above). A plugin built before v0.11 sees a non-zero status it has no name for, which it already treats as a failure. Other queued operations whose pose output cannot reach the game (Direct Touch, XPBD tethers, spring-bone scale) still return `GTA_SDK_OK` because they also change simulation state; the host logs each such operation once per session instead.
+- **Lua:** `host.supports("skeleton_pose")` takes the name column and returns a boolean; `host.set_garment_state` and `host.play_clip` return `false` where the native functions return `GTA_SDK_UNSUPPORTED`.
 - **C++ / Rust wrappers:** `backlot::HostApi::supports(GTA_CAPABILITY_SKELETON_POSE)` and `HostApi::supports(CAPABILITY_SKELETON_POSE)` return a `bool` and answer `false` on a host older than v0.11.
 
 ### Mutable Hook Verdicts (`GtaHookVerdict` / `HookVerdict`, v0.9+)
@@ -215,7 +216,7 @@ Native plugins invoke these functions during `plugin_init` or inside hook callba
 
 Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a Pause Menu tab, items (`toggle`, `slider`, `choice`, `action`, `read_only`), and `[[hotkeys]]` with zero code. `HotkeyRegistry` arbitrates collisions deterministically, and user changes persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
 
-### Lua 5.4 Host API Reference (67 `host.*` Functions)
+### Lua 5.4 Host API Reference (93 `host.*` Functions)
 
 > **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See [`docs/lua-api-reference.md`](lua-api-reference.md) for exact parameter types, return table schemas, and 11 genre recipes, and drop [`types/backlot.lua`](../types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
 
@@ -224,6 +225,7 @@ Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a P
   - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*
   - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus forwarding `payload_hash`)*
   - `host.export(fn_name, callback)`, `host.call_export(plugin_id, fn_name, payload?)`, `host.has_export(plugin_id, fn_name)` *(synchronous host-mediated RPC with `Busy` cycle protection)*
+  - `host.supports(name)` *(live backend capability check by name, e.g. `"skeleton_pose"` or `"garment_state"`; the names are the ones in [Live Backend Capabilities](#live-backend-capabilities-query_capability-v011); unknown names return `false`, never an error)*
   - `host.inject_game_event(event_hash, opts?)` *(native/custom RAGE shocking or AI event injection via `Rage9Bridge`)*
 - **UI, Menu & Hotkeys:**
   - `host.register_prompt(id_str, scene_id_str, label, input_hint?, priority)`
@@ -241,8 +243,8 @@ Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a P
   - `host.queue_abort_scene(scene_handle)`, `host.queue_trigger_scene(scene_id_str, actor_handle_or_tbl, anchor_str_opt?)`
   - `host.query_scenes(filter?)`, `host.set_scene_intensity(scene_handle, intensity)`, `host.submit_scene_input(scene_handle, role, action)`
   - `host.jump_to_node(scene_handle, node_id, opts?)`, `host.set_scene_phase_warp(scene_handle, profile)`, `host.get_contact_telemetry(scene_handle, socket_id)`, `host.set_spring_bone_scale(scene_handle, scale)`
-  - `host.set_garment_state(actor, slot, state)`, `host.get_garment_state(actor, slot)`
-  - `host.play_clip(actor, clip_ref, opts?)`, `host.stop_clip(actor, blend_out_sec?)`, `host.is_playing_clip(actor, clip_filter?)`
+  - `host.set_garment_state(actor, slot, state)`, `host.get_garment_state(actor, slot)` *(`set_garment_state` returns `false` and stages nothing when the live backend lacks `garment_state`)*
+  - `host.play_clip(actor, clip_ref, opts?)`, `host.stop_clip(actor, blend_out_sec?)`, `host.is_playing_clip(actor, clip_filter?)` *(`play_clip` returns `false` and stages nothing when the live backend lacks `skeleton_pose` / `game_commands`)*
 - **World, Actors, Vehicles & Meters:**
   - `host.query_actor(actor_handle)`, `host.get_core_meter(actor_handle, meter)`, `host.get_custom_meter(actor_handle, key_str)`, `host.set_custom_meter(actor_handle, key, value, decay_opt?, min_opt?, max_opt?)`
   - `host.get_player()`, `host.get_lock_on_target()`, `host.get_wanted_level()`, `host.find_nearby_actors(x, y, z, radius_m)`

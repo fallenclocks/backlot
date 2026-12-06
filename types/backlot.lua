@@ -224,6 +224,22 @@ function host.call_export(plugin_id_or_hash, fn_name_or_hash, payload_opt) end
 ---@return boolean
 function host.has_export(plugin_id_or_hash, fn_name_or_hash) end
 
+---@alias BackendCapability
+---| '"game_commands"'    # The host can issue game natives at all (attached, single-player confirmed).
+---| '"skeleton_pose"'    # Bone pose writes reach the game: `.bclip` playback, IK pins, 6-DoF effectors.
+---| '"garment_category"' # Clothing categories can be removed, re-stated or swapped.
+---| '"garment_state"'    # A bare garment slot state (`host.set_garment_state`) changes the game.
+---| '"custom_body_draw"' # A bound custom-body mesh can be drawn.
+---| '"world_probe"'      # World ray and sweep probes answer.
+---| '"native_prompt"'    # Native game prompts can be registered.
+
+--- Returns `true` if the live backend supports `capability` right now. The answer follows the game's
+--- state and can change between callbacks. An unknown name returns `false` (never an error), and so does
+--- any call made outside a hook callback (top-level script load, RPC export handlers).
+---@param capability BackendCapability | string
+---@return boolean
+function host.supports(capability) end
+
 -- ============================================================================
 -- UI, Pause Menu & Hotkeys (Staged per chunk/hook; rolled back on error)
 -- ============================================================================
@@ -501,6 +517,7 @@ function host.get_contact_telemetry(scene_handle, socket_id) end
 function host.set_spring_bone_scale(scene_handle, scale) end
 
 --- Stages a deferred garment slot state transition for `actor_handle`.
+--- Returns `false` and stages nothing when the live backend lacks `"garment_state"` (see `host.supports`).
 ---@param actor_handle EntityHandle
 ---@param slot GarmentSlot Garment slot name or numeric ID (`0..=10`).
 ---@param state GarmentState Target garment state (`"worn"`, `"open"`, `"displaced"`, `"removed"`, or `0..=3`).
@@ -514,6 +531,8 @@ function host.set_garment_state(actor_handle, slot, state) end
 function host.get_garment_state(actor_handle, slot) end
 
 --- Plays a standalone `.bclip` or native `dict:clip` directly on `actor_handle` with zero `manifest.toml` scene boilerplate.
+--- Returns `false` and stages nothing when the live backend lacks what the clip needs: `"skeleton_pose"` for a
+--- bare `.bclip` name, `"game_commands"` for a `dict:clip` / `dict|clip` reference (see `host.supports`).
 ---@param actor_handle EntityHandle
 ---@param clip_ref string Clip key/stem (e.g., `"floss"`) or native `"dict:clip"` / `"dict|clip"`.
 ---@param opts_opt? { looping?: boolean, rate?: number, blend_in_sec?: number, blend_out_sec?: number, bone_mask?: string | integer, additive?: boolean, duration_sec?: number }

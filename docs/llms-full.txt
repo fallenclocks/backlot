@@ -84,7 +84,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 
 ---
 
-## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (79 Functions)
+## 4. Complete Lua 5.4 `host.*` API Signatures & Return Schemas (93 Functions)
 
 ### Core, Config, Imports, Events, RPC & Cosave
 - `host.intern(s: string) -> integer` *(64-bit FNV-1a bitcast to Lua `i64`)*
@@ -98,6 +98,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.export(fn_name: string, callback: function) -> boolean` *(synchronous host-mediated RPC export)*
 - `host.call_export(plugin_id: string | integer, fn_name: string | integer, payload?: string) -> (boolean, string | nil, string)`
 - `host.has_export(plugin_id: string | integer, fn_name: string | integer) -> boolean`
+- `host.supports(name: string) -> boolean` *(live backend capability check; names: `"game_commands"`, `"skeleton_pose"`, `"garment_category"`, `"garment_state"`, `"custom_body_draw"`, `"world_probe"`, `"native_prompt"`; unknown name or call outside a hook callback -> `false`, never an error; the answer can change between callbacks)*
 - `host.inject_game_event(event_hash: integer | string, opts?: { source_actor?, target_actor?, pos?, radius_m? }) -> boolean`
 
 ### UI, Pause Menu & Hotkeys
@@ -139,9 +140,9 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 - `host.set_scene_phase_warp(scene_handle, profile) -> boolean` *(`profile`: `"linear" | "snap_apex" | "heavy_impact" | "beat_synced"` or `0..3`)*
 - `host.get_contact_telemetry(scene_handle, socket_id) -> { depth_m, normalized_depth, radial_offset_x, radial_offset_z, radial_strain, axial_velocity_mps, entry_contact } | nil`
 - `host.set_spring_bone_scale(scene_handle, scale) -> boolean` *(clamped `>= 0.0`)*
-- `host.set_garment_state(actor, slot, state) -> boolean` *(slot: `"hat"`..`"accessory"` or `0..10`; state: `"worn" \| "open" \| "displaced" \| "removed"` or `0..3`)*
+- `host.set_garment_state(actor, slot, state) -> boolean` *(slot: `"hat"`..`"accessory"` or `0..10`; state: `"worn" \| "open" \| "displaced" \| "removed"` or `0..3`; returns `false` and stages nothing when the live backend lacks `"garment_state"`)*
 - `host.get_garment_state(actor, slot) -> string | nil`
-- `host.play_clip(actor, clip_ref, opts?) -> boolean` *(1-line standalone `.bclip` or `dict:clip`; `opts = { looping?, rate?, blend_in_sec?, blend_out_sec?, bone_mask?, additive?, duration_sec? }`)*
+- `host.play_clip(actor, clip_ref, opts?) -> boolean` *(1-line standalone `.bclip` or `dict:clip`; `opts = { looping?, rate?, blend_in_sec?, blend_out_sec?, bone_mask?, additive?, duration_sec? }`; returns `false` and stages nothing when the live backend lacks `"skeleton_pose"` (bare `.bclip` name) or `"game_commands"` (`dict:clip`))*
 - `host.stop_clip(actor, blend_out_sec?) -> boolean`
 - `host.is_playing_clip(actor, clip_filter?) -> boolean`
 

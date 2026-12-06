@@ -1,6 +1,6 @@
 # Backlot Lua 5.4 API Reference & Modder Cookbook
 
-> **SDK Version:** `v0.9` (67 `host.*` APIs · 25 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
+> **SDK Version:** `v0.11` (93 `host.*` APIs · 27 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
 > Looking for C-ABI v0.11 / C++17 / Rust bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
@@ -39,7 +39,39 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.export(fn_name, callback)` | `fn_name: string`, `callback: function` | `boolean` | Registers a synchronous host-mediated RPC export callable by other plugins via `host.call_export`. |
 | `host.call_export(plugin_id, fn_name, payload?)` | `plugin_id, fn_name: string \| integer`, `payload?: string` | `boolean, string \| nil, string` | Calls another plugin's exported RPC synchronously (`ok, result_or_nil, status_str`). Re-entrant cycles return `"busy"`. |
 | `host.has_export(plugin_id, fn_name)` | `plugin_id, fn_name: string \| integer` | `boolean` | Returns `true` if `plugin_id` has an active RPC export `fn_name`. |
+| `host.supports(name)` | `name: string` | `boolean` | Returns `true` if the live backend supports the named capability right now (see [Live Backend Capabilities](#live-backend-capabilities-hostsupports)). An unknown name returns `false`, never an error. |
 | `host.inject_game_event(event_hash, opts?)` | `event_hash: integer \| string`, `opts?: { source_actor?, target_actor?, pos?, radius_m? }` | `boolean` | Stages injecting a native or custom RAGE game/shocking event into `Rage9Bridge` (`string` is lowercase JOAAT-hashed; `radius_m` defaults to `15.0`). |
+
+### Live Backend Capabilities (`host.supports`)
+
+Some requests cannot be carried out by the backend that is running: the skeleton hook may not be armed for this game build, a garment slot may have no engine path, or the single-player safety gate may not have confirmed yet. Those requests used to return `true` and do nothing. `host.supports(name)` tells you beforehand, and the functions listed under the table now answer `false`.
+
+| Name | Supported when |
+| :--- | :--- |
+| `game_commands` | The host is attached to the game and the single-player safety gate is confirmed. Every other capability also needs this one. |
+| `skeleton_pose` | Bone pose writes reach the game: `.bclip` playback, IK pins and 6-DoF effectors. |
+| `garment_category` | Clothing categories can be removed, re-stated or swapped (what scene wardrobe actions use). |
+| `garment_state` | A bare slot state set with `host.set_garment_state` changes the game. The live game backend has no path for this yet; the offline mock does. |
+| `custom_body_draw` | A bound custom-body mesh can be drawn. |
+| `world_probe` | World ray and sweep probes answer. |
+| `native_prompt` | Native game prompts can be registered. |
+
+* **Names are stable.** New capabilities get new names; an unknown name returns `false`.
+* **The answer is live.** It can change between callbacks (the safety gate confirms after load; after a safety trip nothing is supported). Ask inside the hook that needs it rather than caching the answer at load time. Outside a hook callback (top-level script load, RPC export handlers) nothing is supported.
+* **Functions that return `false` and stage nothing when the capability is missing:** `host.set_garment_state` (needs `garment_state`) and `host.play_clip` (needs `skeleton_pose` for a bare `.bclip` name, `game_commands` for a `dict:clip` / `dict|clip` reference). Their signatures are unchanged.
+* **Other pose-driven calls** (Direct Touch, XPBD tethers, spring-bone scale) still return `true` because they also change simulation state; check `host.supports("skeleton_pose")` to know whether the result is visible in-game. The host logs each unsupported operation once per session in `logs/backlot.log`.
+* **Offline tools** (`backlot-cli conformance`, `sim`) publish no backend state, so every known name answers `true` there and your happy path stays testable.
+
+```lua
+function on_scene_start(ev)
+    if host.supports("garment_state") then
+        host.set_garment_state(ev.actor_handle, "top", "open")
+    else
+        host.log("info", "garment states are not available on this backend; skipping")
+    end
+    return "pass_through"
+end
+```
 
 ---
 
@@ -92,9 +124,9 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.set_scene_phase_warp(scene_handle, profile)` | `scene_handle: integer`, `profile: "linear" \| "snap_apex" \| "heavy_impact" \| "beat_synced" \| 0..3` | `boolean` | Sets the phase-warp cadence profile for an active scene. |
 | `host.get_contact_telemetry(scene_handle, socket_id)` | `scene_handle: integer`, `socket_id: string` | `{ depth_m, normalized_depth, radial_offset_x, radial_offset_z, radial_strain, axial_velocity_mps, entry_contact } \| nil` | Returns frame-level corridor contact telemetry for a scene socket, or `nil` if unavailable. |
 | `host.set_spring_bone_scale(scene_handle, scale)` | `scene_handle: integer`, `scale: number` (`>= 0.0`) | `boolean` | Scales spring-bone secondary motion amplitude for an active scene. |
-| `host.set_garment_state(actor, slot, state)` | `actor: integer`, `slot: string \| 0..10`, `state: string \| 0..3` | `boolean` | Stages a deferred garment slot state transition (`"worn"`, `"open"`, `"displaced"`, `"removed"`) and triggers `on_garment_state_changed`. |
+| `host.set_garment_state(actor, slot, state)` | `actor: integer`, `slot: string \| 0..10`, `state: string \| 0..3` | `boolean` | Stages a deferred garment slot state transition (`"worn"`, `"open"`, `"displaced"`, `"removed"`) and triggers `on_garment_state_changed`. Returns `false` and stages nothing when the live backend lacks `garment_state`. |
 | `host.get_garment_state(actor, slot)` | `actor: integer`, `slot: string \| 0..10` | `string \| nil` | Returns the last tracked garment state string (`"worn"`, `"open"`, `"displaced"`, `"removed"`) or `nil`. |
-| `host.play_clip(actor_handle, clip_ref, opts?)` | `actor_handle: integer`, `clip_ref: string`, `opts?: { looping?, rate?, blend_in_sec?, blend_out_sec?, bone_mask?, additive?, duration_sec? }` | `boolean` | Plays a standalone `.bclip` or native `dict:clip` directly on `actor_handle` with zero `manifest.toml` boilerplate. |
+| `host.play_clip(actor_handle, clip_ref, opts?)` | `actor_handle: integer`, `clip_ref: string`, `opts?: { looping?, rate?, blend_in_sec?, blend_out_sec?, bone_mask?, additive?, duration_sec? }` | `boolean` | Plays a standalone `.bclip` or native `dict:clip` directly on `actor_handle` with zero `manifest.toml` boilerplate. Returns `false` and stages nothing when the live backend lacks the capability the clip needs (`skeleton_pose` or `game_commands`). |
 | `host.stop_clip(actor_handle, blend_out_sec?)` | `actor_handle: integer`, `blend_out_sec?: number` | `boolean` | Stops the active direct clip playing on `actor_handle` (`0` = immediate). |
 | `host.is_playing_clip(actor_handle, clip_filter?)` | `actor_handle: integer`, `clip_filter?: string` | `boolean` | Returns `true` if a direct clip (matching `clip_filter` if given) is currently playing on `actor_handle`. |
 
@@ -171,7 +203,7 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 ## 7. Genre Cookbook: "Which Primitive Should I Use?"
 
-Every recipe below uses **only APIs shipped in SDK v0.9 today** and passes `backlot-cli conformance`.
+Every recipe below uses **only APIs shipped in SDK v0.11 today** and passes `backlot-cli conformance`.
 
 ### Recipe 1: Dynamic Pack-Agnostic Scene Trigger (Social, Choreographed, or Combat)
 *Never hardcode another author's pack ID—query installed packs by tags and anchor so any compatible pack works automatically.*

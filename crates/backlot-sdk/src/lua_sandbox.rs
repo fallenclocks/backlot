@@ -4,12 +4,14 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
 
-use backlot_bridge::{hash_canonical_str, EntityHandle, GarmentSlotId};
+use backlot_bridge::{
+    hash_canonical_str, BridgeOp, Capability, EntityHandle, GarmentSlotId, OpReport,
+};
 use backlot_menu::{
     ConsoleCommandSpec, ConsoleLine, DevConsoleState, HotkeyRegistration, HotkeyRegistry,
     KeyChord, KeyModifiers, MenuConfigValue, MenuHost, MenuItem, MenuTab, MenuValue,
@@ -23,7 +25,10 @@ use thiserror::Error;
 
 use crate::{
     abi::{unpack_opaque_handle, HookEvent, HookKind, HookResult, HookVerdict, MutableHookEvent, SdkStatus},
-    hooks::{DeferredPluginAction, HookDispatchContext, HookQueryState, MAX_TRIGGER_SCENE_ACTORS},
+    hooks::{
+        clip_ref_capability, DeferredPluginAction, HookDispatchContext, HookQueryState,
+        MAX_TRIGGER_SCENE_ACTORS,
+    },
     rpc::{RpcRegistry, MAX_RPC_PAYLOAD_BYTES},
     mod_storage::ModSettingsStore,
     ui::{
@@ -520,6 +525,9 @@ pub struct LuaPluginSandbox {
     query_state: Arc<Mutex<Arc<HookQueryState>>>,
     staged_aborts: Arc<Mutex<Vec<u64>>>,
     staged_triggers: Arc<Mutex<Vec<DeferredPluginAction>>>,
+    /// Ops a `host.*` call refused during the running callback because the live backend
+    /// cannot perform them (`BridgeOp` bits). Handed to the dispatch context afterwards.
+    refused_ops: Arc<AtomicU32>,
     staged_prompts: Arc<Mutex<Vec<InteractionPrompt>>>,
     staged_radial: Arc<Mutex<Vec<RadialMenuEntry>>>,
     staged_meters: Arc<Mutex<Vec<HudMeterEntry>>>,
@@ -546,6 +554,22 @@ impl std::fmt::Debug for LuaPluginSandbox {
             .field("instruction_budget", &self.instruction_budget)
             .finish()
     }
+}
+
+/// Whether the live backend supports `cap` for the callback that is running.
+fn query_supports(
+    query_state: &Mutex<Arc<HookQueryState>>,
+    cap: Capability,
+) -> mlua::Result<bool> {
+    let qs = query_state
+        .lock()
+        .map_err(|_| mlua::Error::RuntimeError("query_state lock poisoned".into()))?;
+    Ok(qs.supports(cap))
+}
+
+/// Records that a `host.*` call refused `op`. Lock-free: one atomic OR.
+fn note_refused(refused_ops: &AtomicU32, op: BridgeOp) {
+    refused_ops.fetch_or(OpReport::unsupported(op).unsupported_bits(), Ordering::Relaxed);
 }
 
 fn rpc_status_str(status: SdkStatus) -> &'static str {
@@ -717,8 +741,10 @@ impl LuaPluginSandbox {
         }
 
         let active_tick = Arc::new(AtomicU64::new(u64::MAX));
-        let empty_query_state = Arc::new(HookQueryState::default());
+        // Outside a callback nothing a script stages is carried out, so nothing is supported.
+        let empty_query_state = Arc::new(HookQueryState::outside_hooks());
         let query_state = Arc::new(Mutex::new(Arc::clone(&empty_query_state)));
+        let refused_ops = Arc::new(AtomicU32::new(0));
         let config = Arc::new(config);
         let staged_aborts = Arc::new(Mutex::new(Vec::new()));
         let staged_triggers = Arc::new(Mutex::new(Vec::new()));
@@ -1989,6 +2015,8 @@ impl LuaPluginSandbox {
         )?;
 
         let st_garment = Arc::clone(&staged_triggers);
+        let qs_garment_cap = Arc::clone(&query_state);
+        let refused_garment = Arc::clone(&refused_ops);
         host.set(
             "set_garment_state",
             lua.create_function(
@@ -2002,6 +2030,11 @@ impl LuaPluginSandbox {
                     let Some(state) = parse_garment_state(&state_val)? else {
                         return Ok(false);
                     };
+                    // The synchronous answer for a queued op is the capability check now.
+                    if !query_supports(&qs_garment_cap, Capability::GarmentState)? {
+                        note_refused(&refused_garment, BridgeOp::GarmentState);
+                        return Ok(false);
+                    }
                     let (raw, gen) = unpack_opaque_handle(actor_handle as u64);
                     let mut guard = st_garment.lock().map_err(|_| {
                         mlua::Error::RuntimeError("staged_triggers lock poisoned".into())
@@ -3017,7 +3050,27 @@ impl LuaPluginSandbox {
             })?,
         )?;
 
+        let qs_supports = Arc::clone(&query_state);
+        host.set(
+            "supports",
+            lua.create_function(move |_, name: mlua::Value| {
+                // Anything that is not a known capability name is simply not supported.
+                let mlua::Value::String(name) = name else {
+                    return Ok(false);
+                };
+                let Ok(name) = name.to_str() else {
+                    return Ok(false);
+                };
+                let Some(cap) = Capability::from_name(&name) else {
+                    return Ok(false);
+                };
+                query_supports(&qs_supports, cap)
+            })?,
+        )?;
+
         let st_play_clip = Arc::clone(&staged_triggers);
+        let qs_play_clip_cap = Arc::clone(&query_state);
+        let refused_play_clip = Arc::clone(&refused_ops);
         host.set(
             "play_clip",
             lua.create_function(
@@ -3081,6 +3134,16 @@ impl LuaPluginSandbox {
                             }
                             duration_sec = Some(dur);
                         }
+                    }
+
+                    // A `.bclip` is played by writing bones; a native clip needs natives to
+                    // reach the game. Refused now when the live backend cannot do it.
+                    let needed = clip_ref_capability(&clip_ref);
+                    if !query_supports(&qs_play_clip_cap, needed)? {
+                        if needed == Capability::SkeletonPose {
+                            note_refused(&refused_play_clip, BridgeOp::BonePoseOverrides);
+                        }
+                        return Ok(false);
                     }
 
                     let mut guard = st_play_clip.lock().map_err(|_| {
@@ -3616,6 +3679,7 @@ impl LuaPluginSandbox {
             rpc,
             staged_aborts,
             staged_triggers,
+            refused_ops,
             staged_prompts,
             staged_radial,
             staged_meters,
@@ -4006,6 +4070,7 @@ impl LuaPluginSandbox {
         if let Ok(mut qs) = self.query_state.lock() {
             *qs = Arc::clone(&ctx.query);
         }
+        self.refused_ops.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.staged_aborts.lock() {
             g.clear();
         }
@@ -4024,6 +4089,11 @@ impl LuaPluginSandbox {
         if let Ok(mut qs) = self.query_state.lock() {
             *qs = Arc::clone(&self.empty_query_state);
         }
+        // A refusal was already answered to the script (`false`); it is reported whether or
+        // not the callback then failed, like `host.log`.
+        ctx.note_refused_ops(OpReport::from_unsupported_bits(
+            self.refused_ops.swap(0, Ordering::Relaxed),
+        ));
         match res {
             Ok(val) => {
                 self.set_last_error(None);

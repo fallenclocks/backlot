@@ -140,6 +140,17 @@ fn live_lua_host_matches_types_and_docs() {
         "expected at least 79 live host.* APIs, found {}",
         live_keys.len()
     );
+    assert!(live_keys.contains("supports"), "host.supports is missing");
+
+    // 0. The count the docs advertise is the count the sandbox really exposes.
+    let advertised = format!("`{}` Lua `host.*` APIs", live_keys.len());
+    for rel in ["README.md", "docs/llms.txt"] {
+        let txt = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            txt.contains(&advertised),
+            "{rel} does not advertise {advertised}"
+        );
+    }
 
     // 1. types/backlot.lua must have exact 1-to-1 parity with the live Lua `host` table.
     let types_src =
