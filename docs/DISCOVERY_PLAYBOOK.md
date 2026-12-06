@@ -115,3 +115,100 @@ Keep every game-specific detail isolated behind `GameTargetProfile` and the `bac
   - `phBoundCapsule::m_CapsuleRadius` (`f32`) at **`+0x2C`**, `m_CentroidOffset` at **`+0x40`**
 - **Native call context:** RAGE `scrNativeCallContext` places `m_OutVectors[4]` at `+0x20` and `m_VectorResults[4]` at `+0x40`; native `ScrVector3` is **24 bytes** (`ALIGN8 x, y, z`), `i32` arguments zero-extend to `u64`, and strings are UTF-8 (`VAR_STRING(10, "LITERAL_STRING", ...)` for unlocalized HUD/prompt text).
 - **Script fiber affinity:** Natives and pool walkers must only run on the game script fiber (`ScriptFiberToken`).
+
+---
+
+## 5. Live Checks & the Unattended Restart Loop (`live smoke`, `live screenshot`, `live cycle`)
+
+`Backlot.asi` is pinned in the game process, so a runtime code change only takes effect after a full game restart. Three `backlot-cli live` subcommands cover that loop. All of them talk to the Studio IPC server (`127.0.0.1:7879`, override with `--port`), accept `--format json`, and exit non-zero on failure.
+
+> **Verification status:** `live cycle` has been exercised only against in-memory fakes (unit tests) and against a harmless stand-in process for its spawn / track / terminate plumbing. It has **not** been run against a real game session. Treat the first real run as a test of the harness itself.
+
+### `live smoke` and `live screenshot`
+
+- **`backlot-cli live smoke [--dict <anim_dict>] [--clip <clip>] [--timeout-sec 3]`** runs five checks against an attached Story Mode session: `session_and_camera` (attached, `single_player_safe`, valid player ped, finite camera pose), `anim_stream_play_stop`, `scripted_camera_lifecycle`, `plugin_load_errors` (zero `ERROR` log entries), and `latency_budget` (whole suite under `--timeout-sec`).
+- **`backlot-cli live screenshot [--out-dir target/live-screenshots] [--max-width 1280] [--timeout-sec 10]`** asks the in-process frame capture for one frame and waits for `frame_0000.png` to be written.
+
+`single_player_safe` is `true` only after the in-game safety gate has proved single-player (about 30 script ticks after the script starts). Until then Backlot is inert and `live smoke` fails its first check.
+
+### `live cycle`: build → deploy → launch → wait → check → quit
+
+```powershell
+backlot-cli live cycle `
+  --game-root "<GAME_DIR>" `
+  --launch "<PROGRAM_THAT_STARTS_STORY_MODE>" --launch-arg "<ARG>" `
+  --process-name "<GAME_IMAGE>.exe" `
+  --repeat 3 --format json
+```
+
+Run it from the workspace root (or pass `--repo-root`). Add `--dry-run` first: it validates every input and prints the plan without building, copying, launching, or contacting anything.
+
+One cycle is a small state machine. Before the launch a failed step ends the cycle; after the launch every path ends in `quit`.
+
+| Step | What it does | Failure kinds (`failure.kind`) |
+| :--- | :--- | :--- |
+| `preflight` | Refuses to start if a `--process-name` process is already running or something already answers on the IPC port. | `game_already_running`, `ipc_port_busy`, `process_query_failed` |
+| `build` | `cargo build --release -p backlot-asi` in the repo root (`--no-build` skips it). | `build_failed` |
+| `deploy` | Copies `target/release/backlot_asi.dll` to `<GAME_DIR>/Backlot/Backlot.asi` via temp file + rename; the previous module is kept as `Backlot.asi.bak`. Identical bytes are not rewritten. | `deploy_failed` |
+| `launch` | Spawns the launch command directly (no shell). | `launch_failed`, `forbidden_online_flag`, `game_already_running` |
+| `wait_process` | Waits for the game process (`--process-timeout-sec`, default 120). | `process_timeout` ("process not up"), `process_exited` |
+| `wait_ipc` | Polls `GetStatus` until the session answers (`--ipc-timeout-sec`, default 300). | `ipc_timeout` ("IPC not up"), `process_exited` |
+| `wait_gate` | Polls until `single_player_safe` is `true` (`--gate-timeout-sec`, default 120), then waits `--settle-sec`. | `gate_timeout` ("gate never confirmed": Backlot stayed inert; a failed cycle, not a hang), `process_exited` |
+| `smoke` | The `live smoke` suite. A failure still takes the screenshot. | `smoke_failed` |
+| `screenshot` | One `live screenshot` into the cycle's report directory. | `screenshot_failed` |
+| `quit` | Terminates the game this cycle launched and confirms it is gone. | `quit_failed` |
+
+A game process that stays gone for 10 seconds during `wait_ipc` or `wait_gate` fails the step as `process_exited` instead of running out the timeout.
+
+**Launch command and Story Mode only.** The launch command is never guessed: pass `--launch <program>` plus `--launch-arg <arg>` (repeatable), or set `launch = ["<program>", "<arg>"]` in the config file. It is spawned without a shell, so use a real executable or script path, and it must bring the game into Story Mode without input. Any launch token that is a `-flag` containing `online` or `multiplayer` (a superset of the runtime gate's `-online`, `--online`, `-multiplayer`, `--multiplayer`, `-gtaonline`, `-rdronline`, `-sconlineonly`), the `/flag` spelling of those names, or a URL-style target mentioning either word is refused before anything is built; there is no override. The tool cannot see what a launcher does after it is started, so the in-game safety gate stays the authority: if it does not confirm single-player the cycle fails at `wait_gate`.
+
+**Deploy safety.** Nothing outside `--game-root` is written. `--asi-dest` must be a relative `.asi` path with no `..`, and the destination's nearest existing directory must resolve inside the game root (a junction pointing elsewhere is refused). The plan warns when another `Backlot.asi` exists in a second loader directory (`.`, `Backlot`, `scripts`).
+
+**How quitting works, and its limits.** The Studio IPC protocol has no quit request, so `quit` is a forced termination (`taskkill /PID <pid> /T /F`), never a clean in-game exit.
+
+- With `--process-name`, the cycle stops every process of that image name. `preflight` and `launch` both refuse to proceed while one already exists, so only processes that appeared after the launch are touched. The launch command's own process is left running if the game showed up, and terminated if the game never did.
+- Without `--process-name`, only the spawned process and its descendants are tracked. If the launch command is a launcher or stub that hands off to another process, the cycle cannot see or stop the game; pass `--process-name`.
+- The step passes only when no tracked PID is alive **and** the IPC port has gone silent within `--quit-timeout-sec` (default 30). A session that still answers is reported as `quit_failed`.
+- After `quit_failed` the run stops even with `--keep-going`: the module is still pinned, so no further cycle could deploy.
+- Interrupting `backlot-cli` (Ctrl+C) does not stop a game it already launched.
+- A forced termination can interrupt an autosave. Use a save you can afford to lose.
+
+**Flags**
+
+| Flag | Default | Meaning |
+| :--- | :--- | :--- |
+| `--game-root <dir>` | required | Game install directory and deploy root. |
+| `--launch <program>`, `--launch-arg <arg>`, `--launch-cwd <dir>` | required | Launch command, extra arguments (repeatable), working directory. |
+| `--process-name <image.exe>` | none | Game image name to wait for and stop. |
+| `--config <file.toml>` | `<data-root>/user/live-cycle.toml` if present | Config file; flags win over it. |
+| `--no-build` | off | Skip the cargo build. |
+| `--repo-root <dir>`, `--artifact <file>`, `--asi-dest <rel>` | `.`, `target/release/backlot_asi.dll`, `Backlot/Backlot.asi` | Build and deploy locations. |
+| `--process-timeout-sec`, `--ipc-timeout-sec`, `--gate-timeout-sec`, `--quit-timeout-sec` | `120`, `300`, `120`, `30` | One timeout per wait. |
+| `--settle-sec`, `--poll-ms` | `0`, `1000` | Pause after the gate confirms; poll interval. |
+| `--smoke-timeout-sec`, `--dict`, `--clip`, `--screenshot-timeout-sec` | `3`, smoke defaults, `10` | Passed to the two checks. |
+| `--repeat <n>`, `--keep-going` | `1`, off | Run `n` cycles; stop at the first failure unless `--keep-going`. |
+| `--dry-run` | off | Validate inputs and print the plan; touch nothing. |
+| `--report-dir <dir>`, `--log-tail-lines <n>`, `--data-root <dir>`, `--port <n>` | `target/live-cycle`, `40`, `%LOCALAPPDATA%\Backlot`, `7879` | Report location, log tail size, data root, IPC port. |
+
+The config file takes the same names with underscores (`game_root`, `launch`, `launch_cwd`, `process_name`, `data_root`, `repo_root`, `artifact`, `asi_dest`, `report_dir`, `port`, the `*_timeout_sec` keys, `settle_sec`, `poll_ms`, `log_tail_lines`). Unknown keys are errors. Relative paths resolve against the current directory.
+
+**Report.** Each cycle writes `<report-dir>/run-<unix_seconds>/cycle-NNN/report.json` (screenshot in `cycle-NNN/screenshot/`), and the run writes `summary.json`. `--format json` prints the summary document: `ok`, `dry_run`, `diagnostics`, `plan`, `cycles_requested`, `cycles_passed`, `cycles`, `aborted`, `summary_path`. Progress lines go to stderr.
+
+```json
+{
+  "schema": "backlot.live_cycle.v1",
+  "cycle": 1, "of": 3, "ok": false,
+  "started_unix_ms": 0, "elapsed_ms": 0,
+  "failure": { "step": "wait_gate", "kind": "gate_timeout", "message": "..." },
+  "game_left_running": false,
+  "steps": [ { "step": "preflight", "status": "passed", "elapsed_ms": 0, "detail": "..." } ],
+  "checks": { "smoke": { "ok": true, "elapsed_ms": 0, "timeout_ms": 3000, "checks": [] }, "screenshot": null },
+  "session": { "attached": true, "single_player_safe": false, "game_build": "...", "tick": 0 },
+  "game": { "tracking": "process_name", "process_name": "...", "launched_pid": 0, "pids": [] },
+  "deploy": { "bytes": 0, "unchanged": false, "backup": "..." },
+  "paths": { "report": "...", "cycle_dir": "...", "screenshot_dir": "...", "screenshots": [], "backlot_log": "...", "loader_log": "...", "artifact": "...", "deployed_asi": "..." },
+  "log_tail": []
+}
+```
+
+`steps` always lists all ten steps in order; `status` is `passed`, `failed`, `skipped`, or `not_run`. `failure` is the first failed step. `log_tail` holds the last lines `logs/backlot.log` gained during this cycle: an empty array means Backlot wrote nothing (it was never loaded), `null` means the game was never launched or the log is unreadable.

@@ -173,7 +173,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|smoke|screenshot|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
+            message: "usage: backlot-cli live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
             hint: Some("Examples: `backlot-cli live smoke`, `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live compose start --clip-id duet --fps 30`.".into()),
         });
         println!("{}", report.render(format));
@@ -182,6 +182,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
 
     match sub {
         "status" => cmd_live_status(port, timeout, format),
+        "cycle" => crate::live_cycle::cmd_live_cycle(args, format),
         "smoke" => cmd_live_smoke(port, args, timeout, format),
         "screenshot" => cmd_live_screenshot(port, args, timeout, format),
         "trace" => cmd_live_trace(port, parse_limit(args, 32), timeout, format),
@@ -216,7 +217,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, smoke, screenshot, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
+                hint: Some("Valid subcommands: status, smoke, screenshot, cycle, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -312,12 +313,43 @@ fn cmd_live_status(port: u16, timeout: Duration, format: OutputFormat) -> ExitCo
     ExitCode::SUCCESS
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-struct SmokeCheckResult {
-    name: &'static str,
-    passed: bool,
-    elapsed_ms: u64,
-    detail: String,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SmokeCheckResult {
+    pub(crate) name: &'static str,
+    pub(crate) passed: bool,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) detail: String,
+}
+
+/// Inputs of the live smoke suite shared by `live smoke` and `live cycle`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SmokeOptions {
+    pub(crate) dict: String,
+    pub(crate) clip: String,
+    pub(crate) timeout_sec: u32,
+}
+
+impl Default for SmokeOptions {
+    fn default() -> Self {
+        Self {
+            dict: DEFAULT_SMOKE_DICT.to_string(),
+            clip: DEFAULT_SMOKE_CLIP.to_string(),
+            timeout_sec: DEFAULT_SMOKE_TIMEOUT_SEC,
+        }
+    }
+}
+
+pub(crate) const DEFAULT_SMOKE_DICT: &str = "mech_loco_m@generic@idle@unarmed@idle_variations";
+pub(crate) const DEFAULT_SMOKE_CLIP: &str = "idle_a";
+pub(crate) const DEFAULT_SMOKE_TIMEOUT_SEC: u32 = 3;
+
+/// Result of one live smoke suite run (`ok` is true only when every check passed).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SmokeOutcome {
+    pub(crate) ok: bool,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) timeout_ms: u64,
+    pub(crate) checks: Vec<SmokeCheckResult>,
 }
 
 fn call_native_smoke(
@@ -347,10 +379,54 @@ fn cmd_live_smoke(
     timeout: Duration,
     format: OutputFormat,
 ) -> ExitCode {
-    let dict = parse_str_flag(args, "--dict")
-        .unwrap_or_else(|| "mech_loco_m@generic@idle@unarmed@idle_variations".to_string());
-    let clip = parse_str_flag(args, "--clip").unwrap_or_else(|| "idle_a".to_string());
-    let timeout_sec = parse_u32_flag(args, "--timeout-sec", 3).max(1);
+    let opts = SmokeOptions {
+        dict: parse_str_flag(args, "--dict").unwrap_or_else(|| DEFAULT_SMOKE_DICT.to_string()),
+        clip: parse_str_flag(args, "--clip").unwrap_or_else(|| DEFAULT_SMOKE_CLIP.to_string()),
+        timeout_sec: parse_u32_flag(args, "--timeout-sec", DEFAULT_SMOKE_TIMEOUT_SEC),
+    };
+    let outcome = run_live_smoke(port, &opts, timeout);
+
+    if matches!(format, OutputFormat::Json) {
+        let payload = serde_json::json!({
+            "ok": outcome.ok,
+            "elapsed_ms": outcome.elapsed_ms,
+            "timeout_ms": outcome.timeout_ms,
+            "checks": outcome.checks,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!(
+            "Backlot Live Smoke (127.0.0.1:{port}) — {}",
+            if outcome.ok { "PASS" } else { "FAIL" }
+        );
+        for c in &outcome.checks {
+            println!(
+                "  [{}] {:<26} {:>4}ms  {}",
+                if c.passed { "PASS" } else { "FAIL" },
+                c.name,
+                c.elapsed_ms,
+                c.detail
+            );
+        }
+    }
+
+    if outcome.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Run the five live smoke checks against the Studio IPC server on `port` without printing.
+///
+/// `timeout` bounds each IPC request; `opts.timeout_sec` is the latency budget of the whole suite.
+pub(crate) fn run_live_smoke(port: u16, opts: &SmokeOptions, timeout: Duration) -> SmokeOutcome {
+    let dict = opts.dict.clone();
+    let clip = opts.clip.clone();
+    let timeout_sec = opts.timeout_sec.max(1);
     let budget_ms = u64::from(timeout_sec) * 1000;
     let suite_start = std::time::Instant::now();
     let mut checks = Vec::with_capacity(5);
@@ -634,37 +710,11 @@ fn cmd_live_smoke(
     });
 
     let all_ok = checks.iter().all(|c| c.passed);
-    if matches!(format, OutputFormat::Json) {
-        let payload = serde_json::json!({
-            "ok": all_ok,
-            "elapsed_ms": total_elapsed_ms,
-            "timeout_ms": budget_ms,
-            "checks": checks,
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
-        );
-    } else {
-        println!(
-            "Backlot Live Smoke (127.0.0.1:{port}) — {}",
-            if all_ok { "PASS" } else { "FAIL" }
-        );
-        for c in &checks {
-            println!(
-                "  [{}] {:<26} {:>4}ms  {}",
-                if c.passed { "PASS" } else { "FAIL" },
-                c.name,
-                c.elapsed_ms,
-                c.detail
-            );
-        }
-    }
-
-    if all_ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    SmokeOutcome {
+        ok: all_ok,
+        elapsed_ms: total_elapsed_ms,
+        timeout_ms: budget_ms,
+        checks,
     }
 }
 
@@ -1201,19 +1251,65 @@ fn render_capture_status(
     }
 }
 
-struct FrameCaptureRequest<'a> {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameCaptureRequest<'a> {
+    pub(crate) port: u16,
+    pub(crate) out_dir_raw: &'a str,
+    pub(crate) frame_count: u32,
+    pub(crate) fps: u32,
+    pub(crate) max_width: u32,
+    pub(crate) timeout_sec: u32,
+    pub(crate) no_wait: bool,
+    pub(crate) timeout: Duration,
+}
+
+pub(crate) const DEFAULT_SCREENSHOT_MAX_WIDTH: u32 = 1280;
+pub(crate) const DEFAULT_SCREENSHOT_TIMEOUT_SEC: u32 = 10;
+
+/// Request for the single-frame capture behind `live screenshot` (shared with `live cycle`).
+pub(crate) fn screenshot_request(
     port: u16,
-    out_dir_raw: &'a str,
-    frame_count: u32,
-    fps: u32,
+    out_dir_raw: &str,
     max_width: u32,
     timeout_sec: u32,
     no_wait: bool,
     timeout: Duration,
-    format: OutputFormat,
+) -> FrameCaptureRequest<'_> {
+    FrameCaptureRequest {
+        port,
+        out_dir_raw,
+        frame_count: 1,
+        fps: 15,
+        max_width,
+        timeout_sec: timeout_sec.max(2),
+        no_wait,
+        timeout,
+    }
 }
 
-fn run_frame_capture(req: FrameCaptureRequest<'_>) -> ExitCode {
+fn run_frame_capture(req: FrameCaptureRequest<'_>, format: OutputFormat) -> ExitCode {
+    let no_wait = req.no_wait;
+    let status = match execute_frame_capture(&req) {
+        Ok(status) => status,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = render_capture_status(&status, format);
+    if no_wait || (status.written_frames > 0 && status.error.is_none()) {
+        code
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Start a frame capture over Studio IPC and (unless `no_wait`) poll it to completion, without
+/// printing. `Err` is a transport / protocol failure; a capture that started but did not finish
+/// cleanly is returned as `Ok` with `error` set or `written_frames == 0`.
+pub(crate) fn execute_frame_capture(
+    req: &FrameCaptureRequest<'_>,
+) -> Result<backlot_bridge::LiveFrameCaptureStatus, String> {
     let FrameCaptureRequest {
         port,
         out_dir_raw,
@@ -1223,8 +1319,7 @@ fn run_frame_capture(req: FrameCaptureRequest<'_>) -> ExitCode {
         timeout_sec,
         no_wait,
         timeout,
-        format,
-    } = req;
+    } = *req;
     let out_dir = std::path::PathBuf::from(out_dir_raw);
     let abs_out_dir = if out_dir.is_absolute() {
         out_dir
@@ -1247,20 +1342,19 @@ fn run_frame_capture(req: FrameCaptureRequest<'_>) -> ExitCode {
     let mut status = match start_resp {
         Ok(StudioIpcResponse::FrameCaptureStatus(st)) => st,
         Ok(StudioIpcResponse::Error { message }) => {
-            eprintln!("live capture failed: {message}");
-            return ExitCode::FAILURE;
+            return Err(format!("live capture failed: {message}"));
         }
         Ok(other) => {
-            eprintln!("unexpected IPC response: {other:?}");
-            return ExitCode::FAILURE;
+            return Err(format!("unexpected IPC response: {other:?}"));
         }
         Err(err) => {
-            eprintln!("failed to connect to live Backlot IPC on 127.0.0.1:{port}: {err}");
-            return ExitCode::FAILURE;
+            return Err(format!(
+                "failed to connect to live Backlot IPC on 127.0.0.1:{port}: {err}"
+            ));
         }
     };
     if status.error.is_some() || no_wait {
-        return render_capture_status(&status, format);
+        return Ok(status);
     }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(timeout_sec));
@@ -1269,16 +1363,13 @@ fn run_frame_capture(req: FrameCaptureRequest<'_>) -> ExitCode {
         match send_ipc_request(port, &StudioIpcRequest::GetFrameCaptureStatus, timeout) {
             Ok(StudioIpcResponse::FrameCaptureStatus(st)) => status = st,
             Ok(StudioIpcResponse::Error { message }) => {
-                eprintln!("live capture status error: {message}");
-                return ExitCode::FAILURE;
+                return Err(format!("live capture status error: {message}"));
             }
             Ok(other) => {
-                eprintln!("unexpected IPC status response: {other:?}");
-                return ExitCode::FAILURE;
+                return Err(format!("unexpected IPC status response: {other:?}"));
             }
             Err(err) => {
-                eprintln!("lost connection to live Backlot IPC: {err}");
-                return ExitCode::FAILURE;
+                return Err(format!("lost connection to live Backlot IPC: {err}"));
             }
         }
     }
@@ -1295,12 +1386,7 @@ fn run_frame_capture(req: FrameCaptureRequest<'_>) -> ExitCode {
             ));
         }
     }
-    let code = render_capture_status(&status, format);
-    if status.written_frames > 0 && status.error.is_none() {
-        code
-    } else {
-        ExitCode::FAILURE
-    }
+    Ok(status)
 }
 
 fn cmd_live_capture(
@@ -1318,17 +1404,19 @@ fn cmd_live_capture(
     let max_width = parse_u32_flag(args, "--max-width", 960);
     let timeout_sec = parse_u32_flag(args, "--timeout-sec", 20).max(2);
     let no_wait = args.iter().any(|a| a == "--no-wait");
-    run_frame_capture(FrameCaptureRequest {
-        port,
-        out_dir_raw: &out_dir_raw,
-        frame_count,
-        fps,
-        max_width,
-        timeout_sec,
-        no_wait,
-        timeout,
+    run_frame_capture(
+        FrameCaptureRequest {
+            port,
+            out_dir_raw: &out_dir_raw,
+            frame_count,
+            fps,
+            max_width,
+            timeout_sec,
+            no_wait,
+            timeout,
+        },
         format,
-    })
+    )
 }
 
 fn cmd_live_screenshot(
@@ -1339,20 +1427,13 @@ fn cmd_live_screenshot(
 ) -> ExitCode {
     let out_dir_raw =
         parse_str_flag(args, "--out-dir").unwrap_or_else(|| "target/live-screenshots".to_string());
-    let max_width = parse_u32_flag(args, "--max-width", 1280);
-    let timeout_sec = parse_u32_flag(args, "--timeout-sec", 10).max(2);
+    let max_width = parse_u32_flag(args, "--max-width", DEFAULT_SCREENSHOT_MAX_WIDTH);
+    let timeout_sec = parse_u32_flag(args, "--timeout-sec", DEFAULT_SCREENSHOT_TIMEOUT_SEC);
     let no_wait = args.iter().any(|a| a == "--no-wait");
-    run_frame_capture(FrameCaptureRequest {
-        port,
-        out_dir_raw: &out_dir_raw,
-        frame_count: 1,
-        fps: 15,
-        max_width,
-        timeout_sec,
-        no_wait,
-        timeout,
+    run_frame_capture(
+        screenshot_request(port, &out_dir_raw, max_width, timeout_sec, no_wait, timeout),
         format,
-    })
+    )
 }
 
 fn cmd_live_capture_status(port: u16, timeout: Duration, format: OutputFormat) -> ExitCode {

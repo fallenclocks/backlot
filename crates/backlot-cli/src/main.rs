@@ -5,6 +5,7 @@ mod devtools_cli;
 mod diagnostics;
 mod import_motion_cli;
 mod live_cli;
+mod live_cycle;
 mod package_cli;
 mod physics_test_cli;
 mod qa_cli;
