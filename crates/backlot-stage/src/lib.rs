@@ -82,6 +82,7 @@ pub use bclip::{
     scale_pelvis_translation_for_metrics, Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary,
     BclipMarker, BclipMarkerKind, BclipTrack, RootMotionSample, SampledClipPose, BCLIP_VERSION,
     MAX_BCLIP_BONES, MAX_BCLIP_BYTES, MAX_BCLIP_FRAMES, MAX_BCLIP_MARKERS,
+    MAX_BCLIP_UPSAMPLE_STRIDE,
 };
 pub use body_mesh::*;
 pub use body_profile::{

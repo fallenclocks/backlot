@@ -10,6 +10,7 @@ mod package_cli;
 mod physics_test_cli;
 mod qa_cli;
 mod scaffold;
+mod smooth_clip_cli;
 mod store;
 mod studio;
 
@@ -1700,6 +1701,23 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Re-fit a `.bclip` whose frames are straight-line blends of fewer keys (for example 30 fps motion doubled to 60 fps) so velocity is continuous through each key.
+    #[command(
+        after_help = "Usage:
+  backlot-cli smooth-clip <clip.bclip> --out <clip.bclip> [--key-stride <n>] [--format human|json]
+
+The key spacing is detected from the clip when `--key-stride` is omitted. `--out` may name the input; the previous file is kept as a backup."
+    )]
+    SmoothClip {
+        /// Input `.bclip` file.
+        input: PathBuf,
+        /// Output `.bclip` file path (may be the input path).
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        /// Treat every n-th frame as a key instead of detecting the spacing.
+        #[arg(long)]
+        key_stride: Option<usize>,
+    },
     /// Inject (or dry-run verify) `Backlot.asi` into a running process.
     Inject {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1967,6 +1985,18 @@ fn main() -> ExitCode {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_inspect_clip(&args, fmt)
         }
+        Some(Commands::SmoothClip {
+            input,
+            out,
+            key_stride,
+        }) => smooth_clip_cli::cmd_smooth_clip(
+            &smooth_clip_cli::SmoothClipArgs {
+                input,
+                out,
+                key_stride,
+            },
+            resolve_cli_format(cli.format, &[]),
+        ),
         Some(Commands::Inject { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_inject(&args, fmt)
@@ -2051,7 +2081,7 @@ fn main() -> ExitCode {
                     severity: Severity::Info,
                     path: None,
                     field: None,
-                    message: "subcommands: new, watch, logs, sim-plugin, safe-mode, studio, audit, doctor, lint, calibrate-mesh, import-motion, ik-probe, sim, inspect-save, inspect-clip, inject, package, install, uninstall, smoke-mock, diff, abi-check, conformance, physics-test, addresslib, auto-sig, dump-anchors, profile, live, disasm-pe".into(),
+                    message: "subcommands: new, watch, logs, sim-plugin, safe-mode, studio, audit, doctor, lint, calibrate-mesh, import-motion, ik-probe, sim, inspect-save, inspect-clip, smooth-clip, inject, package, install, uninstall, smoke-mock, diff, abi-check, conformance, physics-test, addresslib, auto-sig, dump-anchors, profile, live, disasm-pe".into(),
                     hint: Some("Run `backlot-cli --help` or `backlot-cli new --help` to get started.".into()),
                 });
                 println!("{}", report.render(OutputFormat::Json));

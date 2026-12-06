@@ -23,6 +23,8 @@ pub const MAX_BCLIP_FRAMES: u32 = 18_000;
 pub const MAX_BCLIP_BONES: u16 = 256;
 pub const MAX_BCLIP_MARKERS: u16 = 512;
 pub const MAX_MARKER_NAME_BYTES: usize = 128;
+/// Largest key spacing (frames) [`Bclip::linear_upsample_stride`] looks for.
+pub const MAX_BCLIP_UPSAMPLE_STRIDE: usize = 8;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV1A_PRIME: u64 = 0x00000100000001b3;
@@ -238,6 +240,8 @@ pub enum BclipError {
     IntegerOverflow,
     #[error("unexpected {0} trailing bytes before bclip trailer")]
     TrailingBytes(usize),
+    #[error("cannot re-fit bclip through every {stride}th frame: {reason}")]
+    InvalidKeyStride { stride: usize, reason: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -795,6 +799,209 @@ impl Bclip {
             bone_poses,
             root_motion_delta,
         }
+    }
+}
+
+/// Rotation error (degrees) under which an in-between frame counts as a straight blend of its keys.
+const UPSAMPLE_DETECT_ROT_TOL_DEG: f32 = 0.12;
+/// Translation error (meters) under which an in-between frame counts as a straight blend of its
+/// keys; one half-millimeter quantization step on either side of the blend.
+const UPSAMPLE_DETECT_TRANS_TOL_M: f32 = 0.0011;
+
+/// How a clip's keys are laid out when every `stride`-th frame is treated as a key.
+#[derive(Debug, Clone, Copy)]
+struct KeyLayout {
+    stride: usize,
+    key_count: usize,
+    /// The last key blends back into the first (a loop stored without a duplicate end frame).
+    wraps: bool,
+}
+
+impl KeyLayout {
+    /// Frame index of key `key`, which may run past either end of the clip.
+    fn key_frame(self, key: isize) -> usize {
+        let count = self.key_count as isize;
+        let k = if self.wraps {
+            key.rem_euclid(count)
+        } else {
+            key.clamp(0, count - 1)
+        };
+        k as usize * self.stride
+    }
+}
+
+fn quat_from_frame(raw: [f32; 4]) -> Quat {
+    let q = Quat::from_xyzw(raw[0], raw[1], raw[2], raw[3]);
+    if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// `q`, negated when that puts it on the same hemisphere as `reference`.
+fn quat_on_hemisphere_of(q: Quat, reference: Quat) -> Quat {
+    if q.dot(reference) < 0.0 {
+        -q
+    } else {
+        q
+    }
+}
+
+/// Uniform Catmull-Rom weights for the four keys around a segment at `u in [0, 1]`.
+fn catmull_rom_weights(u: f32) -> [f32; 4] {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    [
+        0.5 * (-u3 + 2.0 * u2 - u),
+        0.5 * (3.0 * u3 - 5.0 * u2 + 2.0),
+        0.5 * (-3.0 * u3 + 4.0 * u2 + u),
+        0.5 * (u3 - u2),
+    ]
+}
+
+impl Bclip {
+    /// `true` when a looping clip has no duplicate end frame, so the last frame blends into the
+    /// first. Mirrors the test [`Bclip::sample_with_looping`] uses.
+    fn wraps_last_frame_to_first(&self) -> bool {
+        let frames = self.header.frame_count as f32;
+        self.header.flags.contains(BclipFlags::LOOPING)
+            && frames > 1.0
+            && self.duration_sec() * self.header.fps.max(1) as f32 > frames - 1.0 + 0.5
+    }
+
+    fn key_layout(&self, stride: usize) -> Result<KeyLayout, BclipError> {
+        let err = |reason| BclipError::InvalidKeyStride { stride, reason };
+        let frames = self.header.frame_count as usize;
+        if stride < 2 {
+            return Err(err("the stride must be at least 2"));
+        }
+        let wraps = self.wraps_last_frame_to_first();
+        let key_count = if wraps {
+            if !frames.is_multiple_of(stride) {
+                return Err(err("the frame count of a wrapping loop must be a multiple of it"));
+            }
+            frames / stride
+        } else {
+            if frames == 0 || !(frames - 1).is_multiple_of(stride) {
+                return Err(err("the frame count minus one must be a multiple of it"));
+            }
+            (frames - 1) / stride + 1
+        };
+        if key_count < 2 {
+            return Err(err("the clip has fewer than two keys at that spacing"));
+        }
+        if self.tracks.iter().any(|t| {
+            t.translations.as_ref().is_some_and(|v| v.len() != frames)
+                || t.rotations.as_ref().is_some_and(|v| v.len() != frames)
+        }) {
+            return Err(err("a track does not hold one sample per frame"));
+        }
+        Ok(KeyLayout {
+            stride,
+            key_count,
+            wraps,
+        })
+    }
+
+    /// Detect a clip that was up-sampled by straight-line blending: every frame between two
+    /// `stride`-spaced keys is the plain blend of those keys. Returns the largest such stride, or
+    /// `None` when the frames carry real in-between motion (or the clip does not move at all).
+    ///
+    /// Such a clip plays back with the lower key rate's velocity steps however fast it is sampled;
+    /// [`Bclip::smoothed_through_keys`] repairs it.
+    pub fn linear_upsample_stride(&self) -> Option<usize> {
+        (2..=MAX_BCLIP_UPSAMPLE_STRIDE)
+            .rev()
+            .find(|&stride| self.is_linear_upsampling_of(stride))
+    }
+
+    fn is_linear_upsampling_of(&self, stride: usize) -> bool {
+        let Ok(layout) = self.key_layout(stride) else {
+            return false;
+        };
+        let frames = self.header.frame_count as usize;
+        let mut moves = false;
+        for track in &self.tracks {
+            for frame in 0..frames {
+                let key = (frame / stride) as isize;
+                let (f0, f1) = (layout.key_frame(key), layout.key_frame(key + 1));
+                let u = (frame % stride) as f32 / stride as f32;
+                if let Some(ts) = &track.translations {
+                    let (a, b) = (Vec3::from_array(ts[f0]), Vec3::from_array(ts[f1]));
+                    moves |= a.distance(b) > UPSAMPLE_DETECT_TRANS_TOL_M;
+                    if Vec3::from_array(ts[frame]).distance(a.lerp(b, u))
+                        > UPSAMPLE_DETECT_TRANS_TOL_M
+                    {
+                        return false;
+                    }
+                }
+                if let Some(rs) = &track.rotations {
+                    let a = quat_from_frame(rs[f0]);
+                    let b = quat_on_hemisphere_of(quat_from_frame(rs[f1]), a);
+                    moves |= a.angle_between(b).to_degrees() > UPSAMPLE_DETECT_ROT_TOL_DEG;
+                    let blended = a.slerp(b, u);
+                    if quat_from_frame(rs[frame])
+                        .angle_between(blended)
+                        .to_degrees()
+                        > UPSAMPLE_DETECT_ROT_TOL_DEG
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        moves
+    }
+
+    /// Re-fit the frames between every `key_stride`-th frame with a Catmull-Rom curve through
+    /// those keys, so velocity is continuous across them instead of stepping at each one.
+    ///
+    /// Key frames keep their exact values; only the frames between them change. A looping clip
+    /// without a duplicate end frame is fitted around the seam. Root motion and markers are
+    /// carried over unchanged.
+    pub fn smoothed_through_keys(&self, key_stride: usize) -> Result<Self, BclipError> {
+        let layout = self.key_layout(key_stride)?;
+        let frames = self.header.frame_count as usize;
+        let mut out = self.clone();
+        for (track, src) in out.tracks.iter_mut().zip(&self.tracks) {
+            for frame in 0..frames {
+                let step = frame % key_stride;
+                if step == 0 {
+                    continue;
+                }
+                let key = (frame / key_stride) as isize;
+                let keys = [
+                    layout.key_frame(key - 1),
+                    layout.key_frame(key),
+                    layout.key_frame(key + 1),
+                    layout.key_frame(key + 2),
+                ];
+                let w = catmull_rom_weights(step as f32 / key_stride as f32);
+                if let (Some(dst), Some(ts)) = (track.translations.as_mut(), &src.translations) {
+                    let fitted = (0..4).fold(Vec3::ZERO, |acc, i| {
+                        acc + Vec3::from_array(ts[keys[i]]) * w[i]
+                    });
+                    if fitted.is_finite() {
+                        dst[frame] = fitted.to_array();
+                    }
+                }
+                if let (Some(dst), Some(rs)) = (track.rotations.as_mut(), &src.rotations) {
+                    // Blend the four keys as 4-vectors on one hemisphere, then renormalize. At
+                    // the key spacing of an animation clip this tracks the spherical curve to
+                    // well under the wire format's precision.
+                    let q1 = quat_from_frame(rs[keys[1]]);
+                    let q0 = quat_on_hemisphere_of(quat_from_frame(rs[keys[0]]), q1);
+                    let q2 = quat_on_hemisphere_of(quat_from_frame(rs[keys[2]]), q1);
+                    let q3 = quat_on_hemisphere_of(quat_from_frame(rs[keys[3]]), q2);
+                    let fitted = q0 * w[0] + q1 * w[1] + q2 * w[2] + q3 * w[3];
+                    if fitted.is_finite() && fitted.length_squared() > 1e-6 {
+                        dst[frame] = fitted.normalize().to_array();
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1554,5 +1761,182 @@ mod tests {
             "right hand canonical orientation mismatch: {:.4} rad",
             r_rwr.angle_between(expected_r_rwr)
         );
+    }
+
+    /// A swing of `keys` evenly spaced poses, stored `stride` frames apart with straight-line
+    /// blends in between: what a 30 fps capture doubled to 60 fps looks like.
+    fn linearly_upsampled_swing(keys: usize, stride: usize, looping: bool) -> Bclip {
+        let swing = |phase: f32| -> (Quat, [f32; 3]) {
+            let s = (phase * std::f32::consts::TAU).sin();
+            (
+                Quat::from_rotation_z(40.0_f32.to_radians() * s),
+                [0.10 * s, 0.0, 0.0],
+            )
+        };
+        let frames = if looping {
+            keys * stride
+        } else {
+            (keys - 1) * stride + 1
+        };
+        let mut rotations = Vec::with_capacity(frames);
+        let mut translations = Vec::with_capacity(frames);
+        for frame in 0..frames {
+            let (k0, u) = (frame / stride, (frame % stride) as f32 / stride as f32);
+            let (q0, t0) = swing(k0 as f32 / keys as f32);
+            let (q1, t1) = swing((k0 + 1) as f32 / keys as f32);
+            rotations.push(q0.slerp(q1, u).to_array());
+            translations.push(Vec3::from_array(t0).lerp(Vec3::from_array(t1), u).to_array());
+        }
+        let fps = 60u16;
+        let span = if looping { frames } else { frames - 1 };
+        Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: if looping {
+                    BclipFlags::LOOPING
+                } else {
+                    BclipFlags::empty()
+                },
+                fps,
+                bone_count: 2,
+                frame_count: frames as u32,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: (span as u32 * 1000) / fps as u32,
+                clip_id_hash: fnv1a_64(b"swing"),
+            },
+            tracks: vec![
+                BclipTrack {
+                    bone_id: SKEL_PELVIS,
+                    translations: Some(translations),
+                    rotations: Some(rotations),
+                },
+                // A bone the clip holds still, as most clips do for some of their tracks.
+                BclipTrack {
+                    bone_id: 57005,
+                    translations: None,
+                    rotations: Some(vec![Quat::from_rotation_x(0.3).to_array(); frames]),
+                },
+            ],
+            root_motion: None,
+            markers: Vec::new(),
+        }
+    }
+
+    fn swing_angle_deg(clip: &Bclip, frame: usize) -> f32 {
+        let r = clip.tracks[0].rotations.as_ref().unwrap()[frame];
+        let q = Quat::from_xyzw(r[0], r[1], r[2], r[3]);
+        2.0 * q.z.atan2(q.w).to_degrees()
+    }
+
+    /// Largest frame-to-frame change in angular step: a velocity step shows up as a spike here.
+    fn max_velocity_step_deg(clip: &Bclip) -> f32 {
+        let frames = clip.header.frame_count as usize;
+        let step = |f: usize| swing_angle_deg(clip, (f + 1) % frames) - swing_angle_deg(clip, f);
+        (0..frames)
+            .map(|f| (step((f + 1) % frames) - step(f)).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn linear_upsample_stride_finds_doubled_keys_and_ignores_real_motion() {
+        assert_eq!(linearly_upsampled_swing(12, 2, true).linear_upsample_stride(), Some(2));
+        assert_eq!(linearly_upsampled_swing(12, 3, true).linear_upsample_stride(), Some(3));
+        assert_eq!(linearly_upsampled_swing(9, 2, false).linear_upsample_stride(), Some(2));
+
+        // Survives the wire format's quantization.
+        let reloaded = Bclip::from_bytes(&linearly_upsampled_swing(12, 2, true).to_bytes()).unwrap();
+        assert_eq!(reloaded.linear_upsample_stride(), Some(2));
+
+        // A clip sampled at full rate has curvature in every frame.
+        assert_eq!(linearly_upsampled_swing(24, 1, true).linear_upsample_stride(), None);
+
+        // A clip that never moves matches every stride trivially; that is not an up-sampling.
+        let mut still = linearly_upsampled_swing(12, 2, true);
+        still.tracks.remove(0);
+        still.header.bone_count = 1;
+        assert_eq!(still.linear_upsample_stride(), None);
+    }
+
+    #[test]
+    fn smoothed_through_keys_keeps_keys_and_removes_velocity_steps_around_the_loop() {
+        let keys = 12;
+        let clip = linearly_upsampled_swing(keys, 2, true);
+        let smooth = clip.smoothed_through_keys(2).unwrap();
+
+        assert_eq!(smooth.header, clip.header);
+        assert_eq!(smooth.tracks[1], clip.tracks[1], "a held bone stays held");
+        let frames = clip.header.frame_count as usize;
+        let mut worst_linear = 0.0_f32;
+        let mut worst_smooth = 0.0_f32;
+        for frame in 0..frames {
+            if frame % 2 == 0 {
+                assert_eq!(
+                    smooth.tracks[0].rotations.as_ref().unwrap()[frame],
+                    clip.tracks[0].rotations.as_ref().unwrap()[frame],
+                    "key frame {frame} must not change"
+                );
+                assert_eq!(
+                    smooth.tracks[0].translations.as_ref().unwrap()[frame],
+                    clip.tracks[0].translations.as_ref().unwrap()[frame]
+                );
+                continue;
+            }
+            // Includes the last frame, whose neighbours sit on either side of the loop seam.
+            let phase = frame as f32 / frames as f32;
+            let truth = 40.0 * (phase * std::f32::consts::TAU).sin();
+            worst_linear = worst_linear.max((swing_angle_deg(&clip, frame) - truth).abs());
+            worst_smooth = worst_smooth.max((swing_angle_deg(&smooth, frame) - truth).abs());
+            let x = smooth.tracks[0].translations.as_ref().unwrap()[frame][0];
+            assert!((x - 0.10 * (phase * std::f32::consts::TAU).sin()).abs() < 0.0005);
+        }
+        assert!(worst_linear > 1.0, "linear in-betweens cut the corner: {worst_linear}");
+        assert!(worst_smooth < 0.15, "fitted in-betweens follow the swing: {worst_smooth}");
+        assert!(
+            max_velocity_step_deg(&smooth) < 0.55 * max_velocity_step_deg(&clip),
+            "velocity steps {} -> {}",
+            max_velocity_step_deg(&clip),
+            max_velocity_step_deg(&smooth)
+        );
+        assert_eq!(smooth.linear_upsample_stride(), None);
+        assert_eq!(Bclip::from_bytes(&smooth.to_bytes()).unwrap().header, clip.header);
+    }
+
+    #[test]
+    fn smoothed_through_keys_clamps_at_the_ends_of_a_one_shot_clip() {
+        let clip = linearly_upsampled_swing(9, 2, false);
+        let smooth = clip.smoothed_through_keys(2).unwrap();
+        let last = clip.header.frame_count as usize - 1;
+        for frame in [0, last] {
+            assert_eq!(
+                smooth.tracks[0].rotations.as_ref().unwrap()[frame],
+                clip.tracks[0].rotations.as_ref().unwrap()[frame]
+            );
+        }
+        // The first in-between has no key before it; it must still land between its two keys.
+        let (a, mid, b) = (
+            swing_angle_deg(&smooth, 0),
+            swing_angle_deg(&smooth, 1),
+            swing_angle_deg(&smooth, 2),
+        );
+        assert!(a < mid && mid < b, "{a} {mid} {b}");
+    }
+
+    #[test]
+    fn smoothed_through_keys_rejects_strides_that_do_not_fit_the_clip() {
+        let looped = linearly_upsampled_swing(12, 2, true);
+        for stride in [0, 1, 5, 48] {
+            assert!(
+                matches!(
+                    looped.smoothed_through_keys(stride),
+                    Err(BclipError::InvalidKeyStride { .. })
+                ),
+                "stride {stride}"
+            );
+        }
+        // 17 frames, one-shot: keys every 2 or 4 frames fit, every 3 does not.
+        let one_shot = linearly_upsampled_swing(9, 2, false);
+        assert!(one_shot.smoothed_through_keys(4).is_ok());
+        assert!(one_shot.smoothed_through_keys(3).is_err());
     }
 }

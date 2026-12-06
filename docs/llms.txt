@@ -70,6 +70,7 @@
 29. `calibrate-mesh <input.obj|input.json> [--body-id <id>] [--name <name>] [--up-axis auto] [--scale <f>] [--out <body_profile.toml>]`
 30. `import-motion <input.bvh|input.json> --out <clip.bclip> [--clip-id <id>] [--fps <n>] [--scale <f>] [--up-axis y]`
 31. `live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]` — talks to a running Backlot session over IPC. `live cycle --game-root <GAME_DIR> --launch <PROGRAM> [--launch-arg <ARG>]...` is the unattended build → deploy → launch → `live smoke` + `live screenshot` → quit wrapper; it has been exercised against fakes only and has not yet been run against the game.
+32. `smooth-clip <clip.bclip> --out <clip.bclip> [--key-stride <n>] [--format json]` — re-fits a `.bclip` whose frames are straight-line blends of fewer keys (e.g. 30 fps motion doubled to 60 fps) with a Catmull-Rom curve through those keys; the key spacing is detected when `--key-stride` is omitted.
 
 ---
 
