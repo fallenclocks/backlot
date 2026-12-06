@@ -5368,6 +5368,28 @@ impl Win32Rage9Ops {
         self.string_arena.push_cstr(s) as usize as u64
     }
 
+    /// Ground normal under an actor: one downward ray from the entity origin, through the
+    /// existing gated surface probe, ignoring the actor itself. Reaches
+    /// [`GROUND_NORMAL_PROBE_MARGIN_M`] below where the ground was measured, so an airborne
+    /// actor gets the flat fallback rather than terrain far beneath it. Allocates nothing.
+    fn probe_actor_ground_normal(
+        &self,
+        actor: EntityHandle,
+        entity_origin: [f32; 3],
+        ground_offset_m: f32,
+    ) -> [f32; 3] {
+        if !entity_origin.iter().all(|v| v.is_finite()) || !ground_offset_m.is_finite() {
+            return FLAT_GROUND_NORMAL;
+        }
+        ground_normal_from_surface_hit(Rage9NativeOps::raycast_surface(
+            self,
+            entity_origin,
+            [0.0, 0.0, -1.0],
+            ground_offset_m.max(0.0) + GROUND_NORMAL_PROBE_MARGIN_M,
+            &[actor],
+        ))
+    }
+
     fn query_focused_ped_id(&self, player_ped: i32) -> i32 {
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
@@ -5746,6 +5768,32 @@ impl Win32Rage9Ops {
         }
         let handle_raw = res[0] as i32;
         (handle_raw != 0).then(|| EntityHandle::new(handle_raw as u32, 1))
+    }
+}
+
+/// Ground normal reported when no usable surface was found.
+const FLAT_GROUND_NORMAL: [f32; 3] = [0.0, 0.0, 1.0];
+
+/// Flattest `normal.z` still accepted as ground: `cos(60 deg)`. A hit facing further sideways
+/// is a wall, a ledge edge or the flank of a prop, not something an actor stands on.
+const GROUND_NORMAL_MIN_UP: f32 = 0.5;
+
+/// How far below the measured ground a ground-normal probe looks before giving up.
+const GROUND_NORMAL_PROBE_MARGIN_M: f32 = 0.6;
+
+/// Most ground-normal probes one world snapshot may issue.
+const MAX_GROUND_NORMAL_PROBES_PER_SNAPSHOT: usize = 6;
+
+/// Turns a downward surface hit into a ground normal, or [`FLAT_GROUND_NORMAL`] when there is
+/// no hit or the surface is too steep to be ground.
+fn ground_normal_from_surface_hit(hit: Option<SurfaceHit>) -> [f32; 3] {
+    match hit {
+        Some(h)
+            if h.normal.iter().all(|v| v.is_finite()) && h.normal[2] >= GROUND_NORMAL_MIN_UP =>
+        {
+            h.normal
+        }
+        _ => FLAT_GROUND_NORMAL,
     }
 }
 
@@ -6506,6 +6554,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             out.lock_on_target = Some(EntityHandle::new(focused_ped as u32, 1));
         }
         let default_skel = SkeletonMetrics::preset_average();
+        let mut ground_normal_probes = 0usize;
 
         for ped_id in peds.into_iter().take(64) {
             if ped_id == 0 {
@@ -6713,13 +6762,29 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let len = bones.len() as u16;
             out.bones.extend(bones);
 
+            // A real ground normal costs one synchronous shape test per actor per snapshot, so
+            // only the actors a scene can involve are probed: the player, the focused ped and
+            // anyone Backlot is posing, up to a fixed budget. Everyone else, and anyone seated
+            // in a vehicle, keeps the flat fallback.
+            let ground_normal = if !in_vehicle
+                && ground_normal_probes < MAX_GROUND_NORMAL_PROBES_PER_SNAPSHOT
+                && (ped_id == player_ped
+                    || ped_id == focused_ped
+                    || self.active_skeleton_actors.contains_key(&handle))
+            {
+                ground_normal_probes += 1;
+                self.probe_actor_ground_normal(handle, rage_coords, ground_offset_m)
+            } else {
+                FLAT_GROUND_NORMAL
+            };
+
             out.actors.push(ActorSnapshot {
                 handle,
                 actor_seed: ped_id as u64,
                 archetype_hash: model_hash,
                 root,
                 velocity,
-                ground_normal: [0.0, 0.0, 1.0],
+                ground_normal,
                 skeleton: skel_metrics,
                 bone_slice: (start, len),
                 flags,
@@ -13856,6 +13921,68 @@ mod tests {
         assert!((hit.normal[2] - 0.8).abs() < 1e-5);
         assert!((hit.distance - 3.0).abs() < 1e-5);
         assert_eq!(hit.hit_entity, Some(EntityHandle::new(0x2A, 1)));
+
+        // 3b. The per-actor ground normal is that same probe cast straight down from the entity
+        // origin, ignoring the actor, and falls back to flat whenever the probe has no answer.
+        let ped = EntityHandle::new(0x33, 1);
+        DB_CALLS.lock().unwrap().clear();
+        let n = ops.probe_actor_ground_normal(ped, [1.0, 2.0, 6.0], 0.9);
+        assert!(n[0].abs() < 1e-5 && (n[1] - 0.6).abs() < 1e-5 && (n[2] - 0.8).abs() < 1e-5);
+        {
+            let calls = DB_CALLS.lock().unwrap();
+            let (_, start) = calls
+                .iter()
+                .find(|(h, _)| {
+                    *h == crate::rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE
+                })
+                .expect("ground probe uses the existing LOS shape test");
+            let f = |i: usize| f32::from_bits(start[i] as u32);
+            assert_eq!([f(0), f(1), f(2)], [1.0, 2.0, 6.0]);
+            assert_eq!([f(3), f(4)], [1.0, 2.0]);
+            assert!((f(5) - (6.0 - 0.9 - GROUND_NORMAL_PROBE_MARGIN_M)).abs() < 1e-5);
+            assert_eq!(start[7] as i32, 0x33, "the actor itself is ignored");
+        }
+        RAY_STATUS.store(1, Ordering::SeqCst);
+        assert_eq!(
+            ops.probe_actor_ground_normal(ped, [1.0, 2.0, 6.0], 0.9),
+            FLAT_GROUND_NORMAL
+        );
+        RAY_STATUS.store(2, Ordering::SeqCst);
+        RAY_BAD_NORMAL.store(true, Ordering::SeqCst);
+        assert_eq!(
+            ops.probe_actor_ground_normal(ped, [1.0, 2.0, 6.0], 0.9),
+            FLAT_GROUND_NORMAL
+        );
+        RAY_BAD_NORMAL.store(false, Ordering::SeqCst);
+        DB_CALLS.lock().unwrap().clear();
+        assert_eq!(
+            ops.probe_actor_ground_normal(ped, [f32::NAN, 2.0, 6.0], 0.9),
+            FLAT_GROUND_NORMAL
+        );
+        assert!(DB_CALLS.lock().unwrap().is_empty(), "a bad origin issues no native");
+
+        // A surface steeper than 60 degrees is a wall or a ledge edge, not ground.
+        let hit_with = |normal: [f32; 3]| {
+            Some(SurfaceHit {
+                position: [0.0; 3],
+                normal,
+                distance: 1.0,
+                hit_entity: None,
+            })
+        };
+        assert_eq!(ground_normal_from_surface_hit(None), FLAT_GROUND_NORMAL);
+        assert_eq!(
+            ground_normal_from_surface_hit(hit_with([0.9, 0.0, 0.43589])),
+            FLAT_GROUND_NORMAL
+        );
+        assert_eq!(
+            ground_normal_from_surface_hit(hit_with([0.0, 0.0, -1.0])),
+            FLAT_GROUND_NORMAL
+        );
+        assert_eq!(
+            ground_normal_from_surface_hit(hit_with([0.6, 0.0, 0.8])),
+            [0.6, 0.0, 0.8]
+        );
 
         // 4. Databinding stores entry handles keyed by full path and passes integer handles (not C-str ptrs!).
         DB_CALLS.lock().unwrap().clear();
