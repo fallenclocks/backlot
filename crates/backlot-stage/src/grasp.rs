@@ -34,6 +34,27 @@ const PALM_VENTRAL_SKIN_Z_M: f32 = -0.016;
 /// Minimum angular deflection (degrees) for a finger phalanx bone to count as actively curled.
 const ACTIVE_CURL_THRESHOLD_DEG: f32 = 2.0;
 
+/// Palm skin sample grid in `SKEL_L_Hand` space (`x` distal, `y` radial to ulnar), covering the
+/// pad between the wrist crease and the knuckle line. The right hand mirrors `x`.
+const PALM_SEAT_SAMPLE_X_M: [f32; 3] = [0.034, 0.054, 0.074];
+const PALM_SEAT_SAMPLE_Y_M: [f32; 3] = [-0.022, 0.003, 0.028];
+
+/// Deepest palm overlap the seat correction treats as a mis-sized prop. Beyond this the pose is
+/// taken as meant to pass through the hand and is left alone.
+const PALM_SEAT_MAX_SHIFT_M: f32 = 0.045;
+
+/// Palmar abduction range (degrees) the thumb opposition search may reach.
+const THUMB_ABDUCT_SEARCH_MIN_DEG: f32 = 12.0;
+const THUMB_ABDUCT_SEARCH_MAX_DEG: f32 = 88.0;
+
+/// Abduction offsets (degrees) tried, in order, when the thumb cannot reach the prop at its
+/// archetype prior. Closing toward the fingers comes first because that is how a hand tightens a
+/// grip; opening is the fallback for a prop that sits on the far side of the thumb.
+const THUMB_OPPOSITION_SEARCH_BIAS_DEG: [f32; 19] = [
+    -4.0, -8.0, -12.0, -16.0, -20.0, -24.0, -28.0, -32.0, -36.0, -40.0, -44.0, -48.0, -52.0, 4.0,
+    8.0, 12.0, 16.0, 20.0, 24.0,
+];
+
 /// Request payload for engine-agnostic procedural grasp synthesis ([`synthesize_grasp`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraspRequest {
@@ -57,6 +78,10 @@ pub struct SynthesizedGrasp {
     pub active_curled_finger_bones: usize,
     pub max_finger_penetration_mm: f32,
     pub finger_curls_deg: [f32; 5],
+    /// How far an explicit prop pose was moved, in `SKEL_{L,R}_Hand` space, to bring the measured
+    /// prop out of the palm. Zero when the pose was already clear or no explicit pose was given.
+    /// Callers that attach the prop themselves add this to the pose they were given.
+    pub palm_seat_shift_in_hand_m: [f32; 3],
 }
 
 /// Calibrated rest geometry for a single digit in canonical `SKEL_L_Hand` space
@@ -511,6 +536,7 @@ fn grip_station_radius_m(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_digit_synergy_prior(
     digit_idx: usize,
     spec: &DigitSpec,
@@ -519,6 +545,7 @@ fn build_digit_synergy_prior(
     pressure: f32,
     prop_radius_m: f32,
     scale: f32,
+    thumb_abduct_bias_deg: f32,
 ) -> DigitSynergyPrior {
     // Ulnar-to-radial flexion taper (index -> pinky progressively tucks tighter).
     let ulnar_taper_deg = match digit_idx {
@@ -552,6 +579,14 @@ fn build_digit_synergy_prior(
         };
         // Under `x -> -x` mirror, pseudovector rotation around `+X` keeps the SAME sign while
         // `+Y` and `+Z` flip signs.
+        // `thumb_abduct_bias_deg` is the opposition search offset: negative closes the thumb
+        // toward the fingers, positive opens it away from the palm. Zero keeps the archetype prior.
+        let cmc_abduct_deg = if thumb_abduct_bias_deg.is_finite() && thumb_abduct_bias_deg != 0.0 {
+            (cmc_abduct_deg + thumb_abduct_bias_deg)
+                .clamp(THUMB_ABDUCT_SEARCH_MIN_DEG, THUMB_ABDUCT_SEARCH_MAX_DEG)
+        } else {
+            cmc_abduct_deg
+        };
         let base_rot = (Quat::from_axis_angle(Vec3::Z, (cmc_radial_deg * side_sign).to_radians())
             * Quat::from_axis_angle(Vec3::new(0.0, side_sign, 0.0), cmc_abduct_deg.to_radians())
             * Quat::from_axis_angle(Vec3::X, cmc_pronate_deg.to_radians()))
@@ -710,6 +745,141 @@ fn eval_digit_fk_clearance(
     (min_clearance, local_quats)
 }
 
+/// Result of the per-digit first-contact curl search.
+#[derive(Debug, Clone, Copy)]
+struct DigitCurlSolve {
+    /// Solved total flexion (radians), on the non-penetrating side of first contact.
+    curl_rad: f32,
+    /// `true` when the digit closed onto the prop surface; `false` when it cleared the prop
+    /// across its whole sweep and rests at the synergy fallback curl.
+    touches_prop: bool,
+}
+
+/// Bisect `[lo, hi]` (clear at `lo`, touching at `hi`) down to the last clear curl.
+fn bisect_last_clear_curl(
+    eval_clearance: &impl Fn(f32) -> f32,
+    mut lo: f32,
+    mut hi: f32,
+    target_clearance_m: f32,
+) -> f32 {
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        if eval_clearance(mid) > target_clearance_m {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Find the first curl in `[min_rad, max_rad]` at which a digit touches the prop.
+///
+/// `eval_clearance(curl_rad)` is the digit's minimum skin-to-surface clearance (meters).
+fn solve_digit_first_contact_curl(
+    eval_clearance: impl Fn(f32) -> f32,
+    min_rad: f32,
+    max_rad: f32,
+    fallback_curl_rad: f32,
+    target_clearance_m: f32,
+) -> DigitCurlSolve {
+    let c_lo = eval_clearance(min_rad);
+    if c_lo <= target_clearance_m {
+        // Already touching at `min_rad`: bracket downward from `-12 deg`, then `-28 deg`
+        // extension, so even oversized or steeply tapered props yield zero interpenetration.
+        let ext_lo = (-12.0_f32).to_radians();
+        let wide_ext_lo = (-28.0_f32).to_radians();
+        let curl_rad = if eval_clearance(ext_lo) > target_clearance_m {
+            bisect_last_clear_curl(&eval_clearance, ext_lo, min_rad, target_clearance_m)
+        } else if eval_clearance(wide_ext_lo) > target_clearance_m {
+            bisect_last_clear_curl(&eval_clearance, wide_ext_lo, ext_lo, target_clearance_m)
+        } else {
+            wide_ext_lo
+        };
+        return DigitCurlSolve {
+            curl_rad,
+            touches_prop: true,
+        };
+    }
+
+    // Coarse sweep to find the FIRST surface contact bracket `[lo, hi]`.
+    const COARSE_STEPS: usize = 12;
+    let step = (max_rad - min_rad) / COARSE_STEPS as f32;
+    let mut prev_r = min_rad;
+    let mut best_r = min_rad;
+    let mut best_c = c_lo;
+    for s in 1..=COARSE_STEPS {
+        let curr_r = min_rad + step * s as f32;
+        let c_curr = eval_clearance(curr_r);
+        if c_curr <= target_clearance_m {
+            // Exact 10-iteration bisection on the first-contact bracket (< 0.02 deg precision),
+            // keeping the conservative non-penetrating bound.
+            return DigitCurlSolve {
+                curl_rad: bisect_last_clear_curl(
+                    &eval_clearance,
+                    prev_r,
+                    curr_r,
+                    target_clearance_m,
+                ),
+                touches_prop: true,
+            };
+        }
+        if c_curr < best_c {
+            best_c = c_curr;
+            best_r = curr_r;
+        }
+        prev_r = curr_r;
+    }
+
+    // Digit clears the prop across the whole sweep (e.g., pinky in PinchNeck or very short
+    // prop): rest at the synergy prior curl while guaranteeing zero clip.
+    let natural = fallback_curl_rad.clamp(min_rad, max_rad);
+    let curl_rad = if eval_clearance(natural) >= target_clearance_m {
+        natural
+    } else {
+        best_r
+    };
+    DigitCurlSolve {
+        curl_rad,
+        touches_prop: false,
+    }
+}
+
+/// How far to move a prop along the palm normal so its surface rests on the palm skin instead of
+/// inside it.
+///
+/// An explicit attach pose is authored against a prop of some assumed size. When the prop the
+/// game actually spawns is thicker, the same pose leaves it sunk into the hand and the fingers
+/// are then solved against a surface that is not where it is drawn. The correction only ever
+/// pushes the prop out of the palm (`-Z`); a prop that is clear of the palm is not pulled in.
+fn palm_seat_shift(sdf: &HandLocalPropSdf, side_sign: f32, scale: f32, pressure: f32) -> Vec3 {
+    // Soft tissue gives a little under grip pressure; match the procedural seat's allowance.
+    let allowed_overlap_m = 0.0012 * pressure * scale;
+    let palm_z = PALM_VENTRAL_SKIN_Z_M * scale;
+    let mut seated = sdf.clone();
+    let mut shift_m = 0.0_f32;
+    // The overlap at a sample that is not directly over the prop's axis is less than the push
+    // needed to clear it, so repeat until the deepest sample is clear.
+    for _ in 0..6 {
+        let mut overlap_m = 0.0_f32;
+        for x in PALM_SEAT_SAMPLE_X_M {
+            for y in PALM_SEAT_SAMPLE_Y_M {
+                let p = Vec3::new(x * side_sign * scale, y * scale, palm_z);
+                overlap_m = overlap_m.max(-seated.signed_distance(p));
+            }
+        }
+        if !overlap_m.is_finite() || overlap_m <= allowed_overlap_m + 1e-5 {
+            break;
+        }
+        shift_m += overlap_m - allowed_overlap_m;
+        if shift_m > PALM_SEAT_MAX_SHIFT_M * scale {
+            return Vec3::ZERO;
+        }
+        seated.centroid_in_hand = sdf.centroid_in_hand + Vec3::NEG_Z * shift_m;
+    }
+    Vec3::NEG_Z * shift_m
+}
+
 /// Compute a deep palm/thumb-web seated prop `(offset_in_socket_m, rot_in_socket)` in
 /// `PH_{L,R}_Hand` space using the grip-station radius along `segment_radii_base_to_tip_m`
 /// (rather than floating on the prop's max AABB bounding edge) and optional calibrated hand geometry.
@@ -825,11 +995,32 @@ pub fn synthesize_grasp_calibrated(
     let pressure = params.pressure;
     let ph_pos_in_hand = resolve_ph_pos_in_hand(side_sign, scale, calibrated_hand);
 
-    let explicit_pose = explicit_prop_pose_in_hand.and_then(|(c, q)| {
-        let cv = Vec3::from_array(c);
-        (cv.is_finite() && q.is_finite() && q.length_squared() > 1e-8)
-            .then(|| (cv, q.normalize()))
-    });
+    let mut palm_seat_shift_in_hand = Vec3::ZERO;
+    let explicit_pose = explicit_prop_pose_in_hand
+        .and_then(|(c, q)| {
+            let cv = Vec3::from_array(c);
+            (cv.is_finite() && q.is_finite() && q.length_squared() > 1e-8)
+                .then(|| (cv, q.normalize()))
+        })
+        .map(|(centroid_in_hand, rot_in_hand)| {
+            // 1. Seat the prop as measured against the palm before anything is solved around it.
+            palm_seat_shift_in_hand = palm_seat_shift(
+                &HandLocalPropSdf {
+                    archetype: req.archetype,
+                    centroid_in_hand,
+                    rot_in_hand,
+                    principal_axis_local: params.principal_axis_local,
+                    half_extents: params.half_extents,
+                    radius_m: params.radius_m,
+                    length_m: params.length_m,
+                    segment_radii_base_to_tip_m: segment_radii_base_to_tip_m.to_vec(),
+                },
+                side_sign,
+                scale,
+                pressure,
+            );
+            (centroid_in_hand + palm_seat_shift_in_hand, rot_in_hand)
+        });
 
     let (
         prop_origin_in_socket,
@@ -911,114 +1102,58 @@ pub fn synthesize_grasp_calibrated(
         } else {
             3
         };
-        let prior = build_digit_synergy_prior(
-            digit_idx,
-            &spec,
-            req.archetype,
-            side_sign,
-            pressure,
-            grip_radius_m,
-            scale,
-        );
         let max_rad = spec.max_curl_deg.to_radians();
-        let min_rad = prior.min_curl_rad.min(max_rad);
-
-        let eval_c = |curl_rad: f32| -> f32 {
-            eval_digit_fk_clearance(
+        let solve_at = |thumb_abduct_bias_deg: f32| -> (DigitSynergyPrior, DigitCurlSolve) {
+            let prior = build_digit_synergy_prior(
                 digit_idx,
                 &spec,
+                req.archetype,
                 side_sign,
+                pressure,
+                grip_radius_m,
                 scale,
-                num_bones,
-                &prior,
-                curl_rad,
-                &sdf,
-                explicit_pose.is_some(),
-            )
-            .0
+                thumb_abduct_bias_deg,
+            );
+            let min_rad = prior.min_curl_rad.min(max_rad);
+            let solve = solve_digit_first_contact_curl(
+                |curl_rad: f32| -> f32 {
+                    eval_digit_fk_clearance(
+                        digit_idx,
+                        &spec,
+                        side_sign,
+                        scale,
+                        num_bones,
+                        &prior,
+                        curl_rad,
+                        &sdf,
+                        explicit_pose.is_some(),
+                    )
+                    .0
+                },
+                min_rad,
+                max_rad,
+                prior.fallback_curl_rad,
+                target_clearance_m,
+            );
+            (prior, solve)
         };
 
-        let c_lo = eval_c(min_rad);
-        let solved_rad = if c_lo <= target_clearance_m {
-            // If already touching at `min_rad`, bracket downward from `0.0` (or `-12 deg` / `-28 deg`
-            // extension) so even oversized or steeply tapered props yield zero interpenetration.
-            let ext_lo = (-12.0_f32).to_radians();
-            if eval_c(ext_lo) > target_clearance_m {
-                let mut lo = ext_lo;
-                let mut hi = min_rad;
-                for _ in 0..10 {
-                    let mid = 0.5 * (lo + hi);
-                    if eval_c(mid) > target_clearance_m {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                lo
-            } else {
-                let wide_ext_lo = (-28.0_f32).to_radians();
-                if eval_c(wide_ext_lo) > target_clearance_m {
-                    let mut lo = wide_ext_lo;
-                    let mut hi = ext_lo;
-                    for _ in 0..10 {
-                        let mid = 0.5 * (lo + hi);
-                        if eval_c(mid) > target_clearance_m {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    lo
-                } else {
-                    wide_ext_lo
-                }
-            }
-        } else {
-            // Coarse sweep to find the FIRST surface contact bracket `[lo, hi]`.
-            const COARSE_STEPS: usize = 12;
-            let step = (max_rad - min_rad) / COARSE_STEPS as f32;
-            let mut prev_r = min_rad;
-            let mut best_r = min_rad;
-            let mut best_c = c_lo;
-            let mut bracket: Option<(f32, f32)> = None;
-
-            for s in 1..=COARSE_STEPS {
-                let curr_r = min_rad + step * s as f32;
-                let c_curr = eval_c(curr_r);
-                if c_curr <= target_clearance_m {
-                    bracket = Some((prev_r, curr_r));
+        let (mut prior, mut solve) = solve_at(0.0);
+        if digit_idx == 0 && !solve.touches_prop {
+            // Flexion only swings the thumb within the plane its opposition angle sets. A prop
+            // outside that plane is not reached at any curl, and the thumb would hang beside it
+            // at the fallback curl. Re-aim the opposition until flexion closes on the surface;
+            // keep the archetype prior when the prop is out of reach entirely.
+            for bias_deg in THUMB_OPPOSITION_SEARCH_BIAS_DEG {
+                let (candidate_prior, candidate) = solve_at(bias_deg);
+                if candidate.touches_prop {
+                    prior = candidate_prior;
+                    solve = candidate;
                     break;
                 }
-                if c_curr < best_c {
-                    best_c = c_curr;
-                    best_r = curr_r;
-                }
-                prev_r = curr_r;
             }
-
-            if let Some((mut lo, mut hi)) = bracket {
-                // Exact 10-iteration bisection on the first-contact bracket (< 0.02 deg precision).
-                for _ in 0..10 {
-                    let mid = 0.5 * (lo + hi);
-                    if eval_c(mid) > target_clearance_m {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                // Conservative non-penetrating bound of the bracket.
-                lo
-            } else {
-                // Digit clears the prop across the whole sweep (e.g., pinky in PinchNeck or very
-                // short prop): blend smoothly to the synergy prior curl while guaranteeing zero clip.
-                let natural = prior.fallback_curl_rad.clamp(min_rad, max_rad);
-                if eval_c(natural) >= target_clearance_m {
-                    natural
-                } else {
-                    best_r
-                }
-            }
-        };
+        }
+        let solved_rad = solve.curl_rad;
 
         let (final_clearance_m, local_quats) = eval_digit_fk_clearance(
             digit_idx,
@@ -1066,6 +1201,7 @@ pub fn synthesize_grasp_calibrated(
         active_curled_finger_bones,
         max_finger_penetration_mm: max_penetration_m * 1000.0,
         finger_curls_deg,
+        palm_seat_shift_in_hand_m: palm_seat_shift_in_hand.to_array(),
     }
 }
 
@@ -1641,5 +1777,236 @@ mod tests {
             explicit_default.finger_curls_deg[2],
             explicit_long.finger_curls_deg[2]
         );
+    }
+
+    /// The medicine flask as the live game reports it (`GET_MODEL_DIMENSIONS`), at the tonic-care
+    /// pack's attach pose, which was authored for a bottle of two thirds the width.
+    fn live_flask_request(side: HandSide) -> (GraspRequest, [f32; 3], Quat, [f32; 8]) {
+        let side_sign = if side == HandSide::Left { 1.0 } else { -1.0 };
+        let req = GraspRequest {
+            side,
+            archetype: GraspArchetype::CylinderWrap,
+            prop: PropGeometry::from_min_max("", 0, [-0.034, -0.033, 0.0], [0.034, 0.033, 0.218]),
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        // Authored for the right hand; the left hand mirrors `x -> -x`.
+        let q_r = Quat::from_euler(
+            glam::EulerRot::XYZ,
+            90.0_f32.to_radians(),
+            (-15.0_f32).to_radians(),
+            (-180.0_f32).to_radians(),
+        );
+        let q = if side == HandSide::Right {
+            q_r
+        } else {
+            Quat::from_xyzw(q_r.x, -q_r.y, -q_r.z, q_r.w)
+        };
+        let centroid = [side_sign * 0.0877, -0.0523, -0.0360];
+        // Full-width body for the first five sevenths of the length, then the neck.
+        let radii = [0.0335, 0.0335, 0.0335, 0.0335, 0.0335, 0.0335, 0.0152, 0.0152];
+        (req, centroid, q, radii)
+    }
+
+    fn flask_sdf(req: &GraspRequest, centroid: [f32; 3], q: Quat, radii: &[f32]) -> HandLocalPropSdf {
+        let params = sanitize_grasp_params(req);
+        HandLocalPropSdf {
+            archetype: req.archetype,
+            centroid_in_hand: Vec3::from_array(centroid),
+            rot_in_hand: q,
+            principal_axis_local: params.principal_axis_local,
+            half_extents: params.half_extents,
+            radius_m: params.radius_m,
+            length_m: params.length_m,
+            segment_radii_base_to_tip_m: radii.to_vec(),
+        }
+    }
+
+    /// Smallest skin-to-surface gap along the solved thumb, replayed from the emitted overrides.
+    fn solved_thumb_clearance_m(grasp: &SynthesizedGrasp, side_sign: f32, sdf: &HandLocalPropSdf) -> f32 {
+        let spec = DIGIT_SPECS[0];
+        let mut pos = Vec3::new(spec.base_pos_l.x * side_sign, spec.base_pos_l.y, spec.base_pos_l.z);
+        let mut accum = Quat::IDENTITY;
+        let mut clearance = f32::INFINITY;
+        for k in 0..3 {
+            let q = Quat::from_array(grasp.finger_overrides[k].local_rotation.unwrap());
+            accum = (accum * q).normalize();
+            let seg = spec.seg_vecs_l[k];
+            let next = pos + accum * Vec3::new(seg.x * side_sign, seg.y, seg.z);
+            let r = spec.phalanx_radii_m[k];
+            clearance = clearance
+                .min(sdf.signed_distance(0.5 * (pos + next)) - r)
+                .min(sdf.signed_distance(next) - r);
+            pos = next;
+        }
+        clearance
+    }
+
+    /// The flask pose after the solver has seated it against the palm.
+    fn seated(centroid: [f32; 3], grasp: &SynthesizedGrasp) -> [f32; 3] {
+        (Vec3::from_array(centroid) + Vec3::from_array(grasp.palm_seat_shift_in_hand_m)).to_array()
+    }
+
+    #[test]
+    fn explicit_pose_is_pushed_out_of_the_palm_by_the_measured_prop_width() {
+        let (req, centroid, q, radii) = live_flask_request(HandSide::Right);
+        let grasp = synthesize_grasp_calibrated(&req, Some((centroid, q)), &radii, None);
+        let shift = grasp.palm_seat_shift_in_hand_m;
+        // 33.5 mm of flask against a pose authored for 22 mm: about 12-13 mm, straight out.
+        assert_eq!((shift[0], shift[1]), (0.0, 0.0));
+        assert!((-0.0145..=-0.0110).contains(&shift[2]), "seat shift {shift:?}");
+
+        // The palm skin now rests on the flask instead of inside it.
+        let sdf = flask_sdf(&req, seated(centroid, &grasp), q, &radii);
+        let palm_gap = PALM_SEAT_SAMPLE_X_M
+            .iter()
+            .flat_map(|&x| PALM_SEAT_SAMPLE_Y_M.iter().map(move |&y| (x, y)))
+            .map(|(x, y)| sdf.signed_distance(Vec3::new(-x, y, PALM_VENTRAL_SKIN_Z_M)))
+            .fold(f32::INFINITY, f32::min);
+        assert!((-0.0012..=0.0005).contains(&palm_gap), "palm gap {palm_gap}");
+
+        // The tip the corridor aims with moves with the prop.
+        let unseated_tip = Vec3::from_array(centroid) + (q * Vec3::Z) * 0.109;
+        let tip = Vec3::from_array(grasp.prop_tip_offset_in_hand_m);
+        assert!((tip - unseated_tip - Vec3::from_array(shift)).length() < 1e-5);
+
+        // A prop the pose already fits is not moved, in either direction.
+        let slim = GraspRequest {
+            prop: PropGeometry::from_min_max("", 0, [-0.012, -0.012, 0.0], [0.012, 0.012, 0.218]),
+            ..req.clone()
+        };
+        let slim_grasp = synthesize_grasp_calibrated(&slim, Some((centroid, q)), &[], None);
+        assert_eq!(slim_grasp.palm_seat_shift_in_hand_m, [0.0; 3]);
+
+        // A pose that runs the prop through the hand is taken as deliberate.
+        let through = [-0.054, 0.0, 0.03];
+        let pierced = synthesize_grasp_calibrated(&req, Some((through, Quat::IDENTITY)), &radii, None);
+        assert_eq!(pierced.palm_seat_shift_in_hand_m, [0.0; 3]);
+
+        // No explicit pose: the procedural seat is already against the palm.
+        assert_eq!(
+            synthesize_grasp_calibrated(&req, None, &radii, None).palm_seat_shift_in_hand_m,
+            [0.0; 3]
+        );
+    }
+
+    #[test]
+    fn thumb_reaims_its_opposition_to_close_on_a_prop_its_flexion_cannot_reach() {
+        let (req, centroid, q, radii) = live_flask_request(HandSide::Right);
+        let grasp = synthesize_grasp_calibrated(&req, Some((centroid, q)), &radii, None);
+        let sdf = flask_sdf(&req, seated(centroid, &grasp), q, &radii);
+
+        // At the archetype prior the thumb hangs beside the flask: flexing it only slides it
+        // along the flask's length, so it stays clear at every curl.
+        let spec = resolve_digit_spec(0, None);
+        let prior = build_digit_synergy_prior(
+            0,
+            &spec,
+            req.archetype,
+            -1.0,
+            0.78,
+            0.0335,
+            1.0,
+            0.0,
+        );
+        for curl_deg in [4.0_f32, 30.0, 62.0, 95.0] {
+            let (clearance, _) = eval_digit_fk_clearance(
+                0,
+                &spec,
+                -1.0,
+                1.0,
+                3,
+                &prior,
+                curl_deg.to_radians(),
+                &sdf,
+                true,
+            );
+            assert!(
+                clearance > 0.003,
+                "prior thumb should miss the flask at {curl_deg} deg, clearance {clearance}"
+            );
+        }
+
+        let clearance = solved_thumb_clearance_m(&grasp, -1.0, &sdf);
+        assert!(
+            (-0.0005..=0.0015).contains(&clearance),
+            "thumb should rest on the flask surface, clearance {clearance}"
+        );
+        assert!(grasp.max_finger_penetration_mm <= 1.0);
+        // It closes by flexing, not by hyperextending away from an over-rotated base.
+        assert!(
+            (20.0..=95.0).contains(&grasp.finger_curls_deg[0]),
+            "thumb curl {}",
+            grasp.finger_curls_deg[0]
+        );
+        // The fingers still wrap the seated flask.
+        for (digit, curl) in grasp.finger_curls_deg.iter().enumerate().skip(1) {
+            assert!(*curl > 60.0, "digit {digit} curl {curl}");
+        }
+    }
+
+    #[test]
+    fn thumb_opposition_search_mirrors_between_hands() {
+        let (req_r, centroid_r, q_r, radii) = live_flask_request(HandSide::Right);
+        let (req_l, centroid_l, q_l, _) = live_flask_request(HandSide::Left);
+        let right = synthesize_grasp_calibrated(&req_r, Some((centroid_r, q_r)), &radii, None);
+        let left = synthesize_grasp_calibrated(&req_l, Some((centroid_l, q_l)), &radii, None);
+        for digit in 0..5 {
+            assert!(
+                (right.finger_curls_deg[digit] - left.finger_curls_deg[digit]).abs() < 0.05,
+                "digit {digit}: right {} left {}",
+                right.finger_curls_deg[digit],
+                left.finger_curls_deg[digit]
+            );
+        }
+        assert_eq!(
+            left.palm_seat_shift_in_hand_m,
+            right.palm_seat_shift_in_hand_m,
+            "the seat is along the palm normal, which the mirror leaves alone"
+        );
+        let sdf_l = flask_sdf(&req_l, seated(centroid_l, &left), q_l, &radii);
+        let clearance = solved_thumb_clearance_m(&left, 1.0, &sdf_l);
+        assert!((-0.0005..=0.0015).contains(&clearance), "left thumb clearance {clearance}");
+    }
+
+    #[test]
+    fn thumb_keeps_its_prior_when_the_prop_is_out_of_reach() {
+        // A small prop pinned beyond the fingertips: no opposition angle reaches it.
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop: PropGeometry::from_min_max("", 0, [-0.008, -0.008, -0.015], [0.008, 0.008, 0.015]),
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let far = Some(([-0.20, 0.03, 0.02], Quat::IDENTITY));
+        let grasp = synthesize_grasp_calibrated(&req, far, &[], None);
+        let fallback_deg = 48.0 + 18.0 * 0.78;
+        assert!(
+            (grasp.finger_curls_deg[0] - fallback_deg).abs() < 0.05,
+            "thumb curl {}",
+            grasp.finger_curls_deg[0]
+        );
+
+        let spec = resolve_digit_spec(0, None);
+        let prior = build_digit_synergy_prior(0, &spec, req.archetype, -1.0, 0.78, 0.008, 1.0, 0.0);
+        let sdf = flask_sdf(&req, [-0.20, 0.03, 0.02], Quat::IDENTITY, &[]);
+        let (_, expected) = eval_digit_fk_clearance(
+            0,
+            &spec,
+            -1.0,
+            1.0,
+            3,
+            &prior,
+            fallback_deg.to_radians(),
+            &sdf,
+            true,
+        );
+        for (k, q) in expected.iter().take(3).enumerate() {
+            let got = Quat::from_array(grasp.finger_overrides[k].local_rotation.unwrap());
+            assert!(got.angle_between(*q).to_degrees() < 0.05, "thumb bone {k}");
+        }
     }
 }

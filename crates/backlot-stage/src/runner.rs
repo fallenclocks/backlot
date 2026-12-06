@@ -641,6 +641,9 @@ pub struct ActiveScene {
     micro_life_states: BTreeMap<EntityHandle, ActorMicroLifeState>,
     contact_friction_states: BTreeMap<(EntityHandle, String), LuGreFrictionState>,
     com_pelvis_bias_xy: BTreeMap<EntityHandle, [f32; 2]>,
+    /// Hand-space attach offset last sent for each held prop `(actor, prop_model_hash)` after the
+    /// grasp solver seated it against the palm, so the correction is sent once, not every tick.
+    seated_prop_offsets: BTreeMap<(EntityHandle, InternedId), [f32; 3]>,
     leases: EntityLeaseRegistry,
     prev_bclip_times: BTreeMap<(EntityHandle, InternedId), f32>,
     grounding_states: BTreeMap<EntityHandle, ActorGroundingState>,
@@ -1948,6 +1951,8 @@ impl SceneRunner {
             &mut scene.soft_tissue_state,
             &mut scene.contact_friction_states,
             &mut scene.com_pelvis_bias_xy,
+            scene.instance_id,
+            &mut scene.seated_prop_offsets,
             out_cmds,
         );
         true
@@ -2359,6 +2364,7 @@ impl SceneRunner {
                 micro_life_states: BTreeMap::new(),
                 contact_friction_states: BTreeMap::new(),
                 com_pelvis_bias_xy: BTreeMap::new(),
+                seated_prop_offsets: BTreeMap::new(),
                 leases: EntityLeaseRegistry::new(),
                 prev_bclip_times: BTreeMap::new(),
                 grounding_states: BTreeMap::new(),
@@ -3037,6 +3043,10 @@ impl SceneRunner {
                 &mut scene.active_effectors,
                 out_cmds,
             );
+            // A prop detached since the last tick is re-seated from scratch if it comes back.
+            scene
+                .seated_prop_offsets
+                .retain(|key, _| scene.attached_props.contains(key));
             Self::emit_node_corridors(
                 spec,
                 node,
@@ -3067,6 +3077,8 @@ impl SceneRunner {
                 &mut scene.soft_tissue_state,
                 &mut scene.contact_friction_states,
                 &mut scene.com_pelvis_bias_xy,
+                scene.instance_id,
+                &mut scene.seated_prop_offsets,
                 out_cmds,
             );
 
@@ -6844,6 +6856,8 @@ impl SceneRunner {
         soft_tissue_state: &mut AnatomicalSoftTissueState,
         contact_friction_states: &mut BTreeMap<(EntityHandle, String), LuGreFrictionState>,
         com_pelvis_bias_xy: &mut BTreeMap<EntityHandle, [f32; 2]>,
+        scene_id: SceneInstanceId,
+        seated_prop_offsets: &mut BTreeMap<(EntityHandle, InternedId), [f32; 3]>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let corridor_anchors: Vec<(usize, &ContactAnchorSpec)> = node
@@ -6975,7 +6989,7 @@ impl SceneRunner {
                 let has_four_phalanx_fingers = src_bones
                     .iter()
                     .any(|&(id, _)| id == SKEL_L_FINGER13 || id == SKEL_R_FINGER13);
-                let explicit_prop_pose_in_hand = node.keyframes.iter().find_map(|kf| {
+                let explicit_prop_attach = node.keyframes.iter().find_map(|kf| {
                     if kf.kind != KeyframeKind::PropAttach || kf.role != anchor.source_role {
                         return None;
                     }
@@ -6990,12 +7004,26 @@ impl SceneRunner {
                     let rot_deg = Self::param_vec3(&kf.params, "rot_deg").unwrap_or([0.0; 3]);
                     let off_v = Vec3::from_array(off);
                     let q = euler_deg_to_quat(rot_deg);
+                    let prop_hash = kf
+                        .params
+                        .get("prop")
+                        .and_then(|v| v.as_str())
+                        .filter(|p| !p.is_empty())
+                        .map(hash_canonical_str);
+                    let bone_id = kf
+                        .params
+                        .get("bone")
+                        .and_then(|v| v.as_str())
+                        .filter(|b| !b.trim().is_empty())
+                        .map_or(SKEL_R_HAND, resolve_bone_id);
                     (off_v.is_finite()
                         && q.is_finite()
                         && (off_v.length_squared() > 1e-8
                             || rot_deg.iter().any(|a| a.is_finite() && a.abs() > 1e-3)))
-                    .then_some((off, q))
+                    .then_some((off, q, rot_deg, prop_hash, bone_id))
                 });
+                let explicit_prop_pose_in_hand =
+                    explicit_prop_attach.map(|(off, q, ..)| (off, q));
                 let grasp_radii = Self::scale_probe_segment_radii(probe_socket, measured_prop);
                 let grasp_out = synthesize_grasp_calibrated(
                     &GraspRequest {
@@ -7039,6 +7067,35 @@ impl SceneRunner {
                         weight: grasp_weight,
                         overrides: grasp_out.finger_overrides,
                     });
+                }
+                // The solver seats the measured prop against the palm. Move the live attachment
+                // to match once, and carry an authored tip socket along with the prop it sits on.
+                let palm_seat = Vec3::from_array(grasp_out.palm_seat_shift_in_hand_m);
+                if measured_prop.is_some() && palm_seat.length_squared() > 1e-10 {
+                    if let Some((off, _, rot_deg, Some(prop_hash), bone_id)) = explicit_prop_attach
+                    {
+                        let seated = (Vec3::from_array(off) + palm_seat).to_array();
+                        let key = (src_h, prop_hash);
+                        let already_sent = seated_prop_offsets.get(&key).is_some_and(|prev| {
+                            Vec3::from_array(*prev).distance(Vec3::from_array(seated)) < 2.5e-4
+                        });
+                        if !already_sent {
+                            seated_prop_offsets.insert(key, seated);
+                            out_cmds.push(SceneCommand::AttachProp {
+                                actor: src_h,
+                                scene: scene_id,
+                                prop_model_hash: prop_hash,
+                                bone_id,
+                                offset_local: seated,
+                                rotation_local_euler_deg: rot_deg,
+                            });
+                        }
+                    }
+                    if Vec3::from_array(source_offset_local).length_squared() >= 1e-8 {
+                        source_offset_local =
+                            (Vec3::from_array(source_offset_local) + palm_seat).to_array();
+                        probe_tip_pos += probe_parent_rot * palm_seat;
+                    }
                 }
                 if probe_socket.and_then(|s| s.grasp_archetype).is_some()
                     && measured_prop.is_some()
@@ -10977,6 +11034,226 @@ looping = true
                 reason_tag: 0,
             }
         }
+    }
+
+    #[test]
+    fn held_prop_wider_than_its_authored_pose_is_reseated_once_and_its_tip_socket_follows() {
+        use backlot_bridge::{AttachedPropSnapshot, GameBridge, MockBridge, StampedCommand};
+
+        // The pose and tip socket are authored for a 22 mm bottle; the game spawns a 34 mm flask.
+        let pack = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.seat"
+name = "Seat"
+version = "0.1.0"
+[assets]
+anim_dicts = ["a@b"]
+
+[sockets.vial_tip]
+kind = "point"
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+offset_local = [-0.1159, -0.1576, -0.0360]
+rotation_deg = [0.0, 0.0, 165.0]
+entry_radius_m = 0.010
+compliance = 0.0
+
+[sockets.mouth_entry]
+kind = "corridor"
+parent_bone = "SKEL_Head"
+entry_radius_m = 0.020
+min_depth_m = 0.0
+max_depth_m = 0.08
+compliance = 0.0
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "pour"
+display_name = "Pour"
+entry_node = "pour"
+[[scenes.roles]]
+slot = "initiator"
+allow_pelvis_compensation = false
+[[scenes.roles]]
+slot = "receiver"
+allow_pelvis_compensation = false
+[[scenes.nodes]]
+id = "pour"
+duration_sec = 4.0
+looping = true
+  [[scenes.nodes.contact_anchors]]
+  kind = "corridor_align"
+  source_role = "initiator"
+  source_bone = "vial_tip"
+  target_role = "receiver"
+  target_bone = "mouth_entry"
+  max_cone_deg = 35.0
+  min_depth_m = 0.0
+  max_depth_m = 0.08
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.0
+  kind = "prop_attach"
+  role = "initiator"
+  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand", offset = [-0.0877, -0.0523, -0.0360], rot_deg = [90.0, -15.0, -180.0] }
+"#,
+        )
+        .expect("parse seat manifest");
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+        let h_recv = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
+        // Bring the prop hand up to the receiver's mouth so the corridor drives it.
+        let recv_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+        let head_tf = recv_bones
+            .iter()
+            .find_map(|&(id, tf)| (id == SKEL_HEAD).then_some(tf))
+            .unwrap();
+        let (head_pos, head_rot) = (head_tf.position_vec3(), head_tf.rotation_quat());
+        let mut init_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+        for (id, tf) in &mut init_bones {
+            if *id == SKEL_R_HAND {
+                *tf = TransformPod::from_glam(
+                    head_pos + head_rot * Vec3::new(0.0, -0.125, 0.045),
+                    (head_rot * Quat::from_rotation_z(std::f32::consts::PI)).normalize(),
+                );
+            }
+        }
+        bridge.set_actor_bones(h_init, init_bones);
+        bridge.set_actor_bones(h_recv, recv_bones);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), h_init);
+        roles.insert("receiver".into(), h_recv);
+        runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.seat:pour"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("scene starts");
+        let stamped: Vec<_> = init_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &stamped);
+
+        let prop_hash = hash_canonical_str("p_bottlemedicine01x");
+        let authored = Vec3::new(-0.0877, -0.0523, -0.0360);
+        let attach_offsets = |cmds: &[SceneCommand]| -> Vec<Vec3> {
+            cmds.iter()
+                .filter_map(|c| match c {
+                    SceneCommand::AttachProp {
+                        actor,
+                        prop_model_hash,
+                        bone_id,
+                        offset_local,
+                        rotation_local_euler_deg,
+                        ..
+                    } if *actor == h_init && *prop_model_hash == prop_hash => {
+                        assert_eq!(*bone_id, SKEL_R_HAND);
+                        assert_eq!(*rotation_local_euler_deg, [90.0, -15.0, -180.0]);
+                        Some(Vec3::from_array(*offset_local))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let tip_offset = |cmds: &[SceneCommand]| -> Option<Vec3> {
+            cmds.iter().find_map(|c| match c {
+                SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    source_offset_local,
+                    position_weight,
+                    ..
+                } if *actor == h_init
+                    && *source_bone_id == SKEL_R_HAND
+                    && *position_weight > 0.5 =>
+                {
+                    Some(Vec3::from_array(*source_offset_local))
+                }
+                _ => None,
+            })
+        };
+
+        // Tick 1: the keyframe attaches at the authored pose; nothing is measured yet.
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        let mut cmds = Vec::new();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        let first = attach_offsets(&cmds);
+        assert_eq!(first.len(), 1, "one attach from the keyframe: {first:?}");
+        assert!((first[0] - authored).length() < 1e-6);
+
+        // Tick 2: the game reports the flask. The attachment moves out of the palm, once.
+        let measured = AttachedPropSnapshot::from_min_max(
+            h_init,
+            prop_hash,
+            backlot_bridge::bones::PH_R_HAND,
+            [-0.034, -0.033, 0.0],
+            [0.034, 0.033, 0.218],
+        );
+        bridge.capture_snapshot(2, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        world.attached_props.push(measured.clone());
+        cmds.clear();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        let reseated = attach_offsets(&cmds);
+        assert_eq!(reseated.len(), 1, "one corrected attach: {reseated:?}");
+        let seat = reseated[0] - authored;
+        assert_eq!((seat.x, seat.y), (0.0, 0.0), "the push is along the palm normal");
+        assert!((-0.0145..=-0.0110).contains(&seat.z), "seat {seat:?}");
+        // The authored tip socket sits on the prop, so it moves by the same amount.
+        let authored_tip = Vec3::new(-0.1159, -0.1576, -0.0360);
+        let tip = tip_offset(&cmds).expect("corridor effector for the prop hand");
+        assert!((tip - authored_tip - seat).length() < 1e-5, "tip {tip:?}");
+
+        // Tick 3: same measurement, nothing more to send.
+        bridge.capture_snapshot(3, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        world.attached_props.push(measured);
+        cmds.clear();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        assert!(attach_offsets(&cmds).is_empty());
+        let tip = tip_offset(&cmds).expect("corridor effector for the prop hand");
+        assert!((tip - authored_tip - seat).length() < 1e-5, "tip stays seated: {tip:?}");
+
+        // A prop the pose was authored for is left where the pack put it.
+        bridge.capture_snapshot(4, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        world.attached_props.push(AttachedPropSnapshot::from_min_max(
+            h_init,
+            prop_hash,
+            backlot_bridge::bones::PH_R_HAND,
+            [-0.012, -0.012, 0.0],
+            [0.012, 0.012, 0.218],
+        ));
+        cmds.clear();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        assert!(attach_offsets(&cmds).is_empty());
+        let tip = tip_offset(&cmds).expect("corridor effector for the prop hand");
+        assert!((tip - authored_tip).length() < 1e-5, "unseated tip {tip:?}");
     }
 
     #[test]

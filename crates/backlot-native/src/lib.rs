@@ -3081,6 +3081,44 @@ pub enum LiveBackendMode {
     DirectRage,
 }
 
+/// Script ticks a held actor must go without the scene moving it before its position is taken
+/// as the place to hold. Covers the Stage-2 alignment blend, which moves the actor every tick.
+const SCENE_HOLD_SETTLE_TICKS: u16 = 12;
+/// Horizontal distance from the held position at which a held actor is put back.
+const SCENE_HOLD_MAX_DRIFT_M: f32 = 0.06;
+/// Heading change from the held heading at which a held actor is put back.
+const SCENE_HOLD_MAX_TURN_DEG: f32 = 12.0;
+/// Looser distance for an actor playing a native animation task, whose own root motion may
+/// legitimately carry it a little. Heading is not checked for these.
+const SCENE_HOLD_MAX_DRIFT_NATIVE_ANIM_M: f32 = 0.75;
+
+/// A non-player scene actor that must stay where the scene put it until the scene releases it.
+///
+/// The ambient AI lock is applied once, and the game's own scripts (camp companions, scenario
+/// points) task a ped again whenever they please. This remembers where the scene left the actor
+/// so [`Win32Rage9Ops::enforce_scene_holds`] can put it back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SceneHold {
+    ped: i32,
+    /// A Backlot approach walk is in flight; the actor is meant to move.
+    navigating: bool,
+    /// Ticks since the scene last moved the actor (navigation end, root transform).
+    quiet_ticks: u16,
+    /// Engine entity coordinates and heading in degrees to hold, once settled.
+    anchor: Option<([f32; 3], f32)>,
+    /// A native animation task is playing on the actor.
+    native_anim_task: bool,
+    /// The stand-still task this hold issued is believed to still be on the actor.
+    standing: bool,
+    /// Times the actor has been put back.
+    repins: u32,
+}
+
+/// Smallest signed difference between two headings in degrees, in `-180..=180`.
+fn heading_delta_deg(a: f32, b: f32) -> f32 {
+    (a - b + 180.0).rem_euclid(360.0) - 180.0
+}
+
 /// Pending `TASK_PLAY_ANIM` queued while its RDR2 archive dictionary finishes streaming.
 #[derive(Debug, Clone)]
 struct PendingAnimPlay {
@@ -3123,6 +3161,17 @@ struct AttachedLiveProp {
     bounds_half_extents: Option<[f32; 3]>,
     bounds_min_max: Option<([f32; 3], [f32; 3])>,
     attached_seq: u64,
+    /// Canonical offset and rotation the prop is currently attached with, as the caller gave them.
+    offset_local: [f32; 3],
+    rotation_local_euler_deg: [f32; 3],
+}
+
+/// What [`Win32Rage9Ops::apply_live_prop_attachment`] resolved and sent to the game.
+struct LivePropAttachment {
+    attached_socket_bone_id: u16,
+    bone_index: i32,
+    engine_offset: [f32; 3],
+    engine_rot_deg: [f32; 3],
 }
 
 /// Default fraction of an out-of-comfort-reach 6-DoF arm deficit shared upstream through the
@@ -4399,6 +4448,8 @@ pub struct Win32Rage9Ops {
     /// so `set_actor_root_transform` is the exact vertical inverse of `capture_snapshot`.
     last_ground_offset_m: BTreeMap<i32, f32>,
     last_player_ped_id: i32,
+    /// Non-player scene actors currently held in place; see [`SceneHold`].
+    scene_holds: Vec<SceneHold>,
     skeleton_tick: u64,
     last_published_skeleton_tick: u64,
     active_skeleton_actors: BTreeMap<EntityHandle, ActiveActorSkeletonState>,
@@ -4507,6 +4558,7 @@ impl Win32Rage9Ops {
             test_skeleton_snapshots: BTreeMap::new(),
             last_ground_offset_m: BTreeMap::new(),
             last_player_ped_id: 0,
+            scene_holds: Vec::new(),
             skeleton_tick: 0,
             last_published_skeleton_tick: 0,
             active_skeleton_actors: BTreeMap::new(),
@@ -4574,6 +4626,150 @@ impl Win32Rage9Ops {
 
     pub fn mode(&self) -> LiveBackendMode {
         self.mode
+    }
+
+    fn scene_hold_mut(&mut self, ped: i32) -> Option<&mut SceneHold> {
+        self.scene_holds.iter_mut().find(|h| h.ped == ped)
+    }
+
+    /// The scene is moving `ped` itself; wait for it to settle before holding it again.
+    fn scene_hold_note_scene_moved(&mut self, ped: i32) {
+        if let Some(hold) = self.scene_hold_mut(ped) {
+            hold.quiet_ticks = 0;
+            hold.anchor = None;
+        }
+    }
+
+    /// Keeps every held scene actor where its scene left it. Called once per script tick.
+    ///
+    /// Once an actor has gone [`SCENE_HOLD_SETTLE_TICKS`] without the scene moving it, its
+    /// position becomes the anchor and it is told to stand still. If it later leaves the anchor
+    /// (another script tasked it), it is put back and told to stand still again. No allocation
+    /// unless an actor is actually put back.
+    fn enforce_scene_holds(&mut self) {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
+        let mut i = 0;
+        while i < self.scene_holds.len() {
+            let mut hold = self.scene_holds[i];
+            let ped = hold.ped;
+            if ped == self.last_player_ped_id {
+                self.scene_holds.remove(i);
+                continue;
+            }
+            if hold.navigating {
+                i += 1;
+                continue;
+            }
+            hold.quiet_ticks = hold.quiet_ticks.saturating_add(1);
+            if hold.quiet_ticks < SCENE_HOLD_SETTLE_TICKS {
+                self.scene_holds[i] = hold;
+                i += 1;
+                continue;
+            }
+            let coords = self
+                .call_native_readonly(
+                    rdr2_natives::GET_ENTITY_COORDS,
+                    &[arg_i32(ped), arg_bool(false), arg_bool(false)],
+                )
+                .map(decode_vec3)
+                .filter(|c| c.iter().all(|v| v.is_finite()) && c.iter().any(|v| *v != 0.0));
+            let heading = self
+                .call_native_readonly(rdr2_natives::GET_ENTITY_HEADING, &[arg_i32(ped)])
+                .map(|r| f32::from_bits(r[0] as u32))
+                .filter(|h| h.is_finite());
+            let (Some(coords), Some(heading)) = (coords, heading) else {
+                let exists = self
+                    .call_native_readonly(rdr2_natives::DOES_ENTITY_EXIST, &[arg_i32(ped)])
+                    .is_some_and(|r| (r[0] & 1) != 0);
+                if exists {
+                    self.scene_holds[i] = hold;
+                    i += 1;
+                } else {
+                    self.scene_holds.remove(i);
+                }
+                continue;
+            };
+            if !hold.standing && !hold.native_anim_task {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &[arg_i32(ped), arg_bool(true)],
+                );
+                let _ = self.call_native_readonly(
+                    rdr2_natives::TASK_STAND_STILL,
+                    &[arg_i32(ped), arg_i32(-1)],
+                );
+                hold.standing = true;
+            }
+            let Some((anchor, anchor_heading)) = hold.anchor else {
+                hold.anchor = Some((coords, heading));
+                self.scene_holds[i] = hold;
+                self.record_native_trace(
+                    "HOLD_SETTLE",
+                    format!(
+                        "ped={ped} at=[{:.2},{:.2},{:.2}] hdg={heading:.1}deg",
+                        coords[0], coords[1], coords[2]
+                    ),
+                    true,
+                );
+                i += 1;
+                continue;
+            };
+            let drift_m = (coords[0] - anchor[0]).hypot(coords[1] - anchor[1]);
+            let turn_deg = heading_delta_deg(heading, anchor_heading).abs();
+            let moved = if hold.native_anim_task {
+                drift_m > SCENE_HOLD_MAX_DRIFT_NATIVE_ANIM_M
+            } else {
+                drift_m > SCENE_HOLD_MAX_DRIFT_M || turn_deg > SCENE_HOLD_MAX_TURN_DEG
+            };
+            if moved {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &[arg_i32(ped), arg_bool(true)],
+                );
+                let _ = self.call_native_readonly(
+                    rdr2_natives::CLEAR_PED_TASKS,
+                    &[arg_i32(ped), arg_bool(true), arg_bool(false)],
+                );
+                let _ = self.call_native_readonly(
+                    rdr2_natives::TASK_STAND_STILL,
+                    &[arg_i32(ped), arg_i32(-1)],
+                );
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET,
+                    &[
+                        arg_i32(ped),
+                        arg_f32(anchor[0]),
+                        arg_f32(anchor[1]),
+                        arg_f32(anchor[2]),
+                        arg_bool(false),
+                        arg_bool(false),
+                        arg_bool(false),
+                    ],
+                );
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_ENTITY_HEADING,
+                    &[arg_i32(ped), arg_f32(anchor_heading)],
+                );
+                hold.native_anim_task = false;
+                hold.standing = true;
+                hold.repins = hold.repins.saturating_add(1);
+                // The trace ring holds 256 entries: log the first few, then every 30th.
+                if hold.repins <= 4 || hold.repins.is_multiple_of(30) {
+                    self.record_native_trace(
+                        "HOLD_REPIN",
+                        format!(
+                            "ped={ped} drift={drift_m:.2}m turn={turn_deg:.0}deg count={}",
+                            hold.repins
+                        ),
+                        true,
+                    );
+                }
+            }
+            self.scene_holds[i] = hold;
+            i += 1;
+        }
     }
 
     fn record_native_trace(&mut self, op: &str, detail: String, ok: bool) {
@@ -4896,90 +5092,20 @@ impl Win32Rage9Ops {
         Some((min, max))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_spawn_and_attach_live_prop(
+    /// Attach `obj_raw` to `ped` at a canonical offset and rotation relative to `bone_id`, routing
+    /// hand attachments through the palm prop socket. Calling it again for an object that is
+    /// already attached moves the attachment to the new pose.
+    fn apply_live_prop_attachment(
         &mut self,
-        actor: EntityHandle,
-        scene: SceneInstanceId,
-        prop_model_hash: InternedId,
-        model_joaat: u32,
+        ped: i32,
+        obj_raw: i32,
         bone_id: u16,
         offset_local: [f32; 3],
         rotation_local_euler_deg: [f32; 3],
-    ) -> Option<i32> {
+        pivot_offset_local: Option<[f32; 3]>,
+    ) -> LivePropAttachment {
         use crate::rdr2_natives;
-        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
-
-        let ped = Self::resolve_entity_id(actor);
-        if self.mode == LiveBackendMode::StubFallback || ped == 0 || model_joaat == 0 {
-            return None;
-        }
-        let loaded = self
-            .call_native_readonly(rdr2_natives::HAS_MODEL_LOADED, &[u64::from(model_joaat)])
-            .is_some_and(|r| (r[0] & 1) != 0);
-        if !loaded {
-            return None;
-        }
-        let ped_coords = self
-            .call_native_readonly(
-                rdr2_natives::GET_ENTITY_COORDS,
-                &[arg_i32(ped), arg_bool(false), arg_bool(false)],
-            )
-            .map(decode_vec3)
-            .unwrap_or([0.0, 0.0, 0.0]);
-        let obj_raw = self
-            .call_native_readonly(
-                rdr2_natives::CREATE_OBJECT,
-                &[
-                    u64::from(model_joaat),
-                    arg_f32(ped_coords[0]),
-                    arg_f32(ped_coords[1]),
-                    arg_f32(ped_coords[2]),
-                    arg_bool(false), // isNetwork = false (strictly single-player)
-                    arg_bool(true),  // bScriptHostObj = true
-                    arg_bool(false), // dynamic = false (kinematic attached prop)
-                    arg_bool(false),
-                    arg_bool(false),
-                ],
-            )
-            .map(|r| r[0] as i32)
-            .unwrap_or(0);
-        if obj_raw == 0 {
-            self.record_native_trace(
-                "PROP_ATTACH",
-                format!("ped={ped} model=0x{model_joaat:08X} CREATE_OBJECT returned 0"),
-                false,
-            );
-            return None;
-        }
-        let _ = self.call_native_readonly(
-            rdr2_natives::SET_ENTITY_AS_MISSION_ENTITY,
-            &[arg_i32(obj_raw), arg_bool(true), arg_bool(true)],
-        );
-        // Disable prop collision while attached so held items never shove or ragdoll partner peds.
-        let _ = self.call_native_readonly(
-            rdr2_natives::SET_ENTITY_COLLISION,
-            &[arg_i32(obj_raw), arg_bool(false), arg_bool(false)],
-        );
-        // Measure prop bounding box ONCE right at spawn/attach time while the model archetype
-        // is guaranteed resident (before `SET_MODEL_AS_NO_LONGER_NEEDED`) so we can compensate
-        // asymmetric model pivots before calling `ATTACH_ENTITY_TO_ENTITY` and avoid per-tick
-        // native calls during `capture_snapshot`.
-        let bounds_min_max = self.query_model_dimensions(model_joaat);
-        let bounds_half_extents = bounds_min_max.map(|(min, max)| {
-            [
-                0.5 * (max[0] - min[0]),
-                0.5 * (max[1] - min[1]),
-                0.5 * (max[2] - min[2]),
-            ]
-        });
-        let pivot_offset_local = bounds_min_max.map(|(min, max)| {
-            [
-                0.5 * (min[0] + max[0]),
-                0.5 * (min[1] + max[1]),
-                0.5 * (min[2] + max[2]),
-            ]
-        });
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
 
         let off_canon_in = [
             if offset_local[0].is_finite() { offset_local[0] } else { 0.0 },
@@ -5100,6 +5226,112 @@ impl Win32Rage9Ops {
                 arg_bool(false), // p16
             ],
         );
+        LivePropAttachment {
+            attached_socket_bone_id,
+            bone_index,
+            engine_offset: off,
+            engine_rot_deg: rot,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_spawn_and_attach_live_prop(
+        &mut self,
+        actor: EntityHandle,
+        scene: SceneInstanceId,
+        prop_model_hash: InternedId,
+        model_joaat: u32,
+        bone_id: u16,
+        offset_local: [f32; 3],
+        rotation_local_euler_deg: [f32; 3],
+    ) -> Option<i32> {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
+        let ped = Self::resolve_entity_id(actor);
+        if self.mode == LiveBackendMode::StubFallback || ped == 0 || model_joaat == 0 {
+            return None;
+        }
+        let loaded = self
+            .call_native_readonly(rdr2_natives::HAS_MODEL_LOADED, &[u64::from(model_joaat)])
+            .is_some_and(|r| (r[0] & 1) != 0);
+        if !loaded {
+            return None;
+        }
+        let ped_coords = self
+            .call_native_readonly(
+                rdr2_natives::GET_ENTITY_COORDS,
+                &[arg_i32(ped), arg_bool(false), arg_bool(false)],
+            )
+            .map(decode_vec3)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let obj_raw = self
+            .call_native_readonly(
+                rdr2_natives::CREATE_OBJECT,
+                &[
+                    u64::from(model_joaat),
+                    arg_f32(ped_coords[0]),
+                    arg_f32(ped_coords[1]),
+                    arg_f32(ped_coords[2]),
+                    arg_bool(false), // isNetwork = false (strictly single-player)
+                    arg_bool(true),  // bScriptHostObj = true
+                    arg_bool(false), // dynamic = false (kinematic attached prop)
+                    arg_bool(false),
+                    arg_bool(false),
+                ],
+            )
+            .map(|r| r[0] as i32)
+            .unwrap_or(0);
+        if obj_raw == 0 {
+            self.record_native_trace(
+                "PROP_ATTACH",
+                format!("ped={ped} model=0x{model_joaat:08X} CREATE_OBJECT returned 0"),
+                false,
+            );
+            return None;
+        }
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_ENTITY_AS_MISSION_ENTITY,
+            &[arg_i32(obj_raw), arg_bool(true), arg_bool(true)],
+        );
+        // Disable prop collision while attached so held items never shove or ragdoll partner peds.
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_ENTITY_COLLISION,
+            &[arg_i32(obj_raw), arg_bool(false), arg_bool(false)],
+        );
+        // Measure prop bounding box ONCE right at spawn/attach time while the model archetype
+        // is guaranteed resident (before `SET_MODEL_AS_NO_LONGER_NEEDED`) so we can compensate
+        // asymmetric model pivots before calling `ATTACH_ENTITY_TO_ENTITY` and avoid per-tick
+        // native calls during `capture_snapshot`.
+        let bounds_min_max = self.query_model_dimensions(model_joaat);
+        let bounds_half_extents = bounds_min_max.map(|(min, max)| {
+            [
+                0.5 * (max[0] - min[0]),
+                0.5 * (max[1] - min[1]),
+                0.5 * (max[2] - min[2]),
+            ]
+        });
+        let pivot_offset_local = bounds_min_max.map(|(min, max)| {
+            [
+                0.5 * (min[0] + max[0]),
+                0.5 * (min[1] + max[1]),
+                0.5 * (min[2] + max[2]),
+            ]
+        });
+
+        let LivePropAttachment {
+            attached_socket_bone_id,
+            bone_index,
+            engine_offset: off,
+            engine_rot_deg: rot,
+        } = self.apply_live_prop_attachment(
+            ped,
+            obj_raw,
+            bone_id,
+            offset_local,
+            rotation_local_euler_deg,
+            pivot_offset_local,
+        );
         if self
             .stream_ledger
             .refs(StreamResourceKind::Model, u64::from(model_joaat))
@@ -5122,6 +5354,8 @@ impl Win32Rage9Ops {
                 bounds_half_extents,
                 bounds_min_max,
                 attached_seq: self.attached_prop_seq,
+                offset_local,
+                rotation_local_euler_deg,
             },
         ) {
             if prev.object_handle != obj_raw {
@@ -6799,6 +7033,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
             self.last_player_ped_id = player_ped;
             out.player_handle = EntityHandle::new(player_ped as u32, 1);
         }
+        // Before the peds are read, so the snapshot sees held actors where they belong.
+        self.enforce_scene_holds();
 
         let (peds, vehicles, focused_ped) = self.query_live_peds_and_vehicles(player_ped);
         if focused_ped != 0 {
@@ -7312,6 +7548,19 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         crate::rdr2_natives::TASK_STAND_STILL,
                         &[arg_i32(ped), arg_i32(-1)],
                     );
+                    if self.scene_hold_mut(ped).is_none() {
+                        self.scene_holds.push(SceneHold {
+                            ped,
+                            navigating: false,
+                            quiet_ticks: 0,
+                            anchor: None,
+                            native_anim_task: false,
+                            standing: true,
+                            repins: 0,
+                        });
+                    }
+                } else {
+                    self.scene_holds.retain(|h| h.ped != ped);
                 }
             }
         }
@@ -7337,6 +7586,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
             use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+            if let Some(hold) = self.scene_hold_mut(ped) {
+                hold.navigating = true;
+                hold.quiet_ticks = 0;
+                hold.anchor = None;
+                hold.standing = false;
+            }
             // Convert Backlot walk/jog/sprint m/s into RAGE moveBlendRatio (1.0=walk, 2.0=run, 3.0=sprint).
             let move_blend = (speed_mps / 1.4).clamp(1.0, 3.0);
             let heading_deg = backlot_heading_rad_to_rage_deg(heading_rad);
@@ -7409,6 +7664,15 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 crate::rdr2_natives::CLEAR_PED_TASKS,
                 &[arg_i32(ped), arg_bool(true), arg_bool(false)],
             );
+            // The tasks just cleared included any stand-still; the hold re-settles and re-issues
+            // it once the scene has finished aligning the actor.
+            if let Some(hold) = self.scene_hold_mut(ped) {
+                hold.navigating = false;
+                hold.quiet_ticks = 0;
+                hold.anchor = None;
+                hold.native_anim_task = false;
+                hold.standing = false;
+            }
         }
     }
 
@@ -7427,6 +7691,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 if let Some((live_dict, live_clip)) = Self::resolve_live_anim_pair(&dict_s, &clip_s)
                 {
                     use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+                    if let Some(hold) = self.scene_hold_mut(ped) {
+                        hold.native_anim_task = true;
+                        hold.standing = false;
+                    }
                     let live_dict_s = live_dict.to_string();
                     let live_clip_s = live_clip.to_string();
                     let blend_in_speed = (1.0 / params.blend_in_sec.max(0.05)).clamp(1.0, 16.0);
@@ -7596,7 +7864,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     }
                 }
             }
-            if !stopped_any_task && bone_mask == 0 {
+            let cleared_tasks = !stopped_any_task && bone_mask == 0;
+            if cleared_tasks {
                 let _ = self.call_native_readonly(
                     crate::rdr2_natives::CLEAR_PED_TASKS,
                     &[
@@ -7605,6 +7874,15 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         crate::scripthook_rdr2::arg_bool(false),
                     ],
                 );
+            }
+            // Either way the actor is left without a task of ours; the hold gives the animation
+            // a moment to blend out, then stands the actor still again where it was held.
+            if stopped_any_task || cleared_tasks {
+                if let Some(hold) = self.scene_hold_mut(ped) {
+                    hold.native_anim_task = false;
+                    hold.standing = false;
+                    hold.quiet_ticks = 0;
+                }
             }
         }
     }
@@ -8486,6 +8764,59 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 )
                 .is_none_or(|r| (r[0] & 1) != 0);
             if still_exists {
+                // Same prop, new pose: move the attachment instead of spawning a second object.
+                let moved = existing
+                    .offset_local
+                    .iter()
+                    .zip(&offset_local)
+                    .chain(
+                        existing
+                            .rotation_local_euler_deg
+                            .iter()
+                            .zip(&rotation_local_euler_deg),
+                    )
+                    .any(|(a, b)| b.is_finite() && (a - b).abs() > 1e-5);
+                if moved {
+                    let pivot_offset_local = existing.bounds_min_max.map(|(min, max)| {
+                        [
+                            0.5 * (min[0] + max[0]),
+                            0.5 * (min[1] + max[1]),
+                            0.5 * (min[2] + max[2]),
+                        ]
+                    });
+                    let applied = self.apply_live_prop_attachment(
+                        ped,
+                        existing.object_handle,
+                        existing.bone_id,
+                        offset_local,
+                        rotation_local_euler_deg,
+                        pivot_offset_local,
+                    );
+                    if let Some(live) = self
+                        .attached_live_props
+                        .get_mut(&(actor, scene, prop_model_hash))
+                    {
+                        live.offset_local = offset_local;
+                        live.rotation_local_euler_deg = rotation_local_euler_deg;
+                        live.attached_socket_bone_id = applied.attached_socket_bone_id;
+                    }
+                    self.record_native_trace(
+                        "PROP_REATTACH",
+                        format!(
+                            "ped={ped} obj={} sock_bone={} bone_idx={} off=[{:.3},{:.3},{:.3}] rot=[{:.1},{:.1},{:.1}]",
+                            existing.object_handle,
+                            applied.attached_socket_bone_id,
+                            applied.bone_index,
+                            applied.engine_offset[0],
+                            applied.engine_offset[1],
+                            applied.engine_offset[2],
+                            applied.engine_rot_deg[0],
+                            applied.engine_rot_deg[1],
+                            applied.engine_rot_deg[2]
+                        ),
+                        true,
+                    );
+                }
                 return;
             }
             self.attached_live_props
@@ -9057,6 +9388,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if ped != 0 {
             use crate::rdr2_natives;
             use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32};
+            self.scene_hold_note_scene_moved(ped);
             let tf = TransformPod { position, rotation };
             let (yaw_z, _, _) = tf.rotation_quat().to_euler(glam::EulerRot::ZXY);
             let heading_deg = backlot_heading_rad_to_rage_deg(yaw_z);
@@ -16210,6 +16542,177 @@ mod tests {
 
     #[test]
     #[allow(unsafe_code)]
+    fn win32_rage9_ops_holds_a_scene_npc_where_the_scene_left_it_until_released() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+        static ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static CALL_LOG: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+        static NPC_POS: Mutex<[f32; 3]> = Mutex::new([10.0, 20.0, 30.0]);
+        static NPC_HEADING: Mutex<f32> = Mutex::new(90.0);
+        static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+        unsafe extern "C" fn sh_reg(_h: *mut core::ffi::c_void, _f: crate::scripthook_rdr2::ScriptMainFn) {}
+        unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+        unsafe extern "C" fn sh_wait(_ms: u32) {}
+        unsafe extern "C" fn sh_init(hash: u64) {
+            LAST_HASH.store(hash, Ordering::SeqCst);
+            if let Ok(mut g) = ARGS.lock() {
+                g.clear();
+            }
+        }
+        unsafe extern "C" fn sh_push(arg: u64) {
+            if let Ok(mut g) = ARGS.lock() {
+                g.push(arg);
+            }
+        }
+        unsafe extern "C" fn sh_call() -> *mut u64 {
+            let h = LAST_HASH.load(Ordering::SeqCst);
+            let args_snapshot = ARGS.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(mut log) = CALL_LOG.lock() {
+                log.push((h, args_snapshot));
+            }
+            match h {
+                crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
+                crate::rdr2_natives::GET_ENTITY_COORDS => {
+                    let pos = NPC_POS.lock().map(|g| *g).unwrap_or([0.0; 3]);
+                    for (slot, v) in RET.iter().zip(pos) {
+                        slot.store(u64::from(v.to_bits()), Ordering::SeqCst);
+                    }
+                }
+                crate::rdr2_natives::GET_ENTITY_HEADING => {
+                    let hdg = NPC_HEADING.lock().map(|g| *g).unwrap_or(0.0);
+                    RET[0].store(u64::from(hdg.to_bits()), Ordering::SeqCst);
+                }
+                crate::rdr2_natives::DOES_ENTITY_EXIST => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::GET_FRAME_TIME => {
+                    RET[0].store(u64::from((1.0f32 / 60.0).to_bits()), Ordering::SeqCst);
+                }
+                _ => RET[0].store(0, Ordering::SeqCst),
+            }
+            RET.as_ptr() as *mut u64
+        }
+
+        fn calls_for(hash: u64, ped: i32) -> Vec<Vec<u64>> {
+            CALL_LOG
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(h, args)| {
+                    *h == hash && args.first() == Some(&crate::scripthook_rdr2::arg_i32(ped))
+                })
+                .map(|(_, args)| args.clone())
+                .collect()
+        }
+        fn tick(ops: &mut Win32Rage9Ops, tick: &mut TickId) {
+            let mut snap = WorldSnapshot::with_capacity(4, 0, 0, 0);
+            *tick += 1;
+            ops.capture_snapshot(*tick, &mut snap);
+        }
+        fn repins(ops: &Win32Rage9Ops) -> usize {
+            ops.native_trace.iter().filter(|e| e.op == "HOLD_REPIN").count()
+        }
+
+        CALL_LOG.lock().unwrap().clear();
+        let sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+            sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+        );
+        let mut ops = Win32Rage9Ops::from_scripthook(sh);
+        let player = EntityHandle::new(77, 1);
+        let npc = EntityHandle::new(88, 1);
+        let mut t: TickId = 0;
+        tick(&mut ops, &mut t);
+
+        // Scene start: both actors are locked. Only the NPC is held; the player is never pinned.
+        ops.set_ambient_ai_lock(player, true);
+        ops.set_ambient_ai_lock(npc, true);
+        assert_eq!(ops.scene_holds.len(), 1);
+        assert_eq!(ops.scene_holds[0].ped, 88);
+        assert_eq!(calls_for(crate::rdr2_natives::TASK_STAND_STILL, 88).len(), 1);
+
+        // Stage 2 begins: the runner clears every actor's tasks (which drops the stand-still),
+        // then moves the NPC into alignment for a few ticks. The hold must not fight either.
+        ops.cancel_navigation(npc);
+        for _ in 0..5 {
+            ops.set_actor_root_transform(npc, [10.0, 20.0, 29.0], [0.0, 0.0, 0.0, 1.0], true);
+            *NPC_POS.lock().unwrap() = [10.2, 20.1, 30.0];
+            tick(&mut ops, &mut t);
+        }
+        assert_eq!(repins(&ops), 0);
+        assert_eq!(calls_for(crate::rdr2_natives::TASK_STAND_STILL, 88).len(), 1);
+
+        // Once the scene stops moving the NPC, its position becomes the anchor and the
+        // stand-still that Stage 2 cleared is issued again, exactly once.
+        for _ in 0..(SCENE_HOLD_SETTLE_TICKS + 4) {
+            tick(&mut ops, &mut t);
+        }
+        assert_eq!(
+            ops.native_trace.iter().filter(|e| e.op == "HOLD_SETTLE").count(),
+            1
+        );
+        assert_eq!(calls_for(crate::rdr2_natives::TASK_STAND_STILL, 88).len(), 2);
+        assert_eq!(repins(&ops), 0);
+        assert!(calls_for(crate::rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET, 88)
+            .iter()
+            .all(|args| args[1] != u64::from(10.2f32.to_bits())));
+
+        // Small shifts inside the tolerance are left alone.
+        *NPC_POS.lock().unwrap() = [10.23, 20.1, 30.0];
+        tick(&mut ops, &mut t);
+        assert_eq!(repins(&ops), 0);
+
+        // Another script walks the NPC off: it is put back on the anchor, facing the held
+        // heading, with its tasks cleared and the stand-still issued again.
+        *NPC_POS.lock().unwrap() = [10.9, 20.4, 30.0];
+        *NPC_HEADING.lock().unwrap() = 200.0;
+        tick(&mut ops, &mut t);
+        assert_eq!(repins(&ops), 1);
+        let put_back = calls_for(crate::rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET, 88);
+        let last = put_back.last().expect("NPC put back on its anchor");
+        assert_eq!(last[1], u64::from(10.2f32.to_bits()));
+        assert_eq!(last[2], u64::from(20.1f32.to_bits()));
+        assert_eq!(last[3], u64::from(30.0f32.to_bits()));
+        let headings = calls_for(crate::rdr2_natives::SET_ENTITY_HEADING, 88);
+        assert_eq!(headings.last().unwrap()[1], u64::from(90.0f32.to_bits()));
+        assert_eq!(calls_for(crate::rdr2_natives::TASK_STAND_STILL, 88).len(), 3);
+        *NPC_POS.lock().unwrap() = [10.2, 20.1, 30.0];
+        *NPC_HEADING.lock().unwrap() = 90.0;
+
+        // Turning away on the spot counts as leaving too.
+        *NPC_HEADING.lock().unwrap() = 130.0;
+        tick(&mut ops, &mut t);
+        assert_eq!(repins(&ops), 2);
+        *NPC_HEADING.lock().unwrap() = 90.0;
+
+        // A Backlot approach walk moves the actor on purpose: no put-back while it runs.
+        ops.navigate_to_anchor(npc, [14.0, 20.0, 30.0], 0.0, 0.3, 1.4);
+        *NPC_POS.lock().unwrap() = [12.0, 20.0, 30.0];
+        for _ in 0..(SCENE_HOLD_SETTLE_TICKS + 4) {
+            tick(&mut ops, &mut t);
+        }
+        assert_eq!(repins(&ops), 2);
+
+        // Release: the hold is gone and the NPC may go where the game sends it.
+        ops.set_ambient_ai_lock(npc, false);
+        assert!(ops.scene_holds.is_empty());
+        *NPC_POS.lock().unwrap() = [40.0, 20.0, 30.0];
+        for _ in 0..(SCENE_HOLD_SETTLE_TICKS + 4) {
+            tick(&mut ops, &mut t);
+        }
+        assert_eq!(repins(&ops), 2);
+    }
+
+    #[test]
+    fn heading_delta_deg_wraps_across_north() {
+        assert!((heading_delta_deg(350.0, 10.0) + 20.0).abs() < 1e-4);
+        assert!((heading_delta_deg(10.0, 350.0) - 20.0).abs() < 1e-4);
+        assert!((heading_delta_deg(180.0, 0.0).abs() - 180.0).abs() < 1e-4);
+        assert!(heading_delta_deg(90.0, 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
     fn win32_rage9_ops_measures_live_prop_dimensions_populates_snapshot_and_clears_on_detach() {
         use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
         use std::sync::Mutex;
@@ -16353,6 +16856,58 @@ mod tests {
         ops.capture_snapshot(3, &mut world);
         assert_eq!(DIM_CALL_COUNT.load(Ordering::SeqCst), 1);
         assert_eq!(world.attached_props.len(), 1);
+
+        // Attaching the same prop again with the same pose is a no-op; with a new pose it moves
+        // the existing object (as the grasp solver's palm seat does) instead of spawning another.
+        let reattach_count = |ops: &Win32Rage9Ops| {
+            ops.recent_native_traces(32)
+                .iter()
+                .filter(|t| t.op == "PROP_REATTACH")
+                .count()
+        };
+        ops.attach_prop(
+            actor,
+            10,
+            bottle_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.08, 0.02, -0.01],
+            [90.0, 0.0, 0.0],
+        );
+        assert_eq!(reattach_count(&ops), 0);
+        ops.attach_prop(
+            actor,
+            10,
+            bottle_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.08, 0.02, -0.0235],
+            [90.0, 0.0, 0.0],
+        );
+        assert_eq!(reattach_count(&ops), 1);
+        let reattach_trace = ops
+            .recent_native_traces(32)
+            .into_iter()
+            .rev()
+            .find(|t| t.op == "PROP_REATTACH")
+            .expect("PROP_REATTACH trace entry expected");
+        assert!(
+            reattach_trace.ok && reattach_trace.detail.contains("obj=9100"),
+            "the object spawned first must be the one that moves: {}",
+            reattach_trace.detail
+        );
+        assert_eq!(NEXT_OBJ_ID.load(Ordering::SeqCst), 9101, "no second object is created");
+        assert_eq!(DIM_CALL_COUNT.load(Ordering::SeqCst), 1, "the cached bounds are reused");
+        ops.capture_snapshot(4, &mut world);
+        assert_eq!(world.attached_props.len(), 1);
+        // The moved pose is now the current one, so repeating it does nothing.
+        ops.attach_prop(
+            actor,
+            10,
+            bottle_hash,
+            backlot_bridge::bones::SKEL_R_HAND,
+            [0.08, 0.02, -0.0235],
+            [90.0, 0.0, 0.0],
+        );
+        assert_eq!(reattach_count(&ops), 1);
 
         // 2. Detach bottle & swap to wider canteen (immediate path: MODEL_LOADED already true).
         ops.detach_prop(actor, 10, bottle_hash);
