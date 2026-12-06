@@ -83,7 +83,8 @@ pub use ragdoll_bounds::{
     RagdollCapsule,
 };
 pub use detour::{
-    analyze_x64_prologue, build_abs_jmp_detour, disassemble_x64_slice, encode_abs_jmp,
+    analyze_x64_prologue, build_abs_jmp_detour, build_chainable_detour, disassemble_x64_slice,
+    encode_abs_jmp,
     DecodedInsn, DetourError, DetourPatch, DisasmLine, X64_ABS_JMP_LEN,
 };
 pub use direct_fiber::{discover_live_direct_natives, DirectScriptFiberDetour};

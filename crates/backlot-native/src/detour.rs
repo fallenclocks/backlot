@@ -16,6 +16,10 @@ pub enum DetourError {
     RelocationOutOfRange(usize),
     #[error("target already starts with an absolute-jump detour (FF 25 00 00 00 00)")]
     AlreadyDetoured,
+    #[error(
+        "target entry path ends after {0} bytes (jump or return), before the 14 a detour overwrites"
+    )]
+    PrologueEndsEarly(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +318,125 @@ pub fn build_abs_jmp_detour(
         trampoline_addr,
         stolen_len,
         original_bytes,
+        patch_bytes,
+        trampoline_bytes,
+    })
+}
+
+/// Byte length of an x86-64 relative jump `E9 <rel32>`.
+pub const X64_REL_JMP_LEN: usize = 5;
+
+/// Where the relay stub sits inside the trampoline block of a chained detour
+/// ([`build_chainable_detour`]). The first stub, at offset 0, is the "original" the hook calls.
+pub const CHAIN_RELAY_OFFSET: usize = 16;
+
+/// Absolute destination of a leading `E9 <rel32>` at `target_addr`, if the code starts with one.
+pub fn leading_rel_jmp_target(target_addr: u64, code_at_target: &[u8]) -> Option<u64> {
+    if code_at_target.len() < X64_REL_JMP_LEN || code_at_target[0] != 0xE9 {
+        return None;
+    }
+    let rel = i32::from_le_bytes([
+        code_at_target[1],
+        code_at_target[2],
+        code_at_target[3],
+        code_at_target[4],
+    ]);
+    Some(
+        target_addr
+            .wrapping_add(X64_REL_JMP_LEN as u64)
+            .wrapping_add(rel as i64 as u64),
+    )
+}
+
+/// Offset just past the first instruction in `stolen` that ends the straight-line path (an
+/// unconditional jump, a return or an interrupt) before the last stolen byte. Bytes after such
+/// an instruction are not part of this function's entry path, so a patch must not cover them.
+fn early_path_end(stolen: &[u8]) -> Option<usize> {
+    use iced_x86::Mnemonic;
+    let mut decoder = Decoder::with_ip(64, stolen, 0, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        if insn.is_invalid() || insn.len() == 0 {
+            return None;
+        }
+        let end = insn.ip() as usize + insn.len();
+        let ends_path = matches!(
+            insn.mnemonic(),
+            Mnemonic::Jmp
+                | Mnemonic::Ret
+                | Mnemonic::Retf
+                | Mnemonic::Iret
+                | Mnemonic::Iretd
+                | Mnemonic::Iretq
+                | Mnemonic::Int3
+                | Mnemonic::Int
+                | Mnemonic::Int1
+                | Mnemonic::Ud2
+        );
+        if ends_path && end < stolen.len() {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Build a detour for a function that other software may already have hooked (a system DLL
+/// entry such as `IDXGISwapChain::Present`, which overlays patch too).
+///
+/// An earlier hook usually replaced the first instructions with `E9 <rel32>` and keeps a
+/// trampoline that returns to `target + K`, where `K >= 5` is known only to that hook. Writing
+/// the 14-byte absolute jump of [`build_abs_jmp_detour`] over such an entry overwrites
+/// `target + K`, and the earlier hook's trampoline then lands in the middle of our jump.
+///
+/// So when the target starts with `E9 <rel32>`, only those five bytes are replaced:
+/// - the patch is `E9 <rel32>` to a relay stub at `trampoline_addr + CHAIN_RELAY_OFFSET`, which
+///   jumps to `hook_addr`;
+/// - the stub at `trampoline_addr` jumps to the earlier jump's destination, so calling
+///   [`DetourPatch::trampoline_addr`] as "the original" runs the earlier hook, which reaches the
+///   real function through its own trampoline;
+/// - `stolen_len` is 5 and no byte after the earlier jump is touched.
+///
+/// `trampoline_addr` must then be within `rel32` range of the target
+/// ([`DetourError::RelocationOutOfRange`] otherwise).
+///
+/// A target that does not start with `E9` gets the ordinary inline detour, refused with
+/// [`DetourError::PrologueEndsEarly`] when its first 14 bytes contain a jump or return that
+/// ends the entry path early (some other hook form, or a function shorter than the patch).
+pub fn build_chainable_detour(
+    target_addr: u64,
+    hook_addr: u64,
+    code_at_target: &[u8],
+    trampoline_addr: u64,
+) -> Result<DetourPatch, DetourError> {
+    let Some(previous_dest) = leading_rel_jmp_target(target_addr, code_at_target) else {
+        let patch = build_abs_jmp_detour(target_addr, hook_addr, code_at_target, trampoline_addr)?;
+        if let Some(end) = early_path_end(&patch.original_bytes) {
+            return Err(DetourError::PrologueEndsEarly(end));
+        }
+        return Ok(patch);
+    };
+
+    let relay_addr = trampoline_addr.wrapping_add(CHAIN_RELAY_OFFSET as u64);
+    let rel = relay_addr.wrapping_sub(target_addr.wrapping_add(X64_REL_JMP_LEN as u64)) as i64;
+    let Ok(rel32) = i32::try_from(rel) else {
+        return Err(DetourError::RelocationOutOfRange(0));
+    };
+
+    let mut patch_bytes = Vec::with_capacity(X64_REL_JMP_LEN);
+    patch_bytes.push(0xE9);
+    patch_bytes.extend_from_slice(&rel32.to_le_bytes());
+
+    let mut trampoline_bytes = Vec::with_capacity(CHAIN_RELAY_OFFSET + X64_ABS_JMP_LEN);
+    trampoline_bytes.extend_from_slice(&encode_abs_jmp(previous_dest));
+    trampoline_bytes.resize(CHAIN_RELAY_OFFSET, 0xCC);
+    trampoline_bytes.extend_from_slice(&encode_abs_jmp(hook_addr));
+
+    Ok(DetourPatch {
+        target_addr,
+        hook_addr,
+        trampoline_addr,
+        stolen_len: X64_REL_JMP_LEN,
+        original_bytes: code_at_target[..X64_REL_JMP_LEN].to_vec(),
         patch_bytes,
         trampoline_bytes,
     })
@@ -1027,6 +1150,95 @@ mod tests {
         assert!(build_abs_jmp_detour(target, 0x7FF6_0000_9000, &plain, 0x7FF6_0001_0000).is_ok());
     }
 
+    /// `IDXGISwapChain::Present` as an overlay leaves it: `E9 <rel32>` over the first
+    /// instructions, the rest of the prologue behind it. Only the five jump bytes may change.
+    #[test]
+    fn chains_over_an_earlier_rel32_hook_by_replacing_only_its_five_bytes() {
+        let target = 0x7FFC_23F1_84C0u64;
+        let earlier_hook = 0x7FFC_1F5E_0000u64;
+        let hook = 0x7FFB_2AE6_9FF0u64;
+        let trampoline = 0x7FFC_23F0_0000u64;
+
+        let mut code = [0x90u8; 32];
+        code[0] = 0xE9;
+        let rel = (earlier_hook as i64 - (target as i64 + 5)) as i32;
+        code[1..5].copy_from_slice(&rel.to_le_bytes());
+        // Leftovers of the instructions the earlier hook stole, then the untouched prologue.
+        code[5..8].copy_from_slice(&[0x55, 0x56, 0x57]);
+        assert_eq!(leading_rel_jmp_target(target, &code), Some(earlier_hook));
+
+        let patch = build_chainable_detour(target, hook, &code, trampoline).unwrap();
+        assert_eq!(patch.stolen_len, X64_REL_JMP_LEN);
+        assert_eq!(patch.patch_bytes.len(), X64_REL_JMP_LEN);
+        assert_eq!(patch.original_bytes, code[..5].to_vec());
+        assert_eq!(patch.trampoline_addr, trampoline);
+
+        // The patch jumps to the relay stub, the relay jumps to our hook.
+        assert_eq!(
+            leading_rel_jmp_target(target, &patch.patch_bytes),
+            Some(trampoline + CHAIN_RELAY_OFFSET as u64)
+        );
+        assert_eq!(
+            &patch.trampoline_bytes[CHAIN_RELAY_OFFSET..],
+            &encode_abs_jmp(hook)[..]
+        );
+        // "The original" is the earlier hook, entered at its own start.
+        assert_eq!(
+            &patch.trampoline_bytes[..X64_ABS_JMP_LEN],
+            &encode_abs_jmp(earlier_hook)[..]
+        );
+    }
+
+    #[test]
+    fn chained_detour_needs_the_relay_within_rel32_range() {
+        let target = 0x7FFC_23F1_84C0u64;
+        let mut code = [0x90u8; 32];
+        code[..5].copy_from_slice(&[0xE9, 0x10, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            build_chainable_detour(target, 0x1000, &code, 0x0000_0200_0000_0000),
+            Err(DetourError::RelocationOutOfRange(0))
+        );
+    }
+
+    #[test]
+    fn chainable_detour_is_the_plain_inline_detour_on_an_unhooked_prologue() {
+        let target = 0x7FF6_0000_1000u64;
+        let hook = 0x7FF6_0000_9000u64;
+        let trampoline = 0x7FF6_0001_0000u64;
+        #[rustfmt::skip]
+        let code: [u8; 20] = [
+            0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, // mov rax, 1
+            0x48, 0x83, 0xC0, 0x01,                   // add rax, 1
+            0x48, 0x83, 0xC0, 0x01,                   // add rax, 1
+            0x48, 0x83, 0xC0, 0x01,                   // add rax, 1
+            0xC3,                                     // ret
+        ];
+        assert_eq!(
+            build_chainable_detour(target, hook, &code, trampoline),
+            build_abs_jmp_detour(target, hook, &code, trampoline)
+        );
+    }
+
+    #[test]
+    fn chainable_detour_refuses_an_entry_path_shorter_than_the_patch() {
+        let target = 0x7FF6_0000_1000u64;
+        // mov eax, 1; ret; then padding that belongs to nobody.
+        let mut short_fn = [0x90u8; 32];
+        short_fn[..6].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        assert_eq!(
+            build_chainable_detour(target, 0x7FF6_0000_9000, &short_fn, 0x7FF6_0001_0000),
+            Err(DetourError::PrologueEndsEarly(6))
+        );
+        // Another hook form (mov rax, imm64; jmp rax) is 12 bytes: also shorter than the patch.
+        let mut mov_jmp = [0x90u8; 32];
+        mov_jmp[..2].copy_from_slice(&[0x48, 0xB8]);
+        mov_jmp[10..12].copy_from_slice(&[0xFF, 0xE0]);
+        assert_eq!(
+            build_chainable_detour(target, 0x7FF6_0000_9000, &mov_jmp, 0x7FF6_0001_0000),
+            Err(DetourError::PrologueEndsEarly(12))
+        );
+    }
+
     #[test]
     fn in_flight_calls_count_nested_entries_and_report_drain() {
         let calls = InFlightCalls::new();
@@ -1090,7 +1302,10 @@ mod live_patch_tests {
         alloc_trampoline_near, alloc_trampoline_page, finalize_trampoline_rx,
         write_code_patch_guarded,
     };
-    use super::{build_abs_jmp_detour, PatchWriteError, PATCH_WRITE_MAX_ATTEMPTS};
+    use super::{
+        build_abs_jmp_detour, build_chainable_detour, encode_abs_jmp, PatchWriteError,
+        PATCH_WRITE_MAX_ATTEMPTS,
+    };
 
     fn exec_page_with(code: &[u8]) -> *mut u8 {
         let page = unsafe { alloc_trampoline_page(4096) };
@@ -1154,6 +1369,98 @@ mod live_patch_tests {
         let after_write = unsafe { core::slice::from_raw_parts(page, 19) };
         assert_eq!(&after_write[..18], &nops[..]);
         assert_eq!(after_write[18], 0xC3, "bytes after the patch are untouched");
+    }
+
+    static FOREIGN_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+    static CHAINED_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    /// Stands in for another overlay's hook: runs the real function through its own trampoline.
+    unsafe extern "C" fn foreign_hook() -> u64 {
+        let orig: unsafe extern "C" fn() -> u64 =
+            core::mem::transmute(FOREIGN_TRAMPOLINE.load(Ordering::Acquire));
+        orig() + 10
+    }
+
+    unsafe extern "C" fn chained_hook() -> u64 {
+        let orig: unsafe extern "C" fn() -> u64 =
+            core::mem::transmute(CHAINED_ORIGINAL.load(Ordering::Acquire));
+        orig() + 1000
+    }
+
+    /// The in-game crash this guards against: another overlay had hooked the function with a
+    /// 5-byte jump and a trampoline returning to `target + 7`. A 14-byte jump written over that
+    /// entry puts address bytes at `target + 7`, and the first call through both hooks executes
+    /// them. The chained detour changes five bytes only, so both hooks and the function run.
+    #[test]
+    fn detour_chains_onto_a_function_another_hook_already_patched() {
+        const FOREIGN_RELAY: usize = 0x100;
+        const FOREIGN_TRAMP: usize = 0x200;
+        #[rustfmt::skip]
+        let target_code: [u8; 20] = [
+            0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, //  0: mov rax, 1
+            0x48, 0x83, 0xC0, 0x01,                   //  7: add rax, 1
+            0x48, 0x83, 0xC0, 0x01,                   // 11: add rax, 1
+            0x48, 0x83, 0xC0, 0x01,                   // 15: add rax, 1
+            0xC3,                                     // 19: ret
+        ];
+        let page = exec_page_with(&target_code);
+        let target_addr = page as usize;
+        let call_target = move || -> u64 {
+            let f: unsafe extern "C" fn() -> u64 = unsafe { core::mem::transmute(target_addr) };
+            unsafe { f() }
+        };
+        assert_eq!(call_target(), 4);
+
+        // The other overlay's hook: its trampoline holds the first instruction (7 bytes) and
+        // returns to target + 7; the entry becomes `E9` to a relay that reaches its hook.
+        unsafe {
+            let tramp = page.add(FOREIGN_TRAMP);
+            core::ptr::copy_nonoverlapping(target_code.as_ptr(), tramp, 7);
+            let back = encode_abs_jmp(target_addr as u64 + 7);
+            core::ptr::copy_nonoverlapping(back.as_ptr(), tramp.add(7), back.len());
+            FOREIGN_TRAMPOLINE.store(tramp as usize, Ordering::Release);
+
+            let relay = encode_abs_jmp(foreign_hook as *const () as usize as u64);
+            core::ptr::copy_nonoverlapping(relay.as_ptr(), page.add(FOREIGN_RELAY), relay.len());
+            let mut entry = [0xE9u8, 0, 0, 0, 0];
+            entry[1..].copy_from_slice(&((FOREIGN_RELAY as i32) - 5).to_le_bytes());
+            write_code_patch_guarded(target_addr as u64, &entry).expect("foreign hook install");
+        }
+        assert_eq!(call_target(), 14, "the other overlay's hook is live");
+
+        let mut entry_now = [0u8; 32];
+        unsafe { core::ptr::copy_nonoverlapping(page, entry_now.as_mut_ptr(), 32) };
+        let trampoline = unsafe { alloc_trampoline_near(target_addr as u64, 128) };
+        assert!(!trampoline.is_null());
+        let patch = build_chainable_detour(
+            target_addr as u64,
+            chained_hook as *const () as usize as u64,
+            &entry_now,
+            trampoline as u64,
+        )
+        .expect("chain over the earlier jump");
+        assert_eq!(patch.patch_bytes.len(), 5, "only the earlier jump is replaced");
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                patch.trampoline_bytes.as_ptr(),
+                trampoline,
+                patch.trampoline_bytes.len(),
+            );
+            assert!(finalize_trampoline_rx(trampoline, 128));
+        }
+        CHAINED_ORIGINAL.store(patch.trampoline_addr as usize, Ordering::Release);
+        unsafe { write_code_patch_guarded(patch.target_addr, &patch.patch_bytes) }
+            .expect("chained install");
+
+        // Our hook, then the other overlay's hook, then the function itself.
+        assert_eq!(call_target(), 1014);
+        let after = unsafe { core::slice::from_raw_parts(page, target_code.len()) };
+        assert_eq!(&after[5..], &entry_now[5..target_code.len()], "bytes past the jump are untouched");
+
+        // Removing ours hands the entry back to the other overlay unchanged.
+        unsafe { write_code_patch_guarded(patch.target_addr, &patch.original_bytes) }
+            .expect("chained uninstall");
+        assert_eq!(call_target(), 14);
     }
 
     static CALLER_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);

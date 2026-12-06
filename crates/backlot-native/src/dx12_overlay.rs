@@ -2040,7 +2040,9 @@ pub mod win32_dx12 {
         if tramp_ptr.is_null() {
             return None;
         }
-        let patch = detour::build_abs_jmp_detour(
+        // Present and friends live in system DLLs that other overlays hook too, so chain onto
+        // an earlier hook instead of writing over it (`detour::build_chainable_detour`).
+        let patch = detour::build_chainable_detour(
             target_addr as u64,
             hook_addr as u64,
             &code_slice,

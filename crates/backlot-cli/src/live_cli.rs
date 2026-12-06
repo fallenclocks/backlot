@@ -339,7 +339,10 @@ impl Default for SmokeOptions {
     }
 }
 
-pub(crate) const DEFAULT_SMOKE_DICT: &str = "mech_loco_m@generic@idle@unarmed@idle_variations";
+/// A dictionary that streams in on the RDR2 testbed (checked in a live Story Mode session).
+/// The earlier default, `mech_loco_m@generic@idle@unarmed@idle_variations`, never loads there.
+pub(crate) const DEFAULT_SMOKE_DICT: &str =
+    "amb_misc@world_human_wash_face_bucket@ground@male_a@idle_a";
 pub(crate) const DEFAULT_SMOKE_CLIP: &str = "idle_a";
 pub(crate) const DEFAULT_SMOKE_TIMEOUT_SEC: u32 = 3;
 

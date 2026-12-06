@@ -849,7 +849,7 @@ pub mod win32_vulkan {
         if tramp_ptr.is_null() {
             return None;
         }
-        let Ok(patch) = detour::build_abs_jmp_detour(
+        let Ok(patch) = detour::build_chainable_detour(
             target_addr as u64,
             hook_addr as u64,
             &code_slice,
