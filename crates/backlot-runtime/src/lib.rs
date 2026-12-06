@@ -1459,27 +1459,9 @@ pub struct RuntimeHost<B: GameBridge> {
 
 impl<B: GameBridge> Drop for RuntimeHost<B> {
     fn drop(&mut self) {
-        let to_restore: Vec<EntityHandle> = self
-            .active_custom_bodies
-            .iter()
-            .filter_map(|(&h, e)| e.hide_vanilla.then_some(h))
-            .collect();
-        for actor in to_restore {
-            self.set_actor_native_visibility(actor, true);
-        }
-        if !self.active_custom_bodies.is_empty() {
-            self.active_custom_bodies.clear();
-            let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
-                dst.clear_for_tick(
-                    self.last_tick,
-                    [
-                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
-                        1.0,
-                    ],
-                    [0.0; 3],
-                );
-            });
-        }
+        // Last resort only. A live session restores on the script fiber before it gets here
+        // (`restore_native_state`), and a gate trip has already emptied the list.
+        self.restore_hidden_vanilla_actors();
         {
             let mut ctrl = match self.worker_shared.control.lock() {
                 Ok(g) => g,
@@ -6561,6 +6543,91 @@ impl<B: GameBridge> RuntimeHost<B> {
         torn_down
     }
 
+    /// Makes every vanilla actor that a custom body had hidden visible again, and empties the
+    /// in-process custom-mesh queue. Issues natives, so it only works on the script fiber.
+    fn restore_hidden_vanilla_actors(&mut self) {
+        let to_restore: Vec<EntityHandle> = self
+            .active_custom_bodies
+            .iter()
+            .filter_map(|(&h, e)| e.hide_vanilla.then_some(h))
+            .collect();
+        for actor in to_restore {
+            self.set_actor_native_visibility(actor, true);
+        }
+        if !self.active_custom_bodies.is_empty() {
+            self.active_custom_bodies.clear();
+            let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
+                dst.clear_for_tick(
+                    self.last_tick,
+                    [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    [0.0; 3],
+                );
+            });
+        }
+    }
+
+    /// Puts the game back the way Backlot found it: ends every scene, flushes the restoration
+    /// commands and un-hides vanilla actors. The caller must be on the script fiber, because
+    /// off it the bridge rejects every native and the restore silently does nothing.
+    pub fn restore_native_state(&mut self, tick: TickId) -> usize {
+        let torn_down = self.prepare_for_save_or_load(tick);
+        self.restore_hidden_vanilla_actors();
+        torn_down
+    }
+
+    /// Stops everything Backlot is driving without touching the game. Scenes are aborted in
+    /// memory only, and every queued command is discarded instead of executed.
+    ///
+    /// This is what a safety-gate trip runs: once Online or anti-cheat has been seen, restoring
+    /// actors through natives would itself be a write into a protected session. Plugin scene-end
+    /// hooks are not dispatched for the same reason.
+    pub fn halt_without_native_output(&mut self, tick: TickId) -> usize {
+        self.runner
+            .active_scene_ids(&mut self.active_scene_ids_scratch);
+        self.abort_scenes_scratch.clear();
+        self.abort_scenes_scratch
+            .extend_from_slice(&self.active_scene_ids_scratch);
+        let mut torn_down = 0usize;
+        for i in 0..self.abort_scenes_scratch.len() {
+            let sid = self.abort_scenes_scratch[i];
+            if self
+                .runner
+                .abort_scene(&mut self.manifests, sid, &mut self.cmd_scratch)
+            {
+                torn_down += 1;
+            }
+        }
+        self.direct_clips
+            .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
+        self.leases.clear_all(&mut self.cmd_scratch);
+        self.cmd_scratch.clear();
+        self.pending_init_cmds.clear();
+        self.stamped_scratch.clear();
+        self.flush_cast_worker();
+        self.discard_stale_cast_outputs();
+        // Forget hidden vanilla actors so `Drop` does not restore them through a native, and
+        // empty the in-process custom-mesh queue so nothing of ours is left to draw.
+        if !self.active_custom_bodies.is_empty() {
+            self.active_custom_bodies.clear();
+            let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
+                dst.clear_for_tick(
+                    tick,
+                    [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    [0.0; 3],
+                );
+            });
+        }
+        self.crash_ring
+            .push(tick, "safety_gate_halt", "backlot-asi");
+        torn_down
+    }
+
     /// Clean up any active scenes and reload persisted cast sidecar and optional alignment nudges after load.
     pub fn recover_after_load(
         &mut self,
@@ -11208,6 +11275,7 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     processed_dump_count: u64,
     recent_dumps: Vec<(DumpKind, std::path::PathBuf)>,
     halted_by_safety_gate: bool,
+    gate: SessionGate,
     safe_mode_path: std::path::PathBuf,
     safe_mode_state: SafeModeState,
     healthy_boot_marked: bool,
@@ -11215,6 +11283,25 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     plugin_watcher: Option<PluginDirWatcher>,
     #[cfg(feature = "menu")]
     last_creator_pointer_pos: Option<(i16, i16)>,
+}
+
+/// Where a session's safety gate lives.
+#[derive(Debug)]
+enum SessionGate {
+    /// A private gate for headless and mock sessions. It confirms on the first clean probe,
+    /// because a mock backend's answer is definitive.
+    Owned(backlot_bridge::SafetyGate),
+    /// The process-wide gate that hook entries and the live native backend also read.
+    Process(&'static backlot_bridge::SafetyGate),
+}
+
+impl SessionGate {
+    fn get(&self) -> &backlot_bridge::SafetyGate {
+        match self {
+            Self::Owned(gate) => gate,
+            Self::Process(gate) => gate,
+        }
+    }
 }
 
 impl<B: GameBridge> LiveBootstrapSession<B> {
@@ -11419,7 +11506,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 if let Ok(mut guard) = server.state().lock() {
                     guard.status = backlot_bridge::LiveSessionStatus {
                         attached: true,
-                        single_player_safe: true,
+                        // Nothing is proved until the gate has seen clean session probes.
+                        single_player_safe: false,
                         game_build: format!("{}:{}", profile.game_id, profile.engine_gen),
                         tick: 0,
                         active_scenes: host.runner.active_count(),
@@ -11466,6 +11554,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
             halted_by_safety_gate: false,
+            gate: SessionGate::Owned(backlot_bridge::SafetyGate::new(1)),
             safe_mode_path: safe_mode_file,
             safe_mode_state,
             healthy_boot_marked: false,
@@ -11574,6 +11663,69 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         self.halted_by_safety_gate
     }
 
+    /// The safety gate this session drives.
+    pub fn safety_gate(&self) -> &backlot_bridge::SafetyGate {
+        self.gate.get()
+    }
+
+    /// Makes this session drive the process-wide gate instead of its private one.
+    ///
+    /// A session running inside the game must call this before its first `step_once`, so that
+    /// hook entries and the native backend see the same state the session does. The process
+    /// gate needs [`backlot_bridge::SafetyGate::LIVE_CONFIRM_PROBES`] clean probes to confirm.
+    pub fn bind_process_safety_gate(&mut self, gate: &'static backlot_bridge::SafetyGate) {
+        self.gate = SessionGate::Process(gate);
+        self.publish_safety_status();
+    }
+
+    /// Restores the game state Backlot changed, ahead of an unload. Call it on the script
+    /// fiber. It does nothing, and returns `false`, unless the gate is confirmed: a tripped or
+    /// unproved session must not issue natives, not even to clean up.
+    pub fn restore_game_state(&mut self) -> bool {
+        if self.halted_by_safety_gate || !self.gate.get().is_confirmed() {
+            return false;
+        }
+        let torn_down = self.host.restore_native_state(self.tick);
+        if let Some(log) = &self.logger {
+            let _ = log.log(
+                "INFO",
+                "bootstrap",
+                &format!("restored game state on the script fiber (scenes ended={torn_down})"),
+            );
+        }
+        true
+    }
+
+    /// Mirrors the gate into the Studio IPC status. Blocks briefly on the IPC lock, so it is
+    /// only called on gate transitions, never per tick.
+    fn publish_safety_status(&self) {
+        let safe = self.gate.get().is_confirmed();
+        if let Some(server) = &self.ipc {
+            let mut guard = match server.state().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.status.single_player_safe = safe;
+        }
+    }
+
+    fn halt_on_gate_trip(&mut self, reason: &str) {
+        self.halted_by_safety_gate = true;
+        let torn_down = self.host.halt_without_native_output(self.tick);
+        if let Some(log) = &self.logger {
+            let _ = log.log(
+                "ERROR",
+                "gate",
+                &format!(
+                    "single-player / Online safety gate tripped ({reason}); halted runtime, discarded queued commands and issued no native calls (scenes dropped={torn_down})"
+                ),
+            );
+        }
+        let cleared = backlot_native::OverlayDrawList::default();
+        let _ = backlot_native::global_overlay_queue().publish_draw_list(&cleared);
+        self.publish_safety_status();
+    }
+
     pub fn ipc_port(&self) -> Option<u16> {
         self.ipc.as_ref().map(StudioIpcServer::port)
     }
@@ -11597,27 +11749,66 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         if self.halted_by_safety_gate {
             return;
         }
+        if self.gate.get().is_tripped() {
+            // Latched outside this session, for example by a hook entry that caught a panic.
+            self.halt_on_gate_trip("latched outside the session");
+            return;
+        }
         self.tick = self.tick.saturating_add(1);
 
-        let online_now = self.host.bridge.is_online_session_active();
+        let probe = self.host.bridge.probe_session();
         let periodic_ac_blocked = if self.tick == 1 || self.tick.is_multiple_of(30) {
             is_online_or_anticheat_active()
         } else {
             false
         };
-        if online_now || periodic_ac_blocked {
-            self.halted_by_safety_gate = true;
-            let _ = self.host.prepare_for_save_or_load(self.tick);
-            if let Some(log) = &self.logger {
-                let _ = log.log(
-                    "ERROR",
-                    "gate",
-                    "single-player / Online safety gate tripped; halted runtime and restored actors",
-                );
+        let before = self.gate.get().state();
+        let after = self.gate.get().observe(probe, periodic_ac_blocked);
+        match after {
+            backlot_bridge::GateState::Tripped => {
+                let reason = if periodic_ac_blocked {
+                    "anti-cheat module or Online launch flag present"
+                } else {
+                    "session natives report Online"
+                };
+                self.halt_on_gate_trip(reason);
+                return;
             }
-            let cleared = self.host.build_overlay_draw_list(self.tick, None, 1920, 1080);
-            let _ = backlot_native::global_overlay_queue().publish_draw_list(&cleared);
-            return;
+            backlot_bridge::GateState::Unknown => {
+                // Single-player is not proved, so this tick does nothing: no plugins, no
+                // commands, no natives beyond the probe itself.
+                if before == backlot_bridge::GateState::Confirmed {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "WARN",
+                            "gate",
+                            "single-player proof lost (session probe unanswered); runtime paused until it is re-established",
+                        );
+                    }
+                    self.publish_safety_status();
+                } else if self.tick == 600 {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "WARN",
+                            "gate",
+                            "single-player still unproved after 600 ticks; Backlot stays inert",
+                        );
+                    }
+                }
+                return;
+            }
+            backlot_bridge::GateState::Confirmed => {
+                if before != backlot_bridge::GateState::Confirmed {
+                    if let Some(log) = &self.logger {
+                        let _ = log.log(
+                            "INFO",
+                            "gate",
+                            &format!("single-player confirmed at tick {}; runtime active", self.tick),
+                        );
+                    }
+                    self.publish_safety_status();
+                }
+            }
         }
 
         // Poll gamepad transitions + drain keyboard/pointer transitions captured by DX12 WndProc.
@@ -12228,8 +12419,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 #[cfg(test)]
 mod tests {
     use backlot_bridge::{
-        hash_canonical_str, ActorStateFlags, AnimDictHash, AnimDictStatus, BridgeCapabilities,
-        MockBridge, SkeletonMetrics, SurfaceHit, TransformPod, WitnessEvent,
+        default_biped_bones, hash_canonical_str, ActorStateFlags, AnimDictHash, AnimDictStatus,
+        BridgeCapabilities, MockBridge, SkeletonMetrics, SurfaceHit, TransformPod, WitnessEvent,
     };
     use backlot_sdk::pack_opaque_handle;
     use backlot_stage::{
@@ -14266,6 +14457,66 @@ end
     }
 
     #[test]
+    fn session_stays_inert_until_single_player_is_proved() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_gate_unknown_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_root = tmp.join("game");
+        let data_root = tmp.join("data");
+        std::fs::create_dir_all(game_root.join("Backlot/packs")).unwrap();
+
+        let mut bridge = MockBridge::default();
+        let _player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        // A backend whose session natives do not answer: "cannot tell".
+        bridge.session_probe_override = Some(backlot_bridge::SessionProbe::Unknown);
+
+        let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut session =
+            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root.clone()));
+        let ipc_safe = |s: &LiveBootstrapSession<MockBridge>| {
+            s.ipc
+                .as_ref()
+                .map(|ipc| ipc.state().lock().unwrap().status.single_player_safe)
+        };
+        assert_eq!(ipc_safe(&session), Some(false), "nothing is proved at start");
+
+        for _ in 0..120 {
+            session.step_once();
+        }
+        assert!(!session.is_halted_by_safety_gate());
+        assert_eq!(session.safety_gate().state(), backlot_bridge::GateState::Unknown);
+        assert_eq!(
+            session.host.bridge.executed_command_total, 0,
+            "an unproved session must not send any command"
+        );
+        assert_eq!(session.host.last_tick, 0, "the runtime must not have ticked");
+        assert_eq!(ipc_safe(&session), Some(false));
+
+        // Once the natives answer "not online", the gate confirms and the runtime runs.
+        session.host.bridge.session_probe_override = None;
+        session.step_once();
+        assert!(session.safety_gate().is_confirmed());
+        assert_eq!(ipc_safe(&session), Some(true));
+        assert!(session.host.last_tick > 0);
+
+        // Losing the answer again pauses the runtime without latching.
+        let ticked = session.host.last_tick;
+        session.host.bridge.session_probe_override = Some(backlot_bridge::SessionProbe::Unknown);
+        session.step_once();
+        assert_eq!(session.safety_gate().state(), backlot_bridge::GateState::Unknown);
+        assert!(!session.is_halted_by_safety_gate());
+        assert_eq!(session.host.last_tick, ticked);
+        assert_eq!(ipc_safe(&session), Some(false));
+
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn live_bootstrap_session_detects_profile_loads_packs_and_serves_ipc() {
         assert_eq!(detect_target_profile("RDR2.exe").game_id, "rdr2_testbed");
         assert_eq!(detect_target_profile("RDR2.exe").engine_gen, "rage8");
@@ -15359,11 +15610,27 @@ exposes_flags = ["exposed_torso"]
         assert_eq!(session.host.loaded_plugin_count(), 3);
         let _ = player;
 
-        // Flip Online network flag -> continuous safety gate must halt runtime immediately!
+        // Flip Online network flag -> continuous safety gate must halt runtime immediately,
+        // and must not send a single command to the game while doing so.
+        assert!(session.safety_gate().is_confirmed());
+        let executed_before_trip = session.host.bridge.executed_command_total;
+        assert!(executed_before_trip > 0, "the PoC scene should have issued commands");
         session.host.bridge.online_session_active = true;
         session.step_once();
         assert!(session.is_halted_by_safety_gate());
+        assert!(session.safety_gate().is_tripped());
         assert_eq!(session.host.runner.active_count(), 0);
+        assert_eq!(
+            session.host.bridge.executed_command_total, executed_before_trip,
+            "a gate trip must discard queued commands, not execute them"
+        );
+        if let Some(ipc) = &session.ipc {
+            assert!(!ipc.state().lock().unwrap().status.single_player_safe);
+        }
+        // Going back to single-player answers does not un-latch the gate.
+        session.host.bridge.online_session_active = false;
+        session.step_once();
+        assert!(session.safety_gate().is_tripped());
         let halted_tick = session.tick;
         session.step_once();
         assert_eq!(
@@ -19677,6 +19944,7 @@ end
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "menu")]
     #[test]
     fn m3_live_inspector_log_console_and_menu_ui_polish_e2e() {
         let tmp = std::env::temp_dir().join(format!("backlot_m3_inspector_e2e_{}", std::process::id()));

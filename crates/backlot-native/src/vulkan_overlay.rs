@@ -888,72 +888,76 @@ pub mod win32_vulkan {
             core::mem::transmute::<*const c_void, FnVkCreateSwapchainKHR>(tramp as *const c_void);
         let rc = orig(device, create_info, allocator, out_swapchain);
 
-        if rc == VK_SUCCESS && !device.is_null() && !create_info.is_null() && !out_swapchain.is_null()
-        {
-            // Strictly Copy-only tuple inside `try_seh` (ZERO `Drop` locals!).
-            let meta = try_seh(|| unsafe {
-                let ci = &*create_info;
-                let sc = *out_swapchain;
-                (sc, ci.image_format, ci.image_extent.width, ci.image_extent.height)
-            });
-            if let Ok((sc, fmt, width, height)) = meta {
-                VULKAN_SWAPCHAIN_REBUILDS.fetch_add(1, Ordering::Relaxed);
-                global_overlay_queue().record_resize();
-                if width > 0 && height > 0 {
-                    VULKAN_ACTIVE_VIEWPORT_W.store(width, Ordering::Release);
-                    VULKAN_ACTIVE_VIEWPORT_H.store(height, Ordering::Release);
-                    global_overlay_queue().set_viewport_size(width, height);
-                }
-
-                // Query swapchain `VkImage` handles via `vkGetDeviceProcAddr` (Copy-only inside SEH).
-                let gdpa_raw = VK_GET_DEVICE_PROC_ADDR.load(Ordering::Acquire);
-                let mut imgs = [0u64; MAX_CAPTURED_SWAPCHAIN_IMAGES];
-                let mut img_count = 0u32;
-                if gdpa_raw != 0 && sc != 0 {
-                    let gdpa = core::mem::transmute::<*const c_void, FnVkGetDeviceProcAddr>(
-                        gdpa_raw as *const c_void,
-                    );
-                    let img_buf_ptr = imgs.as_mut_ptr();
-                    let fetched = try_seh(|| unsafe {
-                        let proc_raw =
-                            gdpa(device, c"vkGetSwapchainImagesKHR".as_ptr().cast::<u8>());
-                        if proc_raw.is_null() {
-                            return 0u32;
-                        }
-                        let get_imgs = core::mem::transmute::<*mut c_void, FnVkGetSwapchainImagesKHR>(
-                            proc_raw,
-                        );
-                        let mut count = 0u32;
-                        if get_imgs(device, sc, &mut count, core::ptr::null_mut()) != VK_SUCCESS
-                            || count == 0
-                        {
-                            return 0u32;
-                        }
-                        let clamped = count.min(MAX_CAPTURED_SWAPCHAIN_IMAGES as u32);
-                        let mut actual = clamped;
-                        let r = get_imgs(device, sc, &mut actual, img_buf_ptr);
-                        if r >= 0 {
-                            actual.min(clamped)
-                        } else {
-                            0u32
-                        }
-                    });
-                    if let Ok(n) = fetched {
-                        img_count = n;
+        // Gate check + panic guard: swapchain metadata is only captured while single-player
+        // is proved.
+        let _ = crate::safety_gate::hook_entry_guard(|| {
+            if rc == VK_SUCCESS && !device.is_null() && !create_info.is_null() && !out_swapchain.is_null()
+            {
+                // Strictly Copy-only tuple inside `try_seh` (ZERO `Drop` locals!).
+                let meta = try_seh(|| unsafe {
+                    let ci = &*create_info;
+                    let sc = *out_swapchain;
+                    (sc, ci.image_format, ci.image_extent.width, ci.image_extent.height)
+                });
+                if let Ok((sc, fmt, width, height)) = meta {
+                    VULKAN_SWAPCHAIN_REBUILDS.fetch_add(1, Ordering::Relaxed);
+                    global_overlay_queue().record_resize();
+                    if width > 0 && height > 0 {
+                        VULKAN_ACTIVE_VIEWPORT_W.store(width, Ordering::Release);
+                        VULKAN_ACTIVE_VIEWPORT_H.store(height, Ordering::Release);
+                        global_overlay_queue().set_viewport_size(width, height);
                     }
-                }
 
-                CAPTURED_DEVICE.store(device as usize, Ordering::Release);
-                CAPTURED_SWAPCHAIN.store(sc, Ordering::Release);
-                CAPTURED_FORMAT.store(fmt, Ordering::Release);
-                CAPTURED_EXTENT_W.store(width, Ordering::Release);
-                CAPTURED_EXTENT_H.store(height, Ordering::Release);
-                for (slot, &img) in CAPTURED_IMAGES.iter().zip(imgs.iter()) {
-                    slot.store(img, Ordering::Release);
+                    // Query swapchain `VkImage` handles via `vkGetDeviceProcAddr` (Copy-only inside SEH).
+                    let gdpa_raw = VK_GET_DEVICE_PROC_ADDR.load(Ordering::Acquire);
+                    let mut imgs = [0u64; MAX_CAPTURED_SWAPCHAIN_IMAGES];
+                    let mut img_count = 0u32;
+                    if gdpa_raw != 0 && sc != 0 {
+                        let gdpa = core::mem::transmute::<*const c_void, FnVkGetDeviceProcAddr>(
+                            gdpa_raw as *const c_void,
+                        );
+                        let img_buf_ptr = imgs.as_mut_ptr();
+                        let fetched = try_seh(|| unsafe {
+                            let proc_raw =
+                                gdpa(device, c"vkGetSwapchainImagesKHR".as_ptr().cast::<u8>());
+                            if proc_raw.is_null() {
+                                return 0u32;
+                            }
+                            let get_imgs = core::mem::transmute::<*mut c_void, FnVkGetSwapchainImagesKHR>(
+                                proc_raw,
+                            );
+                            let mut count = 0u32;
+                            if get_imgs(device, sc, &mut count, core::ptr::null_mut()) != VK_SUCCESS
+                                || count == 0
+                            {
+                                return 0u32;
+                            }
+                            let clamped = count.min(MAX_CAPTURED_SWAPCHAIN_IMAGES as u32);
+                            let mut actual = clamped;
+                            let r = get_imgs(device, sc, &mut actual, img_buf_ptr);
+                            if r >= 0 {
+                                actual.min(clamped)
+                            } else {
+                                0u32
+                            }
+                        });
+                        if let Ok(n) = fetched {
+                            img_count = n;
+                        }
+                    }
+
+                    CAPTURED_DEVICE.store(device as usize, Ordering::Release);
+                    CAPTURED_SWAPCHAIN.store(sc, Ordering::Release);
+                    CAPTURED_FORMAT.store(fmt, Ordering::Release);
+                    CAPTURED_EXTENT_W.store(width, Ordering::Release);
+                    CAPTURED_EXTENT_H.store(height, Ordering::Release);
+                    for (slot, &img) in CAPTURED_IMAGES.iter().zip(imgs.iter()) {
+                        slot.store(img, Ordering::Release);
+                    }
+                    CAPTURED_IMAGE_COUNT.store(img_count, Ordering::Release);
                 }
-                CAPTURED_IMAGE_COUNT.store(img_count, Ordering::Release);
             }
-        }
+        });
 
         rc
     }
@@ -963,9 +967,13 @@ pub mod win32_vulkan {
         swapchain: VkSwapchainKHR,
         allocator: *const c_void,
     ) {
-        if swapchain != 0 && CAPTURED_SWAPCHAIN.load(Ordering::Acquire) == swapchain {
-            clear_captured_swapchain();
-        }
+        // No gate check on purpose: forgetting a swapchain the game is destroying is cleanup of
+        // Backlot's own state and must always happen. Panics are still contained.
+        let _ = std::panic::catch_unwind(|| {
+            if swapchain != 0 && CAPTURED_SWAPCHAIN.load(Ordering::Acquire) == swapchain {
+                clear_captured_swapchain();
+            }
+        });
         let tramp = ORIG_DESTROY_SWAPCHAIN_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnVkDestroySwapchainKHR>(
@@ -979,66 +987,69 @@ pub mod win32_vulkan {
         queue: VkQueue,
         present_info: *const VkPresentInfoKHR,
     ) -> VkResult {
-        VULKAN_PRESENT_HOOKS_FIRED.fetch_add(1, Ordering::Relaxed);
-        set_active_render_backend(ActiveRenderBackend::Vulkan);
+        // Gate check + panic guard around everything Backlot does at present time.
+        let _ = crate::safety_gate::hook_entry_guard(|| {
+            VULKAN_PRESENT_HOOKS_FIRED.fetch_add(1, Ordering::Relaxed);
+            set_active_render_backend(ActiveRenderBackend::Vulkan);
 
-        // Strictly Copy-only extraction inside `try_seh` (ZERO `Drop` locals!).
-        let (swapchain, image_index, wait_sem_count) = try_seh(|| unsafe {
-            if present_info.is_null() {
-                return (0u64, 0u32, 0u32);
+            // Strictly Copy-only extraction inside `try_seh` (ZERO `Drop` locals!).
+            let (swapchain, image_index, wait_sem_count) = try_seh(|| unsafe {
+                if present_info.is_null() {
+                    return (0u64, 0u32, 0u32);
+                }
+                let info = &*present_info;
+                let sc = if info.swapchain_count > 0 && !info.p_swapchains.is_null() {
+                    *info.p_swapchains
+                } else {
+                    0u64
+                };
+                let idx = if info.swapchain_count > 0 && !info.p_image_indices.is_null() {
+                    *info.p_image_indices
+                } else {
+                    0u32
+                };
+                (sc, idx, info.wait_semaphore_count)
+            })
+            .unwrap_or((0, 0, 0));
+
+            let q = global_overlay_queue();
+            // Acquire SPMC draw-list snapshot and tessellate STRICTLY OUTSIDE `try_seh` so an SEH
+            // fault inside Vulkan driver code can NEVER skip Rust `Drop` on the reader guard or `Vec`s!
+            let guard = q.acquire_draw_list();
+            q.record_present_consumed(&guard);
+
+            let capture = snapshot_captured_swapchain();
+            if capture.extent_w > 0 && capture.extent_h > 0 {
+                VULKAN_ACTIVE_VIEWPORT_W.store(capture.extent_w, Ordering::Release);
+                VULKAN_ACTIVE_VIEWPORT_H.store(capture.extent_h, Ordering::Release);
+                q.set_viewport_size(capture.extent_w, capture.extent_h);
+            } else if guard.viewport_w > 0 && guard.viewport_h > 0 {
+                VULKAN_ACTIVE_VIEWPORT_W.store(guard.viewport_w, Ordering::Release);
+                VULKAN_ACTIVE_VIEWPORT_H.store(guard.viewport_h, Ordering::Release);
             }
-            let info = &*present_info;
-            let sc = if info.swapchain_count > 0 && !info.p_swapchains.is_null() {
-                *info.p_swapchains
-            } else {
-                0u64
-            };
-            let idx = if info.swapchain_count > 0 && !info.p_image_indices.is_null() {
-                *info.p_image_indices
-            } else {
-                0u32
-            };
-            (sc, idx, info.wait_semaphore_count)
-        })
-        .unwrap_or((0, 0, 0));
 
-        let q = global_overlay_queue();
-        // Acquire SPMC draw-list snapshot and tessellate STRICTLY OUTSIDE `try_seh` so an SEH
-        // fault inside Vulkan driver code can NEVER skip Rust `Drop` on the reader guard or `Vec`s!
-        let guard = q.acquire_draw_list();
-        q.record_present_consumed(&guard);
-
-        let capture = snapshot_captured_swapchain();
-        if capture.extent_w > 0 && capture.extent_h > 0 {
-            VULKAN_ACTIVE_VIEWPORT_W.store(capture.extent_w, Ordering::Release);
-            VULKAN_ACTIVE_VIEWPORT_H.store(capture.extent_h, Ordering::Release);
-            q.set_viewport_size(capture.extent_w, capture.extent_h);
-        } else if guard.viewport_w > 0 && guard.viewport_h > 0 {
-            VULKAN_ACTIVE_VIEWPORT_W.store(guard.viewport_w, Ordering::Release);
-            VULKAN_ACTIVE_VIEWPORT_H.store(guard.viewport_h, Ordering::Release);
-        }
-
-        if !guard.commands.is_empty() {
-            let packet = VulkanOverlayDrawPacket::from_draw_list(&guard);
-            if !packet.is_empty() {
-                let plan = packet.prepare_command_plan(
-                    &capture,
-                    queue as usize,
-                    swapchain,
-                    image_index,
-                    wait_sem_count,
-                );
-                if plan.ready_for_cmd_buffer_submit {
-                    VULKAN_OVERLAY_DRAWS_COMPLETED.fetch_add(1, Ordering::Relaxed);
-                    q.record_gpu_draw(plan.vertex_count, plan.index_count);
+            if !guard.commands.is_empty() {
+                let packet = VulkanOverlayDrawPacket::from_draw_list(&guard);
+                if !packet.is_empty() {
+                    let plan = packet.prepare_command_plan(
+                        &capture,
+                        queue as usize,
+                        swapchain,
+                        image_index,
+                        wait_sem_count,
+                    );
+                    if plan.ready_for_cmd_buffer_submit {
+                        VULKAN_OVERLAY_DRAWS_COMPLETED.fetch_add(1, Ordering::Relaxed);
+                        q.record_gpu_draw(plan.vertex_count, plan.index_count);
+                    }
                 }
             }
-        }
-        drop(guard);
+            drop(guard);
 
-        if crate::frame_capture::is_frame_capture_active() {
-            crate::frame_capture::on_vulkan_present();
-        }
+            if crate::frame_capture::is_frame_capture_active() {
+                crate::frame_capture::on_vulkan_present();
+            }
+        });
 
         let tramp = ORIG_QUEUE_PRESENT_ADDR.load(Ordering::Acquire);
         if tramp != 0 {

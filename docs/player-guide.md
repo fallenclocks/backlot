@@ -127,7 +127,13 @@ If you install a broken, outdated, or conflicting pack into `<GTA6_ROOT>/Backlot
 ## 5. Single-Player Safety Gate & Clean Teardown
 
 ### Single-Player Safety Gate (Fail-Closed)
-Backlot is strictly a **single-player** framework. Its native bridge enforces a fail-closed anti-cheat and Online-mode gate: if GTA Online or an active anti-cheat session is detected, Backlot refuses to attach hooks or immediately goes dormant.
+Backlot is strictly a **single-player** framework. Its safety gate has three states and treats "cannot tell" as unsafe:
+
+- **Unknown (the starting state).** Only the script-fiber foothold is installed. Backlot asks the game's three session natives each tick and does nothing else: no plugins run, no commands are sent, and the crash handler, graphics hooks and skeleton hooks are not installed.
+- **Confirmed.** All three session natives have answered "not online" for 30 consecutive ticks and no anti-cheat module is loaded. Only now are the remaining hooks installed and the runtime started. If a native later stops answering, the gate drops back to Unknown and Backlot pauses until proof is re-established.
+- **Tripped.** An Online session or anti-cheat module was seen. This is permanent until the game restarts. Every hook becomes a pass-through on its next call, queued commands are discarded, and Backlot issues **no** native calls, not even to restore actors it had changed.
+
+The Studio/CLI status field `single_player_safe` reports the gate: it is `true` only while the gate is Confirmed.
 
 ### Clean Teardown & State Restoration
 Whenever a scene finishes, is aborted by combat/ragdoll/wanted escalation, loses an actor to despawn, or transitions across a save/load boundary, Backlot executes a guaranteed cleanup sequence:

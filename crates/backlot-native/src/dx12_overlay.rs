@@ -1535,12 +1535,9 @@ pub mod win32_dx12 {
         DefWindowProcA(hwnd, msg, wparam, lparam)
     }
 
-    unsafe extern "system" fn hooked_wnd_proc(
-        hwnd: *mut c_void,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize {
+    /// Records one window message into the overlay input queue. Returns `true` when the
+    /// message must be swallowed because a Backlot modal owns input.
+    unsafe fn capture_wnd_message(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> bool {
         let q = global_overlay_queue();
         match msg {
             WM_KILLFOCUS => {
@@ -1556,7 +1553,7 @@ pub mod win32_dx12 {
                     modifiers,
                 ));
                 if q.is_modal_input_swallow() {
-                    return 0;
+                    return true;
                 }
             }
             WM_KEYUP | WM_SYSKEYUP => {
@@ -1568,11 +1565,11 @@ pub mod win32_dx12 {
                     modifiers,
                 ));
                 if q.is_modal_input_swallow() {
-                    return 0;
+                    return true;
                 }
             }
             WM_CHAR if q.is_modal_input_swallow() => {
-                return 0;
+                return true;
             }
             WM_MOUSEMOVE => {
                 let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
@@ -1587,14 +1584,14 @@ pub mod win32_dx12 {
                     0,
                 ));
                 if q.is_modal_input_swallow() {
-                    return 0;
+                    return true;
                 }
             }
             WM_LBUTTONUP => {
                 let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
                 q.push_pointer(OverlayPointerEvent::new(OverlayPointerKind::LeftUp, x, y, 0));
                 if q.is_modal_input_swallow() {
-                    return 0;
+                    return true;
                 }
             }
             WM_MOUSEWHEEL => {
@@ -1607,10 +1604,28 @@ pub mod win32_dx12 {
                     delta,
                 ));
                 if q.is_modal_input_swallow() {
-                    return 0;
+                    return true;
                 }
             }
             _ => {}
+        }
+        false
+    }
+
+    unsafe extern "system" fn hooked_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        // Gate check + panic guard: unless single-player is proved, input is neither recorded
+        // nor swallowed and the message goes straight to the game.
+        let swallow = crate::safety_gate::hook_entry_guard(|| unsafe {
+            capture_wnd_message(hwnd, msg, wparam, lparam)
+        })
+        .unwrap_or(false);
+        if swallow {
+            return 0;
         }
         let orig = ORIG_WNDPROC.load(Ordering::Acquire);
         if orig != 0 {
@@ -1647,26 +1662,31 @@ pub mod win32_dx12 {
         num_command_lists: u32,
         command_lists: *const *mut c_void,
     ) {
-        if !command_queue.is_null() && unsafe { backlot_dx12_is_direct_queue(command_queue) } != 0 {
-            let q_addr = command_queue as usize;
-            let mut already = false;
-            for slot in &DIRECT_QUEUE_RING {
-                if slot.load(Ordering::Acquire) == q_addr {
-                    already = true;
-                    break;
+        let _ = crate::safety_gate::hook_entry_guard(|| {
+            if !command_queue.is_null()
+                && unsafe { backlot_dx12_is_direct_queue(command_queue) } != 0
+            {
+                let q_addr = command_queue as usize;
+                let mut already = false;
+                for slot in &DIRECT_QUEUE_RING {
+                    if slot.load(Ordering::Acquire) == q_addr {
+                        already = true;
+                        break;
+                    }
                 }
+                if !already {
+                    let idx = DIRECT_QUEUE_CURSOR.fetch_add(1, Ordering::Relaxed)
+                        % DIRECT_QUEUE_RING.len();
+                    DIRECT_QUEUE_RING[idx].store(q_addr, Ordering::Release);
+                }
+                let _ = CAPTURED_DIRECT_QUEUE.compare_exchange(
+                    0,
+                    q_addr,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
-            if !already {
-                let idx = DIRECT_QUEUE_CURSOR.fetch_add(1, Ordering::Relaxed) % DIRECT_QUEUE_RING.len();
-                DIRECT_QUEUE_RING[idx].store(q_addr, Ordering::Release);
-            }
-            let _ = CAPTURED_DIRECT_QUEUE.compare_exchange(
-                0,
-                q_addr,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
+        });
         let tramp = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnExecuteCommandLists>(
@@ -1846,100 +1866,104 @@ pub mod win32_dx12 {
         sync_interval: u32,
         flags: u32,
     ) -> i32 {
-        crate::graphics_hook::set_active_render_backend(
-            crate::graphics_hook::ActiveRenderBackend::Dx12,
-        );
-        let _ = try_seh(|| unsafe {
-            maybe_subclass_swapchain_window(swap_chain);
-            refresh_swapchain_viewport(swap_chain);
-        });
+        // Gate check + panic guard around everything Backlot draws. Unless single-player is
+        // proved this is a plain pass-through to the game's own Present.
+        let _ = crate::safety_gate::hook_entry_guard(|| {
+            crate::graphics_hook::set_active_render_backend(
+                crate::graphics_hook::ActiveRenderBackend::Dx12,
+            );
+            let _ = try_seh(|| unsafe {
+                maybe_subclass_swapchain_window(swap_chain);
+                refresh_swapchain_viewport(swap_chain);
+            });
 
-        let q = global_overlay_queue();
-        let queue = select_swapchain_affine_queue(swap_chain);
-        let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
+            let q = global_overlay_queue();
+            let queue = select_swapchain_affine_queue(swap_chain);
+            let orig_exec = ORIG_EXECUTE_LISTS_ADDR.load(Ordering::Acquire) as *mut c_void;
 
-        // 1. Render 3D custom bodies + Tier 2 GPU compute deform BEFORE 2D HUD and BEFORE capture readback.
-        let custom_q = crate::tier2_deform::global_custom_mesh_queue();
-        if custom_q.has_published()
-            && !swap_chain.is_null()
-            && !queue.is_null()
-            && !orig_exec.is_null()
-        {
-            let custom_guard = custom_q.acquire_packet();
-            if !custom_guard.actors.is_empty()
-                && !custom_guard.vertices.is_empty()
-                && !custom_guard.indices.is_empty()
+            // 1. Render 3D custom bodies + Tier 2 GPU compute deform BEFORE 2D HUD and BEFORE capture readback.
+            let custom_q = crate::tier2_deform::global_custom_mesh_queue();
+            if custom_q.has_published()
+                && !swap_chain.is_null()
+                && !queue.is_null()
+                && !orig_exec.is_null()
             {
-                let (vp_w, vp_h) = q.viewport_size();
-                render_custom_meshes_from_packet(
-                    swap_chain,
-                    queue,
-                    orig_exec,
-                    custom_q,
-                    &custom_guard,
-                    vp_w,
-                    vp_h,
-                );
-            }
-            drop(custom_guard);
-        }
-
-        // 2. Acquire SPMC draw-list snapshot and tessellate STRICTLY OUTSIDE `try_seh` so an SEH
-        // fault inside DX12 / driver code NEVER skips Rust `Drop` on the reader guard or `Vec`s!
-        let guard = q.acquire_draw_list();
-        q.record_present_consumed(&guard);
-
-        if !swap_chain.is_null()
-            && !queue.is_null()
-            && !orig_exec.is_null()
-            && !guard.commands.is_empty()
-        {
-            let tess = crate::overlay_tessellator::tessellate_draw_list(&guard);
-            if !tess.vertices.is_empty() && !tess.indices.is_empty() {
-                let (atlas_w, atlas_h, atlas_rgba) = cached_font_atlas();
-                let v_ptr = tess.vertices.as_ptr().cast::<c_void>();
-                let v_len = tess.vertices.len() as u32;
-                let i_ptr = tess.indices.as_ptr();
-                let i_len = tess.indices.len() as u32;
-                let a_ptr = atlas_rgba.as_ptr();
-                let a_w = *atlas_w;
-                let a_h = *atlas_h;
-                let vp_w = tess.viewport_w;
-                let vp_h = tess.viewport_h;
-
-                let render_res = try_seh(|| unsafe {
-                    backlot_dx12_render_overlay(
+                let custom_guard = custom_q.acquire_packet();
+                if !custom_guard.actors.is_empty()
+                    && !custom_guard.vertices.is_empty()
+                    && !custom_guard.indices.is_empty()
+                {
+                    let (vp_w, vp_h) = q.viewport_size();
+                    render_custom_meshes_from_packet(
                         swap_chain,
                         queue,
                         orig_exec,
-                        v_ptr,
-                        v_len,
-                        i_ptr,
-                        i_len,
-                        a_ptr,
-                        a_w,
-                        a_h,
+                        custom_q,
+                        &custom_guard,
                         vp_w,
                         vp_h,
-                    )
-                });
-                if let Ok(ok) = render_res {
-                    if ok != 0 {
-                        q.record_gpu_draw(v_len, i_len);
+                    );
+                }
+                drop(custom_guard);
+            }
+
+            // 2. Acquire SPMC draw-list snapshot and tessellate STRICTLY OUTSIDE `try_seh` so an SEH
+            // fault inside DX12 / driver code NEVER skips Rust `Drop` on the reader guard or `Vec`s!
+            let guard = q.acquire_draw_list();
+            q.record_present_consumed(&guard);
+
+            if !swap_chain.is_null()
+                && !queue.is_null()
+                && !orig_exec.is_null()
+                && !guard.commands.is_empty()
+            {
+                let tess = crate::overlay_tessellator::tessellate_draw_list(&guard);
+                if !tess.vertices.is_empty() && !tess.indices.is_empty() {
+                    let (atlas_w, atlas_h, atlas_rgba) = cached_font_atlas();
+                    let v_ptr = tess.vertices.as_ptr().cast::<c_void>();
+                    let v_len = tess.vertices.len() as u32;
+                    let i_ptr = tess.indices.as_ptr();
+                    let i_len = tess.indices.len() as u32;
+                    let a_ptr = atlas_rgba.as_ptr();
+                    let a_w = *atlas_w;
+                    let a_h = *atlas_h;
+                    let vp_w = tess.viewport_w;
+                    let vp_h = tess.viewport_h;
+
+                    let render_res = try_seh(|| unsafe {
+                        backlot_dx12_render_overlay(
+                            swap_chain,
+                            queue,
+                            orig_exec,
+                            v_ptr,
+                            v_len,
+                            i_ptr,
+                            i_len,
+                            a_ptr,
+                            a_w,
+                            a_h,
+                            vp_w,
+                            vp_h,
+                        )
+                    });
+                    if let Ok(ok) = render_res {
+                        if ok != 0 {
+                            q.record_gpu_draw(v_len, i_len);
+                        }
                     }
                 }
             }
-        }
-        drop(guard);
+            drop(guard);
 
-        if crate::frame_capture::is_frame_capture_active() {
-            crate::frame_capture::on_dx12_present(
-                swap_chain,
-                queue,
-                orig_exec,
-                SUBCLASSED_HWND.load(Ordering::Acquire),
-            );
-        }
+            if crate::frame_capture::is_frame_capture_active() {
+                crate::frame_capture::on_dx12_present(
+                    swap_chain,
+                    queue,
+                    orig_exec,
+                    SUBCLASSED_HWND.load(Ordering::Acquire),
+                );
+            }
+        });
 
         let tramp = ORIG_PRESENT_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
@@ -1960,11 +1984,16 @@ pub mod win32_dx12 {
         new_format: u32,
         flags: u32,
     ) -> i32 {
-        global_overlay_queue().record_resize();
-        backlot_dx12_on_resize_buffers();
-        if width > 0 && height > 0 {
-            global_overlay_queue().set_viewport_size(width, height);
-        }
+        // No gate check here on purpose: releasing Backlot's own back-buffer references must
+        // happen even when the gate is closed, or the game's resize would fail. Panics are
+        // still contained.
+        let _ = std::panic::catch_unwind(|| unsafe {
+            global_overlay_queue().record_resize();
+            backlot_dx12_on_resize_buffers();
+            if width > 0 && height > 0 {
+                global_overlay_queue().set_viewport_size(width, height);
+            }
+        });
         let tramp = ORIG_RESIZE_ADDR.load(Ordering::Acquire);
         if tramp != 0 {
             let orig = core::mem::transmute::<*const c_void, FnSwapChainResizeBuffers>(

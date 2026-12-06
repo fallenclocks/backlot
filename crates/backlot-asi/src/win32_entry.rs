@@ -124,6 +124,7 @@ fn build_bound_strict_bridge(
     let image_base = crate::detect_live_module_base();
 
     let mut ops = backlot_native::Win32Rage9Ops::auto_connected();
+    ops.bind_safety_gate(backlot_native::global_safety_gate());
     backlot_native::Rage9NativeOps::configure_runtime_tables(&mut ops, addr_lib, crossmap, image_base);
     let mut bridge = backlot_native::Rage9Bridge::new_strict(ops);
     bridge.bind_current_thread_as_script_fiber();
@@ -144,6 +145,7 @@ fn run_bound_session_loop(
         backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
         None,
     );
+    session.bind_process_safety_gate(backlot_native::global_safety_gate());
     while !controller.is_shutdown_requested() && !session.is_halted_by_safety_gate() {
         let _ = session.host.bridge.detect_script_vm_reset();
         session.step_once();
@@ -152,9 +154,130 @@ fn run_bound_session_loop(
         }
         frame_yield();
     }
+    // Still on the script fiber here, so an ordinary unload can put the game back. After a
+    // gate trip this is a no-op: a tripped session issues no natives at all.
+    let _ = session.restore_game_state();
     session.shutdown();
     backlot_native::graphics_hook::uninstall_graphics_hooks();
     controller.mark_stopped();
+}
+
+/// Installs what is held back until single-player is proved: the crash handler and the
+/// graphics hooks. Runs on the bootstrap thread, never under the loader lock.
+fn arm_process_hooks(logs_dir: &std::path::Path) {
+    let _ = crate::diagnostics::win32::install_veh_crash_handler(logs_dir.to_path_buf());
+    let summary = backlot_native::graphics_hook::try_install_graphics_hooks(
+        backlot_native::RenderBackendPreference::Auto,
+    );
+    if let Ok(log) = crate::StructuredFileLogger::new(logs_dir, crate::DEFAULT_MAX_LOG_BYTES) {
+        let _ = log.log(
+            "INFO",
+            "gate",
+            &format!(
+                "single-player confirmed; armed crash handler and graphics hooks (dx12={}, vulkan={})",
+                summary.is_dx12_installed(),
+                summary.is_vulkan_installed()
+            ),
+        );
+    }
+}
+
+/// Waits on the bootstrap thread until the gate confirms, then arms the process hooks once.
+/// Gives up without arming when the gate trips, an unload is requested or the session stops.
+fn arm_process_hooks_when_confirmed(
+    controller: &crate::AsiLifecycleController,
+    logs_dir: &std::path::Path,
+) {
+    let gate = backlot_native::global_safety_gate();
+    loop {
+        if gate.is_tripped()
+            || controller.is_shutdown_requested()
+            || controller.state() == crate::AsiLifecycleState::Stopped
+        {
+            return;
+        }
+        if gate.is_confirmed() {
+            arm_process_hooks(logs_dir);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Everything needed to install the skeleton detours later, once the gate confirms.
+struct DeferredSkeletonArming {
+    update_va: u64,
+    fast_pose_va: u64,
+    handle_to_entity_va: u64,
+    layout: backlot_native::SkeletonLayoutSpec,
+    cr_frame: Option<(u64, u64, backlot_native::CrFrameLayoutSpec)>,
+    cr_frame_note: String,
+    queue: Arc<backlot_native::CrSkeletonWriteQueue>,
+}
+
+impl DeferredSkeletonArming {
+    /// Installs the Stage 1 + Stage 2 detours, falling back to Stage 2 only. Returns the
+    /// detour (when one installed) and a line for the log.
+    fn install(self) -> (Option<backlot_native::CrSkeletonUpdateDetour>, String) {
+        let Self {
+            update_va,
+            fast_pose_va,
+            handle_to_entity_va,
+            layout,
+            cr_frame,
+            mut cr_frame_note,
+            queue,
+        } = self;
+        let install_res = if let Some(cf) = cr_frame {
+            match backlot_native::CrSkeletonUpdateDetour::install_with_cr_frame(
+                update_va,
+                fast_pose_va,
+                handle_to_entity_va,
+                layout,
+                Some(cf),
+                Arc::clone(&queue),
+                true,
+            ) {
+                Ok(det) => Ok(det),
+                Err(cf_err) => {
+                    cr_frame_note = format!(
+                        "crFrame=fallback_stage2_only (install_with_cr_frame failed: {cf_err})"
+                    );
+                    backlot_native::CrSkeletonUpdateDetour::install(
+                        update_va,
+                        fast_pose_va,
+                        handle_to_entity_va,
+                        layout,
+                        queue,
+                        true,
+                    )
+                }
+            }
+        } else {
+            backlot_native::CrSkeletonUpdateDetour::install(
+                update_va,
+                fast_pose_va,
+                handle_to_entity_va,
+                layout,
+                queue,
+                true,
+            )
+        };
+        match install_res {
+            Ok(det) => (
+                Some(det),
+                format!(
+                    "crSkeleton::Update=0x{update_va:x}, crFrame::FastPoseAndUpdate=0x{fast_pose_va:x}, handle_to_entity=0x{handle_to_entity_va:x}, hook=armed, {cr_frame_note}"
+                ),
+            ),
+            Err(e) => (
+                None,
+                format!(
+                    "crSkeleton::Update hook install failed (read-only still active): {e} ({cr_frame_note})"
+                ),
+            ),
+        }
+    }
 }
 
 struct DirectFiberSessionState {
@@ -219,21 +342,42 @@ fn try_run_direct_rage_session(
 
     let shared_state: Arc<Mutex<Option<DirectFiberSessionState>>> = Arc::new(Mutex::new(None));
     let fiber_halted = Arc::new(AtomicBool::new(false));
+    let fiber_restored = Arc::new(AtomicBool::new(false));
     let cb_state = Arc::clone(&shared_state);
     let cb_halted = Arc::clone(&fiber_halted);
+    let cb_restored = Arc::clone(&fiber_restored);
 
+    // This detour is the only foothold installed before single-player is proved. Until the
+    // gate confirms, all it does is tick a session that probes the session natives.
     let mut detour = backlot_native::DirectScriptFiberDetour::install(
         player_ped_va,
         Box::new(move |_player_ped| {
-            if controller.is_shutdown_requested() || cb_halted.load(Ordering::Acquire) {
+            if cb_halted.load(Ordering::Acquire) || cb_restored.load(Ordering::Acquire) {
                 return;
             }
-            let Ok(mut guard) = cb_state.try_lock() else {
-                return;
+            let mut guard = match cb_state.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    // An earlier tick panicked while holding the session. Its state can no
+                    // longer be trusted, so close the gate for good instead of going quiet.
+                    backlot_native::global_safety_gate().trip();
+                    cb_halted.store(true, Ordering::Release);
+                    return;
+                }
             };
             let Some(st) = guard.as_mut() else {
                 return;
             };
+            if controller.is_shutdown_requested() {
+                // An unload was requested. Put the game back while still on the script
+                // fiber; off it the bridge rejects every native.
+                if st.fiber_bound {
+                    let _ = st.session.restore_game_state();
+                }
+                cb_restored.store(true, Ordering::Release);
+                return;
+            }
 
             // Deduplicate strictly once per host game frame via GET_FRAME_COUNT.
             if let Some(get_frame) = frame_count_fn {
@@ -276,8 +420,10 @@ fn try_run_direct_rage_session(
         addr_lib,
         image_base,
     );
+    ops.bind_safety_gate(backlot_native::global_safety_gate());
 
-    let mut cr_skeleton_detour: Option<backlot_native::CrSkeletonUpdateDetour> = None;
+    // The skeleton detours are discovered now but installed only after the gate confirms.
+    let mut deferred_skeleton: Option<DeferredSkeletonArming> = None;
     let mut cr_skeleton_log_msg = String::from("crSkeleton=unconfigured");
     let mut cr_frame_log_msg = String::from("crFrame=unverified_skip");
     if profile.skeleton_layout.is_verified() {
@@ -307,7 +453,7 @@ fn try_run_direct_rage_session(
                             let exprs_va = image_base.wrapping_add(f_syms.exprs_task_rva);
                             let expr_va = image_base.wrapping_add(f_syms.expr_task_rva);
                             cr_frame_log_msg = format!(
-                                "crFrame=armed (exprs=0x{exprs_va:x} rva=0x{:x}, expr=0x{expr_va:x} rva=0x{:x}, pose_rva=0x{:x})",
+                                "crFrame=resolved (exprs=0x{exprs_va:x} rva=0x{:x}, expr=0x{expr_va:x} rva=0x{:x}, pose_rva=0x{:x})",
                                 f_syms.exprs_task_rva,
                                 f_syms.expr_task_rva,
                                 f_syms.pose_task_rva
@@ -329,58 +475,21 @@ fn try_run_direct_rage_session(
                     None
                 };
 
-                let install_res = if let Some(cf) = cr_frame_cfg {
-                    match backlot_native::CrSkeletonUpdateDetour::install_with_cr_frame(
-                        update_va,
-                        fast_pose_va,
-                        handle_to_entity_va,
-                        profile.skeleton_layout,
-                        Some(cf),
-                        Arc::clone(&queue_arc),
-                        true,
-                    ) {
-                        Ok(det) => Ok(det),
-                        Err(cf_err) => {
-                            cr_frame_log_msg = format!(
-                                "crFrame=fallback_stage2_only (install_with_cr_frame failed: {cf_err})"
-                            );
-                            backlot_native::CrSkeletonUpdateDetour::install(
-                                update_va,
-                                fast_pose_va,
-                                handle_to_entity_va,
-                                profile.skeleton_layout,
-                                queue_arc,
-                                true,
-                            )
-                        }
-                    }
-                } else {
-                    backlot_native::CrSkeletonUpdateDetour::install(
-                        update_va,
-                        fast_pose_va,
-                        handle_to_entity_va,
-                        profile.skeleton_layout,
-                        queue_arc,
-                        true,
-                    )
-                };
-
-                match install_res {
-                    Ok(sk_det) => {
-                        cr_skeleton_log_msg = format!(
-                            "crSkeleton::Update=0x{update_va:x} (rva=0x{:x}), crFrame::FastPoseAndUpdate=0x{fast_pose_va:x} (rva=0x{:x}), handle_to_entity=0x{handle_to_entity_va:x} (rva=0x{:x}), hook=armed, {cr_frame_log_msg}",
-                            syms.cr_skeleton_update_rva,
-                            syms.cr_frame_fast_pose_rva,
-                            syms.handle_to_entity_rva
-                        );
-                        cr_skeleton_detour = Some(sk_det);
-                    }
-                    Err(e) => {
-                        cr_skeleton_log_msg = format!(
-                            "crSkeleton::Update hook install failed (read-only still active): {e} ({cr_frame_log_msg})"
-                        );
-                    }
-                }
+                cr_skeleton_log_msg = format!(
+                    "crSkeleton::Update=0x{update_va:x} (rva=0x{:x}), crFrame::FastPoseAndUpdate=0x{fast_pose_va:x} (rva=0x{:x}), handle_to_entity=0x{handle_to_entity_va:x} (rva=0x{:x}), hook=deferred_until_gate_confirms",
+                    syms.cr_skeleton_update_rva,
+                    syms.cr_frame_fast_pose_rva,
+                    syms.handle_to_entity_rva
+                );
+                deferred_skeleton = Some(DeferredSkeletonArming {
+                    update_va,
+                    fast_pose_va,
+                    handle_to_entity_va,
+                    layout: profile.skeleton_layout,
+                    cr_frame: cr_frame_cfg,
+                    cr_frame_note: cr_frame_log_msg.clone(),
+                    queue: queue_arc,
+                });
             }
             Err(e) => {
                 cr_skeleton_log_msg = format!("crSkeleton symbol discovery skipped: {e}");
@@ -389,13 +498,14 @@ fn try_run_direct_rage_session(
     }
 
     let bridge = backlot_native::Rage9Bridge::new_strict(ops);
-    let session = crate::LiveBootstrapSession::start(
+    let mut session = crate::LiveBootstrapSession::start(
         bridge,
         game_root.to_path_buf(),
         exe_name,
         backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
         None,
     );
+    session.bind_process_safety_gate(backlot_native::global_safety_gate());
 
     if let Ok(log) =
         crate::StructuredFileLogger::new(&paths.logs_dir, crate::DEFAULT_MAX_LOG_BYTES)
@@ -404,10 +514,10 @@ fn try_run_direct_rage_session(
             "INFO",
             "fiber",
             &format!(
-                "DirectRage self-reliant script-fiber armed (natives={native_count}, target=PLAYER_PED_ID, trampoline=0x{trampoline_va:x}, ScriptHookRDR2=not_required, {cr_skeleton_log_msg})"
+                "DirectRage script-fiber foothold installed; everything else waits for the safety gate (natives={native_count}, target=PLAYER_PED_ID, trampoline=0x{trampoline_va:x}, ScriptHookRDR2=not_required, {cr_skeleton_log_msg})"
             ),
         );
-        let cf_level = if cr_frame_log_msg.starts_with("crFrame=armed") {
+        let cf_level = if cr_frame_log_msg.starts_with("crFrame=resolved") {
             "INFO"
         } else {
             "WARN"
@@ -424,8 +534,42 @@ fn try_run_direct_rage_session(
     }
     detour.activate();
 
+    // Staged arming: the crash handler, the graphics hooks and the skeleton detours go in
+    // only once the session has proved single-player. A later trip makes every hook entry a
+    // pass-through at once (each reads the gate), so the uninstall below is not time-critical.
+    let gate = backlot_native::global_safety_gate();
+    let mut cr_skeleton_detour: Option<backlot_native::CrSkeletonUpdateDetour> = None;
+    let mut armed = false;
     while !controller.is_shutdown_requested() && !fiber_halted.load(Ordering::Acquire) {
+        if !armed && gate.is_confirmed() {
+            armed = true;
+            arm_process_hooks(&paths.logs_dir);
+            if let Some(plan) = deferred_skeleton.take() {
+                let (det, msg) = plan.install();
+                cr_skeleton_detour = det;
+                if let Ok(log) =
+                    crate::StructuredFileLogger::new(&paths.logs_dir, crate::DEFAULT_MAX_LOG_BYTES)
+                {
+                    let level = if cr_skeleton_detour.is_some() { "INFO" } else { "WARN" };
+                    let _ = log.log(level, "cr_skeleton", &msg);
+                }
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // On an ordinary unload, give the script fiber a moment to put the game back before the
+    // foothold goes away. Skipped after a trip, where nothing may be restored through natives.
+    if controller.is_shutdown_requested()
+        && !fiber_halted.load(Ordering::Acquire)
+        && gate.is_confirmed()
+    {
+        for _ in 0..50 {
+            if fiber_restored.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     if let Some(mut sk_det) = cr_skeleton_detour.take() {
@@ -504,11 +648,9 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
             return;
         }
 
-        let _ = crate::diagnostics::win32::install_veh_crash_handler(paths.logs_dir.clone());
-
-        let _ = backlot_native::graphics_hook::try_install_graphics_hooks(
-            backlot_native::RenderBackendPreference::Auto,
-        );
+        // Nothing is hooked here. The module and launch-flag check above cannot prove
+        // single-player, so the crash handler and graphics hooks wait for the safety gate,
+        // which only the running session can confirm from the session natives.
         if let Some(sh) = backlot_native::ScriptHookRdr2Exports::try_connect_loaded() {
             SH_UNREGISTER_FN.store(sh.script_unregister as usize, Ordering::Release);
             let slot = FIBER_BOOTSTRAP_CTX.get_or_init(|| Mutex::new(None));
@@ -525,6 +667,7 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
                 DLL_HINSTANCE.load(Ordering::Acquire) as *mut c_void
             };
             (sh.script_register)(hinst, backlot_script_main);
+            arm_process_hooks_when_confirmed(controller, &paths.logs_dir);
             return;
         }
 

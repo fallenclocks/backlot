@@ -17,6 +17,7 @@ pub mod native_invoker;
 pub mod overlay_tessellator;
 pub mod ragdoll_bounds;
 pub mod rdr2_natives;
+pub mod safety_gate;
 pub mod scripthook_rdr2;
 pub mod seh;
 pub mod tier2_deform;
@@ -178,6 +179,8 @@ use backlot_bridge::{
     WorldProbeRequest, WorldProbeShape, WorldSnapshot, RIG_CALIBRATION_SCHEMA_VERSION,
 };
 pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
+pub use backlot_bridge::{GateState, SafetyGate, SessionProbe};
+pub use safety_gate::{global_safety_gate, hook_entry_guard, hooks_permitted};
 
 /// Data-driven engine target profile separating game-specific AddressLib and NativeCrossmap
 /// tables from the core engine. Defaults to GTA VI (`rage9`), with an optional RDR2 (`rage8`)
@@ -912,6 +915,16 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
 
     fn is_online_session_active(&mut self) -> bool {
         false
+    }
+
+    /// Three-valued session probe for the fail-closed safety gate. The default never claims
+    /// single-player; a backend has to prove it.
+    fn probe_session(&mut self) -> SessionProbe {
+        if self.is_online_session_active() {
+            SessionProbe::Online
+        } else {
+            SessionProbe::Unknown
+        }
     }
 
     fn backend_mode_label(&self) -> &'static str {
@@ -2517,6 +2530,15 @@ impl Rage9NativeOps for StubNativeOps {
 
     fn is_online_session_active(&mut self) -> bool {
         self.online_session_active
+    }
+
+    fn probe_session(&mut self) -> SessionProbe {
+        // The headless stub is its own world: its answer is definitive.
+        if self.online_session_active {
+            SessionProbe::Online
+        } else {
+            SessionProbe::SinglePlayer
+        }
     }
 
     fn export_rig_calibration(
@@ -4165,11 +4187,20 @@ pub fn build_rig_calibration_from_snapshot(
     }
 }
 
+/// The only natives a live backend may call before the safety gate confirms single-player.
+const SESSION_PROBE_NATIVES: [u64; 3] = [
+    rdr2_natives::NETWORK_IS_SESSION_STARTED,
+    rdr2_natives::NETWORK_IS_IN_SESSION,
+    rdr2_natives::NETWORK_IS_GAME_IN_PROGRESS,
+];
+
 /// RAGE 8/9 native ops adapter supporting `ScriptHookRdr2`, `DirectRage`, and deterministic
 /// `StubFallback` execution. All live native calls execute inside MSVC SEH + script-fiber guards.
 #[derive(Debug)]
 pub struct Win32Rage9Ops {
     mode: LiveBackendMode,
+    /// When bound, every live native call is refused unless this gate allows it.
+    safety_gate: Option<&'static SafetyGate>,
     inner: StubNativeOps,
     scripthook: Option<crate::scripthook_rdr2::ScriptHookRdr2Exports>,
     direct_natives: LiveNativeHandlerTable,
@@ -4279,6 +4310,7 @@ impl Win32Rage9Ops {
         }
         Self {
             mode: LiveBackendMode::StubFallback,
+            safety_gate: None,
             inner: StubNativeOps::default(),
             scripthook: None,
             direct_natives: LiveNativeHandlerTable::new(),
@@ -5279,8 +5311,28 @@ impl Win32Rage9Ops {
             .unwrap_or(canonical_hash)
     }
 
+    /// Binds the process safety gate. From then on no native reaches the game unless the gate
+    /// is confirmed; while it is still unknown only the three session-probe natives pass.
+    pub fn bind_safety_gate(&mut self, gate: &'static SafetyGate) {
+        self.safety_gate = Some(gate);
+    }
+
+    fn gate_allows_native(&self, canonical_hash: u64) -> bool {
+        let Some(gate) = self.safety_gate else {
+            return true;
+        };
+        match gate.state() {
+            GateState::Confirmed => true,
+            GateState::Unknown => SESSION_PROBE_NATIVES.contains(&canonical_hash),
+            GateState::Tripped => false,
+        }
+    }
+
     #[allow(unsafe_code)]
     fn call_native_readonly(&self, canonical_hash: u64, args: &[u64]) -> Option<[u64; 3]> {
+        if !self.gate_allows_native(canonical_hash) {
+            return None;
+        }
         match self.mode {
             LiveBackendMode::StubFallback => None,
             LiveBackendMode::ScriptHookRdr2 => {
@@ -5734,6 +5786,22 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
         }
         false
+    }
+
+    fn probe_session(&mut self) -> SessionProbe {
+        if self.mode == LiveBackendMode::StubFallback {
+            // Loaded but not attached: there is nothing to ask, so nothing is proved.
+            return if self.inner.is_online_session_active() {
+                SessionProbe::Online
+            } else {
+                SessionProbe::Unknown
+            };
+        }
+        let answers = SESSION_PROBE_NATIVES.map(|hash| {
+            self.call_native_readonly(hash, &[])
+                .map(|r| (r[0] & 0xFFFF_FFFF) != 0)
+        });
+        SessionProbe::from_answers(&answers)
     }
 
     fn backend_mode_label(&self) -> &'static str {
@@ -11543,6 +11611,14 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         self.ops.is_online_session_active()
     }
 
+    fn probe_session(&mut self) -> SessionProbe {
+        if !self.check_fiber_affinity() {
+            // Off the script fiber no native can be asked, so nothing is proved.
+            return SessionProbe::Unknown;
+        }
+        self.ops.probe_session()
+    }
+
     fn backend_mode_label(&self) -> &'static str {
         self.ops.backend_mode_label()
     }
@@ -13006,6 +13082,102 @@ mod tests {
         let mut direct_ops = Win32Rage9Ops::from_direct_natives(table, Some(cm), None, 0);
         assert_eq!(direct_ops.mode(), LiveBackendMode::DirectRage);
         assert!(direct_ops.is_online_session_active());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn session_probe_never_reads_unanswered_natives_as_single_player() {
+        unsafe extern "C" fn answers_zero(ctx: *mut ScrNativeCallContext) {
+            unsafe { &mut *ctx }.set_result_u64(0);
+        }
+        unsafe extern "C" fn answers_one(ctx: *mut ScrNativeCallContext) {
+            unsafe { &mut *ctx }.set_result_u64(1);
+        }
+
+        // No session native resolves: the old check said "not online"; the probe says "unknown".
+        let mut ops = Win32Rage9Ops::from_direct_natives(LiveNativeHandlerTable::new(), None, None, 0);
+        assert!(!ops.is_online_session_active());
+        assert_eq!(ops.probe_session(), SessionProbe::Unknown);
+
+        // One of three answering is still not proof.
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(crate::rdr2_natives::NETWORK_IS_SESSION_STARTED, answers_zero);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        assert_eq!(ops.probe_session(), SessionProbe::Unknown);
+
+        // All three answering "no" is.
+        let mut table = LiveNativeHandlerTable::new();
+        for hash in SESSION_PROBE_NATIVES {
+            table.register(hash, answers_zero);
+        }
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        assert_eq!(ops.probe_session(), SessionProbe::SinglePlayer);
+
+        // Any "yes" wins, even when the others do not answer.
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(crate::rdr2_natives::NETWORK_IS_IN_SESSION, answers_one);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        assert_eq!(ops.probe_session(), SessionProbe::Online);
+
+        // Loaded but not attached proves nothing, and off the script fiber nothing can be asked.
+        let mut stub = Win32Rage9Ops::new_stub_fallback();
+        assert_eq!(stub.probe_session(), SessionProbe::Unknown);
+        let mut strict = Rage9Bridge::new_strict(StubNativeOps::default());
+        assert_eq!(GameBridge::probe_session(&mut strict), SessionProbe::Unknown);
+        strict.bind_current_thread_as_script_fiber();
+        assert_eq!(GameBridge::probe_session(&mut strict), SessionProbe::SinglePlayer);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn bound_safety_gate_refuses_natives_until_confirmed_and_after_a_trip() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static OTHER_CALLS: AtomicU32 = AtomicU32::new(0);
+        static GATE: SafetyGate = SafetyGate::new(2);
+
+        unsafe extern "C" fn answers_zero(ctx: *mut ScrNativeCallContext) {
+            unsafe { &mut *ctx }.set_result_u64(0);
+        }
+        unsafe extern "C" fn other_native(ctx: *mut ScrNativeCallContext) {
+            OTHER_CALLS.fetch_add(1, Ordering::SeqCst);
+            unsafe { &mut *ctx }.set_result_u64(7);
+        }
+
+        let mut table = LiveNativeHandlerTable::new();
+        for hash in SESSION_PROBE_NATIVES {
+            table.register(hash, answers_zero);
+        }
+        table.register(crate::rdr2_natives::GET_ENTITY_HEALTH, other_native);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        ops.bind_safety_gate(&GATE);
+
+        // Unknown: the probe natives pass, nothing else does.
+        assert_eq!(GATE.state(), GateState::Unknown);
+        assert_eq!(ops.probe_session(), SessionProbe::SinglePlayer);
+        assert!(ops
+            .call_native_readonly(crate::rdr2_natives::GET_ENTITY_HEALTH, &[])
+            .is_none());
+        assert_eq!(OTHER_CALLS.load(Ordering::SeqCst), 0);
+
+        // Confirmed: everything passes.
+        GATE.observe(SessionProbe::SinglePlayer, false);
+        GATE.observe(SessionProbe::SinglePlayer, false);
+        assert!(GATE.is_confirmed());
+        assert_eq!(
+            ops.call_native_readonly(crate::rdr2_natives::GET_ENTITY_HEALTH, &[])
+                .map(|r| r[0]),
+            Some(7)
+        );
+        assert_eq!(OTHER_CALLS.load(Ordering::SeqCst), 1);
+
+        // Tripped: nothing reaches the game, not even the probe.
+        GATE.trip();
+        assert!(ops
+            .call_native_readonly(crate::rdr2_natives::GET_ENTITY_HEALTH, &[])
+            .is_none());
+        assert_eq!(ops.probe_session(), SessionProbe::Unknown);
+        assert_eq!(OTHER_CALLS.load(Ordering::SeqCst), 1);
     }
 
     #[test]

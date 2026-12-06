@@ -122,9 +122,23 @@ pub trait GameBridge: Send + 'static {
         results
     }
 
-    /// Returns `true` when an online / multiplayer network session is active (fail-closed safety gate).
+    /// Returns `true` when an online / multiplayer network session is active.
+    ///
+    /// `false` only means "not seen". The safety gate must use [`GameBridge::probe_session`],
+    /// which can also say "cannot tell".
     fn is_online_session_active(&mut self) -> bool {
         false
+    }
+
+    /// Three-valued session probe for the fail-closed safety gate.
+    ///
+    /// The default never claims single-player: a backend has to prove it by overriding this.
+    fn probe_session(&mut self) -> crate::SessionProbe {
+        if self.is_online_session_active() {
+            crate::SessionProbe::Online
+        } else {
+            crate::SessionProbe::Unknown
+        }
     }
 
     /// Short human-readable label for the active execution backend (`mock`, `stub`, `scripthook`, `direct_rage`).

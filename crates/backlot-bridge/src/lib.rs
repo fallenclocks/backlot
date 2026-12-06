@@ -13,6 +13,7 @@ pub mod ipc;
 pub mod mock;
 pub mod paths;
 pub mod perception;
+pub mod safety_gate;
 pub mod snapshot_buffer;
 pub mod streaming;
 pub mod trace;
@@ -38,6 +39,7 @@ pub use bones::{
     SKEL_R_FINGER41, SKEL_R_FINGER42, SKEL_R_FINGER43,
 };
 pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
+pub use safety_gate::{GateState, SafetyGate, SessionProbe};
 pub use calibration::{
     CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, GraspArchetype, PropGeometry,
     RigCalibration, SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,

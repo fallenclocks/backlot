@@ -258,6 +258,11 @@ pub struct MockBridge {
     recorder: Option<TraceRecorder>,
     last_snapshot_hash: u64,
     pub online_session_active: bool,
+    /// When set, [`GameBridge::probe_session`] returns this instead of deriving it from
+    /// `online_session_active` (lets tests model a backend that cannot tell).
+    pub session_probe_override: Option<crate::SessionProbe>,
+    /// Total commands ever handed to `execute_commands` (lets tests prove nothing was sent).
+    pub executed_command_total: u64,
     stream_ledger: ResourceStreamLedger,
     stream_countdowns: BTreeMap<StreamResourceKey, u8>,
     interception_pipeline: EventInterceptionPipeline,
@@ -338,6 +343,8 @@ impl MockBridge {
             recorder: None,
             last_snapshot_hash: 0,
             online_session_active: false,
+            session_probe_override: None,
+            executed_command_total: 0,
             stream_ledger: ResourceStreamLedger::new(),
             stream_countdowns: BTreeMap::new(),
             interception_pipeline: EventInterceptionPipeline::default(),
@@ -2456,6 +2463,9 @@ impl GameBridge for MockBridge {
 
     fn execute_commands(&mut self, tick: TickId, cmds: &[StampedCommand]) -> u32 {
         let mut dropped_stale = 0u32;
+        self.executed_command_total = self
+            .executed_command_total
+            .saturating_add(cmds.len() as u64);
 
         for stamped in cmds {
             match stamped.command.domain() {
@@ -2565,6 +2575,17 @@ impl GameBridge for MockBridge {
 
     fn is_online_session_active(&mut self) -> bool {
         self.online_session_active
+    }
+
+    fn probe_session(&mut self) -> crate::SessionProbe {
+        if let Some(forced) = self.session_probe_override {
+            return forced;
+        }
+        if self.online_session_active {
+            crate::SessionProbe::Online
+        } else {
+            crate::SessionProbe::SinglePlayer
+        }
     }
 
     fn capture_world_perception(

@@ -1611,7 +1611,10 @@ mod win32 {
             && WRITE_ENABLED.load(Ordering::Relaxed)
             && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
         {
-            apply_pre_expression_for_task(task, true);
+            // Gate check + panic guard: pass straight through unless single-player is proved.
+            let _ = crate::safety_gate::hook_entry_guard(|| {
+                apply_pre_expression_for_task(task, true);
+            });
         }
         let orig_va = ORIG_EXPRS_TASK_TRAMPOLINE_VA.load(Ordering::Acquire);
         let ret = if orig_va != 0 {
@@ -1633,7 +1636,9 @@ mod win32 {
             && WRITE_ENABLED.load(Ordering::Relaxed)
             && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
         {
-            apply_pre_expression_for_task(task, false);
+            let _ = crate::safety_gate::hook_entry_guard(|| {
+                apply_pre_expression_for_task(task, false);
+            });
         }
         let orig_va = ORIG_EXPR_TASK_TRAMPOLINE_VA.load(Ordering::Acquire);
         let ret = if orig_va != 0 {
@@ -1662,7 +1667,8 @@ mod win32 {
             && WRITE_ENABLED.load(Ordering::Relaxed)
             && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire);
         let st2 = if fallback_active {
-            apply_overrides_to_live_skeleton(skel, false)
+            crate::safety_gate::hook_entry_guard(|| apply_overrides_to_live_skeleton(skel, false))
+                .unwrap_or_default()
         } else {
             Stage2SkeletonApplyResult::default()
         };
@@ -1673,7 +1679,9 @@ mod win32 {
                 core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(orig_va as usize);
             orig(skel);
             if fallback_active && st2.matched {
-                run_live_pelvis_offset_and_ik(skel, false, orig);
+                let _ = crate::safety_gate::hook_entry_guard(|| {
+                    run_live_pelvis_offset_and_ik(skel, false, orig);
+                });
             }
         }
 
@@ -1702,33 +1710,39 @@ mod win32 {
             && WRITE_ENABLED.load(Ordering::Relaxed)
             && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
         {
-            let st2 = apply_overrides_to_live_skeleton(skel, true);
-            let orig_upd_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
-            if orig_upd_va != 0 {
-                let orig_upd: unsafe extern "C" fn(*mut c_void) =
-                    core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(
-                        orig_upd_va as usize,
-                    );
-                // Only rebuild `m_ObjectTransforms` if Stage 2 actually wrote bones (skipping the
-                // redundant FK rebuild when Stage 1 already covered 100% of bones!).
-                if st2.total_written() > 0 {
-                    orig_upd(skel);
-                }
-                // Run arm-vs-torso/coat/gunbelt self-collision pushout whenever Stage 1 or Stage 2
-                // drove the actor; rebuild object transforms once only if an arm was pushed clear.
-                if st2.pre_expr_ran || st2.total_written() > 0 {
-                    if let Some(ref sc) = st2.self_collision {
-                        if run_live_self_collision(skel, sc) > 0 {
-                            orig_upd(skel);
+            // Everything Backlot does after the game's own pose runs under the gate check and
+            // panic guard; when the gate is not confirmed this entry is a plain pass-through.
+            let _ = crate::safety_gate::hook_entry_guard(|| {
+                let st2 = apply_overrides_to_live_skeleton(skel, true);
+                let orig_upd_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
+                if orig_upd_va != 0 {
+                    let orig_upd: unsafe extern "C" fn(*mut c_void) =
+                        core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(
+                            orig_upd_va as usize,
+                        );
+                    // Only rebuild `m_ObjectTransforms` if Stage 2 actually wrote bones (skipping
+                    // the redundant FK rebuild when Stage 1 already covered 100% of bones!).
+                    if st2.total_written() > 0 {
+                        orig_upd(skel);
+                    }
+                    // Run arm-vs-torso/coat/gunbelt self-collision pushout whenever Stage 1 or
+                    // Stage 2 drove the actor; rebuild object transforms once only if an arm was
+                    // pushed clear.
+                    if st2.pre_expr_ran || st2.total_written() > 0 {
+                        if let Some(ref sc) = st2.self_collision {
+                            if run_live_self_collision(skel, sc) > 0 {
+                                orig_upd(skel);
+                            }
                         }
                     }
+                    // Run live Stage-2 pelvis offset + analytic 2-bone IK pins (including Level-0
+                    // foot-lock grounding pins with flat-boot leveling) on up-to-date
+                    // `object_transforms`.
+                    if st2.matched {
+                        run_live_pelvis_offset_and_ik(skel, true, orig_upd);
+                    }
                 }
-                // Run live Stage-2 pelvis offset + analytic 2-bone IK pins (including Level-0
-                // foot-lock grounding pins with flat-boot leveling) on up-to-date `object_transforms`.
-                if st2.matched {
-                    run_live_pelvis_offset_and_ik(skel, true, orig_upd);
-                }
-            }
+            });
         }
 
         IN_FLIGHT_DETOUR_CALLS.fetch_sub(1, Ordering::Release);
