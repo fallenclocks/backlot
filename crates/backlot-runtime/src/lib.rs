@@ -1285,9 +1285,18 @@ impl DrainedIpcDevtools {
 #[derive(Debug, Clone)]
 struct LiveCustomBodyEntry {
     asset: Arc<BodyMeshAsset>,
+    /// The author asked for the vanilla actor to be hidden behind this body.
     hide_vanilla: bool,
     cutaway_mode: bool,
+    /// Backlot has hidden the vanilla actor through a native and has not shown it again yet.
+    /// Only ever true while the custom body is being drawn in its place.
+    vanilla_hidden: bool,
 }
+
+/// How many ticks may pass without the renderer reporting a custom-mesh draw before a hidden
+/// vanilla actor is shown again. The render thread and the script fiber are not in lockstep, so
+/// a tick or two without a new draw is normal; longer than this means nothing is drawing.
+const CUSTOM_BODY_DRAW_GRACE_TICKS: u64 = 8;
 
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
 /// `SceneRunner` (sync main tick), an off-thread `ActorSim` (1Hz over `SnapshotWriter` +
@@ -1451,6 +1460,10 @@ pub struct RuntimeHost<B: GameBridge> {
     loaded_plugins: Vec<LoadedPluginSet>,
     active_custom_bodies: BTreeMap<EntityHandle, LiveCustomBodyEntry>,
     last_custom_mesh_nonempty: bool,
+    /// Renderer draw counter last seen, and the tick it last moved on. See
+    /// [`Self::sync_vanilla_visibility`].
+    custom_mesh_draws_seen: u64,
+    custom_mesh_draw_tick: Option<TickId>,
     curr_tier2_snapshot: backlot_native::Tier2DeformSnapshot,
     prev_tier2_snapshot: backlot_native::Tier2DeformSnapshot,
     prompt_page_index: usize,
@@ -1695,6 +1708,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             loaded_plugins: Vec::new(),
             active_custom_bodies: BTreeMap::new(),
             last_custom_mesh_nonempty: false,
+            custom_mesh_draws_seen: backlot_native::global_custom_mesh_queue()
+                .custom_draws_completed(),
+            custom_mesh_draw_tick: None,
             curr_tier2_snapshot: backlot_native::Tier2DeformSnapshot::with_fixed_capacity(),
             prev_tier2_snapshot: backlot_native::Tier2DeformSnapshot::with_fixed_capacity(),
             prompt_page_index: 0,
@@ -1717,17 +1733,55 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.last_foley_params
     }
 
-    fn set_actor_native_visibility(&mut self, actor: EntityHandle, visible: bool) {
+    /// Shows or hides the vanilla actor. Returns whether the bridge reported the native as
+    /// issued; off the script fiber or behind a closed safety gate it is rejected.
+    fn set_actor_native_visibility(bridge: &mut B, actor: EntityHandle, visible: bool) -> bool {
         if actor.raw == 0 {
-            return;
+            return false;
         }
-        let _ = self.bridge.invoke_live_native(
-            "SET_ENTITY_VISIBLE",
-            &[
-                backlot_bridge::ipc::LiveNativeArg::Int(i64::from(actor.raw)),
-                backlot_bridge::ipc::LiveNativeArg::Bool(visible),
-            ],
-        );
+        bridge
+            .invoke_live_native(
+                "SET_ENTITY_VISIBLE",
+                &[
+                    backlot_bridge::ipc::LiveNativeArg::Int(i64::from(actor.raw)),
+                    backlot_bridge::ipc::LiveNativeArg::Bool(visible),
+                ],
+            )
+            .ok
+    }
+
+    /// Hides a vanilla actor only while its custom body is really on screen, and shows it again
+    /// the moment that stops being true.
+    ///
+    /// "On screen" needs both halves: this tick's packet carries the actor (`drawn`, indexed by
+    /// draw slot), and the renderer is reporting completed custom-mesh draws. Without the
+    /// second half a body that is published but never rendered (no DX12 present hook, or a
+    /// policy the renderer rejects) would leave the actor invisible with nothing in its place.
+    fn sync_vanilla_visibility(
+        &mut self,
+        tick: TickId,
+        drawn: &[bool; backlot_native::MAX_TIER2_ACTORS],
+    ) {
+        let draws = backlot_native::global_custom_mesh_queue().custom_draws_completed();
+        if draws != self.custom_mesh_draws_seen {
+            self.custom_mesh_draws_seen = draws;
+            self.custom_mesh_draw_tick = Some(tick);
+        }
+        let renderer_drawing = self
+            .custom_mesh_draw_tick
+            .is_some_and(|seen| tick.abs_diff(seen) <= CUSTOM_BODY_DRAW_GRACE_TICKS);
+        for (draw_slot, (&actor, entry)) in self.active_custom_bodies.iter_mut().enumerate() {
+            let want_hidden = entry.hide_vanilla
+                && renderer_drawing
+                && drawn.get(draw_slot).copied().unwrap_or(false);
+            // The flag follows the game, not the wish: it only changes when the native went
+            // through, so a rejected "show" is retried on the next tick.
+            if want_hidden != entry.vanilla_hidden
+                && Self::set_actor_native_visibility(&mut self.bridge, actor, !want_hidden)
+            {
+                entry.vanilla_hidden = want_hidden;
+            }
+        }
     }
 
     fn resolve_custom_body_actor(&self, actor_handle_req: u64) -> Option<EntityHandle> {
@@ -1849,8 +1903,8 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         let Some(raw_path) = bmesh_path else {
             let removed = self.active_custom_bodies.remove(&actor_h);
-            if removed.as_ref().is_some_and(|e| e.hide_vanilla) {
-                self.set_actor_native_visibility(actor_h, true);
+            if removed.as_ref().is_some_and(|e| e.vanilla_hidden) {
+                Self::set_actor_native_visibility(&mut self.bridge, actor_h, true);
             }
             if self.active_custom_bodies.is_empty() {
                 let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
@@ -1899,13 +1953,20 @@ impl<B: GameBridge> RuntimeHost<B> {
         let vertex_count = asset.vertices.len() as u32;
         let morph_count = asset.morphs.len() as u16;
         let resolved_str = resolved.display().to_string();
-        self.set_actor_native_visibility(actor_h, !hide_vanilla);
+        // Binding never hides the vanilla actor by itself. `publish_custom_meshes` hides it once
+        // the body is being drawn, and un-hides an actor a replaced body had hidden if this one
+        // is not.
+        let vanilla_hidden = self
+            .active_custom_bodies
+            .get(&actor_h)
+            .is_some_and(|e| e.vanilla_hidden);
         self.active_custom_bodies.insert(
             actor_h,
             LiveCustomBodyEntry {
                 asset: Arc::new(asset),
                 hide_vanilla,
                 cutaway_mode,
+                vanilla_hidden,
             },
         );
         self.publish_custom_meshes(self.last_tick);
@@ -1918,13 +1979,32 @@ impl<B: GameBridge> RuntimeHost<B> {
             morph_count,
             gpu_compute_active: backlot_native::global_custom_mesh_queue().is_gpu_compute_active(),
             message: format!(
-                "bound custom body `{}` to actor {} (hide_vanilla={}, cutaway={})",
-                resolved_str, actor_h.raw, hide_vanilla, cutaway_mode
+                "bound custom body `{}` to actor {} (hide_vanilla={}, cutaway={}){}",
+                resolved_str,
+                actor_h.raw,
+                hide_vanilla,
+                cutaway_mode,
+                if hide_vanilla {
+                    "; the vanilla actor is hidden only while the custom body is drawn"
+                } else {
+                    ""
+                }
             ),
         }
     }
 
     fn publish_custom_meshes(&mut self, tick: TickId) {
+        let drawn = self.publish_custom_mesh_packet(tick);
+        self.sync_vanilla_visibility(tick, &drawn);
+    }
+
+    /// Publishes this tick's custom-mesh packet and reports, per draw slot (the position of the
+    /// body in `active_custom_bodies`), whether that body is in it.
+    fn publish_custom_mesh_packet(
+        &mut self,
+        tick: TickId,
+    ) -> [bool; backlot_native::MAX_TIER2_ACTORS] {
+        let mut drawn = [false; backlot_native::MAX_TIER2_ACTORS];
         if !self.main_snapshot.actors.is_empty() && !self.active_custom_bodies.is_empty() {
             let stale: Vec<EntityHandle> = self
                 .active_custom_bodies
@@ -1934,8 +2014,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .collect();
             for h in stale {
                 if let Some(entry) = self.active_custom_bodies.remove(&h) {
-                    if entry.hide_vanilla {
-                        self.set_actor_native_visibility(h, true);
+                    if entry.vanilla_hidden {
+                        Self::set_actor_native_visibility(&mut self.bridge, h, true);
                     }
                 }
             }
@@ -1965,14 +2045,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 });
                 self.last_custom_mesh_nonempty = false;
             }
-            return;
+            return drawn;
         }
 
         let (vw, vh) = backlot_native::global_overlay_queue().viewport_size();
         let Some((cam_proj, cam_eye)) =
             camera_projection_from_snapshot(&self.main_snapshot, vw, vh)
         else {
-            return;
+            return drawn;
         };
         let view_proj = cam_proj.view_proj.to_cols_array();
         let deform_buf = self.runner.active_deform_buffer();
@@ -1980,7 +2060,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let mut bone_tfs_scratch: Vec<(u16, TransformPod)> = Vec::with_capacity(64);
         let mut drew_any = false;
 
-        let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
+        let published = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
             dst.clear_for_tick(tick, view_proj, cam_eye);
             for (draw_slot, (&actor_h, entry)) in self
                 .active_custom_bodies
@@ -2065,9 +2145,16 @@ impl<B: GameBridge> RuntimeHost<B> {
                     }
                 }
                 drew_any = true;
+                drawn[draw_slot] = true;
             }
         });
         self.last_custom_mesh_nonempty = drew_any;
+        if published {
+            drawn
+        } else {
+            // No free slot: the renderer still holds an older packet, so nothing new is shown.
+            [false; backlot_native::MAX_TIER2_ACTORS]
+        }
     }
 
     /// Return the most recent [`VoiceParamUpdate`] dispatched to [`AudioEngine::set_foley_params`].
@@ -6544,15 +6631,14 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     /// Makes every vanilla actor that a custom body had hidden visible again, and empties the
-    /// in-process custom-mesh queue. Issues natives, so it only works on the script fiber.
+    /// in-process custom-mesh queue. Issues natives, so it only works on the script fiber. An
+    /// actor Backlot never actually hid gets no native at all.
     fn restore_hidden_vanilla_actors(&mut self) {
-        let to_restore: Vec<EntityHandle> = self
-            .active_custom_bodies
-            .iter()
-            .filter_map(|(&h, e)| e.hide_vanilla.then_some(h))
-            .collect();
-        for actor in to_restore {
-            self.set_actor_native_visibility(actor, true);
+        for (&actor, entry) in &mut self.active_custom_bodies {
+            if entry.vanilla_hidden {
+                Self::set_actor_native_visibility(&mut self.bridge, actor, true);
+                entry.vanilla_hidden = false;
+            }
         }
         if !self.active_custom_bodies.is_empty() {
             self.active_custom_bodies.clear();
@@ -12433,6 +12519,8 @@ mod tests {
     const SAMPLE_OVERRIDE_PACK: &str =
         include_str!("../../../templates/sample-override-pack/manifest.toml");
     static OVERLAY_QUEUE_TEST_GUARD: Mutex<()> = Mutex::new(());
+    /// Serializes tests that publish to, or read, the process-wide custom-mesh queue.
+    static CUSTOM_MESH_QUEUE_TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[test]
     fn crash_ring_wraps_at_capacity_and_serializes_json() {
@@ -19160,6 +19248,9 @@ bone_mask = "full"
 
     #[test]
     fn custom_body_ipc_loads_bmesh_skins_morphs_and_clears_cleanly() {
+        let _mesh_guard = CUSTOM_MESH_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut bridge = MockBridge::new(1.0 / 60.0);
         let skel = SkeletonMetrics::preset_average();
         let h_actor = bridge.spawn_actor(42, TransformPod::IDENTITY, skel, false);
@@ -19225,6 +19316,181 @@ bone_mask = "full"
         ));
         let guard_after = custom_q.acquire_packet();
         assert!(guard_after.actors.is_empty());
+    }
+
+    #[test]
+    fn hide_vanilla_hides_the_actor_only_while_its_custom_body_is_drawn() {
+        use backlot_bridge::ipc::{LiveNativeArg, LiveNativeCallResult};
+        use backlot_native::PostPresentMeshPolicy;
+
+        /// `MockBridge` plus a log of every `SET_ENTITY_VISIBLE` the runtime issues.
+        #[derive(Debug)]
+        struct VisibilityBridge {
+            inner: MockBridge,
+            calls: Arc<Mutex<Vec<(u32, bool)>>>,
+        }
+
+        impl GameBridge for VisibilityBridge {
+            fn capabilities(&self) -> BridgeCapabilities {
+                self.inner.capabilities()
+            }
+            fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
+                self.inner.capture_snapshot(tick, out);
+            }
+            fn execute_commands(&mut self, tick: TickId, cmds: &[StampedCommand]) -> u32 {
+                self.inner.execute_commands(tick, cmds)
+            }
+            fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
+                self.inner.anim_dict_status(dict)
+            }
+            fn raycast_surface(
+                &self,
+                origin: [f32; 3],
+                dir: [f32; 3],
+                max_dist: f32,
+                ignore: &[EntityHandle],
+            ) -> Option<SurfaceHit> {
+                self.inner.raycast_surface(origin, dir, max_dist, ignore)
+            }
+            fn invoke_live_native(
+                &mut self,
+                name_or_hash: &str,
+                args: &[LiveNativeArg],
+            ) -> LiveNativeCallResult {
+                let ok = match (name_or_hash, args) {
+                    ("SET_ENTITY_VISIBLE", [LiveNativeArg::Int(raw), LiveNativeArg::Bool(v)]) => {
+                        self.calls.lock().unwrap().push((*raw as u32, *v));
+                        true
+                    }
+                    _ => false,
+                };
+                LiveNativeCallResult {
+                    ok,
+                    native_name: name_or_hash.to_string(),
+                    ..LiveNativeCallResult::default()
+                }
+            }
+        }
+
+        /// Puts the process-wide post-Present policy back even if an assertion fails.
+        struct RestorePolicy;
+        impl Drop for RestorePolicy {
+            fn drop(&mut self) {
+                backlot_native::global_custom_mesh_queue()
+                    .set_post_present_mesh_policy(PostPresentMeshPolicy::DebugCutawayOnly);
+            }
+        }
+
+        let _mesh_guard = CUSTOM_MESH_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_policy = RestorePolicy;
+        let queue = backlot_native::global_custom_mesh_queue();
+        queue.set_post_present_mesh_policy(PostPresentMeshPolicy::DebugCutawayOnly);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut inner = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let actor = inner.spawn_actor(42, TransformPod::IDENTITY, skel, false);
+        inner.set_actor_bones(actor, default_biped_bones(TransformPod::IDENTITY, skel));
+        let mut host = RuntimeHost::new(
+            VisibilityBridge {
+                inner,
+                calls: Arc::clone(&calls),
+            },
+            &[],
+        );
+
+        let bmesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs/custom-body-qa/packs/backlot.poc.custom-body-qa/body.bmesh")
+            .to_string_lossy()
+            .into_owned();
+        let log = || calls.lock().unwrap().clone();
+        let hide = (actor.raw, false);
+        let show = (actor.raw, true);
+        // Stands in for the DX12 present hook reporting one completed custom-mesh draw.
+        let renderer_draws = |tick: u64| queue.record_gpu_draw(tick, 1, 3, 3, false);
+        let tick = std::cell::Cell::new(0u64);
+        let step = |host: &mut RuntimeHost<VisibilityBridge>| {
+            tick.set(tick.get() + 1);
+            assert!(host.guarded_tick(tick.get()));
+            tick.get()
+        };
+        let bind = |host: &mut RuntimeHost<VisibilityBridge>, cutaway: bool| {
+            let resp =
+                host.apply_custom_body_request(u64::from(actor.raw), Some(bmesh.clone()), true, cutaway);
+            assert!(
+                matches!(resp, StudioIpcResponse::CustomBodyStatus { ok: true, active: true, .. }),
+                "{resp:?}"
+            );
+        };
+        step(&mut host);
+
+        // 1. The reported bug: `hide_vanilla` on a body the overlay policy does not draw. The
+        //    vanilla actor must stay visible, even with the renderer busy drawing other things.
+        bind(&mut host, false);
+        for _ in 0..3 {
+            let t = step(&mut host);
+            renderer_draws(t);
+        }
+        assert_eq!(log(), vec![], "nothing replaces the actor, so it must not be hidden");
+        for _ in 0..=CUSTOM_BODY_DRAW_GRACE_TICKS + 1 {
+            step(&mut host);
+        }
+
+        // 2. A drawable (cutaway) body is published, but no renderer has drawn it yet.
+        bind(&mut host, true);
+        for _ in 0..3 {
+            step(&mut host);
+        }
+        assert_eq!(log(), vec![], "published is not drawn: no renderer has reported a draw");
+
+        // 3. The renderer draws it: now, and only now, the vanilla actor is hidden. Once.
+        for _ in 0..4 {
+            let t = step(&mut host);
+            renderer_draws(t);
+        }
+        assert_eq!(log(), vec![hide]);
+
+        // 4. The renderer stops. Within the grace window nothing changes; past it the actor is
+        //    shown again.
+        for _ in 0..CUSTOM_BODY_DRAW_GRACE_TICKS {
+            step(&mut host);
+        }
+        assert_eq!(log(), vec![hide], "a few ticks without a draw is normal");
+        step(&mut host);
+        step(&mut host);
+        assert_eq!(log(), vec![hide, show], "nothing is drawing: the actor must come back");
+
+        // 5. Drawing resumes, then the body stops being drawable (cutaway off under the
+        //    debug-only policy). Visibility is restored in the same call, not a tick later.
+        renderer_draws(tick.get());
+        step(&mut host);
+        assert_eq!(log(), vec![hide, show, hide]);
+        bind(&mut host, false);
+        assert_eq!(log(), vec![hide, show, hide, show]);
+
+        // 6. An orderly shutdown un-hides through a native...
+        queue.set_post_present_mesh_policy(PostPresentMeshPolicy::ForceAllCustomBodies);
+        renderer_draws(tick.get());
+        step(&mut host);
+        assert_eq!(log(), vec![hide, show, hide, show, hide]);
+        host.restore_native_state(tick.get());
+        assert_eq!(log(), vec![hide, show, hide, show, hide, show]);
+        assert!(host.active_custom_bodies.is_empty());
+
+        // 7. ...but a safety-gate trip must not: after `halt_without_native_output` no native is
+        //    issued for the hidden actor, not even when the host is dropped.
+        bind(&mut host, true);
+        renderer_draws(tick.get());
+        step(&mut host);
+        assert_eq!(log().len(), 7);
+        assert_eq!(log().last(), Some(&hide));
+        host.halt_without_native_output(tick.get());
+        assert!(host.active_custom_bodies.is_empty());
+        drop(host);
+        assert_eq!(log().len(), 7, "a tripped gate allows no native, restore included");
+        assert!(queue.acquire_packet().actors.is_empty());
     }
 
     #[test]
@@ -19503,6 +19769,9 @@ looping = true
 
     #[test]
     fn vs2_gbuffer_deform_queue_wires_native_entity_ptrs_temporal_velocity_and_debug_only_policy() {
+        let _mesh_guard = CUSTOM_MESH_QUEUE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut bridge = MockBridge::new(1.0 / 60.0);
         let skel = SkeletonMetrics::preset_average();
         let h_actor = bridge.spawn_actor(42, TransformPod::IDENTITY, skel, false);
