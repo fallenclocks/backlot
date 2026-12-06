@@ -1725,7 +1725,7 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Check host/plugin C-ABI v0.9 struct compatibility.
+    /// Check host/plugin C-ABI v0.11 struct compatibility.
     AbiCheck {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,

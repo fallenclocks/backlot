@@ -648,7 +648,7 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Info,
             path: None,
             field: Some("sdk_v09_rpc_mutable_and_play_clip".into()),
-            message: "PASS: SDK v0.9 sync RPC Busy guard, mutable event hooks, direct play_clip APIs, and transactional rollback verified".into(),
+            message: "PASS: sync RPC Busy guard, mutable event hooks, direct play_clip APIs, and transactional rollback verified (feature set added in C-ABI v0.9)".into(),
             hint: None,
         });
     } else {
@@ -657,7 +657,7 @@ pub fn cmd_conformance(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: Some("sdk_v09_rpc_mutable_and_play_clip".into()),
-            message: "FAIL: SDK v0.9 sync RPC, mutable hook, or play_clip conformance check failed".into(),
+            message: "FAIL: sync RPC, mutable hook, or play_clip conformance check failed (feature set added in C-ABI v0.9)".into(),
             hint: None,
         });
     }

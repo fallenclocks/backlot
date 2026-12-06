@@ -190,7 +190,7 @@ pub fn scaffold_project(
             write_entry(
                 "src/plugin.cpp",
                 format!(
-                    "// Starter Backlot C++17 C-ABI v0.9 plugin for `{canonical_id}`.\n\
+                    "// Starter Backlot C++17 C-ABI v0.11 plugin for `{canonical_id}`.\n\
                      #include \"backlot_sdk.hpp\"\n\
                      #include <cstring>\n\n\
                      static const char* kPluginId = \"{canonical_id}\";\n\n\
@@ -230,7 +230,7 @@ pub fn scaffold_project(
             write_entry(
                 "README.md",
                 format!(
-                    "# {slug} (C++17 C-ABI v0.9 Plugin)\n\n\
+                    "# {slug} (C++17 C-ABI v0.11 Plugin)\n\n\
                      Copy `include/plugin_sdk.h` and `include/backlot_sdk.hpp` from the Backlot repo (or build in-tree) and verify:\n\n\
                      ```bash\n\
                      cmake -B build && cmake --build build --config Release\n\
@@ -268,7 +268,7 @@ pub fn scaffold_project(
             write_entry(
                 "src/lib.rs",
                 format!(
-                    "//! Starter Rust `cdylib` plugin for Backlot C-ABI v0.9 (`{canonical_id}`).\n\
+                    "//! Starter Rust `cdylib` plugin for Backlot C-ABI v0.11 (`{canonical_id}`).\n\
                      #![allow(unsafe_code)]\n\n\
                      use backlot_plugin_abi::{{\n\
                      \thash_canonical_str, HostApiVTable, PluginInfo, SdkStatus, ABI_MAJOR, ABI_MINOR,\n\
@@ -310,7 +310,7 @@ pub fn scaffold_project(
             write_entry(
                 "README.md",
                 format!(
-                    "# {slug} (Rust C-ABI v0.9 Plugin)\n\n\
+                    "# {slug} (Rust C-ABI v0.11 Plugin)\n\n\
                      ```bash\n\
                      cargo build --release\n\
                      backlot-cli conformance target/release/{dll_name} --format json\n\
