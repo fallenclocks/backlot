@@ -2,17 +2,20 @@
 
 > **Maintenance Rule (Living Document):** This file is the single architectural source of truth for **Backlot** across **RDR2 (`rdr2_testbed` / RAGE 8)** and **Grand Theft Auto VI (`rage9` / Windows `x86_64`)**. Whenever a phase milestone, crate change, or bug fix lands, check off `[ ]` -> `[x]`, update the **Baseline** below, and prune superseded notes immediately so no dead legacy documentation accumulates.
 
-- **Status Legend:** `[x]` Done · `[-]` In Progress · `[ ]` Planned
-- **Baseline:** `v0.2.0-preview.1` + **Phases 0–3.5, Animation/Body/Tooling Phases A–F & Epic #17 (V2 Algorithms) Complete; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress** (`backlot-runtime`, `backlot-bridge`, `backlot-cast`, `backlot-vfs`, `backlot-audio`, `backlot-menu`, calibrated 62-bone `rage9_biped_v1` bijection, general 5-finger grasp synthesis, Task-Priority DLS whole-body IK + CoM balance, landmark-anchored elliptical corridors, `AnatomicalSoftTissueSolver` + 64-byte GPU `DeformFieldPod`, `WorldPerceptionSnapshot`, **C-ABI `v0.9`**, **`79` Lua `host.*` APIs**, **`25` `HookKind`s**)
+- **Checkbox Legend:** `[x]` Implemented, offline tests pass (says nothing about the running game) · `[-]` In Progress · `[ ]` Planned
+- **Status Labels:** **offline-only**, **wired-but-unverified** and **live-verified** are defined once in [`ROADMAP.md` — Status Labels](ROADMAP.md#status-labels). Nothing in this document is live-verified: the repository holds no recorded in-game run. Each phase in Section 6 ends with a status table, and [`ROADMAP.md` — Known Gaps](ROADMAP.md#known-gaps) lists what is confirmed missing.
+- **Baseline:** `v0.2.0-preview.1` + **Phases 0–3.5, Animation/Body/Tooling Phases A–F & Epic #17 (V2 Algorithms) implemented and tested offline; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress** (`backlot-runtime`, `backlot-bridge`, `backlot-cast`, `backlot-vfs`, `backlot-audio`, `backlot-menu`, calibrated 62-bone `rage9_biped_v1` bijection, general 5-finger grasp synthesis, Task-Priority DLS whole-body IK + CoM balance, landmark-anchored elliptical corridors, `AnatomicalSoftTissueSolver` + 64-byte GPU `DeformFieldPod`, `WorldPerceptionSnapshot`, **C-ABI `v0.11`**, **`93` Lua `host.*` APIs**, **`27` `HookKind`s**)
 - **V2 / V2.1 Subsystem Specs:**
   - [`ARCHITECTURE_V2_ALGORITHMS.md`](ARCHITECTURE_V2_ALGORITHMS.md) — Engine-agnostic V2 contracts: bijective `rig_calibration.json` retargeting, 62-bone registry, hybrid grasp synthesis, prioritized whole-body IK, landmark corridors, sub-skeleton facial synergies, and `WorldPerceptionSnapshot`.
   - [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md) — V2.1 universal custom anatomy (`custom_landmarks`, `soft_tissue_profiles`, `@role:aux.*` orifice/spreader rings), anisotropic elliptical pre-entry funnels, 64-byte elliptical `DeformFieldPod`, multi-part `contact_archetype` synthesis, XPBD chains, `source_pelvis_height_mm`, and Blender 1:1 WYSIWYG studio contracts.
   - [`custom-body-framework-guide.md`](custom-body-framework-guide.md) — Zero-fork developer guide for third-party body-mod and animation framework authors.
-- **License & Policy:** Clean-room, open-source (`MIT OR Apache-2.0`), **strictly single-player only** (fail-closed Online & anti-cheat gate; zero Rockstar copyrighted binaries, keys, or assets shipped).
+- **License & Policy:** Clean-room, open-source (`MIT OR Apache-2.0`), **strictly single-player only** (fail-closed three-state Online & anti-cheat gate, described in [`player-guide.md`](player-guide.md); zero Rockstar copyrighted binaries, keys, or assets shipped).
 
 ### Active Vertical Slice Epics (Core RAGE Integration Pivot)
 
 > **Rendering Policy Update:** Post-Present DX12 3D custom-mesh rendering (`crates/backlot-native/c_src/dx12_overlay_renderer.cpp`) is **demoted strictly to a debug/cutaway QA visualizer** (HUD, wireframe corridors, anatomy verification). Shipping character meshes, clothes, and soft-tissue deformation run natively inside RAGE's G-buffer and `fiDevice` VFS (`VS2` & `VS3`).
+
+The tables below state each epic's goal. Its current status, with the reason, is in [`ROADMAP.md`](ROADMAP.md#active-vertical-slice-epics-core-rage-pivot): VS1 **wired-but-unverified** (mesh response offline-only) · VS2 **offline-only** · VS3 **offline-only** (three garment actions wired-but-unverified) · VS4 **offline-only** (wanted level wired-but-unverified) · T1A, T1B **wired-but-unverified** · T2A **offline-only** · T2B **wired-but-unverified** pose path (Euphoria, cloth, rope offline-only) · T3 composer **wired-but-unverified**, tools **offline-only**.
 
 | Slice | GitHub Epic | Core Focus & Exit Criteria |
 | :---: | :--- | :--- |
@@ -73,11 +76,30 @@ Skyrim Special Edition (`~145,800+` Nexus mods) and Cyberpunk 2077 (`~27,900+` m
 +----------------------------------------------------------------------------------+
 ```
 
+### Layers Are Responsibilities, Tiers Are Dependencies
+
+The four layers above group crates by **what they are responsible for**. They are not the order in which crates depend on each other: `backlot-runtime` sits in Layer 1 yet depends on the Layer 3 crates `backlot-stage`, `backlot-cast` and `backlot-menu`, while `backlot-bridge` (Layer 1) and `backlot-menu` (Layer 3) depend on nothing in the workspace.
+
+The real dependency order is the tier table `TIERS` in [`crates/backlot-cli/tests/workspace_layers.rs`](../crates/backlot-cli/tests/workspace_layers.rs). That test fails if a crate depends on a crate in its own tier or a higher one (dev-dependencies included):
+
+| Tier | Crates | May depend on |
+| :---: | :--- | :--- |
+| **T0** | `backlot-plugin-abi`, `backlot-menu`, `backlot-bridge`, `backlot-scan`, `backlot-loader` | no workspace crate |
+| **T1** | `backlot-vfs`, `backlot-audio`, `backlot-sdk`, `backlot-menu-asi` | T0 |
+| **T2** | `backlot-native`, `backlot-stage` | T0–T1 |
+| **T3** | `backlot-cast` | T0–T2 |
+| **T4** | `backlot-runtime` | T0–T3 |
+| **T5** | `backlot-asi`, `backlot-cli` | T0–T4 |
+
+- `backlot-native` and `backlot-stage` are siblings in T2 and must never depend on each other, in either direction. `backlot-runtime` is the lowest crate that uses both.
+- Two crates also have a pinned external-dependency allowlist: `backlot-plugin-abi` may have none and `backlot-menu` may have only `serde`.
+- [`crates/README.md`](../crates/README.md) lists every crate with its role, layer and tier.
+
 ### Crate Naming Policy
 - **Keep the `backlot-*` umbrella prefix** across the entire platform so modders and players see one cohesive, mutually compatible suite rather than 10 unrelated tool brands.
 - **Use boring, literal subsystem names** for every newly extracted/added crate and avoid ambiguous metaphors in API docs:
-  - **Existing Core (`Layer 0–3`):** `backlot-loader`, `backlot-scan`, `backlot-native`, `backlot-bridge`, `backlot-plugin-abi`, `backlot-sdk`, `backlot-menu`, `backlot-menu-asi`, `backlot-asi`, `backlot-cli`.
-  - **New Extracted/Future Crates:**
+  - **Original Core (`Layer 0–3`):** `backlot-loader`, `backlot-scan`, `backlot-native`, `backlot-bridge`, `backlot-plugin-abi`, `backlot-sdk`, `backlot-stage`, `backlot-cast`, `backlot-menu`, `backlot-menu-asi`, `backlot-asi`, `backlot-cli`.
+  - **Extracted/Added Crates (all three now exist; the workspace has `15` crates):**
     - `backlot-runtime` *(Phase 2 — extract `RuntimeHost`, worker scheduler, IPC, and diagnostics out of the `backlot-asi` `cdylib` shell)*.
     - `backlot-vfs` *(Phase 3 — virtual `.rpf`/asset mounting, load-time `.meta`/`.ymt` delta patching, `AutoPoolAdjuster`)*.
     - `backlot-audio` *(Phase 3 — 3D spatial `.ogg`/`.wav` mixer, Virtual Radio, `FACIAL_*` viseme lip-sync)*.
@@ -146,7 +168,7 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
 
 ## 6. Phased Execution Plan & Progress Tracker
 
-### Phase 0 — Architecture Lock, Legacy Purge & Audit Bug Remediation *(Current)*
+### Phase 0 — Architecture Lock, Legacy Purge & Audit Bug Remediation *(offline-only: documentation, cleanup and bug fixes with offline tests)*
 - [x] Author living [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) capturing 4-layer architecture, red-team guardrails, 18-archetype matrix, NSFW extensibility primitives, and literal naming guide.
 - [x] Purge dead legacy docs (`docs/internal/*`) and unverified C# stubs (`include/BacklotSdk.cs`, `templates/sample-plugin-csharp/`), plus clean dead `has_external_menu_host()` / duplicate `host_get_config_str` lock / `backlot-menu-asi` workspace dep.
 - [x] Fix `MockBridge` cargo feature leak in `crates/backlot-stage/Cargo.toml` so release `Backlot.asi` excludes mock code (`audit` feature-gated).
@@ -165,33 +187,81 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
   2. **1-Line Custom Emote ("Floss")** (`backlot.poc.floss` BVH-converted `.bclip` + `F7` / radial trigger)
   3. **Gameplay Sandbox** (`gameplay-sandbox` cash / weapon / vehicle / `EVENT_SHOCKING_GUNSHOT_FIRED` + `F8` toggle)
 
+**Phase 1 status: wired-but-unverified.** Every row is a code path into the game process and none has a recorded in-game run, so "Proof-of-Life" is still the goal, not a result.
+
+| Row | Status | Note |
+| :--- | :--- | :--- |
+| Signature chains, native hashes | wired-but-unverified | In `RDR2_TESTBED_SIGNATURE_CHAINS` only the ped pool, vehicle pool and `crSkeleton` update entries carry patterns. The other `14` are names with empty pattern lists (including `rdr2_script_fiber_tick`, `rdr2_native_registration_table`, `rdr2_data_file_mgr`, `rdr2_fi_device_mount` and `rdr2_streaming_mgr`), as are all `19` `rage_*` entries for GTA VI. Signatures are derived offline with `backlot-cli auto-sig` and `dump-anchors`; there is no `backlot-cli scan` subcommand. The native hashes were checked against the ScriptHookRDR2 SDK `natives.h` (per `rdr2_natives.rs`), not in a recorded game run. |
+| ScriptHookRDR2 script fiber | wired-but-unverified | |
+| SEH shim, dual-mode native and snapshot capture | wired-but-unverified | Many `Win32Rage9Ops` methods forward to the recording stub, and the live snapshot leaves several fields unfilled (see Known Gaps). |
+| Anti-cheat / Online gate | wired-but-unverified | The row above describes the first version. It was replaced by the three-state gate (`Unknown` → `Confirmed` after `30` consecutive clean probes → latched `Tripped`) with staged arming: only the script-fiber foothold exists until `Confirmed`. The loader's own check is a module and launch-flag blocklist and cannot prove single-player. |
+| DX12 `Present` / `WndProc` hooks, overlay queue | wired-but-unverified | In ScriptHookRDR2 mode the hooks are installed and removed on different threads without a shared lock (see Known Gaps). |
+| `CrSkeletonWriteQueue`, three PoC mods | wired-but-unverified | The PoCs are validated by an offline test (`phase1_pocs_load_together_hot_reload_render_overlay_and_enforce_online_gate`). In the sandbox PoC, `host.inject_game_event` ends in the recording stub on the live backend. |
+
 ### Phase 2 — Universal Game Bridge Refactor & SDK Unification
 - [x] Extract `crates/backlot-runtime` out of `backlot-asi` so `Backlot.asi` is a thin Win32 DLL shell sharing `RuntimeHost`, IPC, and diagnostics cleanly with `backlot-cli`.
 - [x] Break `SceneCommand` into clean domain command streams (Native/Globals, Entity/Spawn, Ped/Weapon, Vehicle/Handling, Economy/Stats, Camera/Input, World/FX, Events, Anim/Clip, Menu/UI) with refcounted async streaming (`request_model`/`anim_dict`/`ptfx` auto-released on unload).
 - [x] Unify `BacklotMenu` (`BacklotMenu.asi` <-> `RuntimeHost::menu_host`), remove `UiRegistry` radial/HUD drift, and wire `NativeDatabindingMenuBackend` + `InputArbiter` into `RuntimeHost`.
 - [x] Wire `EventInterceptionPipeline::evaluate()` directly into `RuntimeHost` & expose typed mutable hook verdicts (`Allow`, `Rewrite`, `Drop`) + `OnActorDamaged`, `OnMeleeImpact`, `OnWeaponFired`, `OnEntityCreated`/`Removed`, `OnShockingEvent`.
 - [x] Add **1-line `play_clip(actor, clip, opts)`** (masking, blend-in/out, loop, zero scene-manifest boilerplate) alongside `SceneRunner`.
-- [x] Add **host-mediated sync inter-mod RPC** (`export` / `call_export(plugin_hash, fn_hash, payload)`), unify C-ABI `v0.9` + Lua 5.4 parity (`67` APIs incl. `host.log` + traceback diagnostics, `25` hooks), replace blocking `sync_channel` cast round-trips with CoW async batching, and fix `OnCustomEvent` payload forwarding + `register_hotkey` dispatch.
+- [x] Add **host-mediated sync inter-mod RPC** (`export` / `call_export(plugin_hash, fn_hash, payload)`), unify C-ABI `v0.9` + Lua 5.4 parity (`67` APIs incl. `host.log` + traceback diagnostics, `25` hooks), replace blocking `sync_channel` cast round-trips with CoW async batching, and fix `OnCustomEvent` payload forwarding + `register_hotkey` dispatch. *(The `v0.9` / `67` / `25` figures are the counts when this row landed; current counts are in the Baseline.)*
+
+| Row | Status | Note |
+| :--- | :--- | :--- |
+| `backlot-runtime` extraction | offline-only | Crate structure; it is the crate the live session runs. |
+| Domain command streams | wired-but-unverified | Commands with a live native are executed; a long list still ends in the recording stub or a no-op (see Known Gaps). |
+| Menu unification, `NativeDatabindingMenuBackend`, `InputArbiter` | wired-but-unverified | Both are used by the live runtime; menu state is sent to the game as `DATABINDING` natives. The standalone `BacklotMenu.asi` is offline-only: it installs no render or input hook. |
+| `EventInterceptionPipeline`, mutable event hooks | offline-only for game events | Nothing reads events out of the game. `OnEntityCreated` / `OnEntityRemoved` come from snapshot diffing (wired-but-unverified); `OnShockingEvent` fires only for plugin-injected events; `OnActorDamaged`, `OnMeleeImpact` and `OnWeaponFired` have no live source. |
+| 1-line `play_clip` | wired-but-unverified | Pose path through the `crSkeleton` hook. |
+| Sync inter-mod RPC, C-ABI/Lua parity | wired-but-unverified | Runs inside the live session; makes no game call. |
 
 ### Phase 3 — Skyrim-Scale Multipliers (`backlot-vfs`, `Quests`, `backlot-audio`)
 - [x] Build **`backlot-vfs`**: `crates/backlot-vfs` virtual path mounting (`[[vfs_mounts]]`), load-time clean-room JSON/TOML/RAGE XML `.meta`/`.ymt` delta patching (`[[meta_patches]]`), MLO `.occl` carve-outs + position-seeded `[[world_swaps]]`, boot-time `AutoPoolAdjuster` (`gameconfig.xml` patches from `[[pool_hints]]`), and `VfsDeviceInterceptor` wired into `backlot-stage`, `backlot-scan`, `backlot-native`, and `RuntimeHost`.
 - [x] Generalize `SceneRunner` + `ActorTier::Vip` into persistent **`QuestGraph` + `DynamicAlias`** state machines and **24h AI Packages** (`follow`, `guard`, `sandbox`, `ride-along`): implemented `QuestGraphRuntime`, `ScheduleEvaluator`, `LeaseScope::AiPackage` preemption, `GTASIM1` v1-compatible cosave fields, spatial zone volumes (`Sphere`/`Box`), and edge-triggered player/zone `OnCustomEvent` diffing in `backlot-cast` & `backlot-runtime`.
 - [x] Build **`backlot-audio`**: `crates/backlot-audio` off-thread 3D equal-power stereo mixer (entity/bone attached, cross-interior LPF occlusion, streaming TTS PCM), clock-synced `VirtualRadioRegistry` (`[[radio_stations]]`), seeded `AudioOverrideRegistry` (`[[audio_overrides]]`), and real-time procedural `FACIAL_*` viseme lip-sync wired to `SceneCommand::ApplyBonePoseOverrides`.
-- [x] Ship Stage 10C remaining DX items: in-game dev console (`m.console` / `m.command` + tab completion & 12 built-ins), `ask_text` modals (`TextPromptQueue`), runtime-writable per-mod `settings.toml` + sandboxed file storage (`ModSettingsStore`), and signed HMAC-SHA256 `store/mods.toml` + `backlot-cli install <id>` (`79` Lua `host.*` APIs verified in `docs_parity`).
+- [x] Ship Stage 10C remaining DX items: in-game dev console (`m.console` / `m.command` + tab completion & 12 built-ins), `ask_text` modals (`TextPromptQueue`), runtime-writable per-mod `settings.toml` + sandboxed file storage (`ModSettingsStore`), and signed HMAC-SHA256 `store/mods.toml` + `backlot-cli install <id>` (`79` Lua `host.*` APIs verified in `docs_parity` when this row landed; `93` today).
+
+| Row | Status | Note |
+| :--- | :--- | :--- |
+| `backlot-vfs` | offline-only | Mount tables, delta patching and pool plans are computed and tested offline. No `fiDevice` or streaming hook is installed, `Rage9Bridge::set_vfs_snapshot` has no caller, and `VfsDeviceInterceptor` is consulted by no game-side hook, so nothing reaches the game. |
+| `QuestGraph`, `DynamicAlias`, schedules | wired-but-unverified for evaluation; offline-only for persistence and AI packages | The evaluators tick in the live runtime. Quest state is never written to disk by the live session, and `follow_entity`, `guard_position` and `sandbox_scenario` are no-ops on the live backend. |
+| Zone and player event diffing | wired-but-unverified | Diffed from fields the live capture fills. |
+| `backlot-audio` mixer, radio, overrides | wired-but-unverified | The live host builds the engine with a WASAPI (or null) output sink. `trigger_audio_cue` (game audio) ends in the recording stub. |
+| Viseme lip-sync | wired-but-unverified | Emitted as bone pose overrides. |
+| Dev console, `ask_text`, settings and storage | wired-but-unverified | Runs in the live session. |
+| Mod store, `backlot-cli install` | offline-only | Offline tool. |
 
 ### Phase 3.5 — First-Class DX, Observability & Player QoL Polish *(Pre-GTA VI Bring-Up)*
 - [x] **Zero-Blindness Logging, Errors & Crash Triage:** Added lock-free active-plugin VEH scopes (`veh_context.rs`), multi-gen rotating logs (`BacklotLoader.log*` + `StructuredFileLogger`), `BacklotTracingSubscriber` bridge, human-readable `crash_summary.txt` with OS-frame-skipping blame & remediation hints, automatic 3-strike Safe Mode + O(log N) `ModBisectSession`, and 10-check `boot_selftest` (`bridge_tier`, `addresslib_pe_match`, Lua sandbox, saves/logs writability).
 - [x] **Live In-Game Perf Overlay, Dev Console & Studio Telemetry:** Replaced no-op DX12 consumer with indexed NDC 2D/text tessellator (`overlay_tessellator.rs`) + dynamic zero-static-link C++ D3D12 overlay renderer (`dx12_overlay_renderer.cpp`) + live swap-chain `Viewport`/`ExecuteCommandLists`/`Present`, added `[F10]` / `perf` / `resmon` Perf HUD (`PerfHudTracker`), wired `[F9]` Creator Overlay (`CREATOR_OVERLAY_ROW_COUNT = 13` actions & sliders), added **Profiler**, **Logs**, and **Streaming** tabs in offline Live Studio, and enabled auto hot-reload (`PackDirWatcher` + `PluginDirWatcher`).
 - [x] **2-Minute Modder Onboarding & CLI Ergonomics:** Upgraded `backlot-cli` to `clap` 4.6 with ANSI + source-span diagnostics, `lint --fix` autofixes, `new <lua-plugin|cpp-plugin|rust-plugin|anim-pack|override-pack>`, `watch`, `logs`, `sim-plugin` mock harness, `safe-mode`, `uninstall`, and redacted `doctor --bundle <zip>` with proper non-zero exit codes, plus root `.luarc.json`, `.vscode/{settings,extensions}.json`, and [`docs/quickstart-first-mod.md`](quickstart-first-mod.md).
-- [x] **Player-Facing QoL & Self-Healing UX:** Shipped built-in `[F4]` Pause Menu system tabs (**Mods & Packs**, **Keybinds & Conflicts**, **Health & Diagnostics**), bounded `ToastQueue` self-healing alerts (quarantine, circuit breaker, `.simstate.bak*` recovery, hotkey conflicts, AddressLib mismatch, Safe Mode), interactive **Welcome Guide**, scrollable/searchable/mouse+gamepad `[F4]` drawer, and 5-generation rolling `.simstate.bak*` cosave backups.
+- [x] **Player-Facing QoL & Self-Healing UX:** Added built-in `[F4]` Pause Menu system tabs (**Mods & Packs**, **Keybinds & Conflicts**, **Health & Diagnostics**), bounded `ToastQueue` self-healing alerts (quarantine, circuit breaker, `.simstate.bak*` recovery, hotkey conflicts, AddressLib mismatch, Safe Mode), interactive **Welcome Guide**, scrollable/searchable/mouse+gamepad `[F4]` drawer, and 5-generation rolling `.simstate.bak*` cosave backups.
 
-### Phases A–F — Live RAGE 8/9 Pose Pipeline, Grounding, Body/Wardrobe, Biomechanics & Creator Tooling *(Complete)*
+| Row | Status | Note |
+| :--- | :--- | :--- |
+| Logging, crash triage, Safe Mode, `boot_selftest` | wired-but-unverified | Runs in the live session; the VEH handler is installed after the safety gate confirms. It allocates and has no panic guard (see Known Gaps). No crash summary or self-test file from a game run is committed. |
+| Perf overlay, Creator Overlay, auto hot-reload | wired-but-unverified | Drawn through the `Present` hook. Studio tabs are an offline tool. |
+| CLI onboarding (`new`, `watch`, `logs`, `sim-plugin`, `doctor`) | offline-only | Offline tools. |
+| `[F4]` system tabs, toasts, Welcome Guide | wired-but-unverified | Drawn by the overlay in the injected runtime. |
+| Rolling `.simstate.bak*` cosave backups | offline-only | The live session never saves the sidecar, so no backup is ever rotated in the game. |
+
+### Phases A–F — Live RAGE 8/9 Pose Pipeline, Grounding, Body/Wardrobe, Biomechanics & Creator Tooling *(Implemented offline; wired-but-unverified)*
 - [x] **Phase A (Verified RAGE 8/9 Pose Pipeline & Bounds):** Verified 48-byte `RageTransformV` SQT local skeleton layout (`crBoneData::m_Name` `+0x30`), `CrFrameLayoutSpec` Stage-1 DOF hooks (`crmtNodeExpressions::Task` / `crmtNodeExpression::Task` / `crmtMotionTree::PoseTask`), `RagdollBoundsLayoutSpec` (`phBoundComposite`/`phBoundCapsule`), and `backlot-cli disasm-pe --verify-cr-skeleton --verify-cr-frame`.
 - [x] **Phase B (Level-0 Grounding, Auto `foot_lock` & World Affordances):** Posture-gated `.bclip` `extract_foot_lock_curve` + live `LiveFootChannel`, dual heel+ball stair probing, critically-damped pelvis drop spring, contour-aligned paired slope placement, and `AnchorModelCatalog` (`[[anchor_models]]`) + 4-ray wall/tree cross-probes.
 - [x] **Phase C (C1 Soft-Stretch IK, Asymmetric Body Profiles & Wardrobe Actions):** C1 `tanh` soft-stretch Two-Bone IK, 4-tier `BodyProfileRegistry` (`body_profile.toml` + `schemas/body_profile.schema.json`), directional anterior/posterior torso ellipsoids, `@role:aux.*` auto-classification, `GarmentActionKind` (`wearable_state`, `expression_squash`, `sub_mesh_mask`, `component_swap`, `remove_category`), and `GarmentRefitMode` (`natural`, `compressed`, `squished`, `rigid_armor`).
 - [x] **Phase D (Corridor Hermite Waypoints, 3-Knob Biomechanics & Contact Drivers):** Bone-anchored `[[depth_waypoints]]` Cubic Hermite splines, angular cone hysteresis (`hold_aim_angle_deg`), 3-knob `CorridorBiomechanics` (`firmness`, `friction`, `responsiveness`), `stroke_drag`/`stroke_follow_through`, role-scoped `ContactDriverSpec.target_role`, and `scale_x`/`scale_y`/`scale_z`/`scale_uniform` channels.
 - [x] **Phase E (Live Runtime Integration & `[F9]` Body Calibrator):** 27-row `[F9]` Creator Overlay & Live Body Calibrator (5 mm region sliders, body-proxy/corridor wireframes, user override save, author `body_profile.toml` export) wired cleanly through `backlot-menu` and `backlot-runtime`.
 - [x] **Phase F (Creator & Developer Tooling Excellence):** Offline `backlot-cli calibrate-mesh` (pure-Rust `.obj`/JSON auto-calibrator) & standalone `body_profile.toml` linting, upgraded offline 3D Live Studio (directional refit preview, auto `foot_lock` timeline track, corridor spline/waypoint 3D overlay, 1-click `Export body_profile.toml`), Blender 1-click Quick-Pack FBX/BVH + `Export body_profile.toml` + Preflight Check + single-pass frame evaluation, zero-drift schemas, and updated docs.
+
+| Row | Status | Note |
+| :--- | :--- | :--- |
+| Phase A pose pipeline and layouts | wired-but-unverified | The check the repository provides for these layouts is static: `backlot-cli disasm-pe --verify-cr-skeleton --verify-cr-frame` against a PE image. "Verified" in the row does not mean an in-game run; none is recorded. |
+| Phase B grounding, `foot_lock`, affordance probes | wired-but-unverified | Probes use live shape-test natives; results feed the pose path. |
+| Phase C soft-stretch IK, body profiles | wired-but-unverified | Pose path. |
+| Phase C garment actions | wired-but-unverified for `wearable_state`, `component_swap`, `remove_category`; offline-only for `expression_squash`, `sub_mesh_mask` | The last two are stored and answered `Unsupported`. |
+| Phase D corridors, biomechanics, contact drivers | wired-but-unverified | Pose path. |
+| Phase E `[F9]` overlay and body calibrator | wired-but-unverified | Drawn by the overlay in the injected runtime. |
+| Phase F creator tooling | offline-only | Offline tools. |
 
 ### Phase 4 — GTA VI PC Day-1 Bring-Up (`rage9` -> `1.0.0`)
 - [ ] Run Tier-0 Safe Discovery Mode against retail `GTA6.exe` (read-only `anchors`, read-only `parManager` schema dump, early `RegisterNative` + `.ysc` arity/crossmap generation, `crSkeletonData`, `DATABINDING`) to emit candidate `BLAL` / `BLCM` / `BoneIdMap`.
