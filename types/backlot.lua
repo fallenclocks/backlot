@@ -814,7 +814,7 @@ on_scene_start = nil
 ---@type fun(ev: HookEventView): HookResult?
 on_scene_end = nil
 
---- Called when a player input action can be intercepted (`ev.param_hash` = action hash).
+--- Reserved for intercepting a player input action (`ev.param_hash` = action hash). The runtime does not dispatch it yet.
 ---@type fun(ev: HookEventView): HookResult?
 on_input_override = nil
 
@@ -822,7 +822,7 @@ on_input_override = nil
 ---@type fun(ev: HookEventView): HookResult?
 on_tick_1hz = nil
 
---- Called when the player focuses an actor with L2 / interaction target (`ev.actor_handle`).
+--- Called when the player's L2 / interaction focus target changes (`ev.actor_handle` = focused actor, `0` when focus is lost).
 ---@type fun(ev: HookEventView): HookResult?
 on_l2_prompt = nil
 
@@ -842,7 +842,7 @@ on_menu_action = nil
 ---@type fun(ev: HookEventView): HookResult?
 on_custom_event = nil
 
---- Called when a bystander witnesses a flagged scene (`ev.actor_handle` = witness/subject, `ev.param_hash` = tag hash).
+--- Called when a bystander witnesses a flagged scene (`ev.scene_handle` = witness actor, `ev.actor_handle` = subject actor, `ev.param_hash` = tag hash).
 ---@type fun(ev: HookEventView): HookResult?
 on_witness_alert = nil
 
@@ -908,10 +908,10 @@ on_entity_removed = nil
 ---@type fun(ev: MutableHookEventView): HookVerdict?
 on_shocking_event = nil
 
---- Called when an actor experiences a physical contact/bump impact event (`v0.10+`, VS4).
+--- Reserved for actor physical contact/bump impact events (`v0.10+`, VS4). Registrable; the runtime does not dispatch it yet.
 ---@type fun(ev: HookEventView): HookResult?
 on_physical_impact = nil
 
---- Extensible world/witness/law/atmosphere event seam for custom NPC reaction packs (`v0.10+`, VS4).
+--- Reserved world/witness/law/atmosphere event seam for custom NPC reaction packs (`v0.10+`, VS4). Registrable; the runtime does not dispatch it yet.
 ---@type fun(ev: HookEventView): HookResult?
 on_world_event = nil

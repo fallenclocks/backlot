@@ -201,6 +201,24 @@ end
 
 ---
 
+## 6C. Hook Callbacks Not Covered by a Recipe
+
+A hook is a global function with the hook's name; define it and the sandbox calls it with `ev` (see **Tick Epoch Guard** above). There are `27` hooks. The cookbook below shows the common ones in use; these seven appear in no recipe, so they are documented here. The full list with ids is in [`types/backlot.lua`](../types/backlot.lua) and [`docs/llms-full.txt`](llms-full.txt).
+
+The last column says what the runtime does today. It was read from the dispatch code in `crates/backlot-runtime/src/lib.rs` and the live backend, and uses the status labels defined in [`ROADMAP.md`](ROADMAP.md#status-labels). No hook has been verified in the running game.
+
+| Callback (`HookKind` id) | When it fires | `ev` payload | In the game today |
+| :--- | :--- | :--- | :--- |
+| `on_input_override(ev)` (`2`) | Reserved for intercepting a player input action. The runtime tick has no dispatch site for it; it runs only when an embedder dispatches the hook directly through `RuntimeHost::dispatch_hook`, as tests do. | Whatever the dispatcher passes. By convention `ev.param_hash` is the input action hash. | Never fires. |
+| `on_l2_prompt(ev)` (`4`) | Once each time the player's lock-on / interaction focus target changes, including the change to "no target". Prompt pagination returns to the first page at the same moment. | `ev.actor_handle` is the newly focused actor, or `0` when focus was lost. `ev.scene_handle` and `ev.param_hash` are `0`. | wired-but-unverified: the live snapshot fills the focus target. |
+| `on_witness_alert(ev)` (`9`) | When the 1 Hz cast simulation reports that a bystander saw an actor in an active scene that carries a witness tag. The witness must have line of sight, be within `30 m`, not be a participant in the scene, and not be the player, dead, downed or ragdolled. The same witness, subject and tag are not reported again for `10 s`. | `ev.scene_handle` is the **witness** actor handle (this hook reuses the field; it is not a scene id). `ev.actor_handle` is the subject actor handle. `ev.param_hash` is the witness tag hash. | offline-only: the live snapshot never supplies witness records, so it fires on the mock bridge only. |
+| `on_entity_created(ev)` (`22`) | On a tick where an actor handle is in the world snapshot and was not in the previous one. Dispatched only while at least one plugin listens; actors that appeared before then are not replayed. | `ev.actor_handle` is the new actor. `ev.param_hash` is its archetype (model) hash. `ev.scene_handle` is `0`. | wired-but-unverified |
+| `on_entity_removed(ev)` (`23`) | On a tick where an actor handle from the previous snapshot is no longer present. | `ev.actor_handle` is the removed actor. `ev.param_hash` and `ev.scene_handle` are `0`. | wired-but-unverified |
+| `on_physical_impact(ev)` (`25`) | Reserved since C-ABI v0.10 for actor contact / bump impacts. A plugin can register it, but the runtime has no dispatch site. | Not defined yet. | Never fires. |
+| `on_world_event(ev)` (`26`) | Reserved since C-ABI v0.10 for world, witness, law and atmosphere events. A plugin can register it, but the runtime has no dispatch site. | Not defined yet. | Never fires. |
+
+---
+
 ## 7. Genre Cookbook: "Which Primitive Should I Use?"
 
 Every recipe below uses **only APIs shipped in SDK v0.11 today** and passes `backlot-cli conformance`.

@@ -56,14 +56,14 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 | :--- | :--- | :--- | :--- |
 | `0` | `GTA_HOOK_ON_SCENE_START` | `on_scene_start(ev)` | Scene hash |
 | `1` | `GTA_HOOK_ON_SCENE_END` | `on_scene_end(ev)` | Scene hash / abort reason |
-| `2` | `GTA_HOOK_ON_INPUT_OVERRIDE` | `on_input_override(ev)` | Input action hash |
+| `2` | `GTA_HOOK_ON_INPUT_OVERRIDE` | `on_input_override(ev)` | Input action hash (reserved: the runtime does not dispatch it yet) |
 | `3` | `GTA_HOOK_ON_TICK_1HZ` | `on_tick_1hz(ev)` | `0` |
-| `4` | `GTA_HOOK_ON_L2_PROMPT` | `on_l2_prompt(ev)` | Focus context hash |
+| `4` | `GTA_HOOK_ON_L2_PROMPT` | `on_l2_prompt(ev)` | `0` (`ev.actor_handle` = newly focused actor, `0` when focus is lost) |
 | `5` | `GTA_HOOK_ON_PROMPT_SELECTED` | `on_prompt_selected(ev)` | `host.intern(prompt_id)` |
 | `6` | `GTA_HOOK_ON_RADIAL_SELECTED` | `on_radial_selected(ev)` | `host.intern(action)` |
 | `7` | `GTA_HOOK_ON_MENU_ACTION` | `on_menu_action(ev)` | `host.intern(item_id)` |
 | `8` | `GTA_HOOK_ON_CUSTOM_EVENT` | `on_custom_event(ev)` | `ev.param_hash` = topic hash, `ev.payload_hash` = payload hash |
-| `9` | `GTA_HOOK_ON_WITNESS_ALERT` | `on_witness_alert(ev)` | Witness tag hash |
+| `9` | `GTA_HOOK_ON_WITNESS_ALERT` | `on_witness_alert(ev)` | Witness tag hash (`ev.scene_handle` = witness actor, `ev.actor_handle` = subject actor) |
 | `10` | `GTA_HOOK_ON_PRE_DEATH` | `on_pre_death(ev)` | `0` |
 | `11` | `GTA_HOOK_ON_CONSEQUENCE_RESOLVE` | `on_consequence_resolve(ev)` | `host.intern(consequence)` |
 | `12` | `GTA_HOOK_ON_HANDOFF` | `on_handoff(ev)` | Handoff scene/consequence hash |
@@ -79,8 +79,10 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 | `22` | `GTA_HOOK_ON_ENTITY_CREATED` | `on_entity_created(ev)` | `ev.actor_handle` = spawned actor, `ev.param_hash` = archetype hash |
 | `23` | `GTA_HOOK_ON_ENTITY_REMOVED` | `on_entity_removed(ev)` | `ev.actor_handle` = despawned actor |
 | `24` | `GTA_HOOK_ON_SHOCKING_EVENT` | `on_shocking_event(ev)` | Mutable AI/shocking event interception (`ev.event_type_hash`, `ev.radius_m`) |
-| `25` | `GTA_HOOK_ON_PHYSICAL_IMPACT` | `on_physical_impact(ev)` | Physical contact / bump impact telemetry (`ev.actor_handle`, `ev.param_hash`) |
-| `26` | `GTA_HOOK_ON_WORLD_EVENT` | `on_world_event(ev)` | Extensible world/witness/law/atmosphere event seam for custom NPC reactions |
+| `25` | `GTA_HOOK_ON_PHYSICAL_IMPACT` | `on_physical_impact(ev)` | Reserved for physical contact / bump impact telemetry (registrable; the runtime does not dispatch it yet) |
+| `26` | `GTA_HOOK_ON_WORLD_EVENT` | `on_world_event(ev)` | Reserved world/witness/law/atmosphere event seam for custom NPC reactions (registrable; the runtime does not dispatch it yet) |
+
+Hooks that cannot fire in the game today (see `docs/ROADMAP.md`, Known Gaps): `on_input_override`, `on_physical_impact` and `on_world_event` are never dispatched; `on_witness_alert`, `on_game_timer`, `on_pre_death`, `on_consequence_resolve`, `on_handoff`, `on_actor_damaged`, `on_melee_impact` and `on_weapon_fired` need data or events the live backend does not supply; `on_shocking_event` fires only for an event a plugin injects.
 
 ---
 
