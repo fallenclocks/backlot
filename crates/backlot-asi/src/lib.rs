@@ -2,6 +2,8 @@
 //! Keeps Windows `DllMain` and the process-wide `LIFECYCLE` singleton separated from the pure
 //! Rust runtime shared with `backlot-cli`.
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod skeleton_arming;
 #[cfg(target_os = "windows")]
 mod win32_entry;
 
