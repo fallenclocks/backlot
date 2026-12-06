@@ -2379,8 +2379,12 @@ fn world_delta_to_entity_object(pm: &RageMat34V, delta_world: Vec3) -> Vec3 {
 
 /// $C^1$-smooth `tanh` soft-stretch distance mapping across `0.94..0.992 * (L1 + L2)` matching
 /// `backlot_stage::ik::soft_stretch_ik_reach` so knees/elbows never snap on full extension.
+///
+/// Public only so `backlot-runtime` can test it against the stage's copy
+/// (`tests/ik_soft_stretch_parity.rs`); the two crates may not depend on each other.
+#[doc(hidden)]
 #[inline]
-fn soft_stretch_ik_reach(raw_dist: f32, upper_len: f32, lower_len: f32) -> f32 {
+pub fn soft_stretch_ik_reach(raw_dist: f32, upper_len: f32, lower_len: f32) -> f32 {
     let total_len = (upper_len + lower_len).max(1e-4);
     let soft_start = (total_len * 0.94).max(1e-4);
     let max_reach = (total_len * 0.992).max(soft_start + 1e-5);
