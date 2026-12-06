@@ -109,8 +109,8 @@ impl<T, const N: usize> Drop for SpmcReadGuard<'_, T, N> {
 ///   load of `active_slot` + `fetch_add(1)` on `slot_state[idx]`, allowing unlimited simultaneous
 ///   reader threads with zero dropped frames and zero mutual exclusion between readers.
 /// - **Producer** (`publish_with`) picks a free slot `next != active_slot` whose reader count is
-///   `0`, claims exclusive ownership via `CAS(0 -> WRITER_BIT)`, mutates the slot in place, clears
-///   `WRITER_BIT` with `Release`, and publishes `active_slot.store(next, Ordering::Release)`.
+///   `0`, claims exclusive ownership via `CAS(0 -> WRITER_BIT)`, mutates the slot in place, publishes
+///   `active_slot.store(next, Ordering::Release)`, and only then clears `WRITER_BIT` with `Release`.
 pub struct SpmcSnapshotRing<T, const N: usize = 4> {
     slots: [UnsafeCell<T>; N],
     slot_state: [AtomicU32; N],
@@ -242,9 +242,14 @@ impl<T, const N: usize> SpmcSnapshotRing<T, N> {
             .wrapping_add(1);
         self.slot_seq[next].store(next_seq, Ordering::Relaxed);
 
-        // Release slot writes + `slot_seq` BEFORE advertising `next` via `active_slot`.
-        drop(writer_guard);
+        // Advertise `next` BEFORE clearing `WRITER_BIT`. A reader that already loaded a stale
+        // `active_slot == next` must not be able to pin the slot until it really is the active
+        // one; otherwise it reads this snapshot one publish early and then the previous one on
+        // its next read (ticks going backwards). Readers that race here see `WRITER_BIT`, back
+        // off and retry. Clearing the bit with `Release` is what publishes the slot writes and
+        // `slot_seq` to them.
         self.active_slot.store(next as u8, Ordering::Release);
+        drop(writer_guard);
         self.has_published.store(true, Ordering::Release);
         true
     }
