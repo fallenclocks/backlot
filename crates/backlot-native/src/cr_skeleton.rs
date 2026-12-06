@@ -390,7 +390,7 @@ pub struct CrFrameInjectionResult {
     pub all_pre_skin_covered: bool,
 }
 
-/// Composition mode for a [`PoseLayer`].
+/// Composition mode for a [`ResolvedPoseLayer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PoseLayerMode {
     /// Blend from the current animated bone pose toward the layer's target pose (`slerp`/`lerp`).
@@ -400,7 +400,7 @@ pub enum PoseLayerMode {
     Additive,
 }
 
-/// Retargeting coordinate convention for a [`PoseLayer`].
+/// Retargeting coordinate convention for a [`ResolvedPoseLayer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PoseRetargetMode {
     /// Backlot canonical `z_up_rh` (`+X` left, `-Y` forward, `+Z` up) rest-pose delta (used by

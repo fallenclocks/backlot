@@ -68,7 +68,7 @@ pub struct CalibratedDigitRest {
     pub rest_splay_deg: f32,
 }
 
-/// Calibrated live-rig hand geometry overriding [`DIGIT_SPECS`] and the canonical `PH_{L,R}_Hand`
+/// Calibrated live-rig hand geometry overriding `DIGIT_SPECS` and the canonical `PH_{L,R}_Hand`
 /// socket offset during procedural grasp synthesis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalibratedHandGeometry {
@@ -811,7 +811,7 @@ pub fn synthesize_grasp_at_pose(
 
 /// Synthesize a physically valid, zero-interpenetration grasp with optional piecewise-linear
 /// tapered prop station radii (`segment_radii_base_to_tip_m` ordered base -> shoulder -> neck -> tip)
-/// and optional calibrated live-rig hand geometry (`calibrated_hand`) overriding [`DIGIT_SPECS`]
+/// and optional calibrated live-rig hand geometry (`calibrated_hand`) overriding `DIGIT_SPECS`
 /// and the `PH_{L,R}_Hand` socket position.
 pub fn synthesize_grasp_calibrated(
     req: &GraspRequest,

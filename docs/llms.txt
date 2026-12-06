@@ -1,7 +1,7 @@
 # Backlot — AI Agent & Developer Index (`llms.txt`)
 
 > Open-source (`MIT OR Apache-2.0`), single-player living-world behavioral & animation framework for Grand Theft Auto VI (RAGE 9, Windows `x86_64`).
-> **Current Status:** `0.1.0-preview` · **C-ABI:** `v0.9` (`ABI_MAJOR=0`, `ABI_MINOR=9`, backward-compatible with `v0.1`–`v0.8`) · **Manifest Schema:** `v1`
+> **Current Status:** `0.1.0-preview` · **C-ABI:** `v0.10` (`ABI_MAJOR=0`, `ABI_MINOR=10`, backward-compatible with `v0.1`–`v0.9`) · **Manifest Schema:** `v1`
 
 ---
 
@@ -13,12 +13,12 @@
   - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
   - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
   - `docs/quickstart-first-mod.md` — 5-minute quickstart: VS Code presets (`.luarc.json`/`.vscode`), `new`, `sim-plugin`, `watch`, `studio`, `[F4]`/`[F9]`/`[F10]`, `doctor --bundle`, `safe-mode`.
-  - `docs/plugin-sdk-guide.md` — C-ABI `v0.9` (`30` vtable functions, `25` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `67` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
+  - `docs/plugin-sdk-guide.md` — C-ABI `v0.10` (`35` vtable functions, `27` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `92` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
   - `docs/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and `11` copy-pasteable genre recipes.
   - `docs/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs and `.bsdf` local SDF bake workflow.
   - `docs/sdk-primitives-roadmap.md` — Stage 10C SDK primitives, RAGE 9 Native Partner architecture, auto-boot self-test, and dual Human/AI docs strategy.
   - `docs/DISCOVERY_PLAYBOOK.md` — Anchor-first RAGE 8 (`rdr2_testbed`) -> RAGE 9 (`gta6`) discovery, 10-domain hook map, `auto-sig`, `dump-anchors`, live Studio IPC struct-diff probe, and x64/skeleton invariants.
-  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `67` Lua APIs, `25` hooks, and C-ABI `v0.9` (`30` vtable functions).
+  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `92` Lua APIs, `27` hooks, and C-ABI `v0.10` (`35` vtable functions).
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
   - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
   - `docs/ROADMAP.md` — Stage tracker (Phase 0–2 complete; Phase 3–4 roadmap tracked in `docs/ARCHITECTURE.md`).
@@ -27,10 +27,10 @@
   - `schemas/plugin.schema.json` (`plugin.toml`)
   - `schemas/menu.schema.json` (`menu.toml`)
 - **Headers & Language Wrappers:**
-  - `include/plugin_sdk.h` (C-ABI `v0.9`)
+  - `include/plugin_sdk.h` (C-ABI `v0.10`)
   - `include/backlot_sdk.hpp` (C++17 wrapper)
   - `include/backlot_menu.h` (Standalone `BacklotMenu.asi` C-ABI `v0.2` + choices, read-only rows, live getters/setters & action draining)
-  - `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Safe Rust wrapper over `backlot-plugin-abi` `v0.9`)
+  - `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Safe Rust wrapper over `backlot-plugin-abi` `v0.10`)
 - **Starter Templates & Showcase:**
   - `templates/sample-anim-pack/`, `templates/sample-override-pack/`, `templates/sample-plugin-lua/`, `templates/sample-plugin-cpp/`, `templates/sample-plugin-rust/`, `templates/sample-menu-mod/`
   - `showcase/living-world/` (Flagship Living-World pack + Lua plugin using public SDK only)
@@ -67,7 +67,7 @@
 
 ---
 
-## 3. HookKind Callbacks (C-ABI v0.9 / Lua 5.4)
+## 3. HookKind Callbacks (C-ABI v0.10 / Lua 5.4)
 
 `0` `OnSceneStart` (`on_scene_start`), `1` `OnSceneEnd` (`on_scene_end`), `2` `OnInputOverride` (`on_input_override`), `3` `OnTick1Hz` (`on_tick_1hz`, 1 Hz / 50k Lua instr), `4` `OnL2Prompt` (`on_l2_prompt`), `5` `OnPromptSelected` (`on_prompt_selected`), `6` `OnRadialSelected` (`on_radial_selected`), `7` `OnMenuAction` (`on_menu_action`), `8` `OnCustomEvent` (`on_custom_event`), `9` `OnWitnessAlert` (`on_witness_alert`), `10` `OnPreDeath` (`on_pre_death`), `11` `OnConsequenceResolve` (`on_consequence_resolve`), `12` `OnHandoff` (`on_handoff`), `13` `OnGameTimer` (`on_game_timer`), `14` `OnHotkey` (`on_hotkey`), `15` `OnTickSim` (`on_tick_sim`, 20 Hz fixed-step / 10k Lua instr), `16` `OnFrame` (`on_frame`, 60+ Hz / 3k Lua instr, opt-in `capabilities = ["on_frame"]` for Lua; native always allowed), `17` `OnGarmentStateChanged` (`on_garment_state_changed`), `18` `OnApproachFailed` (`on_approach_failed`), `19` `OnActorDamaged` (`on_actor_damaged`), `20` `OnMeleeImpact` (`on_melee_impact`), `21` `OnWeaponFired` (`on_weapon_fired`), `22` `OnEntityCreated` (`on_entity_created`), `23` `OnEntityRemoved` (`on_entity_removed`), `24` `OnShockingEvent` (`on_shocking_event`).
 
@@ -86,7 +86,7 @@
 
 ---
 
-## 5. C-ABI `v0.9` VTable (`HostApiVTable` / `GtaHostApiVTable`)
+## 5. C-ABI `v0.10` VTable (`HostApiVTable` / `GtaHostApiVTable`)
 
 - **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t)` and `plugin_init(const GtaHostApiVTable*)`; optional `plugin_shutdown(void)`. Never panic/unwind across `extern "C"`.
 - **vtable functions (30):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`, `set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`, `register_mutable_hook`, `export_rpc`, `call_export`, `has_export`, `play_clip`, `stop_clip`, `is_playing_clip`, `get_event_payload_hash`.
