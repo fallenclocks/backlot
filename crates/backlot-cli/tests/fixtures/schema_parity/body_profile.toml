@@ -1,0 +1,232 @@
+# Fully-populated `body_profile.toml` for `tests/schema_parity.rs`.
+#
+# Every optional field is set and every list/table has at least one entry, so that serialising
+# the parsed `BodyProfileSpec` emits every key the structs can write. When a struct gains a
+# field, set it here and declare it in `schemas/body_profile.schema.json` (and in the inline
+# `BodyProfileSpec` of `schemas/manifest.schema.json`).
+schema_version = 1
+
+[body]
+id = "backlot.schema-parity-body"
+name = "Schema Parity Body"
+version = "1.0.0"
+description = "Fully-populated body profile fixture."
+
+[match]
+ped_model_hashes = [1001]
+base_body_upper_hashes = [1002]
+base_body_lower_hashes = [1003]
+skeleton_sig_hashes = [1004]
+
+[metrics_mm]
+pelvis_height_mm = 950
+shoulder_height_mm = 1470
+shoulder_width_mm = 360
+arm_span_mm = 1365
+upper_leg_mm = 430
+lower_leg_mm = 420
+heel_offset_mm = 80
+chest_anterior_mm = 130
+chest_posterior_mm = 105
+chest_width_mm = 350
+chest_depth_mm = 235
+belly_anterior_mm = 110
+belly_posterior_mm = 100
+waist_width_mm = 285
+belly_depth_mm = 210
+pelvis_anterior_mm = 115
+pelvis_posterior_mm = 140
+hip_width_mm = 350
+pelvis_depth_mm = 255
+arm_radius_mm = 50
+thigh_radius_mm = 75
+limb_radius_mm = 45
+
+[weight_morph]
+muscular_factor = 0.25
+
+[weight_morph.skinny]
+chest_anterior_mm = -18.0
+hip_width_mm = -30.0
+
+[weight_morph.heavy]
+belly_anterior_mm = 48.0
+thigh_radius_mm = 20.0
+
+[weight_morph.muscular]
+chest_width_mm = 25.0
+arm_radius_mm = 10.0
+
+# One single-name binding and one ordered chain: both `aux_bones` value shapes.
+[aux_bones]
+"@role:aux.chest_l" = "AUX_chest_L"
+"@role:aux.genital_chain" = ["AUX_genital_01", "AUX_genital_02"]
+
+[sockets.fixture_corridor]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.07, -0.03]
+rotation_deg = [20.0, 0.0, 0.0]
+proxy_part = "pelvis"
+kind = "corridor"
+entry_radius_m = 0.024
+entry_radius_x_m = 0.022
+entry_radius_z_m = 0.026
+funnel_depth_m = 0.02
+funnel_flare_ratio = 1.5
+keep_out_normal_local = [0.0, -1.0, 0.0]
+keep_out_clearance_m = 0.01
+entry_yield_threshold = 0.2
+min_depth_m = 0.015
+max_depth_m = 0.135
+curve_bend_deg = [10.0, 0.0]
+chain_bones = ["AUX_chain_01", "AUX_chain_02"]
+segment_radii_m = [0.022, 0.02]
+max_bend_per_joint_deg = 24.0
+patch_radii_m = [0.05, 0.04, 0.03]
+compliance = 0.5
+max_squish_mm = 8.0
+sdf_path = "sdfs/pelvis_corridor.bsdf"
+hold_aim_angle_deg = 34.0
+approach_angle_deg = 120.0
+segment_lengths_m = [0.048, 0.047]
+bend_cone_range_deg = 30.0
+stroke_drag = 0.3
+stroke_follow_through = 0.4
+anchor_landmark = "pelvis.corridor_entry"
+grasp_archetype = "palm_cup"
+contact_archetype = "orifice_seal"
+soft_tissue_profile = "fixture_profile"
+
+[sockets.fixture_corridor.biomechanics]
+firmness = 0.48
+friction = 0.35
+responsiveness = 0.62
+
+[[sockets.fixture_corridor.depth_waypoints]]
+depth_m = 0.06
+bone = "AUX_pelvis_canal_01"
+offset_local = [0.0, 0.0, 0.0]
+tangent_local = [0.0, 1.0, 0.0]
+radius_m = 0.022
+corner_smoothing = 1.2
+
+[custom_landmarks.fixture_landmark]
+parent_bone = "SKEL_Pelvis"
+offset_local_m = [0.0, -0.07, -0.03]
+forward_local = [0.0, -1.0, 0.0]
+up_local = [0.0, 0.0, 1.0]
+default_opening_radii_m = [0.012, 0.016]
+
+[soft_tissue_profiles.fixture_profile]
+preset = "custom"
+entry_radii_m = [0.012, 0.016]
+yield_threshold = 0.2
+compliance = 0.6
+viscoelastic_creep_sec = 0.3
+viscoelastic_rebound_sec = 0.4
+tier2_bulge_gain = 1.2
+
+[[soft_tissue_profiles.fixture_profile.clusters]]
+role_token = "@role:aux.glute_l"
+axis_local = [0.0, 1.0, 0.0]
+max_displacement_m = 0.012
+max_rotation_deg = 4.0
+rotation_axis_local = [1.0, 0.0, 0.0]
+gain = 0.9
+phase_delay_sec = 0.05
+
+[[spring_bones]]
+id = "fixture_spring"
+bone = "AUX_chest_L"
+target_role = "receiver"
+freq_hz = 3.5
+damping = 0.5
+response = 0.2
+max_offset_mm = 20.0
+max_rot_deg = 12.0
+gravity_bias = [0.0, 0.0, -0.1]
+soft_clamp = true
+squash_strength = 0.3
+squash_freq_hz = 5.5
+squash_damping = 0.35
+coupled_with = "AUX_chest_R"
+coupling_strength = 0.4
+adaptive_damping = true
+
+[sdf_overrides]
+pelvis = "sdfs/pelvis_corridor.bsdf"
+
+[garment_refit]
+default_mode = "compressed"
+
+[garment_refit.natural]
+radial_scale = 1.0
+anterior_scale = 1.0
+posterior_scale = 1.0
+width_scale = 1.0
+spring_amplitude_scale = 1.0
+spring_damping_mult = 1.0
+
+[garment_refit.compressed]
+radial_scale = 0.9
+anterior_scale = 0.85
+posterior_scale = 0.95
+width_scale = 0.92
+spring_amplitude_scale = 0.45
+spring_damping_mult = 1.4
+
+[garment_refit.squished]
+radial_scale = 0.93
+anterior_scale = 0.9
+posterior_scale = 0.96
+width_scale = 0.95
+spring_amplitude_scale = 0.65
+spring_damping_mult = 1.25
+
+[garment_refit.rigid_armor]
+radial_scale = 1.04
+anterior_scale = 1.04
+posterior_scale = 1.04
+width_scale = 1.04
+spring_amplitude_scale = 0.05
+spring_damping_mult = 2.5
+
+[body_swap]
+template_id = "backlot.fixture-base-t1"
+trigger = "on_scene_entry"
+allow_unique_story_peds = true
+tier2_fallback_on_unmatched = false
+excluded_ped_model_hashes = [2001]
+
+[body_swap.preservation]
+preserve_head = true
+preserve_hair = true
+preserve_face_features = true
+preserve_skin_tone = true
+preserve_body_morphs = true
+preserve_voice = true
+preserve_unexposed_clothing = false
+
+[body_swap.slots.upper_torso]
+component_id = 3
+drawable_id = 12
+texture_id = 1
+palette_id = 2
+vfs_virtual_path = "backlot:/bodies/fixture_upper.ydd"
+preserve_skin_tint = false
+metaped_drawable_hash = 3001
+metaped_albedo_hash = 3002
+metaped_normal_hash = 3003
+metaped_material_hash = 3004
+metaped_palette_hash = 3005
+bare_body_fallback_hash = 3006
+
+[material_feedback]
+blanch_gain = 0.3
+flush_gain = 0.4
+moisture_gain = 0.35
+crease_wrinkle_gain = 0.25
+heat_rise_tau_sec = 5.0
+heat_cool_tau_sec = 25.0
+moisture_dry_tau_sec = 40.0
+preserve_weather_wetness = false

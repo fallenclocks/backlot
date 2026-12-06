@@ -84,6 +84,12 @@
     "garment_refit": {
       "$ref": "#/$defs/GarmentRefitConfig",
       "default": {}
+    },
+    "body_swap": {
+      "$ref": "#/$defs/BodySwapTemplateSpec"
+    },
+    "material_feedback": {
+      "$ref": "#/$defs/MaterialFeedbackOverlaySpec"
     }
   },
   "$defs": {
@@ -246,7 +252,8 @@
         "bone": { "type": "string", "minLength": 1 },
         "offset_local": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
         "tangent_local": { "$ref": "#/$defs/Vec3" },
-        "radius_m": { "type": "number", "exclusiveMinimum": 0.0 }
+        "radius_m": { "type": "number", "exclusiveMinimum": 0.0 },
+        "corner_smoothing": { "type": "number", "minimum": 0.0, "maximum": 1.9 }
       }
     },
     "CorridorBiomechanics": {
@@ -301,9 +308,32 @@
         "sdf_path": { "type": "string", "minLength": 1 },
         "depth_waypoints": { "type": "array", "items": { "$ref": "#/$defs/DepthWaypoint" }, "default": [] },
         "hold_aim_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0 },
+        "approach_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0 },
+        "segment_lengths_m": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0.0 }, "default": [] },
+        "bend_cone_range_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0 },
         "biomechanics": { "$ref": "#/$defs/CorridorBiomechanics" },
         "stroke_drag": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "stroke_follow_through": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "anchor_landmark": {
+          "type": "string",
+          "enum": [
+            "face.mouth_center",
+            "face.nose_tip",
+            "face.jaw_hinge",
+            "pelvis.corridor_entry",
+            "hand.prop_socket_r",
+            "hand.prop_socket_l"
+          ]
+        },
+        "grasp_archetype": {
+          "type": "string",
+          "enum": [
+            "cylinder_wrap",
+            "pinch_neck",
+            "handle_grip",
+            "palm_cup"
+          ]
+        },
         "contact_archetype": {
           "type": "string",
           "enum": [
@@ -383,7 +413,102 @@
         "response": { "type": "number", "default": 0.0 },
         "max_offset_mm": { "type": "number", "minimum": 0.0, "default": 25.0 },
         "max_rot_deg": { "type": "number", "minimum": 0.0, "default": 18.0 },
-        "gravity_bias": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] }
+        "gravity_bias": { "$ref": "#/$defs/Vec3", "default": [0.0, 0.0, 0.0] },
+        "target_role": { "type": "string" },
+        "soft_clamp": { "type": "boolean", "default": false },
+        "squash_strength": { "type": "number", "minimum": 0.0, "maximum": 0.6, "default": 0.0 },
+        "squash_freq_hz": { "type": "number", "exclusiveMinimum": 0.0, "default": 5.0 },
+        "squash_damping": { "type": "number", "exclusiveMinimum": 0.0, "default": 0.3 },
+        "coupled_with": { "type": "string", "minLength": 1 },
+        "coupling_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+        "adaptive_damping": { "type": "boolean", "default": false }
+      }
+    },
+    "BodySwapTrigger": {
+      "type": "string",
+      "enum": ["on_scene_entry", "on_slot_exposed", "always"],
+      "default": "on_slot_exposed"
+    },
+    "BodySwapSlotMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Engine component/drawable target for one modular body slot.",
+      "required": ["component_id", "drawable_id"],
+      "properties": {
+        "component_id": { "type": "integer", "minimum": 0 },
+        "drawable_id": { "type": "integer" },
+        "texture_id": { "type": "integer", "default": 0 },
+        "palette_id": { "type": "integer", "default": 0 },
+        "vfs_virtual_path": { "type": "string" },
+        "preserve_skin_tint": { "type": "boolean", "default": true },
+        "metaped_drawable_hash": { "type": "integer", "minimum": 0, "default": 0 },
+        "metaped_albedo_hash": { "type": "integer", "minimum": 0, "default": 0 },
+        "metaped_normal_hash": { "type": "integer", "minimum": 0, "default": 0 },
+        "metaped_material_hash": { "type": "integer", "minimum": 0, "default": 0 },
+        "metaped_palette_hash": { "type": "integer", "minimum": 0, "default": 0 },
+        "bare_body_fallback_hash": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "BodySwapPreservationPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "NPC identity traits that must stay untouched during a component swap.",
+      "properties": {
+        "preserve_head": { "type": "boolean", "default": true },
+        "preserve_hair": { "type": "boolean", "default": true },
+        "preserve_face_features": { "type": "boolean", "default": true },
+        "preserve_skin_tone": { "type": "boolean", "default": true },
+        "preserve_body_morphs": { "type": "boolean", "default": true },
+        "preserve_voice": { "type": "boolean", "default": true },
+        "preserve_unexposed_clothing": { "type": "boolean", "default": true }
+      }
+    },
+    "BodySwapTemplateSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Shared-base-body component swap template (`[body_swap]`) applied to actors selected by `[match]`.",
+      "properties": {
+        "template_id": { "type": "string", "default": "" },
+        "trigger": { "$ref": "#/$defs/BodySwapTrigger" },
+        "slots": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "upper_torso",
+              "lower_body",
+              "under_torso",
+              "under_lower",
+              "full_body",
+              "hands",
+              "feet"
+            ]
+          },
+          "additionalProperties": { "$ref": "#/$defs/BodySwapSlotMapping" },
+          "default": {}
+        },
+        "preservation": { "$ref": "#/$defs/BodySwapPreservationPolicy", "default": {} },
+        "allow_unique_story_peds": { "type": "boolean", "default": false },
+        "tier2_fallback_on_unmatched": { "type": "boolean", "default": true },
+        "excluded_ped_model_hashes": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 },
+          "default": []
+        }
+      }
+    },
+    "MaterialFeedbackOverlaySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-body overrides (`[material_feedback]`) of the skin material feedback defaults; omitted keys keep the engine default.",
+      "properties": {
+        "blanch_gain": { "type": "number" },
+        "flush_gain": { "type": "number" },
+        "moisture_gain": { "type": "number" },
+        "crease_wrinkle_gain": { "type": "number" },
+        "heat_rise_tau_sec": { "type": "number" },
+        "heat_cool_tau_sec": { "type": "number" },
+        "moisture_dry_tau_sec": { "type": "number" },
+        "preserve_weather_wetness": { "type": "boolean" }
       }
     }
   }

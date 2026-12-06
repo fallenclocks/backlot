@@ -1,0 +1,511 @@
+# Fully-populated `manifest.toml` for `tests/schema_parity.rs`.
+#
+# Every optional field is set and every list/table has at least one entry, so that serialising
+# the parsed `PackManifest` emits every key the structs can write. The guard fails if this file
+# leaves a declared field unset; when a struct gains a field, set it here and declare it in
+# `schemas/manifest.schema.json`. `[[body_profiles]]` is injected by the test from
+# `body_profile.toml` next to this file.
+schema_version = 1
+
+[pack]
+id = "backlot.schema-parity"
+name = "Schema Parity Fixture"
+version = "1.2.3"
+authors = ["Backlot"]
+min_framework_version = "0.1.0"
+tags = ["fixture"]
+content_rating = "mature"
+categories = ["testing"]
+
+[dependencies]
+"backlot.core-pack" = ">=1.0.0"
+
+[conflicts]
+"backlot.old-pack" = "<1.0.0"
+
+[blender]
+coordinate_space = "z_up_rh"
+forward_axis = "-Y"
+unit_scale = 1.0
+fps = 30
+rig_profile = "rage9_biped_v1"
+root_motion_bone = "SKEL_ROOT"
+
+[assets]
+anim_dicts = ["backlot@fixture"]
+clips_dir = "clips"
+audio_banks = ["fixture_bank"]
+props = ["p_fixture01x"]
+
+[bone_masks.upper_body]
+mode = "override"
+bones = ["SKEL_Spine3"]
+include_children = true
+preserve_cloth_hair = false
+
+[sockets.fixture_corridor]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.07, -0.03]
+rotation_deg = [20.0, 0.0, 0.0]
+proxy_part = "pelvis"
+kind = "corridor"
+entry_radius_m = 0.024
+entry_radius_x_m = 0.022
+entry_radius_z_m = 0.026
+funnel_depth_m = 0.02
+funnel_flare_ratio = 1.5
+keep_out_normal_local = [0.0, -1.0, 0.0]
+keep_out_clearance_m = 0.01
+entry_yield_threshold = 0.2
+min_depth_m = 0.015
+max_depth_m = 0.135
+curve_bend_deg = [10.0, 0.0]
+chain_bones = ["AUX_chain_01", "AUX_chain_02"]
+segment_radii_m = [0.022, 0.02]
+max_bend_per_joint_deg = 24.0
+patch_radii_m = [0.05, 0.04, 0.03]
+compliance = 0.5
+max_squish_mm = 8.0
+sdf_path = "sdfs/pelvis_corridor.bsdf"
+hold_aim_angle_deg = 34.0
+approach_angle_deg = 120.0
+segment_lengths_m = [0.048, 0.047]
+bend_cone_range_deg = 30.0
+stroke_drag = 0.3
+stroke_follow_through = 0.4
+anchor_landmark = "pelvis.corridor_entry"
+grasp_archetype = "cylinder_wrap"
+contact_archetype = "orifice_seal"
+soft_tissue_profile = "fixture_profile"
+
+[sockets.fixture_corridor.biomechanics]
+firmness = 0.48
+friction = 0.35
+responsiveness = 0.62
+
+[[sockets.fixture_corridor.depth_waypoints]]
+depth_m = 0.06
+bone = "AUX_pelvis_canal_01"
+offset_local = [0.0, 0.0, 0.0]
+tangent_local = [0.0, 1.0, 0.0]
+radius_m = 0.022
+corner_smoothing = 1.2
+
+[[contact_profiles.default_rules.rules]]
+part_a = "l_hand"
+part_b = "*"
+mode = "surface_contact"
+max_depth_mm = 4.0
+
+[[scenes]]
+id = "fixture_scene"
+display_name = "Fixture Scene"
+entry_node = "start"
+priority = 60
+tags = ["fixture"]
+visibility_tags = ["public"]
+content_rating = "mature"
+categories = ["testing"]
+allow_combat_or_downed = true
+wanted_escalation = "silent"
+allowed_anchors = ["open_ground"]
+camera_hint = "orbit_close"
+intensity_rate_range = [0.8, 1.4]
+
+[scenes.trigger]
+mode = "l2_prompt"
+prompt_label = "Start"
+input_hint = "E"
+radial_category = "social"
+max_distance_m = 2.0
+require_idle = false
+cooldown_sec = 2.0
+
+[scenes.approach]
+capture_radius_m = 1.0
+move_speed = "jog"
+timeout_sec = 5.0
+max_slope_deg = 10.0
+clearance_radius_m = 0.7
+warp_duration_sec = 0.3
+pair_align_facing = true
+pair_separation_m = 0.6
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = false
+max_knee_flex_deg = 40.0
+yield_weight = 0.4
+
+[[scenes.nodes]]
+id = "start"
+duration_sec = 2.0
+looping = true
+posture_in = "standing"
+posture_out = "kneeling"
+contact_profile = "default_rules"
+entry_match = "best_pose"
+inertialize_half_life_sec = 0.1
+intensity_rate_range = [0.9, 1.2]
+
+[scenes.nodes.euphoria_stiffness]
+initiator = 0.5
+
+[scenes.nodes.contact_anchor]
+source_role = "initiator"
+target_role = "receiver"
+kind = "corridor_align"
+source_bone = "pelvic_probe"
+target_bone = "fixture_corridor"
+candidate_target_bones = ["fixture_corridor", "oral_cavity"]
+offset_local = [0.0, 0.01, 0.0]
+max_cone_deg = 42.0
+min_depth_m = 0.0
+max_depth_m = 0.135
+
+[[scenes.nodes.contact_anchors]]
+source_role = "initiator"
+target_role = "receiver"
+kind = "bone_to_bone"
+source_bone = "SKEL_L_Hand"
+target_bone = "SKEL_R_Hand"
+candidate_target_bones = ["SKEL_R_Hand"]
+offset_local = [0.0, 0.0, 0.01]
+max_cone_deg = 30.0
+min_depth_m = 0.0
+max_depth_m = 0.05
+
+[[scenes.nodes.contact_rules]]
+part_a = "chest"
+part_b = "chest"
+mode = "allow_overlap"
+max_depth_mm = 6.0
+
+[[scenes.nodes.clips]]
+role = "initiator"
+anim_dict = "backlot@fixture"
+anim_clip = "fixture_initiator"
+bone_mask = "upper_body"
+blend_in_sec = 0.3
+blend_out_sec = 0.25
+rate = 1.1
+bclip_path = "clips/fixture_initiator.bclip"
+
+[[scenes.nodes.ik_pins]]
+source_role = "initiator"
+limb = "left_hand"
+target_kind = "role_bone"
+target_role = "receiver"
+target_bone = "SKEL_R_Hand"
+offset_local = [0.0, 0.0, 0.02]
+pole_hint_bone = "SKEL_L_Forearm"
+weight_curve = [[0.0, 0.0], [0.5, 1.0]]
+
+[[scenes.nodes.effectors]]
+source_role = "initiator"
+source_bone = "SKEL_R_Hand"
+target_kind = "anchor_surface"
+target_role = "receiver"
+target_bone = "SKEL_Spine3"
+offset_local = [0.0, 0.0, 0.01]
+rotation_deg = [0.0, 90.0, 0.0]
+align_mode = "align_normal"
+position_weight_curve = [[0.0, 0.0], [0.4, 1.0]]
+orientation_weight_curve = [[0.0, 0.0], [0.6, 0.8]]
+
+[[scenes.nodes.windows]]
+kind = "branch_input"
+role = "initiator"
+start_sec = 0.5
+end_sec = 1.5
+input_action = "INPUT_CONTEXT"
+
+[[scenes.nodes.keyframes]]
+time_sec = 0.75
+kind = "garment_state"
+role = "receiver"
+garment_slot = "top"
+garment_state = "open"
+
+[scenes.nodes.keyframes.params]
+cue = "fixture_cue"
+
+[[scenes.edges]]
+from = "start"
+to = "start"
+trigger = "on_input"
+input_action = "INPUT_CONTEXT"
+crossfade_sec = 0.2
+entry_match = "match_phase"
+inertialize_half_life_sec = 0.12
+
+[[scenes.edges.conditions]]
+kind = "rel_gte"
+role = "initiator"
+partner_role = "receiver"
+meter = "trust"
+tag = "friendly"
+value = 0.5
+
+[[overrides]]
+id = "fixture_override"
+target_scene = "backlot.core-pack:greeting"
+target_node = "start"
+priority = 70
+facial_expression = "smile"
+camera_hint = "over_shoulder"
+
+[[overrides.conditions]]
+kind = "has_tag"
+role = "initiator"
+partner_role = "receiver"
+meter = "trust"
+tag = "friendly"
+value = 0.25
+
+[[overrides.clip_replacements]]
+role = "initiator"
+anim_dict = "backlot@fixture"
+anim_clip = "fixture_override"
+bone_mask = "upper_body"
+blend_in_sec = 0.2
+blend_out_sec = 0.2
+rate = 1.0
+bclip_path = "clips/fixture_override.bclip"
+
+[[overrides.audio_cues]]
+time_sec = 0.1
+kind = "audio_cue"
+role = "initiator"
+garment_slot = "hat"
+garment_state = "worn"
+
+[overrides.audio_cues.params]
+sound = "fixture_sound"
+
+[[distributions]]
+id = "fixture_distribution"
+target_kind = "region"
+match_archetypes = ["townfolk"]
+match_flags = ["hat"]
+match_wearables = ["coat"]
+match_regions = ["valentine"]
+chance = 0.5
+add_tags = ["fixture:tagged"]
+
+[[anim_layers]]
+id = "fixture_layer"
+slot = "idle_full"
+priority = 40
+bone_mask = "upper_body"
+anim_dict = "backlot@fixture"
+anim_clip = "fixture_idle"
+bclip_path = "clips/fixture_idle.bclip"
+blend_in_sec = 0.3
+blend_out_sec = 0.3
+rate = 0.9
+
+# One node per `op` so every `LayerConditionNode` variant's keys are exercised.
+[anim_layers.condition]
+op = "and"
+
+[[anim_layers.condition.children]]
+op = "or"
+
+[[anim_layers.condition.children.children]]
+op = "has_tag"
+tag = "fixture:tagged"
+
+[[anim_layers.condition.children.children]]
+op = "wearable_present"
+wearable = "coat"
+
+[[anim_layers.condition.children]]
+op = "not"
+
+[anim_layers.condition.children.child]
+op = "flag_set"
+flag = "hat"
+
+[[anim_layers.condition.children]]
+op = "flag_clear"
+flag = "mask"
+
+[[anim_layers.condition.children]]
+op = "meter_gte"
+meter = "fatigue"
+value = 0.2
+
+[[anim_layers.condition.children]]
+op = "meter_lte"
+meter = "fatigue"
+value = 0.8
+
+[[anim_layers.condition.children]]
+op = "weather_in"
+values = ["rain", "drizzle"]
+
+[[anim_layers.condition.children]]
+op = "wanted_gte"
+level = 1
+
+[[anim_layers.condition.children]]
+op = "wanted_lte"
+level = 3
+
+[[anim_layers.condition.children]]
+op = "bolo_match_gte"
+value = 0.1
+
+[[anim_layers.condition.children]]
+op = "bolo_match_lte"
+value = 0.9
+
+[[anim_layers.condition.children]]
+op = "time_range"
+start_sec = 21600
+end_sec = 64800
+
+[[contact_drivers]]
+id = "fixture_driver"
+target_role = "receiver"
+source_socket = "fixture_corridor"
+source_part = "pelvis"
+inputs = ["depth", "radial_strain"]
+
+[[contact_drivers.targets]]
+bone = "AUX_belly_lower"
+channel = "pos_y_mm"
+source = "depth"
+curve = [[0.0, 0.0], [1.0, 1.0]]
+scale_by = "radial_strain"
+gain = 1.5
+clamp = [0.0, 12.0]
+spring_freq_hz = 6.0
+damping = 0.7
+
+[[spring_bones]]
+id = "fixture_spring"
+bone = "AUX_chest_L"
+target_role = "receiver"
+freq_hz = 3.5
+damping = 0.5
+response = 0.2
+max_offset_mm = 20.0
+max_rot_deg = 12.0
+gravity_bias = [0.0, 0.0, -0.1]
+soft_clamp = true
+squash_strength = 0.3
+squash_freq_hz = 5.5
+squash_damping = 0.35
+coupled_with = "AUX_chest_R"
+coupling_strength = 0.4
+adaptive_damping = true
+
+# Two rules so that all five `GarmentActionKind` variants appear.
+[garment_states.fixture_coat]
+model_hash = 123456
+slot = "outerwear"
+worn_drawable_id = 4
+worn_thickness_mm = 3.0
+worn_refit_mode = "compressed"
+
+[garment_states.fixture_coat.worn_action]
+kind = "wearable_state"
+state_hash = 1001
+
+[garment_states.fixture_coat.open]
+drawable_id = 5
+texture_id = 1
+thickness_mm = 2.0
+exposes_flags = ["exposed_torso"]
+refit_mode = "natural"
+
+[garment_states.fixture_coat.open.action]
+kind = "expression_squash"
+expression_id = 7
+value = 0.5
+
+[garment_states.fixture_coat.displaced]
+drawable_id = 6
+texture_id = 1
+thickness_mm = 1.0
+exposes_flags = ["exposed_torso"]
+refit_mode = "squished"
+
+[garment_states.fixture_coat.displaced.action]
+kind = "sub_mesh_mask"
+hide_chunk_bits = 3
+
+[garment_states.fixture_coat.removed]
+drawable_id = 0
+texture_id = 0
+thickness_mm = 0.0
+exposes_flags = ["exposed_torso", "exposed_lower"]
+refit_mode = "rigid_armor"
+
+[garment_states.fixture_coat.removed.action]
+kind = "component_swap"
+item_hash = 2002
+drawable_id = 0
+texture_id = 0
+drop_as_prop = true
+
+[garment_states.fixture_hat]
+model_hash = 123456
+slot = "hat"
+worn_drawable_id = 2
+worn_thickness_mm = 1.0
+worn_refit_mode = "natural"
+
+[garment_states.fixture_hat.worn_action]
+kind = "remove_category"
+category_hash = 3003
+drop_as_prop = false
+
+[garment_states.fixture_hat.open]
+drawable_id = 2
+texture_id = 0
+thickness_mm = 1.0
+exposes_flags = ["hat"]
+refit_mode = "natural"
+
+[garment_states.fixture_hat.open.action]
+kind = "wearable_state"
+state_hash = 1002
+
+[garment_states.fixture_hat.displaced]
+drawable_id = 2
+texture_id = 0
+thickness_mm = 1.0
+exposes_flags = ["hat"]
+refit_mode = "natural"
+
+[garment_states.fixture_hat.displaced.action]
+kind = "wearable_state"
+state_hash = 1003
+
+[garment_states.fixture_hat.removed]
+drawable_id = 0
+texture_id = 0
+thickness_mm = 0.0
+exposes_flags = ["hat"]
+refit_mode = "natural"
+
+[garment_states.fixture_hat.removed.action]
+kind = "remove_category"
+category_hash = 3004
+drop_as_prop = true
+
+[[anchor_models]]
+model_hash = 987654
+model_name = "p_bench01x"
+kind = "bench"
+local_offset = [0.0, 0.1, 0.0]
+local_yaw_deg = 90.0
+surface_height_m = 0.45
+span_m = 1.6
+tags = ["outdoor"]
